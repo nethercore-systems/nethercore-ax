@@ -1,0 +1,32 @@
+"""Compare compatible copy-floor CSVs: python tools/compare.py base.csv head.csv."""
+import csv
+import sys
+from pathlib import Path
+
+
+def load(path):
+    rows = {}
+    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+        for r in csv.DictReader(stream):
+            key = (r["case"], int(r["mib"]), int(r["samples"]))
+            p50, p95 = int(r["p50_ns"]), int(r["p95_ns"])
+            if key in rows or key[1] <= 0 or key[2] <= 0 or not 0 < p50 <= p95:
+                raise ValueError(f"{path}: duplicate or invalid measurement: {key}")
+            rows[key] = (p50, p95)
+    if not rows:
+        raise ValueError(f"{path}: no measurements")
+    return rows
+
+
+def compare(base, head):
+    if base.keys() != head.keys():
+        raise ValueError("Different scenarios, sizes or sample counts; do not compare.")
+    for key in sorted(base):
+        yield (*key, *(100 * (b / a - 1) for a, b in zip(base[key], head[key])))
+
+
+if __name__ == "__main__":
+    baseline, candidate = sys.argv[1:]
+    print("case,mib,samples,p50_delta_pct,p95_delta_pct")
+    for case, mib, n, p50, p95 in compare(load(baseline), load(candidate)):
+        print(f"{case},{mib},{n},{p50:+.2f},{p95:+.2f}")

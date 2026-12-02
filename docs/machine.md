@@ -1,0 +1,45 @@
+# Machine contract (provisional)
+
+These are experiment inputs, not published compatibility guarantees.
+
+| Resource | Target |
+|---|---|
+| Compressed cartridge | 32 MiB maximum; recommend 8–16 MiB |
+| Mutable simulation RAM | 2–4 MiB |
+| Decoded immutable assets | 128 MiB |
+| Graphics memory | 128 MiB |
+| Simulation | Fixed 120 Hz; rendering independent, uncapped by simulation |
+| Prediction | 100–150 ms |
+| Players | 1–16 |
+| Resolution | Variable |
+| Platforms | Windows and Linux first; macOS later |
+
+Cartridges choose how to spend each pool. An asset count, texture size or actor quota is not a substitute for accounting. Necessary safety/host limits must have reasons; distinguish a format bound from a gameplay restriction. Track live/peak bytes and transient decode/upload bytes as well as resident assets. History is host overhead, not extra writable cart RAM: report it separately. No assumption that the two 128 MiB pools fit in one another.
+
+## Decisions that constrain implementation
+
+- **One authority: Rust-hosted Luau simulation.** At a tick boundary feed ordered, quantized player inputs, deterministic APIs and immutable cartridge data into the simulation. Only the tick may change authoritative state. No wall time, render delta, local player identity, device order or network arrival order as gameplay inputs. Deterministic primitives and spatial queries, not a general physics engine.
+- **Rollback is a host responsibility.** Checkpoint the complete supported VM state *and* authoritative host state (including RNG, allocator state as needed and any mutable collision data). On correction, restore before the first wrong input and replay to the present. No developer save/load functions. A same-instance snapshot can be pointer-bearing: it is not a wire format or a cross-machine equality oracle. Compare canonical logical state at matching confirmed ticks.
+- **Three distinct domains.** Simulation owns mutable state. Read-only IDs refer into validated assets and compiled scenes; no GPU handles or mutable asset caches in snapshots. Presentation reads simulation outputs, can interpolate at any frame rate, and owns GPU/audio/UI state. Do not feed it back into gameplay; reconcile predicted effects so rewinds do not double-play sounds or spawn duplicates. Test with rendering disabled, throttled and uncapped.
+- **Narrow console API.** Rust/wgpu provides fixed-function simplified metallic–roughness PBR, unlit, skeletal animation, lighting, sprites and text. The host owns shaders; carts cannot supply programs. Keyboard, mouse and gamepad map to tick inputs; audio is presentation. P2P and eventual player-hosted/dedicated relays carry inputs, not authoritative state. A relay is not anti-cheat.
+- **Editor is an authoring tool.** Native egui/wgpu hierarchy, viewport, transform gizmos, inspector, asset browser, glTF import, cartridge compilation, local playtesting and diagnostics. Bake authoring hierarchy/transforms and typed properties to immutable queryable records. Minimal built-in node/shape types only. Games own their own data and lifecycle in Luau; no runtime scene graph, ECS, entity framework, visual scripting or material graph. External IDE edits ordinary Luau source.
+- **Trust neither cartridge nor peer.** Reject invalid versions, lengths, offsets and references before allocation or decode; bound decompression, VM work, host calls, queues and GPU submissions. Deny ambient host capabilities. Do not feed arbitrary third-party bytecode to Luau; the [upstream sandbox guidance](https://luau.org/sandbox/) assumes compiler-produced bytecode. Authenticate the compiler output or compile bounded source locally. A wall-clock watchdog protects the machine; it must not decide gameplay outcomes.
+
+## Questions to settle with evidence
+
+| Decision still open | Evidence that decides it |
+|---|---|
+| Luau embedding/revision, numeric and iteration rules, coroutine/GC/native binding support | Independent Linux/Windows replays, negative controls, defined error semantics and a pinned compiler/VM pair; capture, execution and diagnosis must all agree. |
+| Full-copy arena vs incremental snapshots, contents and history retention | Working restore including allocator, aliases, upvalues, RNG and host state; measure dirty workloads, capture, restore, replay tails and peak history before optimizing. |
+| Cartridge encoding, trust of compiled code, process isolation and quotas | Malformed and oversized fixture rejection, bounded host work, quiescent teardown, identical pack output and resource ledger. |
+| Input layout/prediction, excess lateness, relay authentication and disconnect policy | Cross-peer traces and bandwidth under loss/jitter/reordering, measured with 2 and 16 peers; no hidden authoritative relay. |
+| Collision numerics/ties, rendering minimums, presentation event policy, scene schema | Reference game traces and real device tests; no API surface without a cartridge use case. |
+| Machine limits, performance thresholds and supported hardware floor | Reproducible reference-cart matrix on named hardware; owner accepts, revises or defers each target. |
+
+## Measurement plan
+
+Test **60 and 120 Hz × 1/2/4/8/16 MiB**, measuring ordinary forward ticks, capture, restore and complete correction bursts. A 100–150 ms late input spans 6–9 ticks at 60 Hz and 12–18 at 120 Hz. Include each endpoint, no-correction control, more than one correction, and allocations/GC. Compare resulting confirmed state with the straight-through trace. Record p50/p95/p99 with sufficient samples, total burst time, peak memory and dirty bytes; measure the scheduler impact, not just the sum of medians. Report host, runner load, build flags, cart/input hashes, player count and seed. Use a moving/colliding arena and a contrasting workload; do not extrapolate from a hot copy. **~0.25 ms per representative simulation tick and ~0.2 ms per snapshot are hypotheses, not measured AX performance.**
+
+## Prior art, not dependencies
+
+The local `luau-rollback-poc` README and `FEATURE-FEASIBILITY.md` distinguish a same-instance arena restore from a canonical peer comparison. Reuse the discriminating tests, not its two-player, Windows-only or trusted-cartridge assumptions. The Nethercore ZX checkout at `b395316` separates cartridge tools from runtime and calls out physical controller validation; neither its WASM ABI nor its renderer is an AX compatibility target.

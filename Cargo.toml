@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "ax-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "copy-floor"
+path = "tools/copy_floor.rs"
