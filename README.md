@@ -1,9 +1,9 @@
 # Nethercore AX
 
-A constrained virtual console for small competitive multiplayer games with the mechanical depth of Quake III or UT2004 and the production scope of the Dreamcast, PS2 and original Xbox. Players should be able to move between games without giving up responsive controls. Discovery, matchmaking and the online shuffle service are a separate future product.
+Nethercore AX is a virtual console in development for small competitive 3D games. Its reference points are Quake III Arena for movement and timing, and the Dreamcast for the scale of the games.
 
-**Bootstrap only.** There is no runnable console or editor. The one Rust package measures an ordinary memory copy. It has no third-party dependencies; add Luau, wgpu and egui in the tickets that first use them.
+Each cartridge contains the game's assets and Luau code. AX targets 120 simulation ticks per second for up to 16 players, with rendering independent of the tick rate. When a player's input arrives late, the console is designed to rewind and replay those ticks. Games don't need their own save and restore code for rollback.
 
-- [Provisional machine specification and architecture decisions](docs/machine.md)
-- [Engineering, local checks and benchmark comparison](CONTRIBUTING.md)
-- [Implementation issues by milestone](https://github.com/RobDavenport/nethercore-ax/milestones) — the project owner chooses order and assignments. Milestones group work, not a requirement to finish an entire subsystem before testing a cartridge.
+[Machine specification](docs/machine.md)
+
+Licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option.
