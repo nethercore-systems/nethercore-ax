@@ -1,12 +1,15 @@
 # Machine specification
 
+## Cartridge capacity (hard limit)
+
+The complete, optimized, packaged and losslessly compressed ROM is limited to **16 MiB (16,777,216 bytes)**, including code, shaders, assets, metadata, game data and container overhead. Source project size is unrestricted. Aim for **1–8 MiB** for ordinary arcade games; that is guidance, not a minimum or maximum. The [export contract](adr/0004-cartridge-budget-and-export.md) defines automatic conversion, size reporting and rejection. This distribution ceiling does not change any runtime pool.
+
 ## Provisional machine targets
 
 These are experiment inputs, not measured capabilities or published compatibility guarantees.
 
 | Resource | Target |
 |---|---|
-| Compressed cartridge | 32 MiB maximum; recommend 8–16 MiB |
 | Mutable simulation RAM | 2–4 MiB |
 | Decoded immutable assets | 128 MiB |
 | Graphics memory | 128 MiB |
