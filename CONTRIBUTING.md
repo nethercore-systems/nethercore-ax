@@ -40,6 +40,12 @@ Run `cargo test --locked --bin trusted-tick duel::pickup_duel -- --exact`. The [
 
 To print the four post-update observations, run `cargo run --locked --release --bin trusted-tick -- trace both 2`. Substitute `wait 2` for the other winner or `both 1` for the shifted pickup. CI runs each recording twice in separate processes per OS, then compares Linux and Windows artifacts with `python tools/tick_trace.py LEFT.trace RIGHT.trace`. Each row encodes pickup position, both player positions, then both scores as little-endian `i32`s. A seed/input mismatch is reported separately from the first differing tick.
 
+## Restore a live Luau tick boundary
+
+`cargo run --locked --release --example rollback` compares the [fixed cart](examples/rollback/cart.luau) with a separate uninterrupted VM, then reports full-image capture and restore times for 101 samples. One image holds 2,097,152 heap bytes, plus host metadata; retaining N images takes N times that payload. Capture includes allocating the copy. These are same-instance reference timings, not a full correction burst or a machine budget.
+
+The immovable arena includes the VM stack, globals, closure cells, tables (including the cyclic transform graph), engine RNG, allocator headers and GC state. The host seed and a retained instance identity must match before bytes are copied back. Capture happens with an empty host-call stack, first after `init`; restore does not call the cart. There is no separate mutable host simulation state in this fixture. It only compiles the bundled source: no borrowed `mlua` handles, host userdata, JIT, jobs, presentation, collision index or external resources are restored. The pointer-bearing image is neither a file nor a network format. The normal metered Game/Editor host is unchanged.
+
 ## Benchmarks and regressions
 
 For GPU fixtures use the [rendering scenario matrix and measurement protocol](docs/render-measurements.md).
