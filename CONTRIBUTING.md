@@ -40,6 +40,8 @@ To print the four post-update observations, run `cargo run --locked --release --
 
 ## Benchmarks and regressions
 
+For GPU fixtures use the [rendering scenario matrix and measurement protocol](docs/render-measurements.md).
+
 The `hot-copy-v1` scenario warms each buffer, then times 101 individual copies of 1/2/4/8/16 MiB with Rust's monotonic timer. Allocation/fixture creation and validation are outside the timed region. A hot copy omits VM traversal, history rotation and replay. Never present it as a snapshot benchmark. CI retains per-commit CSVs plus host/toolchain details in `copy-floor-*` artifacts for 60 days and writes the table in each job summary.
 
 To compare runs, download two artifacts for **the same scenario, OS, CPU class, toolchain and build profile**, then use Python 3:
