@@ -6,7 +6,7 @@ Unless you state otherwise, contributions you submit for inclusion are licensed 
 
 ## Fresh checkout
 
-Install Git and rustup; Windows needs the MSVC linker/build tools, Linux a system C linker. The repository pins Rust and the fmt/clippy components. No runtime SDK or third-party crate is needed at bootstrap.
+Install Git, rustup and a C++ compiler (MSVC Build Tools on Windows, for example `g++` on Linux). The repository pins Rust and the fmt/clippy components. Cargo builds Luau from the locked source; no separate Luau installation is needed.
 
 ```sh
 cargo fmt --all -- --check
@@ -16,7 +16,15 @@ python -m unittest discover -s tools
 cargo run --locked --release --bin copy-floor
 ```
 
-CI runs these on Windows and Linux. Both test the same little-endian calibration fixture against fixed golden bytes. This catches wire-order mistakes in the harness; it is **not** a test of Luau gameplay determinism. When simulation exists, compare canonical per-tick bytes from the same cart/input trace across both hosts, including a changed-input negative control. Do not bless a new golden just to make CI pass.
+CI runs these on Windows and Linux. Both test the same little-endian calibration fixture against fixed golden bytes. This catches wire-order mistakes in the harness; it is **not** a test of Luau gameplay determinism. Cross-host trace comparison is separate from the one-tick check below. Do not bless a new golden just to make CI pass.
+
+## Run one trusted Luau tick
+
+`cargo run --locked --bin trusted-tick` prints `7`: a fresh VM initializes the score from the agreed player count (`2`), then adds the host's tick input (`5`). `cargo test --locked --bin trusted-tick` also checks a changed input, rejected fixtures and a fresh run after each error.
+
+The fixture returns a table of functions. Rust resolves `init`, `update` and `draw` before calling `init()` and `update()` once each, with no arguments. `draw()` is required but never called headlessly. The read-only `fixture_session` table, `fixture_input` and the observed `fixture_score` are test conventions, not a public cartridge format. See [ADR 0006](docs/adr/0006-gameplay-lifecycle-and-multiplayer.md) for the gameplay contract.
+
+`mlua` 0.12.2 with the `luau` feature provides protected calls and builds the interpreter and compiler together (`luau0-src` 0.22.0+luau740 in `Cargo.lock`). Upstream handles source compilation, callback lookup and guest errors; this slice needs neither a VM fork nor a custom FFI bridge. Run only the bundled trusted source: this is not an untrusted-cartridge sandbox or a determinism guarantee.
 
 ## Benchmarks and regressions
 

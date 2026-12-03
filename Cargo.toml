@@ -12,3 +12,10 @@ publish = false
 [[bin]]
 name = "copy-floor"
 path = "tools/copy_floor.rs"
+
+[[bin]]
+name = "trusted-tick"
+path = "tools/trusted_tick.rs"
+
+[dependencies]
+mlua = { version = "=0.12.2", features = ["luau"] }
