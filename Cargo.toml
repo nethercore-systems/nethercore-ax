@@ -17,6 +17,10 @@ path = "tools/copy_floor.rs"
 name = "trusted-tick"
 path = "tools/trusted_tick.rs"
 
+[[example]]
+name = "rollback"
+test = true
+
 [dependencies]
 ggrs = "=0.13.0"
 serde = { version = "1", features = ["derive"] }
