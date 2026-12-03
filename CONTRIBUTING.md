@@ -30,6 +30,8 @@ The fixture returns a table of functions. Rust resolves `init`, `update` and `dr
 
 `mlua` 0.12.2 with the `luau` feature provides protected calls and builds the interpreter and compiler together (`luau0-src` 0.22.0+luau740 in `Cargo.lock`). Upstream handles source compilation, callback lookup and guest errors; this slice needs neither a VM fork nor a custom FFI bridge. Run only the bundled trusted source: this is not an untrusted-cartridge sandbox or a determinism guarantee.
 
+The fixture uses 10,000 interrupt points per call, a 2 MiB aggregate VM heap and a separate five-second fatal watchdog. The heap includes the initialized VM, not Rust/compiler storage or process RSS. No new guest APIs are exposed. To reproduce the deadline-to-return measurement, run `cargo test --locked --release --bin trusted-tick game_vm::tests::stop_latency -- --exact --nocapture`. It reports the maximum of 16 runs each for a guest loop and a test-only 8 ms native call across a 2 ms deadline; this is observed latency, not a hard upper bound.
+
 ## Replay the headless pickup duel
 
 Run `cargo test --locked --bin trusted-tick duel::pickup_duel -- --exact`. The [Luau cart](fixtures/duel/duel.luau) puts two players on opposite sides of one pickup. Both arrive together in the first recording: slot 1 wins the tie. In the second, slot 1 waits one tick and slot 2 scores instead. The next tick returns both to spawn without clearing the point. The [recordings and expected positions and scores](fixtures/duel/replay.rs) run twice each in fresh VMs; no devices, renderer or networking are involved.

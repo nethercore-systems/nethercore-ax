@@ -9,8 +9,8 @@ const CART: &str = include_str!("duel.luau");
 type Observation = [i32; 5]; // pickup, x1, x2, score1, score2
 
 fn replay(source: &str, seed: u16, inputs: &[[i8; 2]]) -> Result<Vec<Observation>> {
-    let (_lua, update, fixture) = start(source, seed)?;
-    let state: Table = fixture.raw_get("duel")?;
+    let game = start(source, seed)?;
+    let state: Table = game.fixture.raw_get("duel")?;
     let observe = || -> Result<Observation> {
         let x: Table = state.raw_get("x")?;
         let score: Table = state.raw_get("score")?;
@@ -24,8 +24,7 @@ fn replay(source: &str, seed: u16, inputs: &[[i8; 2]]) -> Result<Vec<Observation
     };
     let mut trace = vec![observe()?];
     for &moves in inputs {
-        fixture.set("input", moves)?;
-        update.call::<()>(())?;
+        game.tick(moves)?;
         trace.push(observe()?);
     }
     Ok(trace)

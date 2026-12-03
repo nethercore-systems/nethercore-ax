@@ -51,7 +51,7 @@ This is the source subset exercised by the headless fixture, not a frozen AX lan
 | Code and host APIs | Compile one trusted text chunk with optimizations disabled, then resolve all three callbacks before `init()`. No module discovery/order, `require`, dynamic code, clock, I/O or host entropy. Only `assert`, `error`, `select`, `random_u16`, `fixture_session` and the fixture's input/observation table are in the guest environment. |
 | GC and identity | No GC counters/controls, weak tables, metatables, coroutines, debug/reflection or object-to-string formatting. Plain quoted strings and line comments are supported; escapes, long strings/comments, interpolation and compiler directives are rejected before evaluation. |
 
-The [replay check](../CONTRIBUTING.md#replay-the-headless-pickup-duel) compares these game fields, not the VM heap. Wider language support, quotas, packaged admission and rollback are separate work.
+The [replay check](../CONTRIBUTING.md#replay-the-headless-pickup-duel) compares these game fields, not the VM heap. Each module load, `init()` and `update()` has its own deterministic allowance of interpreter interrupt points (calls, returns and loop edges in the pinned VM, not individual instructions or native CPU time). The instance shares one cap on live VM allocator bytes across all calls; collection runs at successful call boundaries. Either limit stops the instance. A separate elapsed-time watchdog aborts the host run without publishing a tick or match result. It cannot preempt a native call. These are [trusted-fixture limits](../CONTRIBUTING.md#run-one-trusted-luau-tick), not a sandbox, permanent budgets or rollback qualification.
 
 ## Player input (working design)
 
