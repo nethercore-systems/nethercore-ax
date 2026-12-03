@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["."]
+members = [".", "crates/ax-graphics", "fixtures/material-inspector"]
 
 [package]
 name = "ax-bench"

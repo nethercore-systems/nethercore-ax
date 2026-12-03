@@ -1,0 +1,18 @@
+[package]
+name = "material-inspector"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+ax-graphics = { path = "../../crates/ax-graphics" }
+font8x8 = "0.3"
+glam = "0.30"
+mlua = { version = "=0.12.2", features = ["luau"] }
+pollster = "0.4"
+wgpu = { version = "29", default-features = false }
+winit = "0.30"
+
+[build-dependencies]
+mlua = { version = "=0.12.2", features = ["luau"] }

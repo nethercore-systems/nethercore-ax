@@ -11,6 +11,12 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 
 [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
+## Run the material inspector
+
+From this checkout on Windows: `cargo run --locked -p material-inspector`. The left sphere is the reference; edit the right sphere with the sliders or select a field with Tab and adjust it with Left/Right. Drag to orbit (WASD), right-drag to move the light (IJKL), U for unlit, R to reset, Esc to close. Nothing is saved.
+
+The [Luau sphere recipe](authoring/primitives/sphere.luau) runs at build time. Both samples use one retained indexed mesh and the [host renderer](crates/ax-graphics/src/lib.rs); editing a material does not rebuild the mesh. This is a trusted fixture, not the cartridge loader, primitive editor or renderer qualification suite.
+
 ## License
 
 [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option.
