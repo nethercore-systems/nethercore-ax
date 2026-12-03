@@ -1,8 +1,7 @@
 use mlua::{Error, ErrorContext, Function, Lua, Result, Table, Value, chunk::ChunkMode};
 
 // Trusted fixture only: these host values are not a public cartridge API.
-fn tick(source: &str, input: i32) -> Result<i32> {
-    let lua = Lua::new();
+fn start(lua: &Lua, source: &str) -> Result<Function> {
     let globals = lua.globals();
     let session = lua.create_table()?;
     session.set("player_count", 2)?;
@@ -21,6 +20,13 @@ fn tick(source: &str, input: i32) -> Result<i32> {
     let update = callback("update")?;
     let _draw = callback("draw")?; // Required even when headless. Never called here.
     init.call::<()>(())?;
+    Ok(update)
+}
+
+fn tick(source: &str, input: i32) -> Result<i32> {
+    let lua = Lua::new();
+    let update = start(&lua, source)?;
+    let globals = lua.globals();
     globals.set("fixture_input", input)?;
     update.call::<()>(())?;
     globals
@@ -45,6 +51,10 @@ fn main() -> Result<()> {
     println!("{}", tick(CART, 5)?);
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../fixtures/duel/replay.rs"]
+mod duel;
 
 #[cfg(test)]
 mod tests {
