@@ -1,0 +1,21 @@
+name: Move PR-closed issues to Done
+on:
+  issues:
+    types: [closed]
+permissions:
+  contents: read
+jobs:
+  mark-done:
+    if: github.repository == 'nethercore-systems/nethercore-ax' && github.event.issue.state_reason == 'completed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python tools/merged_issue.py "$ISSUE_ID" "$CLOSED_AT"
+        env:
+          ISSUE_ID: ${{ github.event.issue.node_id }}
+          CLOSED_AT: ${{ github.event.issue.closed_at }}
+          # Actions' default token cannot write organization Projects.
+          GH_TOKEN: ${{ secrets.AX_PROJECT_TOKEN }}
