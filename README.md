@@ -13,9 +13,13 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 
 ## Run the material inspector
 
-From this checkout on Windows: `cargo run --locked -p material-inspector`. The left sphere is the reference; edit the right sphere with the sliders or select a field with Tab and adjust it with Left/Right. Drag to orbit (WASD), right-drag to move the light (IJKL), U for unlit, R to reset, Esc to close. Nothing is saved.
+From this checkout on Windows, run `cargo run --locked -p material-inspector`. No texture or shader source is needed. The two spheres start with the same material: **A** (left) is the reference; **B** (right) is yours to edit.
 
-The [Luau sphere recipe](authoring/primitives/sphere.luau) runs at build time. Both samples use one retained indexed mesh and the [host renderer](crates/ax-graphics/src/lib.rs); editing a material does not rebuild the mesh. This is a trusted fixture, not the cartridge loader, primitive editor or renderer qualification suite.
+1. **Change one property.** Roughness starts selected at `0.25`. Press Right nine times to reach `0.70` on B. Its highlight spreads out; A keeps the original finish. [Compare the two finishes.](fixtures/material-inspector/captures/roughness.png)
+2. **Try a flat color.** Press U for unlit. Tab to Red, Green or Blue and use Left/Right or drag a slider. RGB values are linear, from `0` to `1`, not 8-bit display colors. Right-drag the scene (or use IJKL) to move the light: the unlit colors stay put. U switches both spheres back to lit.
+3. **Try a metal.** Select Metallic and move it toward `1`; the base color now tints the reflection rather than the diffuse surface. Drag the scene (or use WASD) to orbit. R restores both samples to the [starting state](fixtures/material-inspector/captures/reference.png). Esc closes the lab. Edits are not saved.
+
+Both draws use the same [baked sphere](authoring/primitives/sphere.luau); editing B neither changes A’s material nor rebuilds the mesh. The five sliders belong to this trusted fixture, not a public cartridge API. Texture maps, saved shader parameters, canvas palette swaps and screen color grading are not available here. The [rendering contract](docs/adr/0003-rendering-and-shader-contract.md#permanent-shader-domains) describes the planned hooks; raw GPU bindings are not part of that contract.
 
 ## License
 
