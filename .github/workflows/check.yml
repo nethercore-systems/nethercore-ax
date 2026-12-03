@@ -38,12 +38,18 @@ jobs:
           path: target/report/
           if-no-files-found: error
           retention-days: 60
-      - name: Write hand-authored tick trace
-        run: printf '%s\n' 'inputs 020003' '0 02' '1 02' '2 05' > ticks.trace
+      - name: Replay both pickup races and the alternate seed in fresh processes
+        run: |
+          for run in both:2 wait:2 both:1; do
+            out="${run/:/-}.trace"
+            cargo run --locked --quiet --release --bin trusted-tick -- trace "${run%:*}" "${run#*:}" > "$out"
+            cargo run --locked --quiet --release --bin trusted-tick -- trace "${run%:*}" "${run#*:}" > repeat.trace
+            python tools/tick_trace.py "$out" repeat.trace
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tick-trace-${{ runner.os }}
-          path: ticks.trace
+          path: '*-*.trace'
           if-no-files-found: error
 
   compare-traces:
@@ -58,4 +64,7 @@ jobs:
         with:
           pattern: tick-trace-*
           path: traces
-      - run: python tools/tick_trace.py traces/tick-trace-Linux/ticks.trace traces/tick-trace-Windows/ticks.trace
+      - run: |
+          for run in both-2 wait-2 both-1; do
+            python tools/tick_trace.py "traces/tick-trace-Linux/$run.trace" "traces/tick-trace-Windows/$run.trace"
+          done

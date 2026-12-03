@@ -1,27 +1,30 @@
 local duel = {}
+local match = fixture_session
 
 local function reset_positions()
-    duel.x = {-2, 2}
+    local distance = match.params.spawn_distance
+    duel.x = {duel.pickup - distance, duel.pickup + distance}
 end
 
 return {
     init = function()
-        assert(fixture_session.player_count == 2)
+        assert(match.player_count == 2 and match.mode == 'pickup-duel')
+        duel.pickup = if random_u16() < 32768 then 0 else 1
         reset_positions()
         duel.score = {0, 0}
-        fixture_duel = duel -- The headless fixture reads the game's own state.
+        fixture.duel = duel -- The headless fixture reads the game's own state.
     end,
     update = function()
-        if duel.x[1] == 0 or duel.x[2] == 0 then
+        if duel.x[1] == duel.pickup or duel.x[2] == duel.pickup then
             reset_positions()
             return
         end
         for slot = 1, 2 do
-            duel.x[slot] += fixture_input[slot]
+            duel.x[slot] += fixture.input[slot]
         end
         -- Both moves land before the pickup is awarded; the lower slot wins a tie.
         for slot = 1, 2 do
-            if duel.x[slot] == 0 then
+            if duel.x[slot] == duel.pickup then
                 duel.score[slot] += 1
                 break
             end
