@@ -1,0 +1,19 @@
+# ADR 0010: Grant services at launch; deliver Editor events one at a time
+
+**Status:** Owner-approved decision for [#100](https://github.com/nethercore-systems/nethercore-ax/issues/100), not a claim of implemented isolation.
+
+The trusted Rust launcher starts and stops each instance. Before loading any Luau, it selects Game, Editor or System, installs the instance limits and binds only its granted services. For example, if a Game manifest asks for editor project-file access, the launcher denies the request; importing a module cannot produce the missing binding. No instance gains authority after launch. System starts with no grants and needs no app yet.
+
+- **Game** keeps its [existing callbacks and fixed ticks](0006-gameplay-lifecycle-and-multiplayer.md). The editor may request a playtest; it never runs the cartridge in its own VM. Changing where the game is displayed must not change admission, permissions, rollback or confirmed results.
+- **Editor** receives platform events in delivery order, one protected call at a time. A redraw is a chance to paint, not a simulation tick. A native call made by the guest must return before the host delivers another callback; new work waits for the next platform dispatch. With no events or requested redraw, the host can wait. On focus loss, release held controls and pointer capture before routing any more input or redraw. The newly focused consumer does not inherit the held controls.
+- **Stop, cancel or failure** (including load errors and exhausted budgets): stop further dispatch, invalidate instance-owned handles, cancel outstanding work, and release its resources once active native work is quiescent. Cleanup must not need a guest quit callback. A restart gets fresh bindings: a handle or late completion from the previous instance cannot reach a new resource even if its slot is reused. Report an editor error to the author; never turn it into a game tick or match result.
+
+Per-instance bindings make denial and cleanup local. A global broker would add lookup and revocation machinery without a current consumer; revisit for a real resource that must be shared or revoked while an instance stays alive. Direct delivery avoids a second queue and its overflow rules. If an asynchronous producer cannot use platform dispatch, bound buffering at that producer; do not give every instance an event bus.
+
+## Playtest placement is not a permission
+
+Start with **Run in a window** when building playtest. **Run in editor** can later show the same ordinary Game player in a panel. Neither calls for a second simulator or grants the cartridge editor APIs. [Godot](https://docs.godotengine.org/en/stable/tutorials/editor/game_embedding.html) displays a separate game process either embedded or in its own window; [Unreal](https://dev.epicgames.com/documentation/unreal-engine/playing-and-simulating-in-unreal-engine) distinguishes a new editor play window from a standalone game. A second window alone is not crash containment. [#105](https://github.com/nethercore-systems/nethercore-ax/issues/105) owns the process decision and recovery evidence, not this ADR. Neither window mode is required for the headless host.
+
+## Evidence and remaining proof
+
+The [material inspector](../../fixtures/material-inspector/src/inspector.rs) already scopes drawing functions to a paint call; the [trusted Game VM](../../tools/game_vm.rs) meters protected calls. Neither demonstrates cross-instance cleanup. In [#108](https://github.com/nethercore-systems/nethercore-ax/issues/108), launch a headless Editor with one harmless editor-only service and deny it to Game. Trace redraw, focus loss, non-nested delivery, cancellation and failure; restart and try the old handle. Compare unchanged duel traces on Windows and Linux. Preview crash recovery and unsaved-document survival require a separate playtest experiment in #105.
