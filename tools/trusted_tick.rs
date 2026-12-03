@@ -1,17 +1,42 @@
-use mlua::{Error, ErrorContext, Function, Lua, Result, Table, Value};
+use mlua::{Error, ErrorContext, Function, IntoLua, Result, Table, Value};
 mod duel_surface;
+mod game_vm;
+use game_vm::GameVm;
 
-fn start(source: &str, seed: u16) -> Result<(Lua, Function, Table)> {
-    let (lua, cart, fixture) = duel_surface::load(source, seed)?;
-    let callback = |name: &str| {
-        cart.raw_get::<Function>(name)
-            .with_context(|_| format!("callback {name}"))
-    };
-    let init = callback("init")?;
-    let update = callback("update")?;
-    let _draw = callback("draw")?; // Required even when headless. Never called here.
-    init.call::<()>(())?;
-    Ok((lua, update, fixture))
+struct Game {
+    vm: GameVm,
+    update: Function,
+    fixture: Table,
+}
+
+impl Game {
+    fn tick(&self, input: impl IntoLua) -> Result<()> {
+        self.vm.run(|| {
+            self.fixture.raw_set("input", input)?;
+            self.update.call(())
+        })
+    }
+}
+
+fn start(source: &str, seed: u16) -> Result<Game> {
+    let vm = GameVm::fixture()?;
+    let (init, update, fixture) = vm.run(|| {
+        let (cart, fixture) = duel_surface::load(&vm.lua, source, seed)?;
+        let callback = |name: &str| {
+            cart.raw_get::<Function>(name)
+                .with_context(|_| format!("callback {name}"))
+        };
+        let init = callback("init")?;
+        let update = callback("update")?;
+        let _draw = callback("draw")?; // Required even when headless. Never called here.
+        Ok((init, update, fixture))
+    })?;
+    vm.run(|| init.call::<()>(()))?;
+    Ok(Game {
+        vm,
+        update,
+        fixture,
+    })
 }
 
 fn observed_i32(value: Value) -> Result<i32> {
@@ -25,10 +50,9 @@ fn observed_i32(value: Value) -> Result<i32> {
 }
 
 fn tick(source: &str, input: i32) -> Result<i32> {
-    let (_lua, update, fixture) = start(source, duel::SEED)?;
-    fixture.set("input", input)?;
-    update.call::<()>(())?;
-    observed_i32(fixture.raw_get("score")?).context("fixture.score")
+    let game = start(source, duel::SEED)?;
+    game.tick(input)?;
+    observed_i32(game.fixture.raw_get("score")?).context("fixture.score")
 }
 
 const CART: &str = r#"return {
@@ -114,13 +138,11 @@ mod tests {
                 {update}"
             );
             let source = format!("local s = fixture_session; {CART}").replace(update, &body);
-            let (_lua, update, fixture) = start(&source, duel::SEED)?;
-            fixture.set("input", 0)?;
-            let error = update.call::<()>(()).unwrap_err().to_string();
+            let game = start(&source, duel::SEED)?;
+            let error = game.tick(0).unwrap_err().to_string();
             assert!(error.contains("readonly"), "{write}: {error}");
-            fixture.set("input", 5)?;
-            update.call::<()>(())?; // Same guest, after the failed write.
-            assert_eq!(fixture.get::<Value>("score")?.as_i32(), Some(7));
+            game.tick(5)?; // Same guest, after the failed write.
+            assert_eq!(game.fixture.get::<Value>("score")?.as_i32(), Some(7));
         }
         for (expr, expected) in [
             ("-2147483648", Some(i32::MIN)),
@@ -142,6 +164,44 @@ mod tests {
                 ),
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn each_guest_entry_has_a_work_budget() {
+        let work = "for i = 1, 50000 do fixture.counter = i end";
+        for source in [
+            format!("{work}; {CART}"),
+            CART.replace("fixture.score = fixture_session.player_count", work),
+            CART.replace("fixture.score += fixture.input", work),
+        ] {
+            let error = tick(&source, 5).unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&game_vm::Stop::Work), "{error}");
+            assert_eq!(tick(CART, 5).unwrap(), 7);
+        }
+    }
+
+    #[test]
+    fn guest_heap_exhaustion_discards_only_that_instance() -> Result<()> {
+        let source = CART.replace(
+            "fixture.score += fixture.input",
+            "local s = 'a'; for i = 1, 24 do s = s .. s end",
+        );
+        let healthy = start(CART, duel::SEED)?;
+        for _ in 0..3 {
+            let failed = start(&source, duel::SEED)?;
+            for _ in 0..2 {
+                let error = failed.tick(0).unwrap_err();
+                assert_eq!(
+                    error.downcast_ref(),
+                    Some(&game_vm::Stop::Memory),
+                    "{error}"
+                );
+            }
+            healthy.tick(1)?;
+        }
+        assert_eq!(healthy.fixture.raw_get::<i32>("score")?, 5);
+        assert_eq!(tick(CART, 5)?, 7);
         Ok(())
     }
 

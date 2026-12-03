@@ -1,6 +1,6 @@
 //! Initial trusted-source profile, not packaged cartridge admission.
 use mlua::{
-    Error, Function, Lua, Result, StdLib, Table,
+    Error, Function, Lua, Result, Table,
     chunk::{ChunkMode, Compiler},
 };
 
@@ -53,9 +53,8 @@ fn check_source(source: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn load(source: &str, seed: u16) -> Result<(Lua, Table, Table)> {
+pub fn load(lua: &Lua, source: &str, seed: u16) -> Result<(Table, Table)> {
     check_source(source)?;
-    let lua = Lua::new_with(StdLib::MATH, Default::default())?;
     let globals = lua.globals();
     let env = lua.create_table()?;
     for name in ["assert", "error", "select"] {
@@ -93,5 +92,5 @@ pub fn load(source: &str, seed: u16) -> Result<(Lua, Table, Table)> {
         .set_compiler(Compiler::new().set_optimization_level(0))
         .set_environment(env)
         .call(())?;
-    Ok((lua, cart, fixture))
+    Ok((cart, fixture))
 }
