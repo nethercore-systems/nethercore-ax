@@ -29,6 +29,10 @@ These constraints come from the product brief. [ADR 0001](adr/0001-rollback-boun
 - **Editor is an authoring tool.** Native egui/wgpu hierarchy, viewport, transform gizmos, inspector, asset browser, glTF import, cartridge compilation, local playtesting and diagnostics. Bake authoring hierarchy/transforms and typed properties to immutable queryable records. Minimal built-in node/shape types only. Games own their own data and lifecycle in Luau; no runtime scene graph, ECS, entity framework, visual scripting or material graph. External IDE edits ordinary Luau source.
 - **Trust neither cartridge nor peer.** Reject invalid versions, lengths, offsets and references before allocation or decode; bound decompression, VM work, host calls, queues and GPU submissions. Deny ambient host capabilities. Do not feed arbitrary third-party bytecode to Luau; the [upstream sandbox guidance](https://luau.org/sandbox/) assumes compiler-produced bytecode. Authenticate the compiler output or compile bounded source locally. A wall-clock watchdog protects the machine; it must not decide gameplay outcomes.
 
+## Player input (working design)
+
+[ADR 0002](adr/0002-player-input.md) defines the standard controller, native keyboard/mouse bindings and the action sample consumed by gameplay. Packet widths and limits remain subject to qualification.
+
 ## Questions to settle with evidence
 
 | Decision still open | Evidence that decides it |
