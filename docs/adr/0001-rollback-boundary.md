@@ -4,6 +4,8 @@
 
 **Decision.** Only the fixed-tick Luau simulation and authoritative host data may affect the next tick. The host must restore both without game-authored save/load code. Validated assets and scene data are immutable; rendering, audio and local device state stay outside the checkpoint.
 
+[ADR 0006](0006-gameplay-lifecycle-and-multiplayer.md) places `init()` before the initial checkpoint, replays `update()` but not `draw()`, and applies tick confirmation to optional match results. Restoring a checkpoint is not a fresh session or a second external publication.
+
 **Why.** If every cartridge serializes itself, each game can omit hidden VM state. If presentation is authoritative, two peers can diverge just by drawing at different rates. Snapshot bytes from one VM are not a cross-peer state comparison.
 
 **Evidence and limits.** [#7](https://github.com/nethercore-systems/nethercore-ax/issues/7) must prove restore plus continued evolution against a straight run. [#12](https://github.com/nethercore-systems/nethercore-ax/issues/12) measures a full correction burst. Neither test has run yet. Full-copy versus incremental capture and the supported VM surface remain open. Revisit the boundary with the owner if complete restore cannot fit the qualified profile.
