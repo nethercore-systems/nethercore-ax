@@ -30,6 +30,10 @@ The fixture returns a table of functions. Rust resolves `init`, `update` and `dr
 
 `mlua` 0.12.2 with the `luau` feature provides protected calls and builds the interpreter and compiler together (`luau0-src` 0.22.0+luau740 in `Cargo.lock`). Upstream handles source compilation, callback lookup and guest errors; this slice needs neither a VM fork nor a custom FFI bridge. Run only the bundled trusted source: this is not an untrusted-cartridge sandbox or a determinism guarantee.
 
+## Replay the headless pickup duel
+
+Run `cargo test --locked --bin trusted-tick duel::pickup_duel -- --exact`. The [Luau cart](fixtures/duel/duel.luau) puts two players on opposite sides of one pickup. Both arrive together in the first recording: slot 1 wins the tie. In the second, slot 1 waits one tick and slot 2 scores instead. The next tick returns both to spawn without clearing the point. The [recordings and expected positions and scores](fixtures/duel/replay.rs) run twice each in fresh VMs; no devices, renderer or networking are involved.
+
 ## Benchmarks and regressions
 
 The `hot-copy-v1` scenario warms each buffer, then times 101 individual copies of 1/2/4/8/16 MiB with Rust's monotonic timer. Allocation/fixture creation and validation are outside the timed region. A hot copy omits VM traversal, history rotation and replay. Never present it as a snapshot benchmark. CI retains per-commit CSVs plus host/toolchain details in `copy-floor-*` artifacts for 60 days and writes the table in each job summary.
