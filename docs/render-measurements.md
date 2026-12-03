@@ -25,4 +25,16 @@ cargo test --locked --release -p material-inspector --test roughness -- --ignore
 
 Keep the output with the source revision, OS, CPU, power policy and driver. Use the same cart/assets, camera/tick, adapter/backend, resolution/MSAA, build profile and warmup for comparisons. Report CPU submission separately from GPU timestamps. Keep raw samples; p50/p95/p99 use nearest rank. Treat a missing timestamp or unsupported adapter as **NOT RUN**, never zero. No cross-machine speed comparisons. Record resource bytes with their source (logical payload, allocator or device observation); do not call a payload sum peak VRAM. Separate process-first pipeline creation, warm reuse and driver-cache state; a new process does not guarantee a cold driver cache.
 
+Attach each run to its feature issue using these fields (use `NOT RUN: reason` for missing measurements):
+
+```text
+scenario/version, source revision, cart or fixture, build profile/toolchain
+OS, CPU/power policy, GPU/backend/driver, hardware profile, resolution/MSAA
+camera/tick/seed, warmups/samples, control, oracle/tolerance, observed result
+CPU submission and GPU duration p50/p95/p99 (units; raw sample attachment)
+live/peak/transient bytes (accounting source), pipeline cold/warm and cache state
+```
+
+For the existing inspector's two-draw override and reset controls, see the [matched captures and reproduction in PR #122](https://github.com/nethercore-systems/nethercore-ax/pull/122). Those captures do not establish numerical BRDF accuracy, speed or visual sign-off. Attach later results to their fixture owners' issues; the matrix itself isn't a renderer release gate.
+
 Use #3 for host calibration and the named #40 profiles for published hardware performance comparisons. Repeat on available integrated, discrete and handheld-class hardware. Absent profiles, live/peak/transient accounting, cold-cache control or device timestamps are gaps, not passing results. An optimization needs a matched image and before/after distributions on the same profile. No budget or optimization is proposed by this fixture.

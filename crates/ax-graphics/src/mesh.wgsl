@@ -3,7 +3,8 @@ struct Frame { clip: mat4x4f, eye: vec4f, light: vec4f }
 struct Surface {
     @builtin(position) clip: vec4f,
     @location(0) world: vec3f, @location(1) normal: vec3f,
-    @location(2) base_metal: vec4f, @location(3) roughness: f32,
+    @location(2) @interpolate(flat) base_metal: vec4f,
+    @location(3) @interpolate(flat) roughness: f32,
 }
 @vertex fn vertex(@location(0) p: vec3f, @location(1) n: vec3f,
                   @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f) -> Surface {
