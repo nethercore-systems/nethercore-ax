@@ -1,0 +1,284 @@
+//! The host's retained indexed mesh and single-light forward draw. No cartridge API.
+pub mod display;
+use bytemuck::{Pod, Zeroable, cast_slice};
+use glam::{Mat4, Vec3};
+use wgpu::{self as w, util::DeviceExt};
+
+pub const HDR: w::TextureFormat = w::TextureFormat::Rgba16Float;
+const DEPTH: w::TextureFormat = w::TextureFormat::Depth24Plus;
+
+pub fn texture(
+    device: &w::Device,
+    size: [u32; 2],
+    format: w::TextureFormat,
+    usage: w::TextureUsages,
+) -> w::Texture {
+    device.create_texture(&w::TextureDescriptor {
+        label: None,
+        size: w::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+fn buffer(device: &w::Device, label: &str, contents: &[u8], usage: w::BufferUsages) -> w::Buffer {
+    device.create_buffer_init(&w::util::BufferInitDescriptor {
+        label: Some(label),
+        contents,
+        usage,
+    })
+}
+
+pub struct Mesh {
+    vertices: w::Buffer,
+    indices: w::Buffer,
+    count: u32,
+}
+impl Mesh {
+    /// Trusted baked little-endian position/normal/UV vertices and triangle indices.
+    pub fn upload(device: &w::Device, vertices: &[u8], indices: &[u8]) -> Self {
+        assert!(vertices.len().is_multiple_of(32) && indices.len().is_multiple_of(12));
+        Self {
+            vertices: buffer(device, "mesh vertices", vertices, w::BufferUsages::VERTEX),
+            indices: buffer(device, "mesh indices", indices, w::BufferUsages::INDEX),
+            count: u32::try_from(indices.len() / 4).unwrap(),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Material {
+    base: [f32; 3],
+    roughness: f32,
+    metallic: f32,
+}
+impl Material {
+    pub fn new(base: [f32; 3], roughness: f32, metallic: f32) -> Option<Self> {
+        base.into_iter()
+            .chain([roughness, metallic])
+            .all(|v| (0.0..=1.0).contains(&v))
+            .then_some(Self {
+                base,
+                roughness,
+                metallic,
+            })
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Draw {
+    offset_rough: [f32; 4],
+    base_metal: [f32; 4],
+}
+impl Draw {
+    pub fn at(offset: Vec3, material: Material) -> Self {
+        Self {
+            offset_rough: offset.extend(material.roughness).to_array(),
+            base_metal: Vec3::from(material.base)
+                .extend(material.metallic)
+                .to_array(),
+        }
+    }
+}
+
+fn pipeline(
+    device: &w::Device,
+    shader: &w::ShaderModule,
+    fragment: &str,
+    format: w::TextureFormat,
+    buffers: &[w::VertexBufferLayout],
+    depth_stencil: Option<w::DepthStencilState>,
+) -> w::RenderPipeline {
+    device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some(fragment),
+        layout: None,
+        vertex: w::VertexState {
+            module: shader,
+            entry_point: Some("vertex"),
+            compilation_options: Default::default(),
+            buffers,
+        },
+        primitive: w::PrimitiveState::default(),
+        depth_stencil,
+        multisample: Default::default(),
+        fragment: Some(w::FragmentState {
+            module: shader,
+            entry_point: Some(fragment),
+            compilation_options: Default::default(),
+            targets: &[Some(format.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+fn bind(
+    device: &w::Device,
+    pipeline: &w::RenderPipeline,
+    resource: w::BindingResource,
+) -> w::BindGroup {
+    device.create_bind_group(&w::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[w::BindGroupEntry {
+            binding: 0,
+            resource,
+        }],
+    })
+}
+pub struct Targets {
+    pub color: w::TextureView,
+    depth: w::TextureView,
+}
+impl Targets {
+    pub fn new(device: &w::Device, size: [u32; 2]) -> Self {
+        use w::TextureUsages as U;
+        Self {
+            color: texture(device, size, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)
+                .create_view(&Default::default()),
+            depth: texture(device, size, DEPTH, U::RENDER_ATTACHMENT)
+                .create_view(&Default::default()),
+        }
+    }
+}
+pub struct Lighting {
+    pub clip: Mat4,
+    pub eye: Vec3,
+    pub toward_light: Vec3,
+    pub lit: bool,
+}
+pub struct MeshRenderer(w::RenderPipeline);
+impl MeshRenderer {
+    pub fn new(device: &w::Device) -> Self {
+        let shader = device.create_shader_module(w::include_wgsl!("mesh.wgsl"));
+        Self(pipeline(
+            device,
+            &shader,
+            "fragment",
+            HDR,
+            &[
+                w::VertexBufferLayout {
+                    array_stride: 32,
+                    step_mode: w::VertexStepMode::Vertex,
+                    attributes: &w::vertex_attr_array![0=>Float32x3,1=>Float32x3],
+                },
+                w::VertexBufferLayout {
+                    array_stride: 32,
+                    step_mode: w::VertexStepMode::Instance,
+                    attributes: &w::vertex_attr_array![2=>Float32x4,3=>Float32x4],
+                },
+            ],
+            Some(w::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(w::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+        ))
+    }
+    pub fn render(
+        &self,
+        device: &w::Device,
+        encoder: &mut w::CommandEncoder,
+        target: &Targets,
+        lighting: Lighting,
+        mesh: &Mesh,
+        draws: &[Draw],
+    ) {
+        let mut frame = [0f32; 24];
+        frame[..16].copy_from_slice(&lighting.clip.to_cols_array());
+        frame[16..19].copy_from_slice(&lighting.eye.to_array());
+        frame[20..24].copy_from_slice(
+            &lighting
+                .toward_light
+                .normalize()
+                .extend(u8::from(lighting.lit) as f32)
+                .to_array(),
+        );
+        let uniform = buffer(
+            device,
+            "view and light",
+            cast_slice(&frame),
+            w::BufferUsages::UNIFORM,
+        );
+        let group = bind(device, &self.0, uniform.as_entire_binding());
+        let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("AX forward"),
+            color_attachments: &[Some(attachment(
+                &target.color,
+                w::Color {
+                    r: 0.024,
+                    g: 0.031,
+                    b: 0.044,
+                    a: 1.0,
+                },
+            ))],
+            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                view: &target.depth,
+                depth_ops: Some(w::Operations {
+                    load: w::LoadOp::Clear(1.0),
+                    store: w::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        if draws.is_empty() {
+            return;
+        }
+        let instances = buffer(
+            device,
+            "frame-local draws",
+            cast_slice(draws),
+            w::BufferUsages::VERTEX,
+        );
+        pass.set_pipeline(&self.0);
+        pass.set_bind_group(0, &group, &[]);
+        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+        pass.set_vertex_buffer(1, instances.slice(..));
+        pass.set_index_buffer(mesh.indices.slice(..), w::IndexFormat::Uint32);
+        pass.draw_indexed(0..mesh.count, 0, 0..draws.len().try_into().unwrap());
+    }
+}
+pub fn attachment(view: &w::TextureView, clear: w::Color) -> w::RenderPassColorAttachment<'_> {
+    w::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: w::Operations {
+            load: w::LoadOp::Clear(clear),
+            store: w::StoreOp::Store,
+        },
+    }
+}
+/// Present a linear HDR scene or a display-referred UI image to an sRGB surface.
+pub struct Blit(w::RenderPipeline);
+impl Blit {
+    pub fn new(device: &w::Device, format: w::TextureFormat, tone_map: bool) -> Self {
+        let shader = device.create_shader_module(w::include_wgsl!("blit.wgsl"));
+        Self(pipeline(
+            device,
+            &shader,
+            if tone_map { "tonemap" } else { "display" },
+            format,
+            &[],
+            None,
+        ))
+    }
+    pub fn source(&self, device: &w::Device, image: &w::TextureView) -> w::BindGroup {
+        bind(device, &self.0, w::BindingResource::TextureView(image))
+    }
+    pub fn draw(&self, pass: &mut w::RenderPass, source: &w::BindGroup, rect: [f32; 4]) {
+        let [x, y, w, h] = rect;
+        pass.set_viewport(x, y, w, h, 0., 1.);
+        pass.set_pipeline(&self.0);
+        pass.set_bind_group(0, source, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
