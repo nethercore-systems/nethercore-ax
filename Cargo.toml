@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["."]
+members = [".", "crates/ax-graphics", "fixtures/material-inspector"]
 
 [package]
 name = "ax-bench"
@@ -12,3 +12,16 @@ publish = false
 [[bin]]
 name = "copy-floor"
 path = "tools/copy_floor.rs"
+
+[[bin]]
+name = "trusted-tick"
+path = "tools/trusted_tick.rs"
+
+[[example]]
+name = "rollback"
+test = true
+
+[dependencies]
+ggrs = "=0.13.0"
+serde = { version = "1", features = ["derive"] }
+mlua = { version = "=0.12.2", features = ["luau"] }

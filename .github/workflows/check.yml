@@ -38,3 +38,33 @@ jobs:
           path: target/report/
           if-no-files-found: error
           retention-days: 60
+      - name: Replay both pickup races and the alternate seed in fresh processes
+        run: |
+          for run in both:2 wait:2 both:1; do
+            out="${run/:/-}.trace"
+            cargo run --locked --quiet --release --bin trusted-tick -- trace "${run%:*}" "${run#*:}" > "$out"
+            cargo run --locked --quiet --release --bin trusted-tick -- trace "${run%:*}" "${run#*:}" > repeat.trace
+            python tools/tick_trace.py "$out" repeat.trace
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tick-trace-${{ runner.os }}
+          path: '*-*.trace'
+          if-no-files-found: error
+
+  compare-traces:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tick-trace-*
+          path: traces
+      - run: |
+          for run in both-2 wait-2 both-1; do
+            python tools/tick_trace.py "traces/tick-trace-Linux/$run.trace" "traces/tick-trace-Windows/$run.trace"
+          done

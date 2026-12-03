@@ -1,0 +1,258 @@
+use ax_bench::host::{Editor, Event, HostVm, Profile};
+use mlua::{Error, ErrorContext, Function, IntoLua, Result, Table, Value};
+mod duel_surface;
+
+struct Game {
+    vm: HostVm,
+    update: Function,
+    fixture: Table,
+}
+
+impl Game {
+    fn tick(&self, input: impl IntoLua) -> Result<()> {
+        self.vm.run(|_| {
+            self.fixture.raw_set("input", input)?;
+            self.update.call(())
+        })
+    }
+}
+
+fn start(source: &str, seed: u16) -> Result<Game> {
+    let vm = HostVm::fixture(Profile::Game, false)?;
+    let (init, update, fixture) = vm.run(|lua| {
+        let (cart, fixture) = duel_surface::load(lua, source, seed)?;
+        let callback = |name: &str| {
+            cart.raw_get::<Function>(name)
+                .with_context(|_| format!("callback {name}"))
+        };
+        let init = callback("init")?;
+        let update = callback("update")?;
+        let _draw = callback("draw")?; // Required even when headless. Never called here.
+        Ok((init, update, fixture))
+    })?;
+    vm.run(|_| init.call::<()>(()))?;
+    Ok(Game {
+        vm,
+        update,
+        fixture,
+    })
+}
+
+fn observed_i32(value: Value) -> Result<i32> {
+    // mlua preserves negative zero as a float; both zeros have one wire encoding.
+    if matches!(value, Value::Number(n) if n == 0.0) {
+        return Ok(0);
+    }
+    value
+        .as_i32()
+        .ok_or_else(|| Error::runtime("expected an i32 observation"))
+}
+
+fn tick(source: &str, input: i32) -> Result<i32> {
+    let game = start(source, duel::SEED)?;
+    game.tick(input)?;
+    observed_i32(game.fixture.raw_get("score")?).context("fixture.score")
+}
+
+const CART: &str = r#"return {
+    init = function(...)
+        assert(select('#', ...) == 0 and fixture.score == nil and fixture.input == nil)
+        fixture.score = fixture_session.player_count
+    end,
+    update = function(...)
+        assert(select('#', ...) == 0)
+        fixture.score += fixture.input
+    end,
+    draw = function() error('headless draw ran') end,
+}"#;
+
+fn main() -> Result<()> {
+    match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => println!("{}", tick(CART, 5)?),
+        [cmd, recording, seed] if cmd == "trace" => {
+            duel::trace(recording, seed.parse().map_err(Error::external)?)?
+        }
+        [cmd] if cmd == "editor" => {
+            let mut app = Editor::start(include_str!("../fixtures/editor-clock.luau"), true, true)?;
+            for event in [Event::Press, Event::FocusLost, Event::Redraw] {
+                app.dispatch(event)?;
+            }
+            app.cancel();
+            println!("editor: press, blur, redraw, stopped");
+        }
+        _ => {
+            return Err(Error::runtime(
+                "usage: trusted-tick [editor | trace both|wait SEED]",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[path = "../fixtures/duel/replay.rs"]
+mod duel;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixture_surface() -> Result<()> {
+        let update = "fixture.score += fixture.input";
+        for call in [
+            "editor_clock()",
+            "os.clock()",
+            "math.random()",
+            "math.randomseed(1)",
+            "require('module')",
+            "loadstring('return 1')",
+            "gcinfo()",
+            "collectgarbage()",
+            "setmetatable({}, {})",
+            "getfenv()",
+            "pairs({})",
+            "next({})",
+            "tostring({})",
+        ] {
+            let error = tick(&CART.replace(update, call), 5)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("nil"), "{call}: {error}");
+        }
+        for syntax in [
+            "for k in {} do end",
+            "local x = `text`",
+            "local x = #{}",
+            "local x = 2 ^ 3",
+            "local x = [=[string]=]",
+        ] {
+            let error = tick(&CART.replace(update, syntax), 5)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("unsupported fixture syntax"),
+                "{syntax}: {error}"
+            );
+        }
+        for write in [
+            "fixture_session = {}",
+            "s.seed = 0",
+            "s.slots[1] = 2",
+            "s.teams[1] = 2",
+            "local p = s.params; p.spawn_distance = 99",
+        ] {
+            let body = format!(
+                "if fixture.input == 0 then {write} end
+                assert(s == fixture_session and s.player_count == 2 and s.seed == 2)
+                assert(s.mode == 'pickup-duel' and s.params.spawn_distance == 2)
+                assert(s.slots[1] == 1 and s.slots[2] == 2)
+                assert(s.teams[1] == 1 and s.teams[2] == 2)
+                {update}"
+            );
+            let source = format!("local s = fixture_session; {CART}").replace(update, &body);
+            let game = start(&source, duel::SEED)?;
+            let error = game.tick(0).unwrap_err().to_string();
+            assert!(error.contains("readonly"), "{write}: {error}");
+            game.tick(5)?; // Same guest, after the failed write.
+            assert_eq!(game.fixture.get::<Value>("score")?.as_i32(), Some(7));
+        }
+        for (expr, expected) in [
+            ("-2147483648", Some(i32::MIN)),
+            ("2147483647", Some(i32::MAX)),
+            ("-0.0", Some(0)),
+            ("2147483648", None),
+            ("0 / 0", None),
+            ("1 / 0", None),
+            ("-1 / 0", None),
+            ("0.5", None),
+            ("'1'", None),
+        ] {
+            let result = tick(&CART.replace(update, &format!("fixture.score = {expr}")), 5);
+            match expected {
+                Some(n) => assert_eq!(result?, n, "{expr}"),
+                None => assert!(
+                    result.unwrap_err().to_string().contains("expected an i32"),
+                    "{expr}"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn each_guest_entry_has_a_work_budget() {
+        let work = "for i = 1, 50000 do fixture.counter = i end";
+        for source in [
+            format!("{work}; {CART}"),
+            CART.replace("fixture.score = fixture_session.player_count", work),
+            CART.replace("fixture.score += fixture.input", work),
+        ] {
+            let error = tick(&source, 5).unwrap_err();
+            assert_eq!(
+                error.downcast_ref(),
+                Some(&ax_bench::host::Stop::Work),
+                "{error}"
+            );
+            assert_eq!(tick(CART, 5).unwrap(), 7);
+        }
+    }
+
+    #[test]
+    fn guest_heap_exhaustion_discards_only_that_instance() -> Result<()> {
+        let source = CART.replace(
+            "fixture.score += fixture.input",
+            "local s = 'a'; for i = 1, 24 do s = s .. s end",
+        );
+        let healthy = start(CART, duel::SEED)?;
+        for _ in 0..3 {
+            let failed = start(&source, duel::SEED)?;
+            for _ in 0..2 {
+                let error = failed.tick(0).unwrap_err();
+                assert_eq!(
+                    error.downcast_ref(),
+                    Some(&ax_bench::host::Stop::Memory),
+                    "{error}"
+                );
+            }
+            healthy.tick(1)?;
+        }
+        assert_eq!(healthy.fixture.raw_get::<i32>("score")?, 5);
+        assert_eq!(tick(CART, 5)?, 7);
+        Ok(())
+    }
+
+    #[test]
+    fn trusted_tick_and_error_recovery() {
+        assert_eq!(tick(CART, 5).unwrap(), 7);
+        assert_eq!(tick(CART, -3).unwrap(), -1);
+        assert_eq!(tick(CART, 5).unwrap(), 7);
+        for (source, diagnostic) in [
+            ("return {".to_string(), "trusted-fixture"),
+            (CART.replace("draw =", "other ="), "callback draw"),
+            (
+                CART.replace("update =", "update = false, other ="),
+                "callback update",
+            ),
+            (CART.replace("init =", "other ="), "callback init"),
+            (
+                CART.replace(
+                    "fixture.score = fixture_session.player_count",
+                    "error('init failed')",
+                ),
+                "init failed",
+            ),
+            (
+                CART.replace("fixture.score += fixture.input", "fixture.score = 7.5"),
+                "fixture.score",
+            ),
+            (
+                CART.replace("fixture.score += fixture.input", "error('fixture failed')"),
+                "fixture failed",
+            ),
+        ] {
+            let error = tick(&source, 5).unwrap_err().to_string();
+            assert!(error.contains(diagnostic), "{error}");
+            assert_eq!(tick(CART, 5).unwrap(), 7);
+        }
+    }
+}

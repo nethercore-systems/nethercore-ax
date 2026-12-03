@@ -1,0 +1,137 @@
+//! First-playable host input policy. This fixture layout is not the cartridge ABI or wire format.
+pub mod host;
+use ggrs::{
+    Config, Frame, GgrsError, GgrsEvent, GgrsRequest, InputPredictor, NonBlockingSocket,
+    P2PSession, PlayerType, SessionBuilder, SessionState,
+};
+use serde::{Deserialize, Serialize};
+use std::marker::PhantomData;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sample {
+    pub held: u8,
+    pub axis: i8,
+    pub pressed: u8,
+    pub released: u8,
+    pub motion: [i16; 2],
+}
+
+pub struct Ax<S>(PhantomData<S>);
+impl<S: 'static> Config for Ax<S> {
+    type Input = Sample;
+    type InputPredictor = Self;
+    type State = S;
+    type Address = u8;
+}
+impl<S> InputPredictor<Sample> for Ax<S> {
+    fn predict(last: Sample) -> Sample {
+        Sample {
+            held: last.held,
+            axis: last.axis,
+            ..Sample::default()
+        }
+    }
+}
+
+/// Ordered host work and the last tick confirmed after that work is applied.
+pub type Step<S> = (Vec<GgrsRequest<Ax<S>>>, Frame);
+
+pub struct InputSession<S: 'static> {
+    session: P2PSession<Ax<S>>,
+    local: Vec<usize>,
+    // Only the current local samples: retries may not overwrite them while waiting.
+    pending: Vec<Sample>,
+    lost: bool,
+}
+fn invalid(info: &str) -> GgrsError {
+    GgrsError::InvalidRequest { info: info.into() }
+}
+
+impl<S: 'static> InputSession<S> {
+    /// The roster is in stable slot order. Only trusted in-process transports are qualified here.
+    pub fn new(
+        roster: &[PlayerType<u8>],
+        window: usize,
+        transport: impl NonBlockingSocket<u8> + 'static,
+    ) -> Result<Self, GgrsError> {
+        if !(1..=16).contains(&roster.len())
+            || !roster.contains(&PlayerType::Local)
+            || roster.iter().any(|p| matches!(p, PlayerType::Spectator(_)))
+        {
+            return Err(invalid(
+                "expected 1–16 player slots, including a local seat",
+            ));
+        }
+        if !(1..=18).contains(&window) {
+            return Err(invalid("fixture prediction window must be 1–18 ticks"));
+        }
+        let mut builder = SessionBuilder::new()
+            .with_num_players(roster.len())?
+            .with_fps(120)?
+            .with_input_delay(0)
+            .with_max_prediction_window(window);
+        for (slot, &player) in roster.iter().enumerate() {
+            builder = builder.add_player(player, slot)?;
+        }
+        let session = builder.start_p2p_session(transport)?;
+        let mut local = session.local_player_handles();
+        local.sort_unstable();
+        Ok(Self {
+            pending: Vec::with_capacity(local.len()),
+            local,
+            session,
+            lost: false,
+        })
+    }
+    pub fn tick(&self) -> Frame {
+        self.session.current_frame()
+    }
+    pub fn poll(&mut self) -> Result<SessionState, GgrsError> {
+        self.session.poll_remote_clients();
+        self.check_connection()?;
+        Ok(self.session.current_state())
+    }
+    fn check_connection(&mut self) -> Result<(), GgrsError> {
+        self.lost |= self
+            .session
+            .events()
+            .any(|e| matches!(e, GgrsEvent::Disconnected { .. }));
+        if self.lost {
+            Err(invalid("input session disconnected"))
+        } else {
+            Ok(())
+        }
+    }
+    /// Supply the current tick's local samples in ascending local-slot order. On a stall, retry
+    /// unchanged. Apply *all* returned requests in order before using the confirmed frontier.
+    pub fn step(&mut self, tick: Frame, samples: &[Sample]) -> Result<Step<S>, GgrsError> {
+        if self.lost {
+            return Err(invalid("input session disconnected"));
+        }
+        if tick != self.tick() || samples.len() != self.local.len() {
+            return Err(invalid(
+                "expected the current tick and one sample per local slot",
+            ));
+        }
+        if self.session.current_state() == SessionState::Synchronizing
+            && self.poll()? != SessionState::Running
+        {
+            return Err(GgrsError::NotSynchronized);
+        }
+        if self.pending.is_empty() {
+            for (&slot, &sample) in self.local.iter().zip(samples) {
+                self.session.add_local_input(slot, sample)?;
+            }
+            self.pending.extend_from_slice(samples);
+        } else if self.pending != samples {
+            return Err(invalid("conflicting input for pending tick"));
+        }
+        let requests = self.session.advance_frame()?;
+        self.check_connection()?;
+        if self.tick() != tick {
+            self.pending.clear();
+        }
+        let confirmed = self.session.confirmed_frame().min(self.tick() - 1);
+        Ok((requests, confirmed))
+    }
+}

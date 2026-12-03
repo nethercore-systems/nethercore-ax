@@ -1,0 +1,372 @@
+use mlua::{Error, Function, Lua, Result, StdLib, VmState, chunk::ChunkMode};
+use std::{
+    cell::Cell,
+    fmt,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Work,
+    Memory,
+    HostTimeout,
+}
+
+impl fmt::Display for Stop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Work => "VM work budget exhausted",
+            Self::Memory => "VM memory budget exhausted",
+            Self::HostTimeout => "fatal host timeout (no game result)",
+        })
+    }
+}
+impl std::error::Error for Stop {}
+
+#[derive(Default)]
+struct Meter {
+    remaining: Cell<u32>,
+    deadline: Cell<Option<Instant>>,
+    stopped: Cell<Option<Stop>>,
+}
+
+impl Meter {
+    fn stop(&self, reason: Stop) -> Error {
+        self.stopped.set(Some(reason));
+        Error::external(reason)
+    }
+}
+
+/// Chosen by the trusted launcher, never by guest source or its request.
+#[derive(Clone, Copy)]
+pub enum Profile {
+    Game,
+    Editor { allow_clock: bool },
+    System,
+}
+
+pub struct HostVm {
+    lua: Lua,
+    clock: Option<Rc<Instant>>,
+    meter: Rc<Meter>,
+    work: u32,
+    watchdog: Duration,
+}
+
+impl HostVm {
+    pub fn fixture(profile: Profile, request_clock: bool) -> Result<Self> {
+        if request_clock && !matches!(profile, Profile::Editor { allow_clock: true }) {
+            return Err(Error::runtime("editor clock not granted"));
+        }
+        // Experimental fixture settings, not AX machine limits.
+        let mut vm = Self::new(2 << 20, 10_000, Duration::from_secs(5))?;
+        vm.clock = request_clock.then(|| Rc::new(Instant::now()));
+        Ok(vm)
+    }
+
+    fn new(bytes: usize, work: u32, watchdog: Duration) -> Result<Self> {
+        let lua = Lua::new_with(StdLib::MATH, Default::default())?;
+        if bytes < lua.used_memory() {
+            return Err(Error::external(Stop::Memory));
+        }
+        lua.set_memory_limit(bytes)?;
+        lua.gc_stop();
+        let meter = Rc::<Meter>::default();
+        let hook = Rc::clone(&meter);
+        lua.set_interrupt(move |_| {
+            if let Some(deadline) = hook.deadline.get() {
+                if Instant::now() >= deadline {
+                    return Err(hook.stop(Stop::HostTimeout));
+                }
+                let left = hook
+                    .remaining
+                    .get()
+                    .checked_sub(1)
+                    .ok_or_else(|| hook.stop(Stop::Work))?;
+                hook.remaining.set(left);
+            }
+            Ok(VmState::Continue)
+        });
+        Ok(Self {
+            lua,
+            clock: None,
+            meter,
+            work,
+            watchdog,
+        })
+    }
+
+    pub fn run<T>(&self, call: impl FnOnce(&Lua) -> Result<T>) -> Result<T> {
+        if let Some(reason) = self.meter.stopped.get() {
+            return Err(Error::external(reason));
+        }
+        if self.meter.deadline.get().is_some() {
+            return Err(Error::runtime("nested host dispatch"));
+        }
+        let deadline = Instant::now() + self.watchdog;
+        self.meter.remaining.set(self.work);
+        self.meter.deadline.set(Some(deadline));
+        let result = call(&self.lua);
+        self.meter.deadline.set(None);
+        // Collect at a fixed boundary, not on a machine-dependent pacing schedule.
+        let result = result.and_then(|value| {
+            self.lua.gc_collect()?;
+            self.lua.gc_stop();
+            Ok(value)
+        });
+        // Native work may finish without another interpreter interrupt.
+        if Instant::now() >= deadline {
+            return Err(self.meter.stop(Stop::HostTimeout));
+        }
+        if let Some(reason) = self.meter.stopped.get() {
+            return Err(Error::external(reason));
+        }
+        match result {
+            Err(err)
+                if std::iter::successors(Some(&err), |e| e.parent())
+                    .any(|e| matches!(e, Error::MemoryError(_))) =>
+            {
+                Err(self.meter.stop(Stop::Memory))
+            }
+            other => other,
+        }
+    }
+}
+
+/// Events supplied by the host, not a public cartridge API.
+#[derive(Clone, Copy)]
+pub enum Event {
+    Press,
+    Release,
+    FocusLost,
+    Redraw,
+}
+
+pub struct Editor {
+    active: Option<(HostVm, Function)>,
+    held: bool,
+}
+
+impl Editor {
+    pub fn start(source: &str, allow_clock: bool, request_clock: bool) -> Result<Self> {
+        let vm = HostVm::fixture(Profile::Editor { allow_clock }, request_clock)?;
+        let handler = vm.run(|lua| {
+            let env = lua.create_table()?;
+            for name in ["assert", "error"] {
+                env.set(name, lua.globals().get::<Function>(name)?)?;
+            }
+            if let Some(clock) = &vm.clock {
+                let clock = Rc::downgrade(clock);
+                env.set(
+                    "editor_clock",
+                    lua.create_function(move |_, ()| {
+                        clock
+                            .upgrade()
+                            .map(|start| start.elapsed().as_secs_f64())
+                            .ok_or_else(|| Error::runtime("editor clock expired"))
+                    })?,
+                )?;
+            }
+            env.set_readonly(true);
+            lua.load(source)
+                .set_name("trusted-editor")
+                .set_mode(ChunkMode::Text)
+                .set_environment(env)
+                .eval::<Function>()
+        })?;
+        Ok(Self {
+            active: Some((vm, handler)),
+            held: false,
+        })
+    }
+
+    pub fn dispatch(&mut self, event: Event) -> Result<()> {
+        let (vm, handler) = self
+            .active
+            .as_ref()
+            .ok_or_else(|| Error::runtime("editor stopped"))?;
+        let name = match event {
+            Event::Press => {
+                self.held = true;
+                "press"
+            }
+            Event::Release => {
+                self.held = false;
+                "release"
+            }
+            Event::FocusLost => {
+                self.held = false;
+                "blur"
+            }
+            Event::Redraw => "redraw",
+        };
+        let result = vm.run(|_| handler.call::<()>((name, self.held)));
+        if result.is_err() {
+            self.cancel();
+        }
+        result
+    }
+
+    /// Called by the owner between synchronous events; no guest code runs during teardown.
+    pub fn cancel(&mut self) {
+        self.active = None;
+        self.held = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_grants_events_and_teardown() -> Result<()> {
+        for profile in [
+            Profile::Game,
+            Profile::System,
+            Profile::Editor { allow_clock: false },
+        ] {
+            assert!(
+                matches!(HostVm::fixture(profile, true), Err(e) if e.to_string().contains("not granted"))
+            );
+        }
+        for allowed in [false, true] {
+            Editor::start(
+                "assert(editor_clock == nil and io == nil and os == nil); return function() end",
+                allowed,
+                false,
+            )?;
+        }
+        let mut app = Editor::start("return function() return editor_clock() end", true, true)?;
+        let (vm, callback) = app.active.as_ref().unwrap();
+        // Deliberately keep the old Lua closure callable after host cancellation.
+        let _old_lua = vm.lua.clone();
+        let stale = callback.clone();
+        assert!(stale.call::<f64>(())? >= 0.0);
+        assert!(
+            vm.run(|_| vm.run(|_| Ok(())))
+                .unwrap_err()
+                .to_string()
+                .contains("nested")
+        );
+        app.cancel();
+        assert!(
+            app.dispatch(Event::Redraw)
+                .unwrap_err()
+                .to_string()
+                .contains("stopped")
+        );
+        let mut fresh = Editor::start(include_str!("../fixtures/editor-clock.luau"), true, true)?;
+        assert!(
+            stale
+                .call::<f64>(())
+                .unwrap_err()
+                .to_string()
+                .contains("expired")
+        );
+        for event in [Event::Press, Event::FocusLost, Event::Redraw] {
+            fresh.dispatch(event)?;
+        }
+        // An unexpected fourth event makes the fixture assert. No more guest entries after failure.
+        assert!(fresh.dispatch(Event::Redraw).is_err());
+        assert!(
+            fresh
+                .dispatch(Event::Press)
+                .unwrap_err()
+                .to_string()
+                .contains("stopped")
+        );
+        let mut busy = Editor::start("return function() while true do end end", false, false)?;
+        assert_eq!(
+            busy.dispatch(Event::Redraw).unwrap_err().downcast_ref(),
+            Some(&Stop::Work)
+        );
+        assert!(
+            busy.dispatch(Event::Redraw)
+                .unwrap_err()
+                .to_string()
+                .contains("stopped")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn work_allowance_resets_only_at_host_entry() -> Result<()> {
+        let vm = HostVm::new(2 << 20, 100, Duration::from_secs(5))?;
+        let f = vm.lua.load("for i = 1, 60 do end").into_function()?;
+        for _ in 0..3 {
+            vm.run(|_| f.call::<()>(()))?;
+        }
+        let error = vm
+            .run(|_| {
+                f.call::<()>(())?;
+                f.call::<()>(())
+            })
+            .unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&Stop::Work));
+        assert_eq!(
+            vm.run(|_| Ok(())).unwrap_err().downcast_ref(),
+            Some(&Stop::Work)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_heap_boundary() -> Result<()> {
+        let pair = |vm: &HostVm| -> Result<usize> {
+            let _first = vm.lua.create_buffer_with_capacity(64 << 10)?;
+            let _second = vm.lua.create_buffer_with_capacity(64 << 10)?;
+            Ok(vm.lua.used_memory())
+        };
+        let peak = pair(&HostVm::fixture(Profile::Game, false)?)?;
+        for bytes in [peak, peak - 1, peak - 1, peak] {
+            let vm = HostVm::new(bytes, 100, Duration::from_secs(5))?;
+            let result = vm.run(|_| pair(&vm));
+            if bytes == peak {
+                assert_eq!(result?, peak);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.downcast_ref(), Some(&Stop::Memory), "{error}");
+                assert_eq!(
+                    vm.run(|_| Ok(())).unwrap_err().downcast_ref(),
+                    Some(&Stop::Memory)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stop_latency() -> Result<()> {
+        for native in [false, true] {
+            let mut worst = Duration::ZERO;
+            for _ in 0..16 {
+                let vm = HostVm::new(2 << 20, u32::MAX, Duration::from_millis(2))?;
+                // Test-only bounded host call: no interpreter interrupt during the call.
+                let f = if native {
+                    vm.lua.create_function(|_, ()| {
+                        std::thread::sleep(Duration::from_millis(8));
+                        Ok(())
+                    })?
+                } else {
+                    vm.lua.load("for i = 1, 100000000 do end").into_function()?
+                };
+                let mut cutoff = None;
+                let error = vm
+                    .run(|_| {
+                        cutoff = vm.meter.deadline.get();
+                        f.call::<()>(())
+                    })
+                    .unwrap_err();
+                worst = worst.max(cutoff.unwrap().elapsed());
+                assert_eq!(error.downcast_ref(), Some(&Stop::HostTimeout));
+                assert_eq!(
+                    vm.run(|_| Ok(())).unwrap_err().downcast_ref(),
+                    Some(&Stop::HostTimeout)
+                );
+            }
+            eprintln!("watchdog deadline to host return: native={native}, n=16, max={worst:?}");
+        }
+        Ok(())
+    }
+}

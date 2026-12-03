@@ -21,6 +21,8 @@ def load(path):
 def compare(base, head):
     if base.keys() != head.keys():
         raise ValueError("Different scenarios, sizes or sample counts; do not compare.")
+    if base.keys() != {("hot-copy-v1", size, 101) for size in (1, 2, 4, 8, 16)}:
+        raise ValueError("Expected a complete hot-copy-v1 run: 101 samples at 1/2/4/8/16 MiB.")
     for key in sorted(base):
         yield (*key, *(100 * (b / a - 1) for a, b in zip(base[key], head[key])))
 

@@ -1,0 +1,182 @@
+//! Same-instance reference checkpoint of a single, built-in, bounded Luau fixture.
+mod arena;
+use arena::{Arena, CAPACITY, allocator};
+use mlua::{chunk::Compiler, ffi};
+use std::{
+    ffi::CStr,
+    hint::black_box,
+    mem::MaybeUninit,
+    rc::{Rc, Weak},
+    time::Instant,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+struct Snapshot {
+    owner: Weak<Arena>,
+    seed: u16,
+    image: Box<[MaybeUninit<u8>]>,
+}
+struct Game {
+    l: *mut ffi::lua_State,
+    arena: Rc<Arena>,
+    seed: u16,
+}
+impl Drop for Game {
+    fn drop(&mut self) {
+        // All VM allocations still belong to the live arena at this point.
+        unsafe { ffi::lua_close(self.l) };
+    }
+}
+impl Game {
+    fn start(seed: u16) -> Result<Self> {
+        let code = Compiler::new()
+            .set_optimization_level(0)
+            .compile(include_str!("cart.luau"))?;
+        let arena = Rc::new(Arena::new());
+        let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
+        if l.is_null() {
+            return Err("VM allocation failed".into());
+        }
+        let mut game = Self { l, arena, seed };
+        // Only immutable native math functions and the VM's own RNG. No mlua handles,
+        // Rust userdata, tasks, JIT code or process resources may survive a boundary.
+        unsafe {
+            ffi::lua_pushcfunction(l, ffi::luaopen_math);
+            game.checked(ffi::lua_pcall(l, 0, 1, 0))?;
+            ffi::lua_setglobal(l, c"math".as_ptr());
+            game.checked(ffi::luau_load(
+                l,
+                c"checkpoint".as_ptr(),
+                code.as_ptr().cast(),
+                code.len(),
+                0,
+            ))?;
+            game.checked(ffi::lua_pcall(l, 0, 0, 0))?;
+        }
+        game.call::<0>(c"init", Some(i32::from(seed)))?;
+        Ok(game)
+    }
+    fn checked(&self, status: i32) -> Result<()> {
+        if status == 0 {
+            return Ok(());
+        }
+        Err(format!("checkpoint fixture: Luau error {status}").into())
+    }
+    fn call<const N: usize>(&mut self, name: &CStr, arg: Option<i32>) -> Result<[i32; N]> {
+        let l = self.l;
+        unsafe {
+            assert_eq!(ffi::lua_gettop(l), 0);
+            ffi::lua_getglobal(l, name.as_ptr());
+            if let Some(input) = arg {
+                ffi::lua_pushinteger(l, input.into());
+            }
+            self.checked(ffi::lua_pcall(l, i32::from(arg.is_some()), N as i32, 0))?;
+            let mut result = [0; N];
+            for (i, dst) in result.iter_mut().enumerate() {
+                let idx = i as i32 + 1;
+                if ffi::lua_type(l, idx) != ffi::LUA_TNUMBER {
+                    return Err("non-numeric observation".into());
+                }
+                let n = ffi::lua_tonumber(l, idx);
+                let v = n as i32;
+                if n != f64::from(v) {
+                    return Err("out of range observation".into());
+                }
+                *dst = v;
+            }
+            ffi::lua_settop(l, 0);
+            Ok(result)
+        }
+    }
+    fn step(&mut self, input: i32) -> Result<[i32; 8]> {
+        self.call::<0>(c"update", Some(input))?;
+        unsafe {
+            ffi::lua_gc(self.l, ffi::LUA_GCCOLLECT, 0);
+        }
+        self.call(c"observe", None)
+    }
+    fn save(&self) -> Snapshot {
+        assert_eq!(unsafe { ffi::lua_gettop(self.l) }, 0);
+        Snapshot {
+            owner: Rc::downgrade(&self.arena),
+            seed: self.seed,
+            image: self.arena.snapshot(),
+        }
+    }
+    fn restore(&mut self, s: &Snapshot) -> Result<()> {
+        if self.seed != s.seed || Rc::as_ptr(&self.arena) != s.owner.as_ptr() {
+            return Err("incompatible checkpoint".into());
+        }
+        assert_eq!(unsafe { ffi::lua_gettop(self.l) }, 0);
+        self.arena.restore(&s.image);
+        Ok(())
+    }
+}
+fn replay() -> Result<()> {
+    let mut live = Game::start(19)?;
+    let mut straight = Game::start(19)?;
+    let initial = live.save();
+    assert_eq!(live.call::<8>(c"observe", None)?, [4, 4, 0, 0, 1, 0, 1, 0]);
+    let inputs = [2, -1, 3, 0, -2, 1, 1, -1];
+    let trace = inputs
+        .map(|i| straight.step(i))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    for (n, (input, want)) in inputs.into_iter().zip(&trace).enumerate() {
+        assert_eq!(want[0], want[1]);
+        assert_eq!(want[3], n as i32 + 1);
+        assert_eq!((want[4], want[6], want[7]), (1, 1, want[0] + 48));
+        assert_eq!(live.step(input)?, *want);
+    }
+    live.restore(&initial)?;
+    assert_eq!(live.step(inputs[0])?, trace[0]);
+    let first = live.save();
+    for input in [11, -7, 5] {
+        live.step(input)?;
+    }
+    let before = live.call::<8>(c"observe", None)?;
+    for foreign in [straight.save(), Game::start(20)?.save()] {
+        assert!(live.restore(&foreign).is_err());
+        assert_eq!(live.call::<8>(c"observe", None)?, before);
+    }
+    live.restore(&initial)?;
+    assert_ne!(
+        live.step(inputs[1])?,
+        trace[1],
+        "stale boundary went unnoticed"
+    );
+    live.restore(&first)?;
+    for (&input, want) in inputs[1..].iter().zip(&trace[1..]) {
+        assert_eq!(live.step(input)?, *want);
+    }
+    for i in [3, 1, -1, 4] {
+        assert_eq!(live.step(i)?, straight.step(i)?);
+    }
+    Ok(())
+}
+fn main() -> Result<()> {
+    replay()?;
+    let mut game = Game::start(19)?;
+    let mut captures = Vec::new();
+    let mut restores = Vec::new();
+    for _ in 0..101 {
+        let t = Instant::now();
+        let s = black_box(game.save());
+        captures.push(t.elapsed().as_nanos());
+        let t = Instant::now();
+        game.restore(black_box(&s))?;
+        restores.push(t.elapsed().as_nanos());
+        black_box(&game);
+    }
+    captures.sort_unstable();
+    restores.sort_unstable();
+    println!(
+        "bytes_per_image={CAPACITY} samples=101 capture_p50_ns={} capture_p95_ns={} restore_p50_ns={} restore_p95_ns={}",
+        captures[50], captures[95], restores[50], restores[95]
+    );
+    Ok(())
+}
+#[test]
+fn replay_across_gc() {
+    replay().unwrap();
+}

@@ -4,9 +4,13 @@ Follow the [issue and review workflow](AGENTS.md). Implementation work lives in 
 
 Unless you state otherwise, contributions you submit for inclusion are licensed under the same [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE) terms, at the recipient’s choice.
 
+## Contributing from outside the project
+
+For a bug, open an issue with the commit, platform, minimal reproduction and expected versus actual behavior. Report suspected vulnerabilities [privately](SECURITY.md). For a change, search the existing issues first; describe the game or workflow it would help. Discuss public APIs, machine limits, rollback semantics or compatibility **before** implementing them. A small, agreed fix can go straight to a linked PR. Run the checks below and say what you tested.
+
 ## Fresh checkout
 
-Install Git and rustup; Windows needs the MSVC linker/build tools, Linux a system C linker. The repository pins Rust and the fmt/clippy components. No runtime SDK or third-party crate is needed at bootstrap.
+Install Git, rustup and a C++ compiler (MSVC Build Tools on Windows, for example `g++` on Linux). The repository pins Rust and the fmt/clippy components. Cargo builds Luau from the locked source; no separate Luau installation is needed.
 
 ```sh
 cargo fmt --all -- --check
@@ -16,9 +20,35 @@ python -m unittest discover -s tools
 cargo run --locked --release --bin copy-floor
 ```
 
-CI runs these on Windows and Linux. Both test the same little-endian calibration fixture against fixed golden bytes. This catches wire-order mistakes in the harness; it is **not** a test of Luau gameplay determinism. When simulation exists, compare canonical per-tick bytes from the same cart/input trace across both hosts, including a changed-input negative control. Do not bless a new golden just to make CI pass.
+CI runs these on Windows and Linux. Both test the same little-endian calibration fixture against fixed golden bytes. This catches wire-order mistakes in the harness; it is **not** a test of Luau gameplay determinism. Cross-host trace comparison is separate from the one-tick check below. Do not bless a new golden just to make CI pass.
+
+## Run one trusted Luau tick
+
+`cargo run --locked --bin trusted-tick` prints `7`: a fresh VM initializes the score from the agreed player count (`2`), then adds the host's tick input (`5`). `cargo test --locked --bin trusted-tick` also checks a changed input, rejected fixtures and a fresh run after each error.
+
+The fixture returns a table of functions. Rust resolves `init`, `update` and `draw` before calling `init()` and `update()` once each, with no arguments. `draw()` is required but never called headlessly. The read-only `fixture_session` table, `fixture.input` and the observed `fixture.score` are test conventions, not a public cartridge format. See the [fixture feature matrix](docs/machine.md#deterministic-luau-trusted-pickup-duel-profile) and [gameplay contract](docs/adr/0006-gameplay-lifecycle-and-multiplayer.md).
+
+`mlua` 0.12.2 with the `luau` feature provides protected calls and builds the interpreter and compiler together (`luau0-src` 0.22.0+luau740 in `Cargo.lock`). Upstream handles source compilation, callback lookup and guest errors; this slice needs neither a VM fork nor a custom FFI bridge. Run only the bundled trusted source: this is not an untrusted-cartridge sandbox or a determinism guarantee.
+
+The fixture uses 10,000 interrupt points per call, a 2 MiB aggregate VM heap and a separate five-second fatal watchdog. The heap includes the initialized VM, not Rust/compiler storage or process RSS. No new guest APIs are exposed. To reproduce the deadline-to-return measurement, run `cargo test --locked --release -p ax-bench --lib host::tests::stop_latency -- --exact --nocapture`. It reports the maximum of 16 runs each for a guest loop and a test-only 8 ms native call across a 2 ms deadline; this is observed latency, not a hard upper bound.
+
+Run `cargo run --locked --bin trusted-tick -- editor` for the headless Editor fixture. The launcher grants its requested elapsed-time clock before loading the bundled app, then delivers press, focus loss and redraw in order. Game and System cannot request that clock. The Editor owns its VM, callback, input state and clock; cancelling between callbacks or returning an error drops the instance. No project files, GUI, cartridge manifest parser or public event API are involved.
+
+## Replay the headless pickup duel
+
+Run `cargo test --locked --bin trusted-tick duel::pickup_duel -- --exact`. The [Luau cart](fixtures/duel/duel.luau) puts two players on opposite sides of one pickup. Both arrive together in the first recording: slot 1 wins the tie. In the second, slot 1 waits one tick and slot 2 scores instead. The next tick returns both to spawn without clearing the point. The [recordings and expected positions and scores](fixtures/duel/replay.rs) run twice each in fresh VMs; no devices, renderer or networking are involved.
+
+To print the four post-update observations, run `cargo run --locked --release --bin trusted-tick -- trace both 2`. Substitute `wait 2` for the other winner or `both 1` for the shifted pickup. CI runs each recording twice in separate processes per OS, then compares Linux and Windows artifacts with `python tools/tick_trace.py LEFT.trace RIGHT.trace`. Each row encodes pickup position, both player positions, then both scores as little-endian `i32`s. A seed/input mismatch is reported separately from the first differing tick.
+
+## Restore a live Luau tick boundary
+
+`cargo run --locked --release --example rollback` compares the [fixed cart](examples/rollback/cart.luau) with a separate uninterrupted VM, then reports full-image capture and restore times for 101 samples. One image holds 2,097,152 heap bytes, plus host metadata; retaining N images takes N times that payload. Capture includes allocating the copy. These are same-instance reference timings, not a full correction burst or a machine budget.
+
+The immovable arena includes the VM stack, globals, closure cells, tables (including the cyclic transform graph), engine RNG, allocator headers and GC state. The host seed and a retained instance identity must match before bytes are copied back. Capture happens with an empty host-call stack, first after `init`; restore does not call the cart. There is no separate mutable host simulation state in this fixture. It only compiles the bundled source: no borrowed `mlua` handles, host userdata, JIT, jobs, presentation, collision index or external resources are restored. The pointer-bearing image is neither a file nor a network format. The normal metered Game/Editor host is unchanged.
 
 ## Benchmarks and regressions
+
+For GPU fixtures use the [rendering scenario matrix and measurement protocol](docs/render-measurements.md).
 
 The `hot-copy-v1` scenario warms each buffer, then times 101 individual copies of 1/2/4/8/16 MiB with Rust's monotonic timer. Allocation/fixture creation and validation are outside the timed region. A hot copy omits VM traversal, history rotation and replay. Never present it as a snapshot benchmark. CI retains per-commit CSVs plus host/toolchain details in `copy-floor-*` artifacts for 60 days and writes the table in each job summary.
 
@@ -28,6 +58,6 @@ To compare runs, download two artifacts for **the same scenario, OS, CPU class, 
 python tools/compare.py baseline/copy.csv candidate/copy.csv
 ```
 
-Positive deltas mean slower. Hosted runner times are advisory; repeat a sustained increase on controlled hardware before gating a PR. When the workload changes, version the scenario instead of comparing unlike measurements. The first controlled baseline and a replay-based regression threshold are separate tickets. For the matrix and tail metrics see the [measurement plan](docs/machine.md#measurement-plan).
+Positive deltas mean slower. Hosted runner times are advisory; repeat a sustained increase on controlled hardware before gating a PR. When the workload changes, version the scenario instead of comparing unlike measurements. See the [controlled Windows baseline and five raw runs](benchmarks/hot-copy-v1/win11-12900k/README.md); a replay-based regression threshold is separate. For the matrix and tail metrics see the [measurement plan](docs/machine.md#measurement-plan).
 
 Prefer a single package until a real boundary requires another. Commit the lockfile, keep CI permissions read-only, pin action revisions, and justify every new dependency, unsafe block, resource limit or nondeterministic API. Test rejection and recovery at trust boundaries. Put actual failures and reproduction commands in the ticket; do not commit build outputs, private traces or credentials.

@@ -2,6 +2,12 @@
 
 **Status:** Owner-approved initial-release architecture. Required does not mean implemented or qualified. QOA samples, streamed Opus and native tracker music must all work before release. MIDI and SoundFont are a future **additional** path, not replacements or launch dependencies.
 
+## Why three paths?
+
+A pitched or looped effect needs quick access to a small sample; QOA lets us reuse ZX’s codec without inheriting its mono wrapper. Applying the same resident-sample policy to a whole soundtrack would charge memory for the entire song. Streaming Opus instead keeps only the playback window resident. Rendering tracker modules to Opus would preserve one performance but discard the module’s patterns and embedded samples; a new AX sequencer would make AX responsible for tracker compatibility. libxmp-lite plays those formats directly. The upstream references below establish these capabilities, not their cost on AX hardware.
+
+Revisit the implementation if Cue Desk cannot reproduce an authored loop, seek or module passage, or if concurrent playback misses callback deadlines or exceeds measured memory on a supported target. Test the failing asset and workload before changing a codec or dropping a required path; changing a release requirement needs a new owner decision.
+
 ## Which asset plays where?
 
 | Cartridge asset | Use | Authoring and playback contract |
