@@ -1,5 +1,7 @@
 # Machine specification
 
+Read the [AX design philosophy](design-philosophy.md) for the boundary between console mechanisms and game policy. Accepted design, measured support and unresolved API questions are distinct.
+
 ## Cartridge capacity (hard limit)
 
 The complete, optimized, packaged and losslessly compressed ROM is limited to **16 MiB (16,777,216 bytes)**, including code, shaders, assets, metadata, game data and container overhead. Source project size is unrestricted. Aim for **1–8 MiB** for ordinary arcade games; that is guidance, not a minimum or maximum. The [export contract](adr/0004-cartridge-budget-and-export.md) defines automatic conversion, size reporting and rejection. This distribution ceiling does not change any runtime pool.
@@ -52,6 +54,10 @@ These constraints come from the product brief. [ADR 0001](adr/0001-rollback-boun
 After the [VM snapshot matrix](https://github.com/nethercore-systems/nethercore-ax/issues/8) and [full correction bursts](https://github.com/nethercore-systems/nethercore-ax/issues/12), [#40](https://github.com/nethercore-systems/nethercore-ax/issues/40) gates downstream work. Select a reversible working profile: simulation Hz, RAM and history, rollback depth, deterministic work limits, timing budgets and named reference hardware. Record evidence, headroom and gaps in a proposed ADR. The owner accepts the profile or requests another experiment; an inconclusive result does not unblock implementation. A working profile is not the M8 compatibility freeze.
 
 The early headless duel supplies the workload for this gate; it does not depend on the later playable arena. Repeat qualification with both cartridges on the proposed hardware floor at M8. Asset/GPU budgets remain estimates until decode and rendering measurements exist.
+
+## Skeletal rendering baseline
+
+Use conventional GPU skeletal skinning with **up to four bone influences per vertex**. This is a per-vertex representation limit, not a four-bone limit on a skeleton. The built-in clip path remains presentation-side. The [animation API decision](https://github.com/nethercore-systems/nethercore-ax/issues/86) covers blending, attachments, metadata and pose queries; BAT, VAT and advanced IK are deferred, not prerequisites.
 
 ## Measurement plan
 

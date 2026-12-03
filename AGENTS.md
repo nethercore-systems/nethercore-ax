@@ -1,6 +1,6 @@
 # Working on Nethercore AX
 
-[GitHub Issues](https://github.com/nethercore-systems/nethercore-ax/issues) own scope, native blockers and acceptance criteria. The [organization Project](https://github.com/orgs/nethercore-systems/projects/1/views/1) owns priority and status. Don’t keep a second task list.
+[GitHub Issues](https://github.com/nethercore-systems/nethercore-ax/issues) own scope, native blockers and acceptance criteria. The [organization Project](https://github.com/orgs/nethercore-systems/projects/1/views/1) owns priority and status. Don’t keep a second task list. Use the [AX design philosophy](docs/design-philosophy.md) to choose between implementations; an open design question is not permission to add a subsystem or block unrelated work.
 
 - **Backlog → Todo:** the owner selects work. Start only a Todo issue assigned to you by the owner or explicitly authorized by the owner. Read the issue, its native **Blocked by** links, the [machine specification](docs/machine.md), and relevant ADRs. Confirm each prerequisite was accepted; an empty assignee field or green CI is not authorization.
 - **Todo → In Progress:** move the issue when you start. One focused issue per PR; no unrelated refactors. For out-of-scope defects, missing functionality or debt, find or open a linked follow-up in Backlog. Don’t assign or promote it.
