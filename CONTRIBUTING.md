@@ -48,6 +48,6 @@ To compare runs, download two artifacts for **the same scenario, OS, CPU class, 
 python tools/compare.py baseline/copy.csv candidate/copy.csv
 ```
 
-Positive deltas mean slower. Hosted runner times are advisory; repeat a sustained increase on controlled hardware before gating a PR. When the workload changes, version the scenario instead of comparing unlike measurements. The first controlled baseline and a replay-based regression threshold are separate tickets. For the matrix and tail metrics see the [measurement plan](docs/machine.md#measurement-plan).
+Positive deltas mean slower. Hosted runner times are advisory; repeat a sustained increase on controlled hardware before gating a PR. When the workload changes, version the scenario instead of comparing unlike measurements. See the [controlled Windows baseline and five raw runs](benchmarks/hot-copy-v1/win11-12900k/README.md); a replay-based regression threshold is separate. For the matrix and tail metrics see the [measurement plan](docs/machine.md#measurement-plan).
 
 Prefer a single package until a real boundary requires another. Commit the lockfile, keep CI permissions read-only, pin action revisions, and justify every new dependency, unsafe block, resource limit or nondeterministic API. Test rejection and recovery at trust boundaries. Put actual failures and reproduction commands in the ticket; do not commit build outputs, private traces or credentials.
