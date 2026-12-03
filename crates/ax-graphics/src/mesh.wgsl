@@ -21,10 +21,12 @@ struct Surface {
     let nl = clamp(dot(n,l), 0, 1);
     let nh = clamp(dot(n,h), 0, 1);
     let vh = clamp(dot(v,h), 0, 1);
-    // Perceptual roughness floor 0.08; widen subpixel lobes on curved surfaces.
-    let alpha = pow(max(s.roughness, 0.08), 2);
+    let alpha = s.roughness * s.roughness;
     let dx = dpdx(n); let dy = dpdy(n);
-    let a2 = min(1.0, alpha*alpha + min(0.18, 0.5*(dot(dx,dx)+dot(dy,dy))));
+    let variance = min(0.18, 0.5*(dot(dx,dx)+dot(dy,dy)));
+    // Floor the filtered lobe, not the authored roughness. In alpha² units the floor is 0.08⁴.
+    const min_a2 = 0.08 * 0.08 * 0.08 * 0.08;
+    let a2 = clamp(alpha*alpha + variance, min_a2, 1.0);
     let d = (1.0 - nh*nh) + nh*nh*a2;
     let distribution = a2 / (3.14159265*d*d);
     let visibility = 0.5 / max(nl*sqrt(a2+(1-a2)*nv*nv) + nv*sqrt(a2+(1-a2)*nl*nl), 1e-6);
