@@ -36,6 +36,8 @@ These constraints come from the product brief. [ADR 0001](adr/0001-rollback-boun
 
 [ADR 0010](adr/0010-application-lifecycle.md) defines who starts an app, which services it receives and how Editor events and teardown are ordered. A playtest remains an ordinary Game instance whether its window is separate or shown in the editor.
 
+[ADR 0011](adr/0011-document-transactions.md) makes one authoring edit atomic within one project document. Rust validates the candidate and its revision; undo restores document data, not UI state. Saving is a separate operation.
+
 ## Gameplay and multiplayer interoperability
 
 Cartridges implement exactly `init()`, `update()` and `draw()`. The host schedules them and handles rollback; games own their menus, entities and rules. [ADR 0006](adr/0006-gameplay-lifecycle-and-multiplayer.md) defines the versioned manifest, immutable session context and optional match result. Results leave the host only after the originating tick is confirmed. Open-ended games and offline sessions need no platform service.
