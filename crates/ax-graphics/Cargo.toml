@@ -9,5 +9,3 @@ publish = false
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"
 wgpu = { version = "29.0.4", default-features = false, features = ["std", "wgsl", "dx12", "vulkan"] }
-
-
