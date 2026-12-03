@@ -10,6 +10,8 @@ AX is a virtual console for shipping small, polished multiplayer games. Be opini
 
 ## Choose a constraint or a feature for a reason
 
+**Luau first, Rust where justified.** Rust implements AX’s capabilities. Luau implements applications using those capabilities. AX should be its own first and most demanding customer: build the editor, first-party authoring tools, extensions and future system interfaces primarily in Luau. Use the documented services available to other authors, not private shortcuts. If a tool needs a new feature, try an ordinary Luau library before expanding the native API. Justify native code by performance, resource ownership, determinism, security, platform integration or a mature library—not by a Rust line-count target. Share the host and backends, not privileges; see [the application architecture](adr/0008-luau-first-applications.md).
+
 - **Constrain the game, not the author’s working folder.** A 16 MiB finished cartridge is a meaningful distribution constraint. Requiring an artist to hand-pack source textures, or charging a shared asset twice, is not. Keep storage, mutable simulation RAM and decoded/GPU memory separate.
 - **Start with simple defaults and leave room for mastery.** A sprite and a bitmap label need no shader or widget framework. Programmable materials can extend the same rendering path. If a helper can live in Luau, prefer that to making its gameplay policy mandatory for every cart.
 - **Reuse standards and mature implementations.** Try established interchange formats, libraries and relevant ZX code before inventing replacements. Reuse the technique where it fits; do not inherit an old ABI, arbitrary limit or compatibility burden by accident.
