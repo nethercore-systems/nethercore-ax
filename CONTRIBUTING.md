@@ -1,6 +1,6 @@
 # Engineering
 
-The owner chooses tickets and assignees. Initial issues are unassigned Backlog; **Todo** means owner-selected, **In Progress** means active work, **Review** means an open reviewable change, **Done** requires accepted evidence. No automatic promotion from a dependency or benchmark. One issue, one bounded outcome, one focused PR. Link the issue, identify dependencies, list what was tested and what was not, and attach the relevant trace or benchmark. Keep architectural decisions with their alternatives, rationale, evidence and revisit condition in `docs/machine.md` until that stops being readable. Never turn an experiment into a compatibility promise without owner approval.
+Follow the [issue and review workflow](AGENTS.md). Implementation work lives in the organization Project, not in this file.
 
 Unless you state otherwise, contributions you submit for inclusion are licensed under the same [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE) terms, at the recipient’s choice.
 

@@ -1,6 +1,8 @@
-# Machine contract (provisional)
+# Machine specification
 
-These are experiment inputs, not published compatibility guarantees.
+## Provisional machine targets
+
+These are experiment inputs, not measured capabilities or published compatibility guarantees.
 
 | Resource | Target |
 |---|---|
@@ -16,7 +18,9 @@ These are experiment inputs, not published compatibility guarantees.
 
 Cartridges choose how to spend each pool. An asset count, texture size or actor quota is not a substitute for accounting. Necessary safety/host limits must have reasons; distinguish a format bound from a gameplay restriction. Track live/peak bytes and transient decode/upload bytes as well as resident assets. History is host overhead, not extra writable cart RAM: report it separately. No assumption that the two 128 MiB pools fit in one another.
 
-## Decisions that constrain implementation
+## Accepted architectural constraints
+
+These constraints come from the product brief. [ADR 0001](adr/0001-rollback-boundary.md) records why rollback belongs to the host; it does not select a snapshot algorithm.
 
 - **One authority: Rust-hosted Luau simulation.** At a tick boundary feed ordered, quantized player inputs, deterministic APIs and immutable cartridge data into the simulation. Only the tick may change authoritative state. No wall time, render delta, local player identity, device order or network arrival order as gameplay inputs. Deterministic primitives and spatial queries, not a general physics engine.
 - **Rollback is a host responsibility.** Checkpoint the complete supported VM state *and* authoritative host state (including RNG, allocator state as needed and any mutable collision data). On correction, restore before the first wrong input and replay to the present. No developer save/load functions. A same-instance snapshot can be pointer-bearing: it is not a wire format or a cross-machine equality oracle. Compare canonical logical state at matching confirmed ticks.
@@ -35,6 +39,12 @@ Cartridges choose how to spend each pool. An asset count, texture size or actor 
 | Input layout/prediction, excess lateness, relay authentication and disconnect policy | Cross-peer traces and bandwidth under loss/jitter/reordering, measured with 2 and 16 peers; no hidden authoritative relay. |
 | Collision numerics/ties, rendering minimums, presentation event policy, scene schema | Reference game traces and real device tests; no API surface without a cartridge use case. |
 | Machine limits, performance thresholds and supported hardware floor | Reproducible reference-cart matrix on named hardware; owner accepts, revises or defers each target. |
+
+## Early qualification: M2.5
+
+After the [VM snapshot matrix](https://github.com/nethercore-systems/nethercore-ax/issues/8) and [full correction bursts](https://github.com/nethercore-systems/nethercore-ax/issues/12), [#40](https://github.com/nethercore-systems/nethercore-ax/issues/40) gates downstream work. Select a reversible working profile: simulation Hz, RAM and history, rollback depth, deterministic work limits, timing budgets and named reference hardware. Record evidence, headroom and gaps in a proposed ADR. The owner accepts the profile or requests another experiment; an inconclusive result does not unblock implementation. A working profile is not the M8 compatibility freeze.
+
+The early headless duel supplies the workload for this gate; it does not depend on the later playable arena. Repeat qualification with both cartridges on the proposed hardware floor at M8. Asset/GPU budgets remain estimates until decode and rendering measurements exist.
 
 ## Measurement plan
 
