@@ -1,17 +1,16 @@
+use ax_bench::host::{Editor, Event, HostVm, Profile};
 use mlua::{Error, ErrorContext, Function, IntoLua, Result, Table, Value};
 mod duel_surface;
-mod game_vm;
-use game_vm::GameVm;
 
 struct Game {
-    vm: GameVm,
+    vm: HostVm,
     update: Function,
     fixture: Table,
 }
 
 impl Game {
     fn tick(&self, input: impl IntoLua) -> Result<()> {
-        self.vm.run(|| {
+        self.vm.run(|_| {
             self.fixture.raw_set("input", input)?;
             self.update.call(())
         })
@@ -19,9 +18,9 @@ impl Game {
 }
 
 fn start(source: &str, seed: u16) -> Result<Game> {
-    let vm = GameVm::fixture()?;
-    let (init, update, fixture) = vm.run(|| {
-        let (cart, fixture) = duel_surface::load(&vm.lua, source, seed)?;
+    let vm = HostVm::fixture(Profile::Game, false)?;
+    let (init, update, fixture) = vm.run(|lua| {
+        let (cart, fixture) = duel_surface::load(lua, source, seed)?;
         let callback = |name: &str| {
             cart.raw_get::<Function>(name)
                 .with_context(|_| format!("callback {name}"))
@@ -31,7 +30,7 @@ fn start(source: &str, seed: u16) -> Result<Game> {
         let _draw = callback("draw")?; // Required even when headless. Never called here.
         Ok((init, update, fixture))
     })?;
-    vm.run(|| init.call::<()>(()))?;
+    vm.run(|_| init.call::<()>(()))?;
     Ok(Game {
         vm,
         update,
@@ -73,7 +72,19 @@ fn main() -> Result<()> {
         [cmd, recording, seed] if cmd == "trace" => {
             duel::trace(recording, seed.parse().map_err(Error::external)?)?
         }
-        _ => return Err(Error::runtime("usage: trusted-tick [trace both|wait SEED]")),
+        [cmd] if cmd == "editor" => {
+            let mut app = Editor::start(include_str!("../fixtures/editor-clock.luau"), true, true)?;
+            for event in [Event::Press, Event::FocusLost, Event::Redraw] {
+                app.dispatch(event)?;
+            }
+            app.cancel();
+            println!("editor: press, blur, redraw, stopped");
+        }
+        _ => {
+            return Err(Error::runtime(
+                "usage: trusted-tick [editor | trace both|wait SEED]",
+            ));
+        }
     }
     Ok(())
 }
@@ -89,6 +100,7 @@ mod tests {
     fn fixture_surface() -> Result<()> {
         let update = "fixture.score += fixture.input";
         for call in [
+            "editor_clock()",
             "os.clock()",
             "math.random()",
             "math.randomseed(1)",
@@ -176,7 +188,11 @@ mod tests {
             CART.replace("fixture.score += fixture.input", work),
         ] {
             let error = tick(&source, 5).unwrap_err();
-            assert_eq!(error.downcast_ref(), Some(&game_vm::Stop::Work), "{error}");
+            assert_eq!(
+                error.downcast_ref(),
+                Some(&ax_bench::host::Stop::Work),
+                "{error}"
+            );
             assert_eq!(tick(CART, 5).unwrap(), 7);
         }
     }
@@ -194,7 +210,7 @@ mod tests {
                 let error = failed.tick(0).unwrap_err();
                 assert_eq!(
                     error.downcast_ref(),
-                    Some(&game_vm::Stop::Memory),
+                    Some(&ax_bench::host::Stop::Memory),
                     "{error}"
                 );
             }

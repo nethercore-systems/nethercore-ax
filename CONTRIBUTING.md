@@ -30,7 +30,9 @@ The fixture returns a table of functions. Rust resolves `init`, `update` and `dr
 
 `mlua` 0.12.2 with the `luau` feature provides protected calls and builds the interpreter and compiler together (`luau0-src` 0.22.0+luau740 in `Cargo.lock`). Upstream handles source compilation, callback lookup and guest errors; this slice needs neither a VM fork nor a custom FFI bridge. Run only the bundled trusted source: this is not an untrusted-cartridge sandbox or a determinism guarantee.
 
-The fixture uses 10,000 interrupt points per call, a 2 MiB aggregate VM heap and a separate five-second fatal watchdog. The heap includes the initialized VM, not Rust/compiler storage or process RSS. No new guest APIs are exposed. To reproduce the deadline-to-return measurement, run `cargo test --locked --release --bin trusted-tick game_vm::tests::stop_latency -- --exact --nocapture`. It reports the maximum of 16 runs each for a guest loop and a test-only 8 ms native call across a 2 ms deadline; this is observed latency, not a hard upper bound.
+The fixture uses 10,000 interrupt points per call, a 2 MiB aggregate VM heap and a separate five-second fatal watchdog. The heap includes the initialized VM, not Rust/compiler storage or process RSS. No new guest APIs are exposed. To reproduce the deadline-to-return measurement, run `cargo test --locked --release -p ax-bench --lib host::tests::stop_latency -- --exact --nocapture`. It reports the maximum of 16 runs each for a guest loop and a test-only 8 ms native call across a 2 ms deadline; this is observed latency, not a hard upper bound.
+
+Run `cargo run --locked --bin trusted-tick -- editor` for the headless Editor fixture. The launcher grants its requested elapsed-time clock before loading the bundled app, then delivers press, focus loss and redraw in order. Game and System cannot request that clock. The Editor owns its VM, callback, input state and clock; cancelling between callbacks or returning an error drops the instance. No project files, GUI, cartridge manifest parser or public event API are involved.
 
 ## Replay the headless pickup duel
 
