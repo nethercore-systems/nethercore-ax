@@ -13,6 +13,8 @@ The [planned editor](docs/adr/0008-luau-first-applications.md) is itself a Luau 
 
 [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
+**[Start here: change the pickup duel’s scoring rule](docs/first-duel.md).** Run four recorded ticks, change one line of Luau, and check who gets the points.
+
 ## Run the material inspector
 
 From this checkout on Windows: `cargo run --locked -p material-inspector`. The left sphere is the reference; edit the right sphere with the sliders or select a field with Tab and adjust it with Left/Right. Drag to orbit (WASD), right-drag to move the light (IJKL), U for unlit, R to reset, Esc to close. Nothing is saved.
