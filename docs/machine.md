@@ -38,6 +38,21 @@ These constraints come from the product brief. [ADR 0001](adr/0001-rollback-boun
 
 Cartridges implement exactly `init()`, `update()` and `draw()`. The host schedules them and handles rollback; games own their menus, entities and rules. [ADR 0006](adr/0006-gameplay-lifecycle-and-multiplayer.md) defines the versioned manifest, immutable session context and optional match result. Results leave the host only after the originating tick is confirmed. Open-ended games and offline sessions need no platform service.
 
+### Deterministic Luau: trusted pickup-duel profile
+
+This is the source subset exercised by the headless fixture, not a frozen AX language or an untrusted-cartridge loader. A cart may keep ordinary local tables and closures. Use `local match = fixture_session` at module load or in any callback.
+
+| As a cart author | Host rule |
+|---|---|
+| Match setup | Before loading the single module, bind a read-only record: `player_count = 2`, `mode = 'pickup-duel'`, ordered `slots = {1,2}`, `teams = {1,2}` indexed by slot, a `u16` seed and `params.spawn_distance = 2`. All tables and the global binding are read-only, including through aliases. No local identity or transport data. |
+| Numbers | Decimal Luau numbers and basic binary64 arithmetic in the pinned interpreter; no power, remainder, transcendental library or native code. An observed field must be an exact signed 32-bit integer (both zeros encode as zero). Fractional, nonfinite, out-of-range and nonnumeric observations stop the run; no truncation or numeric-string coercion. This is not VM-wide float-state serialization. |
+| Tables | Read named fields or indices. Traverse by numeric `for` with explicit bounds; generic `for … in`, `pairs`, `next` and `#` are unavailable. Allocation order, sparse-table length and address formatting are not inputs. |
+| Randomness | The host seeds the pinned Luau generator once, before module load. `random_u16()` draws an integer in `[0, 65535]`; the guest cannot reseed it. The duel uses its first draw to choose the pickup location. |
+| Code and host APIs | Compile one trusted text chunk with optimizations disabled, then resolve all three callbacks before `init()`. No module discovery/order, `require`, dynamic code, clock, I/O or host entropy. Only `assert`, `error`, `select`, `random_u16`, `fixture_session` and the fixture's input/observation table are in the guest environment. |
+| GC and identity | No GC counters/controls, weak tables, metatables, coroutines, debug/reflection or object-to-string formatting. Plain quoted strings and line comments are supported; escapes, long strings/comments, interpolation and compiler directives are rejected before evaluation. |
+
+The [replay check](../CONTRIBUTING.md#replay-the-headless-pickup-duel) compares these game fields, not the VM heap. Wider language support, quotas, packaged admission and rollback are separate work.
+
 ## Player input (working design)
 
 [ADR 0002](adr/0002-player-input.md) defines the standard controller, native keyboard/mouse bindings and the action sample consumed by gameplay. Packet widths and limits remain subject to qualification.

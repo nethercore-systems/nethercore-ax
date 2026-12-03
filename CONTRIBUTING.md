@@ -26,13 +26,15 @@ CI runs these on Windows and Linux. Both test the same little-endian calibration
 
 `cargo run --locked --bin trusted-tick` prints `7`: a fresh VM initializes the score from the agreed player count (`2`), then adds the host's tick input (`5`). `cargo test --locked --bin trusted-tick` also checks a changed input, rejected fixtures and a fresh run after each error.
 
-The fixture returns a table of functions. Rust resolves `init`, `update` and `draw` before calling `init()` and `update()` once each, with no arguments. `draw()` is required but never called headlessly. The read-only `fixture_session` table, `fixture_input` and the observed `fixture_score` are test conventions, not a public cartridge format. See [ADR 0006](docs/adr/0006-gameplay-lifecycle-and-multiplayer.md) for the gameplay contract.
+The fixture returns a table of functions. Rust resolves `init`, `update` and `draw` before calling `init()` and `update()` once each, with no arguments. `draw()` is required but never called headlessly. The read-only `fixture_session` table, `fixture.input` and the observed `fixture.score` are test conventions, not a public cartridge format. See the [fixture feature matrix](docs/machine.md#deterministic-luau-trusted-pickup-duel-profile) and [gameplay contract](docs/adr/0006-gameplay-lifecycle-and-multiplayer.md).
 
 `mlua` 0.12.2 with the `luau` feature provides protected calls and builds the interpreter and compiler together (`luau0-src` 0.22.0+luau740 in `Cargo.lock`). Upstream handles source compilation, callback lookup and guest errors; this slice needs neither a VM fork nor a custom FFI bridge. Run only the bundled trusted source: this is not an untrusted-cartridge sandbox or a determinism guarantee.
 
 ## Replay the headless pickup duel
 
 Run `cargo test --locked --bin trusted-tick duel::pickup_duel -- --exact`. The [Luau cart](fixtures/duel/duel.luau) puts two players on opposite sides of one pickup. Both arrive together in the first recording: slot 1 wins the tie. In the second, slot 1 waits one tick and slot 2 scores instead. The next tick returns both to spawn without clearing the point. The [recordings and expected positions and scores](fixtures/duel/replay.rs) run twice each in fresh VMs; no devices, renderer or networking are involved.
+
+To print the four post-update observations, run `cargo run --locked --release --bin trusted-tick -- trace both 2`. Substitute `wait 2` for the other winner or `both 1` for the shifted pickup. CI runs each recording twice in separate processes per OS, then compares Linux and Windows artifacts with `python tools/tick_trace.py LEFT.trace RIGHT.trace`. Each row encodes pickup position, both player positions, then both scores as little-endian `i32`s. A seed/input mismatch is reported separately from the first differing tick.
 
 ## Benchmarks and regressions
 
