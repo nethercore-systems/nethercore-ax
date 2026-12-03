@@ -9,6 +9,8 @@ AX specifies the machine, not how you build your game. Your Luau code owns movem
 
 A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB** is the aim for ordinary arcade games. Source projects have no AX size cap. The planned [exporter](docs/adr/0004-cartridge-budget-and-export.md) converts, deduplicates and packs ordinary assets alongside the game’s Luau code.
 
+The [planned editor](docs/adr/0008-luau-first-applications.md) is itself a Luau application built on AX. Its tools will use the same project and asset operations as command-line builds. Playtesting will run a separate game instance with ordinary cartridge restrictions.
+
 [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## License
