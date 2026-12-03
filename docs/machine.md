@@ -69,4 +69,6 @@ Test **60 and 120 Hz × 1/2/4/8/16 MiB**, measuring ordinary forward ticks, capt
 
 ## Prior art, not dependencies
 
-The local `luau-rollback-poc` README and `FEATURE-FEASIBILITY.md` distinguish a same-instance arena restore from a canonical peer comparison. Reuse the discriminating tests, not its two-player, Windows-only or trusted-cartridge assumptions. The Nethercore ZX checkout at `b395316` separates cartridge tools from runtime and calls out physical controller validation; neither its WASM ABI nor its renderer is an AX compatibility target.
+Internal Luau rollback research distinguished restoring an arena in the same VM from comparing logical state across peers. Test both: a successful local restore does not establish cross-host determinism. The prototype covered trusted cartridges on Windows with two players, not AX’s qualification matrix.
+
+[Nethercore ZX](https://github.com/nethercore-systems/nethercore/tree/b39531611831d3f7eee08b591daa48cf90fd98bc) is public prior art for separating cartridge tools from the runtime and validating physical controllers. Its WASM ABI and renderer are not AX compatibility targets.

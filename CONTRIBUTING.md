@@ -4,6 +4,10 @@ Follow the [issue and review workflow](AGENTS.md). Implementation work lives in 
 
 Unless you state otherwise, contributions you submit for inclusion are licensed under the same [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE) terms, at the recipient’s choice.
 
+## Contributing from outside the project
+
+For a bug, open an issue with the commit, platform, minimal reproduction and expected versus actual behavior. Report suspected vulnerabilities [privately](SECURITY.md). For a change, search the existing issues first; describe the game or workflow it would help. Discuss public APIs, machine limits, rollback semantics or compatibility **before** implementing them. A small, agreed fix can go straight to a linked PR. Run the checks below and say what you tested.
+
 ## Fresh checkout
 
 Install Git, rustup and a C++ compiler (MSVC Build Tools on Windows, for example `g++` on Linux). The repository pins Rust and the fmt/clippy components. Cargo builds Luau from the locked source; no separate Luau installation is needed.
