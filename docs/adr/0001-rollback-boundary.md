@@ -6,6 +6,6 @@
 
 [ADR 0006](0006-gameplay-lifecycle-and-multiplayer.md) places `init()` before the initial checkpoint, replays `update()` but not `draw()`, and applies tick confirmation to optional match results. Restoring a checkpoint is not a fresh session or a second external publication.
 
-**Why.** If every cartridge serializes itself, each game can omit hidden VM state. If presentation is authoritative, two peers can diverge just by drawing at different rates. Snapshot bytes from one VM are not a cross-peer state comparison.
+**Why.** If every cartridge serializes itself, each game can omit hidden VM state. If presentation is authoritative, two peers can diverge just by drawing at different rates. Snapshot bytes from one VM are not a cross-peer state comparison. [ADR 0007](0007-deterministic-collision.md) clarifies that mutable collider transforms and physics state are Luau data: restore them through the VM, never by checkpointing a native physics world or a derived collision index.
 
 **Evidence and limits.** [#7](https://github.com/nethercore-systems/nethercore-ax/issues/7) must prove restore plus continued evolution against a straight run. [#12](https://github.com/nethercore-systems/nethercore-ax/issues/12) measures a full correction burst. Neither test has run yet. Full-copy versus incremental capture and the supported VM surface remain open. Revisit the boundary with the owner if complete restore cannot fit the qualified profile.
