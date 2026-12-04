@@ -1,0 +1,129 @@
+//! Measure the #7 whole-arena technique on the real two-player pickup cart.
+use super::*;
+use std::time::Duration;
+
+const CART: &str = include_str!("../../fixtures/duel/duel.luau");
+fn source(capacity: usize, heavy: bool) -> String {
+    let bytes = capacity / 2;
+    let writes = if heavy { 64 } else { 1 };
+    format!(
+        r#"
+fixture_session = {{ player_count=2, mode='pickup-duel', params={{spawn_distance=2}} }}
+fixture = {{ input={{0,0}} }}
+function random_u16() return math.random(0,65535) end
+local cart = (function() {CART} end)()
+local pad, tick, keep, latest
+function init(seed)
+    math.randomseed(seed); cart.init(); pad=buffer.create({bytes}); tick=0; latest=0
+end
+function update(move)
+    tick+=1; fixture.input[1]=move; fixture.input[2]=-1; cart.update()
+    local first=(tick*997)%{bytes}
+    for i=0,{writes}-1 do
+        local p=(first+i*4096)%{bytes}; local v=(buffer.readu8(pad,p)+1)%256
+        buffer.writeu8(pad,p,v); latest=v
+    end
+    if {heavy} then
+        local a={{}}; for i=1,96 do a[i]={{tick,i}} end; keep=a
+    end
+end
+function observe()
+    local d=fixture.duel
+    return d.pickup,d.x[1],d.x[2],d.score[1],d.score[2],tick,latest,if keep then keep[96][1] else 0
+end
+function probe() return buffer.readu8(pad,((tick+1)*997)%{bytes}) end
+"#
+    )
+}
+fn percentile(values: &mut [u128], p: usize) -> u128 {
+    values.sort_unstable();
+    values[(values.len() * p).div_ceil(100) - 1]
+}
+fn cell(mib: usize, hz: usize, heavy: bool, samples: usize, paced: bool) -> Result<()> {
+    let capacity = mib << 20;
+    let src = source(capacity, heavy);
+    let workload = if heavy { "churn" } else { "sparse" };
+    let mut live = match Game::fixture(2, capacity, &src, Some((c"buffer", ffi::luaopen_buffer))) {
+        Ok(game) => game,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory) =>
+        {
+            println!("{hz},{mib},{workload},unsupported_at_init,0,,,,,,,,,,,,");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let mut straight = Game::fixture(2, capacity, &src, Some((c"buffer", ffi::luaopen_buffer)))?;
+    let mut times: [Vec<u128>; 3] = Default::default();
+    let mut requested = 0;
+    let mut max_used = 0;
+    let interval = Duration::from_secs_f64(1.0 / hz as f64);
+    let start = Instant::now();
+    for i in 0..samples + 8 {
+        // Run at the declared cadence. Verification work and sleeps are not stage costs.
+        if paced {
+            std::thread::sleep(
+                (start + interval * i as u32).saturating_duration_since(Instant::now()),
+            );
+        }
+        let movement = if (i / 3) % 2 == 0 { 1 } else { 0 };
+        let want = straight.step(movement)?;
+        let before = live.call::<1>(c"probe", None)?;
+        let t = Instant::now();
+        let snap = black_box(live.save());
+        let capture = t.elapsed().as_nanos();
+        let bytes = live.arena.requested.get();
+        let t = Instant::now();
+        let actual = live.step(movement)?;
+        let tick = t.elapsed().as_nanos();
+        let growth = live.arena.requested.get() - bytes;
+        assert_eq!(actual, want);
+        let used = unsafe {
+            ffi::lua_gc(live.l, ffi::LUA_GCCOUNT, 0) * 1024
+                + ffi::lua_gc(live.l, ffi::LUA_GCCOUNTB, 0)
+        };
+        let t = Instant::now();
+        live.restore(black_box(&snap))?;
+        let restore = t.elapsed().as_nanos();
+        assert_eq!(live.call::<1>(c"probe", None)?, before);
+        assert_eq!(live.step(movement)?, want);
+        if i >= 8 {
+            for (v, t) in times.iter_mut().zip([tick, capture, restore]) {
+                v.push(t);
+            }
+            requested += growth;
+            max_used = max_used.max(used);
+        }
+    }
+    print!(
+        "{hz},{mib},{workload},ok,{samples},{requested},{max_used},{}",
+        if heavy { 64 } else { 1 }
+    );
+    for mut v in times {
+        for p in [50, 95, 99] {
+            print!(",{}", percentile(&mut v, p));
+        }
+    }
+    println!();
+    Ok(())
+}
+pub(super) fn run() -> Result<()> {
+    println!(
+        "hz,mib,workload,status,samples,allocator_growth_bytes,peak_post_gc_vm_bytes,dirty_payload_bytes_per_tick,tick_p50_ns,tick_p95_ns,tick_p99_ns,capture_p50_ns,capture_p95_ns,capture_p99_ns,restore_p50_ns,restore_p95_ns,restore_p99_ns"
+    );
+    for hz in [60, 120] {
+        for mib in [1, 2, 4, 8, 16] {
+            for heavy in [false, true] {
+                cell(mib, hz, heavy, 2 * hz, true)?;
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn restores_duel_and_payload() {
+    for heavy in [false, true] {
+        cell(2, 60, heavy, 3, false).unwrap();
+    }
+}
