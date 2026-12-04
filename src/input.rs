@@ -1,0 +1,253 @@
+//! Host-side digital sampling. The rollback fixture's `Sample` is not a wire format.
+
+/// Use one monotonic session origin. At an exact boundary, an event belongs
+/// to the new tick. Multiplication before division avoids a drifting period.
+fn tick_at(ns: u64, hz: u16) -> u64 {
+    (u128::from(ns) * u128::from(hz) / 1_000_000_000) as u64
+}
+
+/// Device and physical control IDs stay on the host. Labels are presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Button {
+    pub device: u16,
+    pub control: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Binding {
+    pub button: Button,
+    pub action: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum DigitalEvent {
+    Button(Button, bool),
+    /// Losing a device releases only that device's contributions. Sources
+    /// previously held must report neutral before they can press again.
+    DeviceLost(u16),
+    FocusLost,
+    FocusGained,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TimedDigitalEvent {
+    pub ns: u64,
+    pub event: DigitalEvent,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DigitalSample {
+    pub held: u64,
+    pub pressed: u64,
+    pub released: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DigitalError {
+    TickRate,
+    Bindings,
+    TimeOrder,
+}
+
+/// One seat. The host routes device events and sends neutral reports on
+/// reacquisition. Bindings and device identities remain local to the host.
+pub struct DigitalSampler {
+    bindings: Vec<Binding>,
+    held: u64,
+    wait_neutral: u64,
+    focused: bool,
+    tick: u64,
+    hz: u16,
+}
+
+impl DigitalSampler {
+    /// Development bound: at most 64 bindings and 64 named-action
+    /// indices per seat. A source may feed several actions, but not the same
+    /// action twice. These limits are local to this sampler, not a ROM ABI.
+    pub fn new(hz: u16, bindings: &[Binding]) -> Result<Self, DigitalError> {
+        if hz == 0 {
+            return Err(DigitalError::TickRate);
+        }
+        if bindings.len() > 64 || bindings.iter().any(|b| b.action >= 64) {
+            return Err(DigitalError::Bindings);
+        }
+        let mut bindings = bindings.to_vec();
+        bindings.sort_unstable_by_key(|b| (b.button, b.action));
+        if bindings
+            .windows(2)
+            .any(|w| (w[0].button, w[0].action) == (w[1].button, w[1].action))
+        {
+            return Err(DigitalError::Bindings);
+        }
+        Ok(Self {
+            bindings,
+            held: 0,
+            wait_neutral: 0,
+            focused: true,
+            tick: 0,
+            hz,
+        })
+    }
+
+    /// Consume the next tick from a complete, timestamp-ordered event prefix.
+    /// Equal timestamps keep source order. Supply the complete prefix before
+    /// sealing a tick, regardless of render cadence. Reject late input here;
+    /// rollback consumes the samples, not these live device events.
+    pub fn sample(
+        &mut self,
+        events: &mut &[TimedDigitalEvent],
+    ) -> Result<DigitalSample, DigitalError> {
+        let n = events
+            .iter()
+            .take_while(|e| tick_at(e.ns, self.hz) <= self.tick)
+            .count();
+        let (prefix, rest) = events.split_at(n);
+        if prefix
+            .first()
+            .is_some_and(|e| tick_at(e.ns, self.hz) < self.tick)
+            || prefix.windows(2).any(|w| w[0].ns > w[1].ns)
+        {
+            return Err(DigitalError::TimeOrder);
+        }
+        let mut sample = DigitalSample {
+            held: self.actions(),
+            ..DigitalSample::default()
+        };
+        for event in prefix {
+            match event.event {
+                DigitalEvent::FocusLost => {
+                    self.focused = false;
+                    self.wait_neutral |= self.held;
+                    self.held = 0;
+                }
+                DigitalEvent::FocusGained => self.focused = true,
+                _ => {}
+            }
+            // ponytail: scan at most 64 bindings; index by device only if this shows up in profiles.
+            for (i, binding) in self.bindings.iter().enumerate() {
+                let bit = 1 << i;
+                match event.event {
+                    DigitalEvent::Button(button, down) if button == binding.button => {
+                        if !down {
+                            self.held &= !bit;
+                            self.wait_neutral &= !bit;
+                        } else if !self.focused {
+                            self.wait_neutral |= bit;
+                        } else if self.wait_neutral & bit == 0 {
+                            self.held |= bit;
+                        }
+                    }
+                    DigitalEvent::DeviceLost(device) if device == binding.button.device => {
+                        self.wait_neutral |= self.held & bit;
+                        self.held &= !bit;
+                    }
+                    _ => {}
+                }
+            }
+
+            let next = self.actions();
+            sample.pressed |= next & !sample.held;
+            sample.released |= sample.held & !next;
+            sample.held = next;
+        }
+        self.tick += 1;
+        *events = rest;
+        Ok(sample)
+    }
+
+    fn actions(&self) -> u64 {
+        self.bindings.iter().enumerate().fold(0, |out, (i, b)| {
+            if self.held & (1 << i) != 0 {
+                out | (1 << b.action)
+            } else {
+                out
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digital_edges_are_tick_local_and_neutral_rearms_sources() {
+        use DigitalEvent::{Button as Key, DeviceLost, FocusGained, FocusLost};
+        let keyboard = Button {
+            device: 1,
+            control: 17,
+        };
+        let pad = Button {
+            device: 2,
+            control: 0,
+        };
+        let unfocused = Button {
+            device: 1,
+            control: 19,
+        };
+        let bindings = [
+            Binding {
+                button: keyboard,
+                action: 0,
+            },
+            Binding {
+                button: pad,
+                action: 0,
+            },
+            Binding {
+                button: unfocused,
+                action: 1,
+            },
+        ];
+        let events = [
+            (0, Key(keyboard, true)),
+            (1, Key(keyboard, true)), // repeat
+            (2, Key(keyboard, false)),
+            (8_333_333, Key(pad, true)),
+            (8_333_334, Key(keyboard, true)),
+            (8_333_334, DeviceLost(pad.device)), // keyboard still holds
+            (8_333_335, Key(pad, true)),         // require neutral after loss
+            (8_333_336, FocusLost),
+            (8_333_337, Key(unfocused, true)),
+            (16_666_667, FocusGained),
+            (16_666_667, Key(pad, true)),
+            (16_666_668, Key(pad, false)),
+            (16_666_669, Key(unfocused, true)),
+            (25_000_000, Key(pad, true)), // exact boundary at 120 Hz
+        ]
+        .map(|(ns, event)| TimedDigitalEvent { ns, event });
+        let expected = [(1, 1, 1), (0, 0, 1), (0, 0, 0), (1, 1, 0), (1, 0, 0)].map(
+            |(held, pressed, released)| DigitalSample {
+                held,
+                pressed,
+                released,
+            },
+        );
+        let mut sampler = DigitalSampler::new(120, &bindings).unwrap();
+        let mut all = events.as_slice();
+        for want in expected {
+            assert_eq!(sampler.sample(&mut all), Ok(want));
+        }
+        assert!(all.is_empty());
+        let mut sampler = DigitalSampler::new(120, &bindings).unwrap();
+        let mut unused = events.as_slice();
+        // Only deliver events observed by each completed tick in this cadence.
+        for (tick, want) in expected.into_iter().enumerate() {
+            let n = unused
+                .iter()
+                .take_while(|e| tick_at(e.ns, 120) == tick as u64)
+                .count();
+            let (mut batch, pending) = unused.split_at(n);
+            assert_eq!(sampler.sample(&mut batch), Ok(want));
+            assert!(batch.is_empty());
+            unused = pending;
+        }
+        let mut late = &events[..1];
+        assert_eq!(sampler.sample(&mut late), Err(DigitalError::TimeOrder));
+        assert_eq!(late.len(), 1);
+        assert!(matches!(
+            DigitalSampler::new(120, &[bindings[0]; 2]),
+            Err(DigitalError::Bindings)
+        ));
+    }
+}
