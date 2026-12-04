@@ -127,6 +127,28 @@ mod tests {
     }
 
     #[test]
+    fn headless_ray_box_distance_and_recovery() -> Result<()> {
+        type Args = ([f32; 3], [f32; 3], f32, [f32; 3], [f32; 3]);
+        HostVm::fixture(Profile::Game, false)?.run(|lua| {
+            let ray = lua.create_function(|_, (o, d, limit, lo, hi): Args| {
+                ray_box_distance(o, d, limit, lo, hi).map_err(Error::runtime)
+            })?;
+            lua.load(
+                "local ray = ...
+                 local lo, hi = {5,0,-1}, {6,13,1}
+                 local o, d = {0,0,0}, {455,1092,0}
+                 assert(ray(o, d, 12, lo, hi) == nil)
+                 assert(not pcall(ray, o, {0,0,0}, 13, lo, hi))
+                 assert(not pcall(ray, o, {1,0/0,0}, 13, lo, hi))
+                 assert(ray(o, d, 13, lo, hi) == 13)
+                 local inside = ray({5,1,0}, {1,0,0}, -0.0, lo, hi)
+                 assert(inside == 0 and 1 / inside > 0)",
+            )
+            .call(ray)
+        })
+    }
+
+    #[test]
     fn headless_sphere_box_contact_and_recovery() -> Result<()> {
         type Args = ([f32; 3], f32, [f32; 3], [f32; 3]);
         HostVm::fixture(Profile::Game, false)?.run(|lua| {
