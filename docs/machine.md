@@ -87,6 +87,8 @@ The early headless duel supplies the workload for this gate; it does not depend 
 
 [ADR 0016](adr/0016-text-layout.md) separates bitmap HUD text from scalable labels. Measure and draw from one layout; Editor text entry is not Game input.
 
+[ADR 0018](adr/0018-camera-views.md) binds each local view to its player slot and separates camera projection from the shape used for drawing and hit testing.
+
 ## Skeletal rendering baseline
 
 [ADR 0017](adr/0017-spatial-conventions.md) defines world units, axes and transform order for assets, cameras and collision. It adds no deterministic Game math.
