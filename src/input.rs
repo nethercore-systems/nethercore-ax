@@ -378,9 +378,9 @@ mod tests {
             let (mut batch, rest) = remaining.split_at(n);
             remaining = rest;
             let want = TickSample {
-                buttons: DigitalSample::default(),
                 motion,
                 wheel,
+                ..TickSample::default()
             };
             assert_eq!(full.sample_tick(&mut all), Ok(want));
             assert_eq!(batched.sample_tick(&mut batch), Ok(want));
