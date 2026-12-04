@@ -162,7 +162,8 @@ impl DigitalSampler {
                     && id == pad.device
                     && self.focused
                 {
-                    for (i, (stick, trigger)) in axes.sticks.into_iter().zip(axes.triggers).enumerate() {
+                    for (i, stick) in axes.sticks.into_iter().enumerate() {
+                        let trigger = axes.triggers[i];
                         pad.stick_ready[i] |= stick == [0; 2];
                         pad.trigger_ready[i] |= trigger == 0;
                         if pad.stick_ready[i] {
