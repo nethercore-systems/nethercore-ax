@@ -224,9 +224,68 @@ impl DigitalSampler {
     }
 }
 
+/// Two calibrated stick vectors (positive X right, Y up) and separate LT/RT travel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PadAxes {
+    pub sticks: [[i16; 2]; 2],
+    pub triggers: [u16; 2],
+}
+
+impl PadAxes {
+    /// Apply host-selected per-axis dead zones to calibrated integer readings.
+    /// Sticks use symmetric -32767..32767; triggers use 0..65535. Rescale
+    /// the remaining travel, rounding ties away from neutral. A dead zone
+    /// covering the full travel is invalid.
+    pub fn quantize(
+        sticks: [[i16; 2]; 2],
+        triggers: [u16; 2],
+        stick_dead: u16,
+        trigger_dead: u16,
+    ) -> Option<Self> {
+        let stick_max = i16::MAX as u16;
+        if stick_dead >= stick_max || trigger_dead == u16::MAX {
+            return None;
+        }
+        let scale = |value: u16, dead: u16, max: u16| {
+            let travel = u32::from(max - dead);
+            let offset = u32::from(value.min(max).saturating_sub(dead));
+            ((offset * u32::from(max) + travel / 2) / travel) as u16
+        };
+        Some(Self {
+            sticks: sticks.map(|stick| {
+                stick.map(|axis| {
+                    scale(axis.unsigned_abs(), stick_dead, stick_max) as i16 * axis.signum()
+                })
+            }),
+            triggers: triggers.map(|axis| scale(axis, trigger_dead, u16::MAX)),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pad_axes_keep_independent_travel_and_round_from_neutral() {
+        let sticks = [[i16::MIN, 1], [16_384, -16_384]];
+        let triggers = [32_768, u16::MAX];
+        assert_eq!(
+            PadAxes::quantize(sticks, triggers, 1, 1),
+            Some(PadAxes {
+                sticks: [[-i16::MAX, 0], [16_384, -16_384]],
+                triggers,
+            }),
+        );
+        assert_eq!(
+            PadAxes::quantize(sticks, [32_768, 1], 1, 1)
+                .unwrap()
+                .triggers,
+            [32_768, 0],
+        );
+        assert!(PadAxes::quantize(sticks, triggers, i16::MAX as u16, 0).is_none());
+        assert!(PadAxes::quantize(sticks, triggers, 0, u16::MAX).is_none());
+    }
 
     #[test]
     fn relative_input_drains_once_and_discards_stale_deltas() {
