@@ -51,7 +51,11 @@ impl TickSample {
     /// horizontal/vertical wheel. All fields are little endian, without padding.
     pub fn to_le_bytes(self) -> [u8; 44] {
         let mut out = [0; 44];
-        let masks = [self.buttons.held, self.buttons.pressed, self.buttons.released];
+        let masks = [
+            self.buttons.held,
+            self.buttons.pressed,
+            self.buttons.released,
+        ];
         for (dest, mask) in out[..24].chunks_exact_mut(8).zip(masks) {
             dest.copy_from_slice(&mask.to_le_bytes());
         }
