@@ -168,6 +168,51 @@ impl DigitalSampler {
         Ok(sample)
     }
 
+    /// Consume the same tick as `sample`, including relative motion and wheel.
+    /// Sum integer deltas before clamping each axis to i16; nothing carries
+    /// into the next tick. The host routes only events from assigned devices.
+    pub fn sample_tick(
+        &mut self,
+        events: &mut &[TimedDigitalEvent],
+    ) -> Result<TickSample, DigitalError> {
+        let batch = *events;
+        let mut focused = self.focused;
+        let buttons = self.sample(events)?;
+        let mut by_device = std::collections::BTreeMap::<u16, [i128; 4]>::new();
+        for e in &batch[..batch.len() - events.len()] {
+            match e.event {
+                DigitalEvent::FocusLost => {
+                    focused = false;
+                    by_device.clear();
+                }
+                DigitalEvent::FocusGained => focused = true,
+                DigitalEvent::DeviceLost(device) => {
+                    by_device.remove(&device);
+                }
+                DigitalEvent::Relative {
+                    device,
+                    motion,
+                    wheel,
+                } if focused => {
+                    let axes = by_device.entry(device).or_default();
+                    for (axis, delta) in axes.iter_mut().zip(motion.into_iter().chain(wheel)) {
+                        *axis += i128::from(delta);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let [x, y, horizontal, vertical] = std::array::from_fn(|i| {
+            let n: i128 = by_device.values().map(|axes| axes[i]).sum();
+            n.clamp(i128::from(i16::MIN), i128::from(i16::MAX)) as i16
+        });
+        Ok(TickSample {
+            buttons,
+            motion: [x, y],
+            wheel: [horizontal, vertical],
+        })
+    }
+
     fn actions(&self) -> u64 {
         self.bindings.iter().enumerate().fold(0, |out, (i, b)| {
             if self.held & (1 << i) != 0 {
