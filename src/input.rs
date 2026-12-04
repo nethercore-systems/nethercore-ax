@@ -45,6 +45,32 @@ pub struct TickSample {
     pub wheel: [i16; 2],
 }
 
+impl TickSample {
+    /// Development replay encoding, not a frozen cartridge or network ABI.
+    /// Held/pressed/released masks, both X/Y sticks, LT/RT, mouse X/Y, then
+    /// horizontal/vertical wheel. All fields are little endian, without padding.
+    pub fn to_le_bytes(self) -> [u8; 44] {
+        let mut out = [0; 44];
+        let masks = [self.buttons.held, self.buttons.pressed, self.buttons.released];
+        for (dest, mask) in out[..24].chunks_exact_mut(8).zip(masks) {
+            dest.copy_from_slice(&mask.to_le_bytes());
+        }
+        let axes = self
+            .pad
+            .sticks
+            .into_iter()
+            .flatten()
+            .map(i16::to_le_bytes)
+            .chain(self.pad.triggers.map(u16::to_le_bytes))
+            .chain(self.motion.map(i16::to_le_bytes))
+            .chain(self.wheel.map(i16::to_le_bytes));
+        for (dest, axis) in out[24..].chunks_exact_mut(2).zip(axes) {
+            dest.copy_from_slice(&axis);
+        }
+        out
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TimedDigitalEvent {
     pub ns: u64,
