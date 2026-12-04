@@ -582,6 +582,49 @@ mod tests {
     }
 
     #[test]
+    fn idle_buttons_require_neutral_after_focus_loss_and_unplug() {
+        use DigitalEvent::{Button as Key, DeviceLost, FocusGained, FocusLost};
+        let key = Button {
+            device: 1,
+            control: 0,
+        };
+        let binding = Binding {
+            button: key,
+            action: 0,
+        };
+        let events = [
+            (0, FocusLost),
+            (0, Key(key, false)), // does not arm while unfocused
+            (0, FocusGained),
+            (0, Key(key, true)), // held at reacquisition
+            (1, Key(key, false)),
+            (1, Key(key, true)),
+            (2, Key(key, false)),
+            (2, DeviceLost(key.device)),
+            (2, Key(key, true)), // held on reconnect despite being idle at loss
+            (3, Key(key, false)),
+            (3, Key(key, true)),
+        ]
+        .map(|(tick, event)| TimedDigitalEvent {
+            ns: tick * 10_000_000,
+            event,
+        });
+        let mut sampler = DigitalSampler::new(100, &[binding]).unwrap();
+        let mut pending = events.as_slice();
+        for (held, pressed, released) in [(0, 0, 0), (1, 1, 0), (0, 0, 1), (1, 1, 0)] {
+            assert_eq!(
+                sampler.sample(&mut pending),
+                Ok(DigitalSample {
+                    held,
+                    pressed,
+                    released,
+                }),
+            );
+        }
+        assert!(pending.is_empty());
+    }
+
+    #[test]
     fn digital_edges_are_tick_local_and_neutral_rearms_sources() {
         use DigitalEvent::{Button as Key, DeviceLost, FocusGained, FocusLost};
         let keyboard = Button {
