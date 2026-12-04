@@ -89,6 +89,8 @@ The early headless duel supplies the workload for this gate; it does not depend 
 
 ## Skeletal rendering baseline
 
+[ADR 0017](adr/0017-spatial-conventions.md) defines world units, axes and transform order for assets, cameras and collision. It adds no deterministic Game math.
+
 Use conventional GPU skeletal skinning with **up to four bone influences per vertex**. This is a per-vertex representation limit, not a four-bone limit on a skeleton. The built-in clip path remains presentation-side. The [animation API decision](https://github.com/nethercore-systems/nethercore-ax/issues/86) covers blending, attachments, metadata and pose queries; BAT, VAT and advanced IK are deferred, not prerequisites.
 
 ## Measurement plan

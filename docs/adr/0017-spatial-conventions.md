@@ -1,0 +1,11 @@
+# ADR 0017: Use glTF spatial conventions without expanding Game math
+
+**Accepted:** [proposal](https://github.com/nethercore-systems/nethercore-ax/issues/87#issuecomment-7395035555), [owner approval](https://github.com/nethercore-systems/nethercore-ax/issues/87#issuecomment-7396483314). This defines how to interpret values, not a host type, storage order or new cartridge API.
+
+Use a right-handed world in metres, +Y up. An asset faces +Z; a camera looks down its local −Z. Angles are radians. A spatial point and a direction each have three components; only the point receives translation. With column vectors, `world = parent × local` and `local = T × R × S`: scale first. Use the inverse for world-to-local conversion; reject a singular inverse. Normalize rotations in `(x, y, z, w)` order. In `parent * local`, local acts first; negating all four components leaves the rotation unchanged.
+
+Import and presentation require finite components and use binary32 at the renderer boundary. Reject a zero-length rotation or direction when a unit value is required. No camera, skin or GPU result feeds an authoritative tick. [Collision](0007-deterministic-collision.md) keeps its stricter qualification and zero-displacement sweep rules.
+
+Keep qualified scalar/integer operations and game-owned tables for simulation. Tables can allocate; native Luau triples would fix precision. A host math package duplicates operations without a demonstrated need, and a left-handed world would require an extra conversion across consumers. Do not require fixed point or add vector, trig or quaternion gameplay helpers.
+
+The [proposal’s probes](https://github.com/nethercore-systems/nethercore-ax/issues/87#issuecomment-7395035555) distinguish a transformed point `(22,1,7)` from a direction `(15,3,−4)`, reversed operation order, and equivalent quaternion signs. In a Windows test VM, 4,096 table triples added 474,536 VM bytes versus 65,536 for native vectors, but the latter triggered more interrupt callbacks. This is neither a timing result nor a replay guarantee. Actual import/camera/skin/collision integration, Linux parity and native-vector checkpoint tests were not run. Revisit a specific authoritative helper only for a demonstrated workload with matching public bytes and errors, changed-input controls and continued evolution after restore on Windows and Linux.
