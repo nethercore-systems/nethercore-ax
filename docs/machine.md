@@ -93,6 +93,8 @@ The [replay check](../CONTRIBUTING.md#replay-the-headless-pickup-duel) compares 
 
 ## Early qualification: M2.5
 
+[ADR 0026](adr/0026-reference-checkpoint-reuse.md) adopts one recycled checkpoint buffer in the reference benchmark only. It does not qualify the working hardware profile or unblock #40’s dependents.
+
 After the [VM snapshot matrix](https://github.com/nethercore-systems/nethercore-ax/issues/8) and [full correction bursts](https://github.com/nethercore-systems/nethercore-ax/issues/12), [#40](https://github.com/nethercore-systems/nethercore-ax/issues/40) gates downstream work. Select a reversible working profile: simulation Hz, RAM and history, rollback depth, deterministic work limits, timing budgets and named reference hardware. Record evidence, headroom and gaps in a proposed ADR. The owner accepts the profile or requests another experiment; an inconclusive result does not unblock implementation. A working profile is not the M8 compatibility freeze.
 
 The early headless duel supplies the workload for this gate; it does not depend on the later playable arena. Repeat qualification with both cartridges on the proposed hardware floor at M8. Asset/GPU budgets remain estimates until decode and rendering measurements exist.
