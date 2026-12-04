@@ -371,7 +371,9 @@ mod tests {
             (0, DigitalEvent::Button(key, true)),
             (0, DigitalEvent::Button(key, false)),
             (0, motion),
-            (10_000_000, FocusLost),
+            (10_000_000, DigitalEvent::DeviceLost(2)),
+            (10_000_000, Pad(2, pad)), // reconnect before either trigger returns to neutral
+            (20_000_000, FocusLost),
         ]
         .map(|(ns, event)| TimedDigitalEvent { ns, event });
         let sampler = || DigitalSampler::new(100, &[binding]).unwrap().with_pad(2);
