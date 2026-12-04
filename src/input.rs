@@ -257,6 +257,7 @@ impl DigitalSampler {
         });
         Ok(TickSample {
             buttons,
+            pad: self.pad.as_ref().map_or_else(PadAxes::default, |p| p.axes),
             motion: [x, y],
             wheel: [horizontal, vertical],
         })
