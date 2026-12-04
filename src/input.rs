@@ -429,6 +429,44 @@ mod tests {
     }
 
     #[test]
+    fn trigger_bindings_have_independent_hysteresis() {
+        let bindings = [Button::PAD_LT, Button::PAD_RT].map(|control| Binding {
+            button: Button { device: 7, control },
+            action: u8::from(control == Button::PAD_RT),
+        });
+        let mut sampler = DigitalSampler::new(100, &bindings).unwrap().with_pad(7);
+        let cases = [
+            ([0, 0], (0, 0, 0)),
+            ([32_768, 32_767], (1, 1, 0)),
+            ([24_576, 32_768], (3, 2, 0)),
+            ([24_575, 24_576], (2, 0, 1)),
+            ([0, 24_575], (0, 0, 2)),
+        ];
+        for (tick, (triggers, (held, pressed, released))) in cases.into_iter().enumerate() {
+            let report = [TimedDigitalEvent {
+                ns: tick as u64 * 10_000_000,
+                event: DigitalEvent::Pad(
+                    7,
+                    PadAxes {
+                        triggers,
+                        ..PadAxes::default()
+                    },
+                ),
+            }];
+            let sample = sampler.sample_tick(&mut report.as_slice()).unwrap();
+            assert_eq!(sample.pad.triggers, triggers);
+            assert_eq!(
+                sample.buttons,
+                DigitalSample {
+                    held,
+                    pressed,
+                    released,
+                },
+            );
+        }
+    }
+
+    #[test]
     fn pad_axes_keep_independent_travel_and_round_from_neutral() {
         let sticks = [[i16::MIN, 1], [16_384, -16_384]];
         let triggers = [32_768, u16::MAX];
