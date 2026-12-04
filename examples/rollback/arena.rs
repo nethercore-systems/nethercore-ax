@@ -1,6 +1,7 @@
 //! Fixed-address allocator; block sizes and free flags live in the copied heap.
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc},
+    cell::Cell,
     ffi::c_void,
     mem::MaybeUninit,
     ptr,
@@ -20,10 +21,12 @@ const _: () = assert!(size_of::<Block>() <= HEADER);
 pub(super) struct Arena {
     base: *mut u8,
     layout: Layout,
+    pub(super) requested: Cell<u64>,
 }
 impl Arena {
-    pub(super) fn new() -> Self {
-        let layout = Layout::from_size_align(CAPACITY, ALIGN).unwrap();
+    pub(super) fn new(capacity: usize) -> Self {
+        assert!(capacity >= 2 * HEADER && capacity.is_multiple_of(ALIGN));
+        let layout = Layout::from_size_align(capacity, ALIGN).unwrap();
         let base = unsafe { alloc_zeroed(layout) };
         if base.is_null() {
             std::alloc::handle_alloc_error(layout);
@@ -32,12 +35,16 @@ impl Arena {
             ptr::write(
                 base.cast::<Block>(),
                 Block {
-                    size: CAPACITY,
+                    size: capacity,
                     free: 1,
                 },
             );
         }
-        Self { base, layout }
+        Self {
+            base,
+            layout,
+            requested: Cell::new(0),
+        }
     }
     unsafe fn header(&self, offset: usize) -> Block {
         unsafe { ptr::read(self.base.add(offset).cast()) }
@@ -55,9 +62,9 @@ impl Arena {
             return ptr::null_mut();
         };
         let mut offset = 0;
-        while offset < CAPACITY {
+        while offset < self.layout.size() {
             let block = unsafe { self.header(offset) };
-            if block.size < HEADER || block.size > CAPACITY - offset {
+            if block.size < HEADER || block.size > self.layout.size() - offset {
                 return ptr::null_mut();
             }
             if block.free != 0 && block.size >= total {
@@ -101,13 +108,13 @@ impl Arena {
             self.put(offset, b);
         }
         let mut offset = 0;
-        while offset < CAPACITY {
+        while offset < self.layout.size() {
             let mut block = unsafe { self.header(offset) };
-            if block.size < HEADER || block.size > CAPACITY - offset {
+            if block.size < HEADER || block.size > self.layout.size() - offset {
                 return;
             }
             let next = offset + block.size;
-            if next < CAPACITY && block.free != 0 {
+            if next < self.layout.size() && block.free != 0 {
                 let other = unsafe { self.header(next) };
                 if other.free != 0 {
                     block.size += other.size;
@@ -122,12 +129,15 @@ impl Arena {
     }
     // Embedded pointers remain valid only in the originating VM, never across peers.
     pub(super) fn snapshot(&self) -> Box<[MaybeUninit<u8>]> {
-        unsafe { std::slice::from_raw_parts(self.base.cast::<MaybeUninit<u8>>(), CAPACITY).into() }
+        unsafe {
+            std::slice::from_raw_parts(self.base.cast::<MaybeUninit<u8>>(), self.layout.size())
+                .into()
+        }
     }
     pub(super) fn restore(&self, bytes: &[MaybeUninit<u8>]) {
-        assert_eq!(bytes.len(), CAPACITY);
+        assert_eq!(bytes.len(), self.layout.size());
         unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.cast(), CAPACITY);
+            ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.cast(), self.layout.size());
         }
     }
 }
@@ -149,6 +159,9 @@ pub(super) unsafe extern "C" fn allocator(
         unsafe { arena.release(p) };
         return ptr::null_mut();
     }
+    arena
+        .requested
+        .set(arena.requested.get() + new.saturating_sub(if p.is_null() { 0 } else { old }) as u64);
     if p.is_null() {
         return unsafe { arena.allocate(new) };
     }
