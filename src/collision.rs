@@ -88,11 +88,67 @@ pub fn ray_box_distance(
     Ok(Some(distance.min(limit)))
 }
 
+/// Stable ID, lower corner, upper corner.
+pub type RayBox = (u32, [f32; 3], [f32; 3]);
+
+/// Return (metres, ID), breaking exact ties by ascending ID.
+/// At most 64 boxes are admitted in this reference, not a runtime limit.
+/// Excluded boxes are validated but cannot win.
+pub fn nearest_ray_box(
+    origin: [f32; 3],
+    direction: [f32; 3],
+    limit: f32,
+    boxes: &[RayBox],
+    exclude: Option<u32>,
+) -> Result<Option<(f64, u32)>, &'static str> {
+    if !valid_ray(origin, direction, limit) {
+        return Err("invalid ray");
+    }
+    if boxes.len() > 64 {
+        return Err("too many ray targets");
+    }
+    // ponytail: quadratic ID check for the fixture; index larger sets on admission.
+    for (i, target) in boxes.iter().enumerate() {
+        if boxes[..i].iter().any(|b| b.0 == target.0) {
+            return Err("duplicate ray target ID");
+        }
+    }
+    let mut best = None;
+    for &(id, lo, hi) in boxes {
+        let Some(d) = ray_box_distance(origin, direction, limit, lo, hi)? else {
+            continue;
+        };
+        if exclude != Some(id) && best.is_none_or(|prev| (d, id) < prev) {
+            best = Some((d, id));
+        }
+    }
+    Ok(best)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host::{HostVm, Profile};
     use mlua::{Error, Result};
+
+    #[test]
+    fn nearest_ray_exclusion_and_ties_ignore_order() {
+        let b = |id, x: f32| (id, [x, -1.0, -1.0], [x + 1.0, 1.0, 1.0]);
+        let mut boxes = [b(7, 2.0), b(3, 2.0), b(9, 1.0)];
+        let (o, d) = ([0.0; 3], [1.0, 0.0, 0.0]);
+        let cast = |boxes: &[RayBox], skip| nearest_ray_box(o, d, 4.0, boxes, skip);
+        for _ in 0..2 {
+            assert_eq!(cast(&boxes, None), Ok(Some((1.0, 9))));
+            assert_eq!(cast(&boxes, Some(9)), Ok(Some((2.0, 3))));
+            boxes.reverse();
+        }
+        assert_eq!(cast(&[boxes[0]; 65], None), Err("too many ray targets"));
+        assert_eq!(
+            cast(&[boxes[0]; 2], Some(7)),
+            Err("duplicate ray target ID")
+        );
+        assert_eq!(nearest_ray_box(o, o, 4.0, &[], None), Err("invalid ray"));
+    }
 
     #[test]
     fn scaled_ray_hits_at_inclusive_distance_cap() {
