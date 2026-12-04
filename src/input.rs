@@ -726,6 +726,50 @@ mod tests {
     }
 
     #[test]
+    fn named_button_defaults_preserve_slots_and_reject_invalid_schema() {
+        let defaults = [1, 2].map(|device| Button { device, control: 0 });
+        let fire = ButtonAction {
+            name: "fire",
+            defaults: &defaults,
+        };
+        let actions = [
+            ButtonAction {
+                name: "jump",
+                defaults: &[],
+            },
+            fire,
+        ];
+        for button in defaults {
+            let mut sampler = DigitalSampler::from_button_actions(120, &actions).unwrap();
+            let event = [TimedDigitalEvent {
+                ns: 0,
+                event: DigitalEvent::Button(button, true),
+            }];
+            assert_eq!(sampler.sample(&mut event.as_slice()).unwrap().pressed, 2);
+        }
+        for bad in [
+            ButtonAction { name: " ", ..fire },
+            ButtonAction {
+                defaults: &[defaults[0]; 2],
+                ..fire
+            },
+            ButtonAction {
+                defaults: &[defaults[0]; 65],
+                ..fire
+            },
+        ] {
+            assert!(matches!(
+                DigitalSampler::from_button_actions(120, &[bad]),
+                Err(DigitalError::Bindings)
+            ));
+        }
+        assert!(matches!(
+            DigitalSampler::from_button_actions(120, &[fire, fire]),
+            Err(DigitalError::Bindings)
+        ));
+    }
+
+    #[test]
     fn digital_edges_are_tick_local_and_neutral_rearms_sources() {
         use DigitalEvent::{Button as Key, DeviceLost, FocusGained, FocusLost};
         let keyboard = Button {
