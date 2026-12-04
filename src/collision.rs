@@ -73,7 +73,13 @@ pub fn ray_box_distance(
         }
     }
     let distance = enter * length + 0.0;
-    Ok((distance <= f64::from(max_distance)).then_some(distance))
+    let limit = f64::from(max_distance) + 0.0;
+    // Allow f64 roundoff in the distance conversion at the inclusive cap.
+    // This is a relative bound, not a world-space margin; a zero cap stays exact.
+    if distance - limit > limit * (4.0 * f64::EPSILON) {
+        return Ok(None);
+    }
+    Ok(Some(distance.min(limit)))
 }
 
 #[cfg(test)]
@@ -81,6 +87,24 @@ mod tests {
     use super::*;
     use crate::host::{HostVm, Profile};
     use mlua::{Error, Result};
+
+    #[test]
+    fn scaled_ray_hits_at_inclusive_distance_cap() {
+        let lower = [5.0, 0.0, -1.0];
+        let upper = [6.0, 13.0, 1.0];
+        let cap = 13.0_f32;
+        let short = f32::from_bits(cap.to_bits() - 1);
+        for direction in [[5.0, 12.0, 0.0], [455.0, 1092.0, 0.0]] {
+            assert_eq!(
+                ray_box_distance([0.0; 3], direction, cap, lower, upper),
+                Ok(Some(f64::from(cap)))
+            );
+            assert_eq!(
+                ray_box_distance([0.0; 3], direction, short, lower, upper),
+                Ok(None)
+            );
+        }
+    }
 
     #[test]
     fn oblique_ray_touches_box_corner() {
