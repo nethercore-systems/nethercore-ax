@@ -1,33 +1,14 @@
 use ax_bench::{InputSession, Sample};
-use ggrs::{Frame, GgrsRequest, InputStatus, Message, NonBlockingSocket, PlayerType, SessionState};
+use ggrs::{Frame, GgrsRequest, InputStatus, PlayerType, SessionState};
 use std::{
     cell::RefCell,
     rc::Rc,
     time::{Duration, Instant},
 };
 
-#[derive(Default)]
-struct Link {
-    inbox: [Vec<(u8, Message)>; 2],
-    hold_a: bool,
-}
-#[derive(Clone)]
-struct Port(u8, Rc<RefCell<Link>>);
-impl NonBlockingSocket<u8> for Port {
-    fn send_to(&mut self, msg: &Message, to: &u8) {
-        let mut link = self.1.borrow_mut();
-        let q = &mut link.inbox[usize::from(*to)];
-        assert!(q.len() < 256, "fixture message bound");
-        q.push((self.0, msg.clone()));
-    }
-    fn receive_all_messages(&mut self) -> Vec<(u8, Message)> {
-        let mut link = self.1.borrow_mut();
-        if self.0 == 0 && link.hold_a {
-            return vec![];
-        }
-        std::mem::take(&mut link.inbox[usize::from(self.0)])
-    }
-}
+#[path = "support/link.rs"]
+mod link;
+use link::{Link, Port};
 
 #[derive(Default)]
 struct Game {
