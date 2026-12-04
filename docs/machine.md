@@ -93,9 +93,9 @@ The [replay check](../CONTRIBUTING.md#replay-the-headless-pickup-duel) compares 
 
 ## Early qualification: M2.5
 
-[ADR 0026](adr/0026-reference-checkpoint-reuse.md) adopts one recycled checkpoint buffer in the reference benchmark only. It does not qualify the working hardware profile or unblock #40’s dependents.
+[ADR 0026](adr/0026-reference-checkpoint-reuse.md) adopts one recycled checkpoint buffer in the reference benchmark. [ADR 0027](adr/0027-defer-hardware-qualification.md) lets implementation proceed at 120 Hz with 4 MiB of mutable simulation RAM and a separate 16 MiB compressed ROM cap. Neither decision establishes a supported machine.
 
-After the [VM snapshot matrix](https://github.com/nethercore-systems/nethercore-ax/issues/8) and [full correction bursts](https://github.com/nethercore-systems/nethercore-ax/issues/12), [#40](https://github.com/nethercore-systems/nethercore-ax/issues/40) gates downstream work. Select a reversible working profile: simulation Hz, RAM and history, rollback depth, deterministic work limits, timing budgets and named reference hardware. Record evidence, headroom and gaps in a proposed ADR. The owner accepts the profile or requests another experiment; an inconclusive result does not unblock implementation. A working profile is not the M8 compatibility freeze.
+Use the [VM snapshot matrix](https://github.com/nethercore-systems/nethercore-ax/issues/8) and [full correction bursts](https://github.com/nethercore-systems/nethercore-ax/issues/12) for development measurements. When representative Windows/Linux machines or reproducible community runs are available, [#40](https://github.com/nethercore-systems/nethercore-ax/issues/40) measures headroom and the working profile for owner review. It blocks supported-hardware claims and the final compatibility decision, not independent implementation.
 
 The early headless duel supplies the workload for this gate; it does not depend on the later playable arena. Repeat qualification with both cartridges on the proposed hardware floor at M8. Asset/GPU budgets remain estimates until decode and rendering measurements exist.
 
