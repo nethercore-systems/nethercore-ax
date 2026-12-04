@@ -51,6 +51,8 @@ These constraints come from the product brief. [ADR 0001](adr/0001-rollback-boun
 
 Cartridges implement exactly `init()`, `update()` and `draw()`. The host schedules them and handles rollback; games own their menus, entities and rules. [ADR 0006](adr/0006-gameplay-lifecycle-and-multiplayer.md) defines the versioned manifest, immutable session context and optional match result. Results leave the host only after the originating tick is confirmed. Open-ended games and offline sessions need no platform service.
 
+[ADR 0023](adr/0023-player-save-slots.md) maps cart-scoped saves to session slots before initialization; only the local owner writes confirmed changes.
+
 ### Deterministic Luau: trusted pickup-duel profile
 
 This is the source subset exercised by the headless fixture, not a frozen AX language or an untrusted-cartridge loader. A cart may keep ordinary local tables and closures. Use `local match = fixture_session` at module load or in any callback.
