@@ -141,6 +141,25 @@ fn visit_ray_box_hits(
     Ok(())
 }
 
+/// Return (metres, ID) in ascending distance/ID order, then apply the cap.
+/// Uses the same 64-target bound, validation and exclusion as nearest.
+pub fn ray_box_hits(
+    origin: [f32; 3],
+    direction: [f32; 3],
+    limit: f32,
+    boxes: &[RayBox],
+    exclude: Option<u32>,
+    max_hits: usize,
+) -> Result<Vec<(f64, u32)>, &'static str> {
+    let mut hits = Vec::new();
+    visit_ray_box_hits(origin, direction, limit, boxes, exclude, |hit| {
+        hits.push(hit);
+    })?;
+    hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    hits.truncate(max_hits);
+    Ok(hits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,12 +167,17 @@ mod tests {
     use mlua::{Error, Result};
 
     #[test]
-    fn nearest_ray_exclusion_and_ties_ignore_order() {
+    fn ray_hit_order_and_caps_ignore_target_order() {
         let b = |id, x: f32| (id, [x, -1.0, -1.0], [x + 1.0, 1.0, 1.0]);
         let mut boxes = [b(7, 2.0), b(3, 2.0), b(9, 1.0)];
         let (o, d) = ([0.0; 3], [1.0, 0.0, 0.0]);
         let cast = |boxes: &[RayBox], skip| nearest_ray_box(o, d, 4.0, boxes, skip);
         for _ in 0..2 {
+            let hits = |skip, cap| ray_box_hits(o, d, 4.0, &boxes, skip, cap).unwrap();
+            assert_eq!(hits(None, 3), [(1.0, 9), (2.0, 3), (2.0, 7)]);
+            assert_eq!(hits(None, 2), [(1.0, 9), (2.0, 3)]);
+            assert!(hits(None, 0).is_empty());
+            assert_eq!(hits(Some(9), 1), [(2.0, 3)]);
             assert_eq!(cast(&boxes, None), Ok(Some((1.0, 9))));
             assert_eq!(cast(&boxes, Some(9)), Ok(Some((2.0, 3))));
             boxes.reverse();
