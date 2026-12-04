@@ -227,8 +227,26 @@ impl DigitalSampler {
             // ponytail: scan at most 64 bindings; index by device only if this shows up in profiles.
             for (i, binding) in self.bindings.iter().enumerate() {
                 let bit = 1 << i;
+                let trigger = self
+                    .pad
+                    .as_ref()
+                    .filter(|pad| pad.device == binding.button.device)
+                    .and_then(|pad| match binding.button.control {
+                        Button::PAD_LT => Some(pad.axes.triggers[0]),
+                        Button::PAD_RT => Some(pad.axes.triggers[1]),
+                        _ => None,
+                    });
                 match (self.focused, event.event) {
-                    (true, DigitalEvent::Button(button, down)) if button == binding.button => {
+                    (true, DigitalEvent::Pad(device, _)) if device == binding.button.device => {
+                        match trigger {
+                            Some(value) if value <= 24_575 => self.held &= !bit,
+                            Some(value) if value >= 32_768 => self.held |= bit,
+                            _ => {}
+                        }
+                    }
+                    (true, DigitalEvent::Button(button, down))
+                        if button == binding.button && trigger.is_none() =>
+                    {
                         if !down {
                             self.held &= !bit;
                             self.wait_neutral &= !bit;
