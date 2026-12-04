@@ -1,6 +1,9 @@
 //! Same-instance reference checkpoint of a single, built-in, bounded Luau fixture.
 mod arena;
+mod bursts;
 mod correction;
+#[path = "../../tests/support/link.rs"]
+mod link;
 mod matrix;
 use arena::{Arena, CAPACITY, allocator};
 use mlua::{chunk::Compiler, ffi};
@@ -173,6 +176,9 @@ fn replay() -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("bursts") {
+        return bursts::run();
+    }
     if std::env::args().nth(1).as_deref() == Some("correction") {
         return correction::demo();
     }

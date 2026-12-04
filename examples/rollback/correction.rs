@@ -123,9 +123,6 @@ pub(super) fn demo() -> Result<()> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/support/link.rs"]
-mod link;
-#[cfg(test)]
 mod tests {
     use super::*;
     use ggrs::{
