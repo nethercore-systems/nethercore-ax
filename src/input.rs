@@ -229,6 +229,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relative_input_drains_once_and_discards_stale_deltas() {
+        use DigitalEvent::{DeviceLost, FocusGained, FocusLost, Relative};
+        let relative = |device, motion, wheel| Relative {
+            device,
+            motion,
+            wheel,
+        };
+        let events = [
+            (0, relative(1, [40_000, -40_000], [1, 2])),
+            (1, relative(2, [-20_000, 20_000], [3, -4])),
+            (10, relative(1, [20, 30], [5, 6])),
+            (10, relative(2, [-2, 3], [4, -5])),
+            (11, DeviceLost(1)),
+            (20, relative(2, [60, -30], [3, 2])),
+            (21, FocusLost),
+            (22, relative(2, [11, 12], [1, 1])),
+            (30, relative(2, [11, 12], [1, 1])),
+            (30, FocusGained),
+            (30, relative(2, [i32::MAX, i32::MIN], [0, 1])),
+        ]
+        .map(|(ms, event)| TimedDigitalEvent {
+            ns: ms * 1_000_000,
+            event,
+        });
+        let expected = [
+            ([20_000, -20_000], [4, -2]),
+            ([-2, 3], [4, -5]),
+            ([0, 0], [0, 0]),
+            ([i16::MAX, i16::MIN], [0, 1]),
+            ([0, 0], [0, 0]),
+        ];
+        let mut full = DigitalSampler::new(100, &[]).unwrap();
+        let mut batched = DigitalSampler::new(100, &[]).unwrap();
+        let mut all = events.as_slice();
+        let mut remaining = all;
+        for (tick, (motion, wheel)) in expected.into_iter().enumerate() {
+            let n = remaining.partition_point(|e| e.ns < (tick as u64 + 1) * 10_000_000);
+            let (mut batch, rest) = remaining.split_at(n);
+            remaining = rest;
+            let want = TickSample {
+                buttons: DigitalSample::default(),
+                motion,
+                wheel,
+            };
+            assert_eq!(full.sample_tick(&mut all), Ok(want));
+            assert_eq!(batched.sample_tick(&mut batch), Ok(want));
+            assert!(batch.is_empty());
+        }
+        assert!(all.is_empty() && remaining.is_empty());
+    }
+
+    #[test]
     fn unplug_and_reconnect_affect_only_the_assigned_seat() {
         use DigitalEvent::{Button as Key, DeviceLost};
 
