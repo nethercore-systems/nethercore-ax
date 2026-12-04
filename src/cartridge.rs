@@ -107,6 +107,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mode_validation_distinguishes_ffa_and_team_layouts() {
+        let ffa = Layout {
+            players: 3,
+            team_sizes: &[],
+        };
+        let teams = Layout {
+            players: 3,
+            team_sizes: &[1, 2],
+        };
+        let mode = Mode {
+            id: "arena-3",
+            layouts: &[ffa, teams],
+        };
+        assert_eq!(validate_modes(&[mode]), Ok(()));
+        assert_eq!(
+            validate_modes(&[mode, mode]),
+            Err(ManifestError::DuplicateMode)
+        );
+        for (layouts, error) in [
+            (
+                &[teams, Layout { team_sizes: &[2, 1], ..teams }][..],
+                ManifestError::DuplicateLayout,
+            ),
+            (&[Layout { players: 4, ..teams }][..], ManifestError::Layout),
+            (&[Layout { players: 17, ..ffa }][..], ManifestError::Layout),
+        ] {
+            assert_eq!(validate_modes(&[Mode { layouts, ..mode }]), Err(error));
+        }
+        assert_eq!(
+            validate_modes(&[Mode { id: "Arena", ..mode }]),
+            Err(ManifestError::ModeId)
+        );
+        assert_eq!(validate_modes(&[mode; 257]), Err(ManifestError::ModeCount));
+    }
+
+    #[test]
     fn packaged_size_has_an_inclusive_ceiling() {
         let bytes = vec![0; 16_777_217];
         assert_eq!(check_packaged_size(&bytes[..16_777_215]), Ok(()));
