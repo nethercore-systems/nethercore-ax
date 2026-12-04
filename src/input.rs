@@ -122,7 +122,40 @@ struct SeatPad {
     trigger_ready: [bool; 2],
 }
 
+/// A cart's named button action with defaults resolved to this seat's sources.
+#[derive(Clone, Copy, Debug)]
+pub struct ButtonAction<'a> {
+    pub name: &'a str,
+    pub defaults: &'a [Button],
+}
+
 impl DigitalSampler {
+    /// Declaration order determines the bit index, even for unbound actions.
+    /// Development limits: 64 actions, 64 total defaults, and distinct,
+    /// nonblank names of at most 64 UTF-8 bytes, matched exactly.
+    pub fn from_button_actions(hz: u16, actions: &[ButtonAction<'_>]) -> Result<Self, DigitalError> {
+        if actions.len() > 64 {
+            return Err(DigitalError::Bindings);
+        }
+        let mut bindings = Vec::new();
+        for (index, action) in actions.iter().enumerate() {
+            if action.name.len() > 64
+                || action.name.trim().is_empty()
+                || actions[..index].iter().any(|other| other.name == action.name)
+                || action.defaults.len() > 64 - bindings.len()
+            {
+                return Err(DigitalError::Bindings);
+            }
+            for &button in action.defaults {
+                bindings.push(Binding {
+                    button,
+                    action: index as u8,
+                });
+            }
+        }
+        Self::new(hz, &bindings)
+    }
+
     /// Development bound: at most 64 bindings and 64 named-action
     /// indices per seat. A source may feed several actions, but not the same
     /// action twice. These limits are local to this sampler, not a ROM ABI.
