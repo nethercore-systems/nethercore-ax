@@ -1,0 +1,11 @@
+# ADR 0019: The Editor host owns import jobs
+
+**Accepted:** [proposal and experiment](https://github.com/nethercore-systems/nethercore-ax/issues/104#issuecomment-7396213567), [owner approval](https://github.com/nethercore-systems/nethercore-ax/issues/104#issuecomment-7396297687). This decision covers Editor jobs, not async gameplay or a general job framework.
+
+Bind a job to its project session, input revision and submitting tool’s lifetime, not to a panel. Closing the panel detaches its observer; a reopened panel can observe the same job. Explicit cancellation, project closure or tool revocation invalidates permission to publish. Scratch remains charged until the worker has actually stopped.
+
+A worker writes only to staging. The host checks session, revision, grants and cancellation, validates the whole result, then publishes it in a commit step serialized with cancellation. If cancellation wins, discard staging; if commit wins, report *already committed*. Failed and stale work preserve the last good asset. On shutdown, reject new work, invalidate publication, stop and join or reap workers, then reclaim resources. Never call back into a closed panel.
+
+Use cooperative workers where measured checkpoints bound stop latency. A non-interruptible native decoder that cannot meet the budget needs a separately terminable worker with host-owned staging or must not be admitted. Do not kill a native thread in the editor. Bound active jobs, queued jobs and scratch before admission. Poll one replaceable progress value per admitted job and reserve space for one terminal outcome; do not queue every progress update.
+
+The Windows probe in the proposal exercised completion, cancellation during work and before publication, stale input, failure, shutdown and cancellation after commit. Ten thousand progress updates used one slot. The slowest observed cancellation-to-join was 0.134 ms with the worker already paused at a checkpoint; 4,096 bytes of staged output was not a peak-memory measurement. Measure actual glTF and audio jobs, scratch and memory high-water marks, and shutdown on Windows and Linux before setting production limits. No importer or worker runtime is delivered by this decision.
