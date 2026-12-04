@@ -133,7 +133,10 @@ impl DigitalSampler {
     /// Declaration order determines the bit index, even for unbound actions.
     /// Development limits: 64 actions, 64 total defaults, and distinct,
     /// nonblank names of at most 64 UTF-8 bytes, matched exactly.
-    pub fn from_button_actions(hz: u16, actions: &[ButtonAction<'_>]) -> Result<Self, DigitalError> {
+    pub fn from_button_actions(
+        hz: u16,
+        actions: &[ButtonAction<'_>],
+    ) -> Result<Self, DigitalError> {
         if actions.len() > 64 {
             return Err(DigitalError::Bindings);
         }
@@ -141,7 +144,9 @@ impl DigitalSampler {
         for (index, action) in actions.iter().enumerate() {
             if action.name.len() > 64
                 || action.name.trim().is_empty()
-                || actions[..index].iter().any(|other| other.name == action.name)
+                || actions[..index]
+                    .iter()
+                    .any(|other| other.name == action.name)
                 || action.defaults.len() > 64 - bindings.len()
             {
                 return Err(DigitalError::Bindings);
