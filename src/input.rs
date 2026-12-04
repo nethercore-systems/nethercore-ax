@@ -27,6 +27,19 @@ pub enum DigitalEvent {
     DeviceLost(u16),
     FocusLost,
     FocusGained,
+    /// Relative X/Y motion and horizontal/vertical wheel in integer host units.
+    Relative {
+        device: u16,
+        motion: [i32; 2],
+        wheel: [i32; 2],
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TickSample {
+    pub buttons: DigitalSample,
+    pub motion: [i16; 2],
+    pub wheel: [i16; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
