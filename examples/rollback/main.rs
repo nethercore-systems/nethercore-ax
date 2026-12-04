@@ -21,6 +21,13 @@ struct Snapshot {
     seed: u16,
     image: Box<[MaybeUninit<u8>]>,
 }
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        if let Some(arena) = self.owner.upgrade() {
+            arena.recycle_image(&mut self.image);
+        }
+    }
+}
 struct Game {
     l: *mut ffi::lua_State,
     arena: Rc<Arena>,
@@ -204,6 +211,22 @@ fn main() -> Result<()> {
         "bytes_per_image={CAPACITY} samples=101 capture_p50_ns={} capture_p95_ns={} restore_p50_ns={} restore_p95_ns={}",
         captures[50], captures[95], restores[50], restores[95]
     );
+    Ok(())
+}
+#[test]
+fn reuses_only_released_checkpoint_storage() -> Result<()> {
+    let mut game = Game::start(19)?;
+    let released = game.save();
+    let released_ptr = released.image.as_ptr();
+    let want = game.step(2)?;
+    let retained = game.save();
+    assert_ne!(retained.image.as_ptr(), released_ptr);
+    drop(released);
+    game.step(-1)?;
+    let replacement = game.save();
+    assert_eq!(replacement.image.as_ptr(), released_ptr);
+    game.restore(&retained)?;
+    assert_eq!(game.call::<8>(c"observe", None)?, want);
     Ok(())
 }
 #[test]
