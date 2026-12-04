@@ -101,6 +101,23 @@ pub fn nearest_ray_box(
     boxes: &[RayBox],
     exclude: Option<u32>,
 ) -> Result<Option<(f64, u32)>, &'static str> {
+    let mut best = None;
+    visit_ray_box_hits(origin, direction, limit, boxes, exclude, |hit| {
+        if best.is_none_or(|prev| hit < prev) {
+            best = Some(hit);
+        }
+    })?;
+    Ok(best)
+}
+
+fn visit_ray_box_hits(
+    origin: [f32; 3],
+    direction: [f32; 3],
+    limit: f32,
+    boxes: &[RayBox],
+    exclude: Option<u32>,
+    mut visit: impl FnMut((f64, u32)),
+) -> Result<(), &'static str> {
     if !valid_ray(origin, direction, limit) {
         return Err("invalid ray");
     }
@@ -113,16 +130,15 @@ pub fn nearest_ray_box(
             return Err("duplicate ray target ID");
         }
     }
-    let mut best = None;
     for &(id, lo, hi) in boxes {
         let Some(d) = ray_box_distance(origin, direction, limit, lo, hi)? else {
             continue;
         };
-        if exclude != Some(id) && best.is_none_or(|prev| (d, id) < prev) {
-            best = Some((d, id));
+        if exclude != Some(id) {
+            visit((d, id));
         }
     }
-    Ok(best)
+    Ok(())
 }
 
 #[cfg(test)]
