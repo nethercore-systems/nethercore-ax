@@ -1,5 +1,6 @@
 //! Same-instance reference checkpoint of a single, built-in, bounded Luau fixture.
 mod arena;
+mod correction;
 mod matrix;
 use arena::{Arena, CAPACITY, allocator};
 use mlua::{chunk::Compiler, ffi};
@@ -30,9 +31,14 @@ impl Drop for Game {
 }
 impl Game {
     fn start(seed: u16) -> Result<Self> {
-        Self::fixture(seed, CAPACITY, include_str!("cart.luau"), false)
+        Self::fixture(seed, CAPACITY, include_str!("cart.luau"), None)
     }
-    fn fixture(seed: u16, capacity: usize, source: &str, matrix: bool) -> Result<Self> {
+    fn fixture(
+        seed: u16,
+        capacity: usize,
+        source: &str,
+        library: Option<(&CStr, ffi::lua_CFunction)>,
+    ) -> Result<Self> {
         let code = Compiler::new().set_optimization_level(0).compile(source)?;
         let arena = Rc::new(Arena::new(capacity));
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
@@ -43,12 +49,12 @@ impl Game {
         // Only immutable native math functions and the VM's own RNG. No mlua handles,
         // Rust userdata, tasks, JIT code or process resources may survive a boundary.
         unsafe {
-            if matrix {
+            if let Some((name, open)) = library {
                 ffi::lua_pushcfunction(l, ffi::luaopen_base);
                 game.checked(ffi::lua_pcall(l, 0, 0, 0))?;
-                ffi::lua_pushcfunction(l, ffi::luaopen_buffer);
+                ffi::lua_pushcfunction(l, open);
                 game.checked(ffi::lua_pcall(l, 0, 1, 0))?;
-                ffi::lua_setglobal(l, c"buffer".as_ptr());
+                ffi::lua_setglobal(l, name.as_ptr());
             }
             ffi::lua_pushcfunction(l, ffi::luaopen_math);
             game.checked(ffi::lua_pcall(l, 0, 1, 0))?;
@@ -167,6 +173,9 @@ fn replay() -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("correction") {
+        return correction::demo();
+    }
     if std::env::args().nth(1).as_deref() == Some("matrix") {
         return matrix::run();
     }

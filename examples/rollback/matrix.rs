@@ -43,7 +43,7 @@ fn cell(mib: usize, hz: usize, heavy: bool, samples: usize, paced: bool) -> Resu
     let capacity = mib << 20;
     let src = source(capacity, heavy);
     let workload = if heavy { "churn" } else { "sparse" };
-    let mut live = match Game::fixture(2, capacity, &src, true) {
+    let mut live = match Game::fixture(2, capacity, &src, Some((c"buffer", ffi::luaopen_buffer))) {
         Ok(game) => game,
         Err(e)
             if e.downcast_ref::<std::io::Error>()
@@ -54,7 +54,7 @@ fn cell(mib: usize, hz: usize, heavy: bool, samples: usize, paced: bool) -> Resu
         }
         Err(e) => return Err(e),
     };
-    let mut straight = Game::fixture(2, capacity, &src, true)?;
+    let mut straight = Game::fixture(2, capacity, &src, Some((c"buffer", ffi::luaopen_buffer)))?;
     let mut times: [Vec<u128>; 3] = Default::default();
     let mut requested = 0;
     let mut max_used = 0;
