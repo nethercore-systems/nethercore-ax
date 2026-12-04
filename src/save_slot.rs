@@ -61,7 +61,9 @@ impl<'a> LocalSaveBindings<'a> {
             return Err(BindingError::SlotCount);
         }
         for (i, &entry) in slots.iter().enumerate() {
-            let Some(store) = entry else { continue };
+            let Some(store) = entry else {
+                continue;
+            };
             if store >= store_count {
                 return Err(BindingError::UnknownStore);
             }
