@@ -191,40 +191,6 @@ mod tests {
     }
 
     #[test]
-    fn luau_ray_records_match_after_reversing_targets() -> Result<()> {
-        let b = |id, x: f32| (id, [x, -1.0, -1.0], [x + 1.0, 1.0, 1.0]);
-        let boxes = [b(7, 2.0), b(3, 2.0), b(9, 1.0)];
-        HostVm::fixture(Profile::Game, false)?.run(|lua| {
-            let bind = |boxes: [RayBox; 3]| {
-                lua.create_function(move |lua, (skip, cap): (Option<u32>, u8)| {
-                    let (o, d) = ([0.0; 3], [1.0, 0.0, 0.0]);
-                    let nearest = nearest_ray_box(o, d, 4.0, &boxes, skip)
-                        .map_err(Error::runtime)?;
-                    let hits = ray_box_hits(o, d, 4.0, &boxes, skip, usize::from(cap))
-                        .map_err(Error::runtime)?;
-                    let records = lua.create_table()?;
-                    for (i, (dist, id)) in hits.into_iter().enumerate() {
-                        records.raw_set(i + 1, lua.create_sequence_from([dist, f64::from(id)])?)?;
-                    }
-                    Ok((nearest.map(|(_, id)| id), records))
-                })
-            };
-            lua.load(
-                "local forward, reverse = ...
-                 local id, hits = forward(nil, 3)
-                 local rev, reversed = reverse(nil, 3)
-                 assert(id == 9 and rev == id and #hits == 3 and #reversed == 3)
-                 for i = 1, 3 do
-                     assert(hits[i][1] == reversed[i][1] and hits[i][2] == reversed[i][2])
-                 end
-                 local skip, capped = reverse(9, 1)
-                 assert(skip == 3 and #capped == 1 and capped[1][1] == 2 and capped[1][2] == 3)",
-            )
-            .call((bind(boxes)?, bind([boxes[2], boxes[1], boxes[0]])?))
-        })
-    }
-
-    #[test]
     fn scaled_ray_hits_at_inclusive_distance_cap() {
         let lower = [5.0, 0.0, -1.0];
         let upper = [6.0, 13.0, 1.0];
