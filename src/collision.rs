@@ -26,6 +26,17 @@ pub fn sphere_box_overlap(
     Ok(squared <= radius * radius)
 }
 
+fn valid(x: f32) -> bool {
+    x.abs() <= 1_048_576.0 && !x.is_subnormal()
+}
+
+fn valid_ray(origin: [f32; 3], direction: [f32; 3], limit: f32) -> bool {
+    direction != [0.0; 3]
+        && limit >= 0.0
+        && valid(limit)
+        && origin.into_iter().chain(direction).all(valid)
+}
+
 /// Distance in metres to a solid box, using the overlap input domain.
 /// The reference uses f64 arithmetic and output. Bounds are inclusive;
 /// starts inside return +0. No normal is computed.
@@ -36,12 +47,7 @@ pub fn ray_box_distance(
     lower: [f32; 3],
     upper: [f32; 3],
 ) -> Result<Option<f64>, &'static str> {
-    let valid = |x: f32| x.abs() <= 1_048_576.0 && !x.is_subnormal();
-    if direction == [0.0; 3]
-        || max_distance < 0.0
-        || !valid(max_distance)
-        || !origin.into_iter().chain(direction).all(valid)
-    {
+    if !valid_ray(origin, direction, max_distance) {
         return Err("invalid ray");
     }
     if lower
