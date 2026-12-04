@@ -1,7 +1,7 @@
 //! Fixed-address allocator; block sizes and free flags live in the copied heap.
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc},
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::c_void,
     mem::MaybeUninit,
     ptr,
@@ -22,6 +22,7 @@ pub(super) struct Arena {
     base: *mut u8,
     layout: Layout,
     pub(super) requested: Cell<u64>,
+    spare_image: RefCell<Option<Box<[MaybeUninit<u8>]>>>,
 }
 impl Arena {
     pub(super) fn new(capacity: usize) -> Self {
@@ -44,6 +45,7 @@ impl Arena {
             base,
             layout,
             requested: Cell::new(0),
+            spare_image: RefCell::new(None),
         }
     }
     unsafe fn header(&self, offset: usize) -> Block {
@@ -129,9 +131,19 @@ impl Arena {
     }
     // Embedded pointers remain valid only in the originating VM, never across peers.
     pub(super) fn snapshot(&self) -> Box<[MaybeUninit<u8>]> {
-        unsafe {
+        let source = unsafe {
             std::slice::from_raw_parts(self.base.cast::<MaybeUninit<u8>>(), self.layout.size())
-                .into()
+        };
+        if let Some(mut spare) = self.spare_image.borrow_mut().take() {
+            spare.copy_from_slice(source);
+            return spare;
+        }
+        source.into()
+    }
+    pub(super) fn recycle_image(&self, image: &mut Box<[MaybeUninit<u8>]>) {
+        let mut spare = self.spare_image.borrow_mut();
+        if spare.is_none() {
+            *spare = Some(std::mem::take(image));
         }
     }
     pub(super) fn restore(&self, bytes: &[MaybeUninit<u8>]) {
