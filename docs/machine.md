@@ -41,6 +41,8 @@ These constraints come from the product brief. [ADR 0001](adr/0001-rollback-boun
 
 [ADR 0012](adr/0012-shared-luau-ui.md) gives Game menus and Editor controls the same Luau layout and navigation model. The application owns values and selection; the UI retains focus and pointer capture. Painting never activates a control.
 
+[ADR 0014](adr/0014-offline-modules.md) resolves vendored Luau modules offline. Imports do not grant capabilities; Game packages contain only reachable Game modules, their entry point and admission metadata.
+
 ## Gameplay and multiplayer interoperability
 
 Cartridges implement exactly `init()`, `update()` and `draw()`. The host schedules them and handles rollback; games own their menus, entities and rules. [ADR 0006](adr/0006-gameplay-lifecycle-and-multiplayer.md) defines the versioned manifest, immutable session context and optional match result. Results leave the host only after the originating tick is confirmed. Open-ended games and offline sessions need no platform service.
