@@ -171,6 +171,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unplug_and_reconnect_affect_only_the_assigned_seat() {
+        use DigitalEvent::{Button as Key, DeviceLost};
+
+        let button = |device| Button { device, control: 0 };
+        let seat = |device| {
+            DigitalSampler::new(
+                100,
+                &[Binding {
+                    button: button(device),
+                    action: 0,
+                }],
+            )
+            .unwrap()
+        };
+        let mut a = seat(1);
+        let mut b = seat(2);
+        let events = [
+            (0, Key(button(1), true)),
+            (0, Key(button(2), true)),
+            (10_000_000, DeviceLost(1)),
+            (20_000_000, Key(button(1), true)),
+            (30_000_000, Key(button(1), false)),
+            (30_000_000, Key(button(1), true)),
+        ]
+        .map(|(ns, event)| TimedDigitalEvent { ns, event });
+        let mut a_events = events.as_slice();
+        let mut b_events = events.as_slice();
+        let mut b_expected = DigitalSample {
+            held: 1,
+            pressed: 1,
+            released: 0,
+        };
+        for (held, pressed, released) in [(1, 1, 0), (0, 0, 1), (0, 0, 0), (1, 1, 0)] {
+            assert_eq!(
+                a.sample(&mut a_events),
+                Ok(DigitalSample {
+                    held,
+                    pressed,
+                    released,
+                }),
+            );
+            assert_eq!(b.sample(&mut b_events), Ok(b_expected));
+            b_expected.pressed = 0;
+        }
+        assert!(a_events.is_empty() && b_events.is_empty());
+    }
+
+    #[test]
     fn digital_edges_are_tick_local_and_neutral_rearms_sources() {
         use DigitalEvent::{Button as Key, DeviceLost, FocusGained, FocusLost};
         let keyboard = Button {
