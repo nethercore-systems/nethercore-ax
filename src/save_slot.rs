@@ -37,9 +37,76 @@ pub fn check_starting_saves(
     Ok(session - remaining)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingError {
+    SlotCount,
+    UnknownStore,
+    DuplicateStore,
+}
+
+/// Host-only binding in agreed slot order. Store indices refer to the trusted
+/// launcher's stable, cart-scoped registry, with one entry per local store.
+/// Do not record or replicate this mapping. Replay supplies no local stores.
+pub struct LocalSaveBindings<'a> {
+    slots: &'a [Option<usize>],
+}
+
+impl<'a> LocalSaveBindings<'a> {
+    pub fn new(
+        player_count: usize,
+        slots: &'a [Option<usize>],
+        store_count: usize,
+    ) -> Result<Self, BindingError> {
+        if !(1..=16).contains(&player_count) || slots.len() != player_count {
+            return Err(BindingError::SlotCount);
+        }
+        for (i, &entry) in slots.iter().enumerate() {
+            let Some(store) = entry else { continue };
+            if store >= store_count {
+                return Err(BindingError::UnknownStore);
+            }
+            // ponytail: at most 16 slots; index by store only if the bound grows.
+            if slots[..i].contains(&entry) {
+                return Err(BindingError::DuplicateStore);
+            }
+        }
+        Ok(Self { slots })
+    }
+
+    /// Zero-based session slot; remote or unknown slots have no local store.
+    pub fn local_store(&self, slot: usize) -> Option<usize> {
+        self.slots.get(slot).copied().flatten()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_store_binding_follows_profiles_when_seats_swap() {
+        for slots in [[Some(0), None, Some(1)], [Some(1), None, Some(0)]] {
+            let map = LocalSaveBindings::new(3, &slots, 2).unwrap();
+            assert_eq!([0, 1, 2].map(|slot| map.local_store(slot)), slots);
+            assert_eq!(map.local_store(3), None);
+        }
+        assert!(matches!(
+            LocalSaveBindings::new(2, &[Some(0), Some(0)], 2),
+            Err(BindingError::DuplicateStore)
+        ));
+        assert!(matches!(
+            LocalSaveBindings::new(1, &[Some(1)], 1),
+            Err(BindingError::UnknownStore)
+        ));
+        assert!(matches!(
+            LocalSaveBindings::new(2, &[None], 0),
+            Err(BindingError::SlotCount)
+        ));
+        assert_eq!(
+            LocalSaveBindings::new(1, &[None], 0).unwrap().local_store(0),
+            None
+        );
+    }
 
     #[test]
     fn starting_bytes_are_bounded_per_slot_and_in_total() {
