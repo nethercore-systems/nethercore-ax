@@ -209,7 +209,8 @@ impl DigitalSampler {
             match event.event {
                 DigitalEvent::FocusLost => {
                     self.focused = false;
-                    self.wait_neutral |= self.held;
+                    // A button that looked idle can be pressed while we are unfocused.
+                    self.wait_neutral = u64::MAX;
                     self.held = 0;
                 }
                 DigitalEvent::FocusGained => self.focused = true,
@@ -218,19 +219,17 @@ impl DigitalSampler {
             // ponytail: scan at most 64 bindings; index by device only if this shows up in profiles.
             for (i, binding) in self.bindings.iter().enumerate() {
                 let bit = 1 << i;
-                match event.event {
-                    DigitalEvent::Button(button, down) if button == binding.button => {
+                match (self.focused, event.event) {
+                    (true, DigitalEvent::Button(button, down)) if button == binding.button => {
                         if !down {
                             self.held &= !bit;
                             self.wait_neutral &= !bit;
-                        } else if !self.focused {
-                            self.wait_neutral |= bit;
                         } else if self.wait_neutral & bit == 0 {
                             self.held |= bit;
                         }
                     }
-                    DigitalEvent::DeviceLost(device) if device == binding.button.device => {
-                        self.wait_neutral |= self.held & bit;
+                    (_, DigitalEvent::DeviceLost(device)) if device == binding.button.device => {
+                        self.wait_neutral |= bit;
                         self.held &= !bit;
                     }
                     _ => {}
