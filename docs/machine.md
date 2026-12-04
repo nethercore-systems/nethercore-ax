@@ -87,6 +87,8 @@ The early headless duel supplies the workload for this gate; it does not depend 
 
 [ADR 0016](adr/0016-text-layout.md) separates bitmap HUD text from scalable labels. Measure and draw from one layout; Editor text entry is not Game input.
 
+[ADR 0018](adr/0018-camera-views.md) binds each local view to its player slot and separates camera projection from the shape used for drawing and hit testing.
+
 ## Skeletal rendering baseline
 
 Use conventional GPU skeletal skinning with **up to four bone influences per vertex**. This is a per-vertex representation limit, not a four-bone limit on a skeleton. The built-in clip path remains presentation-side. The [animation API decision](https://github.com/nethercore-systems/nethercore-ax/issues/86) covers blending, attachments, metadata and pose queries; BAT, VAT and advanced IK are deferred, not prerequisites.
