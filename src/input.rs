@@ -390,11 +390,13 @@ mod tests {
         assert_eq!(&tick[24..32], &[0x34, 0x12, 0xfe, 0xff, 3, 0, 0xfc, 0xff]);
         assert_eq!(&tick[32..36], &[0x45, 0x23, 0xcd, 0xab]);
         assert_eq!(&tick[36..], &[0, 0xff, 0, 1, 1, 0, 0xff, 0xff]);
-        assert_eq!(eager.sample_tick(&mut all).unwrap().to_le_bytes(), [0; 44]);
-        assert_eq!(
-            incremental.sample_tick(&mut second).unwrap().to_le_bytes(),
-            [0; 44],
-        );
+        for _ in 0..2 {
+            assert_eq!(eager.sample_tick(&mut all).unwrap().to_le_bytes(), [0; 44]);
+            assert_eq!(
+                incremental.sample_tick(&mut second).unwrap().to_le_bytes(),
+                [0; 44],
+            );
+        }
         assert!(all.is_empty() && first.is_empty() && second.is_empty());
     }
 
