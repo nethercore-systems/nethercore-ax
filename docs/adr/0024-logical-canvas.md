@@ -1,0 +1,9 @@
+# ADR 0024: Draw and hit-test through the same logical canvas
+
+[Proposal](https://github.com/nethercore-systems/nethercore-ax/issues/83#issuecomment-7395841343) · [Owner approval](https://github.com/nethercore-systems/nethercore-ax/issues/83#issuecomment-7401290742)
+
+Use one immediate drawing API for atlas regions, filled rectangles, lines and triangles; reuse bitmap text. Supply coordinates, transform and clip on each draw. Start at top left, y down; integer edges, half-integer centers, clockwise positive angles. Sprites default to a top-left local pivot, with tint and optional transform. Atlas and clip rectangles exclude their right and bottom edges. Nearest sampling stays inside the selected atlas region. Widgets intersect clips in Luau; an empty clip draws nothing.
+
+A declared logical canvas uses the largest integer scale that fits and centered bars; fit fractionally only when smaller than the logical size. Without a declared canvas use view-local target pixels. Editor UI may apply DPI scale once, without inheriting the Game grid. Invert the same view offset and canvas transform for pointer events; bars and other views are not hits. Stretch distorts art, expand changes game area, and a mutable clip stack introduces balance and overflow rules. Revisit only with a real HUD or panel that needs them.
+
+Keep painter order even across textures. Batch consecutive compatible draws only. Treat tint alpha as opacity; blend source-over with premultiplied values in linear color, applying alpha once. HUD stays outside scene exposure and bloom. The CPU reference mapped 320×180 into 640×480 at 2× with 60-pixel top and bottom bars and into 240×135 at 0.75×. Reversing two half-opacity draws changed the color; batching must not reorder them. No GPU or mixed-DPI claim: #21 owns pixel checks and batch costs; #67 owns optional Canvas hooks.

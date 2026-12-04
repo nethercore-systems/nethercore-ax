@@ -72,6 +72,8 @@ The [replay check](../CONTRIBUTING.md#replay-the-headless-pickup-duel) compares 
 
 ## Player input (working design)
 
+[ADR 0024](adr/0024-logical-canvas.md) defines sprite coordinates, painter order, logical scaling and inverse pointer mapping.
+
 [ADR 0002](adr/0002-player-input.md) defines the standard controller, native keyboard/mouse bindings and the action sample consumed by gameplay. [ADR 0009](adr/0009-input-prediction.md) selects GGRS for bounded prediction and correction: wait at the limit rather than confirming a guess. Packet widths and limits remain subject to qualification.
 
 ## Questions to settle with evidence
