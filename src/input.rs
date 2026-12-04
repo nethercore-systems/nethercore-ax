@@ -27,6 +27,8 @@ pub enum DigitalEvent {
     DeviceLost(u16),
     FocusLost,
     FocusGained,
+    /// A full stick and trigger report, already quantized by the host.
+    Pad(u16, PadAxes),
     /// Relative X/Y motion and horizontal/vertical wheel in integer host units.
     Relative {
         device: u16,
