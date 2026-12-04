@@ -151,6 +151,29 @@ impl DigitalSampler {
             ..DigitalSample::default()
         };
         for event in prefix {
+            if let Some(pad) = &mut self.pad {
+                if matches!(event.event, DigitalEvent::FocusLost)
+                    || matches!(event.event, DigitalEvent::DeviceLost(id) if id == pad.device)
+                {
+                    pad.axes = PadAxes::default();
+                    pad.stick_ready = [false; 2];
+                    pad.trigger_ready = [false; 2];
+                } else if let DigitalEvent::Pad(id, axes) = event.event
+                    && id == pad.device
+                    && self.focused
+                {
+                    for (i, (stick, trigger)) in axes.sticks.into_iter().zip(axes.triggers).enumerate() {
+                        pad.stick_ready[i] |= stick == [0; 2];
+                        pad.trigger_ready[i] |= trigger == 0;
+                        if pad.stick_ready[i] {
+                            pad.axes.sticks[i] = stick;
+                        }
+                        if pad.trigger_ready[i] {
+                            pad.axes.triggers[i] = trigger;
+                        }
+                    }
+                }
+            }
             match event.event {
                 DigitalEvent::FocusLost => {
                     self.focused = false;
