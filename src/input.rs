@@ -40,6 +40,7 @@ pub enum DigitalEvent {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TickSample {
     pub buttons: DigitalSample,
+    pub pad: PadAxes,
     pub motion: [i16; 2],
     pub wheel: [i16; 2],
 }
