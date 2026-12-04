@@ -229,6 +229,30 @@ mod tests {
     }
 
     #[test]
+    fn luau_nearest_ray_returns_golden_distance_and_id() -> Result<()> {
+        HostVm::fixture(Profile::Game, false)?.run(|lua| {
+            let nearest = lua.create_function(|_, (reverse, skip): (bool, Option<u32>)| {
+                let target = |id, x| (id, [x, -1.0, -1.0], [x + 1.0, 1.0, 1.0]);
+                let mut boxes = [target(7, 2.0), target(3, 2.0), target(9, 1.0)];
+                if reverse {
+                    boxes.reverse();
+                }
+                let hit = nearest_ray_box([0.0; 3], [1.0, 0.0, 0.0], 4.0, &boxes, skip);
+                hit.map(Option::unzip).map_err(Error::runtime)
+            })?;
+            lua.load(
+                "local nearest = ...
+                 local distance, id = nearest(false, nil)
+                 assert(distance == 1 and id == 9)
+                 local a, b = nearest(false, 9)
+                 local c, d = nearest(true, 9)
+                 assert(a == 2 and b == 3 and c == a and d == b)",
+            )
+            .call(nearest)
+        })
+    }
+
+    #[test]
     fn headless_ray_box_distance_and_recovery() -> Result<()> {
         type Args = ([f32; 3], [f32; 3], f32, [f32; 3], [f32; 3]);
         HostVm::fixture(Profile::Game, false)?.run(|lua| {
