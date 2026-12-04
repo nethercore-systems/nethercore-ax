@@ -73,6 +73,14 @@ pub struct DigitalSampler {
     focused: bool,
     tick: u64,
     hz: u16,
+    pad: Option<SeatPad>,
+}
+
+struct SeatPad {
+    device: u16,
+    axes: PadAxes,
+    stick_ready: [bool; 2],
+    trigger_ready: [bool; 2],
 }
 
 impl DigitalSampler {
@@ -101,7 +109,21 @@ impl DigitalSampler {
             focused: true,
             tick: 0,
             hz,
+            pad: None,
         })
+    }
+
+    /// Attach one explicitly assigned pad for this seat's analog reports.
+    /// Each stick and trigger first needs a neutral report, including after
+    /// focus loss and disconnect. Other devices cannot claim the assignment.
+    pub fn with_pad(mut self, device: u16) -> Self {
+        self.pad = Some(SeatPad {
+            device,
+            axes: PadAxes::default(),
+            stick_ready: [false; 2],
+            trigger_ready: [false; 2],
+        });
+        self
     }
 
     /// Consume the next tick from a complete, timestamp-ordered event prefix.
