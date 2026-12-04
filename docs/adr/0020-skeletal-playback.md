@@ -1,0 +1,13 @@
+# ADR 0020: Game-owned animation clocks and optional pose control
+
+**Status:** [Approved proposal](https://github.com/nethercore-systems/nethercore-ax/issues/86#issuecomment-7401505407), with the [owner’s condition](https://github.com/nethercore-systems/nethercore-ax/issues/86#issuecomment-7401635137) that playing an ordinary animation stays simple. This is a contract, not a claim that the importer or renderer already implements it.
+
+**Common case.** Select a clip and play it on the skinned mesh; no joint traversal, graphics math or custom controller is required. A small Luau playback helper can advance a clock, loop or clamp using clip duration, and submit a single sampled clip. Zero duration holds the pose. A clip ID identifies the asset; its display name does not.
+
+**Explicit control.** A tool can scrub in seconds. A fighting game can hold a particular authored pose for three simulation ticks, pause in hit-stop or seek to the next attack frame. The cart owns its integer move counter and maps it to authored sample times; channels need not have identical key indices. Checkpoint the game counter. Never derive authoritative hit windows or root motion from an interpolated display pose.
+
+Preserve glTF skeletal translation, rotation and scale channels with STEP, LINEAR and CUBICSPLINE interpolation. Rigid skinning (one weight of one) and up to four nonzero joint influences per vertex share the skinning path. Report unsupported channels, excess influences, missing or ambiguous joints rather than silently changing the animation. Skeletal parity does not promise morph targets or every glTF extension.
+
+**Advanced case.** Game code can inspect the joint hierarchy and bind pose, sample local joint transforms, override individual joints and submit a complete bounded pose. A developer can implement blending or IK here; AX composes and skins the result but supplies no blend controller, mandatory graph, crossfade policy or IK solver. Attachments use the model-space joint transform from the pose being drawn, composed with the character world transform and attachment offset—not a skinning matrix containing the inverse bind.
+
+A host-owned clock or blend graph would simplify autoplay at the cost of a second clock to synchronize on seek and hit-stop. A sampler-only interface would prevent custom pose edits. Keep the common single-clip path and explicit pose access instead. The two-link calculation in the proposal checks attachment space; it does not qualify GPU output, upload cost or supported rig size. #20, #24 and the Pose Clock fixture #54 retain their own importer, playback and render checks. Revisit the API if ordinary playback requires joint math or a real custom controller cannot produce its final pose through this path.
