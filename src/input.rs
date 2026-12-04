@@ -390,6 +390,68 @@ mod tests {
     }
 
     #[test]
+    fn pad_axes_and_mouse_share_ticks_without_stale_input() {
+        use DigitalEvent::{DeviceLost, FocusGained, FocusLost, Pad, Relative};
+        let zero = PadAxes::default();
+        let active = PadAxes {
+            sticks: [[234, -432], [100, 200]],
+            triggers: [1000, 2000],
+        };
+        let mouse = Relative {
+            device: 9,
+            motion: [8, -9],
+            wheel: [0; 2],
+        };
+        let rt_held = PadAxes {
+            triggers: [0, 2000],
+            ..zero
+        };
+        let rt_blocked = PadAxes {
+            triggers: [1000, 0],
+            ..active
+        };
+        let events = [
+            (0, Pad(8, zero)),
+            (0, Pad(7, active)),
+            (1, Pad(7, zero)),
+            (1, Pad(7, active)),
+            (1, mouse),
+            (2, DeviceLost(8)),
+            (3, FocusLost),
+            (3, Pad(7, zero)),
+            (4, FocusGained),
+            (4, Pad(7, active)),
+            (5, Pad(7, rt_held)),
+            (6, Pad(7, active)),
+            (7, DeviceLost(7)),
+            (8, Pad(7, active)),
+            (9, Pad(7, zero)),
+            (9, Pad(7, active)),
+        ]
+        .map(|(tick, event)| TimedDigitalEvent {
+            ns: tick * 10_000_000,
+            event,
+        });
+        let mut sampler = DigitalSampler::new(100, &[]).unwrap().with_pad(7);
+        let mut pending = events.as_slice();
+        let expected = [
+            zero, active, active, zero, zero, zero, rt_blocked, zero, zero, active,
+        ];
+        for (tick, pad) in expected.into_iter().enumerate() {
+            let motion = if tick == 1 { [8, -9] } else { [0; 2] };
+            assert_eq!(
+                sampler.sample_tick(&mut pending),
+                Ok(TickSample {
+                    pad,
+                    motion,
+                    ..TickSample::default()
+                }),
+            );
+        }
+        assert!(pending.is_empty());
+    }
+
+    #[test]
     fn unplug_and_reconnect_affect_only_the_assigned_seat() {
         use DigitalEvent::{Button as Key, DeviceLost};
 
