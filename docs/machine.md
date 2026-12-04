@@ -39,6 +39,8 @@ These constraints come from the product brief. [ADR 0001](adr/0001-rollback-boun
 
 [ADR 0010](adr/0010-application-lifecycle.md) defines who starts an app, which services it receives and how Editor events and teardown are ordered. [ADR 0013](adr/0013-playtest-isolation.md) runs playtests in a separate player process, in its own window first. A later editor panel may display that same Game instance; there is no in-process fallback.
 
+[ADR 0021](adr/0021-workshop-layout.md) shows the Workshop layout: a persistent inspector, asset document tabs and a separate Game playtest.
+
 [ADR 0011](adr/0011-document-transactions.md) makes one authoring edit atomic within one project document. Rust validates the candidate and its revision; undo restores document data, not UI state. Saving is a separate operation.
 
 [ADR 0019](adr/0019-editor-jobs.md) makes the Editor host own import jobs. Closing a panel detaches its observer; cancellation and publication are serialized.
