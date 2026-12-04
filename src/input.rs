@@ -343,6 +343,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_device_replay_matches_golden_bytes_at_both_cadences() {
+        use DigitalEvent::{FocusLost, Pad, Relative};
+        let key = Button {
+            device: 1,
+            control: 0,
+        };
+        let binding = Binding {
+            button: key,
+            action: 9,
+        };
+        let motion = Relative {
+            device: 1,
+            motion: [-256, 256],
+            wheel: [1, -1],
+        };
+        let pad = PadAxes {
+            sticks: [[0x1234, -2], [3, -4]],
+            triggers: [0x2345, 0xabcd],
+        };
+        let events = [
+            (0, Pad(2, PadAxes::default())),
+            (0, Pad(2, pad)),
+            (0, DigitalEvent::Button(key, true)),
+            (0, DigitalEvent::Button(key, false)),
+            (0, motion),
+            (10_000_000, FocusLost),
+        ]
+        .map(|(ns, event)| TimedDigitalEvent { ns, event });
+        let sampler = || DigitalSampler::new(100, &[binding]).unwrap().with_pad(2);
+        let mut eager = sampler();
+        let mut incremental = sampler();
+        let mut all = events.as_slice();
+        let (mut first, mut second) = events.split_at(5);
+        let tick = eager.sample_tick(&mut all).unwrap().to_le_bytes();
+        assert_eq!(
+            incremental.sample_tick(&mut first).unwrap().to_le_bytes(),
+            tick,
+        );
+        assert_eq!(&tick[..8], &[0; 8]);
+        assert_eq!(&tick[8..16], &[0, 2, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&tick[16..24], &[0, 2, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&tick[24..32], &[0x34, 0x12, 0xfe, 0xff, 3, 0, 0xfc, 0xff]);
+        assert_eq!(&tick[32..36], &[0x45, 0x23, 0xcd, 0xab]);
+        assert_eq!(&tick[36..], &[0, 0xff, 0, 1, 1, 0, 0xff, 0xff]);
+        assert_eq!(eager.sample_tick(&mut all).unwrap().to_le_bytes(), [0; 44]);
+        assert_eq!(
+            incremental.sample_tick(&mut second).unwrap().to_le_bytes(),
+            [0; 44],
+        );
+        assert!(all.is_empty() && first.is_empty() && second.is_empty());
+    }
+
+    #[test]
     fn pad_axes_keep_independent_travel_and_round_from_neutral() {
         let sticks = [[i16::MIN, 1], [16_384, -16_384]];
         let triggers = [32_768, u16::MAX];
