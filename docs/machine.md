@@ -47,6 +47,8 @@ These constraints come from the product brief. [ADR 0001](adr/0001-rollback-boun
 
 [ADR 0019](adr/0019-editor-jobs.md) makes the Editor host own import jobs. Closing a panel detaches its observer; cancellation and publication are serialized.
 
+[ADR 0025](adr/0025-editor-tool-consent.md) limits project-tool discovery to data and binds execution consent to an exact tool and its operations.
+
 [ADR 0012](adr/0012-shared-luau-ui.md) gives Game menus and Editor controls the same Luau layout and navigation model. The application owns values and selection; the UI retains focus and pointer capture. Painting never activates a control.
 
 [ADR 0014](adr/0014-offline-modules.md) resolves vendored Luau modules offline. Imports do not grant capabilities; Game packages contain only reachable Game modules, their entry point and admission metadata.
