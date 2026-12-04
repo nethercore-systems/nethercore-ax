@@ -26,11 +26,69 @@ pub fn sphere_box_overlap(
     Ok(squared <= radius * radius)
 }
 
+/// Distance in metres to a solid box, using the overlap input domain.
+/// The reference uses f64 arithmetic and output. Bounds are inclusive;
+/// starts inside return +0. No normal is computed.
+pub fn ray_box_distance(
+    origin: [f32; 3],
+    direction: [f32; 3],
+    max_distance: f32,
+    lower: [f32; 3],
+    upper: [f32; 3],
+) -> Result<Option<f64>, &'static str> {
+    let valid = |x: f32| x.abs() <= 1_048_576.0 && !x.is_subnormal();
+    if direction == [0.0; 3]
+        || max_distance < 0.0
+        || !valid(max_distance)
+        || !origin.into_iter().chain(direction).all(valid)
+    {
+        return Err("invalid ray");
+    }
+    if lower
+        .into_iter()
+        .zip(upper)
+        .any(|(lo, hi)| !valid(lo) || !valid(hi) || lo >= hi)
+    {
+        return Err("invalid collision geometry");
+    }
+    let [x, y, z] = direction.map(f64::from);
+    let length = (x * x + y * y + z * z).sqrt();
+    let mut enter = 0.0_f64;
+    let mut exit = f64::from(max_distance);
+    for (i, d) in [x, y, z].into_iter().enumerate() {
+        let [o, lo, hi] = [origin[i], lower[i], upper[i]].map(f64::from);
+        if d == 0.0 {
+            if o < lo || o > hi {
+                return Ok(None);
+            }
+            continue;
+        }
+        let a = (lo - o) * length / d;
+        let b = (hi - o) * length / d;
+        enter = enter.max(a.min(b));
+        exit = exit.min(a.max(b));
+        if enter > exit {
+            return Ok(None);
+        }
+    }
+    Ok(Some(enter + 0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host::{HostVm, Profile};
     use mlua::{Error, Result};
+
+    #[test]
+    fn ray_box_reference() {
+        let ray = |o, d, max| ray_box_distance(o, d, max, [-1.0; 3], [1.0; 3]);
+        assert_eq!(ray([3.0, 1.0, 0.0], [-2.0, 0.0, 0.0], 2.0), Ok(Some(2.0)));
+        assert_eq!(ray([3.0, 1.0, 0.0], [-2.0, 0.0, 0.0], 1.0), Ok(None));
+        assert_eq!(ray([3.0, 2.0, 0.0], [-2.0, 0.0, 0.0], 2.0), Ok(None));
+        assert_eq!(ray([0.0; 3], [1.0, 0.0, 0.0], 0.0), Ok(Some(0.0)));
+        assert!(ray([0.0; 3], [0.0; 3], 2.0).is_err());
+    }
 
     #[test]
     fn headless_sphere_box_contact_and_recovery() -> Result<()> {
