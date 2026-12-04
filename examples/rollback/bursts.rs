@@ -17,7 +17,11 @@ fn game(mib: usize, slots: usize) -> Result<Game> {
     Game::fixture(2, size, &source, Some((c"buffer", ffi::luaopen_buffer)))
 }
 fn axis(f: i32, slot: usize) -> i8 {
-    ((f + slot as i32) % 3 - 1) as i8
+    if slot % 2 == 1 {
+        -1
+    } else {
+        ((f + (slot / 2) as i32) % 2) as i8
+    }
 }
 fn sample(f: i32, slot: usize) -> Sample {
     Sample {
@@ -32,6 +36,30 @@ fn pack(v: impl DoubleEndedIterator<Item = i8>) -> i32 {
 struct State {
     primary: [i32; 8],
     others: [[i32; 5]; 7],
+}
+fn verify_pickups(trace: &[State], slots: usize) {
+    for pair in 0..slots / 2 {
+        let pose = |s: &State| -> [i32; 5] {
+            if pair == 0 {
+                s.primary[..5].try_into().unwrap()
+            } else {
+                s.others[pair - 1]
+            }
+        };
+        let mut resets = 0;
+        for ticks in trace.windows(2) {
+            let [p, a, b, sa, sb] = pose(&ticks[0]);
+            if a == p || b == p {
+                assert!(sa + sb > 0);
+                assert_eq!(pose(&ticks[1]), [p, p - 2, p + 2, sa, sb]);
+                resets += 1;
+            }
+        }
+        assert!(
+            resets > 0,
+            "pair {pair}: measured no completed pickup/reset"
+        );
+    }
 }
 fn simulate(vm: &mut Game, input: i32, slots: usize) -> Result<State> {
     let mut state = State {
@@ -195,6 +223,7 @@ fn cell(hz: usize, mib: usize, slots: usize, ms: usize, samples: usize) -> Resul
         assert!(x.confirmed >= first + actual as i32 - 1);
         if actual != depth {
             assert_eq!((depth, actual), (18, 17));
+            verify_pickups(&x.trace[..=x.confirmed as usize], slots);
             println!("{prefix},prediction_stall,,{actual},,,{}", x.peak);
             return Ok(());
         }
@@ -210,6 +239,7 @@ fn cell(hz: usize, mib: usize, slots: usize, ms: usize, samples: usize) -> Resul
             );
         }
     }
+    verify_pickups(&x.trace[..=x.confirmed as usize], slots);
     Ok(())
 }
 pub(super) fn run() -> Result<()> {
