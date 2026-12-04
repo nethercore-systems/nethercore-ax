@@ -31,6 +31,77 @@ pub fn check_packaged_size(file: &[u8]) -> Result<(), OversizeCartridge> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub struct Mode<'a> {
+    pub id: &'a str,
+    pub layouts: &'a [Layout<'a>],
+}
+
+#[derive(Clone, Copy)]
+pub struct Layout<'a> {
+    pub players: u8,
+    /// Empty for free-for-all. Sizes are unordered; assignment is session data.
+    pub team_sizes: &'a [u8],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ManifestError {
+    ModeCount,
+    ModeId,
+    DuplicateMode,
+    LayoutCount,
+    Layout,
+    DuplicateLayout,
+}
+
+/// Validate decoded multiplayer declarations independently of the ROM encoding.
+/// Development bounds are 256 modes, 64 layouts per mode and 32 bytes per ID.
+/// The reader must enforce its byte and count limits before decoding.
+pub fn validate_modes(modes: &[Mode<'_>]) -> Result<(), ManifestError> {
+    use std::collections::BTreeSet;
+
+    if !(1..=256).contains(&modes.len()) {
+        return Err(ManifestError::ModeCount);
+    }
+    let mut ids = BTreeSet::new();
+    for mode in modes {
+        let id = mode.id.as_bytes();
+        if id.len() > 32
+            || !id.first().is_some_and(u8::is_ascii_lowercase)
+            || !id.iter().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+            })
+        {
+            return Err(ManifestError::ModeId);
+        }
+        if !ids.insert(mode.id) {
+            return Err(ManifestError::DuplicateMode);
+        }
+        if !(1..=64).contains(&mode.layouts.len()) {
+            return Err(ManifestError::LayoutCount);
+        }
+        let mut layouts = BTreeSet::new();
+        for &Layout { players, team_sizes } in mode.layouts {
+            if !(1..=16).contains(&players)
+                || team_sizes.len() > usize::from(players)
+                || (!team_sizes.is_empty()
+                    && (team_sizes.contains(&0)
+                        || team_sizes.iter().copied().map(u16::from).sum::<u16>()
+                            != u16::from(players)))
+            {
+                return Err(ManifestError::Layout);
+            }
+            let mut teams = [0; 16];
+            teams[..team_sizes.len()].copy_from_slice(team_sizes);
+            teams[..team_sizes.len()].sort_unstable();
+            if !layouts.insert((players, teams)) {
+                return Err(ManifestError::DuplicateLayout);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
