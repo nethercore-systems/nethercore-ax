@@ -54,7 +54,7 @@ pub fn ray_box_distance(
     let [x, y, z] = direction.map(f64::from);
     let length = (x * x + y * y + z * z).sqrt();
     let mut enter = 0.0_f64;
-    let mut exit = f64::from(max_distance);
+    let mut exit = f64::INFINITY;
     for (i, d) in [x, y, z].into_iter().enumerate() {
         let [o, lo, hi] = [origin[i], lower[i], upper[i]].map(f64::from);
         if d == 0.0 {
@@ -63,15 +63,17 @@ pub fn ray_box_distance(
             }
             continue;
         }
-        let a = (lo - o) * length / d;
-        let b = (hi - o) * length / d;
+        // Compare ray parameters before rounding the hit to metres.
+        let a = (lo - o) / d;
+        let b = (hi - o) / d;
         enter = enter.max(a.min(b));
         exit = exit.min(a.max(b));
         if enter > exit {
             return Ok(None);
         }
     }
-    Ok(Some(enter + 0.0))
+    let distance = enter * length + 0.0;
+    Ok((distance <= f64::from(max_distance)).then_some(distance))
 }
 
 #[cfg(test)]
@@ -79,6 +81,16 @@ mod tests {
     use super::*;
     use crate::host::{HostVm, Profile};
     use mlua::{Error, Result};
+
+    #[test]
+    fn oblique_ray_touches_box_corner() {
+        let lower = [1.0, 0.0, -1.0];
+        let upper = [2.0, 12.0, 1.0];
+        assert_eq!(
+            ray_box_distance([0.0; 3], [1.0, 12.0, 0.0], 20.0, lower, upper),
+            Ok(Some(145.0_f64.sqrt()))
+        );
+    }
 
     #[test]
     fn ray_box_reference() {
