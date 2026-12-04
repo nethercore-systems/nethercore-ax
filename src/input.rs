@@ -13,6 +13,14 @@ pub struct Button {
     pub control: u16,
 }
 
+impl Button {
+    /// Reserved control IDs on the assigned pad, fed by its calibrated
+    /// analog reports rather than raw button events. Press at 32768 or
+    /// above and release at 24575 or below, on a 0..=65535 scale.
+    pub const PAD_LT: u16 = u16::MAX - 1;
+    pub const PAD_RT: u16 = u16::MAX;
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Binding {
     pub button: Button,
