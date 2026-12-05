@@ -283,11 +283,18 @@ mod tests {
     fn luau_nearest_ray_returns_golden_distance_and_id() -> Result<()> {
         HostVm::fixture(Profile::Game, false)?.run(|lua| {
             use mlua::{Table, Value};
-            let nearest = lua.create_function(|_, (targets, skip): (Table, Value)| {
+            // Fixture-only budget: each candidate costs one unit at the 64-box worst case.
+            let remaining = std::cell::Cell::new(MAX_RAY_BOXES);
+            let nearest = lua.create_function(move |_, (targets, skip): (Table, Value)| {
                 let len = targets.raw_len();
                 if len > MAX_RAY_BOXES {
                     return Err(Error::runtime("too many ray targets"));
                 }
+                let left = remaining
+                    .get()
+                    .checked_sub(len.max(1))
+                    .ok_or_else(|| Error::runtime("ray fixture work budget exhausted"))?;
+                remaining.set(left);
                 let id = |v| {
                     let n = match v {
                         Value::Integer(n) => n as f64,
@@ -337,7 +344,12 @@ mod tests {
                  assert(matches(nearest, true, nil, 1, 9))
                  -- Both paths agree on the distance and on the wrong tied ID.
                  local function wrong_tie() return 2, 7, 2, 7 end
-                 assert(not matches(wrong_tie, true, 9, 2, 3))",
+                 assert(not matches(wrong_tie, true, 9, 2, 3))
+                 -- Individually admissible, but not after the preceding calls.
+                 local full = {}
+                 for i = 1, 64 do full[i] = box(i, 2) end
+                 assert(not pcall(nearest, full, nil))
+                 assert(matches(nearest, false, nil, 1, 9))",
             )
             .call(nearest)
         })
