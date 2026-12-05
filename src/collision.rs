@@ -1,4 +1,7 @@
-//! Headless analytic reference queries, not a qualified game backend.
+//! Headless collision fixtures and analytic reference queries.
+
+mod parry_boxes;
+pub use parry_boxes::headless_ray_boxes;
 
 /// Test a sphere against an axis-aligned box in metres. Touching counts.
 /// Inputs are binary32, bounded to +/- 2^20, with signed zero treated as zero
@@ -97,14 +100,18 @@ fn component(v: mlua::Value) -> mlua::Result<f32> {
 }
 
 fn vector(v: mlua::Table) -> mlua::Result<[f32; 3]> {
-    if v.raw_len() != 3 {
-        return Err(mlua::Error::runtime("expected three collision components"));
+    vector_in_dimension(v, 3)
+}
+
+fn vector_in_dimension(v: mlua::Table, dimension: usize) -> mlua::Result<[f32; 3]> {
+    if v.raw_len() != dimension {
+        return Err(mlua::Error::runtime("wrong number of collision components"));
     }
-    Ok([
-        component(v.raw_get(1)?)?,
-        component(v.raw_get(2)?)?,
-        component(v.raw_get(3)?)?,
-    ])
+    let mut result = [0.0; 3];
+    for (i, x) in result[..dimension].iter_mut().enumerate() {
+        *x = component(v.raw_get(i + 1)?)? + 0.0;
+    }
+    Ok(result)
 }
 
 /// Build the explicit-geometry ray/box binding for a metered headless fixture.
