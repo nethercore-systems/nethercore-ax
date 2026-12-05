@@ -280,9 +280,11 @@ mod tests {
     #[test]
     fn luau_nearest_ray_returns_golden_distance_and_id() -> Result<()> {
         HostVm::fixture(Profile::Game, false)?.run(|lua| {
-            let nearest = lua.create_function(|_, (reverse, skip): (bool, Option<u32>)| {
+            let nearest = lua.create_function(|_, args| {
+                let (reverse, skip, x): (bool, Option<u32>, mlua::Value) = args;
+                let x = component(x)?;
                 let target = |id, x| (id, [x, -1.0, -1.0], [x + 1.0, 1.0, 1.0]);
-                let mut boxes = [target(7, 2.0), target(3, 2.0), target(9, 1.0)];
+                let mut boxes = [target(7, 2.0), target(3, 2.0), target(9, x)];
                 if reverse {
                     boxes.reverse();
                 }
@@ -295,13 +297,17 @@ mod tests {
             })?;
             lua.load(
                 "local nearest = ...
-                 local function matches(cast, reverse, skip, distance, id)
-                     local d, i, first_d, first_i = cast(reverse, skip)
+                 local function matches(cast, reverse, skip, distance, id, x)
+                     local d, i, first_d, first_i = cast(reverse, skip, x or 1)
                      return d == distance and i == id and first_d == d and first_i == i
                  end
                  assert(matches(nearest, false, nil, 1, 9))
                  assert(matches(nearest, false, 9, 2, 3))
                  assert(matches(nearest, true, 9, 2, 3))
+                 -- Move the closest box behind the tied pair, then restore it.
+                 assert(matches(nearest, false, nil, 2, 3, 3))
+                 assert(matches(nearest, true, nil, 2, 3, 3))
+                 assert(matches(nearest, true, nil, 1, 9))
                  -- Both paths agree on the distance and on the wrong tied ID.
                  local function wrong_tie() return 2, 7, 2, 7 end
                  assert(not matches(wrong_tie, true, 9, 2, 3))",
