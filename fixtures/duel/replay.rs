@@ -32,6 +32,36 @@ fn observe(state: &Table) -> Result<Observation> {
     ])
 }
 
+struct DuelView {
+    vm: HostVm,
+    draw: Function,
+    fixture: Table,
+}
+
+impl DuelView {
+    fn new(source: &str, seed: u16) -> Result<Self> {
+        let vm = HostVm::fixture(Profile::Game, false)?;
+        let (draw, fixture) = vm.run(|lua| {
+            let (cart, fixture) = duel_surface::load(lua, source, seed)?;
+            Ok((cart.raw_get::<Function>("draw")?, fixture))
+        })?;
+        Ok(Self { vm, draw, fixture })
+    }
+
+    fn frame(&self, [_, x1, x2, ..]: Observation, slot: usize) -> Result<()> {
+        self.vm.run(|lua| {
+            let x = lua.create_sequence_from([x1, x2])?;
+            x.set_readonly(true);
+            let view = lua.create_table()?;
+            view.raw_set("x", x)?;
+            view.raw_set("slot", slot)?;
+            view.set_readonly(true);
+            self.fixture.raw_set("view", view)?;
+            self.draw.call(())
+        })
+    }
+}
+
 pub fn trace(recording: &str, seed: u16, paced: bool) -> Result<()> {
     let inputs = match recording {
         "both" => BOTH_ARRIVE,
