@@ -172,21 +172,31 @@ fn paced_duel_correction(
 
 #[test]
 fn isolated_duel_draw_records_local_views_without_changing_ticks() -> Result<()> {
-    let source = CART.replace(
-        "draw = function() end,",
-        "draw = function()
-            if fixture.try_write then fixture.view.x[1] = 99 end
-            fixture.marker = fixture.view.x[fixture.view.slot]
-        end,",
-    );
+    let source = CART
+        .replace("local duel = {}", "local duel = {}\nlocal retained")
+        .replace(
+            "update = function()",
+            "update = function()\n        assert(retained == nil)",
+        )
+        .replace(
+            "draw = function() end,",
+            "draw = function()
+                local sample = fixture.view
+                if fixture.try_write then sample.x[1] = 99 end
+                fixture.previous_slot = if retained then retained.slot else nil
+                retained = sample
+                fixture.marker = sample.x[sample.slot]
+            end,",
+        );
     let render = HostVm::fixture(Profile::Game, false)?;
     let (draw, fixture) = render.run(|lua| {
         let (cart, fixture) = duel_surface::load(lua, &source, SEED)?;
         Ok((cart.raw_get::<Function>("draw")?, fixture))
     })?;
     let expected = replay(CART, SEED, &FIRST_WAITS)?;
+    let mut previous_slot = None;
     for slots in [&[][..], &[1][..], &[1, 2][..], &[2, 1][..]] {
-        let present = |[_, x1, x2, ..]: Observation| -> Result<()> {
+        let mut present = |[_, x1, x2, ..]: Observation| -> Result<()> {
             for &slot in slots {
                 render.run(|lua| {
                     let x = lua.create_sequence_from([x1, x2])?;
@@ -203,6 +213,11 @@ fn isolated_duel_draw_records_local_views_without_changing_ticks() -> Result<()>
                     fixture.raw_set("marker", Value::Nil)?;
                     draw.call::<()>(())?;
                     assert_eq!(fixture.raw_get::<i32>("marker")?, [x1, x2][slot - 1]);
+                    assert_eq!(
+                        fixture.raw_get::<Option<usize>>("previous_slot")?,
+                        previous_slot
+                    );
+                    previous_slot = Some(slot);
                     Ok(())
                 })?;
             }
