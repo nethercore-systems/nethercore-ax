@@ -6,6 +6,7 @@ pub enum AdmissionError {
     Version,
     SlotBudget,
     SessionBudget,
+    Disagreement,
 }
 
 /// Validate one entry per agreed slot, in slot order. `None` means no save;
@@ -35,6 +36,24 @@ pub fn check_starting_saves(
             .ok_or(AdmissionError::SessionBudget)?;
     }
     Ok(session - remaining)
+}
+
+/// Check one peer's starting saves against the host's ordered proposal
+/// before `init()`. Both lists must fit the same admission limits.
+pub fn check_starting_save_agreement(
+    player_count: usize,
+    proposed: &[Option<(u32, &[u8])>],
+    peer: &[Option<(u32, &[u8])>],
+    version: u32,
+    per_slot: usize,
+    session: usize,
+) -> Result<usize, AdmissionError> {
+    let bytes = check_starting_saves(player_count, proposed, version, per_slot, session)?;
+    check_starting_saves(player_count, peer, version, per_slot, session)?;
+    if proposed != peer {
+        return Err(AdmissionError::Disagreement);
+    }
+    Ok(bytes)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +129,19 @@ mod tests {
                 .local_store(0),
             None
         );
+    }
+
+    #[test]
+    fn starting_saves_must_agree_in_slot_order() {
+        let save = Some((1, b"cart".as_slice()));
+        let check = |peer: &[_]| check_starting_save_agreement(2, &[save, None], peer, 1, 4, 4);
+        assert_eq!(check(&[save, None]), Ok(4));
+        assert_eq!(check(&[None, save]), Err(AdmissionError::Disagreement));
+        assert_eq!(
+            check(&[save, Some((1, b"".as_slice()))]),
+            Err(AdmissionError::Disagreement)
+        );
+        assert_eq!(check(&[save, save]), Err(AdmissionError::SessionBudget));
     }
 
     #[test]
