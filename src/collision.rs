@@ -88,6 +88,33 @@ pub fn ray_box_distance(
     Ok(Some(distance.min(limit)))
 }
 
+/// Build the explicit-geometry ray/box binding for a metered headless fixture.
+/// Numeric inputs round to binary32 before native validation; a miss is nil.
+/// This is not installed in cartridge environments.
+pub fn headless_ray_box(lua: &mlua::Lua) -> mlua::Result<mlua::Function> {
+    use mlua::{Error, Table, Value};
+    type Args = (Table, Table, Value, Table, Table);
+    let component = |v| match v {
+        Value::Integer(n) => Ok(n as f32),
+        Value::Number(n) => Ok(n as f32),
+        _ => Err(Error::runtime("expected numeric ray/box component")),
+    };
+    let vector = move |v: Table| {
+        if v.raw_len() != 3 {
+            return Err(Error::runtime("expected three ray/box components"));
+        }
+        Ok([
+            component(v.raw_get(1)?)?,
+            component(v.raw_get(2)?)?,
+            component(v.raw_get(3)?)?,
+        ])
+    };
+    lua.create_function(move |_, (o, d, limit, lo, hi): Args| {
+        let (o, d) = (vector(o)?, vector(d)?);
+        ray_box_distance(o, d, component(limit)?, vector(lo)?, vector(hi)?).map_err(Error::runtime)
+    })
+}
+
 /// Stable ID, lower corner, upper corner.
 pub type RayBox = (u32, [f32; 3], [f32; 3]);
 
@@ -263,11 +290,8 @@ mod tests {
 
     #[test]
     fn headless_ray_box_distance_and_recovery() -> Result<()> {
-        type Args = ([f32; 3], [f32; 3], f32, [f32; 3], [f32; 3]);
         HostVm::fixture(Profile::Game, false)?.run(|lua| {
-            let ray = lua.create_function(|_, (o, d, limit, lo, hi): Args| {
-                ray_box_distance(o, d, limit, lo, hi).map_err(Error::runtime)
-            })?;
+            let ray = headless_ray_box(lua)?;
             lua.load(
                 "local ray = ...
                  local lo, hi = {5,0,-1}, {6,13,1}
@@ -275,6 +299,8 @@ mod tests {
                  assert(ray(o, d, 12, lo, hi) == nil)
                  assert(not pcall(ray, o, {0,0,0}, 13, lo, hi))
                  assert(not pcall(ray, o, {1,0/0,0}, 13, lo, hi))
+                 assert(not pcall(ray, o, d, '13', lo, hi))
+                 assert(not pcall(ray, o, {455,1092}, 13, lo, hi))
                  assert(ray(o, d, 13, lo, hi) == 13)
                  local inside = ray({5,1,0}, {1,0,0}, -0.0, lo, hi)
                  assert(inside == 0 and 1 / inside > 0)",
