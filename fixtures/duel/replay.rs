@@ -32,13 +32,17 @@ fn observe(state: &Table) -> Result<Observation> {
     ])
 }
 
-pub fn trace(recording: &str, seed: u16) -> Result<()> {
+pub fn trace(recording: &str, seed: u16, paced: bool) -> Result<()> {
     let inputs = match recording {
         "both" => BOTH_ARRIVE,
         "wait" => FIRST_WAITS,
         _ => return Err(Error::runtime("expected recording both or wait")),
     };
-    let states = replay(CART, seed, &inputs)?;
+    let states = if paced {
+        replay_paced(seed, &inputs)?
+    } else {
+        replay(CART, seed, &inputs)?
+    };
     print!("seed {seed} inputs ");
     for [a, b] in inputs {
         print!("{:02x}", ((a as u8) << 4) | (b as u8 & 15));
@@ -77,7 +81,6 @@ fn paced_duel_matches_straight_replay() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
 fn replay_paced(seed: u16, inputs: &[[i8; 2]]) -> Result<Vec<Observation>> {
     use ax_bench::scheduler::FixedClock;
     use std::time::{Duration, Instant};
