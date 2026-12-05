@@ -113,7 +113,9 @@ fn vector(v: mlua::Table) -> mlua::Result<[f32; 3]> {
 pub fn headless_ray_box(lua: &mlua::Lua) -> mlua::Result<mlua::Function> {
     use mlua::{Error, Table, Value};
     type Args = (Table, Table, Value, Table, Table);
-    lua.create_function(|_, (o, d, limit, lo, hi): Args| {
+    lua.create_function(|lua, (o, d, limit, lo, hi): Args| {
+        // Fixed fixture charge for four 3-component vectors and one box cast.
+        crate::host::charge_native(lua, 32)?;
         let (o, d) = (vector(o)?, vector(d)?);
         ray_box_distance(o, d, component(limit)?, vector(lo)?, vector(hi)?).map_err(Error::runtime)
     })
