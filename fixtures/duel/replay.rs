@@ -78,6 +78,45 @@ fn paced_duel_matches_straight_replay() -> Result<()> {
 }
 
 #[test]
+fn uncapped_headless_pacing_smoke() -> Result<()> {
+    use ax_bench::scheduler::FixedClock;
+    use std::time::{Duration, Instant};
+
+    let game = start(CART, SEED)?;
+    let state: Table = game.fixture.raw_get("duel")?;
+    let mut trace = vec![observe(&state)?];
+    let mut clock = FixedClock::default();
+    let (mut frames, mut catch_up) = (0, 0);
+    let mut max_burst = Duration::ZERO;
+    let origin = Instant::now();
+    while trace.len() <= BOTH_ARRIVE.len() {
+        let frame = Instant::now();
+        let elapsed = frame.duration_since(origin);
+        let ran = clock.try_run_due(elapsed, 2, |tick| {
+            let Some(&moves) = BOTH_ARRIVE.get(tick as usize) else {
+                return Ok::<_, Error>(false);
+            };
+            game.tick(moves)?;
+            trace.push(observe(&state)?);
+            Ok(true)
+        })?;
+        frames += 1;
+        catch_up += (ran > 1) as usize;
+        if ran > 0 {
+            max_burst = max_burst.max(frame.elapsed());
+        } else if elapsed >= Duration::from_secs(5) {
+            return Err(Error::runtime("headless pacing stopped advancing"));
+        }
+    }
+    eprintln!(
+        "headless: {} ticks, {frames} dispatches, {catch_up} catch-up dispatches, max burst {max_burst:?}",
+        trace.len() - 1
+    );
+    assert_eq!(trace, replay(CART, SEED, &BOTH_ARRIVE)?);
+    Ok(())
+}
+
+#[test]
 fn pickup_duel() -> Result<()> {
     for (inputs, contact, score) in [
         (BOTH_ARRIVE, [0, 0], [1, 0]),
