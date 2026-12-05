@@ -163,6 +163,7 @@ fn uncapped_headless_pacing_smoke() -> Result<()> {
         assert_eq!(replay_paced(SEED, &inputs, None)?, expected);
         let view = DuelView::new(CART, SEED)?;
         assert_eq!(replay_paced(SEED, &inputs, Some(&view))?, expected);
+        assert_eq!(view.fixture.raw_get::<i32>("marker")?, expected[4][1]);
     }
     Ok(())
 }
@@ -230,14 +231,11 @@ fn isolated_duel_draw_records_local_views_without_changing_ticks() -> Result<()>
             "update = function()\n        assert(retained == nil)",
         )
         .replace(
-            "draw = function() end,",
-            "draw = function()
-                local sample = fixture.view
+            "local sample = fixture.view",
+            "local sample = fixture.view
                 if fixture.try_write then sample.x[1] = 99 end
                 fixture.previous_slot = if retained then retained.slot else nil
-                retained = sample
-                fixture.marker = sample.x[sample.slot]
-            end,",
+                retained = sample",
         );
     let render = HostVm::fixture(Profile::Game, false)?;
     let (draw, fixture) = render.run(|lua| {
