@@ -1,4 +1,5 @@
 //! First-playable host input policy. This fixture layout is not the cartridge ABI or wire format.
+pub mod cartridge;
 pub mod host;
 use ggrs::{
     Config, Frame, GgrsError, GgrsEvent, GgrsRequest, InputPredictor, NonBlockingSocket,
