@@ -141,6 +141,8 @@ pub fn nearest_ray_box(
     Ok(best)
 }
 
+const MAX_RAY_BOXES: usize = 64;
+
 fn visit_ray_box_hits(
     origin: [f32; 3],
     direction: [f32; 3],
@@ -152,7 +154,7 @@ fn visit_ray_box_hits(
     if !valid_ray(origin, direction, limit) {
         return Err("invalid ray");
     }
-    if boxes.len() > 64 {
+    if boxes.len() > MAX_RAY_BOXES {
         return Err("too many ray targets");
     }
     // ponytail: quadratic ID check for the fixture; index larger sets on admission.
@@ -280,13 +282,33 @@ mod tests {
     #[test]
     fn luau_nearest_ray_returns_golden_distance_and_id() -> Result<()> {
         HostVm::fixture(Profile::Game, false)?.run(|lua| {
-            let nearest = lua.create_function(|_, args| {
-                let (reverse, skip, x): (bool, Option<u32>, mlua::Value) = args;
-                let x = component(x)?;
-                let target = |id, x| (id, [x, -1.0, -1.0], [x + 1.0, 1.0, 1.0]);
-                let mut boxes = [target(7, 2.0), target(3, 2.0), target(9, x)];
-                if reverse {
-                    boxes.reverse();
+            use mlua::{Table, Value};
+            let nearest = lua.create_function(|_, (targets, skip): (Table, Value)| {
+                let len = targets.raw_len();
+                if len > MAX_RAY_BOXES {
+                    return Err(Error::runtime("too many ray targets"));
+                }
+                let id = |v| {
+                    let n = match v {
+                        Value::Integer(n) => n as f64,
+                        Value::Number(n) => n,
+                        _ => f64::NAN,
+                    };
+                    if (0.0..=f64::from(u32::MAX)).contains(&n) && n.fract() == 0.0 {
+                        Ok(n as u32)
+                    } else {
+                        Err(Error::runtime("invalid ray target ID"))
+                    }
+                };
+                let skip = if skip.is_nil() { None } else { Some(id(skip)?) };
+                let mut boxes = Vec::with_capacity(len);
+                for i in 1..=len {
+                    let b: Table = targets.raw_get(i)?;
+                    boxes.push((
+                        id(b.raw_get(1)?)?,
+                        vector(b.raw_get(2)?)?,
+                        vector(b.raw_get(3)?)?,
+                    ));
                 }
                 let hit = nearest_ray_box([0.0; 3], [1.0, 0.0, 0.0], 4.0, &boxes, skip);
                 let (distance, id) = hit.map_err(Error::runtime)?.unzip();
@@ -297,8 +319,13 @@ mod tests {
             })?;
             lua.load(
                 "local nearest = ...
+                 local function box(id, x) return {id, {x,-1,-1}, {x+1,1,1}} end
+                 assert(not pcall(nearest, {box('7', 2)}, nil))
+                 assert(not pcall(nearest, {box(7.5, 2)}, nil))
+                 assert(not pcall(nearest, {box(7, 2)}, '7'))
                  local function matches(cast, reverse, skip, distance, id, x)
-                     local d, i, first_d, first_i = cast(reverse, skip, x or 1)
+                     local a, b, c = box(7, 2), box(3, 2), box(9, x or 1)
+                     local d, i, first_d, first_i = cast(if reverse then {c,b,a} else {a,b,c}, skip)
                      return d == distance and i == id and first_d == d and first_i == i
                  end
                  assert(matches(nearest, false, nil, 1, 9))
