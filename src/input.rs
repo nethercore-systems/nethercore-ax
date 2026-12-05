@@ -81,6 +81,26 @@ impl TickSample {
         }
         out
     }
+
+    /// Read one complete development replay sample. The caller binds its action schema.
+    pub fn from_le_bytes(bytes: [u8; 44]) -> Self {
+        let mask = |i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let pair = |i| [bytes[i], bytes[i + 1]];
+        let axis = |i| i16::from_le_bytes(pair(i));
+        Self {
+            buttons: DigitalSample {
+                held: mask(0),
+                pressed: mask(8),
+                released: mask(16),
+            },
+            pad: PadAxes {
+                sticks: [[axis(24), axis(26)], [axis(28), axis(30)]],
+                triggers: [u16::from_le_bytes(pair(32)), u16::from_le_bytes(pair(34))],
+            },
+            motion: [axis(36), axis(38)],
+            wheel: [axis(40), axis(42)],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -445,7 +465,9 @@ mod tests {
         let mut incremental = sampler();
         let mut all = events.as_slice();
         let (mut first, mut second) = events.split_at(5);
-        let tick = eager.sample_tick(&mut all).unwrap().to_le_bytes();
+        let sample = eager.sample_tick(&mut all).unwrap();
+        let tick = sample.to_le_bytes();
+        assert_eq!(TickSample::from_le_bytes(tick), sample);
         assert_eq!(
             incremental.sample_tick(&mut first).unwrap().to_le_bytes(),
             tick,
