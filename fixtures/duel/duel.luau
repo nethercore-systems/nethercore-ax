@@ -11,7 +11,11 @@ return {
         assert(match.player_count == 2 and match.mode == 'pickup-duel')
         duel.pickup = if random_u16() < 32768 then 0 else 1
         reset_positions()
-        duel.score = {0, 0}
+        local saves = match.starting_saves
+        duel.score = {
+            if saves[1] == 'loadout' then 2 else 0,
+            if saves[2] == 'loadout' then 2 else 0,
+        }
         fixture.duel = duel -- The headless fixture reads the game's own state.
     end,
     update = function()
