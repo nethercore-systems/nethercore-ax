@@ -117,6 +117,48 @@ fn uncapped_headless_pacing_smoke() -> Result<()> {
 }
 
 #[test]
+fn paced_duel_corrects_late_input_without_rewinding_clock() -> Result<()> {
+    use ax_bench::scheduler::FixedClock;
+    use std::time::Duration;
+
+    let expected = replay(CART, SEED, &FIRST_WAITS)?;
+    let game = start(CART, SEED)?;
+    let state: Table = game.fixture.raw_get("duel")?;
+    let mut trace = vec![observe(&state)?];
+    let mut clock = FixedClock::default();
+    let ran = clock.try_run_due(Duration::from_millis(25), 3, |tick| {
+        game.tick(BOTH_ARRIVE[tick as usize])?;
+        trace.push(observe(&state)?);
+        Ok::<_, Error>(true)
+    })?;
+    assert_eq!(ran, 3);
+    assert_ne!(trace[2], expected[2]);
+
+    // The duel uses RNG only at init; these five fields are its mutable game state.
+    let [pickup, x1, x2, score1, score2] = trace[1];
+    game.vm.run(|lua| {
+        state.raw_set("pickup", pickup)?;
+        state.raw_set("x", lua.create_sequence_from([x1, x2])?)?;
+        state.raw_set("score", lua.create_sequence_from([score1, score2])?)
+    })?;
+    trace.truncate(2);
+    for &moves in &FIRST_WAITS[1..3] {
+        game.tick(moves)?;
+        trace.push(observe(&state)?);
+    }
+
+    let ran = clock.try_run_due(Duration::from_millis(34), 3, |tick| {
+        assert_eq!(tick, 3);
+        game.tick(FIRST_WAITS[tick as usize])?;
+        trace.push(observe(&state)?);
+        Ok::<_, Error>(true)
+    })?;
+    assert_eq!(ran, 1);
+    assert_eq!(trace, expected);
+    Ok(())
+}
+
+#[test]
 fn pickup_duel() -> Result<()> {
     for (inputs, contact, score) in [
         (BOTH_ARRIVE, [0, 0], [1, 0]),
