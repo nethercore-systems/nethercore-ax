@@ -11,23 +11,25 @@ type Observation = [i32; 5]; // pickup, x1, x2, score1, score2
 fn replay(source: &str, seed: u16, inputs: &[[i8; 2]]) -> Result<Vec<Observation>> {
     let game = start(source, seed)?;
     let state: Table = game.fixture.raw_get("duel")?;
-    let observe = || -> Result<Observation> {
-        let x: Table = state.raw_get("x")?;
-        let score: Table = state.raw_get("score")?;
-        Ok([
-            observed_i32(state.raw_get("pickup")?)?,
-            observed_i32(x.raw_get(1)?)?,
-            observed_i32(x.raw_get(2)?)?,
-            observed_i32(score.raw_get(1)?)?,
-            observed_i32(score.raw_get(2)?)?,
-        ])
-    };
+    let observe = || observe(&state);
     let mut trace = vec![observe()?];
     for &moves in inputs {
         game.tick(moves)?;
         trace.push(observe()?);
     }
     Ok(trace)
+}
+
+fn observe(state: &Table) -> Result<Observation> {
+    let x: Table = state.raw_get("x")?;
+    let score: Table = state.raw_get("score")?;
+    Ok([
+        observed_i32(state.raw_get("pickup")?)?,
+        observed_i32(x.raw_get(1)?)?,
+        observed_i32(x.raw_get(2)?)?,
+        observed_i32(score.raw_get(1)?)?,
+        observed_i32(score.raw_get(2)?)?,
+    ])
 }
 
 pub fn trace(recording: &str, seed: u16) -> Result<()> {
@@ -48,6 +50,29 @@ pub fn trace(recording: &str, seed: u16) -> Result<()> {
             print!("{byte:02x}");
         }
         println!();
+    }
+    Ok(())
+}
+
+#[test]
+fn paced_duel_matches_straight_replay() -> Result<()> {
+    use ax_bench::scheduler::FixedClock;
+    use std::time::Duration;
+
+    for inputs in [BOTH_ARRIVE, FIRST_WAITS] {
+        let game = start(CART, SEED)?;
+        let state: Table = game.fixture.raw_get("duel")?;
+        let mut trace = vec![observe(&state)?];
+        let mut clock = FixedClock::default();
+        for (ms, expected) in [(8, 0), (9, 1), (34, 2), (34, 1)] {
+            let ran = clock.try_run_due(Duration::from_millis(ms), 2, |tick| {
+                game.tick(inputs[tick as usize])?;
+                trace.push(observe(&state)?);
+                Ok::<_, Error>(true)
+            })?;
+            assert_eq!(ran, expected);
+        }
+        assert_eq!(trace, replay(CART, SEED, &inputs)?);
     }
     Ok(())
 }
