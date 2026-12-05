@@ -77,23 +77,23 @@ fn paced_duel_matches_straight_replay() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn uncapped_headless_pacing_smoke() -> Result<()> {
+#[cfg(test)]
+fn replay_paced(seed: u16, inputs: &[[i8; 2]]) -> Result<Vec<Observation>> {
     use ax_bench::scheduler::FixedClock;
     use std::time::{Duration, Instant};
 
-    let game = start(CART, SEED)?;
+    let game = start(CART, seed)?;
     let state: Table = game.fixture.raw_get("duel")?;
     let mut trace = vec![observe(&state)?];
     let mut clock = FixedClock::default();
     let (mut frames, mut catch_up) = (0, 0);
     let mut max_burst = Duration::ZERO;
     let origin = Instant::now();
-    while trace.len() <= BOTH_ARRIVE.len() {
+    while trace.len() <= inputs.len() {
         let frame = Instant::now();
         let elapsed = frame.duration_since(origin);
         let ran = clock.try_run_due(elapsed, 2, |tick| {
-            let Some(&moves) = BOTH_ARRIVE.get(tick as usize) else {
+            let Some(&moves) = inputs.get(tick as usize) else {
                 return Ok::<_, Error>(false);
             };
             game.tick(moves)?;
@@ -112,7 +112,14 @@ fn uncapped_headless_pacing_smoke() -> Result<()> {
         "headless: {} ticks, {frames} dispatches, {catch_up} catch-up dispatches, max burst {max_burst:?}",
         trace.len() - 1
     );
-    assert_eq!(trace, replay(CART, SEED, &BOTH_ARRIVE)?);
+    Ok(trace)
+}
+
+#[test]
+fn uncapped_headless_pacing_smoke() -> Result<()> {
+    for inputs in [BOTH_ARRIVE, FIRST_WAITS] {
+        assert_eq!(replay_paced(SEED, &inputs)?, replay(CART, SEED, &inputs)?);
+    }
     Ok(())
 }
 
