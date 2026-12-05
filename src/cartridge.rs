@@ -131,6 +131,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bitcode_decodes_a_fixed_size_manifest_probe() {
+        // One fixed-size record to evaluate the serializer, not a ROM layout.
+        type Probe = (u16, [u8; 4], u8, Option<u32>);
+        let probe: Probe = (MATCH_CONTRACT_VERSION, *b"duel", 2, Some(90));
+        let mut bytes = bitcode::encode(&probe);
+        let (version, id, players, duration) = bitcode::decode::<Probe>(&bytes).unwrap();
+        assert_eq!((version, id, players, duration), probe);
+        assert_eq!(
+            validate_manifest(&Manifest {
+                contract_version: version,
+                modes: &[Mode {
+                    id: std::str::from_utf8(&id).unwrap(),
+                    layouts: &[Layout {
+                        players,
+                        team_sizes: &[],
+                    }],
+                }],
+                expected_match_duration: duration.map(|s| std::time::Duration::from_secs(s.into())),
+            }),
+            Ok(())
+        );
+        for end in 0..bytes.len() {
+            assert!(bitcode::decode::<Probe>(&bytes[..end]).is_err());
+        }
+        bytes.push(0);
+        assert!(bitcode::decode::<Probe>(&bytes).is_err());
+    }
+
+    #[test]
     fn manifest_version_is_required_and_duration_is_advisory() {
         let modes = [Mode {
             id: "duel",
