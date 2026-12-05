@@ -240,6 +240,41 @@ fn isolated_duel_draw_records_local_views_without_changing_ticks() -> Result<()>
 }
 
 #[test]
+fn draw_rng_does_not_advance_gameplay_rng() -> Result<()> {
+    let source = "local next_sample = random_u16
+        return {
+            init = function() end,
+            update = function() fixture.sample = next_sample() end,
+            draw = function() return next_sample() end,
+        }";
+    let headless = start(source, SEED)?;
+    let mut expected = [0_u16; 4];
+    for sample in &mut expected {
+        headless.tick(0)?;
+        *sample = headless.fixture.raw_get("sample")?;
+    }
+    assert_ne!(expected[0], expected[1]);
+
+    let game = start(source, SEED)?;
+    let render = HostVm::fixture(Profile::Game, false)?;
+    let draw = render.run(|lua| {
+        let (cart, _) = duel_surface::load(lua, source, SEED)?;
+        cart.raw_get::<Function>("draw")
+    })?;
+    let mut draws = 0;
+    for (sample, count) in expected.into_iter().zip([0, 1, 3, 0]) {
+        for _ in 0..count {
+            assert_eq!(render.run(|_| draw.call::<u16>(()))?, expected[draws]);
+            draws += 1;
+        }
+        game.tick(0)?;
+        assert_eq!(game.fixture.raw_get::<u16>("sample")?, sample);
+    }
+    assert_eq!(draws, expected.len());
+    Ok(())
+}
+
+#[test]
 fn pickup_duel() -> Result<()> {
     for (inputs, contact, score) in [
         (BOTH_ARRIVE, [0, 0], [1, 0]),
