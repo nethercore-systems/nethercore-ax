@@ -200,6 +200,45 @@ mod tests {
     use mlua::{Error, Result};
 
     #[test]
+    fn parry_axis_aligned_rays_match_reference() {
+        use parry2d::{
+            bounding_volume::Aabb as Aabb2,
+            math::Vector as Vec2,
+            query::{Ray as Ray2, RayCast as RayCast2},
+        };
+        use parry3d::{
+            bounding_volume::Aabb as Aabb3,
+            math::Vector as Vec3,
+            query::{Ray as Ray3, RayCast as RayCast3},
+        };
+
+        let box2 = Aabb2::new(Vec2::splat(-1.0), Vec2::splat(1.0));
+        let box3 = Aabb3::new(Vec3::splat(-1.0), Vec3::splat(1.0));
+        for (x, y, cap, expected) in [
+            (3.0, 1.0, 2.0, Some(2.0_f32)),
+            (3.0, 1.0, 1.0, None),
+            (3.0, 2.0, 2.0, None),
+            (0.0, 0.0, 0.0, Some(0.0)),
+        ] {
+            let ray2 = Ray2::new(Vec2::new(x, y), -Vec2::X);
+            let ray3 = Ray3::new(Vec3::new(x, y, 0.0), -Vec3::X);
+            assert_eq!(
+                ray_box_distance([x, y, 0.0], [-1.0, 0.0, 0.0], cap, [-1.0; 3], [1.0; 3]),
+                Ok(expected.map(f64::from))
+            );
+            let expected_bits = expected.map(f32::to_bits);
+            assert_eq!(
+                box2.cast_local_ray(&ray2, cap, true).map(f32::to_bits),
+                expected_bits
+            );
+            assert_eq!(
+                box3.cast_local_ray(&ray3, cap, true).map(f32::to_bits),
+                expected_bits
+            );
+        }
+    }
+
+    #[test]
     fn ray_hit_order_and_caps_ignore_target_order() {
         let b = |id, x: f32| (id, [x, -1.0, -1.0], [x + 1.0, 1.0, 1.0]);
         let mut boxes = [b(7, 2.0), b(3, 2.0), b(9, 1.0)];
