@@ -218,6 +218,24 @@ mod tests {
     }
 
     #[test]
+    fn all_hits_preserves_admission_when_output_is_capped() {
+        let mut boxes: Vec<_> = (1..=64)
+            .map(|id| (id, [1.0, -1.0, -1.0], [2.0, 1.0, 1.0]))
+            .collect();
+        let hits = |boxes: &[RayBox], cap| {
+            ray_box_hits([0.0; 3], [1.0, 0.0, 0.0], 4.0, boxes, Some(64), cap)
+        };
+        assert_eq!(hits(&boxes, 1), Ok(vec![(1.0, 1)]));
+        boxes.push((65, boxes[0].1, boxes[0].2));
+        assert_eq!(hits(&boxes, 0), Err("too many ray targets"));
+        boxes.pop();
+        boxes[63].2[0] = 1.0;
+        assert_eq!(hits(&boxes, 0), Err("invalid collision geometry"));
+        boxes[63].2[0] = 2.0;
+        assert_eq!(hits(&boxes, 1), Ok(vec![(1.0, 1)]));
+    }
+
+    #[test]
     fn scaled_ray_hits_at_inclusive_distance_cap() {
         let lower = [5.0, 0.0, -1.0];
         let upper = [6.0, 13.0, 1.0];
