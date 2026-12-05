@@ -246,13 +246,16 @@ mod tests {
             })?;
             lua.load(
                 "local nearest = ...
-                 local function check(reverse, skip, distance, id)
-                     local d, i, first_d, first_i = nearest(reverse, skip)
-                     assert(d == distance and i == id and first_d == d and first_i == i)
+                 local function matches(cast, reverse, skip, distance, id)
+                     local d, i, first_d, first_i = cast(reverse, skip)
+                     return d == distance and i == id and first_d == d and first_i == i
                  end
-                 check(false, nil, 1, 9)
-                 check(false, 9, 2, 3)
-                 check(true, 9, 2, 3)",
+                 assert(matches(nearest, false, nil, 1, 9))
+                 assert(matches(nearest, false, 9, 2, 3))
+                 assert(matches(nearest, true, 9, 2, 3))
+                 -- Both paths agree on the distance and on the wrong tied ID.
+                 local function wrong_tie() return 2, 7, 2, 7 end
+                 assert(not matches(wrong_tie, true, 9, 2, 3))",
             )
             .call(nearest)
         })
