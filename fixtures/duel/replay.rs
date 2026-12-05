@@ -1,7 +1,9 @@
 use super::*;
 
 // Each tick is [slot 1 movement, slot 2 movement]. Only slot 1's contest input changes.
+#[cfg(test)]
 const BOTH_ARRIVE: [[i8; 2]; 4] = [[1, -1], [1, -1], [0, 0], [1, -1]];
+#[cfg(test)]
 const FIRST_WAITS: [[i8; 2]; 4] = [[1, -1], [0, -1], [0, 0], [1, -1]];
 
 pub const SEED: u16 = 2;
@@ -95,10 +97,12 @@ pub fn trace(recording: &str, seed: u16) -> Result<()> {
 
 #[test]
 fn pickup_duel() -> Result<()> {
-    for (inputs, contact, score) in [
-        (BOTH_ARRIVE, [0, 0], [1, 0]),
-        (FIRST_WAITS, [-1, 0], [0, 1]),
+    for (wait, golden, contact, score) in [
+        (false, BOTH_ARRIVE, [0, 0], [1, 0]),
+        (true, FIRST_WAITS, [-1, 0], [0, 1]),
     ] {
+        let inputs = replay_inputs(wait)?;
+        assert_eq!(inputs, golden);
         let trace = replay(CART, SEED, &inputs)?;
         let [a, b] = score;
         assert_eq!(
