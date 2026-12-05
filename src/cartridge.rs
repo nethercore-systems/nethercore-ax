@@ -68,9 +68,9 @@ pub fn validate_modes(modes: &[Mode<'_>]) -> Result<(), ManifestError> {
         let id = mode.id.as_bytes();
         if id.len() > 32
             || !id.first().is_some_and(u8::is_ascii_lowercase)
-            || !id.iter().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
-            })
+            || !id
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
         {
             return Err(ManifestError::ModeId);
         }
@@ -81,7 +81,11 @@ pub fn validate_modes(modes: &[Mode<'_>]) -> Result<(), ManifestError> {
             return Err(ManifestError::LayoutCount);
         }
         let mut layouts = BTreeSet::new();
-        for &Layout { players, team_sizes } in mode.layouts {
+        for &Layout {
+            players,
+            team_sizes,
+        } in mode.layouts
+        {
             if !(1..=16).contains(&players)
                 || team_sizes.len() > usize::from(players)
                 || (!team_sizes.is_empty()
@@ -127,16 +131,31 @@ mod tests {
         );
         for (layouts, error) in [
             (
-                &[teams, Layout { team_sizes: &[2, 1], ..teams }][..],
+                &[
+                    teams,
+                    Layout {
+                        team_sizes: &[2, 1],
+                        ..teams
+                    },
+                ][..],
                 ManifestError::DuplicateLayout,
             ),
-            (&[Layout { players: 4, ..teams }][..], ManifestError::Layout),
+            (
+                &[Layout {
+                    players: 4,
+                    ..teams
+                }][..],
+                ManifestError::Layout,
+            ),
             (&[Layout { players: 17, ..ffa }][..], ManifestError::Layout),
         ] {
             assert_eq!(validate_modes(&[Mode { layouts, ..mode }]), Err(error));
         }
         assert_eq!(
-            validate_modes(&[Mode { id: "Arena", ..mode }]),
+            validate_modes(&[Mode {
+                id: "Arena",
+                ..mode
+            }]),
             Err(ManifestError::ModeId)
         );
         assert_eq!(validate_modes(&[mode; 257]), Err(ManifestError::ModeCount));
