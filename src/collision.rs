@@ -109,7 +109,7 @@ fn vector(v: mlua::Table) -> mlua::Result<[f32; 3]> {
 
 /// Build the explicit-geometry ray/box binding for a metered headless fixture.
 /// Numeric inputs round to binary32 before native validation; a miss is nil.
-/// This is not installed in cartridge environments.
+/// For trusted headless fixtures only; not a public cartridge API.
 pub fn headless_ray_box(lua: &mlua::Lua) -> mlua::Result<mlua::Function> {
     use mlua::{Error, Table, Value};
     type Args = (Table, Table, Value, Table, Table);

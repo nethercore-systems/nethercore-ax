@@ -180,6 +180,23 @@ mod tests {
     }
 
     #[test]
+    fn trusted_ray_cast_spends_dispatch_work() -> Result<()> {
+        let update = "fixture.score += fixture.input";
+        let cast = "fixture_ray_box({3,0,0}, {-1,0,0}, 2, {-1,-1,-1}, {1,1,1})";
+        let valid = CART.replace(update, &format!("fixture.score = {cast}"));
+        assert_eq!(tick(&valid, 0)?, 2);
+        let repeat = |expr| {
+            let many = format!("for i = 1, 313 do fixture.score = {expr} end");
+            CART.replace(update, &many)
+        };
+        assert_eq!(tick(&repeat("2"), 0)?, 2);
+        let error = tick(&repeat(cast), 0).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&ax_bench::host::Stop::Work));
+        assert_eq!(tick(&valid, 0)?, 2);
+        Ok(())
+    }
+
+    #[test]
     fn each_guest_entry_has_a_work_budget() {
         let work = "for i = 1, 50000 do fixture.counter = i end";
         for source in [

@@ -66,6 +66,10 @@ pub fn load(lua: &Lua, source: &str, seed: u16) -> Result<(Table, Table)> {
         .load("local next = math.random; return function() return next(0, 65535) end")
         .eval()?;
     env.set("random_u16", random)?;
+    env.set(
+        "fixture_ray_box",
+        ax_bench::collision::headless_ray_box(lua)?,
+    )?;
 
     let slots = lua.create_sequence_from([1, 2])?;
     slots.set_readonly(true);
