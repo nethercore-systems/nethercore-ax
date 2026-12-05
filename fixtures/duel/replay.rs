@@ -118,13 +118,22 @@ fn uncapped_headless_pacing_smoke() -> Result<()> {
 
 #[test]
 fn paced_duel_corrects_late_input_without_rewinding_clock() -> Result<()> {
+    paced_duel_correction(CART, |_| Ok(()))
+}
+
+#[cfg(test)]
+fn paced_duel_correction(
+    source: &str,
+    mut present: impl FnMut(Observation) -> Result<()>,
+) -> Result<()> {
     use ax_bench::scheduler::FixedClock;
     use std::time::Duration;
 
     let expected = replay(CART, SEED, &FIRST_WAITS)?;
-    let game = start(CART, SEED)?;
+    let game = start(source, SEED)?;
     let state: Table = game.fixture.raw_get("duel")?;
     let mut trace = vec![observe(&state)?];
+    present(trace[0])?;
     let mut clock = FixedClock::default();
     let ran = clock.try_run_due(Duration::from_millis(25), 3, |tick| {
         game.tick(BOTH_ARRIVE[tick as usize])?;
@@ -147,6 +156,9 @@ fn paced_duel_corrects_late_input_without_rewinding_clock() -> Result<()> {
         trace.push(observe(&state)?);
     }
 
+    // Do not draw inside the replay loop. Present only at the restored frontier.
+    present(observe(&state)?)?;
+    assert!(game.fixture.raw_get::<Value>("view")?.is_nil());
     let ran = clock.try_run_due(Duration::from_millis(34), 3, |tick| {
         assert_eq!(tick, 3);
         game.tick(FIRST_WAITS[tick as usize])?;
@@ -174,12 +186,7 @@ fn isolated_duel_draw_records_local_views_without_changing_ticks() -> Result<()>
     })?;
     let expected = replay(CART, SEED, &FIRST_WAITS)?;
     for slots in [&[][..], &[1][..], &[1, 2][..], &[2, 1][..]] {
-        let game = start(&source, SEED)?;
-        let state: Table = game.fixture.raw_get("duel")?;
-        assert_eq!(observe(&state)?, expected[0]);
-        for (moves, after) in FIRST_WAITS.into_iter().zip(&expected[1..]) {
-            let [_, x1, x2, ..] = observe(&state)?;
-            assert_ne!(x1, x2);
+        let present = |[_, x1, x2, ..]: Observation| -> Result<()> {
             for &slot in slots {
                 render.run(|lua| {
                     let x = lua.create_sequence_from([x1, x2])?;
@@ -199,10 +206,20 @@ fn isolated_duel_draw_records_local_views_without_changing_ticks() -> Result<()>
                     Ok(())
                 })?;
             }
+            Ok(())
+        };
+        let game = start(&source, SEED)?;
+        let state: Table = game.fixture.raw_get("duel")?;
+        assert_eq!(observe(&state)?, expected[0]);
+        for (moves, after) in FIRST_WAITS.into_iter().zip(&expected[1..]) {
+            let sample = observe(&state)?;
+            assert_ne!(sample[1], sample[2]);
+            present(sample)?;
             assert!(game.fixture.raw_get::<Value>("view")?.is_nil());
             game.tick(moves)?;
             assert_eq!(observe(&state)?, *after);
         }
+        paced_duel_correction(&source, present)?;
     }
     Ok(())
 }
