@@ -88,28 +88,32 @@ pub fn ray_box_distance(
     Ok(Some(distance.min(limit)))
 }
 
+fn component(v: mlua::Value) -> mlua::Result<f32> {
+    match v {
+        mlua::Value::Integer(n) => Ok(n as f32),
+        mlua::Value::Number(n) => Ok(n as f32),
+        _ => Err(mlua::Error::runtime("expected numeric collision component")),
+    }
+}
+
+fn vector(v: mlua::Table) -> mlua::Result<[f32; 3]> {
+    if v.raw_len() != 3 {
+        return Err(mlua::Error::runtime("expected three collision components"));
+    }
+    Ok([
+        component(v.raw_get(1)?)?,
+        component(v.raw_get(2)?)?,
+        component(v.raw_get(3)?)?,
+    ])
+}
+
 /// Build the explicit-geometry ray/box binding for a metered headless fixture.
 /// Numeric inputs round to binary32 before native validation; a miss is nil.
 /// This is not installed in cartridge environments.
 pub fn headless_ray_box(lua: &mlua::Lua) -> mlua::Result<mlua::Function> {
     use mlua::{Error, Table, Value};
     type Args = (Table, Table, Value, Table, Table);
-    let component = |v| match v {
-        Value::Integer(n) => Ok(n as f32),
-        Value::Number(n) => Ok(n as f32),
-        _ => Err(Error::runtime("expected numeric ray/box component")),
-    };
-    let vector = move |v: Table| {
-        if v.raw_len() != 3 {
-            return Err(Error::runtime("expected three ray/box components"));
-        }
-        Ok([
-            component(v.raw_get(1)?)?,
-            component(v.raw_get(2)?)?,
-            component(v.raw_get(3)?)?,
-        ])
-    };
-    lua.create_function(move |_, (o, d, limit, lo, hi): Args| {
+    lua.create_function(|_, (o, d, limit, lo, hi): Args| {
         let (o, d) = (vector(o)?, vector(d)?);
         ray_box_distance(o, d, component(limit)?, vector(lo)?, vector(hi)?).map_err(Error::runtime)
     })
@@ -329,10 +333,12 @@ mod tests {
 
     #[test]
     fn headless_sphere_box_contact_and_recovery() -> Result<()> {
-        type Args = ([f32; 3], f32, [f32; 3], [f32; 3]);
+        use mlua::{Table, Value};
+        type Args = (Table, Value, Table, Table);
         HostVm::fixture(Profile::Game, false)?.run(|lua| {
             let overlap = lua.create_function(|_, (c, r, lo, hi): Args| {
-                sphere_box_overlap(c, r, lo, hi).map_err(Error::runtime)
+                let (c, r) = (vector(c)?, component(r)?);
+                sphere_box_overlap(c, r, vector(lo)?, vector(hi)?).map_err(Error::runtime)
             })?;
             lua.load(
                 "local hit = ...
@@ -340,6 +346,8 @@ mod tests {
                  assert(hit({-0.0,0,0}, 1, lo, hi))
                  assert(hit({2,1,0}, 1, lo, hi))
                  assert(not hit({2,2,0}, 1, lo, hi))
+                 assert(not pcall(hit, {0,0,0}, '1', lo, hi))
+                 assert(not pcall(hit, {0,0,'0'}, 1, lo, hi))
                  local ok = pcall(hit, {0/0,0,0}, 1, lo, hi)
                  assert(not ok and hit({0,0,0}, 1, lo, hi))",
             )
