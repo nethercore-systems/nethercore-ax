@@ -1,5 +1,7 @@
 # Working on Nethercore AX
 
+Before committing or pushing, run `./tools/check.sh fmt` to apply formatting, then `./tools/check.sh ci` on the exact local head. Batch coherent fixes in one push; use the PR for hosted validation, not repeated branch pushes. If no runner or steps started, read the check annotations. Record the run, SHA and external blocker; do not change code, rerun, bypass the check or claim a pass. Retry the current candidate once after recovery.
+
 [GitHub Issues](https://github.com/nethercore-systems/nethercore-ax/issues) own scope, native blockers and acceptance criteria. The [organization Project](https://github.com/orgs/nethercore-systems/projects/1/views/1) owns priority and status. Don’t keep a second task list. Use the [AX design philosophy](docs/design-philosophy.md) to choose between implementations; an open design question is not permission to add a subsystem or block unrelated work.
 
 - **Backlog → Todo:** the owner selects work. Start only a Todo issue assigned to you by the owner or explicitly authorized by the owner. Read the issue, its native **Blocked by** links, the [machine specification](docs/machine.md), and relevant ADRs. Confirm each prerequisite was accepted; an empty assignee field or green CI is not authorization.
