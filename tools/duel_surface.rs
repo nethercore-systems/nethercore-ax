@@ -70,6 +70,10 @@ pub fn load(lua: &Lua, source: &str, seed: u16) -> Result<(Table, Table)> {
         "fixture_ray_box",
         ax_bench::collision::headless_ray_box(lua)?,
     )?;
+    env.set(
+        "fixture_ray_boxes",
+        ax_bench::collision::headless_ray_boxes(lua)?,
+    )?;
 
     let slots = lua.create_sequence_from([1, 2])?;
     slots.set_readonly(true);
