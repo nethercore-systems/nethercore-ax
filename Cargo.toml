@@ -25,3 +25,4 @@ test = true
 ggrs = "=0.13.0"
 serde = { version = "1", features = ["derive"] }
 mlua = { version = "=0.12.3", features = ["luau"] }
+bitcode = "=0.6.9"
