@@ -94,7 +94,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(Error::runtime(
-                "usage: trusted-tick [editor | trace both|wait SEED]",
+                "usage: trusted-tick [editor | trace (both|wait|loadout) SEED]",
             ));
         }
     }

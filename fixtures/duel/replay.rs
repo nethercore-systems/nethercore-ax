@@ -8,6 +8,9 @@ pub const SEED: u16 = 2;
 const CART: &str = include_str!("duel.luau");
 type Observation = [i32; 5]; // pickup, x1, x2, score1, score2
 
+const LOADOUT: Option<(u32, &[u8])> = Some((1, b"loadout"));
+
+#[cfg(test)]
 fn replay(source: &str, seed: u16, inputs: &[[i8; 2]]) -> Result<Vec<Observation>> {
     replay_with_saves(source, seed, inputs, &[None; 2])
 }
@@ -41,12 +44,13 @@ fn replay_with_saves(
 }
 
 pub fn trace(recording: &str, seed: u16) -> Result<()> {
-    let inputs = match recording {
-        "both" => BOTH_ARRIVE,
-        "wait" => FIRST_WAITS,
-        _ => return Err(Error::runtime("expected recording both or wait")),
+    let (inputs, saves) = match recording {
+        "both" => (BOTH_ARRIVE, [None; 2]),
+        "wait" => (FIRST_WAITS, [None; 2]),
+        "loadout" => (BOTH_ARRIVE, [LOADOUT, None]),
+        _ => return Err(Error::runtime("expected recording both, wait or loadout")),
     };
-    let states = replay(CART, seed, &inputs)?;
+    let states = replay_with_saves(CART, seed, &inputs, &saves)?;
     print!("seed {seed} inputs ");
     for [a, b] in inputs {
         print!("{:02x}", ((a as u8) << 4) | (b as u8 & 15));
@@ -64,10 +68,9 @@ pub fn trace(recording: &str, seed: u16) -> Result<()> {
 
 #[test]
 fn pickup_duel_replays_starting_saves_in_slot_order() -> Result<()> {
-    let save = Some((1, b"loadout".as_slice()));
     for (saves, initial, final_scores) in [
-        ([save, None], [2, 0], [3, 0]),
-        ([None, save], [0, 2], [1, 2]),
+        ([LOADOUT, None], [2, 0], [3, 0]),
+        ([None, LOADOUT], [0, 2], [1, 2]),
     ] {
         let states = replay_with_saves(CART, SEED, &BOTH_ARRIVE, &saves)?;
         assert_eq!(states[0][3..], initial);
