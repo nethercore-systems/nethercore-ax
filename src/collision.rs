@@ -238,15 +238,21 @@ mod tests {
                     boxes.reverse();
                 }
                 let hit = nearest_ray_box([0.0; 3], [1.0, 0.0, 0.0], 4.0, &boxes, skip);
-                hit.map(Option::unzip).map_err(Error::runtime)
+                let (distance, id) = hit.map_err(Error::runtime)?.unzip();
+                let prefix = ray_box_hits([0.0; 3], [1.0, 0.0, 0.0], 4.0, &boxes, skip, 1)
+                    .map_err(Error::runtime)?;
+                let (first_distance, first_id) = prefix.first().copied().unzip();
+                Ok((distance, id, first_distance, first_id))
             })?;
             lua.load(
                 "local nearest = ...
-                 local distance, id = nearest(false, nil)
-                 assert(distance == 1 and id == 9)
-                 local a, b = nearest(false, 9)
-                 local c, d = nearest(true, 9)
-                 assert(a == 2 and b == 3 and c == a and d == b)",
+                 local function check(reverse, skip, distance, id)
+                     local d, i, first_d, first_i = nearest(reverse, skip)
+                     assert(d == distance and i == id and first_d == d and first_i == i)
+                 end
+                 check(false, nil, 1, 9)
+                 check(false, 9, 2, 3)
+                 check(true, 9, 2, 3)",
             )
             .call(nearest)
         })
