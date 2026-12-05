@@ -13,8 +13,8 @@ return {
         reset_positions()
         local saves = match.starting_saves
         duel.score = {
-            if saves[1] == 'loadout' then 2 else 0,
-            if saves[2] == 'loadout' then 2 else 0,
+            if saves and saves[1] == 'loadout' then 2 else 0,
+            if saves and saves[2] == 'loadout' then 2 else 0,
         }
         fixture.duel = duel -- The headless fixture reads the game's own state.
     end,
