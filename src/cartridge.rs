@@ -44,14 +44,34 @@ pub struct Layout<'a> {
     pub team_sizes: &'a [u8],
 }
 
+/// The supported decoded multiplayer contract, not an envelope version.
+pub const MATCH_CONTRACT_VERSION: u16 = 1;
+
+/// Multiplayer declarations after decoding, independent of the launcher.
+pub struct Manifest<'a> {
+    pub contract_version: u16,
+    pub modes: &'a [Mode<'a>],
+    /// Advisory only. This does not set a timer or end condition.
+    pub expected_match_duration: Option<std::time::Duration>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ManifestError {
+    UnsupportedVersion(u16),
     ModeCount,
     ModeId,
     DuplicateMode,
     LayoutCount,
     Layout,
     DuplicateLayout,
+}
+
+/// Reject unknown decoded contracts before interpreting their declarations.
+pub fn validate_manifest(manifest: &Manifest<'_>) -> Result<(), ManifestError> {
+    if manifest.contract_version != MATCH_CONTRACT_VERSION {
+        return Err(ManifestError::UnsupportedVersion(manifest.contract_version));
+    }
+    validate_modes(manifest.modes)
 }
 
 /// Validate decoded multiplayer declarations independently of the ROM encoding.
@@ -109,6 +129,34 @@ pub fn validate_modes(modes: &[Mode<'_>]) -> Result<(), ManifestError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_version_is_required_and_duration_is_advisory() {
+        let modes = [Mode {
+            id: "duel",
+            layouts: &[Layout {
+                players: 2,
+                team_sizes: &[],
+            }],
+        }];
+        let mut manifest = Manifest {
+            contract_version: MATCH_CONTRACT_VERSION,
+            modes: &modes,
+            expected_match_duration: None,
+        };
+        assert_eq!(validate_manifest(&manifest), Ok(()));
+        manifest.expected_match_duration = Some(std::time::Duration::from_secs(90));
+        assert_eq!(validate_manifest(&manifest), Ok(()));
+        manifest.modes = &[];
+        assert_eq!(validate_manifest(&manifest), Err(ManifestError::ModeCount));
+        for contract_version in [0, MATCH_CONTRACT_VERSION + 1] {
+            manifest.contract_version = contract_version;
+            assert_eq!(
+                validate_manifest(&manifest),
+                Err(ManifestError::UnsupportedVersion(contract_version))
+            );
+        }
+    }
 
     #[test]
     fn mode_validation_distinguishes_ffa_and_team_layouts() {
