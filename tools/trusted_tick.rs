@@ -69,11 +69,11 @@ const CART: &str = r#"return {
 fn main() -> Result<()> {
     match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => println!("{}", tick(CART, 5)?),
-        [cmd, recording, seed] if cmd == "trace" || cmd == "trace-paced" => duel::trace(
-            recording,
-            seed.parse().map_err(Error::external)?,
-            cmd == "trace-paced",
-        )?,
+        [cmd, recording, seed]
+            if matches!(cmd.as_str(), "trace" | "trace-paced" | "trace-paced-draw") =>
+        {
+            duel::trace(cmd, recording, seed.parse().map_err(Error::external)?)?
+        }
         [cmd] if cmd == "editor" => {
             let mut app = Editor::start(include_str!("../fixtures/editor-clock.luau"), true, true)?;
             for event in [Event::Press, Event::FocusLost, Event::Redraw] {
@@ -84,7 +84,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(Error::runtime(
-                "usage: trusted-tick [editor | (trace|trace-paced) (both|wait) SEED]",
+                "usage: trusted-tick [editor | (trace|trace-paced|trace-paced-draw) (both|wait) SEED]",
             ));
         }
     }

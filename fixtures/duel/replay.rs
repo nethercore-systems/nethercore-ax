@@ -62,16 +62,17 @@ impl DuelView {
     }
 }
 
-pub fn trace(recording: &str, seed: u16, paced: bool) -> Result<()> {
+pub fn trace(mode: &str, recording: &str, seed: u16) -> Result<()> {
     let inputs = match recording {
         "both" => BOTH_ARRIVE,
         "wait" => FIRST_WAITS,
         _ => return Err(Error::runtime("expected recording both or wait")),
     };
-    let states = if paced {
-        replay_paced(seed, &inputs, None)?
-    } else {
-        replay(CART, seed, &inputs)?
+    let states = match mode {
+        "trace" => replay(CART, seed, &inputs)?,
+        "trace-paced" => replay_paced(seed, &inputs, None)?,
+        "trace-paced-draw" => replay_paced(seed, &inputs, Some(&DuelView::new(CART, seed)?))?,
+        _ => return Err(Error::runtime("unknown trace mode")),
     };
     print!("seed {seed} inputs ");
     for [a, b] in inputs {
