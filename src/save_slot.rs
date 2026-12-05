@@ -105,7 +105,9 @@ mod tests {
             Err(BindingError::SlotCount)
         ));
         assert_eq!(
-            LocalSaveBindings::new(1, &[None], 0).unwrap().local_store(0),
+            LocalSaveBindings::new(1, &[None], 0)
+                .unwrap()
+                .local_store(0),
             None
         );
     }
