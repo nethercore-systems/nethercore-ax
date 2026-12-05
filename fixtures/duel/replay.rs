@@ -237,38 +237,25 @@ fn isolated_duel_draw_records_local_views_without_changing_ticks() -> Result<()>
                 fixture.previous_slot = if retained then retained.slot else nil
                 retained = sample",
         );
-    let render = HostVm::fixture(Profile::Game, false)?;
-    let (draw, fixture) = render.run(|lua| {
-        let (cart, fixture) = duel_surface::load(lua, &source, SEED)?;
-        Ok((cart.raw_get::<Function>("draw")?, fixture))
-    })?;
+    let view = DuelView::new(&source, SEED)?;
+    let fixture = &view.fixture;
     let expected = replay(CART, SEED, &FIRST_WAITS)?;
     let mut previous_slot = None;
     for slots in [&[][..], &[1][..], &[1, 2][..], &[2, 1][..]] {
-        let mut present = |[_, x1, x2, ..]: Observation| -> Result<()> {
+        let mut present = |sample: Observation| -> Result<()> {
             for &slot in slots {
-                render.run(|lua| {
-                    let x = lua.create_sequence_from([x1, x2])?;
-                    x.set_readonly(true);
-                    let view = lua.create_table()?;
-                    view.raw_set("x", x)?;
-                    view.raw_set("slot", slot)?;
-                    view.set_readonly(true);
-                    fixture.raw_set("view", view)?;
-                    fixture.raw_set("try_write", true)?;
-                    let error = draw.call::<()>(()).unwrap_err();
-                    assert!(error.to_string().contains("readonly"), "{error}");
-                    fixture.raw_set("try_write", false)?;
-                    fixture.raw_set("marker", Value::Nil)?;
-                    draw.call::<()>(())?;
-                    assert_eq!(fixture.raw_get::<i32>("marker")?, [x1, x2][slot - 1]);
-                    assert_eq!(
-                        fixture.raw_get::<Option<usize>>("previous_slot")?,
-                        previous_slot
-                    );
-                    previous_slot = Some(slot);
-                    Ok(())
-                })?;
+                fixture.raw_set("try_write", true)?;
+                let error = view.frame(sample, slot).unwrap_err();
+                assert!(error.to_string().contains("readonly"), "{error}");
+                fixture.raw_set("try_write", false)?;
+                fixture.raw_set("marker", Value::Nil)?;
+                view.frame(sample, slot)?;
+                assert_eq!(fixture.raw_get::<i32>("marker")?, sample[slot]);
+                assert_eq!(
+                    fixture.raw_get::<Option<usize>>("previous_slot")?,
+                    previous_slot
+                );
+                previous_slot = Some(slot);
             }
             Ok(())
         };
