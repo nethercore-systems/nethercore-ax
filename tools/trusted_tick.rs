@@ -18,9 +18,21 @@ impl Game {
 }
 
 fn start(source: &str, seed: u16) -> Result<Game> {
+    start_with_saves(source, seed, &[None; 2], &[None; 2])
+}
+
+fn start_with_saves(
+    source: &str,
+    seed: u16,
+    proposed: &duel_surface::StartingSaves<'_>,
+    peer: &duel_surface::StartingSaves<'_>,
+) -> Result<Game> {
+    // Trusted duel fixture limits only, not production save quotas.
+    ax_bench::save_slot::check_starting_save_agreement(2, proposed, peer, 1, 16, 24)
+        .map_err(|e| Error::runtime(format!("starting saves: {e:?}")))?;
     let vm = HostVm::fixture(Profile::Game, false)?;
     let (init, update, fixture) = vm.run(|lua| {
-        let (cart, fixture) = duel_surface::load(lua, source, seed)?;
+        let (cart, fixture) = duel_surface::load(lua, source, seed, proposed)?;
         let callback = |name: &str| {
             cart.raw_get::<Function>(name)
                 .with_context(|_| format!("callback {name}"))
@@ -95,6 +107,22 @@ mod duel;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agreed_saves_reach_init() -> Result<()> {
+        let saves = [Some((1, b"loadout".as_slice())), None];
+        let source = CART.replace(
+            "fixture.score = fixture_session.player_count",
+            "local s = fixture_session.starting_saves; assert(s[1] == 'loadout' and s[2] == nil)",
+        );
+        start_with_saves(&source, duel::SEED, &saves, &saves)?;
+        let swapped = [None, saves[0]];
+        assert!(matches!(
+            start_with_saves(&source, duel::SEED, &saves, &swapped),
+            Err(e) if e.to_string().contains("starting saves: Disagreement")
+        ));
+        Ok(())
+    }
 
     #[test]
     fn fixture_surface() -> Result<()> {
