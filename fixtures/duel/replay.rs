@@ -69,7 +69,7 @@ pub fn trace(recording: &str, seed: u16, paced: bool) -> Result<()> {
         _ => return Err(Error::runtime("expected recording both or wait")),
     };
     let states = if paced {
-        replay_paced(seed, &inputs)?
+        replay_paced(seed, &inputs, None)?
     } else {
         replay(CART, seed, &inputs)?
     };
@@ -111,7 +111,11 @@ fn paced_duel_matches_straight_replay() -> Result<()> {
     Ok(())
 }
 
-fn replay_paced(seed: u16, inputs: &[[i8; 2]]) -> Result<Vec<Observation>> {
+fn replay_paced(
+    seed: u16,
+    inputs: &[[i8; 2]],
+    view: Option<&DuelView>,
+) -> Result<Vec<Observation>> {
     use ax_bench::scheduler::FixedClock;
     use std::time::{Duration, Instant};
 
@@ -138,11 +142,14 @@ fn replay_paced(seed: u16, inputs: &[[i8; 2]]) -> Result<Vec<Observation>> {
         if ran > 0 {
             max_burst = max_burst.max(frame.elapsed());
         } else if elapsed >= Duration::from_secs(5) {
-            return Err(Error::runtime("headless pacing stopped advancing"));
+            return Err(Error::runtime("pacing stopped advancing"));
+        }
+        if let Some(view) = view {
+            view.frame(trace[trace.len() - 1], 1)?;
         }
     }
     eprintln!(
-        "headless: {} ticks, {frames} dispatches, {catch_up} catch-up dispatches, max burst {max_burst:?}",
+        "paced: {} ticks, {frames} dispatches, {catch_up} catch-up dispatches, max burst {max_burst:?}",
         trace.len() - 1
     );
     Ok(trace)
@@ -151,7 +158,10 @@ fn replay_paced(seed: u16, inputs: &[[i8; 2]]) -> Result<Vec<Observation>> {
 #[test]
 fn uncapped_headless_pacing_smoke() -> Result<()> {
     for inputs in [BOTH_ARRIVE, FIRST_WAITS] {
-        assert_eq!(replay_paced(SEED, &inputs)?, replay(CART, SEED, &inputs)?);
+        let expected = replay(CART, SEED, &inputs)?;
+        assert_eq!(replay_paced(SEED, &inputs, None)?, expected);
+        let view = DuelView::new(CART, SEED)?;
+        assert_eq!(replay_paced(SEED, &inputs, Some(&view))?, expected);
     }
     Ok(())
 }
