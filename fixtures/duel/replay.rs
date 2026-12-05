@@ -30,10 +30,51 @@ fn replay(source: &str, seed: u16, inputs: &[[i8; 2]]) -> Result<Vec<Observation
     Ok(trace)
 }
 
+fn replay_inputs(wait: bool) -> Result<[[i8; 2]; 4]> {
+    use ax_bench::input::{
+        Button, ButtonAction, DigitalEvent, DigitalSampler, TickSample, TimedDigitalEvent,
+    };
+    let mut recorded = [[[0; 44]; 2]; 4];
+    // Synthetic physical-key logs; device IDs never enter the recording.
+    for slot in 0..2 {
+        let key = Button {
+            device: slot as u16,
+            control: 0,
+        };
+        let release = if wait && slot == 0 {
+            8_333_334
+        } else {
+            16_666_667
+        };
+        let events =
+            [(0, true), (release, false), (25_000_000, true)].map(|(ns, down)| TimedDigitalEvent {
+                ns,
+                event: DigitalEvent::Button(key, down),
+            });
+        let actions = [ButtonAction {
+            name: "move",
+            defaults: &[key],
+        }];
+        let mut sampler = DigitalSampler::from_button_actions(120, &actions)
+            .map_err(|e| Error::runtime(format!("duel bindings: {e:?}")))?;
+        let mut pending = events.as_slice();
+        for tick in &mut recorded {
+            tick[slot] = sampler
+                .sample_tick(&mut pending)
+                .map_err(|e| Error::runtime(format!("duel input log: {e:?}")))?
+                .to_le_bytes();
+        }
+    }
+    Ok(recorded.map(|[a, b]| {
+        let held = |sample| i8::from(TickSample::from_le_bytes(sample).buttons.held & 1 != 0);
+        [held(a), -held(b)]
+    }))
+}
+
 pub fn trace(recording: &str, seed: u16) -> Result<()> {
     let inputs = match recording {
-        "both" => BOTH_ARRIVE,
-        "wait" => FIRST_WAITS,
+        "both" => replay_inputs(false)?,
+        "wait" => replay_inputs(true)?,
         _ => return Err(Error::runtime("expected recording both or wait")),
     };
     let states = replay(CART, seed, &inputs)?;
