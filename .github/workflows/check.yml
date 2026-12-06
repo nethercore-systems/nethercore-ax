@@ -10,7 +10,35 @@ concurrency:
 permissions:
   contents: read
 jobs:
+  classify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      mode: ${{ steps.classify.outputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mode=full
+          # Only the policy already accepted on the base branch can skip checks.
+          if git show "$BASE:tools/classify_pr.py" > "$RUNNER_TEMP/classify_pr.py" &&
+             result=$(python -I "$RUNNER_TEMP/classify_pr.py" "$GITHUB_EVENT_NAME" "$GITHUB_SHA" "$BASE" "$HEAD_SHA") &&
+             [[ "$result" == prose-only ]]; then mode=prose-only; fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "Classification: $mode" >> "$GITHUB_STEP_SUMMARY"
+
   check:
+    needs: classify
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -21,11 +49,26 @@ jobs:
       run:
         shell: bash
     steps:
+      - &select-path
+        id: path
+        name: Select qualification path
+        shell: bash
+        env:
+          CLASSIFIED: ${{ needs.classify.outputs.mode }}
+          RESULT: ${{ needs.classify.result }}
+        run: |
+          mode=full
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$RESULT" == success && "$CLASSIFIED" == prose-only ]]; then mode=prose-only; fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "Qualification: $mode" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.path.outputs.mode == 'full'
         with:
           persist-credentials: false
       - run: ./tools/check.sh ci
+        if: steps.path.outputs.mode == 'full'
       - name: Record hot-copy calibration
+        if: steps.path.outputs.mode == 'full'
         run: |
           mkdir -p target/report
           cargo run --locked --release --bin copy-floor > target/report/copy.csv
@@ -35,14 +78,19 @@ jobs:
           else
             lscpu >> target/report/host.txt
           fi
+          test -s target/report/host.txt
+          python -c 'import csv; from pathlib import Path; rows=list(csv.reader(Path("target/report/copy.csv").read_text().splitlines())); assert rows and rows[0]=="case,mib,samples,p50_ns,p95_ns".split(",") and all(len(r)==5 for r in rows[1:])'
+          python tools/compare.py target/report/copy.csv target/report/copy.csv > /dev/null
           { echo 'Hot byte copy only (not VM rollback):'; echo '```csv'; cat target/report/copy.csv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.path.outputs.mode == 'full'
         with:
           name: copy-floor-${{ matrix.os }}-${{ github.sha }}
           path: target/report/
           if-no-files-found: error
           retention-days: 60
       - name: Replay both pickup races and the alternate seed in fresh processes
+        if: steps.path.outputs.mode == 'full'
         run: |
           for run in both:2 wait:2 both:1; do
             out="${run/:/-}.trace"
@@ -51,24 +99,37 @@ jobs:
             python tools/tick_trace.py "$out" repeat.trace
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.path.outputs.mode == 'full'
         with:
           name: tick-trace-${{ runner.os }}
           path: '*-*.trace'
           if-no-files-found: error
 
   compare-traces:
-    needs: check
+    needs: [classify, check]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: Require successful host checks
+        env:
+          HOST_RESULT: ${{ needs.check.result }}
+        shell: bash
+        run: test "$HOST_RESULT" = success
+      - *select-path
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.path.outputs.mode == 'full'
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.path.outputs.mode == 'full'
         with:
           pattern: tick-trace-*
           path: traces
-      - run: |
+      - name: Compare all three trace pairs
+        if: steps.path.outputs.mode == 'full'
+        shell: bash
+        run: |
           for run in both-2 wait-2 both-1; do
             python tools/tick_trace.py "traces/tick-trace-Linux/$run.trace" "traces/tick-trace-Windows/$run.trace"
           done
