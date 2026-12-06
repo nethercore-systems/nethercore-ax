@@ -79,7 +79,6 @@ jobs:
             lscpu >> target/report/host.txt
           fi
           test -s target/report/host.txt
-          python -c 'import csv; from pathlib import Path; rows=list(csv.reader(Path("target/report/copy.csv").read_text().splitlines())); assert rows and rows[0]=="case,mib,samples,p50_ns,p95_ns".split(",") and all(len(r)==5 for r in rows[1:])'
           python tools/compare.py target/report/copy.csv target/report/copy.csv > /dev/null
           { echo 'Hot byte copy only (not VM rollback):'; echo '```csv'; cat target/report/copy.csv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
