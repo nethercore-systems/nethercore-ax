@@ -254,16 +254,19 @@ fn paced_duel_matches_straight_replay() -> Result<()> {
     let no_op = CART.replace(MARKER, "");
 
     for inputs in [BOTH_ARRIVE, FIRST_WAITS] {
-        let expected = replay(CART, SEED, &inputs)?;
+        // A six-second pause at 120 Hz owes 720 ticks. Leave input for the next
+        // four ticks too, so exhausting the recording cannot hide an extra tick.
+        let inputs = inputs.repeat(181);
+        let expected = replay(CART, SEED, &inputs[..720])?;
         for (source, outputs) in [
             (
                 CART,
                 [
                     Some(expected[1][1]),
                     Some(expected[1][1]),
-                    Some(expected[4][1]),
-                    Some(expected[4][1]),
-                    Some(expected[4][1]),
+                    Some(expected[720][1]),
+                    Some(expected[720][1]),
+                    Some(expected[720][1]),
                 ],
             ),
             (no_op.as_str(), [None; 5]),
@@ -273,17 +276,14 @@ fn paced_duel_matches_straight_replay() -> Result<()> {
             let mut draws = Vec::new();
             let mut max_burst = Duration::ZERO;
             let mut catch_up = 0;
-            // Draw twice between ticks, then drain the overdue inputs across
-            // two bounded dispatches after a six-second pause.
-            for (ms, expected_ticks, redraw) in [
-                (9, 1, false),
-                (10, 0, true),
-                (11, 0, true),
-                (6000, 2, false),
-                (6000, 1, true),
-                (6001, 0, true),
-                (6002, 0, true),
-            ] {
+            // One tick ran at 9 ms: drain all 719 overdue ticks at one timestamp.
+            let schedule = [(9, 1, false), (10, 0, true), (11, 0, true)]
+                .into_iter()
+                .chain(std::iter::repeat_n((6000, 2, false), 359))
+                .chain([(6000, 1, true), (6001, 0, true), (6002, 0, true)]);
+            let mut dispatches = 0;
+            for (ms, expected_ticks, redraw) in schedule {
+                dispatches += 1;
                 view.fixture.raw_set("marker", Value::Nil)?;
                 let slots: &[usize] = if redraw { &[1] } else { &[] };
                 let (ran, burst) =
@@ -303,9 +303,9 @@ fn paced_duel_matches_straight_replay() -> Result<()> {
             assert_eq!(duel.trace, expected);
             assert_eq!(draws, outputs);
             assert_eq!(view.draws.get(), outputs.len());
-            assert_eq!(catch_up, 1);
+            assert_eq!(catch_up, 359);
             eprintln!(
-                "fake clock: {} ticks, 7 dispatches, {} frames, catch-up dispatches={catch_up}, max update burst {max_burst:?}",
+                "fake clock: {} ticks, {dispatches} dispatches, {} frames, catch-up dispatches={catch_up}, max update burst {max_burst:?}",
                 duel.trace.len() - 1,
                 draws.len()
             );
@@ -409,27 +409,27 @@ fn paced_duel_correction(
 
 #[test]
 fn isolated_duel_draw_records_local_views_without_changing_ticks() -> Result<()> {
-    let source = CART
-        .replace(
+    let source = [
+        (
             "local duel = {}",
             "local duel = {}\nlocal retained\nlocal nested = { {0} }\nlocal alias = nested[1]",
-        )
-        .replace(
+        ),
+        (
             "init = function()",
             "init = function()
                 assert(retained == nil and fixture.view == nil and fixture.duel == nil)",
-        )
-        .replace(
+        ),
+        (
             "update = function()",
             "update = function()
                 assert(retained == nil and nested[1][1] == 0)
                 assert(fixture.view == nil and fixture.presentation == nil)",
-        )
-        .replace(
+        ),
+        (
             "draw = function()",
             "draw = function(...)\n        assert(select('#', ...) == 0)",
-        )
-        .replace(
+        ),
+        (
             "local sample = fixture.view",
             "local sample = fixture.view
                 local x = sample.x
@@ -442,7 +442,17 @@ fn isolated_duel_draw_records_local_views_without_changing_ticks() -> Result<()>
                     camera = x[sample.slot], hud = sample.slot,
                     clip = sample.slot * 10, projection = 60 + sample.slot,
                 }",
+        ),
+    ]
+    .iter()
+    .fold(CART.to_owned(), |source, &(anchor, probe)| {
+        assert_eq!(
+            source.matches(anchor).count(),
+            1,
+            "fixture anchor: {anchor}"
         );
+        source.replacen(anchor, probe, 1)
+    });
     let expected = replay(CART, SEED, &FIRST_WAITS)?;
     for slots in [&[][..], &[1][..], &[2][..], &[1, 2][..], &[2, 1][..]] {
         let view = DuelView::new(&source, SEED, &[None; 2])?;

@@ -100,7 +100,9 @@ jobs:
       - name: Compare paced pickup traces and record redraw cadence
         if: steps.path.outputs.skip_full != '1'
         run: |
+          set -o pipefail
           cargo test --locked --release --bin trusted-tick duel::paced_duel_matches_straight_replay -- --exact --nocapture 2>&1 | tee pacing.log
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' pacing.log
           for run in both:2 wait:2 both:1; do
             for mode in trace-paced trace-paced-draw; do
               echo "$mode ${run/:/ }" | tee -a pacing.log
