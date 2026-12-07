@@ -9,9 +9,20 @@ const FIRST_WAITS: [[i8; 2]; 4] = [[1, -1], [0, -1], [0, 0], [1, -1]];
 pub const SEED: u16 = 2;
 const CART: &str = include_str!("duel.luau");
 type Observation = [i32; 5]; // pickup, x1, x2, score1, score2
+const LOADOUT: Option<(u32, &[u8])> = Some((1, b"loadout"));
 
+#[cfg(test)]
 fn replay(source: &str, seed: u16, inputs: &[[i8; 2]]) -> Result<Vec<Observation>> {
-    let game = start(source, seed)?;
+    replay_with_saves(source, seed, inputs, &[None; 2])
+}
+
+fn replay_with_saves(
+    source: &str,
+    seed: u16,
+    inputs: &[[i8; 2]],
+    saves: &duel_surface::StartingSaves<'_>,
+) -> Result<Vec<Observation>> {
+    let game = start_with_saves(source, seed, saves, saves)?;
     let state: Table = game.fixture.raw_get("duel")?;
     let observe = || observe(&state);
     let mut trace = vec![observe()?];
@@ -44,7 +55,7 @@ impl DuelView {
     fn new(source: &str, seed: u16) -> Result<Self> {
         let vm = HostVm::fixture(Profile::Game, false)?;
         let (draw, fixture) = vm.run(|lua| {
-            let (cart, fixture) = duel_surface::load(lua, source, seed)?;
+            let (cart, fixture) = duel_surface::load(lua, source, seed, &[None; 2])?;
             Ok((cart.raw_get::<Function>("draw")?, fixture))
         })?;
         Ok(Self { vm, draw, fixture })
@@ -106,15 +117,19 @@ fn replay_inputs(wait: bool) -> Result<[[i8; 2]; 4]> {
 }
 
 pub fn trace(mode: &str, recording: &str, seed: u16) -> Result<()> {
-    let inputs = match recording {
-        "both" => replay_inputs(false)?,
-        "wait" => replay_inputs(true)?,
-        _ => return Err(Error::runtime("expected recording both or wait")),
+    let (wait, saves) = match recording {
+        "both" => (false, [None; 2]),
+        "wait" => (true, [None; 2]),
+        "loadout" => (false, [LOADOUT, None]),
+        _ => return Err(Error::runtime("expected recording both, wait or loadout")),
     };
+    let inputs = replay_inputs(wait)?;
     let states = match mode {
-        "trace" => replay(CART, seed, &inputs)?,
-        "trace-paced" => replay_paced(seed, &inputs, None)?,
-        "trace-paced-draw" => replay_paced(seed, &inputs, Some(&DuelView::new(CART, seed)?))?,
+        "trace" => replay_with_saves(CART, seed, &inputs, &saves)?,
+        "trace-paced" => replay_paced(seed, &inputs, &saves, None)?,
+        "trace-paced-draw" => {
+            replay_paced(seed, &inputs, &saves, Some(&DuelView::new(CART, seed)?))?
+        }
         _ => return Err(Error::runtime("unknown trace mode")),
     };
     print!("seed {seed} inputs ");
@@ -158,12 +173,13 @@ fn paced_duel_matches_straight_replay() -> Result<()> {
 fn replay_paced(
     seed: u16,
     inputs: &[[i8; 2]],
+    saves: &duel_surface::StartingSaves<'_>,
     view: Option<&DuelView>,
 ) -> Result<Vec<Observation>> {
     use ax_bench::scheduler::FixedClock;
     use std::time::{Duration, Instant};
 
-    let game = start(CART, seed)?;
+    let game = start_with_saves(CART, seed, saves, saves)?;
     let state: Table = game.fixture.raw_get("duel")?;
     let mut trace = vec![observe(&state)?];
     let mut clock = FixedClock::default();
@@ -203,9 +219,12 @@ fn replay_paced(
 fn uncapped_headless_pacing_smoke() -> Result<()> {
     for inputs in [BOTH_ARRIVE, FIRST_WAITS] {
         let expected = replay(CART, SEED, &inputs)?;
-        assert_eq!(replay_paced(SEED, &inputs, None)?, expected);
+        assert_eq!(replay_paced(SEED, &inputs, &[None; 2], None)?, expected);
         let view = DuelView::new(CART, SEED)?;
-        assert_eq!(replay_paced(SEED, &inputs, Some(&view))?, expected);
+        assert_eq!(
+            replay_paced(SEED, &inputs, &[None; 2], Some(&view))?,
+            expected
+        );
         assert_eq!(view.fixture.raw_get::<i32>("marker")?, expected[4][1]);
     }
     Ok(())
@@ -337,7 +356,7 @@ fn draw_rng_does_not_advance_gameplay_rng() -> Result<()> {
     let game = start(source, SEED)?;
     let render = HostVm::fixture(Profile::Game, false)?;
     let draw = render.run(|lua| {
-        let (cart, _) = duel_surface::load(lua, source, SEED)?;
+        let (cart, _) = duel_surface::load(lua, source, SEED, &[None; 2])?;
         cart.raw_get::<Function>("draw")
     })?;
     let mut draws = 0;
@@ -350,6 +369,19 @@ fn draw_rng_does_not_advance_gameplay_rng() -> Result<()> {
         assert_eq!(game.fixture.raw_get::<u16>("sample")?, sample);
     }
     assert_eq!(draws, expected.len());
+    Ok(())
+}
+
+#[test]
+fn pickup_duel_replays_starting_saves_in_slot_order() -> Result<()> {
+    for (saves, initial, final_scores) in [
+        ([LOADOUT, None], [2, 0], [3, 0]),
+        ([None, LOADOUT], [0, 2], [1, 2]),
+    ] {
+        let states = replay_with_saves(CART, SEED, &BOTH_ARRIVE, &saves)?;
+        assert_eq!(states[0][3..], initial);
+        assert_eq!(states[4][3..], final_scores);
+    }
     Ok(())
 }
 
