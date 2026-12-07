@@ -32,3 +32,5 @@ Build `cargo build --locked --release --example rollback` on baseline `c019b646c
 - profile: `81d6cb5dc42ce67a3ddcd9cd0cc0f8ec4dd6c6e46df6a71b4398712da4ff14c8`
 - focused baseline: `8bfc1f9cc6455beab97184638b4c8be41e0a807f1b357d69b40031326d45cebb`
 - focused candidate: `c693cfa380ed1cbff482698fb0aac9d4cb8a4143257c0c5d267dd1625312369b`
+
+<!-- Temporary CI qualification; do not merge. -->
