@@ -38,7 +38,22 @@ Run `cargo run --locked --bin trusted-tick -- editor` for the headless Editor fi
 
 Run `cargo test --locked --bin trusted-tick duel::pickup_duel -- --exact`. The [Luau cart](fixtures/duel/duel.luau) puts two players on opposite sides of one pickup. Both arrive together in the first recording: slot 1 wins the tie. In the second, slot 1 waits one tick and slot 2 scores instead. The next tick returns both to spawn without clearing the point. The [recordings and expected positions and scores](fixtures/duel/replay.rs) run twice each in fresh VMs; no devices, renderer or networking are involved.
 
-To print the four post-update observations, run `cargo run --locked --release --bin trusted-tick -- trace both 2`. Substitute `wait 2` for the other winner or `both 1` for the shifted pickup. CI runs each recording twice in separate processes per OS, then compares Linux and Windows artifacts with `python tools/tick_trace.py LEFT.trace RIGHT.trace`. Each row encodes pickup position, both player positions, then both scores as little-endian `i32`s. A seed/input mismatch is reported separately from the first differing tick.
+Compare straight replay (`trace`), wall-clock-paced replay (`trace-paced`), and paced replay with a draw callback (`trace-paced-draw`). Use the same recording and seed for all three runs. From the repository root, capture stdout and compare each paced trace against the straight trace.
+
+```sh
+trace_dir=$(mktemp -d)
+cargo run --locked --release --bin trusted-tick -- trace both 2 > "$trace_dir/straight.trace"
+cargo run --locked --release --bin trusted-tick -- trace-paced both 2 > "$trace_dir/paced.trace"
+cargo run --locked --release --bin trusted-tick -- trace-paced-draw both 2 > "$trace_dir/paced-draw.trace"
+python tools/tick_trace.py "$trace_dir/straight.trace" "$trace_dir/paced.trace"
+python tools/tick_trace.py "$trace_dir/straight.trace" "$trace_dir/paced-draw.trace"
+```
+
+Both comparisons should print `Matched 4 ticks.` Each trace begins with the seed and packed inputs, followed by four post-update rows encoding the pickup position, both player positions and both scores as little-endian `i32`s. The comparator reports a seed/input mismatch separately from the first differing tick. Substitute `wait 2` in all three runs for the other winner or `both 1` for the shifted pickup. CI runs each recording twice in separate processes per OS, then compares Linux and Windows artifacts with `python tools/tick_trace.py LEFT.trace RIGHT.trace`.
+
+On success, only the paced modes emit a fixture summary to stderr with the tick count, dispatch count, catch-up dispatch count and maximum burst duration. The pacing diagnostics can vary between runs. Cargo also writes build and launch messages to stderr. Keep stderr separate so the comparator receives only trace rows and their header.
+
+This trusted draw-recording fixture runs `draw()` in a separate VM with a read-only sample of player positions. Draw records a presentation marker there. `update()` advances the authoritative gameplay state. The comparison checks only the observed post-update fields for the chosen recording and seed. Production ROM playback and GPU qualification are outside the scope of this fixture.
 
 ## Restore a live Luau tick boundary
 
