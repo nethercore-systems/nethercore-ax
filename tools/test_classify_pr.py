@@ -265,7 +265,7 @@ class ClassifierTests(unittest.TestCase):
         args = self.merge_candidate()
         with tempfile.TemporaryDirectory() as temp:
             subprocess.run(
-                ["git", "clone", "-q", "--depth=1", self.repo.as_uri(), temp], check=True
+                ["git", "clone", "-q", "--no-local", "--depth=1", str(self.repo), temp], check=True
             )
             self.classify(
                 "pull_request", *args, expected="full", reason="incomplete-history", cwd=temp
