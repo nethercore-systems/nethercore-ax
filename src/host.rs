@@ -32,10 +32,28 @@ struct Meter {
 }
 
 impl Meter {
+    fn charge(&self, units: u32) -> Result<()> {
+        let left = self
+            .remaining
+            .get()
+            .checked_sub(units)
+            .ok_or_else(|| self.stop(Stop::Work))?;
+        self.remaining.set(left);
+        Ok(())
+    }
+
     fn stop(&self, reason: Stop) -> Error {
         self.stopped.set(Some(reason));
         Error::external(reason)
     }
+}
+
+pub(crate) fn charge_native(lua: &Lua, units: u32) -> Result<()> {
+    let meter = lua
+        .app_data_ref::<Rc<Meter>>()
+        .filter(|meter| meter.deadline.get().is_some())
+        .ok_or_else(|| Error::runtime("native query outside host dispatch"))?;
+    meter.charge(units)
 }
 
 /// Chosen by the trusted launcher, never by guest source or its request.
@@ -73,18 +91,14 @@ impl HostVm {
         lua.set_memory_limit(bytes)?;
         lua.gc_stop();
         let meter = Rc::<Meter>::default();
+        lua.set_app_data(Rc::clone(&meter));
         let hook = Rc::clone(&meter);
         lua.set_interrupt(move |_| {
             if let Some(deadline) = hook.deadline.get() {
                 if Instant::now() >= deadline {
                     return Err(hook.stop(Stop::HostTimeout));
                 }
-                let left = hook
-                    .remaining
-                    .get()
-                    .checked_sub(1)
-                    .ok_or_else(|| hook.stop(Stop::Work))?;
-                hook.remaining.set(left);
+                hook.charge(1)?;
             }
             Ok(VmState::Continue)
         });

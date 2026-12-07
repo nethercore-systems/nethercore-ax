@@ -69,8 +69,10 @@ const CART: &str = r#"return {
 fn main() -> Result<()> {
     match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => println!("{}", tick(CART, 5)?),
-        [cmd, recording, seed] if cmd == "trace" => {
-            duel::trace(recording, seed.parse().map_err(Error::external)?)?
+        [cmd, recording, seed]
+            if matches!(cmd.as_str(), "trace" | "trace-paced" | "trace-paced-draw") =>
+        {
+            duel::trace(cmd, recording, seed.parse().map_err(Error::external)?)?
         }
         [cmd] if cmd == "editor" => {
             let mut app = Editor::start(include_str!("../fixtures/editor-clock.luau"), true, true)?;
@@ -82,7 +84,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(Error::runtime(
-                "usage: trusted-tick [editor | trace both|wait SEED]",
+                "usage: trusted-tick [editor | (trace|trace-paced|trace-paced-draw) (both|wait) SEED]",
             ));
         }
     }
@@ -176,6 +178,73 @@ mod tests {
                 ),
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn trusted_parry_box_casts_return_ranked_hits_in_both_dimensions() -> Result<()> {
+        let update = "fixture.score += fixture.input";
+        let source = CART.replace(
+            update,
+            "local a = {7, {2, -1}, {3, 1}}
+             local b = {3, {2, -1}, {3, 1}}
+             local c = {9, {1, -1}, {2, 1}}
+             local hits = fixture_ray_boxes(2, {0, 1}, {2, 0}, 2, {a, b, c}, nil, 3)
+             assert(hits[1][1] == 1 and hits[1][2] == 9)
+             assert(hits[2][1] == 2 and hits[2][2] == 3)
+             assert(hits[3][1] == 2 and hits[3][2] == 7 and hits[4] == nil)
+             hits = fixture_ray_boxes(2, {0, 1}, {2, 0}, 2, {c, b, a}, 9, 1)
+             assert(hits[1][1] == 2 and hits[1][2] == 3 and hits[2] == nil)
+             local box = {5, {1, -1, 2}, {2, 1, 3}}
+             hits = fixture_ray_boxes(3, {0, 0, 0}, {1, 0, 0}, 2, {box}, nil, 1)
+             assert(hits[1] == nil)
+             hits = fixture_ray_boxes(3, {0, 0, 2}, {1, 0, 0}, 2, {box}, nil, 1)
+             assert(hits[1][1] == 1 and hits[1][2] == 5)
+             hits = fixture_ray_boxes(3, {1, 0, 2}, {1, 0, 0}, -0.0, {box}, nil, 1)
+             assert(hits[1][1] == 0 and 1 / hits[1][1] > 0)
+             fixture.score = hits[1][2]",
+        );
+        assert_eq!(tick(&source, 0)?, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn trusted_ray_cast_spends_dispatch_work() -> Result<()> {
+        let update = "fixture.score += fixture.input";
+        let cast = "fixture_ray_box({3,0,0}, {-1,0,0}, 2, {-1,-1,-1}, {1,1,1})";
+        let valid = CART.replace(update, &format!("fixture.score = {cast}"));
+        assert_eq!(tick(&valid, 0)?, 2);
+        let repeat = |expr| {
+            let many = format!("for i = 1, 313 do fixture.score = {expr} end");
+            CART.replace(update, &many)
+        };
+        assert_eq!(tick(&repeat("2"), 0)?, 2);
+        let error = tick(&repeat(cast), 0).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&ax_bench::host::Stop::Work));
+        assert_eq!(tick(&valid, 0)?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn trusted_parry_box_casts_charge_candidates_even_with_zero_output() -> Result<()> {
+        let update = "fixture.score += fixture.input";
+        let source = |cap, calls| {
+            CART.replace(
+                update,
+                &format!(
+                    "local o, d = {{0, 0}}, {{1, 0}}
+                     local boxes = {{{{1, {{2, -1}}, {{3, 1}}}}}}
+                     for i = 1, {calls} do
+                         local hits = fixture_ray_boxes(2, o, d, 2, boxes, nil, {cap})
+                         fixture.score = if hits[1] then hits[1][1] else 0
+                     end"
+                ),
+            )
+        };
+        assert_eq!(tick(&source(0, 1), 0)?, 0);
+        let error = tick(&source(0, 79), 0).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&ax_bench::host::Stop::Work));
+        assert_eq!(tick(&source(1, 1), 0)?, 2);
         Ok(())
     }
 
