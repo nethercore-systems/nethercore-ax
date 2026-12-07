@@ -35,3 +35,5 @@ if __name__ == "__main__":
     print("case,mib,samples,p50_delta_pct,p95_delta_pct")
     for case, mib, n, p50, p95 in compare(load(baseline), load(candidate)):
         print(f"{case},{mib},{n},{p50:+.2f},{p95:+.2f}")
+
+# Temporary CI qualification; do not merge.
