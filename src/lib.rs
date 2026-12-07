@@ -2,6 +2,8 @@
 pub mod cartridge;
 pub mod collision;
 pub mod host;
+pub mod input;
+pub mod save_slot;
 pub mod scheduler;
 use ggrs::{
     Config, Frame, GgrsError, GgrsEvent, GgrsRequest, InputPredictor, NonBlockingSocket,

@@ -53,7 +53,14 @@ fn check_source(source: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn load(lua: &Lua, source: &str, seed: u16) -> Result<(Table, Table)> {
+pub type StartingSaves<'a> = [Option<(u32, &'a [u8])>; 2];
+
+pub fn load(
+    lua: &Lua,
+    source: &str,
+    seed: u16,
+    saves: &StartingSaves<'_>,
+) -> Result<(Table, Table)> {
     check_source(source)?;
     let globals = lua.globals();
     let env = lua.create_table()?;
@@ -88,6 +95,14 @@ pub fn load(lua: &Lua, source: &str, seed: u16) -> Result<(Table, Table)> {
     session.set("teams", teams)?;
     session.set("seed", seed)?;
     session.set("params", params)?;
+    let starting_saves = lua.create_table()?;
+    for (slot, &save) in saves.iter().enumerate() {
+        if let Some((_, bytes)) = save {
+            starting_saves.raw_set(slot + 1, lua.create_string(bytes)?)?;
+        }
+    }
+    starting_saves.set_readonly(true);
+    session.set("starting_saves", starting_saves)?;
     session.set_readonly(true);
     env.set("fixture_session", session)?;
     let fixture = lua.create_table()?;

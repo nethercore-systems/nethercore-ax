@@ -1,15 +1,28 @@
 use super::*;
 
 // Each tick is [slot 1 movement, slot 2 movement]. Only slot 1's contest input changes.
+#[cfg(test)]
 const BOTH_ARRIVE: [[i8; 2]; 4] = [[1, -1], [1, -1], [0, 0], [1, -1]];
+#[cfg(test)]
 const FIRST_WAITS: [[i8; 2]; 4] = [[1, -1], [0, -1], [0, 0], [1, -1]];
 
 pub const SEED: u16 = 2;
 const CART: &str = include_str!("duel.luau");
 type Observation = [i32; 5]; // pickup, x1, x2, score1, score2
+const LOADOUT: Option<(u32, &[u8])> = Some((1, b"loadout"));
 
+#[cfg(test)]
 fn replay(source: &str, seed: u16, inputs: &[[i8; 2]]) -> Result<Vec<Observation>> {
-    let game = start(source, seed)?;
+    replay_with_saves(source, seed, inputs, &[None; 2])
+}
+
+fn replay_with_saves(
+    source: &str,
+    seed: u16,
+    inputs: &[[i8; 2]],
+    saves: &duel_surface::StartingSaves<'_>,
+) -> Result<Vec<Observation>> {
+    let game = start_with_saves(source, seed, saves, saves)?;
     let state: Table = game.fixture.raw_get("duel")?;
     let observe = || observe(&state);
     let mut trace = vec![observe()?];
@@ -42,7 +55,7 @@ impl DuelView {
     fn new(source: &str, seed: u16) -> Result<Self> {
         let vm = HostVm::fixture(Profile::Game, false)?;
         let (draw, fixture) = vm.run(|lua| {
-            let (cart, fixture) = duel_surface::load(lua, source, seed)?;
+            let (cart, fixture) = duel_surface::load(lua, source, seed, &[None; 2])?;
             Ok((cart.raw_get::<Function>("draw")?, fixture))
         })?;
         Ok(Self { vm, draw, fixture })
@@ -62,16 +75,61 @@ impl DuelView {
     }
 }
 
-pub fn trace(mode: &str, recording: &str, seed: u16) -> Result<()> {
-    let inputs = match recording {
-        "both" => BOTH_ARRIVE,
-        "wait" => FIRST_WAITS,
-        _ => return Err(Error::runtime("expected recording both or wait")),
+fn replay_inputs(wait: bool) -> Result<[[i8; 2]; 4]> {
+    use ax_bench::input::{
+        Button, ButtonAction, DigitalEvent, DigitalSampler, TickSample, TimedDigitalEvent,
     };
+    let mut recorded = [[[0; 44]; 2]; 4];
+    // Synthetic physical-key logs; device IDs never enter the recording.
+    for slot in 0..2 {
+        let key = Button {
+            device: slot as u16,
+            control: 0,
+        };
+        let release = if wait && slot == 0 {
+            8_333_334
+        } else {
+            16_666_667
+        };
+        let events =
+            [(0, true), (release, false), (25_000_000, true)].map(|(ns, down)| TimedDigitalEvent {
+                ns,
+                event: DigitalEvent::Button(key, down),
+            });
+        let actions = [ButtonAction {
+            name: "move",
+            defaults: &[key],
+        }];
+        let mut sampler = DigitalSampler::from_button_actions(120, &actions)
+            .map_err(|e| Error::runtime(format!("duel bindings: {e:?}")))?;
+        let mut pending = events.as_slice();
+        for tick in &mut recorded {
+            tick[slot] = sampler
+                .sample_tick(&mut pending)
+                .map_err(|e| Error::runtime(format!("duel input log: {e:?}")))?
+                .to_le_bytes();
+        }
+    }
+    Ok(recorded.map(|[a, b]| {
+        let held = |sample| i8::from(TickSample::from_le_bytes(sample).buttons.held & 1 != 0);
+        [held(a), -held(b)]
+    }))
+}
+
+pub fn trace(mode: &str, recording: &str, seed: u16) -> Result<()> {
+    let (wait, saves) = match recording {
+        "both" => (false, [None; 2]),
+        "wait" => (true, [None; 2]),
+        "loadout" => (false, [LOADOUT, None]),
+        _ => return Err(Error::runtime("expected recording both, wait or loadout")),
+    };
+    let inputs = replay_inputs(wait)?;
     let states = match mode {
-        "trace" => replay(CART, seed, &inputs)?,
-        "trace-paced" => replay_paced(seed, &inputs, None)?,
-        "trace-paced-draw" => replay_paced(seed, &inputs, Some(&DuelView::new(CART, seed)?))?,
+        "trace" => replay_with_saves(CART, seed, &inputs, &saves)?,
+        "trace-paced" => replay_paced(seed, &inputs, &saves, None)?,
+        "trace-paced-draw" => {
+            replay_paced(seed, &inputs, &saves, Some(&DuelView::new(CART, seed)?))?
+        }
         _ => return Err(Error::runtime("unknown trace mode")),
     };
     print!("seed {seed} inputs ");
@@ -115,12 +173,13 @@ fn paced_duel_matches_straight_replay() -> Result<()> {
 fn replay_paced(
     seed: u16,
     inputs: &[[i8; 2]],
+    saves: &duel_surface::StartingSaves<'_>,
     view: Option<&DuelView>,
 ) -> Result<Vec<Observation>> {
     use ax_bench::scheduler::FixedClock;
     use std::time::{Duration, Instant};
 
-    let game = start(CART, seed)?;
+    let game = start_with_saves(CART, seed, saves, saves)?;
     let state: Table = game.fixture.raw_get("duel")?;
     let mut trace = vec![observe(&state)?];
     let mut clock = FixedClock::default();
@@ -160,9 +219,12 @@ fn replay_paced(
 fn uncapped_headless_pacing_smoke() -> Result<()> {
     for inputs in [BOTH_ARRIVE, FIRST_WAITS] {
         let expected = replay(CART, SEED, &inputs)?;
-        assert_eq!(replay_paced(SEED, &inputs, None)?, expected);
+        assert_eq!(replay_paced(SEED, &inputs, &[None; 2], None)?, expected);
         let view = DuelView::new(CART, SEED)?;
-        assert_eq!(replay_paced(SEED, &inputs, Some(&view))?, expected);
+        assert_eq!(
+            replay_paced(SEED, &inputs, &[None; 2], Some(&view))?,
+            expected
+        );
         assert_eq!(view.fixture.raw_get::<i32>("marker")?, expected[4][1]);
     }
     Ok(())
@@ -294,7 +356,7 @@ fn draw_rng_does_not_advance_gameplay_rng() -> Result<()> {
     let game = start(source, SEED)?;
     let render = HostVm::fixture(Profile::Game, false)?;
     let draw = render.run(|lua| {
-        let (cart, _) = duel_surface::load(lua, source, SEED)?;
+        let (cart, _) = duel_surface::load(lua, source, SEED, &[None; 2])?;
         cart.raw_get::<Function>("draw")
     })?;
     let mut draws = 0;
@@ -311,11 +373,26 @@ fn draw_rng_does_not_advance_gameplay_rng() -> Result<()> {
 }
 
 #[test]
-fn pickup_duel() -> Result<()> {
-    for (inputs, contact, score) in [
-        (BOTH_ARRIVE, [0, 0], [1, 0]),
-        (FIRST_WAITS, [-1, 0], [0, 1]),
+fn pickup_duel_replays_starting_saves_in_slot_order() -> Result<()> {
+    for (saves, initial, final_scores) in [
+        ([LOADOUT, None], [2, 0], [3, 0]),
+        ([None, LOADOUT], [0, 2], [1, 2]),
     ] {
+        let states = replay_with_saves(CART, SEED, &BOTH_ARRIVE, &saves)?;
+        assert_eq!(states[0][3..], initial);
+        assert_eq!(states[4][3..], final_scores);
+    }
+    Ok(())
+}
+
+#[test]
+fn pickup_duel() -> Result<()> {
+    for (wait, golden, contact, score) in [
+        (false, BOTH_ARRIVE, [0, 0], [1, 0]),
+        (true, FIRST_WAITS, [-1, 0], [0, 1]),
+    ] {
+        let inputs = replay_inputs(wait)?;
+        assert_eq!(inputs, golden);
         let trace = replay(CART, SEED, &inputs)?;
         let [a, b] = score;
         assert_eq!(
