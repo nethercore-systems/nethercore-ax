@@ -1,7 +1,9 @@
 use super::*;
 
 // Each tick is [slot 1 movement, slot 2 movement]. Only slot 1's contest input changes.
+#[cfg(test)]
 const BOTH_ARRIVE: [[i8; 2]; 4] = [[1, -1], [1, -1], [0, 0], [1, -1]];
+#[cfg(test)]
 const FIRST_WAITS: [[i8; 2]; 4] = [[1, -1], [0, -1], [0, 0], [1, -1]];
 
 pub const SEED: u16 = 2;
@@ -73,13 +75,55 @@ impl DuelView {
     }
 }
 
+fn replay_inputs(wait: bool) -> Result<[[i8; 2]; 4]> {
+    use ax_bench::input::{
+        Button, ButtonAction, DigitalEvent, DigitalSampler, TickSample, TimedDigitalEvent,
+    };
+    let mut recorded = [[[0; 44]; 2]; 4];
+    // Synthetic physical-key logs; device IDs never enter the recording.
+    for slot in 0..2 {
+        let key = Button {
+            device: slot as u16,
+            control: 0,
+        };
+        let release = if wait && slot == 0 {
+            8_333_334
+        } else {
+            16_666_667
+        };
+        let events =
+            [(0, true), (release, false), (25_000_000, true)].map(|(ns, down)| TimedDigitalEvent {
+                ns,
+                event: DigitalEvent::Button(key, down),
+            });
+        let actions = [ButtonAction {
+            name: "move",
+            defaults: &[key],
+        }];
+        let mut sampler = DigitalSampler::from_button_actions(120, &actions)
+            .map_err(|e| Error::runtime(format!("duel bindings: {e:?}")))?;
+        let mut pending = events.as_slice();
+        for tick in &mut recorded {
+            tick[slot] = sampler
+                .sample_tick(&mut pending)
+                .map_err(|e| Error::runtime(format!("duel input log: {e:?}")))?
+                .to_le_bytes();
+        }
+    }
+    Ok(recorded.map(|[a, b]| {
+        let held = |sample| i8::from(TickSample::from_le_bytes(sample).buttons.held & 1 != 0);
+        [held(a), -held(b)]
+    }))
+}
+
 pub fn trace(mode: &str, recording: &str, seed: u16) -> Result<()> {
-    let (inputs, saves) = match recording {
-        "both" => (BOTH_ARRIVE, [None; 2]),
-        "wait" => (FIRST_WAITS, [None; 2]),
-        "loadout" => (BOTH_ARRIVE, [LOADOUT, None]),
+    let (wait, saves) = match recording {
+        "both" => (false, [None; 2]),
+        "wait" => (true, [None; 2]),
+        "loadout" => (false, [LOADOUT, None]),
         _ => return Err(Error::runtime("expected recording both, wait or loadout")),
     };
+    let inputs = replay_inputs(wait)?;
     let states = match mode {
         "trace" => replay_with_saves(CART, seed, &inputs, &saves)?,
         "trace-paced" => replay_paced(seed, &inputs, &saves, None)?,
@@ -343,10 +387,12 @@ fn pickup_duel_replays_starting_saves_in_slot_order() -> Result<()> {
 
 #[test]
 fn pickup_duel() -> Result<()> {
-    for (inputs, contact, score) in [
-        (BOTH_ARRIVE, [0, 0], [1, 0]),
-        (FIRST_WAITS, [-1, 0], [0, 1]),
+    for (wait, golden, contact, score) in [
+        (false, BOTH_ARRIVE, [0, 0], [1, 0]),
+        (true, FIRST_WAITS, [-1, 0], [0, 1]),
     ] {
+        let inputs = replay_inputs(wait)?;
+        assert_eq!(inputs, golden);
         let trace = replay(CART, SEED, &inputs)?;
         let [a, b] = score;
         assert_eq!(
