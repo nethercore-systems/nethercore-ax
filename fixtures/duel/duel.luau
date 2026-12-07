@@ -34,5 +34,8 @@ return {
             end
         end
     end,
-    draw = function() end,
+    draw = function()
+        local sample = fixture.view
+        fixture.marker = sample.x[sample.slot]
+    end,
 }
