@@ -51,19 +51,11 @@ python tools/tick_trace.py "$trace_dir/straight.trace" "$trace_dir/paced.trace"
 python tools/tick_trace.py "$trace_dir/straight.trace" "$trace_dir/paced-draw.trace"
 ```
 
-Each trace begins with the seed and packed inputs, followed by four post-update rows encoding the pickup position, both player positions and both scores as little-endian `i32`s. The comparator reports a seed/input mismatch separately from the first differing tick. Substitute `wait 2` in all three runs for the other winner or `both 1` for the shifted pickup. CI runs each recording twice in separate processes per OS, then compares Linux and Windows artifacts with `python tools/tick_trace.py LEFT.trace RIGHT.trace`.
+Each trace begins with the seed and packed inputs, followed by four post-update rows encoding the pickup position, both player positions and both scores as little-endian `i32`s. The comparator reports a seed/input mismatch separately from the first differing tick. Substitute `wait 2` in all three runs for the other winner or `both 1` for the shifted pickup. CI compares both paced modes with the straight trace on each host, then compares the Linux and Windows straight traces.
 
-In a Linux x86-64 run of the block above with `both 2`, the straight vs. paced comparison printed `Matched 4 ticks.` The straight vs. paced-with-draw comparison also printed `Matched 4 ticks.`
+The paced modes report tick count, scheduler dispatches, actual draw frames, catch-up dispatches and maximum elapsed update burst to stderr. Keep stderr separate so the comparator receives only the trace. For the fake-clock pause and slow-redraw metrics, run `cargo test --locked --release --bin trusted-tick duel::paced_duel_matches_straight_replay -- --exact --nocapture`. CI records those metrics and the uncapped CLI metrics in the check summary.
 
-On success, only the paced modes emit a fixture summary to stderr with the tick count, dispatch count, catch-up dispatch count and maximum burst duration. The pacing diagnostics can vary between runs. Cargo also writes build and launch messages to stderr. Keep stderr separate so the comparator receives only trace rows and their header.
-
-| Command | Fixture stderr from the same run |
-| --- | --- |
-| `trace both 2` | Empty |
-| `trace-paced both 2` | `paced: 4 ticks, 819505 dispatches, 0 catch-up dispatches, max burst 45.7µs` |
-| `trace-paced-draw both 2` | `paced: 4 ticks, 5010 dispatches, 0 catch-up dispatches, max burst 26.239µs` |
-
-This trusted draw-recording fixture runs `draw()` in a separate VM with a read-only sample of player positions. Draw records a presentation marker there. `update()` advances the authoritative gameplay state. The comparison checks only the observed post-update fields for the chosen recording and seed. Production ROM playback and GPU qualification are outside the scope of this fixture.
+This trusted fixture runs `draw()` in a separate VM with the agreed context and a read-only sample of player positions. It records seat-specific presentation output and compares the five gameplay fields after each update, including after restoring and replaying a late input. Its timing covers the bundled duel on the measured host.
 
 ## Restore a live Luau tick boundary
 

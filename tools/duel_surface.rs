@@ -60,6 +60,7 @@ pub fn load(
     source: &str,
     seed: u16,
     saves: &StartingSaves<'_>,
+    install: impl FnOnce(&Table) -> Result<()>,
 ) -> Result<(Table, Table)> {
     check_source(source)?;
     let globals = lua.globals();
@@ -81,6 +82,7 @@ pub fn load(
         "fixture_ray_boxes",
         ax_bench::collision::headless_ray_boxes(lua)?,
     )?;
+    install(&env)?;
 
     let slots = lua.create_sequence_from([1, 2])?;
     slots.set_readonly(true);

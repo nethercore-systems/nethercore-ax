@@ -97,6 +97,19 @@ jobs:
             cargo run --locked --quiet --release --bin trusted-tick -- trace "${run%:*}" "${run#*:}" > repeat.trace
             python tools/tick_trace.py "$out" repeat.trace
           done
+      - name: Compare paced pickup traces and record redraw cadence
+        if: steps.path.outputs.skip_full != '1'
+        run: |
+          cargo test --locked --release --bin trusted-tick duel::paced_duel_matches_straight_replay -- --exact --nocapture 2>&1 | tee pacing.log
+          for run in both:2 wait:2 both:1; do
+            for mode in trace-paced trace-paced-draw; do
+              echo "$mode ${run/:/ }" | tee -a pacing.log
+              cargo run --locked --quiet --release --bin trusted-tick -- "$mode" "${run%:*}" "${run#*:}" > paced.trace 2> paced.log || { cat paced.log; exit 1; }
+              cat paced.log | tee -a pacing.log
+              python tools/tick_trace.py "${run/:/-}.trace" paced.trace
+            done
+          done
+          { echo 'Pickup-duel pacing'; echo '```text'; cat pacing.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.path.outputs.skip_full != '1'
         with:
