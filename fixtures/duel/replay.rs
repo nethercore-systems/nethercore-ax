@@ -153,19 +153,35 @@ fn paced_duel_matches_straight_replay() -> Result<()> {
     use std::time::Duration;
 
     for inputs in [BOTH_ARRIVE, FIRST_WAITS] {
+        let expected = replay(CART, SEED, &inputs)?;
         let game = start(CART, SEED)?;
+        let view = DuelView::new(CART, SEED)?;
         let state: Table = game.fixture.raw_get("duel")?;
         let mut trace = vec![observe(&state)?];
+        let mut ticks = Vec::new();
+        let mut draws = Vec::new();
         let mut clock = FixedClock::default();
-        for (ms, expected) in [(8, 0), (9, 1), (34, 2), (34, 1)] {
+        // The late redraw has three ticks due. Drain the remaining tick on a
+        // separate dispatch at the same elapsed time without drawing again.
+        for (ms, expected_ticks, redraw) in
+            [(8, 0, false), (9, 1, true), (34, 2, true), (34, 1, false)]
+        {
             let ran = clock.try_run_due(Duration::from_millis(ms), 2, |tick| {
                 game.tick(inputs[tick as usize])?;
+                ticks.push(tick);
                 trace.push(observe(&state)?);
                 Ok::<_, Error>(true)
             })?;
-            assert_eq!(ran, expected);
+            assert_eq!(ran, expected_ticks);
+            if redraw {
+                view.fixture.raw_set("marker", Value::Nil)?;
+                view.frame(trace[trace.len() - 1], 1)?;
+                draws.push(view.fixture.raw_get::<i32>("marker")?);
+            }
         }
-        assert_eq!(trace, replay(CART, SEED, &inputs)?);
+        assert_eq!(ticks, [0, 1, 2, 3]);
+        assert_eq!(trace, expected);
+        assert_eq!(draws, [expected[1][1], expected[3][1]]);
     }
     Ok(())
 }
