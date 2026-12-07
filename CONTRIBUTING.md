@@ -13,14 +13,14 @@ For a bug, open an issue with the commit, platform, minimal reproduction and exp
 Install Git, rustup and a C++ compiler (MSVC Build Tools on Windows, for example `g++` on Linux). The repository pins Rust and the fmt/clippy components. Cargo builds Luau from the locked source; no separate Luau installation is needed.
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
-python -m unittest discover -s tools
+./tools/check.sh fmt    # apply formatting before preflight
+./tools/check.sh check  # formatting check and Clippy
+./tools/check.sh test   # Rust and Python tests
+./tools/check.sh ci     # check + test; same preflight as hosted CI
 cargo run --locked --release --bin copy-floor
 ```
 
-CI runs these on Windows and Linux. Both test the same little-endian calibration fixture against fixed golden bytes. This catches wire-order mistakes in the harness; it is **not** a test of Luau gameplay determinism. Cross-host trace comparison is separate from the one-tick check below. Do not bless a new golden just to make CI pass.
+PRs, pushes to `main`, and manual dispatch run these on Windows and Linux. Both host checks and the cross-host trace comparison must pass before merge. Only newer revisions of the same PR cancel older work. Keep optional extended benchmarks or additional hosts manual; do not move the two-host determinism check out of PR CI. Both test the same little-endian calibration fixture against fixed golden bytes. This catches wire-order mistakes in the harness; it is **not** a test of Luau gameplay determinism. Cross-host trace comparison is separate from the one-tick check below. Do not bless a new golden just to make CI pass.
 
 ## Run one trusted Luau tick
 
