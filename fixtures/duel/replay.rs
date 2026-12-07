@@ -166,7 +166,7 @@ fn paced_duel_matches_straight_replay() -> Result<()> {
         // The late redraw has three ticks due. Drain the remaining tick on a
         // separate dispatch at the same elapsed time without drawing again.
         for (ms, expected_ticks, redraw) in
-            [(8, 0, false), (25, 2, true), (25, 1, false), (34, 1, true)]
+            [(8, 0, false), (9, 1, true), (34, 2, true), (34, 1, false)]
         {
             let ran = clock.try_run_due(Duration::from_millis(ms), 2, |tick| {
                 game.tick(inputs[tick as usize])?;
@@ -184,9 +184,9 @@ fn paced_duel_matches_straight_replay() -> Result<()> {
         assert_eq!(ticks, [0, 1, 2, 3]);
         assert_eq!(trace, expected);
         // Slot 2's position differs from the preceding tick at each redraw.
-        assert_ne!(expected[2][DRAW_SLOT], expected[1][DRAW_SLOT]);
-        assert_ne!(expected[4][DRAW_SLOT], expected[3][DRAW_SLOT]);
-        assert_eq!(draws, [expected[2][DRAW_SLOT], expected[4][DRAW_SLOT]]);
+        assert_ne!(expected[1][DRAW_SLOT], expected[0][DRAW_SLOT]);
+        assert_ne!(expected[3][DRAW_SLOT], expected[2][DRAW_SLOT]);
+        assert_eq!(draws, [expected[1][DRAW_SLOT], expected[3][DRAW_SLOT]]);
     }
     Ok(())
 }
