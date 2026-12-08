@@ -25,6 +25,20 @@ From this checkout on Windows, run `cargo run --locked -p material-inspector`. N
 2. **Try a flat color.** Press U for unlit. Tab to Red, Green or Blue and use Left/Right or drag a slider. RGB values are linear, from `0` to `1`, not 8-bit display colors. Right-drag the scene (or use IJKL) to move the light: the unlit colors stay put. U switches both spheres back to lit.
 3. **Try a metal.** Select Metallic and move it toward `1`; the base color now tints the reflection rather than the diffuse surface. Drag the scene (or use WASD) to orbit. R restores both samples to the [starting state](fixtures/material-inspector/captures/reference.png). Esc closes the lab. Edits are not saved.
 
+### Controls reference
+
+| Input | Control |
+| --- | --- |
+| Left-drag scene / WASD | Orbit the view |
+| Right-drag scene / IJKL | Move the light |
+| Tab / Down Arrow | Select the next material field |
+| Up Arrow | Select the previous material field |
+| Left / Right Arrow | Decrease / increase the selected value by `0.05` |
+| Left-drag slider | Select a field and set its value |
+| U | Toggle lit / unlit shading |
+| R | Reset materials, view and light |
+| Esc | Close the inspector |
+
 Both draws use the same [baked sphere](authoring/primitives/sphere.luau); editing B neither changes A’s material nor rebuilds the mesh. The five sliders belong to this trusted fixture, not a public cartridge API. Texture maps, saved shader parameters, canvas palette swaps and screen color grading are not available here. The [rendering contract](docs/adr/0003-rendering-and-shader-contract.md#permanent-shader-domains) describes the planned hooks; raw GPU bindings are not part of that contract.
 
 ## License
