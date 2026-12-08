@@ -13,7 +13,7 @@ The [planned editor](docs/adr/0008-luau-first-applications.md) is itself a Luau 
 
 [Luau author reference](docs/luau-reference.md) · [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Local contributor preflight](CONTRIBUTING.md#fresh-checkout) · [Security](SECURITY.md)
 
-**[Start here: change the pickup duel’s scoring rule](docs/first-duel.md).** Run four recorded ticks, change one line of Luau, and check who gets the points.
+**[Start here: change the pickup duel’s scoring rule](docs/first-duel.md).** Run four recorded ticks, change one line of Luau, and check who gets the points. [Run one trusted Luau tick](CONTRIBUTING.md#run-one-trusted-luau-tick).
 
 ## Run the material inspector
 
