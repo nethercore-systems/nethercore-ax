@@ -74,6 +74,15 @@ pub fn validate_manifest(manifest: &Manifest<'_>) -> Result<(), ManifestError> {
     validate_modes(manifest.modes)
 }
 
+pub(crate) fn valid_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.len() <= 32
+        && bytes.first().is_some_and(u8::is_ascii_lowercase)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
 /// Validate decoded multiplayer declarations independently of the ROM encoding.
 /// Development bounds are 256 modes, 64 layouts per mode and 32 bytes per ID.
 /// The reader must enforce its byte and count limits before decoding.
@@ -85,13 +94,7 @@ pub fn validate_modes(modes: &[Mode<'_>]) -> Result<(), ManifestError> {
     }
     let mut ids = BTreeSet::new();
     for mode in modes {
-        let id = mode.id.as_bytes();
-        if id.len() > 32
-            || !id.first().is_some_and(u8::is_ascii_lowercase)
-            || !id
-                .iter()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
-        {
+        if !valid_id(mode.id) {
             return Err(ManifestError::ModeId);
         }
         if !ids.insert(mode.id) {

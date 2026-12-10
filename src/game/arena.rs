@@ -7,8 +7,6 @@ use std::{
     ptr,
 };
 const ALIGN: usize = 16;
-// ponytail: whole fixed arena copies; page diffs only if snapshot bandwidth matters.
-pub(super) const CAPACITY: usize = 2 * 1024 * 1024;
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Block {
