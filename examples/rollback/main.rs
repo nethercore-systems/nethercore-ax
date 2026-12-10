@@ -6,7 +6,7 @@ mod correction;
 #[path = "../../tests/support/link.rs"]
 mod link;
 mod matrix;
-use arena::{Arena, CAPACITY, allocator};
+use arena::{Arena, allocator};
 use mlua::{chunk::Compiler, ffi};
 use std::{
     ffi::CStr,
@@ -15,6 +15,8 @@ use std::{
     rc::{Rc, Weak},
     time::Instant,
 };
+
+const CAPACITY: usize = 2 << 20;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Snapshot {

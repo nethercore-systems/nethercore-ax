@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::cartridge::{Manifest, validate_manifest};
+use crate::cartridge::{Manifest, valid_id, validate_manifest};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
@@ -64,16 +64,7 @@ pub(super) fn validate(manifest: &Manifest<'_>, context: &Context) -> Result<(),
         return Err("session slots and teams do not match a declared layout".into());
     }
     // Development bounds for agreed parameters; keys use the manifest's ID syntax.
-    if context.params.len() > 32
-        || context.params.keys().any(|key| {
-            let bytes = key.as_bytes();
-            bytes.len() > 32
-                || !bytes.first().is_some_and(u8::is_ascii_lowercase)
-                || !bytes.iter().all(|b| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
-                })
-        })
-    {
+    if context.params.len() > 32 || context.params.keys().any(|key| !valid_id(key)) {
         return Err("invalid session parameters".into());
     }
     Ok(())

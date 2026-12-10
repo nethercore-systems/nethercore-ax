@@ -8,7 +8,7 @@ use crate::{
     Sample,
     host::{FIXTURE_WATCHDOG, FIXTURE_WORK, Meter, Stop},
 };
-use arena::{Arena, CAPACITY, allocator};
+use arena::{Arena, allocator};
 use mlua::{chunk::Compiler, ffi};
 use std::{
     collections::BTreeMap,
@@ -18,6 +18,9 @@ use std::{
     rc::{Rc, Weak},
     time::Instant,
 };
+
+// ADR 0027 working profile; the reference benchmark chooses its own capacity.
+const GAME_HEAP_BYTES: usize = 4 << 20;
 
 type State = *mut ffi::lua_State;
 
@@ -65,7 +68,7 @@ impl Vm {
         let compile = |src: &str| compiler.compile(src).map_err(|e| e.to_string());
         let wrapper = compile(include_str!("authority.luau"))?;
         let guest = compile(source)?;
-        let arena = Rc::new(Arena::new(CAPACITY));
+        let arena = Rc::new(Arena::new(GAME_HEAP_BYTES));
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
         if l.is_null() {
             return Err(Stop::Memory.to_string());
@@ -76,35 +79,46 @@ impl Vm {
             meter: Box::default(),
         };
         unsafe {
+            // The stable Box outlives lua_close, including after an arena restore.
+            // No other application can replace the callbacks or their userdata.
             let hooks = &mut *ffi::lua_callbacks(l);
             hooks.userdata = ptr::from_ref(&*vm.meter).cast_mut().cast();
             hooks.interrupt = Some(interrupt);
         }
-        vm.run(|l| unsafe {
-            ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
-            for open in [
-                ffi::luaopen_base as ffi::lua_CFunction,
-                ffi::luaopen_math,
-                ffi::luaopen_table,
-            ] {
-                ffi::lua_pushcfunction(l, open);
-                ffi::lua_call(l, 0, 0);
-            }
-            load(l, c"authority", &wrapper, 0);
-            ffi::lua_call(l, 0, 1);
-            push_context(l, context);
-            // Never resolve guest imports against trusted globals, even at load time.
-            ffi::lua_newtable(l);
-            load(l, c"game", &guest, ffi::lua_gettop(l));
-            ffi::lua_remove(l, -2);
-            ffi::lua_call(l, 2, 1);
-            ffi::luaL_checktype(l, -1, ffi::LUA_TFUNCTION);
-            ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.update".as_ptr());
+        vm.run(
+            (context.teams.len() * 2 + context.params.len()) as u32,
+            |l| unsafe {
+                ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
+                for open in [
+                    ffi::luaopen_base as ffi::lua_CFunction,
+                    ffi::luaopen_math,
+                    ffi::luaopen_table,
+                ] {
+                    ffi::lua_pushcfunction(l, open);
+                    ffi::lua_call(l, 0, 0);
+                }
+                load(l, c"authority", &wrapper, 0);
+                ffi::lua_call(l, 0, 1);
+                push_context(l, context);
+                // Never resolve guest imports against trusted globals, even at load time.
+                ffi::lua_newtable(l);
+                load(l, c"game", &guest, ffi::lua_gettop(l));
+                ffi::lua_remove(l, -2);
+                ffi::lua_call(l, 2, 3);
+                for key in [c"ax.draw", c"ax.update", c"ax.init"] {
+                    ffi::luaL_checktype(l, -1, ffi::LUA_TFUNCTION);
+                    ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, key.as_ptr());
+                }
+            },
+        )?;
+        vm.run(1, |l| unsafe {
+            ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.init".as_ptr());
+            ffi::lua_call(l, 0, 0);
         })?;
         Ok(vm)
     }
 
-    fn run<F: FnMut(State)>(&mut self, mut work: F) -> Result<(), String> {
+    fn run<F: FnMut(State)>(&mut self, native_units: u32, mut work: F) -> Result<(), String> {
         unsafe extern "C-unwind" fn invoke<F: FnMut(State)>(l: State) -> i32 {
             unsafe {
                 let work = &mut *ffi::lua_tolightuserdata(l, 1).cast::<F>();
@@ -117,6 +131,10 @@ impl Vm {
             0
         }
         let deadline = self.meter.begin(FIXTURE_WORK, FIXTURE_WATCHDOG);
+        if let Err(reason) = self.meter.charge(native_units) {
+            self.meter.end();
+            return Err(reason.to_string());
+        }
         // cpcall protects even the initial closure/stack allocation, unlike pushing
         // a C closure and then entering pcall. The work borrow is synchronous only.
         let status =
@@ -164,7 +182,8 @@ impl Vm {
 
     pub(super) fn update(&mut self, inputs: &[Sample]) -> Result<Option<Outcome>, String> {
         let mut outcome = None;
-        self.run(|l| unsafe {
+        // Reserve for the sample records and the largest possible result (one entry per slot).
+        self.run(8 * inputs.len() as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.update".as_ptr());
             ffi::lua_createtable(l, inputs.len() as i32, 0);
             for (i, sample) in inputs.iter().enumerate() {
@@ -274,5 +293,33 @@ unsafe fn read_outcome(l: State) -> Outcome {
             teams,
             values,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_reservation_can_stop_before_guest_work() -> Result<(), String> {
+        let context = Context {
+            version: 1,
+            mode: "test".into(),
+            teams: vec![None],
+            seed: 0,
+            params: BTreeMap::new(),
+        };
+        let mut vm = Vm::new(
+            "local function noop() end; return {init=noop,update=noop,draw=noop}",
+            &context,
+        )?;
+        vm.run(FIXTURE_WORK, |_| {})?;
+        assert_eq!(
+            vm.run(FIXTURE_WORK + 1, |_| panic!(
+                "entered an exhausted dispatch"
+            )),
+            Err(Stop::Work.to_string())
+        );
+        Ok(())
     }
 }

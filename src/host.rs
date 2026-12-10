@@ -66,7 +66,7 @@ impl Meter {
         reason
     }
 
-    fn charge(&self, units: u32) -> std::result::Result<(), Stop> {
+    pub(crate) fn charge(&self, units: u32) -> std::result::Result<(), Stop> {
         let left = self
             .remaining
             .get()

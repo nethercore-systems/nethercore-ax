@@ -30,7 +30,6 @@ pub enum Delivery {
 }
 
 struct Authority {
-    vm: Vm,
     slots: usize,
     frame: Frame,
     confirmed: Frame,
@@ -42,7 +41,7 @@ pub struct Game {
     clock: FixedClock,
     state: Authority,
     delivery: Delivery,
-    stopped: bool,
+    vm: Option<Vm>,
 }
 
 impl Game {
@@ -58,7 +57,6 @@ impl Game {
         Ok(Self {
             clock: FixedClock::default(),
             state: Authority {
-                vm: Vm::new(entry, &context)?,
                 slots: context.teams.len(),
                 frame: 0,
                 confirmed: -1,
@@ -66,7 +64,7 @@ impl Game {
                 final_result: None,
             },
             delivery,
-            stopped: false,
+            vm: Some(Vm::new(entry, &context)?),
         })
     }
 
@@ -87,9 +85,7 @@ impl Game {
         mut supply: impl FnMut(Frame) -> Result<Step<Checkpoint>, GgrsError>,
         mut publish: impl FnMut(&MatchResult),
     ) -> Result<u16, String> {
-        if self.stopped {
-            return Err("Game instance stopped".into());
-        }
+        let vm = self.vm.as_mut().ok_or("Game instance stopped")?;
         let result = self.clock.try_run_due(elapsed, budget, |tick| {
             let frame = self.state.frame;
             debug_assert_eq!(frame as u64, tick);
@@ -100,14 +96,16 @@ impl Game {
                 }
                 Err(err) => return Err(err.to_string()),
             };
-            if let Some(result) = self.state.apply(step)?
+            if let Some(result) = self.state.apply(vm, step)?
                 && self.delivery == Delivery::Live
             {
                 publish(result);
             }
             Ok(self.state.frame > frame)
         });
-        self.stopped = result.is_err();
+        if result.is_err() {
+            self.vm = None;
+        }
         result
     }
 }
@@ -115,6 +113,7 @@ impl Game {
 impl Authority {
     fn apply(
         &mut self,
+        vm: &mut Vm,
         (requests, confirmed): Step<Checkpoint>,
     ) -> Result<Option<&MatchResult>, String> {
         let forward = self.frame;
@@ -131,7 +130,7 @@ impl Authority {
                         frame,
                         Some(Checkpoint {
                             frame,
-                            image: self.vm.save(),
+                            image: vm.save(),
                             candidate: self.candidate.clone(),
                         }),
                         None,
@@ -145,7 +144,7 @@ impl Authority {
                     if snapshot.frame != frame {
                         return Err("load frame mismatch".into());
                     }
-                    self.vm.restore(&snapshot.image)?;
+                    vm.restore(&snapshot.image)?;
                     self.frame = frame;
                     self.candidate = snapshot.candidate.clone();
                 }
@@ -160,7 +159,7 @@ impl Authority {
                     }
                     let next = self.frame.checked_add(1).ok_or("tick overflow")?;
                     let samples = inputs.into_iter().map(|(s, _)| s).collect::<Vec<_>>();
-                    if let Some(outcome) = self.vm.update(&samples)?
+                    if let Some(outcome) = vm.update(&samples)?
                         && self.candidate.is_none()
                     {
                         self.candidate = Some(MatchResult {

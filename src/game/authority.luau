@@ -92,10 +92,9 @@ return function(ctx, guestChunk)
         return f
     end
     local init, update = callback("init"), callback("update")
-    callback("draw")
-    init()
+    local draw = callback("draw")
 
-    return function(samples)
+    local function tick(samples)
         assert(#samples == players, "expected one ordered sample per slot")
         freeze_tree(samples)
         inputs = samples
@@ -105,4 +104,5 @@ return function(ctx, guestChunk)
         first = nil
         return result
     end
+    return init, tick, draw
 end
