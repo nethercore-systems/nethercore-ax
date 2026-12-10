@@ -1,8 +1,7 @@
 use super::*;
-use ax_bench::input::{
-    Action, ActionKind, ActionSample, ActionSampler, ActionSchema, Button, DigitalEvent, Source,
-    TimedDigitalEvent,
-};
+use ax_bench::input::{Action, ActionKind, ActionSample, ActionSchema};
+#[cfg(test)]
+use ax_bench::input::{ActionSampler, Button, DigitalEvent, Source, TimedDigitalEvent};
 
 // Each tick is [slot 1 movement, slot 2 movement]. Only slot 1's contest input changes.
 #[cfg(test)]
@@ -89,6 +88,27 @@ fn duel_schema() -> ActionSchema {
     .unwrap()
 }
 
+const fn button_record(held: u8, pressed: u8, released: u8) -> [u8; ActionSample::BYTE_LEN] {
+    let mut bytes = [0; ActionSample::BYTE_LEN];
+    bytes[0] = held;
+    bytes[8] = pressed;
+    bytes[16] = released;
+    bytes
+}
+
+const PRESS: [u8; ActionSample::BYTE_LEN] = button_record(1, 1, 0);
+const HOLD: [u8; ActionSample::BYTE_LEN] = button_record(1, 0, 0);
+const RELEASE: [u8; ActionSample::BYTE_LEN] = button_record(0, 0, 1);
+const IDLE: [u8; ActionSample::BYTE_LEN] = button_record(0, 0, 0);
+const BOTH_RECORDING: [RecordedTick; 4] = [[PRESS; 2], [HOLD; 2], [RELEASE; 2], [PRESS; 2]];
+const WAIT_RECORDING: [RecordedTick; 4] =
+    [[PRESS; 2], [RELEASE, HOLD], [IDLE, RELEASE], [PRESS; 2]];
+const RECORDING_SCHEMA: [Action<'static>; 1] = [Action {
+    name: "move",
+    kind: ActionKind::Button,
+}];
+
+#[cfg(test)]
 fn record_inputs(wait: bool) -> Result<(ActionSchema, [RecordedTick; 4])> {
     let schema = duel_schema();
     let mut recorded = [[[0; ActionSample::BYTE_LEN]; 2]; 4];
@@ -123,8 +143,13 @@ fn record_inputs(wait: bool) -> Result<(ActionSchema, [RecordedTick; 4])> {
 }
 
 fn replay_inputs(wait: bool) -> Result<[[i8; 2]; 4]> {
-    let (recorded_schema, recorded) = record_inputs(wait)?;
-    decode_inputs(&recorded_schema, &recorded)
+    let recorded_schema = ActionSchema::new(&RECORDING_SCHEMA).unwrap();
+    let recorded = if wait {
+        &WAIT_RECORDING
+    } else {
+        &BOTH_RECORDING
+    };
+    decode_inputs(&recorded_schema, recorded)
 }
 
 fn decode_inputs(
@@ -145,7 +170,8 @@ fn decode_inputs(
 
 #[test]
 fn duel_replay_refuses_undeclared_actions() -> Result<()> {
-    let (schema, mut recorded) = record_inputs(false)?;
+    let schema = ActionSchema::new(&RECORDING_SCHEMA).unwrap();
+    let mut recorded = BOTH_RECORDING;
     recorded[2][1][0] |= 2;
     let error = decode_inputs(&schema, &recorded).unwrap_err();
     assert!(
@@ -452,6 +478,9 @@ fn pickup_duel() -> Result<()> {
         (false, BOTH_ARRIVE, [0, 0], [1, 0]),
         (true, FIRST_WAITS, [-1, 0], [0, 1]),
     ] {
+        let (schema, captured) = record_inputs(wait)?;
+        assert_eq!(schema, ActionSchema::new(&RECORDING_SCHEMA).unwrap());
+        assert_eq!(captured, if wait { WAIT_RECORDING } else { BOTH_RECORDING });
         let inputs = replay_inputs(wait)?;
         assert_eq!(inputs, golden);
         let trace = replay(CART, SEED, &inputs)?;

@@ -5,6 +5,7 @@ use ggrs::{GgrsRequest, InputStatus, PlayerType, SessionState};
 use std::{cell::RefCell, time::Duration};
 
 const WINDOW: usize = 18;
+const SCENARIO: &str = "correction-reuse-v2";
 fn game(mib: usize, slots: usize) -> Result<Game> {
     let size = mib << 20;
     let source = include_str!("bursts.luau")
@@ -147,7 +148,7 @@ fn send(peer: &mut InputSession<()>, schema: &ActionSchema, slots: usize) -> Res
 }
 fn cell(hz: usize, mib: usize, slots: usize, ms: usize, samples: usize) -> Result<()> {
     let depth = ms * hz / 1000;
-    let prefix = format!("{hz},{mib},{slots},{ms},{depth}");
+    let prefix = format!("{SCENARIO},{hz},{mib},{slots},{ms},{depth}");
     let vm = match game(mib, slots) {
         Ok(x) => x,
         Err(e)
@@ -257,7 +258,7 @@ fn cell(hz: usize, mib: usize, slots: usize, ms: usize, samples: usize) -> Resul
 }
 pub(super) fn run() -> Result<()> {
     println!(
-        "hz,mib,slots,late_ms,requested_ticks,status,sample,replayed,burst_ns,missed_deadline,peak_image_bytes"
+        "scenario,hz,mib,slots,late_ms,requested_ticks,status,sample,replayed,burst_ns,missed_deadline,peak_image_bytes"
     );
     for hz in [60, 120] {
         for mib in [1, 2, 4, 8, 16] {
