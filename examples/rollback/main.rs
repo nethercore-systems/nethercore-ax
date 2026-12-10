@@ -1,4 +1,5 @@
 //! Same-instance reference checkpoint of a single, built-in, bounded Luau fixture.
+#[path = "../../src/game/arena.rs"]
 mod arena;
 mod bursts;
 mod correction;

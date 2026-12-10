@@ -24,27 +24,60 @@ impl fmt::Display for Stop {
 }
 impl std::error::Error for Stop {}
 
+// Development allowances shared by both embeddings, not AX machine limits.
+pub(crate) const FIXTURE_WORK: u32 = 10_000;
+pub(crate) const FIXTURE_WATCHDOG: Duration = Duration::from_secs(5);
+
 #[derive(Default)]
-struct Meter {
+pub(crate) struct Meter {
     remaining: Cell<u32>,
     deadline: Cell<Option<Instant>>,
     stopped: Cell<Option<Stop>>,
 }
 
 impl Meter {
-    fn charge(&self, units: u32) -> Result<()> {
+    pub(crate) fn begin(&self, work: u32, watchdog: Duration) -> Instant {
+        let deadline = Instant::now() + watchdog;
+        self.remaining.set(work);
+        self.deadline.set(Some(deadline));
+        deadline
+    }
+
+    pub(crate) fn end(&self) {
+        self.deadline.set(None);
+    }
+
+    pub(crate) fn interrupt(&self) -> std::result::Result<(), Stop> {
+        if let Some(deadline) = self.deadline.get() {
+            if Instant::now() >= deadline {
+                return Err(self.record(Stop::HostTimeout));
+            }
+            self.charge(1)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stopped(&self) -> Option<Stop> {
+        self.stopped.get()
+    }
+
+    fn record(&self, reason: Stop) -> Stop {
+        self.stopped.set(Some(reason));
+        reason
+    }
+
+    fn charge(&self, units: u32) -> std::result::Result<(), Stop> {
         let left = self
             .remaining
             .get()
             .checked_sub(units)
-            .ok_or_else(|| self.stop(Stop::Work))?;
+            .ok_or_else(|| self.record(Stop::Work))?;
         self.remaining.set(left);
         Ok(())
     }
 
     fn stop(&self, reason: Stop) -> Error {
-        self.stopped.set(Some(reason));
-        Error::external(reason)
+        Error::external(self.record(reason))
     }
 }
 
@@ -53,7 +86,7 @@ pub(crate) fn charge_native(lua: &Lua, units: u32) -> Result<()> {
         .app_data_ref::<Rc<Meter>>()
         .filter(|meter| meter.deadline.get().is_some())
         .ok_or_else(|| Error::runtime("native query outside host dispatch"))?;
-    meter.charge(units)
+    meter.charge(units).map_err(Error::external)
 }
 
 /// Chosen by the trusted launcher, never by guest source or its request.
@@ -78,7 +111,7 @@ impl HostVm {
             return Err(Error::runtime("editor clock not granted"));
         }
         // Experimental fixture settings, not AX machine limits.
-        let mut vm = Self::new(2 << 20, 10_000, Duration::from_secs(5))?;
+        let mut vm = Self::new(2 << 20, FIXTURE_WORK, FIXTURE_WATCHDOG)?;
         vm.clock = request_clock.then(|| Rc::new(Instant::now()));
         Ok(vm)
     }
@@ -94,12 +127,7 @@ impl HostVm {
         lua.set_app_data(Rc::clone(&meter));
         let hook = Rc::clone(&meter);
         lua.set_interrupt(move |_| {
-            if let Some(deadline) = hook.deadline.get() {
-                if Instant::now() >= deadline {
-                    return Err(hook.stop(Stop::HostTimeout));
-                }
-                hook.charge(1)?;
-            }
+            hook.interrupt().map_err(Error::external)?;
             Ok(VmState::Continue)
         });
         Ok(Self {
@@ -118,11 +146,9 @@ impl HostVm {
         if self.meter.deadline.get().is_some() {
             return Err(Error::runtime("nested host dispatch"));
         }
-        let deadline = Instant::now() + self.watchdog;
-        self.meter.remaining.set(self.work);
-        self.meter.deadline.set(Some(deadline));
+        let deadline = self.meter.begin(self.work, self.watchdog);
         let result = call(&self.lua);
-        self.meter.deadline.set(None);
+        self.meter.end();
         // Collect at a fixed boundary, not on a machine-dependent pacing schedule.
         let result = result.and_then(|value| {
             self.lua.gc_collect()?;
