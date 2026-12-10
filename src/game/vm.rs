@@ -187,13 +187,14 @@ impl Vm {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.update".as_ptr());
             ffi::lua_createtable(l, inputs.len() as i32, 0);
             for (i, sample) in inputs.iter().enumerate() {
+                // Preserve the trusted fixture projection, not a guest action API.
                 ffi::lua_createtable(l, 0, 5);
-                int_field(l, c"held", sample.held.into());
-                int_field(l, c"axis", sample.axis.into());
-                int_field(l, c"pressed", sample.pressed.into());
-                int_field(l, c"released", sample.released.into());
+                int_field(l, c"held", i32::from(sample.buttons.held as u8));
+                int_field(l, c"axis", sample.vectors[0][0].into());
+                int_field(l, c"pressed", i32::from(sample.buttons.pressed as u8));
+                int_field(l, c"released", i32::from(sample.buttons.released as u8));
                 ffi::lua_createtable(l, 2, 0);
-                for (j, value) in sample.motion.iter().enumerate() {
+                for (j, value) in sample.deltas[0].iter().enumerate() {
                     ffi::lua_pushinteger(l, (*value).into());
                     ffi::lua_rawseti(l, -2, (j + 1) as _);
                 }

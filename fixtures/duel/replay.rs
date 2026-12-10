@@ -1,4 +1,8 @@
 use super::*;
+use ax_bench::input::{
+    Action, ActionKind, ActionSample, ActionSampler, ActionSchema, Button, DigitalEvent, Source,
+    TimedDigitalEvent,
+};
 
 // Each tick is [slot 1 movement, slot 2 movement]. Only slot 1's contest input changes.
 #[cfg(test)]
@@ -75,11 +79,19 @@ impl DuelView {
     }
 }
 
-fn replay_inputs(wait: bool) -> Result<[[i8; 2]; 4]> {
-    use ax_bench::input::{
-        Button, ButtonAction, DigitalEvent, DigitalSampler, TickSample, TimedDigitalEvent,
-    };
-    let mut recorded = [[[0; 44]; 2]; 4];
+type RecordedTick = [[u8; ActionSample::BYTE_LEN]; 2];
+
+fn duel_schema() -> ActionSchema {
+    ActionSchema::new(&[Action {
+        name: "move",
+        kind: ActionKind::Button,
+    }])
+    .unwrap()
+}
+
+fn record_inputs(wait: bool) -> Result<(ActionSchema, [RecordedTick; 4])> {
+    let schema = duel_schema();
+    let mut recorded = [[[0; ActionSample::BYTE_LEN]; 2]; 4];
     // Synthetic physical-key logs; device IDs never enter the recording.
     for slot in 0..2 {
         let key = Button {
@@ -96,24 +108,52 @@ fn replay_inputs(wait: bool) -> Result<[[i8; 2]; 4]> {
                 ns,
                 event: DigitalEvent::Button(key, down),
             });
-        let actions = [ButtonAction {
-            name: "move",
-            defaults: &[key],
-        }];
-        let mut sampler = DigitalSampler::from_button_actions(120, &actions)
-            .map_err(|e| Error::runtime(format!("duel bindings: {e:?}")))?;
+        let mut sampler =
+            ActionSampler::new(120, schema.clone(), None, &[("move", Source::Button(key))])
+                .map_err(|e| Error::runtime(format!("duel bindings: {e:?}")))?;
         let mut pending = events.as_slice();
         for tick in &mut recorded {
             tick[slot] = sampler
-                .sample_tick(&mut pending)
+                .sample(&mut pending)
                 .map_err(|e| Error::runtime(format!("duel input log: {e:?}")))?
                 .to_le_bytes();
         }
     }
-    Ok(recorded.map(|[a, b]| {
-        let held = |sample| i8::from(TickSample::from_le_bytes(sample).buttons.held & 1 != 0);
-        [held(a), -held(b)]
-    }))
+    Ok((schema, recorded))
+}
+
+fn replay_inputs(wait: bool) -> Result<[[i8; 2]; 4]> {
+    let (recorded_schema, recorded) = record_inputs(wait)?;
+    decode_inputs(&recorded_schema, &recorded)
+}
+
+fn decode_inputs(
+    recorded_schema: &ActionSchema,
+    recorded: &[RecordedTick; 4],
+) -> Result<[[i8; 2]; 4]> {
+    let expected_schema = duel_schema();
+    let mut moves = [[0; 2]; 4];
+    for (tick, bytes) in moves.iter_mut().zip(recorded) {
+        let samples = expected_schema
+            .decode_tick(recorded_schema, 2, bytes)
+            .map_err(|e| Error::runtime(format!("duel replay: {e}")))?;
+        let held = |slot: usize| i8::from(samples[slot].buttons.held & 1 != 0);
+        *tick = [held(0), -held(1)];
+    }
+    Ok(moves)
+}
+
+#[test]
+fn duel_replay_refuses_undeclared_actions() -> Result<()> {
+    let (schema, mut recorded) = record_inputs(false)?;
+    recorded[2][1][0] |= 2;
+    let error = decode_inputs(&schema, &recorded).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("nonzero input for an undeclared action")
+    );
+    Ok(())
 }
 
 pub fn trace(mode: &str, recording: &str, seed: u16) -> Result<()> {

@@ -63,7 +63,8 @@ impl Duel {
                     if [*sa, *sb].contains(&InputStatus::Disconnected) {
                         return Err("session lost".into());
                     }
-                    let packed = (i32::from(a.axis) + 128) * 256 + i32::from(b.axis) + 128;
+                    let packed =
+                        (i32::from(a.vectors[0][0]) + 128) * 256 + i32::from(b.vectors[0][0]) + 128;
                     let state = self.vm.step(packed)?;
                     observe(self.frame, state);
                     self.replayed += usize::from(self.frame < self.high);
@@ -98,16 +99,17 @@ impl NonBlockingSocket<u8> for Offline {
     }
 }
 pub(super) fn demo() -> Result<()> {
-    let mut session = InputSession::new(&[PlayerType::Local; 2], 18, Offline)?;
+    let schema = input_schema();
+    let mut session = InputSession::new(&[PlayerType::Local; 2], 18, schema.clone(), Offline)?;
     let mut duel = Duel::new(ENDING)?;
     let mut results = Vec::new();
     for _ in 0..6 {
         let samples = [1, -1].map(|axis| Sample {
-            axis,
+            vectors: [[axis, 0], [0; 2]],
             ..Default::default()
         });
         duel.apply(
-            session.step(duel.frame, &samples)?,
+            session.step(duel.frame, &schema, &samples)?,
             Some(&mut |v| results.push(v)),
             |_, _| {},
         )?;
@@ -136,21 +138,32 @@ mod tests {
     };
     fn sample(axis: i8) -> Sample {
         Sample {
-            axis,
+            vectors: [[axis.into(), 0], [0; 2]],
             ..Default::default()
         }
     }
     fn contest(late: i32, window: usize, no_finish: bool, correct: bool) -> Result<()> {
+        let schema = input_schema();
         let bus = Rc::<RefCell<link::Link>>::default();
-        let mut a = InputSession::new(&[Remote(1), Local], window, link::Port(0, bus.clone()))?;
-        let mut b = InputSession::new(&[Local, Remote(0)], window, link::Port(1, bus.clone()))?;
+        let mut a = InputSession::new(
+            &[Remote(1), Local],
+            window,
+            schema.clone(),
+            link::Port(0, bus.clone()),
+        )?;
+        let mut b = InputSession::new(
+            &[Local, Remote(0)],
+            window,
+            schema.clone(),
+            link::Port(1, bus.clone()),
+        )?;
         let deadline = Instant::now() + Duration::from_secs(5);
         while (a.poll()?, b.poll()?) != (SessionState::Running, SessionState::Running) {
             assert!(Instant::now() < deadline);
         }
         let (mut x, mut y, mut straight) =
             (Duel::new(ENDING)?, Duel::new(ENDING)?, Duel::new(ENDING)?);
-        let mut baseline = InputSession::new(&[Local; 2], window, Offline)?;
+        let mut baseline = InputSession::new(&[Local; 2], window, schema.clone(), Offline)?;
         let upper = late + 8;
         let axes = |f: Frame| {
             [
@@ -168,7 +181,7 @@ mod tests {
         let (mut expected, mut want) = (Vec::new(), Vec::new());
         for f in 0..upper {
             straight.apply(
-                baseline.step(f, &axes(f))?,
+                baseline.step(f, &schema, &axes(f))?,
                 Some(&mut |v| want.push(v)),
                 |_, s| expected.push(s),
             )?;
@@ -180,7 +193,7 @@ mod tests {
                      actual: &mut Vec<[i32; 8]>,
                      received: &mut Vec<[i32; 6]>|
          -> Result<()> {
-            let next = a.step(x.frame, &[axes(x.frame)[1]])?;
+            let next = a.step(x.frame, &schema, &[axes(x.frame)[1]])?;
             x.apply(next, Some(&mut |v| received.push(v)), |f, s| {
                 actual[f as usize] = s
             })?;
@@ -191,7 +204,11 @@ mod tests {
             Ok(())
         };
         let stepb = |y: &mut Duel, b: &mut InputSession<Snapshot>| -> Result<()> {
-            y.apply(b.step(y.frame, &[axes(y.frame)[0]])?, None, |_, _| {})
+            y.apply(
+                b.step(y.frame, &schema, &[axes(y.frame)[0]])?,
+                None,
+                |_, _| {},
+            )
         };
         stepb(&mut y, &mut b)?;
         stepa(&mut x, &mut a, &mut actual, &mut received)?;
@@ -246,7 +263,7 @@ mod tests {
         // A retransmission from the old batch and a rejected old submission cannot reopen the match.
         bus.borrow_mut().inbox[0].extend(old_packets);
         a.poll()?;
-        assert!(a.step(1, &[sample(42)]).is_err());
+        assert!(a.step(1, &schema, &[sample(42)]).is_err());
         let frontier = x.confirmed;
         x.apply(
             (vec![], frontier),
@@ -270,6 +287,7 @@ mod tests {
     }
     #[test]
     fn outcome_contract() -> Result<()> {
+        let schema = input_schema();
         for (body, want) in [
             ("ax.finish_match({draw=true})", [0, 1, 0, 0, 0, 0]),
             (
@@ -279,9 +297,9 @@ mod tests {
             ("ax.finish_match({scores={-1,0}})", [0, 3, 0, 3, -1, 0]),
         ] {
             let mut d = Duel::new(body)?;
-            let mut s = InputSession::new(&[Local; 2], 3, Offline)?;
+            let mut s = InputSession::new(&[Local; 2], 3, schema.clone(), Offline)?;
             for _ in 0..3 {
-                d.apply(s.step(d.frame, &[sample(0); 2])?, None, |_, _| {})?;
+                d.apply(s.step(d.frame, &schema, &[sample(0); 2])?, None, |_, _| {})?;
             }
             assert_eq!(d.vm.call::<6>(c"candidate", None)?, want);
             assert!(!d.published);
