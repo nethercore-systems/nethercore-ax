@@ -197,7 +197,7 @@ impl View {
         }
         self.display.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
-        frame.present();
+        self.display.queue.present(frame);
         if suboptimal {
             self.resize()
         }
