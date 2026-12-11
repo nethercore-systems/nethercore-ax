@@ -11,7 +11,7 @@ font8x8 = "0.3"
 glam = "0.30"
 mlua = { version = "=0.12.3", features = ["luau"] }
 pollster = "1.0"
-wgpu = { version = "29", default-features = false }
+wgpu = { version = "31", default-features = false }
 winit = "0.30"
 
 [build-dependencies]
