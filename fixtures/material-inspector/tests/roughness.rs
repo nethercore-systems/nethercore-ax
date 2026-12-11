@@ -71,7 +71,7 @@ fn sphere_v1() {
         let slice = result.slice(..);
         slice.map_async(w::MapMode::Read, |status| status.unwrap());
         device.poll(w::PollType::wait_indefinitely()).unwrap();
-        let pixels = slice.get_mapped_range().to_vec();
+        let pixels = slice.get_mapped_range().unwrap().to_vec();
         result.unmap();
         assert!(
             pixels
