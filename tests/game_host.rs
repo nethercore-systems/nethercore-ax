@@ -1,0 +1,451 @@
+use ax_bench::{
+    Sample, Step,
+    cartridge::{Layout, Manifest, Mode},
+    game::{Checkpoint, Context, Delivery, Game, OutcomeKind},
+};
+use ggrs::{Frame, GameStateCell, GgrsRequest, InputStatus};
+use std::{collections::BTreeMap, time::Duration};
+
+const MANIFEST: Manifest = Manifest {
+    contract_version: 1,
+    modes: &[Mode {
+        id: "race",
+        layouts: &[Layout {
+            players: 2,
+            team_sizes: &[],
+        }],
+    }],
+    expected_match_duration: None,
+};
+fn context(seed: u16) -> Context {
+    Context {
+        version: 1,
+        mode: "race".into(),
+        teams: vec![None, None],
+        seed,
+        params: BTreeMap::from([("length".into(), 3)]),
+    }
+}
+const ENTRY: &str = r#"
+local ctx=ax.session()
+local n, x, r = 0, 0, random_u16()
+local state={x=0}; local alias=state
+return {
+    init=function() assert(n==0 and ctx.params.length==3 and ctx.slots[2]==2); n=1 end,
+    draw=function() error('unexpected draw') end,
+    update=function()
+        n+=1
+        local a,b=ax.input(1),ax.input(2)
+        x+=a.axis+b.held+a.motion[2]+b.pressed-b.released
+        alias.x+=x
+        r=random_u16()+r
+        if n==2 and x<0 then ax.finish_match({winners={1}}) end
+        if n==4 then ax.finish_match({scores={state.x,r}}) end
+    end
+}
+"#;
+fn advance(v: i8) -> GgrsRequest<ax_bench::Ax<Checkpoint>> {
+    GgrsRequest::AdvanceFrame {
+        inputs: vec![
+            (
+                Sample {
+                    axis: v,
+                    motion: [0, 1],
+                    ..Default::default()
+                },
+                InputStatus::Confirmed,
+            ),
+            (
+                Sample {
+                    held: 2,
+                    pressed: 2,
+                    released: 1,
+                    ..Default::default()
+                },
+                InputStatus::Confirmed,
+            ),
+        ],
+    }
+}
+fn run(
+    game: &mut Game,
+    step: Step<Checkpoint>,
+    emitted: &mut Vec<(Frame, OutcomeKind)>,
+) -> Result<u16, String> {
+    let mut step = Some(step);
+    game.dispatch(
+        Duration::from_secs(1),
+        1,
+        |_| Ok(step.take().unwrap()),
+        |r| emitted.push((r.tick, r.outcome.kind)),
+    )
+}
+#[test]
+fn corrected_game_restores_vm_and_candidate_through_next_forward_tick() -> Result<(), String> {
+    let straight = |seed| -> Result<_, String> {
+        let mut g = Game::start(&MANIFEST, context(seed), ENTRY, Delivery::OfflineReplay)?;
+        let mut emitted = vec![];
+        for (f, v) in [1, 2, 3].into_iter().enumerate() {
+            run(&mut g, (vec![advance(v)], f as Frame), &mut emitted)?;
+        }
+        assert!(emitted.is_empty());
+        Ok(g.confirmed_result().unwrap().clone())
+    };
+    let want = straight(7)?;
+    assert_eq!(want.tick, 2);
+    // Four pinned Luau PCG draws at seed 7: one at load, three in update.
+    assert_eq!(want.outcome.values, BTreeMap::from([(1, 34), (2, 149480)]));
+    assert_ne!(want, straight(8)?);
+    let mut g = Game::start(&MANIFEST, context(7), ENTRY, Delivery::Live)?;
+    let initial = GameStateCell::default();
+    let mut emitted = vec![];
+    run(
+        &mut g,
+        (
+            vec![
+                GgrsRequest::SaveGameState {
+                    cell: initial.clone(),
+                    frame: 0,
+                },
+                advance(-10),
+            ],
+            -1,
+        ),
+        &mut emitted,
+    )?;
+    run(&mut g, (vec![advance(-9)], -1), &mut emitted)?;
+    assert!(emitted.is_empty());
+    assert_eq!(
+        run(
+            &mut g,
+            (
+                vec![
+                    GgrsRequest::LoadGameState {
+                        cell: initial,
+                        frame: 0
+                    },
+                    advance(1),
+                    advance(2),
+                    advance(3)
+                ],
+                2
+            ),
+            &mut emitted
+        )?,
+        1
+    );
+    assert_eq!(g.frame(), 3);
+    assert_eq!(g.confirmed_result(), Some(&want));
+    assert_eq!(run(&mut g, (vec![], 2), &mut emitted)?, 0);
+    assert_eq!(emitted, [(2, OutcomeKind::Scores)]);
+    Ok(())
+}
+
+fn callbacks(update: &str) -> String {
+    format!("return {{ init=function() end, draw=function() end, update=function() {update} end }}")
+}
+
+#[test]
+fn invalid_context_and_callback_are_load_errors_before_init() {
+    let mut invalid = context(7);
+    invalid.teams = vec![Some(1), Some(1)];
+    let err = Game::start(&MANIFEST, invalid, "error('guest ran')", Delivery::Live)
+        .err()
+        .unwrap();
+    assert!(err.contains("layout"), "{err}");
+    for callback in ["init", "update", "draw"] {
+        let src = format!(
+            "local c={{init=function() error('init ran') end, update=function() end, draw=function() end}}; c.{callback}=false; return c"
+        );
+        let err = Game::start(&MANIFEST, context(7), &src, Delivery::Live)
+            .err()
+            .unwrap();
+        assert!(err.contains(callback) && !err.contains("init ran"), "{err}");
+    }
+}
+
+#[test]
+fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String> {
+    for body in [
+        "ax.session().params.length=5",
+        "ax.session().slots[1]=2",
+        "ax.finish_match({winners={3}})",
+        "ax.finish_match({draw=true}); error('failed tick')",
+        "while true do end",
+        "local x='x'; for i=1,24 do x=x..x end",
+    ] {
+        let mut game = Game::start(&MANIFEST, context(7), &callbacks(body), Delivery::Live)?;
+        let elapsed = Duration::from_secs(1);
+        let mut attempted = Vec::new();
+        let err = game.dispatch(
+            elapsed,
+            4,
+            |f| {
+                attempted.push(f);
+                Ok((vec![advance(0)], f))
+            },
+            |_| panic!("published a failed tick"),
+        );
+        let message = err.unwrap_err();
+        if body.starts_with("while") {
+            assert!(message.contains("work budget"), "{message}");
+        }
+        if body.starts_with("local x=") {
+            assert!(message.to_lowercase().contains("memory"), "{message}");
+        }
+        assert_eq!(attempted, [0]);
+        assert_eq!(game.frame(), 0);
+        assert!(
+            game.dispatch(
+                elapsed,
+                1,
+                |_| panic!("retried a fault"),
+                |_| unreachable!()
+            )
+            .is_err()
+        );
+    }
+    let body = "assert(os==nil and io==nil and loadstring==nil and getfenv==nil and require==nil and debug==nil and math==nil and ax.session().viewer==nil); ax.finish_match({draw=true})";
+    let mut game = Game::start(&MANIFEST, context(7), &callbacks(body), Delivery::Live)?;
+    let mut emitted = vec![];
+    run(&mut game, (vec![advance(1)], 0), &mut emitted)?;
+    assert_eq!(emitted, [(0, OutcomeKind::Draw)]);
+    Ok(())
+}
+
+#[test]
+fn paused_clock_drains_real_input_session_without_skipping_a_tick() -> Result<(), String> {
+    use ax_bench::InputSession;
+    use ggrs::{GgrsError, PlayerType};
+    let mut session = InputSession::new(
+        &[PlayerType::Local; 2],
+        4,
+        link::Port(0, Default::default()),
+    )
+    .unwrap();
+    let mut game = Game::start(&MANIFEST, context(7), &callbacks(""), Delivery::Live)?;
+    let mut supplied = Vec::new();
+    let mut blocked = true;
+    for (ns, budget, ran) in [
+        (8_333_333, 1, 0),
+        (8_333_334, 1, 1),
+        (50_000_000, 3, 0),
+        (50_000_000, 3, 3),
+        (50_000_000, 3, 2),
+    ] {
+        let actual = game.dispatch(
+            Duration::from_nanos(ns),
+            budget,
+            |frame| {
+                supplied.push(frame);
+                if frame == 1 && blocked {
+                    blocked = false;
+                    return Err(GgrsError::NotSynchronized);
+                }
+                session.step(frame, &[Sample::default(); 2])
+            },
+            |_| panic!("game has no ending"),
+        )?;
+        assert_eq!(actual, ran);
+    }
+    assert_eq!(supplied, [0, 1, 1, 2, 3, 4, 5]);
+    assert_eq!(game.frame(), 6);
+    Ok(())
+}
+#[path = "support/link.rs"]
+mod link;
+
+#[test]
+fn foreign_and_mistagged_checkpoints_are_refused() -> Result<(), String> {
+    let start = || Game::start(&MANIFEST, context(7), ENTRY, Delivery::Live);
+    let cell = GameStateCell::default();
+    let mut owner = start()?;
+    let mut results = vec![];
+    run(
+        &mut owner,
+        (
+            vec![
+                GgrsRequest::SaveGameState {
+                    cell: cell.clone(),
+                    frame: 0,
+                },
+                advance(-10),
+            ],
+            -1,
+        ),
+        &mut results,
+    )?;
+    let mut foreign = start()?;
+    assert!(
+        run(
+            &mut foreign,
+            (
+                vec![GgrsRequest::LoadGameState {
+                    cell: cell.clone(),
+                    frame: 0
+                }],
+                -1
+            ),
+            &mut results
+        )
+        .is_err()
+    );
+    assert!(
+        run(
+            &mut owner,
+            (vec![GgrsRequest::LoadGameState { cell, frame: 1 }], -1),
+            &mut results
+        )
+        .is_err()
+    );
+    assert!(results.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_corrected_replay_without_an_ending_retracts_a_prediction() -> Result<(), String> {
+    let mut game = Game::start(
+        &MANIFEST,
+        context(3),
+        &callbacks("if ax.input(1).axis<0 then ax.finish_match({draw=true}) end"),
+        Delivery::Live,
+    )?;
+    let cell = GameStateCell::default();
+    let mut emitted = vec![];
+    run(
+        &mut game,
+        (
+            vec![
+                GgrsRequest::SaveGameState {
+                    cell: cell.clone(),
+                    frame: 0,
+                },
+                advance(-1),
+            ],
+            -1,
+        ),
+        &mut emitted,
+    )?;
+    assert_eq!(
+        run(
+            &mut game,
+            (
+                vec![GgrsRequest::LoadGameState { cell, frame: 0 }, advance(1)],
+                0
+            ),
+            &mut emitted
+        )?,
+        0
+    );
+    assert_eq!(run(&mut game, (vec![advance(0)], 1), &mut emitted)?, 1);
+    assert_eq!(game.frame(), 2);
+    assert!(game.confirmed_result().is_none());
+    assert!(emitted.is_empty());
+    Ok(())
+}
+
+#[test]
+fn first_outcome_is_copied_at_call_and_can_use_team_ids() -> Result<(), String> {
+    let manifest = Manifest {
+        modes: &[Mode {
+            id: "race",
+            layouts: &[Layout {
+                players: 2,
+                team_sizes: &[1, 1],
+            }],
+        }],
+        ..MANIFEST
+    };
+    let mut ctx = context(2);
+    ctx.teams = vec![Some(10), Some(20)];
+    let entry = callbacks(
+        "local p={teams=true,ranks={[10]=1,[20]=1}}; ax.finish_match(p); p.ranks[10]=2; ax.finish_match({draw=true})",
+    );
+    let mut game = Game::start(&manifest, ctx, &entry, Delivery::Live)?;
+    let mut emitted = vec![];
+    run(&mut game, (vec![advance(0)], -1), &mut emitted)?;
+    assert!(emitted.is_empty());
+    run(&mut game, (vec![], 0), &mut emitted)?;
+    assert_eq!(emitted, [(0, OutcomeKind::Ranks)]);
+    let outcome = &game.confirmed_result().unwrap().outcome;
+    assert!(outcome.teams);
+    assert_eq!(outcome.values, BTreeMap::from([(10, 1), (20, 1)]));
+    Ok(())
+}
+
+#[test]
+fn real_session_releases_wrong_prediction_at_the_window() -> Result<(), String> {
+    use ax_bench::InputSession;
+    use ggrs::{
+        PlayerType::{Local, Remote},
+        SessionState,
+    };
+    use std::{cell::RefCell, rc::Rc, time::Instant};
+    let wire = Rc::<RefCell<link::Link>>::default();
+    let mut receiver =
+        InputSession::new(&[Remote(1), Local], 3, link::Port(0, wire.clone())).unwrap();
+    let mut sender =
+        InputSession::new(&[Local, Remote(0)], 3, link::Port(1, wire.clone())).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (receiver.poll().unwrap(), sender.poll().unwrap())
+        != (SessionState::Running, SessionState::Running)
+    {
+        assert!(Instant::now() < deadline);
+    }
+    let entry = "local n,s=0,0; return {init=function() end, draw=function() end, update=function() n+=1; s+=ax.input(1).axis; if n==2 and s==2 then ax.finish_match({draw=true}) end; if n==4 then ax.finish_match({scores={s}}) end end}";
+    let mut receiving = Game::start(&MANIFEST, context(7), entry, Delivery::Live)?;
+    let mut sending = Game::start(&MANIFEST, context(7), entry, Delivery::OfflineReplay)?;
+    let mut published = vec![];
+    let drive = |g: &mut Game,
+                 session: &mut InputSession<Checkpoint>,
+                 remote_sender: bool,
+                 published: &mut Vec<_>| {
+        g.dispatch(
+            Duration::from_secs(1),
+            1,
+            |f| {
+                let axis = if remote_sender {
+                    if f == 0 { 1 } else { 4 }
+                } else {
+                    0
+                };
+                session.step(
+                    f,
+                    &[Sample {
+                        axis,
+                        ..Default::default()
+                    }],
+                )
+            },
+            |r| published.push(r.clone()),
+        )
+    };
+    drive(&mut sending, &mut sender, true, &mut published)?;
+    drive(&mut receiving, &mut receiver, false, &mut published)?;
+    wire.borrow_mut().hold_a = true;
+    for _ in 0..4 {
+        drive(&mut sending, &mut sender, true, &mut published)?;
+        drive(&mut receiving, &mut receiver, false, &mut published)?;
+    }
+    assert_eq!(receiving.frame(), 3);
+    assert!(published.is_empty());
+    wire.borrow_mut().hold_a = false;
+    for _ in 0..10 {
+        drive(&mut sending, &mut sender, true, &mut published)?;
+        drive(&mut receiving, &mut receiver, false, &mut published)?;
+        if receiving.confirmed_result().is_some() {
+            break;
+        }
+    }
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].tick, 3);
+    assert_eq!(published[0].outcome.values, BTreeMap::from([(1, 13)]));
+    Ok(())
+}
+
+#[test]
+fn load_and_init_each_receive_a_fresh_work_allowance() -> Result<(), String> {
+    let entry = "local function sum() local s=0; for i=1,6000 do s+=i end; return s end; local first=sum(); return {init=function() assert(sum()==first) end, update=function() end, draw=function() end}";
+    Game::start(&MANIFEST, context(7), entry, Delivery::Live)?;
+    Ok(())
+}
