@@ -1,4 +1,10 @@
-//! Host-side digital sampling. The rollback fixture's `Sample` is not a wire format.
+//! Host input mapping and the development action-sample contract.
+
+mod actions;
+pub use actions::{Action, ActionError, ActionKind, ActionSample, ActionSchema, MAX_SLOTS};
+mod mapper;
+pub use mapper::{ActionSampler, Source};
+use std::collections::BTreeMap;
 
 /// Use one monotonic session origin. At an exact boundary, an event belongs
 /// to the new tick. Multiplication before division avoids a drifting period.
@@ -22,14 +28,18 @@ impl Button {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Binding {
-    pub button: Button,
-    pub action: u8,
+struct Binding {
+    button: Button,
+    action: u8,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum DigitalEvent {
     Button(Button, bool),
+    /// A physical button snapshot on reacquisition, not a gameplay transition.
+    /// Supply current states before delivering new transitions. A known-up
+    /// control can press immediately; a held control first needs a release.
+    ButtonState(Button, bool),
     /// Losing a device releases only that device's contributions. Sources
     /// previously held must report neutral before they can press again.
     DeviceLost(u16),
@@ -45,71 +55,13 @@ pub enum DigitalEvent {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TickSample {
-    pub buttons: DigitalSample,
-    pub pad: PadAxes,
-    pub motion: [i16; 2],
-    pub wheel: [i16; 2],
-}
-
-impl TickSample {
-    /// Development replay encoding, not a frozen cartridge or network ABI.
-    /// Held/pressed/released masks, both X/Y sticks, LT/RT, mouse X/Y, then
-    /// horizontal/vertical wheel. All fields are little endian, without padding.
-    pub fn to_le_bytes(self) -> [u8; 44] {
-        let mut out = [0; 44];
-        let masks = [
-            self.buttons.held,
-            self.buttons.pressed,
-            self.buttons.released,
-        ];
-        for (dest, mask) in out[..24].chunks_exact_mut(8).zip(masks) {
-            dest.copy_from_slice(&mask.to_le_bytes());
-        }
-        let axes = self
-            .pad
-            .sticks
-            .into_iter()
-            .flatten()
-            .map(i16::to_le_bytes)
-            .chain(self.pad.triggers.map(u16::to_le_bytes))
-            .chain(self.motion.map(i16::to_le_bytes))
-            .chain(self.wheel.map(i16::to_le_bytes));
-        for (dest, axis) in out[24..].chunks_exact_mut(2).zip(axes) {
-            dest.copy_from_slice(&axis);
-        }
-        out
-    }
-
-    /// Read one complete development replay sample. The caller binds its action schema.
-    pub fn from_le_bytes(bytes: [u8; 44]) -> Self {
-        let mask = |i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        let pair = |i| [bytes[i], bytes[i + 1]];
-        let axis = |i| i16::from_le_bytes(pair(i));
-        Self {
-            buttons: DigitalSample {
-                held: mask(0),
-                pressed: mask(8),
-                released: mask(16),
-            },
-            pad: PadAxes {
-                sticks: [[axis(24), axis(26)], [axis(28), axis(30)]],
-                triggers: [u16::from_le_bytes(pair(32)), u16::from_le_bytes(pair(34))],
-            },
-            motion: [axis(36), axis(38)],
-            wheel: [axis(40), axis(42)],
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct TimedDigitalEvent {
     pub ns: u64,
     pub event: DigitalEvent,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DigitalSample {
     pub held: u64,
     pub pressed: u64,
@@ -123,12 +75,14 @@ pub enum DigitalError {
     TimeOrder,
 }
 
-/// One seat. The host routes device events and sends neutral reports on
-/// reacquisition. Bindings and device identities remain local to the host.
-pub struct DigitalSampler {
+const DIRECTION_ONLY: u8 = 64;
+
+/// Digital contributions for one seat. The host routes and timestamps events.
+struct DigitalSampler {
     bindings: Vec<Binding>,
     held: u64,
     wait_neutral: u64,
+    released: u64,
     focused: bool,
     tick: u64,
     hz: u16,
@@ -140,55 +94,40 @@ struct SeatPad {
     axes: PadAxes,
     stick_ready: [bool; 2],
     trigger_ready: [bool; 2],
+    neutral_sticks: [bool; 2],
+    neutral_triggers: [bool; 2],
 }
 
-/// A cart's named button action with defaults resolved to this seat's sources.
-#[derive(Clone, Copy, Debug)]
-pub struct ButtonAction<'a> {
-    pub name: &'a str,
-    pub defaults: &'a [Button],
+impl SeatPad {
+    fn new(device: u16) -> Self {
+        Self {
+            device,
+            axes: PadAxes::default(),
+            stick_ready: [false; 2],
+            trigger_ready: [false; 2],
+            neutral_sticks: [false; 2],
+            neutral_triggers: [false; 2],
+        }
+    }
 }
 
 impl DigitalSampler {
-    /// Declaration order determines the bit index, even for unbound actions.
-    /// Development limits: 64 actions, 64 total defaults, and distinct,
-    /// nonblank names of at most 64 UTF-8 bytes, matched exactly.
-    pub fn from_button_actions(
-        hz: u16,
-        actions: &[ButtonAction<'_>],
-    ) -> Result<Self, DigitalError> {
-        if actions.len() > 64 {
-            return Err(DigitalError::Bindings);
-        }
-        let mut bindings = Vec::new();
-        for (index, action) in actions.iter().enumerate() {
-            if action.name.len() > 64
-                || action.name.trim().is_empty()
-                || actions[..index]
-                    .iter()
-                    .any(|other| other.name == action.name)
-                || action.defaults.len() > 64 - bindings.len()
-            {
-                return Err(DigitalError::Bindings);
-            }
-            for &button in action.defaults {
-                bindings.push(Binding {
-                    button,
-                    action: index as u8,
-                });
-            }
-        }
-        Self::new(hz, &bindings)
-    }
-
     /// Development bound: at most 64 bindings and 64 named-action
     /// indices per seat. A source may feed several actions, but not the same
     /// action twice. These limits are local to this sampler, not a ROM ABI.
-    pub fn new(hz: u16, bindings: &[Binding]) -> Result<Self, DigitalError> {
+    #[cfg(test)]
+    fn new(hz: u16, bindings: &[Binding]) -> Result<Self, DigitalError> {
+        if bindings.iter().any(|b| b.action >= DIRECTION_ONLY) {
+            return Err(DigitalError::Bindings);
+        }
+        Self::with_bindings(hz, bindings)
+    }
+
+    fn with_bindings(hz: u16, bindings: &[Binding]) -> Result<Self, DigitalError> {
         if hz == 0 {
             return Err(DigitalError::TickRate);
         }
-        if bindings.len() > 64 || bindings.iter().any(|b| b.action >= 64) {
+        if bindings.len() > 64 {
             return Err(DigitalError::Bindings);
         }
         let mut bindings = bindings.to_vec();
@@ -203,6 +142,7 @@ impl DigitalSampler {
             bindings,
             held: 0,
             wait_neutral: 0,
+            released: 0,
             focused: true,
             tick: 0,
             hz,
@@ -213,13 +153,8 @@ impl DigitalSampler {
     /// Attach one explicitly assigned pad for this seat's analog reports.
     /// Each stick and trigger first needs a neutral report, including after
     /// focus loss and disconnect. Other devices cannot claim the assignment.
-    pub fn with_pad(mut self, device: u16) -> Self {
-        self.pad = Some(SeatPad {
-            device,
-            axes: PadAxes::default(),
-            stick_ready: [false; 2],
-            trigger_ready: [false; 2],
-        });
+    fn with_pad(mut self, device: u16) -> Self {
+        self.pad = Some(SeatPad::new(device));
         self
     }
 
@@ -227,10 +162,7 @@ impl DigitalSampler {
     /// Equal timestamps keep source order. Supply the complete prefix before
     /// sealing a tick, regardless of render cadence. Reject late input here;
     /// rollback consumes the samples, not these live device events.
-    pub fn sample(
-        &mut self,
-        events: &mut &[TimedDigitalEvent],
-    ) -> Result<DigitalSample, DigitalError> {
+    fn sample(&mut self, events: &mut &[TimedDigitalEvent]) -> Result<DigitalSample, DigitalError> {
         let n = events
             .iter()
             .take_while(|e| tick_at(e.ns, self.hz) <= self.tick)
@@ -245,24 +177,29 @@ impl DigitalSampler {
         }
         let mut sample = DigitalSample {
             held: self.actions(),
+            released: std::mem::take(&mut self.released),
             ..DigitalSample::default()
         };
+        if let Some(pad) = &mut self.pad {
+            pad.neutral_sticks = [false; 2];
+            pad.neutral_triggers = [false; 2];
+        }
         for event in prefix {
             if let Some(pad) = &mut self.pad {
                 if matches!(event.event, DigitalEvent::FocusLost)
                     || matches!(event.event, DigitalEvent::DeviceLost(id) if id == pad.device)
                 {
-                    pad.axes = PadAxes::default();
-                    pad.stick_ready = [false; 2];
-                    pad.trigger_ready = [false; 2];
+                    *pad = SeatPad::new(pad.device);
                 } else if let DigitalEvent::Pad(id, axes) = event.event
                     && id == pad.device
                     && self.focused
                 {
                     for (i, stick) in axes.sticks.into_iter().enumerate() {
                         let trigger = axes.triggers[i];
-                        pad.stick_ready[i] |= stick == [0; 2];
-                        pad.trigger_ready[i] |= trigger == 0;
+                        pad.neutral_sticks[i] |= stick == [0; 2];
+                        pad.neutral_triggers[i] |= trigger == 0;
+                        pad.stick_ready[i] |= pad.neutral_sticks[i];
+                        pad.trigger_ready[i] |= pad.neutral_triggers[i];
                         if pad.stick_ready[i] {
                             pad.axes.sticks[i] = stick;
                         }
@@ -285,25 +222,48 @@ impl DigitalSampler {
             // ponytail: scan at most 64 bindings; index by device only if this shows up in profiles.
             for (i, binding) in self.bindings.iter().enumerate() {
                 let bit = 1 << i;
-                let trigger = self
+                let trigger_index = self
                     .pad
                     .as_ref()
                     .filter(|pad| pad.device == binding.button.device)
-                    .and_then(|pad| match binding.button.control {
-                        Button::PAD_LT => Some(pad.axes.triggers[0]),
-                        Button::PAD_RT => Some(pad.axes.triggers[1]),
+                    .and(match binding.button.control {
+                        Button::PAD_LT => Some(0),
+                        Button::PAD_RT => Some(1),
                         _ => None,
                     });
                 match (self.focused, event.event) {
-                    (true, DigitalEvent::Pad(device, _)) if device == binding.button.device => {
-                        match trigger {
-                            Some(value) if value <= 24_575 => self.held &= !bit,
-                            Some(value) if value >= 32_768 => self.held |= bit,
-                            _ => {}
+                    (_, DigitalEvent::ButtonState(button, down))
+                        if button == binding.button && trigger_index.is_none() =>
+                    {
+                        if down {
+                            if self.held & bit == 0 {
+                                self.wait_neutral |= bit;
+                            }
+                        } else {
+                            self.held &= !bit;
+                            self.wait_neutral &= !bit;
+                        }
+                    }
+                    (true, DigitalEvent::Pad(device, report))
+                        if device == binding.button.device =>
+                    {
+                        if let Some(index) = trigger_index {
+                            let value = report.triggers[index];
+                            if value == 0 {
+                                self.wait_neutral &= !bit;
+                            }
+                            if value <= 24_575 {
+                                self.held &= !bit;
+                            } else if value >= 32_768
+                                && self.wait_neutral & bit == 0
+                                && self.pad.as_ref().is_some_and(|p| p.trigger_ready[index])
+                            {
+                                self.held |= bit;
+                            }
                         }
                     }
                     (true, DigitalEvent::Button(button, down))
-                        if button == binding.button && trigger.is_none() =>
+                        if button == binding.button && trigger_index.is_none() =>
                     {
                         if !down {
                             self.held &= !bit;
@@ -330,61 +290,96 @@ impl DigitalSampler {
         Ok(sample)
     }
 
-    /// Consume the same tick as `sample`, including relative motion and wheel.
-    /// Sum integer deltas before clamping each axis to i16; nothing carries
-    /// into the next tick. The host routes only events from assigned devices.
-    pub fn sample_tick(
-        &mut self,
-        events: &mut &[TimedDigitalEvent],
-    ) -> Result<TickSample, DigitalError> {
-        let batch = *events;
-        let mut focused = self.focused;
-        let buttons = self.sample(events)?;
-        let mut by_device = std::collections::BTreeMap::<u16, [i128; 4]>::new();
-        for e in &batch[..batch.len() - events.len()] {
-            match e.event {
-                DigitalEvent::FocusLost => {
-                    focused = false;
-                    by_device.clear();
+    fn update_bindings(&mut self, next: Self) {
+        let old_actions = self.actions();
+        let old_pad = self.pad.as_ref().map(|p| p.device);
+        let new_pad = next.pad.as_ref().map(|p| p.device);
+        let changed_pad = old_pad != new_pad;
+        let (mut held, mut wait) = (0, 0);
+        for (i, b) in next.bindings.iter().enumerate() {
+            let previous = self
+                .bindings
+                .iter()
+                .position(|prev| prev.button == b.button && prev.action == b.action);
+            if let Some(j) = previous
+                && !(changed_pad
+                    && (Some(b.button.device) == old_pad || Some(b.button.device) == new_pad))
+            {
+                held |= ((self.held >> j) & 1) << i;
+                wait |= ((self.wait_neutral >> j) & 1) << i;
+            } else {
+                let already_neutral = !changed_pad
+                    && self
+                        .pad
+                        .as_ref()
+                        .filter(|pad| pad.device == b.button.device)
+                        .is_some_and(|pad| match b.button.control {
+                            Button::PAD_LT => pad.trigger_ready[0] && pad.axes.triggers[0] == 0,
+                            Button::PAD_RT => pad.trigger_ready[1] && pad.axes.triggers[1] == 0,
+                            _ => false,
+                        });
+                if !already_neutral {
+                    wait |= 1 << i;
                 }
-                DigitalEvent::FocusGained => focused = true,
-                DigitalEvent::DeviceLost(device) => {
-                    by_device.remove(&device);
-                }
-                DigitalEvent::Relative {
-                    device,
-                    motion,
-                    wheel,
-                } if focused => {
-                    let axes = by_device.entry(device).or_default();
-                    for (axis, delta) in axes.iter_mut().zip(motion.into_iter().chain(wheel)) {
-                        *axis += i128::from(delta);
-                    }
-                }
-                _ => {}
             }
         }
-        let [x, y, horizontal, vertical] = std::array::from_fn(|i| {
-            let n: i128 = by_device.values().map(|axes| axes[i]).sum();
-            n.clamp(i128::from(i16::MIN), i128::from(i16::MAX)) as i16
-        });
-        Ok(TickSample {
-            buttons,
-            pad: self.pad.as_ref().map_or_else(PadAxes::default, |p| p.axes),
-            motion: [x, y],
-            wheel: [horizontal, vertical],
-        })
+        self.bindings = next.bindings;
+        self.held = held;
+        self.wait_neutral = wait;
+        if changed_pad {
+            self.pad = next.pad;
+        }
+        self.released |= old_actions & !self.actions();
+    }
+
+    fn down(&self, button: Button, action: u8) -> bool {
+        self.bindings
+            .iter()
+            .enumerate()
+            .any(|(i, b)| b.button == button && b.action == action && self.held & (1 << i) != 0)
     }
 
     fn actions(&self) -> u64 {
         self.bindings.iter().enumerate().fold(0, |out, (i, b)| {
-            if self.held & (1 << i) != 0 {
+            if b.action < DIRECTION_ONLY && self.held & (1 << i) != 0 {
                 out | (1 << b.action)
             } else {
                 out
             }
         })
     }
+}
+
+fn relative_deltas(mut focused: bool, events: &[TimedDigitalEvent]) -> BTreeMap<u16, [i128; 4]> {
+    let mut by_device = BTreeMap::<u16, [i128; 4]>::new();
+    for e in events {
+        match e.event {
+            DigitalEvent::FocusLost => {
+                focused = false;
+                by_device.clear();
+            }
+            DigitalEvent::FocusGained => focused = true,
+            DigitalEvent::DeviceLost(device) => {
+                by_device.remove(&device);
+            }
+            DigitalEvent::Relative {
+                device,
+                motion,
+                wheel,
+            } if focused => {
+                let axes = by_device.entry(device).or_default();
+                for (axis, delta) in axes.iter_mut().zip(motion.into_iter().chain(wheel)) {
+                    *axis += i128::from(delta);
+                }
+            }
+            _ => {}
+        }
+    }
+    by_device
+}
+
+fn saturate_delta(delta: i128) -> i16 {
+    delta.clamp(i128::from(i16::MIN), i128::from(i16::MAX)) as i16
 }
 
 /// Two calibrated stick vectors (positive X right, Y up) and separate LT/RT travel.
@@ -430,71 +425,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mixed_device_replay_matches_golden_bytes_at_both_cadences() {
-        use DigitalEvent::{FocusLost, Pad, Relative};
-        let key = Button {
-            device: 1,
-            control: 0,
-        };
-        let binding = Binding {
-            button: key,
-            action: 9,
-        };
-        let motion = Relative {
-            device: 1,
-            motion: [-256, 256],
-            wheel: [1, -1],
-        };
-        let pad = PadAxes {
-            sticks: [[0x1234, -2], [3, -4]],
-            triggers: [0x2345, 0xabcd],
-        };
-        let events = [
-            (0, Pad(2, PadAxes::default())),
-            (0, Pad(2, pad)),
-            (0, DigitalEvent::Button(key, true)),
-            (0, DigitalEvent::Button(key, false)),
-            (0, motion),
-            (10_000_000, DigitalEvent::DeviceLost(2)),
-            (10_000_000, Pad(2, pad)), // reconnect before either trigger returns to neutral
-            (20_000_000, FocusLost),
-        ]
-        .map(|(ns, event)| TimedDigitalEvent { ns, event });
-        let sampler = || DigitalSampler::new(100, &[binding]).unwrap().with_pad(2);
-        let mut eager = sampler();
-        let mut incremental = sampler();
-        let mut all = events.as_slice();
-        let (mut first, mut second) = events.split_at(5);
-        let sample = eager.sample_tick(&mut all).unwrap();
-        let tick = sample.to_le_bytes();
-        assert_eq!(TickSample::from_le_bytes(tick), sample);
-        assert_eq!(
-            incremental.sample_tick(&mut first).unwrap().to_le_bytes(),
-            tick,
-        );
-        assert_eq!(&tick[..8], &[0; 8]);
-        assert_eq!(&tick[8..16], &[0, 2, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(&tick[16..24], &[0, 2, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(&tick[24..32], &[0x34, 0x12, 0xfe, 0xff, 3, 0, 0xfc, 0xff]);
-        assert_eq!(&tick[32..36], &[0x45, 0x23, 0xcd, 0xab]);
-        assert_eq!(&tick[36..], &[0, 0xff, 0, 1, 1, 0, 0xff, 0xff]);
-        for _ in 0..2 {
-            assert_eq!(eager.sample_tick(&mut all).unwrap().to_le_bytes(), [0; 44]);
-            assert_eq!(
-                incremental.sample_tick(&mut second).unwrap().to_le_bytes(),
-                [0; 44],
-            );
-        }
-        assert!(all.is_empty() && first.is_empty() && second.is_empty());
-    }
-
-    #[test]
     fn trigger_bindings_have_independent_hysteresis() {
-        let bindings = [Button::PAD_LT, Button::PAD_RT].map(|control| Binding {
-            button: Button { device: 7, control },
-            action: u8::from(control == Button::PAD_RT),
-        });
-        let mut sampler = DigitalSampler::new(100, &bindings).unwrap().with_pad(7);
+        let schema = ActionSchema::new(&[
+            Action {
+                name: "brake-pressed",
+                kind: ActionKind::Button,
+            },
+            Action {
+                name: "gas-pressed",
+                kind: ActionKind::Button,
+            },
+            Action {
+                name: "brake",
+                kind: ActionKind::Scalar,
+            },
+            Action {
+                name: "gas",
+                kind: ActionKind::Scalar,
+            },
+        ])
+        .unwrap();
+        let trigger = |control| Source::Button(Button { device: 7, control });
+        let mut sampler = ActionSampler::new(
+            100,
+            schema,
+            Some(7),
+            &[
+                ("brake-pressed", trigger(Button::PAD_LT)),
+                ("gas-pressed", trigger(Button::PAD_RT)),
+                ("brake", Source::Trigger(0)),
+                ("gas", Source::Trigger(1)),
+            ],
+        )
+        .unwrap();
         let cases = [
             ([0, 0], (0, 0, 0)),
             ([32_768, 32_767], (1, 1, 0)),
@@ -513,8 +476,8 @@ mod tests {
                     },
                 ),
             }];
-            let sample = sampler.sample_tick(&mut report.as_slice()).unwrap();
-            assert_eq!(sample.pad.triggers, triggers);
+            let sample = sampler.sample(&mut report.as_slice()).unwrap();
+            assert_eq!(sample.scalars, triggers);
             assert_eq!(
                 sample.buttons,
                 DigitalSample {
@@ -579,21 +542,45 @@ mod tests {
             ([i16::MAX, i16::MIN], [0, 1]),
             ([0, 0], [0, 0]),
         ];
-        let mut full = DigitalSampler::new(100, &[]).unwrap();
-        let mut batched = DigitalSampler::new(100, &[]).unwrap();
+        let schema = ActionSchema::new(&[
+            Action {
+                name: "motion",
+                kind: ActionKind::Delta,
+            },
+            Action {
+                name: "wheel",
+                kind: ActionKind::Delta,
+            },
+        ])
+        .unwrap();
+        let sampler = || {
+            ActionSampler::new(
+                100,
+                schema.clone(),
+                None,
+                &[
+                    ("motion", Source::Motion(1)),
+                    ("motion", Source::Motion(2)),
+                    ("wheel", Source::Wheel(1)),
+                    ("wheel", Source::Wheel(2)),
+                ],
+            )
+            .unwrap()
+        };
+        let mut full = sampler();
+        let mut batched = sampler();
         let mut all = events.as_slice();
         let mut remaining = all;
         for (tick, (motion, wheel)) in expected.into_iter().enumerate() {
             let n = remaining.partition_point(|e| e.ns < (tick as u64 + 1) * 10_000_000);
             let (mut batch, rest) = remaining.split_at(n);
             remaining = rest;
-            let want = TickSample {
-                motion,
-                wheel,
-                ..TickSample::default()
+            let want = ActionSample {
+                deltas: [motion, wheel],
+                ..Default::default()
             };
-            assert_eq!(full.sample_tick(&mut all), Ok(want));
-            assert_eq!(batched.sample_tick(&mut batch), Ok(want));
+            assert_eq!(full.sample(&mut all), Ok(want));
+            assert_eq!(batched.sample(&mut batch), Ok(want));
             assert!(batch.is_empty());
         }
         assert!(all.is_empty() && remaining.is_empty());
@@ -642,7 +629,42 @@ mod tests {
             ns: tick * 10_000_000,
             event,
         });
-        let mut sampler = DigitalSampler::new(100, &[]).unwrap().with_pad(7);
+        let schema = ActionSchema::new(&[
+            Action {
+                name: "move",
+                kind: ActionKind::Vector,
+            },
+            Action {
+                name: "rate",
+                kind: ActionKind::Vector,
+            },
+            Action {
+                name: "brake",
+                kind: ActionKind::Scalar,
+            },
+            Action {
+                name: "gas",
+                kind: ActionKind::Scalar,
+            },
+            Action {
+                name: "look",
+                kind: ActionKind::Delta,
+            },
+        ])
+        .unwrap();
+        let mut sampler = ActionSampler::new(
+            100,
+            schema,
+            Some(7),
+            &[
+                ("move", Source::Stick(0)),
+                ("rate", Source::Stick(1)),
+                ("brake", Source::Trigger(0)),
+                ("gas", Source::Trigger(1)),
+                ("look", Source::Motion(9)),
+            ],
+        )
+        .unwrap();
         let mut pending = events.as_slice();
         let expected = [
             zero, active, active, zero, zero, zero, rt_blocked, zero, zero, active,
@@ -650,11 +672,12 @@ mod tests {
         for (tick, pad) in expected.into_iter().enumerate() {
             let motion = if tick == 1 { [8, -9] } else { [0; 2] };
             assert_eq!(
-                sampler.sample_tick(&mut pending),
-                Ok(TickSample {
-                    pad,
-                    motion,
-                    ..TickSample::default()
+                sampler.sample(&mut pending),
+                Ok(ActionSample {
+                    vectors: pad.sticks,
+                    scalars: pad.triggers,
+                    deltas: [motion, [0; 2]],
+                    ..Default::default()
                 }),
             );
         }
@@ -750,50 +773,6 @@ mod tests {
             );
         }
         assert!(pending.is_empty());
-    }
-
-    #[test]
-    fn named_button_defaults_preserve_slots_and_reject_invalid_schema() {
-        let defaults = [1, 2].map(|device| Button { device, control: 0 });
-        let fire = ButtonAction {
-            name: "fire",
-            defaults: &defaults,
-        };
-        let actions = [
-            ButtonAction {
-                name: "jump",
-                defaults: &[],
-            },
-            fire,
-        ];
-        for button in defaults {
-            let mut sampler = DigitalSampler::from_button_actions(120, &actions).unwrap();
-            let event = [TimedDigitalEvent {
-                ns: 0,
-                event: DigitalEvent::Button(button, true),
-            }];
-            assert_eq!(sampler.sample(&mut event.as_slice()).unwrap().pressed, 2);
-        }
-        for bad in [
-            ButtonAction { name: " ", ..fire },
-            ButtonAction {
-                defaults: &[defaults[0]; 2],
-                ..fire
-            },
-            ButtonAction {
-                defaults: &[defaults[0]; 65],
-                ..fire
-            },
-        ] {
-            assert!(matches!(
-                DigitalSampler::from_button_actions(120, &[bad]),
-                Err(DigitalError::Bindings)
-            ));
-        }
-        assert!(matches!(
-            DigitalSampler::from_button_actions(120, &[fire, fire]),
-            Err(DigitalError::Bindings)
-        ));
     }
 
     #[test]
