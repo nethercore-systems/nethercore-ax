@@ -100,6 +100,17 @@ impl Game {
         if status == ffi::LUA_ERRMEM {
             return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory).into());
         }
+        // Only read strings: coercing other error objects can allocate outside pcall.
+        unsafe {
+            if ffi::lua_type(self.l, -1) == ffi::LUA_TSTRING {
+                let mut len = 0;
+                let p = ffi::lua_tolstring(self.l, -1, &mut len);
+                let bytes = std::slice::from_raw_parts(p.cast(), len.min(1024));
+                return Err(
+                    format!("checkpoint fixture: {}", String::from_utf8_lossy(bytes)).into(),
+                );
+            }
+        }
         Err(format!("checkpoint fixture: Luau error {status}").into())
     }
     fn call<const N: usize>(&mut self, name: &CStr, arg: Option<i32>) -> Result<[i32; N]> {

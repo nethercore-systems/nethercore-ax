@@ -278,6 +278,19 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn invalid_draw_is_named_before_init() {
+        for draw in ["nil", "true"] {
+            let cart = format!(
+                "return {{init=function() error('init ran') end, update=function() end, draw={draw}}}"
+            );
+            let src = include_str!("match.luau").replace("-- CART_BODY", &cart);
+            let err = Game::fixture(2, CAPACITY, &src, Some((c"table", ffi::luaopen_table)))
+                .err()
+                .expect("invalid draw accepted");
+            assert!(err.to_string().contains("callback: draw"), "{err}");
+        }
+    }
+    #[test]
     fn corrected_duels() -> Result<()> {
         for late in [6, 9, 12, 18] {
             contest(late, 18, false, true)?;
