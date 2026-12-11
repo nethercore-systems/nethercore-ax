@@ -1,0 +1,108 @@
+//! Host reservations, not an allocator. Reserve before decode, native work or upload.
+//! Keep the guard with the allocation; share that owner, not a second charge per ID.
+//! Stored bytes, VM memory and rollback history never enter these counters.
+
+use std::cell::Cell;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pool {
+    Resident,
+    Temporary,
+    /// Estimated upload destination bytes, not measured device memory.
+    PlannedGraphics,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub live: usize,
+    pub peak: usize,
+}
+
+/// One set per host admission domain, including overlapping installations.
+pub struct Budgets {
+    resident: Cell<Usage>,
+    temporary: Cell<Usage>,
+    planned_graphics: Cell<Usage>,
+    temporary_limit: usize,
+}
+
+impl Budgets {
+    /// The host supplies a temporary byte bound; AX has no fixed target for it.
+    pub fn new(temporary_limit: usize) -> Self {
+        Self {
+            resident: Cell::default(),
+            temporary: Cell::default(),
+            planned_graphics: Cell::default(),
+            temporary_limit,
+        }
+    }
+
+    fn ledger(&self, pool: Pool) -> (&Cell<Usage>, usize) {
+        // Independent provisional machine targets, not a shared allowance.
+        match pool {
+            Pool::Resident => (&self.resident, 128 << 20),
+            Pool::Temporary => (&self.temporary, self.temporary_limit),
+            Pool::PlannedGraphics => (&self.planned_graphics, 128 << 20),
+        }
+    }
+
+    /// Live and high-water bytes since construction, including failed candidates.
+    pub fn usage(&self, pool: Pool) -> Usage {
+        self.ledger(pool).0.get()
+    }
+
+    pub fn reserve(&self, pool: Pool, bytes: usize) -> Result<Reservation<'_>, Pool> {
+        let (ledger, limit) = self.ledger(pool);
+        let mut usage = ledger.get();
+        if bytes > limit - usage.live {
+            return Err(pool);
+        }
+        usage.live += bytes;
+        usage.peak = usage.peak.max(usage.live);
+        ledger.set(usage);
+        Ok(Reservation { ledger, bytes })
+    }
+}
+
+#[must_use = "dropping the reservation releases its bytes"]
+pub struct Reservation<'a> {
+    ledger: &'a Cell<Usage>,
+    bytes: usize,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut usage = self.ledger.get();
+        usage.live -= self.bytes;
+        self.ledger.set(usage);
+    }
+}
+
+/// The installed value owns its reservations. Build privately against the same
+/// budgets so the old installation remains charged and usable until success.
+pub struct CartridgeSlot<'a, T> {
+    budgets: &'a Budgets,
+    installed: Option<T>,
+}
+
+impl<'a, T> CartridgeSlot<'a, T> {
+    pub fn new(budgets: &'a Budgets) -> Self {
+        Self {
+            budgets,
+            installed: None,
+        }
+    }
+
+    pub fn installed(&self) -> Option<&T> {
+        self.installed.as_ref()
+    }
+
+    pub fn replace<E>(&mut self, build: impl FnOnce(&'a Budgets) -> Result<T, E>) -> Result<(), E> {
+        self.installed = Some(build(self.budgets)?);
+        Ok(())
+    }
+
+    pub fn unload(&mut self) {
+        self.installed = None;
+    }
+}
