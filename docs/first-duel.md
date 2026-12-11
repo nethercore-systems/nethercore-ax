@@ -42,4 +42,4 @@ cargo test --locked --bin trusted-tick duel::pickup_duel -- --exact
 
 If the test reports a score of two where it expected one, check the line you edited; don’t change the expected result. This lesson was exercised on Windows 11, Rust 1.94.1, against `924a254`.
 
-**Next:** [Game callbacks and the trusted fixture surface](machine.md#deterministic-luau-trusted-pickup-duel-profile) · [Run the material inspector](../README.md#run-the-material-inspector).
+**Next:** [Replay the headless pickup duel](../CONTRIBUTING.md#replay-the-headless-pickup-duel) · [Game callbacks and the trusted fixture surface](machine.md#deterministic-luau-trusted-pickup-duel-profile) · [Run the material inspector](../README.md#run-the-material-inspector).
