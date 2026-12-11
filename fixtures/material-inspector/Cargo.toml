@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 ax-graphics = { path = "../../crates/ax-graphics" }
 font8x8 = "0.3"
-glam = "0.30"
+glam = "0.33"
 mlua = { version = "=0.12.3", features = ["luau"] }
 pollster = "1.0"
 wgpu = { version = "29", default-features = false }

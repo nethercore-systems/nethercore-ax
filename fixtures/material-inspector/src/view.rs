@@ -1,6 +1,9 @@
 use super::inspector::{H, Inspector, State, W};
 use ax_graphics::{Blit, Draw, Lighting, Mesh, MeshRenderer, Targets, attachment, texture};
-use glam::{Mat4, Vec3};
+use glam::{
+    Vec3,
+    camera::rh::{proj::directx::perspective, view::look_at_mat4},
+};
 use std::{error::Error, sync::Arc};
 use wgpu as w;
 use winit::{event_loop::ActiveEventLoop, window::Window};
@@ -166,8 +169,8 @@ impl View {
         let h = self.layout.scene as f32;
         let aspect = w / h;
         let eye = self.frame.eye * (5.3f32.max(6.8 / aspect));
-        let clip = Mat4::perspective_rh(38f32.to_radians(), aspect, 0.1, 100.)
-            * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+        let clip = perspective(38f32.to_radians(), aspect, 0.1, 100.)
+            * look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
         self.renderer.render(
             &self.display.device,
             &mut encoder,

@@ -1,6 +1,9 @@
 //! Run with `cargo test -p material-inspector --test roughness -- --ignored` on a graphics host.
 use ax_graphics::{Draw, HDR, Lighting, Material, Mesh, MeshRenderer, Targets, texture};
-use glam::{Mat4, Vec3};
+use glam::{
+    Vec3,
+    camera::rh::{proj::directx::perspective, view::look_at_mat4},
+};
 use wgpu as w;
 
 #[test]
@@ -40,8 +43,8 @@ fn sphere_v1() {
         let mut encoder = device.create_command_encoder(&Default::default());
         let light = Lighting {
             eye,
-            clip: Mat4::perspective_rh(38f32.to_radians(), 1., 0.1, 100.)
-                * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y),
+            clip: perspective(38f32.to_radians(), 1., 0.1, 100.)
+                * look_at_mat4(eye, Vec3::ZERO, Vec3::Y),
             toward_light,
             lit,
         };

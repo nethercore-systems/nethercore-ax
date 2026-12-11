@@ -143,7 +143,7 @@ name = "ax-graphics"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
- "glam 0.30.10",
+ "glam",
  "wgpu",
 ]
 
@@ -180,7 +180,7 @@ dependencies = [
  "arrayvec",
  "bitcode_derive",
  "bytemuck",
- "glam 0.33.12",
+ "glam",
  "serde",
 ]
 
@@ -620,12 +620,6 @@ dependencies = [
 
 [[package]]
 name = "glam"
-version = "0.30.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19fc433e8437a212d1b6f1e68c7824af3aed907da60afa994e7f542d18d12aa9"
-
-[[package]]
-name = "glam"
 version = "0.33.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37bfe73dc8ec21f54d181e5a60554327ec3f1c600c455a75ccbfc65d2106a6c4"
@@ -641,7 +635,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d74079318e3a077bd3d15faa90fde24fa37bb9f157f92f853e6019a15fd413"
 dependencies = [
  "approx",
- "glam 0.33.12",
+ "glam",
  "num-traits",
  "simba",
 ]
@@ -934,7 +928,7 @@ version = "0.0.0"
 dependencies = [
  "ax-graphics",
  "font8x8",
- "glam 0.30.10",
+ "glam",
  "mlua",
  "pollster",
  "wgpu",
