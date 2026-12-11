@@ -27,12 +27,23 @@ fn start_with_saves(
     proposed: &duel_surface::StartingSaves<'_>,
     peer: &duel_surface::StartingSaves<'_>,
 ) -> Result<Game> {
+    start_game(source, seed, proposed, peer, |_, _| Ok(()))
+}
+
+fn start_game(
+    source: &str,
+    seed: u16,
+    proposed: &duel_surface::StartingSaves<'_>,
+    peer: &duel_surface::StartingSaves<'_>,
+    install: impl FnOnce(&mlua::Lua, &Table) -> Result<()>,
+) -> Result<Game> {
     // Trusted duel fixture limits only, not production save quotas.
     ax_bench::save_slot::check_starting_save_agreement(2, proposed, peer, 1, 16, 24)
         .map_err(|e| Error::runtime(format!("starting saves: {e:?}")))?;
     let vm = HostVm::fixture(Profile::Game, false)?;
     let (init, update, fixture) = vm.run(|lua| {
-        let (cart, fixture) = duel_surface::load(lua, source, seed, proposed)?;
+        let (cart, fixture) =
+            duel_surface::load(lua, source, seed, proposed, |env| install(lua, env))?;
         let callback = |name: &str| {
             cart.raw_get::<Function>(name)
                 .with_context(|_| format!("callback {name}"))
