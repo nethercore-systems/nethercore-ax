@@ -47,6 +47,9 @@ local function load_cart(ax, fixture_session, fixture, random_u16)
     -- CART_BODY
 end
 local cart=load_cart({finish_match=finish},agreed,state,function() return math.random(0,65535) end)
+for _, name in {"init", "update", "draw"} do
+    assert(type(cart) == "table" and type(cart[name]) == "function", "missing or non-callable callback: " .. name)
+end
 function init(seed) math.randomseed(seed); cart.init() end
 function update(packed)
     state.input[1]=math.floor(packed/256)-128; state.input[2]=packed%256-128

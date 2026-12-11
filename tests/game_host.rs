@@ -1,7 +1,10 @@
+#[path = "support/input.rs"]
+mod input;
 use ax_bench::{
     Sample, Step,
     cartridge::{Layout, Manifest, Mode},
     game::{Checkpoint, Context, Delivery, Game, OutcomeKind},
+    input::DigitalSample,
 };
 use ggrs::{Frame, GameStateCell, GgrsRequest, InputStatus};
 use std::{collections::BTreeMap, time::Duration};
@@ -49,17 +52,19 @@ fn advance(v: i8) -> GgrsRequest<ax_bench::Ax<Checkpoint>> {
         inputs: vec![
             (
                 Sample {
-                    axis: v,
-                    motion: [0, 1],
+                    vectors: [[v.into(), 0], [0; 2]],
+                    deltas: [[0, 1], [0; 2]],
                     ..Default::default()
                 },
                 InputStatus::Confirmed,
             ),
             (
                 Sample {
-                    held: 2,
-                    pressed: 2,
-                    released: 1,
+                    buttons: DigitalSample {
+                        held: 2,
+                        pressed: 2,
+                        released: 1,
+                    },
                     ..Default::default()
                 },
                 InputStatus::Confirmed,
@@ -217,9 +222,11 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
 fn paused_clock_drains_real_input_session_without_skipping_a_tick() -> Result<(), String> {
     use ax_bench::InputSession;
     use ggrs::{GgrsError, PlayerType};
+    let schema = input::schema();
     let mut session = InputSession::new(
         &[PlayerType::Local; 2],
         4,
+        schema.clone(),
         link::Port(0, Default::default()),
     )
     .unwrap();
@@ -242,7 +249,7 @@ fn paused_clock_drains_real_input_session_without_skipping_a_tick() -> Result<()
                     blocked = false;
                     return Err(GgrsError::NotSynchronized);
                 }
-                session.step(frame, &[Sample::default(); 2])
+                session.step(frame, &schema, &[Sample::default(); 2])
             },
             |_| panic!("game has no ending"),
         )?;
@@ -382,10 +389,21 @@ fn real_session_releases_wrong_prediction_at_the_window() -> Result<(), String> 
     };
     use std::{cell::RefCell, rc::Rc, time::Instant};
     let wire = Rc::<RefCell<link::Link>>::default();
-    let mut receiver =
-        InputSession::new(&[Remote(1), Local], 3, link::Port(0, wire.clone())).unwrap();
-    let mut sender =
-        InputSession::new(&[Local, Remote(0)], 3, link::Port(1, wire.clone())).unwrap();
+    let schema = input::schema();
+    let mut receiver = InputSession::new(
+        &[Remote(1), Local],
+        3,
+        schema.clone(),
+        link::Port(0, wire.clone()),
+    )
+    .unwrap();
+    let mut sender = InputSession::new(
+        &[Local, Remote(0)],
+        3,
+        schema.clone(),
+        link::Port(1, wire.clone()),
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while (receiver.poll().unwrap(), sender.poll().unwrap())
         != (SessionState::Running, SessionState::Running)
@@ -411,8 +429,9 @@ fn real_session_releases_wrong_prediction_at_the_window() -> Result<(), String> 
                 };
                 session.step(
                     f,
+                    &schema,
                     &[Sample {
-                        axis,
+                        vectors: [[axis, 0], [0; 2]],
                         ..Default::default()
                     }],
                 )

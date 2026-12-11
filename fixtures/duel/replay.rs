@@ -1,4 +1,9 @@
 use super::*;
+use ax_bench::input::{Action, ActionKind, ActionSample, ActionSchema};
+#[cfg(test)]
+use ax_bench::input::{ActionSampler, Button, DigitalEvent, Source, TimedDigitalEvent};
+use ax_bench::scheduler::FixedClock;
+use std::time::{Duration, Instant};
 
 // Each tick is [slot 1 movement, slot 2 movement]. Only slot 1's contest input changes.
 #[cfg(test)]
@@ -24,11 +29,9 @@ fn replay_with_saves(
 ) -> Result<Vec<Observation>> {
     let game = start_with_saves(source, seed, saves, saves)?;
     let state: Table = game.fixture.raw_get("duel")?;
-    let observe = || observe(&state);
-    let mut trace = vec![observe()?];
+    let mut trace = vec![observe(&state)?];
     for &moves in inputs {
-        game.tick(moves)?;
-        trace.push(observe()?);
+        record_tick(&game, &state, &mut trace, moves)?;
     }
     Ok(trace)
 }
@@ -49,37 +52,172 @@ struct DuelView {
     vm: HostVm,
     draw: Function,
     fixture: Table,
+    draws: std::cell::Cell<usize>,
 }
 
 impl DuelView {
-    fn new(source: &str, seed: u16) -> Result<Self> {
+    fn new(source: &str, seed: u16, saves: &duel_surface::StartingSaves<'_>) -> Result<Self> {
         let vm = HostVm::fixture(Profile::Game, false)?;
         let (draw, fixture) = vm.run(|lua| {
-            let (cart, fixture) = duel_surface::load(lua, source, seed, &[None; 2])?;
+            // Only the simulation VM receives authoritative host capabilities.
+            let (cart, fixture) = duel_surface::load(lua, source, seed, saves, |_| Ok(()))?;
             Ok((cart.raw_get::<Function>("draw")?, fixture))
         })?;
-        Ok(Self { vm, draw, fixture })
+        Ok(Self {
+            vm,
+            draw,
+            fixture,
+            draws: Default::default(),
+        })
     }
 
-    fn frame(&self, [_, x1, x2, ..]: Observation, slot: usize) -> Result<()> {
+    fn frame(&self, [pickup, x1, x2, score1, score2]: Observation, slot: usize) -> Result<()> {
         self.vm.run(|lua| {
             let x = lua.create_sequence_from([x1, x2])?;
             x.set_readonly(true);
+            let score = lua.create_sequence_from([score1, score2])?;
+            score.set_readonly(true);
             let view = lua.create_table()?;
+            view.raw_set("pickup", pickup)?;
             view.raw_set("x", x)?;
+            view.raw_set("score", score)?;
             view.raw_set("slot", slot)?;
             view.set_readonly(true);
             self.fixture.raw_set("view", view)?;
-            self.draw.call(())
-        })
+            self.draw.call::<()>(())
+        })?;
+        self.draws.set(self.draws.get() + 1);
+        Ok(())
     }
 }
 
-fn replay_inputs(wait: bool) -> Result<[[i8; 2]; 4]> {
-    use ax_bench::input::{
-        Button, ButtonAction, DigitalEvent, DigitalSampler, TickSample, TimedDigitalEvent,
-    };
-    let mut recorded = [[[0; 44]; 2]; 4];
+struct PacedDuel {
+    game: Game,
+    state: Table,
+    clock: FixedClock,
+    trace: Vec<Observation>,
+}
+
+impl PacedDuel {
+    fn new(game: Game) -> Result<Self> {
+        let state = game.fixture.raw_get("duel")?;
+        let trace = vec![observe(&state)?];
+        Ok(Self {
+            game,
+            state,
+            clock: FixedClock::default(),
+            trace,
+        })
+    }
+
+    fn advance(&mut self, elapsed: Duration, inputs: &[[i8; 2]]) -> Result<u16> {
+        self.clock.try_run_due(elapsed, 2, |tick| {
+            // The trace starts with the initial state. After replay replaces
+            // its corrected suffix, this still checks the next forward index.
+            assert_eq!(tick, self.trace.len() as u64 - 1, "scheduled tick index");
+            let Some(&moves) = inputs.get(tick as usize) else {
+                return Ok(false);
+            };
+            record_tick(&self.game, &self.state, &mut self.trace, moves)?;
+            Ok(true)
+        })
+    }
+
+    fn dispatch(
+        &mut self,
+        elapsed: Duration,
+        inputs: &[[i8; 2]],
+        slots: &[usize],
+        mut draw: impl FnMut(Observation, usize) -> Result<()>,
+    ) -> Result<(u16, Duration)> {
+        let start = Instant::now();
+        let ran = self.advance(elapsed, inputs)?;
+        let burst = if ran > 0 {
+            start.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        let sample = self.sample();
+        for &slot in slots {
+            draw(sample, slot)?;
+        }
+        Ok((ran, burst))
+    }
+
+    // The duel uses RNG only at init; these five fields are its mutable game state.
+    #[cfg(test)]
+    fn correct(&mut self, tick: usize, inputs: &[[i8; 2]]) -> Result<Vec<usize>> {
+        let frontier = self.trace.len() - 1;
+        if tick >= frontier || frontier > inputs.len() {
+            return Err(Error::runtime("invalid late input correction"));
+        }
+        let [pickup, x1, x2, score1, score2] = self.trace[tick];
+        self.game.vm.run(|lua| {
+            self.state.raw_set("pickup", pickup)?;
+            self.state
+                .raw_set("x", lua.create_sequence_from([x1, x2])?)?;
+            self.state
+                .raw_set("score", lua.create_sequence_from([score1, score2])?)
+        })?;
+        self.trace.truncate(tick + 1);
+        let mut replayed = Vec::new();
+        for &moves in &inputs[tick..frontier] {
+            replayed.push(self.trace.len() - 1);
+            record_tick(&self.game, &self.state, &mut self.trace, moves)?;
+        }
+        Ok(replayed)
+    }
+
+    fn sample(&self) -> Observation {
+        *self.trace.last().unwrap()
+    }
+}
+
+fn record_tick(
+    game: &Game,
+    state: &Table,
+    trace: &mut Vec<Observation>,
+    moves: [i8; 2],
+) -> Result<()> {
+    game.tick(moves)?;
+    trace.push(observe(state)?);
+    Ok(())
+}
+
+type RecordedTick = [[u8; ActionSample::BYTE_LEN]; 2];
+
+fn duel_schema() -> ActionSchema {
+    ActionSchema::new(&[Action {
+        name: "move",
+        kind: ActionKind::Button,
+    }])
+    .unwrap()
+}
+
+const fn button_record(held: u8, pressed: u8, released: u8) -> [u8; ActionSample::BYTE_LEN] {
+    let mut bytes = [0; ActionSample::BYTE_LEN];
+    bytes[0] = held;
+    bytes[8] = pressed;
+    bytes[16] = released;
+    bytes
+}
+
+const PRESS: [u8; ActionSample::BYTE_LEN] = button_record(1, 1, 0);
+const HOLD: [u8; ActionSample::BYTE_LEN] = button_record(1, 0, 0);
+const RELEASE: [u8; ActionSample::BYTE_LEN] = button_record(0, 0, 1);
+const IDLE: [u8; ActionSample::BYTE_LEN] = button_record(0, 0, 0);
+const BOTH_RECORDING: [RecordedTick; 4] = [[PRESS; 2], [HOLD; 2], [RELEASE; 2], [PRESS; 2]];
+const WAIT_RECORDING: [RecordedTick; 4] =
+    [[PRESS; 2], [RELEASE, HOLD], [IDLE, RELEASE], [PRESS; 2]];
+const RECORDING_SCHEMA: [Action<'static>; 1] = [Action {
+    name: "move",
+    kind: ActionKind::Button,
+}];
+
+#[cfg(test)]
+fn record_inputs(wait: bool) -> Result<(ActionSchema, [RecordedTick; 4])> {
+    let schema = duel_schema();
+    let mut recorded = [[[0; ActionSample::BYTE_LEN]; 2]; 4];
     // Synthetic physical-key logs; device IDs never enter the recording.
     for slot in 0..2 {
         let key = Button {
@@ -96,24 +234,58 @@ fn replay_inputs(wait: bool) -> Result<[[i8; 2]; 4]> {
                 ns,
                 event: DigitalEvent::Button(key, down),
             });
-        let actions = [ButtonAction {
-            name: "move",
-            defaults: &[key],
-        }];
-        let mut sampler = DigitalSampler::from_button_actions(120, &actions)
-            .map_err(|e| Error::runtime(format!("duel bindings: {e:?}")))?;
+        let mut sampler =
+            ActionSampler::new(120, schema.clone(), None, &[("move", Source::Button(key))])
+                .map_err(|e| Error::runtime(format!("duel bindings: {e:?}")))?;
         let mut pending = events.as_slice();
         for tick in &mut recorded {
             tick[slot] = sampler
-                .sample_tick(&mut pending)
+                .sample(&mut pending)
                 .map_err(|e| Error::runtime(format!("duel input log: {e:?}")))?
                 .to_le_bytes();
         }
     }
-    Ok(recorded.map(|[a, b]| {
-        let held = |sample| i8::from(TickSample::from_le_bytes(sample).buttons.held & 1 != 0);
-        [held(a), -held(b)]
-    }))
+    Ok((schema, recorded))
+}
+
+fn replay_inputs(wait: bool) -> Result<[[i8; 2]; 4]> {
+    let recorded_schema = ActionSchema::new(&RECORDING_SCHEMA).unwrap();
+    let recorded = if wait {
+        &WAIT_RECORDING
+    } else {
+        &BOTH_RECORDING
+    };
+    decode_inputs(&recorded_schema, recorded)
+}
+
+fn decode_inputs(
+    recorded_schema: &ActionSchema,
+    recorded: &[RecordedTick; 4],
+) -> Result<[[i8; 2]; 4]> {
+    let expected_schema = duel_schema();
+    let mut moves = [[0; 2]; 4];
+    for (tick, bytes) in moves.iter_mut().zip(recorded) {
+        let samples = expected_schema
+            .decode_tick(recorded_schema, 2, bytes)
+            .map_err(|e| Error::runtime(format!("duel replay: {e}")))?;
+        let held = |slot: usize| i8::from(samples[slot].buttons.held & 1 != 0);
+        *tick = [held(0), -held(1)];
+    }
+    Ok(moves)
+}
+
+#[test]
+fn duel_replay_refuses_undeclared_actions() -> Result<()> {
+    let schema = ActionSchema::new(&RECORDING_SCHEMA).unwrap();
+    let mut recorded = BOTH_RECORDING;
+    recorded[2][1][0] |= 2;
+    let error = decode_inputs(&schema, &recorded).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("nonzero input for an undeclared action")
+    );
+    Ok(())
 }
 
 pub fn trace(mode: &str, recording: &str, seed: u16) -> Result<()> {
@@ -126,10 +298,8 @@ pub fn trace(mode: &str, recording: &str, seed: u16) -> Result<()> {
     let inputs = replay_inputs(wait)?;
     let states = match mode {
         "trace" => replay_with_saves(CART, seed, &inputs, &saves)?,
-        "trace-paced" => replay_paced(seed, &inputs, &saves, None)?,
-        "trace-paced-draw" => {
-            replay_paced(seed, &inputs, &saves, Some(&DuelView::new(CART, seed)?))?
-        }
+        "trace-paced" => replay_paced(seed, &inputs, &saves, false)?,
+        "trace-paced-draw" => replay_paced(seed, &inputs, &saves, true)?,
         _ => return Err(Error::runtime("unknown trace mode")),
     };
     print!("seed {seed} inputs ");
@@ -149,44 +319,69 @@ pub fn trace(mode: &str, recording: &str, seed: u16) -> Result<()> {
 
 #[test]
 fn paced_duel_matches_straight_replay() -> Result<()> {
-    use ax_bench::scheduler::FixedClock;
-    use std::time::Duration;
-
-    const DRAW_SLOT: usize = 2;
+    const MARKER: &str = "fixture.marker = sample.x[sample.slot]";
+    assert_eq!(CART.matches(MARKER).count(), 1);
+    let no_op = CART.replace(MARKER, "");
 
     for inputs in [BOTH_ARRIVE, FIRST_WAITS] {
-        let expected = replay(CART, SEED, &inputs)?;
-        let game = start(CART, SEED)?;
-        let view = DuelView::new(CART, SEED)?;
-        let state: Table = game.fixture.raw_get("duel")?;
-        let mut trace = vec![observe(&state)?];
-        let mut ticks = Vec::new();
-        let mut draws = Vec::new();
-        let mut clock = FixedClock::default();
-        // The late redraw has three ticks due. Drain the remaining tick on a
-        // separate dispatch at the same elapsed time without drawing again.
-        for (ms, expected_ticks, redraw) in
-            [(8, 0, false), (9, 1, true), (34, 2, true), (34, 1, false)]
-        {
-            let ran = clock.try_run_due(Duration::from_millis(ms), 2, |tick| {
-                game.tick(inputs[tick as usize])?;
-                ticks.push(tick);
-                trace.push(observe(&state)?);
-                Ok::<_, Error>(true)
-            })?;
-            assert_eq!(ran, expected_ticks);
-            if redraw {
+        // A six-second pause at 120 Hz owes 720 ticks. Leave input for the next
+        // four ticks too, so exhausting the recording cannot hide an extra tick.
+        let inputs = inputs.repeat(181);
+        let expected = replay(CART, SEED, &inputs[..720])?;
+        for (source, outputs) in [
+            (
+                CART,
+                [
+                    Some(expected[1][1]),
+                    Some(expected[1][1]),
+                    Some(expected[720][1]),
+                    Some(expected[720][1]),
+                    Some(expected[720][1]),
+                ],
+            ),
+            (no_op.as_str(), [None; 5]),
+        ] {
+            let mut duel = PacedDuel::new(start(source, SEED)?)?;
+            let view = DuelView::new(source, SEED, &[None; 2])?;
+            let mut draws = Vec::new();
+            let mut max_burst = Duration::ZERO;
+            let mut catch_up = 0;
+            // One tick ran at 9 ms: drain all 719 overdue ticks at one timestamp.
+            let schedule = [(9, 1, false), (10, 0, true), (11, 0, true)]
+                .into_iter()
+                .chain(std::iter::repeat_n((6000, 2, false), 359))
+                .chain([(6000, 1, true), (6001, 0, true), (6002, 0, true)]);
+            let mut dispatches = 0;
+            for (ms, expected_ticks, redraw) in schedule {
+                dispatches += 1;
                 view.fixture.raw_set("marker", Value::Nil)?;
-                view.frame(trace[trace.len() - 1], DRAW_SLOT)?;
-                draws.push(view.fixture.raw_get::<i32>("marker")?);
+                let slots: &[usize] = if redraw { &[1] } else { &[] };
+                let (ran, burst) =
+                    duel.dispatch(Duration::from_millis(ms), &inputs, slots, |sample, slot| {
+                        view.frame(sample, slot)
+                    })?;
+                assert_eq!(ran, expected_ticks);
+                catch_up += usize::from(ran > 1);
+                max_burst = max_burst.max(burst);
+                let marker = view.fixture.raw_get::<Option<i32>>("marker")?;
+                if redraw {
+                    draws.push(marker);
+                } else {
+                    assert_eq!(marker, None);
+                }
             }
+            assert_eq!(duel.trace, expected);
+            assert_eq!(draws, outputs);
+            assert_eq!(view.draws.get(), outputs.len());
+            assert_eq!(catch_up, 359);
+            eprintln!(
+                "fake clock: {} ticks, {dispatches} dispatches, {} frames, catch-up dispatches={catch_up}, max update burst {max_burst:?}",
+                duel.trace.len() - 1,
+                draws.len()
+            );
         }
-        assert_eq!(ticks, [0, 1, 2, 3]);
-        assert_eq!(trace, expected);
-        // Slot 2's position differs from the preceding tick at each redraw.
-        assert_ne!(expected[1][DRAW_SLOT], expected[0][DRAW_SLOT]);
-        assert_ne!(expected[3][DRAW_SLOT], expected[2][DRAW_SLOT]);
-        assert_eq!(draws, [expected[1][DRAW_SLOT], expected[3][DRAW_SLOT]]);
+        assert_ne!(expected[1][1], expected[0][1]);
+        assert_ne!(expected[3][1], expected[2][1]);
     }
     Ok(())
 }
@@ -195,151 +390,169 @@ fn replay_paced(
     seed: u16,
     inputs: &[[i8; 2]],
     saves: &duel_surface::StartingSaves<'_>,
-    view: Option<&DuelView>,
+    redraw: bool,
 ) -> Result<Vec<Observation>> {
-    use ax_bench::scheduler::FixedClock;
-    use std::time::{Duration, Instant};
-
     let game = start_with_saves(CART, seed, saves, saves)?;
-    let state: Table = game.fixture.raw_get("duel")?;
-    let mut trace = vec![observe(&state)?];
-    let mut clock = FixedClock::default();
-    let (mut frames, mut catch_up) = (0, 0);
+    let mut duel = PacedDuel::new(game)?;
+    let view = redraw
+        .then(|| DuelView::new(CART, seed, saves))
+        .transpose()?;
+    let (mut dispatches, mut catch_up) = (0, 0);
+    let slots: &[usize] = if redraw { &[1] } else { &[] };
     let mut max_burst = Duration::ZERO;
     let origin = Instant::now();
-    while trace.len() <= inputs.len() {
-        let frame = Instant::now();
-        let elapsed = frame.duration_since(origin);
-        let ran = clock.try_run_due(elapsed, 2, |tick| {
-            let Some(&moves) = inputs.get(tick as usize) else {
-                return Ok::<_, Error>(false);
-            };
-            game.tick(moves)?;
-            trace.push(observe(&state)?);
-            Ok(true)
+    let mut last_tick = origin;
+    while duel.trace.len() <= inputs.len() {
+        let (ran, burst) = duel.dispatch(origin.elapsed(), inputs, slots, |sample, slot| {
+            view.as_ref()
+                .expect("redraw has a view")
+                .frame(sample, slot)
         })?;
-        frames += 1;
-        catch_up += (ran > 1) as usize;
         if ran > 0 {
-            max_burst = max_burst.max(frame.elapsed());
-        } else if elapsed >= Duration::from_secs(5) {
-            return Err(Error::runtime("pacing stopped advancing"));
+            last_tick = Instant::now();
+        } else if last_tick.elapsed() >= Duration::from_secs(5) {
+            return Err(Error::runtime("paced trace timed out without progress"));
         }
-        if let Some(view) = view {
-            view.frame(trace[trace.len() - 1], 1)?;
-        }
+        dispatches += 1;
+        catch_up += (ran > 1) as usize;
+        max_burst = max_burst.max(burst);
+    }
+    let frames = view.as_ref().map_or(0, |view| view.draws.get());
+    if let Some(view) = &view {
+        assert_eq!(view.fixture.raw_get::<i32>("marker")?, duel.sample()[1]);
     }
     eprintln!(
-        "paced: {} ticks, {frames} dispatches, {catch_up} catch-up dispatches, max burst {max_burst:?}",
-        trace.len() - 1
+        "paced: {} ticks, {dispatches} dispatches, {frames} frames, catch-up dispatches={catch_up}, max update burst {max_burst:?}",
+        duel.trace.len() - 1
     );
-    Ok(trace)
+    Ok(duel.trace)
 }
 
 #[test]
-fn uncapped_headless_pacing_smoke() -> Result<()> {
+fn uncapped_pacing_smoke() -> Result<()> {
     for inputs in [BOTH_ARRIVE, FIRST_WAITS] {
         let expected = replay(CART, SEED, &inputs)?;
-        assert_eq!(replay_paced(SEED, &inputs, &[None; 2], None)?, expected);
-        let view = DuelView::new(CART, SEED)?;
-        assert_eq!(
-            replay_paced(SEED, &inputs, &[None; 2], Some(&view))?,
-            expected
-        );
-        assert_eq!(view.fixture.raw_get::<i32>("marker")?, expected[4][1]);
+        for redraw in [false, true] {
+            assert_eq!(replay_paced(SEED, &inputs, &[None; 2], redraw)?, expected);
+        }
     }
     Ok(())
 }
 
 #[test]
 fn paced_duel_corrects_late_input_without_rewinding_clock() -> Result<()> {
-    paced_duel_correction(CART, |_| Ok(()))
+    paced_duel_correction(CART, &[], |_, _| unreachable!("headless draw"))
 }
 
 #[cfg(test)]
 fn paced_duel_correction(
     source: &str,
-    mut present: impl FnMut(Observation) -> Result<()>,
+    slots: &[usize],
+    mut draw: impl FnMut(Observation, usize) -> Result<()>,
 ) -> Result<()> {
-    use ax_bench::scheduler::FixedClock;
-    use std::time::Duration;
-
     let expected = replay(CART, SEED, &FIRST_WAITS)?;
-    let game = start(source, SEED)?;
-    let state: Table = game.fixture.raw_get("duel")?;
-    let mut trace = vec![observe(&state)?];
-    present(trace[0])?;
-    let mut clock = FixedClock::default();
-    let ran = clock.try_run_due(Duration::from_millis(25), 3, |tick| {
-        game.tick(BOTH_ARRIVE[tick as usize])?;
-        trace.push(observe(&state)?);
-        Ok::<_, Error>(true)
-    })?;
-    assert_eq!(ran, 3);
-    assert_ne!(trace[2], expected[2]);
+    let mut duel = PacedDuel::new(start(source, SEED)?)?;
+    let before = Duration::from_millis(25);
+    assert_eq!(
+        duel.dispatch(Duration::ZERO, &BOTH_ARRIVE, slots, &mut draw)?
+            .0,
+        0
+    );
+    assert_eq!(duel.dispatch(before, &BOTH_ARRIVE, slots, &mut draw)?.0, 2);
+    assert_eq!(duel.advance(before, &BOTH_ARRIVE)?, 1);
+    assert_ne!(duel.trace[2], expected[2]);
 
-    // The duel uses RNG only at init; these five fields are its mutable game state.
-    let [pickup, x1, x2, score1, score2] = trace[1];
-    game.vm.run(|lua| {
-        state.raw_set("pickup", pickup)?;
-        state.raw_set("x", lua.create_sequence_from([x1, x2])?)?;
-        state.raw_set("score", lua.create_sequence_from([score1, score2])?)
-    })?;
-    trace.truncate(2);
-    for &moves in &FIRST_WAITS[1..3] {
-        game.tick(moves)?;
-        trace.push(observe(&state)?);
-    }
-
-    // Do not draw inside the replay loop. Present only at the restored frontier.
-    present(observe(&state)?)?;
-    assert!(game.fixture.raw_get::<Value>("view")?.is_nil());
-    let ran = clock.try_run_due(Duration::from_millis(34), 3, |tick| {
-        assert_eq!(tick, 3);
-        game.tick(FIRST_WAITS[tick as usize])?;
-        trace.push(observe(&state)?);
-        Ok::<_, Error>(true)
-    })?;
-    assert_eq!(ran, 1);
-    assert_eq!(trace, expected);
+    assert!(duel.correct(3, &FIRST_WAITS).is_err());
+    assert_eq!(duel.correct(1, &FIRST_WAITS)?, [1, 2]);
+    assert_eq!(duel.trace, expected[..4]);
+    assert!(duel.game.fixture.raw_get::<Value>("view")?.is_nil());
+    assert_eq!(duel.dispatch(before, &FIRST_WAITS, slots, &mut draw)?.0, 0);
+    // With three post-update samples, advance must dispatch index 3.
+    assert_eq!(
+        duel.dispatch(Duration::from_millis(34), &FIRST_WAITS, slots, &mut draw)?
+            .0,
+        1
+    );
+    assert_eq!(duel.trace, expected);
     Ok(())
 }
 
 #[test]
 fn isolated_duel_draw_records_local_views_without_changing_ticks() -> Result<()> {
-    let source = CART
-        .replace("local duel = {}", "local duel = {}\nlocal retained")
-        .replace(
+    let source = [
+        (
+            "local duel = {}",
+            "local duel = {}\nlocal retained\nlocal nested = { {0} }\nlocal alias = nested[1]",
+        ),
+        (
+            "init = function()",
+            "init = function()
+                assert(retained == nil and fixture.view == nil and fixture.duel == nil)",
+        ),
+        (
             "update = function()",
-            "update = function()\n        assert(retained == nil)",
-        )
-        .replace(
+            "update = function()
+                assert(retained == nil and nested[1][1] == 0)
+                assert(fixture.view == nil and fixture.presentation == nil)",
+        ),
+        (
+            "draw = function()",
+            "draw = function(...)\n        assert(select('#', ...) == 0)",
+        ),
+        (
             "local sample = fixture.view",
             "local sample = fixture.view
-                if fixture.try_write then sample.x[1] = 99 end
+                local x = sample.x
+                if fixture.try_write == 1 then x[1] = 99 end
+                if fixture.try_write == 2 then sample.score[1] = 99 end
                 fixture.previous_slot = if retained then retained.slot else nil
-                retained = sample",
+                retained = sample
+                alias[1] += 1
+                fixture.draw_count = alias[1]
+                fixture.presentation = {
+                    camera = x[sample.slot], hud = sample.score[sample.slot], pickup = sample.pickup,
+                    clip = sample.slot * 10, projection = 60 + sample.slot,
+                }",
+        ),
+    ]
+    .iter()
+    .fold(CART.to_owned(), |source, &(anchor, probe)| {
+        assert_eq!(
+            source.matches(anchor).count(),
+            1,
+            "fixture anchor: {anchor}"
         );
-    let view = DuelView::new(&source, SEED)?;
-    let fixture = &view.fixture;
+        source.replacen(anchor, probe, 1)
+    });
     let expected = replay(CART, SEED, &FIRST_WAITS)?;
-    let mut previous_slot = None;
-    for slots in [&[][..], &[1][..], &[1, 2][..], &[2, 1][..]] {
-        let mut present = |sample: Observation| -> Result<()> {
-            for &slot in slots {
-                fixture.raw_set("try_write", true)?;
+    for slots in [&[][..], &[1][..], &[2][..], &[1, 2][..], &[2, 1][..]] {
+        let view = DuelView::new(&source, SEED, &[None; 2])?;
+        let fixture = &view.fixture;
+        let mut previous_slot = None;
+        let mut draws = Vec::new();
+        let mut draw = |sample: Observation, slot: usize| -> Result<()> {
+            for field in [1, 2] {
+                fixture.raw_set("try_write", field)?;
                 let error = view.frame(sample, slot).unwrap_err();
                 assert!(error.to_string().contains("readonly"), "{error}");
-                fixture.raw_set("try_write", false)?;
-                fixture.raw_set("marker", Value::Nil)?;
-                view.frame(sample, slot)?;
-                assert_eq!(fixture.raw_get::<i32>("marker")?, sample[slot]);
-                assert_eq!(
-                    fixture.raw_get::<Option<usize>>("previous_slot")?,
-                    previous_slot
-                );
-                previous_slot = Some(slot);
             }
+            fixture.raw_set("try_write", Value::Nil)?;
+            fixture.raw_set("marker", Value::Nil)?;
+            view.frame(sample, slot)?;
+            assert_eq!(fixture.raw_get::<i32>("marker")?, sample[slot]);
+            draws.push((sample, slot));
+            assert_eq!(fixture.raw_get::<usize>("draw_count")?, draws.len());
+            let record: Table = fixture.raw_get("presentation")?;
+            assert_eq!(record.raw_get::<i32>("camera")?, sample[slot]);
+            assert_eq!(record.raw_get::<i32>("hud")?, sample[slot + 2]);
+            assert_eq!(record.raw_get::<i32>("pickup")?, sample[0]);
+            assert_eq!(record.raw_get::<usize>("clip")?, slot * 10);
+            assert_eq!(record.raw_get::<usize>("projection")?, 60 + slot);
+            assert_eq!(
+                fixture.raw_get::<Option<usize>>("previous_slot")?,
+                previous_slot
+            );
+            previous_slot = Some(slot);
             Ok(())
         };
         let game = start(&source, SEED)?;
@@ -348,12 +561,22 @@ fn isolated_duel_draw_records_local_views_without_changing_ticks() -> Result<()>
         for (moves, after) in FIRST_WAITS.into_iter().zip(&expected[1..]) {
             let sample = observe(&state)?;
             assert_ne!(sample[1], sample[2]);
-            present(sample)?;
+            for &slot in slots {
+                draw(sample, slot)?;
+            }
             assert!(game.fixture.raw_get::<Value>("view")?.is_nil());
             game.tick(moves)?;
             assert_eq!(observe(&state)?, *after);
         }
-        paced_duel_correction(&source, present)?;
+        paced_duel_correction(&source, slots, draw)?;
+        let predicted = replay(CART, SEED, &BOTH_ARRIVE)?;
+        assert_eq!(
+            draws[4 * slots.len()..],
+            [expected[0], predicted[2], expected[3], expected[4]]
+                .into_iter()
+                .flat_map(|sample| slots.iter().map(move |&slot| (sample, slot)))
+                .collect::<Vec<_>>()
+        );
     }
     Ok(())
 }
@@ -364,7 +587,7 @@ fn draw_rng_does_not_advance_gameplay_rng() -> Result<()> {
         return {
             init = function() end,
             update = function() fixture.sample = next_sample() end,
-            draw = function() return next_sample() end,
+            draw = function() fixture.sample = next_sample() end,
         }";
     let headless = start(source, SEED)?;
     let mut expected = [0_u16; 4];
@@ -375,21 +598,88 @@ fn draw_rng_does_not_advance_gameplay_rng() -> Result<()> {
     assert_ne!(expected[0], expected[1]);
 
     let game = start(source, SEED)?;
-    let render = HostVm::fixture(Profile::Game, false)?;
-    let draw = render.run(|lua| {
-        let (cart, _) = duel_surface::load(lua, source, SEED, &[None; 2])?;
-        cart.raw_get::<Function>("draw")
-    })?;
+    let view = DuelView::new(source, SEED, &[None; 2])?;
     let mut draws = 0;
     for (sample, count) in expected.into_iter().zip([0, 1, 3, 0]) {
         for _ in 0..count {
-            assert_eq!(render.run(|_| draw.call::<u16>(()))?, expected[draws]);
+            view.frame([0; 5], 1)?;
+            assert_eq!(view.fixture.raw_get::<u16>("sample")?, expected[draws]);
             draws += 1;
         }
         game.tick(0)?;
         assert_eq!(game.fixture.raw_get::<u16>("sample")?, sample);
     }
     assert_eq!(draws, expected.len());
+    Ok(())
+}
+
+#[test]
+fn draw_cannot_call_authoritative_host_setter() -> Result<()> {
+    use std::{cell::Cell, rc::Rc};
+
+    // The test capability writes a Rust-owned register and returns its old value.
+    // A write from draw would also change the next observed gameplay tick.
+    fn start_probe(source: &str, register: &Rc<Cell<i32>>) -> Result<Game> {
+        start_game(source, SEED, &[None; 2], &[None; 2], |lua, env| {
+            let register = Rc::clone(register);
+            env.set(
+                "set_register",
+                lua.create_function(move |_, value: i32| Ok(register.replace(value)))?,
+            )
+        })
+    }
+
+    let source = "local set = set_register
+        return {
+            init = function() fixture.last = 0 end,
+            update = function() fixture.last = set(fixture.input) end,
+            draw = function() set(99) end,
+        }";
+    let expected = Rc::new(Cell::new(0));
+    let actual = Rc::new(Cell::new(0));
+    let headless = start_probe(source, &expected)?;
+    let game = start_probe(source, &actual)?;
+    let view = DuelView::new(source, SEED, &[None; 2])?;
+    let mut last = 0;
+    for (input, frames) in [(3, 0), (5, 1), (7, 3)] {
+        for _ in 0..frames {
+            let error = view.frame([0; 5], 2).unwrap_err();
+            assert!(
+                error.to_string().contains("attempt to call a nil value"),
+                "{error}"
+            );
+            assert_eq!(actual.get(), last);
+        }
+        headless.tick(input)?;
+        game.tick(input)?;
+        assert_eq!(headless.fixture.raw_get::<i32>("last")?, last);
+        assert_eq!(game.fixture.raw_get::<i32>("last")?, last);
+        assert_eq!(actual.get(), input);
+        assert_eq!(actual.get(), expected.get());
+        last = input;
+    }
+    Ok(())
+}
+
+#[test]
+fn presentation_loads_with_the_agreed_context_and_skips_init() -> Result<()> {
+    const CAPTURE: &str = "local match = fixture_session";
+    assert_eq!(CART.matches(CAPTURE).count(), 1);
+    let source = CART.replace(
+        CAPTURE,
+        "local match = fixture_session
+         assert(match.mode == 'pickup-duel' and match.seed == 2)
+         assert(match.slots[1] == 1 and match.slots[2] == 2)
+         assert(match.starting_saves[1] == 'loadout' and match.starting_saves[2] == nil)",
+    );
+    let saves = [LOADOUT, None];
+    let game = start_with_saves(&source, SEED, &saves, &saves)?;
+    let duel = PacedDuel::new(game)?;
+    let view = DuelView::new(&source, SEED, &saves)?;
+    view.frame(duel.sample(), 1)?;
+    assert_eq!(duel.sample()[3], 2);
+    assert_eq!(view.fixture.raw_get::<i32>("marker")?, duel.sample()[1]);
+    assert!(view.fixture.raw_get::<Value>("duel")?.is_nil());
     Ok(())
 }
 
@@ -412,6 +702,9 @@ fn pickup_duel() -> Result<()> {
         (false, BOTH_ARRIVE, [0, 0], [1, 0]),
         (true, FIRST_WAITS, [-1, 0], [0, 1]),
     ] {
+        let (schema, captured) = record_inputs(wait)?;
+        assert_eq!(schema, ActionSchema::new(&RECORDING_SCHEMA).unwrap());
+        assert_eq!(captured, if wait { WAIT_RECORDING } else { BOTH_RECORDING });
         let inputs = replay_inputs(wait)?;
         assert_eq!(inputs, golden);
         let trace = replay(CART, SEED, &inputs)?;

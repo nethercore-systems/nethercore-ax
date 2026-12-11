@@ -7,5 +7,5 @@ publish = false
 
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
-glam = "0.30"
+glam = "0.33"
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "dx12", "vulkan"] }

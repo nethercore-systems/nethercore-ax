@@ -1,4 +1,9 @@
-use ax_bench::{InputSession, Sample};
+#[path = "support/input.rs"]
+mod input;
+use ax_bench::{
+    InputSession, Sample,
+    input::{ActionSchema, DigitalSample},
+};
 use ggrs::{Frame, GgrsRequest, InputStatus, PlayerType, SessionState};
 use std::{
     cell::RefCell,
@@ -15,11 +20,16 @@ struct Game {
     tick: Frame,
     score: i64,
     restores: Vec<Frame>,
-    seen: Vec<(Frame, Sample, InputStatus)>,
+    seen: Vec<(Frame, usize, Sample, InputStatus)>,
 }
 impl Game {
-    fn step(&mut self, session: &mut InputSession<i64>, local: &[Sample]) -> Frame {
-        let (requests, confirmed) = session.step(self.tick, local).unwrap();
+    fn step(
+        &mut self,
+        session: &mut InputSession<i64>,
+        schema: &ActionSchema,
+        local: &[Sample],
+    ) -> Frame {
+        let (requests, confirmed) = session.step(self.tick, schema, local).unwrap();
         for r in requests {
             match r {
                 GgrsRequest::SaveGameState { cell, frame } => {
@@ -32,17 +42,15 @@ impl Game {
                     self.restores.push(frame);
                 }
                 GgrsRequest::AdvanceFrame { inputs } => {
-                    if inputs.len() > 1 {
-                        self.seen.push((self.tick, inputs[1].0, inputs[1].1));
-                    }
-                    for (slot, (s, _)) in inputs.into_iter().enumerate() {
+                    for (slot, (s, status)) in inputs.into_iter().enumerate() {
+                        self.seen.push((self.tick, slot, s, status));
                         self.score += (slot as i64 + 1)
-                            * (i64::from(s.held)
-                                + i64::from(s.axis)
-                                + 10 * i64::from(s.pressed)
-                                + 20 * i64::from(s.released)
-                                + 100 * i64::from(s.motion[0])
-                                + 200 * i64::from(s.motion[1]));
+                            * (s.buttons.held as i64
+                                + i64::from(s.vectors[0][0])
+                                + 10 * s.buttons.pressed as i64
+                                + 20 * s.buttons.released as i64
+                                + 100 * i64::from(s.deltas[0][0])
+                                + 200 * i64::from(s.deltas[0][1]));
                     }
                     self.tick += 1;
                 }
@@ -56,6 +64,7 @@ impl Game {
 #[test]
 fn bounded_input_history() {
     use PlayerType::{Local, Remote};
+    let schema = input::schema();
     let bus = Rc::<RefCell<Link>>::default();
     let port = Port(0, bus.clone());
     for (roster, window) in [
@@ -65,19 +74,20 @@ fn bounded_input_history() {
         (&[Local], 0),
         (&[Local], 19),
     ] {
-        assert!(InputSession::<i64>::new(roster, window, port.clone()).is_err());
+        assert!(InputSession::<i64>::new(roster, window, schema.clone(), port.clone()).is_err());
     }
-    let mut solo = InputSession::new(&[Local], 18, port).unwrap();
+    let mut solo = InputSession::new(&[Local], 18, schema.clone(), port).unwrap();
     let mut game = Game::default();
     let quiet = Sample::default();
-    assert!(solo.step(0, &[]).is_err());
-    assert!(solo.step(1, &[quiet]).is_err());
+    assert!(solo.step(0, &schema, &[]).is_err());
+    assert!(solo.step(1, &schema, &[quiet]).is_err());
     for tick in 0..260 {
         assert_eq!(
             game.step(
                 &mut solo,
+                &schema,
                 &[Sample {
-                    axis: (tick % 7) as i8,
+                    vectors: [[(tick % 7) as i16, 0], [0; 2]],
                     ..quiet
                 }]
             ),
@@ -85,7 +95,7 @@ fn bounded_input_history() {
         );
     }
     assert_eq!(game.score, (0..260).map(|t| t % 7).sum::<i64>());
-    assert!(solo.step(0, &[quiet]).is_err());
+    assert!(solo.step(0, &schema, &[quiet]).is_err());
 
     for slots in [2, 16] {
         let bus = Rc::<RefCell<Link>>::default();
@@ -99,19 +109,23 @@ fn bounded_input_history() {
                     }
                 })
                 .collect::<Vec<_>>();
-            InputSession::new(&roster, 3, Port(id, bus.clone())).unwrap()
+            InputSession::new(&roster, 3, schema.clone(), Port(id, bus.clone())).unwrap()
         };
         let (mut a, mut b) = (make(0), make(1));
         // A refused pre-handshake call must not latch a sample for tick zero.
         let early = vec![
             Sample {
-                pressed: 1,
+                buttons: DigitalSample {
+                    held: 1,
+                    pressed: 1,
+                    released: 0
+                },
                 ..quiet
             };
             slots / 2
         ];
         assert!(matches!(
-            a.step(0, &early),
+            a.step(0, &schema, &early),
             Err(ggrs::GgrsError::NotSynchronized)
         ));
         let (mut x, mut y) = (Game::default(), Game::default());
@@ -127,54 +141,74 @@ fn bounded_input_history() {
         let mut bl = al.clone();
         // Distinct values for every local seat detect a shuffled handle-to-sample mapping.
         for (i, (a, b)) in al.iter_mut().zip(&mut bl).enumerate() {
-            a.axis = (2 * i) as i8;
-            b.axis = (2 * i + 1) as i8;
+            a.vectors[0][0] = (2 * i) as i16;
+            b.vectors[0][0] = (2 * i + 1) as i16;
         }
         let base = (0..slots as i64).map(|j| j * (j + 1)).sum::<i64>();
         // Cross the underlying ring boundary *while* waiting for tick 128.
         for tick in 0..128 {
             if tick == 127 {
                 bl[0] = Sample {
-                    held: 1,
-                    axis: 1,
-                    pressed: 1,
-                    motion: [2, -1],
-                    ..quiet
+                    buttons: DigitalSample {
+                        held: 1,
+                        pressed: 1,
+                        released: 0,
+                    },
+                    scalars: [510, 0],
+                    vectors: [[1, 0], [0; 2]],
+                    deltas: [[2, -1], [2, 4]],
                 };
             }
-            y.step(&mut b, &bl);
-            x.step(&mut a, &al);
+            y.step(&mut b, &schema, &bl);
+            x.step(&mut a, &schema, &al);
         }
         assert_eq!(x.score, 128 * base + 2 * 11);
         x.restores.clear();
         bus.borrow_mut().hold_a = true;
         bl[0] = Sample {
-            axis: 1,
-            released: 1,
-            motion: [3, 0],
+            buttons: DigitalSample {
+                released: 1,
+                ..Default::default()
+            },
+            vectors: [[1, 0], [0; 2]],
+            deltas: [[3, 0], [0; 2]],
             ..quiet
         };
-        y.step(&mut b, &bl);
-        bl[0] = Sample { axis: 1, ..quiet };
-        y.step(&mut b, &bl);
+        y.step(&mut b, &schema, &bl);
+        bl[0] = Sample {
+            vectors: [[1, 0], [0; 2]],
+            ..quiet
+        };
+        y.step(&mut b, &schema, &bl);
+        let mut current = al.clone();
         for _ in 0..8 {
-            assert_eq!(x.step(&mut a, &al), 127);
+            if x.tick == 130 {
+                current[0].deltas[1] = [12, -34];
+            }
+            assert_eq!(x.step(&mut a, &schema, &current), 127);
         }
         assert_eq!(x.tick, 130);
         assert!(x.restores.is_empty());
         let predicted = Sample {
-            held: 1,
-            axis: 1,
+            buttons: DigitalSample {
+                held: 1,
+                ..Default::default()
+            },
+            scalars: [510, 0],
+            vectors: [[1, 0], [0; 2]],
             ..quiet
         };
         for tick in [128, 129] {
-            assert!(x.seen.contains(&(tick, predicted, InputStatus::Predicted)));
+            assert!(
+                x.seen
+                    .contains(&(tick, 1, predicted, InputStatus::Predicted))
+            );
         }
         let mut conflict = al.clone();
-        conflict[0].pressed = 1;
-        assert!(a.step(130, &conflict).is_err());
-        assert!(a.step(129, &al).is_err());
-        assert!(a.step(131, &al).is_err());
+        conflict[0].deltas[1] = [1, -1];
+        assert!(a.step(130, &schema, &conflict).is_err());
+        assert!(a.step(129, &schema, &al).is_err());
+        assert!(a.step(131, &schema, &al).is_err());
         {
             let mut l = bus.borrow_mut();
             let q = &mut l.inbox[0];
@@ -186,19 +220,76 @@ fn bounded_input_history() {
         let (mut ca, mut cb) = (-1, -1);
         for _ in 0..16 {
             if x.tick < 134 {
-                ca = x.step(&mut a, &al);
+                let samples = if x.tick == 130 { &current } else { &al };
+                ca = x.step(&mut a, &schema, samples);
             } else {
                 a.poll().unwrap();
             }
             if y.tick < 134 {
-                cb = y.step(&mut b, &bl);
+                cb = y.step(&mut b, &schema, &bl);
             } else {
                 b.poll().unwrap();
             }
         }
         assert_eq!(x.restores, [128]);
+        assert!(
+            x.seen
+                .contains(&(130, 0, current[0], InputStatus::Confirmed))
+        );
+        assert!(
+            y.seen
+                .contains(&(130, 0, current[0], InputStatus::Confirmed))
+        );
         assert_eq!(x.score, y.score);
         assert_eq!((x.tick, x.score), (134, 134 * base + 2 * (11 + 320)));
         assert!(ca >= 132 && cb >= 132);
     }
+}
+
+#[test]
+fn local_and_replay_admit_the_same_schema_and_vectors() {
+    use ax_bench::input::{Action, ActionError, ActionKind, ActionSchema};
+    use ggrs::GgrsError;
+
+    let schema = ActionSchema::new(&[Action {
+        name: "move",
+        kind: ActionKind::Vector,
+    }])
+    .unwrap();
+    let other = ActionSchema::new(&[Action {
+        name: "look",
+        kind: ActionKind::Vector,
+    }])
+    .unwrap();
+    let mut session = InputSession::<i64>::new(
+        &[PlayerType::Local; 2],
+        3,
+        schema.clone(),
+        Port(0, Rc::default()),
+    )
+    .unwrap();
+    let neutral = Sample::default();
+    let mut invalid = neutral;
+    invalid.vectors[0] = [32767, 32767];
+    let local = session.step(0, &schema, &[neutral, invalid]).err().unwrap();
+    let replay = schema.decode_tick(&schema, 2, &[neutral.to_le_bytes(), invalid.to_le_bytes()]);
+    assert_eq!(replay, Err(ActionError::VectorRange));
+    assert!(
+        matches!(local, GgrsError::InvalidRequest { info } if info == ActionError::VectorRange.to_string())
+    );
+    let local = session.step(0, &other, &[neutral; 2]).err().unwrap();
+    assert!(
+        matches!(local, GgrsError::InvalidRequest { info } if info == ActionError::SchemaMismatch.to_string())
+    );
+    assert_eq!(
+        schema.decode_tick(&other, 2, &[neutral.to_le_bytes(); 2]),
+        Err(ActionError::SchemaMismatch)
+    );
+    assert_eq!(session.tick(), 0);
+    let samples = schema
+        .decode_tick(&schema, 2, &[neutral.to_le_bytes(); 2])
+        .unwrap();
+    let (requests, confirmed) = session.step(0, &schema, &samples).unwrap();
+    assert_eq!(confirmed, 0);
+    assert!(requests.into_iter().any(|req| matches!(req, GgrsRequest::AdvanceFrame { inputs } if inputs == [(neutral, InputStatus::Confirmed); 2])));
 }

@@ -7,6 +7,7 @@ mod correction;
 mod link;
 mod matrix;
 use arena::{Arena, allocator};
+use ax_bench::input::{Action, ActionKind, ActionSchema};
 use mlua::{chunk::Compiler, ffi};
 use std::{
     ffi::CStr,
@@ -15,6 +16,14 @@ use std::{
     rc::{Rc, Weak},
     time::Instant,
 };
+
+fn input_schema() -> ActionSchema {
+    ActionSchema::new(&[Action {
+        name: "move",
+        kind: ActionKind::Vector,
+    }])
+    .unwrap()
+}
 
 const CAPACITY: usize = 2 << 20;
 
@@ -90,6 +99,17 @@ impl Game {
         }
         if status == ffi::LUA_ERRMEM {
             return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory).into());
+        }
+        // Only read strings: coercing other error objects can allocate outside pcall.
+        unsafe {
+            if ffi::lua_type(self.l, -1) == ffi::LUA_TSTRING {
+                let mut len = 0;
+                let p = ffi::lua_tolstring(self.l, -1, &mut len);
+                let bytes = std::slice::from_raw_parts(p.cast(), len.min(1024));
+                return Err(
+                    format!("checkpoint fixture: {}", String::from_utf8_lossy(bytes)).into(),
+                );
+            }
         }
         Err(format!("checkpoint fixture: Luau error {status}").into())
     }
