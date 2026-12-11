@@ -1,4 +1,7 @@
 use super::*;
+use ax_bench::input::{Action, ActionKind, ActionSample, ActionSchema};
+#[cfg(test)]
+use ax_bench::input::{ActionSampler, Button, DigitalEvent, Source, TimedDigitalEvent};
 use ax_bench::scheduler::FixedClock;
 use std::time::{Duration, Instant};
 
@@ -68,12 +71,16 @@ impl DuelView {
         })
     }
 
-    fn frame(&self, [_, x1, x2, ..]: Observation, slot: usize) -> Result<()> {
+    fn frame(&self, [pickup, x1, x2, score1, score2]: Observation, slot: usize) -> Result<()> {
         self.vm.run(|lua| {
             let x = lua.create_sequence_from([x1, x2])?;
             x.set_readonly(true);
+            let score = lua.create_sequence_from([score1, score2])?;
+            score.set_readonly(true);
             let view = lua.create_table()?;
+            view.raw_set("pickup", pickup)?;
             view.raw_set("x", x)?;
+            view.raw_set("score", score)?;
             view.raw_set("slot", slot)?;
             view.set_readonly(true);
             self.fixture.raw_set("view", view)?;
@@ -177,11 +184,40 @@ fn record_tick(
     Ok(())
 }
 
-fn replay_inputs(wait: bool) -> Result<[[i8; 2]; 4]> {
-    use ax_bench::input::{
-        Button, ButtonAction, DigitalEvent, DigitalSampler, TickSample, TimedDigitalEvent,
-    };
-    let mut recorded = [[[0; 44]; 2]; 4];
+type RecordedTick = [[u8; ActionSample::BYTE_LEN]; 2];
+
+fn duel_schema() -> ActionSchema {
+    ActionSchema::new(&[Action {
+        name: "move",
+        kind: ActionKind::Button,
+    }])
+    .unwrap()
+}
+
+const fn button_record(held: u8, pressed: u8, released: u8) -> [u8; ActionSample::BYTE_LEN] {
+    let mut bytes = [0; ActionSample::BYTE_LEN];
+    bytes[0] = held;
+    bytes[8] = pressed;
+    bytes[16] = released;
+    bytes
+}
+
+const PRESS: [u8; ActionSample::BYTE_LEN] = button_record(1, 1, 0);
+const HOLD: [u8; ActionSample::BYTE_LEN] = button_record(1, 0, 0);
+const RELEASE: [u8; ActionSample::BYTE_LEN] = button_record(0, 0, 1);
+const IDLE: [u8; ActionSample::BYTE_LEN] = button_record(0, 0, 0);
+const BOTH_RECORDING: [RecordedTick; 4] = [[PRESS; 2], [HOLD; 2], [RELEASE; 2], [PRESS; 2]];
+const WAIT_RECORDING: [RecordedTick; 4] =
+    [[PRESS; 2], [RELEASE, HOLD], [IDLE, RELEASE], [PRESS; 2]];
+const RECORDING_SCHEMA: [Action<'static>; 1] = [Action {
+    name: "move",
+    kind: ActionKind::Button,
+}];
+
+#[cfg(test)]
+fn record_inputs(wait: bool) -> Result<(ActionSchema, [RecordedTick; 4])> {
+    let schema = duel_schema();
+    let mut recorded = [[[0; ActionSample::BYTE_LEN]; 2]; 4];
     // Synthetic physical-key logs; device IDs never enter the recording.
     for slot in 0..2 {
         let key = Button {
@@ -198,24 +234,58 @@ fn replay_inputs(wait: bool) -> Result<[[i8; 2]; 4]> {
                 ns,
                 event: DigitalEvent::Button(key, down),
             });
-        let actions = [ButtonAction {
-            name: "move",
-            defaults: &[key],
-        }];
-        let mut sampler = DigitalSampler::from_button_actions(120, &actions)
-            .map_err(|e| Error::runtime(format!("duel bindings: {e:?}")))?;
+        let mut sampler =
+            ActionSampler::new(120, schema.clone(), None, &[("move", Source::Button(key))])
+                .map_err(|e| Error::runtime(format!("duel bindings: {e:?}")))?;
         let mut pending = events.as_slice();
         for tick in &mut recorded {
             tick[slot] = sampler
-                .sample_tick(&mut pending)
+                .sample(&mut pending)
                 .map_err(|e| Error::runtime(format!("duel input log: {e:?}")))?
                 .to_le_bytes();
         }
     }
-    Ok(recorded.map(|[a, b]| {
-        let held = |sample| i8::from(TickSample::from_le_bytes(sample).buttons.held & 1 != 0);
-        [held(a), -held(b)]
-    }))
+    Ok((schema, recorded))
+}
+
+fn replay_inputs(wait: bool) -> Result<[[i8; 2]; 4]> {
+    let recorded_schema = ActionSchema::new(&RECORDING_SCHEMA).unwrap();
+    let recorded = if wait {
+        &WAIT_RECORDING
+    } else {
+        &BOTH_RECORDING
+    };
+    decode_inputs(&recorded_schema, recorded)
+}
+
+fn decode_inputs(
+    recorded_schema: &ActionSchema,
+    recorded: &[RecordedTick; 4],
+) -> Result<[[i8; 2]; 4]> {
+    let expected_schema = duel_schema();
+    let mut moves = [[0; 2]; 4];
+    for (tick, bytes) in moves.iter_mut().zip(recorded) {
+        let samples = expected_schema
+            .decode_tick(recorded_schema, 2, bytes)
+            .map_err(|e| Error::runtime(format!("duel replay: {e}")))?;
+        let held = |slot: usize| i8::from(samples[slot].buttons.held & 1 != 0);
+        *tick = [held(0), -held(1)];
+    }
+    Ok(moves)
+}
+
+#[test]
+fn duel_replay_refuses_undeclared_actions() -> Result<()> {
+    let schema = ActionSchema::new(&RECORDING_SCHEMA).unwrap();
+    let mut recorded = BOTH_RECORDING;
+    recorded[2][1][0] |= 2;
+    let error = decode_inputs(&schema, &recorded).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("nonzero input for an undeclared action")
+    );
+    Ok(())
 }
 
 pub fn trace(mode: &str, recording: &str, seed: u16) -> Result<()> {
@@ -433,13 +503,14 @@ fn isolated_duel_draw_records_local_views_without_changing_ticks() -> Result<()>
             "local sample = fixture.view",
             "local sample = fixture.view
                 local x = sample.x
-                if fixture.try_write then x[1] = 99 end
+                if fixture.try_write == 1 then x[1] = 99 end
+                if fixture.try_write == 2 then sample.score[1] = 99 end
                 fixture.previous_slot = if retained then retained.slot else nil
                 retained = sample
                 alias[1] += 1
                 fixture.draw_count = alias[1]
                 fixture.presentation = {
-                    camera = x[sample.slot], hud = sample.slot,
+                    camera = x[sample.slot], hud = sample.score[sample.slot], pickup = sample.pickup,
                     clip = sample.slot * 10, projection = 60 + sample.slot,
                 }",
         ),
@@ -460,10 +531,12 @@ fn isolated_duel_draw_records_local_views_without_changing_ticks() -> Result<()>
         let mut previous_slot = None;
         let mut draws = Vec::new();
         let mut draw = |sample: Observation, slot: usize| -> Result<()> {
-            fixture.raw_set("try_write", true)?;
-            let error = view.frame(sample, slot).unwrap_err();
-            assert!(error.to_string().contains("readonly"), "{error}");
-            fixture.raw_set("try_write", false)?;
+            for field in [1, 2] {
+                fixture.raw_set("try_write", field)?;
+                let error = view.frame(sample, slot).unwrap_err();
+                assert!(error.to_string().contains("readonly"), "{error}");
+            }
+            fixture.raw_set("try_write", Value::Nil)?;
             fixture.raw_set("marker", Value::Nil)?;
             view.frame(sample, slot)?;
             assert_eq!(fixture.raw_get::<i32>("marker")?, sample[slot]);
@@ -471,7 +544,8 @@ fn isolated_duel_draw_records_local_views_without_changing_ticks() -> Result<()>
             assert_eq!(fixture.raw_get::<usize>("draw_count")?, draws.len());
             let record: Table = fixture.raw_get("presentation")?;
             assert_eq!(record.raw_get::<i32>("camera")?, sample[slot]);
-            assert_eq!(record.raw_get::<usize>("hud")?, slot);
+            assert_eq!(record.raw_get::<i32>("hud")?, sample[slot + 2]);
+            assert_eq!(record.raw_get::<i32>("pickup")?, sample[0]);
             assert_eq!(record.raw_get::<usize>("clip")?, slot * 10);
             assert_eq!(record.raw_get::<usize>("projection")?, 60 + slot);
             assert_eq!(
@@ -628,6 +702,9 @@ fn pickup_duel() -> Result<()> {
         (false, BOTH_ARRIVE, [0, 0], [1, 0]),
         (true, FIRST_WAITS, [-1, 0], [0, 1]),
     ] {
+        let (schema, captured) = record_inputs(wait)?;
+        assert_eq!(schema, ActionSchema::new(&RECORDING_SCHEMA).unwrap());
+        assert_eq!(captured, if wait { WAIT_RECORDING } else { BOTH_RECORDING });
         let inputs = replay_inputs(wait)?;
         assert_eq!(inputs, golden);
         let trace = replay(CART, SEED, &inputs)?;

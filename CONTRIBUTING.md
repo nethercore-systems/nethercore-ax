@@ -55,7 +55,7 @@ Each trace begins with the seed and packed inputs, followed by four post-update 
 
 The paced modes report tick count, scheduler dispatches, actual draw frames, catch-up dispatches and maximum elapsed update burst to stderr. Keep stderr separate so the comparator receives only the trace. For the fake-clock pause and slow-redraw metrics, run `cargo test --locked --release --bin trusted-tick duel::paced_duel_matches_straight_replay -- --exact --nocapture`. CI records those metrics and the uncapped CLI metrics in the check summary.
 
-This trusted fixture runs `draw()` in a separate VM with the agreed context and a read-only sample of player positions. It records seat-specific presentation output and compares the five gameplay fields after each update, including after restoring and replaying a late input. Its timing covers the bundled duel on the measured host.
+This trusted fixture runs `draw()` in a separate VM with the agreed context and a read-only sample of the pickup, both positions and both scores. It records seat-specific presentation output and compares the five gameplay fields after each update, including after restoring and replaying a late input. Its timing covers the bundled duel on the measured host.
 
 ## Restore a live Luau tick boundary
 

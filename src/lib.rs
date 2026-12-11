@@ -1,6 +1,7 @@
 //! First-playable host input policy. This fixture layout is not the cartridge ABI or wire format.
 pub mod cartridge;
 pub mod collision;
+pub mod game;
 pub mod host;
 pub mod input;
 pub mod save_slot;
@@ -9,17 +10,9 @@ use ggrs::{
     Config, Frame, GgrsError, GgrsEvent, GgrsRequest, InputPredictor, NonBlockingSocket,
     P2PSession, PlayerType, SessionBuilder, SessionState,
 };
-use serde::{Deserialize, Serialize};
+pub use input::ActionSample as Sample;
+use input::{ActionSchema, MAX_SLOTS};
 use std::marker::PhantomData;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Sample {
-    pub held: u8,
-    pub axis: i8,
-    pub pressed: u8,
-    pub released: u8,
-    pub motion: [i16; 2],
-}
 
 pub struct Ax<S>(PhantomData<S>);
 impl<S: 'static> Config for Ax<S> {
@@ -31,8 +24,12 @@ impl<S: 'static> Config for Ax<S> {
 impl<S> InputPredictor<Sample> for Ax<S> {
     fn predict(last: Sample) -> Sample {
         Sample {
-            held: last.held,
-            axis: last.axis,
+            buttons: input::DigitalSample {
+                held: last.buttons.held,
+                ..Default::default()
+            },
+            scalars: last.scalars,
+            vectors: last.vectors,
             ..Sample::default()
         }
     }
@@ -44,6 +41,7 @@ pub type Step<S> = (Vec<GgrsRequest<Ax<S>>>, Frame);
 pub struct InputSession<S: 'static> {
     session: P2PSession<Ax<S>>,
     local: Vec<usize>,
+    schema: ActionSchema,
     // Only the current local samples: retries may not overwrite them while waiting.
     pending: Vec<Sample>,
     lost: bool,
@@ -57,9 +55,10 @@ impl<S: 'static> InputSession<S> {
     pub fn new(
         roster: &[PlayerType<u8>],
         window: usize,
+        schema: ActionSchema,
         transport: impl NonBlockingSocket<u8> + 'static,
     ) -> Result<Self, GgrsError> {
-        if !(1..=16).contains(&roster.len())
+        if !(1..=MAX_SLOTS).contains(&roster.len())
             || !roster.contains(&PlayerType::Local)
             || roster.iter().any(|p| matches!(p, PlayerType::Spectator(_)))
         {
@@ -85,6 +84,7 @@ impl<S: 'static> InputSession<S> {
             pending: Vec::with_capacity(local.len()),
             local,
             session,
+            schema,
             lost: false,
         })
     }
@@ -109,15 +109,21 @@ impl<S: 'static> InputSession<S> {
     }
     /// Supply the current tick's local samples in ascending local-slot order. On a stall, retry
     /// unchanged. Apply *all* returned requests in order before using the confirmed frontier.
-    pub fn step(&mut self, tick: Frame, samples: &[Sample]) -> Result<Step<S>, GgrsError> {
+    pub fn step(
+        &mut self,
+        tick: Frame,
+        schema: &ActionSchema,
+        samples: &[Sample],
+    ) -> Result<Step<S>, GgrsError> {
         if self.lost {
             return Err(invalid("input session disconnected"));
         }
-        if tick != self.tick() || samples.len() != self.local.len() {
-            return Err(invalid(
-                "expected the current tick and one sample per local slot",
-            ));
+        if tick != self.tick() {
+            return Err(invalid("expected the current tick"));
         }
+        self.schema
+            .validate_tick(schema, self.local.len(), samples)
+            .map_err(|e| invalid(&e.to_string()))?;
         if self.session.current_state() == SessionState::Synchronizing
             && self.poll()? != SessionState::Running
         {
