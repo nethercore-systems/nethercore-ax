@@ -1,4 +1,6 @@
 //! Socket-free, deterministic delivery slots around the real GGRS input session.
+#[path = "support/input.rs"]
+mod input;
 use ax_bench::{InputSession, Sample};
 use ggrs::{Frame, GgrsRequest, InputStatus, Message, NonBlockingSocket, PlayerType, SessionState};
 use std::{
@@ -117,6 +119,7 @@ fn run(seed: u32, n: usize, mode: Mode, wrong: bool) -> Receipt {
         mode: Mode::Clean,
         queues: vec![vec![]; n],
     }));
+    let schema = input::schema();
     let mut peers = (0..n)
         .map(|id| {
             let roster = (0..n)
@@ -129,7 +132,13 @@ fn run(seed: u32, n: usize, mode: Mode, wrong: bool) -> Receipt {
                 })
                 .collect::<Vec<_>>();
             Peer {
-                session: InputSession::new(&roster, WINDOW, Port(id as u8, wire.clone())).unwrap(),
+                session: InputSession::new(
+                    &roster,
+                    WINDOW,
+                    schema.clone(),
+                    Port(id as u8, wire.clone()),
+                )
+                .unwrap(),
                 frame: 0,
                 confirmed: -1,
                 state: [0; 16],
@@ -188,8 +197,9 @@ fn run(seed: u32, n: usize, mode: Mode, wrong: bool) -> Receipt {
                 .session
                 .step(
                     tick,
+                    &schema,
                     &[Sample {
-                        axis: value,
+                        vectors: [[value.into(), 0], [0; 2]],
                         ..Default::default()
                     }],
                 )
@@ -210,7 +220,7 @@ fn run(seed: u32, n: usize, mode: Mode, wrong: bool) -> Receipt {
                     GgrsRequest::AdvanceFrame { inputs } => {
                         for (j, (v, status)) in inputs.iter().enumerate() {
                             assert_ne!(*status, InputStatus::Disconnected);
-                            p.state[j] += i32::from(v.axis);
+                            p.state[j] += i32::from(v.vectors[0][0]);
                         }
                         p.history.push(p.state);
                         p.frame += 1;
