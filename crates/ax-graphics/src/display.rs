@@ -28,7 +28,7 @@ impl Display {
             .get_capabilities(&adapter)
             .formats
             .into_iter()
-            .find(w::TextureFormat::is_srgb)
+            .find(w::TextureFormat::has_srgb_suffix)
             .ok_or("sRGB presentation unavailable")?;
         let (device, queue) = adapter
             .request_device(&w::DeviceDescriptor::default())

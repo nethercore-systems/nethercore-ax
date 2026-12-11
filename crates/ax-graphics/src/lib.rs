@@ -26,6 +26,7 @@ pub fn texture(
         format,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 fn buffer(device: &w::Device, label: &str, contents: &[u8], usage: w::BufferUsages) -> w::Buffer {
@@ -92,7 +93,7 @@ fn pipeline(
     shader: &w::ShaderModule,
     fragment: &str,
     format: w::TextureFormat,
-    buffers: &[w::VertexBufferLayout],
+    buffers: &[Option<w::VertexBufferLayout>],
     depth_stencil: Option<w::DepthStencilState>,
 ) -> w::RenderPipeline {
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
@@ -172,7 +173,8 @@ impl MeshRenderer {
                     step_mode: w::VertexStepMode::Instance,
                     attributes: &w::vertex_attr_array![2=>Float32x4,3=>Float32x4],
                 },
-            ],
+            ]
+            .map(Some),
             Some(w::DepthStencilState {
                 format: DEPTH,
                 depth_write_enabled: Some(true),
