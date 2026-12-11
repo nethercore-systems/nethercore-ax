@@ -146,6 +146,79 @@ fn corrected_game_restores_vm_and_candidate_through_next_forward_tick() -> Resul
     Ok(())
 }
 
+#[test]
+fn ordered_actions_reach_update_and_corrected_replay() {
+    let entry = r#"
+        local travel, wheel
+        return {init=function() end, draw=function() end, update=function()
+            local a,b=ax.input(1),ax.input(2)
+            if travel == nil then
+                assert(a.held==3 and a.pressed==2 and a.released==4 and a.axis==-13 and a.motion[2]==19)
+                assert(b.scalars and b.deltas, 'missing travel or wheel')
+                travel, wheel = b.scalars[1], b.deltas[2][2]
+                local m = a.buttons
+                assert(m.held[1]==2147483907 and m.held[2]==2147483649)
+                assert(m.pressed[1]==2147483906 and m.pressed[2]==2147483648)
+                assert(m.released[1]==2147483652 and m.released[2]==3221225472)
+                assert(a.scalars[1]==31 and a.scalars[2]==65534)
+                assert(a.vectors[1][1]==-13 and a.vectors[1][2]==14)
+                assert(a.vectors[2][1]==15 and a.vectors[2][2]==-16)
+                assert(a.deltas[1][1]==-18 and a.deltas[1][2]==19)
+                assert(a.deltas[2][1]==32767 and a.deltas[2][2]==-21)
+            else
+                ax.finish_match({scores={travel+b.scalars[1], wheel+b.deltas[2][2]}})
+            end
+        end}
+    "#;
+    let local = Sample {
+        buttons: DigitalSample {
+            held: 0x80000001_80000103,
+            pressed: 0x80000000_80000102,
+            released: 0xc0000000_80000004,
+        },
+        scalars: [31, 65534],
+        vectors: [[-13, 14], [15, -16]],
+        deltas: [[-18, 19], [32767, -21]],
+    };
+    let remote = |travel, wheel| Sample {
+        scalars: [travel, 0],
+        deltas: [[0; 2], [0, wheel]],
+        ..Default::default()
+    };
+    let tick = |a, b, status| GgrsRequest::AdvanceFrame {
+        inputs: vec![(a, InputStatus::Confirmed), (b, status)],
+    };
+    let play = |late, sample| -> Result<_, String> {
+        let mut game = Game::start(&MANIFEST, context(7), entry, Delivery::Live)?;
+        let mut emitted = vec![];
+        let actual = tick(local, sample, InputStatus::Confirmed);
+        if late {
+            let cell = GameStateCell::default();
+            let save = GgrsRequest::SaveGameState {
+                cell: cell.clone(),
+                frame: 0,
+            };
+            let prediction = tick(local, Sample::default(), InputStatus::Predicted);
+            run(&mut game, (vec![save, prediction], -1), &mut emitted)?;
+            let load = GgrsRequest::LoadGameState { cell, frame: 0 };
+            assert_eq!(run(&mut game, (vec![load, actual], 0), &mut emitted)?, 0);
+        } else {
+            run(&mut game, (vec![actual], 0), &mut emitted)?;
+        }
+        assert!(emitted.is_empty());
+        let next = tick(Sample::default(), remote(7, 11), InputStatus::Confirmed);
+        assert_eq!(run(&mut game, (vec![next], 1), &mut emitted)?, 1);
+        assert_eq!(emitted, [(1, OutcomeKind::Scores)]);
+        let scores = &game.confirmed_result().unwrap().outcome.values;
+        Ok([scores[&1], scores[&2]])
+    };
+    // Each correction differs from neutral in just one field of slot two.
+    let results =
+        [false, true].map(|late| [play(late, remote(65535, 0)), play(late, remote(0, -32768))]);
+    let expected = [Ok([65542, 11]), Ok([7, -32757])];
+    assert_eq!(results, [expected.clone(), expected]);
+}
+
 fn callbacks(update: &str) -> String {
     format!("return {{ init=function() end, draw=function() end, update=function() {update} end }}")
 }
@@ -174,6 +247,8 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
     for body in [
         "ax.session().params.length=5",
         "ax.session().slots[1]=2",
+        "ax.input(1).buttons.held[2]=1",
+        "ax.input(2).deltas[2][1]=1",
         "ax.finish_match({winners={3}})",
         "ax.finish_match({draw=true}); error('failed tick')",
         "while true do end",
