@@ -1,5 +1,7 @@
 //! Admission checks for the complete packaged cartridge.
 
+pub mod budget;
+
 /// ADR 0004's shared limit for the reader and exporter, including overhead.
 pub const MAX_PACKAGED_BYTES: usize = 16 * 1024 * 1024;
 
