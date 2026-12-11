@@ -7,6 +7,7 @@ mod correction;
 mod link;
 mod matrix;
 use arena::{Arena, allocator};
+use ax_bench::input::{Action, ActionKind, ActionSchema};
 use mlua::{chunk::Compiler, ffi};
 use std::{
     ffi::CStr,
@@ -15,6 +16,14 @@ use std::{
     rc::{Rc, Weak},
     time::Instant,
 };
+
+fn input_schema() -> ActionSchema {
+    ActionSchema::new(&[Action {
+        name: "move",
+        kind: ActionKind::Vector,
+    }])
+    .unwrap()
+}
 
 const CAPACITY: usize = 2 << 20;
 

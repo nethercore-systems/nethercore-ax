@@ -5,6 +5,7 @@ use ggrs::{GgrsRequest, InputStatus, PlayerType, SessionState};
 use std::{cell::RefCell, time::Duration};
 
 const WINDOW: usize = 18;
+const SCENARIO: &str = "correction-reuse-v2";
 fn game(mib: usize, slots: usize) -> Result<Game> {
     let size = mib << 20;
     let source = include_str!("bursts.luau")
@@ -25,7 +26,7 @@ fn axis(f: i32, slot: usize) -> i8 {
 }
 fn sample(f: i32, slot: usize) -> Sample {
     Sample {
-        axis: axis(f, slot),
+        vectors: [[axis(f, slot).into(), 0], [0; 2]],
         ..Default::default()
     }
 }
@@ -72,6 +73,7 @@ fn simulate(vm: &mut Game, input: i32, slots: usize) -> Result<State> {
     Ok(state)
 }
 struct Receiver {
+    schema: ActionSchema,
     vm: Game,
     session: InputSession<Snapshot>,
     slots: usize,
@@ -95,7 +97,7 @@ impl Receiver {
             .collect::<Vec<_>>();
         let mut w = Work::default();
         let start = Instant::now();
-        let (requests, confirmed) = self.session.step(hi, &local)?;
+        let (requests, confirmed) = self.session.step(hi, &self.schema, &local)?;
         for req in requests {
             match req {
                 GgrsRequest::SaveGameState { cell, frame } => {
@@ -117,7 +119,7 @@ impl Receiver {
                 GgrsRequest::AdvanceFrame { inputs } => {
                     assert_eq!(inputs.len(), self.slots);
                     assert!(inputs.iter().all(|(_, s)| *s != InputStatus::Disconnected));
-                    let packed = pack(inputs.iter().map(|(s, _)| s.axis));
+                    let packed = pack(inputs.iter().map(|(s, _)| s.vectors[0][0] as i8));
                     self.trace.push(simulate(&mut self.vm, packed, self.slots)?);
                     w.replayed += usize::from(self.frame < hi);
                     self.frame += 1;
@@ -131,13 +133,13 @@ impl Receiver {
         Ok(w)
     }
 }
-fn send(peer: &mut InputSession<()>, slots: usize) -> Result<()> {
+fn send(peer: &mut InputSession<()>, schema: &ActionSchema, slots: usize) -> Result<()> {
     let f = peer.tick();
     let inputs = (0..slots)
         .step_by(2)
         .map(|i| sample(f, i))
         .collect::<Vec<_>>();
-    for req in peer.step(f, &inputs)?.0 {
+    for req in peer.step(f, schema, &inputs)?.0 {
         if let GgrsRequest::SaveGameState { cell, frame } = req {
             cell.save(frame, Some(()), None);
         }
@@ -146,7 +148,7 @@ fn send(peer: &mut InputSession<()>, slots: usize) -> Result<()> {
 }
 fn cell(hz: usize, mib: usize, slots: usize, ms: usize, samples: usize) -> Result<()> {
     let depth = ms * hz / 1000;
-    let prefix = format!("{hz},{mib},{slots},{ms},{depth}");
+    let prefix = format!("{SCENARIO},{hz},{mib},{slots},{ms},{depth}");
     let vm = match game(mib, slots) {
         Ok(x) => x,
         Err(e)
@@ -172,13 +174,25 @@ fn cell(hz: usize, mib: usize, slots: usize, ms: usize, samples: usize) -> Resul
             })
             .collect::<Vec<_>>()
     };
-    let mut a = InputSession::new(&roster(0), WINDOW, link::Port(0, bus.clone()))?;
-    let mut b = InputSession::new(&roster(1), WINDOW, link::Port(1, bus.clone()))?;
+    let schema = input_schema();
+    let mut a = InputSession::new(
+        &roster(0),
+        WINDOW,
+        schema.clone(),
+        link::Port(0, bus.clone()),
+    )?;
+    let mut b = InputSession::new(
+        &roster(1),
+        WINDOW,
+        schema.clone(),
+        link::Port(1, bus.clone()),
+    )?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while (a.poll()?, b.poll()?) != (SessionState::Running, SessionState::Running) {
         assert!(Instant::now() < deadline);
     }
     let mut x = Receiver {
+        schema: schema.clone(),
         vm,
         session: a,
         slots,
@@ -200,7 +214,7 @@ fn cell(hz: usize, mib: usize, slots: usize, ms: usize, samples: usize) -> Resul
         }
         Ok(())
     };
-    send(&mut b, slots)?;
+    send(&mut b, &schema, slots)?;
     x.step()?;
     verify(&x)?;
     for i in 0..samples + 4 {
@@ -208,14 +222,14 @@ fn cell(hz: usize, mib: usize, slots: usize, ms: usize, samples: usize) -> Resul
         assert_eq!(first, b.tick());
         bus.borrow_mut().hold_a = depth != 0;
         for _ in 0..depth {
-            send(&mut b, slots)?;
+            send(&mut b, &schema, slots)?;
             let predicted = x.step()?;
             assert_eq!(predicted.restores, 0);
             assert!(x.confirmed < first);
         }
         let actual = (x.frame - first) as usize;
         bus.borrow_mut().hold_a = false;
-        send(&mut b, slots)?;
+        send(&mut b, &schema, slots)?;
         let burst = x.step()?;
         verify(&x)?;
         assert_eq!(burst.restores, usize::from(depth != 0));
@@ -244,7 +258,7 @@ fn cell(hz: usize, mib: usize, slots: usize, ms: usize, samples: usize) -> Resul
 }
 pub(super) fn run() -> Result<()> {
     println!(
-        "hz,mib,slots,late_ms,requested_ticks,status,sample,replayed,burst_ns,missed_deadline,peak_image_bytes"
+        "scenario,hz,mib,slots,late_ms,requested_ticks,status,sample,replayed,burst_ns,missed_deadline,peak_image_bytes"
     );
     for hz in [60, 120] {
         for mib in [1, 2, 4, 8, 16] {
