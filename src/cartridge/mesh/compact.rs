@@ -108,9 +108,14 @@ fn qualifies(original: &[u8], decoded: &[u8], motion: f64, texels: f64) -> bool 
         |i: usize| (f64::from(scalar(&original[i..])) - f64::from(scalar(&decoded[i..]))).abs();
     if original.len() == SKINNED {
         let weights = [28, 32, 36, 40].map(delta);
-        // Triangle inequality for sum(w * (p + translation)), including
-        // the source's permitted small departure from a unit sum.
-        let posed = error + weights.iter().sum::<f64>() * (vec(original).length() + motion);
+        // mesh.wgsl: both paths use the same rounded translation palette.
+        // Each term sees p+t, a weight product and at most four adds. For
+        // nonnegative weights summing to <= 1.000001, 8 eps per path covers
+        // those six roundings even with cancellation. The unit floor covers
+        // subnormal loss. Charge both paths even for identical rigid weights.
+        let radius = vec(original).length().max(vec(decoded).length()) + motion;
+        let rounding = 16. * f64::from(f32::EPSILON) * radius.max(1.);
+        let posed = error + weights.iter().sum::<f64>() * radius + rounding;
         posed <= 0.00025 && weights.iter().all(|&d| d <= 0.00004)
     } else {
         [12, 32].into_iter().all(|i| {
@@ -167,6 +172,19 @@ fn candidate(header: &[u8], body: &[u8], mesh: &StaticMesh<'_>, motion: f64) -> 
         let decoded = unpack_vertex(&packed[start..], &ranges).ok()?;
         if !qualifies(row, &decoded, motion, f64::from(texels)) {
             return None;
+        }
+        // A tiny UV error can move a whole panel across a nearest-repeat
+        // boundary. Match mapped() at each corner, not Rust's signed fract().
+        if let Some(images) = mesh.images {
+            for (offset, size) in [24, 28].into_iter().zip(images.size) {
+                let cell = |x: f32| {
+                    let tile = x.floor();
+                    (tile, (((x - tile) * size as f32) as u32).min(size - 1))
+                };
+                if cell(scalar(&row[offset..])) != cell(scalar(&decoded[offset..])) {
+                    return None;
+                }
+            }
         }
     }
     for index in mesh.indices() {
@@ -544,6 +562,87 @@ impl<'a> Record<'a> {
 #[cfg(test)]
 #[path = "../../../tests/support/compact_fixture.rs"]
 mod compact_fixture;
+
+#[cfg(test)]
+fn selected(mesh: &serde_json::Value) -> (bool, Vec<u8>) {
+    let (bytes, _) = super::encode("pickup", super::json(&mesh.to_string()).unwrap()).unwrap();
+    let record = Record::parse(&bytes[..bytes.len() - super::CHECKSUM]).unwrap();
+    let mut dst = vec![0; record.resident];
+    record.decode(&mut dst).unwrap();
+    (record.stride == record.target, dst)
+}
+
+#[test]
+fn compact_mesh_rigid_midpoint() {
+    use serde_json::json;
+    let (_, mut mesh) = compact_fixture::fixture(true);
+    for p in mesh["positions"].as_array_mut().unwrap() {
+        if p[0] == 0.0 {
+            p[0] = json!(0.003905);
+        }
+    }
+    mesh["skin"]["influences"] = json!(vec![[[0, 1]]; 80]);
+    mesh["skin"]["joints"].as_array_mut().unwrap().truncate(1);
+    mesh["skin"]["joints"][0]["channels"][0]["times"] = json!([0, 1]);
+    let (float, low) = selected(&mesh);
+    assert!(!float);
+    let edge = |data: &[u8]| {
+        StaticMesh::layout(data)
+            .unwrap()
+            .positions()
+            .map(|p| p[0])
+            .find(|x| x.abs() < 0.01)
+            .unwrap()
+    };
+    let packed = edge(&low);
+    mesh["skin"]["joints"][0]["channels"][0]["values"][1][0] = json!(131072);
+    let (float, high) = selected(&mesh);
+    let skin = StaticMesh::layout(&high).unwrap().skin.unwrap();
+    for time in [0., 1., 0.5] {
+        let mut palette = [[0.; 16]];
+        skin.sample(Some(time), &mut palette).unwrap();
+        let pose = |x: f32| x + palette[0][12];
+        let expected = pose(0.003905);
+        assert_eq!((pose(packed) - expected).abs() > 0.00025, time == 0.5);
+        assert!(
+            (pose(edge(&high)) - expected).abs() <= 0.00025,
+            "time={time}"
+        );
+    }
+    assert!(float);
+}
+
+#[test]
+fn compact_mesh_mapped_repeat_cells() {
+    use serde_json::json;
+    for axis in [0, 1] {
+        let (_, mut mesh) = compact_fixture::fixture(false);
+        let surface = &mut mesh["surface"];
+        surface["images"]["size"] = if axis == 0 {
+            json!([2, 1])
+        } else {
+            json!([1, 2])
+        };
+        for (i, uv) in surface["uv"].as_array_mut().unwrap().iter_mut().enumerate() {
+            uv[axis] = match i {
+                0 => json!(-1),
+                79 => json!(1.4),
+                _ => json!(0.),
+            };
+        }
+        for step in [0., 1e-8] {
+            for i in 1..79 {
+                mesh["surface"]["uv"][i][axis] = json!(i as f64 * step);
+            }
+            let (float, data) = selected(&mesh);
+            let view = StaticMesh::layout(&data).unwrap();
+            let u = scalar(&view.vertices()[SURFACE + 24 + 4 * axis..]);
+            let texel = ((u - u.floor()) * 2.) as u32;
+            assert_eq!(texel, 0, "axis={axis} step={step} decoded={u}");
+            assert!(float);
+        }
+    }
+}
 
 #[test]
 fn compact_mesh_decode_cost() {

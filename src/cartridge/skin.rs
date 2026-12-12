@@ -46,10 +46,12 @@ struct Channel {
 }
 
 impl Source {
-    // A translation-only palette moves any point by at most the sum of the
-    // largest local offsets (including the bind pose). STEP/linear samples
-    // stay in that hull. Keep float vertices for other rigs, not a new sampler.
+    // Bound the shared binary32 palette, including bind and interior samples.
+    // STEP/linear translations stay in the key hull before rounding. Allow
+    // one full epsilon for the f64 lerp and cast, then one per parent add.
+    // Summing all joints covers every parent chain without a second walk.
     pub(super) fn translation_bound(&self) -> Option<f64> {
+        let up = 1. + f64::from(f32::EPSILON);
         let length = |v: &[f32]| v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
         let mut bound = 0.;
         for j in &self.joints {
@@ -69,7 +71,7 @@ impl Source {
                     offset = offset.max(length(v));
                 }
             }
-            bound += offset;
+            bound = (bound + offset * up) * up;
         }
         Some(bound)
     }
