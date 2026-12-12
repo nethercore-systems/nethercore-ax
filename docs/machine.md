@@ -6,6 +6,8 @@ Read the [AX design philosophy](design-philosophy.md) for the boundary between c
 
 The complete, optimized, packaged and losslessly compressed ROM is limited to **16 MiB (16,777,216 bytes)**, including code, shaders, assets, metadata, game data and container overhead. Source project size is unrestricted. Aim for **1–8 MiB** for ordinary arcade games; that is guidance, not a minimum or maximum. The [export contract](adr/0004-cartridge-budget-and-export.md) defines automatic conversion, size reporting and rejection. This distribution ceiling does not change any runtime pool.
 
+For development, use a short AX header and a separately versioned, length-delimited bitcode manifest. [ADR 0004](adr/0004-cartridge-budget-and-export.md#development-cartridge-framing) gives the proposed script-only bytes and admission order. Check actual file length first. Exactly 16 MiB passes size only: reject malformed input even within budget, bound counts and lengths before decoding records, and reserve resources before allocation or expansion. Framing grants neither code trust nor host services.
+
 [ADR 0015](adr/0015-generated-assets.md) treats checked-in generated assets as ordinary export inputs. Release builds verify freshness without running project scripts.
 
 ## Provisional machine targets
@@ -86,7 +88,7 @@ The [replay check](../CONTRIBUTING.md#replay-the-headless-pickup-duel) compares 
 |---|---|
 | Luau embedding/revision, numeric and iteration rules, coroutine/GC/native binding support | Independent Linux/Windows replays, negative controls, defined error semantics and a pinned compiler/VM pair; capture, execution and diagnosis must all agree. |
 | Full-copy arena vs incremental snapshots, contents and history retention | Working restore including allocator, aliases, upvalues, RNG and host state; measure dirty workloads, capture, restore, replay tails and peak history before optimizing. |
-| Cartridge encoding, trust of compiled code, process isolation and quotas | Malformed and oversized fixture rejection, bounded host work, quiescent teardown, identical pack output and resource ledger. |
+| Release cartridge encoding, authentication of compiler output, process isolation and quotas | Malformed and oversized fixture rejection, bounded host work, quiescent teardown, identical pack output and resource ledger. |
 | Input layout/prediction, excess lateness, relay authentication and disconnect policy | Cross-peer traces and bandwidth under loss/jitter/reordering, measured with 2 and 16 peers; no hidden authoritative relay. |
 | Collision numerics/ties, rendering minimums, presentation event policy, scene schema | Reference game traces and real device tests; no API surface without a cartridge use case. |
 | Machine limits, performance thresholds and supported hardware floor | Reproducible reference-cart matrix on named hardware; owner accepts, revises or defers each target. |
