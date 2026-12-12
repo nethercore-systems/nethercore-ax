@@ -157,7 +157,7 @@ fn prepare() -> PathBuf {
         r#"{"version":1,"actions":[{"name":"move","kind":"button"}]}"#,
     )
     .unwrap();
-    for (name, moves) in [("wait", b"PRIP"), ("move", b"PHRP")] {
+    for (name, moves) in [("wait", b"PRIP"), ("move", b"PHRP"), ("release", b"PRII")] {
         let mut bytes = [0; 176];
         for (row, &action) in bytes.chunks_exact_mut(44).zip(moves) {
             row[0] = u8::from(matches!(action, b'P' | b'H'));
@@ -221,6 +221,55 @@ fn state(rects: &Value) -> [i64; 5] {
     let x = |i: usize| (rects[i][0].as_i64().unwrap() - 80) / 12;
     let score = |i: usize| (rects[i][2].as_i64().unwrap() - 1) / 8;
     [x(0), x(1), x(2), score(3), score(4)]
+}
+
+#[test]
+fn failed_update_during_correction() {
+    let root = prepare();
+    let dir = root.join("fault");
+    fs::create_dir(&dir).unwrap();
+    for file in ["duel.json", "actions.json", "release"] {
+        fs::copy(root.join(file), dir.join(file)).unwrap();
+    }
+    for file in ["ax.toml", "mesh.json"] {
+        fs::copy(Path::new("examples/pickup").join(file), dir.join(file)).unwrap();
+    }
+    // Only tick 1 has two releases. Prediction clears the remote edge, so
+    // late delivery reaches this fault only after a successful restore.
+    let entry = include_str!("../examples/pickup/main.luau").replace(
+        "update = function()",
+        "update = function()\n        assert(ax.input(1).released + ax.input(2).released < 2)",
+    );
+    fs::write(dir.join("main.luau"), entry).unwrap();
+    ax_bench::cartridge::export::build(&dir)
+        .unwrap()
+        .publish(&dir.join("pickup.axrom"))
+        .unwrap();
+    for late in [false, true] {
+        let launch = |id| {
+            let name = format!("late-{late}-{id}");
+            Player::launch(&dir, &name, 0, "duel.json", "release", late)
+        };
+        let (mut a, mut b) = (launch('a'), launch('b'));
+        assert_ne!(a.child.id(), b.child.id());
+        let ports = [a.port(), b.port()];
+        let key = ticket();
+        a.provision(0, 1, ports[1], &key);
+        b.provision(1, 2, ports[0], &key);
+        for r in [a.finish(4), b.finish(4)] {
+            assert_eq!(r["reason"], "guest_error");
+            assert_eq!(r["phase"], "update");
+            assert_eq!(r["forward"], if late { 2 } else { 1 });
+            assert_eq!(r["last_confirmed"], 0);
+            assert_eq!(r["result"], Value::Null);
+            assert_eq!(r["peer"]["publications"], 0);
+            assert_eq!(r["peer"]["confirmed"].as_array().unwrap().len(), 1);
+            assert_eq!(r["failed_tick"], 1);
+            assert_eq!(r["restores"], u8::from(late));
+            assert_eq!(r["max_depth"], u8::from(late));
+            assert_eq!(r["resimulated"], 0);
+        }
+    }
 }
 
 #[test]

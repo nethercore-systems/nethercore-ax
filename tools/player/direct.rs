@@ -256,7 +256,7 @@ pub(super) fn execute<'a>(
             let start = Instant::now();
             let mut boundary = None;
             run.attempts += 1;
-            game.dispatch_checked(
+            let dispatch = game.dispatch_checked(
                 Duration::MAX,
                 1,
                 |f| {
@@ -274,12 +274,20 @@ pub(super) fn execute<'a>(
                     receipt.publications += 1;
                     run.result = Some(result.clone());
                 },
-            )
-            .map_err(|e| Failure::from(e).phase("update").at(tick))?;
+            );
+            // A restore can succeed before a replayed update faults. Its
+            // cursor identifies that update, not completed forward progress.
+            run.work = game.work();
+            dispatch.map_err(|e| {
+                let failed = match e {
+                    Fault::Guest("update", _) => game.frame(),
+                    _ => tick,
+                };
+                Failure::from(e).phase("update").at(failed)
+            })?;
             receipt.max_step_us = receipt.max_step_us.max(start.elapsed().as_micros());
             run.forward = game.frame();
             run.last_confirmed = game.last_confirmed();
-            run.work = game.work();
             if link.borrow().overflow
                 || run.forward != tick + 1
                 || (!predict && run.last_confirmed != Some(tick))
