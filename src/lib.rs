@@ -4,6 +4,7 @@ pub mod collision;
 pub mod game;
 pub mod host;
 pub mod input;
+pub mod peer;
 pub mod save_slot;
 pub mod scheduler;
 use ggrs::{
@@ -13,6 +14,8 @@ use ggrs::{
 pub use input::ActionSample as Sample;
 use input::{ActionSchema, MAX_SLOTS};
 use std::marker::PhantomData;
+
+const MAX_PREDICTION: usize = 18;
 
 pub struct Ax<S>(PhantomData<S>);
 impl<S: 'static> Config for Ax<S> {
@@ -66,7 +69,7 @@ impl<S: 'static> InputSession<S> {
                 "expected 1–16 player slots, including a local seat",
             ));
         }
-        if !(1..=18).contains(&window) {
+        if !(1..=MAX_PREDICTION).contains(&window) {
             return Err(invalid("fixture prediction window must be 1–18 ticks"));
         }
         let mut builder = SessionBuilder::new()
