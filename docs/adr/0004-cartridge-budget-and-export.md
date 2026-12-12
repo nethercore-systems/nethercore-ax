@@ -28,7 +28,7 @@ After size, framing, manifest and optional session checks, reserve `M + S` again
 
 For [pickup](../../examples/pickup), `mesh = "pickup"` before `[modes]` selects the regular root file [mesh.json](../../examples/pickup/mesh.json). The value is a logical ID using the mode ID syntax, never a path or a content hash. Omit the declaration for byte-identical envelope 2, even when the file exists. This is a development reference, not release packing or a machine asset-count limit.
 
-Set the envelope word to **3**. Keep the header, schema 1 or 2 manifest, expanded length and exactly C bytes of zlib source as above. At `20 + M + C` require exactly one `static-v1` record through EOF. No padding, offsets, secondary stream or fallback. Relative byte offsets, little-endian:
+Set the envelope word to **3**. Keep the header, schema 1 or 2 manifest, expanded length and exactly C bytes of zlib source as above. At `20 + M + C` require exactly one mesh record through EOF. No padding, offsets, secondary stream or fallback. For `static-v1`, relative byte offsets, little-endian:
 
 | Offset | Field |
 |---|---|
@@ -42,6 +42,20 @@ Set the envelope word to **3**. Keep the header, schema 1 or 2 manifest, expande
 The [validator](../../src/cartridge/mesh.rs) bounds counts by the exact remaining slice before traversal. Require finite positions and bounds, indices below V and positive signed XY area for every triangle (counterclockwise viewed from +Z). Use the adaptive orientation sign of the stored binary32 coordinates, with no minimum area. Cyclic index rotations preserve the sign. This first subset supports front-facing reliefs, including planar ones, not arbitrary closed surfaces. Use [ADR 0017](0017-spatial-conventions.md) metres and axes. Nothing here defines collision.
 
 Validate in the charged acquisition buffer with fixed temporary space for the view, extrema, triangle, orientation expansions and hash state, released before inflate. Before allocating destinations reserve `M + S + 37 + K + 12V + 4I` resident bytes and separately `12V + 4I` planned graphics bytes. Keep both guards with the installed ROM. No device allocation or upload occurs.
+
+### Development mesh with one clip (#20)
+
+With an explicit `skin` in `mesh.json`, [the pickup example](../../examples/pickup/pose.json) selects `skin-v2` instead of `static-v1`. No changes to static bytes or the static glTF/GLB input profile. This implements the ordinary clip in [ADR 0020](0020-skeletal-playback.md), not general animated import or a release format.
+
+Keep the same header, source-space XYZ bounds, winding and index rules. Set version 2 and stride 44. After XYZ each vertex carries four `u32` joint indices then four binary32 weights. Supply one `influences` list per vertex with one to four distinct `[index, weight]` pairs: zero-based indices, finite positive weights ≤ 1 summing to 1 within 1e-6. Rigid means one weight of 1. Only the exporter pads unused lanes with zeros. No sorting, truncation or renormalization. Four is not a skeleton size limit.
+
+After the indices, before the record SHA-256, store the following little-endian data. All floats are finite binary32. Counts must fit the remaining bytes before traversal. The [reader](../../src/cartridge/skin.rs) validates in place and requires exact consumption.
+
+1. `u8` length and ASCII clip ID (mode ID syntax), positive `u32` joint count J, then J column-major 4×4 affine nonsingular inverse binds.
+2. For each joint in order: `u32` parent (first joint has none, encoded as `0xffffffff`; others reference earlier joints), local translation XYZ in metres, rotation XYZW (unit length within 1e-6), scale XYZ, `u8` channel count, then its channels. At least one channel in the clip; no repeated path per joint.
+3. Each channel: `u8` path (translation 0, rotation 1, scale 2), `u8` interpolation (STEP 1, LINEAR 2, CUBICSPLINE 3), positive `u32` key count, strictly increasing nonnegative seconds, then corresponding vectors of the path's width. Cubic requires at least two keys and incoming tangent, value and outgoing tangent per key. Unsupported paths, including morph weights, are errors.
+
+Charge the whole payload excluding the digest as resident, `44V + 4I` as planned geometry, and [per-draw palettes](../render-measurements.md#pickup-pose-v2-one-clip-20) separately. The geometry hash covers the vertex and index buffers; the ROM hash also covers the animation.
 
 ### Static glTF source (#221)
 
@@ -134,6 +148,7 @@ Copy [the two editable files](../../examples/duel) to start a project. Pass its 
 | `actions` before `[modes]` | Envelopes 2–4, manifest schema 2: schema 1 records followed by one bitcode `u8` count and that many separate `(&str, u8)` records in declared order | `Rom::actions`; count 0–70, unique nonblank names of 1–64 UTF-8 bytes, one byte for each name length and kind. Tags 0/1/2/3 = button/scalar/vector/delta, at most 64/2/2/2. No trailing bytes. | Exact order, names and kinds |
 | `main.luau` | UTF-8 source verbatim, including line endings; envelopes 2–4 apply zlib compression (`miniz_oxide` 0.8.9, level 1) only to this entry | Same reader, `Rom::source`; positive S, subject to aggregate resident reservation | Byte exact |
 | `mesh.json` object: `positions` array of XYZ triples, `triangles` array of index triples, no other fields | Envelopes 3–4, `static-v1` above, raw positions and indices in authored order | `CartridgeSlot::read_rom`, `Rom::mesh`; exact file, resident and planned graphics checks above | JSON numbers read as binary32 positions and unsigned 32-bit indices; no further quantization |
+| Same object plus `skin` | Envelopes 3–4, `skin-v2` above | Same admission, plus `Skin::sample` in presentation | Binary32 TRS, times, tangents, inverse binds and weights; no resampling |
 | `mesh.gltf` plus `mesh.bin` (combined `original` bytes) or `mesh.glb` (whole file) | Same `static-v1` record and budgets, no interchange files or authoring metadata | Same `Rom::mesh` | Baked binary32 positions and exact `u32` indices |
 
 The [CLI](../../tools/ax_export.rs) uses `cartridge::export::build`, `Build::report` and `Build::publish`. Use regular files, not symlinks, in a stable local project. Only the literal root entry and declared root mesh are addressable; unknown fields, tools, alternate paths and bytecode are refused. No directory discovery or generation. Use the [Game syntax subset](../../src/game/source.rs) without module or dynamic-code references. The locked Luau 748 compiler (`mlua` 0.12.3, optimization 0, debug 1, type info and coverage 0) checks the entry without executing it. Errors identify the file and line. No compiler output, paths or report ship. Callback resolution and gameplay are Player work (#212); release optimization and offline modules are separate (#208, #217).

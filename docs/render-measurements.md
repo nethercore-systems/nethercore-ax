@@ -38,6 +38,24 @@ Oracle: two equal side-by-side views, eye (0,0,4) toward −Z, orthographic vert
 
 The CPU `draw` receipt retains the temporary charge for all command vectors until the views are dropped, even though only rectangles are serialized. The Player admits the whole frame before configuring or acquiring a surface. Its output stays charged between redraws; a resize reserves the replacement alongside the old output until configuration, while same-size reconfiguration reuses the charge. The Windows pressure test leaves one byte too little, then retries at capacity using only the two small sizes above.
 
+## pickup-pose-v2: one clip (#20)
+
+In `draw`, use `ax.mesh(x,y,z,rgb,"lift",seconds)` for the [pickup variant](../examples/pickup/pose.luau). Omit both final arguments for the unanimated pose. The game chooses finite binary32 seconds, e.g. from a checkpointed move counter. Only the admitted clip ID works. No pose or host clock enters `update`.
+
+The Player samples each [channel](adr/0004-cartridge-budget-and-export.md#development-mesh-with-one-clip-20) at its own times. Clamp outside the keys, including one-key holds. STEP holds until the next key, LINEAR uses vector lerp or shortest-arc quaternion slerp, CUBICSPLINE uses component Hermite with tangents multiplied by the interval in seconds, without quaternion sign flips. Normalize sampled rotations; reject a zero quaternion or overflowing pose. In right-handed metres (+Y up, +Z facing), compose parent × T × R × S, then multiply each model matrix by its inverse bind. The unlit vertex shader sums weighted transformed positions before the instance offset and camera. Each instance adds 64 bytes per joint to the view's storage buffer; charge CPU palette and upload staging as temporary, GPU palette as planned graphics. Check the device binding size and frame budgets before allocation.
+
+Run on Windows with both backends and a fresh output directory, without opening a window:
+
+```sh
+cargo test --locked --release --bin ax-player presentation::pose -- --include-ignored --nocapture --test-threads=1
+cargo build --locked --release --bin ax-export --bin ax-player
+python -B tools/pose_check.py "$TMPDIR/pickup-pose-v2"
+```
+
+The [check](../tools/pose_check.py) replaces only the pickup mesh and draw callback, exports and removes the source copy. Same camera, sizes, clear and inputs as `pickup-unlit-v1`. Tick 0 shows bind and 0.25 s; tick 1 shows 0.75 and 2.25 s. Nine vertices, three isolated triangles. The second ROM weights the last triangle across joints 1–4 of five by 0.1/0.2/0.3/0.4. Before launching the Player, compute projected vertices, silhouettes and centroids independently using the authored polynomial and angle. Compare every BGRA pixel: opaque alpha, RGB within one code, either adjacent color within 0.03 px of the contour, maximum centroid error 0.65 px. Substituting the first key for 0.75 s must fail by over 100 pixels; substituting rigid for four weights must fail by over 50.
+
+Compare `run`, `draw` and both `check-texture` results. Verify actual `graphics.backend`, not just `WGPU_BACKEND`. Each backend directory contains `report.json` and raw frames; `expected-N.json` and `.bgra` are the reference, not GPU captures. `mesh_pass_ns` brackets each view's indexed pass including clear, not the blit; `gpu_ns` covers the whole render, `mesh_encode_ns` includes CPU sampling and view encoding. Missing or null timestamps are unmeasured. These small offscreen draws do not qualify hardware, window behavior or artistic quality.
+
 ## bitmap-hud-v1: Player display pass (#21)
 
 Run from the checkout with a Vulkan or DX12 adapter and a new output directory. No window is opened.

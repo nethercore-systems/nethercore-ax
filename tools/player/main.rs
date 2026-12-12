@@ -532,7 +532,7 @@ fn draw_receipt_reserves_both_vectors() {
             .iter()
             .map(|v| {
                 v.rects.capacity() * size_of::<[i32; 5]>()
-                    + v.meshes.capacity() * size_of::<([f32; 3], u32)>()
+                    + v.meshes.capacity() * size_of::<([f32; 3], u32, Option<f32>)>()
                     + v.hud.capacity() * size_of::<ax_graphics::canvas::Quad>()
             })
             .sum::<usize>();

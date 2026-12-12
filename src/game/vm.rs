@@ -68,6 +68,7 @@ impl Vm {
         source: &str,
         context: &Context,
         scene: Option<&Scene<'_>>,
+        clip: Option<&str>,
     ) -> Result<Self, Fault> {
         let (wrapper, guest) = super::compile::compile(source)?;
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
@@ -92,7 +93,9 @@ impl Vm {
         let mut missing = None;
         vm.run(
             "load",
-            (context.teams.len() * 2 + context.params.len()) as u32 + scene.map_or(0, |s| s.work),
+            (context.teams.len() * 2 + context.params.len()) as u32
+                + scene.map_or(0, |s| s.work)
+                + u32::from(clip.is_some()),
             |l| unsafe {
                 ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
                 for open in [
@@ -112,11 +115,16 @@ impl Vm {
                 } else {
                     ffi::lua_pushnil(l);
                 }
+                if let Some(id) = clip {
+                    ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
+                } else {
+                    ffi::lua_pushnil(l);
+                }
                 // Never resolve guest imports against trusted globals, even at load time.
                 ffi::lua_newtable(l);
                 load(l, c"game", &guest, ffi::lua_gettop(l));
                 ffi::lua_remove(l, -2);
-                ffi::lua_call(l, 3, 3);
+                ffi::lua_call(l, 4, 3);
                 for (key, name) in [
                     (c"ax.draw", "draw"),
                     (c"ax.update", "update"),
@@ -207,8 +215,8 @@ impl Vm {
         let mut meshes = Vec::with_capacity(LIMIT);
         let mut hud = Vec::with_capacity(LIMIT);
         let mut canvas = None;
-        // Five results; per command, one lookup plus 4 mesh, 5 rect or 15 HUD fields.
-        self.run("draw", (5 + 27 * LIMIT) as u32, |l| unsafe {
+        // Five results; per command, one lookup plus 5 mesh, 5 rect or 15 HUD fields.
+        self.run("draw", (5 + 28 * LIMIT) as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.draw".as_ptr());
             match slot {
                 Some(s) => ffi::lua_pushinteger(l, s.into()),
@@ -263,9 +271,11 @@ impl Vm {
                     *value = ffi::lua_tonumber(l, -1) as f32;
                     ffi::lua_pop(l, 1);
                 }
-                ffi::lua_pop(l, 1);
+                ffi::lua_rawgeti(l, -1, 5);
+                let seconds = (ffi::lua_isnil(l, -1) == 0).then(|| ffi::lua_tonumber(l, -1) as f32);
+                ffi::lua_pop(l, 2);
                 let [x, y, z, rgb] = values;
-                meshes.push(([x, y, z], rgb as u32));
+                meshes.push(([x, y, z], rgb as u32, seconds));
             }
             ffi::lua_pop(l, 1);
             ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
@@ -496,6 +506,7 @@ mod tests {
         let mut vm = Vm::new(
             "local function noop() end; return {init=noop,update=noop,draw=noop}",
             &context,
+            None,
             None,
         )?;
         vm.run("update", Game::WORK_PER_CALL, |_| {})?;

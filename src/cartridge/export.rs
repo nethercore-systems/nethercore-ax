@@ -100,6 +100,7 @@ pub struct Report {
 
 #[derive(Debug)]
 pub struct MeshReport {
+    pub encoding: &'static str,
     pub id: String,
     pub source: &'static str,
     pub original: usize,
@@ -143,8 +144,8 @@ impl fmt::Display for Report {
             let payload = m.stored - mesh::CHECKSUM;
             writeln!(
                 f,
-                "mesh {} id={} encoding=static-v1 original={} compiled={payload} stored={} resident={payload} planned_gpu={}",
-                m.source, m.id, m.original, m.stored, m.planned_graphics
+                "mesh {} id={} encoding={} original={} compiled={payload} stored={} resident={payload} planned_gpu={}",
+                m.source, m.id, m.encoding, m.original, m.stored, m.planned_graphics
             )?;
         }
         writeln!(
@@ -382,9 +383,15 @@ impl MeshInput {
             let text = limited_input(root, self.source, limit)?;
             (mesh::json(&text)?, text.len())
         };
+        let encoding = if geometry.skin.is_some() {
+            "skin-v2"
+        } else {
+            "static-v1"
+        };
         let (bytes, planned_graphics) =
             mesh::encode(&self.id, geometry).map_err(|why| format!("{}: {why}", self.source))?;
         let report = MeshReport {
+            encoding,
             id: self.id.clone(),
             source: self.source,
             original,

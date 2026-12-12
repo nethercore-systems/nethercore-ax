@@ -360,12 +360,13 @@ pub(crate) struct Record<'a> {
 type Ids<'a> = [&'a str; MAX];
 type Fields<'a> = [(&'a str, u8); MAX];
 type Properties<'a> = [(&'a str, Property<'a>); MAX];
+// robust 1.2.0 orient3dadapt: two 192-word expansions plus intermediates.
+pub(super) const BASIS_SCRATCH: usize = size_of::<[f64; 2 * 192 + 192]>();
 pub(super) const SCRATCH: usize = size_of::<Ids>()
     + size_of::<Fields>()
     + size_of::<Properties>()
     + size_of::<Record>()
-    // robust 1.2.0 orient3dadapt: two 192-word expansions plus intermediates.
-    + size_of::<[f64; 2 * 192 + 192]>()
+    + BASIS_SCRATCH
     + size_of::<super::StaticMesh>();
 
 struct Cursor<'a>(&'a [u8]);

@@ -1,5 +1,6 @@
 struct Frame { clip: mat4x4f, eye: vec4f, light: vec4f }
 @group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var<storage, read> palettes: array<mat4x4f>;
 struct Surface {
     @builtin(position) clip: vec4f,
     @location(0) world: vec3f, @location(1) normal: vec3f,
@@ -17,6 +18,16 @@ fn transform(p: vec3f, n: vec3f, offset_rough: vec4f, base_metal: vec4f) -> Surf
 @vertex fn position_only(@location(0) p: vec3f, @location(2) offset_rough: vec4f,
                          @location(3) base_metal: vec4f) -> Surface {
     return transform(p, vec3f(0,0,1), offset_rough, base_metal);
+}
+@vertex fn skinned(@location(0) p: vec3f, @location(2) offset_rough: vec4f,
+                   @location(3) base_metal: vec4f, @location(4) joints: vec4u,
+                   @location(5) weights: vec4f, @builtin(instance_index) instance: u32) -> Surface {
+    let base = instance * u32(frame.eye.w);
+    var point = vec3f(0);
+    for (var i = 0u; i < 4u; i++) {
+        point += weights[i] * (palettes[base + joints[i]] * vec4f(p, 1)).xyz;
+    }
+    return transform(point, vec3f(0,0,1), offset_rough, base_metal);
 }
 @fragment fn fragment(s: Surface) -> @location(0) vec4f {
     let base = s.base_metal.rgb;
