@@ -105,6 +105,7 @@ pub struct MeshReport {
     pub source: &'static str,
     pub original: usize,
     pub stored: usize,
+    pub resident: usize,
     pub planned_graphics: usize,
 }
 
@@ -113,7 +114,7 @@ impl Report {
         self.source_bytes
             + self.manifest_bytes
             + self.scene_bytes
-            + self.mesh.as_ref().map_or(0, |m| m.stored - mesh::CHECKSUM)
+            + self.mesh.as_ref().map_or(0, |m| m.resident)
     }
 
     pub fn planned_graphics(&self) -> usize {
@@ -141,7 +142,7 @@ impl fmt::Display for Report {
             )?;
         }
         if let Some(m) = &self.mesh {
-            let payload = m.stored - mesh::CHECKSUM;
+            let payload = m.resident;
             writeln!(
                 f,
                 "mesh {} id={} encoding={} original={} compiled={payload} stored={} resident={payload} planned_gpu={}",
@@ -383,23 +384,27 @@ impl MeshInput {
             let text = limited_input(root, self.source, limit)?;
             (mesh::json(&text)?, text.len())
         };
-        let encoding = if geometry.skin.is_some() {
-            "skin-v2"
-        } else if geometry.surface.is_some() {
-            "surface-v4"
-        } else if geometry.normals.is_some() {
-            "smooth-v3"
-        } else {
-            "static-v1"
+        let error = |why| format!("{}: {why}", self.source);
+        let (bytes, planned_graphics) = mesh::encode(&self.id, geometry).map_err(error)?;
+        let payload = bytes.len() - mesh::CHECKSUM;
+        let (encoding, resident) = match bytes[0] {
+            1 => ("static-v1", payload),
+            2 => ("skin-v2", payload),
+            3 => ("smooth-v3", payload),
+            4 => ("surface-v4", payload),
+            5 => {
+                let record = mesh::compact::Record::parse(&bytes[..payload]).map_err(error)?;
+                (record.encoding(), record.resident)
+            }
+            _ => return Err(error("unsupported mesh version").into()),
         };
-        let (bytes, planned_graphics) =
-            mesh::encode(&self.id, geometry).map_err(|why| format!("{}: {why}", self.source))?;
         let report = MeshReport {
             encoding,
             id: self.id.clone(),
             source: self.source,
             original,
             stored: bytes.len(),
+            resident,
             planned_graphics,
         };
         Ok((bytes, report))

@@ -1,4 +1,6 @@
 //! No in-process Player, exporter or sample encoder as the oracle.
+#[path = "support/compact.rs"]
+mod compact;
 #[path = "support/document.rs"]
 mod document;
 
