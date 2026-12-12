@@ -34,6 +34,11 @@ const WINDOW: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 type Result<T> = std::result::Result<T, Failure>;
+type Check<'a> = (
+    &'a [Option<u8>],
+    &'a presentation::Generation,
+    &'a mut Vec<presentation::Recording>,
+);
 
 #[derive(Serialize, Debug)]
 struct Failure {
@@ -258,6 +263,7 @@ impl<'a> Run<'a> {
             .then(|| reserve_views(budgets, capacity * slots))
             .transpose()?;
         let mut frames = Vec::with_capacity(capacity);
+        let generation = graphics.then(presentation::Generation::default);
         let mut step = |frame| {
             let i = frame as usize * slots;
             history.step(frame, source, &samples[i..i + slots])
@@ -267,15 +273,25 @@ impl<'a> Run<'a> {
             ticks,
             paced,
             &mut step,
-            check.then_some((&seats, &mut frames)),
+            generation
+                .as_ref()
+                .filter(|_| check)
+                .map(|g| (seats.as_slice(), g, &mut frames)),
         )?;
         if *mode == "draw" {
             self.draw_receipt(budgets, &mut game, &seats)?;
-        } else if graphics {
-            frames.push((self.forward - 1, game.draw(&seats)?));
+        } else if let Some(generation) = generation {
+            frames.push(generation.record(self.forward - 1, game.draw(&seats)?));
             let mesh = rom.mesh().expect("checked before Game launch");
-            let mut graphics =
-                presentation::show(mode, mesh, budgets, &frames, dir, &mut self.artifacts)?;
+            let mut graphics = presentation::show(
+                mode,
+                mesh,
+                budgets,
+                generation,
+                &frames,
+                dir,
+                &mut self.artifacts,
+            )?;
             drop(frames);
             drop(recording);
             slot.unload();
@@ -305,7 +321,7 @@ impl<'a> Run<'a> {
         ticks: u16,
         paced: bool,
         mut step: impl FnMut(Frame) -> std::result::Result<ax_bench::Step<Checkpoint>, GgrsError>,
-        mut check: Option<(&[Option<u8>], &mut Vec<presentation::Recording>)>,
+        mut check: Option<Check<'_>>,
     ) -> Result<()> {
         let origin = Instant::now();
         let mut updates = 0;
@@ -367,9 +383,9 @@ impl<'a> Run<'a> {
             if ran > 0 {
                 stalled = 0;
                 if self.forward == i32::from(ticks) - 1
-                    && let Some((seats, frames)) = check.take()
+                    && let Some((seats, generation, frames)) = check.take()
                 {
-                    frames.push((self.forward - 1, game.draw(seats)?));
+                    frames.push(generation.record(self.forward - 1, game.draw(seats)?));
                 }
             }
             stalled += self.work.stalls - before;
@@ -392,7 +408,7 @@ impl<'a> Run<'a> {
 
 fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let usage = || Failure::input("usage", "arguments");
-    let args: Vec<_> = args.take(17).collect();
+    let args: Vec<_> = args.take(18).collect();
     let args = args
         .iter()
         .map(|a| a.to_str().filter(|s| s.len() <= 128).ok_or_else(usage))
@@ -401,7 +417,7 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
         return Err(usage());
     };
     let limit = if args.first() == Some(&"peer") {
-        14
+        15
     } else {
         11
     };
