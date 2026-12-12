@@ -376,8 +376,8 @@ struct MeshInput {
 
 impl MeshInput {
     fn load(&self, root: &Path, limit: usize) -> Result<(Vec<u8>, MeshReport), Diagnostic> {
-        let (geometry, original) = if self.source == gltf::NAME {
-            gltf::load(root, limit)?
+        let (geometry, original) = if matches!(self.source, gltf::NAME | gltf::GLB) {
+            gltf::load(root, self.source, limit)?
         } else {
             let text = limited_input(root, self.source, limit)?;
             (mesh::json(&text)?, text.len())
@@ -463,10 +463,11 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     let source = match root.get("mesh_source") {
         None => "mesh.json",
         Some(item) if mesh_id.is_some() && item.as_str() == Some(gltf::NAME) => gltf::NAME,
+        Some(item) if mesh_id.is_some() && item.as_str() == Some(gltf::GLB) => gltf::GLB,
         Some(_) => {
             return Err(field(
                 "mesh_source",
-                "declare a mesh ID and use mesh.gltf in the project root",
+                "declare a mesh ID and use mesh.gltf or mesh.glb in the project root",
             ));
         }
     };
