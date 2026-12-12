@@ -17,7 +17,7 @@ fn mouse(state: winit::event::ElementState) -> DeviceEvent {
     DeviceEvent::Button { button: 1, state }
 }
 
-fn armed(right: bool) -> Seats<u8> {
+fn focused() -> Seats<u8> {
     let schema = ActionSchema::new(&[ax_bench::input::Action {
         name: "move",
         kind: ActionKind::Button,
@@ -26,6 +26,11 @@ fn armed(right: bool) -> Seats<u8> {
     let mut s = Seats::new(&schema, 2, 8).unwrap();
     s.focus(0, true, || unreachable!()).unwrap();
     s.inside = true;
+    s
+}
+
+fn armed(right: bool) -> Seats<u8> {
+    let mut s = focused();
     s.command(0, KeyCode::F8, || [false, right]).unwrap();
     s
 }
@@ -44,9 +49,75 @@ fn pair(s: &mut Seats<u8>, tick: Frame) -> [char; 2] {
             (1, 1, 0) => 'P',
             (1, 0, 0) => 'H',
             (0, 0, 1) => 'R',
+            (0, 1, 1) => 'T',
             other => panic!("unexpected edges {other:?}"),
         }
     })
+}
+
+#[test]
+fn acquisition_uses_message_state_before_queued_transitions() {
+    for (swapped, right, left) in [
+        (false, VK_RBUTTON, VK_LBUTTON),
+        (true, VK_LBUTTON, VK_RBUTTON),
+    ] {
+        let mut s = focused();
+        // Only physical left was down at F8. Both makes follow it in the queue.
+        s.command(0, KeyCode::F8, || button_state(swapped, |vk| vk == left))
+            .unwrap();
+        s.device(1, 1, key(Pressed)).unwrap();
+        s.device(2, 2, mouse(Pressed)).unwrap();
+        assert_eq!(pair(&mut s, 0), ['P', 'P']);
+        s.focus(at(1), false, || unreachable!()).unwrap();
+        assert_eq!(pair(&mut s, 1), ['R', 'R']);
+
+        // A held Space repeat and break are not a tap. Right is fresh.
+        s.focus(at(2), true, || button_state(swapped, |vk| vk == VK_SPACE))
+            .unwrap();
+        s.device(at(2), 1, key(Pressed)).unwrap();
+        s.device(at(2), 1, key(Released)).unwrap();
+        s.device(at(2), 2, mouse(Pressed)).unwrap();
+        assert_eq!(pair(&mut s, 2), ['I', 'P']);
+        s.device(at(3), 2, DeviceEvent::Removed).unwrap();
+        s.device(at(3), 3, DeviceEvent::Added).unwrap();
+        assert_eq!(pair(&mut s, 3), ['I', 'R']);
+        s.command(at(4), KeyCode::F8, || {
+            button_state(swapped, |vk| vk == right)
+        })
+        .unwrap();
+        s.device(at(4), 1, key(Pressed)).unwrap();
+        s.device(at(4), 3, mouse(Pressed)).unwrap();
+        assert_eq!(pair(&mut s, 4), ['P', 'I']);
+        s.device(at(5), 3, mouse(Released)).unwrap();
+        s.device(at(5), 3, mouse(Pressed)).unwrap();
+        assert_eq!(pair(&mut s, 5), ['H', 'P']);
+    }
+}
+
+#[test]
+fn join_before_arrival_cannot_authorize_a_held_replacement() {
+    let mut s = armed(false);
+    s.device(1, 1, key(Pressed)).unwrap();
+    s.device(2, 2, mouse(Pressed)).unwrap();
+    s.device(at(1), 2, DeviceEvent::Removed).unwrap();
+    s.command(at(2), KeyCode::F8, || [true, false]).unwrap();
+    s.device(at(3), 3, DeviceEvent::Added).unwrap();
+    s.device(at(3), 3, mouse(Pressed)).unwrap();
+    s.command(at(4), KeyCode::F8, || [true, true]).unwrap();
+    s.device(at(5), 3, mouse(Released)).unwrap();
+    s.device(at(6), 3, mouse(Pressed)).unwrap();
+    assert_eq!(
+        (0..7).map(|i| pair(&mut s, i)).collect::<Vec<_>>(),
+        [
+            ['P', 'P'],
+            ['H', 'R'],
+            ['H', 'I'],
+            ['H', 'I'],
+            ['H', 'I'],
+            ['H', 'I'],
+            ['H', 'P']
+        ]
+    );
 }
 
 #[test]

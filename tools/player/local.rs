@@ -4,9 +4,12 @@ use ax_bench::input::{
     ActionKind, ActionSampler, Button, DigitalEvent as Event, Source, TimedDigitalEvent, tick_at,
 };
 use std::{collections::VecDeque, path::Path};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RWIN,
-    VK_SPACE,
+use windows_sys::Win32::UI::{
+    Input::KeyboardAndMouse::{
+        GetKeyState, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_RBUTTON, VK_RCONTROL, VK_RMENU,
+        VK_RWIN, VK_SPACE,
+    },
+    WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON},
 };
 use winit::{
     event::{DeviceEvent, DeviceId, RawKeyEvent, WindowEvent},
@@ -57,13 +60,20 @@ pub struct Seats<Id = DeviceId> {
 }
 
 fn down(vk: u16) -> bool {
-    // SAFETY: integer virtual-key codes only, on focused acquisition. The high
-    // bit is current state, not a press event.
-    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+    // SAFETY: integer virtual keys only. Read on the window thread during
+    // dispatch: asynchronous state can already include later queued edges.
+    unsafe { GetKeyState(i32::from(vk)) < 0 }
 }
 
 fn snapshot() -> [bool; 2] {
-    [VK_SPACE, VK_RBUTTON].map(down)
+    // SAFETY: read-only integer metric. Match raw button 1 (physical right)
+    // even when Windows delivers it as the logical left button.
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 };
+    button_state(swapped, down)
+}
+
+fn button_state(swapped: bool, at_message: impl Fn(u16) -> bool) -> [bool; 2] {
+    [VK_SPACE, if swapped { VK_LBUTTON } else { VK_RBUTTON }].map(at_message)
 }
 
 impl<Id: Copy + Eq> Seats<Id> {
@@ -174,10 +184,12 @@ impl<Id: Copy + Eq> Seats<Id> {
 
     pub fn device(&mut self, ns: u64, id: Id, event: DeviceEvent) -> Result<()> {
         let (index, state) = match event {
-            DeviceEvent::Removed => {
-                // F8 snapshots have no device ID, and removal carries no class.
-                // On an unknown removal invalidate only unclaimed snapshots.
-                let lost = self.owners.contains(&Some(id)).then_some(id);
+            DeviceEvent::Added | DeviceEvent::Removed => {
+                // Hotplug carries no class. An unclaimed F8 snapshot cannot
+                // authorize a later arrival. Only removal can evict an owner.
+                let lost = (matches!(event, DeviceEvent::Removed)
+                    && self.owners.contains(&Some(id)))
+                .then_some(id);
                 for (i, button) in CONTROLS.into_iter().enumerate() {
                     if self.enabled[i] && self.owners[i] == lost {
                         if button == SPACE {
