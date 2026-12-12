@@ -15,7 +15,8 @@ pub struct Context {
     pub params: BTreeMap<String, i32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OutcomeKind {
     Draw,
     Winners,
@@ -23,7 +24,7 @@ pub enum OutcomeKind {
     Ranks,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Outcome {
     pub kind: OutcomeKind,
     pub teams: bool,

@@ -8,14 +8,14 @@
 
 ## Proposed CPU examples
 
-The [#227 examples](https://github.com/nethercore-systems/nethercore-ax/issues/175#issuecomment-7639466723) illustrate expected behavior, not a shipped CLI, frozen API or machine limits. Assume an ordinary Luau export implementing the [pickup rules](../../fixtures/duel/duel.luau), **not** today's `examples/duel`.
+The [#227 examples](https://github.com/nethercore-systems/nethercore-ax/issues/175#issuecomment-7639466723) illustrate expected behavior, not a frozen API or machine limits. See [the runnable commands](../cpu-player.md) for the implemented subset and [editable pickup game](../../examples/pickup). Expectation, recording and inspection commands below remain proposals.
 
 ```sh
-ax-player run pickup.rom --session duel.json --ticks 4 --neutral --out neutral
-ax-player run pickup.rom --session duel.json --ticks 4 --input-schema both.schema.json --inputs both.bin --out tie
-ax-player run pickup.rom --session duel.json --ticks 4 --input-schema wait.schema.json --inputs wait.bin --expect both.json --out changed
-ax-player run pickup.rom --session duel.json --ticks 4 --input-schema wait.schema.json --inputs wait.bin --schedule late.json --record --out late
-ax-player run pickup.rom --replay late/run.axr --inspect confirmed:1 --watch x1 --out check
+ax-player run pickup.axrom --session duel.json --ticks 4 --neutral --out neutral
+ax-player run pickup.axrom --session duel.json --ticks 4 --input-schema both.schema.json --inputs both.bin --out tie
+ax-player run pickup.axrom --session duel.json --ticks 4 --input-schema wait.schema.json --inputs wait.bin --expect both.json --out changed
+ax-player run pickup.axrom --session duel.json --ticks 4 --input-schema wait.schema.json --inputs wait.bin --schedule late.json --record --out late
+ax-player run pickup.axrom --replay late/run.axr --inspect confirmed:1 --watch x1 --out check
 ```
 
 In a fresh process use [bounded ROM admission](0004-cartridge-budget-and-export.md), validate the session and inputs, then start [Game](0008-luau-first-applications.md) with host-selected grants and limits. Resolve `init/update/draw`, call `init` once and drive fixed updates through host rollback. No fixture globals, editor, extensions, display, GPU, audio device, controller, live service, sleeps or draws. Wall time, diagnostics and artifact I/O never feed simulation.
@@ -82,6 +82,6 @@ Use regular files under caller-selected roots and a fresh private output directo
 
 At `ac9fe2c` on Windows, [export and readback](../../tests/script_export.rs) checked a 243-byte [duel](../../examples/duel/main.luau). It adds signed [first-vector X](../../src/game/vm.rs) via `axis` and calls `finish_match` for the first slot at zero. It has no seeded pickup, score counter or reset. Separately, [trusted traces](../../fixtures/duel/replay.rs) matched paced and unpaced for Both and Wait at seed 2. [Game tests](../../tests/game_host.rs) exercise stall and recovery, not the proposed receipt.
 
-For #212, connect [ROM admission](../../src/cartridge/reader.rs) to `Game::start` (source, manifest and context, not ROM bytes). Feed [decoded samples](../../src/input/actions.rs) through [InputSession::step](../../src/lib.rs) and [Game::dispatch](../../src/game/mod.rs); report the confirmed boundary, not just the next frame. The decoder compares two supplied schemas. Today's [manifest](../../src/cartridge.rs) has no ordered action declaration; #212 still needs an independently admitted cart schema to check against the script author's. This decision selects no encoding.
+The [Player](../../tools/player/main.rs) passes the [admitted ROM](../../src/cartridge/reader.rs) and context to `Game::from_rom`, sharing startup with `Game::start`. [Decoded samples](../../src/input/actions.rs) go through [InputSession::step](../../src/lib.rs) and the [Game dispatcher](../../src/game/mod.rs). The [binary regression](../../tests/cpu_player.rs) checks the confirmed boundary and the cart's independent schema against the script author's. This decision selects no permanent encoding.
 
-Revisit the proposed details against ordinary source → ROM → fresh Player on Windows and clean Linux. Compare paced/unpaced runs, re-export a two-point pickup rule (Both 2:0) with the same Player, refuse a 351-byte script and oversized ROM before play, then run valid input again. Verify the late schedule and straight control separately. No end-to-end Player, hardware qualification or human playtest is claimed.
+Run that regression on Windows and clean Linux. Verify the late schedule and straight control separately under #49. No hardware qualification or human playtest is implied.

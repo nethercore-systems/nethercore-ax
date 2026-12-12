@@ -1,0 +1,169 @@
+use super::{Failure, Result, files};
+use ax_bench::{
+    Sample,
+    game::Context,
+    input::{Action, ActionKind, ActionSchema, MAX_SLOTS},
+};
+use serde::{
+    Deserialize, Serialize,
+    de::{self, MapAccess, Visitor},
+};
+use std::{collections::BTreeMap, fmt};
+
+pub const JSON_LIMIT: usize = 16 << 10;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Session {
+    version: u16,
+    mode: String,
+    player_count: u8,
+    slots: Vec<u8>,
+    teams: Vec<Option<u8>>,
+    seed: u16,
+    #[serde(deserialize_with = "params")]
+    params: BTreeMap<String, i32>,
+    starting_saves: Vec<()>,
+}
+
+// Serde's default map accepts duplicate keys with last-write-wins semantics.
+fn params<'de, D: de::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeMap<String, i32>, D::Error> {
+    struct Params;
+    impl<'de> Visitor<'de> for Params {
+        type Value = BTreeMap<String, i32>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("unique integer parameters")
+        }
+        fn visit_map<M: MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut values = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry()? {
+                if values.len() == 32 || values.insert(key, value).is_some() {
+                    return Err(de::Error::custom("invalid parameters"));
+                }
+            }
+            Ok(values)
+        }
+    }
+    d.deserialize_map(Params)
+}
+
+fn json<T: de::DeserializeOwned>(file: &str, field: &'static str) -> Result<T> {
+    let bytes = files::bytes(file, field, JSON_LIMIT)?;
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(Failure::input("invalid_json", field));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Failure::input("invalid_json", field))
+}
+
+pub fn session(file: &str) -> Result<(Context, String)> {
+    let s: Session = json(file, "session")?;
+    let n = usize::from(s.player_count);
+    if !(1..=MAX_SLOTS).contains(&n)
+        || s.teams.len() != n
+        || s.starting_saves.len() != n
+        || s.slots.iter().copied().ne(1..=s.player_count)
+    {
+        return Err(Failure::input("invalid_roster", "session.slots"));
+    }
+    let hash = files::hash(&serde_json::to_vec(&s).unwrap());
+    Ok((
+        Context {
+            version: s.version,
+            mode: s.mode,
+            teams: s.teams,
+            seed: s.seed,
+            params: s.params,
+        },
+        hash,
+    ))
+}
+
+// Require named JSON fields. A derived struct also accepts a positional array.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Declaration {
+    Named { name: String, kind: String },
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Schema {
+    version: u16,
+    actions: Vec<Declaration>,
+}
+
+pub fn script_schema(file: &str, cart: &ActionSchema) -> Result<ActionSchema> {
+    let input: Schema = json(file, "input_schema")?;
+    if input.version != 1 || input.actions.len() > ActionSchema::MAX_ACTIONS {
+        return Err(Failure::input("invalid_schema", "input_schema"));
+    }
+    let actions: Vec<_> = input
+        .actions
+        .iter()
+        .map(|Declaration::Named { name, kind }| {
+            Ok(Action {
+                name,
+                kind: ActionKind::parse(kind)
+                    .ok_or_else(|| Failure::input("invalid_schema", "actions"))?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let schema =
+        ActionSchema::new(&actions).map_err(|_| Failure::input("invalid_schema", "actions"))?;
+    if &schema != cart {
+        let mut failure = Failure::input("schema_mismatch", "actions");
+        for (i, (a, b)) in schema
+            .declarations()
+            .iter()
+            .zip(cart.declarations())
+            .enumerate()
+        {
+            if a != b {
+                let key = if a.0 != b.0 { "name" } else { "kind" };
+                failure.field = format!("actions[{i}].{key}");
+                break;
+            }
+        }
+        return Err(failure);
+    }
+    Ok(schema)
+}
+
+pub fn samples(
+    file: Option<&str>,
+    cart: &ActionSchema,
+    source: &ActionSchema,
+    slots: usize,
+    ticks: u16,
+) -> Result<(Vec<Sample>, String)> {
+    // Both factors have already been admitted (16 slots, 4096 ticks).
+    let stride = slots * Sample::BYTE_LEN;
+    let length = stride * usize::from(ticks);
+    let bytes = if let Some(name) = file {
+        let data = files::bytes(name, "inputs", length)?;
+        if data.len() != length {
+            return Err(Failure::input("truncated", "inputs").at((data.len() / stride) as i32));
+        }
+        data
+    } else {
+        vec![0; length]
+    };
+    let mut samples = Vec::with_capacity(length / Sample::BYTE_LEN);
+    for (tick, row) in bytes
+        .as_chunks::<{ Sample::BYTE_LEN }>()
+        .0
+        .chunks_exact(slots)
+        .enumerate()
+    {
+        samples.extend(cart.decode_tick(source, slots, row).map_err(|e| {
+            Failure::input("invalid_sample", "inputs")
+                .at(tick as i32)
+                .detail(e.to_string())
+        })?);
+    }
+    Ok((samples, files::hash(&bytes)))
+}

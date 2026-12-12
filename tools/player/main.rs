@@ -1,0 +1,415 @@
+//! CPU-only production Player. No device, service or presentation startup.
+#[cfg(test)]
+mod compile_tests;
+mod files;
+mod input;
+
+use ax_bench::{
+    InputSession, Sample,
+    cartridge::{
+        MAX_PACKAGED_BYTES,
+        budget::{Budgets, CartridgeSlot},
+    },
+    game::{Checkpoint, Delivery, Fault, Game, MatchResult, Work},
+    host::Stop,
+};
+use ggrs::{Frame, GgrsError, GgrsRequest, Message, NonBlockingSocket, PlayerType};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    env,
+    io::Write,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+
+const MAX_TICKS: u16 = 4096;
+const MAX_STEPS: u32 = 8192;
+const MAX_UPDATES: usize = 8192;
+const MAX_STALLS: u64 = 32;
+const WINDOW: usize = 3;
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+type Result<T> = std::result::Result<T, Failure>;
+
+#[derive(Serialize, Debug)]
+struct Failure {
+    exit: u8,
+    status: &'static str,
+    reason: &'static str,
+    field: String,
+    phase: &'static str,
+    failed_tick: Option<Frame>,
+    detail: Option<String>,
+}
+
+impl Failure {
+    fn new(exit: u8, status: &'static str, reason: &'static str, field: &'static str) -> Self {
+        Self {
+            exit,
+            status,
+            reason,
+            field: field.into(),
+            phase: "admission",
+            failed_tick: None,
+            detail: None,
+        }
+    }
+    fn input(reason: &'static str, field: &'static str) -> Self {
+        Self::new(2, "invalid_input", reason, field)
+    }
+    fn rom(reason: &'static str, field: &'static str) -> Self {
+        Self::new(3, "invalid_rom", reason, field)
+    }
+    fn host(reason: &'static str, field: &'static str) -> Self {
+        Self::new(5, "host_fault", reason, field)
+    }
+    fn at(mut self, tick: Frame) -> Self {
+        self.failed_tick = Some(tick);
+        self
+    }
+    fn detail(mut self, message: String) -> Self {
+        self.detail = Some(message);
+        self
+    }
+    fn phase(mut self, phase: &'static str) -> Self {
+        self.phase = phase;
+        self
+    }
+}
+
+impl From<Fault> for Failure {
+    fn from(error: Fault) -> Self {
+        match error {
+            Fault::Compiler => Self::host("compiler_stopped", "entry").phase("compile"),
+            Fault::Callback(name) => Self::rom("missing_callback", name).phase("load"),
+            Fault::Invalid(_) => Self::rom("invalid_source", "entry").phase("compile"),
+            Fault::Host(_) => Self::host("session_failed", "game"),
+            Fault::Guest(phase, stop) => {
+                let reason = match stop {
+                    Some(Stop::HostTimeout) => return Self::host("watchdog", "game").phase(phase),
+                    Some(Stop::Work) => "work_budget",
+                    Some(Stop::Memory) => "memory_budget",
+                    None => "guest_error",
+                };
+                Self::new(4, "guest_fault", reason, "entry").phase(phase)
+            }
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Run {
+    identity: Value,
+    requested: Option<u16>,
+    initialized: bool,
+    forward: Frame,
+    last_confirmed: Option<Frame>,
+    attempts: u32,
+    #[serde(flatten)]
+    work: Work,
+    result: Option<MatchResult>,
+}
+
+// GGRS requires a transport even for an entirely local roster.
+struct LocalOnly;
+impl NonBlockingSocket<u8> for LocalOnly {
+    fn send_to(&mut self, _: &Message, _: &u8) {}
+    fn receive_all_messages(&mut self) -> Vec<(u8, Message)> {
+        Vec::new()
+    }
+}
+
+impl Run {
+    fn execute(&mut self, args: &[&str]) -> Result<()> {
+        let usage = || Failure::input("usage", "arguments");
+        let [
+            "run",
+            path,
+            "--session",
+            session,
+            "--ticks",
+            count,
+            rest @ ..,
+        ] = args
+        else {
+            return Err(usage());
+        };
+        let ticks = count
+            .parse::<u16>()
+            .ok()
+            .filter(|n| (1..=MAX_TICKS).contains(n))
+            .ok_or_else(|| Failure::input("tick_range", "ticks"))?;
+        self.requested = Some(ticks);
+        let paced = rest.ends_with(&["--paced"]);
+        let (schema_file, sample_file) = match &rest[..rest.len() - usize::from(paced)] {
+            ["--neutral"] => (None, None),
+            ["--input-schema", schema, "--inputs", inputs] => (Some(*schema), Some(*inputs)),
+            _ => return Err(usage()),
+        };
+        self.identity = json!({
+            "player_sha256": files::player_hash().map_err(|_| Failure::host("hash_failed", "player"))?,
+            "runtime": "Luau 748 / O0 / debug 1", "hz": 120, "paced": paced,
+            "prediction_window": WINDOW, "input_delay": 0, "roster": "local",
+            "required": ["cpu_game"], "effective": ["cpu_game"], "neutral": sample_file.is_none()
+        });
+        let (context, session_hash) = input::session(session)?;
+        self.identity["context_sha256"] = json!(session_hash);
+        let slots = context.teams.len();
+        let budgets = Budgets::new(32 << 20);
+        let mut slot = CartridgeSlot::new(&budgets);
+        let mut reader = files::Hashed(files::open(path, "rom")?, Sha256::new());
+        let admission = slot.read_rom(&mut reader, Some(&context));
+        if admission.is_ok() || admission.as_ref().is_err_and(|e| e.is_session_error()) {
+            self.identity["rom_sha256"] = json!(format!("{:x}", reader.1.finalize()));
+        }
+        admission.map_err(|e| {
+            let error = if e.is_session_error() {
+                Failure::input("context_mismatch", "session")
+            } else if e.is_host_error() {
+                Failure::host("read_failed", "rom")
+            } else {
+                Failure::rom("admission", "rom")
+            };
+            error.detail(e.to_string())
+        })?;
+        let rom = slot.installed().unwrap();
+        let cart = rom
+            .actions()
+            .map_err(|_| Failure::host("read_failed", "actions"))?
+            .ok_or_else(|| Failure::rom("missing_schema", "actions"))?;
+        if rom.source().len() > Game::COMPILER_INPUT {
+            return Err(Failure::new(
+                6,
+                "unsupported",
+                "compiler_input_limit",
+                "entry",
+            ));
+        }
+        self.identity["format"] = json!({"envelope": 2, "manifest": 2, "contract": rom.contract_version(), "sample_bytes": Sample::BYTE_LEN});
+        self.identity["rules_sha256"] = json!(files::hash(rom.source().as_bytes()));
+        self.identity["actions_sha256"] = json!(files::hash(
+            &serde_json::to_vec(cart.declarations()).unwrap()
+        ));
+        self.identity["seed"] = json!(context.seed);
+        self.identity["slots"] = json!(slots);
+        let source = schema_file
+            .map(|file| input::script_schema(file, &cart))
+            .transpose()?;
+        let source = source.as_ref().unwrap_or(&cart);
+        let (samples, hash) = input::samples(sample_file, &cart, source, slots, ticks)?;
+        self.identity["inputs_sha256"] = json!(hash);
+        let mut history = InputSession::new(
+            &vec![PlayerType::Local; slots],
+            WINDOW,
+            cart.clone(),
+            LocalOnly,
+        )
+        .map_err(|_| Failure::host("session_failed", "game"))?;
+        let mut game = Game::from_rom(rom, &context, Delivery::OfflineReplay)?;
+        self.initialized = true;
+        self.drive(&mut game, ticks, paced, |frame| {
+            let i = frame as usize * slots;
+            history.step(frame, source, &samples[i..i + slots])
+        })?;
+        self.result = game.confirmed_result().cloned();
+        Ok(())
+    }
+
+    fn drive(
+        &mut self,
+        game: &mut Game,
+        ticks: u16,
+        paced: bool,
+        mut step: impl FnMut(Frame) -> std::result::Result<ax_bench::Step<Checkpoint>, GgrsError>,
+    ) -> Result<()> {
+        let origin = Instant::now();
+        let mut updates = 0;
+        let mut stalled = 0;
+        let fail = |reason, frame| Failure::host(reason, "game").phase("update").at(frame);
+        while self.forward < i32::from(ticks) {
+            let elapsed = origin.elapsed();
+            if elapsed >= TIMEOUT {
+                return Err(fail("watchdog", self.forward));
+            }
+            // Make the entire unpaced budget due, independently of the watchdog.
+            let due = if paced { elapsed } else { Duration::MAX };
+            let before = self.work.stalls;
+            let mut limit = None;
+            let dispatch = game.dispatch_checked(
+                due,
+                (ticks - self.forward as u16).min(8),
+                |frame| {
+                    let mut abort = |reason: &'static str| {
+                        limit = Some(reason);
+                        Err(GgrsError::InvalidRequest {
+                            info: reason.into(),
+                        })
+                    };
+                    if origin.elapsed() >= TIMEOUT {
+                        return abort("watchdog");
+                    }
+                    if self.attempts == MAX_STEPS {
+                        return abort("attempt_limit");
+                    }
+                    self.attempts += 1;
+                    let batch = step(frame)?;
+                    updates += batch
+                        .0
+                        .iter()
+                        .filter(|r| matches!(r, GgrsRequest::AdvanceFrame { .. }))
+                        .count();
+                    if updates > MAX_UPDATES {
+                        return abort("update_limit");
+                    }
+                    Ok(batch)
+                },
+                |_| {},
+            );
+            self.forward = game.frame();
+            self.last_confirmed = game.last_confirmed();
+            self.work = game.work();
+            if let Some(reason) = limit {
+                return Err(fail(reason, self.forward));
+            }
+            let ran = dispatch.map_err(|e| Failure::from(e).phase("update").at(self.forward))?;
+            if ran > 0 {
+                stalled = 0;
+            }
+            stalled += self.work.stalls - before;
+            if stalled >= MAX_STALLS {
+                return Err(fail("stall_limit", self.forward));
+            }
+            if ran == 0 && paced {
+                std::thread::yield_now();
+            }
+        }
+        if self.last_confirmed != Some(i32::from(ticks) - 1) {
+            return Err(fail(
+                "unconfirmed",
+                self.last_confirmed.map_or(0, |t| t + 1),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    let usage = || Failure::input("usage", "arguments");
+    let args: Vec<_> = args.take(14).collect();
+    let args = args
+        .iter()
+        .map(|a| a.to_str().filter(|s| s.len() <= 128).ok_or_else(usage))
+        .collect::<Result<Vec<_>>>()?;
+    let [args @ .., "--out", name] = args.as_slice() else {
+        return Err(usage());
+    };
+    if args.len() > 11 || args.contains(&"--out") {
+        return Err(usage());
+    }
+    let dir = files::create_output(name)?;
+    let mut run = Run::default();
+    let result = run.execute(args);
+    let mut report = json!({
+        "version": 1, "partial": result.is_err(), "artifacts": [], "first_difference": null,
+        "limits": {"ticks": MAX_TICKS, "attempts": MAX_STEPS, "updates": MAX_UPDATES,
+            "vm_heap_bytes": Game::HEAP_BYTES, "work_per_call": Game::WORK_PER_CALL,
+            "call_timeout_seconds": Game::WATCHDOG.as_secs(),
+            "consecutive_stalls": MAX_STALLS, "rom_bytes": MAX_PACKAGED_BYTES, "compiler_input_bytes": Game::COMPILER_INPUT,
+            "compiler_process_bytes": Game::COMPILER_BYTES, "compiler_cpu_seconds": Game::COMPILER_SECONDS,
+            "compiler_timeout_seconds": Game::COMPILER_TIMEOUT.as_secs(), "compiler_reply_bytes": Game::COMPILER_REPLY,
+            "json_bytes_each": input::JSON_LIMIT, "report_bytes": files::REPORT_LIMIT, "timeout_seconds": TIMEOUT.as_secs()}
+    });
+    let status = match &result {
+        Ok(()) => {
+            json!({"exit": 0, "status": "ok", "phase": "complete", "reason": null, "field": null, "failed_tick": null})
+        }
+        Err(failure) => json!(failure),
+    };
+    for fields in [json!(run), status] {
+        report
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+    }
+    files::publish(dir, &serde_json::to_vec(&report).unwrap())
+        .map_err(|_| Failure::host("publish_failed", "out"))?;
+    result
+}
+
+fn main() -> ExitCode {
+    ax_bench::game::init_compiler();
+    match command(env::args_os().skip(1)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "ax-player: {}: {} ({})",
+                e.status,
+                e.reason,
+                e.field
+            );
+            ExitCode::from(e.exit)
+        }
+    }
+}
+
+#[test]
+fn ax_compile_worker() {
+    ax_bench::game::init_test_compiler(compile_tests::probe);
+}
+
+#[test]
+fn unsynchronized_session_stops_without_advancing() {
+    ax_compile_worker();
+    use ax_bench::{
+        cartridge::{Layout, Manifest, Mode},
+        game::Context,
+        input::ActionSchema,
+    };
+    let manifest = Manifest {
+        contract_version: 1,
+        modes: &[Mode {
+            id: "test",
+            layouts: &[Layout {
+                players: 2,
+                team_sizes: &[],
+            }],
+        }],
+        expected_match_duration: None,
+    };
+    let context = Context {
+        version: 1,
+        mode: "test".into(),
+        teams: vec![None; 2],
+        seed: 0,
+        params: Default::default(),
+    };
+    let entry =
+        "local function f() end; return {init=f,update=function() error('advanced') end,draw=f}";
+    let mut game = Game::start(&manifest, context, entry, Delivery::OfflineReplay).unwrap();
+    let schema = ActionSchema::new(&[]).unwrap();
+    let mut history = InputSession::new(
+        &[PlayerType::Local, PlayerType::Remote(1)],
+        WINDOW,
+        schema.clone(),
+        LocalOnly,
+    )
+    .unwrap();
+    let mut run = Run::default();
+    let error = run
+        .drive(&mut game, 1, false, |f| {
+            history.step(f, &schema, &[Sample::default()])
+        })
+        .unwrap_err();
+    assert_eq!(
+        (error.exit, error.reason, error.failed_tick),
+        (5, "stall_limit", Some(0))
+    );
+    assert_eq!((run.attempts, run.work.stalls), (32, 32));
+    assert_eq!(
+        (run.forward, run.last_confirmed, run.result),
+        (0, None, None)
+    );
+}

@@ -1,10 +1,13 @@
-//! ADR 0004 development envelopes 1 and 2, manifest schema 1. No compiler or guest here.
+//! ADR 0004 development envelopes and manifests. No compiler or guest here.
 use super::{
     Layout, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES, Mode,
     budget::{Budgets, CartridgeSlot, Pool, Reservation},
     check_packaged_size, valid_counts, valid_id, valid_sizes,
 };
-use crate::{game::Context, input::MAX_SLOTS};
+use crate::{
+    game::Context,
+    input::{Action, ActionKind, ActionSchema, MAX_SLOTS},
+};
 use miniz_oxide::inflate::{
     TINFLStatus,
     core::{DecompressorOxide, decompress, inflate_flags::*},
@@ -14,6 +17,8 @@ use std::{fmt, io::Read, time::Duration};
 const HEADER: usize = 16;
 const ACQUISITION: usize = MAX_PACKAGED_BYTES + 1;
 const MAX_MANIFEST: usize = 9 + MAX_MODES * (MAX_ID_BYTES + 2 + MAX_LAYOUTS * (2 + MAX_SLOTS));
+const MAX_ACTION_BYTES: usize = 1 + ActionSchema::MAX_ACTIONS * (ActionSchema::MAX_NAME + 2);
+type Actions<'a> = [Action<'a>; ActionSchema::MAX_ACTIONS];
 type Prefix = (u16, u16, u8, u16, u16);
 // One mode view, the session's three slot arrays and the largest singleton decoder.
 // No collection decoder, set, or scratch proportional to a wire count.
@@ -25,7 +30,14 @@ fn scratch() -> usize {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct RomError(usize, &'static str, &'static str);
+enum Cause {
+    Rom,
+    Session,
+    Host,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RomError(usize, &'static str, &'static str, Cause);
 
 impl fmt::Display for RomError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -34,18 +46,33 @@ impl fmt::Display for RomError {
 }
 impl std::error::Error for RomError {}
 
+impl RomError {
+    pub fn is_session_error(&self) -> bool {
+        self.3 == Cause::Session
+    }
+    pub fn is_host_error(&self) -> bool {
+        self.3 == Cause::Host
+    }
+}
+
 fn invalid(at: usize, cause: &'static str) -> RomError {
-    RomError(at, cause, "re-export")
+    RomError(at, cause, "re-export", Cause::Rom)
 }
 fn temporary(_: Pool) -> RomError {
-    RomError(0, "temporary budget exceeded", "free scratch and retry")
+    RomError(
+        0,
+        "temporary budget exceeded",
+        "free scratch and retry",
+        Cause::Host,
+    )
 }
-const ALLOCATION: RomError = RomError(0, "allocation failed", "free memory and retry");
+const ALLOCATION: RomError = RomError(0, "allocation failed", "free memory and retry", Cause::Host);
 
 /// Immutable compiler input, not proof of valid syntax or permission to execute.
 /// Retain compact declarations, borrowing one decoded mode at a time on demand.
 pub struct Rom<'a> {
     manifest: Vec<u8>,
+    modes_end: usize,
     source: String,
     duration: Option<Duration>,
     budgets: &'a Budgets,
@@ -63,12 +90,26 @@ impl Rom<'_> {
         self.duration
     }
 
+    /// The returned schema belongs to the input session, not the installation.
+    pub fn actions(&self) -> Result<Option<ActionSchema>, RomError> {
+        if self.modes_end == self.manifest.len() {
+            return Ok(None);
+        }
+        let _scratch = self
+            .budgets
+            .reserve(Pool::Temporary, scratch() + size_of::<Actions>())
+            .map_err(temporary)?;
+        read_actions(&self.manifest, self.modes_end, |a| {
+            ActionSchema::new(a).map(Some)
+        })
+    }
+
     pub fn visit_modes(&self, visit: impl FnMut(Mode<'_>)) -> Result<(), RomError> {
         let _scratch = self
             .budgets
             .reserve(Pool::Temporary, scratch())
             .map_err(temporary)?;
-        scan(&self.manifest, visit)?;
+        scan(&self.manifest[..self.modes_end], visit)?;
         Ok(())
     }
 }
@@ -91,10 +132,12 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     MAX_PACKAGED_BYTES,
                     "exceeds 16777216 bytes",
                     "reduce the package",
+                    Cause::Rom,
                 )
             })?;
             let Sections {
                 manifest,
+                actions,
                 entry,
                 expanded,
             } = sections(&bytes)?;
@@ -102,17 +145,27 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 .reserve(Pool::Temporary, scratch())
                 .map_err(temporary)?;
             let mut selected = None;
-            let duration = scan(manifest, |mode| {
+            let (duration, modes_end) = scan(manifest, |mode| {
                 if let Some(ctx) = session
                     && ctx.mode == mode.id
                 {
                     selected = Some(ctx.check_mode(MATCH_CONTRACT_VERSION, Some(&mode)));
                 }
             })?;
+            if actions {
+                let _views = budgets
+                    .reserve(Pool::Temporary, size_of::<Actions>())
+                    .map_err(temporary)?;
+                read_actions(manifest, modes_end, ActionSchema::validate)?;
+            } else if modes_end != manifest.len() {
+                return Err(invalid(HEADER + modes_end, "trailing manifest data"));
+            }
             if let Some(ctx) = session {
                 selected
                     .unwrap_or_else(|| ctx.check_mode(MATCH_CONTRACT_VERSION, None))
-                    .map_err(|cause| RomError(HEADER, cause, "choose a supported session"))?;
+                    .map_err(|cause| {
+                        RomError(HEADER, cause, "choose a supported session", Cause::Session)
+                    })?;
             }
             let start = bytes.len() - entry.len();
             if expanded.is_none() {
@@ -136,7 +189,12 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 None
             };
             let resident = budgets.reserve(Pool::Resident, total).map_err(|_| {
-                RomError(HEADER, "resident budget exceeded", "free assets and retry")
+                RomError(
+                    HEADER,
+                    "resident budget exceeded",
+                    "free assets and retry",
+                    Cause::Rom,
+                )
             })?;
             let mut declarations = Vec::new();
             declarations
@@ -164,6 +222,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             debug_assert_eq!(declarations.capacity() + text.capacity(), total);
             Ok(Rom {
                 manifest: declarations,
+                modes_end,
                 source: String::from_utf8(text)
                     .map_err(|_| invalid(start, "expected UTF-8 Luau source"))?,
                 duration,
@@ -190,7 +249,14 @@ fn acquire(mut input: impl Read) -> Result<Vec<u8>, RomError> {
             Ok(0) => break,
             Ok(n) => used += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(RomError(used, "read failed", "retry with a complete file")),
+            Err(_) => {
+                return Err(RomError(
+                    used,
+                    "read failed",
+                    "retry with a complete file",
+                    Cause::Host,
+                ));
+            }
         }
     }
     bytes.truncate(used);
@@ -210,6 +276,7 @@ pub(super) fn check_text(entry: &[u8], start: usize) -> Result<(), RomError> {
 
 struct Sections<'a> {
     manifest: &'a [u8],
+    actions: bool,
     entry: &'a [u8],
     expanded: Option<usize>, // Only envelope 2 has a compressed entry.
 }
@@ -226,15 +293,18 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         [2, 0] => true,
         _ => return Err(invalid(4, "unsupported envelope")),
     };
-    if header[6..8] != 1u16.to_le_bytes() {
-        return Err(invalid(6, "unsupported schema"));
-    }
+    let actions = match &header[6..8] {
+        [1, 0] => false,
+        [2, 0] if compressed => true,
+        _ => return Err(invalid(6, "unsupported schema")),
+    };
     let length = |at| {
         let word = u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
         usize::try_from(word).map_err(|_| invalid(at, "length overflow"))
     };
     let m = length(8)?;
-    if !(14..=MAX_MANIFEST).contains(&m) {
+    let extra = if actions { MAX_ACTION_BYTES } else { 0 };
+    if !(14 + usize::from(actions)..=MAX_MANIFEST + extra).contains(&m) {
         return Err(invalid(8, "invalid manifest length"));
     }
     let s = length(12)?;
@@ -259,6 +329,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     }
     Ok(Sections {
         manifest,
+        actions,
         entry,
         expanded,
     })
@@ -282,7 +353,10 @@ impl<'a> Records<'a> {
     }
 }
 
-fn scan(bytes: &[u8], mut visit: impl FnMut(Mode<'_>)) -> Result<Option<Duration>, RomError> {
+fn scan(
+    bytes: &[u8],
+    mut visit: impl FnMut(Mode<'_>),
+) -> Result<(Option<Duration>, usize), RomError> {
     let mut r = Records {
         rest: bytes,
         at: HEADER,
@@ -364,8 +438,46 @@ fn scan(bytes: &[u8], mut visit: impl FnMut(Mode<'_>)) -> Result<Option<Duration
             layouts: &layouts[..count],
         });
     }
+    Ok((duration, r.at - HEADER))
+}
+
+fn read_actions<T>(
+    bytes: &[u8],
+    start: usize,
+    consume: impl FnOnce(&[Action<'_>]) -> Result<T, crate::input::ActionError>,
+) -> Result<T, RomError> {
+    let mut r = Records {
+        rest: &bytes[start..],
+        at: HEADER + start,
+    };
+    let count = usize::from(r.record::<u8>(1)?);
+    if start > MAX_MANIFEST || count > ActionSchema::MAX_ACTIONS || count > r.rest.len() / 3 {
+        return Err(invalid(
+            HEADER + start,
+            "invalid action count or insufficient records",
+        ));
+    }
+    let mut actions = [Action {
+        name: "",
+        kind: ActionKind::Button,
+    }; ActionSchema::MAX_ACTIONS];
+    for action in &mut actions[..count] {
+        let len = usize::from(*r.rest.first().ok_or(invalid(r.at, "missing action"))?);
+        if !(1..=ActionSchema::MAX_NAME).contains(&len) {
+            return Err(invalid(r.at, "invalid action name length"));
+        }
+        let (name, tag): (&str, u8) = r.record(len + 2)?;
+        let kind = match tag {
+            0 => ActionKind::Button,
+            1 => ActionKind::Scalar,
+            2 => ActionKind::Vector,
+            3 => ActionKind::Delta,
+            _ => return Err(invalid(r.at - 1, "unknown action kind")),
+        };
+        *action = Action { name, kind };
+    }
     if !r.rest.is_empty() {
         return Err(invalid(r.at, "trailing manifest data"));
     }
-    Ok(duration)
+    consume(&actions[..count]).map_err(|_| invalid(HEADER + start, "invalid action declaration"))
 }
