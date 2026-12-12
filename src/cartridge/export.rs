@@ -7,15 +7,82 @@ use super::{
     scene, valid_counts, valid_id, valid_sizes,
 };
 use crate::input::{Action, ActionKind, ActionSchema};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fmt,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     ops::Range,
     path::Path,
 };
 use toml_edit::{Document, Item};
+
+pub mod document;
+
+/// Keep the field address separate from the human-readable CLI message.
+#[derive(Debug)]
+pub struct Diagnostic {
+    pub code: &'static str,
+    pub context: Option<&'static str>,
+    pub record: Option<String>,
+    pub field: Option<String>,
+    pub detail: String,
+}
+
+impl Diagnostic {
+    fn new(code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            context: None,
+            record: None,
+            field: None,
+            detail: detail.into(),
+        }
+    }
+
+    pub(super) fn located(
+        context: &'static str,
+        record: Option<&str>,
+        field: &str,
+        detail: impl Into<String>,
+    ) -> Self {
+        // Hash oversized keys and literals that would impersonate a digest.
+        let key = |s: &str| {
+            let digest = s.strip_prefix("sha256:").is_some_and(|hex| {
+                hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            });
+            if s.len() > 255 || digest {
+                format!("sha256:{:x}", Sha256::digest(s))
+            } else {
+                s.to_owned()
+            }
+        };
+        Self {
+            context: Some(context),
+            record: record.map(key),
+            field: Some(key(field)),
+            ..Self::new("invalid", detail)
+        }
+    }
+
+    pub(super) fn at(context: &'static str, id: &str, field: &str, why: &str) -> Self {
+        let label = &field[..field.floor_char_boundary(255)];
+        Self::located(context, Some(id), field, format!("{id}.{label:?}: {why}"))
+    }
+}
+
+impl From<String> for Diagnostic {
+    fn from(message: String) -> Self {
+        Self::new("invalid", message)
+    }
+}
+
+impl From<&str> for Diagnostic {
+    fn from(message: &str) -> Self {
+        Self::new("invalid", message)
+    }
+}
 
 /// Each category has one input. Compiler output is measured, never packaged.
 #[derive(Debug)]
@@ -157,34 +224,64 @@ impl Build {
         {
             return Err("choose a regular .axrom output file".into());
         }
-        let stage = output.with_extension("axrom.partial");
-        let mut file =
-            File::create_new(&stage).map_err(|e| format!("cannot create .axrom.partial: {e}"))?;
-        let result = (|| -> io::Result<()> {
-            file.write_all(&self.bytes)?;
-            file.sync_all()?;
-            if file.metadata()?.len() != self.bytes.len() as u64 {
-                return Err(io::Error::other("staged ROM length changed"));
-            }
-            drop(file);
-            fs::rename(&stage, output)
-        })();
-        if let Err(error) = result {
-            let _ = fs::remove_file(stage);
-            return Err(format!("cannot publish ROM: {error}"));
-        }
-        Ok(())
+        replace(output, &self.bytes, || Ok(())).map_err(|e| e.detail)
     }
 }
 
+fn replace(
+    output: &Path,
+    bytes: &[u8],
+    verify: impl FnOnce() -> Result<(), Diagnostic>,
+) -> Result<(), Diagnostic> {
+    let stage = output.with_added_extension("partial");
+    let mut file = File::create_new(&stage)
+        .map_err(|e| Diagnostic::new("io", format!("cannot create staging file: {e}")))?;
+    let result = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if file.metadata()?.len() != bytes.len() as u64 {
+            return Err(io::Error::other("staged length changed"));
+        }
+        Ok(())
+    })();
+    drop(file);
+    let failed = |e| Diagnostic::new("io", format!("cannot publish file: {e}"));
+    let result = result
+        .map_err(failed)
+        .and_then(|()| verify())
+        .and_then(|()| fs::rename(&stage, output).map_err(failed));
+    if result.is_err() {
+        let _ = fs::remove_file(stage);
+    }
+    result
+}
+
 fn input(project: &Path, name: &str) -> Result<String, String> {
+    limited_input(project, name, usize::MAX).map_err(|e| e.detail)
+}
+
+fn limited_input(project: &Path, name: &str, limit: usize) -> Result<String, Diagnostic> {
     let path = project.join(name);
     if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
-        return Err(format!(
-            "{name}:1: expected a regular project file, not a link"
+        return Err(Diagnostic::new(
+            "io",
+            format!("{name}:1: expected a regular project file, not a link"),
         ));
     }
-    fs::read_to_string(path).map_err(|_| format!("{name}:1: expected readable UTF-8 text"))
+    let mut text = String::new();
+    File::open(path)
+        .and_then(|file| {
+            file.take((limit as u64).saturating_add(1))
+                .read_to_string(&mut text)
+        })
+        .map_err(|_| Diagnostic::new("io", format!("{name}:1: expected readable UTF-8 text")))?;
+    if text.len() > limit {
+        return Err(Diagnostic::new(
+            "limit",
+            format!("{name}: input exceeds host allowance"),
+        ));
+    }
+    Ok(text)
 }
 
 pub fn build(project: &Path) -> Result<Build, String> {
@@ -194,7 +291,8 @@ pub fn build(project: &Path) -> Result<Build, String> {
         manifest,
         mesh_id,
         scene,
-    } = encode_manifest(&config)?;
+        ..
+    } = encode_manifest(&config).map_err(|e| e.detail)?;
     let source = input(project, "main.luau")?;
     check_text(source.as_bytes(), 0)
         .map_err(|_| "main.luau:1: expected nonempty text, not bytecode")?;
@@ -278,10 +376,11 @@ struct Declarations {
     manifest: Vec<u8>,
     mesh_id: Option<String>,
     scene: Vec<u8>,
+    fields: scene::Schema,
 }
 
-fn encode_manifest(text: &str) -> Result<Declarations, String> {
-    let error = |span: Option<Range<usize>>, reason: &str| {
+fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
+    let detail = |span: Option<Range<usize>>, reason: &str| {
         let at = span.map_or(0, |range| range.start);
         let line = 1 + text.as_bytes()[..at]
             .iter()
@@ -290,27 +389,34 @@ fn encode_manifest(text: &str) -> Result<Declarations, String> {
         format!("ax.toml:{line}: {reason}")
     };
     let doc =
-        Document::parse(text).map_err(|e| error(e.span(), "invalid TOML or duplicate key"))?;
+        Document::parse(text).map_err(|e| detail(e.span(), "invalid TOML or duplicate key"))?;
     let root = doc.as_table();
-    for (name, item) in root {
+    let field = |key: &str, reason: &str| {
+        Diagnostic::located(
+            "root",
+            None,
+            key,
+            detail(root.get(key).and_then(Item::span), reason),
+        )
+    };
+    for (name, _) in root {
         if !matches!(
             name,
             "contract" | "entry" | "duration_seconds" | "modes" | "actions" | "mesh" | "scene"
         ) {
-            return Err(error(
-                item.span(),
+            return Err(field(
+                name,
                 "unknown field; only Game declarations are supported",
             ));
         }
     }
-    let field = |name| root.get(name).and_then(Item::span);
     if root.get("contract").and_then(Item::as_integer) != Some(MATCH_CONTRACT_VERSION.into()) {
-        return Err(error(field("contract"), "expected match contract 1"));
+        return Err(field("contract", "expected match contract 1"));
     }
     // Only this literal Game file is addressable. No project-supplied OS path.
     if root.get("entry").and_then(Item::as_str) != Some("main.luau") {
-        return Err(error(
-            field("entry"),
+        return Err(field(
+            "entry",
             "expected entry main.luau in the project root",
         ));
     }
@@ -320,27 +426,34 @@ fn encode_manifest(text: &str) -> Result<Declarations, String> {
             item.as_str()
                 .filter(|id| valid_id(id))
                 .map(str::to_owned)
-                .ok_or_else(|| error(item.span(), "expected a 1-32 byte mesh ID, not a path"))
+                .ok_or_else(|| field("mesh", "expected a 1-32 byte mesh ID, not a path"))
         })
         .transpose()?;
-    let scene = match root.get("scene") {
-        Some(item) => scene::encode(item, mesh_id.as_deref())
-            .map_err(|reason| error(item.span(), &format!("scene: {reason}")))?,
-        None => Vec::new(),
+    let (scene, fields) = match root.get("scene") {
+        Some(item) => scene::encode(item, mesh_id.as_deref()).map_err(|mut e| {
+            e.detail = detail(item.span(), &format!("scene: {}", e.detail));
+            e
+        })?,
+        None => Default::default(),
     };
     let duration = root
         .get("duration_seconds")
         .map(|item| {
             item.as_integer()
                 .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| error(item.span(), "expected unsigned 32-bit duration in seconds"))
+                .ok_or_else(|| {
+                    field(
+                        "duration_seconds",
+                        "expected unsigned 32-bit duration in seconds",
+                    )
+                })
         })
         .transpose()?;
     let modes = root
         .get("modes")
         .and_then(Item::as_table)
         .filter(|m| (1..=MAX_MODES).contains(&m.len()))
-        .ok_or_else(|| error(field("modes"), "expected 1-256 modes"))?;
+        .ok_or_else(|| field("modes", "expected 1-256 modes"))?;
     let seconds = duration.unwrap_or_default();
     let mut bytes = bitcode::encode(&(
         MATCH_CONTRACT_VERSION,
@@ -352,6 +465,8 @@ fn encode_manifest(text: &str) -> Result<Declarations, String> {
     let mut sorted = modes.iter().collect::<Vec<_>>();
     sorted.sort_unstable_by_key(|&(id, _)| id);
     for (id, item) in sorted {
+        let error =
+            |span, reason: &str| Diagnostic::located("modes", None, id, detail(span, reason));
         if !valid_id(id) {
             return Err(error(
                 item.span(),
@@ -405,16 +520,24 @@ fn encode_manifest(text: &str) -> Result<Declarations, String> {
             manifest: bytes,
             mesh_id,
             scene,
+            fields,
         });
     };
     let rows = item
         .as_array()
         .filter(|a| a.len() <= ActionSchema::MAX_ACTIONS)
-        .ok_or_else(|| error(item.span(), "expected an ordered action list"))?;
+        .ok_or_else(|| field("actions", "expected an ordered action list"))?;
     let mut actions = Vec::with_capacity(rows.len());
     bytes.extend(bitcode::encode(&(rows.len() as u8)));
     for row in rows {
-        let invalid = || error(row.span(), "expected [name, button|scalar|vector|delta]");
+        let invalid = || {
+            Diagnostic::located(
+                "root",
+                None,
+                "actions",
+                detail(row.span(), "expected [name, button|scalar|vector|delta]"),
+            )
+        };
         let pair = row
             .as_array()
             .filter(|p| p.len() == 2)
@@ -428,8 +551,8 @@ fn encode_manifest(text: &str) -> Result<Declarations, String> {
         actions.push(Action { name, kind });
     }
     ActionSchema::validate(&actions).map_err(|_| {
-        error(
-            item.span(),
+        field(
+            "actions",
             "invalid or duplicate action or too many of this kind",
         )
     })?;
@@ -441,5 +564,6 @@ fn encode_manifest(text: &str) -> Result<Declarations, String> {
         manifest: bytes,
         mesh_id,
         scene,
+        fields,
     })
 }

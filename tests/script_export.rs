@@ -321,6 +321,21 @@ fn records_validate_before_publish_and_resident_allocation() {
     let report = cli(&dir, &output, true);
     let export_time = start.elapsed();
     let good = fs::read(&output).unwrap();
+    // Developer bounds validate the source; they do not change the ROM schema.
+    let bounded = source.replace("\"number\"", "{ type = 'number', min = 10, max = 25 }");
+    fs::write(&config, &bounded).unwrap();
+    cli(&dir, &output, true);
+    assert_eq!(fs::read(&output).unwrap(), good);
+    for invalid in [
+        bounded.replace("amount = 25", "amount = 26"),
+        bounded.replace("amount = 10", "amount = 9"),
+        bounded.replace("min = 10", "min = 26"),
+        bounded.replace("max = 25", "max = nan"),
+    ] {
+        fs::write(&config, invalid).unwrap();
+        assert!(cli(&dir, &output, false).contains("amount"));
+        assert_eq!(fs::read(&output).unwrap(), good);
+    }
     for (from, to, cause) in [
         ("records.west", "records.east", "duplicate"),
         ("records.east", "records.East", "ID"),

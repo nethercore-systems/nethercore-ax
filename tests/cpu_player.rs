@@ -1,4 +1,7 @@
 //! No in-process Player, exporter or sample encoder as the oracle.
+#[path = "support/document.rs"]
+mod document;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
