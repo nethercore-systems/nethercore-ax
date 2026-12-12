@@ -171,6 +171,68 @@ fn score(one: i32, two: i32) -> Value {
 }
 
 #[test]
+fn split_input_requires_an_explicit_window_and_supported_schema() {
+    let mut c = Case::new("split-mode");
+    for mode in ["run", "draw", "check-window", "check-texture"] {
+        c.command = mode;
+        assert_eq!(c.run(mode, "4", "--split-kbm", 2)["reason"], "usage");
+    }
+    c.command = "window";
+    c.run("mixed", "4", "--split-kbm --neutral", 2);
+    c.export(&PROJECT.replace("button", "vector"), ENTRY);
+    #[cfg(windows)]
+    assert_eq!(
+        c.run("wrong", "4", "--split-kbm", 2)["reason"],
+        "expected_one_button"
+    );
+    #[cfg(not(windows))]
+    assert_eq!(
+        c.run("unsupported", "4", "--split-kbm", 6)["reason"],
+        "split_kbm"
+    );
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires a Windows desktop and GPU; do not enable input"]
+fn unarmed_window_records_and_replays_without_devices() {
+    let mut c = Case::new("split-window");
+    c.command = "window";
+    c.invoke("live", "120", "--split-kbm", 0);
+    let dir = c.cwd.join("live");
+    let live: Value = serde_json::from_slice(&fs::read(dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(live["graphics"]["last_frame"]["presented"], true);
+    assert_eq!(live["identity"]["neutral"], false);
+    assert_eq!(live["identity"]["paced"], true);
+    assert_eq!(live["artifacts"].as_array().unwrap().len(), 2);
+    for (i, name) in ["schema.json", "inputs.bin"].into_iter().enumerate() {
+        let path = dir.join(name);
+        assert_eq!(live["artifacts"][i]["sha256"], hash(&path));
+        fs::copy(path, c.cwd.join(name)).unwrap();
+    }
+    let recorded = fs::read(c.cwd.join("inputs.bin")).unwrap();
+    assert_eq!(recorded, vec![0; 120 * 2 * 44]);
+    c.command = "run";
+    let script = "--input-schema schema.json --inputs inputs.bin";
+    c.put("inputs.bin", &recorded[1..]);
+    assert_eq!(c.run("bad", "120", script, 2)["reason"], "truncated");
+    c.put("inputs.bin", recorded);
+    let replay = c.run("replay", "120", script, 0);
+    for key in ["forward", "last_confirmed", "result"] {
+        assert_eq!(live[key], replay[key]);
+    }
+    for key in [
+        "inputs_sha256",
+        "actions_sha256",
+        "context_sha256",
+        "rom_sha256",
+        "player_sha256",
+    ] {
+        assert_eq!(live["identity"][key], replay["identity"][key]);
+    }
+}
+
+#[test]
 fn moved_mesh_changes_geometry_not_the_rules() {
     let c = Case::new("mesh");
     let first = c.run("pickup", "4", BOTH, 0);
