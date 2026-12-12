@@ -506,12 +506,14 @@ fn draw_receipt_reserves_both_vectors() {
             .map(|v| {
                 v.rects.capacity() * size_of::<[i32; 5]>()
                     + v.meshes.capacity() * size_of::<([f32; 3], u32)>()
+                    + v.hud.capacity() * size_of::<ax_graphics::canvas::Quad>()
             })
             .sum::<usize>();
     assert_eq!(payload, bytes);
     let receipt = json!(run);
     assert_eq!(receipt["views"].as_array().unwrap().len(), 2);
     assert!(receipt["views"][0].get("meshes").is_none());
+    assert!(receipt["views"][0].get("hud").is_none());
     assert_eq!(budgets.usage(Pool::Temporary).live, bytes);
     drop(run);
     assert_eq!(budgets.usage(Pool::Temporary).live, 0);

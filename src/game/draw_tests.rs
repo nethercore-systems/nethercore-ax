@@ -110,6 +110,11 @@ fn draw_effects_are_discarded_even_on_error() {
         "ax.rect(1.5,0,1,1,1)",
         "ax.rect(1,2,0,4,5)",
         "ax.rect(1,2,3,4,16777216)",
+        "ax.canvas(0,180)",
+        "ax.canvas(320,180); ax.canvas(640,360)",
+        "ax.sprite(1,0,0,0,1,0,0,1,1,0)",
+        "ax.text(1,'8',0,0,0,{1,2,3,0/0})",
+        "ax.text(1,'123456789012345678901234567890123',0,0,0)",
         "for i=1,32 do ax.rect(i,0,1,1,1) end",
         "while true do end",
         "local s='x'; for i=1,24 do s=s..s end",
@@ -142,6 +147,37 @@ fn draw_effects_are_discarded_even_on_error() {
         assert_eq!(game.last_confirmed(), None);
         assert_eq!(forward(&mut game), control, "{bad}");
     }
+}
+
+#[test]
+fn bitmap_recording_is_view_local_and_copies_clip_and_scalars() {
+    let mut game = start(
+        r#"
+        local function noop() end
+        return {init=noop,update=noop,draw=function()
+            if ax.view().slot == 1 then ax.canvas(320,180) end
+            local clip={-1,0,12,10}
+            ax.text(1,'☃1',-2,0,4294967295,clip)
+            clip[1]=99
+            for i=1,30 do ax.sprite(2,1,1,1,1,i,0,1,1,0) end
+        end}
+    "#,
+        Delivery::Live,
+    );
+    let views = game.draw(BOTH).unwrap();
+    assert_eq!(views[0].canvas, Some([320, 180]));
+    assert_eq!(views[1].canvas, None);
+    assert_eq!(views[0].hud, views[1].hud);
+    let items = &views[0].hud;
+    assert_eq!(items.len(), 32);
+    assert_eq!(
+        items[0].image,
+        ax_graphics::canvas::Image::Glyph(1, '☃' as u32)
+    );
+    assert_eq!(items[0].clip, [-1, 0, 12, 10]);
+    assert_eq!(items[0].rgba, u32::MAX);
+    assert_eq!(items[1].dst, [6, 0, 6, 10]);
+    assert_eq!(game.draw(BOTH).unwrap(), views);
 }
 
 #[test]
