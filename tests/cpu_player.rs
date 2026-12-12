@@ -194,6 +194,31 @@ fn ordinary_edit_changes_confirmed_play_not_the_player() {
 }
 
 #[test]
+fn compiler_limits_are_separate_from_entry_size_and_gameplay() {
+    let c = Case::new("compile");
+    let mut entry = String::new();
+    for name in ["comment", "literals"] {
+        if name == "literals" {
+            entry = format!("local data = {{{}}}\n", "1234,".repeat(12_000));
+        }
+        entry.push_str(ENTRY);
+        entry.push_str("\n--");
+        entry.push_str(&"x".repeat(65536 - entry.len()));
+        c.export(PROJECT, &entry);
+        let r = c.run(name, "4", BOTH, 0);
+        assert_eq!(r["result"], score(1, 0));
+        assert_eq!(r["limits"]["compiler_process_bytes"], 128 << 20);
+        assert_eq!(r["limits"]["compiler_cpu_seconds"], 1);
+    }
+    entry.push('x');
+    c.export(PROJECT, &entry);
+    assert_eq!(
+        c.run("over", "4", BOTH, 6)["reason"],
+        "compiler_input_limit"
+    );
+}
+
+#[test]
 fn declarations_are_independent_and_ordered() {
     let c = Case::new("actions");
     let declaration = r#"actions = [["move", "button"]]"#;

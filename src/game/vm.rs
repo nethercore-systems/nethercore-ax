@@ -61,13 +61,7 @@ unsafe extern "C-unwind" fn interrupt(l: State, gc: i32) {
 
 impl Vm {
     pub(super) fn new(source: &str, context: &Context) -> Result<Self, Fault> {
-        let compiler = super::compiler();
-        let wrapper = compiler
-            .compile(include_str!("authority.luau"))
-            .map_err(|_| Fault::from("authority compilation failed"))?;
-        let guest = compiler
-            .compile(source)
-            .map_err(|_| Fault::Invalid("invalid Game source".into()))?;
+        let (wrapper, guest) = super::compile::compile(source)?;
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
         if l.is_null() {

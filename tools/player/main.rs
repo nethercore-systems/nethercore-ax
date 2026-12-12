@@ -1,4 +1,6 @@
 //! CPU-only production Player. No device, service or presentation startup.
+#[cfg(test)]
+mod compile_tests;
 mod files;
 mod input;
 
@@ -28,8 +30,6 @@ const MAX_UPDATES: usize = 8192;
 const MAX_STALLS: u64 = 32;
 const WINDOW: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(60);
-// Bound the in-process compiler input independently of the reader's asset pool.
-const MAX_ENTRY: usize = 64 << 10;
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -82,6 +82,7 @@ impl Failure {
 impl From<Fault> for Failure {
     fn from(error: Fault) -> Self {
         match error {
+            Fault::Compiler => Self::host("compiler_stopped", "entry").phase("compile"),
             Fault::Callback(name) => Self::rom("missing_callback", name).phase("load"),
             Fault::Invalid(_) => Self::rom("invalid_source", "entry").phase("compile"),
             Fault::Host(_) => Self::host("session_failed", "game"),
@@ -178,7 +179,7 @@ impl Run {
             .actions()
             .map_err(|_| Failure::host("read_failed", "actions"))?
             .ok_or_else(|| Failure::rom("missing_schema", "actions"))?;
-        if rom.source().len() > MAX_ENTRY {
+        if rom.source().len() > Game::COMPILER_INPUT {
             return Err(Failure::new(
                 6,
                 "unsupported",
@@ -294,9 +295,9 @@ impl Run {
     }
 }
 
-fn command() -> Result<()> {
+fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let usage = || Failure::input("usage", "arguments");
-    let args: Vec<_> = env::args_os().skip(1).take(14).collect();
+    let args: Vec<_> = args.take(14).collect();
     let args = args
         .iter()
         .map(|a| a.to_str().filter(|s| s.len() <= 128).ok_or_else(usage))
@@ -315,7 +316,9 @@ fn command() -> Result<()> {
         "limits": {"ticks": MAX_TICKS, "attempts": MAX_STEPS, "updates": MAX_UPDATES,
             "vm_heap_bytes": Game::HEAP_BYTES, "work_per_call": Game::WORK_PER_CALL,
             "call_timeout_seconds": Game::WATCHDOG.as_secs(),
-            "consecutive_stalls": MAX_STALLS, "rom_bytes": MAX_PACKAGED_BYTES, "compiler_input_bytes": MAX_ENTRY,
+            "consecutive_stalls": MAX_STALLS, "rom_bytes": MAX_PACKAGED_BYTES, "compiler_input_bytes": Game::COMPILER_INPUT,
+            "compiler_process_bytes": Game::COMPILER_BYTES, "compiler_cpu_seconds": Game::COMPILER_SECONDS,
+            "compiler_timeout_seconds": Game::COMPILER_TIMEOUT.as_secs(), "compiler_reply_bytes": Game::COMPILER_REPLY,
             "json_bytes_each": input::JSON_LIMIT, "report_bytes": files::REPORT_LIMIT, "timeout_seconds": TIMEOUT.as_secs()}
     });
     let status = match &result {
@@ -336,7 +339,8 @@ fn command() -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match command() {
+    ax_bench::game::compiler_worker(|_, _| {});
+    match command(env::args_os().skip(1)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = writeln!(
@@ -349,6 +353,11 @@ fn main() -> ExitCode {
             ExitCode::from(e.exit)
         }
     }
+}
+
+#[test]
+fn ax_compile_worker() {
+    ax_bench::game::compiler_worker(compile_tests::probe);
 }
 
 #[test]

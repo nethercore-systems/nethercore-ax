@@ -1,8 +1,10 @@
 //! Fixed authority for an already admitted Game entry. The caller owns input history;
 //! this component applies its ordered work, not its transport or presentation.
+mod compile;
 mod contract;
 pub(crate) mod source;
 mod vm;
+pub use compile::compiler_worker;
 pub use source::check_source;
 
 use crate::{Step, cartridge::Manifest, host::Stop, scheduler::FixedClock};
@@ -19,6 +21,7 @@ pub(crate) fn compiler() -> mlua::chunk::Compiler {
 
 #[derive(Debug)]
 pub enum Fault {
+    Compiler,
     Invalid(String),
     Callback(&'static str),
     Guest(&'static str, Option<Stop>),
@@ -34,6 +37,7 @@ impl From<&str> for Fault {
 impl From<Fault> for String {
     fn from(fault: Fault) -> Self {
         match fault {
+            Fault::Compiler => "Game compiler stopped".into(),
             Fault::Invalid(s) | Fault::Host(s) => s,
             Fault::Callback(name) => format!("missing or non-callable callback: {name}"),
             Fault::Guest(_, Some(stop)) => stop.to_string(),
@@ -87,6 +91,11 @@ pub struct Game {
 
 impl Game {
     // Current development profile, also reported by the Player.
+    pub const COMPILER_INPUT: usize = 64 << 10;
+    pub const COMPILER_BYTES: usize = 128 << 20;
+    pub const COMPILER_REPLY: usize = 4 << 20;
+    pub const COMPILER_SECONDS: u64 = 1;
+    pub const COMPILER_TIMEOUT: Duration = Duration::from_secs(5);
     pub const HEAP_BYTES: usize = 4 << 20;
     pub const WORK_PER_CALL: u32 = crate::host::FIXTURE_WORK;
     pub const WATCHDOG: Duration = crate::host::FIXTURE_WATCHDOG;

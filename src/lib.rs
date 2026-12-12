@@ -146,3 +146,8 @@ impl<S: 'static> InputSession<S> {
         Ok((requests, confirmed))
     }
 }
+
+#[test]
+fn ax_compile_worker() {
+    game::compiler_worker(|_, _| {});
+}

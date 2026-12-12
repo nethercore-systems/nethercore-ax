@@ -9,6 +9,11 @@ use ax_bench::{
 use ggrs::{Frame, GameStateCell, GgrsRequest, InputStatus};
 use std::{collections::BTreeMap, time::Duration};
 
+#[test]
+fn ax_compile_worker() {
+    ax_bench::game::compiler_worker(|_, _| {});
+}
+
 const MANIFEST: Manifest = Manifest {
     contract_version: 1,
     modes: &[Mode {
