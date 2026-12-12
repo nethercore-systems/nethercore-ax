@@ -204,7 +204,12 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
             worlds.insert(id, world);
         }
         if before == worlds.len() {
-            let id = nodes.keys().find(|id| !worlds.contains_key(*id)).unwrap();
+            let mut id = *nodes.keys().find(|id| !worlds.contains_key(*id)).unwrap();
+            // Every unresolved node has a checked, unresolved parent. After
+            // this many hops we're on a cycle, not a descendant blocked by it.
+            for _ in 0..nodes.len() - before {
+                id = nodes[id].0.get("parent").and_then(Item::as_str).unwrap();
+            }
             return Err(Diagnostic::at(id, "parent", "cyclic parent chain"));
         }
     }

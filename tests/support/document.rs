@@ -135,15 +135,15 @@ fn records_document_round_trip() {
         assert(before.source == initial.source)
         assert(before.revision ~= initial.revision and before.revision ~= edited.revision)
         mismatches = ''
-        local function invalid(find, replacement)
-            local text, count = edited.source:gsub(find, replacement, 1)
+        function invalid(find, replacement, source)
+            local text, count = (source or edited.source):gsub(find, replacement, 1)
             assert(count == 1, find)
             local e = reject('invalid', project.edit(name, before.revision, text))
             local d = read()
             assert(d.revision == before.revision and d.source == before.source and d.dirty == before.dirty)
             return e
         end
-        local function bad(find, replacement, record, field)
+        function bad(find, replacement, record, field)
             local e = invalid(find, replacement)
             if e.record ~= record or e.field ~= field then
                 mismatches ..= '\n' .. (record or '-') .. '|' .. field .. ' got '
@@ -153,6 +153,37 @@ fn records_document_round_trip() {
         bad('amount = 40', 'amount = "40"', 'west', 'amount')
         bad('amount = 10', 'amount = 41', 'east', 'amount')
         bad('start = "west"', 'start = "gone"', 'lane', 'start')
+    "#,
+    );
+    run(
+        &script,
+        r#"
+        -- east sorts first, but can be a descendant outside the cycle.
+        local chain = edited.source:gsub('parent = "lane"\n', '')
+            :gsub('records%.east%]', 'records.east]\nparent = "lane"')
+            :gsub('records%.lane%]', 'records.lane]\nparent = "west"')
+        for _, id in {'east', 'lane', 'west'} do
+            local e = invalid('records%.' .. id .. '%]\n.-kind',
+                'records.' .. id .. ']\nparent = "' .. id .. '"\nkind', chain)
+            if e.record ~= id or e.field ~= 'parent' or not e.detail:find('cyclic') then
+                mismatches ..= '\nwrong self-cycle: ' .. id
+            end
+        end
+        local function cycle()
+            return invalid('records%.west%]', 'records.west]\nparent = "lane"', chain)
+        end
+        local edge = cycle()
+        if not ((edge.record == 'lane' or edge.record == 'west') and edge.field == 'parent'
+            and edge.detail:find('cyclic') and cycle().record == edge.record) then
+            mismatches ..= '\nwrong edge for lane-west cycle'
+        end
+        local missing = invalid('parent = "west"', 'parent = "absent"', chain)
+        assert(missing.record == 'lane' and missing.field == 'parent' and missing.detail:find('unknown parent'))
+    "#,
+    );
+    run(
+        &script,
+        r#"
         bad('parent = "lane"\nmesh = "pickup"', 'parent = "lane"\nmesh = "lost"', 'west', 'mesh')
         bad('records%.east', 'records.East', 'East', 'id')
         bad('records%.west', 'records.West', 'West', 'id')
@@ -162,6 +193,23 @@ fn records_document_round_trip() {
         bad('max = 40', 'max = 0', nil, 'amount')
         bad('"pickup type" = "string"', '"pickup type" = 7', nil, 'pickup type')
         bad('start = "record"', '" " = "record"', nil, ' ')
+        bad('amount = 40', '"sha256:notes" = 40', 'west', 'sha256:notes')
+        local function addresses(key)
+            local id = invalid('records%.east', 'records."' .. key .. '"')
+            local prop = invalid('amount = 40', '"' .. key .. '" = 40')
+            assert(id.field == 'id' and prop.record == 'west' and id.record == prop.field)
+            assert(#id.record <= 255 and #id.detail < 512 and #prop.detail < 512)
+            return id.record
+        end
+        local digest = addresses(string.rep('x', 4000))
+        if addresses(digest) == digest then
+            mismatches ..= '\nliteral key aliases a digest address'
+        end
+    "#,
+    );
+    run(
+        &script,
+        r#"
         for _, prefix in {string.rep('x', 255), string.rep('é', 128)} do
             local previous
             for _, suffix in {'a', 'b'} do
@@ -481,6 +529,25 @@ fn records_document_group_at_development_record_bound() {
         "255 records, {} source bytes, group + undo + redo + reads {:?}",
         text.len(),
         start.elapsed()
+    );
+    // The longest possible tail leads to a single self-parent at the end.
+    let mut cycle =
+        String::from("contract=1\nentry='main.luau'\n[modes]\nduel=[[2]]\n[scene.records]\n");
+    for i in 0..255 {
+        cycle.push_str(&format!(
+            "jab{i}={{kind='marker',parent='jab{}'}}\n",
+            (i + 1).min(254)
+        ));
+    }
+    vm.run(|lua| lua.globals().set("cycle", cycle)).unwrap();
+    run(
+        &vm,
+        r#"
+        local d = check(3, 6)
+        local ok, e = project.edit(name, d.revision, cycle)
+        assert(not ok and e.code == 'invalid' and e.record == 'jab254' and e.field == 'parent', e.detail)
+        assert(check(3, 6).revision == d.revision)
+    "#,
     );
     assert_eq!(fs::read_to_string(path).unwrap(), text);
 }

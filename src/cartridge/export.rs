@@ -40,13 +40,15 @@ impl Diagnostic {
     }
 
     pub(super) fn located(record: Option<&str>, field: &str, detail: impl Into<String>) -> Self {
-        // Invalid keys can exceed the entire address allowance. A prefix alone
-        // would give two different offending keys the same location.
+        // Hash oversized keys and literals that would impersonate a digest.
         let key = |s: &str| {
-            if s.len() <= 255 {
-                s.to_owned()
-            } else {
+            let digest = s.strip_prefix("sha256:").is_some_and(|hex| {
+                hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            });
+            if s.len() > 255 || digest {
                 format!("sha256:{:x}", Sha256::digest(s))
+            } else {
+                s.to_owned()
             }
         };
         Self {
