@@ -1,5 +1,6 @@
 contract = 1
 entry = "main.luau"
+mesh = "pickup"
 actions = [["move", "button"]]
 
 [modes]
