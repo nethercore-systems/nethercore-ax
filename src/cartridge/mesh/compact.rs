@@ -142,6 +142,12 @@ fn compress(header: &[u8], stride: usize, body: &[u8], uv: &[Range]) -> Result<V
     Ok(bytes)
 }
 
+// Match mapped() for negative UVs, not Rust's signed fract().
+fn cell(x: f32, size: u32) -> (f32, u32) {
+    let tile = x.floor();
+    (tile, (((x - tile) * size as f32) as u32).min(size - 1))
+}
+
 fn candidate(header: &[u8], body: &[u8], mesh: &StaticMesh<'_>, motion: f64) -> Option<Vec<u8>> {
     let mut ranges = [Range::default(); 5];
     for (i, r) in ranges[..3].iter_mut().enumerate() {
@@ -173,15 +179,9 @@ fn candidate(header: &[u8], body: &[u8], mesh: &StaticMesh<'_>, motion: f64) -> 
         if !qualifies(row, &decoded, motion, f64::from(texels)) {
             return None;
         }
-        // A tiny UV error can move a whole panel across a nearest-repeat
-        // boundary. Match mapped() at each corner, not Rust's signed fract().
         if let Some(images) = mesh.images {
             for (offset, size) in [24, 28].into_iter().zip(images.size) {
-                let cell = |x: f32| {
-                    let tile = x.floor();
-                    (tile, (((x - tile) * size as f32) as u32).min(size - 1))
-                };
-                if cell(scalar(&row[offset..])) != cell(scalar(&decoded[offset..])) {
+                if cell(scalar(&row[offset..]), size) != cell(scalar(&decoded[offset..]), size) {
                     return None;
                 }
             }
@@ -202,6 +202,31 @@ fn candidate(header: &[u8], body: &[u8], mesh: &StaticMesh<'_>, motion: f64) -> 
     let mut decoded = vec![0; record.resident];
     record.decode(&mut decoded).ok()?;
     super::validate(&decoded).ok()?;
+    if let Some(images) = mesh.images {
+        // Each interpolated texel boundary is a segment ending on triangle
+        // edges. At any decoded crossing the original UV differs by at most
+        // the larger endpoint error. Divide by the original edge span to
+        // bound the shift of *every* crossing, regardless of repeat count.
+        let vertices = &decoded[header.len()..];
+        for face in mesh.geometry()[mesh.vertex_bytes..].chunks_exact(12) {
+            for (offset, size) in [24, 28].into_iter().zip(images.size) {
+                if size == 1 {
+                    continue;
+                }
+                let [a, b, c] = [0, 4, 8].map(|corner| {
+                    let i = word(&face[corner..]) as usize * SURFACE + offset;
+                    let x = scalar(&body[i..]);
+                    let error = (f64::from(x) - f64::from(scalar(&vertices[i..]))).abs();
+                    (cell(x, size), f64::from(x), error)
+                });
+                for ((from, x, dx), (to, y, dy)) in [(a, b), (b, c), (c, a)] {
+                    if from != to && dx.max(dy) * f64::from(texels) > (x - y).abs() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
     Some(bytes)
 }
 
@@ -639,6 +664,42 @@ fn compact_mesh_mapped_repeat_cells() {
             let u = scalar(&view.vertices()[SURFACE + 24 + 4 * axis..]);
             let texel = ((u - u.floor()) * 2.) as u32;
             assert_eq!(texel, 0, "axis={axis} step={step} decoded={u}");
+            assert!(float);
+        }
+    }
+}
+
+#[test]
+fn compact_mesh_interpolated_boundaries() {
+    use serde_json::json;
+    for axis in [0, 1] {
+        for boundary in [0., 0.5, -1.] {
+            let (_, mut mesh) = compact_fixture::fixture(false);
+            let surface = &mut mesh["surface"];
+            surface["images"]["size"] = json!([2 - axis, 1 + axis]);
+            // One panel sets the range. The others straddle a single boundary
+            // so closely that rounding can move the split without flipping a corner.
+            for (i, uv) in surface["uv"].as_array_mut().unwrap().iter_mut().enumerate() {
+                let right = matches!(i % 4, 1 | 2);
+                let delta = match (i < 4, right) {
+                    (true, false) => -1.,
+                    (true, true) => 1.4,
+                    (false, false) => -0.000012,
+                    (false, true) => 0.000012,
+                };
+                uv[axis] = json!(boundary + delta);
+            }
+            let [left, right] = [4, 5].map(|i| surface["uv"][i][axis].as_f64().unwrap() as f32);
+            let (float, data) = selected(&mesh);
+            let view = StaticMesh::layout(&data).unwrap();
+            let [a, b] = [4, 5].map(|i| scalar(&view.vertices()[i * SURFACE + 24 + 4 * axis..]));
+            assert!(a < boundary && boundary < b);
+            let split = (boundary - a) / (b - a);
+            assert_eq!(
+                split,
+                (boundary - left) / (right - left),
+                "axis={axis} boundary={boundary}"
+            );
             assert!(float);
         }
     }
