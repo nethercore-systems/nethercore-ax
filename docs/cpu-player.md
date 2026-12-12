@@ -1,0 +1,64 @@
+# Run a cartridge without devices
+
+The CPU-only Player runs an exported Game with local seats and no editor, graphics, audio, controllers or service. It requires `init`, `update` and `draw`, calls `init` once and never draws. It returns the first confirmed `ax.finish_match` outcome, if any, and continues to the requested tick count.
+
+## Try the pickup duel
+
+From the repository root in Bash (including Git Bash), use the [contributor toolchain](../CONTRIBUTING.md#fresh-checkout). Use a private, stable local directory on a filesystem supporting hard links. Start with a fresh directory each time.
+
+```sh
+cargo build --locked --release --bin ax-export --bin ax-player
+bin="$PWD/target/release"
+work=$(mktemp -d)
+cp -R examples/pickup "$work/source"
+mkdir "$work/play"
+cd "$work"
+"$bin/ax-export" source pickup.axrom
+mv pickup.axrom play/
+cd play
+```
+
+Only the ROM moves. The following Python 3 snippet makes the host's session and independent scripts in `play`; the Player doesn't use Python or read the source project. The two 352-byte files contain [44-byte samples](adr/0002-player-input.md#development-sample-209), tick first, then ascending slot. `P`, `H`, `R`, `I` below mean press, hold, release and idle. Only bit zero of held, pressed and released is used.
+
+```sh
+python - <<'PY'
+from pathlib import Path
+from struct import pack
+Path('duel.json').write_text('{"version":1,"mode":"pickup-duel","player_count":2,"slots":[1,2],"teams":[1,2],"seed":2,"params":{"spawn_distance":2},"starting_saves":[null,null]}')
+Path('move.json').write_text('{"version":1,"actions":[{"name":"move","kind":"button"}]}')
+for name, pairs in [('both', 'PPHHRRPP'), ('wait', 'PPRHIRPP')]:
+    Path(name + '.bin').write_bytes(b''.join(pack('<QQQ20x', p in 'PH', p == 'P', p == 'R') for p in pairs))
+PY
+"$bin/ax-player" run pickup.axrom --session duel.json --ticks 4 --neutral --out neutral
+"$bin/ax-player" run pickup.axrom --session duel.json --ticks 4 --input-schema move.json --inputs both.bin --out tie
+"$bin/ax-player" run pickup.axrom --session duel.json --ticks 4 --input-schema move.json --inputs wait.bin --out wait
+"$bin/ax-player" run pickup.axrom --session duel.json --ticks 4 --input-schema move.json --inputs both.bin --paced --out paced
+python -m json.tool tie/report.json
+```
+
+Look for `forward: 4` and `last_confirmed: 3` in each report. Neutral never reaches the pickup (`result: null`). Both players start two moves away. On tick 1 they arrive together; slot 1 wins the tie, so `result.outcome.values` is `{"1":1,"2":0}`. In Wait, slot 1 releases instead; slot 2 wins 0–1. `--paced` uses the same 120 Hz fixed updates against elapsed time instead of making all ticks immediately due. It changes the pacing flag, not the confirmed result.
+
+In `../source/main.luau`, change `score[slot] += 1` to `score[slot] += 2`. Re-export with no Rust rebuild:
+
+```sh
+"$bin/ax-export" ../source edited.axrom
+"$bin/ax-player" run edited.axrom --session duel.json --ticks 4 --input-schema move.json --inputs both.bin --out edited
+python -m json.tool edited/report.json
+```
+
+Expect **2–0 on tick 1**. Compare `identity.player_sha256`, `context_sha256` and `inputs_sha256` with the tie run: they stay the same; `rom_sha256` and `rules_sha256` change. To test refusal, change only `move` to `fire` in `move.json` and rerun the tie command with `--out refused`. Expect exit 2, `schema_mismatch` at `actions[0].name`, zero forward ticks and no confirmed tick. Restore `move` and use another fresh output name.
+
+From the checkout, `cargo test --locked --release -p ax-bench --test cpu_player -- --nocapture --test-threads=1` runs the [binary regression](../tests/cpu_player.rs) without manual edits. It removes the project before launch and checks all three scripts with and without pacing.
+
+## Inputs and receipt v1
+
+Use the argument order above, choosing either `--neutral` or both script options. Use regular files in the working directory and a new output directory name. Names start with an ASCII letter or digit, then ASCII letters, digits, dots, underscores or hyphens (128 bytes total; no final dot or device names). No symlinks, reparse points, path components or concurrent changes to the directory. Windows inherits its permissions. Linux needs `/proc/self/exe` to identify the running binary.
+
+- The [project](../examples/pickup/ax.toml) declares actions in [manifest schema 2](adr/0004-cartridge-budget-and-export.md#export-a-script-project). Every script declares its own ordered names and kinds in JSON v1. Both must match exactly before any sample decode or guest execution. Neutral generates zeros. Supply exactly `ticks × player_count × 44` bytes for a script.
+- Session v1 requires every field shown. Use 1–16 ordered slots numbered from 1, a declared mode/layout, all null teams or assigned team IDs (1–255), a 0–65535 seed, up to 32 integer parameters (signed 32-bit, valid AX IDs), and one null save per seat. Each JSON file is limited to 16 KiB.
+- The package limit is 16 MiB. This development Player compiles at most 64 KiB of expanded single-entry source after bounded admission. This limits this host, not project size or the exporter. The existing Game profile uses a 4 MiB heap and 10,000 work units per protected call with a separate five-second watchdog. These are not process memory or hard wall-time guarantees.
+- Request 1–4096 ticks. The host stops at 8192 attempts or updates including repeats, 32 consecutive stalls or a 60-second drive watchdog. Only forward updates count toward completion. `restores`, `max_depth`, `resimulated` and `stalls` measure separate work. Local seats don't simulate late delivery.
+- Require exit 0 and a complete `report.json` (UTF-8, at most 64 KiB, published only after writing). `identity` includes hashes of the executable, ROM, source rules, canonical session, ordered actions and sample bytes plus runtime, rate, prediction and capability settings. Keep the original inputs and binary for reproduction; the receipt is not a recording. No cross-build promise.
+- Exit 2 means invalid input; 3 invalid ROM, source or callbacks; 4 guest error or budget exhaustion; 5 host, I/O, timeout or stall failure; 6 unsupported compiler input size. Where writable, failures return `partial: true`, a safe reason, field, phase and relevant zero-based tick, without a winner or guest logs. Invalid output or publication failure can leave no report. Stdout is silent; stderr is bounded to 4 KiB. Use a different output name for retry.
+
+[ADR 0028](adr/0028-cpu-player.md) separates run/report from proposed recording, inspection, comparison and media features. No such artifacts are emitted here.

@@ -1,0 +1,406 @@
+//! No in-process Player, exporter or sample encoder as the oracle.
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+
+const PLAYER: &str = env!("CARGO_BIN_EXE_ax-player");
+const EXPORT: &str = env!("CARGO_BIN_EXE_ax-export");
+const PROJECT: &str = include_str!("../examples/pickup/ax.toml");
+const ENTRY: &str = include_str!("../examples/pickup/main.luau");
+const SESSION: &str = r#"{"version":1,"mode":"pickup-duel","player_count":2,"slots":[1,2],"teams":[1,2],"seed":2,"params":{"spawn_distance":2},"starting_saves":[null,null]}"#;
+const SCHEMA: &str = r#"{"version":1,"actions":[{"name":"move","kind":"button"}]}"#;
+const BOTH: &str = "--input-schema move.json --inputs both.bin";
+const WAIT: &str = "--input-schema move.json --inputs wait.bin";
+
+fn hash(path: impl AsRef<Path>) -> String {
+    format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+}
+
+fn script(pairs: &[u8; 8]) -> Vec<u8> {
+    let mut data = vec![0; 352];
+    for (sample, pair) in data.chunks_exact_mut(44).zip(pairs) {
+        sample[0] = u8::from(matches!(pair, b'P' | b'H'));
+        sample[8] = u8::from(*pair == b'P');
+        sample[16] = u8::from(*pair == b'R');
+    }
+    data
+}
+
+struct Case {
+    root: PathBuf,
+    cwd: PathBuf,
+}
+
+impl Case {
+    fn new(name: &str) -> Self {
+        let root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("ax-player-{name}-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let cwd = root.join("private-workspace");
+        fs::create_dir(&cwd).unwrap();
+        let case = Self { root, cwd };
+        case.export(PROJECT, ENTRY);
+        assert_eq!(case.cwd.read_dir().unwrap().count(), 1);
+        case.put("session.json", SESSION);
+        case.put("move.json", SCHEMA);
+        case.put("both.bin", script(b"PPHHRRPP"));
+        case.put("wait.bin", script(b"PPRHIRPP"));
+        case
+    }
+
+    fn put(&self, name: &str, bytes: impl AsRef<[u8]>) {
+        fs::write(self.cwd.join(name), bytes).unwrap();
+    }
+
+    fn export(&self, manifest: &str, entry: &str) {
+        let project = self.root.join("source");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("ax.toml"), manifest).unwrap();
+        fs::write(project.join("main.luau"), entry).unwrap();
+        let cart = project.join("game.axrom");
+        let out = Command::new(EXPORT)
+            .arg(&project)
+            .arg(&cart)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        fs::rename(cart, self.cwd.join("game.axrom")).unwrap();
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    fn invoke(&self, out: &str, ticks: &str, args: &str, exit: i32) -> Duration {
+        let start = Instant::now();
+        let child = Command::new(PLAYER)
+            .current_dir(&self.cwd)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .args([
+                "run",
+                "game.axrom",
+                "--session",
+                "session.json",
+                "--ticks",
+                ticks,
+            ])
+            .args(args.split_ascii_whitespace())
+            .args(["--out", out])
+            .output()
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(child.status.code(), Some(exit), "{out} {child:?}");
+        assert!(child.stdout.is_empty() && child.stderr.len() <= 4096);
+        assert_eq!(child.stderr.is_empty(), exit == 0);
+        assert!(!String::from_utf8_lossy(&child.stderr).contains("private"));
+        elapsed
+    }
+
+    fn run(&self, out: &str, ticks: &str, args: &str, exit: i32) -> Value {
+        let elapsed = self.invoke(out, ticks, args, exit);
+        let dir = self.cwd.join(out);
+        assert_eq!(dir.read_dir().unwrap().count(), 1);
+        let bytes = fs::read_to_string(dir.join("report.json")).unwrap();
+        assert!(bytes.len() <= 65536 && !bytes.contains("private"));
+        let r: Value = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(r["version"], 1);
+        assert_eq!(r["exit"], exit);
+        assert_eq!(r["partial"], exit != 0);
+        assert_eq!(r["artifacts"], json!([]));
+        if exit == 0 {
+            let n: i32 = ticks.parse().unwrap();
+            assert_eq!(r["status"], "ok");
+            assert_eq!(r["initialized"], true);
+            assert_eq!(r["requested"], n);
+            assert_eq!(r["forward"], n);
+            assert_eq!(r["attempts"], n);
+            assert_eq!(r["last_confirmed"], n - 1);
+            for key in ["restores", "max_depth", "resimulated", "stalls"] {
+                assert_eq!(r[key], 0);
+            }
+            assert_eq!(
+                r["identity"]["rom_sha256"],
+                hash(self.cwd.join("game.axrom"))
+            );
+            if args.ends_with("--paced") {
+                assert!(elapsed.as_nanos() * 120 >= n as u128 * 1_000_000_000);
+            }
+        } else {
+            assert!(r["result"].is_null());
+            if exit != 4 || r["phase"] != "update" {
+                assert_eq!(r["initialized"], false);
+                assert_eq!(r["forward"], 0);
+                assert_eq!(r["attempts"], 0);
+                assert_eq!(r.get("last_confirmed"), Some(&Value::Null));
+            }
+        }
+        if matches!(
+            out,
+            "both" | "wait" | "edited" | "neutral" | "work" | "renamed" | "long"
+        ) {
+            println!("{out}: {elapsed:?}, {} bytes, {}", bytes.len(), r);
+        }
+        r
+    }
+}
+
+impl Drop for Case {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+
+fn score(one: i32, two: i32) -> Value {
+    json!({"tick":1,"outcome":{"kind":"scores","teams":false,"values":{"1":one,"2":two}}})
+}
+
+#[test]
+fn ordinary_edit_changes_confirmed_play_not_the_player() {
+    let binary = hash(PLAYER);
+    let c = Case::new("rules");
+    let rom = fs::read(c.cwd.join("game.axrom")).unwrap();
+    assert_eq!(&rom[4..12], b"\x02\0\x02\0\x23\0\0\0");
+    assert_eq!(&rom[44..51], b"\x01\x04move\0");
+    for (name, args, want, inputs) in [
+        ("neutral", "--neutral", Value::Null, vec![0; 352]),
+        ("both", BOTH, score(1, 0), script(b"PPHHRRPP")),
+        ("wait", WAIT, score(0, 1), script(b"PPRHIRPP")),
+    ] {
+        let mut straight = c.run(name, "4", args, 0);
+        assert_eq!(straight["result"], want);
+        let id = &straight["identity"];
+        assert_eq!(id["player_sha256"], binary);
+        assert_eq!(id["seed"], 2);
+        assert_eq!(id["inputs_sha256"], format!("{:x}", Sha256::digest(inputs)));
+        assert_eq!(id["paced"], false);
+        straight["identity"]["paced"] = json!(true);
+        assert_eq!(
+            straight,
+            c.run(&format!("{name}-paced"), "4", &format!("{args} --paced"), 0)
+        );
+    }
+    let edited = ENTRY.replace("score[slot] += 1", "score[slot] += 2");
+    c.export(PROJECT, &edited);
+    let changed = c.run("edited", "4", BOTH, 0);
+    assert_eq!(changed["result"], score(2, 0));
+    assert_eq!(changed["identity"]["player_sha256"], binary);
+    assert_eq!(hash(PLAYER), binary);
+    c.run("long", "4096", "--neutral", 0);
+}
+
+#[test]
+fn declarations_are_independent_and_ordered() {
+    let c = Case::new("actions");
+    let declaration = r#"actions = [["move", "button"]]"#;
+    c.export(&PROJECT.replace(declaration, ""), ENTRY);
+    assert_eq!(c.run("absent", "4", BOTH, 3)["reason"], "missing_schema");
+    c.export(&PROJECT.replace(declaration, "actions = []"), ENTRY);
+    c.run("empty", "4", "--neutral", 0);
+    c.run("not-empty", "4", BOTH, 2);
+
+    let two = PROJECT.replace(
+        declaration,
+        "actions = [['move','button'],['aim','vector']]",
+    );
+    c.export(&two, ENTRY);
+    let ordered = r#"{"version":1,"actions":[{"name":"move","kind":"button"},{"name":"aim","kind":"vector"}]}"#;
+    c.put("move.json", ordered);
+    assert_eq!(c.run("ordered", "4", BOTH, 0)["result"], score(1, 0));
+    c.put("move.json", ordered.replace("vector", "delta"));
+    assert_eq!(c.run("kind", "4", BOTH, 2)["field"], "actions[1].kind");
+    c.put("move.json", ordered);
+    c.export(
+        &two.replace(
+            "['move','button'],['aim','vector']",
+            "['aim','vector'],['move','button']",
+        ),
+        ENTRY,
+    );
+    assert_eq!(c.run("order", "4", BOTH, 2)["field"], "actions[0].name");
+    let mut bad = fs::read(c.cwd.join("game.axrom")).unwrap();
+    bad[44] = 1;
+    c.put("game.axrom", bad);
+    c.run("trailing", "4", BOTH, 3);
+}
+
+#[test]
+fn admission_and_output_fail_closed() {
+    let c = Case::new("admission");
+    let good = fs::read(c.cwd.join("game.axrom")).unwrap();
+    for (name, at, byte) in [
+        ("magic", 0, 0),
+        ("version", 4, 3),
+        ("schema", 6, 3),
+        ("count", 44, 71),
+        ("name", 45, 255),
+        ("kind", 50, 4),
+    ] {
+        let mut bad = good.clone();
+        bad[at] = byte;
+        c.put("game.axrom", bad);
+        c.run(name, "4", BOTH, 3);
+    }
+    let inject = |code: &[u8]| {
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(code, 1);
+        let mut bad = good[..51].to_vec();
+        bad[12..16].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+        bad.extend((code.len() as u32).to_le_bytes());
+        bad.extend(compressed);
+        c.put("game.axrom", bad);
+    };
+    inject(b"return require('private')");
+    assert_eq!(c.run("import", "4", BOTH, 3)["phase"], "compile");
+    inject(b"return { private = ");
+    assert_eq!(c.run("syntax", "4", BOTH, 3)["reason"], "invalid_source");
+    inject(&mlua::chunk::Compiler::new().compile(ENTRY).unwrap());
+    assert!(
+        c.run("bytecode", "4", BOTH, 3)["detail"]
+            .as_str()
+            .unwrap()
+            .contains("bytecode")
+    );
+    let mut oversize = good.clone();
+    oversize.resize(16_777_217, 0);
+    c.put("game.axrom", oversize);
+    assert!(
+        c.run("oversize", "4", BOTH, 3)["detail"]
+            .as_str()
+            .unwrap()
+            .contains("exceeds")
+    );
+    c.put("game.axrom", good);
+    for n in ["0", "4097"] {
+        c.run(n, n, "--neutral", 2);
+    }
+    for (name, from, to) in [
+        ("slots", "[1,2]", "[2,1]"),
+        ("teams", "\"teams\":[1,2]", "\"teams\":[1,1]"),
+        ("seed", "\"seed\":2,", ""),
+        ("save", "null,null", "null,1"),
+        ("dup", "\"spawn_distance\":2", "\"a\":1,\"a\":2"),
+    ] {
+        c.put("session.json", SESSION.replace(from, to));
+        c.run(name, "4", BOTH, 2);
+    }
+    c.put("session.json", SESSION);
+    c.put("move.json", SCHEMA.replace("move", "fire"));
+    let r = c.run("renamed", "4", BOTH, 2);
+    assert_eq!(r["reason"], "schema_mismatch");
+    assert_eq!(r["field"], "actions[0].name");
+    assert!(r["failed_tick"].is_null());
+    c.put(
+        "move.json",
+        r#"{"version":1,"actions":[["move","button"]]}"#,
+    );
+    c.run("unnamed", "4", BOTH, 2);
+    c.put(
+        "move.json",
+        SCHEMA.replace(r#""button""#, r#"{"button":null}"#),
+    );
+    c.run("wrong-type", "4", BOTH, 2);
+    c.put("move.json", format!("{SCHEMA}{}", " ".repeat(16384)));
+    c.run("oversize-json", "4", BOTH, 2);
+    c.put("move.json", SCHEMA);
+    let mut data = script(b"PPHHRRPP");
+    c.put("both.bin", &data[..351]);
+    assert_eq!(c.run("short", "4", BOTH, 2)["failed_tick"], 3);
+    data[44 * 5] = 2;
+    c.put("both.bin", &data);
+    assert_eq!(c.run("undeclared", "4", BOTH, 2)["failed_tick"], 2);
+    data.push(0);
+    c.put("both.bin", data);
+    c.run("extra", "4", BOTH, 2);
+    c.run("missing", "4", "--inputs both.bin", 2);
+    c.run("device", "4", "--input-schema NUL --inputs both.bin", 2);
+    c.run(
+        "absent",
+        "4",
+        "--input-schema absent.json --inputs both.bin",
+        5,
+    );
+    let before = hash(c.cwd.join("short/report.json"));
+    c.invoke("short", "4", WAIT, 5);
+    assert_eq!(hash(c.cwd.join("short/report.json")), before);
+    c.invoke("../escape", "4", WAIT, 2);
+    assert!(!c.root.join("escape").exists());
+    c.invoke(c.root.to_str().unwrap(), "4", WAIT, 2);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("wait.bin", c.cwd.join("link")).unwrap();
+        c.run("symlink", "4", "--input-schema move.json --inputs link", 2);
+        std::os::unix::fs::symlink("..", c.cwd.join("dirlink")).unwrap();
+        c.invoke("dirlink", "4", WAIT, 5);
+        assert!(!c.root.join("report.json").exists());
+    }
+    assert_eq!(c.run("retry", "4", WAIT, 0)["result"], score(0, 1));
+}
+
+#[test]
+fn callbacks_and_failed_tick_are_not_guest_diagnostics() {
+    let c = Case::new("faults");
+    for name in ["init", "update", "draw"] {
+        let source = format!(
+            "local function f() error('private') end; local c={{init=f,update=f,draw=f}}; c.{name}=false; return c"
+        );
+        c.export(PROJECT, &source);
+        assert_eq!(c.run(name, "4", BOTH, 3)["field"], name);
+    }
+    c.export(PROJECT, "error('private')");
+    c.put("move.json", SCHEMA.replace("move", "fire"));
+    assert_eq!(
+        c.run("before-load", "4", BOTH, 2)["reason"],
+        "schema_mismatch"
+    );
+    c.put("move.json", SCHEMA);
+    assert_eq!(c.run("load", "4", BOTH, 4)["phase"], "load");
+    c.export(
+        PROJECT,
+        "local function f() end; return {init=function() error('private') end,update=f,draw=f}",
+    );
+    assert_eq!(c.run("bad-init", "4", BOTH, 4)["phase"], "init");
+    let source = r#"
+        local n
+        return {init=function() assert(n==nil); n=0 end,
+            draw=function() error('private draw') end,
+            update=function()
+                assert(fixture==nil and fixture_session==nil and os==nil and io==nil and print==nil)
+                assert(ax.session().teams[2]==2 and ax.session().params.spawn_distance==2)
+                n+=1
+                if n==1 then ax.finish_match({scores={ax.session().seed}}) end
+                if n==3 then while true do end end
+                assert(n<=4)
+            end}
+    "#;
+    c.export(PROJECT, source);
+    let work = c.run("work", "4", WAIT, 4);
+    assert_eq!(work["failed_tick"], 2);
+    assert_eq!(work["forward"], 2);
+    assert_eq!(work["last_confirmed"], 1);
+    assert_eq!(work["reason"], "work_budget");
+    assert_eq!(work, c.run("repeat", "4", WAIT, 4));
+    c.export(
+        PROJECT,
+        &source.replace(
+            "while true do end",
+            "error('private VM work budget exhausted',0)",
+        ),
+    );
+    assert_eq!(c.run("guest", "4", WAIT, 4)["reason"], "guest_error");
+    c.export(
+        PROJECT,
+        &source.replace("while true do end", "local x='x'; for i=1,24 do x=x..x end"),
+    );
+    assert_eq!(c.run("heap", "4", WAIT, 4)["reason"], "memory_budget");
+    c.export(PROJECT, &format!("{ENTRY}--{}", "x".repeat(65536)));
+    c.run("compiler", "4", WAIT, 6);
+    c.export(PROJECT, &source.replace("while true do end", ""));
+    c.put("session.json", SESSION.replace("\"seed\":2", "\"seed\":73"));
+    let r = c.run("retry", "4", WAIT, 0);
+    assert_eq!(r["result"]["tick"], 0);
+    assert_eq!(r["result"]["outcome"]["values"], json!({"1":73}));
+}

@@ -21,6 +21,10 @@ path = "tools/trusted_tick.rs"
 name = "ax-export"
 path = "tools/ax_export.rs"
 
+[[bin]]
+name = "ax-player"
+path = "tools/player/main.rs"
+
 [[example]]
 name = "rollback"
 test = true
@@ -28,6 +32,8 @@ test = true
 [dependencies]
 ggrs = "=0.13.0"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 mlua = { version = "=0.12.3", features = ["luau"] }
 bitcode = "=0.6.9"
 miniz_oxide = "=0.8.9"

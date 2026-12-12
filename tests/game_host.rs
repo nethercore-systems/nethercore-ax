@@ -140,6 +140,11 @@ fn corrected_game_restores_vm_and_candidate_through_next_forward_tick() -> Resul
         1
     );
     assert_eq!(g.frame(), 3);
+    assert_eq!(g.last_confirmed(), Some(2));
+    assert_eq!(g.work().restores, 1);
+    assert_eq!(g.work().max_depth, 2);
+    assert_eq!(g.work().resimulated, 2);
+    assert_eq!(g.work().stalls, 0);
     assert_eq!(g.confirmed_result(), Some(&want));
     assert_eq!(run(&mut g, (vec![], 2), &mut emitted)?, 0);
     assert_eq!(emitted, [(2, OutcomeKind::Scores)]);
@@ -522,6 +527,8 @@ fn real_session_releases_wrong_prediction_at_the_window() -> Result<(), String> 
         drive(&mut receiving, &mut receiver, false, &mut published)?;
     }
     assert_eq!(receiving.frame(), 3);
+    assert_eq!(receiving.last_confirmed(), Some(0));
+    assert_eq!(receiving.work().stalls, 2);
     assert!(published.is_empty());
     wire.borrow_mut().hold_a = false;
     for _ in 0..10 {
@@ -532,6 +539,9 @@ fn real_session_releases_wrong_prediction_at_the_window() -> Result<(), String> 
         }
     }
     assert_eq!(published.len(), 1);
+    assert_eq!(receiving.work().restores, 1);
+    assert_eq!(receiving.work().max_depth, 2);
+    assert_eq!(receiving.work().resimulated, 2);
     assert_eq!(published[0].tick, 3);
     assert_eq!(published[0].outcome.values, BTreeMap::from([(1, 13)]));
     Ok(())

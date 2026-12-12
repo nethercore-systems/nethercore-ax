@@ -5,13 +5,53 @@ pub(crate) mod source;
 mod vm;
 pub use source::check_source;
 
-use crate::{Step, cartridge::Manifest, scheduler::FixedClock};
+use crate::{Step, cartridge::Manifest, host::Stop, scheduler::FixedClock};
 pub use contract::{Context, Outcome, OutcomeKind};
 use ggrs::{Frame, GgrsError, GgrsRequest, InputStatus};
 use std::time::Duration;
 use vm::{Image, Vm};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) fn compiler() -> mlua::chunk::Compiler {
+    mlua::chunk::Compiler::new()
+        .set_optimization_level(0)
+        .set_debug_level(1)
+}
+
+#[derive(Debug)]
+pub enum Fault {
+    Invalid(String),
+    Callback(&'static str),
+    Guest(&'static str, Option<Stop>),
+    Host(String),
+}
+
+impl From<&str> for Fault {
+    fn from(reason: &str) -> Self {
+        Self::Host(reason.into())
+    }
+}
+
+impl From<Fault> for String {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::Invalid(s) | Fault::Host(s) => s,
+            Fault::Callback(name) => format!("missing or non-callable callback: {name}"),
+            Fault::Guest(_, Some(stop)) => stop.to_string(),
+            Fault::Guest(phase, None) => format!("Game error during {phase}"),
+        }
+    }
+}
+
+/// Host work is never rewound with a checkpoint.
+#[derive(Clone, Copy, Default, Debug, serde::Serialize)]
+pub struct Work {
+    pub restores: u64,
+    pub max_depth: Frame,
+    pub resimulated: u64,
+    pub stalls: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct MatchResult {
     pub tick: Frame,
     pub outcome: Outcome,
@@ -33,6 +73,7 @@ struct Authority {
     slots: usize,
     frame: Frame,
     confirmed: Frame,
+    work: Work,
     candidate: Option<MatchResult>,
     final_result: Option<MatchResult>,
 }
@@ -45,6 +86,11 @@ pub struct Game {
 }
 
 impl Game {
+    // Current development profile, also reported by the Player.
+    pub const HEAP_BYTES: usize = 4 << 20;
+    pub const WORK_PER_CALL: u32 = crate::host::FIXTURE_WORK;
+    pub const WATCHDOG: Duration = crate::host::FIXTURE_WATCHDOG;
+
     /// `entry` is admitted compiler input, not untrusted bytecode or a packaged ROM.
     pub fn start(
         manifest: &Manifest<'_>,
@@ -54,17 +100,41 @@ impl Game {
     ) -> Result<Self, String> {
         contract::validate(manifest, &context)?;
         check_source(entry).map_err(|e| e.to_string())?;
+        Self::launch(&context, entry, delivery).map_err(Into::into)
+    }
+
+    /// Borrow the reader's validated mode views without rebuilding an owned manifest.
+    pub fn from_rom(
+        rom: &crate::cartridge::Rom<'_>,
+        context: &Context,
+        delivery: Delivery,
+    ) -> Result<Self, Fault> {
+        let mut selected = Err("unknown session mode");
+        rom.visit_modes(|mode| {
+            if mode.id == context.mode {
+                selected = context.check_mode(rom.contract_version(), Some(&mode));
+            }
+        })
+        .map_err(|e| Fault::Host(e.to_string()))?;
+        selected.map_err(|message| Fault::Invalid(message.into()))?;
+        source::check_chunk(rom.source(), true)
+            .map_err(|_| Fault::Invalid("unsupported Game syntax".into()))?;
+        Self::launch(context, rom.source(), delivery)
+    }
+
+    fn launch(context: &Context, entry: &str, delivery: Delivery) -> Result<Self, Fault> {
         Ok(Self {
             clock: FixedClock::default(),
             state: Authority {
                 slots: context.teams.len(),
                 frame: 0,
                 confirmed: -1,
+                work: Work::default(),
                 candidate: None,
                 final_result: None,
             },
             delivery,
-            vm: Some(Vm::new(entry, &context)?),
+            vm: Some(Vm::new(entry, context)?),
         })
     }
 
@@ -76,15 +146,33 @@ impl Game {
         self.state.final_result.as_ref()
     }
 
+    pub fn last_confirmed(&self) -> Option<Frame> {
+        (self.state.confirmed >= 0).then_some(self.state.confirmed)
+    }
+    pub fn work(&self) -> Work {
+        self.state.work
+    }
+
     /// Supply one `InputSession::step` batch per due forward tick. Live results leave
     /// only after the entire batch succeeds. Offline replay exposes them locally only.
     pub fn dispatch(
         &mut self,
         elapsed: Duration,
         budget: u16,
+        supply: impl FnMut(Frame) -> Result<Step<Checkpoint>, GgrsError>,
+        publish: impl FnMut(&MatchResult),
+    ) -> Result<u16, String> {
+        self.dispatch_checked(elapsed, budget, supply, publish)
+            .map_err(Into::into)
+    }
+
+    pub fn dispatch_checked(
+        &mut self,
+        elapsed: Duration,
+        budget: u16,
         mut supply: impl FnMut(Frame) -> Result<Step<Checkpoint>, GgrsError>,
         mut publish: impl FnMut(&MatchResult),
-    ) -> Result<u16, String> {
+    ) -> Result<u16, Fault> {
         let vm = self.vm.as_mut().ok_or("Game instance stopped")?;
         let result = self.clock.try_run_due(elapsed, budget, |tick| {
             let frame = self.state.frame;
@@ -92,14 +180,23 @@ impl Game {
             let step = match supply(frame) {
                 Ok(step) => step,
                 Err(GgrsError::NotSynchronized | GgrsError::PredictionThreshold) => {
+                    self.state.work.stalls += 1;
                     return Ok(false);
                 }
-                Err(err) => return Err(err.to_string()),
+                Err(err) => return Err(Fault::Host(err.to_string())),
             };
+            let repeated = self.state.work.resimulated;
+            let confirmed = self.state.confirmed;
             if let Some(result) = self.state.apply(vm, step)?
                 && self.delivery == Delivery::Live
             {
                 publish(result);
+            }
+            if self.state.frame == frame
+                && repeated == self.state.work.resimulated
+                && confirmed == self.state.confirmed
+            {
+                self.state.work.stalls += 1;
             }
             Ok(self.state.frame > frame)
         });
@@ -115,7 +212,7 @@ impl Authority {
         &mut self,
         vm: &mut Vm,
         (requests, confirmed): Step<Checkpoint>,
-    ) -> Result<Option<&MatchResult>, String> {
+    ) -> Result<Option<&MatchResult>, Fault> {
         let forward = self.frame;
         if confirmed < self.confirmed {
             return Err("regressing confirmation".into());
@@ -144,7 +241,9 @@ impl Authority {
                     if snapshot.frame != frame {
                         return Err("load frame mismatch".into());
                     }
-                    vm.restore(&snapshot.image)?;
+                    vm.restore(&snapshot.image).map_err(Fault::Host)?;
+                    self.work.restores += 1;
+                    self.work.max_depth = self.work.max_depth.max(self.frame - frame);
                     self.frame = frame;
                     self.candidate = snapshot.candidate.clone();
                 }
@@ -167,6 +266,7 @@ impl Authority {
                             outcome,
                         });
                     }
+                    self.work.resimulated += u64::from(self.frame < forward);
                     self.frame = next;
                 }
             }

@@ -3,13 +3,13 @@
 #[path = "arena.rs"]
 mod arena;
 
-use super::{Context, Outcome, OutcomeKind};
+use super::{Context, Fault, Game, Outcome, OutcomeKind};
 use crate::{
     Sample,
-    host::{FIXTURE_WATCHDOG, FIXTURE_WORK, Meter, Stop},
+    host::{Meter, Stop},
 };
 use arena::{Arena, allocator};
-use mlua::{chunk::Compiler, ffi};
+use mlua::ffi;
 use std::{
     collections::BTreeMap,
     ffi::CStr,
@@ -18,9 +18,6 @@ use std::{
     rc::{Rc, Weak},
     time::Instant,
 };
-
-// ADR 0027 working profile; the reference benchmark chooses its own capacity.
-const GAME_HEAP_BYTES: usize = 4 << 20;
 
 type State = *mut ffi::lua_State;
 
@@ -63,15 +60,18 @@ unsafe extern "C-unwind" fn interrupt(l: State, gc: i32) {
 }
 
 impl Vm {
-    pub(super) fn new(source: &str, context: &Context) -> Result<Self, String> {
-        let compiler = Compiler::new().set_optimization_level(0);
-        let compile = |src: &str| compiler.compile(src).map_err(|e| e.to_string());
-        let wrapper = compile(include_str!("authority.luau"))?;
-        let guest = compile(source)?;
-        let arena = Rc::new(Arena::new(GAME_HEAP_BYTES));
+    pub(super) fn new(source: &str, context: &Context) -> Result<Self, Fault> {
+        let compiler = super::compiler();
+        let wrapper = compiler
+            .compile(include_str!("authority.luau"))
+            .map_err(|_| Fault::from("authority compilation failed"))?;
+        let guest = compiler
+            .compile(source)
+            .map_err(|_| Fault::Invalid("invalid Game source".into()))?;
+        let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
         if l.is_null() {
-            return Err(Stop::Memory.to_string());
+            return Err(Fault::Guest("load", Some(Stop::Memory)));
         }
         let mut vm = Self {
             l,
@@ -85,7 +85,9 @@ impl Vm {
             hooks.userdata = ptr::from_ref(&*vm.meter).cast_mut().cast();
             hooks.interrupt = Some(interrupt);
         }
+        let mut missing = None;
         vm.run(
+            "load",
             (context.teams.len() * 2 + context.params.len()) as u32,
             |l| unsafe {
                 ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
@@ -105,20 +107,34 @@ impl Vm {
                 load(l, c"game", &guest, ffi::lua_gettop(l));
                 ffi::lua_remove(l, -2);
                 ffi::lua_call(l, 2, 3);
-                for key in [c"ax.draw", c"ax.update", c"ax.init"] {
-                    ffi::luaL_checktype(l, -1, ffi::LUA_TFUNCTION);
+                for (key, name) in [
+                    (c"ax.draw", "draw"),
+                    (c"ax.update", "update"),
+                    (c"ax.init", "init"),
+                ] {
+                    if ffi::lua_type(l, -1) != ffi::LUA_TFUNCTION {
+                        missing = Some(name);
+                    }
                     ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, key.as_ptr());
                 }
             },
         )?;
-        vm.run(1, |l| unsafe {
+        if let Some(name) = missing {
+            return Err(Fault::Callback(name));
+        }
+        vm.run("init", 1, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.init".as_ptr());
             ffi::lua_call(l, 0, 0);
         })?;
         Ok(vm)
     }
 
-    fn run<F: FnMut(State)>(&mut self, native_units: u32, mut work: F) -> Result<(), String> {
+    fn run<F: FnMut(State)>(
+        &mut self,
+        phase: &'static str,
+        native_units: u32,
+        mut work: F,
+    ) -> Result<(), Fault> {
         unsafe extern "C-unwind" fn invoke<F: FnMut(State)>(l: State) -> i32 {
             unsafe {
                 let work = &mut *ffi::lua_tolightuserdata(l, 1).cast::<F>();
@@ -130,39 +146,29 @@ impl Vm {
             }
             0
         }
-        let deadline = self.meter.begin(FIXTURE_WORK, FIXTURE_WATCHDOG);
+        let deadline = self.meter.begin(Game::WORK_PER_CALL, Game::WATCHDOG);
         if let Err(reason) = self.meter.charge(native_units) {
             self.meter.end();
-            return Err(reason.to_string());
+            return Err(Fault::Guest(phase, Some(reason)));
         }
         // cpcall protects even the initial closure/stack allocation, unlike pushing
         // a C closure and then entering pcall. The work borrow is synchronous only.
         let status =
             unsafe { ffi::lua_cpcall(self.l, invoke::<F>, ptr::from_mut(&mut work).cast()) };
         self.meter.end();
-        let result = if Instant::now() >= deadline {
-            Err(Stop::HostTimeout.to_string())
-        } else if let Some(reason) = self.meter.stopped() {
-            Err(reason.to_string())
-        } else if status == ffi::LUA_ERRMEM {
-            Err(Stop::Memory.to_string())
-        } else if status != ffi::LUA_OK {
-            // Coercing a non-string error object here could allocate outside protection.
-            unsafe {
-                if ffi::lua_type(self.l, -1) == ffi::LUA_TSTRING {
-                    let mut len = 0;
-                    let p = ffi::lua_tolstring(self.l, -1, &mut len);
-                    let bytes = std::slice::from_raw_parts(p.cast(), len.min(1024));
-                    Err(String::from_utf8_lossy(bytes).into_owned())
-                } else {
-                    Err(format!("Game Luau error {status}"))
-                }
-            }
+        // Guest error objects are neither trusted reason codes nor public diagnostics.
+        let stop = if Instant::now() >= deadline {
+            Some(Stop::HostTimeout)
         } else {
-            Ok(())
+            self.meter
+                .stopped()
+                .or((status == ffi::LUA_ERRMEM).then_some(Stop::Memory))
         };
         unsafe { ffi::lua_settop(self.l, 0) };
-        result
+        if status != ffi::LUA_OK || stop.is_some() {
+            return Err(Fault::Guest(phase, stop));
+        }
+        Ok(())
     }
 
     pub(super) fn save(&self) -> Image {
@@ -180,10 +186,10 @@ impl Vm {
         Ok(())
     }
 
-    pub(super) fn update(&mut self, inputs: &[Sample]) -> Result<Option<Outcome>, String> {
+    pub(super) fn update(&mut self, inputs: &[Sample]) -> Result<Option<Outcome>, Fault> {
         let mut outcome = None;
         // Per slot: 35 sample table writes (including nested fields) and one result entry.
-        self.run(36 * inputs.len() as u32, |l| unsafe {
+        self.run("update", 36 * inputs.len() as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.update".as_ptr());
             ffi::lua_createtable(l, inputs.len() as i32, 0);
             for (i, sample) in inputs.iter().enumerate() {
@@ -342,11 +348,12 @@ mod tests {
             "local function noop() end; return {init=noop,update=noop,draw=noop}",
             &context,
         )?;
-        vm.run(FIXTURE_WORK, |_| {})?;
+        vm.run("update", Game::WORK_PER_CALL, |_| {})?;
         assert_eq!(
-            vm.run(FIXTURE_WORK + 1, |_| panic!(
+            vm.run("update", Game::WORK_PER_CALL + 1, |_| panic!(
                 "entered an exhausted dispatch"
-            )),
+            ))
+            .map_err(String::from),
             Err(Stop::Work.to_string())
         );
         Ok(())
