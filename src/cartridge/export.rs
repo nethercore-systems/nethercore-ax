@@ -1,0 +1,288 @@
+//! Offline single-entry development export. Never evaluate project code.
+use super::{
+    MATCH_CONTRACT_VERSION, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES,
+    budget::{Budgets, Pool},
+    check_packaged_size,
+    reader::check_text,
+    valid_counts, valid_id, valid_sizes,
+};
+use mlua::chunk::Compiler;
+use std::{
+    collections::BTreeSet,
+    fmt,
+    fs::{self, File},
+    io::{self, Write},
+    ops::Range,
+    path::Path,
+};
+use toml_edit::{Document, Item};
+
+/// Each category has one input. Compiler output is measured, never packaged.
+#[derive(Debug)]
+pub struct Report {
+    pub project_bytes: usize,
+    pub manifest_bytes: usize,
+    pub source_bytes: usize,
+    pub compiled_bytes: usize,
+    pub compressed_bytes: usize,
+    pub final_bytes: usize,
+}
+
+impl Report {
+    pub fn resident_bytes(&self) -> usize {
+        self.source_bytes + self.manifest_bytes
+    }
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "code main.luau original={} compiled={} stored={}",
+            self.source_bytes, self.compiled_bytes, self.compressed_bytes
+        )?;
+        writeln!(
+            f,
+            "metadata ax.toml original={} compiled={} stored={}",
+            self.project_bytes, self.manifest_bytes, self.manifest_bytes
+        )?;
+        writeln!(
+            f,
+            "container={} resident={} upload=0",
+            self.final_bytes - self.manifest_bytes - self.compressed_bytes,
+            self.resident_bytes()
+        )?;
+        let size = self.final_bytes;
+        if size <= MAX_PACKAGED_BYTES {
+            write!(f, "final={size} remaining={}", MAX_PACKAGED_BYTES - size)?;
+        } else {
+            write!(f, "final={size} over={}", size - MAX_PACKAGED_BYTES)?;
+        }
+        if size > MAX_PACKAGED_BYTES || self.compressed_bytes >= self.source_bytes {
+            write!(
+                f,
+                "\nmain.luau: remove unused text or generate large tables procedurally"
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// An unpublished candidate may exceed the file or resident budget.
+pub struct Build {
+    bytes: Vec<u8>,
+    report: Report,
+}
+
+impl Build {
+    pub fn report(&self) -> &Report {
+        &self.report
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The caller chooses the destination, never the manifest. Stage beside it so
+    /// a single rename commits the result; never delete the previous ROM first.
+    pub fn publish(&self, output: &Path) -> Result<(), String> {
+        check_packaged_size(&self.bytes).map_err(|e| e.to_string())?;
+        // A fresh installation needs the compact manifest and the exact entry.
+        let budgets = Budgets::new(0);
+        let _resident = budgets
+            .reserve(Pool::Resident, self.report.resident_bytes())
+            .map_err(|_| "resident budget exceeded; reduce decoded main.luau")?;
+        if output.extension().is_none_or(|s| s != "axrom")
+            || output
+                .file_name()
+                .is_none_or(|s| s.as_encoded_bytes().contains(&b':'))
+            || output.symlink_metadata().is_ok_and(|m| !m.is_file())
+        {
+            return Err("choose a regular .axrom output file".into());
+        }
+        let stage = output.with_extension("axrom.partial");
+        let mut file =
+            File::create_new(&stage).map_err(|e| format!("cannot create .axrom.partial: {e}"))?;
+        let result = (|| -> io::Result<()> {
+            file.write_all(&self.bytes)?;
+            file.sync_all()?;
+            if file.metadata()?.len() != self.bytes.len() as u64 {
+                return Err(io::Error::other("staged ROM length changed"));
+            }
+            drop(file);
+            fs::rename(&stage, output)
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(stage);
+            return Err(format!("cannot publish ROM: {error}"));
+        }
+        Ok(())
+    }
+}
+
+fn input(project: &Path, name: &str) -> Result<String, String> {
+    let path = project.join(name);
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err(format!(
+            "{name}:1: expected a regular project file, not a link"
+        ));
+    }
+    fs::read_to_string(path).map_err(|_| format!("{name}:1: expected readable UTF-8 text"))
+}
+
+pub fn build(project: &Path) -> Result<Build, String> {
+    let config = input(project, "ax.toml")?;
+    let manifest = encode_manifest(&config)?;
+    let source = input(project, "main.luau")?;
+    check_text(source.as_bytes(), 0)
+        .map_err(|_| "main.luau:1: expected nonempty text, not bytecode")?;
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        crate::game::source::check_chunk(line, true).map_err(|_| {
+            format!(
+                "main.luau:{}: use single-entry Game syntax without imports or dynamic code",
+                index + 1
+            )
+        })?;
+    }
+    let compiled_bytes = Compiler::new()
+        .set_optimization_level(0)
+        .set_debug_level(1)
+        .compile(&source)
+        .map_err(|error| match error {
+            mlua::Error::SyntaxError { message, .. } => format!(
+                "main.luau:{}",
+                message
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(200)
+                    .collect::<String>()
+            ),
+            _ => "main.luau:1: compilation failed".into(),
+        })?
+        .len();
+    let word = |n| {
+        u32::try_from(n)
+            .map(u32::to_le_bytes)
+            .map_err(|_| "section not representable in envelope 2")
+    };
+    let expanded = word(source.len())?;
+    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(source.as_bytes(), 1);
+    let mut bytes = b"AXCR\x02\0\x01\0".to_vec();
+    bytes.extend(word(manifest.len())?);
+    bytes.extend(word(compressed.len())?);
+    bytes.extend_from_slice(&manifest);
+    bytes.extend(expanded);
+    bytes.extend_from_slice(&compressed);
+    let report = Report {
+        project_bytes: config.len(),
+        manifest_bytes: manifest.len(),
+        source_bytes: source.len(),
+        compiled_bytes,
+        compressed_bytes: compressed.len(),
+        final_bytes: bytes.len(),
+    };
+    Ok(Build { bytes, report })
+}
+
+fn encode_manifest(text: &str) -> Result<Vec<u8>, String> {
+    let error = |span: Option<Range<usize>>, reason: &str| {
+        let at = span.map_or(0, |range| range.start);
+        let line = 1 + text.as_bytes()[..at]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        format!("ax.toml:{line}: {reason}")
+    };
+    let doc =
+        Document::parse(text).map_err(|e| error(e.span(), "invalid TOML or duplicate key"))?;
+    let root = doc.as_table();
+    for (name, item) in root {
+        if !matches!(name, "contract" | "entry" | "duration_seconds" | "modes") {
+            return Err(error(
+                item.span(),
+                "unknown field; only Game declarations are supported",
+            ));
+        }
+    }
+    let field = |name| root.get(name).and_then(Item::span);
+    if root.get("contract").and_then(Item::as_integer) != Some(MATCH_CONTRACT_VERSION.into()) {
+        return Err(error(field("contract"), "expected match contract 1"));
+    }
+    // Only this literal Game file is addressable. No project-supplied OS path.
+    if root.get("entry").and_then(Item::as_str) != Some("main.luau") {
+        return Err(error(
+            field("entry"),
+            "expected entry main.luau in the project root",
+        ));
+    }
+    let duration = root
+        .get("duration_seconds")
+        .map(|item| {
+            item.as_integer()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| error(item.span(), "expected unsigned 32-bit duration in seconds"))
+        })
+        .transpose()?;
+    let modes = root
+        .get("modes")
+        .and_then(Item::as_table)
+        .filter(|m| (1..=MAX_MODES).contains(&m.len()))
+        .ok_or_else(|| error(field("modes"), "expected 1-256 modes"))?;
+    let seconds = duration.unwrap_or_default();
+    let mut bytes = bitcode::encode(&(
+        MATCH_CONTRACT_VERSION,
+        modes.len() as u16,
+        u8::from(duration.is_some()),
+        seconds as u16,
+        (seconds >> 16) as u16,
+    ));
+    let mut sorted = modes.iter().collect::<Vec<_>>();
+    sorted.sort_unstable_by_key(|&(id, _)| id);
+    for (id, item) in sorted {
+        if !valid_id(id) {
+            return Err(error(
+                item.span(),
+                "invalid mode ID; use 1-32 lowercase ASCII ID bytes",
+            ));
+        }
+        let rows = item
+            .as_array()
+            .filter(|a| (1..=MAX_LAYOUTS).contains(&a.len()))
+            .ok_or_else(|| error(item.span(), "expected 1-64 layouts"))?;
+        let mut layouts = BTreeSet::new();
+        for row in rows {
+            let invalid = || {
+                error(
+                    row.span(),
+                    "expected [players, ...team sizes] with 1-16 players and positive sizes totaling players",
+                )
+            };
+            let numbers = row
+                .as_array()
+                .filter(|a| (1..=1 + crate::input::MAX_SLOTS).contains(&a.len()))
+                .ok_or_else(invalid)?;
+            let mut values = numbers.iter().map(|v| {
+                v.as_integer()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(invalid)
+            });
+            let players = values.next().unwrap()?;
+            let mut sizes = values.collect::<Result<Vec<_>, _>>()?;
+            if !valid_counts(players, sizes.len()) || !valid_sizes(players, &sizes) {
+                return Err(invalid());
+            }
+            sizes.sort_unstable();
+            if !layouts.insert((players, sizes)) {
+                return Err(error(row.span(), "duplicate layout"));
+            }
+        }
+        bytes.extend(bitcode::encode(&(id, layouts.len() as u8)));
+        for (players, sizes) in layouts {
+            bytes.extend(bitcode::encode(&(players, sizes.len() as u8)));
+            for size in sizes {
+                bytes.extend(bitcode::encode(&size));
+            }
+        }
+    }
+    Ok(bytes)
+}

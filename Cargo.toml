@@ -17,6 +17,10 @@ path = "tools/copy_floor.rs"
 name = "trusted-tick"
 path = "tools/trusted_tick.rs"
 
+[[bin]]
+name = "ax-export"
+path = "tools/ax_export.rs"
+
 [[example]]
 name = "rollback"
 test = true
@@ -26,5 +30,7 @@ ggrs = "=0.13.0"
 serde = { version = "1", features = ["derive"] }
 mlua = { version = "=0.12.3", features = ["luau"] }
 bitcode = "=0.6.9"
+miniz_oxide = "=0.8.9"
+toml_edit = { version = "=0.25.21", default-features = false, features = ["parse"] }
 parry2d = { version = "=0.31.1", features = ["enhanced-determinism"] }
 parry3d = { version = "=0.31.1", features = ["enhanced-determinism"] }

@@ -1,6 +1,6 @@
 # ADR 0004: Budget the shipped cartridge, not the source project
 
-**Status:** Owner-approved cartridge budget and development framing direction. The proposed bytes below are not a compatibility freeze or evidence of a working reader or exporter.
+**Status:** Owner-approved cartridge budget and development framing direction. The development encodings below are not a compatibility freeze. See the [script export checks](#export-a-script-project) for implementation evidence.
 
 ## What counts
 
@@ -12,11 +12,17 @@ AX targets small, polished, easily shared multiplayer games. **1–8 MiB** is a 
 
 The [owner chose Option A](https://github.com/nethercore-systems/nethercore-ax/issues/13#issuecomment-7538867050): a short AX header and a separately versioned, length-delimited bitcode manifest. This reuses a serializer instead of maintaining a section table and handwritten manifest codec. AX still owns the bounds. The [#226 proposal and worked examples](https://github.com/nethercore-systems/nethercore-ax/issues/13#issuecomment-7638769091) give the reader and exporter this script-only development layout.
 
-### File and validation order
+### File and validation order (envelope 1)
 
 1. **Actual bytes first.** Stop acquisition at the first byte over the ceiling. Apply [`check_packaged_size`](../../src/cartridge.rs) to stable input before parsing, expansion or execution. Never reserve from a claimed length. Passing admits size only.
 2. **Header.** All fields are byte-aligned, integers little-endian. Require a 16-byte header at zero-based offsets: `0: AXCR` (ASCII), `4: envelope u16 = 1`, `6: manifest schema u16 = 1`, `8: manifest bytes M u32`, `12: source bytes S u32`. Reject bad magic and unsupported versions without fallback. Use checked conversions and arithmetic throughout. Require `14 ≤ M ≤ 303625`, `S > 0`, `end = 16 + M` and `end + S = actual file length`.
 3. **Borrow exactly** `[16,end)` for one manifest and `[end,EOF)` for one stored Luau entry (expanded length `S`). No section offsets, references, flags, gaps, padding, overlaps, duplicates or trailers. Reject truncation and extra data. Change the envelope version for new framing or compression, the schema version for a new manifest encoding. Neither substitutes for the match contract version.
+
+### Envelope 2: compressed script entry
+
+The [writer](../../src/cartridge/export.rs) emits envelope **2**. Keep the 16-byte header, schema 1, `M` bounds, manifest offset and record checks. Set the envelope word at offset 4 to 2. The word at offset 12 now counts **stored zlib bytes C**. Immediately after the manifest at `16 + M`, store the **expanded source length S** as a little-endian `u32`, then one zlib stream to EOF. Require `C > 0`, `S > 0` and `20 + M + C = actual file length`. No archive, external dictionary, concatenation, optional sections or fallback to raw data. Envelope 1 remains raw and unchanged.
+
+After size, framing, manifest and optional session checks, reserve `M + S` against the **existing** aggregate resident pool (128 MiB working target), including any still-live installation. Charge staging (cap + 1), manifest scratch and decoder state simultaneously to the host's temporary pool before allocating the destination. The [reader](../../src/cartridge/reader.rs) makes one non-wrapping inflate call over exactly C bytes into exactly S bytes; the destination supplies the history window. Require completion, Adler-32 verification, C consumed, S produced and valid text. A checksum is not authentication. Recheck the fixed decoder state and Huffman scratch charges when changing the codec pin.
 
 ### Manifest preflight
 
@@ -52,6 +58,28 @@ Append the 67 bytes `local function noop() end; return {init=noop,update=noop,dr
 ```
 
 `M = 9 + 6 + 2 = 17`; source occupies `[33,100)`. Mode `duel` accepts two unteamed slots, not assigned teams; duration is absent. Change only byte 25 from `04` to `ff`: both lengths still fit, but stop before mode decode (`manifest mode 1 @25: ID length 255; use 1–32 ASCII bytes and re-export`). Independently change byte 30 from `01` to `41`: refuse 65 layouts before iteration.
+
+## Export a script project
+
+From the repository root, with the [pinned build prerequisites](../../CONTRIBUTING.md#fresh-checkout):
+
+```sh
+cargo run --locked --release --bin ax-export -- examples/duel target/duel.axrom
+cargo test --locked --release -p ax-bench --test script_export -- --nocapture --test-threads=1
+```
+
+Copy [the two editable files](../../examples/duel) to start a project. Pass its directory and a caller-selected `.axrom` file in an existing directory. In `ax.toml` set `contract = 1`, `entry = "main.luau"` and optionally `duration_seconds = 90` **before** `[modes]`. Each mode maps to an array of complete layouts: `arena = [[2], [3], [3, 2, 1]]` permits two or three unteamed players or teams of one and two. Duration is advisory; omission differs from zero. Mode, layout and team-size order do not affect output. Duplicate layouts after sorting are errors.
+
+| Input | Packed development encoding | Reader and decoded limits | Loss |
+| --- | --- | --- | --- |
+| `ax.toml` Game declarations | Schema 1, uncompressed canonical bitcode records above | `CartridgeSlot::read_rom`, `Rom::visit_modes`; 14–303625 bytes, 1–256 modes, 1–64 layouts each, 1–16 players | Exact declarations |
+| `main.luau` | UTF-8 source verbatim, including line endings; envelope 2 applies final zlib compression (`miniz_oxide` 0.8.9, level 1) only to this entry | Same reader, `Rom::source`; positive S, subject to the aggregate `M + S` reservation | Byte exact |
+
+The [CLI](../../tools/ax_export.rs) uses `cartridge::export::build`, `Build::report` and `Build::publish`. Use regular files, not symlinks, in a stable local project. Only the literal root entry is addressable; unknown fields, tools, alternate paths and bytecode are refused. No directory discovery, asset imports or generation. Use the [Game syntax subset](../../src/game/source.rs) without module or dynamic-code references. The locked Luau 748 compiler (`mlua` 0.12.3, optimization 0, debug 1, type info and coverage 0) checks the entry without executing it. Errors identify the file and line. No compiler output, paths or report ship. Callback resolution and gameplay are Player work (#212); release optimization and offline modules are separate (#208, #217).
+
+Each report row names the sole input in its category. `compiled` for code measures discarded validation bytecode; only `stored` bytes plus the 20 container bytes count toward `final`. There are no aliases, shaders or uploads. `resident` is decoded storage, not compiler memory. On oversize, inspect `over` and the suggested remedy; publication fails before opening the destination. A successful build syncs and length-checks a new sibling `.axrom.partial` before renaming it over the output. A stale stage blocks publication; check that no writer owns it before removing it.
+
+The [locked tests](../../tests/script_export.rs) check independent complete bytes for both declaration orders, reopen the CLI's duel with the production reader, compare source and declarations, then change the starting positions and verify the new source. They also exercise exact finished-file boundaries, truncated and corrupt streams, failed replacement and retry. On the example, the 380-byte entry stores in 195 bytes: 243 total versus 424 with raw envelope 1. The pure Rust codec adds only `adler2` transitively and exposes bounded input/output counts and fixed state directly. This measures a development example, not a release codec comparison.
 
 ## Default export path
 
