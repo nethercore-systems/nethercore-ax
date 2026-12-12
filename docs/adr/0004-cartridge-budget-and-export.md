@@ -43,6 +43,25 @@ The [validator](../../src/cartridge/mesh.rs) bounds counts by the exact remainin
 
 Validate in the charged acquisition buffer with fixed temporary space for the view, extrema, triangle, orientation expansions and hash state, released before inflate. Before allocating destinations reserve `M + S + 37 + K + 12V + 4I` resident bytes and separately `12V + 4I` planned graphics bytes. Keep both guards with the installed ROM. No device allocation or upload occurs.
 
+### Static glTF source (#221)
+
+In a copy of [pickup](../../examples/pickup), add `mesh_source = "mesh.gltf"` before `[modes]`. Keep `mesh = "pickup"` as the stable ID. This explicitly selects [mesh.gltf](../../examples/pickup/mesh.gltf) and its external `mesh.bin` instead of `mesh.json`. The exporter and headless document catalog share [one import](../../src/cartridge/export/gltf.rs); no discovery, fallback or new ROM fields. Omit `mesh_source` for existing projects. A record edit cannot switch the source.
+
+This development input profile accepts a single glTF 2.0 scene, one chain of nodes ending at mesh 0 and one indexed TRIANGLES primitive. Use positive scale, unit XYZW rotation (length within 1e-6, normalized) and translation. Bake parent × T × R × S in binary64, checking each world basis at binary32. Keep metres, +Y up and +Z facing. Local POSITION bounds must match the binary32 values; recompute bounds after transforming all positions. Keep index order and the existing static-v1 XY winding check.
+
+Use two dense accessors in separate non-overlapping views: FLOAT VEC3 POSITION (optional aligned stride) and unsigned byte, short or int SCALAR indices. Use integer JSON tokens for counts and references. Only regular root files in a stable local project are read; the exact URI `mesh.bin` is required, not decoded as a path. To bound metadata parsing and binary expansion for this one-primitive importer, read up to 64 KiB of JSON and 16 MiB of binary data respectively, or the host's smaller per-file allowance. Stop at the first excess byte; require exact `byteLength`. These are tool safeguards, not project or machine limits. No extensions, extras, matrices, additional attributes, materials, morphs, skins, animation, inferred collision or GLB. Export a standalone static relief or resolve the reported unsupported field; the importer does not strip it for you.
+
+The original dual-licensed fixture uses the pickup's five points in local coordinates, two transforms and twelve `u16` indices. Its base ROM must equal the JSON reference byte for byte. Change only the parent Y scale from 0.75 to 0.375: Y extrema halve to ±0.375 m; X, Z, indices, ID and rules stay fixed.
+
+```sh
+cargo test --locked --release -p ax-bench --test script_export --test cpu_player gltf -- --nocapture --test-threads=1
+# Separate hardware check; use a fresh directory and a Vulkan or DX12 adapter.
+cargo build --locked --release --bin ax-export --bin ax-player
+python tools/mesh_check.py "$TMPDIR/pickup-gltf" --gltf-texture
+```
+
+Compare the logged glTF ROM SHA-256 on Windows and Linux. CPU checks include failed re-export, cold play after removing the project and successful retry. The optional texture check moves only the ROM, then compares both views at ticks 0 and 1 at both [pickup sizes](../render-measurements.md#pickup-unlit-v1-ordinary-player-215) against analytic coverage and color (RGB ±1, exact alpha). The edited frames must fail the original reference. No window or controller is needed.
+
 ### Envelope 4: flat scene records (#220)
 
 This is a development implementation, not a format commitment. The optional `scene` table in [ax.toml](../../examples/pickup/records.toml) selects **4**. Omit it for unchanged envelope 2 or 3. Under `scene.fields`, declare each nonblank property name as `number`, `string` or `record` (a stable ID). Under `scene.records.ID`, supply `kind` (`marker` or `region`), optional `properties`, optional declared `mesh` ID and optional `parent` record ID. Missing properties are absent, not inferred. Use mode ID syntax for records. Only parent links must be acyclic; property references are values.
@@ -111,6 +130,7 @@ Copy [the two editable files](../../examples/duel) to start a project. Pass its 
 | `actions` before `[modes]` | Envelopes 2–4, manifest schema 2: schema 1 records followed by one bitcode `u8` count and that many separate `(&str, u8)` records in declared order | `Rom::actions`; count 0–70, unique nonblank names of 1–64 UTF-8 bytes, one byte for each name length and kind. Tags 0/1/2/3 = button/scalar/vector/delta, at most 64/2/2/2. No trailing bytes. | Exact order, names and kinds |
 | `main.luau` | UTF-8 source verbatim, including line endings; envelopes 2–4 apply zlib compression (`miniz_oxide` 0.8.9, level 1) only to this entry | Same reader, `Rom::source`; positive S, subject to aggregate resident reservation | Byte exact |
 | `mesh.json` object: `positions` array of XYZ triples, `triangles` array of index triples, no other fields | Envelopes 3–4, `static-v1` above, raw positions and indices in authored order | `CartridgeSlot::read_rom`, `Rom::mesh`; exact file, resident and planned graphics checks above | JSON numbers read as binary32 positions and unsigned 32-bit indices; no further quantization |
+| `mesh.gltf` plus `mesh.bin` (combined `original` bytes) | Same `static-v1` record and budgets, no interchange files or authoring metadata | Same `Rom::mesh` | Baked binary32 positions and exact `u32` indices |
 
 The [CLI](../../tools/ax_export.rs) uses `cartridge::export::build`, `Build::report` and `Build::publish`. Use regular files, not symlinks, in a stable local project. Only the literal root entry and declared root mesh are addressable; unknown fields, tools, alternate paths and bytecode are refused. No directory discovery or generation. Use the [Game syntax subset](../../src/game/source.rs) without module or dynamic-code references. The locked Luau 748 compiler (`mlua` 0.12.3, optimization 0, debug 1, type info and coverage 0) checks the entry without executing it. Errors identify the file and line. No compiler output, paths or report ship. Callback resolution and gameplay are Player work (#212); release optimization and offline modules are separate (#208, #217).
 
