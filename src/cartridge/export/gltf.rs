@@ -6,6 +6,8 @@ use serde::Deserialize;
 use std::{io::Read, path::Path};
 
 pub(super) const NAME: &str = "mesh.gltf";
+pub(super) const GLB: &str = "mesh.glb";
+const MAX_JSON: usize = 64 << 10;
 const BUFFER: &str = "mesh.bin";
 
 #[derive(Deserialize)]
@@ -109,7 +111,7 @@ struct View {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Buffer {
-    uri: String,
+    uri: Option<String>,
     byte_length: usize,
     #[serde(rename = "name")]
     _name: Option<String>,
@@ -272,36 +274,111 @@ impl Accessor {
     }
 }
 
-pub(super) fn load(root: &Path, limit: usize) -> Result<(mesh::Source, usize), Diagnostic> {
-    // Bound metadata separately from the dense binary payload and respect the
-    // host's per-input allowance. Never pass a URI from the document to the OS.
-    let text = limited_input(root, NAME, limit.min(64 << 10))?;
-    let invalid = |why: &str| Diagnostic::new("invalid", format!("{NAME}: {why}"));
-    let doc = parse(&text).map_err(|why| invalid(&why))?;
-    let [buffer] = &doc.buffers;
-    if buffer.uri != BUFFER {
-        return Err(invalid(
-            "disallowed buffer URI; use mesh.bin in the project root",
-        ));
+fn binary(root: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Diagnostic> {
+    let mut data = Vec::new();
+    regular_file(root, name)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| Diagnostic::new("io", format!("{name}: cannot read buffer")))?;
+    Ok(data)
+}
+
+// Borrow both chunks only after checking their extents against actual input.
+fn unpack(bytes: &[u8]) -> Result<(&str, &[u8]), &'static str> {
+    fn chunk<'a>(bytes: &'a [u8], tag: &[u8; 4]) -> Result<(&'a [u8], &'a [u8]), &'static str> {
+        let (length, rest) = bytes.split_first_chunk().ok_or("truncated chunk length")?;
+        let rest = rest
+            .strip_prefix(tag)
+            .ok_or("expected JSON then BIN chunks")?;
+        let length = u32::from_le_bytes(*length) as usize;
+        if !length.is_multiple_of(4) {
+            return Err("expected 4-byte aligned chunk length");
+        }
+        rest.split_at_checked(length).ok_or("truncated chunk data")
     }
+    let rest = bytes
+        .strip_prefix(b"glTF\x02\0\0\0")
+        .ok_or("expected GLB 2 header")?;
+    let (length, rest) = rest.split_first_chunk().ok_or("truncated GLB header")?;
+    if u32::from_le_bytes(*length) as usize != bytes.len() {
+        return Err("GLB length does not match file");
+    }
+    let (json, rest) = chunk(rest, b"JSON")?;
+    let (bin, tail) = chunk(rest, b"BIN\0")?;
+    if !tail.is_empty() {
+        return Err("unsupported trailing chunks or bytes after BIN");
+    }
+    if json.len() > MAX_JSON || bin.len() > MAX_PACKAGED_BYTES {
+        return Err("JSON or BIN chunk exceeds import allowance");
+    }
+    let text = std::str::from_utf8(json).map_err(|_| "expected UTF-8 JSON")?;
+    if !text.trim_end_matches(' ').ends_with('}') {
+        return Err("expected a JSON object with space padding");
+    }
+    Ok((text, bin))
+}
+
+pub(super) fn load(
+    root: &Path,
+    name: &str,
+    limit: usize,
+) -> Result<(mesh::Source, usize), Diagnostic> {
+    let invalid = |why: &str| Diagnostic::new("invalid", format!("{name}: {why}"));
+    let packed;
+    let external;
+    let (text, embedded) = if name == GLB {
+        // One host input including the 12-byte header and two chunk headers.
+        let cap = limit.min(28 + MAX_JSON + MAX_PACKAGED_BYTES);
+        packed = binary(root, GLB, cap)?;
+        if packed.len() > cap {
+            return Err(Diagnostic::new(
+                "limit",
+                "mesh.glb: input exceeds host allowance",
+            ));
+        }
+        let (text, bin) = unpack(&packed).map_err(invalid)?;
+        (text, Some((bin, packed.len())))
+    } else {
+        external = limited_input(root, NAME, limit.min(MAX_JSON))?;
+        (external.as_str(), None)
+    };
+    let doc = parse(text).map_err(|why| invalid(&why))?;
+    let [buffer] = &doc.buffers;
     let length = buffer.byte_length;
     if length == 0 || length > limit.min(MAX_PACKAGED_BYTES) {
         return Err(Diagnostic::new(
             "limit",
-            "mesh.gltf: mesh.bin byteLength is zero or exceeds host allowance",
+            format!("{name}: buffer byteLength is zero or exceeds host allowance"),
         ));
     }
-    let file = regular_file(root, BUFFER)?;
-    let mut data = Vec::new();
-    file.take(length as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| Diagnostic::new("io", "mesh.bin: cannot read buffer"))?;
-    if data.len() != length {
-        return Err(invalid(
-            "mesh.bin truncated or oversized; match buffer byteLength exactly",
-        ));
-    }
-    Ok((doc.geometry(&data).map_err(invalid)?, text.len() + length))
+    // Never pass a URI from the document to the OS, even for a local file.
+    let sidecar;
+    let (data, original) = if let Some((bin, size)) = embedded {
+        if buffer.uri.is_some() {
+            return Err(invalid("remove buffer URI; use the packed BIN chunk"));
+        }
+        let (data, padding) = bin
+            .split_at_checked(length)
+            .ok_or_else(|| invalid("BIN shorter than buffer byteLength"))?;
+        if padding.len() > 3 || padding.iter().any(|&b| b != 0) {
+            return Err(invalid("expected at most three zero bytes of BIN padding"));
+        }
+        (data, size)
+    } else {
+        if buffer.uri.as_deref() != Some(BUFFER) {
+            return Err(invalid(
+                "disallowed buffer URI; use mesh.bin in the project root",
+            ));
+        }
+        sidecar = binary(root, BUFFER, length)?;
+        if sidecar.len() != length {
+            return Err(invalid(
+                "mesh.bin truncated or oversized; match buffer byteLength exactly",
+            ));
+        }
+        (sidecar.as_slice(), text.len() + length)
+    };
+    Ok((doc.geometry(data).map_err(invalid)?, original))
 }
 
 fn parse(text: &str) -> Result<Document, String> {

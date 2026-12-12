@@ -463,6 +463,149 @@ fn records_validate_before_publish_and_resident_allocation() {
     assert_eq!(live(), [0; 3]);
 }
 
+#[path = "support/glb.rs"]
+mod glb;
+
+fn check_pickup<'a>(
+    budgets: &'a Budgets,
+    good: &[u8],
+    format: &str,
+    export: Duration,
+    report: &str,
+) -> CartridgeSlot<'a, ax_bench::cartridge::Rom<'a>> {
+    assert_eq!(good, build(Path::new("examples/pickup")).unwrap().bytes());
+    // Parent × child maps (x,y,z) to (.5-x/4, .75-3y/8, z/4) metres.
+    let mut slot = CartridgeSlot::new(budgets);
+    let start = Instant::now();
+    slot.read_rom(good, None).unwrap();
+    let admission = start.elapsed();
+    let view = slot.installed().unwrap().mesh().unwrap();
+    assert_eq!(view.id, "pickup");
+    assert_eq!(
+        view.positions().collect::<Vec<_>>(),
+        [
+            [0., 0.75, 0.],
+            [-0.5, 0., 0.],
+            [0., -0.75, 0.],
+            [0.5, 0., 0.],
+            [0., 0., 0.25]
+        ]
+    );
+    assert_eq!(
+        view.indices().collect::<Vec<_>>(),
+        [0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4]
+    );
+    assert_eq!(view.bounds, [[-0.5, -0.75, 0.], [0.5, 0.75, 0.25]]);
+    writeln!(
+        std::io::stdout().lock(),
+        "{format} {} sha256={:x} export={export:?} admission={admission:?} temporary_peak={}\n{report}",
+        std::env::consts::OS,
+        Sha256::digest(good),
+        budgets.usage(Temporary).peak
+    )
+    .unwrap();
+    slot
+}
+
+#[test]
+fn gltf_packed_export_and_recovery() {
+    let dir = project("glb");
+    let output = dir.join("game.axrom");
+    let asset = dir.join("mesh.glb");
+    let config = include_str!("../examples/pickup/ax.toml");
+    fs::write(
+        dir.join("ax.toml"),
+        format!("mesh_source='mesh.glb'\n{config}"),
+    )
+    .unwrap();
+    fs::copy("examples/pickup/main.luau", dir.join("main.luau")).unwrap();
+    let text = glb::pickup();
+    let data = include_bytes!("../examples/pickup/mesh.bin");
+    let packed = glb::pack(&text, data);
+    fs::write(&asset, &packed).unwrap();
+    let start = Instant::now();
+    let report = cli(&dir, &output, true);
+    let export = start.elapsed();
+    let good = fs::read(&output).unwrap();
+    assert!(report.contains(&format!(
+        "mesh mesh.glb id=pickup encoding=static-v1 original={} compiled=151 stored=183 resident=151 planned_gpu=108",
+        packed.len()
+    )));
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = check_pickup(&budgets, &good, "glb", export, &report);
+    assert_eq!(cli(&dir, &output, true), report);
+    assert_eq!(fs::read(&output).unwrap(), good);
+
+    // Valid alternatives in the root must never rescue a malformed GLB.
+    for file in ["mesh.json", "mesh.gltf", "mesh.bin"] {
+        fs::copy(format!("examples/pickup/{file}"), dir.join(file)).unwrap();
+    }
+    let reject = |bytes: &[u8], reason: &str| {
+        fs::write(&asset, bytes).unwrap();
+        let message = cli(&dir, &output, false);
+        println!("{}", message.trim_end());
+        assert!(
+            message.contains("mesh.glb:") && message.contains(reason),
+            "{message}"
+        );
+        assert_eq!(fs::read(&output).unwrap(), good);
+    };
+    let bin = packed.len() - data.len() - 8;
+    reject(&packed[..11], "header");
+    reject(&packed[..packed.len() - 1], "length");
+    for (offset, word, why) in [
+        (0, *b"GLTF", "header"),
+        (4, 1u32.to_le_bytes(), "header"),
+        (12, 3u32.to_le_bytes(), "aligned"),
+        (16, *b"BIN\0", "JSON"),
+        (bin, 88u32.to_le_bytes(), "truncated"),
+        (bin, 80u32.to_le_bytes(), "trailing"),
+        (bin, 83u32.to_le_bytes(), "aligned"),
+        (bin + 4, *b"JSON", "BIN"),
+    ] {
+        let mut bad = packed.clone();
+        bad[offset..offset + 4].copy_from_slice(&word);
+        reject(&bad, why);
+    }
+    let mut bad = glb::pack(&format!(" {}", text.trim_end()), data);
+    let last = bad.len() - data.len() - 9;
+    assert_eq!(bad[last], b' ');
+    bad[last] = b'\t';
+    reject(&bad, "space padding");
+    for (from, to, why) in [
+        (
+            "\"asset\":",
+            r#""extensionsRequired":["EXT_missing"],"asset":"#,
+            "EXT_missing",
+        ),
+        (
+            "\"byteLength\": 84",
+            r#""uri":"../mesh.bin","byteLength":84"#,
+            "URI",
+        ),
+        ("\"indices\": 0", r#""indices":0,"material":0"#, "material"),
+        ("\"byteLength\": 84", "\"byteLength\": 85", "byteLength"),
+        ("\"byteLength\": 84", "\"byteLength\": 80", "padding"),
+        ("\"byteLength\": 84", "\"byteLength\": 83", "bufferView"),
+        ("\"byteLength\": 84", "\"byteLength\": 16777217", "exceeds"),
+    ] {
+        reject(&glb::pack(&text.replace(from, to), data), why);
+    }
+    reject(&glb::pack(&"x".repeat((64 << 10) + 1), data), "exceeds");
+    // Only the declared buffer, never its alignment bytes, is addressable.
+    let padded_text = text.replace("\"byteLength\": 84", "\"byteLength\": 85");
+    let mut padded = glb::pack(&padded_text, &[&data[..], &[42]].concat());
+    fs::write(&asset, &padded).unwrap();
+    assert_eq!(build(&dir).unwrap().bytes(), good);
+    *padded.last_mut().unwrap() = 1;
+    reject(&padded, "padding");
+    slot.read_rom(File::open(&output).unwrap(), None).unwrap();
+    fs::write(&asset, packed).unwrap();
+    assert_eq!(cli(&dir, &output, true), report);
+    assert_eq!(fs::read(output).unwrap(), good);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn gltf_static_mesh_export_and_recovery() {
     let dir = project("gltf");
@@ -488,38 +631,8 @@ fn gltf_static_mesh_export_and_recovery() {
         "mesh mesh.gltf id=pickup encoding=static-v1 original={} compiled=151 stored=183 resident=151 planned_gpu=108",
         text.len() + data.len()
     )));
-    assert_eq!(good, build(Path::new("examples/pickup")).unwrap().bytes());
-    // Parent × child maps (x,y,z) to (.5-x/4, .75-3y/8, z/4) metres.
     let budgets = Budgets::new(32 << 20);
-    let mut slot = CartridgeSlot::new(&budgets);
-    let start = Instant::now();
-    slot.read_rom(&good[..], None).unwrap();
-    let admission = start.elapsed();
-    let view = slot.installed().unwrap().mesh().unwrap();
-    assert_eq!(view.id, "pickup");
-    assert_eq!(
-        view.positions().collect::<Vec<_>>(),
-        [
-            [0., 0.75, 0.],
-            [-0.5, 0., 0.],
-            [0., -0.75, 0.],
-            [0.5, 0., 0.],
-            [0., 0., 0.25]
-        ]
-    );
-    assert_eq!(
-        view.indices().collect::<Vec<_>>(),
-        [0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4]
-    );
-    assert_eq!(view.bounds, [[-0.5, -0.75, 0.], [0.5, 0.75, 0.25]]);
-    writeln!(
-        std::io::stdout().lock(),
-        "gltf {} sha256={:x} export={export:?} admission={admission:?} temporary_peak={}\n{report}",
-        std::env::consts::OS,
-        Sha256::digest(&good),
-        budgets.usage(Temporary).peak
-    )
-    .unwrap();
+    let mut slot = check_pickup(&budgets, &good, "gltf", export, &report);
     assert_eq!(cli(&dir, &output, true), report);
     assert_eq!(fs::read(&output).unwrap(), good);
     // The same five points, with leading padding in each 16-byte stride.
