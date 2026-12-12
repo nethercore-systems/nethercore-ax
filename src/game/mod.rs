@@ -70,11 +70,22 @@ pub struct Checkpoint {
 }
 
 /// One frame-local recording. None is a spectator, never an implicit first seat.
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, PartialEq, serde::Serialize)]
 pub struct View {
     pub slot: Option<u8>,
     /// Filled rectangles in painter order: view-local x, y, width, height, RGB24.
     pub rects: Vec<[i32; 5]>,
+    /// Translation in metres and linear RGB24 for the ROM's static mesh.
+    /// The CPU draw receipt remains a rectangle-only projection.
+    #[serde(skip)]
+    pub meshes: Vec<([f32; 3], u32)>,
+}
+
+impl View {
+    const CAPACITY: usize = 32;
+    /// Host payload reserved per recorded view, excluding allocator overhead.
+    pub const RECORDING_BYTES: usize =
+        size_of::<Self>() + Self::CAPACITY * (size_of::<[i32; 5]>() + size_of::<([f32; 3], u32)>());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

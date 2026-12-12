@@ -68,11 +68,20 @@ return function(ctx, guestChunk)
         end
     end
 
-    local inputs, first, view, rects, limit
+    local inputs, first, view, rects, meshes, limit
     local function random_u16() return math.random(0, 65535) end
     local ax = table.freeze({
         session = function() return ctx end,
         view = function() return view end,
+        -- The development envelope has one immutable mesh. No resource handles.
+        mesh = function(x, y, z, rgb)
+            assert(meshes and #meshes < limit, "mesh requires draw and available space")
+            local function position(v)
+                return type(v) == "number" and math.abs(v) <= 3.4028234663852886e38
+            end
+            assert(position(x) and position(y) and position(z) and integer(rgb, 0, 16777215))
+            meshes[#meshes + 1] = {x, y, z, rgb}
+        end,
         rect = function(x, y, w, h, rgb)
             assert(rects and #rects < limit, "rect requires draw and available space")
             assert(integer(x, -2147483648, 2147483647) and integer(y, -2147483648, 2147483647))
@@ -117,9 +126,9 @@ return function(ctx, guestChunk)
     local function paint(slot, capacity)
         view = {slot = slot, sample = cart.sample}
         freeze_tree(view)
-        rects, limit = {}, capacity
+        rects, meshes, limit = {}, {}, capacity
         draw()
-        return rects
+        return rects, meshes
     end
     -- Signal absent callbacks by type, never by matching guest error text.
     return init, update and tick, draw and paint

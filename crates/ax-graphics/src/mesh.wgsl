@@ -6,10 +6,17 @@ struct Surface {
     @location(2) @interpolate(flat) base_metal: vec4f,
     @location(3) @interpolate(flat) roughness: f32,
 }
-@vertex fn vertex(@location(0) p: vec3f, @location(1) n: vec3f,
-                  @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f) -> Surface {
+fn transform(p: vec3f, n: vec3f, offset_rough: vec4f, base_metal: vec4f) -> Surface {
     let world = p + offset_rough.xyz;
     return Surface(frame.clip * vec4f(world, 1), world, n, base_metal, offset_rough.w);
+}
+@vertex fn vertex(@location(0) p: vec3f, @location(1) n: vec3f,
+                  @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f) -> Surface {
+    return transform(p, n, offset_rough, base_metal);
+}
+@vertex fn position_only(@location(0) p: vec3f, @location(2) offset_rough: vec4f,
+                         @location(3) base_metal: vec4f) -> Surface {
+    return transform(p, vec3f(0,0,1), offset_rough, base_metal);
 }
 @fragment fn fragment(s: Surface) -> @location(0) vec4f {
     let base = s.base_metal.rgb;

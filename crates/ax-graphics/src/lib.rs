@@ -5,7 +5,7 @@ use glam::{Mat4, Vec3};
 use wgpu::{self as w, util::DeviceExt};
 
 pub const HDR: w::TextureFormat = w::TextureFormat::Rgba16Float;
-const DEPTH: w::TextureFormat = w::TextureFormat::Depth24Plus;
+pub const DEPTH: w::TextureFormat = w::TextureFormat::Depth24Plus;
 
 pub fn texture(
     device: &w::Device,
@@ -46,6 +46,9 @@ impl Mesh {
     /// Trusted baked little-endian position/normal/UV vertices and triangle indices.
     pub fn upload(device: &w::Device, vertices: &[u8], indices: &[u8]) -> Self {
         assert!(vertices.len().is_multiple_of(32) && indices.len().is_multiple_of(12));
+        Self::buffers(device, vertices, indices)
+    }
+    fn buffers(device: &w::Device, vertices: &[u8], indices: &[u8]) -> Self {
         Self {
             vertices: buffer(device, "mesh vertices", vertices, w::BufferUsages::VERTEX),
             indices: buffer(device, "mesh indices", indices, w::BufferUsages::INDEX),
@@ -91,17 +94,18 @@ impl Draw {
 fn pipeline(
     device: &w::Device,
     shader: &w::ShaderModule,
-    fragment: &str,
+    entries: (&str, &str),
     format: w::TextureFormat,
     buffers: &[Option<w::VertexBufferLayout>],
     depth_stencil: Option<w::DepthStencilState>,
 ) -> w::RenderPipeline {
+    let (vertex, fragment) = entries;
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some(fragment),
         layout: None,
         vertex: w::VertexState {
             module: shader,
-            entry_point: Some("vertex"),
+            entry_point: Some(vertex),
             compilation_options: Default::default(),
             buffers,
         },
@@ -156,17 +160,40 @@ pub struct Lighting {
 pub struct MeshRenderer(w::RenderPipeline);
 impl MeshRenderer {
     pub fn new(device: &w::Device) -> Self {
+        Self::with_layout(
+            device,
+            "vertex",
+            32,
+            &w::vertex_attr_array![0=>Float32x3,1=>Float32x3],
+        )
+    }
+    /// Use the admitted static-v1 buffers directly, without expanding normals/UVs.
+    pub fn positions(device: &w::Device, xyz: &[u8], indices: &[u8]) -> (Self, Mesh) {
+        let renderer = Self::with_layout(
+            device,
+            "position_only",
+            12,
+            &w::vertex_attr_array![0=>Float32x3],
+        );
+        (renderer, Mesh::buffers(device, xyz, indices))
+    }
+    fn with_layout(
+        device: &w::Device,
+        vertex: &str,
+        array_stride: u64,
+        attributes: &[w::VertexAttribute],
+    ) -> Self {
         let shader = device.create_shader_module(w::include_wgsl!("mesh.wgsl"));
         Self(pipeline(
             device,
             &shader,
-            "fragment",
+            (vertex, "fragment"),
             HDR,
             &[
                 w::VertexBufferLayout {
-                    array_stride: 32,
+                    array_stride,
                     step_mode: w::VertexStepMode::Vertex,
-                    attributes: &w::vertex_attr_array![0=>Float32x3,1=>Float32x3],
+                    attributes,
                 },
                 w::VertexBufferLayout {
                     array_stride: 32,
@@ -184,6 +211,7 @@ impl MeshRenderer {
             }),
         ))
     }
+    /// Returns the number of indexed batches recorded (one bind group each).
     pub fn render(
         &self,
         device: &w::Device,
@@ -192,7 +220,7 @@ impl MeshRenderer {
         lighting: Lighting,
         mesh: &Mesh,
         draws: &[Draw],
-    ) {
+    ) -> usize {
         let mut frame = [0f32; 24];
         frame[..16].copy_from_slice(&lighting.clip.to_cols_array());
         frame[16..19].copy_from_slice(&lighting.eye.to_array());
@@ -232,7 +260,7 @@ impl MeshRenderer {
             ..Default::default()
         });
         if draws.is_empty() {
-            return;
+            return 0;
         }
         let instances = buffer(
             device,
@@ -246,6 +274,7 @@ impl MeshRenderer {
         pass.set_vertex_buffer(1, instances.slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), w::IndexFormat::Uint32);
         pass.draw_indexed(0..mesh.count, 0, 0..draws.len().try_into().unwrap());
+        1
     }
 }
 pub fn attachment(view: &w::TextureView, clear: w::Color) -> w::RenderPassColorAttachment<'_> {
@@ -267,7 +296,7 @@ impl Blit {
         Self(pipeline(
             device,
             &shader,
-            if tone_map { "tonemap" } else { "display" },
+            ("vertex", if tone_map { "tonemap" } else { "display" }),
             format,
             &[],
             None,

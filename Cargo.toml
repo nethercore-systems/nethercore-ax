@@ -34,6 +34,11 @@ name = "game_embedding"
 harness = false
 
 [dependencies]
+ax-graphics = { path = "crates/ax-graphics" }
+glam = "0.33"
+pollster = "1.0"
+wgpu = { version = "31", default-features = false }
+winit = "0.30"
 ggrs = "=0.13.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

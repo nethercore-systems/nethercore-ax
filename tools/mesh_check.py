@@ -1,0 +1,157 @@
+"""Opt-in pickup-unlit-v1. Run from the checkout with a fresh evidence directory."""
+import hashlib
+import json
+import shutil
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+SIZES = [(640, 256), (768, 320)]
+SESSION = dict(version=1, mode='pickup-duel', player_count=2, slots=[1, 2], teams=[1, 2],
+               seed=2, params={'spawn_distance': 2}, starting_saves=[None, None])
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def display(linear):
+    half = struct.unpack('<e', struct.pack('<e', linear))[0]
+    value = half / (1 + half)
+    return round(255 * (12.92 * value if value <= .0031308 else 1.055 * value ** (1 / 2.4) - .055))
+
+
+def reference(width, height, tick, variant):
+    # Analytic diamond silhouettes, independent of the ROM decoder, shader and indices.
+    # Vertical extent 2 m; centres at +/- .25 m. No pixel centre lies on an edge.
+    clear = bytes([*map(display, (.024, .031, .044)), 255])
+    on = display(1)
+    red = bytes([on, 0, 0, 255])
+    near = [bytes([0, on, on, 255]), bytes([0, on, 0, 255])]
+    result = bytearray()
+    coverage = [0, 0, 0]  # near only, overlap, far only per complete frame
+    for y in range(height):
+        v = 1 - (2*y + 1) / height
+        top = .375 if variant == 'short' and v > 0 else .75
+        for x in range(width):
+            u = (2*(x % (width//2)) + 1 - width//2) / height
+            a = tick == 0 and 2*abs(u + .25) + abs(v)/top < 1
+            b = 2*abs(u - .25) + abs(v)/top < 1
+            if a or b:
+                coverage[1 if a and b else 0 if a else 2] += 1
+            if a and not (b and variant == 'behind'):
+                result.extend(near[x // (width//2)])
+            else:
+                result.extend(red if b else clear)
+    return bytes(result), coverage
+
+
+def compare(actual, expected, width):
+    assert len(actual) == len(expected)
+    # One display code for sRGB conversion/half rounding, exact alpha. No mask.
+    errors = bytes(abs(a-b) for a, b in zip(actual, expected))
+    worst = max(errors)
+    i = errors.index(worst)
+    bad = sum(e > (0 if j % 4 == 3 else 1) for j, e in enumerate(errors))
+    return dict(bad_channels=bad, maximum=worst, xy_channel=[i//4 % width, i//4//width, i%4],
+                observed=actual[i], expected=expected[i])
+
+
+def verify(play, variant, binary):
+    reports = {m: json.loads((play / m / 'report.json').read_bytes())
+               for m in ('run', 'draw', 'check-texture', 'check-window')}
+    cpu = reports['run']
+    for mode, r in reports.items():
+        assert r['exit'] == 0 and not r['partial'] and r['last_confirmed'] == 1 and r['forward'] == 2
+        assert r['result'] == cpu['result'] and r['result']['tick'] == 1
+        assert r['result']['outcome']['values'] == {'1': 1, '2': 0}
+        assert r['identity']['player_sha256'] == binary
+        assert r['identity']['rom_sha256'] == digest((play / 'game.axrom').read_bytes())
+        for key in ('inputs_sha256', 'context_sha256', 'mesh', 'rules_sha256'):
+            assert r['identity'][key] == cpu['identity'][key]
+        if not mode.startswith('check-'):
+            continue
+        g = r['graphics']
+        assert g['mesh_uploads'] == 1 and g['mesh_bytes'] == 108
+        assert g['upload_charges']['planned_graphics']['live'] == 108
+        assert all(pool['live'] == 0 for pool in g['unloaded'].values())
+        assert mode != 'check-window' or g['resize_ack']
+        assert len(r['artifacts']) == 4
+        assert {p.name for p in (play / mode).glob('*.raw')} == {f'frame-{n}.raw' for n in range(1, 5)}
+        print(variant, mode, {k: g[k] for k in ('adapter', 'backend', 'driver', 'driver_info', 'format', 'setup_us', 'unloaded')})
+    for n in range(4):
+        width, height = SIZES[n//2]
+        tick = n % 2
+        expected, coverage = reference(width, height, tick, variant)
+        (play / f'expected-{n+1}.rgba').write_bytes(expected)
+        wrong = reference(width, height, tick, 'base')[0] if variant != 'base' else None
+        images = []
+        for mode in ('check-texture', 'check-window'):
+            r = reports[mode]
+            a = r['artifacts'][n]
+            f = a['frame']
+            assert f['submission'] == n+1 and f['size'] == [width, height] and f['tick'] == tick
+            assert f['presented'] == (mode == 'check-window') and a['complete']
+            assert f['views'] == 2 and f['instances'] == 4-2*tick and f['indexed_draws'] == 2
+            assert f['bind_groups'] == 4 and a['path'] == f'frame-{n+1}.raw'
+            pixels = (play / mode / a['path']).read_bytes()
+            assert digest(pixels) == a['sha256'] and len(pixels) == a['bytes'] == width * height * 4
+            assert r['graphics']['format'] in ('Bgra8UnormSrgb', 'Rgba8UnormSrgb')
+            if r['graphics']['format'] == 'Bgra8UnormSrgb':
+                pixels = bytearray(pixels)
+                pixels[0::4], pixels[2::4] = pixels[2::4], pixels[0::4]
+            images.append(pixels)
+            observed = compare(pixels, expected, width)
+            print(variant, mode, n+1, coverage, f['submit_ns'], f['gpu_ns'], a['sha256'], observed)
+            assert not observed['bad_channels']
+            if wrong is not None and (tick == 0 or variant == 'short'):
+                rejected = compare(pixels, wrong, width)
+                print('base reference must reject', rejected)
+                assert rejected['bad_channels'] > 0
+        assert not compare(*images, width)['bad_channels']
+    return cpu['identity']
+
+
+def main(root):
+    if not __debug__:
+        raise RuntimeError('enable Python assertions')
+    root.mkdir()
+    suffix = '.exe' if sys.platform == 'win32' else ''
+    player = Path('target/release/ax-player' + suffix).resolve()
+    exporter = player.with_name('ax-export' + suffix)
+    binary = digest(player.read_bytes())
+    print('Player', binary, 'exporter', digest(exporter.read_bytes()))
+    for variant in ('base', 'behind', 'short'):
+        play = root / variant
+        play.mkdir()
+        source = root / 'source'
+        shutil.copytree('examples/pickup', source)
+        if variant == 'behind':
+            path = source / 'main.luau'
+            path.write_bytes(path.read_bytes().replace(b'-0.25, 0, 1, tint', b'-0.25, 0, -1, tint'))
+        if variant == 'short':
+            path = source / 'mesh.json'
+            path.write_bytes(path.read_bytes().replace(b'[0, 0.75, 0]', b'[0, 0.375, 0]'))
+        subprocess.run([exporter, 'source', 'build.axrom'], cwd=root, check=True, timeout=30)
+        (root / 'build.axrom').rename(play / 'game.axrom')
+        shutil.rmtree(source)
+        (play / 'session.json').write_text(json.dumps(SESSION))
+        (play / 'move.json').write_text('{"version":1,"actions":[{"name":"move","kind":"button"}]}')
+        (play / 'both.bin').write_bytes(b''.join(struct.pack('<QQQ20x', 1, p == 'P', 0) for p in 'PPHH'))
+        for mode in ('run', 'draw', 'check-texture', 'check-window'):
+            subprocess.run([player, mode, 'game.axrom', '--session', 'session.json', '--ticks', '2',
+                            '--input-schema', 'move.json', '--inputs', 'both.bin', '--out', mode],
+                           cwd=play, timeout=45, check=True)
+        identity = verify(play, variant, binary)
+        print(variant, identity['rom_sha256'])
+        if variant == 'base':
+            original = identity
+        else:
+            assert (identity['mesh'] != original['mesh']) == (variant == 'short')
+            assert (identity['rules_sha256'] != original['rules_sha256']) == (variant == 'behind')
+    print('pickup-unlit-v1 PASS')
+
+
+if __name__ == '__main__':
+    main(Path(sys.argv[1]).resolve())

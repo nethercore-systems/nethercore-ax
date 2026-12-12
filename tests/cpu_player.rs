@@ -211,6 +211,18 @@ fn moved_mesh_changes_geometry_not_the_rules() {
 }
 
 #[test]
+fn mesh_modes_reject_script_only_before_opening_devices() {
+    let mut c = Case::new("mesh-required");
+    c.export(&PROJECT.replace("mesh = \"pickup\"\n", ""), ENTRY);
+    for mode in ["window", "check-window", "check-texture"] {
+        c.command = mode;
+        assert_eq!(c.run(mode, "4", BOTH, 3)["reason"], "missing_mesh");
+    }
+    c.command = "run";
+    assert_eq!(c.run("cpu", "4", BOTH, 0)["result"], score(1, 0));
+}
+
+#[test]
 fn moved_rom_draws_both_local_huds_only_on_request() {
     let mut c = Case::new("views");
     let binary = hash(PLAYER);
