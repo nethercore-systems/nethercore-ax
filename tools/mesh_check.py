@@ -114,6 +114,21 @@ def verify(play, variant, binary, modes):
     return cpu['identity']
 
 
+def pack_pickup(source):
+    path = source / 'mesh.gltf'
+    doc = json.loads(path.read_bytes())
+    uri = doc['buffers'][0].pop('uri')
+    assert uri == 'mesh.bin'
+    text = json.dumps(doc, separators=(',', ':')).encode()
+    text += b' ' * (-len(text) % 4)
+    data = (source / 'mesh.bin').read_bytes()
+    assert len(data) == doc['buffers'][0]['byteLength'] == 84
+    header = struct.pack('<4s3I4s', b'glTF', 2, 28 + len(text) + len(data), len(text), b'JSON')
+    (source / 'mesh.glb').write_bytes(header + text + struct.pack('<I4s', len(data), b'BIN\0') + data)
+    path.unlink()
+    (source / 'mesh.bin').unlink()
+
+
 def main(root, gltf=False):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
@@ -126,18 +141,23 @@ def main(root, gltf=False):
     modes = ('run', 'draw', 'check-texture')
     if not gltf:
         modes += ('check-window',)
-    for variant in (('base', 'flat') if gltf else ('base', 'behind', 'short')):
-        play = root / variant
+    for case in (('base', 'flat', 'glb-base', 'glb-flat') if gltf else ('base', 'behind', 'short')):
+        print('case', case, flush=True)
+        variant = case.removeprefix('glb-')
+        play = root / case
         play.mkdir()
         source = root / 'source'
         shutil.copytree('examples/pickup', source)
         if gltf:
             (source / 'mesh.json').unlink()
             path = source / 'ax.toml'
-            path.write_bytes(b'mesh_source="mesh.gltf"\n' + path.read_bytes())
+            name = 'mesh.glb' if case.startswith('glb-') else 'mesh.gltf'
+            path.write_bytes(f'mesh_source="{name}"\n'.encode() + path.read_bytes())
             if variant == 'flat':
                 path = source / 'mesh.gltf'
                 path.write_bytes(path.read_bytes().replace(b'0.75', b'0.375'))
+            if name == 'mesh.glb':
+                pack_pickup(source)
         if variant == 'behind':
             path = source / 'main.luau'
             path.write_bytes(path.read_bytes().replace(b'-0.25, 0, 1, tint', b'-0.25, 0, -1, tint'))
@@ -161,7 +181,9 @@ def main(root, gltf=False):
                                    0,1,4, 1,2,4, 2,3,4, 3,0,4)
             assert identity['mesh'] == dict(id='pickup', vertices=5, indices=12,
                                             bounds=[[-.5,-y,0],[.5,y,.25]], geometry_sha256=digest(expected))
-        print(variant, identity['rom_sha256'])
+        if case != variant:
+            assert (play / 'game.axrom').read_bytes() == (root / variant / 'game.axrom').read_bytes()
+        print(case, identity['rom_sha256'])
         if variant == 'base':
             original = identity
         else:

@@ -1,4 +1,7 @@
 //! Headless authoring through the same Luau operations in separate trusted VMs.
+#[path = "glb.rs"]
+mod glb;
+
 use super::{Case, EXPORT, MESH, hash, score};
 use ax_bench::{
     cartridge::export::document::{Access, Limits, Project},
@@ -46,27 +49,40 @@ const READ: &str = r#"
 
 #[test]
 fn gltf_catalog_and_cold_player_share_the_declared_source() {
-    let c = Case::new("gltf");
+    assert_eq!(catalog_player("mesh.gltf"), catalog_player("mesh.glb"));
+}
+
+fn catalog_player(source: &str) -> String {
+    let c = Case::new(source);
     let dir = c.root.join("source");
     fs::create_dir(&dir).unwrap();
-    for file in ["mesh.gltf", "mesh.bin"] {
-        fs::copy(format!("examples/pickup/{file}"), dir.join(file)).unwrap();
-    }
     fs::write(dir.join("main.luau"), RULES).unwrap();
     fs::write(
         dir.join("ax.toml"),
-        format!("mesh_source='mesh.gltf'\n{RECORDS}"),
+        format!("mesh_source='{source}'\n{RECORDS}"),
     )
     .unwrap();
-    let asset = dir.join("mesh.gltf");
-    let text = fs::read_to_string(&asset).unwrap();
-    fs::write(&asset, text.replace("0.75", "0.375")).unwrap();
+    let asset = dir.join(source);
+    let data = include_bytes!("../../examples/pickup/mesh.bin");
+    if source == "mesh.glb" {
+        let packed = glb::pack(&glb::pickup().replace("0.75", "0.375"), data);
+        fs::write(&asset, vec![0; LIMITS.input_bytes + 1]).unwrap();
+        assert_eq!(Project::open(&dir, LIMITS).err().unwrap().code, "limit");
+        fs::write(&asset, packed).unwrap();
+    } else {
+        let text = include_str!("../../examples/pickup/mesh.gltf");
+        fs::write(&asset, text.replace("0.75", "0.375")).unwrap();
+        fs::write(dir.join("mesh.bin"), data).unwrap();
+    }
     let project = Project::open(&dir, LIMITS).unwrap();
     let (vm, _lease) = project.grant(Access::Edit).unwrap();
     run(
         &vm,
+        &format!("assert(project.list().assets.pickup == '{source}')"),
+    );
+    run(
+        &vm,
         r#"
-        assert(project.list().assets.pickup == 'mesh.gltf')
         local d = project.read('ax.toml')
         local ok, err = project.edit('ax.toml', d.revision, (string.gsub(d.source, '^.-\n', '')))
         assert(not ok and err.code == 'scope')
@@ -78,7 +94,18 @@ fn gltf_catalog_and_cold_player_share_the_declared_source() {
     let good = hash(&cart);
     assert!(export().status.success());
     assert_eq!(hash(&cart), good);
-    fs::remove_file(dir.join("mesh.bin")).unwrap();
+    if source == "mesh.glb" {
+        fs::write(&asset, b"glTF").unwrap();
+        run(
+            &vm,
+            "local t,e = project.list(); assert(not t and e.code == 'invalid' and string.find(e.detail, 'mesh.glb', 1, true))",
+        );
+        assert!(!export().status.success());
+        assert_eq!(hash(&cart), good);
+        fs::remove_file(asset).unwrap();
+    } else {
+        fs::remove_file(dir.join("mesh.bin")).unwrap();
+    }
     run(
         &vm,
         "local t,e = project.list(); assert(not t and e.code == 'io')",
@@ -97,6 +124,8 @@ fn gltf_catalog_and_cold_player_share_the_declared_source() {
     let mut expected = score(25, 10);
     expected["tick"] = json!(0);
     assert_eq!(r["result"], expected);
+    println!("{source} last-good typed ROM {good}: {}", r["result"]);
+    good
 }
 
 #[test]
