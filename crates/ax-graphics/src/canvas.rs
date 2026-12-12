@@ -18,43 +18,56 @@ pub struct Quad {
 }
 
 pub struct Canvas {
-    origin: [f64; 2],
-    logical: [f64; 2],
-    scale: f64,
+    // Target coordinate = (origin + logical coordinate * step) / denominator.
+    // Keep the centered fit exact, including half pixels and fractional texel edges.
+    origin: [i128; 2],
+    logical: [i128; 2],
+    step: i128,
+    denominator: i128,
 }
 
 impl Canvas {
     /// Nonempty host view in target pixels, optional nonzero logical dimensions.
     pub fn new([x, y, w, h]: [u32; 4], logical: Option<[u32; 2]>) -> Self {
-        let logical = logical.unwrap_or([w, h]).map(f64::from);
-        let [x, y, w, h] = [x, y, w, h].map(f64::from);
-        let fit = (w / logical[0]).min(h / logical[1]);
-        let scale = if fit >= 1. { fit.floor() } else { fit };
+        let [lw, lh] = logical.unwrap_or([w, h]).map(i128::from);
+        let [x, y, w, h] = [x, y, w, h].map(i128::from);
+        let (n, d) = if w * lh <= h * lw { (w, lw) } else { (h, lh) };
+        let (n, d) = if n >= d { (n / d, 1) } else { (n, d) };
         Self {
-            origin: [
-                x + (w - logical[0] * scale) / 2.,
-                y + (h - logical[1] * scale) / 2.,
-            ],
-            logical,
-            scale,
+            origin: [(2 * x + w) * d - lw * n, (2 * y + h) * d - lh * n],
+            logical: [lw, lh],
+            step: 2 * n,
+            denominator: 2 * d,
         }
     }
 
     pub fn pointer(&self, pixel: [f64; 2]) -> Option<[f64; 2]> {
-        let local = std::array::from_fn(|i| (pixel[i] - self.origin[i]) / self.scale);
-        (0..2)
-            .all(|i| (0.0..self.logical[i]).contains(&local[i]))
-            .then_some(local)
+        let mut local = [0.; 2];
+        let d = self.denominator as f64;
+        for i in 0..2 {
+            // Decide ownership in target space, before rounding the inverse.
+            let start = self.origin[i] as f64 / d;
+            let end = (self.origin[i] + self.logical[i] * self.step) as f64 / d;
+            if !(start..end).contains(&pixel[i]) {
+                return None;
+            }
+            let v = pixel[i].mul_add(d, -(self.origin[i] as f64)) / self.step as f64;
+            local[i] = v.clamp(0., (self.logical[i] as f64).next_down());
+        }
+        Some(local)
     }
 
-    // First pixel whose center is on or beyond each edge. Use for both edges
-    // so adjacent rectangles never fight over a half-pixel boundary.
-    fn bounds(&self, edges: [f64; 4]) -> [u32; 4] {
-        std::array::from_fn(|i| {
-            let axis = i % 2;
-            let v = edges[i].clamp(0., self.logical[axis]);
-            (self.origin[axis] + v * self.scale - 0.5).ceil() as u32
-        })
+    // First pixel with center >= the projected edge at value / parts.
+    // For nonnegative p/q, ceil(p/q - 1/2) = (p + q/2 - 1) div q (q even).
+    fn edge(&self, axis: usize, value: i128, parts: i128) -> u32 {
+        let v = value.clamp(0, self.logical[axis] * parts);
+        let p = self.origin[axis] * parts + v * self.step;
+        let q = self.denominator * parts;
+        ((p + q / 2 - 1) / q) as u32
+    }
+
+    fn bounds(&self, edges: [i128; 4]) -> [u32; 4] {
+        std::array::from_fn(|i| self.edge(i % 2, edges[i], 1))
     }
 }
 
@@ -101,8 +114,9 @@ pub const STAGING_BYTES: usize = (3 + 3 + 5) * w::COPY_BYTES_PER_ROW_ALIGNMENT a
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Instance {
     edges: [f32; 4],
-    dst: [f32; 4],
-    region: [u32; 4],
+    columns: [u32; 3],
+    source: u32,
+    rows: [u32; 4],
     rgba: u32,
 }
 
@@ -165,24 +179,33 @@ impl Frame {
                     continue;
                 }
             };
-            let clip @ [l, t, r, b] = canvas.bounds(q.clip.map(f64::from));
-            let [x, y, w, h] = q.dst.map(f64::from);
+            let clip @ [l, t, r, b] = canvas.bounds(q.clip.map(i128::from));
+            let [x, y, w, h] = q.dst.map(i128::from);
             let [x0, y0, x1, y1] = canvas.bounds([x, y, x + w, y + h]);
             if x0.max(l) >= x1.min(r) || y0.max(t) >= y1.min(b) {
                 continue;
             }
             let nx = |v| 2. * v as f32 / width as f32 - 1.;
             let ny = |v| 1. - 2. * v as f32 / height as f32;
+            // The bundled regions span at most four columns or five rows. Project
+            // their internal boundaries here; f32 UVs lose small visible offsets
+            // when a very large sprite begins far outside the view.
+            let [sx, sy, sw, sh] = region;
+            let cuts = |axis, start: i128, size: i128, count: u32, out: &mut [u32]| {
+                let n = i128::from(count);
+                for k in 1..count {
+                    out[k as usize - 1] = canvas.edge(axis, start * n + size * i128::from(k), n);
+                }
+            };
+            let mut columns = [u32::MAX; 3];
+            let mut rows = [u32::MAX; 4];
+            cuts(0, x, w, sw, &mut columns);
+            cuts(1, y, h, sh, &mut rows);
             self.instances.push(Instance {
                 edges: [nx(x0), ny(y0), nx(x1), ny(y1)],
-                dst: [
-                    canvas.origin[0] + x * canvas.scale,
-                    canvas.origin[1] + y * canvas.scale,
-                    w * canvas.scale,
-                    h * canvas.scale,
-                ]
-                .map(|v| v as f32),
-                region,
+                columns,
+                source: sx | (sy << 16),
+                rows,
                 rgba: q.rgba,
             });
             let end = self.instances.len() as u32;
@@ -214,7 +237,7 @@ impl Bitmap {
             &[Some(w::VertexBufferLayout {
                 array_stride: size_of::<Instance>() as u64,
                 step_mode: w::VertexStepMode::Instance,
-                attributes: &w::vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Uint32x4,3=>Uint32],
+                attributes: &w::vertex_attr_array![0=>Float32x4,1=>Uint32x4,2=>Uint32x4,3=>Uint32],
             })],
             None,
         );
@@ -338,10 +361,58 @@ fn only_consecutive_visible_compatible_quads_merge() {
 }
 
 #[test]
+fn pixel_centers_belong_to_the_next_clip_and_texel() {
+    let c = Canvas::new([320, 0, 320, 256], Some([448, 103]));
+    assert_eq!(c.bounds([0, 13, 448, 13]), [320, 100, 640, 100]);
+    assert_eq!(c.pointer([322.5, 100.5]), Some([3.5, 13.]));
+    let mut frame = Frame::new(1);
+    frame.view(
+        [640, 256],
+        Canvas::new([320, 0, 320, 256], None),
+        &[Quad {
+            image: Image::Sprite(1, [0, 0, 4, 3]),
+            dst: [-999_999_900, -666_666_600, 2_000_000_001, 2_000_000_001],
+            rgba: u32::MAX,
+            clip: [0, 0, 320, 256],
+        }],
+    );
+    // The middle column boundary lands exactly at x=420.5. Offscreen
+    // boundaries clamp to the view, not to the visible part of the sprite.
+    assert_eq!(frame.instances[0].columns, [320, 420, 640]);
+    assert_eq!(frame.instances[0].rows, [67, 256, u32::MAX, u32::MAX]);
+}
+
+#[test]
+fn fractional_pointer_excludes_adjacent_views() {
+    let mut leaks = Vec::new();
+    for (w, h, logical) in [
+        (320, 256, 424),
+        (384, 320, 450),
+        (240, 135, 357),
+        (640, 480, 848),
+    ] {
+        let c = Canvas::new([w, 10, w, h], Some([logical, 100]));
+        let right = f64::from(2 * w);
+        let mid = 10. + f64::from(h) / 2.;
+        assert_eq!(c.pointer([f64::from(w), mid]), Some([0., 50.]));
+        assert!(c.pointer([right - 0.5, mid]).is_some());
+        assert!(c.pointer([right.next_down(), mid]).unwrap()[0] < f64::from(logical));
+        assert!(c.pointer([right - 0.5, 10.]).is_none());
+        let rotated = Canvas::new([10, w, h, w], Some([100, logical]));
+        assert!(rotated.pointer([mid, right - 0.5]).is_some());
+        assert_eq!(rotated.pointer([mid, right]), None);
+        if let Some(hit) = c.pointer([right, mid]) {
+            leaks.push((logical, hit));
+        }
+    }
+    assert!(leaks.is_empty(), "adjacent view hits: {leaks:?}");
+}
+
+#[test]
 fn pointer_uses_the_same_half_open_view_and_bars() {
     let grid = Some([320, 180]);
     let c = Canvas::new([640, 10, 640, 480], grid);
-    assert_eq!(c.bounds([0., 0., 320., 180.]), [640, 70, 1280, 430]);
+    assert_eq!(c.bounds([0, 0, 320, 180]), [640, 70, 1280, 430]);
     assert_eq!(c.pointer([640., 70.]), Some([0., 0.]));
     assert_eq!(c.pointer([1279., 429.]), Some([319.5, 179.5]));
     for p in [
@@ -355,7 +426,7 @@ fn pointer_uses_the_same_half_open_view_and_bars() {
     }
     let c = Canvas::new([0, 0, 240, 135], grid);
     assert_eq!(c.pointer([120., 67.5]), Some([160., 90.]));
-    assert_eq!(c.bounds([2., 2., 6., 6.]), [1, 1, 4, 4]);
+    assert_eq!(c.bounds([2, 2, 6, 6]), [1, 1, 4, 4]);
     let c = Canvas::new([0, 0, 800, 480], grid);
     assert_eq!(c.pointer([80., 60.]), Some([0., 0.]));
     assert_eq!(c.pointer([79., 60.]), None);

@@ -45,7 +45,11 @@ Run from the checkout with a Vulkan or DX12 adapter and a new output directory. 
 ```sh
 cargo test --locked --release -p ax-graphics
 AX_HUD_OUT="$TMPDIR/bitmap-hud-v1" cargo test --locked --release --bin ax-player presentation::bitmap:: -- --ignored --nocapture --test-threads=1
+cargo build --locked --release --bin ax-player --bin ax-export
+python tools/hud_check.py "$TMPDIR/hud-edges"
 ```
+
+The [split-view check](../tools/hud_check.py) exports each case and compares both complete Player `check-texture` frames (640×256 and 768×320). At 640×256, logical bottom 13 excludes row 100, top 13 includes it, and bottom 14 retains it. Left and right clips meet at local x=7.5. Both the 200-unit and two-billion-unit sprites change texel at local x=100; moving the latter left one unit moves the transition to 99. Clip, destination and internal texel edges are projected during CPU frame preparation, outside `hud.encode_ns`.
 
 The [reference entry and independent oracle](../tools/player/presentation/bitmap.rs) use the ordinary exporter, ROM admission, read-only Game draw and Player texture sink. The development graphics modes still require a static mesh; this entry draws no geometry over the scene clear. The existing rectangle receipt is not a GPU layer. During `draw()`:
 
