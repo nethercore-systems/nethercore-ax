@@ -1,5 +1,5 @@
 //! Flat development scene. No guest code, parent pointers or geometry queries.
-use super::{budget::Reservation, valid_id};
+use super::{budget::Reservation, export::Diagnostic, valid_id};
 use glam::{DAffine3, DQuat};
 use robust::{Coord3D, orient3d};
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ const STRING: u8 = 2;
 const RECORD: u8 = 3;
 const MAX: usize = u8::MAX as usize;
 
-fn number(value: &Value) -> Option<f64> {
+pub(super) fn number(value: &Value) -> Option<f64> {
     value
         .as_float()
         .or_else(|| {
@@ -80,36 +80,85 @@ fn text(out: &mut Vec<u8>, value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<Vec<u8>, String> {
-    let scene = scene.as_table_like().ok_or("expected a scene table")?;
-    if scene
+#[derive(PartialEq)]
+pub(super) struct Field {
+    tag: u8,
+    bounds: Option<(f64, f64)>,
+}
+
+pub(super) type Schema = BTreeMap<String, Field>;
+
+fn field(item: &Item) -> Option<Field> {
+    let mut bounds = None;
+    let tag = match item.as_str() {
+        Some("number") => NUMBER,
+        Some("string") => STRING,
+        Some("record") => RECORD,
+        _ => {
+            let t = item.as_table_like()?;
+            if t.len() != 3 || t.get("type")?.as_str()? != "number" {
+                return None;
+            }
+            let min = number(t.get("min")?.as_value()?)?;
+            let max = number(t.get("max")?.as_value()?)?;
+            if min > max {
+                return None;
+            }
+            bounds = Some((min, max));
+            NUMBER
+        }
+    };
+    Some(Field { tag, bounds })
+}
+
+pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schema), Diagnostic> {
+    let scene = scene
+        .as_table_like()
+        .ok_or_else(|| Diagnostic::located("root", None, "scene", "expected a scene table"))?;
+    if let Some((key, _)) = scene
         .iter()
-        .any(|(k, _)| !matches!(k, "fields" | "records"))
+        .find(|&(k, _)| !matches!(k, "fields" | "records"))
     {
-        return Err("expected fields and records only".into());
+        return Err(Diagnostic::located(
+            "scene",
+            None,
+            key,
+            "expected fields and records only",
+        ));
     }
     let records = scene
         .get("records")
         .and_then(Item::as_table_like)
         .filter(|r| (1..=MAX).contains(&r.len()))
-        .ok_or("expected 1-255 records")?;
+        .ok_or_else(|| Diagnostic::located("scene", None, "records", "expected 1-255 records"))?;
     let mut nodes = BTreeMap::new();
     for (id, item) in records.iter() {
         if !valid_id(id) {
-            return Err("invalid record ID".into());
+            return Err(Diagnostic::located(
+                "records",
+                Some(id),
+                "id",
+                "invalid record ID",
+            ));
         }
-        let node = item
-            .as_table_like()
-            .ok_or_else(|| format!("{id}: expected record"))?;
-        if node.iter().any(|(k, _)| {
+        let node = item.as_table_like().ok_or_else(|| {
+            Diagnostic::located(
+                "records",
+                Some(id),
+                "record",
+                format!("{id}: expected record"),
+            )
+        })?;
+        if let Some((key, _)) = node.iter().find(|&(k, _)| {
             !matches!(
                 k,
                 "kind" | "mesh" | "parent" | "translation" | "rotation" | "scale" | "properties"
             )
         }) {
-            return Err(format!("{id}: unknown record field"));
+            return Err(Diagnostic::at("record", id, key, "unknown record field"));
         }
-        let local = local(node).map_err(|k| format!("{id}: invalid {k}"))?;
+        let local =
+            local(node).map_err(|k| Diagnostic::at("record", id, k, "invalid transform"))?;
         nodes.insert(id, (node, local));
     }
     let mut fields = BTreeMap::new();
@@ -117,22 +166,29 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<Vec<u8>, String
         let table = item
             .as_table_like()
             .filter(|t| t.len() <= MAX)
-            .ok_or("expected at most 255 fields")?;
+            .ok_or_else(|| {
+                Diagnostic::located("scene", None, "fields", "expected at most 255 fields")
+            })?;
         for (name, item) in table.iter() {
             if name.trim().is_empty() || name.len() > MAX {
-                return Err("invalid property name".into());
+                return Err(Diagnostic::located(
+                    "fields",
+                    None,
+                    name,
+                    "invalid property name",
+                ));
             }
-            let tag = match item.as_str() {
-                Some("number") => NUMBER,
-                Some("string") => STRING,
-                Some("record") => RECORD,
-                _ => {
-                    return Err(format!(
-                        "{name:?}: expected number, string or record declaration"
-                    ));
-                }
-            };
-            fields.insert(name, tag);
+            let declaration = field(item).ok_or_else(|| {
+                Diagnostic::located(
+                    "fields",
+                    None,
+                    name,
+                    format!(
+                        "{name:?}: expected number, bounded number, string or record declaration"
+                    ),
+                )
+            })?;
+            fields.insert(name.to_owned(), declaration);
         }
     }
     let mut out = vec![u8::from(mesh.is_some()), nodes.len() as u8];
@@ -140,9 +196,9 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<Vec<u8>, String
         text(&mut out, id)?;
     }
     out.push(fields.len() as u8);
-    for (key, tag) in &fields {
+    for (key, field) in &fields {
         text(&mut out, key)?;
-        out.push(*tag);
+        out.push(field.tag);
     }
     // Resolve in parent-first order without recursion or a depth limit. No
     // progress means all remaining paths enter a cycle (missing IDs fail first).
@@ -157,7 +213,7 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<Vec<u8>, String
                 let parent = item
                     .as_str()
                     .filter(|p| nodes.contains_key(p))
-                    .ok_or_else(|| format!("{id}: unknown parent"))?;
+                    .ok_or_else(|| Diagnostic::at("record", id, "parent", "unknown parent"))?;
                 let Some(&base) = worlds.get(parent) else {
                     continue;
                 };
@@ -168,59 +224,94 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<Vec<u8>, String
             worlds.insert(id, world);
         }
         if before == worlds.len() {
-            let id = nodes.keys().find(|id| !worlds.contains_key(*id)).unwrap();
-            return Err(format!("{id}: cyclic parent chain"));
+            let mut id = *nodes.keys().find(|id| !worlds.contains_key(*id)).unwrap();
+            // Every unresolved node has a checked, unresolved parent. After
+            // this many hops we're on a cycle, not a descendant blocked by it.
+            for _ in 0..nodes.len() - before {
+                id = nodes[id].0.get("parent").and_then(Item::as_str).unwrap();
+            }
+            return Err(Diagnostic::at(
+                "record",
+                id,
+                "parent",
+                "cyclic parent chain",
+            ));
         }
     }
     for (&id, &(node, _)) in &nodes {
         out.push(match node.get("kind").and_then(Item::as_str) {
             Some("marker") => 1,
             Some("region") => 2,
-            _ => return Err(format!("{id}: expected marker or region kind")),
+            _ => {
+                return Err(Diagnostic::at(
+                    "record",
+                    id,
+                    "kind",
+                    "expected marker or region kind",
+                ));
+            }
         });
         let asset = match node.get("mesh") {
             None => "",
             Some(item) => item
                 .as_str()
                 .filter(|&m| Some(m) == mesh)
-                .ok_or_else(|| format!("{id}: unknown mesh"))?,
+                .ok_or_else(|| Diagnostic::at("record", id, "mesh", "unknown mesh"))?,
         };
         text(&mut out, asset)?;
         let world = worlds[id].to_cols_array().map(|n| n as f32);
         if !valid_world(&world) {
-            return Err(format!("{id}: invalid world transform"));
+            return Err(Diagnostic::at(
+                "records",
+                id,
+                "transform",
+                "invalid world transform",
+            ));
         }
         out.extend(world.into_iter().flat_map(f32::to_le_bytes));
         let Some(values) = node.get("properties") else {
             out.push(0);
             continue;
         };
-        let props = values
-            .as_table_like()
-            .ok_or_else(|| format!("{id}: expected properties table"))?;
+        let props = values.as_table_like().ok_or_else(|| {
+            Diagnostic::located(
+                "record",
+                Some(id),
+                "properties",
+                format!("{id}: expected properties table"),
+            )
+        })?;
         for (key, _) in props.iter() {
             if !fields.contains_key(key) {
                 if key.len() > MAX {
-                    return Err(format!("{id}: property name too long"));
+                    return Err(Diagnostic::located(
+                        "properties",
+                        Some(id),
+                        key,
+                        format!("{id}.\"properties\": property name too long"),
+                    ));
                 }
-                return Err(format!("{id}: undeclared property {key:?}"));
+                return Err(Diagnostic::at("properties", id, key, "undeclared property"));
             }
         }
         out.push(props.len() as u8);
-        for (i, (&key, &tag)) in fields.iter().enumerate() {
+        for (i, (key, &Field { tag, bounds })) in fields.iter().enumerate() {
             let Some(value) = props.get(key) else {
                 continue;
             };
-            let error = |why: &str| format!("{id}.{key:?}: {why}");
+            let error = |why: &str| Diagnostic::at("properties", id, key, why);
             out.extend([i as u8, tag]);
             match tag {
-                NUMBER => out.extend(
-                    value
+                NUMBER => {
+                    let n = value
                         .as_value()
                         .and_then(number)
-                        .ok_or_else(|| error("expected finite number"))?
-                        .to_le_bytes(),
-                ),
+                        .ok_or_else(|| error("expected finite number"))?;
+                    if bounds.is_some_and(|(min, max)| n < min || n > max) {
+                        return Err(error("outside declared range"));
+                    }
+                    out.extend(n.to_le_bytes());
+                }
                 STRING => text(
                     &mut out,
                     value.as_str().ok_or_else(|| error("expected string"))?,
@@ -238,7 +329,7 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<Vec<u8>, String
         }
     }
     scan(&out, mesh, |_| {})?;
-    Ok(out)
+    Ok((out, fields))
 }
 
 pub(crate) struct Scene<'a> {
