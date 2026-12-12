@@ -5,12 +5,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{Ipv4Addr, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[path = "support/rollback_presentation.rs"]
@@ -145,19 +145,35 @@ fn ticket() -> [u8; 40] {
     bytes
 }
 
+fn receipt_root(now: SystemTime) -> PathBuf {
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    fs::create_dir_all(&target).unwrap();
+    let pid = std::process::id();
+    let stamp = now.duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    for attempt in 0..64 {
+        let root = target.join(format!("direct-peer-{pid}-{stamp}-{attempt}"));
+        match fs::create_dir(&root) {
+            Ok(()) => return root,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("cannot create {}: {e}", root.display()),
+        }
+    }
+    panic!("all 64 direct-peer receipt roots occupied for {pid}-{stamp}");
+}
+
+#[test]
+fn same_timestamp_preserves_receipts() {
+    let now = SystemTime::now();
+    let first = receipt_root(now);
+    fs::write(first.join("marker"), b"first").unwrap();
+    let second = receipt_root(now);
+    assert_ne!(first, second);
+    fs::write(second.join("marker"), b"second").unwrap();
+    assert_eq!(fs::read(first.join("marker")).unwrap(), b"first");
+}
+
 fn prepare() -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(format!(
-            "direct-peer-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-    fs::create_dir_all(root.parent().unwrap()).unwrap();
-    fs::create_dir(&root).unwrap();
+    let root = receipt_root(SystemTime::now());
     println!(
         "receipts: target/{}",
         root.file_name().unwrap().to_string_lossy()
