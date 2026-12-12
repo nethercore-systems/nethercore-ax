@@ -59,7 +59,9 @@ fn transform(p: vec3f, n: vec3f, offset_rough: vec4f, base_metal: vec4f, specula
     const min_a2 = 0.08 * 0.08 * 0.08 * 0.08;
     let a2 = clamp(alpha*alpha + variance, min_a2, 1.0);
     let tangent = cross(n,h);
-    let d = max(dot(tangent,tangent) + nh*nh*a2, min_a2);
+    // Use 1 − nh² after clamping, but avoid cancellation near the mirror peak.
+    let sin2 = select(1.0, dot(tangent,tangent), nh > 0.0);
+    let d = max(sin2 + nh*nh*a2, min_a2);
     let distribution = a2 / (3.14159265*d*d);
     let visibility = 0.5 / max(nl*sqrt(a2+(1-a2)*nv*nv) + nv*sqrt(a2+(1-a2)*nl*nl), 1e-6);
     let f0 = mix(vec3f(0.04 * s.specular), base, m);

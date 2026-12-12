@@ -34,6 +34,12 @@ def sphere():
         points.extend([(x-.0625,.3125,0), (x+.0625,.3125,0), (x,.4375,0)])
         normals.extend([n]*3)
         faces.append((k, k+1, k+2))
+    # Tilted face: N·L > 0 but N·H < 0. At roughness 1, GGX D must still be 1/π.
+    k = len(points)
+    length = math.hypot(17, 11)
+    points.extend([(-.0625,.3125,.0625), (.0625,.3125,-.0625), (0,.4375,0)])
+    normals.extend([(17/length, 0, -11/length)]*3)
+    faces.append((k, k+1, k+2))
     return dict(positions=points, normals=normals, triangles=faces)
 
 

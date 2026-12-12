@@ -69,8 +69,10 @@ V = +Z), depth, clear, single sample, transfer and two confirmed ticks as
 pickup-unlit-v1. Use BGRA8 sRGB, Depth24Plus and linear RGBA16F. The
 [pickup draw](../examples/pickup/direct.luau) reuses one indexed mesh. The
 [offline source and oracle](../tools/direct_check.py) build a radius 0.25 m
-front hemisphere (8 rings × 32 sectors, XY snapped to 1/4096 m) plus two
-constant-normal triangles aligned to H and nearly perpendicular to V. Read the
+front hemisphere (8 rings × 32 sectors, XY snapped to 1/4096 m) plus three
+constant-normal triangles: aligned to H, nearly perpendicular to V, and
+normalize(17,0,−11) on a tilted face. The last has N·L > 0 but N·H < 0;
+clamping N·H to zero must still give GGX D = 1/π at roughness 1. Read the
 first three columns as roughness 0, 0.5, 1; rows dielectric then metal; slots
 specular 0 then 1. Last column: fractional factors and unlit. Remove just the
 top-left draw in each view on contact. Run the separate unlit occlusion and
