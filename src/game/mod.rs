@@ -232,6 +232,27 @@ impl Game {
         Ok(views)
     }
 
+    /// Diagnostic spectator view of the confirmed boundary immediately before
+    /// the latest forward update. Read the GGRS save only after the whole
+    /// correction batch succeeded, never by drawing inside resimulation.
+    pub fn draw_previous(&mut self, checkpoint: &Checkpoint) -> Result<View, Fault> {
+        if checkpoint.frame < 1
+            || checkpoint.frame != self.frame() - 1
+            || checkpoint.frame - 1 > self.state.confirmed
+        {
+            return Err("expected previous confirmed boundary".into());
+        }
+        let vm = self.vm.as_mut().ok_or("Game instance stopped")?;
+        let current = vm.save();
+        vm.restore(&checkpoint.image).map_err(Fault::Host)?;
+        let view = vm.draw(None);
+        vm.restore(&current).map_err(Fault::Host)?;
+        if matches!(view, Err(Fault::Guest(_, Some(Stop::HostTimeout)))) {
+            self.vm = None;
+        }
+        view
+    }
+
     /// Supply one `InputSession::step` batch per due forward tick. Live results leave
     /// only after the entire batch succeeds. Offline replay exposes them locally only.
     pub fn dispatch(
