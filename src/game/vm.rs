@@ -68,8 +68,10 @@ impl Vm {
         source: &str,
         context: &Context,
         scene: Option<&Scene<'_>>,
-        clip: Option<&str>,
+        mesh: Option<&crate::cartridge::StaticMesh<'_>>,
     ) -> Result<Self, Fault> {
+        let clip = mesh.and_then(|m| m.skin).map(|s| s.clip);
+        let layers = mesh.and_then(|m| m.images).map_or(0, |i| i.layers);
         let (wrapper, guest) = super::compile::compile(source)?;
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
@@ -95,7 +97,8 @@ impl Vm {
             "load",
             (context.teams.len() * 2 + context.params.len()) as u32
                 + scene.map_or(0, |s| s.work)
-                + u32::from(clip.is_some()),
+                + u32::from(clip.is_some())
+                + 1,
             |l| unsafe {
                 ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
                 for open in [
@@ -120,11 +123,12 @@ impl Vm {
                 } else {
                     ffi::lua_pushnil(l);
                 }
+                ffi::lua_pushnumber(l, f64::from(layers));
                 // Never resolve guest imports against trusted globals, even at load time.
                 ffi::lua_newtable(l);
                 load(l, c"game", &guest, ffi::lua_gettop(l));
                 ffi::lua_remove(l, -2);
-                ffi::lua_call(l, 4, 3);
+                ffi::lua_call(l, 5, 3);
                 for (key, name) in [
                     (c"ax.draw", "draw"),
                     (c"ax.update", "update"),
@@ -215,8 +219,8 @@ impl Vm {
         let mut meshes = Vec::with_capacity(LIMIT);
         let mut hud = Vec::with_capacity(LIMIT);
         let mut canvas = None;
-        // Five results; per command, one lookup plus 8 mesh, 5 rect or 15 HUD fields.
-        self.run("draw", (5 + 31 * LIMIT) as u32, |l| unsafe {
+        // Five results; per command, one lookup plus 15 mesh, 5 rect or 15 HUD fields.
+        self.run("draw", (5 + 38 * LIMIT) as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.draw".as_ptr());
             match slot {
                 Some(s) => ffi::lua_pushinteger(l, s.into()),
@@ -265,30 +269,50 @@ impl Vm {
             }
             for i in 1..=count {
                 ffi::lua_rawgeti(l, -1, i as _);
-                let mut values = [0.; 4];
-                for (j, value) in values.iter_mut().enumerate() {
+                let mut seconds = None;
+                let mut lit = false;
+                let values = std::array::from_fn(|j| {
                     ffi::lua_rawgeti(l, -1, (j + 1) as _);
-                    *value = ffi::lua_tonumber(l, -1) as f32;
+                    let value = ffi::lua_tonumber(l, -1) as f32;
+                    if j == 4 && ffi::lua_isnil(l, -1) == 0 {
+                        seconds = Some(value);
+                    }
+                    if j == 5 {
+                        lit = ffi::lua_isnil(l, -1) == 0;
+                    }
                     ffi::lua_pop(l, 1);
-                }
-                ffi::lua_rawgeti(l, -1, 5);
-                let seconds = (ffi::lua_isnil(l, -1) == 0).then(|| ffi::lua_tonumber(l, -1) as f32);
-                ffi::lua_pop(l, 1);
-                ffi::lua_rawgeti(l, -1, 6);
-                let standard = (ffi::lua_isnil(l, -1) == 0).then(|| {
-                    ffi::lua_rawgeti(l, -2, 7);
-                    ffi::lua_rawgeti(l, -3, 8);
-                    let factors = [-3, -2, -1].map(|i| ffi::lua_tonumber(l, i) as f32);
-                    ffi::lua_pop(l, 2);
-                    factors
+                    value
                 });
-                ffi::lua_pop(l, 2);
-                let [x, y, z, rgb] = values;
+                ffi::lua_pop(l, 1);
+                let [
+                    x,
+                    y,
+                    z,
+                    rgb,
+                    _,
+                    rough,
+                    metal,
+                    spec,
+                    opacity,
+                    ao,
+                    emission,
+                    tint,
+                    base,
+                    orme,
+                    normal,
+                ] = values;
                 meshes.push(super::MeshDraw {
                     offset: [x, y, z],
                     rgb: rgb as u32,
                     seconds,
-                    standard,
+                    standard: lit.then_some([rough, metal, spec]),
+                    surface: ax_graphics::Surface {
+                        opacity,
+                        ao,
+                        emission,
+                        vertex_color: tint as u32,
+                        maps: [base, orme, normal].map(|id| id as u32),
+                    },
                 });
             }
             ffi::lua_pop(l, 1);

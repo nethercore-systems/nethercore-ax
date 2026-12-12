@@ -81,6 +81,7 @@ pub struct MeshDraw {
     pub seconds: Option<f32>,
     /// Perceptual roughness, metallic, dielectric specular; absent for unlit.
     pub standard: Option<[f32; 3]>,
+    pub surface: ax_graphics::Surface,
 }
 
 /// One frame-local recording. None is a spectator, never an implicit first seat.
@@ -173,8 +174,13 @@ impl Game {
         source::check_chunk(rom.source(), true)
             .map_err(|_| Fault::Invalid("unsupported Game syntax".into()))?;
         let scene = rom.scene().map_err(|e| Fault::Host(e.to_string()))?;
-        let clip = rom.mesh().and_then(|mesh| mesh.skin).map(|skin| skin.clip);
-        Self::launch(context, rom.source(), delivery, scene.as_ref(), clip)
+        Self::launch(
+            context,
+            rom.source(),
+            delivery,
+            scene.as_ref(),
+            rom.mesh().as_ref(),
+        )
     }
 
     fn launch(
@@ -182,7 +188,7 @@ impl Game {
         entry: &str,
         delivery: Delivery,
         scene: Option<&Scene<'_>>,
-        clip: Option<&str>,
+        mesh: Option<&crate::cartridge::StaticMesh<'_>>,
     ) -> Result<Self, Fault> {
         Ok(Self {
             clock: FixedClock::default(),
@@ -195,7 +201,7 @@ impl Game {
                 final_result: None,
             },
             delivery,
-            vm: Some(Vm::new(entry, context, scene, clip)?),
+            vm: Some(Vm::new(entry, context, scene, mesh)?),
         })
     }
 

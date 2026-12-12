@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 const STATIC: usize = 12;
 const SMOOTH: usize = 24;
 const SKINNED: usize = 44;
+const SURFACE: usize = 64;
 const HEADER: usize = 37;
 pub(super) const CHECKSUM: usize = 32;
 
@@ -14,6 +15,7 @@ pub struct StaticMesh<'a> {
     pub id: &'a str,
     pub bounds: [[f32; 3]; 2],
     pub skin: Option<skin::Skin<'a>>,
+    pub images: Option<Images<'a>>,
     data: &'a [u8],
     vertex_bytes: usize,
     stride: usize,
@@ -29,7 +31,11 @@ impl<'a> StaticMesh<'a> {
     }
 
     pub fn has_normals(&self) -> bool {
-        self.stride == SMOOTH
+        matches!(self.stride, SMOOTH | SURFACE)
+    }
+
+    pub fn has_surface(&self) -> bool {
+        self.stride == SURFACE
     }
 
     pub fn positions(&self) -> impl ExactSizeIterator<Item = [f32; 3]> + '_ {
@@ -55,6 +61,7 @@ impl<'a> StaticMesh<'a> {
             [1, 0, 12, 0] => STATIC,
             [2, 0, 44, 0] => SKINNED,
             [3, 0, 24, 0] => SMOOTH,
+            [4, 0, 64, 0] => SURFACE,
             _ => return Err("unsupported mesh version or stride"),
         };
         let (name, data) = rest
@@ -77,7 +84,7 @@ impl<'a> StaticMesh<'a> {
         let (data, tail) = data.split_at(v * stride + i * 4);
         let skin = if stride == SKINNED {
             Some(skin::Skin::layout(tail)?)
-        } else if tail.is_empty() {
+        } else if tail.is_empty() || stride == SURFACE {
             None
         } else {
             return Err("invalid mesh length");
@@ -85,10 +92,46 @@ impl<'a> StaticMesh<'a> {
         Ok(Self {
             id,
             skin,
+            images: if stride == SURFACE && !tail.is_empty() {
+                Some(Images::layout(tail)?)
+            } else {
+                None
+            },
             bounds: [point(&header[12..]), point(&header[24..])],
             data,
             vertex_bytes: v * stride,
             stride,
+        })
+    }
+}
+
+/// A single level of equally sized RGBA8 layers, borrowed from the mesh record.
+#[derive(Clone, Copy)]
+pub struct Images<'a> {
+    pub size: [u32; 2],
+    pub layers: u32,
+    pub pixels: &'a [u8],
+}
+
+impl<'a> Images<'a> {
+    fn layout(bytes: &'a [u8]) -> Result<Self, &'static str> {
+        let (header, pixels) = bytes
+            .split_first_chunk::<12>()
+            .ok_or("short image header")?;
+        let [w, h, layers] =
+            std::array::from_fn(|i| u32::from_le_bytes(header[i * 4..][..4].try_into().unwrap()));
+        if pixels.is_empty()
+            || [w, h, layers]
+                .into_iter()
+                .try_fold(4usize, |n, x| n.checked_mul(x as usize))
+                != Some(pixels.len())
+        {
+            return Err("invalid RGBA8 dimensions or layer count");
+        }
+        Ok(Self {
+            size: [w, h],
+            layers,
+            pixels,
         })
     }
 }
@@ -113,6 +156,7 @@ pub(super) fn bounds(
 // Fixed work space only: borrowed layout, extrema, face and checksum state.
 pub(super) const SCRATCH: usize = size_of::<StaticMesh>()
     + skin::SCRATCH
+    + size_of::<[f32; 10]>() // surface UV, tangent and color
     + size_of::<[[f32; 3]; 2]>()
     + size_of::<[Coord<f64>; 3]>()
     // robust 1.2.0 orient2dadapt: B, three U expansions, C1, C2 and D.
@@ -128,12 +172,23 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
     let mut indices = mesh.indices();
     while indices.len() != 0 {
         let mut face = [Coord { x: 0.0, y: 0.0 }; 3];
+        let mut handedness = None;
         for p in &mut face {
             let index = indices.next().unwrap() as usize;
             if index >= mesh.positions().len() {
                 return Err("mesh index out of range");
             }
-            let [x, y, _] = point(&mesh.data[index * mesh.stride..]);
+            let vertex = &mesh.data[index * mesh.stride..];
+            if mesh.has_surface() {
+                let sign = f32::from_le_bytes(vertex[44..48].try_into().unwrap());
+                if handedness
+                    .replace(sign)
+                    .is_some_and(|previous| previous != sign)
+                {
+                    return Err("split vertices at mirrored tangent seams");
+                }
+            }
+            let [x, y, _] = point(vertex);
             *p = Coord {
                 x: f64::from(x),
                 y: f64::from(y),
@@ -147,18 +202,36 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
         }
     }
     if mesh.has_normals() {
-        for vertex in mesh.vertices().chunks_exact(SMOOTH) {
+        for vertex in mesh.vertices().chunks_exact(mesh.stride) {
             let n = point(&vertex[12..]);
             let length2 = n.into_iter().map(|v| v * v).sum::<f32>();
             if !(0.999999..=1.000001).contains(&length2) {
                 return Err("expected finite unit mesh normal");
+            }
+            if mesh.has_surface() {
+                let n = glam::Vec3::from(n);
+                let [u, v, tx, ty, tz, sign, r, g, b, a] = std::array::from_fn(|i| {
+                    f32::from_le_bytes(vertex[24 + i * 4..][..4].try_into().unwrap())
+                });
+                let t = glam::Vec3::new(tx, ty, tz);
+                if !u.is_finite()
+                    || !v.is_finite()
+                    || !(0.999999..=1.000001).contains(&t.length_squared())
+                    || n.dot(t).abs() > 1e-6
+                    || sign.abs() != 1.
+                    || ![r, g, b, a].into_iter().all(|c| (0.0..=1.).contains(&c))
+                {
+                    return Err(
+                        "expected finite UV, orthogonal unit tangent with sign +/-1 and linear RGBA in [0,1]",
+                    );
+                }
             }
         }
     }
     if let Some(skin) = mesh.skin {
         skin.validate(mesh.vertices())?;
     }
-    Ok(mesh.data.len())
+    Ok(mesh.data.len() + mesh.images.map_or(0, |i| i.pixels.len()))
 }
 
 // Optional fields may be absent but not explicitly null.
@@ -177,6 +250,26 @@ pub(super) struct Source {
     pub normals: Option<Vec<[f32; 3]>>,
     #[serde(default, deserialize_with = "present")]
     pub skin: Option<skin::Source>,
+    #[serde(default, deserialize_with = "present")]
+    pub surface: Option<Surface>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Surface {
+    uv: Vec<[f32; 2]>,
+    tangents: Vec<[f32; 4]>,
+    #[serde(default, deserialize_with = "present")]
+    colors: Option<Vec<[f32; 4]>>,
+    #[serde(default, deserialize_with = "present")]
+    images: Option<ImageSource>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageSource {
+    size: [u32; 2],
+    layers: Vec<Vec<[u8; 4]>>,
 }
 
 pub(super) fn json(source: &str) -> Result<Source, String> {
@@ -186,7 +279,7 @@ pub(super) fn json(source: &str) -> Result<Source, String> {
     }
     serde_json::from_str(source).map_err(|e| {
         format!(
-            "mesh.json:{}: expected XYZ positions, indexed triangles and optional normals or skeletal TRS skin",
+            "mesh.json:{}: expected XYZ positions, indexed triangles and optional normals with surface data or skeletal TRS skin",
             e.line()
         )
     })
@@ -198,13 +291,30 @@ pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'sta
         triangles,
         normals,
         skin,
+        surface,
     } = source;
     let mut bytes = Vec::new();
+    if let Some(s) = &surface {
+        let n = positions.len();
+        if normals.is_none()
+            || s.uv.len() != n
+            || s.tangents.len() != n
+            || s.colors.as_ref().is_some_and(|c| c.len() != n)
+        {
+            return Err(
+                "surface requires normals, UVs, tangents and optional colors in vertex order",
+            );
+        }
+    }
     if let Some(normals) = &normals {
         if skin.is_some() || normals.len() != positions.len() {
             return Err("expected one normal per static vertex and no skin");
         }
-        bytes.extend([3, 0, SMOOTH as u8, 0]);
+        bytes.extend(if surface.is_some() {
+            [4, 0, SURFACE as u8, 0]
+        } else {
+            [3, 0, SMOOTH as u8, 0]
+        });
     } else if let Some(skin) = &skin {
         if skin.influences.len() != positions.len() {
             return Err("expected influences for every vertex");
@@ -230,6 +340,16 @@ pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'sta
         if let Some(normals) = &normals {
             bytes.extend(normals[i].into_iter().flat_map(f32::to_le_bytes));
         }
+        if let Some(s) = &surface {
+            let color = s.colors.as_ref().map_or([1.; 4], |c| c[i]);
+            bytes.extend(
+                s.uv[i]
+                    .into_iter()
+                    .chain(s.tangents[i])
+                    .chain(color)
+                    .flat_map(f32::to_le_bytes),
+            );
+        }
         if let Some(skin) = &skin {
             skin.vertex(i, &mut bytes)?;
         }
@@ -237,6 +357,17 @@ pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'sta
     bytes.extend(triangles.into_iter().flatten().flat_map(u32::to_le_bytes));
     if let Some(skin) = skin {
         skin.encode(&mut bytes)?;
+    }
+    if let Some(images) = surface.and_then(|s| s.images) {
+        let [w, h] = images.size;
+        let count = u32::try_from(images.layers.len()).map_err(|_| "layer count exceeds u32")?;
+        bytes.extend([w, h, count].into_iter().flat_map(u32::to_le_bytes));
+        for layer in images.layers {
+            if (w as usize).checked_mul(h as usize) != Some(layer.len()) {
+                return Err("expected width times height RGBA8 pixels per image");
+            }
+            bytes.extend_from_slice(layer.as_flattened());
+        }
     }
     let upload = validate(&bytes)?;
     bytes.extend(Sha256::digest(&bytes));
