@@ -1,0 +1,315 @@
+//! Single-document authoring service. The host owns the project and grants;
+//! Luau decides what constitutes an edit and when to undo, redo or save it.
+use super::{Declarations, Diagnostic, encode_manifest, limited_input, mesh, replace};
+use crate::host::{HostVm, Profile, charge_native};
+use mlua::{Lua, Table, Value};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use toml_edit::{Document, Item};
+
+const NAME: &str = "ax.toml";
+const MESH: &str = "mesh.json";
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// Each source read or candidate, before parsing.
+    pub input_bytes: usize,
+    /// Retained version bytes including both endpoints of the latest edit.
+    pub history_bytes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Access {
+    Read,
+    /// Read and change the in-memory document, including undo and redo.
+    Edit,
+    EditAndSave,
+}
+
+pub struct Project(Rc<RefCell<Buffer>>);
+
+/// Host-only lease. Dropping it revokes even a cached guest function.
+#[must_use]
+pub struct Grant(Rc<Access>);
+
+struct Buffer {
+    root: PathBuf,
+    limits: Limits,
+    declarations: Declarations,
+    saved: Rc<str>,
+    versions: VecDeque<Rc<str>>,
+    cursor: usize,
+    revision: String,
+}
+
+// Opaque even across close/reopen. No lossy Luau number conversion.
+fn revision() -> Result<String, Diagnostic> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map(|n| n.to_string())
+        .map_err(|_| Diagnostic::new("limit", "revision exhausted"))
+}
+
+impl Buffer {
+    fn load(root: PathBuf, limits: Limits) -> Result<Self, Diagnostic> {
+        let saved: Rc<str> = input(&root, NAME, limits)?.into();
+        let declarations = encode_manifest(&saved)?;
+        let buffer = Self {
+            root,
+            limits,
+            declarations,
+            versions: VecDeque::from([saved.clone()]),
+            saved,
+            cursor: 0,
+            revision: revision()?,
+        };
+        buffer.catalog()?;
+        Ok(buffer)
+    }
+
+    fn catalog(&self) -> Result<(), Diagnostic> {
+        if let Some(id) = &self.declarations.mesh_id {
+            let source = input(&self.root, MESH, self.limits)?;
+            mesh::encode(id, &source)?;
+        }
+        Ok(())
+    }
+
+    fn unchanged(&self) -> Result<(), Diagnostic> {
+        if input(&self.root, NAME, self.limits)? != *self.saved {
+            return Err(Diagnostic::new("external", "ax.toml changed on disk"));
+        }
+        Ok(())
+    }
+
+    fn validate(&self, source: &str) -> Result<(), Diagnostic> {
+        let candidate = encode_manifest(source)?;
+        let base = &self.declarations;
+        // A record grant cannot rewrite its own schema, asset ID or Game contract.
+        if candidate.fields != base.fields
+            || candidate.mesh_id != base.mesh_id
+            || candidate.schema != base.schema
+            || candidate.manifest != base.manifest
+        {
+            return Err(Diagnostic::new("scope", "changed project declarations"));
+        }
+        self.catalog()?;
+        self.unchanged()
+    }
+
+    fn change(
+        &mut self,
+        op: &str,
+        revision_read: &Value,
+        candidate: &Value,
+    ) -> Result<(), Diagnostic> {
+        if !matches!(revision_read, Value::String(s) if *s == self.revision.as_str()) {
+            return Err(Diagnostic::new("stale", "read the current revision"));
+        }
+        let current = &self.versions[self.cursor];
+        match op {
+            "save" => {
+                self.validate(current)?;
+                replace(&self.root.join(NAME), current.as_bytes(), || {
+                    self.unchanged()
+                })?;
+                self.saved = current.clone();
+            }
+            "edit" => {
+                let Value::String(s) = candidate else {
+                    return Err("expected document text".into());
+                };
+                if s.as_bytes().len() > self.limits.input_bytes {
+                    return Err(Diagnostic::new("limit", "candidate exceeds host allowance"));
+                }
+                let source = s.to_str().map_err(|_| "expected UTF-8 text")?;
+                self.validate(&source)?;
+                if *source == **current {
+                    return Ok(());
+                }
+                // Plan eviction before discarding even the redo branch. The cursor
+                // can then move either way without allocating another snapshot.
+                let mut left = self.limits.history_bytes.checked_sub(source.len());
+                let mut keep = 0;
+                for v in self.versions.range(..=self.cursor).rev() {
+                    left = left.and_then(|n| n.checked_sub(v.len()));
+                    if left.is_none() {
+                        break;
+                    }
+                    keep += 1;
+                }
+                if keep == 0 {
+                    return Err(Diagnostic::new(
+                        "history_limit",
+                        "edit would not be undoable",
+                    ));
+                }
+                let next = revision()?;
+                self.versions.truncate(self.cursor + 1);
+                self.versions.drain(..self.cursor + 1 - keep);
+                self.versions.push_back(Rc::from(&*source));
+                self.cursor = keep;
+                self.revision = next;
+            }
+            "undo" | "redo" => {
+                let i = if op == "undo" {
+                    self.cursor.checked_sub(1)
+                } else {
+                    Some(self.cursor + 1)
+                }
+                .filter(|&i| i < self.versions.len())
+                .ok_or_else(|| Diagnostic::new("history_empty", "no such version"))?;
+                self.validate(&self.versions[i])?;
+                self.revision = revision()?;
+                self.cursor = i;
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+}
+
+fn input(root: &Path, name: &str, limits: Limits) -> Result<String, Diagnostic> {
+    if root.canonicalize().ok().as_deref() != Some(root) {
+        return Err(Diagnostic::new("scope", "project root changed"));
+    }
+    limited_input(root, name, limits.input_bytes)
+}
+
+// Copy only the already validated authoring tree, not flattened Game transforms.
+fn copy_scene(lua: &Lua, item: &Item) -> mlua::Result<Value> {
+    if let Some(t) = item.as_table_like() {
+        let out = lua.create_table()?;
+        for (key, child) in t.iter() {
+            out.raw_set(key, copy_scene(lua, child)?)?;
+        }
+        Ok(Value::Table(out))
+    } else if let Some(a) = item.as_array() {
+        Ok(Value::Table(lua.create_sequence_from(a.iter().map(
+            |v| super::scene::number(v).expect("validated transform"),
+        ))?))
+    } else if let Some(s) = item.as_str() {
+        Ok(Value::String(lua.create_string(s)?))
+    } else {
+        Ok(Value::Number(
+            super::scene::number(item.as_value().unwrap()).expect("validated number"),
+        ))
+    }
+}
+
+fn refused(lua: &Lua, error: Diagnostic) -> mlua::Result<(Value, Option<Table>)> {
+    let t = lua.create_table()?;
+    t.set("code", error.code)?;
+    t.set("record", error.record)?;
+    t.set("field", error.field)?;
+    t.set("detail", error.detail)?;
+    Ok((Value::Nil, Some(t)))
+}
+
+impl Project {
+    pub fn open(root: &Path, limits: Limits) -> Result<Self, Diagnostic> {
+        let root = root
+            .canonicalize()
+            .map_err(|_| Diagnostic::new("io", "cannot open project"))?;
+        Ok(Self(Rc::new(RefCell::new(Buffer::load(root, limits)?))))
+    }
+
+    /// Deliberate host reconciliation. Failed reload leaves the dirty session intact.
+    pub fn reload(&self) -> Result<(), Diagnostic> {
+        let mut b = self.0.borrow_mut();
+        *b = Buffer::load(b.root.clone(), b.limits)?;
+        Ok(())
+    }
+
+    /// Bind only to a fresh metered Editor VM, before any trusted Luau runs.
+    pub fn grant(&self, access: Access) -> mlua::Result<(HostVm, Grant)> {
+        let vm = HostVm::fixture(Profile::Editor { allow_clock: false }, false)?;
+        let grant = Grant(Rc::new(access));
+        vm.run(|lua| {
+            lua.load_std_libs(mlua::StdLib::STRING)?;
+            let api = lua.create_table()?;
+            for op in ["list", "read", "edit", "undo", "redo", "save"] {
+                let project = Rc::downgrade(&self.0);
+                let lease = Rc::downgrade(&grant.0);
+                let call = lua.create_function(
+                    move |lua, (name, rev, candidate): (Value, Value, Value)| {
+                        let (Some(project), Some(access)) = (project.upgrade(), lease.upgrade())
+                        else {
+                            return refused(lua, Diagnostic::new("expired", "grant expired"));
+                        };
+                        if (!matches!(op, "list" | "read") && *access == Access::Read)
+                            || (op == "save" && *access != Access::EditAndSave)
+                        {
+                            return refused(
+                                lua,
+                                Diagnostic::new("denied", "operation not granted"),
+                            );
+                        }
+                        if (op == "list" && !name.is_nil())
+                            || (op != "list" && !matches!(name, Value::String(s) if s == NAME))
+                        {
+                            return refused(lua, Diagnostic::new("scope", "unknown document"));
+                        }
+                        let mut b = project.borrow_mut();
+                        // Reserve work at the host's worst-case input size per call.
+                        charge_native(
+                            lua,
+                            u32::try_from(b.limits.input_bytes.div_ceil(1024))
+                                .unwrap_or(u32::MAX)
+                                .max(1),
+                        )?;
+                        let result = match op {
+                            "list" => {
+                                if let Err(e) = b.catalog() {
+                                    return refused(lua, e);
+                                }
+                                let t = lua.create_table()?;
+                                t.set("documents", lua.create_sequence_from([NAME])?)?;
+                                let assets = lua.create_table()?;
+                                if let Some(id) = &b.declarations.mesh_id {
+                                    assets.set(id.as_str(), MESH)?;
+                                }
+                                t.set("assets", assets)?;
+                                Value::Table(t)
+                            }
+                            "read" => {
+                                let source = &b.versions[b.cursor];
+                                let t = lua.create_table()?;
+                                t.set("source", &**source)?;
+                                t.set("revision", b.revision.as_str())?;
+                                t.set("dirty", source != &b.saved)?;
+                                let doc = Document::parse(&**source).expect("validated document");
+                                if let Some(scene) = doc.as_table().get("scene") {
+                                    t.set("scene", copy_scene(lua, scene)?)?;
+                                }
+                                Value::Table(t)
+                            }
+                            _ => {
+                                if let Err(e) = b.change(op, &rev, &candidate) {
+                                    return refused(lua, e);
+                                }
+                                Value::Boolean(true)
+                            }
+                        };
+                        Ok((result, None))
+                    },
+                )?;
+                api.set(op, call)?;
+            }
+            api.set_readonly(true);
+            // mlua's default Luau globals include filesystem-backed require.
+            let env = lua.create_table()?;
+            for name in ["assert", "error", "next", "string"] {
+                env.set(name, lua.globals().get::<Value>(name)?)?;
+            }
+            env.set("project", api)?;
+            lua.set_globals(env)
+        })?;
+        Ok((vm, grant))
+    }
+}

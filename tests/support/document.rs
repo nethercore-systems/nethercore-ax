@@ -1,0 +1,333 @@
+//! Headless authoring through the same Luau operations in separate trusted VMs.
+use super::{Case, EXPORT, MESH, hash, score};
+use ax_bench::{
+    cartridge::export::document::{Access, Limits, Project},
+    host::{HostVm, Profile},
+};
+use serde_json::json;
+use std::{fs, process::Command, time::Instant};
+
+const EDIT: &str = include_str!("../../examples/pickup/edit.luau");
+const RECORDS: &str = include_str!("../../examples/pickup/records.toml");
+const RULES: &str = include_str!("../../examples/pickup/records.luau");
+const LIMITS: Limits = Limits {
+    input_bytes: 8192,
+    history_bytes: 8192,
+};
+
+fn run(vm: &HostVm, code: &str) {
+    vm.run(|lua| lua.load(code).set_name("document-check").exec())
+        .unwrap();
+}
+
+const READ: &str = r#"
+    assert(require == nil and loadstring == nil and io == nil and os == nil and getfenv == nil)
+    name = 'ax.toml'
+    local catalog = assert(project.list())
+    assert(catalog.documents[1] == name and catalog.documents[2] == nil)
+    assert(next(catalog.assets) == 'pickup' and catalog.assets.pickup == 'mesh.json')
+    assert(next(catalog.assets, 'pickup') == nil)
+    function read() return assert(project.read(name)) end
+    function check(amount, mesh, x, dirty)
+        local d = read()
+        local r = d.scene.records
+        assert(d.dirty == dirty and d.scene.fields.amount.max == 40)
+        assert(r.west.properties.amount == amount and r.west.mesh == mesh)
+        assert(r.west.parent == 'lane' and r.west.translation[1] == x)
+        assert(r.east.properties.amount == 10 and r.east.mesh == 'pickup')
+        assert(r.west.properties['pickup type'] == 'healthpack' and r.lane.properties.start == 'west')
+        return d
+    end
+    function reject(code, value, err)
+        assert(value == nil and err.code == code, code)
+        return err
+    end
+"#;
+
+#[test]
+fn records_document_round_trip() {
+    let c = Case::new("document");
+    let dir = c.root.join("source");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("ax.toml");
+    let mesh = dir.join("mesh.json");
+    let rom = c.cwd.join("game.axrom");
+    // Only one catalog entry exists. Start west unassigned, then bind it to east's mesh.
+    let bounded = RECORDS.replace("\"number\"", "{ type = 'number', min = 1, max = 40 }");
+    let source = bounded.replace("parent = \"lane\"\nmesh = \"pickup\"", "parent = \"lane\"");
+    let expected = bounded
+        .replace("amount = 25", "amount = 40")
+        .replace("[2, 1, 3]", "[1, 1, 3]");
+    fs::write(&path, &source).unwrap();
+    fs::write(&mesh, MESH).unwrap();
+    // The same Game asserts the resolved binding in both moved ROMs.
+    let rules = RULES.replace(
+        "west.mesh == \"pickup\" and east.mesh == west.mesh",
+        "east.mesh == 'pickup' and west.mesh == (if west.properties.amount == 25 then nil else 'pickup')",
+    );
+    fs::write(dir.join("main.luau"), rules).unwrap();
+    let bake = || {
+        let cart = dir.join("game.axrom");
+        let out = Command::new(EXPORT).arg(&dir).arg(&cart).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let report = String::from_utf8(out.stdout).unwrap();
+        assert!(report.contains("mesh mesh.json id=pickup encoding=static-v1"));
+        println!("{report}");
+        fs::rename(cart, &rom).unwrap();
+    };
+    bake();
+    let good = fs::read(&rom).unwrap();
+    let project = Project::open(&dir, LIMITS).unwrap();
+    let (command, _owner) = project.grant(Access::EditAndSave).unwrap();
+    let (script, lease) = project.grant(Access::EditAndSave).unwrap();
+    let (reader, _read) = project.grant(Access::Read).unwrap();
+    for profile in [
+        Profile::Game,
+        Profile::System,
+        Profile::Editor { allow_clock: false },
+    ] {
+        run(
+            &HostVm::fixture(profile, false).unwrap(),
+            "assert(project == nil)",
+        );
+    }
+    for vm in [&command, &script, &reader] {
+        run(vm, READ);
+        run(
+            vm,
+            "initial = check(25, nil, 2, false); initial.scene.records.west.mesh = 'fake'",
+        );
+    }
+    run(
+        &reader,
+        "reject('denied', project.edit(name, initial.revision, initial.source)); reject('denied', project.save(name, initial.revision))",
+    );
+    run(
+        &script,
+        r#"
+        for _, p in {'../ax.toml', '/ax.toml', 'C:/ax.toml', 'x\\ax.toml', 'ax.toml:stream', 'mesh.json', 'ax.toml\0'} do
+            reject('scope', project.read(p))
+            reject('scope', project.edit(p, initial.revision, initial.source))
+            reject('scope', project.save(p, initial.revision))
+        end
+        cached = project.edit
+    "#,
+    );
+    let start = Instant::now();
+    command
+        .run(|lua| lua.load(EDIT).eval::<bool>())
+        .map(|ok| assert!(ok))
+        .unwrap();
+    println!(
+        "grouped Luau edit {:?}, {} -> {} bytes",
+        start.elapsed(),
+        source.len(),
+        expected.len()
+    );
+    run(
+        &script,
+        r#"
+        edited = check(40, 'pickup', 1, true)
+        reject('stale', project.edit(name, initial.revision, initial.source))
+        reject('stale', project.undo(name, initial.revision))
+        assert(project.undo(name, edited.revision))
+        before = check(25, nil, 2, false)
+        assert(before.revision ~= initial.revision and before.revision ~= edited.revision)
+        function bad(find, replacement, record, field)
+            local text = edited.source:gsub(find, replacement, 1)
+            local e = reject('invalid', project.edit(name, before.revision, text))
+            assert(e.record == record and e.field == field, e.detail)
+            assert(read().revision == before.revision and read().source == initial.source)
+        end
+        bad('amount = 40', 'amount = "40"', 'west', 'amount')
+        bad('amount = 10', 'amount = 41', 'east', 'amount')
+        bad('start = "west"', 'start = "gone"', 'lane', 'start')
+        bad('parent = "lane"\nmesh = "pickup"', 'parent = "lane"\nmesh = "lost"', 'west', 'mesh')
+        reject('scope', project.edit(name, before.revision, edited.source:gsub('max = 40', 'max = 99')))
+        reject('limit', project.edit(name, before.revision, string.rep(' ', 8193)))
+    "#,
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    assert_eq!(fs::read(&rom).unwrap(), good);
+    fs::remove_file(&mesh).unwrap();
+    run(&script, "reject('io', project.redo(name, before.revision))");
+    fs::write(&mesh, MESH).unwrap();
+    run(
+        &script,
+        "assert(project.redo(name, before.revision)); after = check(40, 'pickup', 1, true); assert(after.revision ~= edited.revision)",
+    );
+    fs::write(&mesh, "{}").unwrap();
+    run(
+        &script,
+        "reject('invalid', project.undo(name, after.revision))",
+    );
+    fs::write(&mesh, MESH).unwrap();
+    drop(lease);
+    run(
+        &script,
+        "reject('expired', project.list()); reject('expired', project.read(name)); reject('expired', cached(name, after.revision, initial.source)); reject('expired', project.save(name, after.revision))",
+    );
+    let stage = dir.join("ax.toml.partial");
+    fs::write(&stage, "other writer").unwrap();
+    run(
+        &command,
+        "pending = check(40, 'pickup', 1, true); reject('io', project.save(name, pending.revision)); assert(read().dirty and read().source == pending.source)",
+    );
+    assert_eq!(fs::read_to_string(&stage).unwrap(), "other writer");
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    let old = Project::open(&dir, LIMITS).unwrap();
+    let (old_reader, _old) = old.grant(Access::Read).unwrap();
+    run(&old_reader, READ);
+    run(&old_reader, "check(25, nil, 2, false)");
+    assert_eq!(fs::read(&rom).unwrap(), good);
+    let first = c.run("last-good", "4", "--neutral", 0);
+    fs::remove_file(stage).unwrap();
+    run(
+        &command,
+        "assert(project.save(name, pending.revision)); check(40, 'pickup', 1, false)",
+    );
+    drop(project);
+    run(&command, "reject('expired', project.read(name))");
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    let reopened = Project::open(&dir, LIMITS).unwrap();
+    let (fresh, _fresh) = reopened.grant(Access::Read).unwrap();
+    run(&fresh, READ);
+    run(&fresh, "check(40, 'pickup', 1, false)");
+    println!(
+        "reopened west=40 mesh=pickup east=10 mesh=pickup catalog pickup=mesh.json source_sha256={}",
+        hash(&path)
+    );
+    bake();
+    fs::remove_dir_all(&dir).unwrap();
+    let moved = c.run("moved", "4", "--neutral", 0);
+    for (r, tick, amount) in [(&first, 0, 25), (&moved, 2, 40)] {
+        let mut want = score(amount, 10);
+        want["tick"] = json!(tick);
+        println!("expected {want}, actual {r}");
+        assert_eq!(r["result"], want);
+        assert_eq!(r["identity"]["mesh"]["id"], "pickup");
+    }
+    for key in ["player_sha256", "rules_sha256", "inputs_sha256", "mesh"] {
+        assert_eq!(first["identity"][key], moved["identity"][key]);
+    }
+}
+
+#[test]
+fn records_document_history_and_external_change() {
+    let c = Case::new("history");
+    let path = c.root.join("ax.toml");
+    let source = RECORDS.replace("\"number\"", "{ type = 'number', min = 1, max = 40 }");
+    fs::write(&path, &source).unwrap();
+    fs::write(c.root.join("mesh.json"), MESH).unwrap();
+    let limits = Limits {
+        history_bytes: source.len() * 2,
+        ..LIMITS
+    };
+    let project = Project::open(&c.root, limits).unwrap();
+    let (vm, _lease) = project.grant(Access::EditAndSave).unwrap();
+    run(&vm, READ);
+    run(
+        &vm,
+        r#"
+        function set(amount)
+            local d = read()
+            assert(project.edit(name, d.revision, d.source:gsub('amount = %d+', 'amount = ' .. amount, 1)))
+        end
+        set(26); set(27)
+        assert(project.undo(name, read().revision))
+        local d = check(26, 'pickup', 2, true)
+        reject('history_empty', project.undo(name, d.revision))
+        reject('history_limit', project.edit(name, d.revision, d.source .. ' '))
+        assert(project.redo(name, d.revision)); check(27, 'pickup', 2, true)
+        assert(project.undo(name, read().revision)); set(28)
+        pending = check(28, 'pickup', 2, true)
+        reject('history_empty', project.redo(name, pending.revision))
+    "#,
+    );
+    let external = source.replace("amount = 25", "amount = 31");
+    fs::write(&path, &external).unwrap();
+    run(
+        &vm,
+        r#"
+        reject('external', project.save(name, pending.revision))
+        reject('external', project.undo(name, pending.revision))
+        reject('external', project.edit(name, pending.revision, pending.source))
+        assert(read().source == pending.source and read().dirty)
+    "#,
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), external);
+    project.reload().unwrap();
+    run(
+        &vm,
+        r#"
+        local d = check(31, 'pickup', 2, false)
+        reject('stale', project.save(name, pending.revision))
+        reject('history_empty', project.undo(name, d.revision))
+        reject('history_empty', project.redo(name, d.revision))
+    "#,
+    );
+    println!(
+        "history={} bytes: oldest evicted, oversized edit refused, reload=31",
+        limits.history_bytes
+    );
+}
+
+#[test]
+fn records_document_group_at_development_record_bound() {
+    let c = Case::new("group");
+    let mut text = String::from(
+        "contract=1\nentry='main.luau'\n[modes]\nduel=[[2]]\n[scene.fields]\nframes='number'\nfollow='record'\n[scene.records]\n",
+    );
+    for i in 0..255 {
+        let frames = match i {
+            0 => 2,
+            1 => 5,
+            _ => 9,
+        };
+        text.push_str(&format!(
+            "jab{i}={{kind='marker', properties={{frames={frames}, follow='jab1'}}}}\n"
+        ));
+    }
+    let path = c.root.join("ax.toml");
+    fs::write(&path, &text).unwrap();
+    let limits = Limits {
+        input_bytes: text.len(),
+        history_bytes: text.len() * 2,
+    };
+    let project = Project::open(&c.root, limits).unwrap();
+    let (vm, _lease) = project.grant(Access::Edit).unwrap();
+    let start = Instant::now();
+    run(
+        &vm,
+        r#"
+        name = 'ax.toml'
+        function check(a, b)
+            local d = assert(project.read(name))
+            local r = d.scene.records
+            assert(r.jab0.properties.frames == a and r.jab1.properties.frames == b)
+            assert(r.jab0.properties.follow == 'jab1' and r.jab254.properties.frames == 9)
+            return d
+        end
+        assert(next(project.list().assets) == nil)
+        local d = check(2, 5)
+        local both = d.source:gsub('frames=2', 'frames=3', 1):gsub('frames=5', 'frames=6', 1)
+        assert(project.edit(name, d.revision, both))
+    "#,
+    );
+    // Dispatch each subsequent command separately under the same VM limits.
+    run(&vm, "assert(project.undo(name, check(3, 6).revision))");
+    run(&vm, "assert(project.redo(name, check(2, 5).revision))");
+    run(
+        &vm,
+        r#"
+        local ok, e = project.save(name, check(3, 6).revision)
+        assert(not ok and e.code == 'denied')
+    "#,
+    );
+    println!(
+        "255 records, {} source bytes, group + undo + redo + reads {:?}",
+        text.len(),
+        start.elapsed()
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), text);
+}

@@ -70,6 +70,14 @@ mv ../records/first.axrom .
 
 The Luau runners collect 25 and 10 on tick 0. In `../records/ax.toml`, change only `west` to `amount = 40` and `translation = [1, 1, 3]`. Repeat the export, move and run with `second.axrom` and `--out second`. Parent scale and rotation move west from world X = 1 to 3. Expect 40 and 10 on tick 2, a different ROM hash, and identical mesh, rules and Player hashes. See [development encoding and limits](adr/0004-cartridge-budget-and-export.md#envelope-4-flat-scene-records-220).
 
+### Edit the source without a window
+
+Run `cargo test --locked --release -p ax-bench --test cpu_player --test script_export records -- --nocapture --test-threads=1` from the repository root. The [authoring check](../tests/support/document.rs) starts with west unbound and a developer range of 1–40. The [Luau command](../examples/pickup/edit.luau) moves west, changes 25 to 40 and binds it to east's `pickup` in one edit. A second VM undoes and redoes it. A blocked save leaves 25:10 playable; retry, reopen and ordinary export produce 40:10 at tick 2 with unchanged geometry. The check also measures a grouped edit of two custom records among 255, not a UI drag or a performance target.
+
+The trusted host opens [one project](../src/cartridge/export/document.rs) with per-input and history byte allowances. `Project::grant` creates a fresh metered Editor VM and a revocable lease before trusted code runs. `Read` grants `project.list()` (document names and mesh ID → source name) and `project.read("ax.toml")` (source text, detached typed scene, opaque revision and dirty flag). `Edit` adds `project.edit(name, revision, fullSource)`, `undo(name, revision)` and `redo(name, revision)` on that same table. Only `EditAndSave` adds `save(name, revision)`. The host drops the lease on teardown. Opening a project never loads a tool.
+
+Mutations return true or, like failed reads, `nil, diagnostic` with `code`, `detail` and, for field faults, `record` and `field`. Edits cannot redefine the schema, Game declarations or catalog. History counts whole source versions including the current one, evicts oldest first and refuses an edit if both endpoints cannot fit. On `external`, retain both versions for reconciliation; only deliberate host `reload()` replaces the buffer and clears history. As in [ADR 0011](adr/0011-document-transactions.md), use stable local files: a sibling stage and final byte comparison are not a concurrent-writer lock or power-loss guarantee.
+
 ## Check the final draw without a display
 
 From the same `play` directory, use `draw` instead of `run` to record one frame after the final confirmed update, once per local slot in order:

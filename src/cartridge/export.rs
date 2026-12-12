@@ -11,11 +11,54 @@ use std::{
     collections::BTreeSet,
     fmt,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     ops::Range,
     path::Path,
 };
 use toml_edit::{Document, Item};
+
+pub mod document;
+
+/// Keep the field address separate from the human-readable CLI message.
+#[derive(Debug)]
+pub struct Diagnostic {
+    pub code: &'static str,
+    pub record: Option<String>,
+    pub field: Option<String>,
+    pub detail: String,
+}
+
+impl Diagnostic {
+    fn new(code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            record: None,
+            field: None,
+            detail: detail.into(),
+        }
+    }
+
+    pub(super) fn at(id: &str, field: &str, why: &str) -> Self {
+        let field = &field[..field.floor_char_boundary(255)];
+        Self {
+            record: Some(id.into()),
+            field: Some(field.into()),
+            ..Self::new("invalid", format!("{id}.{field:?}: {why}"))
+        }
+    }
+}
+
+impl From<String> for Diagnostic {
+    fn from(message: String) -> Self {
+        Self::new("invalid", message)
+    }
+}
+
+impl From<&str> for Diagnostic {
+    fn from(message: &str) -> Self {
+        Self::new("invalid", message)
+    }
+}
 
 /// Each category has one input. Compiler output is measured, never packaged.
 #[derive(Debug)]
@@ -157,34 +200,64 @@ impl Build {
         {
             return Err("choose a regular .axrom output file".into());
         }
-        let stage = output.with_extension("axrom.partial");
-        let mut file =
-            File::create_new(&stage).map_err(|e| format!("cannot create .axrom.partial: {e}"))?;
-        let result = (|| -> io::Result<()> {
-            file.write_all(&self.bytes)?;
-            file.sync_all()?;
-            if file.metadata()?.len() != self.bytes.len() as u64 {
-                return Err(io::Error::other("staged ROM length changed"));
-            }
-            drop(file);
-            fs::rename(&stage, output)
-        })();
-        if let Err(error) = result {
-            let _ = fs::remove_file(stage);
-            return Err(format!("cannot publish ROM: {error}"));
-        }
-        Ok(())
+        replace(output, &self.bytes, || Ok(())).map_err(|e| e.detail)
     }
 }
 
+fn replace(
+    output: &Path,
+    bytes: &[u8],
+    verify: impl FnOnce() -> Result<(), Diagnostic>,
+) -> Result<(), Diagnostic> {
+    let stage = output.with_added_extension("partial");
+    let mut file = File::create_new(&stage)
+        .map_err(|e| Diagnostic::new("io", format!("cannot create staging file: {e}")))?;
+    let result = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if file.metadata()?.len() != bytes.len() as u64 {
+            return Err(io::Error::other("staged length changed"));
+        }
+        Ok(())
+    })();
+    drop(file);
+    let failed = |e| Diagnostic::new("io", format!("cannot publish file: {e}"));
+    let result = result
+        .map_err(failed)
+        .and_then(|()| verify())
+        .and_then(|()| fs::rename(&stage, output).map_err(failed));
+    if result.is_err() {
+        let _ = fs::remove_file(stage);
+    }
+    result
+}
+
 fn input(project: &Path, name: &str) -> Result<String, String> {
+    limited_input(project, name, usize::MAX).map_err(|e| e.detail)
+}
+
+fn limited_input(project: &Path, name: &str, limit: usize) -> Result<String, Diagnostic> {
     let path = project.join(name);
     if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
-        return Err(format!(
-            "{name}:1: expected a regular project file, not a link"
+        return Err(Diagnostic::new(
+            "io",
+            format!("{name}:1: expected a regular project file, not a link"),
         ));
     }
-    fs::read_to_string(path).map_err(|_| format!("{name}:1: expected readable UTF-8 text"))
+    let mut text = String::new();
+    File::open(path)
+        .and_then(|file| {
+            file.take((limit as u64).saturating_add(1))
+                .read_to_string(&mut text)
+        })
+        .map_err(|_| Diagnostic::new("io", format!("{name}:1: expected readable UTF-8 text")))?;
+    if text.len() > limit {
+        return Err(Diagnostic::new(
+            "limit",
+            format!("{name}: input exceeds host allowance"),
+        ));
+    }
+    Ok(text)
 }
 
 pub fn build(project: &Path) -> Result<Build, String> {
@@ -194,7 +267,8 @@ pub fn build(project: &Path) -> Result<Build, String> {
         manifest,
         mesh_id,
         scene,
-    } = encode_manifest(&config)?;
+        ..
+    } = encode_manifest(&config).map_err(|e| e.detail)?;
     let source = input(project, "main.luau")?;
     check_text(source.as_bytes(), 0)
         .map_err(|_| "main.luau:1: expected nonempty text, not bytecode")?;
@@ -278,16 +352,17 @@ struct Declarations {
     manifest: Vec<u8>,
     mesh_id: Option<String>,
     scene: Vec<u8>,
+    fields: scene::Schema,
 }
 
-fn encode_manifest(text: &str) -> Result<Declarations, String> {
+fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     let error = |span: Option<Range<usize>>, reason: &str| {
         let at = span.map_or(0, |range| range.start);
         let line = 1 + text.as_bytes()[..at]
             .iter()
             .filter(|&&b| b == b'\n')
             .count();
-        format!("ax.toml:{line}: {reason}")
+        Diagnostic::new("invalid", format!("ax.toml:{line}: {reason}"))
     };
     let doc =
         Document::parse(text).map_err(|e| error(e.span(), "invalid TOML or duplicate key"))?;
@@ -323,10 +398,12 @@ fn encode_manifest(text: &str) -> Result<Declarations, String> {
                 .ok_or_else(|| error(item.span(), "expected a 1-32 byte mesh ID, not a path"))
         })
         .transpose()?;
-    let scene = match root.get("scene") {
-        Some(item) => scene::encode(item, mesh_id.as_deref())
-            .map_err(|reason| error(item.span(), &format!("scene: {reason}")))?,
-        None => Vec::new(),
+    let (scene, fields) = match root.get("scene") {
+        Some(item) => scene::encode(item, mesh_id.as_deref()).map_err(|mut e| {
+            e.detail = error(item.span(), &format!("scene: {}", e.detail)).detail;
+            e
+        })?,
+        None => Default::default(),
     };
     let duration = root
         .get("duration_seconds")
@@ -405,6 +482,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, String> {
             manifest: bytes,
             mesh_id,
             scene,
+            fields,
         });
     };
     let rows = item
@@ -441,5 +519,6 @@ fn encode_manifest(text: &str) -> Result<Declarations, String> {
         manifest: bytes,
         mesh_id,
         scene,
+        fields,
     })
 }
