@@ -56,7 +56,7 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, clipId, guestChunk)
+return function(ctx, records, clipId, imageCount, guestChunk)
     freeze_tree(ctx)
     if records then freeze_tree(records) end
     local players = ctx.player_count
@@ -113,22 +113,34 @@ return function(ctx, records, clipId, guestChunk)
                 return type(v) == "number" and math.abs(v) <= 3.4028234663852886e38
             end
             local roughness, metallic, specular
+            local opacity, ao, emission, tint = 1, 1, 0, 0
+            local baseMap, orme, normal = 0, 0, 0
             if type(rgb) == "table" then
                 local material = rgb
                 for key, value in next, material do
-                    if key ~= "base" then
-                        assert(key == "roughness" or key == "metallic" or key == "specular")
+                    if key == "base_map" or key == "orme" or key == "normal" then
+                        assert(integer(value, 1, imageCount), "unknown mesh image")
+                    elseif key == "vertex_color" then
+                        assert(type(value) == "boolean")
+                    elseif key == "emission" then
+                        assert(position(value) and value >= 0)
+                    elseif key ~= "base" then
+                        assert(key == "roughness" or key == "metallic" or key == "specular" or key == "opacity" or key == "ao")
                         assert(type(value) == "number" and value >= 0 and value <= 1)
                     end
                 end
                 rgb = if material.base == nil then 16777215 else material.base
                 roughness, metallic, specular = material.roughness or 0.8, material.metallic or 0, material.specular or 1
+                opacity, ao, emission = material.opacity or 1, material.ao or 1, material.emission or 0
+                tint = if material.vertex_color then 1 else 0
+                baseMap, orme, normal = material.base_map or 0, material.orme or 0, material.normal or 0
             end
             assert(position(x) and position(y) and position(z) and integer(rgb, 0, 16777215))
             if clip ~= nil or seconds ~= nil then
                 assert(clipId and clip == clipId and position(seconds), "expected clip ID and finite seconds")
             end
-            meshes[#meshes + 1] = {x, y, z, rgb, seconds, roughness, metallic, specular}
+            meshes[#meshes + 1] = {x, y, z, rgb, seconds, roughness, metallic, specular,
+                opacity, ao, emission, tint, baseMap, orme, normal}
         end,
         rect = function(x, y, w, h, rgb)
             assert(rects and #rects < limit, "rect requires draw and available space")

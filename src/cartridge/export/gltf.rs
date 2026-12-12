@@ -230,6 +230,7 @@ impl Document {
             triangles,
             normals: None,
             skin: None,
+            surface: None,
         })
     }
 }

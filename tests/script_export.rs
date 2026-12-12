@@ -881,6 +881,98 @@ fn static_mesh_clean_exports_and_recovery() {
 }
 
 #[test]
+fn surface_mesh_charges_and_recovers() {
+    let dir = project("surface");
+    fs::write(dir.join("ax.toml"), format!("mesh='m'\n{PROJECT}")).unwrap();
+    let source = r#"{"positions":[[0,0,0],[1,0,0],[0,1,0]],"triangles":[[0,1,2]],
+        "normals":[[0,0,1],[0,0,1],[0,0,1]],
+        "surface":{"uv":[[-1,0],[2,0],[0,1]],"tangents":[[1,0,0,1],[1,0,0,1],[1,0,0,1]],
+        "images":{"size":[2,1],"layers":[[[8,16,32,64],[128,128,255,255]]]}}}"#;
+    let asset = dir.join("mesh.json");
+    let output = dir.join("game.axrom");
+    fs::write(&asset, source).unwrap();
+    let report = cli(&dir, &output, true);
+    let good = fs::read(&output).unwrap();
+    let geometry = 3 * 64 + 12;
+    let upload = geometry + 8;
+    let payload = 38 + geometry + 12 + 8;
+    let at = good.len() - payload - 32;
+    assert!(report.contains(&format!("resident={payload} planned_gpu={upload}")));
+    assert_eq!(&good[at..at + 4], &[4, 0, 64, 0]);
+    assert_eq!(
+        &good[at + 38 + 48..at + 38 + 64],
+        &1f32.to_le_bytes().repeat(4)
+    );
+    for bad in [
+        source.replace("[2,1]", "[1,1]"),
+        source.replace("[1,0,0,1]", "[0,0,1,1]"),
+        source.replace("[-1,0]", "[1e80,0]"),
+        source.replace("\"uv\"", "\"colors\":[],\"uv\""),
+    ] {
+        fs::write(&asset, bad).unwrap();
+        assert!(cli(&dir, &output, false).contains("mesh.json"));
+        assert_eq!(fs::read(&output).unwrap(), good);
+    }
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(good.as_slice(), None).unwrap();
+    let live = || [Resident, Temporary, PlannedGraphics].map(|p| b.usage(p).live);
+    let resident = 17 + ENTRY.len() + payload;
+    let header = 38 + geometry;
+    for (offset, value) in [
+        (header, 0),
+        (header + 4, u32::MAX),
+        (header + 8, u32::MAX),
+        (38 + 24, f32::NAN.to_bits()),
+        (38 + 32, 0),
+        (38 + 44, 0),
+        (38 + 48, 2f32.to_bits()),
+        (38 + 64 + 44, (-1f32).to_bits()),
+    ] {
+        let mut bad = good[..at + payload].to_vec();
+        bad[at + offset..at + offset + 4].copy_from_slice(&value.to_le_bytes());
+        bad.extend(Sha256::digest(&bad[at..]));
+        let err = slot.read_rom(&bad[..], None).unwrap_err();
+        assert!(!err.to_string().contains("checksum"));
+        assert_eq!(live(), [resident, 0, upload]);
+    }
+    fs::write(&asset, source.replace("8,16,32,64", "9,16,32,64")).unwrap();
+    cli(&dir, &output, true);
+    let changed = fs::read(&output).unwrap();
+    let first_texel = |slot: &CartridgeSlot<'_, ax_bench::cartridge::Rom<'_>>| {
+        let mesh = slot.installed().unwrap().mesh().unwrap();
+        mesh.images.unwrap().pixels[0]
+    };
+    for (pool, cost) in [(Resident, resident), (PlannedGraphics, upload)] {
+        let pressure = b.reserve(pool, (128 << 20) - 2 * cost).unwrap();
+        let over = b.reserve(pool, 1).unwrap();
+        let before = live();
+        assert!(
+            slot.read_rom(&changed[..], None)
+                .unwrap_err()
+                .to_string()
+                .contains("budget")
+        );
+        assert_eq!(live(), before);
+        assert_eq!(first_texel(&slot), 8);
+        assert_eq!(
+            slot.installed().unwrap().mesh().unwrap().geometry(),
+            &good[at + 38..at + header]
+        );
+        drop(over);
+        slot.read_rom(&changed[..], None).unwrap();
+        assert_eq!(first_texel(&slot), 9);
+        slot.read_rom(&good[..], None).unwrap();
+        assert_eq!(first_texel(&slot), 8);
+        drop(pressure);
+        assert_eq!(live(), [resident, 0, upload]);
+    }
+    slot.unload();
+    assert_eq!(live(), [0; 3]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn static_mesh_winding_survives_cancellation() {
     let dir = project("winding");
     for name in ["ax.toml", "main.luau", "mesh.json"] {
