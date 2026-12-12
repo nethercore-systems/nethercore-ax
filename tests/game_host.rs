@@ -158,6 +158,88 @@ fn corrected_game_restores_vm_and_candidate_through_next_forward_tick() -> Resul
 }
 
 #[test]
+fn records_survive_failed_alias_writes_and_input_correction() -> Result<(), String> {
+    use ax_bench::cartridge::{
+        budget::{Budgets, CartridgeSlot},
+        export,
+    };
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("ax-records-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("ax.toml"),
+        r#"
+        contract = 1
+        entry = "main.luau"
+        actions = [["travel", "vector"]]
+        [modes]
+        race = [[2]]
+        [scene.fields]
+        laps = "number"
+        [scene.records.finish]
+        kind = "region"
+        translation = [4, 0, 0]
+        properties = {laps = 3}
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.luau"),
+        r#"
+        local goal = ax.record("finish")
+        local laps = goal.properties
+        local x = 0
+        return {
+            init = function() assert(goal.world[10] == 4 and laps.laps == 3) end,
+            draw = function() laps.laps = 99 end,
+            update = function()
+                assert(goal == ax.record("finish") and laps.laps == 3)
+                x += ax.input(1).axis
+                ax.finish_match({scores={x * laps.laps, goal.world[10]}})
+            end,
+        }
+    "#,
+    )
+    .unwrap();
+    let build = export::build(&dir)?;
+    fs::remove_dir_all(dir).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(build.bytes(), None).unwrap();
+    let start = || Game::from_rom(slot.installed().unwrap(), &context(7), Delivery::Live).unwrap();
+    let mut straight = start();
+    let mut corrected = start();
+    slot.unload();
+    run(&mut straight, (vec![advance(2)], 0), &mut vec![])?;
+    let mut emitted = vec![];
+    let cell = GameStateCell::default();
+    let save = GgrsRequest::SaveGameState {
+        cell: cell.clone(),
+        frame: 0,
+    };
+    run(&mut corrected, (vec![save, advance(-5)], -1), &mut emitted)?;
+    assert!(emitted.is_empty());
+    assert!(corrected.draw(&[None]).is_err());
+    let restore = GgrsRequest::LoadGameState { cell, frame: 0 };
+    run(
+        &mut corrected,
+        (vec![restore, advance(2), advance(1)], 1),
+        &mut emitted,
+    )?;
+    assert!(corrected.draw(&[None]).is_err());
+    run(&mut corrected, (vec![advance(1)], 2), &mut emitted)?;
+    assert_eq!(corrected.work().restores, 1);
+    assert_eq!(corrected.work().resimulated, 1);
+    assert_eq!(emitted, [(0, OutcomeKind::Scores)]);
+    assert_eq!(corrected.confirmed_result(), straight.confirmed_result());
+    assert_eq!(
+        corrected.confirmed_result().unwrap().outcome.values,
+        [(1, 6), (2, 4)].into()
+    );
+    Ok(())
+}
+
+#[test]
 fn ordered_actions_reach_update_and_corrected_replay() {
     let entry = r#"
         local travel, wheel

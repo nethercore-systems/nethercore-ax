@@ -9,7 +9,12 @@ mod vm;
 pub use compile::{init_compiler, init_test_compiler};
 pub use source::check_source;
 
-use crate::{Step, cartridge::Manifest, host::Stop, scheduler::FixedClock};
+use crate::{
+    Step,
+    cartridge::{Manifest, scene::Scene},
+    host::Stop,
+    scheduler::FixedClock,
+};
 pub use contract::{Context, Outcome, OutcomeKind};
 use ggrs::{Frame, GgrsError, GgrsRequest, InputStatus};
 use std::time::Duration;
@@ -131,7 +136,7 @@ impl Game {
     ) -> Result<Self, String> {
         contract::validate(manifest, &context)?;
         check_source(entry).map_err(|e| e.to_string())?;
-        Self::launch(&context, entry, delivery).map_err(Into::into)
+        Self::launch(&context, entry, delivery, None).map_err(Into::into)
     }
 
     /// Borrow the reader's validated mode views without rebuilding an owned manifest.
@@ -151,10 +156,16 @@ impl Game {
         selected.map_err(|message| Fault::Invalid(message.into()))?;
         source::check_chunk(rom.source(), true)
             .map_err(|_| Fault::Invalid("unsupported Game syntax".into()))?;
-        Self::launch(context, rom.source(), delivery)
+        let scene = rom.scene().map_err(|e| Fault::Host(e.to_string()))?;
+        Self::launch(context, rom.source(), delivery, scene.as_ref())
     }
 
-    fn launch(context: &Context, entry: &str, delivery: Delivery) -> Result<Self, Fault> {
+    fn launch(
+        context: &Context,
+        entry: &str,
+        delivery: Delivery,
+        scene: Option<&Scene<'_>>,
+    ) -> Result<Self, Fault> {
         Ok(Self {
             clock: FixedClock::default(),
             state: Authority {
@@ -166,7 +177,7 @@ impl Game {
                 final_result: None,
             },
             delivery,
-            vm: Some(Vm::new(entry, context)?),
+            vm: Some(Vm::new(entry, context, scene)?),
         })
     }
 

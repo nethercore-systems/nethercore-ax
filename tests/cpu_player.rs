@@ -171,6 +171,89 @@ fn score(one: i32, two: i32) -> Value {
 }
 
 #[test]
+fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
+    let c = Case::new("records");
+    let project = include_str!("../examples/pickup/records.toml");
+    let entry = include_str!("../examples/pickup/records.luau");
+    let edited = project
+        .replace("amount = 25", "amount = 40")
+        .replace("[2, 1, 3]", "[1, 1, 3]");
+    let entry = &entry.replace(
+        "local x, score",
+        r#"
+        local function check(record, expected)
+            for i = 1, 12 do assert(record.world[i] == expected[i]) end
+        end
+        check(lane, {-2,0,0, 0,1,0, 0,0,-1, 5,2,-1})
+        check(east, {1,0,0, 0,1,0, 0,0,1, 6,3,-4})
+        check(west, {-2,0,0, 0,1,0, 0,0,-1, if west.properties.amount == 25 then 1 else 3,3,-4})
+        assert(lane.properties.start == "west" and west.parent == nil)
+        local x, score"#,
+    );
+    c.export(project, entry);
+    let first = c.run("first", "4", "--neutral", 0);
+    c.export(&edited, entry);
+    let moved = c.run("moved", "4", "--neutral", 0);
+    // Parent T(5,2,-1) Ry(pi) S(2,1,1): world X goes from 1 to 3.
+    for (receipt, tick, amount) in [(&first, 0, 25), (&moved, 2, 40)] {
+        assert_eq!(receipt["identity"]["format"]["envelope"], 4);
+        assert_eq!(receipt["identity"]["mesh"]["id"], "pickup");
+        let mut expected = score(amount, 10);
+        expected["tick"] = json!(tick);
+        println!("expected {expected}, confirmed {}", receipt["result"]);
+        assert_eq!(receipt["result"], expected);
+    }
+    for key in ["player_sha256", "rules_sha256", "inputs_sha256", "mesh"] {
+        assert_eq!(first["identity"][key], moved["identity"][key]);
+    }
+    assert_ne!(
+        first["identity"]["rom_sha256"],
+        moved["identity"]["rom_sha256"]
+    );
+
+    let mut bad = fs::read(c.cwd.join("game.axrom")).unwrap();
+    let id = bad.windows(5).position(|w| w == b"\x04west").unwrap();
+    bad[id + 1] = b'W';
+    c.put("game.axrom", bad);
+    assert_eq!(c.run("invalid", "4", "--neutral", 3)["reason"], "admission");
+    c.export(&project.replacen("healthpack", "key", 1), entry);
+    assert!(c.run("key", "4", "--neutral", 0)["result"].is_null());
+
+    for (i, write) in [
+        "west.id = 'east'",
+        "west.world[10] = 9",
+        "local p = west.properties; p.amount = 0",
+    ]
+    .iter()
+    .enumerate()
+    {
+        c.export(project, &entry.replace("collect(1, west, 1)", write));
+        let r = c.run(&format!("write-{i}"), "1", "--neutral", 4);
+        assert_eq!(r["phase"], "update");
+        assert_eq!(r["forward"], 0);
+    }
+    // Ordinary ROM size and valid data, but copying it alone would exceed load work.
+    let mut heavy = format!("{PROJECT}\n[scene.fields]\n");
+    let name = "x".repeat(255);
+    let mut values = String::new();
+    for i in 0..240 {
+        heavy.push_str(&format!("f{i}='string'\n"));
+        values.push_str(&format!("f{i}='{name}'\n"));
+    }
+    for id in ["a", "b", "c"] {
+        heavy.push_str(&format!(
+            "[scene.records.{id}]\nkind='marker'\n[scene.records.{id}.properties]\n{values}"
+        ));
+    }
+    c.export(&heavy, "error('guest executed')");
+    let r = c.run("heavy", "1", "--neutral", 4);
+    assert_eq!(r["phase"], "load");
+    assert_eq!(r["reason"], "work_budget");
+    c.export(project, entry);
+    assert_eq!(first, c.run("retry", "4", "--neutral", 0));
+}
+
+#[test]
 fn moved_mesh_changes_geometry_not_the_rules() {
     let c = Case::new("mesh");
     let first = c.run("pickup", "4", BOTH, 0);

@@ -52,6 +52,24 @@ From the checkout, `cargo test --locked --release -p ax-bench --bin ax-player --
 
 The [declared pickup mesh](../examples/pickup/mesh.json) travels inside the ROM. For [envelope 3](adr/0004-cartridge-budget-and-export.md#envelope-3-one-unpacked-static-mesh-214), `identity.mesh` reports the admitted ID, vertex and index counts, min/max XYZ and SHA-256 of the raw position and index buffers together. Change the tip's Z from 0.25 to 0.5 and re-export: the maximum Z and geometry hash change, not the `pickup` ID or score. Neither CPU command renders the mesh.
 
+## Read two placements of one pickup
+
+From `play`, try the [record declarations](../examples/pickup/records.toml) and [Luau rules](../examples/pickup/records.luau) in a separate project. The original duel stays unchanged.
+
+```sh
+mkdir ../records
+cp ../source/records.toml ../records/ax.toml
+cp ../source/records.luau ../records/main.luau
+cp ../source/mesh.json ../records/
+"$bin/ax-export" ../records ../records/first.axrom
+mv ../records/first.axrom .
+"$bin/ax-player" run first.axrom --session duel.json --ticks 4 --neutral --out first
+```
+
+`ax.record("lane")` returns an immutable region; its `properties.start` names the `west` marker. Look up either kind by stable ID, not file order. A missing ID or absent scene returns nil. Each record has `id`, `kind`, optional `mesh` ID, `properties` and `world`. The latter holds four XYZ columns: the transformed X, Y and Z axes, then position in metres at indices 10–12. Records and their nested tables are read-only even through aliases. No collision or movement is implied.
+
+The Luau runners collect 25 and 10 on tick 0. In `../records/ax.toml`, change only `west` to `amount = 40` and `translation = [1, 1, 3]`. Repeat the export, move and run with `second.axrom` and `--out second`. Parent scale and rotation move west from world X = 1 to 3. Expect 40 and 10 on tick 2, a different ROM hash, and identical mesh, rules and Player hashes. See [development encoding and limits](adr/0004-cartridge-budget-and-export.md#envelope-4-flat-scene-records-220).
+
 ## Check the final draw without a display
 
 From the same `play` directory, use `draw` instead of `run` to record one frame after the final confirmed update, once per local slot in order:

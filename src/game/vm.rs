@@ -6,6 +6,7 @@ mod arena;
 use super::{Context, Fault, Game, Outcome, OutcomeKind, View};
 use crate::{
     Sample,
+    cartridge::scene::{Property, Scene},
     host::{Meter, Stop},
 };
 use arena::{Arena, allocator};
@@ -62,7 +63,11 @@ unsafe extern "C-unwind" fn interrupt(l: State, gc: i32) {
 }
 
 impl Vm {
-    pub(super) fn new(source: &str, context: &Context) -> Result<Self, Fault> {
+    pub(super) fn new(
+        source: &str,
+        context: &Context,
+        scene: Option<&Scene<'_>>,
+    ) -> Result<Self, Fault> {
         let (wrapper, guest) = super::compile::compile(source)?;
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
@@ -86,7 +91,7 @@ impl Vm {
         let mut missing = None;
         vm.run(
             "load",
-            (context.teams.len() * 2 + context.params.len()) as u32,
+            (context.teams.len() * 2 + context.params.len()) as u32 + scene.map_or(0, |s| s.work),
             |l| unsafe {
                 ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
                 for open in [
@@ -100,11 +105,16 @@ impl Vm {
                 load(l, c"authority", &wrapper, 0);
                 ffi::lua_call(l, 0, 1);
                 push_context(l, context);
+                if let Some(scene) = scene {
+                    push_scene(l, scene);
+                } else {
+                    ffi::lua_pushnil(l);
+                }
                 // Never resolve guest imports against trusted globals, even at load time.
                 ffi::lua_newtable(l);
                 load(l, c"game", &guest, ffi::lua_gettop(l));
                 ffi::lua_remove(l, -2);
-                ffi::lua_call(l, 2, 3);
+                ffi::lua_call(l, 3, 3);
                 for (key, name) in [
                     (c"ax.draw", "draw"),
                     (c"ax.update", "update"),
@@ -316,6 +326,46 @@ unsafe fn int_field(l: State, key: &CStr, value: i32) {
     }
 }
 
+// Called under the protected load with scratch and work reserved. Copy only
+// scalars into the metered arena; no ROM or native handles survive a restore.
+unsafe fn push_scene(l: State, scene: &Scene<'_>) {
+    unsafe {
+        let text = |s: &str| {
+            ffi::lua_pushlstring(l, s.as_ptr().cast(), s.len());
+        };
+        ffi::lua_newtable(l);
+        scene.visit(|record| {
+            text(record.id);
+            ffi::lua_createtable(l, 0, 5);
+            text(record.id);
+            ffi::lua_rawsetfield(l, -2, c"id".as_ptr());
+            text(record.kind);
+            ffi::lua_rawsetfield(l, -2, c"kind".as_ptr());
+            if !record.mesh.is_empty() {
+                text(record.mesh);
+                ffi::lua_rawsetfield(l, -2, c"mesh".as_ptr());
+            }
+            ffi::lua_createtable(l, 12, 0);
+            for (i, n) in record.world.into_iter().enumerate() {
+                ffi::lua_pushnumber(l, n.into());
+                ffi::lua_rawseti(l, -2, (i + 1) as _);
+            }
+            ffi::lua_rawsetfield(l, -2, c"world".as_ptr());
+            ffi::lua_createtable(l, 0, record.properties.len() as _);
+            for &(name, value) in record.properties {
+                text(name);
+                match value {
+                    Property::Number(n) => ffi::lua_pushnumber(l, n),
+                    Property::Text(s) => text(s),
+                }
+                ffi::lua_rawset(l, -3);
+            }
+            ffi::lua_rawsetfield(l, -2, c"properties".as_ptr());
+            ffi::lua_rawset(l, -3);
+        });
+    }
+}
+
 unsafe fn push_context(l: State, ctx: &Context) {
     unsafe {
         let players = ctx.teams.len() as i32;
@@ -405,6 +455,7 @@ mod tests {
         let mut vm = Vm::new(
             "local function noop() end; return {init=noop,update=noop,draw=noop}",
             &context,
+            None,
         )?;
         vm.run("update", Game::WORK_PER_CALL, |_| {})?;
         assert_eq!(
