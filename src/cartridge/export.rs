@@ -4,7 +4,7 @@ use super::{
     budget::{Budgets, Pool},
     check_packaged_size, mesh,
     reader::check_text,
-    valid_counts, valid_id, valid_sizes,
+    scene, valid_counts, valid_id, valid_sizes,
 };
 use crate::input::{Action, ActionKind, ActionSchema};
 use std::{
@@ -26,6 +26,7 @@ pub struct Report {
     pub compiled_bytes: usize,
     pub compressed_bytes: usize,
     pub mesh: Option<MeshReport>,
+    pub scene_bytes: usize,
     pub final_bytes: usize,
 }
 
@@ -41,6 +42,7 @@ impl Report {
     pub fn resident_bytes(&self) -> usize {
         self.source_bytes
             + self.manifest_bytes
+            + self.scene_bytes
             + self.mesh.as_ref().map_or(0, |m| m.stored - mesh::CHECKSUM)
     }
 
@@ -61,6 +63,13 @@ impl fmt::Display for Report {
             "metadata ax.toml original={} compiled={} stored={}",
             self.project_bytes, self.manifest_bytes, self.manifest_bytes
         )?;
+        if self.scene_bytes != 0 {
+            writeln!(
+                f,
+                "scene ax.toml compiled={0} stored={0} resident={0}",
+                self.scene_bytes
+            )?;
+        }
         if let Some(m) = &self.mesh {
             let payload = m.stored - mesh::CHECKSUM;
             writeln!(
@@ -75,6 +84,7 @@ impl fmt::Display for Report {
             self.final_bytes
                 - self.manifest_bytes
                 - self.compressed_bytes
+                - self.scene_bytes
                 - self.mesh.as_ref().map_or(0, |m| m.stored),
             self.resident_bytes(),
             self.planned_graphics()
@@ -86,6 +96,13 @@ impl fmt::Display for Report {
             write!(f, "final={size} over={}", size - MAX_PACKAGED_BYTES)?;
         }
         if size > MAX_PACKAGED_BYTES
+            && self.scene_bytes
+                > self
+                    .compressed_bytes
+                    .max(self.mesh.as_ref().map_or(0, |m| m.stored))
+        {
+            write!(f, "\nax.toml: remove unused scene properties")?;
+        } else if size > MAX_PACKAGED_BYTES
             && self
                 .mesh
                 .as_ref()
@@ -172,7 +189,12 @@ fn input(project: &Path, name: &str) -> Result<String, String> {
 
 pub fn build(project: &Path) -> Result<Build, String> {
     let config = input(project, "ax.toml")?;
-    let (schema, manifest, mesh_id) = encode_manifest(&config)?;
+    let Declarations {
+        schema,
+        manifest,
+        mesh_id,
+        scene,
+    } = encode_manifest(&config)?;
     let source = input(project, "main.luau")?;
     check_text(source.as_bytes(), 0)
         .map_err(|_| "main.luau:1: expected nonempty text, not bytecode")?;
@@ -206,13 +228,24 @@ pub fn build(project: &Path) -> Result<Build, String> {
     let expanded = word(source.len())?;
     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(source.as_bytes(), 1);
     let mut bytes = b"AXCR".to_vec();
-    bytes.extend(if mesh_id.is_some() { 3u16 } else { 2u16 }.to_le_bytes());
+    let envelope: u16 = if !scene.is_empty() {
+        4
+    } else if mesh_id.is_some() {
+        3
+    } else {
+        2
+    };
+    bytes.extend(envelope.to_le_bytes());
     bytes.extend(schema.to_le_bytes());
     bytes.extend(word(manifest.len())?);
     bytes.extend(word(compressed.len())?);
     bytes.extend_from_slice(&manifest);
     bytes.extend(expanded);
     bytes.extend_from_slice(&compressed);
+    if !scene.is_empty() {
+        bytes.extend(word(scene.len())?);
+        bytes.extend_from_slice(&scene);
+    }
     let mesh = if let Some(id) = mesh_id {
         let text = input(project, "mesh.json")?;
         let (section, planned_graphics) = mesh::encode(&id, &text)?;
@@ -233,13 +266,21 @@ pub fn build(project: &Path) -> Result<Build, String> {
         source_bytes: source.len(),
         compiled_bytes,
         compressed_bytes: compressed.len(),
+        scene_bytes: scene.len(),
         mesh,
         final_bytes: bytes.len(),
     };
     Ok(Build { bytes, report })
 }
 
-fn encode_manifest(text: &str) -> Result<(u16, Vec<u8>, Option<String>), String> {
+struct Declarations {
+    schema: u16,
+    manifest: Vec<u8>,
+    mesh_id: Option<String>,
+    scene: Vec<u8>,
+}
+
+fn encode_manifest(text: &str) -> Result<Declarations, String> {
     let error = |span: Option<Range<usize>>, reason: &str| {
         let at = span.map_or(0, |range| range.start);
         let line = 1 + text.as_bytes()[..at]
@@ -254,7 +295,7 @@ fn encode_manifest(text: &str) -> Result<(u16, Vec<u8>, Option<String>), String>
     for (name, item) in root {
         if !matches!(
             name,
-            "contract" | "entry" | "duration_seconds" | "modes" | "actions" | "mesh"
+            "contract" | "entry" | "duration_seconds" | "modes" | "actions" | "mesh" | "scene"
         ) {
             return Err(error(
                 item.span(),
@@ -282,6 +323,11 @@ fn encode_manifest(text: &str) -> Result<(u16, Vec<u8>, Option<String>), String>
                 .ok_or_else(|| error(item.span(), "expected a 1-32 byte mesh ID, not a path"))
         })
         .transpose()?;
+    let scene = match root.get("scene") {
+        Some(item) => scene::encode(item, mesh_id.as_deref())
+            .map_err(|reason| error(item.span(), &format!("scene: {reason}")))?,
+        None => Vec::new(),
+    };
     let duration = root
         .get("duration_seconds")
         .map(|item| {
@@ -354,7 +400,12 @@ fn encode_manifest(text: &str) -> Result<(u16, Vec<u8>, Option<String>), String>
     // Keep schema 1 byte-identical for projects without a declaration. An
     // explicitly empty schema 2 declaration is distinct from an absent one.
     let Some(item) = root.get("actions") else {
-        return Ok((1, bytes, mesh_id));
+        return Ok(Declarations {
+            schema: 1,
+            manifest: bytes,
+            mesh_id,
+            scene,
+        });
     };
     let rows = item
         .as_array()
@@ -385,5 +436,10 @@ fn encode_manifest(text: &str) -> Result<(u16, Vec<u8>, Option<String>), String>
     for Action { name, kind } in actions {
         bytes.extend(bitcode::encode(&(name, kind as u8)));
     }
-    Ok((2, bytes, mesh_id))
+    Ok(Declarations {
+        schema: 2,
+        manifest: bytes,
+        mesh_id,
+        scene,
+    })
 }
