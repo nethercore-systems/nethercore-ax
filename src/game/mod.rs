@@ -74,6 +74,15 @@ pub struct Checkpoint {
     candidate: Option<MatchResult>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshDraw {
+    pub offset: [f32; 3],
+    pub rgb: u32,
+    pub seconds: Option<f32>,
+    /// Perceptual roughness, metallic, dielectric specular; absent for unlit.
+    pub standard: Option<[f32; 3]>,
+}
+
 /// One frame-local recording. None is a spectator, never an implicit first seat.
 #[derive(Debug, PartialEq, serde::Serialize)]
 pub struct View {
@@ -83,7 +92,7 @@ pub struct View {
     /// Translation in metres, linear RGB24 and optional seconds for the resolved clip.
     /// The CPU draw receipt remains a rectangle-only projection.
     #[serde(skip)]
-    pub meshes: Vec<([f32; 3], u32, Option<f32>)>,
+    pub meshes: Vec<MeshDraw>,
     #[serde(skip)]
     pub canvas: Option<[u32; 2]>,
     #[serde(skip)]
@@ -96,7 +105,7 @@ impl View {
     pub const RECORDING_BYTES: usize = size_of::<Self>()
         + Self::CAPACITY
             * (size_of::<[i32; 5]>()
-                + size_of::<([f32; 3], u32, Option<f32>)>()
+                + size_of::<MeshDraw>()
                 + size_of::<ax_graphics::canvas::Quad>());
 }
 

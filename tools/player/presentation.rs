@@ -45,6 +45,16 @@ pub struct Recording {
     owner: Weak<AtomicBool>,
 }
 
+impl Recording {
+    pub(super) fn standard_draws(&self) -> usize {
+        self.views
+            .iter()
+            .flat_map(|v| &v.meshes)
+            .filter(|m| m.standard.is_some())
+            .count()
+    }
+}
+
 impl Generation {
     pub fn record(&self, tick: i32, views: Vec<View>) -> Recording {
         Recording {
@@ -164,6 +174,7 @@ pub(super) struct Scene<'a> {
     upload: Option<Reservation<'a>>,
     blit: Blit,
     format: w::TextureFormat,
+    hdr_copy: bool,
     report: Value,
     submissions: u64,
     origin: Instant,
@@ -250,6 +261,7 @@ impl<'a> Scene<'a> {
         if check && !uses(format).contains(U::COPY_SRC) {
             return Err(unsupported("output_copy"));
         }
+
         let bytes = asset.geometry();
         let upload = Some(
             budgets
@@ -260,6 +272,8 @@ impl<'a> Scene<'a> {
         let begin = Instant::now();
         let (renderer, mesh) = if asset.skin.is_some() {
             MeshRenderer::skinned(&device, vertices, indices)
+        } else if asset.has_normals() {
+            MeshRenderer::smooth(&device, vertices, indices)
         } else {
             MeshRenderer::positions(&device, vertices, indices)
         };
@@ -277,6 +291,7 @@ impl<'a> Scene<'a> {
             mesh,
             bitmap: None,
             upload,
+            hdr_copy: uses(HDR).contains(U::COPY_SRC),
             blit,
             format,
             report,
@@ -308,10 +323,11 @@ impl<'a> Scene<'a> {
         output: &w::TextureView,
         views: &[View],
         [span, height]: [u32; 2],
-        pose_queries: Option<&w::QuerySet>,
+        mesh_queries: Option<&w::QuerySet>,
+        hdr: Option<(&w::Buffer, u32)>,
     ) -> Result<usize> {
         let device = &self.device;
-        let target = Targets::new(device, [span, height]);
+        let target = Targets::with_readback(device, [span, height], hdr.is_some());
         let source = self.blit.source(device, &target.color);
         let aspect = span as f32 / height as f32;
         let eye = Vec3::Z * 4.;
@@ -321,12 +337,12 @@ impl<'a> Scene<'a> {
             let mut draws = Vec::with_capacity(view.meshes.len());
             let joints = self.asset.skin.map_or(0, |skin| skin.joint_count());
             let mut palettes = vec![[0.; 16]; joints * view.meshes.len()];
-            for (instance, &(xyz, rgb, seconds)) in view.meshes.iter().enumerate() {
-                let offset = Vec3::from(xyz);
+            for (instance, draw) in view.meshes.iter().enumerate() {
+                let offset = Vec3::from(draw.offset);
                 let mut bounds = self.asset.bounds;
                 if let Some(skin) = self.asset.skin {
                     let pose = &mut palettes[instance * joints..][..joints];
-                    skin.sample(seconds, pose)
+                    skin.sample(draw.seconds, pose)
                         .map_err(|_| unsupported("pose_range"))?;
                     // Bound every product and partial sum, not just two opposite
                     // corners after rotation. Allow for weight rounding as well.
@@ -351,17 +367,22 @@ impl<'a> Scene<'a> {
                         return Err(unsupported("transform_range"));
                     }
                 }
-                let color = [16, 8, 0].map(|shift| ((rgb >> shift) & 255u32) as f32 / 255.);
-                let material = Material::new(color, 0.8, 0.).ok_or_else(|| fault("material"))?;
-                draws.push(Draw::at(offset, material));
+                let color = [16, 8, 0].map(|shift| ((draw.rgb >> shift) & 255u32) as f32 / 255.);
+                draws.push(if let Some([rough, metal, spec]) = draw.standard {
+                    let material = Material::standard(color, rough, metal, spec)
+                        .ok_or_else(|| fault("material"))?;
+                    Draw::at(offset, material)
+                } else {
+                    Draw::unlit(offset, color)
+                });
             }
             let light = Lighting {
                 clip,
                 eye,
-                toward_light: Vec3::Z,
-                lit: false,
+                toward_light: Vec3::new(3., 0., 4.),
+                lit: true,
             };
-            if let Some(set) = pose_queries {
+            if let Some(set) = mesh_queries {
                 encoder.write_timestamp(set, 1 + 2 * i as u32);
             }
             indexed += self.renderer.render_instances(
@@ -372,8 +393,24 @@ impl<'a> Scene<'a> {
                 &self.mesh,
                 (&draws, &palettes),
             );
-            if let Some(set) = pose_queries {
+            if let Some(set) = mesh_queries {
                 encoder.write_timestamp(set, 2 + 2 * i as u32);
+            }
+            // Copy before the next view clears this same scene attachment.
+            if let Some((buffer, stride)) = hdr {
+                let color = target.color.texture();
+                encoder.copy_texture_to_buffer(
+                    color.as_image_copy(),
+                    w::TexelCopyBufferInfo {
+                        buffer,
+                        layout: w::TexelCopyBufferLayout {
+                            offset: i as u64 * u64::from(height) * u64::from(stride),
+                            bytes_per_row: Some(stride),
+                            ..Default::default()
+                        },
+                    },
+                    color.size(),
+                );
             }
             let mut color = attachment(output, w::Color::BLACK);
             if i != 0 {
@@ -440,16 +477,30 @@ impl<'a> Scene<'a> {
                 .device
                 .features()
                 .contains(w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-        let pose_queries = if self.asset.skin.is_some() {
+        let standard = frame.standard_draws();
+        let mesh_queries = if self.asset.skin.is_some() || standard != 0 {
             2 * count as u32
         } else {
             0
         };
-        let query_count = 2 + pose_queries + u32::from(hud.bytes() != 0);
+        let query_count = 2 + mesh_queries + u32::from(hud.bytes() != 0);
         let query_bytes = if timed { query_count as usize * 8 } else { 0 };
         let stride = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
         let padded = stride as usize * height as usize;
-        let staging = if proof.check { padded + query_bytes } else { 0 };
+        let hdr_stride = (span * 8).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let hdr_bytes = if proof.check && standard != 0 {
+            if !self.hdr_copy {
+                return Err(unsupported("hdr_copy"));
+            }
+            count * height as usize * hdr_stride as usize
+        } else {
+            0
+        };
+        let staging = if proof.check {
+            hdr_bytes + padded + query_bytes
+        } else {
+            0
+        };
         let packing = if proof.check && padded != output {
             output
         } else {
@@ -535,13 +586,25 @@ impl<'a> Scene<'a> {
             encoder.write_timestamp(&set, 0);
             set
         });
+        let readback = proof.check.then(|| {
+            device.create_buffer(&w::BufferDescriptor {
+                label: None,
+                size: staging as u64,
+                usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+        });
         let begin = Instant::now();
         let indexed = self.record_views(
             &mut encoder,
             &output_view,
             views,
             [span, height],
-            queries.as_ref().filter(|_| pose_queries != 0),
+            queries.as_ref().filter(|_| mesh_queries != 0),
+            readback
+                .as_ref()
+                .filter(|_| hdr_bytes != 0)
+                .map(|b| (b, hdr_stride)),
         )?;
         let mesh_encode_ns = begin.elapsed().as_nanos();
         if let Some((resident, graphics)) = charges {
@@ -561,13 +624,7 @@ impl<'a> Scene<'a> {
             bitmap.draw(device, &mut encoder, &output_view, &hud)
         });
         let encode_ns = begin.elapsed().as_nanos();
-        let readback = proof.check.then(|| {
-            let buffer = device.create_buffer(&w::BufferDescriptor {
-                label: None,
-                size: staging as u64,
-                usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
+        if let Some(buffer) = &readback {
             if let Some(set) = queries {
                 encoder.write_timestamp(&set, query_count - 1);
                 let resolve = device.create_buffer(&w::BufferDescriptor {
@@ -580,24 +637,24 @@ impl<'a> Scene<'a> {
                 encoder.copy_buffer_to_buffer(
                     &resolve,
                     0,
-                    &buffer,
-                    padded as u64,
+                    buffer,
+                    (hdr_bytes + padded) as u64,
                     query_bytes as u64,
                 );
             }
             encoder.copy_texture_to_buffer(
                 image.as_image_copy(),
                 w::TexelCopyBufferInfo {
-                    buffer: &buffer,
+                    buffer,
                     layout: w::TexelCopyBufferLayout {
+                        offset: hdr_bytes as u64,
                         bytes_per_row: Some(stride),
                         ..Default::default()
                     },
                 },
                 image.size(),
             );
-            buffer
-        });
+        }
         let commands = encoder.finish();
         let begin = Instant::now();
         self.queue.submit([commands]);
@@ -615,9 +672,9 @@ impl<'a> Scene<'a> {
             });
         }
         self.drain()?;
-        self.upload.take();
+        let mesh_upload = self.upload.take().is_some();
         let mut metrics = json!({"tick":frame.tick, "predicted":frame.predicted, "presentation_ns":presentation_ns,
-            "palette_bytes":palette_bytes,"mesh_encode_ns":mesh_encode_ns,
+            "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_encode_ns":mesh_encode_ns,
             "size":size,"views":count,"instances":instances,"indexed_draws":indexed,"bind_groups":indexed+count+batches,
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":dynamic,"charges":usage(self.budgets)});
         if quads != 0 {
@@ -634,7 +691,14 @@ impl<'a> Scene<'a> {
                 .slice(..)
                 .get_mapped_range()
                 .map_err(|_| fault("mapped_range"))?;
-            let (pixels, times) = data.split_at(padded);
+            let (hdr, display) = data.split_at(hdr_bytes);
+            let (pixels, times) = display.split_at(padded);
+            if !hdr.is_empty() {
+                let name = format!("frame-{}.rgba16f", self.submissions);
+                files::publish_bytes(proof.dir, &name, hdr).map_err(|_| fault("frame_write"))?;
+                metrics["standard_draws"] = json!(standard);
+                metrics["hdr"] = json!({"path":name,"bytes":hdr.len(),"stride":hdr_stride,"sha256":files::hash(hdr)});
+            }
             if timed {
                 let stamp =
                     |i: u32| u64::from_le_bytes(times[8 * i as usize..][..8].try_into().unwrap());
@@ -646,9 +710,9 @@ impl<'a> Scene<'a> {
                     })
                 };
                 metrics["gpu_ns"] = json!(duration(0, query_count - 1));
-                if pose_queries != 0 {
+                if mesh_queries != 0 {
                     metrics["mesh_pass_ns"] = json!(
-                        (1..=pose_queries)
+                        (1..=mesh_queries)
                             .step_by(2)
                             .map(|i| duration(i, i + 1))
                             .collect::<Vec<_>>()
@@ -722,12 +786,22 @@ pub fn show(
     if let Some(e) = host.failure {
         return Err(e);
     }
-    let (_, _native, scene) = host.active.ok_or_else(|| fault("no_window"))?;
+    let (_, native, mut scene) = host.active.ok_or_else(|| fault("no_window"))?;
     scene.drain()?;
     if scene.submissions == 0
         || host.proof.check && scene.submissions != (SIZES.len() * frames.len()) as u64
     {
         return Err(fault("incomplete_presentation"));
+    }
+    drop(native);
+    // Replay the exact same recordings on the same device, without another
+    // callback, upload, or surface acquisition. Only the bounded check does this.
+    if host.proof.check && frames.iter().any(|f| f.standard_draws() != 0) {
+        for size in SIZES {
+            for frame in frames {
+                scene.frame(frame, size, None, &mut host.proof)?;
+            }
+        }
     }
     let mut report = scene.report;
     report["resize_ack"] = json!(host.resized);
@@ -751,6 +825,7 @@ impl Host<'_> {
             return Ok(());
         };
         let attrs = Window::default_attributes()
+            .with_active(!self.proof.check && !cfg!(test))
             .with_title("AX Player")
             .with_inner_size(PhysicalSize::<u32>::from(SIZES[0]));
         let window = Arc::new(
@@ -758,9 +833,12 @@ impl Host<'_> {
                 .create_window(attrs)
                 .map_err(|_| unsupported("window"))?,
         );
-        let instance = w::Instance::new(w::InstanceDescriptor::new_with_display_handle(Box::new(
-            events.owned_display_handle(),
-        )));
+        let mut desc =
+            w::InstanceDescriptor::new_with_display_handle(Box::new(events.owned_display_handle()));
+        if self.proof.check {
+            desc.backends = desc.backends.with_env();
+        }
+        let instance = w::Instance::new(desc);
         let surface = instance
             .create_surface(window.clone())
             .map_err(|_| unsupported("surface"))?;
@@ -910,7 +988,7 @@ fn surface_admission() {
             let pressure = b
                 .reserve(
                     PlannedGraphics,
-                    (128 << 20) - 108 - 640 * 256 * 10 - 320 + 1,
+                    (128 << 20) - 108 - 640 * 256 * 10 - 336 + 1,
                 )
                 .unwrap();
             host.start(events).unwrap();
@@ -946,7 +1024,7 @@ fn surface_admission() {
             let frame = &host.active.as_ref().unwrap().2.report["last_frame"];
             assert_eq!(
                 frame["charges"]["planned_graphics"]["live"],
-                108 + 640 * 256 * 10 + 320
+                108 + 640 * 256 * 10 + 336
             );
             assert_eq!(b.usage(PlannedGraphics).live, 108 + 640 * 256 * 4);
             let window = host.active.as_ref().unwrap().0.clone();
@@ -955,7 +1033,7 @@ fn surface_admission() {
             assert_eq!(window.inner_size(), size);
             // Resize, then force a same-size reconfiguration. Neither may
             // touch the surface under pressure; both must recover in place.
-            for (i, extra) in [768 * 320 * 10 + 320, 768 * 320 * 6 + 320]
+            for (i, extra) in [768 * 320 * 10 + 336, 768 * 320 * 6 + 336]
                 .into_iter()
                 .enumerate()
             {
@@ -1111,6 +1189,50 @@ fn retained_installation() {
             }
             assert_eq!(scene.submissions, 1);
             scene.frame(&recording, SIZES[0], None, &mut proof).unwrap();
+            // A lit frame needs a second mapped region, but no geometry upload.
+            let _charge = super::reserve_views(&b, 2).unwrap();
+            let mut lit = scene
+                .generation
+                .record(-1, game.draw(&[Some(1), Some(2)]).unwrap());
+            lit.views[0].meshes[0].standard = Some([0.5, 0., f32::NAN]);
+            assert_eq!(
+                scene
+                    .frame(&lit, SIZES[0], None, &mut proof)
+                    .unwrap_err()
+                    .reason,
+                "material"
+            );
+            lit.views[0].meshes[0].standard = Some([0.5, 0., 1.]);
+            let copy = scene.hdr_copy;
+            scene.hdr_copy = false;
+            assert_eq!(
+                scene
+                    .frame(&lit, SIZES[0], None, &mut proof)
+                    .unwrap_err()
+                    .reason,
+                "hdr_copy"
+            );
+            scene.hdr_copy = copy;
+            let pressure = b
+                .reserve(
+                    Temporary,
+                    (32 << 20) - b.usage(Temporary).live - 640 * 256 * 4 - 1024,
+                )
+                .unwrap();
+            assert_eq!(
+                scene
+                    .frame(&lit, SIZES[0], None, &mut proof)
+                    .unwrap_err()
+                    .reason,
+                "frame_staging"
+            );
+            drop(pressure);
+            assert_eq!(scene.submissions, 2);
+            scene.frame(&lit, SIZES[0], None, &mut proof).unwrap();
+            let check = proof.artifacts.pop().unwrap();
+            assert_eq!(check["frame"]["mesh_upload"], false);
+            assert_ne!(check["sha256"], proof.artifacts[0]["sha256"]);
+            assert_eq!(b.usage(Temporary).live, 2 * View::RECORDING_BYTES);
         }
         retired = Some((recording, Box::new(scene.generation.failure_callback())));
         if pass == "again" {

@@ -50,6 +50,48 @@ fn take_calls(game: &mut Game) -> Vec<&'static str> {
 }
 
 #[test]
+fn standard_material_copies_and_rejects_overrides() {
+    let source = r#"
+        local function noop() end
+        return {init=noop, update=noop, draw=function()
+            local m = {}
+            ax.mesh(0,0,0,m)
+            m.base, m.roughness, m.metallic, m.specular = 255, 0, 0.5, 0
+            ax.mesh(0,0,0,m)
+            m.specular = 1
+        end}
+    "#;
+    let mut game = start(source, Delivery::Live);
+    let views = game.draw(BOTH).unwrap();
+    assert_eq!(views[0].meshes.len(), 2);
+    let draws = &views[0].meshes;
+    assert_eq!(
+        (draws[0].rgb, draws[0].standard),
+        (0xffffff, Some([0.8, 0., 1.]))
+    );
+    assert_eq!(
+        (draws[1].rgb, draws[1].standard),
+        (255, Some([0., 0.5, 0.]))
+    );
+    for invalid in [
+        "specular=0/0",
+        "specular=1/0",
+        "roughness=-0.01",
+        "metallic=1.00000001",
+        "base=0.5",
+        "specular=false",
+        "metal=1",
+    ] {
+        let mut bad = start(
+            &source.replace("m = {}", &format!("m = {{{invalid}}}")),
+            Delivery::Live,
+        );
+        assert!(matches!(bad.draw(BOTH), Err(Fault::Guest("draw", None))));
+    }
+    assert_eq!(game.draw(BOTH).unwrap(), views);
+}
+
+#[test]
 fn draw_effects_are_discarded_even_on_error() {
     let probe = r#"
         local nested = {value=7}
@@ -214,7 +256,12 @@ fn recording_is_bounded_and_only_available_in_draw() {
         if valid {
             assert_eq!(
                 result.unwrap()[1].meshes,
-                [([0.25, 0., 1.], 0xffffff, None); 32]
+                [MeshDraw {
+                    offset: [0.25, 0., 1.],
+                    rgb: 0xffffff,
+                    seconds: None,
+                    standard: None
+                }; 32]
             );
         } else {
             assert!(matches!(result, Err(Fault::Guest("draw", None))));
@@ -247,6 +294,12 @@ fn pickup() -> Game {
         local update, n = cart.update, 0
         local wait = {{-1,1,0,0}, {-1,0,0,1}, {-2,2,0,1}, {-1,1,0,1}}
         local predicted = {[2]={0,0,1,0}, [3]={-2,2,1,0}}
+        local draw = cart.draw
+        cart.draw = function()
+            draw()
+            local score = ax.view().sample.score
+            ax.mesh(0,0,0,{metallic=score[1], specular=score[2]})
+        end
         cart.update = function()
             assert(ax.view()==nil)
             update()
@@ -301,9 +354,25 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
         let mut expected = vec![];
         if x1 != 80 && x2 != 80 {
             let tint = if slot == Some(2) { 0x00ff00 } else { 0x00ffff };
-            expected.push(([-0.25, 0., 1.], tint, None));
+            expected.push(MeshDraw {
+                offset: [-0.25, 0., 1.],
+                rgb: tint,
+                seconds: None,
+                standard: None,
+            });
         }
-        expected.push(([0.25, 0., 0.], 0xff0000, None));
+        expected.push(MeshDraw {
+            offset: [0.25, 0., 0.],
+            rgb: 0xff0000,
+            seconds: None,
+            standard: None,
+        });
+        expected.push(MeshDraw {
+            offset: [0.; 3],
+            rgb: 0xffffff,
+            seconds: None,
+            standard: Some([0.8, f32::from(w1 == 9), f32::from(w2 == 9)]),
+        });
         assert_eq!(view.meshes, expected);
         assert_eq!(
             view.rects,

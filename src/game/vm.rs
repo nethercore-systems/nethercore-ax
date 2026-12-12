@@ -215,8 +215,8 @@ impl Vm {
         let mut meshes = Vec::with_capacity(LIMIT);
         let mut hud = Vec::with_capacity(LIMIT);
         let mut canvas = None;
-        // Five results; per command, one lookup plus 5 mesh, 5 rect or 15 HUD fields.
-        self.run("draw", (5 + 28 * LIMIT) as u32, |l| unsafe {
+        // Five results; per command, one lookup plus 8 mesh, 5 rect or 15 HUD fields.
+        self.run("draw", (5 + 31 * LIMIT) as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.draw".as_ptr());
             match slot {
                 Some(s) => ffi::lua_pushinteger(l, s.into()),
@@ -273,9 +273,23 @@ impl Vm {
                 }
                 ffi::lua_rawgeti(l, -1, 5);
                 let seconds = (ffi::lua_isnil(l, -1) == 0).then(|| ffi::lua_tonumber(l, -1) as f32);
+                ffi::lua_pop(l, 1);
+                ffi::lua_rawgeti(l, -1, 6);
+                let standard = (ffi::lua_isnil(l, -1) == 0).then(|| {
+                    ffi::lua_rawgeti(l, -2, 7);
+                    ffi::lua_rawgeti(l, -3, 8);
+                    let factors = [-3, -2, -1].map(|i| ffi::lua_tonumber(l, i) as f32);
+                    ffi::lua_pop(l, 2);
+                    factors
+                });
                 ffi::lua_pop(l, 2);
                 let [x, y, z, rgb] = values;
-                meshes.push(([x, y, z], rgb as u32, seconds));
+                meshes.push(super::MeshDraw {
+                    offset: [x, y, z],
+                    rgb: rgb as u32,
+                    seconds,
+                    standard,
+                });
             }
             ffi::lua_pop(l, 1);
             ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
