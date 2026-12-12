@@ -100,22 +100,14 @@ pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-// Stream the exact bytes consumed by the bounded reader, not a second open.
-pub struct Hashed(pub File, pub Sha256);
-impl Read for Hashed {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.0.read(buf)?;
-        self.1.update(&buf[..n]);
-        Ok(n)
-    }
-}
+pub use ax_bench::peer::Hashed;
 
-pub fn player_hash() -> io::Result<String> {
+pub fn player_hash() -> io::Result<sha2::digest::Output<Sha256>> {
     #[cfg(target_os = "linux")]
     let exe = File::open("/proc/self/exe")?;
     #[cfg(not(target_os = "linux"))]
     let exe = File::open(std::env::current_exe()?)?;
     let mut reader = Hashed(exe, Sha256::new());
     io::copy(&mut reader, &mut io::sink())?;
-    Ok(format!("{:x}", reader.1.finalize()))
+    Ok(reader.1.finalize())
 }
