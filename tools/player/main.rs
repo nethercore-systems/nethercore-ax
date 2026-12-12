@@ -193,7 +193,13 @@ impl Run {
                 "entry",
             ));
         }
-        self.identity["format"] = json!({"envelope": 2, "manifest": 2, "contract": rom.contract_version(), "sample_bytes": Sample::BYTE_LEN});
+        self.identity["format"] = json!({"envelope": rom.envelope_version(), "manifest": 2, "contract": rom.contract_version(), "sample_bytes": Sample::BYTE_LEN});
+        if let Some(mesh) = rom.mesh() {
+            self.identity["mesh"] = json!({
+                "id": mesh.id, "vertices": mesh.positions().len(), "indices": mesh.indices().len(),
+                "bounds": mesh.bounds, "geometry_sha256": files::hash(mesh.geometry())
+            });
+        }
         self.identity["rules_sha256"] = json!(files::hash(rom.source().as_bytes()));
         self.identity["actions_sha256"] = json!(files::hash(
             &serde_json::to_vec(cart.declarations()).unwrap()

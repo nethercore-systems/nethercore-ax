@@ -12,6 +12,7 @@ const PLAYER: &str = env!("CARGO_BIN_EXE_ax-player");
 const EXPORT: &str = env!("CARGO_BIN_EXE_ax-export");
 const PROJECT: &str = include_str!("../examples/pickup/ax.toml");
 const ENTRY: &str = include_str!("../examples/pickup/main.luau");
+const MESH: &str = include_str!("../examples/pickup/mesh.json");
 const SESSION: &str = r#"{"version":1,"mode":"pickup-duel","player_count":2,"slots":[1,2],"teams":[1,2],"seed":2,"params":{"spawn_distance":2},"starting_saves":[null,null]}"#;
 const SCHEMA: &str = r#"{"version":1,"actions":[{"name":"move","kind":"button"}]}"#;
 const BOTH: &str = "--input-schema move.json --inputs both.bin";
@@ -65,10 +66,15 @@ impl Case {
     }
 
     fn export(&self, manifest: &str, entry: &str) {
+        self.export_mesh(manifest, entry, MESH);
+    }
+
+    fn export_mesh(&self, manifest: &str, entry: &str, mesh: &str) {
         let project = self.root.join("source");
         fs::create_dir(&project).unwrap();
         fs::write(project.join("ax.toml"), manifest).unwrap();
         fs::write(project.join("main.luau"), entry).unwrap();
+        fs::write(project.join("mesh.json"), mesh).unwrap();
         let cart = project.join("game.axrom");
         let out = Command::new(EXPORT)
             .arg(&project)
@@ -165,6 +171,46 @@ fn score(one: i32, two: i32) -> Value {
 }
 
 #[test]
+fn moved_mesh_changes_geometry_not_the_rules() {
+    let c = Case::new("mesh");
+    let first = c.run("pickup", "4", BOTH, 0);
+    assert_eq!(first["identity"]["format"]["envelope"], 3);
+    let mut bad = fs::read(c.cwd.join("game.axrom")).unwrap();
+    bad.pop();
+    c.put("game.axrom", bad);
+    assert_eq!(c.run("truncated", "4", BOTH, 3)["reason"], "admission");
+    c.export_mesh(PROJECT, ENTRY, &MESH.replace("0.25", "0.5"));
+    let edited = c.run("raised", "4", BOTH, 0);
+    for (r, height) in [(&first, 0.25f32), (&edited, 0.5)] {
+        let mut geometry = Sha256::new();
+        for component in [
+            0., 0.75, 0., -0.5, 0., 0., 0., -0.75, 0., 0.5, 0., 0., 0., 0., height,
+        ] {
+            geometry.update(component.to_le_bytes());
+        }
+        for index in [0u32, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4] {
+            geometry.update(index.to_le_bytes());
+        }
+        assert_eq!(
+            r["identity"]["mesh"],
+            json!({
+                "id":"pickup", "vertices":5, "indices":12,
+                "bounds":[[-0.5,-0.75,0.0],[0.5,0.75,height]],
+                "geometry_sha256":format!("{:x}",geometry.finalize())
+            })
+        );
+        assert_eq!(r["result"], score(1, 0));
+    }
+    for key in ["player_sha256", "rules_sha256", "inputs_sha256"] {
+        assert_eq!(first["identity"][key], edited["identity"][key]);
+    }
+    assert_ne!(
+        first["identity"]["rom_sha256"],
+        edited["identity"]["rom_sha256"]
+    );
+}
+
+#[test]
 fn moved_rom_draws_both_local_huds_only_on_request() {
     let mut c = Case::new("views");
     let binary = hash(PLAYER);
@@ -226,6 +272,8 @@ fn moved_rom_draws_both_local_huds_only_on_request() {
 fn ordinary_edit_changes_confirmed_play_not_the_player() {
     let binary = hash(PLAYER);
     let c = Case::new("rules");
+    let script_only = PROJECT.replace("mesh = \"pickup\"\n", "");
+    c.export(&script_only, ENTRY);
     let rom = fs::read(c.cwd.join("game.axrom")).unwrap();
     assert_eq!(&rom[4..12], b"\x02\0\x02\0\x23\0\0\0");
     assert_eq!(&rom[44..51], b"\x01\x04move\0");
@@ -237,6 +285,8 @@ fn ordinary_edit_changes_confirmed_play_not_the_player() {
         let mut straight = c.run(name, "4", args, 0);
         assert_eq!(straight["result"], want);
         let id = &straight["identity"];
+        assert_eq!(id["format"]["envelope"], 2);
+        assert!(id.get("mesh").is_none());
         assert_eq!(id["player_sha256"], binary);
         assert_eq!(id["seed"], 2);
         assert_eq!(id["inputs_sha256"], format!("{:x}", Sha256::digest(inputs)));
@@ -248,7 +298,7 @@ fn ordinary_edit_changes_confirmed_play_not_the_player() {
         );
     }
     let edited = ENTRY.replace("score[slot] += 1", "score[slot] += 2");
-    c.export(PROJECT, &edited);
+    c.export(&script_only, &edited);
     let changed = c.run("edited", "4", BOTH, 0);
     assert_eq!(changed["result"], score(2, 0));
     assert_eq!(changed["identity"]["player_sha256"], binary);
@@ -319,6 +369,7 @@ fn declarations_are_independent_and_ordered() {
 #[test]
 fn admission_and_output_fail_closed() {
     let c = Case::new("admission");
+    c.export(&PROJECT.replace("mesh = \"pickup\"\n", ""), ENTRY);
     let good = fs::read(c.cwd.join("game.axrom")).unwrap();
     for (name, at, byte) in [
         ("magic", 0, 0),

@@ -50,6 +50,8 @@ Expect **2–0 on tick 1**. Compare `identity.player_sha256`, `context_sha256` a
 
 From the checkout, `cargo test --locked --release -p ax-bench --bin ax-player --test cpu_player -- --nocapture --test-threads=1` runs the [binary regression](../tests/cpu_player.rs) and [compiler limit checks](../tools/player/compile_tests.rs). The former removes the project before launch and checks all three scripts with and without pacing. The latter uses the exported pickup ROM and a test-only host to request one over-budget reservation and, separately, repeat compilation under the CPU limit. Neither refusal may reach Game load. The same ROM must then run normally.
 
+The [declared pickup mesh](../examples/pickup/mesh.json) travels inside the ROM. For [envelope 3](adr/0004-cartridge-budget-and-export.md#envelope-3-one-unpacked-static-mesh-214), `identity.mesh` reports the admitted ID, vertex and index counts, min/max XYZ and SHA-256 of the raw position and index buffers together. Change the tip's Z from 0.25 to 0.5 and re-export: the maximum Z and geometry hash change, not the `pickup` ID or score. Neither CPU command renders the mesh.
+
 ## Check the final draw without a display
 
 From the same `play` directory, use `draw` instead of `run` to record one frame after the final confirmed update, once per local slot in order:

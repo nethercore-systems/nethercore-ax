@@ -2,7 +2,7 @@
 use super::{
     Layout, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES, Mode,
     budget::{Budgets, CartridgeSlot, Pool, Reservation},
-    check_packaged_size, valid_counts, valid_id, valid_sizes,
+    check_packaged_size, mesh, valid_counts, valid_id, valid_sizes,
 };
 use crate::{
     game::Context,
@@ -12,6 +12,7 @@ use miniz_oxide::inflate::{
     TINFLStatus,
     core::{DecompressorOxide, decompress, inflate_flags::*},
 };
+use sha2::{Digest, Sha256};
 use std::{fmt, io::Read, time::Duration};
 
 const HEADER: usize = 16;
@@ -71,15 +72,25 @@ const ALLOCATION: RomError = RomError(0, "allocation failed", "free memory and r
 /// Immutable compiler input, not proof of valid syntax or permission to execute.
 /// Retain compact declarations, borrowing one decoded mode at a time on demand.
 pub struct Rom<'a> {
+    envelope: u16,
     manifest: Vec<u8>,
+    mesh: Vec<u8>,
     modes_end: usize,
     source: String,
     duration: Option<Duration>,
     budgets: &'a Budgets,
     _resident: Reservation<'a>,
+    _graphics: Reservation<'a>,
 }
 
 impl Rom<'_> {
+    pub fn envelope_version(&self) -> u16 {
+        self.envelope
+    }
+    pub fn mesh(&self) -> Option<mesh::StaticMesh<'_>> {
+        (!self.mesh.is_empty())
+            .then(|| mesh::StaticMesh::layout(&self.mesh).expect("validated immutable mesh"))
+    }
     pub fn source(&self) -> &str {
         &self.source
     }
@@ -136,10 +147,12 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 )
             })?;
             let Sections {
+                envelope,
                 manifest,
                 actions,
                 entry,
                 expanded,
+                mesh,
             } = sections(&bytes)?;
             let _scratch = budgets
                 .reserve(Pool::Temporary, scratch())
@@ -167,7 +180,23 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                         RomError(HEADER, cause, "choose a supported session", Cause::Session)
                     })?;
             }
-            let start = bytes.len() - entry.len();
+            let start = HEADER + manifest.len() + if expanded.is_some() { 4 } else { 0 };
+            let (payload, upload) = if let Some(section) = mesh {
+                let at = start + entry.len();
+                let _work = budgets
+                    .reserve(Pool::Temporary, mesh::SCRATCH)
+                    .map_err(temporary)?;
+                let (payload, digest) = section
+                    .split_last_chunk::<{ mesh::CHECKSUM }>()
+                    .ok_or(invalid(at, "truncated mesh"))?;
+                let upload = mesh::validate(payload).map_err(|cause| invalid(at, cause))?;
+                if Sha256::digest(payload)[..] != *digest {
+                    return Err(invalid(at, "mesh checksum mismatch"));
+                }
+                (payload, upload)
+            } else {
+                (&[][..], 0)
+            };
             if expanded.is_none() {
                 std::str::from_utf8(entry)
                     .map_err(|e| invalid(start + e.valid_up_to(), "expected UTF-8 Luau source"))?;
@@ -177,6 +206,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let total = manifest
                 .len()
                 .checked_add(len)
+                .and_then(|n| n.checked_add(payload.len()))
                 .ok_or(invalid(start, "length overflow"))?;
             // The non-wrapping decoder uses the resident destination as its dictionary.
             // Its only additional tables outside DecompressorOxide are Huffman scratch.
@@ -196,11 +226,26 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     Cause::Rom,
                 )
             })?;
-            let mut declarations = Vec::new();
-            declarations
-                .try_reserve_exact(manifest.len())
-                .map_err(|_| ALLOCATION)?;
-            declarations.extend_from_slice(manifest);
+            let graphics = budgets
+                .reserve(Pool::PlannedGraphics, upload)
+                .map_err(|_| {
+                    RomError(
+                        start + entry.len(),
+                        "planned graphics budget exceeded",
+                        "free assets and retry",
+                        Cause::Rom,
+                    )
+                })?;
+            let copy = |bytes: &[u8]| {
+                let mut owned = Vec::new();
+                owned
+                    .try_reserve_exact(bytes.len())
+                    .map_err(|_| ALLOCATION)?;
+                owned.extend_from_slice(bytes);
+                Ok::<_, RomError>(owned)
+            };
+            let declarations = copy(manifest)?;
+            let mesh = copy(payload)?;
             let mut text = Vec::new();
             text.try_reserve_exact(len).map_err(|_| ALLOCATION)?;
             if expanded.is_some() {
@@ -219,8 +264,13 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             } else {
                 text.extend_from_slice(entry);
             }
-            debug_assert_eq!(declarations.capacity() + text.capacity(), total);
+            debug_assert_eq!(
+                declarations.capacity() + text.capacity() + mesh.capacity(),
+                total
+            );
             Ok(Rom {
+                envelope,
+                mesh,
                 manifest: declarations,
                 modes_end,
                 source: String::from_utf8(text)
@@ -228,6 +278,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 duration,
                 budgets,
                 _resident: resident,
+                _graphics: graphics,
             })
         })
     }
@@ -275,10 +326,12 @@ pub(super) fn check_text(entry: &[u8], start: usize) -> Result<(), RomError> {
 }
 
 struct Sections<'a> {
+    envelope: u16,
     manifest: &'a [u8],
     actions: bool,
     entry: &'a [u8],
-    expanded: Option<usize>, // Only envelope 2 has a compressed entry.
+    expanded: Option<usize>,
+    mesh: Option<&'a [u8]>,
 }
 
 fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
@@ -288,9 +341,10 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     if &header[..4] != b"AXCR" {
         return Err(invalid(0, "expected AXCR"));
     }
-    let compressed = match &header[4..6] {
-        [1, 0] => false,
-        [2, 0] => true,
+    let envelope = u16::from_le_bytes(header[4..6].try_into().unwrap());
+    let compressed = match envelope {
+        1 => false,
+        2 | 3 => true,
         _ => return Err(invalid(4, "unsupported envelope")),
     };
     let actions = match &header[6..8] {
@@ -324,10 +378,20 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     } else {
         (tail, None)
     };
+    let (entry, mesh) = if envelope == 3 {
+        let (stream, section) = entry
+            .split_at_checked(s)
+            .ok_or(invalid(12, "truncated source"))?;
+        (stream, Some(section))
+    } else {
+        (entry, None)
+    };
     if s == 0 || s != entry.len() {
         return Err(invalid(12, "source length must fill the remaining file"));
     }
     Ok(Sections {
+        envelope,
+        mesh,
         manifest,
         actions,
         entry,

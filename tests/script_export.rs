@@ -2,8 +2,10 @@ use ax_bench::cartridge::{
     budget::{Budgets, CartridgeSlot, Pool::*},
     export::build,
 };
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -219,6 +221,13 @@ fn inclusive_finished_file_sizes() {
             good = fs::read(&output).unwrap();
         }
     }
+    // Add the actual mesh to the exact-fit script. Its checksum counts too.
+    let config = PROJECT.replace("duel", "duel-1234567890");
+    fs::write(dir.join("ax.toml"), format!("mesh='pickup'\n{config}")).unwrap();
+    fs::copy("examples/pickup/mesh.json", dir.join("mesh.json")).unwrap();
+    let report = cli(&dir, &output, false);
+    assert!(report.contains("encoding=static-v1") && report.contains("over=183"));
+    assert_eq!(fs::read(&output).unwrap(), good);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -296,6 +305,277 @@ fn editable_duel_and_reordered_declarations() {
         );
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn static_mesh_clean_exports_and_recovery() {
+    let dir = project("mesh");
+    let publish = dir.join("publish");
+    fs::create_dir(&publish).unwrap();
+    let output = publish.join("game.axrom");
+    let start = Instant::now();
+    let report = cli(Path::new("examples/pickup"), &output, true);
+    let export_time = start.elapsed();
+    let good = fs::read(&output).unwrap();
+    let source = include_str!("../examples/pickup/main.luau");
+    let mesh = include_str!("../examples/pickup/mesh.json");
+    let config = "mesh='pickup'\nactions=[['move','button']]\nentry='main.luau'\ncontract=1\n[modes]\npickup-duel=[[2,1,1],[2]]";
+    let asset = dir.join("mesh.json");
+    fs::write(dir.join("main.luau"), source).unwrap();
+    fs::write(dir.join("ax.toml"), config).unwrap();
+    assert!(cli(&dir, &output, false).contains("mesh.json"));
+    assert_eq!(fs::read(&output).unwrap(), good);
+    for invalid in [
+        "[[[0,0,0],[1,0,0],[0,1,0]],[[0,1,2]]]".into(),
+        mesh.replace("0.25", "1e80"),
+        mesh.replace("[0, 1, 4]", "[1, 0, 4]"),
+        mesh.replace("[3, 0, 4]", "[3, 0, 5]"),
+        mesh.replace("[3, 0, 4]", "[3, 0]"),
+        mesh.replace("\"positions\"", "\"skin\": [], \"positions\""),
+    ] {
+        fs::write(&asset, invalid).unwrap();
+        assert!(cli(&dir, &output, false).contains("mesh.json"));
+        assert_eq!(fs::read(&output).unwrap(), good);
+    }
+    fs::write(&asset, mesh).unwrap();
+    fs::write(
+        dir.join("ax.toml"),
+        config.replace("'pickup'", "'../pickup'"),
+    )
+    .unwrap();
+    assert!(cli(&dir, &output, false).contains("ax.toml:1:"));
+    assert_eq!(fs::read(&output).unwrap(), good);
+    fs::write(dir.join("ax.toml"), config).unwrap();
+    let second = publish.join("clean.axrom");
+    cli(&dir, &second, true);
+    assert_eq!(fs::read(&second).unwrap(), good);
+    fs::write(dir.join("ax.toml"), config.replace("'pickup'", "'token-2'")).unwrap();
+    let renamed = build(&dir).unwrap();
+    fs::write(dir.join("ax.toml"), config).unwrap();
+    fs::write(&asset, mesh.replace("0.25", "0.5")).unwrap();
+    cli(&dir, &output, true);
+    let edited = fs::read(&output).unwrap();
+    assert_ne!(edited, good);
+    fs::remove_dir_all(dir).unwrap();
+
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    let start = Instant::now();
+    slot.read_rom(good.as_slice(), None).unwrap();
+    let read_time = start.elapsed();
+    let rom = slot.installed().unwrap();
+    assert_eq!(rom.source(), source);
+    assert_eq!(rom.envelope_version(), 3);
+    let view = rom.mesh().unwrap();
+    assert_eq!(view.id, "pickup");
+    assert_eq!(
+        view.positions().collect::<Vec<_>>(),
+        [
+            [0., 0.75, 0.],
+            [-0.5, 0., 0.],
+            [0., -0.75, 0.],
+            [0.5, 0., 0.],
+            [0., 0., 0.25]
+        ]
+    );
+    assert_eq!(
+        view.indices().collect::<Vec<_>>(),
+        [0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4]
+    );
+    assert_eq!(view.bounds, [[-0.5, -0.75, 0.], [0.5, 0.75, 0.25]]);
+    let c = u32::from_le_bytes(good[12..16].try_into().unwrap()) as usize;
+    assert_eq!(good.len(), 20 + 35 + c + 183);
+    assert!(report.contains(&format!(
+        "mesh mesh.json id=pickup encoding=static-v1 original={} compiled=151 stored=183 resident=151 planned_gpu=108",
+        mesh.len()
+    )));
+    let resident = source.len() + 35 + 151;
+    assert!(report.contains(&format!("container=20 resident={resident} upload=108")));
+    assert!(report.contains(&format!(
+        "final={} remaining={}",
+        good.len(),
+        16_777_216 - good.len()
+    )));
+    let peak = budgets.usage(Temporary).peak;
+    let pools = [Resident, Temporary, PlannedGraphics];
+    let live = || pools.map(|p| budgets.usage(p).live);
+    assert_eq!(live(), [resident, 0, 108]);
+    // Visible in both hosts' normal captured test runs, without a sidecar.
+    writeln!(
+        std::io::stdout().lock(),
+        "static-v1 {} sha256={:x} edited={:x} export={export_time:?} admission={read_time:?} temporary_peak={peak}\n{report}",
+        std::env::consts::OS, Sha256::digest(&good), Sha256::digest(&edited)
+    ).unwrap();
+    let old = view.geometry().to_vec();
+    for (pool, available) in [
+        (Temporary, (32 << 20) - peak),
+        (Resident, (128 << 20) - 2 * resident),
+        (PlannedGraphics, (128 << 20) - 216),
+    ] {
+        let pressure = budgets.reserve(pool, available).unwrap();
+        let over = budgets.reserve(pool, 1).unwrap();
+        let before = live();
+        let err = slot.read_rom(edited.as_slice(), None).unwrap_err();
+        assert!(err.to_string().contains("budget"));
+        assert_eq!(live(), before);
+        assert_eq!(slot.installed().unwrap().mesh().unwrap().geometry(), old);
+        drop(over);
+        slot.read_rom(edited.as_slice(), None).unwrap();
+        let raised = slot.installed().unwrap().mesh().unwrap();
+        assert_eq!(raised.id, "pickup");
+        assert_eq!(raised.positions().last(), Some([0., 0., 0.5]));
+        assert_eq!(raised.bounds[1], [0.5, 0.75, 0.5]);
+        drop(pressure);
+        slot.read_rom(good.as_slice(), None).unwrap();
+        assert_eq!(live(), [resident, 0, 108]);
+    }
+    slot.read_rom(renamed.bytes(), None).unwrap();
+    let token = slot.installed().unwrap().mesh().unwrap();
+    assert_eq!(token.id, "token-2");
+    assert_eq!(token.geometry(), old);
+    slot.unload();
+    assert_eq!(live(), [0; 3]);
+}
+
+#[test]
+fn static_mesh_winding_survives_cancellation() {
+    let dir = project("winding");
+    for name in ["ax.toml", "main.luau", "mesh.json"] {
+        fs::copy(Path::new("examples/pickup").join(name), dir.join(name)).unwrap();
+    }
+    let output = dir.join("game.axrom");
+    cli(&dir, &output, true);
+    let good = fs::read(&output).unwrap();
+    let at = good.len() - 183;
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(good.as_slice(), None).unwrap();
+    let destinations = || [Resident, PlannedGraphics].map(|p| budgets.usage(p));
+    let baseline = destinations();
+
+    // The first lies on y = 3x. The second is clockwise in stored binary32;
+    // only its reversed order is valid. Changing the origin must not matter.
+    for (positions, bounds, flat) in [
+        (
+            "[[1,3,0],[0,0,0],[6.938893903907228e-17,2.0816681711721685e-16,0]]",
+            [0f32, 0., 0., 1., 3., 0.],
+            true,
+        ),
+        (
+            "[[1,1,0],[5e-17,0,0],[8e-17,5e-17,0]]",
+            [5e-17, 0., 0., 1., 1., 0.],
+            false,
+        ),
+    ] {
+        let xyz: [[f32; 3]; 3] = serde_json::from_str(positions).unwrap();
+        for (mut indices, valid) in [([0u32, 1, 2], false), ([1, 0, 2], !flat)] {
+            for _ in 0..3 {
+                let json = format!(r#"{{"positions":{positions},"triangles":[{indices:?}]}}"#);
+                fs::write(dir.join("mesh.json"), json).unwrap();
+                // Frame and checksum a separate record even when export refuses.
+                let mut rom = good[..at].to_vec();
+                rom.extend([1, 0, 12, 0, 3, 0, 0, 0, 3, 0, 0, 0]);
+                rom.extend(bounds.into_iter().flat_map(f32::to_le_bytes));
+                rom.extend(b"\x06pickup");
+                rom.extend(xyz.into_iter().flatten().flat_map(f32::to_le_bytes));
+                rom.extend(indices.into_iter().flat_map(u32::to_le_bytes));
+                rom.extend(Sha256::digest(&rom[at..]));
+                let admission = slot.read_rom(rom.as_slice(), None);
+                let report = cli(&dir, &output, valid);
+                let installed = slot.installed().unwrap().mesh().unwrap();
+                if valid {
+                    admission.unwrap();
+                    assert_eq!(fs::read(&output).unwrap(), rom);
+                    assert!(installed.indices().eq(indices));
+                } else {
+                    assert!(report.contains("CCW"));
+                    assert!(admission.unwrap_err().to_string().contains("CCW"));
+                    assert_eq!(destinations(), baseline);
+                    assert_eq!(fs::read(&output).unwrap(), good);
+                    assert_eq!(installed.geometry(), &good[at + 43..at + 151]);
+                }
+                assert_eq!(budgets.usage(Temporary).live, 0);
+                println!("flat={flat} {indices:?}: export and admission accepted={valid}");
+                indices.rotate_left(1);
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn static_mesh_preflight_before_reservations() {
+    let build = build(Path::new("examples/pickup")).unwrap();
+    let good = build.bytes();
+    let at = good.len() - 183;
+    assert_eq!(&good[at..at + 12], &[1, 0, 12, 0, 5, 0, 0, 0, 12, 0, 0, 0]);
+    assert_eq!(&good[at + 36..at + 43], b"\x06pickup");
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(good, None).unwrap();
+    let baseline = b.usage(Resident);
+    let plan = b.usage(PlannedGraphics);
+    let mut reject = |bytes: &[u8], cause: &str| {
+        let err = slot.read_rom(bytes, None).unwrap_err().to_string();
+        assert!(err.contains(cause) && err.len() < 120, "{err}");
+        assert_eq!(b.usage(Resident), baseline);
+        assert_eq!(b.usage(PlannedGraphics), plan);
+        assert_eq!(b.usage(Temporary).live, 0);
+        let old = slot.installed().unwrap().mesh().unwrap();
+        assert_eq!(old.geometry(), &good[at + 43..at + 151]);
+    };
+    for end in at..good.len() {
+        reject(&good[..end], "mesh");
+    }
+    reject(&[good, &[0]].concat(), "length");
+    reject(&[good, &good[at..]].concat(), "length");
+    let mut damaged = good.to_vec();
+    damaged[at + 43] ^= 1; // Finite, still within bounds, winding unchanged.
+    reject(&damaged, "checksum");
+    for (offset, value, cause) in [
+        (0, u32::from_le_bytes([2, 0, 12, 0]), "version"),
+        (0, u32::from_le_bytes([1, 0, 16, 0]), "stride"),
+        (4, u32::MAX, "counts"),
+        (8, 0, "counts"),
+        (8, 11, "counts"),
+        (8, u32::MAX, "counts"),
+        (12, f32::NEG_INFINITY.to_bits(), "bounds"),
+        (32, f32::NAN.to_bits(), "bounds"),
+        (24, 0.75f32.to_bits(), "bounds"),
+        (36, 255, "ID"),
+        (37, 0, "ID"),
+        (43, f32::NAN.to_bits(), "position"),
+        (99, f32::INFINITY.to_bits(), "position"),
+        (147, 5, "index"),
+        (103, u32::MAX, "index"),
+        (103, 1, "CCW"),
+        (103, 2, "CCW"),
+    ] {
+        let mut bad = good.to_vec();
+        let m = &mut bad[at..];
+        m[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        // Even a matching checksum must not authorize invalid geometry.
+        let hash = Sha256::digest(&m[..151]);
+        m[151..].copy_from_slice(&hash);
+        reject(&bad, cause);
+    }
+    let mut corrupt_script = good.to_vec();
+    corrupt_script[at - 1] ^= 1;
+    assert!(
+        slot.read_rom(corrupt_script.as_slice(), None)
+            .unwrap_err()
+            .to_string()
+            .contains("zlib")
+    );
+    assert_eq!(b.usage(PlannedGraphics).peak, 216);
+    assert_eq!(b.usage(PlannedGraphics).live, 108);
+    assert_eq!(b.usage(Resident).live, baseline.live);
+    assert_eq!(b.usage(Temporary).live, 0);
+    assert_eq!(
+        slot.installed().unwrap().mesh().unwrap().geometry(),
+        &good[at + 43..at + 151]
+    );
+    slot.read_rom(good, None).unwrap();
 }
 
 #[test]
