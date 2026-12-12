@@ -13,6 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "support/rollback_presentation.rs"]
+mod rollback_presentation;
+
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -31,6 +34,17 @@ impl Drop for Player {
 }
 impl Player {
     fn launch(root: &Path, name: &str, port: u16, session: &str, input: &str, late: bool) -> Self {
+        Self::with_options(root, name, port, session, input, late, &[])
+    }
+    fn with_options(
+        root: &Path,
+        name: &str,
+        port: u16,
+        session: &str,
+        input: &str,
+        late: bool,
+        options: &[&str],
+    ) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-player"));
         cmd.current_dir(root)
             .stdin(Stdio::piped())
@@ -54,7 +68,7 @@ impl Player {
             cmd.args(["--late", "1"]);
         }
         let start = Instant::now();
-        let child = cmd.args(["--out", name]).spawn().unwrap();
+        let child = cmd.args(options).args(["--out", name]).spawn().unwrap();
         Self {
             child,
             dir: root.join(name),

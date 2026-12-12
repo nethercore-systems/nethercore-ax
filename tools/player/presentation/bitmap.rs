@@ -152,8 +152,10 @@ fn reference_hud() {
         let rom = slot.installed().unwrap();
         let mut game = Game::from_rom(rom, &context, Delivery::OfflineReplay).unwrap();
         let charge = reserve_views(&b, 1).unwrap();
-        let frame = (-1, game.draw(&[Some(1)]).unwrap());
-        let (mut scene, _) = Scene::open(&instance, None, rom.mesh().unwrap(), &b, true).unwrap();
+        let generation = Generation::default();
+        let frame = generation.record(-1, game.draw(&[Some(1)]).unwrap());
+        let (mut scene, _) =
+            Scene::open(&instance, None, rom.mesh().unwrap(), &b, true, generation).unwrap();
         let mut artifacts = vec![];
         for size in [[640, 480], [240, 135]] {
             let mut proof = Proof {
@@ -214,8 +216,9 @@ fn admission() {
     let mut slot = CartridgeSlot::new(&b);
     let mut game = crate::pickup(&mut slot);
     let recording = reserve_views(&b, 1).unwrap();
-    let mut frame = (-1, game.draw(&[Some(1)]).unwrap());
-    let view = &mut frame.1[0];
+    let generation = Generation::default();
+    let mut frame = generation.record(-1, game.draw(&[Some(1)]).unwrap());
+    let view = &mut frame.views[0];
     view.meshes.clear();
     view.hud.push(canvas::Quad {
         image: canvas::Image::Glyph(1, 49),
@@ -225,7 +228,7 @@ fn admission() {
     });
     let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
     let mesh = slot.installed().unwrap().mesh().unwrap();
-    let (mut scene, _) = Scene::open(&instance, None, mesh, &b, false).unwrap();
+    let (mut scene, _) = Scene::open(&instance, None, mesh, &b, false, generation).unwrap();
     let mut proof = Proof {
         check: false,
         dir: Path::new("."),
