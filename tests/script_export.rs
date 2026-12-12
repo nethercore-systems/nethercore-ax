@@ -464,6 +464,180 @@ fn records_validate_before_publish_and_resident_allocation() {
 }
 
 #[test]
+fn gltf_static_mesh_export_and_recovery() {
+    let dir = project("gltf");
+    let output = dir.join("game.axrom");
+    let asset = dir.join("mesh.gltf");
+    let buffer = dir.join("mesh.bin");
+    let text = include_str!("../examples/pickup/mesh.gltf");
+    let data = include_bytes!("../examples/pickup/mesh.bin");
+    let config = include_str!("../examples/pickup/ax.toml");
+    fs::write(
+        dir.join("ax.toml"),
+        format!("mesh_source='mesh.gltf'\n{config}"),
+    )
+    .unwrap();
+    fs::copy("examples/pickup/main.luau", dir.join("main.luau")).unwrap();
+    fs::write(&asset, text).unwrap();
+    fs::write(&buffer, data).unwrap();
+    let start = Instant::now();
+    let report = cli(&dir, &output, true);
+    let export = start.elapsed();
+    let good = fs::read(&output).unwrap();
+    assert!(report.contains(&format!(
+        "mesh mesh.gltf id=pickup encoding=static-v1 original={} compiled=151 stored=183 resident=151 planned_gpu=108",
+        text.len() + data.len()
+    )));
+    assert_eq!(good, build(Path::new("examples/pickup")).unwrap().bytes());
+    // Parent × child maps (x,y,z) to (.5-x/4, .75-3y/8, z/4) metres.
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    let start = Instant::now();
+    slot.read_rom(&good[..], None).unwrap();
+    let admission = start.elapsed();
+    let view = slot.installed().unwrap().mesh().unwrap();
+    assert_eq!(view.id, "pickup");
+    assert_eq!(
+        view.positions().collect::<Vec<_>>(),
+        [
+            [0., 0.75, 0.],
+            [-0.5, 0., 0.],
+            [0., -0.75, 0.],
+            [0.5, 0., 0.],
+            [0., 0., 0.25]
+        ]
+    );
+    assert_eq!(
+        view.indices().collect::<Vec<_>>(),
+        [0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4]
+    );
+    assert_eq!(view.bounds, [[-0.5, -0.75, 0.], [0.5, 0.75, 0.25]]);
+    writeln!(
+        std::io::stdout().lock(),
+        "gltf {} sha256={:x} export={export:?} admission={admission:?} temporary_peak={}\n{report}",
+        std::env::consts::OS,
+        Sha256::digest(&good),
+        budgets.usage(Temporary).peak
+    )
+    .unwrap();
+    assert_eq!(cli(&dir, &output, true), report);
+    assert_eq!(fs::read(&output).unwrap(), good);
+    // The same five points, with leading padding in each 16-byte stride.
+    for (component, width) in [(5121, 1), (5125, 4)] {
+        let mut doc: serde_json::Value = serde_json::from_str(text).unwrap();
+        let mut bytes = Vec::new();
+        for point in data[..60].chunks_exact(12) {
+            bytes.extend([0xff; 4]);
+            bytes.extend(point);
+        }
+        for &index in data[60..].iter().step_by(2) {
+            bytes.extend(&u32::from(index).to_le_bytes()[..width]);
+        }
+        doc["accessors"][0]["componentType"] = component.into();
+        doc["accessors"][1]["byteOffset"] = 4.into();
+        doc["bufferViews"][0]["byteStride"] = 16.into();
+        doc["bufferViews"][0]["byteLength"] = 80.into();
+        doc["bufferViews"][1]["byteOffset"] = 80.into();
+        doc["bufferViews"][1]["byteLength"] = (12 * width).into();
+        doc["buffers"][0]["byteLength"] = bytes.len().into();
+        fs::write(&asset, doc.to_string()).unwrap();
+        fs::write(&buffer, bytes).unwrap();
+        assert_eq!(build(&dir).unwrap().bytes(), good);
+    }
+    fs::write(&buffer, data).unwrap();
+    // The legacy file must never mask a bad explicitly selected asset.
+    fs::copy("examples/pickup/mesh.json", dir.join("mesh.json")).unwrap();
+    let reject = |reason: &str| {
+        let message = cli(&dir, &output, false);
+        assert!(
+            message.contains("mesh.") && message.contains(reason),
+            "{message}"
+        );
+        assert_eq!(fs::read(&output).unwrap(), good);
+    };
+    for (key, replacement, reason) in [
+        (
+            "\"asset\":",
+            r#""extensionsRequired":["EXT_missing"],"asset":"#,
+            "EXT_missing",
+        ),
+        (
+            "\"indices\": 0",
+            "\"indices\": 0, \"material\": 0",
+            "material",
+        ),
+        (
+            "\"POSITION\": 1",
+            "\"POSITION\": 1, \"NORMAL\": 0",
+            "NORMAL",
+        ),
+        ("\"mesh\": 0", "\"mesh\": 0, \"skin\": 0", "skin"),
+        ("\"mesh\": 0", "\"mesh\": 1, \"mesh\": 0", "duplicate"),
+        ("\"mesh\": 0", "\"mesh\": 0, \"matrix\": []", "matrix"),
+        ("\"nodes\": [1]", "\"nodes\": [0, 1]", "one scene root"),
+        ("\"children\": [0]", "\"children\": [1]", "cyclic"),
+        ("[0, 0, 1, 0]", "[0, 0, 0, 0]", "rotation"),
+        ("[4, 4, 1]", "[4, 4, 0]", "bounds"),
+        ("\"count\": 5", "\"count\": 18446744073709551615", "count"),
+        ("\"byteLength\": 60", "\"byteLength\": 59", "bufferView"),
+        ("\"byteOffset\": 60", "\"byteOffset\": 64", "bufferView"),
+        ("\"byteOffset\": 60", "\"byteOffset\": 59", "alignment"),
+        ("\"byteOffset\": 60", "\"byteOffset\": 56", "overlapping"),
+        ("\"byteLength\": 84", "\"byteLength\": 16777217", "exceeds"),
+    ] {
+        fs::write(&asset, text.replacen(key, replacement, 1)).unwrap();
+        reject(reason);
+    }
+    let mut doc: serde_json::Value = serde_json::from_str(text).unwrap();
+    let primitive = doc["meshes"][0]["primitives"][0].clone();
+    doc["meshes"][0]["primitives"] = serde_json::json!([primitive, primitive]);
+    fs::write(&asset, doc.to_string()).unwrap();
+    reject("one primitive");
+    for uri in [
+        "../mesh.bin",
+        "..%2fmesh.bin",
+        r"..\\mesh.bin",
+        "file:///mesh.bin",
+        "https://invalid/mesh.bin",
+        "mesh.bin:stream",
+        "data:;base64,AAAA",
+    ] {
+        fs::write(&asset, text.replace("mesh.bin", uri)).unwrap();
+        reject("disallowed buffer URI");
+    }
+    fs::write(&asset, " ".repeat((64 << 10) + 1)).unwrap();
+    reject("exceeds");
+    fs::write(&asset, text).unwrap();
+    fs::remove_file(&buffer).unwrap();
+    reject("regular project file");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&output, &buffer).unwrap();
+        reject("not a link");
+        fs::remove_file(&buffer).unwrap();
+    }
+    fs::write(&buffer, &data[..83]).unwrap();
+    reject("truncated");
+    File::create(&buffer).unwrap().set_len(16_777_217).unwrap();
+    reject("oversized");
+    for (at, byte, reason) in [(60, 5, "out of range"), (62, 0, "CCW"), (11, 127, "bounds")] {
+        let mut bad = *data;
+        bad[at] = byte;
+        fs::write(&buffer, bad).unwrap();
+        reject(reason);
+    }
+    let mut invalid = *data;
+    invalid[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+    fs::write(&buffer, invalid).unwrap();
+    reject("non-finite");
+    fs::write(&buffer, data).unwrap();
+    slot.read_rom(File::open(&output).unwrap(), None).unwrap();
+    assert_eq!(cli(&dir, &output, true), report);
+    assert_eq!(fs::read(&output).unwrap(), good);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn static_mesh_clean_exports_and_recovery() {
     let dir = project("mesh");
     let publish = dir.join("publish");

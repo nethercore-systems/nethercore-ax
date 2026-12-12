@@ -54,7 +54,7 @@ fn local(node: &dyn TableLike) -> Result<DAffine3, &'static str> {
     ))
 }
 
-fn valid_world(w: &[f32; 12]) -> bool {
+pub(super) fn valid_world(w: &[f32; 12]) -> bool {
     // Test the stored basis, including cancellation after parent composition.
     let col = |i| Coord3D {
         x: w[i],

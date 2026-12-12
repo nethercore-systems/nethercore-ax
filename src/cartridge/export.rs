@@ -19,6 +19,7 @@ use std::{
 use toml_edit::{Document, Item};
 
 pub mod document;
+mod gltf;
 
 /// Keep the field address separate from the human-readable CLI message.
 #[derive(Debug)]
@@ -100,6 +101,7 @@ pub struct Report {
 #[derive(Debug)]
 pub struct MeshReport {
     pub id: String,
+    pub source: &'static str,
     pub original: usize,
     pub stored: usize,
     pub planned_graphics: usize,
@@ -141,8 +143,8 @@ impl fmt::Display for Report {
             let payload = m.stored - mesh::CHECKSUM;
             writeln!(
                 f,
-                "mesh mesh.json id={} encoding=static-v1 original={} compiled={payload} stored={} resident={payload} planned_gpu={}",
-                m.id, m.original, m.stored, m.planned_graphics
+                "mesh {} id={} encoding=static-v1 original={} compiled={payload} stored={} resident={payload} planned_gpu={}",
+                m.source, m.id, m.original, m.stored, m.planned_graphics
             )?;
         }
         writeln!(
@@ -170,14 +172,13 @@ impl fmt::Display for Report {
         {
             write!(f, "\nax.toml: remove unused scene properties")?;
         } else if size > MAX_PACKAGED_BYTES
-            && self
-                .mesh
-                .as_ref()
-                .is_some_and(|m| m.stored > self.compressed_bytes)
+            && let Some(m) = &self.mesh
+            && m.stored > self.compressed_bytes
         {
             write!(
                 f,
-                "\nmesh.json: remove unused vertices or simplify the mesh"
+                "\n{}: remove unused vertices or simplify the mesh",
+                m.source
             )?;
         } else if size > MAX_PACKAGED_BYTES || self.compressed_bytes >= self.source_bytes {
             write!(
@@ -260,7 +261,7 @@ fn input(project: &Path, name: &str) -> Result<String, String> {
     limited_input(project, name, usize::MAX).map_err(|e| e.detail)
 }
 
-fn limited_input(project: &Path, name: &str, limit: usize) -> Result<String, Diagnostic> {
+fn regular_file(project: &Path, name: &str) -> Result<File, Diagnostic> {
     let path = project.join(name);
     if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return Err(Diagnostic::new(
@@ -268,12 +269,15 @@ fn limited_input(project: &Path, name: &str, limit: usize) -> Result<String, Dia
             format!("{name}:1: expected a regular project file, not a link"),
         ));
     }
-    let mut text = String::new();
     File::open(path)
-        .and_then(|file| {
-            file.take((limit as u64).saturating_add(1))
-                .read_to_string(&mut text)
-        })
+        .map_err(|_| Diagnostic::new("io", format!("{name}:1: cannot open project file")))
+}
+
+fn limited_input(project: &Path, name: &str, limit: usize) -> Result<String, Diagnostic> {
+    let mut text = String::new();
+    regular_file(project, name)?
+        .take((limit as u64).saturating_add(1))
+        .read_to_string(&mut text)
         .map_err(|_| Diagnostic::new("io", format!("{name}:1: expected readable UTF-8 text")))?;
     if text.len() > limit {
         return Err(Diagnostic::new(
@@ -289,7 +293,7 @@ pub fn build(project: &Path) -> Result<Build, String> {
     let Declarations {
         schema,
         manifest,
-        mesh_id,
+        mesh,
         scene,
         ..
     } = encode_manifest(&config).map_err(|e| e.detail)?;
@@ -328,7 +332,7 @@ pub fn build(project: &Path) -> Result<Build, String> {
     let mut bytes = b"AXCR".to_vec();
     let envelope: u16 = if !scene.is_empty() {
         4
-    } else if mesh_id.is_some() {
+    } else if mesh.is_some() {
         3
     } else {
         2
@@ -344,17 +348,10 @@ pub fn build(project: &Path) -> Result<Build, String> {
         bytes.extend(word(scene.len())?);
         bytes.extend_from_slice(&scene);
     }
-    let mesh = if let Some(id) = mesh_id {
-        let text = input(project, "mesh.json")?;
-        let (section, planned_graphics) = mesh::encode(&id, &text)?;
-        let stored = section.len();
+    let mesh = if let Some(input) = mesh {
+        let (section, report) = input.load(project, usize::MAX).map_err(|e| e.detail)?;
         bytes.extend(section);
-        Some(MeshReport {
-            id,
-            original: text.len(),
-            stored,
-            planned_graphics,
-        })
+        Some(report)
     } else {
         None
     };
@@ -371,10 +368,37 @@ pub fn build(project: &Path) -> Result<Build, String> {
     Ok(Build { bytes, report })
 }
 
+#[derive(PartialEq)]
+struct MeshInput {
+    id: String,
+    source: &'static str,
+}
+
+impl MeshInput {
+    fn load(&self, root: &Path, limit: usize) -> Result<(Vec<u8>, MeshReport), Diagnostic> {
+        let (geometry, original) = if self.source == gltf::NAME {
+            gltf::load(root, limit)?
+        } else {
+            let text = limited_input(root, self.source, limit)?;
+            (mesh::json(&text)?, text.len())
+        };
+        let (bytes, planned_graphics) =
+            mesh::encode(&self.id, geometry).map_err(|why| format!("{}: {why}", self.source))?;
+        let report = MeshReport {
+            id: self.id.clone(),
+            source: self.source,
+            original,
+            stored: bytes.len(),
+            planned_graphics,
+        };
+        Ok((bytes, report))
+    }
+}
+
 struct Declarations {
     schema: u16,
     manifest: Vec<u8>,
-    mesh_id: Option<String>,
+    mesh: Option<MeshInput>,
     scene: Vec<u8>,
     fields: scene::Schema,
 }
@@ -402,7 +426,14 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     for (name, _) in root {
         if !matches!(
             name,
-            "contract" | "entry" | "duration_seconds" | "modes" | "actions" | "mesh" | "scene"
+            "contract"
+                | "entry"
+                | "duration_seconds"
+                | "modes"
+                | "actions"
+                | "mesh"
+                | "mesh_source"
+                | "scene"
         ) {
             return Err(field(
                 name,
@@ -429,6 +460,16 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 .ok_or_else(|| field("mesh", "expected a 1-32 byte mesh ID, not a path"))
         })
         .transpose()?;
+    let source = match root.get("mesh_source") {
+        None => "mesh.json",
+        Some(item) if mesh_id.is_some() && item.as_str() == Some(gltf::NAME) => gltf::NAME,
+        Some(_) => {
+            return Err(field(
+                "mesh_source",
+                "declare a mesh ID and use mesh.gltf in the project root",
+            ));
+        }
+    };
     let (scene, fields) = match root.get("scene") {
         Some(item) => scene::encode(item, mesh_id.as_deref()).map_err(|mut e| {
             e.detail = detail(item.span(), &format!("scene: {}", e.detail));
@@ -436,6 +477,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         })?,
         None => Default::default(),
     };
+    let mesh = mesh_id.map(|id| MeshInput { id, source });
     let duration = root
         .get("duration_seconds")
         .map(|item| {
@@ -518,7 +560,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         return Ok(Declarations {
             schema: 1,
             manifest: bytes,
-            mesh_id,
+            mesh,
             scene,
             fields,
         });
@@ -562,7 +604,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     Ok(Declarations {
         schema: 2,
         manifest: bytes,
-        mesh_id,
+        mesh,
         scene,
         fields,
     })

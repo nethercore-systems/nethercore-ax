@@ -1,6 +1,6 @@
 //! Single-document authoring service. The host owns the project and grants;
 //! Luau decides what constitutes an edit and when to undo, redo or save it.
-use super::{Declarations, Diagnostic, encode_manifest, limited_input, mesh, replace};
+use super::{Declarations, Diagnostic, encode_manifest, limited_input, replace};
 use crate::host::{HostVm, Profile, charge_native};
 use mlua::{Lua, Table, Value};
 use std::{
@@ -12,7 +12,6 @@ use std::{
 use toml_edit::{Document, Item};
 
 const NAME: &str = "ax.toml";
-const MESH: &str = "mesh.json";
 
 #[derive(Clone, Copy)]
 pub struct Limits {
@@ -73,9 +72,9 @@ impl Buffer {
     }
 
     fn catalog(&self) -> Result<(), Diagnostic> {
-        if let Some(id) = &self.declarations.mesh_id {
-            let source = input(&self.root, MESH, self.limits)?;
-            mesh::encode(id, &source)?;
+        if let Some(mesh) = &self.declarations.mesh {
+            check_root(&self.root)?;
+            mesh.load(&self.root, self.limits.input_bytes)?;
         }
         Ok(())
     }
@@ -92,7 +91,7 @@ impl Buffer {
         let base = &self.declarations;
         // A record grant cannot rewrite its own schema, asset ID or Game contract.
         if candidate.fields != base.fields
-            || candidate.mesh_id != base.mesh_id
+            || candidate.mesh != base.mesh
             || candidate.schema != base.schema
             || candidate.manifest != base.manifest
         {
@@ -174,10 +173,15 @@ impl Buffer {
     }
 }
 
-fn input(root: &Path, name: &str, limits: Limits) -> Result<String, Diagnostic> {
+fn check_root(root: &Path) -> Result<(), Diagnostic> {
     if root.canonicalize().ok().as_deref() != Some(root) {
         return Err(Diagnostic::new("scope", "project root changed"));
     }
+    Ok(())
+}
+
+fn input(root: &Path, name: &str, limits: Limits) -> Result<String, Diagnostic> {
+    check_root(root)?;
     limited_input(root, name, limits.input_bytes)
 }
 
@@ -272,8 +276,8 @@ impl Project {
                                 let t = lua.create_table()?;
                                 t.set("documents", lua.create_sequence_from([NAME])?)?;
                                 let assets = lua.create_table()?;
-                                if let Some(id) = &b.declarations.mesh_id {
-                                    assets.set(id.as_str(), MESH)?;
+                                if let Some(mesh) = &b.declarations.mesh {
+                                    assets.set(mesh.id.as_str(), mesh.source)?;
                                 }
                                 t.set("assets", assets)?;
                                 Value::Table(t)

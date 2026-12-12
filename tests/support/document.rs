@@ -45,6 +45,61 @@ const READ: &str = r#"
 "#;
 
 #[test]
+fn gltf_catalog_and_cold_player_share_the_declared_source() {
+    let c = Case::new("gltf");
+    let dir = c.root.join("source");
+    fs::create_dir(&dir).unwrap();
+    for file in ["mesh.gltf", "mesh.bin"] {
+        fs::copy(format!("examples/pickup/{file}"), dir.join(file)).unwrap();
+    }
+    fs::write(dir.join("main.luau"), RULES).unwrap();
+    fs::write(
+        dir.join("ax.toml"),
+        format!("mesh_source='mesh.gltf'\n{RECORDS}"),
+    )
+    .unwrap();
+    let asset = dir.join("mesh.gltf");
+    let text = fs::read_to_string(&asset).unwrap();
+    fs::write(&asset, text.replace("0.75", "0.375")).unwrap();
+    let project = Project::open(&dir, LIMITS).unwrap();
+    let (vm, _lease) = project.grant(Access::Edit).unwrap();
+    run(
+        &vm,
+        r#"
+        assert(project.list().assets.pickup == 'mesh.gltf')
+        local d = project.read('ax.toml')
+        local ok, err = project.edit('ax.toml', d.revision, (string.gsub(d.source, '^.-\n', '')))
+        assert(not ok and err.code == 'scope')
+    "#,
+    );
+    let cart = dir.join("game.axrom");
+    let export = || Command::new(EXPORT).arg(&dir).arg(&cart).output().unwrap();
+    assert!(export().status.success());
+    let good = hash(&cart);
+    assert!(export().status.success());
+    assert_eq!(hash(&cart), good);
+    fs::remove_file(dir.join("mesh.bin")).unwrap();
+    run(
+        &vm,
+        "local t,e = project.list(); assert(not t and e.code == 'io')",
+    );
+    assert!(!export().status.success());
+    fs::rename(cart, c.cwd.join("game.axrom")).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let r = c.run("gltf", "4", "--neutral", 0);
+    assert_eq!(r["identity"]["rom_sha256"], good);
+    assert_eq!(r["identity"]["mesh"]["id"], "pickup");
+    assert_eq!(
+        r["identity"]["mesh"]["bounds"],
+        json!([[-0.5, -0.375, 0.0], [0.5, 0.375, 0.25]])
+    );
+    // The records game collects both markers on the first update.
+    let mut expected = score(25, 10);
+    expected["tick"] = json!(0);
+    assert_eq!(r["result"], expected);
+}
+
+#[test]
 fn records_document_round_trip() {
     let c = Case::new("document");
     let dir = c.root.join("source");

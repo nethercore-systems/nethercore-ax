@@ -33,7 +33,7 @@ def reference(width, height, tick, variant):
     coverage = [0, 0, 0]  # near only, overlap, far only per complete frame
     for y in range(height):
         v = 1 - (2*y + 1) / height
-        top = .375 if variant == 'short' and v > 0 else .75
+        top = .375 if variant == 'flat' or (variant == 'short' and v > 0) else .75
         for x in range(width):
             u = (2*(x % (width//2)) + 1 - width//2) / height
             a = tick == 0 and 2*abs(u + .25) + abs(v)/top < 1
@@ -58,9 +58,9 @@ def compare(actual, expected, width):
                 observed=actual[i], expected=expected[i])
 
 
-def verify(play, variant, binary):
+def verify(play, variant, binary, modes):
     reports = {m: json.loads((play / m / 'report.json').read_bytes())
-               for m in ('run', 'draw', 'check-texture', 'check-window')}
+               for m in modes}
     cpu = reports['run']
     for mode, r in reports.items():
         assert r['exit'] == 0 and not r['partial'] and r['last_confirmed'] == 1 and r['forward'] == 2
@@ -87,7 +87,7 @@ def verify(play, variant, binary):
         (play / f'expected-{n+1}.rgba').write_bytes(expected)
         wrong = reference(width, height, tick, 'base')[0] if variant != 'base' else None
         images = []
-        for mode in ('check-texture', 'check-window'):
+        for mode in modes[2:]:
             r = reports[mode]
             a = r['artifacts'][n]
             f = a['frame']
@@ -105,15 +105,16 @@ def verify(play, variant, binary):
             observed = compare(pixels, expected, width)
             print(variant, mode, n+1, coverage, f['submit_ns'], f['gpu_ns'], a['sha256'], observed)
             assert not observed['bad_channels']
-            if wrong is not None and (tick == 0 or variant == 'short'):
+            if wrong is not None and (tick == 0 or variant in ('short', 'flat')):
                 rejected = compare(pixels, wrong, width)
                 print('base reference must reject', rejected)
                 assert rejected['bad_channels'] > 0
-        assert not compare(*images, width)['bad_channels']
+        if 'check-window' in modes:
+            assert not compare(*images, width)['bad_channels']
     return cpu['identity']
 
 
-def main(root):
+def main(root, gltf=False):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
     root.mkdir()
@@ -122,11 +123,21 @@ def main(root):
     exporter = player.with_name('ax-export' + suffix)
     binary = digest(player.read_bytes())
     print('Player', binary, 'exporter', digest(exporter.read_bytes()))
-    for variant in ('base', 'behind', 'short'):
+    modes = ('run', 'draw', 'check-texture')
+    if not gltf:
+        modes += ('check-window',)
+    for variant in (('base', 'flat') if gltf else ('base', 'behind', 'short')):
         play = root / variant
         play.mkdir()
         source = root / 'source'
         shutil.copytree('examples/pickup', source)
+        if gltf:
+            (source / 'mesh.json').unlink()
+            path = source / 'ax.toml'
+            path.write_bytes(b'mesh_source="mesh.gltf"\n' + path.read_bytes())
+            if variant == 'flat':
+                path = source / 'mesh.gltf'
+                path.write_bytes(path.read_bytes().replace(b'0.75', b'0.375'))
         if variant == 'behind':
             path = source / 'main.luau'
             path.write_bytes(path.read_bytes().replace(b'-0.25, 0, 1, tint', b'-0.25, 0, -1, tint'))
@@ -139,19 +150,27 @@ def main(root):
         (play / 'session.json').write_text(json.dumps(SESSION))
         (play / 'move.json').write_text('{"version":1,"actions":[{"name":"move","kind":"button"}]}')
         (play / 'both.bin').write_bytes(b''.join(struct.pack('<QQQ20x', 1, p == 'P', 0) for p in 'PPHH'))
-        for mode in ('run', 'draw', 'check-texture', 'check-window'):
+        for mode in modes:
             subprocess.run([player, mode, 'game.axrom', '--session', 'session.json', '--ticks', '2',
                             '--input-schema', 'move.json', '--inputs', 'both.bin', '--out', mode],
                            cwd=play, timeout=45, check=True)
-        identity = verify(play, variant, binary)
+        identity = verify(play, variant, binary, modes)
+        if gltf:
+            y = .375 if variant == 'flat' else .75
+            expected = struct.pack('<15f12I', 0,y,0, -.5,0,0, 0,-y,0, .5,0,0, 0,0,.25,
+                                   0,1,4, 1,2,4, 2,3,4, 3,0,4)
+            assert identity['mesh'] == dict(id='pickup', vertices=5, indices=12,
+                                            bounds=[[-.5,-y,0],[.5,y,.25]], geometry_sha256=digest(expected))
         print(variant, identity['rom_sha256'])
         if variant == 'base':
             original = identity
         else:
-            assert (identity['mesh'] != original['mesh']) == (variant == 'short')
+            assert (identity['mesh'] != original['mesh']) == (variant in ('short', 'flat'))
             assert (identity['rules_sha256'] != original['rules_sha256']) == (variant == 'behind')
-    print('pickup-unlit-v1 PASS')
+    print('pickup-gltf-texture PASS' if gltf else 'pickup-unlit-v1 PASS')
 
 
 if __name__ == '__main__':
-    main(Path(sys.argv[1]).resolve())
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--gltf-texture']):
+        sys.exit('usage: mesh_check.py NEW_DIRECTORY [--gltf-texture]')
+    main(Path(sys.argv[1]).resolve(), bool(sys.argv[2:]))

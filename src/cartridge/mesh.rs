@@ -15,7 +15,7 @@ pub struct StaticMesh<'a> {
     vertex_bytes: usize,
 }
 
-fn point(bytes: &[u8]) -> [f32; 3] {
+pub(super) fn point(bytes: &[u8]) -> [f32; 3] {
     std::array::from_fn(|i| f32::from_le_bytes(bytes[i * 4..][..4].try_into().unwrap()))
 }
 
@@ -70,7 +70,9 @@ impl<'a> StaticMesh<'a> {
     }
 }
 
-fn bounds(points: impl Iterator<Item = [f32; 3]>) -> Result<[[f32; 3]; 2], &'static str> {
+pub(super) fn bounds(
+    points: impl Iterator<Item = [f32; 3]>,
+) -> Result<[[f32; 3]; 2], &'static str> {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     for p in points {
@@ -125,44 +127,47 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Source {
-    positions: Vec<[f32; 3]>,
-    triangles: Vec<[u32; 3]>,
+pub(super) struct Source {
+    pub positions: Vec<[f32; 3]>,
+    pub triangles: Vec<[u32; 3]>,
 }
 
-pub(super) fn encode(id: &str, source: &str) -> Result<(Vec<u8>, usize), String> {
+pub(super) fn json(source: &str) -> Result<Source, String> {
     // Serde also accepts a positional array for a struct. Require named fields.
     if !source.trim_start().starts_with('{') {
         return Err("mesh.json: expected an object".into());
     }
-    let Source {
-        positions,
-        triangles,
-    } = serde_json::from_str(source).map_err(|e| {
+    serde_json::from_str(source).map_err(|e| {
         format!(
             "mesh.json:{}: expected XYZ positions and indexed triangles",
             e.line()
         )
-    })?;
+    })
+}
+
+pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'static str> {
+    let Source {
+        positions,
+        triangles,
+    } = source;
     let mut bytes = Vec::new();
     bytes.extend(1u16.to_le_bytes());
     bytes.extend((STRIDE as u16).to_le_bytes());
     for count in [positions.len(), triangles.as_flattened().len()] {
         bytes.extend(
             u32::try_from(count)
-                .map_err(|_| "mesh.json: count exceeds u32")?
+                .map_err(|_| "count exceeds u32")?
                 .to_le_bytes(),
         );
     }
-    let error = |reason| format!("mesh.json: {reason}");
-    for p in bounds(positions.iter().copied()).map_err(error)? {
+    for p in bounds(positions.iter().copied())? {
         bytes.extend(p.into_iter().flat_map(f32::to_le_bytes));
     }
     bytes.push(id.len() as u8);
     bytes.extend_from_slice(id.as_bytes());
     bytes.extend(positions.into_iter().flatten().flat_map(f32::to_le_bytes));
     bytes.extend(triangles.into_iter().flatten().flat_map(u32::to_le_bytes));
-    let upload = validate(&bytes).map_err(error)?;
+    let upload = validate(&bytes)?;
     bytes.extend(Sha256::digest(&bytes));
     Ok((bytes, upload))
 }
