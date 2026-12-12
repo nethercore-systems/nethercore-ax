@@ -339,7 +339,7 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    ax_bench::game::compiler_worker(|_, _| {});
+    ax_bench::game::init_compiler();
     match command(env::args_os().skip(1)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -357,11 +357,12 @@ fn main() -> ExitCode {
 
 #[test]
 fn ax_compile_worker() {
-    ax_bench::game::compiler_worker(compile_tests::probe);
+    ax_bench::game::init_test_compiler(compile_tests::probe);
 }
 
 #[test]
 fn unsynchronized_session_stops_without_advancing() {
+    ax_compile_worker();
     use ax_bench::{
         cartridge::{Layout, Manifest, Mode},
         game::Context,

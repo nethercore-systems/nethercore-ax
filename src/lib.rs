@@ -149,5 +149,5 @@ impl<S: 'static> InputSession<S> {
 
 #[test]
 fn ax_compile_worker() {
-    game::compiler_worker(|_, _| {});
+    game::init_test_compiler(|_, _| {});
 }

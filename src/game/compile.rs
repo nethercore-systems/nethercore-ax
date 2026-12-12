@@ -6,12 +6,13 @@ use std::{
     env,
     io::{self, Read, Write},
     process::{self, Command, Stdio},
-    sync::mpsc,
+    sync::{OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
-const CHILD: &str = "ax_compile_worker";
+// Only the executable's bootstrap can opt this process into self-launch.
+static WORKER_ARGS: OnceLock<&[&str]> = OnceLock::new();
 const MARKER: &str = "AX_COMPILER_CHILD";
 const SYNTAX: i32 = 73;
 const STOPPED: i32 = 5;
@@ -95,11 +96,24 @@ fn within_cpu_limit(child: &process::Child) -> bool {
     ok != 0 && ticks(kernel).saturating_add(ticks(user)) < Game::COMPILER_SECONDS * 10_000_000
 }
 
-/// Host entry point. Also called by an identically named test in each host
-/// harness so Game tests re-exec their own image, not a sibling executable.
+/// Call first in the executable's `main`, before argument parsing or application
+/// setup. Opts this process into bounded compilation for [`Game::start`] and
+/// [`Game::from_rom`]. In a compiler child this handles the request and exits
+/// without returning to the application. Keep the executable trusted and stable.
+pub fn init_compiler() {
+    bootstrap(&["--ax-compile-worker"], |_, _| {});
+}
+
+// Libtest owns main. Each Game test opts in explicitly; the child runs only
+// the matching root test, with any quota probe inside the same OS limits.
 #[doc(hidden)]
-pub fn compiler_worker(probe: fn(&str, &mlua::chunk::Compiler)) {
-    if env::var_os(MARKER).is_none() || !env::args_os().skip(1).eq(["--exact", CHILD]) {
+pub fn init_test_compiler(probe: fn(&str, &mlua::chunk::Compiler)) {
+    bootstrap(&["--exact", "ax_compile_worker"], probe);
+}
+
+fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compiler)) {
+    if env::var_os(MARKER).is_none() || !env::args_os().skip(1).eq(args.iter().copied()) {
+        WORKER_ARGS.get_or_init(|| args);
         return;
     }
     let Some(_limits) = install() else {
@@ -135,7 +149,9 @@ pub fn compiler_worker(probe: fn(&str, &mlua::chunk::Compiler)) {
 }
 
 pub(super) fn compile(source: &str) -> Result<(Vec<u8>, Vec<u8>), Fault> {
-    // A host missing the worker entry point must never recursively launch itself.
+    let args = WORKER_ARGS
+        .get()
+        .ok_or("call game::init_compiler first in main")?;
     if env::var_os(MARKER).is_some() {
         return Err(Fault::Compiler);
     }
@@ -147,7 +163,7 @@ pub(super) fn compile(source: &str) -> Result<(Vec<u8>, Vec<u8>), Fault> {
     #[cfg(not(target_os = "linux"))]
     let image = env::current_exe().map_err(|_| Fault::Compiler)?;
     let mut child = Command::new(image)
-        .args(["--exact", CHILD])
+        .args(*args)
         .env(MARKER, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

@@ -331,6 +331,7 @@ mod tests {
 
     #[test]
     fn native_reservation_can_stop_before_guest_work() -> Result<(), String> {
+        crate::ax_compile_worker();
         let context = Context {
             version: 1,
             mode: "test".into(),

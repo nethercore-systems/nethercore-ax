@@ -32,6 +32,7 @@ pub fn probe(entry: &str, compiler: &mlua::chunk::Compiler) {
 #[test]
 fn compiler_quota_refusal_and_retry() {
     if env::var_os("AX_TEST_COMPILE").is_some() {
+        ax_compile_worker();
         let args = "run pickup.axrom --session session.json --ticks 4 --neutral --out receipt";
         let result = command(args.split_whitespace().map(Into::into));
         std::process::exit(result.err().map_or(0, |e| e.exit.into()));

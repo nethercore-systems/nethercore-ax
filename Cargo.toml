@@ -29,6 +29,10 @@ path = "tools/player/main.rs"
 name = "rollback"
 test = true
 
+[[test]]
+name = "game_embedding"
+harness = false
+
 [dependencies]
 ggrs = "=0.13.0"
 serde = { version = "1", features = ["derive"] }

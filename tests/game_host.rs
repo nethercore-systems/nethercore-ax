@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 #[test]
 fn ax_compile_worker() {
-    ax_bench::game::compiler_worker(|_, _| {});
+    ax_bench::game::init_test_compiler(|_, _| {});
 }
 
 const MANIFEST: Manifest = Manifest {
@@ -26,6 +26,7 @@ const MANIFEST: Manifest = Manifest {
     expected_match_duration: None,
 };
 fn context(seed: u16) -> Context {
+    ax_compile_worker();
     Context {
         version: 1,
         mode: "race".into(),

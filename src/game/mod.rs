@@ -4,7 +4,7 @@ mod compile;
 mod contract;
 pub(crate) mod source;
 mod vm;
-pub use compile::compiler_worker;
+pub use compile::{init_compiler, init_test_compiler};
 pub use source::check_source;
 
 use crate::{Step, cartridge::Manifest, host::Stop, scheduler::FixedClock};
@@ -101,6 +101,7 @@ impl Game {
     pub const WATCHDOG: Duration = crate::host::FIXTURE_WATCHDOG;
 
     /// `entry` is admitted compiler input, not untrusted bytecode or a packaged ROM.
+    /// Requires the executable to call [`init_compiler`] first in `main`.
     pub fn start(
         manifest: &Manifest<'_>,
         context: Context,
@@ -113,6 +114,7 @@ impl Game {
     }
 
     /// Borrow the reader's validated mode views without rebuilding an owned manifest.
+    /// Requires the executable to call [`init_compiler`] first in `main`.
     pub fn from_rom(
         rom: &crate::cartridge::Rom<'_>,
         context: &Context,

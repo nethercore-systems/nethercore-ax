@@ -50,6 +50,12 @@ Expect **2–0 on tick 1**. Compare `identity.player_sha256`, `context_sha256` a
 
 From the checkout, `cargo test --locked --release -p ax-bench --bin ax-player --test cpu_player -- --nocapture --test-threads=1` runs the [binary regression](../tests/cpu_player.rs) and [compiler limit checks](../tools/player/compile_tests.rs). The former removes the project before launch and checks all three scripts with and without pacing. The latter uses the exported pickup ROM and a test-only host to request one over-budget reservation and, separately, repeat compilation under the CPU limit. Neither refusal may reach Game load. The same ROM must then run normally.
 
+## Embedding Game in a Rust executable
+
+Call `ax_bench::game::init_compiler();` as the first statement of `main`, before parsing arguments, opening files or starting application services. The [Player](../tools/player/main.rs) already does this. It opts the executable into running its own bounded compiler children. In a child the call handles compilation and exits; only the parent continues into application startup. Keep the executable and its directory trusted and stable.
+
+Use `Game::start` for admitted source or `Game::from_rom` for a validated ROM. Without the bootstrap, both refuse compilation before spawning a process or starting a VM. A library that doesn't control `main` must leave setup to the executable, not register during a Game launch. Run `cargo test --locked -p ax-bench --test game_embedding` for the [standalone host and unconfigured control](../tests/game_embedding.rs).
+
 ## Inputs and receipt v1
 
 Use the argument order above, choosing either `--neutral` or both script options. Use regular files in the working directory and a new output directory name. Names start with an ASCII letter or digit, then ASCII letters, digits, dots, underscores or hyphens (128 bytes total; no final dot or device names). No symlinks, reparse points, path components or concurrent changes to the directory. Windows inherits its permissions. Linux needs `/proc/self/exe` to identify the running binary.
