@@ -2,7 +2,7 @@
 use super::{
     MATCH_CONTRACT_VERSION, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES,
     budget::{Budgets, Pool},
-    check_packaged_size,
+    check_packaged_size, mesh,
     reader::check_text,
     valid_counts, valid_id, valid_sizes,
 };
@@ -25,12 +25,27 @@ pub struct Report {
     pub source_bytes: usize,
     pub compiled_bytes: usize,
     pub compressed_bytes: usize,
+    pub mesh: Option<MeshReport>,
     pub final_bytes: usize,
+}
+
+#[derive(Debug)]
+pub struct MeshReport {
+    pub id: String,
+    pub original: usize,
+    pub stored: usize,
+    pub planned_graphics: usize,
 }
 
 impl Report {
     pub fn resident_bytes(&self) -> usize {
-        self.source_bytes + self.manifest_bytes
+        self.source_bytes
+            + self.manifest_bytes
+            + self.mesh.as_ref().map_or(0, |m| m.stored - mesh::CHECKSUM)
+    }
+
+    pub fn planned_graphics(&self) -> usize {
+        self.mesh.as_ref().map_or(0, |m| m.planned_graphics)
     }
 }
 
@@ -46,11 +61,23 @@ impl fmt::Display for Report {
             "metadata ax.toml original={} compiled={} stored={}",
             self.project_bytes, self.manifest_bytes, self.manifest_bytes
         )?;
+        if let Some(m) = &self.mesh {
+            let payload = m.stored - mesh::CHECKSUM;
+            writeln!(
+                f,
+                "mesh mesh.json id={} encoding=static-v1 original={} compiled={payload} stored={} resident={payload} planned_gpu={}",
+                m.id, m.original, m.stored, m.planned_graphics
+            )?;
+        }
         writeln!(
             f,
-            "container={} resident={} upload=0",
-            self.final_bytes - self.manifest_bytes - self.compressed_bytes,
-            self.resident_bytes()
+            "container={} resident={} upload={}",
+            self.final_bytes
+                - self.manifest_bytes
+                - self.compressed_bytes
+                - self.mesh.as_ref().map_or(0, |m| m.stored),
+            self.resident_bytes(),
+            self.planned_graphics()
         )?;
         let size = self.final_bytes;
         if size <= MAX_PACKAGED_BYTES {
@@ -58,7 +85,17 @@ impl fmt::Display for Report {
         } else {
             write!(f, "final={size} over={}", size - MAX_PACKAGED_BYTES)?;
         }
-        if size > MAX_PACKAGED_BYTES || self.compressed_bytes >= self.source_bytes {
+        if size > MAX_PACKAGED_BYTES
+            && self
+                .mesh
+                .as_ref()
+                .is_some_and(|m| m.stored > self.compressed_bytes)
+        {
+            write!(
+                f,
+                "\nmesh.json: remove unused vertices or simplify the mesh"
+            )?;
+        } else if size > MAX_PACKAGED_BYTES || self.compressed_bytes >= self.source_bytes {
             write!(
                 f,
                 "\nmain.luau: remove unused text or generate large tables procedurally"
@@ -87,11 +124,14 @@ impl Build {
     /// a single rename commits the result; never delete the previous ROM first.
     pub fn publish(&self, output: &Path) -> Result<(), String> {
         check_packaged_size(&self.bytes).map_err(|e| e.to_string())?;
-        // A fresh installation needs the compact manifest and the exact entry.
+        // Check a fresh installation before opening the output.
         let budgets = Budgets::new(0);
         let _resident = budgets
             .reserve(Pool::Resident, self.report.resident_bytes())
-            .map_err(|_| "resident budget exceeded; reduce decoded main.luau")?;
+            .map_err(|_| "resident budget exceeded; reduce decoded assets")?;
+        let _graphics = budgets
+            .reserve(Pool::PlannedGraphics, self.report.planned_graphics())
+            .map_err(|_| "planned graphics budget exceeded; simplify the mesh")?;
         if output.extension().is_none_or(|s| s != "axrom")
             || output
                 .file_name()
@@ -132,7 +172,7 @@ fn input(project: &Path, name: &str) -> Result<String, String> {
 
 pub fn build(project: &Path) -> Result<Build, String> {
     let config = input(project, "ax.toml")?;
-    let (schema, manifest) = encode_manifest(&config)?;
+    let (schema, manifest, mesh_id) = encode_manifest(&config)?;
     let source = input(project, "main.luau")?;
     check_text(source.as_bytes(), 0)
         .map_err(|_| "main.luau:1: expected nonempty text, not bytecode")?;
@@ -161,29 +201,45 @@ pub fn build(project: &Path) -> Result<Build, String> {
     let word = |n| {
         u32::try_from(n)
             .map(u32::to_le_bytes)
-            .map_err(|_| "section not representable in envelope 2")
+            .map_err(|_| "section not representable in development envelope")
     };
     let expanded = word(source.len())?;
     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(source.as_bytes(), 1);
-    let mut bytes = b"AXCR\x02\0".to_vec();
+    let mut bytes = b"AXCR".to_vec();
+    bytes.extend(if mesh_id.is_some() { 3u16 } else { 2u16 }.to_le_bytes());
     bytes.extend(schema.to_le_bytes());
     bytes.extend(word(manifest.len())?);
     bytes.extend(word(compressed.len())?);
     bytes.extend_from_slice(&manifest);
     bytes.extend(expanded);
     bytes.extend_from_slice(&compressed);
+    let mesh = if let Some(id) = mesh_id {
+        let text = input(project, "mesh.json")?;
+        let (section, planned_graphics) = mesh::encode(&id, &text)?;
+        let stored = section.len();
+        bytes.extend(section);
+        Some(MeshReport {
+            id,
+            original: text.len(),
+            stored,
+            planned_graphics,
+        })
+    } else {
+        None
+    };
     let report = Report {
         project_bytes: config.len(),
         manifest_bytes: manifest.len(),
         source_bytes: source.len(),
         compiled_bytes,
         compressed_bytes: compressed.len(),
+        mesh,
         final_bytes: bytes.len(),
     };
     Ok(Build { bytes, report })
 }
 
-fn encode_manifest(text: &str) -> Result<(u16, Vec<u8>), String> {
+fn encode_manifest(text: &str) -> Result<(u16, Vec<u8>, Option<String>), String> {
     let error = |span: Option<Range<usize>>, reason: &str| {
         let at = span.map_or(0, |range| range.start);
         let line = 1 + text.as_bytes()[..at]
@@ -198,7 +254,7 @@ fn encode_manifest(text: &str) -> Result<(u16, Vec<u8>), String> {
     for (name, item) in root {
         if !matches!(
             name,
-            "contract" | "entry" | "duration_seconds" | "modes" | "actions"
+            "contract" | "entry" | "duration_seconds" | "modes" | "actions" | "mesh"
         ) {
             return Err(error(
                 item.span(),
@@ -217,6 +273,15 @@ fn encode_manifest(text: &str) -> Result<(u16, Vec<u8>), String> {
             "expected entry main.luau in the project root",
         ));
     }
+    let mesh_id = root
+        .get("mesh")
+        .map(|item| {
+            item.as_str()
+                .filter(|id| valid_id(id))
+                .map(str::to_owned)
+                .ok_or_else(|| error(item.span(), "expected a 1-32 byte mesh ID, not a path"))
+        })
+        .transpose()?;
     let duration = root
         .get("duration_seconds")
         .map(|item| {
@@ -289,7 +354,7 @@ fn encode_manifest(text: &str) -> Result<(u16, Vec<u8>), String> {
     // Keep schema 1 byte-identical for projects without a declaration. An
     // explicitly empty schema 2 declaration is distinct from an absent one.
     let Some(item) = root.get("actions") else {
-        return Ok((1, bytes));
+        return Ok((1, bytes, mesh_id));
     };
     let rows = item
         .as_array()
@@ -320,5 +385,5 @@ fn encode_manifest(text: &str) -> Result<(u16, Vec<u8>), String> {
     for Action { name, kind } in actions {
         bytes.extend(bitcode::encode(&(name, kind as u8)));
     }
-    Ok((2, bytes))
+    Ok((2, bytes, mesh_id))
 }

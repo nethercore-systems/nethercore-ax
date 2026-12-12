@@ -2,7 +2,9 @@
 
 pub mod budget;
 pub mod export;
+mod mesh;
 mod reader;
+pub use mesh::StaticMesh;
 pub use reader::{Rom, RomError};
 #[cfg(test)]
 mod reader_tests;
