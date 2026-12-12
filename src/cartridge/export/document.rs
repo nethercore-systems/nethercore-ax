@@ -8,7 +8,6 @@ use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
 };
 use toml_edit::{Document, Item};
 
@@ -47,12 +46,13 @@ struct Buffer {
     revision: String,
 }
 
-// Opaque even across close/reopen. No lossy Luau number conversion.
+// Authoring only. Neither a process counter nor a content hash distinguishes
+// a reopened document from an earlier lifetime with the same saved bytes.
 fn revision() -> Result<String, Diagnostic> {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .map(|n| n.to_string())
-        .map_err(|_| Diagnostic::new("limit", "revision exhausted"))
+    let mut bytes = [0; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|_| Diagnostic::new("io", "cannot issue document revision"))?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
 impl Buffer {

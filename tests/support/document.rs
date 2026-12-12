@@ -5,7 +5,7 @@ use ax_bench::{
     host::{HostVm, Profile},
 };
 use serde_json::json;
-use std::{fs, process::Command, time::Instant};
+use std::{env, fs, process::Command, time::Instant};
 
 const EDIT: &str = include_str!("../../examples/pickup/edit.luau");
 const RECORDS: &str = include_str!("../../examples/pickup/records.toml");
@@ -275,6 +275,94 @@ fn records_document_round_trip() {
     for key in ["player_sha256", "rules_sha256", "inputs_sha256", "mesh"] {
         assert_eq!(first["identity"][key], moved["identity"][key]);
     }
+}
+
+#[test]
+fn records_document_restart() {
+    // Use two fresh hosts: another test in this process could already have
+    // advanced a process-local counter, masking a collision on first open.
+    const PHASE: &str = "AX_TEST_DOCUMENT_RESTART";
+    let newer = RECORDS.replace("amount = 10", "amount = 18");
+    let Ok(phase) = env::var(PHASE) else {
+        let c = Case::new("restart");
+        let path = c.root.join("ax.toml");
+        let host = |phase: &str| {
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", "document::records_document_restart"])
+                .env(PHASE, phase)
+                .current_dir(&c.root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{phase}: {output:?}");
+        };
+        fs::write(&path, RECORDS).unwrap();
+        fs::write(c.root.join("mesh.json"), MESH).unwrap();
+        host("read");
+        fs::write(&path, &newer).unwrap();
+        c.export(&newer, RULES);
+        let rom = c.cwd.join("game.axrom");
+        let good = hash(&rom);
+        host("retry");
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            newer.replace("amount = 25", "amount = 32")
+        );
+        assert_eq!(hash(rom), good);
+        return;
+    };
+
+    let dir = env::current_dir().unwrap();
+    assert!(
+        dir.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("ax-player-restart-")
+    );
+    let project = Project::open(&dir, LIMITS).unwrap();
+    let (vm, _lease) = project.grant(Access::EditAndSave).unwrap();
+    run(&vm, READ);
+    if phase == "read" {
+        let (revision, source) = vm
+            .run(|lua| {
+                lua.load("local d = read(); return d.revision, d.source")
+                    .eval::<(String, String)>()
+            })
+            .unwrap();
+        assert_eq!(source, RECORDS);
+        fs::write("prior", revision).unwrap();
+        fs::write("pending", source.replace("amount = 25", "amount = 32")).unwrap();
+        return;
+    }
+    assert_eq!(phase, "retry");
+    for key in ["prior", "pending"] {
+        vm.run(|lua| lua.globals().set(key, fs::read_to_string(key).unwrap()))
+            .unwrap();
+    }
+    run(
+        &vm,
+        r#"
+        local before = read()
+        reject('stale', project.edit(name, prior, pending))
+        reject('stale', project.save(name, prior))
+        local d = read()
+        assert(not d.dirty and d.source == before.source and d.revision == before.revision)
+        assert(d.scene.records.east.properties.amount == 18 and d.revision ~= prior)
+        reject('history_empty', project.undo(name, d.revision))
+        reject('history_empty', project.redo(name, d.revision))
+    "#,
+    );
+    assert_eq!(fs::read_to_string("ax.toml").unwrap(), newer);
+    run(
+        &vm,
+        r#"
+        local fresh = read()
+        assert(project.edit(name, fresh.revision, fresh.source:gsub('amount = 25', 'amount = 32', 1)))
+        local edited = read()
+        assert(edited.dirty and edited.revision ~= fresh.revision)
+        assert(project.save(name, edited.revision))
+        assert(not read().dirty)
+    "#,
+    );
 }
 
 #[test]
