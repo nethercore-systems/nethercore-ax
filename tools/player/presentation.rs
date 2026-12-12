@@ -1,5 +1,6 @@
 //! The Player's mesh sink. The VM has already returned value-only recordings;
 //! neither the window nor a readback owns a tick, a callback or a guest handle.
+use super::surface::{self, Native};
 use super::{Budgets, Failure, Result, Value, View, files, json};
 use ax_bench::cartridge::{
     StaticMesh,
@@ -29,7 +30,6 @@ use winit::{
 
 pub type Recording = (i32, Vec<View>);
 const SIZES: [[u32; 2]; 2] = [[640, 256], [768, 320]];
-const WAIT: Duration = Duration::from_secs(5);
 
 fn unsupported(reason: &'static str) -> Failure {
     Failure::new(6, "unsupported", reason, "graphics").phase("presentation")
@@ -63,58 +63,6 @@ fn formats(output: w::TextureFormat, uses: impl Fn(w::TextureFormat) -> U) -> Re
     Ok(())
 }
 
-// A configured surface outlives a redraw. Drop the display before its charge.
-struct Native<'a> {
-    display: Display,
-    output: Option<([u32; 2], Reservation<'a>)>,
-    reconfigure: bool,
-    #[cfg(all(test, windows))]
-    acquisitions: usize,
-}
-
-impl<'a> Native<'a> {
-    fn acquire(
-        &mut self,
-        window: &Window,
-        size: [u32; 2],
-        replacement: Option<Reservation<'a>>,
-    ) -> Result<Option<w::SurfaceTexture>> {
-        use w::CurrentSurfaceTexture as S;
-        if replacement.is_some() || self.reconfigure {
-            self.display.resize(size[0], size[1]);
-            if let Some(charge) = replacement {
-                self.output = Some((size, charge));
-            }
-            self.reconfigure = false;
-        }
-        #[cfg(all(test, windows))]
-        {
-            self.acquisitions += 1;
-        }
-        let frame = match self.display.surface.get_current_texture() {
-            S::Success(t) => t,
-            S::Suboptimal(t) => {
-                self.reconfigure = true;
-                t
-            }
-            status @ (S::Timeout | S::Outdated) => {
-                self.reconfigure = matches!(status, S::Outdated);
-                window.request_redraw();
-                return Ok(None);
-            }
-            S::Occluded => return Ok(None),
-            S::Lost => return Err(fault("surface_lost")),
-            S::Validation => return Err(fault("surface_validation")),
-        };
-        if [frame.texture.width(), frame.texture.height()] != size {
-            self.reconfigure = true;
-            window.request_redraw();
-            return Ok(None);
-        }
-        Ok(Some(frame))
-    }
-}
-
 // The borrow keeps the ROM's existing planned graphics and resident guards live.
 struct Scene<'a> {
     asset: StaticMesh<'a>,
@@ -139,25 +87,14 @@ impl<'a> Scene<'a> {
         budgets: &'a Budgets,
         check: bool,
     ) -> Result<(Self, Option<Display>)> {
-        let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
-            compatible_surface: surface.as_ref(),
-            ..Default::default()
-        }))
-        .map_err(|_| unsupported("adapter"))?;
-        let info = adapter.get_info();
-        let timestamps =
-            w::Features::TIMESTAMP_QUERY | w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-        let mut request = w::DeviceDescriptor::default();
-        if check && adapter.features().contains(timestamps) {
-            request.required_features = timestamps;
-        }
-        let (device, queue) = pollster::block_on(adapter.request_device(&request))
-            .map_err(|_| unsupported("device"))?;
         let failed = Arc::new(AtomicBool::new(false));
         let flag = failed.clone();
-        device.on_uncaptured_error(Arc::new(move |_| flag.store(true, Ordering::Release)));
-        let flag = failed.clone();
-        device.set_device_lost_callback(move |_, _| flag.store(true, Ordering::Release));
+        let (adapter, device, queue) =
+            surface::device(instance, surface.as_ref(), check, move || {
+                flag.store(true, Ordering::Release)
+            })
+            .map_err(unsupported)?;
+        let info = adapter.get_info();
         let display = surface
             .map(|s| {
                 Display::unconfigured(&adapter, device.clone(), queue.clone(), s, SIZES[0], check)
@@ -204,12 +141,7 @@ impl<'a> Scene<'a> {
     }
 
     fn drain(&self) -> Result<()> {
-        self.device
-            .poll(w::PollType::Wait {
-                submission_index: None,
-                timeout: Some(WAIT),
-            })
-            .map_err(|_| fault("gpu_wait"))?;
+        surface::drain(&self.device).map_err(fault)?;
         if self.failed.load(Ordering::Acquire) {
             return Err(fault("device_error"));
         }
@@ -324,7 +256,7 @@ impl<'a> Scene<'a> {
             .reserve(Pool::Temporary, staging + 2 * dynamic)
             .map_err(|_| unsupported("frame_staging"))?;
         let surface = if let Some((window, native)) = native {
-            let Some(frame) = native.acquire(window, size, replacement)? else {
+            let Some(frame) = native.acquire(window, size, replacement).map_err(fault)? else {
                 return Ok(());
             };
             Some((window, frame))
@@ -513,17 +445,7 @@ impl Host<'_> {
         let attrs = Window::default_attributes()
             .with_title("AX Player")
             .with_inner_size(PhysicalSize::<u32>::from(SIZES[0]));
-        let window = Arc::new(
-            events
-                .create_window(attrs)
-                .map_err(|_| unsupported("window"))?,
-        );
-        let instance = w::Instance::new(w::InstanceDescriptor::new_with_display_handle(Box::new(
-            events.owned_display_handle(),
-        )));
-        let surface = instance
-            .create_surface(window.clone())
-            .map_err(|_| unsupported("surface"))?;
+        let (window, instance, surface) = surface::window(events, attrs).map_err(unsupported)?;
         let (scene, display) = Scene::open(
             &instance,
             Some(surface),
@@ -532,13 +454,7 @@ impl Host<'_> {
             self.proof.check,
         )?;
         window.request_redraw();
-        let native = Native {
-            display: display.ok_or_else(|| fault("surface"))?,
-            output: None,
-            reconfigure: false,
-            #[cfg(all(test, windows))]
-            acquisitions: 0,
-        };
+        let native = Native::new(display.ok_or_else(|| fault("surface"))?);
         self.active = Some((window, native, scene));
         Ok(())
     }
@@ -761,7 +677,7 @@ fn surface_admission() {
             active: None,
             failure: None,
             resized: false,
-            deadline: Instant::now() + WAIT,
+            deadline: Instant::now() + Duration::from_secs(5),
         },
         false,
     );

@@ -17,6 +17,22 @@ The [planned editor](docs/adr/0008-luau-first-applications.md) is itself a Luau 
 
 To run an exported cartridge instead of the fixture, [use the CPU-only Player](docs/cpu-player.md). For contributors: [run one trusted Luau tick](CONTRIBUTING.md#run-one-trusted-luau-tick).
 
+## Open AX Player on Windows
+
+1. In File Explorer, copy just `ax-player-desktop.exe` to an ordinary folder outside the checkout. Double-click it without a cartridge. Expect one **AX Player** window showing **No cartridge loaded**, with no console, setup or sign-in.
+2. Drag a window edge, minimize and restore from the taskbar, then switch to another app and back. The message should stay centered. Close with **×**, then double-click the executable again for a fresh window.
+
+This is the no-cartridge entry point only. It uses the [Player surface](docs/render-measurements.md#pickup-unlit-v1-ordinary-player-215) and a grant-free [System](docs/adr/0010-application-lifecycle.md) startup. Cartridge selection and switching aren't available yet. The separate `ax-player` console command still requires arguments; running it without any returned `invalid_input: usage (arguments)` (exit 2) before this work and still does.
+
+For a single-file build with the MSVC runtime linked statically, run from the repository root in Git Bash on Windows:
+
+```sh
+CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-Ctarget-feature=+crt-static' cargo build --locked --release --bin ax-player-desktop --target x86_64-pc-windows-msvc
+cargo test --locked --release --bin ax-player-desktop -- --include-ignored --nocapture --test-threads=1
+```
+
+Copy `target/x86_64-pc-windows-msvc/release/ax-player-desktop.exe`. The opt-in surface test requires a desktop and GPU. On Windows 11 x64 (build 26200) it refused a frame before acquisition under memory pressure, then presented at 800×450 and released the window and all 1,444,864 charged graphics bytes on close. Isolated process launches from an empty working directory showed the message before and after resize/minimize/restore, exited 0 on close and reopened. An oversized window request produced a readable Windows error, then exit 1 on dismissal. These checks didn't exercise File Explorer, real focus switching or a disconnected machine; repeat the steps above offline for interactive acceptance.
+
 ## Run the material inspector
 
 From this checkout on Windows, run `cargo run --locked -p material-inspector`. No texture or shader source is needed. The two spheres start with the same material: **A** (left) is the reference; **B** (right) is yours to edit.
