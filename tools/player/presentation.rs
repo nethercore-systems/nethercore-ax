@@ -17,7 +17,7 @@ use glam::{Mat4, Vec3, camera::rh::proj::directx::orthographic};
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -31,7 +31,37 @@ use winit::{
     window::{Window, WindowId},
 };
 
-pub type Recording = (i32, Vec<View>);
+// One owner per installation. Neither a pending recording nor a device
+// callback can keep it alive or address the next device in the same slot.
+#[derive(Default)]
+pub struct Generation(Arc<AtomicBool>);
+
+pub struct Recording {
+    tick: i32,
+    predicted: bool,
+    views: Vec<View>,
+    owner: Weak<AtomicBool>,
+}
+
+impl Generation {
+    pub fn record(&self, tick: i32, views: Vec<View>) -> Recording {
+        Recording {
+            tick,
+            predicted: false,
+            views,
+            owner: Arc::downgrade(&self.0),
+        }
+    }
+
+    fn failure_callback(&self) -> impl Fn() + Send + Sync + 'static {
+        let owner = Arc::downgrade(&self.0);
+        move || {
+            if let Some(flag) = owner.upgrade() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    }
+}
 const SIZES: [[u32; 2]; 2] = [[640, 256], [768, 320]];
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -120,12 +150,12 @@ impl<'a> Native<'a> {
 }
 
 // The borrow keeps the ROM's existing planned graphics and resident guards live.
-struct Scene<'a> {
+pub(super) struct Scene<'a> {
+    generation: Generation,
     asset: StaticMesh<'a>,
     budgets: &'a Budgets,
     device: w::Device,
     queue: w::Queue,
-    failed: Arc<AtomicBool>,
     renderer: MeshRenderer,
     mesh: Mesh,
     bitmap: Option<(Bitmap, Reservation<'a>, Reservation<'a>)>,
@@ -134,15 +164,55 @@ struct Scene<'a> {
     format: w::TextureFormat,
     report: Value,
     submissions: u64,
+    origin: Instant,
 }
 
 impl<'a> Scene<'a> {
+    pub(super) fn offscreen(
+        asset: StaticMesh<'a>,
+        budgets: &'a Budgets,
+        generation: Generation,
+    ) -> Result<Self> {
+        let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
+        Self::open(&instance, None, asset, budgets, true, generation).map(|(scene, _)| scene)
+    }
+
+    // Consume the sample synchronously. Only the diagnostic rectangle projection
+    // survives the drain, never a queue of replayable predicted commands.
+    pub(super) fn check_view(
+        &mut self,
+        tick: i32,
+        predicted: bool,
+        view: View,
+        dir: &Path,
+        artifacts: &mut Vec<Value>,
+    ) -> Result<Vec<[i32; 5]>> {
+        let mut frame = self.generation.record(tick, vec![view]);
+        frame.predicted = predicted;
+        self.frame(
+            &frame,
+            SIZES[0],
+            None,
+            &mut Proof {
+                check: true,
+                dir,
+                artifacts,
+            },
+        )?;
+        Ok(frame.views.remove(0).rects)
+    }
+
+    pub(super) fn finish(self) -> Value {
+        self.report
+    }
+
     fn open(
         instance: &w::Instance,
         surface: Option<w::Surface<'static>>,
         asset: StaticMesh<'a>,
         budgets: &'a Budgets,
         check: bool,
+        generation: Generation,
     ) -> Result<(Self, Option<Display>)> {
         let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
             compatible_surface: surface.as_ref(),
@@ -158,11 +228,10 @@ impl<'a> Scene<'a> {
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&request))
             .map_err(|_| unsupported("device"))?;
-        let failed = Arc::new(AtomicBool::new(false));
-        let flag = failed.clone();
-        device.on_uncaptured_error(Arc::new(move |_| flag.store(true, Ordering::Release)));
-        let flag = failed.clone();
-        device.set_device_lost_callback(move |_, _| flag.store(true, Ordering::Release));
+        let failed = generation.failure_callback();
+        device.on_uncaptured_error(Arc::new(move |_| failed()));
+        let lost = generation.failure_callback();
+        device.set_device_lost_callback(move |_, _| lost());
         let display = surface
             .map(|s| {
                 Display::unconfigured(&adapter, device.clone(), queue.clone(), s, SIZES[0], check)
@@ -195,7 +264,7 @@ impl<'a> Scene<'a> {
             budgets,
             device,
             queue,
-            failed,
+            generation,
             renderer,
             mesh,
             bitmap: None,
@@ -204,6 +273,7 @@ impl<'a> Scene<'a> {
             format,
             report,
             submissions: 0,
+            origin: Instant::now(),
         };
         scene.drain()?;
         Ok((scene, display))
@@ -216,7 +286,7 @@ impl<'a> Scene<'a> {
                 timeout: Some(WAIT),
             })
             .map_err(|_| fault("gpu_wait"))?;
-        if self.failed.load(Ordering::Acquire) {
+        if self.generation.0.load(Ordering::Acquire) {
             return Err(fault("device_error"));
         }
         Ok(())
@@ -282,11 +352,16 @@ impl<'a> Scene<'a> {
 
     fn frame(
         &mut self,
-        (tick, views): &Recording,
+        frame: &Recording,
         size: [u32; 2],
         native: Option<(&Window, &mut Native<'a>)>,
         proof: &mut Proof,
     ) -> Result<()> {
+        if !frame.owner.ptr_eq(&Arc::downgrade(&self.generation.0)) {
+            return Err(fault("stale_recording"));
+        }
+        let views = &frame.views;
+        let presentation_ns = self.origin.elapsed().as_nanos();
         let [width, height] = size;
         let count = views.len();
         if count == 0
@@ -476,7 +551,8 @@ impl<'a> Scene<'a> {
         }
         self.drain()?;
         self.upload.take();
-        let mut metrics = json!({"tick": tick, "size":size,"views":count,"instances":instances,"indexed_draws":indexed,"bind_groups":indexed+count+batches,
+        let mut metrics = json!({"tick":frame.tick, "predicted":frame.predicted, "presentation_ns":presentation_ns,
+            "size":size,"views":count,"instances":instances,"indexed_draws":indexed,"bind_groups":indexed+count+batches,
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":dynamic,"charges":usage(self.budgets)});
         if quads != 0 {
             metrics["hud"] = json!({"batches":batches,"instance_bytes":hud.bytes(),"texture_upload":install,
@@ -537,6 +613,7 @@ pub fn show(
     mode: &str,
     asset: StaticMesh,
     budgets: &Budgets,
+    generation: Generation,
     frames: &[Recording],
     dir: &Path,
     artifacts: &mut Vec<Value>,
@@ -547,8 +624,7 @@ pub fn show(
         artifacts,
     };
     if mode == "check-texture" {
-        let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
-        let (mut scene, _) = Scene::open(&instance, None, asset, budgets, true)?;
+        let mut scene = Scene::offscreen(asset, budgets, generation)?;
         for size in SIZES {
             for frame in frames {
                 scene.frame(frame, size, None, &mut proof)?;
@@ -558,7 +634,7 @@ pub fn show(
     }
     let events = EventLoop::new().map_err(|_| unsupported("event_loop"))?;
     let mut host = Host {
-        asset: Some(asset),
+        asset: Some((asset, generation)),
         budgets,
         frames,
         proof,
@@ -584,7 +660,7 @@ pub fn show(
 }
 
 struct Host<'a> {
-    asset: Option<StaticMesh<'a>>,
+    asset: Option<(StaticMesh<'a>, Generation)>,
     budgets: &'a Budgets,
     frames: &'a [Recording],
     proof: Proof<'a>,
@@ -596,7 +672,7 @@ struct Host<'a> {
 
 impl Host<'_> {
     fn start(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        let Some(asset) = self.asset.take() else {
+        let Some((asset, generation)) = self.asset.take() else {
             return Ok(());
         };
         let attrs = Window::default_attributes()
@@ -619,6 +695,7 @@ impl Host<'_> {
             asset,
             self.budgets,
             self.proof.check,
+            generation,
         )?;
         window.request_redraw();
         let native = Native {
@@ -638,7 +715,7 @@ impl Host<'_> {
         };
         let size: [u32; 2] = window.inner_size().into();
         let [width, height] = size;
-        let drawable = width >= self.frames[0].1.len() as u32 && height != 0;
+        let drawable = width >= self.frames[0].views.len() as u32 && height != 0;
         if width.max(height) > scene.device.limits().max_texture_dimension_2d {
             return Err(unsupported("surface_size"));
         }
@@ -745,7 +822,8 @@ fn surface_admission() {
     let mut game = super::pickup(&mut slot);
     let rom = slot.installed().unwrap();
     let _recording = super::reserve_views(&b, 2).unwrap();
-    let frames = [(-1, game.draw(&[Some(1), Some(2)]).unwrap())];
+    let generation = Generation::default();
+    let frames = [generation.record(-1, game.draw(&[Some(1), Some(2)]).unwrap())];
     struct Probe<'a>(Host<'a>, bool);
     impl ApplicationHandler for Probe<'_> {
         fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
@@ -839,7 +917,7 @@ fn surface_admission() {
     }
     let mut probe = Probe(
         Host {
-            asset: rom.mesh(),
+            asset: Some((rom.mesh().unwrap(), generation)),
             budgets: &b,
             frames: &frames,
             proof: Proof {
@@ -888,12 +966,15 @@ fn retained_installation() {
     let root = std::env::temp_dir().join(format!("ax-retained-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let mut hashes = vec![];
-    for pass in ["installed", "reloaded"] {
+    let mut retired: Option<(Recording, Box<dyn Fn()>)> = None;
+    for pass in ["installed", "reloaded", "again"] {
         slot.read_rom(build.bytes(), Some(&context)).unwrap();
         let rom = slot.installed().unwrap();
         let mut game = Game::from_rom(rom, &context, Delivery::OfflineReplay).unwrap();
-        let recording = (-1, game.draw(&[Some(1), Some(2)]).unwrap());
-        let (mut scene, _) = Scene::open(&instance, None, rom.mesh().unwrap(), &b, true).unwrap();
+        let generation = Generation::default();
+        let recording = generation.record(-1, game.draw(&[Some(1), Some(2)]).unwrap());
+        let (mut scene, _) =
+            Scene::open(&instance, None, rom.mesh().unwrap(), &b, true, generation).unwrap();
         let dir = root.join(pass);
         std::fs::create_dir(&dir).unwrap();
         let mut artifacts = vec![];
@@ -902,6 +983,16 @@ fn retained_installation() {
             dir: &dir,
             artifacts: &mut artifacts,
         };
+        if let Some((stale, complete)) = retired.take() {
+            // A queued draw and a delayed device error both target the old
+            // generation, even on a byte-identical reload into the same slot.
+            complete();
+            assert!(stale.owner.upgrade().is_none());
+            let err = scene.frame(&stale, SIZES[0], None, &mut proof).unwrap_err();
+            assert_eq!(err.reason, "stale_recording");
+            assert_eq!(scene.submissions, 0);
+            scene.drain().unwrap();
+        }
         scene.frame(&recording, SIZES[0], None, &mut proof).unwrap();
         if pass == "installed" {
             // The old ROM cannot be unloaded while its GPU scene borrows it.
@@ -912,9 +1003,14 @@ fn retained_installation() {
             assert_eq!(b.usage(PlannedGraphics).live, 216);
             let pressure = b.reserve(Temporary, (32 << 20) - 107).unwrap();
             let replacement = candidate.installed().unwrap().mesh().unwrap();
+            let attempt = Generation::default();
+            let pending = Arc::downgrade(&attempt.0);
+            let complete = attempt.failure_callback();
             assert!(
-                matches!(Scene::open(&instance,None,replacement,&b,true),Err(e) if e.reason=="mesh_staging")
+                matches!(Scene::open(&instance,None,replacement,&b,true,attempt),Err(e) if e.reason=="mesh_staging")
             );
+            complete();
+            assert!(pending.upgrade().is_none());
             drop(pressure);
             candidate.unload();
             assert_eq!(b.usage(Resident).live, resident);
@@ -941,6 +1037,12 @@ fn retained_installation() {
             assert_eq!(scene.submissions, 1);
             scene.frame(&recording, SIZES[0], None, &mut proof).unwrap();
         }
+        retired = Some((recording, Box::new(scene.generation.failure_callback())));
+        if pass == "again" {
+            // Positive control: an error from the current device does trip it.
+            scene.generation.failure_callback()();
+            assert_eq!(scene.drain().unwrap_err().reason, "device_error");
+        }
         hashes.extend(artifacts.into_iter().map(|a| a["sha256"].clone()));
         drop(scene);
         drop(game);
@@ -950,11 +1052,72 @@ fn retained_installation() {
         }
         println!("{pass}: {}", usage(&b));
     }
-    assert_eq!(hashes.len(), 3);
+    assert_eq!(hashes.len(), 4);
     assert!(hashes.iter().all(|hash| hash == &hashes[0]));
     println!(
         "before rejection / after rejection / fresh load: {}",
         hashes[0]
     );
-    std::fs::remove_dir_all(root).unwrap();
+    println!("retained frames: {}", root.display());
+}
+
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn visual_deformation() {
+    use ax_bench::collision::ray_box_distance;
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("ax-deform-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let b = Budgets::new(32 << 20);
+    let mut slot = super::CartridgeSlot::new(&b);
+    let mut game = super::pickup(&mut slot);
+    let asset = slot.installed().unwrap().mesh().unwrap();
+    let mut scene = Scene::offscreen(asset, &b, Generation::default()).unwrap();
+    let _view = super::reserve_views(&b, 1).unwrap();
+    let mut frames = vec![];
+    // Explicit proxy, independent of visual vertices. The upper probe must
+    // miss if someone incorrectly shrinks the proxy along with the mesh.
+    let rays = |top| {
+        [0.5625, 0.875].map(|y| {
+            ray_box_distance(
+                [-0.25, y, 4.],
+                [0., 0., -1.],
+                8.,
+                [-0.75, -0.75, 1.],
+                [0.25, top, 1.25],
+            )
+            .unwrap()
+        })
+    };
+    assert_eq!(rays(0.375), [None, None]);
+    let geometry = scene.asset.geometry();
+    let (xyz, indices) = geometry.split_at(scene.asset.positions().len() * 12);
+    let _copy = b
+        .reserve(Pool::Temporary, xyz.len() + geometry.len())
+        .unwrap();
+    let _gpu = b.reserve(Pool::PlannedGraphics, geometry.len()).unwrap();
+    let mut shortened = xyz.to_vec();
+    shortened[4..8].copy_from_slice(&0.375_f32.to_le_bytes());
+    let (_, mut other) = MeshRenderer::positions(&scene.device, &shortened, indices);
+    for i in 0..3 {
+        if i != 0 {
+            std::mem::swap(&mut scene.mesh, &mut other);
+        }
+        let view = game.draw(&[None]).unwrap().remove(0);
+        let markers = scene
+            .check_view(-1, false, view, &dir, &mut frames)
+            .unwrap();
+        assert_eq!(markers[0][0], 80); // Seed 2: pickup at the origin.
+        let pixels = fs::read(dir.join(format!("frame-{}.raw", i + 1))).unwrap();
+        let at = |y: usize| &pixels[(640 * y + 288) * 4..][..4];
+        assert_eq!(at(128), &[188, 188, 0, 255]);
+        assert_eq!(at(56), if i == 1 { at(0) } else { at(128) });
+        assert_ne!(at(0), at(128));
+        let hits = rays(0.75);
+        assert_eq!(hits, [Some(2.75), None]);
+        println!("frame={} upper={:?} hit/miss={hits:?}", i + 1, at(56));
+    }
+    assert_ne!(frames[0]["sha256"], frames[1]["sha256"]);
+    assert_eq!(frames[0]["sha256"], frames[2]["sha256"]);
+    println!("deformation frames: {}", dir.display());
 }

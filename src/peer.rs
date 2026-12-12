@@ -11,6 +11,7 @@ use crate::{
 use ggrs::{Frame, NonBlockingSocket, PlayerType};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
+use std::rc::Rc;
 
 /// Hash the exact stream consumed by the bounded reader, not a second open.
 pub struct Hashed<R>(pub R, pub Sha256);
@@ -36,7 +37,7 @@ pub struct Endpoint {
 }
 
 pub struct Setup<'a> {
-    cart: CartridgeSlot<'a, Rom<'a>>,
+    cart: Rc<CartridgeSlot<'a, Rom<'a>>>,
     context: &'a Context,
     seats: &'a [(u8, u8)],
     local: Endpoint,
@@ -110,7 +111,7 @@ impl<'a> Setup<'a> {
             &context.params,
         )));
         Ok(Self {
-            cart,
+            cart: Rc::new(cart),
             context,
             seats,
             local,
@@ -177,7 +178,13 @@ impl Batch {
     }
 }
 
-impl Peers<'_> {
+impl<'a> Peers<'a> {
+    /// Retain the agreed installation while packet cursors advance. No second
+    /// admission, charge or mutable access to the active slot.
+    pub fn cartridge(&self) -> Rc<CartridgeSlot<'a, Rom<'a>>> {
+        self.setup.cart.clone()
+    }
+
     pub fn schema(&self) -> &ActionSchema {
         &self.setup.schema
     }
