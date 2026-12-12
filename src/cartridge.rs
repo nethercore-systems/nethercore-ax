@@ -1,6 +1,7 @@
 //! Admission checks for the complete packaged cartridge.
 
 pub mod budget;
+pub mod export;
 mod reader;
 pub use reader::{Rom, RomError};
 #[cfg(test)]

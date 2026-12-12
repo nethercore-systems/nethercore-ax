@@ -1,7 +1,7 @@
 //! Fixed authority for an already admitted Game entry. The caller owns input history;
 //! this component applies its ordered work, not its transport or presentation.
 mod contract;
-mod source;
+pub(crate) mod source;
 mod vm;
 pub use source::check_source;
 
