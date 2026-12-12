@@ -190,16 +190,35 @@ impl Vm {
     // bounds and validates the private dense list; no guest references escape.
     pub(super) fn draw(&mut self, slot: Option<u8>) -> Result<View, Fault> {
         // 16 full views still fit comfortably in the development 64 KiB report.
-        const LIMIT: usize = 32;
+        const LIMIT: usize = View::CAPACITY;
         let mut rects = Vec::with_capacity(LIMIT);
-        self.run("draw", (2 + 6 * LIMIT) as u32, |l| unsafe {
+        let mut meshes = Vec::with_capacity(LIMIT);
+        self.run("draw", (2 + 11 * LIMIT) as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.draw".as_ptr());
             match slot {
                 Some(s) => ffi::lua_pushinteger(l, s.into()),
                 None => ffi::lua_pushnil(l),
             }
             ffi::lua_pushinteger(l, LIMIT as _);
-            ffi::lua_call(l, 2, 1);
+            ffi::lua_call(l, 2, 2);
+            ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
+            let count = ffi::lua_objlen(l, -1);
+            if count > LIMIT {
+                ffi::lua_error(l);
+            }
+            for i in 1..=count {
+                ffi::lua_rawgeti(l, -1, i as _);
+                let mut values = [0.; 4];
+                for (j, value) in values.iter_mut().enumerate() {
+                    ffi::lua_rawgeti(l, -1, (j + 1) as _);
+                    *value = ffi::lua_tonumber(l, -1) as f32;
+                    ffi::lua_pop(l, 1);
+                }
+                ffi::lua_pop(l, 1);
+                let [x, y, z, rgb] = values;
+                meshes.push(([x, y, z], rgb as u32));
+            }
+            ffi::lua_pop(l, 1);
             ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
             let count = ffi::lua_objlen(l, -1);
             if count > LIMIT {
@@ -217,7 +236,11 @@ impl Vm {
                 rects.push(rect);
             }
         })?;
-        Ok(View { slot, rects })
+        Ok(View {
+            slot,
+            rects,
+            meshes,
+        })
     }
 
     pub(super) fn update(&mut self, inputs: &[Sample]) -> Result<Option<Outcome>, Fault> {
