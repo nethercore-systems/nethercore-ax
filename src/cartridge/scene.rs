@@ -112,12 +112,18 @@ fn field(item: &Item) -> Option<Field> {
 }
 
 pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schema), Diagnostic> {
-    let scene = scene.as_table_like().ok_or("expected a scene table")?;
-    if scene
+    let scene = scene
+        .as_table_like()
+        .ok_or_else(|| Diagnostic::located(None, "scene", "expected a scene table"))?;
+    if let Some((key, _)) = scene
         .iter()
-        .any(|(k, _)| !matches!(k, "fields" | "records"))
+        .find(|&(k, _)| !matches!(k, "fields" | "records"))
     {
-        return Err("expected fields and records only".into());
+        return Err(Diagnostic::located(
+            None,
+            key,
+            "expected fields and records only",
+        ));
     }
     let records = scene
         .get("records")
@@ -235,7 +241,11 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
         for (key, _) in props.iter() {
             if !fields.contains_key(key) {
                 if key.len() > MAX {
-                    return Err(Diagnostic::at(id, "properties", "property name too long"));
+                    return Err(Diagnostic::located(
+                        Some(id),
+                        key,
+                        format!("{id}.\"properties\": property name too long"),
+                    ));
                 }
                 return Err(Diagnostic::at(id, key, "undeclared property"));
             }

@@ -136,7 +136,8 @@ fn records_document_round_trip() {
         assert(before.revision ~= initial.revision and before.revision ~= edited.revision)
         mismatches = ''
         local function invalid(find, replacement)
-            local text = edited.source:gsub(find, replacement, 1)
+            local text, count = edited.source:gsub(find, replacement, 1)
+            assert(count == 1, find)
             local e = reject('invalid', project.edit(name, before.revision, text))
             local d = read()
             assert(d.revision == before.revision and d.source == before.source and d.dirty == before.dirty)
@@ -146,7 +147,7 @@ fn records_document_round_trip() {
             local e = invalid(find, replacement)
             if e.record ~= record or e.field ~= field then
                 mismatches ..= '\n' .. (record or '-') .. '|' .. field .. ' got '
-                    .. (e.record or '-') .. '|' .. (e.field or '-') .. ': ' .. e.detail
+                    .. (e.record or '-') .. '|' .. (e.field or '-')
             end
         end
         bad('amount = 40', 'amount = "40"', 'west', 'amount')
@@ -161,6 +162,38 @@ fn records_document_round_trip() {
         bad('max = 40', 'max = 0', nil, 'amount')
         bad('"pickup type" = "string"', '"pickup type" = 7', nil, 'pickup type')
         bad('start = "record"', '" " = "record"', nil, ' ')
+        for _, prefix in {string.rep('x', 255), string.rep('é', 128)} do
+            local previous
+            for _, suffix in {'a', 'b'} do
+                local key = '"' .. prefix .. suffix .. '"'
+                local e = invalid('amount = 40', key .. ' = 40')
+                local declaration = invalid('start = "record"', key .. ' = "record"')
+                if not (e.record == 'west' and e.field == declaration.field and e.field ~= previous
+                    and #e.field <= 255 and #e.detail < 512) then
+                    mismatches ..= '\nwrong long property address: ' .. (e.field or '-')
+                end
+                previous = e.field
+            end
+        end
+        for _, key in {'a', 'b'} do
+            bad('%[scene.fields%]', '[scene]\n' .. key .. ' = 1\n[scene.fields]', nil, key)
+            bad('contract = 1', key .. ' = 1', nil, key)
+        end
+        bad('%[modes%].*', 'scene = 9\n[modes]\nduel = [[2]]', nil, 'scene')
+        bad('contract = 1', 'contract = 2', nil, 'contract')
+        bad('main.luau', 'other.luau', nil, 'entry')
+        bad('mesh = "pickup"', 'mesh = "../other"', nil, 'mesh')
+        bad('%[modes%]', 'duration_seconds = -1\n[modes]', nil, 'duration_seconds')
+        bad('%[modes%].*', 'modes = 7', nil, 'modes')
+        bad('pickup%-duel', 'Pickup-duel', nil, 'Pickup-duel')
+        bad('pickup%-duel = [^\n]+', 'pickup-duel = 7', nil, 'pickup-duel')
+        bad('%[2, 1, 1%]', '[3, 1, 1]', nil, 'pickup-duel')
+        bad('%[2, 1, 1%]', '[2]', nil, 'pickup-duel')
+        bad('actions = [^\n]+', 'actions = 7', nil, 'actions')
+        bad('"button"', '"invalid"', nil, 'actions')
+        bad('"move"', '""', nil, 'actions')
+        local syntax = invalid('contract = 1', 'contract = ]')
+        assert(syntax.record == nil and syntax.field == nil and syntax.detail:find('ax.toml:1:', 1, true))
         local long = string.rep('é', 300)
         local id = invalid('records%.east', 'records."' .. long .. '"')
         local other = invalid('records%.east', 'records."' .. long .. 'x"')

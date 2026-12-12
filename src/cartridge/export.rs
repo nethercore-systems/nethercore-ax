@@ -370,36 +370,38 @@ struct Declarations {
 }
 
 fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
-    let error = |span: Option<Range<usize>>, reason: &str| {
+    let detail = |span: Option<Range<usize>>, reason: &str| {
         let at = span.map_or(0, |range| range.start);
         let line = 1 + text.as_bytes()[..at]
             .iter()
             .filter(|&&b| b == b'\n')
             .count();
-        Diagnostic::new("invalid", format!("ax.toml:{line}: {reason}"))
+        format!("ax.toml:{line}: {reason}")
     };
     let doc =
-        Document::parse(text).map_err(|e| error(e.span(), "invalid TOML or duplicate key"))?;
+        Document::parse(text).map_err(|e| detail(e.span(), "invalid TOML or duplicate key"))?;
     let root = doc.as_table();
-    for (name, item) in root {
+    let error =
+        |key: &str, span, reason: &str| Diagnostic::located(None, key, detail(span, reason));
+    let field = |key: &str, reason: &str| error(key, root.get(key).and_then(Item::span), reason);
+    for (name, _) in root {
         if !matches!(
             name,
             "contract" | "entry" | "duration_seconds" | "modes" | "actions" | "mesh" | "scene"
         ) {
-            return Err(error(
-                item.span(),
+            return Err(field(
+                name,
                 "unknown field; only Game declarations are supported",
             ));
         }
     }
-    let field = |name| root.get(name).and_then(Item::span);
     if root.get("contract").and_then(Item::as_integer) != Some(MATCH_CONTRACT_VERSION.into()) {
-        return Err(error(field("contract"), "expected match contract 1"));
+        return Err(field("contract", "expected match contract 1"));
     }
     // Only this literal Game file is addressable. No project-supplied OS path.
     if root.get("entry").and_then(Item::as_str) != Some("main.luau") {
-        return Err(error(
-            field("entry"),
+        return Err(field(
+            "entry",
             "expected entry main.luau in the project root",
         ));
     }
@@ -409,12 +411,12 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             item.as_str()
                 .filter(|id| valid_id(id))
                 .map(str::to_owned)
-                .ok_or_else(|| error(item.span(), "expected a 1-32 byte mesh ID, not a path"))
+                .ok_or_else(|| field("mesh", "expected a 1-32 byte mesh ID, not a path"))
         })
         .transpose()?;
     let (scene, fields) = match root.get("scene") {
         Some(item) => scene::encode(item, mesh_id.as_deref()).map_err(|mut e| {
-            e.detail = error(item.span(), &format!("scene: {}", e.detail)).detail;
+            e.detail = detail(item.span(), &format!("scene: {}", e.detail));
             e
         })?,
         None => Default::default(),
@@ -424,14 +426,19 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         .map(|item| {
             item.as_integer()
                 .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| error(item.span(), "expected unsigned 32-bit duration in seconds"))
+                .ok_or_else(|| {
+                    field(
+                        "duration_seconds",
+                        "expected unsigned 32-bit duration in seconds",
+                    )
+                })
         })
         .transpose()?;
     let modes = root
         .get("modes")
         .and_then(Item::as_table)
         .filter(|m| (1..=MAX_MODES).contains(&m.len()))
-        .ok_or_else(|| error(field("modes"), "expected 1-256 modes"))?;
+        .ok_or_else(|| field("modes", "expected 1-256 modes"))?;
     let seconds = duration.unwrap_or_default();
     let mut bytes = bitcode::encode(&(
         MATCH_CONTRACT_VERSION,
@@ -445,6 +452,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     for (id, item) in sorted {
         if !valid_id(id) {
             return Err(error(
+                id,
                 item.span(),
                 "invalid mode ID; use 1-32 lowercase ASCII ID bytes",
             ));
@@ -452,11 +460,12 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         let rows = item
             .as_array()
             .filter(|a| (1..=MAX_LAYOUTS).contains(&a.len()))
-            .ok_or_else(|| error(item.span(), "expected 1-64 layouts"))?;
+            .ok_or_else(|| error(id, item.span(), "expected 1-64 layouts"))?;
         let mut layouts = BTreeSet::new();
         for row in rows {
             let invalid = || {
                 error(
+                    id,
                     row.span(),
                     "expected [players, ...team sizes] with 1-16 players and positive sizes totaling players",
                 )
@@ -477,7 +486,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             }
             sizes.sort_unstable();
             if !layouts.insert((players, sizes)) {
-                return Err(error(row.span(), "duplicate layout"));
+                return Err(error(id, row.span(), "duplicate layout"));
             }
         }
         bytes.extend(bitcode::encode(&(id, layouts.len() as u8)));
@@ -502,11 +511,17 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     let rows = item
         .as_array()
         .filter(|a| a.len() <= ActionSchema::MAX_ACTIONS)
-        .ok_or_else(|| error(item.span(), "expected an ordered action list"))?;
+        .ok_or_else(|| field("actions", "expected an ordered action list"))?;
     let mut actions = Vec::with_capacity(rows.len());
     bytes.extend(bitcode::encode(&(rows.len() as u8)));
     for row in rows {
-        let invalid = || error(row.span(), "expected [name, button|scalar|vector|delta]");
+        let invalid = || {
+            error(
+                "actions",
+                row.span(),
+                "expected [name, button|scalar|vector|delta]",
+            )
+        };
         let pair = row
             .as_array()
             .filter(|p| p.len() == 2)
@@ -520,8 +535,8 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         actions.push(Action { name, kind });
     }
     ActionSchema::validate(&actions).map_err(|_| {
-        error(
-            item.span(),
+        field(
+            "actions",
             "invalid or duplicate action or too many of this kind",
         )
     })?;
