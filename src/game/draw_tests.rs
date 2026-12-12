@@ -81,6 +81,14 @@ fn standard_material_copies_and_rejects_overrides() {
         "base=0.5",
         "specular=false",
         "metal=1",
+        "ao=1.1",
+        "opacity=false",
+        "emission=-1",
+        "emission=1/0",
+        "vertex_color=1",
+        "base_map=1",
+        "orme=0",
+        "normal=0.5",
     ] {
         let mut bad = start(
             &source.replace("m = {}", &format!("m = {{{invalid}}}")),
@@ -260,7 +268,8 @@ fn recording_is_bounded_and_only_available_in_draw() {
                     offset: [0.25, 0., 1.],
                     rgb: 0xffffff,
                     seconds: None,
-                    standard: None
+                    standard: None,
+                    surface: Default::default(),
                 }; 32]
             );
         } else {
@@ -298,7 +307,7 @@ fn pickup() -> Game {
         cart.draw = function()
             draw()
             local score = ax.view().sample.score
-            ax.mesh(0,0,0,{metallic=score[1], specular=score[2]})
+            ax.mesh(0,0,0,{metallic=score[1], specular=score[2], emission=score[1]*2, opacity=1-score[2]*0.5})
         end
         cart.update = function()
             assert(ax.view()==nil)
@@ -359,6 +368,7 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
                 rgb: tint,
                 seconds: None,
                 standard: None,
+                surface: Default::default(),
             });
         }
         expected.push(MeshDraw {
@@ -366,12 +376,18 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
             rgb: 0xff0000,
             seconds: None,
             standard: None,
+            surface: Default::default(),
         });
         expected.push(MeshDraw {
             offset: [0.; 3],
             rgb: 0xffffff,
             seconds: None,
             standard: Some([0.8, f32::from(w1 == 9), f32::from(w2 == 9)]),
+            surface: ax_graphics::Surface {
+                emission: if w1 == 9 { 2. } else { 0. },
+                opacity: if w2 == 9 { 0.5 } else { 1. },
+                ..Default::default()
+            },
         });
         assert_eq!(view.meshes, expected);
         assert_eq!(

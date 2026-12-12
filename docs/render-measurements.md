@@ -47,7 +47,8 @@ in [0,1], defaulting to 0.8, 0 and 1. Unknown keys are errors. Numeric RGB24
 stays unlit, including beside a lit instance. The optional clip and seconds
 arguments are unchanged. Only values cross out of `draw`; a later table edit
 cannot affect an earlier instance. Budget 36 bytes per GPU instance, including
-one scalar for specular or the private unlit tag. No extra material binding.
+one scalar for specular or the private unlit tag. This workload needs no image
+or extra instance upload.
 
 For smooth static shading, `mesh.json` can supply `normals` in position order.
 This selects development mesh record version 3 (`smooth-v3`), stride 24:
@@ -56,7 +57,8 @@ with a binary32 XYZ normal after each position. Validate squared length within
 1e-6 of one on export and admission. Charge 24V + 4I geometry bytes. No change
 to the envelope, XY winding, existing assets or glTF profile. Position-only and
 skinned meshes use the geometric face after posing; the interpolated normal
-also falls back to that face below squared length 1e-12. No normal maps.
+also falls back to that face below squared length 1e-12. For mapped static
+meshes use the surface layout below.
 
 From the root on Windows, after the same release build as pickup-unlit-v1:
 
@@ -103,6 +105,103 @@ in view order with the reported row stride. Check the reported backend, not
 just the requested one. One submission per recording per sink and size, no
 warmup. GPU frame time includes the diagnostic HDR copies; mesh pass time
 excludes them. Use individual observations, not tail or hardware claims.
+
+## pickup-material-v1: standard slots (#43)
+
+Use the same `ax.mesh` table and [direct light](#pickup-direct-v1-one-directional-light-19).
+`{}` works without images or a shader. For example, `{base_map=1, orme=2,
+normal=3, metallic=1, vertex_color=true}` uses the first three images in
+`mesh.json`. Each field is optional. IDs are positive one-based integers, not
+GPU handles. An unknown ID fails the draw. Change a field before another call
+to override just that instance; set it to `nil` to restore its default. See the
+[editable pickup draw](../examples/pickup/material.luau), including three
+neighbors sharing a table. Numeric RGB24 remains unlit.
+
+| Input | Evaluation in linear light |
+|---|---|
+| `base_map` | Decode only RGB from sRGB. Multiply by linear RGB24 `base` (white). Multiply straight linear A by `opacity` (1). If `vertex_color=true`, multiply both by interpolated linear vertex RGBA. Missing or disabled color is white. |
+| `orme` | Linear R × `ao` (1), G × perceptual `roughness` (0.8), B × `metallic` (0), A × `emission` (0). Missing multipliers are one. Set `metallic=1` to use B as authored, or omit the map for scalar metal. |
+| `normal` | Linear tangent-space RGB, not a color. Map UNORM to −1…1, taking byte 128 as exact zero in X/Y. Ignore A. Flat `[128,128,255,255]` and omission preserve the smooth normal. |
+
+Scalar factors are finite in [0,1] except nonnegative binary32 emission
+strength, which may exceed one. Dielectric F0 is `0.04 × specular` (default
+specular 1), not a texture. Add evaluated albedo × emission mask × strength
+once outside lighting. AO scales only indirect diffuse, currently zero (#44).
+The HDR pass blends straight RGB over the previous color using evaluated
+opacity once and stores that opacity in A. Zero discards; other fragments
+use the existing less/write depth test, so submit translucent layers far to
+near. Display alpha is opaque. No automatic transparency sorting here.
+
+### Authoring and packing
+
+For this unpacked development path add `normals` and a `surface` object to
+the [static JSON mesh](adr/0004-cartridge-budget-and-export.md#envelope-3-one-unpacked-static-mesh-214).
+Provide `uv` pairs, `tangents` XYZW and optional `colors` RGBA in position
+order. Use finite binary32 values, color in [0,1], orthogonal unit N and T
+(squared lengths and dot product within 1e−6), W = ±1 constant across each
+triangle. Split mirrored seams. T follows increasing U. Reproject T against
+interpolated N, normalize, use `B = W × cross(N,T)` for increasing V and
+normalize `T*x + B*y + N*z`. A collapsed T falls back to N. The existing
+normal-variance filter runs on the perturbed result.
+
+Optional `surface.images` example: `{"size":[2,1],"layers":[[[8,128,220,153],[232,96,64,240]]]}`.
+Each layer is width × height RGBA8 pixels, row-major, top left first. One UV
+set, U right, V down, nearest repeat in both axes (including negative UVs),
+level zero, no implicit transforms. Bake any common transform into UVs and
+recompute tangents for the final basis. Reuse a layer ID rather than duplicating
+pixels. This is a reference source, not automatic image or glTF import (#24).
+
+For conversion, glTF metallic-roughness supplies G/B; occlusion has its own
+R reference. Pack together only when UV sets, transforms, grids and samplers
+agree with the destination. Otherwise explicitly bake to a common domain
+within agreed error or diagnose the material and incompatible inputs. Neutral
+missing channels use 255. A glTF emissive RGB result after decoding and factors
+must equal evaluated albedo times a nonnegative scalar at every sample,
+including vertex tint. Black albedo cannot emit a nonblack result. Choose a
+common strength and encode the ratio divided by strength in ORME.A; verify
+after quantization. Independent colors that fail this test need an explicitly
+approved faithful bake or a source/material-specific refusal. Never tint,
+drop or store them in opacity. The static glTF/GLB profile still refuses materials.
+
+`surface-v4` keeps the mesh header, indices, winding and checksum; version 4,
+stride 64: XYZ, normal, UV, tangent and RGBA as little-endian binary32. An
+optional tail before the digest holds positive little-endian u32 width, height
+and layer count then exactly the RGBA8 bytes. Validate in place and charge
+the full payload once as resident. Planned graphics is `64V + 4I + 4WHL`;
+temporary upload reserves geometry plus `align256(4W) × H × L` until drain.
+Reject unsupported device dimensions or insufficient staging before upload.
+Views using extra factors, tint or maps add 28 bytes per instance to the 36-byte
+draw and reserve CPU and upload copies. These are payloads, not physical VRAM.
+
+### Check the Player
+
+```sh
+cargo test --locked --release --test script_export surface_mesh_charges_and_recovers
+cargo build --locked --release --bin ax-export --bin ax-player
+python -B tools/material_check.py "$TMPDIR/pickup-material-v1"
+```
+
+The [check](../tools/material_check.py) freezes every HDR and display pixel
+and rejecting controls before capture. Same two sizes, ticks, seats, camera,
+light and output checks as pickup-direct-v1. Compare finite binary16 RGBA
+within `0.00015 + 0.005 × |reference|`, exact opaque alpha, display RGB ±1
+code. The split square has N=(0,0.6,0.8), T=±X, W=∓1; the mirrored halves
+share B. Test both sides of the seam and all four texels without masking.
+Require unchanged direct and emissive output as AO varies; this does not
+qualify an environment. A separate diagnostic can substitute 0.5 for the
+zero indirect term: first-row fourth and third-row first two squares must
+gain 0.5, `0.5 × 48/255` and zero respectively, not sRGB-decoded gains.
+
+Compare the moved image-free and mapped ROMs with drawing off, CPU drawing,
+Vulkan and DX12 window and texture checks. Require a single retained upload,
+same-device replay, matching gameplay, zero live charges after unload and
+refusal of an invalid reference or oversized staging. `draws_by_map_count`
+counts standard instances using 0/1/2/3 loads per covered fragment. Each
+nonoverlapping square covers `(height/8)²` pixels; verify actual coverage
+and exclude the discarded unmapped squares. The image-free case uses zero
+image bytes and loads. Nine 2×2 layers use 144 bytes and 4,608 staging bytes;
+the mapped workload needs 49,152 / 76,800 logical loads per frame at the two
+sizes. These are not hardware counters, helper lanes or cache traffic.
 
 ## pickup-pose-v2: one clip (#20)
 

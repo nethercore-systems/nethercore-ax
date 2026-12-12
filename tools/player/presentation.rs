@@ -10,7 +10,7 @@ use ax_bench::cartridge::{
     budget::{Pool, Reservation},
 };
 use ax_graphics::{
-    Blit, DEPTH, Draw, HDR, Lighting, Material, Mesh, MeshRenderer, Targets, attachment,
+    Blit, DEPTH, Draw, HDR, Lighting, Material, Mesh, MeshRenderer, Surface, Targets, attachment,
     canvas::{self, Bitmap, Canvas},
     display::Display,
     texture,
@@ -76,6 +76,10 @@ impl Generation {
 }
 const SIZES: [[u32; 2]; 2] = [[640, 256], [768, 320]];
 const WAIT: Duration = Duration::from_secs(5);
+
+fn has_overrides(view: &View) -> bool {
+    view.meshes.iter().any(|m| m.surface != Surface::default())
+}
 
 fn unsupported(reason: &'static str) -> Failure {
     Failure::new(6, "unsupported", reason, "graphics").phase("presentation")
@@ -263,15 +267,41 @@ impl<'a> Scene<'a> {
         }
 
         let bytes = asset.geometry();
+        let mut image_staging = 0;
+        let images = if let Some(i) = asset.images {
+            let [width, height] = i.size;
+            if width.max(height) > device.limits().max_texture_dimension_2d
+                || i.layers > device.limits().max_texture_array_layers
+                || !uses(w::TextureFormat::Rgba8Unorm).contains(U::COPY_DST | U::TEXTURE_BINDING)
+            {
+                return Err(unsupported("material_images"));
+            }
+            let pitch = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+            image_staging = (pitch as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(i.layers as usize);
+            Some((
+                w::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: i.layers,
+                },
+                i.pixels,
+            ))
+        } else {
+            None
+        };
         let upload = Some(
             budgets
-                .reserve(Pool::Temporary, bytes.len())
+                .reserve(Pool::Temporary, bytes.len().saturating_add(image_staging))
                 .map_err(|_| unsupported("mesh_staging"))?,
         );
         let (vertices, indices) = bytes.split_at(asset.vertices().len());
         let begin = Instant::now();
         let (renderer, mesh) = if asset.skin.is_some() {
             MeshRenderer::skinned(&device, vertices, indices)
+        } else if asset.has_surface() {
+            MeshRenderer::surface(&device, &queue, vertices, indices, images)
         } else if asset.has_normals() {
             MeshRenderer::smooth(&device, vertices, indices)
         } else {
@@ -280,6 +310,7 @@ impl<'a> Scene<'a> {
         let blit = Blit::new(&device, format, true);
         let report = json!({"adapter": info.name, "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
             "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
+            "image_bytes":asset.images.map_or(0, |i| i.pixels.len()), "image_staging":image_staging,
             "mesh_uploads":1, "mesh_bytes":bytes.len(), "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
         let scene = Self {
             asset,
@@ -335,6 +366,8 @@ impl<'a> Scene<'a> {
         let mut indexed = 0;
         for (i, view) in views.iter().enumerate() {
             let mut draws = Vec::with_capacity(view.meshes.len());
+            let extended = has_overrides(view);
+            let mut surfaces = Vec::with_capacity(if extended { view.meshes.len() } else { 0 });
             let joints = self.asset.skin.map_or(0, |skin| skin.joint_count());
             let mut palettes = vec![[0.; 16]; joints * view.meshes.len()];
             for (instance, draw) in view.meshes.iter().enumerate() {
@@ -368,6 +401,21 @@ impl<'a> Scene<'a> {
                     }
                 }
                 let color = [16, 8, 0].map(|shift| ((draw.rgb >> shift) & 255u32) as f32 / 255.);
+                if extended {
+                    let s = draw.surface;
+                    if !(0.0..=1.).contains(&s.opacity)
+                        || !(0.0..=1.).contains(&s.ao)
+                        || !s.emission.is_finite()
+                        || s.emission < 0.
+                        || s.vertex_color > 1
+                        || s.maps
+                            .into_iter()
+                            .any(|id| id > self.asset.images.map_or(0, |i| i.layers))
+                    {
+                        return Err(fault("material"));
+                    }
+                    surfaces.push(s);
+                }
                 draws.push(if let Some([rough, metal, spec]) = draw.standard {
                     let material = Material::standard(color, rough, metal, spec)
                         .ok_or_else(|| fault("material"))?;
@@ -391,7 +439,7 @@ impl<'a> Scene<'a> {
                 &target,
                 light,
                 &self.mesh,
-                (&draws, &palettes),
+                (&draws, &palettes, &surfaces),
             );
             if let Some(set) = mesh_queries {
                 encoder.write_timestamp(set, 2 + 2 * i as u32);
@@ -516,7 +564,13 @@ impl<'a> Scene<'a> {
         let palette_bytes = instances
             .checked_mul(joint_bytes)
             .ok_or_else(|| unsupported("frame_memory"))?;
-        let scene_bytes = palette_bytes.saturating_add(count * 96 + instances * size_of::<Draw>());
+        let surface_bytes: usize = views
+            .iter()
+            .filter(|v| has_overrides(v))
+            .map(|v| v.meshes.len() * size_of::<Surface>())
+            .sum();
+        let scene_bytes = palette_bytes
+            .saturating_add(count * 96 + instances * size_of::<Draw>() + surface_bytes);
         let dynamic = scene_bytes.saturating_add(hud.bytes());
         let reserve = |bytes| {
             self.budgets
@@ -697,6 +751,15 @@ impl<'a> Scene<'a> {
                 let name = format!("frame-{}.rgba16f", self.submissions);
                 files::publish_bytes(proof.dir, &name, hdr).map_err(|_| fault("frame_write"))?;
                 metrics["standard_draws"] = json!(standard);
+                let mut samples = [0usize; 4];
+                for draw in views
+                    .iter()
+                    .flat_map(|v| &v.meshes)
+                    .filter(|d| d.standard.is_some())
+                {
+                    samples[draw.surface.maps.iter().filter(|&&id| id != 0).count()] += 1;
+                }
+                metrics["draws_by_map_count"] = json!(samples);
                 metrics["hdr"] = json!({"path":name,"bytes":hdr.len(),"stride":hdr_stride,"sha256":files::hash(hdr)});
             }
             if timed {
