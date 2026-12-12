@@ -24,6 +24,7 @@ pub mod document;
 #[derive(Debug)]
 pub struct Diagnostic {
     pub code: &'static str,
+    pub context: Option<&'static str>,
     pub record: Option<String>,
     pub field: Option<String>,
     pub detail: String,
@@ -33,13 +34,19 @@ impl Diagnostic {
     fn new(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             code,
+            context: None,
             record: None,
             field: None,
             detail: detail.into(),
         }
     }
 
-    pub(super) fn located(record: Option<&str>, field: &str, detail: impl Into<String>) -> Self {
+    pub(super) fn located(
+        context: &'static str,
+        record: Option<&str>,
+        field: &str,
+        detail: impl Into<String>,
+    ) -> Self {
         // Hash oversized keys and literals that would impersonate a digest.
         let key = |s: &str| {
             let digest = s.strip_prefix("sha256:").is_some_and(|hex| {
@@ -52,15 +59,16 @@ impl Diagnostic {
             }
         };
         Self {
+            context: Some(context),
             record: record.map(key),
             field: Some(key(field)),
             ..Self::new("invalid", detail)
         }
     }
 
-    pub(super) fn at(id: &str, field: &str, why: &str) -> Self {
+    pub(super) fn at(context: &'static str, id: &str, field: &str, why: &str) -> Self {
         let label = &field[..field.floor_char_boundary(255)];
-        Self::located(Some(id), field, format!("{id}.{label:?}: {why}"))
+        Self::located(context, Some(id), field, format!("{id}.{label:?}: {why}"))
     }
 }
 
@@ -383,9 +391,14 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     let doc =
         Document::parse(text).map_err(|e| detail(e.span(), "invalid TOML or duplicate key"))?;
     let root = doc.as_table();
-    let error =
-        |key: &str, span, reason: &str| Diagnostic::located(None, key, detail(span, reason));
-    let field = |key: &str, reason: &str| error(key, root.get(key).and_then(Item::span), reason);
+    let field = |key: &str, reason: &str| {
+        Diagnostic::located(
+            "root",
+            None,
+            key,
+            detail(root.get(key).and_then(Item::span), reason),
+        )
+    };
     for (name, _) in root {
         if !matches!(
             name,
@@ -452,9 +465,10 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     let mut sorted = modes.iter().collect::<Vec<_>>();
     sorted.sort_unstable_by_key(|&(id, _)| id);
     for (id, item) in sorted {
+        let error =
+            |span, reason: &str| Diagnostic::located("modes", None, id, detail(span, reason));
         if !valid_id(id) {
             return Err(error(
-                id,
                 item.span(),
                 "invalid mode ID; use 1-32 lowercase ASCII ID bytes",
             ));
@@ -462,12 +476,11 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         let rows = item
             .as_array()
             .filter(|a| (1..=MAX_LAYOUTS).contains(&a.len()))
-            .ok_or_else(|| error(id, item.span(), "expected 1-64 layouts"))?;
+            .ok_or_else(|| error(item.span(), "expected 1-64 layouts"))?;
         let mut layouts = BTreeSet::new();
         for row in rows {
             let invalid = || {
                 error(
-                    id,
                     row.span(),
                     "expected [players, ...team sizes] with 1-16 players and positive sizes totaling players",
                 )
@@ -488,7 +501,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             }
             sizes.sort_unstable();
             if !layouts.insert((players, sizes)) {
-                return Err(error(id, row.span(), "duplicate layout"));
+                return Err(error(row.span(), "duplicate layout"));
             }
         }
         bytes.extend(bitcode::encode(&(id, layouts.len() as u8)));
@@ -518,10 +531,11 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     bytes.extend(bitcode::encode(&(rows.len() as u8)));
     for row in rows {
         let invalid = || {
-            error(
+            Diagnostic::located(
+                "root",
+                None,
                 "actions",
-                row.span(),
-                "expected [name, button|scalar|vector|delta]",
+                detail(row.span(), "expected [name, button|scalar|vector|delta]"),
             )
         };
         let pair = row

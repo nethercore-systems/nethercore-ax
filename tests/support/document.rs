@@ -197,6 +197,7 @@ fn records_document_round_trip() {
         local function addresses(key)
             local id = invalid('records%.east', 'records."' .. key .. '"')
             local prop = invalid('amount = 40', '"' .. key .. '" = 40')
+            assert(id.context == 'records' and prop.context == 'properties')
             assert(id.field == 'id' and prop.record == 'west' and id.record == prop.field)
             assert(#id.record <= 255 and #id.detail < 512 and #prop.detail < 512)
             return id.record
@@ -241,7 +242,7 @@ fn records_document_round_trip() {
         bad('"button"', '"invalid"', nil, 'actions')
         bad('"move"', '""', nil, 'actions')
         local syntax = invalid('contract = 1', 'contract = ]')
-        assert(syntax.record == nil and syntax.field == nil and syntax.detail:find('ax.toml:1:', 1, true))
+        assert(syntax.context == nil and syntax.record == nil and syntax.field == nil and syntax.detail:find('ax.toml:1:', 1, true))
         local long = string.rep('é', 300)
         local id = invalid('records%.east', 'records."' .. long .. '"')
         local other = invalid('records%.east', 'records."' .. long .. 'x"')
@@ -323,6 +324,71 @@ fn records_document_round_trip() {
     for key in ["player_sha256", "rules_sha256", "inputs_sha256", "mesh"] {
         assert_eq!(first["identity"][key], moved["identity"][key]);
     }
+}
+
+#[test]
+fn records_document_field_context() {
+    let c = Case::new("context");
+    let path = c.root.join("ax.toml");
+    let source = "contract=1
+entry='main.luau'
+mesh='pickup'
+[modes]
+mesh=[[2]]
+[scene.fields]
+parent='record'
+mesh='record'
+[scene.records.east]
+kind='marker'
+parent='lane'
+mesh='pickup'
+properties={parent='west',mesh='west'}
+[scene.records.lane]
+kind='region'
+[scene.records.west]
+kind='marker'
+";
+    fs::write(&path, source).unwrap();
+    fs::write(c.root.join("mesh.json"), MESH).unwrap();
+    let project = Project::open(&c.root, LIMITS).unwrap();
+    let (vm, _lease) = project.grant(Access::EditAndSave).unwrap();
+    run(&vm, READ);
+    run(
+        &vm,
+        r#"
+        local d = read()
+        local pending = d.source:gsub("parent='west'", "parent='lane'")
+        assert(project.edit(name, d.revision, pending))
+        assert(project.undo(name, read().revision))
+        local before = read()
+        local errors = ''
+        local function bad(find, replacement, context, field, record)
+            local candidate, count = d.source:gsub(find, replacement, 1)
+            assert(count == 1, find)
+            local e = reject('invalid', project.edit(name, before.revision, candidate))
+            local x = read()
+            assert(x.source == d.source and not x.dirty and x.revision == before.revision)
+            assert(e.record == record and e.field == field, e.detail)
+            if e.context ~= context then errors ..= '\n' .. context .. ':' .. field .. ' got ' .. (e.context or '-') end
+        end
+        bad("parent='lane'", "parent='gone'", 'record', 'parent', 'east')
+        bad("parent='west'", "parent='gone'", 'properties', 'parent', 'east')
+        bad("mesh='pickup'\nproperties", "mesh='gone'\nproperties", 'record', 'mesh', 'east')
+        bad("mesh='west'", "mesh='gone'", 'properties', 'mesh', 'east')
+        bad("mesh='pickup'", 'mesh=7', 'root', 'mesh')
+        bad('mesh=%[%[2%]%]', 'mesh=7', 'modes', 'mesh')
+        bad('%[scene.fields%]', '[scene]\nmesh=7\n[scene.fields]', 'scene', 'mesh')
+        bad("mesh='record'", 'mesh=7', 'fields', 'mesh')
+        bad('%[scene.records.east%].-%[scene.records.lane%]', '[scene.records]\neast=7\n[scene.records.lane]', 'records', 'record', 'east')
+        bad("parent='lane'", 'record=7', 'record', 'record', 'east')
+        bad("parent='lane'", 'translation=[1e100,0,0]', 'records', 'transform', 'east')
+        bad("parent='lane'", 'transform=7', 'record', 'transform', 'east')
+        assert(project.redo(name, before.revision))
+        assert(read().source == pending and read().dirty)
+        assert(errors == '', errors)
+    "#,
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
 }
 
 #[test]

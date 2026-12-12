@@ -114,12 +114,13 @@ fn field(item: &Item) -> Option<Field> {
 pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schema), Diagnostic> {
     let scene = scene
         .as_table_like()
-        .ok_or_else(|| Diagnostic::located(None, "scene", "expected a scene table"))?;
+        .ok_or_else(|| Diagnostic::located("root", None, "scene", "expected a scene table"))?;
     if let Some((key, _)) = scene
         .iter()
         .find(|&(k, _)| !matches!(k, "fields" | "records"))
     {
         return Err(Diagnostic::located(
+            "scene",
             None,
             key,
             "expected fields and records only",
@@ -129,14 +130,24 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
         .get("records")
         .and_then(Item::as_table_like)
         .filter(|r| (1..=MAX).contains(&r.len()))
-        .ok_or_else(|| Diagnostic::located(None, "records", "expected 1-255 records"))?;
+        .ok_or_else(|| Diagnostic::located("scene", None, "records", "expected 1-255 records"))?;
     let mut nodes = BTreeMap::new();
     for (id, item) in records.iter() {
         if !valid_id(id) {
-            return Err(Diagnostic::located(Some(id), "id", "invalid record ID"));
+            return Err(Diagnostic::located(
+                "records",
+                Some(id),
+                "id",
+                "invalid record ID",
+            ));
         }
         let node = item.as_table_like().ok_or_else(|| {
-            Diagnostic::located(Some(id), "record", format!("{id}: expected record"))
+            Diagnostic::located(
+                "records",
+                Some(id),
+                "record",
+                format!("{id}: expected record"),
+            )
         })?;
         if let Some((key, _)) = node.iter().find(|&(k, _)| {
             !matches!(
@@ -144,9 +155,10 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
                 "kind" | "mesh" | "parent" | "translation" | "rotation" | "scale" | "properties"
             )
         }) {
-            return Err(Diagnostic::at(id, key, "unknown record field"));
+            return Err(Diagnostic::at("record", id, key, "unknown record field"));
         }
-        let local = local(node).map_err(|k| Diagnostic::at(id, k, "invalid transform"))?;
+        let local =
+            local(node).map_err(|k| Diagnostic::at("record", id, k, "invalid transform"))?;
         nodes.insert(id, (node, local));
     }
     let mut fields = BTreeMap::new();
@@ -154,13 +166,21 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
         let table = item
             .as_table_like()
             .filter(|t| t.len() <= MAX)
-            .ok_or_else(|| Diagnostic::located(None, "fields", "expected at most 255 fields"))?;
+            .ok_or_else(|| {
+                Diagnostic::located("scene", None, "fields", "expected at most 255 fields")
+            })?;
         for (name, item) in table.iter() {
             if name.trim().is_empty() || name.len() > MAX {
-                return Err(Diagnostic::located(None, name, "invalid property name"));
+                return Err(Diagnostic::located(
+                    "fields",
+                    None,
+                    name,
+                    "invalid property name",
+                ));
             }
             let declaration = field(item).ok_or_else(|| {
                 Diagnostic::located(
+                    "fields",
                     None,
                     name,
                     format!(
@@ -193,7 +213,7 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
                 let parent = item
                     .as_str()
                     .filter(|p| nodes.contains_key(p))
-                    .ok_or_else(|| Diagnostic::at(id, "parent", "unknown parent"))?;
+                    .ok_or_else(|| Diagnostic::at("record", id, "parent", "unknown parent"))?;
                 let Some(&base) = worlds.get(parent) else {
                     continue;
                 };
@@ -210,26 +230,43 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
             for _ in 0..nodes.len() - before {
                 id = nodes[id].0.get("parent").and_then(Item::as_str).unwrap();
             }
-            return Err(Diagnostic::at(id, "parent", "cyclic parent chain"));
+            return Err(Diagnostic::at(
+                "record",
+                id,
+                "parent",
+                "cyclic parent chain",
+            ));
         }
     }
     for (&id, &(node, _)) in &nodes {
         out.push(match node.get("kind").and_then(Item::as_str) {
             Some("marker") => 1,
             Some("region") => 2,
-            _ => return Err(Diagnostic::at(id, "kind", "expected marker or region kind")),
+            _ => {
+                return Err(Diagnostic::at(
+                    "record",
+                    id,
+                    "kind",
+                    "expected marker or region kind",
+                ));
+            }
         });
         let asset = match node.get("mesh") {
             None => "",
             Some(item) => item
                 .as_str()
                 .filter(|&m| Some(m) == mesh)
-                .ok_or_else(|| Diagnostic::at(id, "mesh", "unknown mesh"))?,
+                .ok_or_else(|| Diagnostic::at("record", id, "mesh", "unknown mesh"))?,
         };
         text(&mut out, asset)?;
         let world = worlds[id].to_cols_array().map(|n| n as f32);
         if !valid_world(&world) {
-            return Err(Diagnostic::at(id, "transform", "invalid world transform"));
+            return Err(Diagnostic::at(
+                "records",
+                id,
+                "transform",
+                "invalid world transform",
+            ));
         }
         out.extend(world.into_iter().flat_map(f32::to_le_bytes));
         let Some(values) = node.get("properties") else {
@@ -238,6 +275,7 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
         };
         let props = values.as_table_like().ok_or_else(|| {
             Diagnostic::located(
+                "record",
                 Some(id),
                 "properties",
                 format!("{id}: expected properties table"),
@@ -247,12 +285,13 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
             if !fields.contains_key(key) {
                 if key.len() > MAX {
                     return Err(Diagnostic::located(
+                        "properties",
                         Some(id),
                         key,
                         format!("{id}.\"properties\": property name too long"),
                     ));
                 }
-                return Err(Diagnostic::at(id, key, "undeclared property"));
+                return Err(Diagnostic::at("properties", id, key, "undeclared property"));
             }
         }
         out.push(props.len() as u8);
@@ -260,7 +299,7 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
             let Some(value) = props.get(key) else {
                 continue;
             };
-            let error = |why: &str| Diagnostic::at(id, key, why);
+            let error = |why: &str| Diagnostic::at("properties", id, key, why);
             out.extend([i as u8, tag]);
             match tag {
                 NUMBER => {

@@ -205,6 +205,7 @@ fn copy_scene(lua: &Lua, item: &Item) -> mlua::Result<Value> {
 fn refused(lua: &Lua, error: Diagnostic) -> mlua::Result<(Value, Option<Table>)> {
     let t = lua.create_table()?;
     t.set("code", error.code)?;
+    t.set("context", error.context)?;
     t.set("record", error.record)?;
     t.set("field", error.field)?;
     t.set("detail", error.detail)?;
