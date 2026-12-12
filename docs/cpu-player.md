@@ -1,6 +1,6 @@
 # Run a cartridge without devices
 
-The CPU-only Player runs an exported Game with local seats and no editor, graphics, audio, controllers or service. It requires `init`, `update` and `draw`, calls `init` once and never draws. It returns the first confirmed `ax.finish_match` outcome, if any, and continues to the requested tick count.
+The CPU-only `ax-player run` command runs an exported Game with local seats and no editor, graphics, audio, controllers or service. It requires `init`, `update` and `draw`, calls `init` once and never draws. It returns the first confirmed `ax.finish_match` outcome, if any, and continues to the requested tick count.
 
 ## Try the pickup duel
 
@@ -49,6 +49,21 @@ python -m json.tool edited/report.json
 Expect **2–0 on tick 1**. Compare `identity.player_sha256`, `context_sha256` and `inputs_sha256` with the tie run: they stay the same; `rom_sha256` and `rules_sha256` change. To test refusal, change only `move` to `fire` in `move.json` and rerun the tie command with `--out refused`. Expect exit 2, `schema_mismatch` at `actions[0].name`, zero forward ticks and no confirmed tick. Restore `move` and use another fresh output name.
 
 From the checkout, `cargo test --locked --release -p ax-bench --bin ax-player --test cpu_player -- --nocapture --test-threads=1` runs the [binary regression](../tests/cpu_player.rs) and [compiler limit checks](../tools/player/compile_tests.rs). The former removes the project before launch and checks all three scripts with and without pacing. The latter uses the exported pickup ROM and a test-only host to request one over-budget reservation and, separately, repeat compilation under the CPU limit. Neither refusal may reach Game load. The same ROM must then run normally.
+
+## Check the final draw without a display
+
+From the same `play` directory, use `draw` instead of `run` to record one frame after the final confirmed update, once per local slot in order:
+
+```sh
+"$bin/ax-player" draw pickup.axrom --session duel.json --ticks 4 --input-schema move.json --inputs wait.bin --out views
+python -m json.tool views/report.json
+```
+
+Each `views` entry has a `slot` and ordered `rects`. The first three rectangles mark the pickup and players at x = 80, 68 and 92. The two score bars are 1 and 9 pixels wide. Each view emphasizes its own bar with height 4 instead of 2. This checks commands, not pixels.
+
+The [pickup entry](../examples/pickup/main.luau) exposes its gameplay table as `sample`. Only during `draw()` does `ax.view()` return a read-only view with that recursively frozen sample and the local `slot` (nil for a spectator). `ax.rect(x, y, width, height, rgb)` copies integer view-local coordinates, positive dimensions and an opaque RGB24 color. The development recorder allows 32 rectangles per view and up to 16 views to bound work and fit the receipt. A failed view discards the frame.
+
+`Game::draw` saves one temporary 4 MiB image and restores it after each view, including errors. Draw-local changes, including captured values and RNG progress, do not persist even to the next view. Run `cargo test --locked --release -p ax-bench --lib game::draw_tests -- --nocapture --test-threads=1` for rollback, effect isolation and cadence. A frame here covers both seats; maximum update burst excludes drawing.
 
 ## Embedding Game in a Rust executable
 

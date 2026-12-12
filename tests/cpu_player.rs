@@ -34,6 +34,7 @@ fn script(pairs: &[u8; 8]) -> Vec<u8> {
 struct Case {
     root: PathBuf,
     cwd: PathBuf,
+    command: &'static str,
 }
 
 impl Case {
@@ -45,7 +46,11 @@ impl Case {
         fs::create_dir(&root).unwrap();
         let cwd = root.join("private-workspace");
         fs::create_dir(&cwd).unwrap();
-        let case = Self { root, cwd };
+        let case = Self {
+            root,
+            cwd,
+            command: "run",
+        };
         case.export(PROJECT, ENTRY);
         assert_eq!(case.cwd.read_dir().unwrap().count(), 1);
         case.put("session.json", SESSION);
@@ -82,7 +87,7 @@ impl Case {
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .args([
-                "run",
+                self.command,
                 "game.axrom",
                 "--session",
                 "session.json",
@@ -157,6 +162,64 @@ impl Drop for Case {
 
 fn score(one: i32, two: i32) -> Value {
     json!({"tick":1,"outcome":{"kind":"scores","teams":false,"values":{"1":one,"2":two}}})
+}
+
+#[test]
+fn moved_rom_draws_both_local_huds_only_on_request() {
+    let mut c = Case::new("views");
+    let binary = hash(PLAYER);
+    for (name, points) in [("original", 1), ("double", 2)] {
+        if points == 2 {
+            c.export(
+                PROJECT,
+                &ENTRY.replace("score[slot] += 1", "score[slot] += 2"),
+            );
+        }
+        c.command = "run";
+        let cpu = c.run(name, "4", WAIT, 0);
+        assert!(cpu.get("views").is_none());
+        c.command = "draw";
+        let draw = c.run(&format!("draw-{name}"), "4", WAIT, 0);
+        assert_eq!(draw["identity"]["player_sha256"], binary);
+        assert_eq!(
+            draw["identity"]["effective"],
+            json!(["cpu_game", "draw_rects"])
+        );
+        assert_eq!(
+            draw["identity"]["inputs_sha256"],
+            cpu["identity"]["inputs_sha256"]
+        );
+        assert_eq!(draw["result"], score(0, points));
+        assert_eq!(cpu["result"], draw["result"]);
+        // Seed 2, wait: reset then move to -1/+1. Only slot two scored.
+        let [p, a, b] = [
+            [80, 40, 4, 4, 16777215],
+            [68, 32, 6, 6, 65535],
+            [92, 48, 6, 6, 16776960],
+        ];
+        assert_eq!(
+            draw["views"],
+            json!([
+                {"slot":1,"rects":[p,a,b,[8,8,1,4,65535],[8,16,1+points*8,2,16776960]]},
+                {"slot":2,"rects":[p,a,b,[8,8,1,2,65535],[8,16,1+points*8,4,16776960]]}
+            ])
+        );
+    }
+    // A second-view write must not leak the first view or a partial result.
+    let bad = ENTRY.replace(
+        "local s = view.sample",
+        "local s = view.sample; if view.slot == 2 then s.score[1] = 9 end",
+    );
+    c.export(PROJECT, &bad);
+    c.invoke("refused", "4", WAIT, 4);
+    let r: Value =
+        serde_json::from_slice(&fs::read(c.cwd.join("refused/report.json")).unwrap()).unwrap();
+    assert_eq!(r["phase"], "draw");
+    assert_eq!(r["forward"], 4);
+    assert_eq!(r["partial"], true);
+    assert!(r.get("views").is_none() && r["result"].is_null());
+    c.command = "run";
+    assert_eq!(c.run("still-headless", "4", WAIT, 0)["result"], score(0, 1));
 }
 
 #[test]

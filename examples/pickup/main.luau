@@ -1,19 +1,21 @@
 local match = ax.session()
-local pickup, x, score
+local duel = {}
 
 local function reset()
     local distance = match.params.spawn_distance
-    x = {pickup - distance, pickup + distance}
+    duel.x = {duel.pickup - distance, duel.pickup + distance}
 end
 
 return {
+    sample = duel,
     init = function()
-        assert(score == nil and match.player_count == 2)
-        pickup = if ax.random_u16() < 32768 then 0 else 1
-        score = {0, 0}
+        assert(duel.score == nil and match.player_count == 2)
+        duel.pickup = if ax.random_u16() < 32768 then 0 else 1
+        duel.score = {0, 0}
         reset()
     end,
     update = function()
+        local pickup, x, score = duel.pickup, duel.x, duel.score
         if x[1] == pickup or x[2] == pickup then
             reset()
             return
@@ -29,5 +31,17 @@ return {
             end
         end
     end,
-    draw = function() end,
+    draw = function()
+        local view = ax.view()
+        local s = view.sample
+        ax.rect(80 + 12 * s.pickup, 40, 4, 4, 16777215)
+        ax.rect(80 + 12 * s.x[1], 32, 6, 6, 65535)
+        ax.rect(80 + 12 * s.x[2], 48, 6, 6, 16776960)
+        -- Emphasize this seat's score. A spectator sees two thin bars.
+        for slot = 1, 2 do
+            local height = if slot == view.slot then 4 else 2
+            local color = if slot == 1 then 65535 else 16776960
+            ax.rect(8, slot * 8, 1 + 8 * s.score[slot], height, color)
+        end
+    end,
 }

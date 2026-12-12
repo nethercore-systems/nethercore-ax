@@ -1,0 +1,431 @@
+//! Production Game, ordinary pickup rules, socket-free GGRS delivery.
+use super::*;
+use crate::{
+    InputSession, Sample, ax_compile_worker,
+    cartridge::{Layout, Mode},
+    input::{Action, ActionKind, ActionSchema, DigitalSample, MAX_SLOTS},
+};
+use ggrs::{
+    PlayerType::{Local, Remote},
+    SessionState,
+};
+use std::{cell::RefCell, rc::Rc, time::Instant};
+
+#[path = "../../tests/support/link.rs"]
+mod link;
+use link::{Link, Port};
+
+const PICKUP: &str = include_str!("../../examples/pickup/main.luau");
+const BOTH: &[Option<u8>] = &[Some(1), Some(2)];
+const SWAPPED: &[Option<u8>] = &[Some(2), Some(1)];
+
+fn start(source: &str, delivery: Delivery) -> Game {
+    ax_compile_worker();
+    let manifest = Manifest {
+        contract_version: 1,
+        modes: &[Mode {
+            id: "pickup-duel",
+            layouts: &[Layout {
+                players: 2,
+                team_sizes: &[1, 1],
+            }],
+        }],
+        expected_match_duration: None,
+    };
+    let context = Context {
+        version: 1,
+        mode: "pickup-duel".into(),
+        teams: vec![Some(1), Some(2)],
+        seed: 2,
+        params: [("spawn_distance".into(), 2)].into(),
+    };
+    let mut game = Game::start(&manifest, context, source, delivery).unwrap();
+    assert_eq!(take_calls(&mut game), ["load", "init"]);
+    game
+}
+
+// Count protected calls outside the VM so restoring an image cannot hide a callback.
+fn take_calls(game: &mut Game) -> Vec<&'static str> {
+    std::mem::take(&mut game.vm.as_mut().unwrap().calls)
+}
+
+#[test]
+fn draw_effects_are_discarded_even_on_error() {
+    let probe = r#"
+        local nested = {value=7}
+        local sample = {a=nested, b=nested}
+        sample.self = sample
+        local hidden, retained, n = {{value=9}}, nil, 0
+        local function clean()
+            assert(ax.view()==nil and ax.session().viewer==nil and retained==nil)
+            assert(hidden[1].value==9 and nested.value==7)
+        end
+        clean()
+        return {sample=sample,
+            init=function(...) clean(); assert(select('#',...)==0 and n==0); n=1 end,
+            update=function(...)
+                clean(); assert(select('#',...)==0 and n==1)
+                nested.value+=1
+                ax.finish_match({scores={nested.value, ax.random_u16()}})
+            end,
+            draw=function(...)
+                assert(select('#',...)==0 and retained==nil and n==1)
+                local v=ax.view()
+                assert(v.sample.self.a==nested and v.sample.b==nested)
+                retained=v; n=42; hidden[1].value=0
+                ax.rect(v.slot, ax.random_u16(), 1, 1, 0)
+                if v.slot==2 then BAD end
+            end}
+    "#;
+    let forward = |g: &mut Game| {
+        let schema = schema();
+        let mut history =
+            InputSession::new(&[Local; 2], 3, schema.clone(), Port(0, Default::default())).unwrap();
+        let mut results = vec![];
+        let ran = g
+            .dispatch(
+                Duration::MAX,
+                1,
+                |f| history.step(f, &schema, &wait(f)),
+                |r| results.push(r.clone()),
+            )
+            .unwrap();
+        assert_eq!(ran, 1);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].outcome.values[&1], 8);
+        results
+    };
+    let control = forward(&mut start(&probe.replace("BAD", ""), Delivery::Live));
+    for bad in [
+        "",
+        "nested.value=8",
+        "local alias=v.sample.self.b; alias.value=8",
+        "v.sample.a={}",
+        "v.slot=1",
+        "ax.session().teams[1]=2",
+        "ax.input(1)",
+        "ax.finish_match({draw=true})",
+        "ax.rect(0,0,1,1,0/0)",
+        "ax.rect('3',0,1,1,1)",
+        "ax.rect(1.5,0,1,1,1)",
+        "ax.rect(1,2,0,4,5)",
+        "ax.rect(1,2,3,4,16777216)",
+        "for i=1,32 do ax.rect(i,0,1,1,1) end",
+        "while true do end",
+        "local s='x'; for i=1,24 do s=s..s end",
+    ] {
+        let mut game = start(&probe.replace("BAD", bad), Delivery::Live);
+        let views = game.draw(BOTH);
+        if bad.is_empty() {
+            let views = views.unwrap();
+            assert_eq!(views.len(), 2);
+            for (i, view) in views.iter().enumerate() {
+                assert_eq!(
+                    view.rects,
+                    [[i as i32 + 1, control[0].outcome.values[&2], 1, 1, 0]]
+                );
+            }
+        } else {
+            let stop = if bad.starts_with("while") {
+                Some(Stop::Work)
+            } else if bad.starts_with("local s=") {
+                Some(Stop::Memory)
+            } else {
+                None
+            };
+            assert!(
+                matches!(views, Err(Fault::Guest("draw", why)) if why==stop),
+                "{bad}: {views:?}"
+            );
+        }
+        assert_eq!(game.draw(&[Some(1)]).unwrap()[0].rects.len(), 1);
+        assert_eq!(game.last_confirmed(), None);
+        assert_eq!(forward(&mut game), control, "{bad}");
+    }
+}
+
+#[test]
+fn recording_is_bounded_and_only_available_in_draw() {
+    let noop = "local function f() end; return {init=f,update=f,draw=f}";
+    let mut game = start(noop, Delivery::Live);
+    for invalid in [&[Some(0)][..], &[Some(3)], &[None; MAX_SLOTS + 1]] {
+        assert!(game.draw(invalid).is_err());
+    }
+    assert!(take_calls(&mut game).is_empty());
+    assert!(game.draw(&[None]).unwrap()[0].rects.is_empty());
+    let full = noop.replace(
+        "draw=f",
+        "draw=function() for i=1,32 do ax.rect(i,0,1,1,0) end end",
+    );
+    let mut game = start(&full, Delivery::Live);
+    assert_eq!(game.draw(&[Some(1)]).unwrap()[0].rects.len(), 32);
+
+    let fault = noop.replace("update=f", "update=function() ax.rect(0,0,1,1,0) end");
+    let mut game = start(&fault, Delivery::Live);
+    game.draw(BOTH).unwrap();
+    let schema = schema();
+    let mut history =
+        InputSession::new(&[Local; 2], 3, schema.clone(), Port(0, Default::default())).unwrap();
+    let failed = game.dispatch_checked(
+        Duration::MAX,
+        4,
+        |f| history.step(f, &schema, &wait(f)),
+        |_| panic!("published a failed update"),
+    );
+    assert!(matches!(failed, Err(Fault::Guest("update", None))));
+    assert_eq!((game.frame(), game.last_confirmed()), (0, None));
+    assert!(game.draw(BOTH).is_err());
+}
+
+// Check every post-update row *inside* the ordinary cart, including skipped
+// redraws and intermediate resimulation. No watches or draws inside dispatch.
+fn pickup() -> Game {
+    let checked = format!("local function entry()\n{PICKUP}\nend\n")
+        + r#"
+        local cart = entry()
+        local update, n = cart.update, 0
+        local wait = {{-1,1,0,0}, {-1,0,0,1}, {-2,2,0,1}, {-1,1,0,1}}
+        local predicted = {[2]={0,0,1,0}, [3]={-2,2,1,0}}
+        cart.update = function()
+            assert(ax.view()==nil)
+            update()
+            n+=1
+            local row = if predicted[n] and ax.input(1).held==1 then predicted[n] else wait[n]
+            local s = cart.sample
+            assert(s.pickup==0 and s.x[1]==row[1] and s.x[2]==row[2])
+            assert(s.score[1]==row[3] and s.score[2]==row[4])
+        end
+        return cart
+    "#;
+    start(&checked, Delivery::Live)
+}
+
+fn schema() -> ActionSchema {
+    ActionSchema::new(&[Action {
+        name: "move",
+        kind: ActionKind::Button,
+    }])
+    .unwrap()
+}
+
+fn wait(frame: Frame) -> [Sample; 2] {
+    [b"PP", b"RH", b"IR", b"PP"][frame as usize].map(|key| Sample {
+        buttons: DigitalSample {
+            held: u64::from(matches!(key, b'P' | b'H')),
+            pressed: u64::from(key == b'P'),
+            released: u64::from(key == b'R'),
+        },
+        ..Default::default()
+    })
+}
+
+fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
+    // Independently specified marker positions and bar lengths, initial then 0..3.
+    let [x1, x2, w1, w2] = match (game.frame(), predicted) {
+        (2, true) => [80, 80, 9, 1],
+        (3, true) => [56, 104, 9, 1],
+        (n, _) => [
+            [56, 104, 1, 1],
+            [68, 92, 1, 1],
+            [68, 80, 1, 9],
+            [56, 104, 1, 9],
+            [68, 92, 1, 9],
+        ][n as usize],
+    };
+    let views = game.draw(slots).unwrap();
+    assert_eq!(take_calls(game), vec!["draw"; slots.len()]);
+    assert_eq!(views.len(), slots.len());
+    for (view, &slot) in views.iter().zip(slots) {
+        assert_eq!(view.slot, slot);
+        assert_eq!(
+            view.rects,
+            [
+                [80, 40, 4, 4, 16777215],
+                [x1, 32, 6, 6, 65535],
+                [x2, 48, 6, 6, 16776960],
+                [8, 8, w1, if slot == Some(1) { 4 } else { 2 }, 65535],
+                [8, 16, w2, if slot == Some(2) { 4 } else { 2 }, 16776960],
+            ]
+        );
+    }
+}
+
+fn winner() -> MatchResult {
+    MatchResult {
+        tick: 1,
+        outcome: Outcome {
+            kind: OutcomeKind::Scores,
+            teams: false,
+            values: [(1, 0), (2, 1)].into(),
+        },
+    }
+}
+
+#[test]
+fn local_views_across_a_real_late_correction() {
+    let schema = schema();
+    for slots in [&[][..], &[Some(1)], &[Some(2)], BOTH, SWAPPED, &[None]] {
+        for late in [false, true] {
+            let wire = Rc::<RefCell<Link>>::default();
+            let roster = if late { [Remote(1), Local] } else { [Local; 2] };
+            let mut history =
+                InputSession::new(&roster, 3, schema.clone(), Port(0, wire.clone())).unwrap();
+            let mut game = pickup();
+            let mut published = vec![];
+            let mut attempts = vec![];
+            let mut advances = vec![];
+            let mut peer = late.then(|| {
+                let mut sender = InputSession::new(
+                    &[Local, Remote(0)],
+                    3,
+                    schema.clone(),
+                    Port(1, wire.clone()),
+                )
+                .unwrap();
+                // The sender predicts slot two, not the receiver's slot one.
+                let other = start(PICKUP, Delivery::OfflineReplay);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while (history.poll().unwrap(), sender.poll().unwrap())
+                    != (SessionState::Running, SessionState::Running)
+                {
+                    assert!(Instant::now() < deadline);
+                }
+                (sender, other)
+            });
+            present(&mut game, slots, false);
+            for attempt in 0..if late { 5 } else { 4 } {
+                if let Some((sender, other)) = &mut peer {
+                    wire.borrow_mut().hold_a = (1..=3).contains(&attempt);
+                    if attempt < 4 {
+                        assert_eq!(
+                            other
+                                .dispatch(
+                                    Duration::MAX,
+                                    1,
+                                    |f| sender.step(f, &schema, &wait(f)[..1]),
+                                    |_| panic!("offline publication")
+                                )
+                                .unwrap(),
+                            1
+                        );
+                    }
+                }
+                let ran = game
+                    .dispatch(
+                        Duration::MAX,
+                        1,
+                        |f| {
+                            attempts.push(f);
+                            let step = history.step(f, &schema, &wait(f)[usize::from(late)..])?;
+                            for request in &step.0 {
+                                if let GgrsRequest::AdvanceFrame { inputs } = request {
+                                    advances.push([inputs[0].0, inputs[1].0]);
+                                }
+                            }
+                            Ok(step)
+                        },
+                        |r| published.push(r.clone()),
+                    )
+                    .unwrap();
+                let stalled = late && attempt == 3;
+                assert_eq!(ran, u16::from(!stalled));
+                let updates = if attempt == 4 { 3 } else { ran.into() };
+                assert_eq!(take_calls(&mut game), vec!["update"; updates]);
+                let predicted = late && (1..=3).contains(&attempt);
+                if predicted {
+                    assert_eq!(game.last_confirmed(), Some(0));
+                    assert!(game.confirmed_result().is_none() && published.is_empty());
+                }
+                present(&mut game, slots, predicted);
+                if slots.len() == 2 {
+                    present(
+                        &mut game,
+                        if slots == BOTH { SWAPPED } else { BOTH },
+                        predicted,
+                    );
+                }
+            }
+            assert_eq!(
+                attempts,
+                if late {
+                    vec![0, 1, 2, 3, 3]
+                } else {
+                    vec![0, 1, 2, 3]
+                }
+            );
+            let w = game.work();
+            // The two speculative rows carry held, but not pressed. The
+            // remaining suffix must be the exact actual samples, in order.
+            let mut expected = vec![wait(0)];
+            if late {
+                let held = wait(1)[1];
+                expected.extend([[held, held], [held, wait(2)[1]]]);
+            }
+            expected.extend([wait(1), wait(2), wait(3)]);
+            assert_eq!(advances, expected);
+            assert_eq!(
+                (w.stalls, w.restores, w.max_depth, w.resimulated),
+                if late { (1, 1, 2, 2) } else { (0, 0, 0, 0) }
+            );
+            assert_eq!((game.frame(), game.last_confirmed()), (4, Some(3)));
+            assert_eq!(game.confirmed_result(), Some(&winner()));
+            assert_eq!(published, [winner()]);
+        }
+    }
+}
+
+#[test]
+fn pickup_cadence() {
+    use std::io::Write;
+    let schema = schema();
+    for mode in ["disabled", "slow", "irregular", "uncapped"] {
+        let mut game = pickup();
+        let mut history =
+            InputSession::new(&[Local; 2], 3, schema.clone(), Port(0, Default::default())).unwrap();
+        let mut published = vec![];
+        let mut ticks = vec![];
+        let (mut frames, mut dispatches, mut catch_up, mut burst) = (0, 0usize, 0, Duration::ZERO);
+        let mut longest_draw = Duration::ZERO;
+        let start = Instant::now();
+        while game.frame() < 4 {
+            assert!(start.elapsed() < Duration::from_secs(5) && dispatches < 100_000);
+            let due = if mode == "uncapped" {
+                start.elapsed()
+            } else {
+                Duration::from_millis([0, 3, 11, 12, 55, 55][dispatches])
+            };
+            let begin = Instant::now();
+            let ran = game
+                .dispatch(
+                    due,
+                    (4 - game.frame() as u16).min(2),
+                    |f| {
+                        ticks.push(f);
+                        history.step(f, &schema, &wait(f))
+                    },
+                    |r| published.push(r.clone()),
+                )
+                .unwrap();
+            if ran > 0 {
+                burst = burst.max(begin.elapsed());
+            }
+            if mode != "uncapped" {
+                assert_eq!(ran, [0, 0, 1, 0, 2, 1][dispatches]);
+            }
+            assert_eq!(take_calls(&mut game), vec!["update"; ran.into()]);
+            dispatches += 1;
+            catch_up += usize::from(ran > 1);
+            if mode != "disabled" && (mode != "slow" || dispatches.is_multiple_of(3)) {
+                let begin = Instant::now();
+                present(&mut game, BOTH, false);
+                longest_draw = longest_draw.max(begin.elapsed());
+                frames += 1;
+            }
+        }
+        assert_eq!(ticks, [0, 1, 2, 3]);
+        assert_eq!(game.last_confirmed(), Some(3));
+        assert_eq!(published, [winner()]);
+        // Visible in ordinary workspace CI, separate from the straight trace.
+        writeln!(std::io::stderr(), "Game {mode}: ticks={} frames={frames} dispatches={dispatches} catch_up={catch_up} max_update_burst={burst:?} max_frame_check={longest_draw:?}", game.frame()).unwrap();
+    }
+}
