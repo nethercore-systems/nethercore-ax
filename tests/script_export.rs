@@ -438,6 +438,72 @@ fn static_mesh_clean_exports_and_recovery() {
 }
 
 #[test]
+fn static_mesh_winding_survives_cancellation() {
+    let dir = project("winding");
+    for name in ["ax.toml", "main.luau", "mesh.json"] {
+        fs::copy(Path::new("examples/pickup").join(name), dir.join(name)).unwrap();
+    }
+    let output = dir.join("game.axrom");
+    cli(&dir, &output, true);
+    let good = fs::read(&output).unwrap();
+    let at = good.len() - 183;
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(good.as_slice(), None).unwrap();
+    let destinations = || [Resident, PlannedGraphics].map(|p| budgets.usage(p));
+    let baseline = destinations();
+
+    // The first lies on y = 3x. The second is clockwise in stored binary32;
+    // only its reversed order is valid. Changing the origin must not matter.
+    for (positions, bounds, flat) in [
+        (
+            "[[1,3,0],[0,0,0],[6.938893903907228e-17,2.0816681711721685e-16,0]]",
+            [0f32, 0., 0., 1., 3., 0.],
+            true,
+        ),
+        (
+            "[[1,1,0],[5e-17,0,0],[8e-17,5e-17,0]]",
+            [5e-17, 0., 0., 1., 1., 0.],
+            false,
+        ),
+    ] {
+        let xyz: [[f32; 3]; 3] = serde_json::from_str(positions).unwrap();
+        for (mut indices, valid) in [([0u32, 1, 2], false), ([1, 0, 2], !flat)] {
+            for _ in 0..3 {
+                let json = format!(r#"{{"positions":{positions},"triangles":[{indices:?}]}}"#);
+                fs::write(dir.join("mesh.json"), json).unwrap();
+                // Frame and checksum a separate record even when export refuses.
+                let mut rom = good[..at].to_vec();
+                rom.extend([1, 0, 12, 0, 3, 0, 0, 0, 3, 0, 0, 0]);
+                rom.extend(bounds.into_iter().flat_map(f32::to_le_bytes));
+                rom.extend(b"\x06pickup");
+                rom.extend(xyz.into_iter().flatten().flat_map(f32::to_le_bytes));
+                rom.extend(indices.into_iter().flat_map(u32::to_le_bytes));
+                rom.extend(Sha256::digest(&rom[at..]));
+                let admission = slot.read_rom(rom.as_slice(), None);
+                let report = cli(&dir, &output, valid);
+                let installed = slot.installed().unwrap().mesh().unwrap();
+                if valid {
+                    admission.unwrap();
+                    assert_eq!(fs::read(&output).unwrap(), rom);
+                    assert!(installed.indices().eq(indices));
+                } else {
+                    assert!(report.contains("CCW"));
+                    assert!(admission.unwrap_err().to_string().contains("CCW"));
+                    assert_eq!(destinations(), baseline);
+                    assert_eq!(fs::read(&output).unwrap(), good);
+                    assert_eq!(installed.geometry(), &good[at + 43..at + 151]);
+                }
+                assert_eq!(budgets.usage(Temporary).live, 0);
+                println!("flat={flat} {indices:?}: export and admission accepted={valid}");
+                indices.rotate_left(1);
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn static_mesh_preflight_before_reservations() {
     let build = build(Path::new("examples/pickup")).unwrap();
     let good = build.bytes();

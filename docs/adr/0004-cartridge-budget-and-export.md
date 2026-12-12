@@ -39,9 +39,9 @@ Set the envelope word to **3**. Keep the header, schema 1 or 2 manifest, expande
 | 37 + K | V binary32 XYZ triples, then I zero-based `u32` indices in triangle order |
 | 37 + K + 12V + 4I | 32-byte SHA-256 of all preceding bytes of this record, for corruption detection, not authentication |
 
-The [validator](../../src/cartridge/mesh.rs) bounds counts by the exact remaining slice before traversal. Require finite positions and bounds, indices below V and positive signed XY area for every triangle (counterclockwise viewed from +Z, tested in binary64). This first subset supports front-facing reliefs, including planar ones, not arbitrary closed surfaces. Use [ADR 0017](0017-spatial-conventions.md) metres and axes. Nothing here defines collision.
+The [validator](../../src/cartridge/mesh.rs) bounds counts by the exact remaining slice before traversal. Require finite positions and bounds, indices below V and positive signed XY area for every triangle (counterclockwise viewed from +Z). Use the adaptive orientation sign of the stored binary32 coordinates, with no minimum area. Cyclic index rotations preserve the sign. This first subset supports front-facing reliefs, including planar ones, not arbitrary closed surfaces. Use [ADR 0017](0017-spatial-conventions.md) metres and axes. Nothing here defines collision.
 
-Validate in the charged acquisition buffer with fixed temporary space for the view, extrema, triangle and hash state, released before inflate. Before allocating destinations reserve `M + S + 37 + K + 12V + 4I` resident bytes and separately `12V + 4I` planned graphics bytes. Keep both guards with the installed ROM. No device allocation or upload occurs.
+Validate in the charged acquisition buffer with fixed temporary space for the view, extrema, triangle, orientation expansions and hash state, released before inflate. Before allocating destinations reserve `M + S + 37 + K + 12V + 4I` resident bytes and separately `12V + 4I` planned graphics bytes. Keep both guards with the installed ROM. No device allocation or upload occurs.
 
 ### Manifest preflight
 

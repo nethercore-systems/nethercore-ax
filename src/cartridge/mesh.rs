@@ -1,6 +1,7 @@
 //! Unpacked development mesh. Inspect the acquired bytes in place before
 //! reserving destinations. The installed copy uses the same immutable views.
 use super::valid_id;
+use robust::{Coord, orient2d};
 use sha2::{Digest, Sha256};
 
 const STRIDE: usize = 12;
@@ -87,7 +88,9 @@ fn bounds(points: impl Iterator<Item = [f32; 3]>) -> Result<[[f32; 3]; 2], &'sta
 // Fixed work space only: borrowed layout, extrema, face and checksum state.
 pub(super) const SCRATCH: usize = size_of::<StaticMesh>()
     + size_of::<[[f32; 3]; 2]>()
-    + size_of::<[[f64; 3]; 3]>()
+    + size_of::<[Coord<f64>; 3]>()
+    // robust 1.2.0 orient2dadapt: B, three U expansions, C1, C2 and D.
+    + size_of::<[f64; 4 + 3 * 4 + 8 + 12 + 16]>()
     + size_of::<Sha256>()
     + CHECKSUM;
 
@@ -98,18 +101,22 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
     }
     let mut indices = mesh.indices();
     while indices.len() != 0 {
-        let mut face = [[0.0; 3]; 3];
+        let mut face = [Coord { x: 0.0, y: 0.0 }; 3];
         for p in &mut face {
             let index = indices.next().unwrap() as usize;
             if index >= mesh.positions().len() {
                 return Err("mesh index out of range");
             }
-            *p = point(&mesh.data[index * STRIDE..]).map(f64::from);
+            let [x, y, _] = point(&mesh.data[index * STRIDE..]);
+            *p = Coord {
+                x: f64::from(x),
+                y: f64::from(y),
+            };
         }
-        // Reference subset: all faces must be CCW as seen from +Z. Widen
-        // before subtraction so finite binary32 coordinates cannot overflow.
+        // Widening alone can lose the sign when edge differences cancel.
+        // Use the adaptive sign on the original XY coordinates, not rounded edges.
         let [a, b, c] = face;
-        if (b[0] - a[0]) * (c[1] - a[1]) <= (b[1] - a[1]) * (c[0] - a[0]) {
+        if orient2d(a, b, c) <= 0.0 {
             return Err("expected nondegenerate CCW mesh face");
         }
     }
