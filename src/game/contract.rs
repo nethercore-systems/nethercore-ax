@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use crate::cartridge::{Manifest, valid_id, validate_manifest};
+use crate::{
+    cartridge::{Manifest, Mode, valid_id, validate_manifest},
+    input::MAX_SLOTS,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
@@ -29,45 +32,59 @@ pub struct Outcome {
 
 pub(super) fn validate(manifest: &Manifest<'_>, context: &Context) -> Result<(), String> {
     validate_manifest(manifest).map_err(|e| format!("invalid manifest: {e:?}"))?;
-    if context.version != manifest.contract_version {
-        return Err("session contract version does not match manifest".into());
-    }
-    let mode = manifest
-        .modes
-        .iter()
-        .find(|m| m.id == context.mode)
-        .ok_or("unknown session mode")?;
-    let players = context.teams.len();
-    if !(1..=16).contains(&players) {
-        return Err("expected 1 to 16 slots".into());
-    }
-    let mut counts = BTreeMap::<u8, u8>::new();
-    for &team in context.teams.iter().flatten() {
-        if team == 0 {
-            return Err("team IDs start at one".into());
+    let mode = manifest.modes.iter().find(|m| m.id == context.mode);
+    context
+        .check_mode(manifest.contract_version, mode)
+        .map_err(Into::into)
+}
+
+impl Context {
+    // The ROM reader and Game both supply the selected, validated declaration.
+    pub(crate) fn check_mode(
+        &self,
+        version: u16,
+        mode: Option<&Mode<'_>>,
+    ) -> Result<(), &'static str> {
+        if self.version != version {
+            return Err("session contract version does not match manifest");
         }
-        *counts.entry(team).or_default() += 1;
-    }
-    if !counts.is_empty() && context.teams.contains(&None) {
-        return Err("team assignment missing for a slot".into());
-    }
-    let mut sizes: Vec<_> = counts.into_values().collect();
-    sizes.sort_unstable();
-    if !mode.layouts.iter().any(|layout| {
-        if usize::from(layout.players) != players || layout.team_sizes.len() != sizes.len() {
-            return false;
+        let mode = mode.ok_or("unknown session mode")?;
+        let players = self.teams.len();
+        if !(1..=MAX_SLOTS).contains(&players) {
+            return Err("expected 1 to 16 slots");
         }
-        let mut expected = layout.team_sizes.to_vec();
-        expected.sort_unstable();
-        expected == sizes
-    }) {
-        return Err("session slots and teams do not match a declared layout".into());
+        let mut ids = [0; MAX_SLOTS];
+        let mut sizes = [0; MAX_SLOTS];
+        let mut count = 0;
+        for &id in self.teams.iter().flatten() {
+            if id == 0 {
+                return Err("team IDs start at one");
+            }
+            let index = ids[..count].iter().position(|&x| x == id).unwrap_or(count);
+            ids[index] = id;
+            sizes[index] += 1;
+            count = count.max(index + 1);
+        }
+        if count != 0 && self.teams.contains(&None) {
+            return Err("team assignment missing for a slot");
+        }
+        sizes[..count].sort_unstable();
+        if !mode.layouts.iter().any(|layout| {
+            if usize::from(layout.players) != players || layout.team_sizes.len() != count {
+                return false;
+            }
+            let mut expected = [0; MAX_SLOTS];
+            expected[..count].copy_from_slice(layout.team_sizes);
+            expected[..count].sort_unstable();
+            expected == sizes
+        }) {
+            return Err("session slots and teams do not match a declared layout");
+        }
+        if self.params.len() > 32 || self.params.keys().any(|key| !valid_id(key)) {
+            return Err("invalid session parameters");
+        }
+        Ok(())
     }
-    // Development bounds for agreed parameters; keys use the manifest's ID syntax.
-    if context.params.len() > 32 || context.params.keys().any(|key| !valid_id(key)) {
-        return Err("invalid session parameters".into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
