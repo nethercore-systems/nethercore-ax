@@ -57,8 +57,10 @@ impl Meter {
         Ok(())
     }
 
-    pub(crate) fn stopped(&self) -> Option<Stop> {
-        self.stopped.get()
+    // Game consumes the stop at the protected boundary. A failed draw is
+    // discarded; a failed update drops the instance. HostVm retains its latch.
+    pub(crate) fn take_stop(&self) -> Option<Stop> {
+        self.stopped.take()
     }
 
     fn record(&self, reason: Stop) -> Stop {

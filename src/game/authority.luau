@@ -1,9 +1,11 @@
--- Context and samples are host-built trees, never guest-supplied tables.
+-- Mark before descending: the cart's sample can contain aliases and cycles.
 local function freeze_tree(t)
-    for _, v in next, t do
+    if table.isfrozen(t) then return end
+    table.freeze(t)
+    for k, v in next, t do
+        if type(k) == "table" then freeze_tree(k) end
         if type(v) == "table" then freeze_tree(v) end
     end
-    if not table.isfrozen(t) then table.freeze(t) end
 end
 
 local function integer(v, lo, hi)
@@ -66,10 +68,18 @@ return function(ctx, guestChunk)
         end
     end
 
-    local inputs, first
+    local inputs, first, view, rects, limit
     local function random_u16() return math.random(0, 65535) end
     local ax = table.freeze({
         session = function() return ctx end,
+        view = function() return view end,
+        rect = function(x, y, w, h, rgb)
+            assert(rects and #rects < limit, "rect requires draw and available space")
+            assert(integer(x, -2147483648, 2147483647) and integer(y, -2147483648, 2147483647))
+            assert(integer(w, 1, 2147483647) and integer(h, 1, 2147483647))
+            assert(integer(rgb, 0, 16777215))
+            rects[#rects + 1] = {x, y, w, h, rgb}
+        end,
         input = function(slot)
             assert(inputs and integer(slot, 1, players), "input requires update and a valid slot")
             return inputs[slot]
@@ -103,6 +113,14 @@ return function(ctx, guestChunk)
         first = nil
         return result
     end
+    -- The host rolls back this whole call, including the freeze and closure cells.
+    local function paint(slot, capacity)
+        view = {slot = slot, sample = cart.sample}
+        freeze_tree(view)
+        rects, limit = {}, capacity
+        draw()
+        return rects
+    end
     -- Signal absent callbacks by type, never by matching guest error text.
-    return init, update and tick, draw
+    return init, update and tick, draw and paint
 end
