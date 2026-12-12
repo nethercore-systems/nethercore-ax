@@ -61,6 +61,8 @@ Cartridges implement exactly `init()`, `update()` and `draw()`. The host schedul
 
 [ADR 0023](adr/0023-player-save-slots.md) maps cart-scoped saves to session slots before initialization; only the local owner writes confirmed changes.
 
+[ADR 0028](adr/0028-cpu-player.md) selects one CPU-only command on the ordinary Player and a bounded, versioned receipt for same-build reproduction. The examples are proposals, not a shipped CLI or a media capture decision.
+
 ### Deterministic Luau: trusted pickup-duel profile
 
 This is the source subset exercised by the headless fixture, not a frozen AX language or an untrusted-cartridge loader. A cart may keep ordinary local tables and closures. Use `local match = fixture_session` at module load or in any callback.
