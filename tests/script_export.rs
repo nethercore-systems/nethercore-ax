@@ -308,6 +308,147 @@ fn editable_duel_and_reordered_declarations() {
 }
 
 #[test]
+fn records_validate_before_publish_and_resident_allocation() {
+    let dir = project("records");
+    let output = dir.join("game.axrom");
+    let source = include_str!("../examples/pickup/records.toml");
+    let entry = include_str!("../examples/pickup/records.luau");
+    let config = dir.join("ax.toml");
+    fs::write(&config, source).unwrap();
+    fs::write(dir.join("main.luau"), entry).unwrap();
+    fs::copy("examples/pickup/mesh.json", dir.join("mesh.json")).unwrap();
+    let start = Instant::now();
+    let report = cli(&dir, &output, true);
+    let export_time = start.elapsed();
+    let good = fs::read(&output).unwrap();
+    for (from, to, cause) in [
+        ("records.west", "records.east", "duplicate"),
+        ("records.east", "records.East", "ID"),
+        ("\"marker\"", "\"body\"", "kind"),
+        ("parent = \"lane\"", "parent = 'absent'", "parent"),
+        (
+            "kind = \"region\"",
+            "kind = 'region'\nparent = 'west'",
+            "cyclic",
+        ),
+        ("[2, 1, 3]", "[nan, 1, 3]", "translation"),
+        ("[2, 1, 3]", "[1e100, 1, 3]", "transform"),
+        ("[0, 2, 0, 0]", "[0, 0, 0, 0]", "rotation"),
+        ("scale = [2, 1, 1]", "scale = [0, 1, 1]", "scale"),
+        ("amount = 25", "amount = '25'", "finite number"),
+        ("amount = 25", "extra = 25", "undeclared"),
+        ("\"number\"", "\"integer\"", "declaration"),
+        ("\"healthpack\"", "10", "expected string"),
+        ("start = \"west\"", "start = 'north'", "unknown record"),
+        ("mesh = \"pickup\"", "mesh = 'other'", "unknown mesh"),
+    ] {
+        fs::write(&config, source.replacen(from, to, 1)).unwrap();
+        let err = cli(&dir, &output, false);
+        assert!(err.contains("ax.toml:") && err.contains(cause), "{err}");
+        assert_eq!(fs::read(&output).unwrap(), good);
+    }
+    let (prefix, rows) = source.split_once("[scene.records.west]").unwrap();
+    let (west, rest) = rows.split_once("[scene.records.east]").unwrap();
+    fs::write(
+        &config,
+        format!("{prefix}[scene.records.east]{rest}\n[scene.records.west]{west}"),
+    )
+    .unwrap();
+    cli(&dir, &output, true);
+    assert_eq!(fs::read(&output).unwrap(), good);
+    fs::remove_dir_all(dir).unwrap();
+
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    let start = Instant::now();
+    slot.read_rom(good.as_slice(), None).unwrap();
+    let admission = start.elapsed();
+    let word = |at| u32::from_le_bytes(good[at..at + 4].try_into().unwrap()) as usize;
+    let len_at = 20 + word(8) + word(12);
+    let len = word(len_at);
+    let at = len_at + 4;
+    assert_eq!(good.len(), at + len + 183);
+    let resident = entry.len() + 35 + len + 151;
+    assert!(report.contains(&format!(
+        "scene ax.toml compiled={len} stored={len} resident={len}"
+    )));
+    assert!(report.contains(&format!("container=24 resident={resident} upload=108")));
+    let live = || [Resident, PlannedGraphics, Temporary].map(|p| budgets.usage(p).live);
+    assert_eq!(live(), [resident, 108, 0]);
+    let peak = budgets.usage(Temporary).peak;
+    println!(
+        "records export={export_time:?} admission={admission:?} temporary_peak={peak} sha256={:x}\n{report}",
+        Sha256::digest(&good)
+    );
+    let baseline = budgets.usage(Resident);
+    let mut reject = |bytes: &[u8], cause: &str| {
+        let err = slot.read_rom(bytes, None).unwrap_err().to_string();
+        assert!(
+            err.contains(cause) && err.len() < 120,
+            "{err}, expected {cause}"
+        );
+        assert_eq!(budgets.usage(Resident), baseline);
+        assert_eq!(live(), [resident, 108, 0]);
+        assert_eq!(slot.installed().unwrap().source(), entry);
+    };
+    reject(&good[..at + len], "mesh");
+    let mut bad = good.clone();
+    bad[len_at..at].copy_from_slice(&u32::MAX.to_le_bytes());
+    reject(&bad, "scene length");
+    let directory =
+        b"\x01\x03\x04east\x04lane\x04west\x03\x06amount\x01\x0bpickup type\x02\x05start\x03";
+    assert!(good[at..].starts_with(directory));
+    let east = directory.len();
+    let basis = east + b"\x01\x06pickup".len();
+    let props = basis + 48;
+    let lane = props + 1 + 10 + 3 + "healthpack".len();
+    assert_eq!(&good[at + lane..at + lane + 2], &[2, 0]);
+    for (offset, replacement, cause) in [
+        (1, &[255][..], "count"),
+        (2, &[255], "scene"),
+        (3, b"East", "ID"),
+        (8, b"east", "ID"),
+        (east - 1, &[0], "declaration"),
+        (east, &[0], "kind"),
+        (east + 2, b"absent", "mesh"),
+        (basis, &[0; 12], "transform"),
+        (basis + 36, &f32::INFINITY.to_le_bytes(), "transform"),
+        (props, &[255], "count"),
+        (props + 1, &[3], "field"),
+        (props + 2, &[2], "mistyped"),
+        (props + 3, &f64::NAN.to_le_bytes(), "number"),
+        (props + 11, &[0], "unordered"),
+        (props + 14, &[255], "text"),
+        (lane + 53, &[3], "unknown scene record"),
+    ] {
+        let mut bad = good.clone();
+        bad[at + offset..at + offset + replacement.len()].copy_from_slice(replacement);
+        reject(&bad, cause);
+    }
+    for (pool, free) in [
+        (Resident, (128 << 20) - resident * 2),
+        (Temporary, (32 << 20) - peak),
+    ] {
+        let pressure = budgets.reserve(pool, free).unwrap();
+        let over = budgets.reserve(pool, 1).unwrap();
+        let before = live();
+        assert!(
+            slot.read_rom(good.as_slice(), None)
+                .unwrap_err()
+                .to_string()
+                .contains("budget")
+        );
+        assert_eq!(live(), before);
+        drop(over);
+        slot.read_rom(good.as_slice(), None).unwrap();
+        drop(pressure);
+        assert_eq!(live(), [resident, 108, 0]);
+    }
+    slot.unload();
+    assert_eq!(live(), [0; 3]);
+}
+
+#[test]
 fn static_mesh_clean_exports_and_recovery() {
     let dir = project("mesh");
     let publish = dir.join("publish");

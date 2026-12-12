@@ -56,8 +56,9 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, guestChunk)
+return function(ctx, records, guestChunk)
     freeze_tree(ctx)
+    if records then freeze_tree(records) end
     local players = ctx.player_count
     local team_ids, team_count = {}, 0
     for slot = 1, players do
@@ -72,6 +73,7 @@ return function(ctx, guestChunk)
     local function random_u16() return math.random(0, 65535) end
     local ax = table.freeze({
         session = function() return ctx end,
+        record = function(id) return if records then records[id] else nil end,
         view = function() return view end,
         -- The development envelope has one immutable mesh. No resource handles.
         mesh = function(x, y, z, rgb)

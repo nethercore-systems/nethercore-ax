@@ -4,6 +4,7 @@ pub mod budget;
 pub mod export;
 mod mesh;
 mod reader;
+pub(crate) mod scene;
 pub use mesh::StaticMesh;
 pub use reader::{Rom, RomError};
 #[cfg(test)]
