@@ -7,7 +7,7 @@ Nethercore AX is a virtual console in early development for small, competitive 3
 
 AX specifies the machine, not how you build your game. Your Luau code owns movement, entities and rules; there’s no required scene graph or ECS. The host is designed to rewind and replay simulation ticks when input arrives late, without game-specific save and restore code. The target is 120 ticks per second for up to 16 players, not a qualified performance claim.
 
-A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB** is the aim for ordinary arcade games. Source projects have no AX size cap. The planned [exporter](docs/adr/0004-cartridge-budget-and-export.md) converts, deduplicates and packs ordinary assets alongside the game’s Luau code.
+A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB** is the aim for ordinary arcade games. Source projects have no AX size cap. The [development exporter](docs/adr/0004-cartridge-budget-and-export.md#export-a-script-project) builds a single Luau entry and its match declarations. From the repository root, run `cargo run --locked --release --bin ax-export -- examples/duel target/duel.axrom`.
 
 The [planned editor](docs/adr/0008-luau-first-applications.md) is itself a Luau application built on AX. Its tools will use the same project and asset operations as command-line builds. Playtesting will run a separate game instance with ordinary cartridge restrictions.
 

@@ -1,0 +1,5 @@
+contract = 1
+entry = "main.luau"
+
+[modes]
+pickup-duel = [[2], [2, 1, 1]]

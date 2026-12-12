@@ -1,10 +1,14 @@
-//! ADR 0004 development envelope 1, manifest schema 1. No compiler or guest here.
+//! ADR 0004 development envelopes 1 and 2, manifest schema 1. No compiler or guest here.
 use super::{
     Layout, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES, Mode,
     budget::{Budgets, CartridgeSlot, Pool, Reservation},
     check_packaged_size, valid_counts, valid_id, valid_sizes,
 };
 use crate::{game::Context, input::MAX_SLOTS};
+use miniz_oxide::inflate::{
+    TINFLStatus,
+    core::{DecompressorOxide, decompress, inflate_flags::*},
+};
 use std::{fmt, io::Read, time::Duration};
 
 const HEADER: usize = 16;
@@ -89,7 +93,11 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     "reduce the package",
                 )
             })?;
-            let (manifest, entry) = sections(&bytes)?;
+            let Sections {
+                manifest,
+                entry,
+                expanded,
+            } = sections(&bytes)?;
             let _scratch = budgets
                 .reserve(Pool::Temporary, scratch())
                 .map_err(temporary)?;
@@ -107,38 +115,57 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     .map_err(|cause| RomError(HEADER, cause, "choose a supported session"))?;
             }
             let start = bytes.len() - entry.len();
-            let source = std::str::from_utf8(entry)
-                .map_err(|e| invalid(start + e.valid_up_to(), "expected UTF-8 Luau source"))?;
-            // Luau bytecode can be valid UTF-8. Versions overlapping whitespace
-            // are followed by a control byte. Never auto-detect at launch.
-            let first = entry.iter().find(|&&b| !matches!(b, 9..=13 | b' '));
-            if entry.contains(&0) || first.is_some_and(u8::is_ascii_control) {
-                return Err(invalid(start, "expected text source, not bytecode"));
+            if expanded.is_none() {
+                std::str::from_utf8(entry)
+                    .map_err(|e| invalid(start + e.valid_up_to(), "expected UTF-8 Luau source"))?;
+                check_text(entry, start)?;
             }
-
-            // M + S is exactly the checked body length. Both are byte allocations;
-            // the stored entry expands 1:1 and there is no GPU allocation.
-            let resident = budgets
-                .reserve(Pool::Resident, bytes.len() - HEADER)
-                .map_err(|_| {
-                    RomError(HEADER, "resident budget exceeded", "free assets and retry")
-                })?;
+            let len = expanded.unwrap_or(entry.len());
+            let total = manifest
+                .len()
+                .checked_add(len)
+                .ok_or(invalid(start, "length overflow"))?;
+            // The non-wrapping decoder uses the resident destination as its dictionary.
+            // Its only additional tables outside DecompressorOxide are Huffman scratch.
+            let _decoder = if expanded.is_some() {
+                let work = size_of::<DecompressorOxide>()
+                    + size_of::<[u16; 16]>()
+                    + size_of::<[u32; 17]>();
+                Some(budgets.reserve(Pool::Temporary, work).map_err(temporary)?)
+            } else {
+                None
+            };
+            let resident = budgets.reserve(Pool::Resident, total).map_err(|_| {
+                RomError(HEADER, "resident budget exceeded", "free assets and retry")
+            })?;
             let mut declarations = Vec::new();
             declarations
                 .try_reserve_exact(manifest.len())
                 .map_err(|_| ALLOCATION)?;
             declarations.extend_from_slice(manifest);
-            let mut text = String::new();
-            text.try_reserve_exact(source.len())
-                .map_err(|_| ALLOCATION)?;
-            text.push_str(source);
-            debug_assert_eq!(
-                declarations.capacity() + text.capacity(),
-                bytes.len() - HEADER
-            );
+            let mut text = Vec::new();
+            text.try_reserve_exact(len).map_err(|_| ALLOCATION)?;
+            if expanded.is_some() {
+                text.resize(len, 0);
+                let decoded = decompress(
+                    &mut DecompressorOxide::new(),
+                    entry,
+                    &mut text,
+                    0,
+                    TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+                );
+                if decoded != (TINFLStatus::Done, entry.len(), len) {
+                    return Err(invalid(start, "invalid zlib stream or length"));
+                }
+                check_text(&text, start)?;
+            } else {
+                text.extend_from_slice(entry);
+            }
+            debug_assert_eq!(declarations.capacity() + text.capacity(), total);
             Ok(Rom {
                 manifest: declarations,
-                source: text,
+                source: String::from_utf8(text)
+                    .map_err(|_| invalid(start, "expected UTF-8 Luau source"))?,
                 duration,
                 budgets,
                 _resident: resident,
@@ -171,16 +198,34 @@ fn acquire(mut input: impl Read) -> Result<Vec<u8>, RomError> {
     Ok(bytes)
 }
 
-fn sections(bytes: &[u8]) -> Result<(&[u8], &[u8]), RomError> {
+pub(super) fn check_text(entry: &[u8], start: usize) -> Result<(), RomError> {
+    // Luau bytecode can be valid UTF-8. Versions overlapping whitespace
+    // are followed by a control byte. Never auto-detect at launch.
+    let first = entry.iter().find(|&&b| !matches!(b, 9..=13 | b' '));
+    if entry.is_empty() || entry.contains(&0) || first.is_some_and(u8::is_ascii_control) {
+        return Err(invalid(start, "expected text source, not bytecode"));
+    }
+    Ok(())
+}
+
+struct Sections<'a> {
+    manifest: &'a [u8],
+    entry: &'a [u8],
+    expanded: Option<usize>, // Only envelope 2 has a compressed entry.
+}
+
+fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let (header, body) = bytes
         .split_at_checked(HEADER)
         .ok_or(invalid(0, "truncated header"))?;
     if &header[..4] != b"AXCR" {
         return Err(invalid(0, "expected AXCR"));
     }
-    if header[4..6] != 1u16.to_le_bytes() {
-        return Err(invalid(4, "unsupported envelope"));
-    }
+    let compressed = match &header[4..6] {
+        [1, 0] => false,
+        [2, 0] => true,
+        _ => return Err(invalid(4, "unsupported envelope")),
+    };
     if header[6..8] != 1u16.to_le_bytes() {
         return Err(invalid(6, "unsupported schema"));
     }
@@ -193,10 +238,30 @@ fn sections(bytes: &[u8]) -> Result<(&[u8], &[u8]), RomError> {
         return Err(invalid(8, "invalid manifest length"));
     }
     let s = length(12)?;
-    if s == 0 || m.checked_add(s) != Some(body.len()) {
+    let (manifest, tail) = body
+        .split_at_checked(m)
+        .ok_or(invalid(8, "truncated manifest"))?;
+    let (entry, expanded) = if compressed {
+        let (word, stream) = tail
+            .split_first_chunk::<4>()
+            .ok_or(invalid(HEADER + m, "missing expanded length"))?;
+        let len = usize::try_from(u32::from_le_bytes(*word))
+            .map_err(|_| invalid(HEADER + m, "length overflow"))?;
+        if len == 0 {
+            return Err(invalid(HEADER + m, "empty source"));
+        }
+        (stream, Some(len))
+    } else {
+        (tail, None)
+    };
+    if s == 0 || s != entry.len() {
         return Err(invalid(12, "source length must fill the remaining file"));
     }
-    Ok(body.split_at(m))
+    Ok(Sections {
+        manifest,
+        entry,
+        expanded,
+    })
 }
 
 struct Records<'a> {
