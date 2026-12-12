@@ -1,12 +1,57 @@
 # ADR 0004: Budget the shipped cartridge, not the source project
 
-**Status:** Owner-approved product decision. The exporter and reader acceptance tests are not yet implemented.
+**Status:** Owner-approved cartridge budget and development framing direction. The proposed bytes below are not a compatibility freeze or evidence of a working reader or exporter.
 
 ## What counts
 
 The hard ROM ceiling is **16 MiB (16,777,216 bytes)**. Measure the byte length of the complete distributable cartridge after compilation, optimization, packaging and final lossless compression. Count all bundled gameplay code, shaders, assets, metadata, game data and container overhead, including headers, tables, padding and trailers. An otherwise valid file exactly at the ceiling passes the size check; one byte more fails. An external build report or debug sidecar does not count and must not be needed to play.
 
 AX targets small, polished, easily shared multiplayer games. **1–8 MiB** is a comfortable target for ordinary arcade games, not a minimum or a second ceiling. There is no AX limit on source-project size. Asset reuse, compression and procedural generation are encouraged; budget the bytes actually shipped, not an uncompressed equivalent. Generated content still consumes the normal runtime budgets when used. No borrowing between ROM, mutable simulation RAM, host rollback history, decoded assets, temporary decode/upload memory or GPU resources. This decision changes none of the runtime limits.
+
+## Development cartridge framing
+
+The [owner chose Option A](https://github.com/nethercore-systems/nethercore-ax/issues/13#issuecomment-7538867050): a short AX header and a separately versioned, length-delimited bitcode manifest. This reuses a serializer instead of maintaining a section table and handwritten manifest codec. AX still owns the bounds. The [#226 proposal and worked examples](https://github.com/nethercore-systems/nethercore-ax/issues/13#issuecomment-7638769091) give the reader and exporter this script-only development layout.
+
+### File and validation order
+
+1. **Actual bytes first.** Stop acquisition at the first byte over the ceiling. Apply [`check_packaged_size`](../../src/cartridge.rs) to stable input before parsing, expansion or execution. Never reserve from a claimed length. Passing admits size only.
+2. **Header.** All fields are byte-aligned, integers little-endian. Require a 16-byte header at zero-based offsets: `0: AXCR` (ASCII), `4: envelope u16 = 1`, `6: manifest schema u16 = 1`, `8: manifest bytes M u32`, `12: source bytes S u32`. Reject bad magic and unsupported versions without fallback. Use checked conversions and arithmetic throughout. Require `14 ≤ M ≤ 303625`, `S > 0`, `end = 16 + M` and `end + S = actual file length`.
+3. **Borrow exactly** `[16,end)` for one manifest and `[end,EOF)` for one stored Luau entry (expanded length `S`). No section offsets, references, flags, gaps, padding, overlaps, duplicates or trailers. Reject truncation and extra data. Change the envelope version for new framing or compression, the schema version for a new manifest encoding. Neither substitutes for the match contract version.
+
+### Manifest preflight
+
+Validate declarations without a launcher. The exporter concatenates separate native `bitcode::encode` results ([pin: 0.6.9](../../Cargo.toml)) in the order below. The reader checks each count and minimum remaining space within `M` before looping and passes only a checked, exact record slice to each `decode`. Reject any decode error, count mismatch or unconsumed manifest byte.
+
+| Record | Bytes | Fields and checks in order |
+|---|---|---|
+| Once: `(u16,u16,u8,u16,u16)` | 9 | Check match contract **1** first, then mode count `N = 1..256`, duration tag, low and high seconds words. Tag 0 requires both words zero (absent); tag 1 gives `lo + 65536 × hi` seconds in `u32`, including zero. Reject other tags. |
+| Each of N modes: `(&str,u8)` | `K + 2` | Peek the first byte and require `K = 1..32` **before decoding**. Require K ASCII bytes matching `[a-z][a-z0-9_-]*`, then layout count `L = 1..64`. |
+| Immediately after each mode, L layouts: `(u8,u8)` | 2 each | Players `P = 1..16`, teams `T = 0..P`. Zero teams means free-for-all. |
+| Immediately after each layout, T sizes: `u8` | 1 each | Positive, nondecreasing; for `T > 0` their sum in `u16` must equal P. |
+
+Sort team sizes before export. Write modes in strictly increasing ID byte order and each mode’s layouts in strictly increasing lexicographic `(P, team-size sequence)` order. Reject duplicates on both paths and out-of-order records on read; only the previous keys are needed. The [decoded declarations](../../src/cartridge.rs) treat sizes as unordered. Their development bounds give `9 + 5N ≤ M ≤ 9 + N × (34 + 64 × 18)`, at most 16,384 layouts and 262,144 size bytes, not new machine limits.
+
+Why individual records? On this pin, bitcode populates decoder state **before** checking end of input. A collection decoder can propagate untrusted lengths and allocate before AX sees the result. Here each tuple field has count one: `u8` and `u16` stay unpacked (hence two seconds words), and K cannot reach the 255 length escape. The ID borrows at most 32 bytes. Each call needs fixed decoder state and at most 34 input bytes. Recheck these properties on type or pin changes. [#166](https://github.com/nethercore-systems/nethercore-ax/pull/166) tested a fixed-size tuple, not variable-length safety.
+
+### From declarations to Game
+
+1. **Reserve before allocating.** After preflight, check capacity × element size and aggregate costs. Use the [resource ledger](../../src/cartridge/budget.rs) for resident data and simultaneous temporary storage separately. Include validation scratch, notably `validate_manifest`’s sets, or share its checks on ordered views. Refuse unbounded costs. No implicit inflation: the release exporter’s lossless compression needs a versioned envelope change. Check stored and expanded lengths, reserve output and decoder scratch before expansion, cap writes and require exact input consumption and output length.
+2. **Admit without executing.** Require bounded UTF-8 Luau source, never supplied bytecode or project tools. A future compiled payload would require authenticated compiler output; no scheme is selected. [Game::start](../../src/game/mod.rs) expects admitted input; it is not a ROM reader.
+3. **Match before guest execution.** Check the [agreed session](0006-gameplay-lifecycle-and-multiplayer.md) against the contract version and selected mode. Match the ordered slots to one complete layout: P slots, all unassigned for free-for-all or all assigned nonzero team IDs whose sorted group sizes match. Seed, parameters and assignments are session data. Duration is advisory; no timer or result is required.
+4. **Launch.** Only the [host](0008-luau-first-applications.md) selects Game and installs limits and grants before loading Luau. Compile locally with the pinned compiler under enforced memory and work limits. Resolve `init`, `update` and `draw` as functions before `init`, even headlessly.
+
+Keep the previous installation usable and charged until replacement succeeds. On failure unwind candidate reservations, allow a fresh retry and report one bounded, deterministic error with location, cause and remedy, never guest text.
+
+### Worked admission (design check, not a golden)
+
+Append the 67 bytes `local function noop() end; return {init=noop,update=noop,draw=noop}` without a newline to this hex prefix:
+
+```text
+41584352 0100 0100 11000000 43000000
+0100 0100 00 0000 0000 04 6475656c 01 02 00
+```
+
+`M = 9 + 6 + 2 = 17`; source occupies `[33,100)`. Mode `duel` accepts two unteamed slots, not assigned teams; duration is absent. Change only byte 25 from `04` to `ff`: both lengths still fit, but stop before mode decode (`manifest mode 1 @25: ID length 255; use 1–32 ASCII bytes and re-export`). Independently change byte 30 from `01` to `41`: refuse 65 layouts before iteration.
 
 ## Default export path
 
@@ -26,6 +71,8 @@ The exporter measures the finished artifact **before publishing** and preserves 
 
 ## Evidence and ownership
 
-[Envelope and reader](https://github.com/nethercore-systems/nethercore-ax/issues/13) → [decode ledger](https://github.com/nethercore-systems/nethercore-ax/issues/14) → [deterministic export and report](https://github.com/nethercore-systems/nethercore-ax/issues/15). The first script-only export does not wait for [mesh packing](https://github.com/nethercore-systems/nethercore-ax/issues/42), [glTF conversion](https://github.com/nethercore-systems/nethercore-ax/issues/24) or shader support. Reuse the [arena](https://github.com/nethercore-systems/nethercore-ax/issues/33) for ordinary size evidence and [Budget Bay](https://github.com/nethercore-systems/nethercore-ax/issues/59) for boundary/recovery checks. Measurements may change an encoding or default, not this ceiling without a new owner decision.
+[#207](https://github.com/nethercore-systems/nethercore-ax/issues/207) owns the reader, independent Windows/Linux golden, measured allocation bounds, early refusal, identical diagnostics and recovery with the [decode ledger](https://github.com/nethercore-systems/nethercore-ax/issues/14). With the example manifest, vary valid source and update `S` to 16,777,182 / 16,777,183 / 16,777,184. The actual 16,777,215 / 16,777,216 / 16,777,217 byte files must pass size / pass size / fail before parsing.
+
+The first [script-only export and report](https://github.com/nethercore-systems/nethercore-ax/issues/15) does not wait for [mesh packing](https://github.com/nethercore-systems/nethercore-ax/issues/42), [glTF conversion](https://github.com/nethercore-systems/nethercore-ax/issues/24) or shader support. Reuse the [arena](https://github.com/nethercore-systems/nethercore-ax/issues/33) for ordinary size evidence and [Budget Bay](https://github.com/nethercore-systems/nethercore-ax/issues/59) for boundary/recovery checks. Measurements may change an encoding or default, not this ceiling without a new owner decision.
 
 ZX starting points: [attribute packing](https://github.com/nethercore-systems/nethercore/blob/b39531611831d3f7eee08b591daa48cf90fd98bc/zx-common/src/packing.rs) · [texture compression](https://github.com/nethercore-systems/nethercore/blob/b39531611831d3f7eee08b591daa48cf90fd98bc/tools/nether-export/src/texture.rs) · [animation conversion](https://github.com/nethercore-systems/nethercore/blob/b39531611831d3f7eee08b591daa48cf90fd98bc/tools/nether-export/src/animation.rs) · [ROM writer](https://github.com/nethercore-systems/nethercore/blob/b39531611831d3f7eee08b591daa48cf90fd98bc/tools/nether-cli/src/pack/output.rs).
