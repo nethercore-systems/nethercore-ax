@@ -1,7 +1,9 @@
-//! Fixed authority for an already admitted Game entry. The caller owns input history;
-//! this component applies its ordered work, not its transport or presentation.
+//! Fixed authority and independent read-only views for an admitted Game entry.
+//! The caller owns input history, presentation cadence and output devices.
 mod compile;
 mod contract;
+#[cfg(test)]
+mod draw_tests;
 pub(crate) mod source;
 mod vm;
 pub use compile::{init_compiler, init_test_compiler};
@@ -65,6 +67,14 @@ pub struct Checkpoint {
     frame: Frame,
     image: Image,
     candidate: Option<MatchResult>,
+}
+
+/// One frame-local recording. None is a spectator, never an implicit first seat.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct View {
+    pub slot: Option<u8>,
+    /// Filled rectangles in painter order: view-local x, y, width, height, RGB24.
+    pub rects: Vec<[i32; 5]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,6 +172,35 @@ impl Game {
     }
     pub fn work(&self) -> Work {
         self.state.work
+    }
+
+    /// Present the current boundary, never an intermediate replay step. Each
+    /// view starts from the same image. No partial frame escapes on failure.
+    pub fn draw(&mut self, slots: &[Option<u8>]) -> Result<Vec<View>, Fault> {
+        let vm = self.vm.as_mut().ok_or("Game instance stopped")?;
+        if slots.len() > crate::input::MAX_SLOTS
+            || slots
+                .iter()
+                .flatten()
+                .any(|&s| !(1..=self.state.slots).contains(&usize::from(s)))
+        {
+            return Err("invalid local views".into());
+        }
+        if slots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let image = vm.save();
+        let mut views = Vec::with_capacity(slots.len());
+        for &slot in slots {
+            let result = vm.draw(slot);
+            vm.restore(&image).map_err(Fault::Host)?;
+            if let Err(error @ Fault::Guest(_, Some(Stop::HostTimeout))) = result {
+                self.vm = None;
+                return Err(error);
+            }
+            views.push(result?);
+        }
+        Ok(views)
     }
 
     /// Supply one `InputSession::step` batch per due forward tick. Live results leave

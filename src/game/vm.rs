@@ -3,7 +3,7 @@
 #[path = "arena.rs"]
 mod arena;
 
-use super::{Context, Fault, Game, Outcome, OutcomeKind};
+use super::{Context, Fault, Game, Outcome, OutcomeKind, View};
 use crate::{
     Sample,
     host::{Meter, Stop},
@@ -38,6 +38,8 @@ pub(super) struct Vm {
     l: State,
     arena: Rc<Arena>,
     meter: Box<Meter>,
+    #[cfg(test)]
+    pub(super) calls: Vec<&'static str>,
 }
 
 impl Drop for Vm {
@@ -71,6 +73,8 @@ impl Vm {
             l,
             arena,
             meter: Box::default(),
+            #[cfg(test)]
+            calls: Vec::new(),
         };
         unsafe {
             // The stable Box outlives lua_close, including after an arena restore.
@@ -140,6 +144,8 @@ impl Vm {
             }
             0
         }
+        #[cfg(test)]
+        self.calls.push(phase);
         let deadline = self.meter.begin(Game::WORK_PER_CALL, Game::WATCHDOG);
         if let Err(reason) = self.meter.charge(native_units) {
             self.meter.end();
@@ -155,7 +161,7 @@ impl Vm {
             Some(Stop::HostTimeout)
         } else {
             self.meter
-                .stopped()
+                .take_stop()
                 .or((status == ffi::LUA_ERRMEM).then_some(Stop::Memory))
         };
         unsafe { ffi::lua_settop(self.l, 0) };
@@ -178,6 +184,40 @@ impl Vm {
         }
         self.arena.restore(&image.bytes);
         Ok(())
+    }
+
+    // Called only inside Game::draw's save/restore pair. The trusted wrapper
+    // bounds and validates the private dense list; no guest references escape.
+    pub(super) fn draw(&mut self, slot: Option<u8>) -> Result<View, Fault> {
+        // 16 full views still fit comfortably in the development 64 KiB report.
+        const LIMIT: usize = 32;
+        let mut rects = Vec::with_capacity(LIMIT);
+        self.run("draw", (2 + 6 * LIMIT) as u32, |l| unsafe {
+            ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.draw".as_ptr());
+            match slot {
+                Some(s) => ffi::lua_pushinteger(l, s.into()),
+                None => ffi::lua_pushnil(l),
+            }
+            ffi::lua_pushinteger(l, LIMIT as _);
+            ffi::lua_call(l, 2, 1);
+            ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
+            let count = ffi::lua_objlen(l, -1);
+            if count > LIMIT {
+                ffi::lua_error(l);
+            }
+            for i in 1..=count {
+                ffi::lua_rawgeti(l, -1, i as _);
+                let mut rect = [0; 5];
+                for (j, value) in rect.iter_mut().enumerate() {
+                    ffi::lua_rawgeti(l, -1, (j + 1) as _);
+                    *value = ffi::lua_tonumber(l, -1) as i32;
+                    ffi::lua_pop(l, 1);
+                }
+                ffi::lua_pop(l, 1);
+                rects.push(rect);
+            }
+        })?;
+        Ok(View { slot, rects })
     }
 
     pub(super) fn update(&mut self, inputs: &[Sample]) -> Result<Option<Outcome>, Fault> {

@@ -1,4 +1,4 @@
-//! CPU-only production Player. No device, service or presentation startup.
+//! Device-free Player. `run` never draws; `draw` records one final local frame.
 #[cfg(test)]
 mod compile_tests;
 mod files;
@@ -10,7 +10,7 @@ use ax_bench::{
         MAX_PACKAGED_BYTES,
         budget::{Budgets, CartridgeSlot},
     },
-    game::{Checkpoint, Delivery, Fault, Game, MatchResult, Work},
+    game::{Checkpoint, Delivery, Fault, Game, MatchResult, View, Work},
     host::Stop,
 };
 use ggrs::{Frame, GgrsError, GgrsRequest, Message, NonBlockingSocket, PlayerType};
@@ -110,6 +110,8 @@ struct Run {
     #[serde(flatten)]
     work: Work,
     result: Option<MatchResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    views: Option<Vec<View>>,
 }
 
 // GGRS requires a transport even for an entirely local roster.
@@ -125,7 +127,7 @@ impl Run {
     fn execute(&mut self, args: &[&str]) -> Result<()> {
         let usage = || Failure::input("usage", "arguments");
         let [
-            "run",
+            mode @ ("run" | "draw"),
             path,
             "--session",
             session,
@@ -155,6 +157,10 @@ impl Run {
             "required": ["cpu_game"], "effective": ["cpu_game"], "neutral": sample_file.is_none()
         });
         let (context, session_hash) = input::session(session)?;
+        if *mode == "draw" {
+            self.identity["required"] = json!(["cpu_game", "draw_rects"]);
+            self.identity["effective"] = self.identity["required"].clone();
+        }
         self.identity["context_sha256"] = json!(session_hash);
         let slots = context.teams.len();
         let budgets = Budgets::new(32 << 20);
@@ -213,6 +219,10 @@ impl Run {
             let i = frame as usize * slots;
             history.step(frame, source, &samples[i..i + slots])
         })?;
+        if *mode == "draw" {
+            let seats = (1..=slots as u8).map(Some).collect::<Vec<_>>();
+            self.views = Some(game.draw(&seats)?);
+        }
         self.result = game.confirmed_result().cloned();
         Ok(())
     }
