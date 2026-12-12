@@ -258,7 +258,7 @@ fn packaged_cadence() {
                 .unwrap();
             for _ in 0..count {
                 let view = game.draw(&[None]).unwrap();
-                let time = view[0].meshes[1].2;
+                let time = view[0].meshes[1].seconds;
                 assert_eq!(time, Some((i + 1) as f32 / 4.));
                 skin.sample(time, &mut palette).unwrap();
             }
@@ -295,7 +295,7 @@ fn palette_pressure() {
         artifacts: &mut vec![],
     };
     let live = || [Resident, PlannedGraphics, Temporary].map(|p| b.usage(p).live);
-    let dynamic = 96 + 2 * (32 + 2 * 64);
+    let dynamic = 96 + 2 * (36 + 2 * 64);
     let costs = [
         (
             PlannedGraphics,
@@ -316,7 +316,7 @@ fn palette_pressure() {
         println!("{pool:?} need={need} one short: {reason}");
         drop(one);
     }
-    frame.views[0].meshes[1].2 = Some(f32::NAN);
+    frame.views[0].meshes[1].seconds = Some(f32::NAN);
     assert_eq!(
         scene
             .frame(&frame, [64, 64], None, &mut proof)
@@ -325,7 +325,7 @@ fn palette_pressure() {
         "pose_range"
     );
     assert_eq!(scene.submissions, 0);
-    frame.views[0].meshes[1].2 = Some(0.75);
+    frame.views[0].meshes[1].seconds = Some(0.75);
     scene.frame(&frame, [64, 64], None, &mut proof).unwrap();
     assert_eq!(scene.report["last_frame"]["palette_bytes"], 256);
     drop(pressure);

@@ -38,6 +38,70 @@ Oracle: two equal side-by-side views, eye (0,0,4) toward −Z, orthographic vert
 
 The CPU `draw` receipt retains the temporary charge for all command vectors until the views are dropped, even though only rectangles are serialized. The Player admits the whole frame before configuring or acquiring a surface. Its output stays charged between redraws; a resize reserves the replacement alongside the old output until configuration, while same-size reconfiguration reuses the charge. The Windows pressure test leaves one byte too little, then retries at capacity using only the two small sizes above.
 
+## pickup-direct-v1: one directional light (#19)
+
+Pass a table instead of RGB24 to opt a draw into standard shading, e.g.
+`ax.mesh(0,0,0,{base=13395507, roughness=0.5, metallic=0, specular=1})`.
+The base is linear RGB24 (default white); the other factors are finite numbers
+in [0,1], defaulting to 0.8, 0 and 1. Unknown keys are errors. Numeric RGB24
+stays unlit, including beside a lit instance. The optional clip and seconds
+arguments are unchanged. Only values cross out of `draw`; a later table edit
+cannot affect an earlier instance. Budget 36 bytes per GPU instance, including
+one scalar for specular or the private unlit tag. No extra material binding.
+
+For smooth static shading, `mesh.json` can supply `normals` in position order.
+This selects development mesh record version 3 (`smooth-v3`), stride 24:
+the [static layout](adr/0004-cartridge-budget-and-export.md#envelope-3-one-unpacked-static-mesh-214)
+with a binary32 XYZ normal after each position. Validate squared length within
+1e-6 of one on export and admission. Charge 24V + 4I geometry bytes. No change
+to the envelope, XY winding, existing assets or glTF profile. Position-only and
+skinned meshes use the geometric face after posing; the interpolated normal
+also falls back to that face below squared length 1e-12. No normal maps.
+
+From the root on Windows, after the same release build as pickup-unlit-v1:
+
+```sh
+python -B tools/direct_check.py "$TMPDIR/pickup-direct-v1"
+```
+
+Freeze before readback: same sizes, two slots, orthographic camera (parallel
+V = +Z), depth, clear, single sample, transfer and two confirmed ticks as
+pickup-unlit-v1. Use BGRA8 sRGB, Depth24Plus and linear RGBA16F. The
+[pickup draw](../examples/pickup/direct.luau) reuses one indexed mesh. The
+[offline source and oracle](../tools/direct_check.py) build a radius 0.25 m
+front hemisphere (8 rings × 32 sectors, XY snapped to 1/4096 m) plus two
+constant-normal triangles aligned to H and nearly perpendicular to V. Read the
+first three columns as roughness 0, 0.5, 1; rows dielectric then metal; slots
+specular 0 then 1. Last column: fractional factors and unlit. Remove just the
+top-left draw in each view on contact. Run the separate unlit occlusion and
+reversed-depth controls above as well.
+
+At every pixel centre compute triangle coverage with the top-left rule and
+interpolate normals in binary64. Evaluate helper lanes in the same triangle
+for fine 2×2 differences of normalized normals. Add half the sum of squared
+differences (capped at 0.18) to roughness⁴, then clamp to [0.08⁴,1]. This
+filters within triangles, not silhouettes or jumps between flat faces; a
+subpixel highlight can still shimmer. No temporal filtering or motion verdict.
+Use light direction (0.6,0,0.8), radiance 3.5, Schlick with F0 interpolated
+from 0.04 × specular to base by metallic, (1−F)(1−metal) Lambert and GGX D.
+The independent reference uses 1/(1+ΛV+ΛL) for correlated Smith, not a
+separable approximation. Floor N·V at 1e−4, return zero for N·L ≤ 0. The
+shader guards half-vector length² at 1e−10 and visibility denominator at
+1e−6, uses |N×H|² to avoid cancellation and caps radiance at binary16 max.
+
+Require every HDR channel finite, alpha exactly one, RGB absolute error ≤
+0.00015 + 0.005 × |binary16 reference| (half conversion and binary32
+interpolation/derivatives), display RGB within one code, opaque alpha exact.
+No pixel masks. Before launching, require over ten rejected samples per size
+for fixed specular, no variance, wrong floor, wrong roughness power and
+separable Smith. `check-window` replays the same lit recordings after resize
+to a texture on the same device; require identical HDR and display within
+one code. Also run `check-texture` independently. Each `.rgba16f` is top-down
+in view order with the reported row stride. Check the reported backend, not
+just the requested one. One submission per recording per sink and size, no
+warmup. GPU frame time includes the diagnostic HDR copies; mesh pass time
+excludes them. Use individual observations, not tail or hardware claims.
+
 ## pickup-pose-v2: one clip (#20)
 
 In `draw`, use `ax.mesh(x,y,z,rgb,"lift",seconds)` for the [pickup variant](../examples/pickup/pose.luau). Omit both final arguments for the unanimated pose. The game chooses finite binary32 seconds, e.g. from a checkpointed move counter. Only the admitted clip ID works. No pose or host clock enters `update`.

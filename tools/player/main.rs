@@ -282,6 +282,9 @@ impl<'a> Run<'a> {
             self.draw_receipt(budgets, &mut game, &seats)?;
         } else if let Some(generation) = generation {
             frames.push(generation.record(self.forward - 1, game.draw(&seats)?));
+            if frames.iter().any(|f| f.standard_draws() != 0) {
+                self.identity["required"] = json!(["cpu_game", "standard_mesh", mode]);
+            }
             let mesh = rom.mesh().expect("checked before Game launch");
             let mut graphics = presentation::show(
                 mode,
@@ -532,7 +535,7 @@ fn draw_receipt_reserves_both_vectors() {
             .iter()
             .map(|v| {
                 v.rects.capacity() * size_of::<[i32; 5]>()
-                    + v.meshes.capacity() * size_of::<([f32; 3], u32, Option<f32>)>()
+                    + v.meshes.capacity() * size_of::<ax_bench::game::MeshDraw>()
                     + v.hud.capacity() * size_of::<ax_graphics::canvas::Quad>()
             })
             .sum::<usize>();

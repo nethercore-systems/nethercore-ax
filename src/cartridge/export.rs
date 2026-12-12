@@ -385,6 +385,8 @@ impl MeshInput {
         };
         let encoding = if geometry.skin.is_some() {
             "skin-v2"
+        } else if geometry.normals.is_some() {
+            "smooth-v3"
         } else {
             "static-v1"
         };
