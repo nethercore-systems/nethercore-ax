@@ -1,6 +1,10 @@
 //! Admission checks for the complete packaged cartridge.
 
 pub mod budget;
+mod reader;
+pub use reader::{Rom, RomError};
+#[cfg(test)]
+mod reader_tests;
 
 /// ADR 0004's shared limit for the reader and exporter, including overhead.
 pub const MAX_PACKAGED_BYTES: usize = 16 * 1024 * 1024;
@@ -48,6 +52,9 @@ pub struct Layout<'a> {
 
 /// The supported decoded multiplayer contract, not an envelope version.
 pub const MATCH_CONTRACT_VERSION: u16 = 1;
+const MAX_MODES: usize = 256;
+const MAX_LAYOUTS: usize = 64;
+const MAX_ID_BYTES: usize = 32;
 
 /// Multiplayer declarations after decoding, independent of the launcher.
 pub struct Manifest<'a> {
@@ -78,11 +85,22 @@ pub fn validate_manifest(manifest: &Manifest<'_>) -> Result<(), ManifestError> {
 
 pub(crate) fn valid_id(id: &str) -> bool {
     let bytes = id.as_bytes();
-    bytes.len() <= 32
+    bytes.len() <= MAX_ID_BYTES
         && bytes.first().is_some_and(u8::is_ascii_lowercase)
         && bytes
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn valid_counts(players: u8, teams: usize) -> bool {
+    (1..=crate::input::MAX_SLOTS).contains(&usize::from(players)) && teams <= usize::from(players)
+}
+
+// Called only after valid_counts bounds the sum to at most 16 bytes' values.
+fn valid_sizes(players: u8, sizes: &[u8]) -> bool {
+    sizes.is_empty()
+        || (!sizes.contains(&0)
+            && sizes.iter().copied().map(u16::from).sum::<u16>() == u16::from(players))
 }
 
 /// Validate decoded multiplayer declarations independently of the ROM encoding.
@@ -91,7 +109,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
 pub fn validate_modes(modes: &[Mode<'_>]) -> Result<(), ManifestError> {
     use std::collections::BTreeSet;
 
-    if !(1..=256).contains(&modes.len()) {
+    if !(1..=MAX_MODES).contains(&modes.len()) {
         return Err(ManifestError::ModeCount);
     }
     let mut ids = BTreeSet::new();
@@ -102,7 +120,7 @@ pub fn validate_modes(modes: &[Mode<'_>]) -> Result<(), ManifestError> {
         if !ids.insert(mode.id) {
             return Err(ManifestError::DuplicateMode);
         }
-        if !(1..=64).contains(&mode.layouts.len()) {
+        if !(1..=MAX_LAYOUTS).contains(&mode.layouts.len()) {
             return Err(ManifestError::LayoutCount);
         }
         let mut layouts = BTreeSet::new();
@@ -111,16 +129,10 @@ pub fn validate_modes(modes: &[Mode<'_>]) -> Result<(), ManifestError> {
             team_sizes,
         } in mode.layouts
         {
-            if !(1..=16).contains(&players)
-                || team_sizes.len() > usize::from(players)
-                || (!team_sizes.is_empty()
-                    && (team_sizes.contains(&0)
-                        || team_sizes.iter().copied().map(u16::from).sum::<u16>()
-                            != u16::from(players)))
-            {
+            if !valid_counts(players, team_sizes.len()) || !valid_sizes(players, team_sizes) {
                 return Err(ManifestError::Layout);
             }
-            let mut teams = [0; 16];
+            let mut teams = [0; crate::input::MAX_SLOTS];
             teams[..team_sizes.len()].copy_from_slice(team_sizes);
             teams[..team_sizes.len()].sort_unstable();
             if !layouts.insert((players, teams)) {
