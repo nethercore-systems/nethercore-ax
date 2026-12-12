@@ -202,6 +202,8 @@ fn recording_is_bounded_and_only_available_in_draw() {
         (1, "0/0,0,0,0", false),
         (1, "0,1000000000000000000000000000000000000000,0,0", false),
         (1, "0,0,0,-1", false),
+        (1, "0,0,0,0,'missing',0", false),
+        (1, "0,0,0,0,nil,0", false),
     ] {
         let entry = noop.replace(
             "draw=f",
@@ -210,7 +212,10 @@ fn recording_is_bounded_and_only_available_in_draw() {
         let mut game = start(&entry, Delivery::Live);
         let result = game.draw(BOTH);
         if valid {
-            assert_eq!(result.unwrap()[1].meshes, [([0.25, 0., 1.], 0xffffff); 32]);
+            assert_eq!(
+                result.unwrap()[1].meshes,
+                [([0.25, 0., 1.], 0xffffff, None); 32]
+            );
         } else {
             assert!(matches!(result, Err(Fault::Guest("draw", None))));
         }
@@ -296,9 +301,9 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
         let mut expected = vec![];
         if x1 != 80 && x2 != 80 {
             let tint = if slot == Some(2) { 0x00ff00 } else { 0x00ffff };
-            expected.push(([-0.25, 0., 1.], tint));
+            expected.push(([-0.25, 0., 1.], tint, None));
         }
-        expected.push(([0.25, 0., 0.], 0xff0000));
+        expected.push(([0.25, 0., 0.], 0xff0000, None));
         assert_eq!(view.meshes, expected);
         assert_eq!(
             view.rects,

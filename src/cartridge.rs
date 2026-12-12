@@ -5,8 +5,10 @@ pub mod export;
 mod mesh;
 mod reader;
 pub(crate) mod scene;
+mod skin;
 pub use mesh::StaticMesh;
 pub use reader::{Rom, RomError};
+pub use skin::Skin;
 #[cfg(test)]
 mod reader_tests;
 

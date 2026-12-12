@@ -178,6 +178,16 @@ impl MeshRenderer {
         );
         (renderer, Mesh::buffers(device, xyz, indices))
     }
+    /// Admitted XYZ, four joint indices and four weights per vertex.
+    pub fn skinned(device: &w::Device, vertices: &[u8], indices: &[u8]) -> (Self, Mesh) {
+        let renderer = Self::with_layout(
+            device,
+            "skinned",
+            44,
+            &w::vertex_attr_array![0=>Float32x3,4=>Uint32x4,5=>Float32x4],
+        );
+        (renderer, Mesh::buffers(device, vertices, indices))
+    }
     fn with_layout(
         device: &w::Device,
         vertex: &str,
@@ -222,9 +232,25 @@ impl MeshRenderer {
         mesh: &Mesh,
         draws: &[Draw],
     ) -> usize {
+        self.render_instances(device, encoder, target, lighting, mesh, (draws, &[]))
+    }
+
+    /// One contiguous column-major palette per skinned instance, in draw order.
+    pub fn render_instances(
+        &self,
+        device: &w::Device,
+        encoder: &mut w::CommandEncoder,
+        target: &Targets,
+        lighting: Lighting,
+        mesh: &Mesh,
+        (draws, palettes): (&[Draw], &[[f32; 16]]),
+    ) -> usize {
         let mut frame = [0f32; 24];
         frame[..16].copy_from_slice(&lighting.clip.to_cols_array());
         frame[16..19].copy_from_slice(&lighting.eye.to_array());
+        if !palettes.is_empty() {
+            frame[19] = (palettes.len() / draws.len()) as f32;
+        }
         frame[20..24].copy_from_slice(
             &lighting
                 .toward_light
@@ -238,7 +264,6 @@ impl MeshRenderer {
             cast_slice(&frame),
             w::BufferUsages::UNIFORM,
         );
-        let group = bind(device, &self.0, uniform.as_entire_binding());
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("AX forward"),
             color_attachments: &[Some(attachment(
@@ -263,6 +288,30 @@ impl MeshRenderer {
         if draws.is_empty() {
             return 0;
         }
+        let group = if palettes.is_empty() {
+            bind(device, &self.0, uniform.as_entire_binding())
+        } else {
+            let poses = buffer(
+                device,
+                "joint palettes",
+                cast_slice(palettes),
+                w::BufferUsages::STORAGE,
+            );
+            device.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("skinned view"),
+                layout: &self.0.get_bind_group_layout(0),
+                entries: &[
+                    w::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform.as_entire_binding(),
+                    },
+                    w::BindGroupEntry {
+                        binding: 1,
+                        resource: poses.as_entire_binding(),
+                    },
+                ],
+            })
+        };
         let instances = buffer(
             device,
             "frame-local draws",
