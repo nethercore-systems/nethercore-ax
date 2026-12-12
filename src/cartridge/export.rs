@@ -7,6 +7,7 @@ use super::{
     scene, valid_counts, valid_id, valid_sizes,
 };
 use crate::input::{Action, ActionKind, ActionSchema};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fmt,
@@ -38,13 +39,26 @@ impl Diagnostic {
         }
     }
 
-    pub(super) fn at(id: &str, field: &str, why: &str) -> Self {
-        let field = &field[..field.floor_char_boundary(255)];
+    pub(super) fn located(record: Option<&str>, field: &str, detail: impl Into<String>) -> Self {
+        // Invalid keys can exceed the entire address allowance. A prefix alone
+        // would give two different offending keys the same location.
+        let key = |s: &str| {
+            if s.len() <= 255 {
+                s.to_owned()
+            } else {
+                format!("sha256:{:x}", Sha256::digest(s))
+            }
+        };
         Self {
-            record: Some(id.into()),
-            field: Some(field.into()),
-            ..Self::new("invalid", format!("{id}.{field:?}: {why}"))
+            record: record.map(key),
+            field: Some(key(field)),
+            ..Self::new("invalid", detail)
         }
+    }
+
+    pub(super) fn at(id: &str, field: &str, why: &str) -> Self {
+        let label = &field[..field.floor_char_boundary(255)];
+        Self::located(Some(id), field, format!("{id}.{label:?}: {why}"))
     }
 }
 

@@ -123,15 +123,15 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
         .get("records")
         .and_then(Item::as_table_like)
         .filter(|r| (1..=MAX).contains(&r.len()))
-        .ok_or("expected 1-255 records")?;
+        .ok_or_else(|| Diagnostic::located(None, "records", "expected 1-255 records"))?;
     let mut nodes = BTreeMap::new();
     for (id, item) in records.iter() {
         if !valid_id(id) {
-            return Err("invalid record ID".into());
+            return Err(Diagnostic::located(Some(id), "id", "invalid record ID"));
         }
-        let node = item
-            .as_table_like()
-            .ok_or_else(|| format!("{id}: expected record"))?;
+        let node = item.as_table_like().ok_or_else(|| {
+            Diagnostic::located(Some(id), "record", format!("{id}: expected record"))
+        })?;
         if let Some((key, _)) = node.iter().find(|&(k, _)| {
             !matches!(
                 k,
@@ -148,13 +148,19 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
         let table = item
             .as_table_like()
             .filter(|t| t.len() <= MAX)
-            .ok_or("expected at most 255 fields")?;
+            .ok_or_else(|| Diagnostic::located(None, "fields", "expected at most 255 fields"))?;
         for (name, item) in table.iter() {
             if name.trim().is_empty() || name.len() > MAX {
-                return Err("invalid property name".into());
+                return Err(Diagnostic::located(None, name, "invalid property name"));
             }
             let declaration = field(item).ok_or_else(|| {
-                format!("{name:?}: expected number, bounded number, string or record declaration")
+                Diagnostic::located(
+                    None,
+                    name,
+                    format!(
+                        "{name:?}: expected number, bounded number, string or record declaration"
+                    ),
+                )
             })?;
             fields.insert(name.to_owned(), declaration);
         }
@@ -219,9 +225,13 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
             out.push(0);
             continue;
         };
-        let props = values
-            .as_table_like()
-            .ok_or_else(|| format!("{id}: expected properties table"))?;
+        let props = values.as_table_like().ok_or_else(|| {
+            Diagnostic::located(
+                Some(id),
+                "properties",
+                format!("{id}: expected properties table"),
+            )
+        })?;
         for (key, _) in props.iter() {
             if !fields.contains_key(key) {
                 if key.len() > MAX {

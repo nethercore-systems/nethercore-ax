@@ -132,17 +132,44 @@ fn records_document_round_trip() {
         reject('stale', project.undo(name, initial.revision))
         assert(project.undo(name, edited.revision))
         before = check(25, nil, 2, false)
+        assert(before.source == initial.source)
         assert(before.revision ~= initial.revision and before.revision ~= edited.revision)
-        function bad(find, replacement, record, field)
+        mismatches = ''
+        local function invalid(find, replacement)
             local text = edited.source:gsub(find, replacement, 1)
             local e = reject('invalid', project.edit(name, before.revision, text))
-            assert(e.record == record and e.field == field, e.detail)
-            assert(read().revision == before.revision and read().source == initial.source)
+            local d = read()
+            assert(d.revision == before.revision and d.source == before.source and d.dirty == before.dirty)
+            return e
+        end
+        local function bad(find, replacement, record, field)
+            local e = invalid(find, replacement)
+            if e.record ~= record or e.field ~= field then
+                mismatches ..= '\n' .. (record or '-') .. '|' .. field .. ' got '
+                    .. (e.record or '-') .. '|' .. (e.field or '-') .. ': ' .. e.detail
+            end
         end
         bad('amount = 40', 'amount = "40"', 'west', 'amount')
         bad('amount = 10', 'amount = 41', 'east', 'amount')
         bad('start = "west"', 'start = "gone"', 'lane', 'start')
         bad('parent = "lane"\nmesh = "pickup"', 'parent = "lane"\nmesh = "lost"', 'west', 'mesh')
+        bad('records%.east', 'records.East', 'East', 'id')
+        bad('records%.west', 'records.West', 'West', 'id')
+        bad('%[scene.records.west%]', '[scene.records]\nwest = 7\n[scene.records.extra]', 'west', 'record')
+        bad('properties = {[^}]+}', 'properties = 7', 'west', 'properties')
+        bad('%[scene.fields%].-%[scene.records.west%]', '[scene]\nfields = 7\n[scene.records.west]', nil, 'fields')
+        bad('max = 40', 'max = 0', nil, 'amount')
+        bad('"pickup type" = "string"', '"pickup type" = 7', nil, 'pickup type')
+        bad('start = "record"', '" " = "record"', nil, ' ')
+        local long = string.rep('é', 300)
+        local id = invalid('records%.east', 'records."' .. long .. '"')
+        local other = invalid('records%.east', 'records."' .. long .. 'x"')
+        local key = invalid('start = "record"', '"' .. long .. '" = "record"')
+        assert(#id.detail < 512 and #key.detail < 512)
+        if not (id.record and other.record and id.record ~= other.record and key.field
+            and #id.record <= 255 and #other.record <= 255 and #key.field <= 255) then
+            mismatches ..= '\nmissing, ambiguous or oversized address'
+        end
         reject('scope', project.edit(name, before.revision, edited.source:gsub('max = 40', 'max = 99')))
         reject('limit', project.edit(name, before.revision, string.rep(' ', 8193)))
     "#,
@@ -154,7 +181,12 @@ fn records_document_round_trip() {
     fs::write(&mesh, MESH).unwrap();
     run(
         &script,
-        "assert(project.redo(name, before.revision)); after = check(40, 'pickup', 1, true); assert(after.revision ~= edited.revision)",
+        r#"
+        assert(project.redo(name, before.revision))
+        after = check(40, 'pickup', 1, true)
+        assert(after.revision ~= edited.revision and after.source == edited.source)
+        assert(mismatches == '', mismatches)
+    "#,
     );
     fs::write(&mesh, "{}").unwrap();
     run(
