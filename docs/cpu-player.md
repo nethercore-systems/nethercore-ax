@@ -67,6 +67,38 @@ The [pickup entry](../examples/pickup/main.luau) exposes its gameplay table as `
 
 `Game::draw` saves one temporary 4 MiB image and restores it after each view, including errors. Draw-local changes, including captured values and RNG progress, do not persist even to the next view. Run `cargo test --locked --release -p ax-bench --lib game::draw_tests -- --nocapture --test-threads=1` for rollback, effect isolation and cadence. A frame here covers both seats; maximum update burst excludes drawing.
 
+## Record two local seats in a Windows window
+
+From the same `play` directory, use the ordinary pickup ROM and `duel.json`. This explicit split overrides the usual shared keyboard/mouse assignment. It requires one keyboard, one mouse, two slots, a mesh and exactly one declared button (`move` here). No controller is required. Use a fresh output name each run.
+
+```sh
+"$bin/ax-player" window pickup.axrom --session duel.json --ticks 3600 --split-kbm --out keyboard
+"$bin/ax-player" window pickup.axrom --session duel.json --ticks 3600 --split-kbm --out mouse
+```
+
+The 120 Hz clock runs for 30 seconds including unfocused time. Focus the window, move the pointer inside and press **F8** to enable input. The title shows seat assignments, held state and the number of ticks with a press. No input is armed at launch. Closing early aborts the recording.
+
+1. Run the commands separately. In `keyboard`, hold **Space** alone first for at least two ticks. In `mouse`, hold the **physical right mouse button** alone first instead. Only the corresponding slot should go down. Expect `result.outcome.values` of `{"1":1,"2":0}` and `{"1":0,"2":1}` respectively. Only the first confirmed result counts. Shorter taps can register both edges without moving. The mesh is not a score display.
+2. Hold both, then release one. The other stays down. Press **F2** to move the mouse between slot 2 and slot 1 at the next tick boundary. Its old contribution releases; it cannot press on the new slot until released and pressed again. Space stays on slot 1. On slot 1 either control can hold the action.
+3. Return to split controls. With Space down, switch focus to a safe window and back without releasing it. Both actions should be up. A fresh right click works immediately; Space must go up before it can press again.
+4. Only with a safely removable mouse and a way to restore focus, hold both and unplug that mouse. Only slot 2 releases. Press F8 while disconnected. Reconnect with right held: slot 2 must remain up before and after pressing F8 again. Release right, then press it once; only now should slot 2 fire. Also try a fresh run with right already down at F8: unplug before releasing it, reconnect with right up, press F8, then check that the first right press works. Use a new output name for each extra run.
+
+After successful completion, replay each recording without opening the window or consulting devices. Use fresh leaf names in `play`:
+
+```sh
+for run in keyboard mouse; do
+    cp "$run/schema.json" "$run.json"
+    cp "$run/inputs.bin" "$run.bin"
+    "$bin/ax-player" run pickup.axrom --session duel.json --ticks 3600 --input-schema "$run.json" --inputs "$run.bin" --out "$run-replay"
+done
+```
+
+Compare each `report.json` with its own replay: same Player, ROM, context, actions and input hashes, `forward: 3600`, `last_confirmed: 3599` and identical `result` including tick. Keep the original ROM, session and binary.
+
+Windows raw events are timestamped on delivery against the drive's monotonic origin, not the hardware clock. Equal times retain delivery order. More than 4096 pending transitions and transfer requests aborts instead of dropping edges. The first bound event per class selects its device until removal. An arrival or unidentified removal requires F8 again for any still-unclaimed class, not for an established owner. F8 and focus recovery read the window thread's message state, not later queued changes. Windows aggregates acquisition state by class. Alt, Windows or Ctrl held at Space-down reserves that press through Space-up. Multiple keyboards or mice, other layouts, gamepads and other OS backends are outside this check.
+
+Windows 11 (build 26200): `cargo test --locked --release --bin ax-player local:: -- --nocapture` exercises generated events across dispatch cadences. `cargo test --locked --release --test cpu_player unarmed_window -- --ignored` exercises a real unarmed window, recording, rejection and CPU replay. Neither demonstrates physical presses, focus recovery or unplug. Those checks remain pending; this is not hardware qualification.
+
 ## Embedding Game in a Rust executable
 
 Call `ax_bench::game::init_compiler();` as the first statement of `main`, before parsing arguments, opening files or starting application services. The [Player](../tools/player/main.rs) already does this. It opts the executable into running its own bounded compiler children. In a child the call handles compilation and exits; only the parent continues into application startup. Keep the executable and its directory trusted and stable.

@@ -448,7 +448,7 @@ pub fn show(
     mode: &str,
     asset: StaticMesh,
     budgets: &Budgets,
-    frames: &[Recording],
+    frames: Vec<Recording>,
     dir: &Path,
     artifacts: &mut Vec<Value>,
 ) -> Result<Value> {
@@ -461,43 +461,24 @@ pub fn show(
         let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
         let (mut scene, _) = Scene::open(&instance, None, asset, budgets, true)?;
         for size in SIZES {
-            for frame in frames {
+            for frame in &frames {
                 scene.frame(frame, size, None, &mut proof)?;
             }
         }
         return Ok(scene.report);
     }
     let events = EventLoop::new().map_err(|_| unsupported("event_loop"))?;
-    let mut host = Host {
-        asset: Some(asset),
-        budgets,
-        frames,
-        proof,
-        active: None,
-        failure: None,
-        resized: false,
-        deadline: Instant::now() + Duration::from_secs(20),
-    };
+    let mut host = Host::new(asset, budgets, frames, proof);
     events.run_app(&mut host).map_err(|_| fault("event_loop"))?;
-    if let Some(e) = host.failure {
-        return Err(e);
-    }
-    let (_, _native, scene) = host.active.ok_or_else(|| fault("no_window"))?;
-    scene.drain()?;
-    if scene.submissions == 0
-        || host.proof.check && scene.submissions != (SIZES.len() * frames.len()) as u64
-    {
-        return Err(fault("incomplete_presentation"));
-    }
-    let mut report = scene.report;
-    report["resize_ack"] = json!(host.resized);
-    Ok(report)
+    host.finish()
 }
 
 struct Host<'a> {
     asset: Option<StaticMesh<'a>>,
     budgets: &'a Budgets,
-    frames: &'a [Recording],
+    frames: Vec<Recording>,
+    #[cfg(windows)]
+    local: Option<(Instant, super::local::Seats)>,
     proof: Proof<'a>,
     active: Option<(Arc<Window>, Native<'a>, Scene<'a>)>,
     failure: Option<Failure>,
@@ -505,7 +486,43 @@ struct Host<'a> {
     deadline: Instant,
 }
 
-impl Host<'_> {
+impl<'a> Host<'a> {
+    fn new(
+        asset: StaticMesh<'a>,
+        budgets: &'a Budgets,
+        frames: Vec<Recording>,
+        proof: Proof<'a>,
+    ) -> Self {
+        Self {
+            asset: Some(asset),
+            budgets,
+            frames,
+            proof,
+            #[cfg(windows)]
+            local: None,
+            active: None,
+            failure: None,
+            resized: false,
+            deadline: Instant::now() + Duration::from_secs(20),
+        }
+    }
+
+    fn finish(self) -> Result<Value> {
+        if let Some(e) = self.failure {
+            return Err(e);
+        }
+        let (_, _native, scene) = self.active.ok_or_else(|| fault("no_window"))?;
+        scene.drain()?;
+        if scene.submissions == 0
+            || self.proof.check && scene.submissions != (SIZES.len() * self.frames.len()) as u64
+        {
+            return Err(fault("incomplete_presentation"));
+        }
+        let mut report = scene.report;
+        report["resize_ack"] = json!(self.resized);
+        Ok(report)
+    }
+
     fn start(&mut self, events: &ActiveEventLoop) -> Result<()> {
         let Some(asset) = self.asset.take() else {
             return Ok(());
@@ -513,6 +530,13 @@ impl Host<'_> {
         let attrs = Window::default_attributes()
             .with_title("AX Player")
             .with_inner_size(PhysicalSize::<u32>::from(SIZES[0]));
+        #[cfg(windows)]
+        let attrs = if let Some((_, seats)) = &self.local {
+            events.listen_device_events(winit::event_loop::DeviceEvents::WhenFocused);
+            attrs.with_active(false).with_title(seats.title())
+        } else {
+            attrs
+        };
         let window = Arc::new(
             events
                 .create_window(attrs)
@@ -547,6 +571,10 @@ impl Host<'_> {
         let Some((window, native, scene)) = &mut self.active else {
             return Ok(());
         };
+        #[cfg(windows)]
+        if let Some((origin, seats)) = &mut self.local {
+            seats.window(origin.elapsed().as_nanos() as u64, &event)?;
+        }
         let size: [u32; 2] = window.inner_size().into();
         let [width, height] = size;
         let drawable = width >= self.frames[0].1.len() as u32 && height != 0;
@@ -605,6 +633,21 @@ impl Host<'_> {
 }
 
 impl ApplicationHandler for Host<'_> {
+    #[cfg(windows)]
+    fn device_event(
+        &mut self,
+        events: &ActiveEventLoop,
+        id: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if self.failure.is_none()
+            && let Some((origin, seats)) = &mut self.local
+            && let Err(e) = seats.device(origin.elapsed().as_nanos() as u64, id, event)
+        {
+            self.failure = Some(e);
+            events.exit();
+        }
+    }
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if let Err(e) = self.start(events) {
             self.failure = Some(e);
@@ -628,6 +671,76 @@ impl ApplicationHandler for Host<'_> {
                 events.set_control_flow(ControlFlow::WaitUntil(self.deadline));
             }
         }
+    }
+}
+
+// Pump the same surface from the Player's bounded drive loop. Winit still
+// handles redraws synchronously; neither redraw nor input advances a tick.
+#[cfg(windows)]
+pub struct Desktop<'a> {
+    host: Host<'a>,
+    events: EventLoop<()>,
+}
+
+#[cfg(windows)]
+impl<'a> Desktop<'a> {
+    pub fn open(
+        asset: StaticMesh<'a>,
+        budgets: &'a Budgets,
+        frames: Vec<Recording>,
+        dir: &'a Path,
+        artifacts: &'a mut Vec<Value>,
+        seats: super::local::Seats,
+    ) -> Result<Self> {
+        let events = EventLoop::new().map_err(|_| unsupported("event_loop"))?;
+        let mut host = Host::new(
+            asset,
+            budgets,
+            frames,
+            Proof {
+                check: false,
+                dir,
+                artifacts,
+            },
+        );
+        host.local = Some((Instant::now(), seats));
+        Ok(Self { host, events })
+    }
+
+    pub fn seats(&mut self) -> &mut super::local::Seats {
+        &mut self.host.local.as_mut().unwrap().1
+    }
+
+    pub fn pump(&mut self, game: &mut super::Game, origin: Instant) -> Result<()> {
+        use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
+        let host = &mut self.host;
+        let local = host.local.as_mut().unwrap();
+        local.0 = origin;
+        let current = &mut host.frames[0];
+        if current.0 != game.frame() - 1
+            && let Some((window, _, _)) = &host.active
+        {
+            // Release the previous recording before filling the one reserved slot.
+            drop(std::mem::take(&mut current.1));
+            *current = (game.frame() - 1, game.draw(&[Some(1), Some(2)])?);
+            window.set_title(&local.1.title());
+            window.request_redraw();
+        }
+        if let PumpStatus::Exit(_) = self
+            .events
+            .pump_app_events(Some(Duration::from_millis(1)), host)
+        {
+            return Err(host
+                .failure
+                .take()
+                .unwrap_or_else(|| fault("window_closed")));
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<(Value, super::local::Seats)> {
+        let (_, seats) = self.host.local.take().unwrap();
+        Ok((self.host.finish()?, seats))
     }
 }
 
@@ -656,7 +769,7 @@ fn surface_admission() {
     let mut game = super::pickup(&mut slot);
     let rom = slot.installed().unwrap();
     let _recording = super::reserve_views(&b, 2).unwrap();
-    let frames = [(-1, game.draw(&[Some(1), Some(2)]).unwrap())];
+    let frames = vec![(-1, game.draw(&[Some(1), Some(2)]).unwrap())];
     struct Probe<'a>(Host<'a>, bool);
     impl ApplicationHandler for Probe<'_> {
         fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
@@ -752,7 +865,8 @@ fn surface_admission() {
         Host {
             asset: rom.mesh(),
             budgets: &b,
-            frames: &frames,
+            frames,
+            local: None,
             proof: Proof {
                 check: false,
                 dir: Path::new("."),
