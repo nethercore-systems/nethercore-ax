@@ -4,7 +4,10 @@ use ax_bench::input::{
     ActionKind, ActionSampler, Button, DigitalEvent as Event, Source, TimedDigitalEvent, tick_at,
 };
 use std::{collections::VecDeque, path::Path};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RBUTTON, VK_SPACE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RWIN,
+    VK_SPACE,
+};
 use winit::{
     event::{DeviceEvent, DeviceId, RawKeyEvent, WindowEvent},
     keyboard::KeyCode,
@@ -20,6 +23,16 @@ const RIGHT: Button = Button {
     control: 0,
 };
 const CONTROLS: [Button; 2] = [SPACE, RIGHT];
+// The Windows menu, layout switcher and IME use modified Space. Track each
+// side separately so releasing one modifier can't clear another.
+const SHORTCUTS: [(KeyCode, u16); 6] = [
+    (KeyCode::AltLeft, VK_LMENU),
+    (KeyCode::AltRight, VK_RMENU),
+    (KeyCode::SuperLeft, VK_LWIN),
+    (KeyCode::SuperRight, VK_RWIN),
+    (KeyCode::ControlLeft, VK_LCONTROL),
+    (KeyCode::ControlRight, VK_RCONTROL),
+];
 // Bound temporary input even if the message pump outruns simulation. Never drop an edge.
 const MAX_PENDING: usize = 4096;
 
@@ -34,6 +47,7 @@ pub struct Seats<Id = DeviceId> {
     inside: bool,
     enabled: [bool; 2],
     owners: [Option<Id>; 2],
+    modifiers: [bool; SHORTCUTS.len()],
     pending: Vec<TimedDigitalEvent>,
     transfers: VecDeque<u64>,
     shared: bool,
@@ -42,10 +56,14 @@ pub struct Seats<Id = DeviceId> {
     rows: Vec<[Sample; 2]>,
 }
 
+fn down(vk: u16) -> bool {
+    // SAFETY: integer virtual-key codes only, on focused acquisition. The high
+    // bit is current state, not a press event.
+    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+}
+
 fn snapshot() -> [bool; 2] {
-    // SAFETY: integer virtual-key codes only. Query just the two bound controls on
-    // focused acquisition. The high bit is current state, not a press event.
-    [VK_SPACE, VK_RBUTTON].map(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 })
+    [VK_SPACE, VK_RBUTTON].map(down)
 }
 
 impl<Id: Copy + Eq> Seats<Id> {
@@ -67,6 +85,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             inside: false,
             enabled: [false; 2],
             owners: [None; 2],
+            modifiers: [false; SHORTCUTS.len()],
             pending: Vec::new(),
             transfers: VecDeque::new(),
             shared: false,
@@ -103,6 +122,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         if self.focused != focused {
             self.focused = focused;
             if !focused {
+                self.modifiers.fill(false);
                 self.push(ns, Event::FocusLost)?;
             } else {
                 self.push(ns, Event::FocusGained)?;
@@ -127,7 +147,12 @@ impl<Id: Copy + Eq> Seats<Id> {
 
     pub fn window(&mut self, ns: u64, event: &WindowEvent) -> Result<()> {
         match event {
-            WindowEvent::Focused(focus) => self.focus(ns, *focus, snapshot)?,
+            WindowEvent::Focused(focus) => {
+                if *focus && !self.focused && self.enabled[0] {
+                    self.modifiers = SHORTCUTS.map(|(_, vk)| down(vk));
+                }
+                self.focus(ns, *focus, snapshot)?;
+            }
             WindowEvent::CursorEntered { .. } => self.inside = true,
             WindowEvent::CursorLeft { .. } => self.inside = false,
             WindowEvent::KeyboardInput {
@@ -136,6 +161,9 @@ impl<Id: Copy + Eq> Seats<Id> {
                 ..
             } if event.state.is_pressed() && !event.repeat => {
                 if let winit::keyboard::PhysicalKey::Code(code) = event.physical_key {
+                    if self.focused && code == KeyCode::F8 && !self.enabled[0] {
+                        self.modifiers = SHORTCUTS.map(|(_, vk)| down(vk));
+                    }
                     self.command(ns, code, snapshot)?;
                 }
             }
@@ -147,8 +175,14 @@ impl<Id: Copy + Eq> Seats<Id> {
     pub fn device(&mut self, ns: u64, id: Id, event: DeviceEvent) -> Result<()> {
         let (index, state) = match event {
             DeviceEvent::Removed => {
+                // F8 snapshots have no device ID, and removal carries no class.
+                // On an unknown removal invalidate only unclaimed snapshots.
+                let lost = self.owners.contains(&Some(id)).then_some(id);
                 for (i, button) in CONTROLS.into_iter().enumerate() {
-                    if self.owners[i] == Some(id) {
+                    if self.enabled[i] && self.owners[i] == lost {
+                        if button == SPACE {
+                            self.modifiers.fill(false);
+                        }
                         self.owners[i] = None;
                         self.enabled[i] = false;
                         self.push(ns, Event::DeviceLost(button.device))?;
@@ -160,6 +194,19 @@ impl<Id: Copy + Eq> Seats<Id> {
                 physical_key,
                 state,
             }) if physical_key == KeyCode::Space => (0, state),
+            DeviceEvent::Key(key)
+                if self.focused
+                    && self.enabled[0]
+                    && self.owners[0].is_none_or(|owner| owner == id) =>
+            {
+                if let Some(i) = SHORTCUTS
+                    .iter()
+                    .position(|&(code, _)| key.physical_key == code)
+                {
+                    self.modifiers[i] = key.state.is_pressed();
+                }
+                return Ok(());
+            }
             // winit's Windows raw mouse button indices start at zero.
             DeviceEvent::Button { button: 1, state } if self.inside || !state.is_pressed() => {
                 (1, state)
@@ -167,6 +214,11 @@ impl<Id: Copy + Eq> Seats<Id> {
             _ => return Ok(()),
         };
         if self.focused && self.enabled[index] && *self.owners[index].get_or_insert(id) == id {
+            if index == 0 && state.is_pressed() && self.modifiers.contains(&true) {
+                // Gate repeats until Space-up, even if Alt comes up first. A
+                // snapshot never cancels a legitimate already-held binding.
+                return self.push(ns, Event::ButtonState(SPACE, true));
+            }
             self.push(ns, Event::Button(CONTROLS[index], state.is_pressed()))?;
         }
         Ok(())

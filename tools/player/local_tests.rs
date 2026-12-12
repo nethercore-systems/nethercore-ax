@@ -5,13 +5,151 @@ use std::time::Duration;
 use winit::event::ElementState::{Pressed, Released};
 
 fn key(state: winit::event::ElementState) -> DeviceEvent {
+    physical(KeyCode::Space, state)
+}
+fn physical(code: KeyCode, state: winit::event::ElementState) -> DeviceEvent {
     DeviceEvent::Key(RawKeyEvent {
-        physical_key: KeyCode::Space.into(),
+        physical_key: code.into(),
         state,
     })
 }
 fn mouse(state: winit::event::ElementState) -> DeviceEvent {
     DeviceEvent::Button { button: 1, state }
+}
+
+fn armed(right: bool) -> Seats<u8> {
+    let schema = ActionSchema::new(&[ax_bench::input::Action {
+        name: "move",
+        kind: ActionKind::Button,
+    }])
+    .unwrap();
+    let mut s = Seats::new(&schema, 2, 8).unwrap();
+    s.focus(0, true, || unreachable!()).unwrap();
+    s.inside = true;
+    s.command(0, KeyCode::F8, || [false, right]).unwrap();
+    s
+}
+
+fn at(tick: u64) -> u64 {
+    (tick * 1_000_000_000).div_ceil(120)
+}
+
+// Read both canonical records without using the mapper as the oracle.
+fn pair(s: &mut Seats<u8>, tick: Frame) -> [char; 2] {
+    let row = s.row(tick).unwrap();
+    std::array::from_fn(|i| {
+        let b = row[i].to_le_bytes();
+        match (b[0], b[8], b[16]) {
+            (0, 0, 0) => 'I',
+            (1, 1, 0) => 'P',
+            (1, 0, 0) => 'H',
+            (0, 0, 1) => 'R',
+            other => panic!("unexpected edges {other:?}"),
+        }
+    })
+}
+
+#[test]
+fn removal_before_first_mouse_transition_rearms_on_neutral_join() {
+    let mut s = armed(true);
+    s.device(1, 1, key(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['P', 'I']);
+    s.device(at(1), 2, DeviceEvent::Removed).unwrap();
+    assert_eq!(pair(&mut s, 1), ['H', 'I']);
+    s.device(at(2), 3, DeviceEvent::Added).unwrap();
+    s.command(at(2), KeyCode::F8, || [true, false]).unwrap();
+    s.device(at(2), 3, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 2), ['H', 'P']);
+}
+
+#[test]
+fn held_rejoin_removed_again_before_first_transition() {
+    let mut s = armed(false);
+    s.device(1, 1, key(Pressed)).unwrap();
+    s.device(2, 2, mouse(Pressed)).unwrap();
+    s.device(at(1), 2, DeviceEvent::Removed).unwrap();
+    s.device(at(2), 3, DeviceEvent::Added).unwrap();
+    s.device(at(2), 3, mouse(Pressed)).unwrap();
+    s.command(at(2), KeyCode::F8, || [true, true]).unwrap();
+    s.device(at(3), 3, DeviceEvent::Removed).unwrap();
+    s.device(at(3), 4, DeviceEvent::Added).unwrap();
+    s.command(at(3), KeyCode::F8, || [true, false]).unwrap();
+    s.device(at(3), 4, mouse(Pressed)).unwrap();
+    assert_eq!(
+        (0..4).map(|i| pair(&mut s, i)).collect::<Vec<_>>(),
+        [['P', 'P'], ['H', 'R'], ['H', 'I'], ['H', 'P']]
+    );
+}
+
+#[test]
+fn unclaimed_replacement_needs_join_then_release() {
+    let mut s = armed(false);
+    s.device(1, 1, key(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['P', 'I']);
+    s.device(at(1), 2, DeviceEvent::Removed).unwrap();
+    s.device(at(1), 3, DeviceEvent::Added).unwrap();
+    s.device(at(1), 3, mouse(Pressed)).unwrap();
+    let before = pair(&mut s, 1);
+    s.command(at(2), KeyCode::F8, || [true, true]).unwrap();
+    s.device(at(2), 3, mouse(Pressed)).unwrap();
+    assert_eq!([before, pair(&mut s, 2)], [['H', 'I']; 2]);
+    s.device(at(3), 3, mouse(Released)).unwrap();
+    s.device(at(3), 3, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 3), ['H', 'P']);
+}
+
+#[test]
+fn shortcut_space_never_becomes_a_press_on_repeat() {
+    for code in [
+        KeyCode::AltLeft,
+        KeyCode::AltRight,
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+    ] {
+        let mut s = armed(false);
+        s.device(1, 1, physical(code, Pressed)).unwrap();
+        s.device(2, 1, key(Pressed)).unwrap();
+        s.device(at(1), 1, key(Released)).unwrap();
+        s.device(at(1), 1, physical(code, Released)).unwrap();
+        s.device(at(2), 1, key(Pressed)).unwrap();
+        assert_eq!(
+            [pair(&mut s, 0), pair(&mut s, 1), pair(&mut s, 2)],
+            [['I', 'I'], ['I', 'I'], ['P', 'I']]
+        );
+        // A modifier pressed after legitimate Space cannot cancel or strand it.
+        s.device(at(3), 1, physical(code, Pressed)).unwrap();
+        s.device(at(3), 1, key(Pressed)).unwrap();
+        assert_eq!(pair(&mut s, 3), ['H', 'I']);
+        s.device(at(4), 1, key(Released)).unwrap();
+        assert_eq!(pair(&mut s, 4), ['R', 'I']);
+        s.device(at(5), 1, key(Pressed)).unwrap();
+        s.device(at(5), 1, physical(code, Released)).unwrap();
+        s.device(at(5), 1, key(Pressed)).unwrap();
+        assert_eq!(pair(&mut s, 5), ['I', 'I']);
+        s.device(at(6), 1, key(Released)).unwrap();
+        s.device(at(6), 1, key(Pressed)).unwrap();
+        assert_eq!(pair(&mut s, 6), ['P', 'I']);
+    }
+}
+
+#[test]
+fn shortcut_state_does_not_survive_focus_or_keyboard_loss() {
+    let mut s = armed(false);
+    s.device(1, 1, physical(KeyCode::AltLeft, Pressed)).unwrap();
+    s.focus(2, false, || unreachable!()).unwrap();
+    s.focus(3, true, || [false; 2]).unwrap();
+    s.device(4, 1, key(Pressed)).unwrap();
+    s.device(5, 2, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['P', 'P']);
+    s.device(at(1), 1, physical(KeyCode::AltLeft, Pressed))
+        .unwrap();
+    s.device(at(1), 1, DeviceEvent::Removed).unwrap();
+    assert_eq!(pair(&mut s, 1), ['R', 'H']);
+    s.command(at(2), KeyCode::F8, || [false, true]).unwrap();
+    s.device(at(2), 3, key(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 2), ['P', 'H']);
 }
 
 #[test]
