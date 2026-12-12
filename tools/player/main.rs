@@ -9,7 +9,7 @@ use ax_bench::{
     InputSession, Sample,
     cartridge::{
         MAX_PACKAGED_BYTES,
-        budget::{Budgets, CartridgeSlot, Pool},
+        budget::{Budgets, CartridgeSlot, Pool, Reservation},
     },
     game::{Checkpoint, Delivery, Fault, Game, MatchResult, View, Work},
     host::Stop,
@@ -101,7 +101,7 @@ impl From<Fault> for Failure {
 }
 
 #[derive(Default, Serialize)]
-struct Run {
+struct Run<'a> {
     identity: Value,
     requested: Option<u16>,
     initialized: bool,
@@ -113,6 +113,9 @@ struct Run {
     result: Option<MatchResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     views: Option<Vec<View>>,
+    // The receipt owns the vectors until after serialization. Drop them first.
+    #[serde(skip)]
+    view_charge: Option<Reservation<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     graphics: Option<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -128,8 +131,19 @@ impl NonBlockingSocket<u8> for LocalOnly {
     }
 }
 
-impl Run {
-    fn execute(&mut self, args: &[&str], dir: &std::path::Path) -> Result<()> {
+fn reserve_views(budgets: &Budgets, count: usize) -> Result<Reservation<'_>> {
+    budgets
+        .reserve(Pool::Temporary, count * View::RECORDING_BYTES)
+        .map_err(|_| Failure::host("recording_memory", "graphics"))
+}
+
+impl<'a> Run<'a> {
+    fn execute(
+        &mut self,
+        args: &[&str],
+        dir: &std::path::Path,
+        budgets: &'a Budgets,
+    ) -> Result<()> {
         let usage = || Failure::input("usage", "arguments");
         let [
             mode @ ("run" | "draw" | "window" | "check-window" | "check-texture"),
@@ -168,8 +182,7 @@ impl Run {
         }
         self.identity["context_sha256"] = json!(session_hash);
         let slots = context.teams.len();
-        let budgets = Budgets::new(32 << 20);
-        let mut slot = CartridgeSlot::new(&budgets);
+        let mut slot = CartridgeSlot::new(budgets);
         let mut reader = files::Hashed(files::open(path, "rom")?, Sha256::new());
         let admission = slot.read_rom(&mut reader, Some(&context));
         if admission.is_ok() || admission.as_ref().is_err_and(|e| e.is_session_error()) {
@@ -235,9 +248,9 @@ impl Run {
         let seats = (1..=slots as u8).map(Some).collect::<Vec<_>>();
         let check = matches!(*mode, "check-window" | "check-texture");
         let capacity = usize::from(graphics) + usize::from(check && ticks > 1);
-        let recording = budgets
-            .reserve(Pool::Temporary, capacity * slots * View::RECORDING_BYTES)
-            .map_err(|_| Failure::host("recording_memory", "graphics"))?;
+        let recording = graphics
+            .then(|| reserve_views(budgets, capacity * slots))
+            .transpose()?;
         let mut frames = Vec::with_capacity(capacity);
         let mut step = |frame| {
             let i = frame as usize * slots;
@@ -251,20 +264,32 @@ impl Run {
             check.then_some((&seats, &mut frames)),
         )?;
         if *mode == "draw" {
-            self.views = Some(game.draw(&seats)?);
+            self.draw_receipt(budgets, &mut game, &seats)?;
         } else if graphics {
             frames.push((self.forward - 1, game.draw(&seats)?));
             let mesh = rom.mesh().expect("checked before Game launch");
             let mut graphics =
-                presentation::show(mode, mesh, &budgets, &frames, dir, &mut self.artifacts)?;
+                presentation::show(mode, mesh, budgets, &frames, dir, &mut self.artifacts)?;
             drop(frames);
             drop(recording);
             slot.unload();
-            graphics["unloaded"] = presentation::usage(&budgets);
+            graphics["unloaded"] = presentation::usage(budgets);
             self.graphics = Some(graphics);
             self.identity["effective"] = self.identity["required"].clone();
         }
         self.result = game.confirmed_result().cloned();
+        Ok(())
+    }
+
+    fn draw_receipt(
+        &mut self,
+        budgets: &'a Budgets,
+        game: &mut Game,
+        seats: &[Option<u8>],
+    ) -> Result<()> {
+        let charge = reserve_views(budgets, seats.len())?;
+        self.views = Some(game.draw(seats)?);
+        self.view_charge = Some(charge);
         Ok(())
     }
 
@@ -373,8 +398,9 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
         return Err(usage());
     }
     let dir = files::create_output(name)?;
+    let budgets = Budgets::new(32 << 20);
     let mut run = Run::default();
-    let result = run.execute(args, dir);
+    let result = run.execute(args, dir, &budgets);
     let mut report = json!({
         "version": 1, "partial": result.is_err(), "artifacts": [], "first_difference": null,
         "limits": {"ticks": MAX_TICKS, "attempts": MAX_STEPS, "updates": MAX_UPDATES,
@@ -422,6 +448,74 @@ fn main() -> ExitCode {
 #[test]
 fn ax_compile_worker() {
     ax_bench::game::init_test_compiler(compile_tests::probe);
+}
+
+#[cfg(test)]
+fn pickup<'a>(slot: &mut CartridgeSlot<'a, ax_bench::cartridge::Rom<'a>>) -> Game {
+    ax_compile_worker();
+    let build =
+        ax_bench::cartridge::export::build(std::path::Path::new("examples/pickup")).unwrap();
+    let context = ax_bench::game::Context {
+        version: 1,
+        mode: "pickup-duel".into(),
+        teams: vec![Some(1), Some(2)],
+        seed: 2,
+        params: [("spawn_distance".into(), 2)].into(),
+    };
+    slot.read_rom(build.bytes(), Some(&context)).unwrap();
+    Game::from_rom(slot.installed().unwrap(), &context, Delivery::OfflineReplay).unwrap()
+}
+
+#[test]
+fn draw_receipt_reserves_both_vectors() {
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    let mut game = pickup(&mut slot);
+    let seats = [Some(1), Some(2)];
+    let bytes = 2 * View::RECORDING_BYTES;
+    let pressure = budgets
+        .reserve(Pool::Temporary, (32 << 20) - bytes)
+        .unwrap();
+    let one = budgets.reserve(Pool::Temporary, 1).unwrap();
+    let mut run = Run::default();
+    let result = run.draw_receipt(&budgets, &mut game, &seats);
+    println!("need={bytes}, available={}, result={result:?}", bytes - 1);
+    assert_eq!(result.unwrap_err().reason, "recording_memory");
+    // An invalid seat would fail inside Game::draw if called before admission.
+    let invalid = [Some(1), Some(3)];
+    assert_eq!(
+        run.draw_receipt(&budgets, &mut game, &invalid)
+            .unwrap_err()
+            .reason,
+        "recording_memory"
+    );
+    assert!(run.views.is_none());
+    drop(one);
+    assert_eq!(
+        run.draw_receipt(&budgets, &mut game, &invalid)
+            .unwrap_err()
+            .reason,
+        "session_failed"
+    );
+    run.draw_receipt(&budgets, &mut game, &seats).unwrap();
+    drop(pressure);
+    let views = run.views.as_ref().unwrap();
+    let payload = views.capacity() * size_of::<View>()
+        + views
+            .iter()
+            .map(|v| {
+                v.rects.capacity() * size_of::<[i32; 5]>()
+                    + v.meshes.capacity() * size_of::<([f32; 3], u32)>()
+            })
+            .sum::<usize>();
+    assert_eq!(payload, bytes);
+    let receipt = json!(run);
+    assert_eq!(receipt["views"].as_array().unwrap().len(), 2);
+    assert!(receipt["views"][0].get("meshes").is_none());
+    assert_eq!(budgets.usage(Pool::Temporary).live, bytes);
+    drop(run);
+    assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+    println!("receipt held {bytes} bytes through serialization, released to zero");
 }
 
 #[test]

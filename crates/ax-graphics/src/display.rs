@@ -23,11 +23,12 @@ impl Display {
         let (device, queue) = adapter
             .request_device(&w::DeviceDescriptor::default())
             .await?;
-        Ok(Self::from_device(
-            &adapter, device, queue, surface, size, false,
-        )?)
+        let display = Self::unconfigured(&adapter, device, queue, surface, size, false)?;
+        display.surface.configure(&display.device, &display.config);
+        Ok(display)
     }
-    pub fn from_device(
+    /// Select capabilities only. Call `resize` after admitting the first frame.
+    pub fn unconfigured(
         adapter: &w::Adapter,
         device: w::Device,
         queue: w::Queue,
@@ -50,7 +51,6 @@ impl Display {
                 return Err("surface_copy_unavailable");
             }
         }
-        surface.configure(&device, &config);
         Ok(Self {
             device,
             queue,

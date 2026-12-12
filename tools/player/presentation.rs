@@ -63,6 +63,58 @@ fn formats(output: w::TextureFormat, uses: impl Fn(w::TextureFormat) -> U) -> Re
     Ok(())
 }
 
+// A configured surface outlives a redraw. Drop the display before its charge.
+struct Native<'a> {
+    display: Display,
+    output: Option<([u32; 2], Reservation<'a>)>,
+    reconfigure: bool,
+    #[cfg(all(test, windows))]
+    acquisitions: usize,
+}
+
+impl<'a> Native<'a> {
+    fn acquire(
+        &mut self,
+        window: &Window,
+        size: [u32; 2],
+        replacement: Option<Reservation<'a>>,
+    ) -> Result<Option<w::SurfaceTexture>> {
+        use w::CurrentSurfaceTexture as S;
+        if replacement.is_some() || self.reconfigure {
+            self.display.resize(size[0], size[1]);
+            if let Some(charge) = replacement {
+                self.output = Some((size, charge));
+            }
+            self.reconfigure = false;
+        }
+        #[cfg(all(test, windows))]
+        {
+            self.acquisitions += 1;
+        }
+        let frame = match self.display.surface.get_current_texture() {
+            S::Success(t) => t,
+            S::Suboptimal(t) => {
+                self.reconfigure = true;
+                t
+            }
+            status @ (S::Timeout | S::Outdated) => {
+                self.reconfigure = matches!(status, S::Outdated);
+                window.request_redraw();
+                return Ok(None);
+            }
+            S::Occluded => return Ok(None),
+            S::Lost => return Err(fault("surface_lost")),
+            S::Validation => return Err(fault("surface_validation")),
+        };
+        if [frame.texture.width(), frame.texture.height()] != size {
+            self.reconfigure = true;
+            window.request_redraw();
+            return Ok(None);
+        }
+        Ok(Some(frame))
+    }
+}
+
 // The borrow keeps the ROM's existing planned graphics and resident guards live.
 struct Scene<'a> {
     asset: StaticMesh<'a>,
@@ -108,7 +160,7 @@ impl<'a> Scene<'a> {
         device.set_device_lost_callback(move |_, _| flag.store(true, Ordering::Release));
         let display = surface
             .map(|s| {
-                Display::from_device(&adapter, device.clone(), queue.clone(), s, SIZES[0], check)
+                Display::unconfigured(&adapter, device.clone(), queue.clone(), s, SIZES[0], check)
                     .map_err(unsupported)
             })
             .transpose()?;
@@ -226,7 +278,7 @@ impl<'a> Scene<'a> {
         &mut self,
         (tick, views): &Recording,
         size: [u32; 2],
-        surface: Option<(&Window, w::SurfaceTexture)>,
+        native: Option<(&Window, &mut Native<'a>)>,
         proof: &mut Proof,
     ) -> Result<()> {
         let [width, height] = size;
@@ -255,17 +307,30 @@ impl<'a> Scene<'a> {
         let query_bytes = if timed { 16 } else { 0 };
         let staging = if proof.check { output + query_bytes } else { 0 };
         let dynamic = count * 96 + instances * size_of::<Draw>();
-        let _graphics = self
-            .budgets
-            .reserve(
-                Pool::PlannedGraphics,
-                pixels * 12 + output + dynamic + query_bytes,
-            )
-            .map_err(|_| unsupported("frame_memory"))?;
+        let reserve = |bytes| {
+            self.budgets
+                .reserve(Pool::PlannedGraphics, bytes)
+                .map_err(|_| unsupported("frame_memory"))
+        };
+        let _graphics = reserve(pixels * 12 + dynamic + query_bytes)?;
+        // Keep the old output charged until configure replaces it. Reusing the
+        // same size (including an outdated surface) needs no second charge.
+        let current = native.as_ref().and_then(|(_, n)| n.output.as_ref());
+        let replacement = (current.map(|c| c.0) != Some(size))
+            .then(|| reserve(output))
+            .transpose()?;
         let _temp = self
             .budgets
             .reserve(Pool::Temporary, staging + 2 * dynamic)
             .map_err(|_| unsupported("frame_staging"))?;
+        let surface = if let Some((window, native)) = native {
+            let Some(frame) = native.acquire(window, size, replacement)? else {
+                return Ok(());
+            };
+            Some((window, frame))
+        } else {
+            None
+        };
         let device = &self.device;
         let owned;
         let image = if let Some((_, frame)) = &surface {
@@ -417,7 +482,7 @@ pub fn show(
     if let Some(e) = host.failure {
         return Err(e);
     }
-    let (_, _, scene) = host.active.ok_or_else(|| fault("no_window"))?;
+    let (_, _native, scene) = host.active.ok_or_else(|| fault("no_window"))?;
     scene.drain()?;
     if scene.submissions == 0
         || host.proof.check && scene.submissions != (SIZES.len() * frames.len()) as u64
@@ -434,7 +499,7 @@ struct Host<'a> {
     budgets: &'a Budgets,
     frames: &'a [Recording],
     proof: Proof<'a>,
-    active: Option<(Arc<Window>, Display, Scene<'a>)>,
+    active: Option<(Arc<Window>, Native<'a>, Scene<'a>)>,
     failure: Option<Failure>,
     resized: bool,
     deadline: Instant,
@@ -467,12 +532,19 @@ impl Host<'_> {
             self.proof.check,
         )?;
         window.request_redraw();
-        self.active = Some((window, display.ok_or_else(|| fault("surface"))?, scene));
+        let native = Native {
+            display: display.ok_or_else(|| fault("surface"))?,
+            output: None,
+            reconfigure: false,
+            #[cfg(all(test, windows))]
+            acquisitions: 0,
+        };
+        self.active = Some((window, native, scene));
         Ok(())
     }
 
     fn event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
-        let Some((window, display, scene)) = &mut self.active else {
+        let Some((window, native, scene)) = &mut self.active else {
             return Ok(());
         };
         let size: [u32; 2] = window.inner_size().into();
@@ -484,7 +556,7 @@ impl Host<'_> {
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(s) if drawable => {
-                display.resize(width, height);
+                native.reconfigure = true;
                 if scene.submissions == self.frames.len() as u64
                     && size == SIZES[1]
                     && s == PhysicalSize::from(size)
@@ -502,39 +574,21 @@ impl Host<'_> {
                 {
                     return Ok(());
                 }
-                use w::CurrentSurfaceTexture as S;
-                let (frame, suboptimal) = match display.surface.get_current_texture() {
-                    S::Success(t) => (t, false),
-                    S::Suboptimal(t) => (t, true),
-                    S::Timeout => {
-                        window.request_redraw();
-                        return Ok(());
-                    }
-                    S::Outdated => {
-                        display.resize(width, height);
-                        window.request_redraw();
-                        return Ok(());
-                    }
-                    S::Occluded => return Ok(()),
-                    S::Lost => return Err(fault("surface_lost")),
-                    S::Validation => return Err(fault("surface_validation")),
-                };
-                if frame.texture.width() != width || frame.texture.height() != height {
-                    drop(frame);
-                    display.resize(width, height);
-                    window.request_redraw();
-                    return Ok(());
-                }
-                scene.frame(
+                if let Err(e) = scene.frame(
                     &self.frames[n % len],
                     size,
-                    Some((window, frame)),
+                    Some((window, native)),
                     &mut self.proof,
-                )?;
-                if suboptimal {
-                    display.resize(width, height);
+                ) {
+                    // An interactive resize can recover on the next size event.
+                    // Never skip a required check frame or an initial failure.
+                    if !self.proof.check && n != 0 && e.reason == "frame_memory" {
+                        scene.report["refused_resize"] = json!(size);
+                        return Ok(());
+                    }
+                    return Err(e);
                 }
-                if self.proof.check {
+                if self.proof.check && scene.submissions != n as u64 {
                     if n + 1 == 2 * len {
                         events.exit();
                     } else if n + 1 == len {
@@ -589,6 +643,139 @@ fn unsupported_attachments() {
             formats(output, |f| if f == missing { U::empty() } else { U::all() }).unwrap_err();
         assert_eq!((error.exit, error.reason), (6, reason));
     }
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires a Windows desktop and GPU"]
+fn surface_admission() {
+    use Pool::PlannedGraphics;
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+    let b = Budgets::new(32 << 20);
+    let mut slot = super::CartridgeSlot::new(&b);
+    let mut game = super::pickup(&mut slot);
+    let rom = slot.installed().unwrap();
+    let _recording = super::reserve_views(&b, 2).unwrap();
+    let frames = [(-1, game.draw(&[Some(1), Some(2)]).unwrap())];
+    struct Probe<'a>(Host<'a>, bool);
+    impl ApplicationHandler for Probe<'_> {
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        fn resumed(&mut self, events: &ActiveEventLoop) {
+            events.exit();
+            let host = &mut self.0;
+            let b = host.budgets;
+            // Leave one byte less than scratch + output + dynamic draws.
+            let pressure = b
+                .reserve(
+                    PlannedGraphics,
+                    (128 << 20) - 108 - 640 * 256 * 10 - 320 + 1,
+                )
+                .unwrap();
+            host.start(events).unwrap();
+            let configured = |host: &Host<'_>| {
+                host.active
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .display
+                    .surface
+                    .get_configuration()
+                    .map(|c| [c.width, c.height])
+            };
+            let result = host.event(events, WindowEvent::RedrawRequested);
+            println!("initial: {result:?}, configuration={:?}", configured(host));
+            assert_eq!(result.unwrap_err().reason, "frame_memory");
+            assert_eq!(configured(host), None);
+            assert_eq!(host.active.as_ref().unwrap().1.acquisitions, 0);
+            drop(pressure);
+            let pressure = b
+                .reserve(Pool::Temporary, (32 << 20) - b.usage(Pool::Temporary).live)
+                .unwrap();
+            let error = host
+                .event(events, WindowEvent::RedrawRequested)
+                .unwrap_err();
+            assert_eq!(error.reason, "frame_staging");
+            assert_eq!(configured(host), None);
+            assert_eq!(host.active.as_ref().unwrap().1.acquisitions, 0);
+            drop(pressure);
+            assert_eq!(b.usage(PlannedGraphics).live, 108);
+            host.event(events, WindowEvent::RedrawRequested).unwrap();
+            assert_eq!(configured(host), Some(SIZES[0]));
+            let frame = &host.active.as_ref().unwrap().2.report["last_frame"];
+            assert_eq!(
+                frame["charges"]["planned_graphics"]["live"],
+                108 + 640 * 256 * 10 + 320
+            );
+            assert_eq!(b.usage(PlannedGraphics).live, 108 + 640 * 256 * 4);
+            let window = host.active.as_ref().unwrap().0.clone();
+            let size = PhysicalSize::<u32>::from(SIZES[1]);
+            let _ = window.request_inner_size(size);
+            assert_eq!(window.inner_size(), size);
+            // Resize, then force a same-size reconfiguration. Neither may
+            // touch the surface under pressure; both must recover in place.
+            for (i, extra) in [768 * 320 * 10 + 320, 768 * 320 * 6 + 320]
+                .into_iter()
+                .enumerate()
+            {
+                let live = b.usage(PlannedGraphics).live;
+                let pressure = b
+                    .reserve(PlannedGraphics, (128 << 20) - live - extra)
+                    .unwrap();
+                let one = b.reserve(PlannedGraphics, 1).unwrap();
+                host.event(events, WindowEvent::Resized(size)).unwrap();
+                host.event(events, WindowEvent::RedrawRequested).unwrap();
+                let (_, native, scene) = host.active.as_ref().unwrap();
+                assert_eq!(configured(host), Some(SIZES[i]));
+                assert!(native.reconfigure);
+                assert_eq!(native.acquisitions, i + 1);
+                assert_eq!(scene.submissions, (i + 1) as u64);
+                assert_eq!(scene.report["refused_resize"], json!(SIZES[1]));
+                drop(one);
+                host.event(events, WindowEvent::RedrawRequested).unwrap();
+                drop(pressure);
+                let (_, native, scene) = host.active.as_ref().unwrap();
+                assert_eq!(configured(host), Some(SIZES[1]));
+                assert_eq!(native.acquisitions, i + 2);
+                assert_eq!(scene.submissions, (i + 2) as u64);
+                assert_eq!(b.usage(PlannedGraphics).live, 108 + 768 * 320 * 4);
+                println!(
+                    "retry {i}: old={live}, need={extra}, acquisitions={}, submissions={}, live={}",
+                    native.acquisitions,
+                    scene.submissions,
+                    b.usage(PlannedGraphics).live
+                );
+            }
+            self.1 = true;
+        }
+    }
+    let mut probe = Probe(
+        Host {
+            asset: rom.mesh(),
+            budgets: &b,
+            frames: &frames,
+            proof: Proof {
+                check: false,
+                dir: Path::new("."),
+                artifacts: &mut vec![],
+            },
+            active: None,
+            failure: None,
+            resized: false,
+            deadline: Instant::now() + WAIT,
+        },
+        false,
+    );
+    EventLoop::builder()
+        .with_any_thread(true)
+        .build()
+        .unwrap()
+        .run_app(&mut probe)
+        .unwrap();
+    assert!(probe.1, "surface admission probe did not complete");
+    drop(probe);
+    assert_eq!(b.usage(PlannedGraphics).live, 108);
+    slot.unload();
+    assert_eq!(b.usage(PlannedGraphics).live, 0);
 }
 
 #[test]
