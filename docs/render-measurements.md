@@ -12,7 +12,27 @@ Use the [material inspector](../fixtures/material-inspector), Light Room (#53), 
 | Arena / sprites and cart-driven particles | Scripted tick and spawn count, a clipped quad crossing a marked viewport, one untouched HUD swatch. | Coverage stays inside clip; known interior colors match the blend oracle. Replay restores count and positions, no double spawn; HUD unaffected by scene exposure. |
 | Budget Bay / shader limits | Same scene and host-declared test allowance; use valid at-limit and one-over variants, then load the known good variant again. | At-limit admitted, one-over rejected for the named limit, last good scene remains usable; record memory before load, peak and after teardown. No guest-defined ceiling. |
 
-Only `sphere-v1` runs now. Other rows are **NOT RUN** until their feature and fixture exist. For future image comparisons, pin resolution, mask, numeric tolerance and a discriminating negative control with the fixture *before* collecting results; don't fit pixels or tolerances to a driver capture. Record a human visual verdict separately.
+Other rows beyond `sphere-v1` are **NOT RUN** until their feature and fixture exist. For future image comparisons, pin resolution, mask, numeric tolerance and a discriminating negative control with the fixture *before* collecting results; don't fit pixels or tolerances to a driver capture. Record a human visual verdict separately.
+
+## pickup-unlit-v1: ordinary Player (#215)
+
+From the checkout with a visible desktop and a fresh evidence directory outside the checkout:
+
+```sh
+cargo test --locked --release --lib game::draw_tests -- --nocapture --test-threads=1
+cargo test --locked --release --bin ax-player presentation::retained_installation -- --ignored --exact --nocapture
+cargo build --locked --release --bin ax-export --bin ax-player
+python tools/mesh_check.py "$TMPDIR/pickup-unlit-v1"
+cd "$TMPDIR/pickup-unlit-v1/base"
+```
+
+Set `TMPDIR` to an existing private scratch directory first. For an interactive view, run the built `ax-player window game.axrom --session session.json --ticks 1 --neutral --out view` from `base` using the executable's absolute path. Resize and close the window to finish the receipt. This presents the final confirmed mesh recording, not a live arena. `run` still skips drawing and `draw` still reports only rectangles. No native HUD, physical input, GGX qualification or general tick-selection/capture interface here.
+
+The [regression](../tools/mesh_check.py) exports the ordinary pickup, moves only the ROM, removes the source copy and starts fresh Player processes. Seed 2, local slots 1 and 2, both press then hold. `check-texture` and `check-window` replay the last two completed local recordings (one for a single update) at 640×256 then 768×320, one sample. The latter copies the actual acquired surface before presenting and requires a matching OS size event before the second pair. Both use the same indexed pass, Depth24Plus less/write, linear RGBA16F and tone-mapped sRGB blit. Read `report.json` for adapter, format, frame identity, charges, CPU queue submission and optional GPU encoder timestamps in ns (null = not measured). No warmup; these are individual observations, not performance thresholds. Raw, tightly packed top-down `frame-N.raw` bytes follow the reported BGRA/RGBA order. Compare with `expected-N.rgba`, not a captured golden.
+
+Oracle: two equal side-by-side views, eye (0,0,4) toward −Z, orthographic vertical extent 2 m, depth distances 0–8. At each pixel centre use `abs(x-cx)/0.5 + abs(y)/0.75 < 1`. At tick 0 the first instance (cx = −0.25, z = 1; cyan for slot 1, green for slot 2) covers the later red instance (cx = 0.25, z = 0) throughout the overlap: the mesh relief is only 0.25 m. At tick 1 contact removes only the first instance. Expect 1–0 on tick 1 throughout. Use linear clear (0.024, 0.031, 0.044), binary16 rounding, `c/(1+c)` and sRGB transfer. Allow one byte code per RGB channel for conversion, exact opaque alpha, no excluded pixels. Moving the first instance to z = −1 must reverse occlusion; lowering the top vertex to 0.375 must change upper coverage. Each must fail the unchanged reference and pass its own on both sinks and sizes.
+
+`ax.mesh(x,y,z,rgb)` copies finite binary32 translations in metres and a linear RGB24 factor for the sole validated static mesh, only in `draw`. This development host bounds each view at 32 mesh commands independently of 32 rectangles; it reserves the recording payload before drawing. It reuses the ROM's graphics charge for the original 12-byte positions and 4-byte indices, holding upload staging through the first drain. One frame in flight, one submission per frame. Each nonempty view uses one instanced indexed draw and one group bind; every view has a separate blit bind. The same scratch color/depth pair is cleared per view. The ledger estimates 12 bytes per view pixel, one 4-byte output per target pixel, uniforms, instances and optional timestamp resolve, separately from temporary copies and mapping. These are logical payloads, not driver allocations, swapchain depth or peak VRAM. To bound hostile overdraw before submission the host refuses more than 2³⁰ triangle × view-pixels per frame, assuming full coverage. This conservative development guard is not a machine limit or GPU deadline. No display is opened in ordinary CI.
 
 ## Reproduce and compare
 

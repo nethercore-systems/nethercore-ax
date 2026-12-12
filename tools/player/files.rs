@@ -78,14 +78,19 @@ pub fn publish(dir: &Path, report: &[u8]) -> io::Result<()> {
     if report.len() > REPORT_LIMIT {
         return Err(io::Error::other("report too large"));
     }
-    let stage = dir.join("report.partial");
+    publish_bytes(dir, "report.json", report)
+}
+
+// Only host-generated leaf names, under the freshly created output directory.
+pub fn publish_bytes(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let stage = dir.join(format!("{name}.partial"));
     let mut file = File::create_new(&stage)?;
     let result = (|| {
-        file.write_all(report)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         // Publish the complete bytes without replacing even a concurrent collision.
-        fs::hard_link(&stage, dir.join("report.json"))
+        fs::hard_link(&stage, dir.join(name))
     })();
     let _ = fs::remove_file(stage);
     result

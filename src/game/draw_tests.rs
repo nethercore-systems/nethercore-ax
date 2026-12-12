@@ -160,6 +160,26 @@ fn recording_is_bounded_and_only_available_in_draw() {
     let mut game = start(&full, Delivery::Live);
     assert_eq!(game.draw(&[Some(1)]).unwrap()[0].rects.len(), 32);
 
+    for (count, args, valid) in [
+        (32, "0.25,0,1,16777215", true),
+        (33, "0,0,0,0", false),
+        (1, "0/0,0,0,0", false),
+        (1, "0,1000000000000000000000000000000000000000,0,0", false),
+        (1, "0,0,0,-1", false),
+    ] {
+        let entry = noop.replace(
+            "draw=f",
+            &format!("draw=function() for i=1,{count} do ax.mesh({args}) end end"),
+        );
+        let mut game = start(&entry, Delivery::Live);
+        let result = game.draw(BOTH);
+        if valid {
+            assert_eq!(result.unwrap()[1].meshes, [([0.25, 0., 1.], 0xffffff); 32]);
+        } else {
+            assert!(matches!(result, Err(Fault::Guest("draw", None))));
+        }
+    }
+
     let fault = noop.replace("update=f", "update=function() ax.rect(0,0,1,1,0) end");
     let mut game = start(&fault, Delivery::Live);
     game.draw(BOTH).unwrap();
@@ -237,6 +257,13 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
     assert_eq!(views.len(), slots.len());
     for (view, &slot) in views.iter().zip(slots) {
         assert_eq!(view.slot, slot);
+        let mut expected = vec![];
+        if x1 != 80 && x2 != 80 {
+            let tint = if slot == Some(2) { 0x00ff00 } else { 0x00ffff };
+            expected.push(([-0.25, 0., 1.], tint));
+        }
+        expected.push(([0.25, 0., 0.], 0xff0000));
+        assert_eq!(view.meshes, expected);
         assert_eq!(
             view.rects,
             [

@@ -1,14 +1,15 @@
-//! Device-free Player. `run` never draws; `draw` records one final local frame.
+//! `run` and `draw` remain device-free. Only explicit graphics modes open a GPU.
 #[cfg(test)]
 mod compile_tests;
 mod files;
 mod input;
+mod presentation;
 
 use ax_bench::{
     InputSession, Sample,
     cartridge::{
         MAX_PACKAGED_BYTES,
-        budget::{Budgets, CartridgeSlot},
+        budget::{Budgets, CartridgeSlot, Pool},
     },
     game::{Checkpoint, Delivery, Fault, Game, MatchResult, View, Work},
     host::Stop,
@@ -112,6 +113,10 @@ struct Run {
     result: Option<MatchResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     views: Option<Vec<View>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graphics: Option<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    artifacts: Vec<Value>,
 }
 
 // GGRS requires a transport even for an entirely local roster.
@@ -124,10 +129,10 @@ impl NonBlockingSocket<u8> for LocalOnly {
 }
 
 impl Run {
-    fn execute(&mut self, args: &[&str]) -> Result<()> {
+    fn execute(&mut self, args: &[&str], dir: &std::path::Path) -> Result<()> {
         let usage = || Failure::input("usage", "arguments");
         let [
-            mode @ ("run" | "draw"),
+            mode @ ("run" | "draw" | "window" | "check-window" | "check-texture"),
             path,
             "--session",
             session,
@@ -194,11 +199,17 @@ impl Run {
             ));
         }
         self.identity["format"] = json!({"envelope": rom.envelope_version(), "manifest": 2, "contract": rom.contract_version(), "sample_bytes": Sample::BYTE_LEN});
+        let graphics = !matches!(*mode, "run" | "draw");
+        if graphics {
+            self.identity["required"] = json!(["cpu_game", "unlit_mesh", mode]);
+        }
         if let Some(mesh) = rom.mesh() {
             self.identity["mesh"] = json!({
                 "id": mesh.id, "vertices": mesh.positions().len(), "indices": mesh.indices().len(),
                 "bounds": mesh.bounds, "geometry_sha256": files::hash(mesh.geometry())
             });
+        } else if graphics {
+            return Err(Failure::rom("missing_mesh", "mesh"));
         }
         self.identity["rules_sha256"] = json!(files::hash(rom.source().as_bytes()));
         self.identity["actions_sha256"] = json!(files::hash(
@@ -221,13 +232,37 @@ impl Run {
         .map_err(|_| Failure::host("session_failed", "game"))?;
         let mut game = Game::from_rom(rom, &context, Delivery::OfflineReplay)?;
         self.initialized = true;
-        self.drive(&mut game, ticks, paced, |frame| {
+        let seats = (1..=slots as u8).map(Some).collect::<Vec<_>>();
+        let check = matches!(*mode, "check-window" | "check-texture");
+        let capacity = usize::from(graphics) + usize::from(check && ticks > 1);
+        let recording = budgets
+            .reserve(Pool::Temporary, capacity * slots * View::RECORDING_BYTES)
+            .map_err(|_| Failure::host("recording_memory", "graphics"))?;
+        let mut frames = Vec::with_capacity(capacity);
+        let mut step = |frame| {
             let i = frame as usize * slots;
             history.step(frame, source, &samples[i..i + slots])
-        })?;
+        };
+        self.drive(
+            &mut game,
+            ticks,
+            paced,
+            &mut step,
+            check.then_some((&seats, &mut frames)),
+        )?;
         if *mode == "draw" {
-            let seats = (1..=slots as u8).map(Some).collect::<Vec<_>>();
             self.views = Some(game.draw(&seats)?);
+        } else if graphics {
+            frames.push((self.forward - 1, game.draw(&seats)?));
+            let mesh = rom.mesh().expect("checked before Game launch");
+            let mut graphics =
+                presentation::show(mode, mesh, &budgets, &frames, dir, &mut self.artifacts)?;
+            drop(frames);
+            drop(recording);
+            slot.unload();
+            graphics["unloaded"] = presentation::usage(&budgets);
+            self.graphics = Some(graphics);
+            self.identity["effective"] = self.identity["required"].clone();
         }
         self.result = game.confirmed_result().cloned();
         Ok(())
@@ -239,6 +274,7 @@ impl Run {
         ticks: u16,
         paced: bool,
         mut step: impl FnMut(Frame) -> std::result::Result<ax_bench::Step<Checkpoint>, GgrsError>,
+        mut check: Option<(&[Option<u8>], &mut Vec<presentation::Recording>)>,
     ) -> Result<()> {
         let origin = Instant::now();
         let mut updates = 0;
@@ -253,9 +289,16 @@ impl Run {
             let due = if paced { elapsed } else { Duration::MAX };
             let before = self.work.stalls;
             let mut limit = None;
+            // Split only the last two updates for the bounded graphics regression.
+            let left = ticks - self.forward as u16;
             let dispatch = game.dispatch_checked(
                 due,
-                (ticks - self.forward as u16).min(8),
+                if check.is_some() && left > 1 {
+                    left - 1
+                } else {
+                    left
+                }
+                .min(8),
                 |frame| {
                     let mut abort = |reason: &'static str| {
                         limit = Some(reason);
@@ -292,6 +335,11 @@ impl Run {
             let ran = dispatch.map_err(|e| Failure::from(e).phase("update").at(self.forward))?;
             if ran > 0 {
                 stalled = 0;
+                if self.forward == i32::from(ticks) - 1
+                    && let Some((seats, frames)) = check.take()
+                {
+                    frames.push((self.forward - 1, game.draw(seats)?));
+                }
             }
             stalled += self.work.stalls - before;
             if stalled >= MAX_STALLS {
@@ -326,7 +374,7 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     }
     let dir = files::create_output(name)?;
     let mut run = Run::default();
-    let result = run.execute(args);
+    let result = run.execute(args, dir);
     let mut report = json!({
         "version": 1, "partial": result.is_err(), "artifacts": [], "first_difference": null,
         "limits": {"ticks": MAX_TICKS, "attempts": MAX_STEPS, "updates": MAX_UPDATES,
@@ -415,9 +463,13 @@ fn unsynchronized_session_stops_without_advancing() {
     .unwrap();
     let mut run = Run::default();
     let error = run
-        .drive(&mut game, 1, false, |f| {
-            history.step(f, &schema, &[Sample::default()])
-        })
+        .drive(
+            &mut game,
+            1,
+            false,
+            |f| history.step(f, &schema, &[Sample::default()]),
+            None,
+        )
         .unwrap_err();
     assert_eq!(
         (error.exit, error.reason, error.failed_tick),

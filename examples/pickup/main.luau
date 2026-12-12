@@ -34,6 +34,12 @@ return {
     draw = function()
         local view = ax.view()
         local s = view.sample
+        -- Draw the nearer token first. Contact removes it until reset.
+        if s.x[1] ~= s.pickup and s.x[2] ~= s.pickup then
+            local tint = if view.slot == 2 then 65280 else 65535
+            ax.mesh(-0.25, 0, 1, tint)
+        end
+        ax.mesh(0.25, 0, 0, 16711680)
         ax.rect(80 + 12 * s.pickup, 40, 4, 4, 16777215)
         ax.rect(80 + 12 * s.x[1], 32, 6, 6, 65535)
         ax.rect(80 + 12 * s.x[2], 48, 6, 6, 16776960)
