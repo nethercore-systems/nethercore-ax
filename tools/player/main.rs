@@ -1,6 +1,7 @@
 //! `run` and `draw` remain device-free. Only explicit graphics modes open a GPU.
 #[cfg(test)]
 mod compile_tests;
+mod direct;
 mod files;
 mod input;
 mod presentation;
@@ -112,6 +113,8 @@ struct Run<'a> {
     work: Work,
     result: Option<MatchResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    peer: Option<direct::Receipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     views: Option<Vec<View>>,
     // The receipt owns the vectors until after serialization. Drop them first.
     #[serde(skip)]
@@ -144,6 +147,9 @@ impl<'a> Run<'a> {
         dir: &std::path::Path,
         budgets: &'a Budgets,
     ) -> Result<()> {
+        if args.first() == Some(&"peer") {
+            return direct::execute(self, args, dir, budgets);
+        }
         let usage = || Failure::input("usage", "arguments");
         let [
             mode @ ("run" | "draw" | "window" | "check-window" | "check-texture"),
@@ -170,7 +176,7 @@ impl<'a> Run<'a> {
             _ => return Err(usage()),
         };
         self.identity = json!({
-            "player_sha256": files::player_hash().map_err(|_| Failure::host("hash_failed", "player"))?,
+            "player_sha256": format!("{:x}", files::player_hash().map_err(|_| Failure::host("hash_failed", "player"))?),
             "runtime": "Luau 748 / O0 / debug 1", "hz": 120, "paced": paced,
             "prediction_window": WINDOW, "input_delay": 0, "roster": "local",
             "required": ["cpu_game"], "effective": ["cpu_game"], "neutral": sample_file.is_none()
@@ -386,7 +392,7 @@ impl<'a> Run<'a> {
 
 fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let usage = || Failure::input("usage", "arguments");
-    let args: Vec<_> = args.take(14).collect();
+    let args: Vec<_> = args.take(17).collect();
     let args = args
         .iter()
         .map(|a| a.to_str().filter(|s| s.len() <= 128).ok_or_else(usage))
@@ -394,7 +400,12 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let [args @ .., "--out", name] = args.as_slice() else {
         return Err(usage());
     };
-    if args.len() > 11 || args.contains(&"--out") {
+    let limit = if args.first() == Some(&"peer") {
+        14
+    } else {
+        11
+    };
+    if args.len() > limit || args.contains(&"--out") {
         return Err(usage());
     }
     let dir = files::create_output(name)?;

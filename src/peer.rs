@@ -10,6 +10,17 @@ use crate::{
 };
 use ggrs::{Frame, NonBlockingSocket, PlayerType};
 use sha2::{Digest, Sha256};
+use std::io::{self, Read};
+
+/// Hash the exact stream consumed by the bounded reader, not a second open.
+pub struct Hashed<R>(pub R, pub Sha256);
+impl<R: Read> Read for Hashed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1.update(&buf[..n]);
+        Ok(n)
+    }
+}
 
 const VERSION: u8 = 1;
 const HEADER: usize = 19;
@@ -50,6 +61,17 @@ impl<'a> Setup<'a> {
         local: Endpoint,
         build: [u8; 32],
     ) -> Result<Self, String> {
+        Self::read(budgets, bytes, context, seats, local, build)
+    }
+
+    pub fn read(
+        budgets: &'a Budgets,
+        input: impl Read,
+        context: &'a Context,
+        seats: &'a [(u8, u8)],
+        local: Endpoint,
+        build: [u8; 32],
+    ) -> Result<Self, String> {
         if !(1..=MAX_SLOTS).contains(&seats.len())
             || seats.len() != context.teams.len()
             || seats
@@ -61,7 +83,8 @@ impl<'a> Setup<'a> {
             return Err("invalid peer roster".into());
         }
         let mut cart = CartridgeSlot::new(budgets);
-        cart.read_rom(bytes, Some(context))
+        let mut reader = Hashed(input, Sha256::new());
+        cart.read_rom(&mut reader, Some(context))
             .map_err(|e| e.to_string())?;
         let rom = cart.installed().unwrap();
         let schema = rom
@@ -74,7 +97,7 @@ impl<'a> Setup<'a> {
         offer[1..3].copy_from_slice(&rom.contract_version().to_le_bytes());
         offer[3..11].copy_from_slice(&local.session.to_le_bytes());
         offer[11..43].copy_from_slice(&build);
-        offer[43..75].copy_from_slice(&Sha256::digest(bytes));
+        offer[43..75].copy_from_slice(&reader.1.finalize());
         offer[75..107].copy_from_slice(&Sha256::digest(rom.source()));
         offer[107..139].copy_from_slice(&identity(&schema.declarations()));
         offer[139..].copy_from_slice(&identity(&(
@@ -98,6 +121,10 @@ impl<'a> Setup<'a> {
 
     pub fn offer(&self) -> &[u8] {
         &self.offer
+    }
+
+    pub fn schema(&self) -> &ActionSchema {
+        &self.schema
     }
 
     /// Require exactly one authenticated agreement per distinct remote owner.
