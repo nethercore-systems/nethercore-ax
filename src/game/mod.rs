@@ -80,10 +80,10 @@ pub struct View {
     pub slot: Option<u8>,
     /// Filled rectangles in painter order: view-local x, y, width, height, RGB24.
     pub rects: Vec<[i32; 5]>,
-    /// Translation in metres and linear RGB24 for the ROM's static mesh.
+    /// Translation in metres, linear RGB24 and optional seconds for the resolved clip.
     /// The CPU draw receipt remains a rectangle-only projection.
     #[serde(skip)]
-    pub meshes: Vec<([f32; 3], u32)>,
+    pub meshes: Vec<([f32; 3], u32, Option<f32>)>,
     #[serde(skip)]
     pub canvas: Option<[u32; 2]>,
     #[serde(skip)]
@@ -96,7 +96,7 @@ impl View {
     pub const RECORDING_BYTES: usize = size_of::<Self>()
         + Self::CAPACITY
             * (size_of::<[i32; 5]>()
-                + size_of::<([f32; 3], u32)>()
+                + size_of::<([f32; 3], u32, Option<f32>)>()
                 + size_of::<ax_graphics::canvas::Quad>());
 }
 
@@ -143,7 +143,7 @@ impl Game {
     ) -> Result<Self, String> {
         contract::validate(manifest, &context)?;
         check_source(entry).map_err(|e| e.to_string())?;
-        Self::launch(&context, entry, delivery, None).map_err(Into::into)
+        Self::launch(&context, entry, delivery, None, None).map_err(Into::into)
     }
 
     /// Borrow the reader's validated mode views without rebuilding an owned manifest.
@@ -164,7 +164,8 @@ impl Game {
         source::check_chunk(rom.source(), true)
             .map_err(|_| Fault::Invalid("unsupported Game syntax".into()))?;
         let scene = rom.scene().map_err(|e| Fault::Host(e.to_string()))?;
-        Self::launch(context, rom.source(), delivery, scene.as_ref())
+        let clip = rom.mesh().and_then(|mesh| mesh.skin).map(|skin| skin.clip);
+        Self::launch(context, rom.source(), delivery, scene.as_ref(), clip)
     }
 
     fn launch(
@@ -172,6 +173,7 @@ impl Game {
         entry: &str,
         delivery: Delivery,
         scene: Option<&Scene<'_>>,
+        clip: Option<&str>,
     ) -> Result<Self, Fault> {
         Ok(Self {
             clock: FixedClock::default(),
@@ -184,7 +186,7 @@ impl Game {
                 final_result: None,
             },
             delivery,
-            vm: Some(Vm::new(entry, context, scene)?),
+            vm: Some(Vm::new(entry, context, scene, clip)?),
         })
     }
 

@@ -228,6 +228,7 @@ impl Document {
         Ok(mesh::Source {
             positions,
             triangles,
+            skin: None,
         })
     }
 }

@@ -3,6 +3,8 @@
 use super::{Budgets, Failure, Result, Value, View, files, json};
 #[cfg(test)]
 mod bitmap;
+#[cfg(test)]
+mod pose;
 use ax_bench::cartridge::{
     StaticMesh,
     budget::{Pool, Reservation},
@@ -173,7 +175,9 @@ impl<'a> Scene<'a> {
         budgets: &'a Budgets,
         generation: Generation,
     ) -> Result<Self> {
-        let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
+        let mut desc = w::InstanceDescriptor::new_without_display_handle();
+        desc.backends = desc.backends.with_env();
+        let instance = w::Instance::new(desc);
         Self::open(&instance, None, asset, budgets, true, generation).map(|(scene, _)| scene)
     }
 
@@ -252,9 +256,13 @@ impl<'a> Scene<'a> {
                 .reserve(Pool::Temporary, bytes.len())
                 .map_err(|_| unsupported("mesh_staging"))?,
         );
-        let (xyz, indices) = bytes.split_at(asset.positions().len() * 12);
+        let (vertices, indices) = bytes.split_at(asset.vertices().len());
         let begin = Instant::now();
-        let (renderer, mesh) = MeshRenderer::positions(&device, xyz, indices);
+        let (renderer, mesh) = if asset.skin.is_some() {
+            MeshRenderer::skinned(&device, vertices, indices)
+        } else {
+            MeshRenderer::positions(&device, vertices, indices)
+        };
         let blit = Blit::new(&device, format, true);
         let report = json!({"adapter": info.name, "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
             "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
@@ -300,6 +308,7 @@ impl<'a> Scene<'a> {
         output: &w::TextureView,
         views: &[View],
         [span, height]: [u32; 2],
+        pose_queries: Option<&w::QuerySet>,
     ) -> Result<usize> {
         let device = &self.device;
         let target = Targets::new(device, [span, height]);
@@ -310,9 +319,31 @@ impl<'a> Scene<'a> {
         let mut indexed = 0;
         for (i, view) in views.iter().enumerate() {
             let mut draws = Vec::with_capacity(view.meshes.len());
-            for &(xyz, rgb) in &view.meshes {
+            let joints = self.asset.skin.map_or(0, |skin| skin.joint_count());
+            let mut palettes = vec![[0.; 16]; joints * view.meshes.len()];
+            for (instance, &(xyz, rgb, seconds)) in view.meshes.iter().enumerate() {
                 let offset = Vec3::from(xyz);
-                for bound in self.asset.bounds {
+                let mut bounds = self.asset.bounds;
+                if let Some(skin) = self.asset.skin {
+                    let pose = &mut palettes[instance * joints..][..joints];
+                    skin.sample(seconds, pose)
+                        .map_err(|_| unsupported("pose_range"))?;
+                    // Bound every product and partial sum, not just two opposite
+                    // corners after rotation. Allow for weight rounding as well.
+                    let [lo, hi] = bounds.map(Vec3::from);
+                    let extent = lo.abs().max(hi.abs()).extend(1.);
+                    let mut radius = Vec3::ZERO;
+                    for joint in pose {
+                        let m = Mat4::from_cols_array(joint);
+                        let limit = (m.abs() * extent).truncate() * 1.00001;
+                        if !limit.is_finite() {
+                            return Err(unsupported("pose_range"));
+                        }
+                        radius = radius.max(limit);
+                    }
+                    bounds = [(-radius).to_array(), radius.to_array()];
+                }
+                for bound in bounds {
                     if !clip
                         .transform_point3(Vec3::from(bound) + offset)
                         .is_finite()
@@ -330,9 +361,20 @@ impl<'a> Scene<'a> {
                 toward_light: Vec3::Z,
                 lit: false,
             };
-            indexed += self
-                .renderer
-                .render(device, encoder, &target, light, &self.mesh, &draws);
+            if let Some(set) = pose_queries {
+                encoder.write_timestamp(set, 1 + 2 * i as u32);
+            }
+            indexed += self.renderer.render_instances(
+                device,
+                encoder,
+                &target,
+                light,
+                &self.mesh,
+                (&draws, &palettes),
+            );
+            if let Some(set) = pose_queries {
+                encoder.write_timestamp(set, 2 + 2 * i as u32);
+            }
             let mut color = attachment(output, w::Color::BLACK);
             if i != 0 {
                 color.ops.load = w::LoadOp::Load;
@@ -398,7 +440,12 @@ impl<'a> Scene<'a> {
                 .device
                 .features()
                 .contains(w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-        let query_count = if hud.bytes() == 0 { 2 } else { 3 };
+        let pose_queries = if self.asset.skin.is_some() {
+            2 * count as u32
+        } else {
+            0
+        };
+        let query_count = 2 + pose_queries + u32::from(hud.bytes() != 0);
         let query_bytes = if timed { query_count as usize * 8 } else { 0 };
         let stride = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
         let padded = stride as usize * height as usize;
@@ -408,14 +455,24 @@ impl<'a> Scene<'a> {
         } else {
             0
         };
-        let scene_bytes = count * 96 + instances * size_of::<Draw>();
-        let dynamic = scene_bytes + hud.bytes();
+        let joint_bytes = self.asset.skin.map_or(0, |s| s.joint_count() * 64);
+        if views.iter().any(|v| {
+            v.meshes.len().saturating_mul(joint_bytes)
+                > self.device.limits().max_storage_buffer_binding_size as usize
+        }) {
+            return Err(unsupported("palette_binding"));
+        }
+        let palette_bytes = instances
+            .checked_mul(joint_bytes)
+            .ok_or_else(|| unsupported("frame_memory"))?;
+        let scene_bytes = palette_bytes.saturating_add(count * 96 + instances * size_of::<Draw>());
+        let dynamic = scene_bytes.saturating_add(hud.bytes());
         let reserve = |bytes| {
             self.budgets
                 .reserve(Pool::PlannedGraphics, bytes)
                 .map_err(|_| unsupported("frame_memory"))
         };
-        let _graphics = reserve(pixels * 12 + dynamic + query_bytes)?;
+        let _graphics = reserve(dynamic.saturating_add(pixels * 12 + query_bytes))?;
         // Keep the old output charged until configure replaces it. Reusing the
         // same size (including an outdated surface) needs no second charge.
         let current = native.as_ref().and_then(|(_, n)| n.output.as_ref());
@@ -478,7 +535,15 @@ impl<'a> Scene<'a> {
             encoder.write_timestamp(&set, 0);
             set
         });
-        let indexed = self.record_views(&mut encoder, &output_view, views, [span, height])?;
+        let begin = Instant::now();
+        let indexed = self.record_views(
+            &mut encoder,
+            &output_view,
+            views,
+            [span, height],
+            queries.as_ref().filter(|_| pose_queries != 0),
+        )?;
+        let mesh_encode_ns = begin.elapsed().as_nanos();
         if let Some((resident, graphics)) = charges {
             self.bitmap = Some((
                 Bitmap::upload(device, &self.queue, self.format),
@@ -489,7 +554,7 @@ impl<'a> Scene<'a> {
         if let Some(set) = &queries
             && hud.bytes() != 0
         {
-            encoder.write_timestamp(set, 1);
+            encoder.write_timestamp(set, query_count - 2);
         }
         let begin = Instant::now();
         let batches = self.bitmap.as_ref().map_or(0, |(bitmap, _, _)| {
@@ -552,6 +617,7 @@ impl<'a> Scene<'a> {
         self.drain()?;
         self.upload.take();
         let mut metrics = json!({"tick":frame.tick, "predicted":frame.predicted, "presentation_ns":presentation_ns,
+            "palette_bytes":palette_bytes,"mesh_encode_ns":mesh_encode_ns,
             "size":size,"views":count,"instances":instances,"indexed_draws":indexed,"bind_groups":indexed+count+batches,
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":dynamic,"charges":usage(self.budgets)});
         if quads != 0 {
@@ -570,17 +636,26 @@ impl<'a> Scene<'a> {
                 .map_err(|_| fault("mapped_range"))?;
             let (pixels, times) = data.split_at(padded);
             if timed {
-                let end = u64::from_le_bytes(times[query_bytes - 8..].try_into().unwrap());
-                let duration = |offset: usize| {
-                    let start = u64::from_le_bytes(times[offset..offset + 8].try_into().unwrap());
+                let stamp =
+                    |i: u32| u64::from_le_bytes(times[8 * i as usize..][..8].try_into().unwrap());
+                let duration = |from, to| {
+                    let (start, end) = (stamp(from), stamp(to));
                     (end > start).then(|| {
                         ((end - start) as f64 * f64::from(self.queue.get_timestamp_period()))
                             .round() as u64
                     })
                 };
-                metrics["gpu_ns"] = json!(duration(0));
+                metrics["gpu_ns"] = json!(duration(0, query_count - 1));
+                if pose_queries != 0 {
+                    metrics["mesh_pass_ns"] = json!(
+                        (1..=pose_queries)
+                            .step_by(2)
+                            .map(|i| duration(i, i + 1))
+                            .collect::<Vec<_>>()
+                    );
+                }
                 if batches != 0 {
-                    metrics["hud"]["gpu_ns"] = json!(duration(8));
+                    metrics["hud"]["gpu_ns"] = json!(duration(query_count - 2, query_count - 1));
                 }
             }
             let mut packed = Vec::with_capacity(packing);

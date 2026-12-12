@@ -56,7 +56,7 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, guestChunk)
+return function(ctx, records, clipId, guestChunk)
     freeze_tree(ctx)
     if records then freeze_tree(records) end
     local players = ctx.player_count
@@ -107,13 +107,16 @@ return function(ctx, records, guestChunk)
             end
         end,
         -- The development envelope has one immutable mesh. No resource handles.
-        mesh = function(x, y, z, rgb)
+        mesh = function(x, y, z, rgb, clip, seconds)
             assert(meshes and #meshes < limit, "mesh requires draw and available space")
             local function position(v)
                 return type(v) == "number" and math.abs(v) <= 3.4028234663852886e38
             end
             assert(position(x) and position(y) and position(z) and integer(rgb, 0, 16777215))
-            meshes[#meshes + 1] = {x, y, z, rgb}
+            if clip ~= nil or seconds ~= nil then
+                assert(clipId and clip == clipId and position(seconds), "expected clip ID and finite seconds")
+            end
+            meshes[#meshes + 1] = {x, y, z, rgb, seconds}
         end,
         rect = function(x, y, w, h, rgb)
             assert(rects and #rects < limit, "rect requires draw and available space")

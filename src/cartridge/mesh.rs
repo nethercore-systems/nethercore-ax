@@ -1,16 +1,18 @@
 //! Unpacked development mesh. Inspect the acquired bytes in place before
 //! reserving destinations. The installed copy uses the same immutable views.
-use super::valid_id;
+use super::{skin, valid_id};
 use robust::{Coord, orient2d};
 use sha2::{Digest, Sha256};
 
-const STRIDE: usize = 12;
+const STATIC: usize = 12;
+const SKINNED: usize = 44;
 const HEADER: usize = 37;
 pub(super) const CHECKSUM: usize = 32;
 
 pub struct StaticMesh<'a> {
     pub id: &'a str,
     pub bounds: [[f32; 3]; 2],
+    pub skin: Option<skin::Skin<'a>>,
     data: &'a [u8],
     vertex_bytes: usize,
 }
@@ -20,10 +22,16 @@ pub(super) fn point(bytes: &[u8]) -> [f32; 3] {
 }
 
 impl<'a> StaticMesh<'a> {
+    pub fn vertices(&self) -> &'a [u8] {
+        &self.data[..self.vertex_bytes]
+    }
+
+    fn stride(&self) -> usize {
+        if self.skin.is_some() { SKINNED } else { STATIC }
+    }
+
     pub fn positions(&self) -> impl ExactSizeIterator<Item = [f32; 3]> + '_ {
-        self.data[..self.vertex_bytes]
-            .chunks_exact(STRIDE)
-            .map(point)
+        self.vertices().chunks_exact(self.stride()).map(point)
     }
 
     pub fn indices(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
@@ -32,7 +40,7 @@ impl<'a> StaticMesh<'a> {
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
     }
 
-    /// Contiguous LE position and index buffers, without metadata.
+    /// Contiguous LE vertex and index buffers, without metadata or animation.
     pub fn geometry(&self) -> &'a [u8] {
         self.data
     }
@@ -41,9 +49,11 @@ impl<'a> StaticMesh<'a> {
         let (header, rest) = bytes
             .split_first_chunk::<HEADER>()
             .ok_or("short mesh header")?;
-        if header[..2] != 1u16.to_le_bytes() || header[2..4] != (STRIDE as u16).to_le_bytes() {
-            return Err("unsupported mesh version or stride");
-        }
+        let stride = match header[..4] {
+            [1, 0, 12, 0] => STATIC,
+            [2, 0, 44, 0] => SKINNED,
+            _ => return Err("unsupported mesh version or stride"),
+        };
         let (name, data) = rest
             .split_at_checked(usize::from(header[36]))
             .ok_or("short mesh ID")?;
@@ -54,18 +64,27 @@ impl<'a> StaticMesh<'a> {
         let v = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
         let i = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
         if v < 3
-            || v > data.len() / STRIDE
+            || v > data.len() / stride
             || i == 0
             || !i.is_multiple_of(3)
-            || i.checked_mul(4) != Some(data.len() - v * STRIDE)
+            || i > (data.len() - v * stride) / 4
         {
             return Err("invalid mesh counts or length");
         }
+        let (data, tail) = data.split_at(v * stride + i * 4);
+        let skin = if stride == SKINNED {
+            Some(skin::Skin::layout(tail)?)
+        } else if tail.is_empty() {
+            None
+        } else {
+            return Err("invalid mesh length");
+        };
         Ok(Self {
             id,
+            skin,
             bounds: [point(&header[12..]), point(&header[24..])],
             data,
-            vertex_bytes: v * STRIDE,
+            vertex_bytes: v * stride,
         })
     }
 }
@@ -89,6 +108,7 @@ pub(super) fn bounds(
 
 // Fixed work space only: borrowed layout, extrema, face and checksum state.
 pub(super) const SCRATCH: usize = size_of::<StaticMesh>()
+    + skin::SCRATCH
     + size_of::<[[f32; 3]; 2]>()
     + size_of::<[Coord<f64>; 3]>()
     // robust 1.2.0 orient2dadapt: B, three U expansions, C1, C2 and D.
@@ -109,7 +129,7 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
             if index >= mesh.positions().len() {
                 return Err("mesh index out of range");
             }
-            let [x, y, _] = point(&mesh.data[index * STRIDE..]);
+            let [x, y, _] = point(&mesh.data[index * mesh.stride()..]);
             *p = Coord {
                 x: f64::from(x),
                 y: f64::from(y),
@@ -122,6 +142,9 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
             return Err("expected nondegenerate CCW mesh face");
         }
     }
+    if let Some(skin) = mesh.skin {
+        skin.validate(mesh.vertices())?;
+    }
     Ok(mesh.data.len())
 }
 
@@ -130,6 +153,8 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
 pub(super) struct Source {
     pub positions: Vec<[f32; 3]>,
     pub triangles: Vec<[u32; 3]>,
+    #[serde(default, deserialize_with = "skin::present")]
+    pub skin: Option<skin::Source>,
 }
 
 pub(super) fn json(source: &str) -> Result<Source, String> {
@@ -139,7 +164,7 @@ pub(super) fn json(source: &str) -> Result<Source, String> {
     }
     serde_json::from_str(source).map_err(|e| {
         format!(
-            "mesh.json:{}: expected XYZ positions and indexed triangles",
+            "mesh.json:{}: expected XYZ positions, indexed triangles and optional skeletal TRS skin",
             e.line()
         )
     })
@@ -149,10 +174,17 @@ pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'sta
     let Source {
         positions,
         triangles,
+        skin,
     } = source;
     let mut bytes = Vec::new();
-    bytes.extend(1u16.to_le_bytes());
-    bytes.extend((STRIDE as u16).to_le_bytes());
+    if let Some(skin) = &skin {
+        if skin.influences.len() != positions.len() {
+            return Err("expected influences for every vertex");
+        }
+        bytes.extend([2, 0, SKINNED as u8, 0]);
+    } else {
+        bytes.extend([1, 0, STATIC as u8, 0]);
+    }
     for count in [positions.len(), triangles.as_flattened().len()] {
         bytes.extend(
             u32::try_from(count)
@@ -165,8 +197,16 @@ pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'sta
     }
     bytes.push(id.len() as u8);
     bytes.extend_from_slice(id.as_bytes());
-    bytes.extend(positions.into_iter().flatten().flat_map(f32::to_le_bytes));
+    for (i, position) in positions.into_iter().enumerate() {
+        bytes.extend(position.into_iter().flat_map(f32::to_le_bytes));
+        if let Some(skin) = &skin {
+            skin.vertex(i, &mut bytes)?;
+        }
+    }
     bytes.extend(triangles.into_iter().flatten().flat_map(u32::to_le_bytes));
+    if let Some(skin) = skin {
+        skin.encode(&mut bytes)?;
+    }
     let upload = validate(&bytes)?;
     bytes.extend(Sha256::digest(&bytes));
     Ok((bytes, upload))
