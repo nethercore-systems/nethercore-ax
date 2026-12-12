@@ -62,16 +62,21 @@ pub struct Material {
     base: [f32; 3],
     roughness: f32,
     metallic: f32,
+    specular: f32,
 }
 impl Material {
     pub fn new(base: [f32; 3], roughness: f32, metallic: f32) -> Option<Self> {
+        Self::standard(base, roughness, metallic, 1.)
+    }
+    pub fn standard(base: [f32; 3], roughness: f32, metallic: f32, specular: f32) -> Option<Self> {
         base.into_iter()
-            .chain([roughness, metallic])
+            .chain([roughness, metallic, specular])
             .all(|v| (0.0..=1.0).contains(&v))
             .then_some(Self {
                 base,
                 roughness,
                 metallic,
+                specular,
             })
     }
 }
@@ -80,10 +85,19 @@ impl Material {
 pub struct Draw {
     offset_rough: [f32; 4],
     base_metal: [f32; 4],
+    specular: f32,
 }
 impl Draw {
+    pub fn unlit(offset: Vec3, base: [f32; 3]) -> Self {
+        Self {
+            offset_rough: offset.extend(0.).to_array(),
+            base_metal: Vec3::from(base).extend(0.).to_array(),
+            specular: -1.,
+        }
+    }
     pub fn at(offset: Vec3, material: Material) -> Self {
         Self {
+            specular: material.specular,
             offset_rough: offset.extend(material.roughness).to_array(),
             base_metal: Vec3::from(material.base)
                 .extend(material.metallic)
@@ -143,10 +157,16 @@ pub struct Targets {
 }
 impl Targets {
     pub fn new(device: &w::Device, size: [u32; 2]) -> Self {
+        Self::with_readback(device, size, false)
+    }
+    pub fn with_readback(device: &w::Device, size: [u32; 2], copy: bool) -> Self {
         use w::TextureUsages as U;
+        let mut usage = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING;
+        if copy {
+            usage |= U::COPY_SRC;
+        }
         Self {
-            color: texture(device, size, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)
-                .create_view(&Default::default()),
+            color: texture(device, size, HDR, usage).create_view(&Default::default()),
             depth: texture(device, size, DEPTH, U::RENDER_ATTACHMENT)
                 .create_view(&Default::default()),
         }
@@ -178,6 +198,16 @@ impl MeshRenderer {
         );
         (renderer, Mesh::buffers(device, xyz, indices))
     }
+    /// Admitted XYZ and normal, using the inspector's vertex entry without UV padding.
+    pub fn smooth(device: &w::Device, vertices: &[u8], indices: &[u8]) -> (Self, Mesh) {
+        let renderer = Self::with_layout(
+            device,
+            "vertex",
+            24,
+            &w::vertex_attr_array![0=>Float32x3,1=>Float32x3],
+        );
+        (renderer, Mesh::buffers(device, vertices, indices))
+    }
     /// Admitted XYZ, four joint indices and four weights per vertex.
     pub fn skinned(device: &w::Device, vertices: &[u8], indices: &[u8]) -> (Self, Mesh) {
         let renderer = Self::with_layout(
@@ -207,9 +237,9 @@ impl MeshRenderer {
                     attributes,
                 },
                 w::VertexBufferLayout {
-                    array_stride: 32,
+                    array_stride: size_of::<Draw>() as u64,
                     step_mode: w::VertexStepMode::Instance,
-                    attributes: &w::vertex_attr_array![2=>Float32x4,3=>Float32x4],
+                    attributes: &w::vertex_attr_array![2=>Float32x4,3=>Float32x4,6=>Float32],
                 },
             ]
             .map(Some),

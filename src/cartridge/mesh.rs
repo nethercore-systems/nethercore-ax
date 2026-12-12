@@ -5,6 +5,7 @@ use robust::{Coord, orient2d};
 use sha2::{Digest, Sha256};
 
 const STATIC: usize = 12;
+const SMOOTH: usize = 24;
 const SKINNED: usize = 44;
 const HEADER: usize = 37;
 pub(super) const CHECKSUM: usize = 32;
@@ -15,6 +16,7 @@ pub struct StaticMesh<'a> {
     pub skin: Option<skin::Skin<'a>>,
     data: &'a [u8],
     vertex_bytes: usize,
+    stride: usize,
 }
 
 pub(super) fn point(bytes: &[u8]) -> [f32; 3] {
@@ -26,12 +28,12 @@ impl<'a> StaticMesh<'a> {
         &self.data[..self.vertex_bytes]
     }
 
-    fn stride(&self) -> usize {
-        if self.skin.is_some() { SKINNED } else { STATIC }
+    pub fn has_normals(&self) -> bool {
+        self.stride == SMOOTH
     }
 
     pub fn positions(&self) -> impl ExactSizeIterator<Item = [f32; 3]> + '_ {
-        self.vertices().chunks_exact(self.stride()).map(point)
+        self.vertices().chunks_exact(self.stride).map(point)
     }
 
     pub fn indices(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
@@ -52,6 +54,7 @@ impl<'a> StaticMesh<'a> {
         let stride = match header[..4] {
             [1, 0, 12, 0] => STATIC,
             [2, 0, 44, 0] => SKINNED,
+            [3, 0, 24, 0] => SMOOTH,
             _ => return Err("unsupported mesh version or stride"),
         };
         let (name, data) = rest
@@ -85,6 +88,7 @@ impl<'a> StaticMesh<'a> {
             bounds: [point(&header[12..]), point(&header[24..])],
             data,
             vertex_bytes: v * stride,
+            stride,
         })
     }
 }
@@ -129,7 +133,7 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
             if index >= mesh.positions().len() {
                 return Err("mesh index out of range");
             }
-            let [x, y, _] = point(&mesh.data[index * mesh.stride()..]);
+            let [x, y, _] = point(&mesh.data[index * mesh.stride..]);
             *p = Coord {
                 x: f64::from(x),
                 y: f64::from(y),
@@ -142,10 +146,26 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
             return Err("expected nondegenerate CCW mesh face");
         }
     }
+    if mesh.has_normals() {
+        for vertex in mesh.vertices().chunks_exact(SMOOTH) {
+            let n = point(&vertex[12..]);
+            let length2 = n.into_iter().map(|v| v * v).sum::<f32>();
+            if !(0.999999..=1.000001).contains(&length2) {
+                return Err("expected finite unit mesh normal");
+            }
+        }
+    }
     if let Some(skin) = mesh.skin {
         skin.validate(mesh.vertices())?;
     }
     Ok(mesh.data.len())
+}
+
+// Optional fields may be absent but not explicitly null.
+fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 #[derive(serde::Deserialize)]
@@ -153,7 +173,9 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
 pub(super) struct Source {
     pub positions: Vec<[f32; 3]>,
     pub triangles: Vec<[u32; 3]>,
-    #[serde(default, deserialize_with = "skin::present")]
+    #[serde(default, deserialize_with = "present")]
+    pub normals: Option<Vec<[f32; 3]>>,
+    #[serde(default, deserialize_with = "present")]
     pub skin: Option<skin::Source>,
 }
 
@@ -164,7 +186,7 @@ pub(super) fn json(source: &str) -> Result<Source, String> {
     }
     serde_json::from_str(source).map_err(|e| {
         format!(
-            "mesh.json:{}: expected XYZ positions, indexed triangles and optional skeletal TRS skin",
+            "mesh.json:{}: expected XYZ positions, indexed triangles and optional normals or skeletal TRS skin",
             e.line()
         )
     })
@@ -174,10 +196,16 @@ pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'sta
     let Source {
         positions,
         triangles,
+        normals,
         skin,
     } = source;
     let mut bytes = Vec::new();
-    if let Some(skin) = &skin {
+    if let Some(normals) = &normals {
+        if skin.is_some() || normals.len() != positions.len() {
+            return Err("expected one normal per static vertex and no skin");
+        }
+        bytes.extend([3, 0, SMOOTH as u8, 0]);
+    } else if let Some(skin) = &skin {
         if skin.influences.len() != positions.len() {
             return Err("expected influences for every vertex");
         }
@@ -199,6 +227,9 @@ pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'sta
     bytes.extend_from_slice(id.as_bytes());
     for (i, position) in positions.into_iter().enumerate() {
         bytes.extend(position.into_iter().flat_map(f32::to_le_bytes));
+        if let Some(normals) = &normals {
+            bytes.extend(normals[i].into_iter().flat_map(f32::to_le_bytes));
+        }
         if let Some(skin) = &skin {
             skin.vertex(i, &mut bytes)?;
         }
@@ -210,4 +241,20 @@ pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'sta
     let upload = validate(&bytes)?;
     bytes.extend(Sha256::digest(&bytes));
     Ok((bytes, upload))
+}
+
+#[test]
+fn smooth_mesh_admission() {
+    let source = r#"{"positions":[[0,0,0],[1,0,0],[0,1,0]],"triangles":[[0,1,2]],"normals":[[0,0,1],[0,1,0],[1,0,0]]}"#;
+    let (mut bytes, upload) = encode("m", json(source).unwrap()).unwrap();
+    assert_eq!(upload, 3 * SMOOTH + 12);
+    bytes.truncate(bytes.len() - CHECKSUM);
+    let saved = bytes.clone();
+    for v in [0., 2., f32::NAN, f32::INFINITY] {
+        let z = HEADER + 1 + 20;
+        bytes[z..z + 4].copy_from_slice(&v.to_le_bytes());
+        assert_eq!(validate(&bytes), Err("expected finite unit mesh normal"));
+    }
+    assert_eq!(validate(&saved), Ok(upload));
+    assert!(encode("m", json(&source.replace("[0,0,1],", "")).unwrap()).is_err());
 }

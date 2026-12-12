@@ -17,12 +17,6 @@ pub(super) const SCRATCH: usize = size_of::<Track>()
     + size_of::<[f32; 16 + 12 + 4]>()
     + size_of::<[u32; 4]>();
 
-pub(super) fn present<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<Option<Source>, D::Error> {
-    Source::deserialize(d).map(Some)
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Source {

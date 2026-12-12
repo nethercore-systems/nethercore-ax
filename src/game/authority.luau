@@ -112,11 +112,23 @@ return function(ctx, records, clipId, guestChunk)
             local function position(v)
                 return type(v) == "number" and math.abs(v) <= 3.4028234663852886e38
             end
+            local roughness, metallic, specular
+            if type(rgb) == "table" then
+                local material = rgb
+                for key, value in next, material do
+                    if key ~= "base" then
+                        assert(key == "roughness" or key == "metallic" or key == "specular")
+                        assert(type(value) == "number" and value >= 0 and value <= 1)
+                    end
+                end
+                rgb = if material.base == nil then 16777215 else material.base
+                roughness, metallic, specular = material.roughness or 0.8, material.metallic or 0, material.specular or 1
+            end
             assert(position(x) and position(y) and position(z) and integer(rgb, 0, 16777215))
             if clip ~= nil or seconds ~= nil then
                 assert(clipId and clip == clipId and position(seconds), "expected clip ID and finite seconds")
             end
-            meshes[#meshes + 1] = {x, y, z, rgb, seconds}
+            meshes[#meshes + 1] = {x, y, z, rgb, seconds, roughness, metallic, specular}
         end,
         rect = function(x, y, w, h, rgb)
             assert(rects and #rects < limit, "rect requires draw and available space")
