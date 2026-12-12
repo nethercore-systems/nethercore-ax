@@ -10,6 +10,7 @@ use crate::{
     host::{Meter, Stop},
 };
 use arena::{Arena, allocator};
+use ax_graphics::canvas::{Image as HudImage, Quad};
 use mlua::ffi;
 use std::{
     collections::BTreeMap,
@@ -98,6 +99,7 @@ impl Vm {
                     ffi::luaopen_base as ffi::lua_CFunction,
                     ffi::luaopen_math,
                     ffi::luaopen_table,
+                    ffi::luaopen_utf8,
                 ] {
                     ffi::lua_pushcfunction(l, open);
                     ffi::lua_call(l, 0, 0);
@@ -203,14 +205,51 @@ impl Vm {
         const LIMIT: usize = View::CAPACITY;
         let mut rects = Vec::with_capacity(LIMIT);
         let mut meshes = Vec::with_capacity(LIMIT);
-        self.run("draw", (2 + 11 * LIMIT) as u32, |l| unsafe {
+        let mut hud = Vec::with_capacity(LIMIT);
+        let mut canvas = None;
+        // Five results; per command, one lookup plus 4 mesh, 5 rect or 15 HUD fields.
+        self.run("draw", (5 + 27 * LIMIT) as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.draw".as_ptr());
             match slot {
                 Some(s) => ffi::lua_pushinteger(l, s.into()),
                 None => ffi::lua_pushnil(l),
             }
             ffi::lua_pushinteger(l, LIMIT as _);
-            ffi::lua_call(l, 2, 2);
+            ffi::lua_call(l, 2, 5);
+            if ffi::lua_isnil(l, -2) == 0 {
+                canvas = Some([
+                    ffi::lua_tonumber(l, -2) as u32,
+                    ffi::lua_tonumber(l, -1) as u32,
+                ]);
+            }
+            ffi::lua_pop(l, 2);
+            ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
+            let count = ffi::lua_objlen(l, -1);
+            if count > LIMIT {
+                ffi::lua_error(l);
+            }
+            for i in 1..=count {
+                ffi::lua_rawgeti(l, -1, i as _);
+                let values = std::array::from_fn(|j| {
+                    ffi::lua_rawgeti(l, -1, (j + 1) as _);
+                    let n = ffi::lua_tonumber(l, -1) as i64;
+                    ffi::lua_pop(l, 1);
+                    n
+                });
+                ffi::lua_pop(l, 1);
+                let [id, code, sx, sy, sw, sh, x, y, w, h, rgba, l, t, r, b] = values;
+                hud.push(Quad {
+                    image: if code < 0 {
+                        HudImage::Sprite(id as u32, [sx, sy, sw, sh].map(|n| n as u32))
+                    } else {
+                        HudImage::Glyph(id as u32, code as u32)
+                    },
+                    dst: [x, y, w, h].map(|n| n as i32),
+                    rgba: rgba as u32,
+                    clip: [l, t, r, b].map(|n| n as i32),
+                });
+            }
+            ffi::lua_pop(l, 1);
             ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
             let count = ffi::lua_objlen(l, -1);
             if count > LIMIT {
@@ -250,6 +289,8 @@ impl Vm {
             slot,
             rects,
             meshes,
+            canvas,
+            hud,
         })
     }
 

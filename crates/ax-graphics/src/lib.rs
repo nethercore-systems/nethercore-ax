@@ -1,4 +1,5 @@
-//! The host's retained indexed mesh and single-light forward draw. No cartridge API.
+//! Host-owned forward rendering and display composition. No cartridge GPU API.
+pub mod canvas;
 pub mod display;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use glam::{Mat4, Vec3};
@@ -95,7 +96,7 @@ fn pipeline(
     device: &w::Device,
     shader: &w::ShaderModule,
     entries: (&str, &str),
-    format: w::TextureFormat,
+    target: w::ColorTargetState,
     buffers: &[Option<w::VertexBufferLayout>],
     depth_stencil: Option<w::DepthStencilState>,
 ) -> w::RenderPipeline {
@@ -116,7 +117,7 @@ fn pipeline(
             module: shader,
             entry_point: Some(fragment),
             compilation_options: Default::default(),
-            targets: &[Some(format.into())],
+            targets: &[Some(target)],
         }),
         multiview_mask: None,
         cache: None,
@@ -188,7 +189,7 @@ impl MeshRenderer {
             device,
             &shader,
             (vertex, "fragment"),
-            HDR,
+            HDR.into(),
             &[
                 w::VertexBufferLayout {
                     array_stride,
@@ -297,7 +298,7 @@ impl Blit {
             device,
             &shader,
             ("vertex", if tone_map { "tonemap" } else { "display" }),
-            format,
+            format.into(),
             &[],
             None,
         ))

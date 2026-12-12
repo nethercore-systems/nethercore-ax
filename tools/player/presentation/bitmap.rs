@@ -1,0 +1,281 @@
+//! bitmap-hud-v1: independent top-down RGBA oracle for the Player's BGRA sink.
+use super::*;
+use crate::{CartridgeSlot, Delivery, Game, ax_compile_worker, reserve_views};
+use ax_bench::{cartridge::export, game::Context};
+use std::fs;
+
+const ENTRY: &str = r#"
+local function noop() end
+return {init=noop, update=noop, draw=function()
+    ax.canvas(320,180)
+    ax.sprite(99,1,1,1,1,0,0,320,180,4294967295)
+    ax.sprite(1,1,1,1,1,0,0,320,180,255)
+    ax.sprite(1,1,1,1,1,16,24,112,88,4278190208)
+    ax.sprite(2,1,1,1,1,64,48,112,88,65535)
+    ax.sprite(1,1,1,1,1,96,72,112,88,16711808)
+    ax.sprite(1,1,1,2,1,224,24,80,48,4294967295)
+    ax.text(99,"8",0,0,4294967295)
+    ax.text(1,"1☃ 2",224,96,4294967295,{225,97,253,105})
+    ax.text(1,"8",224,120,4294967295,{224,120,224,130})
+    ax.text(1,"8",312,170,4294967295)
+end}
+"#;
+
+// At pixel centers in the logical grid. The atlas guard is magenta, never sampled.
+fn expected([w, h]: [u32; 2], reversed: bool, unclipped: bool) -> Vec<u8> {
+    let (scale, top) = match (w, h) {
+        (640, 480) => (2., 60.),
+        (240, 135) => (0.75, 0.),
+        _ => unreachable!(),
+    };
+    let encode = |v: f64| {
+        (255.
+            * if v <= 0.0031308 {
+                12.92 * v
+            } else {
+                1.055 * v.powf(1. / 2.4) - 0.055
+            })
+        .round() as u8
+    };
+    let clear = [0.024, 0.031, 0.044].map(|v| encode(v / (1. + v)));
+    let mut rgba = Vec::new();
+    for row in 0..h {
+        let y = (row as f64 + 0.5 - top) / scale;
+        for col in 0..w {
+            let x = (col as f64 + 0.5) / scale;
+            let inside = |l, t, r, b| x >= l && x < r && y >= t && y < b;
+            let mut color = if inside(0., 0., 320., 180.) {
+                [0; 3]
+            } else {
+                clear
+            };
+            let red = inside(16., 24., 128., 112.);
+            let blue = inside(64., 48., 176., 136.);
+            let green = inside(96., 72., 208., 160.);
+            let a = 128. / 255.;
+            let mut rgb = [0.; 3];
+            if red {
+                rgb[0] = a;
+            }
+            for channel in if reversed { [1, 2] } else { [2, 1] } {
+                if [red, green, blue][channel] {
+                    rgb = rgb.map(|c| c * (1. - a));
+                    rgb[channel] = a;
+                }
+            }
+            if red || blue || green {
+                color = rgb.map(encode);
+            }
+            if inside(224., 24., 304., 72.) {
+                color = if x < 264. { [255; 3] } else { [128; 3] };
+            }
+            // Rows of 3-bit ink, independently spelling the expected run, including the blank cell.
+            for (left, upper, rows) in [
+                (224., 96., [2, 6, 2, 2, 7]),
+                (232., 96., [7, 5, 5, 5, 7]),
+                (248., 96., [7, 1, 7, 4, 7]),
+                (312., 170., [7, 5, 7, 5, 7]),
+            ] {
+                if inside(left, upper, left + 6., upper + 10.)
+                    && (upper == 170. || unclipped || inside(225., 97., 253., 105.))
+                {
+                    let bit = 4 >> ((x - left) / 2.) as usize;
+                    if rows[((y - upper) / 2.) as usize] & bit != 0 {
+                        color = [255; 3];
+                    }
+                }
+            }
+            rgba.extend(color);
+            rgba.push(255);
+        }
+    }
+    rgba
+}
+
+fn compare(actual: &[u8], reference: &[u8], width: u32) -> usize {
+    assert_eq!(actual.len(), reference.len());
+    let mut bad = 0;
+    let mut worst = (0, 0, 0, 0);
+    for (i, (&a, &b)) in actual.iter().zip(reference).enumerate() {
+        let error = a.abs_diff(b);
+        bad += usize::from(error > if i % 4 == 3 { 0 } else { 1 });
+        if error > worst.0 {
+            worst = (error, i, a, b);
+        }
+    }
+    let (max, i, a, b) = worst;
+    let pixel = i as u32 / 4;
+    println!(
+        "channels={} bad={bad} max={max} xy=({}, {}) channel={} observed={a} expected={b}",
+        actual.len(),
+        pixel % width,
+        pixel / width,
+        i % 4
+    );
+    bad
+}
+
+#[test]
+#[ignore = "requires Vulkan or DX12 and a fresh AX_HUD_OUT path"]
+fn reference_hud() {
+    ax_compile_worker();
+    let root = std::path::PathBuf::from(std::env::var_os("AX_HUD_OUT").expect("set AX_HUD_OUT"));
+    fs::create_dir(&root).unwrap();
+    let context = Context {
+        version: 1,
+        mode: "pickup-duel".into(),
+        teams: vec![Some(1), Some(2)],
+        seed: 2,
+        params: [("spawn_distance".into(), 2)].into(),
+    };
+    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
+    for variant in ["base", "reordered", "unclipped"] {
+        let dir = root.join(variant);
+        fs::create_dir(&dir).unwrap();
+        for name in ["ax.toml", "mesh.json"] {
+            fs::copy(Path::new("examples/pickup").join(name), dir.join(name)).unwrap();
+        }
+        let mut lines: Vec<_> = ENTRY.lines().collect();
+        if variant == "reordered" {
+            lines.swap(7, 8);
+        }
+        let mut entry = lines.join("\n");
+        if variant == "unclipped" {
+            entry = entry.replace(",{225,97,253,105}", "");
+        }
+        fs::write(dir.join("main.luau"), entry).unwrap();
+        let build = export::build(&dir).unwrap();
+        fs::write(dir.join("hud.axrom"), build.bytes()).unwrap();
+        let b = Budgets::new(32 << 20);
+        let mut slot = CartridgeSlot::new(&b);
+        slot.read_rom(build.bytes(), Some(&context)).unwrap();
+        let rom = slot.installed().unwrap();
+        let mut game = Game::from_rom(rom, &context, Delivery::OfflineReplay).unwrap();
+        let charge = reserve_views(&b, 1).unwrap();
+        let frame = (-1, game.draw(&[Some(1)]).unwrap());
+        let (mut scene, _) = Scene::open(&instance, None, rom.mesh().unwrap(), &b, true).unwrap();
+        let mut artifacts = vec![];
+        for size in [[640, 480], [240, 135]] {
+            let mut proof = Proof {
+                check: true,
+                dir: &dir,
+                artifacts: &mut artifacts,
+            };
+            scene.frame(&frame, size, None, &mut proof).unwrap();
+            let receipt = artifacts.last().unwrap();
+            println!("{variant}: {receipt}");
+            let mut bytes = fs::read(dir.join(receipt["path"].as_str().unwrap())).unwrap();
+            assert_eq!(files::hash(&bytes), receipt["sha256"]);
+            for px in bytes.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            let oracle = expected(size, variant == "reordered", variant == "unclipped");
+            fs::write(dir.join(format!("expected-{}.rgba", size[0])), &oracle).unwrap();
+            if variant != "base" {
+                assert!(compare(&bytes, &expected(size, false, false), size[0]) > 0);
+            }
+            assert_eq!(compare(&bytes, &oracle, size[0]), 0);
+            let metrics = &receipt["frame"]["hud"];
+            assert_eq!(metrics["missing_sprite"], 1);
+            assert_eq!(metrics["missing_font"], 1);
+            assert_eq!(metrics["invalid_region"], 0);
+            assert_eq!(
+                metrics["batches"],
+                if variant == "unclipped" { 4 } else { 5 }
+            );
+            assert_eq!(metrics["texture_upload"], size[0] == 640);
+            assert_eq!(metrics["texture_bytes"], 756);
+            assert_eq!(metrics["instance_bytes"], 9 * 52);
+        }
+        let mut report = scene.report.clone();
+        report["artifacts"] = json!(artifacts);
+        drop(scene);
+        drop(frame);
+        drop(charge);
+        drop(game);
+        slot.unload();
+        for p in [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics] {
+            assert_eq!(b.usage(p).live, 0);
+        }
+        report["unloaded"] = usage(&b);
+        println!(
+            "{} {} {}",
+            report["adapter"], report["backend"], report["unloaded"]
+        );
+        files::publish(&dir, &serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan or DX12"]
+fn admission() {
+    use Pool::{PlannedGraphics, Resident, Temporary};
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    let mut game = crate::pickup(&mut slot);
+    let recording = reserve_views(&b, 1).unwrap();
+    let mut frame = (-1, game.draw(&[Some(1)]).unwrap());
+    let view = &mut frame.1[0];
+    view.meshes.clear();
+    view.hud.push(canvas::Quad {
+        image: canvas::Image::Glyph(1, 49),
+        dst: [0, 0, 6, 10],
+        rgba: u32::MAX,
+        clip: [0, 0, 64, 64],
+    });
+    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
+    let mesh = slot.installed().unwrap().mesh().unwrap();
+    let (mut scene, _) = Scene::open(&instance, None, mesh, &b, false).unwrap();
+    let mut proof = Proof {
+        check: false,
+        dir: Path::new("."),
+        artifacts: &mut vec![],
+    };
+    let live = || [Resident, PlannedGraphics, Temporary].map(|p| b.usage(p).live);
+    let before = live();
+    let costs = [
+        (Resident, 128 << 20, 756, "bitmap_resident"),
+        (
+            PlannedGraphics,
+            128 << 20,
+            64 * 64 * 16 + 96 + 52 + 756,
+            "frame_memory",
+        ),
+        (
+            Temporary,
+            32 << 20,
+            canvas::Frame::CPU_PER_QUAD + 2 * 96 + 52 + 11 * 256,
+            "bitmap_staging",
+        ),
+    ];
+    let pressure = costs
+        .map(|(pool, limit, need, _)| b.reserve(pool, limit - b.usage(pool).live - need).unwrap());
+    for (pool, _, need, reason) in costs {
+        let one = b.reserve(pool, 1).unwrap();
+        let held = live();
+        let err = scene.frame(&frame, [64, 64], None, &mut proof).unwrap_err();
+        println!(
+            "{pool:?} need={need} available={} refused={}",
+            need - 1,
+            err.reason
+        );
+        assert_eq!(err.reason, reason);
+        assert_eq!(live(), held);
+        assert!(scene.bitmap.is_none() && scene.submissions == 0);
+        drop(one);
+    }
+    scene.frame(&frame, [64, 64], None, &mut proof).unwrap();
+    drop(pressure);
+    assert_eq!(
+        live(),
+        [before[0] + 756, before[1] + 756, View::RECORDING_BYTES]
+    );
+    assert_eq!(scene.submissions, 1);
+    println!("exact fit: before={before:?} retained={:?}", live());
+    drop(scene);
+    drop(frame);
+    drop(recording);
+    drop(game);
+    slot.unload();
+    assert_eq!(live(), [0; 3]);
+}

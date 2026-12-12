@@ -1,13 +1,17 @@
-//! The Player's mesh sink. The VM has already returned value-only recordings;
+//! The Player's mesh and bitmap sink. The VM has already returned value-only recordings;
 //! neither the window nor a readback owns a tick, a callback or a guest handle.
 use super::{Budgets, Failure, Result, Value, View, files, json};
+#[cfg(test)]
+mod bitmap;
 use ax_bench::cartridge::{
     StaticMesh,
     budget::{Pool, Reservation},
 };
 use ax_graphics::{
     Blit, DEPTH, Draw, HDR, Lighting, Material, Mesh, MeshRenderer, Targets, attachment,
-    display::Display, texture,
+    canvas::{self, Bitmap, Canvas},
+    display::Display,
+    texture,
 };
 use glam::{Mat4, Vec3, camera::rh::proj::directx::orthographic};
 use std::{
@@ -124,6 +128,7 @@ struct Scene<'a> {
     failed: Arc<AtomicBool>,
     renderer: MeshRenderer,
     mesh: Mesh,
+    bitmap: Option<(Bitmap, Reservation<'a>, Reservation<'a>)>,
     upload: Option<Reservation<'a>>,
     blit: Blit,
     format: w::TextureFormat,
@@ -193,6 +198,7 @@ impl<'a> Scene<'a> {
             failed,
             renderer,
             mesh,
+            bitmap: None,
             upload,
             blit,
             format,
@@ -293,10 +299,23 @@ impl<'a> Scene<'a> {
         let span = width / count as u32;
         let pixels = span as usize * height as usize;
         let instances: usize = views.iter().map(|view| view.meshes.len()).sum();
+        let quads: usize = views.iter().map(|v| v.hud.len()).sum();
         // Bound even adversarial overdraw (every triangle covers its entire view).
         let triangles = self.asset.indices().len() / 3;
-        if triangles.saturating_mul(instances).saturating_mul(pixels) > 1 << 30 {
+        let work = triangles
+            .saturating_mul(instances)
+            .saturating_add(2 * quads);
+        if work.saturating_mul(pixels) > 1 << 30 {
             return Err(unsupported("frame_work"));
+        }
+        let _plan = self
+            .budgets
+            .reserve(Pool::Temporary, quads * canvas::Frame::CPU_PER_QUAD)
+            .map_err(|_| unsupported("frame_staging"))?;
+        let mut hud = canvas::Frame::new(quads);
+        for (i, view) in views.iter().enumerate() {
+            let canvas = Canvas::new([i as u32 * span, 0, span, height], view.canvas);
+            hud.view(size, canvas, &view.hud);
         }
         let output = width as usize * height as usize * 4;
         let timed = proof.check
@@ -304,9 +323,18 @@ impl<'a> Scene<'a> {
                 .device
                 .features()
                 .contains(w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-        let query_bytes = if timed { 16 } else { 0 };
-        let staging = if proof.check { output + query_bytes } else { 0 };
-        let dynamic = count * 96 + instances * size_of::<Draw>();
+        let query_count = if hud.bytes() == 0 { 2 } else { 3 };
+        let query_bytes = if timed { query_count as usize * 8 } else { 0 };
+        let stride = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let padded = stride as usize * height as usize;
+        let staging = if proof.check { padded + query_bytes } else { 0 };
+        let packing = if proof.check && padded != output {
+            output
+        } else {
+            0
+        };
+        let scene_bytes = count * 96 + instances * size_of::<Draw>();
+        let dynamic = scene_bytes + hud.bytes();
         let reserve = |bytes| {
             self.budgets
                 .reserve(Pool::PlannedGraphics, bytes)
@@ -321,8 +349,28 @@ impl<'a> Scene<'a> {
             .transpose()?;
         let _temp = self
             .budgets
-            .reserve(Pool::Temporary, staging + 2 * dynamic)
+            // Scene CPU data, all dynamic uploads and readback. HUD CPU capacity
+            // (including skipped commands) is already charged by the frame plan.
+            .reserve(Pool::Temporary, staging + packing + scene_bytes + dynamic)
             .map_err(|_| unsupported("frame_staging"))?;
+        // Admit the complete first upload before acquiring even a native target.
+        let install = hud.bytes() != 0 && self.bitmap.is_none();
+        let charges = if install {
+            let resident = self
+                .budgets
+                .reserve(Pool::Resident, canvas::TEXTURE_BYTES)
+                .map_err(|_| unsupported("bitmap_resident"))?;
+            Some((resident, reserve(canvas::TEXTURE_BYTES)?))
+        } else {
+            None
+        };
+        let _upload = self
+            .budgets
+            .reserve(
+                Pool::Temporary,
+                if install { canvas::STAGING_BYTES } else { 0 },
+            )
+            .map_err(|_| unsupported("bitmap_staging"))?;
         let surface = if let Some((window, native)) = native {
             let Some(frame) = native.acquire(window, size, replacement)? else {
                 return Ok(());
@@ -350,14 +398,30 @@ impl<'a> Scene<'a> {
             let set = device.create_query_set(&w::QuerySetDescriptor {
                 label: None,
                 ty: w::QueryType::Timestamp,
-                count: 2,
+                count: query_count,
             });
             encoder.write_timestamp(&set, 0);
             set
         });
         let indexed = self.record_views(&mut encoder, &output_view, views, [span, height])?;
+        if let Some((resident, graphics)) = charges {
+            self.bitmap = Some((
+                Bitmap::upload(device, &self.queue, self.format),
+                resident,
+                graphics,
+            ));
+        }
+        if let Some(set) = &queries
+            && hud.bytes() != 0
+        {
+            encoder.write_timestamp(set, 1);
+        }
+        let begin = Instant::now();
+        let batches = self.bitmap.as_ref().map_or(0, |(bitmap, _, _)| {
+            bitmap.draw(device, &mut encoder, &output_view, &hud)
+        });
+        let encode_ns = begin.elapsed().as_nanos();
         let readback = proof.check.then(|| {
-            // Both fixed check widths are multiples of the 256-byte row alignment.
             let buffer = device.create_buffer(&w::BufferDescriptor {
                 label: None,
                 size: staging as u64,
@@ -365,22 +429,28 @@ impl<'a> Scene<'a> {
                 mapped_at_creation: false,
             });
             if let Some(set) = queries {
-                encoder.write_timestamp(&set, 1);
+                encoder.write_timestamp(&set, query_count - 1);
                 let resolve = device.create_buffer(&w::BufferDescriptor {
                     label: None,
-                    size: 16,
+                    size: query_bytes as u64,
                     usage: w::BufferUsages::QUERY_RESOLVE | w::BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 });
-                encoder.resolve_query_set(&set, 0..2, &resolve, 0);
-                encoder.copy_buffer_to_buffer(&resolve, 0, &buffer, output as u64, 16);
+                encoder.resolve_query_set(&set, 0..query_count, &resolve, 0);
+                encoder.copy_buffer_to_buffer(
+                    &resolve,
+                    0,
+                    &buffer,
+                    padded as u64,
+                    query_bytes as u64,
+                );
             }
             encoder.copy_texture_to_buffer(
                 image.as_image_copy(),
                 w::TexelCopyBufferInfo {
                     buffer: &buffer,
                     layout: w::TexelCopyBufferLayout {
-                        bytes_per_row: Some(width * 4),
+                        bytes_per_row: Some(stride),
                         ..Default::default()
                     },
                 },
@@ -406,8 +476,14 @@ impl<'a> Scene<'a> {
         }
         self.drain()?;
         self.upload.take();
-        let mut metrics = json!({"tick": tick, "size":size,"views":count,"instances":instances,"indexed_draws":indexed,"bind_groups":indexed+count,
+        let mut metrics = json!({"tick": tick, "size":size,"views":count,"instances":instances,"indexed_draws":indexed,"bind_groups":indexed+count+batches,
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":dynamic,"charges":usage(self.budgets)});
+        if quads != 0 {
+            metrics["hud"] = json!({"batches":batches,"instance_bytes":hud.bytes(),"texture_upload":install,
+                "texture_bytes":if self.bitmap.is_some() {canvas::TEXTURE_BYTES} else {0},
+                "missing_sprite":hud.missing_sprite,"missing_font":hud.missing_font,"invalid_region":hud.invalid_region,
+                "encode_ns":encode_ns,"gpu_ns":null});
+        }
         if let Some(buffer) = readback {
             rx.try_recv()
                 .map_err(|_| fault("map_pending"))?
@@ -416,17 +492,30 @@ impl<'a> Scene<'a> {
                 .slice(..)
                 .get_mapped_range()
                 .map_err(|_| fault("mapped_range"))?;
-            let (pixels, times) = data.split_at(output);
+            let (pixels, times) = data.split_at(padded);
             if timed {
-                let start = u64::from_le_bytes(times[..8].try_into().unwrap());
-                let end = u64::from_le_bytes(times[8..].try_into().unwrap());
-                if end > start {
-                    metrics["gpu_ns"] = json!(
+                let end = u64::from_le_bytes(times[query_bytes - 8..].try_into().unwrap());
+                let duration = |offset: usize| {
+                    let start = u64::from_le_bytes(times[offset..offset + 8].try_into().unwrap());
+                    (end > start).then(|| {
                         ((end - start) as f64 * f64::from(self.queue.get_timestamp_period()))
                             .round() as u64
-                    );
+                    })
+                };
+                metrics["gpu_ns"] = json!(duration(0));
+                if batches != 0 {
+                    metrics["hud"]["gpu_ns"] = json!(duration(8));
                 }
             }
+            let mut packed = Vec::with_capacity(packing);
+            let pixels = if packing != 0 {
+                for row in pixels.chunks_exact(stride as usize) {
+                    packed.extend_from_slice(&row[..width as usize * 4]);
+                }
+                &packed[..]
+            } else {
+                pixels
+            };
             let name = format!("frame-{}.raw", self.submissions);
             files::publish_bytes(proof.dir, &name, pixels).map_err(|_| fault("frame_write"))?;
             proof.artifacts.push(json!({"role":"mesh_check","path":name,"bytes":pixels.len(),"sha256":files::hash(pixels),"complete":true,"frame":metrics}));

@@ -70,11 +70,42 @@ return function(ctx, records, guestChunk)
     end
 
     local inputs, first, view, rects, meshes, limit
+    local hud, canvasWidth, canvasHeight
+    local function coordinate(n) return integer(n, -2147483648, 2147483647) end
+    local function quad(id, code, sx, sy, sw, sh, x, y, w, h, rgba, clip)
+        assert(hud and #hud < limit, "HUD requires draw and available space")
+        assert(integer(id, 0, 4294967295) and integer(rgba, 0, 4294967295))
+        assert(coordinate(x) and coordinate(y) and integer(w, 1, 2147483647) and integer(h, 1, 2147483647))
+        local l, t, r, b = 0, 0, 2147483647, 2147483647
+        if clip ~= nil then
+            assert(type(clip) == "table")
+            l, t, r, b = clip[1], clip[2], clip[3], clip[4]
+            assert(coordinate(l) and coordinate(t) and coordinate(r) and coordinate(b))
+        end
+        hud[#hud + 1] = {id, code, sx, sy, sw, sh, x, y, w, h, rgba, l, t, r, b}
+    end
     local function random_u16() return math.random(0, 65535) end
     local ax = table.freeze({
         session = function() return ctx end,
         record = function(id) return if records then records[id] else nil end,
         view = function() return view end,
+        canvas = function(w, h)
+            assert(hud and #hud == 0 and not canvasWidth)
+            assert(integer(w, 1, 2147483647) and integer(h, 1, 2147483647))
+            canvasWidth, canvasHeight = w, h
+        end,
+        sprite = function(id, sx, sy, sw, sh, x, y, w, h, rgba, clip)
+            assert(integer(sx, 0, 2147483647) and integer(sy, 0, 2147483647))
+            assert(integer(sw, 1, 2147483647) and integer(sh, 1, 2147483647))
+            quad(id, -1, sx, sy, sw, sh, x, y, w, h, rgba, clip)
+        end,
+        text = function(font, s, x, y, rgba, clip)
+            assert(hud and type(s) == "string" and #s <= 4 * (limit - #hud))
+            for _, code in utf8.codes(s) do
+                quad(font, code, 0, 0, 0, 0, x, y, 6, 10, rgba, clip)
+                x += 8
+            end
+        end,
         -- The development envelope has one immutable mesh. No resource handles.
         mesh = function(x, y, z, rgb)
             assert(meshes and #meshes < limit, "mesh requires draw and available space")
@@ -128,9 +159,9 @@ return function(ctx, records, guestChunk)
     local function paint(slot, capacity)
         view = {slot = slot, sample = cart.sample}
         freeze_tree(view)
-        rects, meshes, limit = {}, {}, capacity
+        rects, meshes, hud, limit = {}, {}, {}, capacity
         draw()
-        return rects, meshes
+        return rects, meshes, hud, canvasWidth, canvasHeight
     end
     -- Signal absent callbacks by type, never by matching guest error text.
     return init, update and tick, draw and paint
