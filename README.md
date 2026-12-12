@@ -15,7 +15,7 @@ The [planned editor](docs/adr/0008-luau-first-applications.md) is itself a Luau 
 
 **[Start here: change the pickup duel’s scoring rule](docs/first-duel.md).** Run four recorded ticks, change one line of Luau, and check who gets the points.
 
-For contributors: [run one trusted Luau tick](CONTRIBUTING.md#run-one-trusted-luau-tick).
+To run an exported cartridge instead of the fixture, [use the CPU-only Player](docs/cpu-player.md). For contributors: [run one trusted Luau tick](CONTRIBUTING.md#run-one-trusted-luau-tick).
 
 ## Run the material inspector
 

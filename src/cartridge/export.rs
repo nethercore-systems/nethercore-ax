@@ -6,7 +6,7 @@ use super::{
     reader::check_text,
     valid_counts, valid_id, valid_sizes,
 };
-use mlua::chunk::Compiler;
+use crate::input::{Action, ActionKind, ActionSchema};
 use std::{
     collections::BTreeSet,
     fmt,
@@ -132,7 +132,7 @@ fn input(project: &Path, name: &str) -> Result<String, String> {
 
 pub fn build(project: &Path) -> Result<Build, String> {
     let config = input(project, "ax.toml")?;
-    let manifest = encode_manifest(&config)?;
+    let (schema, manifest) = encode_manifest(&config)?;
     let source = input(project, "main.luau")?;
     check_text(source.as_bytes(), 0)
         .map_err(|_| "main.luau:1: expected nonempty text, not bytecode")?;
@@ -144,9 +144,7 @@ pub fn build(project: &Path) -> Result<Build, String> {
             )
         })?;
     }
-    let compiled_bytes = Compiler::new()
-        .set_optimization_level(0)
-        .set_debug_level(1)
+    let compiled_bytes = crate::game::compiler()
         .compile(&source)
         .map_err(|error| match error {
             mlua::Error::SyntaxError { message, .. } => format!(
@@ -167,7 +165,8 @@ pub fn build(project: &Path) -> Result<Build, String> {
     };
     let expanded = word(source.len())?;
     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(source.as_bytes(), 1);
-    let mut bytes = b"AXCR\x02\0\x01\0".to_vec();
+    let mut bytes = b"AXCR\x02\0".to_vec();
+    bytes.extend(schema.to_le_bytes());
     bytes.extend(word(manifest.len())?);
     bytes.extend(word(compressed.len())?);
     bytes.extend_from_slice(&manifest);
@@ -184,7 +183,7 @@ pub fn build(project: &Path) -> Result<Build, String> {
     Ok(Build { bytes, report })
 }
 
-fn encode_manifest(text: &str) -> Result<Vec<u8>, String> {
+fn encode_manifest(text: &str) -> Result<(u16, Vec<u8>), String> {
     let error = |span: Option<Range<usize>>, reason: &str| {
         let at = span.map_or(0, |range| range.start);
         let line = 1 + text.as_bytes()[..at]
@@ -197,7 +196,10 @@ fn encode_manifest(text: &str) -> Result<Vec<u8>, String> {
         Document::parse(text).map_err(|e| error(e.span(), "invalid TOML or duplicate key"))?;
     let root = doc.as_table();
     for (name, item) in root {
-        if !matches!(name, "contract" | "entry" | "duration_seconds" | "modes") {
+        if !matches!(
+            name,
+            "contract" | "entry" | "duration_seconds" | "modes" | "actions"
+        ) {
             return Err(error(
                 item.span(),
                 "unknown field; only Game declarations are supported",
@@ -284,5 +286,39 @@ fn encode_manifest(text: &str) -> Result<Vec<u8>, String> {
             }
         }
     }
-    Ok(bytes)
+    // Keep schema 1 byte-identical for projects without a declaration. An
+    // explicitly empty schema 2 declaration is distinct from an absent one.
+    let Some(item) = root.get("actions") else {
+        return Ok((1, bytes));
+    };
+    let rows = item
+        .as_array()
+        .filter(|a| a.len() <= ActionSchema::MAX_ACTIONS)
+        .ok_or_else(|| error(item.span(), "expected an ordered action list"))?;
+    let mut actions = Vec::with_capacity(rows.len());
+    bytes.extend(bitcode::encode(&(rows.len() as u8)));
+    for row in rows {
+        let invalid = || error(row.span(), "expected [name, button|scalar|vector|delta]");
+        let pair = row
+            .as_array()
+            .filter(|p| p.len() == 2)
+            .ok_or_else(invalid)?;
+        let name = pair.get(0).and_then(|v| v.as_str()).ok_or_else(invalid)?;
+        let kind = pair
+            .get(1)
+            .and_then(|v| v.as_str())
+            .and_then(ActionKind::parse)
+            .ok_or_else(invalid)?;
+        actions.push(Action { name, kind });
+    }
+    ActionSchema::validate(&actions).map_err(|_| {
+        error(
+            item.span(),
+            "invalid or duplicate action or too many of this kind",
+        )
+    })?;
+    for Action { name, kind } in actions {
+        bytes.extend(bitcode::encode(&(name, kind as u8)));
+    }
+    Ok((2, bytes))
 }

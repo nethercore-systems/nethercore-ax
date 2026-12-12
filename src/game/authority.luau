@@ -88,8 +88,7 @@ return function(ctx, guestChunk)
     local cart = guestChunk()
     local function callback(name)
         local f = type(cart) == "table" and rawget(cart, name)
-        assert(type(f) == "function", "missing or non-callable callback: " .. name)
-        return f
+        return if type(f) == "function" then f else nil
     end
     local init, update = callback("init"), callback("update")
     local draw = callback("draw")
@@ -104,5 +103,6 @@ return function(ctx, guestChunk)
         first = nil
         return result
     end
-    return init, tick, draw
+    -- Signal absent callbacks by type, never by matching guest error text.
+    return init, update and tick, draw
 end

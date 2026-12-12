@@ -9,12 +9,25 @@ pub(super) const VECTORS: usize = 2;
 pub(super) const DELTAS: usize = 2;
 pub(super) const UNIT: i64 = i16::MAX as i64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ActionKind {
-    Button,
-    Scalar,
-    Vector,
-    Delta,
+    Button = 0,
+    Scalar = 1,
+    Vector = 2,
+    Delta = 3,
+}
+
+impl ActionKind {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "button" => Some(Self::Button),
+            "scalar" => Some(Self::Scalar),
+            "vector" => Some(Self::Vector),
+            "delta" => Some(Self::Delta),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -113,29 +126,41 @@ impl ActionSample {
 }
 
 impl ActionSchema {
+    pub const MAX_ACTIONS: usize = BUTTONS + SCALARS + VECTORS + DELTAS;
+    pub const MAX_NAME: usize = 64;
+
+    pub fn declarations(&self) -> &[(Box<str>, ActionKind)] {
+        &self.declarations
+    }
+
     /// Development limits: 64 buttons, 2 scalars, 2 vectors, 2 deltas;
     /// unique nonblank names of at most 64 UTF-8 bytes, matched exactly.
     pub fn new(declarations: &[Action<'_>]) -> Result<Self, ActionError> {
-        let mut schema = Self {
-            declarations: Vec::new(),
-            counts: [0; 4],
-        };
-        for &Action { name, kind } in declarations {
-            let count = &mut schema.counts[kind as usize];
+        let counts = Self::validate(declarations)?;
+        Ok(Self {
+            declarations: declarations
+                .iter()
+                .map(|a| (a.name.into(), a.kind))
+                .collect(),
+            counts,
+        })
+    }
+
+    // Also used on borrowed records during ROM preflight, before allocation.
+    pub(crate) fn validate(declarations: &[Action<'_>]) -> Result<[usize; 4], ActionError> {
+        let mut counts = [0; 4];
+        for (i, &Action { name, kind }) in declarations.iter().enumerate() {
+            let count = &mut counts[kind as usize];
             if *count == [BUTTONS, SCALARS, VECTORS, DELTAS][kind as usize]
-                || name.len() > 64
+                || name.len() > Self::MAX_NAME
                 || name.trim().is_empty()
-                || schema
-                    .declarations
-                    .iter()
-                    .any(|(other, _)| other.as_ref() == name)
+                || declarations[..i].iter().any(|a| a.name == name)
             {
                 return Err(ActionError::Schema);
             }
             *count += 1;
-            schema.declarations.push((name.into(), kind));
         }
-        Ok(schema)
+        Ok(counts)
     }
 
     pub(super) fn index(&self, name: &str, kind: ActionKind) -> Option<usize> {
