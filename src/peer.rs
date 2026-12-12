@@ -1,0 +1,281 @@
+//! Provisional, transport-independent peer admission. See docs/peer-input.md.
+use crate::{
+    InputSession, MAX_PREDICTION,
+    cartridge::{
+        Rom,
+        budget::{Budgets, CartridgeSlot},
+    },
+    game::{Checkpoint, Context, Delivery, Game},
+    input::{ActionSample, ActionSchema, MAX_SLOTS},
+};
+use ggrs::{Frame, NonBlockingSocket, PlayerType};
+use sha2::{Digest, Sha256};
+
+const VERSION: u8 = 1;
+const HEADER: usize = 19;
+const WINDOW: Frame = MAX_PREDICTION as Frame;
+pub const MAX_PACKET: usize = HEADER + MAX_PREDICTION * ActionSample::BYTE_LEN;
+
+/// Trusted channel metadata for these exact bytes, never decoded from them.
+/// Peer handles are scoped to one fresh session, not accounts or device IDs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Endpoint {
+    pub session: u64,
+    pub peer: u8,
+}
+
+pub struct Setup<'a> {
+    cart: CartridgeSlot<'a, Rom<'a>>,
+    context: &'a Context,
+    seats: &'a [(u8, u8)],
+    local: Endpoint,
+    schema: ActionSchema,
+    offer: [u8; 171],
+}
+
+fn identity(value: &impl serde::Serialize) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, value).expect("bounded declarations and integer context");
+    hash.finalize().into()
+}
+
+impl<'a> Setup<'a> {
+    /// Local inputs only. Seats are (Game slot, owning peer) in Game order.
+    /// The host supplies its own compatible-build digest, not a peer's claim.
+    pub fn new(
+        budgets: &'a Budgets,
+        bytes: &[u8],
+        context: &'a Context,
+        seats: &'a [(u8, u8)],
+        local: Endpoint,
+        build: [u8; 32],
+    ) -> Result<Self, String> {
+        if !(1..=MAX_SLOTS).contains(&seats.len())
+            || seats.len() != context.teams.len()
+            || seats
+                .iter()
+                .enumerate()
+                .any(|(i, &(slot, _))| usize::from(slot) != i + 1)
+            || !seats.iter().any(|&(_, owner)| owner == local.peer)
+        {
+            return Err("invalid peer roster".into());
+        }
+        let mut cart = CartridgeSlot::new(budgets);
+        cart.read_rom(bytes, Some(context))
+            .map_err(|e| e.to_string())?;
+        let rom = cart.installed().unwrap();
+        let schema = rom
+            .actions()
+            .map_err(|e| e.to_string())?
+            .ok_or("missing action schema")?;
+        // Compare one exact record. No peer-controlled lengths or deserialization.
+        let mut offer = [0; 171];
+        offer[0] = VERSION;
+        offer[1..3].copy_from_slice(&rom.contract_version().to_le_bytes());
+        offer[3..11].copy_from_slice(&local.session.to_le_bytes());
+        offer[11..43].copy_from_slice(&build);
+        offer[43..75].copy_from_slice(&Sha256::digest(bytes));
+        offer[75..107].copy_from_slice(&Sha256::digest(rom.source()));
+        offer[107..139].copy_from_slice(&identity(&schema.declarations()));
+        offer[139..].copy_from_slice(&identity(&(
+            context.version,
+            &context.mode,
+            seats.len(),
+            seats,
+            &context.teams,
+            context.seed,
+            &context.params,
+        )));
+        Ok(Self {
+            cart,
+            context,
+            seats,
+            local,
+            schema,
+            offer,
+        })
+    }
+
+    pub fn offer(&self) -> &[u8] {
+        &self.offer
+    }
+
+    /// Require exactly one authenticated agreement per distinct remote owner.
+    pub fn agree(self, replies: &[(Endpoint, &[u8])]) -> Result<Peers<'a>, &'static str> {
+        if replies.is_empty() || replies.len() >= self.seats.len() {
+            return Err("invalid peer count");
+        }
+        let mut agreed = [false; 256];
+        agreed[usize::from(self.local.peer)] = true;
+        for &(from, bytes) in replies {
+            let seen = &mut agreed[usize::from(from.peer)];
+            if *seen
+                || from.session != self.local.session
+                || !self.seats.iter().any(|&(_, p)| p == from.peer)
+            {
+                return Err("unexpected setup sender");
+            }
+            if bytes != self.offer {
+                return Err("incompatible peer setup");
+            }
+            *seen = true;
+        }
+        if self.seats.iter().any(|&(_, p)| !agreed[usize::from(p)]) {
+            return Err("missing peer agreement");
+        }
+        Ok(Peers {
+            setup: self,
+            next: [(0, 0); MAX_SLOTS],
+        })
+    }
+}
+
+pub struct Peers<'a> {
+    setup: Setup<'a>,
+    // Strict ordered delivery, one (sequence, tick) cursor per seat, no input ring.
+    next: [(u32, Frame); MAX_SLOTS],
+}
+
+#[derive(Debug)]
+pub struct Batch {
+    pub slot: u8,
+    pub first: Frame,
+    count: usize,
+    samples: [ActionSample; MAX_PREDICTION],
+}
+
+impl Batch {
+    pub fn samples(&self) -> &[ActionSample] {
+        &self.samples[..self.count]
+    }
+}
+
+impl Peers<'_> {
+    pub fn schema(&self) -> &ActionSchema {
+        &self.setup.schema
+    }
+
+    /// Only the agreed setup can launch. As in InputSession, the GGRS socket
+    /// here is trusted and in-process; never deserialize peer traffic into it.
+    pub fn start(
+        &self,
+        socket: impl NonBlockingSocket<u8> + 'static,
+    ) -> Result<(Game, InputSession<Checkpoint>), String> {
+        let s = &self.setup;
+        let roster: Vec<_> = s
+            .seats
+            .iter()
+            .map(|&(_, peer)| {
+                if peer == s.local.peer {
+                    PlayerType::Local
+                } else {
+                    PlayerType::Remote(peer)
+                }
+            })
+            .collect();
+        let history = InputSession::new(&roster, MAX_PREDICTION, s.schema.clone(), socket)
+            .map_err(|e| e.to_string())?;
+        let game = Game::from_rom(s.cart.installed().unwrap(), s.context, Delivery::Live)?;
+        Ok((game, history))
+    }
+
+    fn seat(&self, slot: u8, peer: u8) -> Result<usize, &'static str> {
+        self.setup
+            .seats
+            .iter()
+            .position(|&pair| pair == (slot, peer))
+            .ok_or("unassigned peer slot")
+    }
+
+    /// Retain the returned bytes for retransmission; never resample a retry.
+    pub fn encode(
+        &mut self,
+        slot: u8,
+        first: Frame,
+        source: &ActionSchema,
+        samples: &[ActionSample],
+    ) -> Result<Vec<u8>, &'static str> {
+        let local = self.setup.local;
+        let i = self.seat(slot, local.peer)?;
+        let (seq, tick) = self.next[i];
+        if source != self.schema()
+            || first != tick
+            || !(1..=MAX_PREDICTION).contains(&samples.len())
+        {
+            return Err("invalid local batch");
+        }
+        let end = first
+            .checked_add(samples.len() as Frame)
+            .ok_or("tick exhausted")?;
+        let mut bytes = Vec::with_capacity(HEADER + samples.len() * ActionSample::BYTE_LEN);
+        bytes.push(VERSION);
+        bytes.extend(local.session.to_le_bytes());
+        bytes.push(slot);
+        bytes.extend(seq.to_le_bytes());
+        bytes.extend(first.to_le_bytes());
+        bytes.push(samples.len() as u8);
+        for &sample in samples {
+            bytes.extend(
+                self.schema()
+                    .bind(sample)
+                    .map_err(|_| "invalid local sample")?
+                    .to_le_bytes(),
+            );
+        }
+        self.next[i] = (seq + 1, end);
+        Ok(bytes)
+    }
+
+    /// `frame` is the host's next forward tick, not a peer timestamp or a replay cursor.
+    pub fn receive(
+        &mut self,
+        from: Endpoint,
+        frame: Frame,
+        bytes: &[u8],
+    ) -> Result<Batch, &'static str> {
+        let (h, payload) = bytes.split_first_chunk::<HEADER>().ok_or("short packet")?;
+        let local = self.setup.local;
+        if h[0] != VERSION
+            || h[1..9] != local.session.to_le_bytes()
+            || from.session != local.session
+            || from.peer == local.peer
+        {
+            return Err("wrong version, session or sender");
+        }
+        let slot = h[9];
+        let i = self.seat(slot, from.peer)?;
+        let count = usize::from(h[18]);
+        if !(1..=MAX_PREDICTION).contains(&count) || payload.len() != count * ActionSample::BYTE_LEN
+        {
+            return Err("invalid batch length");
+        }
+        let seq = u32::from_le_bytes(h[10..14].try_into().unwrap());
+        let first = Frame::from_le_bytes(h[14..18].try_into().unwrap());
+        let end = first.checked_add(count as Frame).ok_or("tick exhausted")?;
+        if (seq, first) != self.next[i]
+            || frame < 0
+            || first < frame - WINDOW
+            || end - 1 > frame.saturating_add(WINDOW)
+        {
+            return Err("unexpected sequence or tick range");
+        }
+        let mut samples = [ActionSample::default(); MAX_PREDICTION];
+        for (out, raw) in samples
+            .iter_mut()
+            .zip(payload.as_chunks::<{ ActionSample::BYTE_LEN }>().0)
+        {
+            *out = self
+                .schema()
+                .bind(ActionSample::read(raw))
+                .map_err(|_| "invalid peer sample")?;
+        }
+        // Nonempty batches: sequence cannot outgrow the checked signed tick.
+        self.next[i] = (seq + 1, end);
+        Ok(Batch {
+            slot,
+            first,
+            count,
+            samples,
+        })
+    }
+}

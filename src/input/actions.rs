@@ -108,7 +108,7 @@ impl ActionSample {
         out
     }
 
-    fn read(bytes: &[u8; Self::BYTE_LEN]) -> Self {
+    pub(crate) fn read(bytes: &[u8; Self::BYTE_LEN]) -> Self {
         let mask = |i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
         let pair = |i: usize| [bytes[i], bytes[i + 1]];
         let xy = |i| [i16::from_le_bytes(pair(i)), i16::from_le_bytes(pair(i + 2))];
