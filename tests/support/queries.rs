@@ -1,0 +1,213 @@
+use super::*;
+use ax_bench::{
+    InputSession, Sample,
+    cartridge::budget::{Budgets, CartridgeSlot},
+    game::{Checkpoint, Context, Delivery, Game},
+};
+use ggrs::{
+    PlayerType::{Local, Remote},
+    SessionState,
+};
+use std::{cell::RefCell, rc::Rc};
+
+const CART: &str = include_str!("../../examples/queries/ax.toml");
+const SOURCE: &str = include_str!("../../examples/queries/main.luau");
+
+// Each row is lossless: metres x 2, ID for all three hits, dimension,
+// mask/exclusion winners, then invalid/unsupported/budget status digits.
+// The ray grazes y=0. Gate 9 at 1.5 m moves to 5.5 m on press;
+// 3 and 7 both enter at 3 m. No backend or captured output as oracle.
+fn expected(tick: usize, moved: bool) -> [[i32; 5]; 2] {
+    let dim = 2 + (tick % 2) as i32;
+    if moved && tick >= 1 {
+        [[6, 3, 6, 7, dim], [11, 9, 3, 3, 123]]
+    } else {
+        [[3, 9, 6, 3, dim], [6, 7, 3, 3, 123]]
+    }
+}
+
+fn difference(rows: &[[i32; 5]], moved: bool) -> Option<(usize, &'static str)> {
+    for (tick, row) in rows.chunks_exact(2).enumerate() {
+        let expected = expected(tick, moved);
+        for (range, name) in [
+            (0..2, "nearest"),
+            (2..4, "second"),
+            (4..5, "dimension"),
+            (5..7, "third"),
+            (7..8, "mask"),
+            (8..9, "exclude"),
+            (9..10, "errors"),
+        ] {
+            if row.as_flattened()[range.clone()] != expected.as_flattened()[range] {
+                return Some((tick, name));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn admission_and_recovery() {
+    let mut c = Case::new("query-errors");
+    c.command = "draw";
+    c.export(CART, include_str!("invalid_queries.luau"));
+    let r = c.run("validation", "7", "--neutral", 0);
+    assert_eq!(r["result"]["tick"], 6);
+    c.command = "run";
+    let full = r#"
+        local t = {}
+        for i=1,16 do t[i] = {"box",i,1,{1,0},{2,1}} end
+        for i=1,4 do
+            local hits = ax.query({"ray",2,{0,0},{1,0},1,t,0,{},0})
+            assert(hits[1] == nil)
+        end
+    "#;
+    for (name, body, exit) in [
+        ("control", "for i=1,4000 do end", 0),
+        ("wrong-type", "for i=1,80 do ax.query(false) end", 4),
+        ("full", full, 0),
+        ("over", &format!("for i=1,4000 do end; {full}"), 4),
+        ("fresh", full, 0),
+    ] {
+        c.export(
+            CART,
+            &format!(
+                "return {{init=function() end,draw=function() end,update=function() {body} end}}"
+            ),
+        );
+        let r = c.run(name, "2", "--neutral", exit);
+        if exit == 4 {
+            assert_eq!(r["reason"], "work_budget");
+            assert_eq!(r["failed_tick"], 0);
+            assert_eq!(r["forward"], 0);
+        }
+    }
+}
+
+#[test]
+fn moved_rom_and_deep_correction() {
+    ax_compile_worker();
+    let mut c = Case::new("queries");
+    c.export(CART, SOURCE);
+    let mut samples = [[Sample::default(); 2]; 14];
+    samples[1][0].buttons.held = 1;
+    samples[1][0].buttons.pressed = 1;
+    samples[2][0].buttons.released = 1;
+    c.put(
+        "press.bin",
+        samples
+            .iter()
+            .flatten()
+            .flat_map(|s| s.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let args = "--input-schema move.json --inputs press.bin";
+    let cpu = c.run("cpu", "14", args, 0);
+    assert!(cpu["identity"].get("mesh").is_none());
+    let mut want = score(48, 11);
+    want["tick"] = json!(13);
+    assert_eq!(cpu["result"], want);
+    c.command = "draw";
+    let straight = c.run("straight", "14", args, 0);
+    assert_eq!(straight["result"], want);
+    let rows: Vec<[i32; 5]> =
+        serde_json::from_value(straight["views"][0]["rects"].clone()).unwrap();
+    assert_eq!(rows.len(), 28);
+    assert_eq!(difference(&rows, true), None, "straight {rows:?}");
+    let mut wrong = rows.clone();
+    wrong[2].swap(1, 3);
+    assert_eq!(difference(&wrong, true), Some((1, "nearest")));
+
+    let ctx = Context {
+        version: 1,
+        mode: "pickup-duel".into(),
+        teams: vec![Some(1), Some(2)],
+        seed: 2,
+        params: [("spawn_distance".into(), 2)].into(),
+    };
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(
+        fs::File::open(c.cwd.join("game.axrom")).unwrap(),
+        Some(&ctx),
+    )
+    .unwrap();
+    let rom = slot.installed().unwrap();
+    let schema = rom.actions().unwrap().unwrap();
+    let mut a = Game::from_rom(rom, &ctx, Delivery::Live).unwrap();
+    let mut b = Game::from_rom(rom, &ctx, Delivery::OfflineReplay).unwrap();
+    let bus = Rc::<RefCell<link::Link>>::default();
+    let peer = |id, roster: [_; 2]| {
+        InputSession::<Checkpoint>::new(&roster, 18, schema.clone(), link::Port(id, bus.clone()))
+            .unwrap()
+    };
+    let mut receiver = peer(0, [Remote(1), Local]);
+    let mut sender = peer(1, [Local, Remote(0)]);
+    let end = Instant::now() + Duration::from_secs(5);
+    while (receiver.poll().unwrap(), sender.poll().unwrap())
+        != (SessionState::Running, SessionState::Running)
+    {
+        assert!(Instant::now() < end);
+    }
+    let mut publications = vec![];
+    let mut prediction = vec![];
+    let mut correction = Duration::ZERO;
+    for (tick, pair) in samples.iter().enumerate() {
+        bus.borrow_mut().hold_a = (1..=12).contains(&tick);
+        for (game, history, input) in [
+            (&mut b, &mut sender, pair[0]),
+            (&mut a, &mut receiver, pair[1]),
+        ] {
+            let started = Instant::now();
+            assert_eq!(
+                game.dispatch(
+                    Duration::from_secs(1),
+                    1,
+                    |f| history.step(f, &schema, &[input]),
+                    |r| publications.push(r.clone())
+                )
+                .unwrap(),
+                1
+            );
+            if tick == 13 && game.work().restores > 0 {
+                correction = started.elapsed();
+            }
+        }
+        if tick == 12 {
+            assert_eq!(a.last_confirmed(), Some(0));
+            assert!(publications.is_empty());
+            prediction = a.draw(&[None]).unwrap().remove(0).rects;
+            assert_eq!(prediction.len(), 26);
+            assert_eq!(difference(&prediction, false), None);
+            assert_eq!(difference(&prediction, true), Some((1, "nearest")));
+        }
+    }
+    let work = a.work();
+    assert_eq!(
+        (work.restores, work.max_depth, work.resimulated),
+        (1, 12, 12)
+    );
+    assert_eq!(a.last_confirmed(), Some(13));
+    assert_eq!(publications.len(), 1);
+    assert_eq!(
+        serde_json::to_value(a.confirmed_result().unwrap()).unwrap(),
+        want
+    );
+    let corrected = a.draw(&[None]).unwrap().remove(0).rects;
+    assert_eq!(
+        difference(&corrected, true),
+        None,
+        "corrected {corrected:?}"
+    );
+    assert_eq!(corrected, rows);
+    println!("12 repeated updates + forward (including GGRS): {correction:?}");
+    println!(
+        "AX-QUERIES {}",
+        json!({
+            "profile":"axis-box-v1", "rom":cpu["identity"]["rom_sha256"],
+            "input":cpu["identity"]["inputs_sha256"], "seed":2,
+            "straight":rows, "prediction":prediction, "corrected":corrected,
+            "result":publications[0], "work":work
+        })
+    );
+}

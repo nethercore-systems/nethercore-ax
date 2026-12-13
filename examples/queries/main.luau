@@ -1,0 +1,56 @@
+-- A lane sensor. Moving the gate behind the tied pair changes the winner.
+local tick, gate, score, rows = 0, 1.5, 0, {}
+local function update()
+    if ax.input(1).pressed == 1 then gate += 4 end
+    local dim = if tick == 0 or rows[tick].dim == 3 then 2 else 3
+    local function point(d, y)
+        return if dim == 2 then {d,y} else {0,y,-d}
+    end
+    local function box(id, category, d)
+        if dim == 2 then return {"box",id,category,{d,0},{d+1,1}} end
+        return {"box",id,category,{-1,0,-d-1},{1,1,-d}}
+    end
+    local a, b, c = box(9,1,gate), box(7,2,3), box(3,2,3)
+    local targets = {a,b,c}
+    local function ray(set, mask, exclude, limit, distance)
+        return ax.query({"ray",dim,point(0,0),point(4,0),distance,set,mask,exclude,limit})
+    end
+    local hits, err = ray(targets,3,{},3,6)
+    assert(err == nil and hits[4] == nil)
+    local reverse = ray({c,b,a},3,{},1,6)
+    assert(reverse[2] == nil and reverse[1][1] == hits[1][1] and reverse[1][2] == hits[1][2])
+    local filtered = ray(targets,2,{},1,3)
+    local excluded = ray(targets,3,{9},1,3)
+    assert(filtered[1][1] == 3 and excluded[1][1] == 3)
+    local miss, ok = ray(targets,3,{},1,1)
+    assert(ok == nil and miss[1] == nil)
+    local bad, invalid = ax.query(false)
+    local absent, unsupported = ax.query({"sweep",dim,point(0,0),point(1,0),1,{},3,{},1})
+    assert(bad == nil and absent == nil)
+    local pair = ray({b,a,c},3,{},2,6)
+    for i=1,2 do assert(pair[i][1] == hits[i][1] and pair[i][2] == hits[i][2]) end
+    local none = ray(targets,3,{},0,6)
+    assert(none[1] == nil and pair[3] == nil)
+    local inside = ax.query({"ray",dim,point(gate+0.5,0.5),point(1,0),0,{a},1,{},1})
+    assert(inside[1][2] == 9 and inside[1][1] == 0 and 1/inside[1][1] > 0)
+    local partial, budget = ray(targets,3,{},3,6)
+    assert(partial == nil and ray({a},3,{},1,6)[1][2] == 9)
+    local function code(s)
+        return if s == "invalid" then 1 elseif s == "unsupported" then 2 elseif s == "budget" then 3 else 0
+    end
+    score += hits[1][2]
+    tick += 1
+    rows[tick] = {dim=dim,hits=hits,mask=filtered[1][2],exclude=excluded[1][2],errors=100*code(invalid)+10*code(unsupported)+code(budget)}
+    if tick == 14 then ax.finish_match({scores={score,gate*2}}) end
+end
+
+-- A read-only observer of the whole short history, including replayed updates.
+local function draw()
+    for i=1,tick do
+        local row = rows[i]
+        local a,b,c = row.hits[1],row.hits[2],row.hits[3]
+        ax.rect(a[1]*2,a[2],b[1]*2,b[2],row.dim)
+        ax.rect(c[1]*2,c[2],row.mask,row.exclude,row.errors)
+    end
+end
+return {init=function() end,update=update,draw=draw}

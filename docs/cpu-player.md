@@ -2,6 +2,8 @@
 
 The CPU-only `ax-player run` command runs an exported Game with local seats and no editor, graphics, audio, controllers or service. It requires `init`, `update` and `draw`, calls `init` once and never draws. It returns the first confirmed `ax.finish_match` outcome, if any, and continues to the requested tick count.
 
+For a script-only obstacle sensor, see [Game lane queries](collision-queries.md). The example uses the same two-seat session and one-button schema as the duel below.
+
 ## Try the pickup duel
 
 From the repository root in Bash (including Git Bash), use the [contributor toolchain](../CONTRIBUTING.md#fresh-checkout). Use a private, stable local directory on a filesystem supporting hard links. Start with a fresh directory each time.

@@ -1,5 +1,6 @@
-//! Headless collision fixtures and analytic reference queries.
+//! Immediate Game queries and independent headless references.
 
+pub(crate) mod game;
 mod parry_boxes;
 pub use parry_boxes::headless_ray_boxes;
 
