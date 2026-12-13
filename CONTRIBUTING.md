@@ -51,7 +51,9 @@ python tools/tick_trace.py "$trace_dir/straight.trace" "$trace_dir/paced.trace"
 python tools/tick_trace.py "$trace_dir/straight.trace" "$trace_dir/paced-draw.trace"
 ```
 
-Each trace begins with the seed and packed inputs, followed by four post-update rows encoding the pickup position, both player positions and both scores as little-endian `i32`s. The comparator reports a seed/input mismatch separately from the first differing tick. Substitute `wait 2` in all three runs for the other winner or `both 1` for the shifted pickup. CI compares both paced modes with the straight trace on each host, then compares the Linux and Windows straight traces.
+Each trace begins with the seed, packed inputs and `saves` in slot order. Each slot is `-` for no save or the lowercase SHA-256 of the little-endian `u32` save version followed by the bundled save bytes. `loadout 2` and `loadout-swapped 2` use the inputs of `both 2` with the save in slot 1 or 2. The comparator checks seed and inputs, then starting saves, before reporting the first differing tick. Regenerate older traces: their headers cannot distinguish an empty start from a saved one.
+
+The four post-update rows encode the pickup position, both player positions and both scores as little-endian `i32`s. Substitute `wait 2` in all three runs for the other winner or `both 1` for the shifted pickup. CI compares both paced modes with the straight trace on each host, then compares the Linux and Windows straight traces.
 
 The paced modes report tick count, scheduler dispatches, actual draw frames, catch-up dispatches and maximum elapsed update burst to stderr. Keep stderr separate so the comparator receives only the trace. For the fake-clock pause and slow-redraw metrics, run `cargo test --locked --release --bin trusted-tick duel::paced_duel_matches_straight_replay -- --exact --nocapture`. CI records those metrics and the uncapped CLI metrics in the check summary.
 
