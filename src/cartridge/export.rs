@@ -351,7 +351,7 @@ pub fn build(project: &Path) -> Result<Build, String> {
         bytes.extend_from_slice(&scene);
     }
     let mesh = if let Some(input) = mesh {
-        let (section, report) = input.load(project, usize::MAX).map_err(|e| e.detail)?;
+        let (section, report) = input.export(project).map_err(|e| e.detail)?;
         bytes.extend(section);
         Some(report)
     } else {
@@ -377,13 +377,23 @@ struct MeshInput {
 }
 
 impl MeshInput {
-    fn load(&self, root: &Path, limit: usize) -> Result<(Vec<u8>, MeshReport), Diagnostic> {
-        let (geometry, original) = if matches!(self.source, gltf::NAME | gltf::GLB) {
-            gltf::load(root, self.source, limit)?
+    fn load(&self, root: &Path, limit: usize) -> Result<(mesh::Source, usize), Diagnostic> {
+        if matches!(self.source, gltf::NAME | gltf::GLB) {
+            gltf::load(root, self.source, limit)
         } else {
             let text = limited_input(root, self.source, limit)?;
-            (mesh::json(&text)?, text.len())
-        };
+            Ok((mesh::json(&text)?, text.len()))
+        }
+    }
+
+    fn validate(&self, root: &Path, limit: usize) -> Result<(), Diagnostic> {
+        let (geometry, _) = self.load(root, limit)?;
+        mesh::prepare(&self.id, geometry).map_err(|why| format!("{}: {why}", self.source))?;
+        Ok(())
+    }
+
+    fn export(&self, root: &Path) -> Result<(Vec<u8>, MeshReport), Diagnostic> {
+        let (geometry, original) = self.load(root, usize::MAX)?;
         let error = |why| format!("{}: {why}", self.source);
         let (bytes, planned_graphics) = mesh::encode(&self.id, geometry).map_err(error)?;
         let payload = bytes.len() - mesh::CHECKSUM;
