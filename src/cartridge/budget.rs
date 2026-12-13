@@ -4,6 +4,8 @@
 
 use std::cell::Cell;
 
+pub(super) const RESIDENT_LIMIT: usize = 128 << 20;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pool {
     Resident,
@@ -40,7 +42,7 @@ impl Budgets {
     fn ledger(&self, pool: Pool) -> (&Cell<Usage>, usize) {
         // Independent provisional machine targets, not a shared allowance.
         match pool {
-            Pool::Resident => (&self.resident, 128 << 20),
+            Pool::Resident => (&self.resident, RESIDENT_LIMIT),
             Pool::Temporary => (&self.temporary, self.temporary_limit),
             Pool::PlannedGraphics => (&self.planned_graphics, 128 << 20),
         }

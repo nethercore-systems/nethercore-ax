@@ -20,6 +20,8 @@ use toml_edit::{Document, Item};
 
 pub mod document;
 mod gltf;
+mod trackers;
+pub use trackers::{Module, TrackerReport};
 
 /// Keep the field address separate from the human-readable CLI message.
 #[derive(Debug)]
@@ -85,7 +87,7 @@ impl From<&str> for Diagnostic {
     }
 }
 
-/// Each category has one input. Compiler output is measured, never packaged.
+/// Compiler output is measured, never packaged.
 #[derive(Debug)]
 pub struct Report {
     pub project_bytes: usize,
@@ -95,6 +97,7 @@ pub struct Report {
     pub compressed_bytes: usize,
     pub mesh: Option<MeshReport>,
     pub scene_bytes: usize,
+    pub trackers: TrackerReport,
     pub final_bytes: usize,
 }
 
@@ -114,6 +117,7 @@ impl Report {
         self.source_bytes
             + self.manifest_bytes
             + self.scene_bytes
+            + self.trackers.resident
             + self.mesh.as_ref().map_or(0, |m| m.resident)
     }
 
@@ -149,10 +153,12 @@ impl fmt::Display for Report {
                 m.source, m.id, m.encoding, m.original, m.stored, m.planned_graphics
             )?;
         }
+        self.trackers.fmt(f)?;
         writeln!(
             f,
             "container={} resident={} upload={}",
             self.final_bytes
+                - self.trackers.stored
                 - self.manifest_bytes
                 - self.compressed_bytes
                 - self.scene_bytes
@@ -167,6 +173,15 @@ impl fmt::Display for Report {
             write!(f, "final={size} over={}", size - MAX_PACKAGED_BYTES)?;
         }
         if size > MAX_PACKAGED_BYTES
+            && self.trackers.stored
+                >= self
+                    .scene_bytes
+                    .max(self.compressed_bytes)
+                    .max(self.mesh.as_ref().map_or(0, |m| m.stored))
+            && let Some(m) = self.trackers.assets.iter().max_by_key(|m| m.stored)
+        {
+            write!(f, "\n{}: trim unused module samples", m.name)?;
+        } else if size > MAX_PACKAGED_BYTES
             && self.scene_bytes
                 > self
                     .compressed_bytes
@@ -295,6 +310,7 @@ pub fn build(project: &Path) -> Result<Build, String> {
     let Declarations {
         schema,
         manifest,
+        trackers,
         mesh,
         scene,
         ..
@@ -332,7 +348,9 @@ pub fn build(project: &Path) -> Result<Build, String> {
     let expanded = word(source.len())?;
     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(source.as_bytes(), 1);
     let mut bytes = b"AXCR".to_vec();
-    let envelope: u16 = if !scene.is_empty() {
+    let envelope: u16 = if !trackers.is_empty() {
+        5
+    } else if !scene.is_empty() {
         4
     } else if mesh.is_some() {
         3
@@ -346,7 +364,8 @@ pub fn build(project: &Path) -> Result<Build, String> {
     bytes.extend_from_slice(&manifest);
     bytes.extend(expanded);
     bytes.extend_from_slice(&compressed);
-    if !scene.is_empty() {
+    let trackers = trackers::pack(project, trackers, &mut bytes)?;
+    if envelope >= 4 {
         bytes.extend(word(scene.len())?);
         bytes.extend_from_slice(&scene);
     }
@@ -364,6 +383,7 @@ pub fn build(project: &Path) -> Result<Build, String> {
         compiled_bytes,
         compressed_bytes: compressed.len(),
         scene_bytes: scene.len(),
+        trackers,
         mesh,
         final_bytes: bytes.len(),
     };
@@ -422,6 +442,7 @@ impl MeshInput {
 }
 
 struct Declarations {
+    trackers: trackers::Inputs,
     schema: u16,
     manifest: Vec<u8>,
     mesh: Option<MeshInput>,
@@ -459,6 +480,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 | "actions"
                 | "mesh"
                 | "mesh_source"
+                | "trackers"
                 | "scene"
         ) {
             return Err(field(
@@ -504,6 +526,38 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         })?,
         None => Default::default(),
     };
+    let mut trackers = trackers::Inputs::new();
+    if let Some(item) = root.get("trackers") {
+        let table = item
+            .as_table()
+            .filter(|t| (1..=255).contains(&t.len()))
+            .ok_or_else(|| field("trackers", "expected [trackers] with 1-255 module IDs"))?;
+        for (id, value) in table {
+            if !valid_id(id) || mesh_id.as_deref() == Some(id) {
+                return Err(field(
+                    "trackers",
+                    "use a valid tracker ID distinct from the mesh",
+                ));
+            }
+            let name = value
+                .as_str()
+                .filter(|n| trackers::filename(n))
+                .ok_or_else(|| {
+                    Diagnostic::located(
+                        "trackers",
+                        Some(id),
+                        "source",
+                        detail(
+                            value.span(),
+                            &format!(
+                                "{id}: use a regular root file named id.mod, id.s3m, id.xm or id.it"
+                            ),
+                        ),
+                    )
+                })?;
+            trackers.insert(id.to_owned(), name.to_owned());
+        }
+    }
     let mesh = mesh_id.map(|id| MeshInput { id, source });
     let duration = root
         .get("duration_seconds")
@@ -586,6 +640,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     let Some(item) = root.get("actions") else {
         return Ok(Declarations {
             schema: 1,
+            trackers,
             manifest: bytes,
             mesh,
             scene,
@@ -630,6 +685,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     }
     Ok(Declarations {
         schema: 2,
+        trackers,
         manifest: bytes,
         mesh,
         scene,

@@ -1,0 +1,439 @@
+//! Original AX fixtures (MIT OR Apache-2.0). One note, one forward looping
+//! 32-frame square wave, no borrowed recordings, tools or tracker engines.
+use super::*;
+use ax_bench::cartridge::{
+    MAX_PACKAGED_BYTES,
+    budget::{Budgets, CartridgeSlot, Pool},
+    export::{
+        build,
+        document::{Access, Limits, Project},
+    },
+};
+
+fn fixtures() -> [(&'static str, Vec<u8>); 4] {
+    let mut wave = [64u8; 32];
+    wave[16..].fill(192);
+    let mut module = vec![0; 2108];
+    module[43] = 16;
+    module[45] = 64;
+    module[49] = 16;
+    module[950] = 1;
+    module[951] = 127;
+    module[1080..1088].copy_from_slice(b"M.K.\x01\xac\x10\0");
+    module.extend(wave);
+
+    let mut s3m = vec![0; 272];
+    s3m[28..30].copy_from_slice(&[26, 16]);
+    s3m[32..44].copy_from_slice(&[2, 0, 1, 0, 1, 0, 0, 0, 0x20, 0x13, 2, 0]);
+    s3m[44..52].copy_from_slice(b"SCRM\x40\x06\x7d\xb0");
+    s3m[65..96].fill(255);
+    s3m[97..102].copy_from_slice(&[255, 7, 0, 12, 0]);
+    s3m[112] = 1;
+    s3m[126] = 17;
+    s3m[128] = 32;
+    s3m[136] = 32;
+    s3m[140] = 64;
+    s3m[143..146].copy_from_slice(&[1, 0xab, 0x20]);
+    s3m[188..197].copy_from_slice(b"SCRS\x45\x00\x20\x40\x01");
+    s3m.extend(wave.map(|x| x ^ 128));
+
+    let mut xm = vec![0; 336];
+    xm[..17].copy_from_slice(b"Extended Module: ");
+    xm[37] = 26;
+    xm[38..58].copy_from_slice(b"AX original fixture ");
+    xm[58..65].copy_from_slice(&[4, 1, 20, 1, 0, 0, 1]);
+    xm[68..80].copy_from_slice(&[2, 0, 1, 0, 1, 0, 1, 0, 6, 0, 125, 0]);
+    xm.extend([9, 0, 0, 0, 0, 64, 0, 132, 0, 49, 1, 0, 0, 0]);
+    xm.extend([128; 127]);
+    let mut instrument = [0; 263];
+    instrument[..2].copy_from_slice(&263u16.to_le_bytes());
+    instrument[27] = 1;
+    instrument[29] = 40;
+    xm.extend(instrument);
+    let mut sample = [0; 40];
+    sample[0] = 32;
+    sample[8] = 32;
+    sample[12..16].copy_from_slice(&[64, 0, 1, 128]);
+    xm.extend(sample);
+    let mut previous = 0;
+    for value in wave {
+        xm.push(value.wrapping_sub(previous));
+        previous = value;
+    }
+
+    let mut it = vec![0; 358];
+    it[..4].copy_from_slice(b"IMPM");
+    it[32..45].copy_from_slice(&[2, 0, 0, 0, 1, 0, 1, 0, 20, 2, 20, 2, 1]);
+    it[48..53].copy_from_slice(&[128, 48, 6, 125, 128]);
+    it[64..128].fill(32);
+    it[128..192].fill(64);
+    it[193..200].copy_from_slice(&[255, 202, 0, 0, 0, 26, 1]);
+    it[202..206].copy_from_slice(b"IMPS");
+    it[219..222].copy_from_slice(&[64, 17, 64]);
+    it[248..251].copy_from_slice(&[1, 32, 32]);
+    it[258] = 32;
+    it[262..264].copy_from_slice(&8363u16.to_le_bytes());
+    it[274..276].copy_from_slice(&358u16.to_le_bytes());
+    it[282..286].copy_from_slice(&[68, 0, 64, 0]);
+    it[290..294].copy_from_slice(&[129, 3, 60, 1]);
+    it.extend(wave);
+    [("mod", module), ("s3m", s3m), ("xm", xm), ("it", it)]
+}
+
+const CONFIG: &str =
+    "contract=1\nentry='main.luau'\nactions=[['move','button']]\n[modes]\npickup-duel=[[2,1,1]]\n";
+
+fn export(dir: &Path, ok: bool) -> String {
+    let out = Command::new(EXPORT)
+        .arg(dir)
+        .arg(dir.join("game.axrom"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.success(), ok, "{out:?}");
+    String::from_utf8(if ok { out.stdout } else { out.stderr }).unwrap()
+}
+
+#[test]
+fn native_trackers() {
+    // Source SHA-256 checked separately with sha256sum; fixed full ROMs on both hosts.
+    let expected = [
+        (
+            "083ab83f00a81c326b5679c43c090e779516361f794aad846f135268ef5a9fac",
+            "cf0d22bd4e47fc59ec68f8f380d299c2bb5f013a66b00dabede1431dd615dfa4",
+        ),
+        (
+            "cbf1c54595981117442da19662830a651b58ee7088d1805ce4d6245cc10c7191",
+            "72e01d39bdd94897ac592fe52375bab003c32609c664c1e91b84793c7c8a349a",
+        ),
+        (
+            "53d355b39b735aa8dd0cbb7a9b8ed0413a4e01b1b0eb1fb5edf00cfc881ee0c9",
+            "491535978a0b053657595725e84b9bde14b8b05290f57dadc521b80257f6dbfa",
+        ),
+        (
+            "6abd525bb2eb6fa0bef170461ea283e57fd584e9f85d97bea9c3df1066f08acb",
+            "165820571bfb61ec479f20fd89b82d463c6cc5fdb835385634a499da784eb56f",
+        ),
+    ];
+    for ((ext, data), (raw, packed)) in fixtures().into_iter().zip(expected) {
+        let case = Case::with_project(ext, CONFIG, ENTRY);
+        assert_eq!(case.run("plain", "4", BOTH, 0)["result"], score(1, 0));
+        let dir = case.root.join("source");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("main.luau"), ENTRY).unwrap();
+        let name = format!("theme.{ext}");
+        fs::write(dir.join(&name), &data).unwrap();
+        let config = format!("{CONFIG}[trackers]\ntheme='{name}'\n");
+        fs::write(dir.join("ax.toml"), &config).unwrap();
+        let source = hash(dir.join(&name));
+        let report = export(&dir, true);
+        let rom = dir.join("game.axrom");
+        let bytes = fs::read(&rom).unwrap();
+        let identity = hash(&rom);
+        assert_eq!(source, raw);
+        assert_eq!(identity, packed);
+        assert!(report.contains(&format!("format={}", ext.to_ascii_uppercase())));
+        println!("{ext} {source} {identity} {report}");
+        assert_eq!(export(&dir, true), report);
+        assert_eq!(fs::read(&rom).unwrap(), bytes);
+        fs::write(dir.join(&name), &data[..data.len() - 1]).unwrap();
+        assert!(export(&dir, false).contains(&name));
+        assert_eq!(fs::read(&rom).unwrap(), bytes);
+        fs::rename(&rom, case.cwd.join("game.axrom")).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        let installed = fs::read(case.cwd.join("game.axrom")).unwrap();
+        let b = Budgets::new(32 << 20);
+        let mut slot = CartridgeSlot::new(&b);
+        let start = Instant::now();
+        for _ in 0..32 {
+            slot.read_rom(installed.as_slice(), None).unwrap();
+            assert_eq!(
+                slot.installed().unwrap().tracker("theme"),
+                Some(data.as_slice())
+            );
+            slot.unload();
+        }
+        println!(
+            "{ext} admission {:?} resident={} scratch={}",
+            start.elapsed() / 32,
+            b.usage(Pool::Resident).peak,
+            b.usage(Pool::Temporary).peak
+        );
+        assert_eq!(b.usage(Pool::Resident).live, 0);
+        assert_eq!(
+            b.usage(Pool::Resident).peak,
+            ENTRY.len() + 33 + 12 + data.len()
+        );
+        assert_eq!(b.usage(Pool::Temporary).live, 0);
+        assert_eq!(b.usage(Pool::PlannedGraphics).peak, 0);
+        let r = case.run("native", "4", BOTH, 0);
+        assert_eq!(r["identity"]["format"]["envelope"], 5);
+        assert_eq!(r["result"], score(1, 0));
+    }
+}
+
+// Reframe a single module independently, so a valid digest and a valid zlib
+// stream cannot mask a missing reader-side structural check.
+fn replace_block(rom: &[u8], data: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let word = |at| u32::from_le_bytes(rom[at..at + 4].try_into().unwrap()) as usize;
+    let mut result = rom[..20 + word(8) + word(12)].to_vec();
+    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(data, 1);
+    let mut block = b"\x01\x05theme\x00".to_vec();
+    block.extend((data.len() as u32).to_le_bytes());
+    block.extend((compressed.len() as u32).to_le_bytes());
+    block.extend(compressed);
+    edit(&mut block);
+    result.extend(((block.len() + 32) as u32).to_le_bytes());
+    result.extend(&block);
+    result.extend(Sha256::digest(&block));
+    result.extend([0; 4]);
+    result
+}
+
+#[test]
+fn malformed_and_retry() {
+    let c = Case::empty("bad-tracker");
+    let dir = &c.root;
+    fs::write(dir.join("main.luau"), ENTRY).unwrap();
+    let manifest = |name: &str| {
+        fs::write(
+            dir.join("ax.toml"),
+            format!("{CONFIG}[trackers]\ntheme='{name}'\n"),
+        )
+        .unwrap()
+    };
+    for name in [
+        "../song.it",
+        "dir\\song.it",
+        "c:foo.it",
+        "aux.it",
+        "com1.it",
+        "a.it:stream",
+        "/song.it",
+        "missing.it",
+    ] {
+        manifest(name);
+        assert!(build(dir).err().unwrap().contains("theme"));
+    }
+    manifest("song.it");
+    let path = dir.join("song.it");
+    let original = fixtures()[3].1.clone();
+    fs::write(&path, &original).unwrap();
+    let good = build(dir).unwrap();
+    let bytes = good.bytes();
+    assert_eq!(replace_block(bytes, &original, |_| {}), bytes);
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(bytes, None).unwrap();
+    let resident = good.report().resident_bytes();
+    let peak = b.usage(Pool::Temporary).peak;
+    let mut refuse = |bad: &[u8]| {
+        assert!(slot.read_rom(bad, None).is_err());
+        assert_eq!(
+            slot.installed().unwrap().tracker("theme"),
+            Some(original.as_slice())
+        );
+        assert_eq!(b.usage(Pool::Resident).live, resident);
+        assert_eq!(b.usage(Pool::Temporary).live, 0);
+    };
+    for ((_, data), changes) in fixtures().into_iter().zip([
+        [(950, 0), (43, 255), (49, 17), (1084, 32)],
+        [(96, 2), (126, 0), (136, 33), (196, 2)],
+        [(80, 1), (740, 255), (748, 33), (346, 2)],
+        [(192, 1), (274, 0), (258, 33), (293, 2)],
+    ]) {
+        fs::write(&path, &data).unwrap();
+        assert_eq!(
+            build(dir).unwrap().bytes(),
+            replace_block(bytes, &data, |_| {})
+        );
+        for (at, value) in changes {
+            let mut bad = data.clone();
+            bad[at] = value;
+            fs::write(&path, &bad).unwrap();
+            assert!(build(dir).err().unwrap().contains("song.it"));
+            refuse(&replace_block(bytes, &bad, |_| {}));
+        }
+        refuse(&replace_block(bytes, &data[..data.len() - 1], |_| {}));
+    }
+    let mut external = original.clone();
+    external[248] = 0x80;
+    fs::write(&path, &external).unwrap();
+    assert!(build(dir).err().unwrap().contains("embedded"));
+    refuse(&replace_block(bytes, &external, |_| {}));
+    refuse(&replace_block(bytes, &original, |v| v[7] = 1));
+    refuse(&replace_block(bytes, &original, |v| v[8..12].fill(255)));
+    refuse(&replace_block(bytes, &original, |v| v[8] -= 1));
+    refuse(&replace_block(bytes, &original, |v| v[16] ^= 1));
+    refuse(&replace_block(bytes, &original, |v| v.push(0)));
+    refuse(&bytes[..bytes.len() - 1]);
+    let mut corrupt = bytes.to_vec();
+    corrupt[bytes.len() - 5] ^= 1;
+    refuse(&corrupt);
+    let scratch = b.reserve(Pool::Temporary, (32 << 20) - peak + 1).unwrap();
+    assert!(slot.read_rom(bytes, None).unwrap_err().is_host_error());
+    assert_eq!(b.usage(Pool::Temporary).live, (32 << 20) - peak + 1);
+    drop(scratch);
+    let exact = b.reserve(Pool::Temporary, (32 << 20) - peak).unwrap();
+    let pressure = b
+        .reserve(Pool::Resident, (128 << 20) - 2 * resident)
+        .unwrap();
+    let one = b.reserve(Pool::Resident, 1).unwrap();
+    assert!(
+        slot.read_rom(bytes, None)
+            .unwrap_err()
+            .to_string()
+            .contains("resident")
+    );
+    drop(one);
+    fs::write(&path, original).unwrap();
+    assert_eq!(build(dir).unwrap().bytes(), bytes);
+    slot.read_rom(bytes, None).unwrap();
+    drop((exact, pressure));
+    slot.unload();
+    for pool in [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics] {
+        assert_eq!(b.usage(pool).live, 0);
+    }
+}
+
+#[test]
+fn aliases_and_catalog() {
+    let c = Case::empty("tracker-alias");
+    let dir = &c.root;
+    let records = include_str!("../../examples/pickup/records.toml");
+    let config = |rows: &str| {
+        fs::write(
+            dir.join("ax.toml"),
+            format!("{records}\n[trackers]\n{rows}"),
+        )
+        .unwrap()
+    };
+    fs::write(dir.join("main.luau"), ENTRY).unwrap();
+    fs::write(dir.join("mesh.json"), MESH).unwrap();
+    let mut song = fixtures()[0].1.clone();
+    fs::write(dir.join("a.mod"), &song).unwrap();
+    fs::write(dir.join("b.mod"), &song).unwrap();
+    config("a='a.mod'\nb='b.mod'\nc='a.mod'");
+    let first = build(dir).unwrap();
+    let report = first.report();
+    assert_eq!(report.trackers.resident, 10 + 4 + song.len());
+    assert_eq!(report.trackers.stored, 10 + 8 + 67 + 32);
+    assert!(
+        report
+            .to_string()
+            .contains("trackers original=4280 compiled=2140 stored=117 metadata=50 resident=2154")
+    );
+    assert_eq!(report.to_string().matches("alias=a").count(), 2);
+    config("c='a.mod'\nb='b.mod'\na='a.mod'");
+    assert_eq!(build(dir).unwrap().bytes(), first.bytes());
+    let limits = Limits {
+        input_bytes: 8192,
+        history_bytes: 8192,
+    };
+    let project = Project::open(dir, limits).unwrap();
+    let (vm, _lease) = project.grant(Access::Edit).unwrap();
+    vm.run(|lua| lua.load(r#"
+        local assets = project.list().assets
+        assert(assets.a == 'a.mod' and assets.b == 'b.mod' and assets.pickup == 'mesh.json')
+        local d = project.read('ax.toml')
+        local ok, err = project.edit('ax.toml', d.revision, (string.gsub(d.source, 'b.mod', 'a.mod')))
+        assert(not ok and err.code == 'scope')
+    "#).exec()).unwrap();
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(first.bytes(), None).unwrap();
+    assert_eq!(b.usage(Pool::Resident).live, report.resident_bytes());
+    let rom = slot.installed().unwrap();
+    assert!(std::ptr::eq(
+        rom.tracker("a").unwrap(),
+        rom.tracker("b").unwrap()
+    ));
+    assert_eq!(rom.mesh().unwrap().id, "pickup");
+    let changed = dir.join("b.mod");
+    fs::write(&changed, vec![0; 8193]).unwrap();
+    assert_eq!(project.reload().unwrap_err().code, "limit");
+    *song.last_mut().unwrap() ^= 1;
+    fs::write(&changed, &song).unwrap();
+    let edited_hash = hash(&changed);
+    let control_hash = hash(dir.join("a.mod"));
+    println!("changed sample {edited_hash}, control {control_hash}");
+    assert_ne!(edited_hash, control_hash);
+    project.reload().unwrap();
+    let second = build(dir).unwrap();
+    assert_ne!(first.bytes(), second.bytes());
+    slot.read_rom(second.bytes(), None).unwrap();
+    let rom = slot.installed().unwrap();
+    assert_eq!(rom.tracker("b").unwrap(), song);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(rom.tracker("b").unwrap())),
+        edited_hash
+    );
+    assert_eq!(
+        format!("{:x}", Sha256::digest(rom.tracker("a").unwrap())),
+        control_hash
+    );
+    assert_eq!(rom.tracker("a").unwrap(), fixtures()[0].1);
+    assert_eq!(rom.tracker("c"), rom.tracker("a"));
+    assert_eq!(rom.tracker("absent"), None);
+    assert_eq!(
+        b.usage(Pool::Resident).live,
+        report.resident_bytes() + 4 + song.len()
+    );
+    config("pickup='a.mod'");
+    assert!(build(dir).is_err());
+}
+
+#[test]
+fn tracker_ceiling() {
+    let c = Case::empty("tracker-limit");
+    let dir = &c.root;
+    fs::write(dir.join("main.luau"), ENTRY).unwrap();
+    let mut song = fixtures()[3].1.clone();
+    song.truncate(358);
+    let mut seed = 12345u32;
+    let n = MAX_PACKAGED_BYTES - 16556;
+    song[250..254].copy_from_slice(&(n as u32).to_le_bytes());
+    for _ in 0..n {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        song.push(seed as u8);
+    }
+    fs::write(dir.join("song.it"), &song).unwrap();
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    let output = dir.join("game.axrom");
+    let mut last = String::new();
+    // Vary only ID metadata around the complete compressed file ceiling.
+    for (extra, size) in [(12, 16_777_215), (13, MAX_PACKAGED_BYTES), (14, 16_777_217)] {
+        let id = format!("theme{}", "x".repeat(extra));
+        fs::write(
+            dir.join("ax.toml"),
+            format!("{CONFIG}[trackers]\n{id}='song.it'"),
+        )
+        .unwrap();
+        let candidate = build(dir).unwrap();
+        let report = candidate.report();
+        println!("{report}");
+        assert_eq!(candidate.bytes().len(), size);
+        assert_eq!(report.final_bytes, size);
+        if size <= MAX_PACKAGED_BYTES {
+            candidate.publish(&output).unwrap();
+            assert_eq!(output.metadata().unwrap().len(), size as u64);
+            slot.read_rom(fs::File::open(&output).unwrap(), None)
+                .unwrap();
+            assert_eq!(slot.installed().unwrap().tracker(&id).unwrap(), song);
+            last = hash(&output);
+        } else {
+            assert!(
+                report
+                    .to_string()
+                    .contains("over=1\nsong.it: trim unused module samples")
+            );
+            assert!(candidate.publish(&output).is_err());
+            assert_eq!(hash(&output), last);
+            assert!(slot.read_rom(candidate.bytes(), None).is_err());
+            slot.read_rom(fs::File::open(&output).unwrap(), None)
+                .unwrap();
+        }
+    }
+}

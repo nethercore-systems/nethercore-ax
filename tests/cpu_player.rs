@@ -11,6 +11,8 @@ mod link;
 mod queries;
 #[path = "support/skinned.rs"]
 mod skinned;
+#[path = "support/trackers.rs"]
+mod trackers;
 
 #[test]
 fn ax_compile_worker() {
