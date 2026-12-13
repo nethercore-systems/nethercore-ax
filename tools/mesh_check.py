@@ -151,7 +151,7 @@ def verify(play, variant, binary, modes):
     return cpu['identity']
 
 
-def pack_pickup(source):
+def pack_pickup(source, expected_size=84):
     path = source / 'mesh.gltf'
     doc = json.loads(path.read_bytes())
     uri = doc['buffers'][0].pop('uri')
@@ -159,7 +159,8 @@ def pack_pickup(source):
     text = json.dumps(doc, separators=(',', ':')).encode()
     text += b' ' * (-len(text) % 4)
     data = (source / 'mesh.bin').read_bytes()
-    assert len(data) == doc['buffers'][0]['byteLength'] == 84
+    assert len(data) == doc['buffers'][0]['byteLength'] == expected_size
+    data += b'\0' * (-len(data) % 4)
     header = struct.pack('<4s3I4s', b'glTF', 2, 28 + len(text) + len(data), len(text), b'JSON')
     (source / 'mesh.glb').write_bytes(header + text + struct.pack('<I4s', len(data), b'BIN\0') + data)
     path.unlink()
