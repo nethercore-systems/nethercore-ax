@@ -12,6 +12,7 @@ use std::{cell::RefCell, path::Path, rc::Rc};
 use wire::{Phase, Wire};
 
 const PREFIX: usize = 8;
+const SYNC_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -148,6 +149,9 @@ pub(super) fn execute<'a>(
     dir: &Path,
     budgets: &'a Budgets,
 ) -> Result<()> {
+    run.limits["wait_timeout_seconds"] = json!(wire::WAIT.as_secs());
+    run.limits["sync_timeout_seconds"] = json!(SYNC_TIMEOUT.as_secs());
+    run.limits["stall_retries"] = json!(0);
     let usage = || Failure::input("usage", "arguments");
     let [
         "peer",
@@ -167,11 +171,6 @@ pub(super) fn execute<'a>(
     else {
         return Err(usage());
     };
-    let ticks = count
-        .parse::<u16>()
-        .ok()
-        .filter(|n| (1..=MAX_TICKS).contains(n))
-        .ok_or_else(usage)?;
     // Local sink only: not part of the session or wire agreement. Bound raw
     // readbacks and their receipt entries independently of the CPU tick limit.
     let (rest, sink) = match rest {
@@ -181,6 +180,15 @@ pub(super) fn execute<'a>(
         _ => (rest, Sink::Rects),
     };
     let graphics = matches!(sink, Sink::Slow | Sink::Texture);
+    run.identity["presentation"] = json!(sink);
+    if graphics {
+        run.limits["ticks"] = json!(PREFIX);
+    }
+    let ticks = count
+        .parse::<u16>()
+        .ok()
+        .filter(|n| (1..=MAX_TICKS).contains(n))
+        .ok_or_else(usage)?;
     if graphics && usize::from(ticks) > PREFIX {
         return Err(Failure::input("texture_tick_range", "ticks"));
     }
@@ -215,11 +223,20 @@ pub(super) fn execute<'a>(
     .map_err(|e| Failure::input("peer_admission", "session").detail(e))?;
     let source = input::script_schema(schema, setup.schema())?;
     let (samples, inputs) = input::samples(Some(input), setup.schema(), &source, 1, ticks)?;
-    run.identity = json!({
-        "player_sha256": format!("{build:x}"), "context_sha256": hash,
-        "rom_sha256": setup.offer()[43..75].iter().map(|b| format!("{b:02x}")).collect::<String>(),
-        "inputs_sha256": inputs, "hz":120, "owners": seats, "local_peer": wire.local.peer, "late":late, "presentation":sink
-    });
+    run.identity["player_sha256"] = json!(format!("{build:x}"));
+    run.identity["context_sha256"] = json!(hash);
+    run.identity["rom_sha256"] = json!(
+        setup
+            .rom_sha256()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    run.identity["inputs_sha256"] = json!(inputs);
+    run.identity["hz"] = json!(120);
+    run.identity["owners"] = json!(seats);
+    run.identity["local_peer"] = json!(wire.local.peer);
+    run.identity["late"] = json!(late);
     // Hold the receipt's prefix, initial/predicted views and one scratch view.
     let charge = (sink != Sink::Disabled)
         .then(|| reserve_views(budgets, PREFIX + 3))
@@ -269,7 +286,7 @@ pub(super) fn execute<'a>(
             Port(wire.remote.peer, link.clone()),
         )
         .map_err(history_error)?;
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + SYNC_TIMEOUT;
         while (
             history.poll().map_err(history_error)?,
             producer.poll().map_err(history_error)?,

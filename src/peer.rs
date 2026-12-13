@@ -24,6 +24,7 @@ impl<R: Read> Read for Hashed<R> {
 }
 
 const VERSION: u8 = 1;
+const ROM_SHA256: std::ops::Range<usize> = 43..75;
 const HEADER: usize = 19;
 const WINDOW: Frame = MAX_PREDICTION as Frame;
 pub const MAX_PACKET: usize = HEADER + MAX_PREDICTION * ActionSample::BYTE_LEN;
@@ -98,7 +99,7 @@ impl<'a> Setup<'a> {
         offer[1..3].copy_from_slice(&rom.contract_version().to_le_bytes());
         offer[3..11].copy_from_slice(&local.session.to_le_bytes());
         offer[11..43].copy_from_slice(&build);
-        offer[43..75].copy_from_slice(&reader.1.finalize());
+        offer[ROM_SHA256].copy_from_slice(&reader.1.finalize());
         offer[75..107].copy_from_slice(&Sha256::digest(rom.source()));
         offer[107..139].copy_from_slice(&identity(&schema.declarations()));
         offer[139..].copy_from_slice(&identity(&(
@@ -122,6 +123,11 @@ impl<'a> Setup<'a> {
 
     pub fn offer(&self) -> &[u8] {
         &self.offer
+    }
+
+    /// Complete packaged ROM digest in the local offer, before peer agreement.
+    pub fn rom_sha256(&self) -> &[u8] {
+        &self.offer[ROM_SHA256]
     }
 
     pub fn schema(&self) -> &ActionSchema {
