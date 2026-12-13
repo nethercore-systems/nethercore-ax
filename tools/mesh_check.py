@@ -42,6 +42,10 @@ def pickup_trace(report, binary, rom, *, mode):
         if mode == 'draw':
             views = report.get('views')
             assert isinstance(views, list) and len(views) == SESSION['player_count'], (mode, 'views')
+            for view in views:
+                assert isinstance(view, dict) and type(view.get('slot')) is int, (mode, 'slot')
+                assert isinstance(view.get('rects'), list), (mode, 'rects')
+            assert [view['slot'] for view in views] == SESSION['slots'], (mode, 'slots')
         else:
             assert 'views' not in report, (mode, 'views')
     assert identity['player_sha256'] == binary, 'player_sha256'
