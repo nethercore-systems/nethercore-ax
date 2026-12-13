@@ -255,6 +255,17 @@ impl Document {
                 return Err("expected a nonempty view of buffer 0");
             }
         }
+        // A combined mesh has a variable accessor set. Check even unconsumed
+        // declarations without counting references (tracks can share times).
+        if textured && skinned {
+            for accessor in &self.accessors {
+                let view = self
+                    .buffer_views
+                    .get(accessor.buffer_view)
+                    .ok_or("invalid bufferView index")?;
+                accessor.check_extent(view)?;
+            }
+        }
         // Both accessors fit actual bytes before either count drives allocation.
         let mut positions: Vec<_> = xyz.map(mesh::point).collect();
         for (declared, actual) in [pos.min.as_deref(), pos.max.as_deref()]
@@ -307,6 +318,52 @@ impl Document {
 }
 
 impl Accessor {
+    fn check_extent(&self, view: &View) -> Result<(), &'static str> {
+        let component: usize = match self.component_type {
+            5120 | 5121 => 1,
+            5122 | 5123 => 2,
+            5125 | 5126 => 4,
+            _ => return Err("invalid accessor component type"),
+        };
+        let (rows, columns) = match self.kind.as_str() {
+            "SCALAR" => (1, 1),
+            "VEC2" => (2, 1),
+            "VEC3" => (3, 1),
+            "VEC4" => (4, 1),
+            "MAT2" => (2, 2),
+            "MAT3" => (3, 3),
+            "MAT4" => (4, 4),
+            _ => return Err("invalid accessor type"),
+        };
+        // Matrix columns start on four-byte boundaries; the last may omit padding.
+        let column = rows * component;
+        let pitch = if columns == 1 {
+            column
+        } else {
+            column.next_multiple_of(4)
+        };
+        let size = (columns - 1) * pitch + column;
+        self.check_count(
+            view.byte_length,
+            size,
+            view.byte_stride.unwrap_or(columns * pitch),
+        )
+    }
+
+    fn check_count(&self, length: usize, size: usize, stride: usize) -> Result<(), &'static str> {
+        let available = length
+            .checked_sub(self.byte_offset)
+            .ok_or("invalid accessor offset")?;
+        if stride < size
+            || self.count == 0
+            || available < size
+            || self.count - 1 > (available - size) / stride
+        {
+            return Err("accessor count exceeds bufferView or is zero");
+        }
+        Ok(())
+    }
+
     fn elements<'a>(
         &self,
         doc: &Document,
@@ -337,16 +394,10 @@ impl Accessor {
         {
             return Err("invalid buffer, target, normalization, alignment or stride");
         }
-        let bytes = view
-            .get(self.byte_offset..)
-            .ok_or("invalid accessor offset")?;
-        let count = self.count;
-        if count == 0 || bytes.len() < size || count - 1 > (bytes.len() - size) / stride {
-            return Err("accessor count exceeds bufferView or is zero");
-        }
-        Ok(bytes
+        self.check_count(view.len(), size, stride)?;
+        Ok(view[self.byte_offset..]
             .chunks(stride)
-            .take(count)
+            .take(self.count)
             .map(move |chunk| &chunk[..size]))
     }
 }

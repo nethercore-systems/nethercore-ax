@@ -72,7 +72,7 @@ def rig(doc, view):
         doc['animations'].append(dict(name=name,channels=channels,samplers=samplers))
 
 
-def project(source, packed, edited=False, *, green=None, animated=False):
+def project(source, packed, edited=False, *, green=None, animated=False, extra_count=None):
     source.mkdir()
     name = 'mesh.glb' if packed else 'mesh.gltf'
     (source/'ax.toml').write_text(f'mesh_source="{name}"\n'+(PICKUP/'ax.toml').read_text(), newline='\n')
@@ -123,6 +123,8 @@ def project(source, packed, edited=False, *, green=None, animated=False):
     if animated:
         accessors[0].update(min=[-.125,-.125,0], max=[.125,.125,0])
         rig(doc, view)
+        if extra_count is not None:
+            accessors.append(dict(bufferView=view(bytes(4)), componentType=5126, count=extra_count, type='SCALAR'))
         doc['buffers'][0]['byteLength'] = len(data)
     (source/'mesh.bin').write_bytes(data)
     (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
@@ -207,6 +209,23 @@ def decoded_static(record):
 
 
 class MaterialImport(unittest.TestCase):
+    def test_unused_accessor_extent(self):
+        exe = Path('target/debug/ax-export'+SUFFIX).resolve()
+        for name in ('mesh.gltf', 'mesh.glb'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                out = root/'game.axrom'
+                packed = name == 'mesh.glb'
+                project(root/'good', packed, animated=True)
+                good = export(exe, root/'good', out, animated=True)
+                self.assertEqual(digest(good), SKIN_ROM)
+                for count in (4294967295, 2, 0):
+                    source = root/str(count)
+                    project(source, packed, edited=True, animated=True, extra_count=count)
+                    self.assertEqual(export(exe, source, out, f'{name}: accessor count exceeds bufferView or is zero'), good)
+                project(root/'retry', packed, edited=True, animated=True, extra_count=1)
+                self.assertEqual(digest(export(exe, root/'retry', out, animated=True)), SKIN_EDIT)
+
     def reject_bad_png(self, exe, source, out, rom):
         asset = source/'mesh.glb'
         blob = asset.read_bytes()
