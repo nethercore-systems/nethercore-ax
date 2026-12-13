@@ -1,7 +1,6 @@
 """pickup-material-v1. Freeze binary64 predictions and fault witnesses before opening a device."""
 import json
 import math
-import os
 from pathlib import Path
 import shutil
 import struct
@@ -9,7 +8,7 @@ import subprocess
 import sys
 
 from direct_check import brdf, close
-from mesh_check import SESSION, SIZES, compare, digest, display
+from mesh_check import SIZES, compare, digest, display, pickup_trace, run_pickup, write_pickup_inputs
 
 CLEAR = (.024, .031, .044, 1)
 TINT = (.8, .5, .25, .625)
@@ -238,32 +237,19 @@ return cart
         shutil.rmtree(source)
         rom = digest((play/'game.axrom').read_bytes())
         print(name,rom,flush=True)
-        (play/'session.json').write_text(json.dumps(SESSION))
-        (play/'move.json').write_text('{"version":1,"actions":[{"name":"move","kind":"button"}]}')
-        (play/'both.bin').write_bytes(b''.join(struct.pack('<QQQ20x',1,p=='P',0) for p in 'PPHH'))
-        def run(mode, out, backend='', cart='game', code=0):
-            result = subprocess.run([player,mode,cart+'.axrom','--session','session.json','--ticks','2',
-                                     '--input-schema','move.json','--inputs','both.bin','--out',out],cwd=play,
-                                    timeout=45,env=dict(os.environ,WGPU_BACKEND=backend.lower()) if backend else None)
-            r = json.loads((play/out/'report.json').read_bytes())
-            assert r['exit'] == result.returncode == code, (out,r.get('reason'))
-            return r
+        write_pickup_inputs(play)
         if mapped:
             for cart,code,phase in [('invalid',4,'draw'),('pressure',6,'presentation')]:
-                r = run('check-texture',cart,'Vulkan',cart,code)
+                r = run_pickup(player, play, mode='check-texture', out=cart, backend='Vulkan', cart=cart, code=code)
                 assert r['phase'] == phase and r['artifacts'] == [] and 'graphics' not in r
                 assert cart != 'pressure' or r['reason'] == 'mesh_staging'
         for mode,backend in [('run',''),('draw','')] + [(m,b) for b in ('Vulkan','Dx12') for m in ('check-texture','check-window')]:
             out = backend+mode
-            r = run(mode,out,backend)
-            assert not r['partial'] and r['last_confirmed'] == 1 and r['forward'] == 2
-            identity = r['identity']
-            assert identity['rom_sha256'] == rom and identity['player_sha256'] == binary
-            assert r['result']['tick'] == 1 and r['result']['outcome']['values'] == {'1':1,'2':0}
-            trace = (r['result'], *(identity[k] for k in ('inputs_sha256','context_sha256','rules_sha256','mesh')))
+            r = run_pickup(player, play, mode=mode, out=out, backend=backend)
+            trace = pickup_trace(r, binary, rom)
             if mode == 'run':
                 baseline = trace
-            assert trace == baseline
+            assert trace == baseline, out
             if backend:
                 verify(play/out,r,cases[name],backend,mode=='check-window',mapped)
     print('pickup-material-v1 PASS')

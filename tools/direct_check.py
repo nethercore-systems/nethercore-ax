@@ -1,14 +1,13 @@
 """pickup-direct-v1: freeze all CPU images and mutation checks before opening a device."""
 import json
 import math
-import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 import sys
 
-from mesh_check import SESSION, SIZES, compare, digest, display
+from mesh_check import SIZES, compare, digest, display, pickup_trace, run_pickup, write_pickup_inputs
 
 
 # Only the camera-facing hemisphere is visible. Snap source XY so every projected
@@ -227,37 +226,24 @@ return cart
         subprocess.run([exporter,'source','build.axrom'],cwd=root,timeout=30,check=True)
         (root/'build.axrom').rename(play/f'{name}.axrom')
     shutil.rmtree(source)
-    (play/'session.json').write_text(json.dumps(SESSION))
-    (play/'move.json').write_text('{"version":1,"actions":[{"name":"move","kind":"button"}]}')
-    (play/'both.bin').write_bytes(b''.join(struct.pack('<QQQ20x',1,p=='P',0) for p in 'PPHH'))
-    def run(out, mode, backend='', rom='game', code=0):
-        result = subprocess.run([player,mode,rom+'.axrom','--session','session.json','--ticks','2',
-                                 '--input-schema','move.json','--inputs','both.bin','--out',out],cwd=play,
-                                timeout=45,env=dict(os.environ,WGPU_BACKEND=backend.lower()) if backend else None)
-        report = json.loads((play/out/'report.json').read_bytes())
-        assert report['exit'] == result.returncode == code, (out,report.get('reason'))
-        return report
-    invalid = run('invalid','check-texture',rom='invalid',code=4)
+    write_pickup_inputs(play)
+    invalid = run_pickup(player, play, mode='check-texture', out='invalid', cart='invalid', code=4)
     assert invalid['phase'] == 'draw' and invalid['artifacts'] == [] and 'graphics' not in invalid
     # GL is not compiled into the Vulkan/DX12 Player. Never fall back silently.
-    missing = run('unavailable','check-texture','gl',code=6)
+    missing = run_pickup(player, play, mode='check-texture', out='unavailable', backend='gl', code=6)
     assert missing['reason'] == 'adapter' and missing['artifacts'] == []
     binary, rom = digest(player.read_bytes()), digest((play/'game.axrom').read_bytes())
     print('Player',binary,'ROM',rom)
     pixels = frames = 0
     for name, mode, backend in [('run','run',''),('draw','draw','')] + [
             (b+'-'+m,m,b) for b in ('Vulkan','Dx12') for m in ('check-texture','check-window')]:
-        report = run(name,mode,backend)
-        assert not report['partial'] and report['last_confirmed'] == 1 and report['forward'] == 2
-        identity = report['identity']
-        assert identity['rom_sha256'] == rom and identity['player_sha256'] == binary
-        assert report['result']['tick'] == 1 and report['result']['outcome']['values'] == {'1':1,'2':0}
-        trace = (report['result'], *(identity[k] for k in ('inputs_sha256','context_sha256','rules_sha256','mesh')))
+        report = run_pickup(player, play, mode=mode, out=name, backend=backend)
+        trace = pickup_trace(report, binary, rom)
         if mode == 'run':
             baseline = trace
-        assert trace == baseline
+        assert trace == baseline, name
         if backend:
-            assert 'standard_mesh' in identity['effective']
+            assert 'standard_mesh' in report['identity']['effective']
             check(play/name, report, cases, backend, mode=='check-window', 24*len(mesh['positions'])+12*len(mesh['triangles']))
             frames += len(report['artifacts'])
             pixels += sum(math.prod(a['frame']['size']) for a in report['artifacts'])
