@@ -436,6 +436,59 @@ fn compiler_limits_are_separate_from_entry_size_and_gameplay() {
 }
 
 #[test]
+fn canonical_actions_and_compatibility_aliases_reach_the_player() {
+    let c = Case::new("canonical");
+    let mut actions: Vec<_> = (0..33).map(|i| (format!("b{i}"), "button")).collect();
+    actions.extend([("look".into(), "delta"), ("wheel".into(), "delta")]);
+    let project = PROJECT.replace(r#"[["move", "button"]]"#, &json!(actions).to_string());
+    let entry = r#"
+        local first = ax.random_u16()
+        local second
+        return {
+            init = function() second = random_u16() end,
+            update = function()
+                local s = ax.input(1)
+                assert(s.buttons.held[1] == 256 and s.buttons.held[2] == 1 and s.held == 0)
+                assert(s.buttons.pressed[1] == 256 and s.pressed == 0)
+                assert(s.deltas[1][1] == -18 and s.deltas[1][2] == 19)
+                assert(s.deltas[2][1] == 32767 and s.deltas[2][2] == -21)
+                assert(s.motion[1] == -18 and s.motion[2] == 19)
+                ax.finish_match({scores = {first, second}})
+            end,
+            draw = function() end,
+        }
+    "#;
+    c.export(&project, entry);
+    let schema: Vec<_> = actions
+        .iter()
+        .map(|(name, kind)| json!({"name":name,"kind":kind}))
+        .collect();
+    c.put(
+        "actions.json",
+        json!({"version":1,"actions":schema}).to_string(),
+    );
+    // Slot 1 holds bits 8 and 32, newly pressing bit 8. Slot 2 stays neutral.
+    let mut tick = [0; 88];
+    tick[1] = 1;
+    tick[4] = 1;
+    tick[9] = 1;
+    tick[36..44].copy_from_slice(&[0xee, 0xff, 19, 0, 0xff, 0x7f, 0xeb, 0xff]);
+    c.put("tick.bin", tick);
+    let r = c.run(
+        "mixed",
+        "1",
+        "--input-schema actions.json --inputs tick.bin",
+        0,
+    );
+    // First two pinned Luau draws for seed 2, not two separately seeded streams.
+    assert_eq!(r["result"]["tick"], 0);
+    assert_eq!(
+        r["result"]["outcome"]["values"],
+        json!({"1":16692,"2":18192})
+    );
+}
+
+#[test]
 fn declarations_are_independent_and_ordered() {
     let c = Case::new("actions");
     let declaration = r#"actions = [["move", "button"]]"#;
