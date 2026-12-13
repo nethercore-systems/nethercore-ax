@@ -233,10 +233,10 @@ pub(super) fn execute<'a>(
         let mut peers = agree(&mut wire, setup, &context, ticks, late)?;
         receipt.agreed = true;
         let cart = peers.cartridge();
+        let rom = cart.installed().unwrap();
+        check_compiler_input(rom.source())?;
         let mut scene = if graphics {
-            let mesh = cart
-                .installed()
-                .unwrap()
+            let mesh = rom
                 .mesh()
                 .ok_or_else(|| Failure::rom("missing_mesh", "mesh"))?;
             Some(presentation::Scene::offscreen(
@@ -247,9 +247,13 @@ pub(super) fn execute<'a>(
         } else {
             None
         };
-        let (mut game, mut history) = peers
-            .start(Port(wire.local.peer, link.clone()))
-            .map_err(|_| Failure::host("peer_start", "game"))?;
+        let (mut game, mut history) =
+            peers
+                .start(Port(wire.local.peer, link.clone()))
+                .map_err(|fault| match fault {
+                    Fault::Host(_) => Failure::host("peer_start", "game"),
+                    other => Failure::from(other),
+                })?;
         run.initialized = true;
         let roster = seats.map(|(_, id)| {
             if id == wire.remote.peer {
