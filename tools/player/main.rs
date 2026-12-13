@@ -4,6 +4,8 @@ mod compile_tests;
 mod direct;
 mod files;
 mod input;
+#[cfg(windows)]
+mod local;
 mod presentation;
 mod surface;
 
@@ -15,6 +17,7 @@ use ax_bench::{
     },
     game::{Checkpoint, Delivery, Fault, Game, MatchResult, View, Work},
     host::Stop,
+    input::ActionSchema,
 };
 use ggrs::{Frame, GgrsError, GgrsRequest, Message, NonBlockingSocket, PlayerType};
 use serde::Serialize;
@@ -134,6 +137,16 @@ struct Run<'a> {
 
 // GGRS requires a transport even for an entirely local roster.
 struct LocalOnly;
+enum Feed<'a, 'b> {
+    Script {
+        samples: &'a [Sample],
+        source: &'b ActionSchema,
+        slots: usize,
+        paced: bool,
+    },
+    #[cfg(windows)]
+    Desktop(&'a mut presentation::Desktop<'b>, &'a ActionSchema),
+}
 impl NonBlockingSocket<u8> for LocalOnly {
     fn send_to(&mut self, _: &Message, _: &u8) {}
     fn receive_all_messages(&mut self) -> Vec<(u8, Message)> {
@@ -191,8 +204,15 @@ impl<'a> Run<'a> {
             .filter(|n| (1..=MAX_TICKS).contains(n))
             .ok_or_else(|| Failure::input("tick_range", "ticks"))?;
         self.requested = Some(ticks);
-        let paced = rest.ends_with(&["--paced"]);
-        let (schema_file, sample_file) = match &rest[..rest.len() - usize::from(paced)] {
+        let split = *mode == "window" && rest == ["--split-kbm"];
+        #[cfg(not(windows))]
+        if split {
+            return Err(Failure::new(6, "unsupported", "split_kbm", "inputs"));
+        }
+        let explicit_pacing = rest.ends_with(&["--paced"]);
+        let paced = split || explicit_pacing;
+        let (schema_file, sample_file) = match &rest[..rest.len() - usize::from(explicit_pacing)] {
+            ["--split-kbm"] if split => (None, None),
             ["--neutral"] => (None, None),
             ["--input-schema", schema, "--inputs", inputs] => (Some(*schema), Some(*inputs)),
             _ => return Err(usage()),
@@ -201,7 +221,7 @@ impl<'a> Run<'a> {
             "player_sha256": format!("{:x}", files::player_hash().map_err(|_| Failure::host("hash_failed", "player"))?),
             "runtime": "Luau 748 / O0 / debug 1", "hz": 120, "paced": paced,
             "prediction_window": WINDOW, "input_delay": 0, "roster": "local",
-            "required": ["cpu_game"], "effective": ["cpu_game"], "neutral": sample_file.is_none()
+            "required": ["cpu_game"], "effective": ["cpu_game"], "neutral": !split && sample_file.is_none()
         });
         let (context, session_hash) = input::session(session)?;
         if *mode == "draw" {
@@ -255,8 +275,20 @@ impl<'a> Run<'a> {
             .map(|file| input::script_schema(file, &cart))
             .transpose()?;
         let source = source.as_ref().unwrap_or(&cart);
-        let (samples, hash) = input::samples(sample_file, &cart, source, slots, ticks)?;
-        self.identity["inputs_sha256"] = json!(hash);
+        #[cfg(windows)]
+        let local = if split {
+            self.identity["required"] = json!(["cpu_game", "unlit_mesh", "window", "split_kbm"]);
+            Some(local::Seats::new(&cart, slots, ticks)?)
+        } else {
+            None
+        };
+        let samples = if split {
+            Vec::new()
+        } else {
+            let (samples, hash) = input::samples(sample_file, &cart, source, slots, ticks)?;
+            self.identity["inputs_sha256"] = json!(hash);
+            samples
+        };
         let mut history = InputSession::new(
             &vec![PlayerType::Local; slots],
             WINDOW,
@@ -264,7 +296,12 @@ impl<'a> Run<'a> {
             LocalOnly,
         )
         .map_err(|_| Failure::host("session_failed", "game"))?;
-        let mut game = Game::from_rom(rom, &context, Delivery::OfflineReplay)?;
+        let delivery = if split {
+            Delivery::Live
+        } else {
+            Delivery::OfflineReplay
+        };
+        let mut game = Game::from_rom(rom, &context, delivery)?;
         self.initialized = true;
         let seats = (1..=slots as u8).map(Some).collect::<Vec<_>>();
         let check = matches!(*mode, "check-window" | "check-texture");
@@ -274,43 +311,84 @@ impl<'a> Run<'a> {
             .transpose()?;
         let mut frames = Vec::with_capacity(capacity);
         let generation = graphics.then(presentation::Generation::default);
-        let mut step = |frame| {
-            let i = frame as usize * slots;
-            history.step(frame, source, &samples[i..i + slots])
-        };
-        self.drive(
-            &mut game,
-            ticks,
-            paced,
-            &mut step,
-            generation
-                .as_ref()
-                .filter(|_| check)
-                .map(|g| (seats.as_slice(), g, &mut frames)),
-        )?;
+        if !split {
+            self.drive(
+                &mut game,
+                ticks,
+                &mut history,
+                Feed::Script {
+                    samples: &samples,
+                    source,
+                    slots,
+                    paced,
+                },
+                generation
+                    .as_ref()
+                    .filter(|_| check)
+                    .map(|g| (seats.as_slice(), g, &mut frames)),
+            )?;
+        }
         if *mode == "draw" {
             self.draw_receipt(budgets, &mut game, &seats)?;
         } else if let Some(generation) = generation {
             frames.push(generation.record(self.forward - 1, game.draw(&seats)?));
             if frames.iter().any(|f| f.standard_draws() != 0) {
-                self.identity["required"] = json!(["cpu_game", "standard_mesh", mode]);
+                self.identity["required"][1] = json!("standard_mesh");
             }
             let mesh = rom.mesh().expect("checked before Game launch");
-            let mut graphics = presentation::show(
-                mode,
-                mesh,
-                budgets,
-                generation,
-                &frames,
-                dir,
-                &mut self.artifacts,
-            )?;
+            let mut graphics = if split {
+                #[cfg(not(windows))]
+                unreachable!("split input rejected at admission");
+                #[cfg(windows)]
+                {
+                    let mut artifacts = Vec::new();
+                    let mut desktop = presentation::Desktop::open(
+                        mesh,
+                        budgets,
+                        generation,
+                        &mut frames,
+                        dir,
+                        &mut artifacts,
+                        local.unwrap(),
+                    )?;
+                    let driven = self.drive(
+                        &mut game,
+                        ticks,
+                        &mut history,
+                        Feed::Desktop(&mut desktop, source),
+                        None,
+                    );
+                    // Keep observed capabilities even if a later update or draw failed.
+                    if desktop.used_standard {
+                        self.identity["required"][1] = json!("standard_mesh");
+                    }
+                    if desktop.is_active() {
+                        self.identity["effective"] = self.identity["required"].clone();
+                    }
+                    driven?;
+                    let (report, seats) = desktop.finish()?;
+                    seats.publish(dir, &mut artifacts, &mut self.identity)?;
+                    self.artifacts = artifacts;
+                    report
+                }
+            } else {
+                let report = presentation::show(
+                    mode,
+                    mesh,
+                    budgets,
+                    generation,
+                    &mut frames,
+                    dir,
+                    &mut self.artifacts,
+                )?;
+                self.identity["effective"] = self.identity["required"].clone();
+                report
+            };
             drop(frames);
             drop(recording);
             slot.unload();
             graphics["unloaded"] = presentation::usage(budgets);
             self.graphics = Some(graphics);
-            self.identity["effective"] = self.identity["required"].clone();
         }
         self.result = game.confirmed_result().cloned();
         Ok(())
@@ -332,15 +410,20 @@ impl<'a> Run<'a> {
         &mut self,
         game: &mut Game,
         ticks: u16,
-        paced: bool,
-        mut step: impl FnMut(Frame) -> std::result::Result<ax_bench::Step<Checkpoint>, GgrsError>,
+        history: &mut InputSession<Checkpoint>,
+        mut feed: Feed<'_, '_>,
         mut check: Option<Check<'_>>,
     ) -> Result<()> {
+        let paced = !matches!(feed, Feed::Script { paced: false, .. });
         let origin = Instant::now();
         let mut updates = 0;
         let mut stalled = 0;
         let fail = |reason, frame| Failure::host(reason, "game").phase("update").at(frame);
         while self.forward < i32::from(ticks) {
+            #[cfg(windows)]
+            if let Feed::Desktop(desktop, _) = &mut feed {
+                desktop.pump(game, origin)?;
+            }
             let elapsed = origin.elapsed();
             if elapsed >= TIMEOUT {
                 return Err(fail("watchdog", self.forward));
@@ -373,7 +456,20 @@ impl<'a> Run<'a> {
                         return abort("attempt_limit");
                     }
                     self.attempts += 1;
-                    let batch = step(frame)?;
+                    let (source, row) = match &mut feed {
+                        Feed::Script {
+                            samples,
+                            slots,
+                            source,
+                            ..
+                        } => {
+                            let i = frame as usize * *slots;
+                            (*source, &samples[i..i + *slots])
+                        }
+                        #[cfg(windows)]
+                        Feed::Desktop(desktop, source) => (*source, desktop.seats().row(frame)?),
+                    };
+                    let batch = history.step(frame, source, row)?;
                     updates += batch
                         .0
                         .iter()
@@ -604,8 +700,13 @@ fn unsynchronized_session_stops_without_advancing() {
         .drive(
             &mut game,
             1,
-            false,
-            |f| history.step(f, &schema, &[Sample::default()]),
+            &mut history,
+            Feed::Script {
+                samples: &[Sample::default()],
+                source: &schema,
+                slots: 1,
+                paced: false,
+            },
             None,
         )
         .unwrap_err();

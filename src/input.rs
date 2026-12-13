@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 /// Use one monotonic session origin. At an exact boundary, an event belongs
 /// to the new tick. Multiplication before division avoids a drifting period.
-fn tick_at(ns: u64, hz: u16) -> u64 {
+pub fn tick_at(ns: u64, hz: u16) -> u64 {
     (u128::from(ns) * u128::from(hz) / 1_000_000_000) as u64
 }
 
