@@ -150,7 +150,11 @@ fn compact_mesh_admission_cost() {
 }
 
 fn check_moved_mesh(measure: bool) {
-    let mut c = Case::new("compact");
+    let mut c = Case::new(if measure {
+        "compact-admission"
+    } else {
+        "compact"
+    });
     c.command = "draw";
     for (name, skin) in [("barrier", false), ("pennant", true)] {
         let (entry, mut mesh) = fixture(skin);
