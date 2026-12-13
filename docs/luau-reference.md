@@ -1,22 +1,39 @@
 # Luau author reference
 
-AX has three host-selected profiles. Start with the profile that runs your code. **Contract** below means accepted behavior; **fixture** means callable in the named example, not a public cartridge or extension API. Commands were checked against `c3fc64a` from the repository root.
+AX has three host-selected profiles. Start with the profile that runs your code. Run commands from the repository root.
 
 ## Game
 
-Return a table containing these three functions. The [headless runner](../tools/trusted_tick.rs) looks them all up before calling any; a missing or non-function entry is a load error naming the callback. None takes a frame delta or returns a score to the host.
+**[Run the pickup duel in the CPU Player](cpu-player.md#try-the-pickup-duel).** The [project](../examples/pickup/ax.toml) declares `actions = [["move", "button"]]` before `[modes]` (manifest schema 2). Its [Luau entry](../examples/pickup/main.luau) returns a table with three required functions. None takes a frame delta or returns a score to the host.
 
 | Contract | When it runs | What it does |
 | --- | --- | --- |
 | `init()` | Once for a fresh session, after context is available | Set up game-owned data. Restoring the initial checkpoint does not call it again. |
 | `update()` | Once per simulation tick, including ticks replayed after a correction | Read the tick’s ordered input and update game state. Do not read wall time or tell an external service about a predicted outcome. |
-| `draw()` | At presentation cadence; zero calls are valid | Present the current sample without changing authoritative state. The headless runner requires the function but never calls it; it does not demonstrate draw isolation. |
+| `draw()` | At presentation cadence; zero calls are valid | Present the read-only `ax.view().sample` without changing authoritative state. `ax-player run` skips drawing; [draw](cpu-player.md#check-the-final-draw-without-a-display) records the final views. |
 
-**Try it:** `cargo run --locked --quiet --bin trusted-tick` prints `7`: `init()` sets the score to the player count (2); `update()` adds the supplied input (5). See the [pickup duel](../fixtures/duel/duel.luau) for a two-slot game with ordinary Luau tables and closures, or follow the [pickup-duel walkthrough](first-duel.md) for an optional hands-on example.
+Read the agreed, immutable context with `ax.session()`. Game seeds one random stream from the session before loading the entry. `ax.random_u16()` returns an integer from 0 through 65535. Pickup calls it once in `init()` to choose the pickup position. Keep simulation calls in the same order to reproduce a run. Random calls during `draw()` do not advance the simulation stream.
 
-**Trusted Game fixture only:** `fixture_session` is read-only, including its nested `slots`, `teams` and `params` tables; it also exposes `player_count`, `mode` and `seed`. `fixture.input` is replaced before each update (a number in the one-tick example, two ordered moves in the duel). The game writes its observations to `fixture`; this is not an AX results API. `random_u16()` advances the seeded RNG and returns an integer from 0 through 65535. The other exposed global functions are `assert`, `error` and `select`; unrestricted `math`, a clock and module loading are not available. Guest errors propagate to the host. Work or heap exhaustion stops the fixture; the separate fatal host timeout is never a game result. See the [environment](../tools/duel_surface.rs) and [supported Luau subset](machine.md#deterministic-luau-trusted-pickup-duel-profile).
+### Read actions in `update()`
 
-[ADR 0006](adr/0006-gameplay-lifecycle-and-multiplayer.md) specifies read-only session data and an optional confirmation-gated outcome. Its sample accessor and result-call names are illustrative, not callable here. The [checkpoint example](../examples/rollback/main.rs) is a separate host test, not a guest save/load API.
+`local s = ax.input(slot)` gives the read-only [tick sample](adr/0002-player-input.md#development-sample-209) for one slot, numbered from 1. Declaration order **within each kind** assigns bits or array positions. Undeclared fields are zero. Pickup checks `s.buttons.held[1] == 1` because its only button is `move` (bit 0). With more buttons, other bits can be set at the same time.
+
+| Field | Value |
+| --- | --- |
+| `s.buttons.held`, `s.buttons.pressed`, `s.buttons.released` | Each mask is two unsigned 32-bit words: `[1]` for bits 0–31, `[2]` for bits 32–63. A tap can set both edges in one tick. |
+| `s.vectors[i]` | Signed X and Y at `[1]` and `[2]`, within radius 32767. |
+| `s.scalars[i]` | Unsigned travel, 0–65535. |
+| `s.deltas[i]` | Signed X and Y displacement at `[1]` and `[2]`, −32768–32767 per axis. Apply once per tick, not per redraw. |
+
+For vectors, scalars and deltas, `i` is 1 or 2. With look and wheel declared as deltas in that order, read `s.deltas[1]` for look and `s.deltas[2]` for wheel. To report a score, pickup calls `ax.finish_match({scores = score})` in `update()`. Only a [confirmed result](adr/0006-gameplay-lifecycle-and-multiplayer.md#when-an-outcome-may-leave-the-simulation) leaves Game.
+
+### Compatibility and fixtures
+
+Older Game entries can still read `s.held`, `s.pressed` and `s.released` (low eight bits only), `s.axis` (first vector X) and `s.motion` (first delta pair only). Holding just the ninth button gives `s.buttons.held[1] == 256` but `s.held == 0`. The global `random_u16()` is an alias, not a second stream. The [schema-1 duel](../examples/duel) uses `axis` and omits actions. It tests export; the Player rejects it with `missing_schema`.
+
+**Editor preview:** The [playtest design](adr/0013-playtest-isolation.md) calls for a separate ordinary Player. Editor events and tools are not Game inputs.
+
+**Trusted fixture only:** The [duel walkthrough](first-duel.md) runs bundled source in a [fixture environment](../tools/duel_surface.rs) without `ax`. It reads `fixture_session` and `fixture.input`, calls the global `random_u16()` and writes observations to `fixture`. These observations are not match results. For the one-tick fixture, `cargo run --locked --quiet --bin trusted-tick` prints `7` (two players plus input five). See the [trusted subset and limits](machine.md#deterministic-luau-trusted-pickup-duel-profile).
 
 ## Editor and authoring
 

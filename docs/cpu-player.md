@@ -4,6 +4,8 @@ The CPU-only `ax-player run` command runs an exported Game with local seats and 
 
 ## Try the pickup duel
 
+The [pickup game](../examples/pickup/main.luau) uses `ax.random_u16()` in `init()` and reads the [action sample](luau-reference.md#read-actions-in-update) in `update()`. Its [schema-2 manifest](../examples/pickup/ax.toml) declares one button, `move`.
+
 From the repository root in Bash (including Git Bash), use the [contributor toolchain](../CONTRIBUTING.md#fresh-checkout). Use a private, stable local directory on a filesystem supporting hard links. Start with a fresh directory each time.
 
 ```sh
