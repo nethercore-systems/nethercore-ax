@@ -46,29 +46,34 @@ impl Player {
         options: &[&str],
     ) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-player"));
-        cmd.current_dir(root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .args([
-                "peer",
-                "pickup.axrom",
-                "--session",
-                session,
-                "--ticks",
-                "4",
-                "--input-schema",
-                "actions.json",
-                "--inputs",
-                input,
-                "--bind",
-                &port.to_string(),
-            ]);
+        cmd.stdin(Stdio::piped()).args([
+            "peer",
+            "pickup.axrom",
+            "--session",
+            session,
+            "--ticks",
+            "4",
+            "--input-schema",
+            "actions.json",
+            "--inputs",
+            input,
+            "--bind",
+            &port.to_string(),
+        ]);
         if late {
             cmd.args(["--late", "1"]);
         }
+        Self::spawn(root, name, cmd.args(options))
+    }
+    fn spawn(root: &Path, name: &str, cmd: &mut Command) -> Self {
         let start = Instant::now();
-        let child = cmd.args(options).args(["--out", name]).spawn().unwrap();
+        let child = cmd
+            .current_dir(root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .args(["--out", name])
+            .spawn()
+            .unwrap();
         Self {
             child,
             dir: root.join(name),
@@ -116,6 +121,9 @@ impl Player {
         assert_eq!(diagnostic.is_empty(), exit == 0);
         let bytes = fs::read(self.dir.join("report.json")).unwrap();
         assert!(bytes.len() <= 65536 && !self.dir.join("bound").exists());
+        for output in [&diagnostic, &bytes] {
+            assert!(!String::from_utf8_lossy(output).contains("GuestMarker283"));
+        }
         let r: Value = serde_json::from_slice(&bytes).unwrap();
         println!(
             "{} pid={} {:?} reason={} forward={} confirmed={} restores={} depth={} repeated={} wire={} queue={} peak_step_us={}",
@@ -173,13 +181,18 @@ fn same_timestamp_preserves_receipts() {
 }
 
 fn prepare() -> PathBuf {
+    let root = prepare_inputs();
+    let cart = ax_bench::cartridge::export::build(Path::new("examples/pickup")).unwrap();
+    cart.publish(&root.join("pickup.axrom")).unwrap();
+    root
+}
+
+fn prepare_inputs() -> PathBuf {
     let root = receipt_root(SystemTime::now());
     println!(
         "receipts: target/{}",
         root.file_name().unwrap().to_string_lossy()
     );
-    let cart = ax_bench::cartridge::export::build(Path::new("examples/pickup")).unwrap();
-    cart.publish(&root.join("pickup.axrom")).unwrap();
     let session = json!({"version":1,"mode":"pickup-duel","player_count":2,"slots":[1,2],"teams":[1,2],"seed":2,"params":{"spawn_distance":2},"starting_saves":[null,null]});
     fs::write(root.join("duel.json"), session.to_string()).unwrap();
     fs::write(
@@ -213,7 +226,7 @@ fn pair(
     } else {
         [first, "move"]
     };
-    let mut a = Player::launch(
+    let a = Player::launch(
         root,
         &format!("{name}-a"),
         ports[0],
@@ -221,7 +234,7 @@ fn pair(
         inputs[0],
         late,
     );
-    let mut b = Player::launch(
+    let b = Player::launch(
         root,
         &format!("{name}-b"),
         ports[1],
@@ -229,6 +242,17 @@ fn pair(
         inputs[1],
         late,
     );
+    let exit = if session == "duel.json" { 0 } else { 2 };
+    finish_pair(a, b, ports, swap, exit)
+}
+
+fn finish_pair(
+    mut a: Player,
+    mut b: Player,
+    ports: &mut [u16; 2],
+    swap: bool,
+    exit: i32,
+) -> [Value; 2] {
     assert_ne!(a.child.id(), b.child.id());
     let bound = [a.port(), b.port()];
     if ports[0] != 0 {
@@ -239,12 +263,82 @@ fn pair(
     let slot = 1 + u8::from(swap);
     a.provision(0, slot, ports[1], &key);
     b.provision(1, 3 - slot, ports[0], &key);
-    let exit = if session == "duel.json" { 0 } else { 2 };
     let reports = [a.finish(exit), b.finish(exit)];
     for (report, seat) in reports.iter().zip([slot, 3 - slot]) {
         assert_eq!(report["peer"]["slot"], seat);
     }
     reports
+}
+
+#[test]
+fn agreed_start_matches_local_player() {
+    let root = prepare_inputs();
+    let project = root.join("source");
+    fs::create_dir(&project).unwrap();
+    for file in ["ax.toml", "mesh.json"] {
+        fs::copy(Path::new("examples/pickup").join(file), project.join(file)).unwrap();
+    }
+    fs::write(root.join("idle"), [0; 4 * 44]).unwrap();
+    let pickup = include_str!("../examples/pickup/main.luau");
+    let missing = pickup.replace("draw = function()", "not_draw = function()");
+    let fault = pickup.replace(
+        "init = function()",
+        "init = function() error('GuestMarker283')",
+    );
+    let mut limit = format!("{pickup}\n--");
+    limit.push_str(&"x".repeat(65_536 - limit.len()));
+    let mut ports = [0, 0];
+    for (name, entry, exit) in [
+        ("draw", missing, 3),
+        ("init", fault, 4),
+        ("over", format!("{limit}x"), 6),
+        ("limit", limit, 0),
+    ] {
+        fs::write(project.join("main.luau"), &entry).unwrap();
+        let cart = ax_bench::cartridge::export::build(&project).unwrap();
+        assert_eq!(cart.report().source_bytes, entry.len());
+        cart.publish(&root.join("pickup.axrom")).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-player"));
+        cmd.args([
+            "run",
+            "pickup.axrom",
+            "--session",
+            "duel.json",
+            "--ticks",
+            "4",
+            "--neutral",
+        ]);
+        let local = Player::spawn(&root, name, &mut cmd).finish(exit);
+        let launch = |id, port| {
+            let out = format!("{name}-{id}");
+            Player::launch(&root, &out, port, "duel.json", "idle", false)
+        };
+        let (a, b) = (launch('a', ports[0]), launch('b', ports[1]));
+        for r in finish_pair(a, b, &mut ports, false, exit) {
+            assert_eq!(r["peer"]["agreed"], true);
+            assert_eq!(r["identity"]["rom_sha256"], local["identity"]["rom_sha256"]);
+            for field in ["status", "reason", "field", "phase"] {
+                assert_eq!(r[field], local[field], "{name}: {field}");
+            }
+            assert_eq!(r["initialized"], exit == 0);
+            assert_eq!(r["forward"], if exit == 0 { 4 } else { 0 });
+            assert_eq!(r["attempts"], r["forward"]);
+            assert_eq!(r["peer"]["publications"], 0);
+            assert_eq!(r.get("result"), Some(&Value::Null));
+            if exit == 0 {
+                assert_eq!(r["last_confirmed"], 3);
+            } else {
+                for field in ["last_confirmed", "failed_tick", "detail"] {
+                    assert_eq!(r.get(field), Some(&Value::Null));
+                }
+                for field in ["restores", "max_depth", "resimulated", "stalls"] {
+                    assert_eq!(r[field], 0);
+                }
+                assert_eq!(r["peer"]["sent_bytes"], 367);
+                assert_eq!(r["peer"]["received_bytes"], 367);
+            }
+        }
+    }
 }
 
 fn state(rects: &Value) -> [i64; 5] {

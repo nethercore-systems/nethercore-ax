@@ -139,6 +139,18 @@ impl NonBlockingSocket<u8> for LocalOnly {
     }
 }
 
+fn check_compiler_input(source: &str) -> Result<()> {
+    if source.len() > Game::COMPILER_INPUT {
+        return Err(Failure::new(
+            6,
+            "unsupported",
+            "compiler_input_limit",
+            "entry",
+        ));
+    }
+    Ok(())
+}
+
 fn reserve_views(budgets: &Budgets, count: usize) -> Result<Reservation<'_>> {
     budgets
         .reserve(Pool::Temporary, count * View::RECORDING_BYTES)
@@ -214,14 +226,7 @@ impl<'a> Run<'a> {
             .actions()
             .map_err(|_| Failure::host("read_failed", "actions"))?
             .ok_or_else(|| Failure::rom("missing_schema", "actions"))?;
-        if rom.source().len() > Game::COMPILER_INPUT {
-            return Err(Failure::new(
-                6,
-                "unsupported",
-                "compiler_input_limit",
-                "entry",
-            ));
-        }
+        check_compiler_input(rom.source())?;
         self.identity["format"] = json!({"envelope": rom.envelope_version(), "manifest": 2, "contract": rom.contract_version(), "sample_bytes": Sample::BYTE_LEN});
         let graphics = !matches!(*mode, "run" | "draw");
         if graphics {

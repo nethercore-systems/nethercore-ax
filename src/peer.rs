@@ -5,7 +5,7 @@ use crate::{
         Rom,
         budget::{Budgets, CartridgeSlot},
     },
-    game::{Checkpoint, Context, Delivery, Game},
+    game::{Checkpoint, Context, Delivery, Fault, Game},
     input::{ActionSample, ActionSchema, MAX_SLOTS},
 };
 use ggrs::{Frame, NonBlockingSocket, PlayerType};
@@ -194,7 +194,7 @@ impl<'a> Peers<'a> {
     pub fn start(
         &self,
         socket: impl NonBlockingSocket<u8> + 'static,
-    ) -> Result<(Game, InputSession<Checkpoint>), String> {
+    ) -> Result<(Game, InputSession<Checkpoint>), Fault> {
         let s = &self.setup;
         let roster: Vec<_> = s
             .seats
@@ -208,7 +208,7 @@ impl<'a> Peers<'a> {
             })
             .collect();
         let history = InputSession::new(&roster, MAX_PREDICTION, s.schema.clone(), socket)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| Fault::Host(e.to_string()))?;
         let game = Game::from_rom(s.cart.installed().unwrap(), s.context, Delivery::Live)?;
         Ok((game, history))
     }
