@@ -267,6 +267,7 @@ fn recording_is_bounded_and_only_available_in_draw() {
                 [MeshDraw {
                     offset: [0.25, 0., 1.],
                     rgb: 0xffffff,
+                    clip: 0,
                     seconds: None,
                     standard: None,
                     surface: Default::default(),
@@ -366,6 +367,7 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
             expected.push(MeshDraw {
                 offset: [-0.25, 0., 1.],
                 rgb: tint,
+                clip: 0,
                 seconds: None,
                 standard: None,
                 surface: Default::default(),
@@ -374,6 +376,7 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
         expected.push(MeshDraw {
             offset: [0.25, 0., 0.],
             rgb: 0xff0000,
+            clip: 0,
             seconds: None,
             standard: None,
             surface: Default::default(),
@@ -381,6 +384,7 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
         expected.push(MeshDraw {
             offset: [0.; 3],
             rgb: 0xffffff,
+            clip: 0,
             seconds: None,
             standard: Some([0.8, f32::from(w1 == 9), f32::from(w2 == 9)]),
             surface: ax_graphics::Surface {

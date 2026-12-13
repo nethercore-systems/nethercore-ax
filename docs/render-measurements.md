@@ -221,6 +221,24 @@ The [check](../tools/pose_check.py) replaces only the pickup mesh and draw callb
 
 Compare `run`, `draw` and both `check-texture` results. Verify actual `graphics.backend`, not just `WGPU_BACKEND`. Each backend directory contains `report.json` and raw frames; `expected-N.json` and `.bgra` are the reference, not GPU captures. `mesh_pass_ns` brackets each view's indexed pass including clear, not the blit; `gpu_ns` covers the whole render, `mesh_encode_ns` includes CPU sampling and view encoding. Missing or null timestamps are unmeasured. These small offscreen draws do not qualify hardware, window behavior or artistic quality.
 
+## Two named clips from glTF or GLB (#278)
+
+Declare `mesh = "pickup"` and `mesh_source = "mesh.gltf"` or `"mesh.glb"` before `[modes]` in `ax.toml`. Use the [same root files, buffer rules and import allowances](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221). The catalog and exporter read the source directly. No `mesh.json`, animation conversion step or source files at play time.
+
+In `draw`, call `ax.mesh(0, 0, 0, 16777215, "clip-1", seconds)` for the second animation. Omit both final arguments for bind. The IDs `clip-0` and `clip-1` follow the glTF animation array, not the display names: renaming or duplicating a label leaves selection alone; reordering changes it. `Skin::clip_ids()` and `Skin::named` give the corresponding IDs, original labels and durations (last key in seconds across all channels). The game supplies each time, including any loop or hold. No autoplay, blend, simulation pose or joint math. The [single-clip sampling rules](#pickup-pose-v2-one-clip-20) apply independently, starting from local bind TRS on every draw.
+
+Development import profile:
+
+- One scene with two roots: an identity leaf referencing mesh 0 and skin 0, and the root of a joint-only tree. Use joint-local TRS, not matrices. One indexed CCW relief as above, with source-space POSITION bounds. Do not bake joint transforms into the vertices. Use metres, +Y up and +Z facing. The importer remaps nodes, palette slots and FLOAT MAT4 inverse binds together to parent-first order; omitted inverse binds mean identity.
+- Use dense views, unsigned byte or short VEC4 `JOINTS_0` and FLOAT VEC4 `WEIGHTS_0`. An optional matching `_1` pair is scanned too. Ignore zero weights before resolving indices. Require one to four distinct nonzero influences, positive and summing to one within 1e-6. Never truncate or renormalize.
+- Two nonblank named animations. Target a joint's translation, rotation or scale at most once per clip. Supply FLOAT SCALAR seconds with min/max and FLOAT VEC3 or XYZW VEC4 outputs; STEP, LINEAR (default) and CUBICSPLINE are sampled directly. Keep incoming/value/outgoing vectors for each cubic key. Reused samplers count each time against the tool's 16 MiB expanded key-data allowance. No materials, morphs, extensions, inferred collision or key reduction.
+
+The [v5 packer](adr/0004-cartridge-budget-and-export.md#compressed-presentation-meshes-42) also accepts target 6 for this pair. Use v2 vertex, index and joint data with two differences: replace the single ID with two records (`u16` UTF-8 byte length, name, binary32 duration), and store two `u8` channel counts per joint followed by the two channel lists in order. One hierarchy and one set of inverse binds. Admission checks both lists and durations, even for an unplayed clip. Lossy vertices must qualify across both clips; the rotating fixture uses compressed float rows. Neither the old skin record nor the mesh upload changes.
+
+Run `cargo test --locked --release -p ax-bench --test cpu_player skinned_gltf -- --nocapture --test-threads=1`. The [fixture and oracle](../tests/support/skinned.rs) check input and whole-ROM SHA-256 on the normal test path. Add `--include-ignored` after `--` for offscreen GPU evidence under `TMPDIR` (sources, two exports, moved ROMs, reports and raw frames). Compare the hashes across Windows and Linux, not GPU timestamps or exact pixels across adapters.
+
+Two white squares mark the rigid tip and four-weight patch. Compare decoded centres within 0.000002 m and all bright pixel centroids within 1 px, at both sizes. One view turns around (0.125, 0) by π/4 radians per second with a local STEP jump at 0.75 s. The other scales about that pivot and follows two cubic arcs with equal endpoint values and opposite slopes: displacement `slope × interval × u × (1−u)` over 0.5 and 2 seconds. Check bind, interior samples, either side of the jump, endpoints and clamping. Wrong clip, omitted binds and redistributed weights must each miss the affected marker by more than 5 px. Compare the confirmed result with no draw and require zero live charges after unload.
+
 ## bitmap-hud-v1: Player display pass (#21)
 
 Run from the checkout with a Vulkan or DX12 adapter and a new output directory. No window is opened.

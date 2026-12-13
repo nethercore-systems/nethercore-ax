@@ -1,9 +1,11 @@
-//! Restricted glTF 2.0 source for static-v1. No URI resolution or scene selection
+//! Restricted glTF 2.0 source for indexed meshes. No URI resolution or scene selection
 //! at runtime. Require the entire scene to describe one indexed relief.
 use super::{Diagnostic, MAX_PACKAGED_BYTES, limited_input, mesh, regular_file};
 use glam::{DAffine3, DQuat, DVec3};
 use serde::Deserialize;
 use std::{io::Read, path::Path};
+
+mod rig;
 
 pub(super) const NAME: &str = "mesh.gltf";
 pub(super) const GLB: &str = "mesh.glb";
@@ -19,9 +21,11 @@ struct Document {
     scenes: Vec<Scene>,
     nodes: Vec<Node>,
     meshes: Vec<Mesh>,
-    accessors: [Accessor; 2],
-    buffer_views: [View; 2],
+    accessors: Vec<Accessor>,
+    buffer_views: Vec<View>,
     buffers: [Buffer; 1],
+    skins: Option<Vec<rig::Skin>>,
+    animations: Option<Vec<rig::Animation>>,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +50,7 @@ struct Scene {
 #[serde(deny_unknown_fields)]
 struct Node {
     mesh: Option<usize>,
+    skin: Option<usize>,
     children: Option<Vec<usize>>,
     translation: Option<[f64; 3]>,
     rotation: Option<[f64; 4]>,
@@ -75,6 +80,14 @@ struct Primitive {
 struct Attributes {
     #[serde(rename = "POSITION")]
     position: usize,
+    #[serde(rename = "JOINTS_0")]
+    joints: Option<usize>,
+    #[serde(rename = "WEIGHTS_0")]
+    weights: Option<usize>,
+    #[serde(rename = "JOINTS_1")]
+    more_joints: Option<usize>,
+    #[serde(rename = "WEIGHTS_1")]
+    more_weights: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -125,9 +138,7 @@ impl Document {
         let [mut index] = scene.nodes[..] else {
             return Err("expected one scene root");
         };
-        if self.asset.version != "2.0" || self.scene != 0 {
-            return Err("expected glTF 2.0 and scene 0");
-        }
+
         let mut world = DAffine3::IDENTITY;
         // A single chain ending at the mesh must visit every node. A cycle
         // cannot reach a leaf; stop after N steps without following it forever.
@@ -155,17 +166,37 @@ impl Document {
         Err("export one node chain ending in mesh 0; ambiguous or cyclic scene")
     }
 
+    fn accessor(&self, index: usize) -> Result<&Accessor, &'static str> {
+        self.accessors.get(index).ok_or("invalid accessor index")
+    }
+
     fn geometry(&self, data: &[u8]) -> Result<mesh::Source, &'static str> {
-        let world = self.transform()?;
+        if self.asset.version != "2.0" || self.scene != 0 {
+            return Err("expected glTF 2.0 and scene 0");
+        }
         let [mesh] = self.meshes.as_slice() else {
             return Err("export exactly one mesh");
         };
         let [primitive] = mesh.primitives.as_slice() else {
             return Err("export exactly one primitive");
         };
-        let get = |i: usize| self.accessors.get(i).ok_or("invalid accessor index");
-        let pos = get(primitive.attributes.position)?;
-        let idx = get(primitive.indices)?;
+        let attr = &primitive.attributes;
+        let skinned = self.skins.is_some()
+            || self.animations.is_some()
+            || self.nodes.iter().any(|n| n.skin.is_some())
+            || [
+                attr.joints,
+                attr.weights,
+                attr.more_joints,
+                attr.more_weights,
+            ]
+            .iter()
+            .any(Option::is_some);
+        if !skinned && (self.accessors.len() != 2 || self.buffer_views.len() != 2) {
+            return Err("use two accessors and two bufferViews for a static mesh");
+        }
+        let pos = self.accessor(attr.position)?;
+        let idx = self.accessor(primitive.indices)?;
         if primitive.mode.unwrap_or(4) != 4
             || pos.kind != "VEC3"
             || pos.component_type != 5126
@@ -182,14 +213,23 @@ impl Document {
             5125 => 4,
             _ => return Err("use unsigned byte, short or int indices"),
         };
-        let xyz = pos.elements(&self.buffer_views, data, 12)?;
-        let indices = idx.elements(&self.buffer_views, data, width)?;
-        let [a, b] = &self.buffer_views;
-        // Both ends are within the acquired buffer, so the sums fit.
-        if a.byte_offset + a.byte_length > b.byte_offset
-            && b.byte_offset + b.byte_length > a.byte_offset
-        {
-            return Err("use non-overlapping position and index bufferViews");
+        let xyz = pos.elements(self, data, 12, Some(34962))?;
+        let indices = idx.elements(self, data, width, Some(34963))?;
+        let mut views: Vec<_> = self.buffer_views.iter().collect();
+        views.sort_unstable_by_key(|v| v.byte_offset);
+        let mut end = 0;
+        for v in views {
+            if v.byte_offset < end {
+                return Err("use non-overlapping bufferViews");
+            }
+            end = v
+                .byte_offset
+                .checked_add(v.byte_length)
+                .filter(|&n| n <= data.len())
+                .ok_or("bufferView exceeds buffer")?;
+            if v.buffer != 0 || v.byte_length == 0 {
+                return Err("expected a nonempty view of buffer 0");
+            }
         }
         // Both accessors fit actual bytes before either count drives allocation.
         let mut positions: Vec<_> = xyz.map(mesh::point).collect();
@@ -201,12 +241,18 @@ impl Document {
                 return Err("POSITION min/max must match local bounds");
             }
         }
-        for p in &mut positions {
-            *p = world
-                .transform_point3(DVec3::from(p.map(f64::from)))
-                .as_vec3()
-                .to_array();
-        }
+        let skin = if skinned {
+            Some(self.rig(attr, data, pos.count)?)
+        } else {
+            let world = self.transform()?;
+            for p in &mut positions {
+                *p = world
+                    .transform_point3(DVec3::from(p.map(f64::from)))
+                    .as_vec3()
+                    .to_array();
+            }
+            None
+        };
         let mut triangles = vec![[0; 3]; idx.count / 3];
         let (mut min, mut max) = (u32::MAX, 0);
         for (out, bytes) in triangles.as_flattened_mut().iter_mut().zip(indices) {
@@ -226,11 +272,11 @@ impl Document {
             return Err("incorrect index min/max");
         }
         Ok(mesh::Source {
-            packing: None,
+            packing: skin.as_ref().map(|_| Default::default()),
             positions,
             triangles,
             normals: None,
-            skin: None,
+            skin,
             surface: None,
         })
     }
@@ -239,28 +285,31 @@ impl Document {
 impl Accessor {
     fn elements<'a>(
         &self,
-        views: &[View],
+        doc: &Document,
         data: &'a [u8],
         size: usize,
+        target: Option<u32>,
     ) -> Result<impl Iterator<Item = &'a [u8]> + 'a, &'static str> {
-        let v = views
+        let v = doc
+            .buffer_views
             .get(self.buffer_view)
             .ok_or("invalid bufferView index")?;
         let view = data
             .get(v.byte_offset..)
             .and_then(|b| b.get(..v.byte_length))
             .ok_or("bufferView exceeds buffer")?;
-        let position = size == 12;
+
         let alignment = size.min(4);
         let stride = v.byte_stride.unwrap_or(size);
         if v.buffer != 0
-            || v.target
-                .is_some_and(|t| t != if position { 34962 } else { 34963 })
+            || v.target.is_some() && v.target != target
             || self.normalized
             || !self.byte_offset.is_multiple_of(alignment)
             || !v.byte_offset.is_multiple_of(alignment)
             || v.byte_stride.is_some()
-                && (!position || !(12..=252).contains(&stride) || !stride.is_multiple_of(4))
+                && (target != Some(34962)
+                    || !(size..=252).contains(&stride)
+                    || !stride.is_multiple_of(4))
         {
             return Err("invalid buffer, target, normalization, alignment or stride");
         }
@@ -400,7 +449,9 @@ fn parse(text: &str) -> Result<Document, String> {
         match v {
             serde_json::Value::Null => false,
             serde_json::Value::Object(fields) => fields.iter().all(|(k, v)| {
-                (!matches!(k.as_str(), "attributes" | "asset") || v.is_object()) && shape(v)
+                (!matches!(k.as_str(), "attributes" | "asset") || v.is_object())
+                    && !(k == "target" && v.is_array())
+                    && shape(v)
             }),
             serde_json::Value::Array(items) => items.iter().all(|v| !v.is_array() && shape(v)),
             _ => true,
@@ -413,7 +464,7 @@ fn parse(text: &str) -> Result<Document, String> {
     serde_json::from_str(text).map_err(|e| {
         let msg = e.to_string();
         format!(
-            "invalid or unsupported static geometry at line {}: {:?}",
+            "invalid or unsupported glTF data at line {}: {:?}",
             e.line(),
             &msg[..msg.floor_char_boundary(180)]
         )

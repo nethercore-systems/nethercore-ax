@@ -1,4 +1,4 @@
-//! Mesh-v5: one bounded zlib stream. The installed mesh is still v2 or v4.
+//! Mesh-v5: one bounded zlib stream. Installed meshes use the ordinary float layouts.
 use super::{HEADER, SKINNED, SURFACE, StaticMesh, point, valid_id};
 use glam::DVec3;
 use sha2::{Digest, Sha256};
@@ -485,7 +485,7 @@ impl<'a> Record<'a> {
         let h = bytes.get(..HEADER).ok_or("short packed header")?;
         let stride = usize::from(h[3]);
         let target = match (h[2], stride) {
-            (2, SKIN | SKINNED) => SKINNED,
+            (2 | 6, SKIN | SKINNED) => SKINNED,
             (4, MATERIAL | SURFACE) => SURFACE,
             _ => return Err("unsupported packed layout or stride"),
         };

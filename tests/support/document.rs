@@ -1,8 +1,5 @@
 //! Headless authoring through the same Luau operations in separate trusted VMs.
-#[path = "glb.rs"]
-mod glb;
-
-use super::{Case, EXPORT, MESH, hash, score};
+use super::{Case, EXPORT, MESH, glb, hash, score};
 use ax_bench::{
     cartridge::export::document::{Access, Limits, Project},
     host::{HostVm, Profile},

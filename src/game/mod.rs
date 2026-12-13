@@ -78,6 +78,7 @@ pub struct Checkpoint {
 pub struct MeshDraw {
     pub offset: [f32; 3],
     pub rgb: u32,
+    pub clip: u8,
     pub seconds: Option<f32>,
     /// Perceptual roughness, metallic, dielectric specular; absent for unlit.
     pub standard: Option<[f32; 3]>,
