@@ -317,6 +317,38 @@ fn callbacks(update: &str) -> String {
 }
 
 #[test]
+fn rom_launch_rechecks_version_before_reporting_a_missing_mode() {
+    use ax_bench::cartridge::{
+        budget::{Budgets, CartridgeSlot},
+        export,
+    };
+    use ax_bench::game::Fault;
+
+    let build = export::build(std::path::Path::new("examples/duel")).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    let mut valid = context(7);
+    valid.mode = "pickup-duel".into();
+    let invalid = Context {
+        version: 2,
+        mode: "missing".into(),
+        ..valid.clone()
+    };
+    let reason = "session contract version does not match manifest";
+    let err = slot.read_rom(build.bytes(), Some(&invalid)).unwrap_err();
+    assert!(err.is_session_error() && err.to_string().contains(reason));
+    for inspected in [None, Some(&valid)] {
+        slot.read_rom(build.bytes(), inspected).unwrap();
+        let rom = slot.installed().unwrap();
+        assert!(matches!(
+            Game::from_rom(rom, &invalid, Delivery::Live),
+            Err(Fault::Invalid(message)) if message == reason
+        ));
+        Game::from_rom(rom, &valid, Delivery::Live).unwrap();
+    }
+}
+
+#[test]
 fn invalid_context_and_callback_are_load_errors_before_init() {
     let mut invalid = context(7);
     invalid.teams = vec![Some(1), Some(1)];
