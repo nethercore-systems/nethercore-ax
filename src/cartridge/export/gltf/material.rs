@@ -214,6 +214,10 @@ fn mask(base: [u8; 4], emission: [u8; 4], factor: [f64; 3]) -> Option<u8> {
     for i in 0..3 {
         let a = linear(base[i]);
         let e = linear(emission[i]) * factor[i];
+        // A positive product that underflowed cannot be encoded as a zero mask.
+        if e == 0. && emission[i] != 0 && factor[i] > 0. {
+            return None;
+        }
         if a == 0. && e == 0. {
             continue;
         }

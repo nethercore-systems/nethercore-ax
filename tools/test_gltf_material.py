@@ -36,7 +36,7 @@ def png(pixels, size=(2, 2), *, rgb=False, filtered=None):
     return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR', header)+chunks+chunk(b'IEND', b'')
 
 
-def project(source, packed, edited=False):
+def project(source, packed, edited=False, *, green=None):
     source.mkdir()
     name = 'mesh.glb' if packed else 'mesh.gltf'
     (source/'ax.toml').write_text(f'mesh_source="{name}"\n'+(PICKUP/'ax.toml').read_text(), newline='\n')
@@ -59,7 +59,13 @@ def project(source, packed, edited=False):
     base = BASE.copy()
     if edited:
         base[2] = (214, 37, 83, 128)
-    for i, pixels in enumerate([base, MR, [NORMAL]*4, AO, EMIT]):
+    emission, factor = EMIT, [1,1,1]
+    if green is not None:
+        code, scale = green
+        base[0] = (0,0,0,153)
+        emission = [(0,code,0,255)] + [(0,0,0,255)]*3
+        factor = [0,scale,0]
+    for i, pixels in enumerate([base, MR, [NORMAL]*4, AO, emission]):
         blob = png(pixels)
         if packed:
             images.append(dict(bufferView=view(blob), mimeType='image/png'))
@@ -70,7 +76,7 @@ def project(source, packed, edited=False):
     primitive = dict(attributes=dict(POSITION=0, NORMAL=1, TEXCOORD_0=2, TANGENT=3), indices=4, material=0)
     pbr = dict(baseColorTexture=dict(index=0), metallicRoughnessTexture=dict(index=1))
     material = dict(pbrMetallicRoughness=pbr, alphaMode='BLEND', normalTexture=dict(index=2),
-                    occlusionTexture=dict(index=3), emissiveTexture=dict(index=4), emissiveFactor=[1,1,1])
+                    occlusionTexture=dict(index=3), emissiveTexture=dict(index=4), emissiveFactor=factor)
     doc = dict(asset=dict(version='2.0'), scenes=[dict(nodes=[0])], nodes=[dict(translation=[.5,0,0], children=[1]),
                dict(mesh=0, scale=[.5,1,1])], meshes=[dict(primitives=[primitive])], accessors=accessors,
                buffers=[dict(uri='mesh.bin', byteLength=len(data))], bufferViews=views, images=images,
@@ -121,6 +127,27 @@ def decoded(rom, edited=False):
 
 
 class MaterialImport(unittest.TestCase):
+    def test_emission_underflow(self):
+        exe = Path('target/debug/ax-export'+SUFFIX).resolve()
+        for packed in (False, True):
+            with self.subTest(packed=packed), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                out = root/'game.axrom'
+                project(root/'zero', packed, green=(1,0))
+                zero = export(exe, root/'zero', out)
+                project(root/'black', packed, green=(0,1e-323))
+                self.assertEqual(export(exe, root/'black', out), zero)
+                project(root/'good', packed)
+                good = export(exe, root/'good', out)
+                self.assertNotEqual(good, zero)
+                name = 'mesh.glb' if packed else 'mesh.gltf'
+                error = f'{name}: material 0: unrepresentable emission at texel 0'
+                for green in [(255,1e-323), (1,1e-310), (1,1e-323)]:
+                    source = root/str(green)
+                    project(source, packed, green=green)
+                    self.assertEqual(export(exe, source, out, error), good)
+                self.assertEqual(export(exe, root/'good', out), good)
+
     def test_portable(self):
         exe = Path('target/debug/ax-export'+SUFFIX).resolve()
         with tempfile.TemporaryDirectory() as folder:
