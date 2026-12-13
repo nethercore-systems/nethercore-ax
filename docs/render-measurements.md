@@ -209,10 +209,12 @@ In `draw`, use `ax.mesh(x,y,z,rgb,"lift",seconds)` for the [pickup variant](../e
 
 The Player samples each [channel](adr/0004-cartridge-budget-and-export.md#development-mesh-with-one-clip-20) at its own times. Clamp outside the keys, including one-key holds. STEP holds until the next key, LINEAR uses vector lerp or shortest-arc quaternion slerp, CUBICSPLINE uses component Hermite with tangents multiplied by the interval in seconds, without quaternion sign flips. Normalize sampled rotations; reject a zero quaternion or overflowing pose. In right-handed metres (+Y up, +Z facing), compose parent × T × R × S, then multiply each model matrix by its inverse bind. The unlit vertex shader sums weighted transformed positions before the instance offset and camera. Each instance adds 64 bytes per joint to the view's storage buffer; charge CPU palette and upload staging as temporary, GPU palette as planned graphics. Check the device binding size and frame budgets before allocation.
 
+Ordinary tests check bind, authored and intermediate times, seeking, errors and redraw cadence. For CPU timing alone, run `cargo test --locked --release --bin ax-player presentation::pose::sample_cost -- --ignored --exact --nocapture`. After one warm-up, it times 10,000 two-joint samples at `i / 5000` seconds starting at zero, without drawing or opening a GPU device.
+
 Run on Windows with both backends and a fresh output directory, without opening a window:
 
 ```sh
-cargo test --locked --release --bin ax-player presentation::pose -- --include-ignored --nocapture --test-threads=1
+cargo test --locked --release --bin ax-player presentation::pose::palette_pressure -- --ignored --exact --nocapture
 cargo build --locked --release --bin ax-export --bin ax-player
 python -B tools/pose_check.py "$TMPDIR/pickup-pose-v2"
 ```

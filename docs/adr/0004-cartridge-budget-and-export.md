@@ -72,7 +72,16 @@ For every pose, bound the shared palette by summing the largest local offset per
 
 Require **strictly fewer shipped bytes** than the corresponding compressed float record (identical rest of ROM), valid decoded CCW geometry and maximum errors: XYZ 0.00005 m, N and T each 0.01°, exact handedness, UV 0.125 texel at the larger of 2048 and the largest image dimension, RGBA 0.000008 per channel, weights 0.00004 per lane and posed position 0.00025 m. Otherwise keep float. No collision or clip quantization. Preflight lengths, counts, strides, finite ordered bounds, ID and checksum; reserve the full resident destination and simultaneous scratch before inflation. Widen backwards in place, validate as v2/v4 before graphics admission and keep the same retained buffers. `compiled` and `resident` count this decoded record, `stored` includes stream, header and digest.
 
-Run `cargo test --locked --release -p ax-bench --lib --test cpu_player compact_mesh -- --nocapture --test-threads=1` on both hosts. The [checks](../../tests/support/compact.rs) export [editable pickup variants](../../tests/support/compact_fixture.rs), move only the ROM, check independent source corners, analytic poses, wire landmarks, fixed package hashes and fresh Player draws. Compare the printed hashes across hosts. Decode times average 256 warmed inflates and expansions without allocation; admission includes acquisition and validation. For a Vulkan or DX12 adapter add `--include-ignored` after `--` to compare retained texture draws against float (fewer than 0.1% of channels differ by more than one code).
+Run `cargo test --locked --release -p ax-bench --lib --test cpu_player compact_mesh -- --nocapture --test-threads=1` on both hosts. The [checks](../../tests/support/compact.rs) export [editable pickup variants](../../tests/support/compact_fixture.rs), move only the ROM, check independent source corners, analytic poses, wire landmarks, fixed package hashes and fresh Player draws. Compare the printed hashes across hosts. Ordinary tests also decode into a reused destination and replace the installed ROM before checking live charges.
+
+Measure CPU costs separately. Each barrier and pennant layout (float and compact) gets one warm-up and 256 timed decodes into preallocated storage. Admission averages 32 reads per ROM including acquisition and validation, also covering the ordered controls.
+
+```sh
+cargo test --locked --release -p ax-bench --lib cartridge::mesh::compact::compact_mesh_decode_cost -- --ignored --exact --nocapture
+cargo test --locked --release -p ax-bench --test cpu_player compact::compact_mesh_admission_cost -- --ignored --exact --nocapture
+```
+
+For a Vulkan or DX12 adapter run `cargo test --locked --release -p ax-bench --test cpu_player compact::compact_mesh_retained_draw -- --ignored --exact --nocapture` to compare retained texture draws against float (fewer than 0.1% of channels differ by more than one code).
 
 ### Static glTF source (#221)
 

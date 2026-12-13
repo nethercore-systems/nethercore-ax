@@ -140,7 +140,21 @@ fn compare(source: &Value, view: &StaticMesh<'_>, ordered: bool) -> ([f64; 7], [
 
 #[test]
 fn moved_compact_mesh() {
-    let mut c = Case::new("compact");
+    check_moved_mesh(false);
+}
+
+#[test]
+#[ignore = "release admission measurement"]
+fn compact_mesh_admission_cost() {
+    check_moved_mesh(true);
+}
+
+fn check_moved_mesh(measure: bool) {
+    let mut c = Case::new(if measure {
+        "compact-admission"
+    } else {
+        "compact"
+    });
     c.command = "draw";
     for (name, skin) in [("barrier", false), ("pennant", true)] {
         let (entry, mut mesh) = fixture(skin);
@@ -164,11 +178,19 @@ fn moved_compact_mesh() {
             assert_eq!(r["result"], score(1, 0));
             let b = Budgets::new(32 << 20);
             let mut slot = CartridgeSlot::new(&b);
-            let start = Instant::now();
-            for _ in 0..32 {
+            if measure {
+                const RUNS: u32 = 32;
+                let start = Instant::now();
+                for _ in 0..RUNS {
+                    slot.read_rom(&bytes[..], None).unwrap();
+                }
+                let mean = start.elapsed() / RUNS;
+                println!("{name}/{mode} admission_mean_{RUNS}={mean:?}");
+            } else {
+                // Install, then replace in the same slot before checking live charges.
+                slot.read_rom(&bytes[..], None).unwrap();
                 slot.read_rom(&bytes[..], None).unwrap();
             }
-            let elapsed = start.elapsed() / 32;
             let view = slot.installed().unwrap().mesh().unwrap();
             assert_eq!(view.positions().len(), if skin { 42 } else { 44 });
             assert_eq!(view.indices().len(), 120);
@@ -187,7 +209,7 @@ fn moved_compact_mesh() {
             let miss = misses(view.indices());
             writeln!(
                 std::io::stdout().lock(),
-                "{} {name}/{mode} sha256={:x} section={} rom={} resident={resident} upload={upload} vertices=80->{} index={} LRU16={miss} admission={elapsed:?} errors={errors:?} coarse={coarse:?}",
+                "{} {name}/{mode} sha256={:x} section={} rom={} resident={resident} upload={upload} vertices=80->{} index={} LRU16={miss} errors={errors:?} coarse={coarse:?}",
                 std::env::consts::OS, Sha256::digest(&bytes), record.len(), bytes.len(),
                 view.positions().len(), if packed { 16 } else { 32 }
             ).unwrap();

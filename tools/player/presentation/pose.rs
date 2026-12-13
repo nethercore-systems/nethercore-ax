@@ -162,12 +162,13 @@ fn authored_times_and_bind() {
     }
     assert!(skin.sample(Some(f32::NAN), &mut palette).is_err());
     assert!(skin.sample(None, &mut palette[..1]).is_err());
-    let begin = Instant::now();
-    for i in 0..10000 {
-        skin.sample(Some(i as f32 / 5000.), std::hint::black_box(&mut palette))
-            .unwrap();
-    }
-    println!("10000 two-joint samples: {:?}", begin.elapsed());
+    // Recover after errors and seek back across the STEP key on a reused palette.
+    skin.sample(Some(0.75), &mut palette).unwrap();
+    let expected = palette;
+    skin.sample(Some(1.75), &mut palette).unwrap();
+    assert_ne!(palette, expected);
+    skin.sample(Some(0.75), &mut palette).unwrap();
+    assert_eq!(palette, expected);
     mesh["skin"]["joints"][1]["channels"] = json!([]);
     mesh["skin"]["joints"][0]["channels"] =
         json!([{"path":"translation","interpolation":"STEP","times":[0],"values":[[1,0,0]]}]);
@@ -201,6 +202,26 @@ fn authored_times_and_bind() {
         Err("invalid sampled rotation")
     );
     singular.sample(Some(2.), &mut palette).unwrap();
+}
+
+#[test]
+#[ignore = "release CPU pose measurement"]
+fn sample_cost() {
+    let entry = include_str!("../../../examples/pickup/main.luau");
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(package(&source(), entry).unwrap().bytes(), None)
+        .unwrap();
+    let skin = slot.installed().unwrap().mesh().unwrap().skin.unwrap();
+    let mut palette = [[0.; 16]; 2];
+    skin.sample(Some(0.), &mut palette).unwrap();
+    const SAMPLES: usize = 10_000;
+    let begin = Instant::now();
+    for i in 0..SAMPLES {
+        skin.sample(Some(i as f32 / 5000.), std::hint::black_box(&mut palette))
+            .unwrap();
+    }
+    println!("{SAMPLES} two-joint samples: {:?}", begin.elapsed());
 }
 
 const ENTRY: &str = r#"

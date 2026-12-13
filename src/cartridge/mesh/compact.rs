@@ -765,7 +765,18 @@ fn compact_mesh_interpolated_boundaries() {
 }
 
 #[test]
+fn compact_mesh_decode_overwrites_destination() {
+    decode_layouts(false);
+}
+
+#[test]
+#[ignore = "release decode measurement"]
 fn compact_mesh_decode_cost() {
+    decode_layouts(true);
+}
+
+#[cfg(test)]
+fn decode_layouts(measure: bool) {
     use std::{hint::black_box, io::Write, time::Instant};
     for (name, skin) in [("barrier", false), ("pennant", true)] {
         let (_, source) = compact_fixture::fixture(skin);
@@ -777,15 +788,24 @@ fn compact_mesh_decode_cost() {
             assert_eq!(record.stride == record.target, float);
             let mut dst = vec![0; record.resident];
             record.decode(&mut dst).unwrap();
+            super::validate(&dst).unwrap();
+            if !measure {
+                let expected = dst.clone();
+                dst.fill(0xff);
+                record.decode(&mut dst).unwrap();
+                assert_eq!(dst, expected, "{name} float={float}");
+                continue;
+            }
+            const RUNS: u32 = 256;
             let start = Instant::now();
-            for _ in 0..256 {
+            for _ in 0..RUNS {
                 record.decode(black_box(&mut dst)).unwrap();
             }
-            let mean = start.elapsed() / 256;
+            let mean = start.elapsed() / RUNS;
             super::validate(&dst).unwrap();
             writeln!(
                 std::io::stdout().lock(),
-                "{name} float={float} mesh={} decode_mean_256={mean:?}",
+                "{name} float={float} mesh={} decode_mean_{RUNS}={mean:?}",
                 bytes.len()
             )
             .unwrap();
