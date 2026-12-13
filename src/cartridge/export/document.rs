@@ -74,7 +74,7 @@ impl Buffer {
     fn catalog(&self) -> Result<(), Diagnostic> {
         if let Some(mesh) = &self.declarations.mesh {
             check_root(&self.root)?;
-            mesh.load(&self.root, self.limits.input_bytes)?;
+            mesh.validate(&self.root, self.limits.input_bytes)?;
         }
         Ok(())
     }

@@ -12,7 +12,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Packing {
     independent: bool,
-    float: bool,
+    pub(super) float: bool,
     partitions: Vec<u32>,
 }
 
@@ -128,10 +128,21 @@ fn qualifies(original: &[u8], decoded: &[u8], motion: f64, texels: f64) -> bool 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMPRESSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn expanded_len(body: &[u8]) -> Result<u32> {
+    u32::try_from(body.len()).map_err(|_| "mesh expansion exceeds u32")
+}
+
 fn compress(header: &[u8], stride: usize, body: &[u8], uv: &[Range]) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    COMPRESSIONS.set(COMPRESSIONS.get() + 1);
     let mut bytes = header.to_vec();
     bytes[..4].copy_from_slice(&[5, 0, header[0], stride as u8]);
-    let len = u32::try_from(body.len()).map_err(|_| "mesh expansion exceeds u32")?;
+    let len = expanded_len(body)?;
     bytes.extend(len.to_le_bytes());
     for r in uv {
         bytes.extend(r.0.to_le_bytes());
@@ -230,29 +241,30 @@ fn candidate(header: &[u8], body: &[u8], mesh: &StaticMesh<'_>, motion: f64) -> 
     Some(bytes)
 }
 
-pub(super) fn encode(
-    raw: &[u8],
-    options: &Packing,
-    motion: Option<f64>,
-) -> Result<(Vec<u8>, usize)> {
+pub(super) fn prepare(raw: &[u8], options: &Packing) -> Result<(Vec<u8>, usize)> {
     let mesh = StaticMesh::layout(raw)?;
     if !matches!(mesh.stride, SKINNED | SURFACE) {
         return Err("packing requires a surface or a skin");
     }
     let bytes = remap(raw, &mesh, options)?;
     let upload = super::validate(&bytes)?;
-    let mesh = StaticMesh::layout(&bytes)?;
+    // The float fallback must fit even if a smaller candidate would win.
+    expanded_len(&bytes[HEADER + mesh.id.len()..])?;
+    Ok((bytes, upload))
+}
+
+pub(super) fn encode(bytes: &[u8], motion: Option<f64>) -> Result<Vec<u8>> {
+    let mesh = StaticMesh::layout(bytes)?;
     let (header, body) = bytes.split_at(HEADER + mesh.id.len());
     let mut selected = compress(header, mesh.stride, body, &[])?;
     // All non-mesh bytes are identical. A tie is not a saving.
-    if !options.float
-        && let Some(bound) = motion
+    if let Some(bound) = motion
         && let Some(compact) = candidate(header, body, &mesh, bound)
         && compact.len() < selected.len()
     {
         selected = compact;
     }
-    Ok((selected, upload))
+    Ok(selected)
 }
 
 fn word(b: &[u8]) -> u32 {
@@ -272,6 +284,55 @@ fn index_width(vertices: usize) -> usize {
 }
 
 #[test]
+fn catalog_checks_current_partitions_without_compressing() {
+    use crate::cartridge::export::{
+        build,
+        document::{Access, Limits, Project},
+    };
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!("ax-catalog-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("ax.toml"),
+        include_str!("../../../examples/pickup/ax.toml"),
+    )
+    .unwrap();
+    let (game, mut mesh) = compact_fixture::fixture(true);
+    fs::write(root.join("main.luau"), game).unwrap();
+    let path = root.join("mesh.json");
+    let good = mesh.to_string();
+    fs::write(&path, &good).unwrap();
+    let limits = Limits {
+        input_bytes: 65536,
+        history_bytes: 65536,
+    };
+    COMPRESSIONS.set(0);
+    let project = Project::open(&root, limits).unwrap();
+    let (vm, _grant) = project.grant(Access::Read).unwrap();
+    let list = || {
+        vm.run(|lua| {
+            lua.load("local t, e = project.list(); return if t then t.assets.pickup else e.detail")
+                .call::<String>(())
+        })
+        .unwrap()
+    };
+    assert_eq!(list(), "mesh.json");
+    mesh["packing"]["partitions"] = serde_json::json!([0]);
+    fs::write(&path, mesh.to_string()).unwrap();
+    let error = list();
+    assert_eq!(error, "mesh.json: supply one partition per triangle");
+    assert_eq!(build(&root).err().unwrap(), error);
+    fs::write(&path, good).unwrap();
+    assert_eq!(list(), "mesh.json");
+    let catalog = COMPRESSIONS.get();
+    build(&root).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(COMPRESSIONS.get() > catalog);
+    assert_eq!(catalog, 0);
+}
+
+#[test]
 fn compact_mesh_index_width_and_size_gate() {
     let json = r#"{"positions":[[0,0,0],[1,0,0],[0,1,0]],"triangles":[[0,1,2]],
         "normals":[[0,0,1],[0,0,1],[0,0,1]],
@@ -283,10 +344,8 @@ fn compact_mesh_index_width_and_size_gate() {
     let packed = candidate(header, body, &mesh, 0.).unwrap();
     let float = compress(header, SURFACE, body, &[]).unwrap();
     assert!(packed.len() >= float.len());
-    assert_eq!(
-        encode(&raw, &Packing::default(), Some(0.)).unwrap().0,
-        float
-    );
+    let (prepared, _) = prepare(&raw, &Packing::default()).unwrap();
+    assert_eq!(encode(&prepared, Some(0.)).unwrap(), float);
     println!(
         "tiny surface: packed={} float={} retained float",
         packed.len(),
