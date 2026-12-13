@@ -350,23 +350,28 @@ impl<'a> Run<'a> {
                         &mut artifacts,
                         local.unwrap(),
                     )?;
-                    self.drive(
+                    let driven = self.drive(
                         &mut game,
                         ticks,
                         &mut history,
                         Feed::Desktop(&mut desktop, source),
                         None,
-                    )?;
+                    );
+                    // Keep observed capabilities even if a later update or draw failed.
                     if desktop.used_standard {
                         self.identity["required"][1] = json!("standard_mesh");
                     }
+                    if desktop.is_active() {
+                        self.identity["effective"] = self.identity["required"].clone();
+                    }
+                    driven?;
                     let (report, seats) = desktop.finish()?;
                     seats.publish(dir, &mut artifacts, &mut self.identity)?;
                     self.artifacts = artifacts;
                     report
                 }
             } else {
-                presentation::show(
+                let report = presentation::show(
                     mode,
                     mesh,
                     budgets,
@@ -374,14 +379,15 @@ impl<'a> Run<'a> {
                     &mut frames,
                     dir,
                     &mut self.artifacts,
-                )?
+                )?;
+                self.identity["effective"] = self.identity["required"].clone();
+                report
             };
             drop(frames);
             drop(recording);
             slot.unload();
             graphics["unloaded"] = presentation::usage(budgets);
             self.graphics = Some(graphics);
-            self.identity["effective"] = self.identity["required"].clone();
         }
         self.result = game.confirmed_result().cloned();
         Ok(())

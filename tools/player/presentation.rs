@@ -1115,20 +1115,26 @@ impl<'a> Desktop<'a> {
         &mut self.host.local.as_mut().unwrap().1
     }
 
+    pub fn is_active(&self) -> bool {
+        self.host.active.is_some()
+    }
+
     pub fn pump(&mut self, game: &mut super::Game, origin: Instant) -> Result<()> {
         use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
         let host = &mut self.host;
         let local = host.local.as_mut().unwrap();
         local.0 = origin;
         let current = &mut host.frames[0];
-        if current.tick != game.frame() - 1
+        let tick = game.frame() - 1;
+        if current.tick != tick
             && let Some((window, _, scene)) = &host.active
         {
             // Release the previous recording before filling the one reserved slot.
             drop(std::mem::take(&mut current.views));
-            *current = scene
-                .generation
-                .record(game.frame() - 1, game.draw(&[Some(1), Some(2)])?);
+            let views = game
+                .draw(&[Some(1), Some(2)])
+                .map_err(|e| Failure::from(e).at(tick))?;
+            *current = scene.generation.record(tick, views);
             self.used_standard = self.used_standard || current.standard_draws() != 0;
             window.set_title(&local.1.title());
             window.request_redraw();

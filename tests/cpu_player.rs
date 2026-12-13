@@ -278,6 +278,59 @@ fn unarmed_window_retains_split_capability_when_lighting_changes() {
 }
 
 #[test]
+#[cfg(windows)]
+#[ignore = "requires a Windows desktop and GPU; do not enable input"]
+fn unarmed_window_fault_keeps_observed_capabilities_and_boundary() {
+    let mut c = Case::new("split-fault");
+    c.command = "window";
+    let entry = ENTRY
+        .replace("local duel = {}", "local duel = {n = 0}")
+        .replace(
+            "local pickup, x, score",
+            "duel.n += 1; local pickup, x, score",
+        )
+        .replace("16711680)", "if s.n > 0 then {} else 16711680)");
+    let expected = json!(["cpu_game", "standard_mesh", "window", "split_kbm"]);
+    for (phase, anchor, counter) in [
+        ("draw", "local s = view.sample", "s.n"),
+        ("update", "duel.n += 1", "duel.n"),
+    ] {
+        // A paced dispatch may cross several ticks before the next draw.
+        let fault = format!("{anchor}; if {counter} >= 48 then error('private') end");
+        c.export(PROJECT, &entry.replace(anchor, &fault));
+        for (name, ticks, exit) in [("before", "32", 0), ("fault", "120", 4), ("after", "32", 0)] {
+            let out = format!("{phase}-{name}");
+            c.invoke(&out, ticks, "--split-kbm", exit);
+            let dir = c.cwd.join(out);
+            let bytes = fs::read_to_string(dir.join("report.json")).unwrap();
+            assert!(!bytes.contains("private"));
+            let r: Value = serde_json::from_str(&bytes).unwrap();
+            assert_eq!(r["identity"]["required"], expected);
+            assert_eq!(r["identity"]["effective"], expected);
+            if exit == 0 {
+                assert_eq!(r["forward"], 32);
+                assert_eq!(r["artifacts"].as_array().unwrap().len(), 2);
+                continue;
+            }
+            assert_eq!(r["phase"], phase);
+            assert_eq!(r["partial"], true);
+            assert!(r["result"].is_null());
+            assert_eq!(r["artifacts"], json!([]));
+            assert_eq!(dir.read_dir().unwrap().count(), 1);
+            let forward = r["forward"].as_i64().unwrap();
+            assert_eq!(r["last_confirmed"], forward - 1);
+            if phase == "draw" {
+                assert!(forward >= 48);
+                assert_eq!(r["failed_tick"], forward - 1);
+            } else {
+                assert_eq!(forward, 47);
+                assert_eq!(r["failed_tick"], 47);
+            }
+        }
+    }
+}
+
+#[test]
 fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
     let c = Case::new("records");
     let project = include_str!("../examples/pickup/records.toml");
