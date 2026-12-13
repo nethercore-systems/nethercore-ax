@@ -176,6 +176,7 @@ fn native_trackers() {
 fn replace_block(rom: &[u8], data: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let word = |at| u32::from_le_bytes(rom[at..at + 4].try_into().unwrap()) as usize;
     let mut result = rom[..20 + word(8) + word(12)].to_vec();
+    result[4] = 5;
     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(data, 1);
     let mut block = b"\x01\x05theme\x00".to_vec();
     block.extend((data.len() as u32).to_le_bytes());
@@ -187,6 +188,180 @@ fn replace_block(rom: &[u8], data: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Ve
     result.extend(Sha256::digest(&block));
     result.extend([0; 4]);
     result
+}
+
+#[test]
+fn review_catalog_work() {
+    let c = Case::empty("catalog-work");
+    let it = &fixtures()[3].1;
+    let mut config = format!("{CONFIG}[trackers]\n");
+    for i in 0..9 {
+        fs::write(c.root.join(format!("s{i}.it")), it).unwrap();
+        config.push_str(&format!("id{i}='s0.it'\n"));
+    }
+    let check = |text: &str, input_bytes, ok| {
+        fs::write(c.root.join("ax.toml"), text).unwrap();
+        let p = Project::open(
+            &c.root,
+            Limits {
+                input_bytes,
+                history_bytes: 8192,
+            },
+        )
+        .unwrap();
+        let (vm, _grant) = p.grant(Access::Read).unwrap();
+        let list = vm.run(|lua| {
+            lua.load("assert(project.list().assets.id0 == 's0.it')")
+                .exec()
+        });
+        let read = vm.run(|lua| lua.load("assert(project.read('ax.toml').source)").exec());
+        println!("limit={input_bytes} list={list:?} read={read:?}");
+        assert_eq!((list.is_ok(), read.is_ok()), (ok, ok));
+        if !ok {
+            assert!(format!("{list:?}").contains("Work"));
+        }
+    };
+    check(&config, 8192, true);
+    check(config.split_once("id8").unwrap().0, 1 << 20, true);
+    check(&config, 1 << 20, true);
+    // Two 4,900-unit inputs leave room for nine entries, not 255.
+    check(&config, 4900 * 1024, true);
+    let mut many = config.clone();
+    for i in 9..255 {
+        many.push_str(&format!("id{i}='s0.it'\n"));
+    }
+    check(&many, 4900 * 1024, false);
+    for i in 1..9 {
+        config = config.replace(&format!("id{i}='s0"), &format!("id{i}='s{i}"));
+    }
+    check(&config, 1 << 20, false);
+}
+
+#[test]
+fn review_title_signatures() {
+    let c = Case::with_project("tracker-title", CONFIG, ENTRY);
+    let base = fs::read(c.cwd.join("game.axrom")).unwrap();
+    let dir = c.root.join("source");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("main.luau"), ENTRY).unwrap();
+    fs::write(
+        dir.join("ax.toml"),
+        format!("{CONFIG}[trackers]\ntheme='song.mod'\n"),
+    )
+    .unwrap();
+    let limits = Limits {
+        input_bytes: 8192,
+        history_bytes: 8192,
+    };
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    for (i, title) in [b"Extended Module: ".as_slice(), b"IMPM"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut song = fixtures()[0].1.clone();
+        song[..title.len()].copy_from_slice(title);
+        fs::write(dir.join("song.mod"), &song).unwrap();
+        let framed = replace_block(&base, &song, |_| {});
+        let catalog = Project::open(&dir, limits);
+        let built = build(&dir);
+        let admitted = slot.read_rom(framed.as_slice(), None);
+        println!(
+            "catalog={:?} export={:?} admission={admitted:?}",
+            catalog.as_ref().err(),
+            built.as_ref().err()
+        );
+        let project = catalog.unwrap();
+        let good = built.unwrap();
+        assert_eq!(good.report().trackers.assets[0].format, "MOD");
+        assert_eq!(good.bytes(), framed);
+        admitted.unwrap();
+        song[950] = 0;
+        fs::write(dir.join("song.mod"), &song).unwrap();
+        assert!(project.reload().is_err());
+        assert!(build(&dir).is_err());
+        assert!(
+            slot.read_rom(replace_block(&base, &song, |_| {}).as_slice(), None)
+                .is_err()
+        );
+        song[950] = 1;
+        assert_eq!(slot.installed().unwrap().tracker("theme").unwrap(), song);
+        good.publish(&c.cwd.join("game.axrom")).unwrap();
+        assert_eq!(
+            c.run(&format!("title{i}"), "4", BOTH, 0)["result"],
+            score(1, 0)
+        );
+    }
+}
+
+#[test]
+fn review_canonical_payloads() {
+    let c = Case::with_project("canonical-tracker", CONFIG, ENTRY);
+    let base = fs::read(c.cwd.join("game.axrom")).unwrap();
+    let it = &fixtures()[3].1;
+    let pair = |second: Option<&[u8]>| {
+        replace_block(&base, it, |block| {
+            block.splice(..8, *b"\x02\x01a\0\x01b\0");
+            if let Some(data) = second {
+                block[6] = 1;
+                // Different zlib encodings must not disguise equal native bytes.
+                let compressed = miniz_oxide::deflate::compress_to_vec_zlib(data, 0);
+                assert_ne!(&block[15..], compressed);
+                block.extend((data.len() as u32).to_le_bytes());
+                block.extend((compressed.len() as u32).to_le_bytes());
+                block.extend(compressed);
+            }
+        })
+    };
+    let shared = pair(None);
+    let duplicate = pair(Some(it));
+    let mut edited = it.clone();
+    *edited.last_mut().unwrap() ^= 1;
+    let distinct = pair(Some(&edited));
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(shared.as_slice(), None).unwrap();
+    let shared_cost = b.usage(Pool::Resident).live;
+    assert_eq!(shared_cost, ENTRY.len() + 33 + 7 + 4 + it.len());
+    let result = slot.read_rom(duplicate.as_slice(), None);
+    println!(
+        "shared={shared_cost} duplicate={result:?} live={}",
+        b.usage(Pool::Resident).live
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate tracker payload")
+    );
+    assert_eq!(b.usage(Pool::Resident).live, shared_cost);
+    assert_eq!(slot.installed().unwrap().tracker("b").unwrap(), it);
+    assert_eq!(b.usage(Pool::Temporary).live, 0);
+    slot.read_rom(distinct.as_slice(), None).unwrap();
+    assert_eq!(b.usage(Pool::Resident).live, shared_cost + 4 + it.len());
+    assert_eq!(slot.installed().unwrap().tracker("b").unwrap(), edited);
+    assert_eq!(slot.installed().unwrap().tracker("a").unwrap(), it);
+    slot.unload();
+    assert_eq!(b.usage(Pool::Resident).live, 0);
+    let peak = b.usage(Pool::Temporary).peak;
+    let exact = Budgets::new(peak);
+    let mut retry = CartridgeSlot::new(&exact);
+    let one = exact.reserve(Pool::Temporary, 1).unwrap();
+    assert!(
+        retry
+            .read_rom(distinct.as_slice(), None)
+            .unwrap_err()
+            .is_host_error()
+    );
+    drop(one);
+    retry.read_rom(distinct.as_slice(), None).unwrap();
+    retry.unload();
+    assert_eq!(exact.usage(Pool::Temporary).live, 0);
+    assert_eq!(exact.usage(Pool::Resident).live, 0);
+    c.put("game.axrom", duplicate);
+    assert_eq!(c.run("duplicate", "4", BOTH, 3)["reason"], "admission");
+    c.put("game.axrom", distinct);
+    assert_eq!(c.run("distinct", "4", BOTH, 0)["result"], score(1, 0));
 }
 
 #[test]

@@ -65,7 +65,8 @@ pub(super) fn lookup<'a>(mut data: &'a [u8], name: &str) -> Option<&'a [u8]> {
 
 // Digest and block, plus IT's per-channel mask and field history. The reader
 // already charges the shared non-wrapping inflater separately.
-pub(super) const SCRATCH: usize = size_of::<Sha256>() + 64 + 64 * 2;
+type Payloads<'a> = [&'a [u8]; u8::MAX as usize];
+pub(super) const SCRATCH: usize = size_of::<Sha256>() + 64 + 64 * 2 + size_of::<Payloads>();
 
 /// First pass checks all framing without expansion. Second pass writes directly
 /// into the reserved installation and checks each native slice independently.
@@ -91,7 +92,9 @@ pub(super) fn scan(
             .unwrap()
             .copy_from_slice(&block[..total]);
     }
-    for _ in 0..count {
+    let mut payloads: Payloads = [&[]; u8::MAX as usize];
+    let payloads = &mut payloads[..usize::from(count)];
+    for payload in &mut *payloads {
         let h = take(&mut data, 8)?;
         let n = long(h, 0);
         let input = take(&mut data, long(h, 4))?;
@@ -107,28 +110,40 @@ pub(super) fn scan(
             let native = out.split_off_mut(..n).unwrap();
             inflate(input, native)?;
             validate(native)?;
+            *payload = native;
         }
     }
     end(data)?;
+    if output.is_some() && count > 1 {
+        // Compare borrowed native slices, not potentially different zlib streams.
+        // Group by length first to avoid scanning unequal-sized prefixes.
+        payloads.sort_unstable_by_key(|p| (p.len(), *p));
+        if payloads.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("duplicate tracker payload; share one index");
+        }
+    }
     Ok(total)
 }
 
 pub(super) fn validate(data: &[u8]) -> Check<&'static str> {
-    if data.starts_with(b"IMPM") {
-        it(data)?;
-        Ok("IT")
-    } else if data.starts_with(b"Extended Module: ") {
-        xm(data)?;
-        Ok("XM")
-    } else if data.get(44..48) == Some(b"SCRM") {
-        s3m(data)?;
-        Ok("S3M")
-    } else if data.get(1080..1084) == Some(b"M.K.") {
-        protracker(data)?;
-        Ok("MOD")
-    } else {
-        Err("expected self-contained M.K. MOD, S3M, XM 1.04 or IT sample module")
+    // Signatures can fall in another format's title or sample bytes.
+    let mut error = None;
+    for (matches, format, check) in [
+        (data.starts_with(b"IMPM"), "IT", it as fn(&[u8]) -> Check),
+        (data.starts_with(b"Extended Module: "), "XM", xm),
+        (data.get(44..48) == Some(b"SCRM"), "S3M", s3m),
+        (data.get(1080..1084) == Some(b"M.K."), "MOD", protracker),
+    ] {
+        if matches {
+            match check(data) {
+                Ok(()) => return Ok(format),
+                Err(reason) => {
+                    error.get_or_insert(reason);
+                }
+            }
+        }
     }
+    Err(error.unwrap_or("expected self-contained M.K. MOD, S3M, XM 1.04 or IT sample module"))
 }
 
 fn protracker(mut data: &[u8]) -> Check {

@@ -39,6 +39,7 @@ struct Buffer {
     root: PathBuf,
     limits: Limits,
     declarations: Declarations,
+    tracker_files: u32,
     saved: Rc<str>,
     versions: VecDeque<Rc<str>>,
     cursor: usize,
@@ -58,7 +59,8 @@ impl Buffer {
     fn load(root: PathBuf, limits: Limits) -> Result<Self, Diagnostic> {
         let saved: Rc<str> = input(&root, NAME, limits)?.into();
         let declarations = encode_manifest(&saved)?;
-        let buffer = Self {
+        let mut buffer = Self {
+            tracker_files: 0,
             root,
             limits,
             declarations,
@@ -67,11 +69,12 @@ impl Buffer {
             cursor: 0,
             revision: revision()?,
         };
-        buffer.catalog()?;
+        // Only reload can change declarations; count the files actually validated.
+        buffer.tracker_files = buffer.catalog()?;
         Ok(buffer)
     }
 
-    fn catalog(&self) -> Result<(), Diagnostic> {
+    fn catalog(&self) -> Result<u32, Diagnostic> {
         if let Some(mesh) = &self.declarations.mesh {
             check_root(&self.root)?;
             mesh.validate(&self.root, self.limits.input_bytes)?;
@@ -83,7 +86,7 @@ impl Buffer {
                 super::trackers::load(&self.root, id, name, self.limits.input_bytes)?;
             }
         }
-        Ok(())
+        Ok(seen.len() as u32)
     }
 
     fn unchanged(&self) -> Result<(), Diagnostic> {
@@ -273,12 +276,14 @@ impl Project {
                         let units = u32::try_from(b.limits.input_bytes.div_ceil(1024))
                             .unwrap_or(u32::MAX)
                             .max(1);
-                        let files = if op == "read" {
-                            1
+                        let work = if op == "read" {
+                            units
                         } else {
-                            1 + b.declarations.trackers.len() as u32
+                            units
+                                .saturating_mul(1 + b.tracker_files)
+                                .saturating_add(b.declarations.trackers.len() as u32)
                         };
-                        charge_native(lua, units.saturating_mul(files))?;
+                        charge_native(lua, work)?;
                         let result = match op {
                             "list" => {
                                 if let Err(e) = b.catalog() {
