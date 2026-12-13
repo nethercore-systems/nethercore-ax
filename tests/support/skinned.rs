@@ -424,6 +424,143 @@ fn skinned_gltf_admission() {
 }
 
 #[test]
+fn skinned_gltf_unused_layout() {
+    let c = Case::empty("skin-layout");
+    let cart = c.root.join("game.axrom");
+    let limits = Limits {
+        input_bytes: 8192,
+        history_bytes: 8192,
+    };
+    for name in ["mesh.gltf", "mesh.glb"] {
+        let dir = project(&c, name);
+        let (mut doc, mut data) = fixture();
+        doc["meshes"][0]["primitives"][0]["material"] = json!(0);
+        for (attr, kind, row) in [
+            ("NORMAL", "VEC3", &[0., 0., 1.][..]),
+            ("TANGENT", "VEC4", &[1., 0., 0., 1.]),
+            ("TEXCOORD_0", "VEC2", &[0., 0.]),
+        ] {
+            let id = doc["accessors"].as_array().unwrap().len();
+            doc["meshes"][0]["primitives"][0]["attributes"][attr] = json!(id);
+            doc["accessors"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"bufferView":id,"componentType":5126,"type":kind,"count":8}));
+            let bytes = floats(row).repeat(8);
+            doc["bufferViews"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"buffer":0,"byteOffset":data.len(),"byteLength":bytes.len()}));
+            data.extend(bytes);
+        }
+        doc["materials"] = json!([{
+            "pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":0}},
+            "normalTexture":{"index":0}
+        }]);
+        doc["textures"] = json!([{"sampler":0,"source":0}]);
+        doc["samplers"] = json!([{"minFilter":9728,"magFilter":9728}]);
+        // One RGBA pixel, red 128 or 129. Only IDAT and its CRC differ.
+        let pixel = |edited| {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\rIDAT".to_vec();
+            png.extend(if edited {
+                b"x\x9cchl\xf8\xff\x1f\0\x06\x86\x03\0\xddBv/"
+            } else {
+                b"x\x9cchh\xf8\xff\x1f\0\x06\x82\x02\xff\xb3\xbeQ3"
+            });
+            png.extend(b"\0\0\0\0IEND\xaeB`\x82");
+            png
+        };
+        let image = data.len();
+        if name == "mesh.glb" {
+            let id = doc["bufferViews"].as_array().unwrap().len();
+            doc["images"] = json!([{"bufferView":id,"mimeType":"image/png"}]);
+            doc["bufferViews"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"buffer":0,"byteOffset":image,"byteLength":pixel(false).len()}));
+            data.extend(pixel(false));
+            data.resize(data.len().next_multiple_of(4), 0);
+        } else {
+            doc["images"] = json!([{"uri":"image0.png"}]);
+            fs::write(dir.join("image0.png"), pixel(false)).unwrap();
+        }
+        doc["buffers"][0]["byteLength"] = json!(data.len());
+        source(&dir, name, doc.clone(), &data);
+        Project::open(&dir, limits).unwrap();
+        export(&dir, &cart);
+        let good = fs::read(&cart).unwrap();
+        if name == "mesh.glb" {
+            data[image..image + pixel(true).len()].copy_from_slice(&pixel(true));
+        } else {
+            fs::write(dir.join("image0.png"), pixel(true)).unwrap();
+        }
+        source(&dir, name, doc.clone(), &data);
+        let edited = c.root.join("edited.axrom");
+        export(&dir, &edited);
+        let expected = fs::read(edited).unwrap();
+        assert_ne!(expected, good);
+        // Type, component, count, view shift, accessor offset, stride, length, valid.
+        for (kind, component, count, shift, offset, stride, len, valid) in [
+            ("MAT3", 5121, 2, 0, 0, Some(11), 22, false),
+            ("MAT3", 5121, 2, 0, 0, Some(12), 22, false),
+            ("MAT3", 5121, 2, 0, 0, None, 22, false),
+            ("MAT3", 5121, 1, 0, 0, Some(8), 11, false),
+            ("MAT3", 5121, 1, 1, 0, None, 11, false),
+            ("MAT3", 5123, 1, 0, 2, None, 24, false),
+            ("SCALAR", 5126, 2, 0, 0, Some(5), 9, false),
+            ("SCALAR", 5126, 1, 0, 1, None, 5, false),
+            ("SCALAR", 5126, 1, 3, 1, None, 5, false),
+            ("SCALAR", 5126, 1, 1, 0, None, 4, false),
+            ("SCALAR", 5126, 1, 0, 0, Some(256), 4, false),
+            ("SCALAR", 5121, 1, 0, 0, Some(1), 1, false),
+            ("SCALAR", 5121, 1, 1, usize::MAX, None, 1, false),
+            ("MAT2", 5121, 2, 0, 0, None, 13, false),
+            ("MAT2", 5121, 2, 0, 0, None, 14, true),
+            ("MAT3", 5121, 2, 0, 0, Some(12), 23, true),
+            ("MAT3", 5121, 2, 0, 0, None, 23, true),
+            ("MAT3", 5123, 2, 0, 0, None, 46, true),
+            ("SCALAR", 5126, 2, 0, 4, Some(252), 260, true),
+            ("SCALAR", 5126, 2, 0, 0, Some(4), 8, true),
+        ] {
+            let mut case = doc.clone();
+            let mut bytes = data.clone();
+            let views = case["bufferViews"].as_array_mut().unwrap();
+            let id = views.len();
+            let mut view = json!({"buffer":0,"byteOffset":data.len()+shift,"byteLength":len});
+            if let Some(s) = stride {
+                view["byteStride"] = json!(s);
+            }
+            views.push(view);
+            case["accessors"].as_array_mut().unwrap().push(json!({
+                "bufferView":id,"type":kind,"componentType":component,"count":count,"byteOffset":offset
+            }));
+            bytes.resize(data.len() + shift + len, 0);
+            case["buffers"][0]["byteLength"] = json!(bytes.len());
+            source(&dir, name, case, &bytes);
+            let catalog = Project::open(&dir, limits);
+            let out = Command::new(EXPORT).arg(&dir).arg(&cart).output().unwrap();
+            let actual = fs::read(&cart).unwrap();
+            if valid {
+                catalog.unwrap();
+                assert!(out.status.success(), "{out:?}");
+                assert_eq!(actual, expected);
+            } else {
+                let error = catalog.err().expect("catalog accepted invalid layout");
+                assert!(error.detail.starts_with(name) && error.detail.contains("accessor"));
+                assert_eq!(out.status.code(), Some(1));
+                assert!(
+                    String::from_utf8(out.stderr)
+                        .unwrap()
+                        .contains(&error.detail)
+                );
+                assert_eq!(actual, good);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
 fn skinned_gltf_refusal_and_recovery() {
     let mut c = Case::new("skinned-reject");
     let (doc, data) = fixture();

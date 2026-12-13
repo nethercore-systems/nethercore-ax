@@ -342,12 +342,31 @@ impl Accessor {
         } else {
             column.next_multiple_of(4)
         };
-        let size = (columns - 1) * pitch + column;
-        self.check_count(
-            view.byte_length,
-            size,
-            view.byte_stride.unwrap_or(columns * pitch),
-        )
+        let alignment = if columns == 1 { component } else { 4 };
+        let stride = self.checked_stride(view, alignment, columns * pitch)?;
+        self.check_count(view.byte_length, (columns - 1) * pitch + column, stride)
+    }
+
+    fn checked_stride(
+        &self,
+        view: &View,
+        alignment: usize,
+        packed: usize,
+    ) -> Result<usize, &'static str> {
+        // Checking each offset also aligns their sum without adding untrusted sizes.
+        if !self.byte_offset.is_multiple_of(alignment)
+            || !view.byte_offset.is_multiple_of(alignment)
+        {
+            return Err("invalid accessor alignment");
+        }
+        if let Some(stride) = view.byte_stride
+            && (!(4..=252).contains(&stride) || !stride.is_multiple_of(4) || stride < packed)
+        {
+            return Err(
+                "invalid accessor stride; use a multiple of 4 from 4 to 252 at least as large as the padded element",
+            );
+        }
+        Ok(view.byte_stride.unwrap_or(packed))
     }
 
     fn check_count(&self, length: usize, size: usize, stride: usize) -> Result<(), &'static str> {
@@ -380,20 +399,14 @@ impl Accessor {
             .and_then(|b| b.get(..v.byte_length))
             .ok_or("bufferView exceeds buffer")?;
 
-        let alignment = size.min(4);
-        let stride = v.byte_stride.unwrap_or(size);
         if v.buffer != 0
             || v.target.is_some() && v.target != target
             || self.normalized
-            || !self.byte_offset.is_multiple_of(alignment)
-            || !v.byte_offset.is_multiple_of(alignment)
-            || v.byte_stride.is_some()
-                && (target != Some(34962)
-                    || !(size..=252).contains(&stride)
-                    || !stride.is_multiple_of(4))
+            || v.byte_stride.is_some() && target != Some(34962)
         {
-            return Err("invalid buffer, target, normalization, alignment or stride");
+            return Err("invalid buffer, target, normalization or stride");
         }
+        let stride = self.checked_stride(v, size.min(4), size)?;
         self.check_count(view.len(), size, stride)?;
         Ok(view[self.byte_offset..]
             .chunks(stride)
