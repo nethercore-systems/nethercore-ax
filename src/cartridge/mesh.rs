@@ -305,7 +305,9 @@ pub(super) fn json(source: &str) -> Result<Source, String> {
     })
 }
 
-pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'static str> {
+// Validate the exact float layout used by the reader, including any remap.
+// Catalog requests stop here, before compression, lossy trials and checksums.
+pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'static str> {
     let Source {
         packing,
         positions,
@@ -377,10 +379,6 @@ pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'sta
         }
     }
     bytes.extend(triangles.into_iter().flatten().flat_map(u32::to_le_bytes));
-    let motion = match (&packing, &skin) {
-        (Some(_), Some(skin)) => skin.translation_bound(),
-        _ => Some(0.),
-    };
     if let Some(skin) = skin {
         skin.encode(&mut bytes)?;
     }
@@ -397,9 +395,26 @@ pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'sta
     }
     let upload = validate(&bytes)?;
     if let Some(options) = packing {
-        return compact::encode(&bytes, &options, motion);
+        return compact::prepare(&bytes, &options);
     }
-    bytes.extend(Sha256::digest(&bytes));
+    Ok((bytes, upload))
+}
+
+pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'static str> {
+    let packed = source.packing.is_some();
+    let motion = match &source.packing {
+        Some(options) if !options.float => source
+            .skin
+            .as_ref()
+            .map_or(Some(0.), skin::Source::translation_bound),
+        _ => None,
+    };
+    let (mut bytes, upload) = prepare(id, source)?;
+    if packed {
+        bytes = compact::encode(&bytes, motion)?;
+    } else {
+        bytes.extend(Sha256::digest(&bytes));
+    }
     Ok((bytes, upload))
 }
 
