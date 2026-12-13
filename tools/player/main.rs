@@ -109,6 +109,7 @@ impl From<Fault> for Failure {
 #[derive(Default, Serialize)]
 struct Run<'a> {
     identity: Value,
+    limits: Value,
     requested: Option<u16>,
     initialized: bool,
     forward: Frame,
@@ -167,6 +168,9 @@ impl<'a> Run<'a> {
         if args.first() == Some(&"peer") {
             return direct::execute(self, args, dir, budgets);
         }
+        self.limits["attempts"] = json!(MAX_STEPS);
+        self.limits["updates"] = json!(MAX_UPDATES);
+        self.limits["consecutive_stalls"] = json!(MAX_STALLS);
         let usage = || Failure::input("usage", "arguments");
         let [
             mode @ ("run" | "draw" | "window" | "check-window" | "check-texture"),
@@ -434,17 +438,19 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     }
     let dir = files::create_output(name)?;
     let budgets = Budgets::new(32 << 20);
-    let mut run = Run::default();
+    let mut run = Run {
+        limits: json!({"ticks": MAX_TICKS,
+            "vm_heap_bytes": Game::HEAP_BYTES, "work_per_call": Game::WORK_PER_CALL,
+            "call_timeout_seconds": Game::WATCHDOG.as_secs(),
+            "rom_bytes": MAX_PACKAGED_BYTES, "compiler_input_bytes": Game::COMPILER_INPUT,
+            "compiler_process_bytes": Game::COMPILER_BYTES, "compiler_cpu_seconds": Game::COMPILER_SECONDS,
+            "compiler_timeout_seconds": Game::COMPILER_TIMEOUT.as_secs(), "compiler_reply_bytes": Game::COMPILER_REPLY,
+            "json_bytes_each": input::JSON_LIMIT, "report_bytes": files::REPORT_LIMIT, "timeout_seconds": TIMEOUT.as_secs()}),
+        ..Default::default()
+    };
     let result = run.execute(args, dir, &budgets);
     let mut report = json!({
         "version": 1, "partial": result.is_err(), "artifacts": [], "first_difference": null,
-        "limits": {"ticks": MAX_TICKS, "attempts": MAX_STEPS, "updates": MAX_UPDATES,
-            "vm_heap_bytes": Game::HEAP_BYTES, "work_per_call": Game::WORK_PER_CALL,
-            "call_timeout_seconds": Game::WATCHDOG.as_secs(),
-            "consecutive_stalls": MAX_STALLS, "rom_bytes": MAX_PACKAGED_BYTES, "compiler_input_bytes": Game::COMPILER_INPUT,
-            "compiler_process_bytes": Game::COMPILER_BYTES, "compiler_cpu_seconds": Game::COMPILER_SECONDS,
-            "compiler_timeout_seconds": Game::COMPILER_TIMEOUT.as_secs(), "compiler_reply_bytes": Game::COMPILER_REPLY,
-            "json_bytes_each": input::JSON_LIMIT, "report_bytes": files::REPORT_LIMIT, "timeout_seconds": TIMEOUT.as_secs()}
     });
     let status = match &result {
         Ok(()) => {

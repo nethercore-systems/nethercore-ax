@@ -78,6 +78,12 @@ fn exercise(root: &Path, option: &str, late: bool, swap: bool) {
     b.provision(u8::from(!swap), 2, ports[0], &key);
     for (player, corrected) in [(&mut a, false), (&mut b, late)] {
         let r = player.finish(0);
+        match option {
+            "--no-draw" => peer_limits(&r, "disabled", 4096),
+            "--check-slow" => peer_limits(&r, "slow", 8),
+            "--check-texture" => peer_limits(&r, "texture", 8),
+            _ => unreachable!(),
+        }
         assert_eq!(r["last_confirmed"], 3);
         assert_eq!(r["forward"], 4);
         for field in ["restores", "max_depth", "resimulated"] {
