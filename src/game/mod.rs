@@ -164,7 +164,7 @@ impl Game {
         context: &Context,
         delivery: Delivery,
     ) -> Result<Self, Fault> {
-        let mut selected = Err("unknown session mode");
+        let mut selected = context.check_mode(rom.contract_version(), None);
         rom.visit_modes(|mode| {
             if mode.id == context.mode {
                 selected = context.check_mode(rom.contract_version(), Some(&mode));
