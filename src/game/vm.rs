@@ -42,6 +42,8 @@ pub(super) struct Vm {
     meter: Box<Meter>,
     #[cfg(test)]
     pub(super) calls: Vec<&'static str>,
+    #[cfg(test)]
+    pub(super) spent: u32,
 }
 
 impl Drop for Vm {
@@ -86,6 +88,8 @@ impl Vm {
             meter: Box::default(),
             #[cfg(test)]
             calls: Vec::new(),
+            #[cfg(test)]
+            spent: 0,
         };
         unsafe {
             // The stable Box outlives lua_close, including after an arena restore.
@@ -171,17 +175,19 @@ impl Vm {
             }
             0
         }
-        #[cfg(test)]
-        self.calls.push(phase);
         let deadline = self.meter.begin(Game::WORK_PER_CALL, Game::WATCHDOG);
-        if let Err(reason) = self.meter.charge(native_units) {
+        #[cfg(test)]
+        self.meter.charge(self.spent).unwrap();
+        if self.meter.charge(native_units).is_err() {
             self.meter.end();
-            return Err(Fault::Guest(phase, Some(reason)));
+            return Err(Fault::Guest(phase, self.meter.take_stop()));
         }
         // cpcall protects even the initial closure/stack allocation, unlike pushing
         // a C closure and then entering pcall. The work borrow is synchronous only.
         let status =
             unsafe { ffi::lua_cpcall(self.l, invoke::<F>, ptr::from_mut(&mut work).cast()) };
+        #[cfg(test)]
+        self.calls.push(phase);
         self.meter.end();
         // Guest error objects are neither trusted reason codes nor public diagnostics.
         let stop = if Instant::now() >= deadline {
@@ -216,21 +222,26 @@ impl Vm {
     // Called only inside Game::draw's save/restore pair. The trusted wrapper
     // bounds and validates the private dense list; no guest references escape.
     pub(super) fn draw(&mut self, slot: Option<u8>) -> Result<View, Fault> {
-        // 16 full views still fit comfortably in the development 64 KiB report.
         const LIMIT: usize = View::CAPACITY;
+        const RESULTS: usize = 5;
+        const RECT_FIELDS: usize = 5;
+        const MESH_FIELDS: usize = 16;
+        const HUD_FIELDS: usize = 15;
+        // Reserve each list independently, including one lookup per row.
+        const NATIVE_UNITS: usize =
+            RESULTS + LIMIT * ((1 + RECT_FIELDS) + (1 + MESH_FIELDS) + (1 + HUD_FIELDS));
         let mut rects = Vec::with_capacity(LIMIT);
         let mut meshes = Vec::with_capacity(LIMIT);
         let mut hud = Vec::with_capacity(LIMIT);
         let mut canvas = None;
-        // Five results; per command, one lookup plus 15 mesh, 5 rect or 15 HUD fields.
-        self.run("draw", (5 + 38 * LIMIT) as u32, |l| unsafe {
+        self.run("draw", NATIVE_UNITS as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.draw".as_ptr());
             match slot {
                 Some(s) => ffi::lua_pushinteger(l, s.into()),
                 None => ffi::lua_pushnil(l),
             }
             ffi::lua_pushinteger(l, LIMIT as _);
-            ffi::lua_call(l, 2, 5);
+            ffi::lua_call(l, 2, RESULTS as _);
             if ffi::lua_isnil(l, -2) == 0 {
                 canvas = Some([
                     ffi::lua_tonumber(l, -2) as u32,
@@ -245,7 +256,7 @@ impl Vm {
             }
             for i in 1..=count {
                 ffi::lua_rawgeti(l, -1, i as _);
-                let values = std::array::from_fn(|j| {
+                let values: [i64; HUD_FIELDS] = std::array::from_fn(|j| {
                     ffi::lua_rawgeti(l, -1, (j + 1) as _);
                     let n = ffi::lua_tonumber(l, -1) as i64;
                     ffi::lua_pop(l, 1);
@@ -274,7 +285,7 @@ impl Vm {
                 ffi::lua_rawgeti(l, -1, i as _);
                 let mut seconds = None;
                 let mut lit = false;
-                let values = std::array::from_fn(|j| {
+                let values: [f32; MESH_FIELDS] = std::array::from_fn(|j| {
                     ffi::lua_rawgeti(l, -1, (j + 1) as _);
                     let value = ffi::lua_tonumber(l, -1) as f32;
                     if j == 4 && ffi::lua_isnil(l, -1) == 0 {
@@ -328,7 +339,7 @@ impl Vm {
             }
             for i in 1..=count {
                 ffi::lua_rawgeti(l, -1, i as _);
-                let mut rect = [0; 5];
+                let mut rect = [0; RECT_FIELDS];
                 for (j, value) in rect.iter_mut().enumerate() {
                     ffi::lua_rawgeti(l, -1, (j + 1) as _);
                     *value = ffi::lua_tonumber(l, -1) as i32;
