@@ -353,6 +353,56 @@ fn compact_mesh_refusal_and_recovery() {
 }
 
 #[test]
+fn compact_mesh_requires_named_order_opt_in() {
+    let c = Case::new("packing-object");
+    let (entry, mut mesh) = fixture(false);
+    mesh.as_object_mut().unwrap().remove("packing");
+    fs::write(c.root.join("ax.toml"), PROJECT).unwrap();
+    fs::write(c.root.join("main.luau"), entry).unwrap();
+    let output = c.root.join("game.axrom");
+    let export = |packing: &str, success: bool| {
+        // Keep the raw field spelling so duplicate keys reach the parser.
+        let source = mesh.to_string().replacen('{', &format!("{{{packing}"), 1);
+        fs::write(c.root.join("mesh.json"), source).unwrap();
+        let run = Command::new(EXPORT)
+            .arg(&c.root)
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.success(), success, "{packing}: {run:?}");
+        if !success {
+            assert!(String::from_utf8_lossy(&run.stderr).contains("mesh.json"));
+        }
+        fs::read(&output).unwrap()
+    };
+    let original = export("", true);
+    assert_eq!(original[section(&original)], 4);
+    let ordered = export(r#""packing":{},"#, true);
+    assert_eq!(ordered[section(&ordered)], 5);
+    assert_eq!(export(r#""packing":{"independent":false},"#, true), ordered);
+    for bad in [
+        "[true,true]",
+        "[true]",
+        "[]",
+        "[false,false,[]]",
+        "null",
+        "true",
+        r#"{"independent":1}"#,
+        r#"{"unknown":true}"#,
+        r#"{"independent":false,"independent":true}"#,
+    ] {
+        assert_eq!(export(&format!(r#""packing":{bad},"#), false), ordered);
+    }
+    let sorted = export(r#""packing":{"independent":true},"#, true);
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    for (rom, in_order) in [(ordered, true), (sorted, false)] {
+        slot.read_rom(&rom[..], None).unwrap();
+        compare(&mesh, &slot.installed().unwrap().mesh().unwrap(), in_order);
+    }
+}
+
+#[test]
 fn compact_mesh_seams_fallback_and_last_good() {
     let c = Case::new("packed-source");
     let dir = &c.root;

@@ -241,10 +241,28 @@ fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
     T::deserialize(d).map(Some)
 }
 
+// A positional struct would let [true] authorize triangle reordering. Require
+// a map, then let Packing's derive check field names, duplicates and types.
+fn packing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<compact::Packing>, D::Error> {
+    struct Named;
+    impl<'de> serde::de::Visitor<'de> for Named {
+        type Value = Option<compact::Packing>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a packing object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            present(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Named)
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Source {
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "packing")]
     pub packing: Option<compact::Packing>,
     pub positions: Vec<[f32; 3]>,
     pub triangles: Vec<[u32; 3]>,
