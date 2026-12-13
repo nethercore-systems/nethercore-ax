@@ -131,11 +131,12 @@ impl Vm {
                     ffi::lua_rawset(l, -3);
                 }
                 ffi::lua_pushnumber(l, f64::from(layers));
+                ffi::lua_pushcfunction(l, crate::collision::game::query);
                 // Never resolve guest imports against trusted globals, even at load time.
                 ffi::lua_newtable(l);
                 load(l, c"game", &guest, ffi::lua_gettop(l));
                 ffi::lua_remove(l, -2);
-                ffi::lua_call(l, 5, 3);
+                ffi::lua_call(l, 6, 3);
                 for (key, name) in [
                     (c"ax.draw", "draw"),
                     (c"ax.update", "update"),

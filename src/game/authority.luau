@@ -56,7 +56,7 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, clips, imageCount, guestChunk)
+return function(ctx, records, clips, imageCount, query, guestChunk)
     freeze_tree(ctx)
     if records then freeze_tree(records) end
     local players = ctx.player_count
@@ -87,6 +87,7 @@ return function(ctx, records, clips, imageCount, guestChunk)
     local function random_u16() return math.random(0, 65535) end
     local ax = table.freeze({
         session = function() return ctx end,
+        query = function(...) return query(inputs ~= nil, ...) end,
         record = function(id) return if records then records[id] else nil end,
         view = function() return view end,
         canvas = function(w, h)
