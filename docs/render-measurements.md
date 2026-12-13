@@ -36,7 +36,231 @@ Oracle: two equal side-by-side views, eye (0,0,4) toward −Z, orthographic vert
 
 `ax.mesh(x,y,z,rgb)` copies finite binary32 translations in metres and a linear RGB24 factor for the sole validated static mesh, only in `draw`. This development host bounds each view at 32 mesh commands independently of 32 rectangles; it reserves the recording payload before drawing. It reuses the ROM's graphics charge for the original 12-byte positions and 4-byte indices, holding upload staging through the first drain. One frame in flight, one submission per frame. Each nonempty view uses one instanced indexed draw and one group bind; every view has a separate blit bind. The same scratch color/depth pair is cleared per view. The ledger estimates 12 bytes per view pixel, one 4-byte output per target pixel, uniforms, instances and optional timestamp resolve, separately from temporary copies and mapping. These are logical payloads, not driver allocations, swapchain depth or peak VRAM. To bound hostile overdraw before submission the host refuses more than 2³⁰ triangle × view-pixels per frame, assuming full coverage. This conservative development guard is not a machine limit or GPU deadline. No display is opened in ordinary CI.
 
-The CPU `draw` receipt retains the temporary charge for both command vectors until the views are dropped, even though only rectangles are serialized. The Player admits the whole frame before configuring or acquiring a surface. Its output stays charged between redraws; a resize reserves the replacement alongside the old output until configuration, while same-size reconfiguration reuses the charge. The Windows pressure test leaves one byte too little, then retries at capacity using only the two small sizes above.
+The CPU `draw` receipt retains the temporary charge for all command vectors until the views are dropped, even though only rectangles are serialized. The Player admits the whole frame before configuring or acquiring a surface. Its output stays charged between redraws; a resize reserves the replacement alongside the old output until configuration, while same-size reconfiguration reuses the charge. The Windows pressure test leaves one byte too little, then retries at capacity using only the two small sizes above.
+
+## pickup-direct-v1: one directional light (#19)
+
+Pass a table instead of RGB24 to opt a draw into standard shading, e.g.
+`ax.mesh(0,0,0,{base=13395507, roughness=0.5, metallic=0, specular=1})`.
+The base is linear RGB24 (default white); the other factors are finite numbers
+in [0,1], defaulting to 0.8, 0 and 1. Unknown keys are errors. Numeric RGB24
+stays unlit, including beside a lit instance. The optional clip and seconds
+arguments are unchanged. Only values cross out of `draw`; a later table edit
+cannot affect an earlier instance. Budget 36 bytes per GPU instance, including
+one scalar for specular or the private unlit tag. This workload needs no image
+or extra instance upload.
+
+For smooth static shading, `mesh.json` can supply `normals` in position order.
+This selects development mesh record version 3 (`smooth-v3`), stride 24:
+the [static layout](adr/0004-cartridge-budget-and-export.md#envelope-3-one-unpacked-static-mesh-214)
+with a binary32 XYZ normal after each position. Validate squared length within
+1e-6 of one on export and admission. Charge 24V + 4I geometry bytes. No change
+to the envelope, XY winding, existing assets or glTF profile. Position-only and
+skinned meshes use the geometric face after posing; the interpolated normal
+also falls back to that face below squared length 1e-12. For mapped static
+meshes use the surface layout below.
+
+From the root on Windows, after the same release build as pickup-unlit-v1:
+
+```sh
+python -B tools/direct_check.py "$TMPDIR/pickup-direct-v1"
+```
+
+Freeze before readback: same sizes, two slots, orthographic camera (parallel
+V = +Z), depth, clear, single sample, transfer and two confirmed ticks as
+pickup-unlit-v1. Use BGRA8 sRGB, Depth24Plus and linear RGBA16F. The
+[pickup draw](../examples/pickup/direct.luau) reuses one indexed mesh. The
+[offline source and oracle](../tools/direct_check.py) build a radius 0.25 m
+front hemisphere (8 rings × 32 sectors, XY snapped to 1/4096 m) plus three
+constant-normal triangles: aligned to H, nearly perpendicular to V, and
+normalize(17,0,−11) on a tilted face. The last has N·L > 0 but N·H < 0;
+clamping N·H to zero must still give GGX D = 1/π at roughness 1. Read the
+first three columns as roughness 0, 0.5, 1; rows dielectric then metal; slots
+specular 0 then 1. Last column: fractional factors and unlit. Remove just the
+top-left draw in each view on contact. Run the separate unlit occlusion and
+reversed-depth controls above as well.
+
+At every pixel centre compute triangle coverage with the top-left rule and
+interpolate normals in binary64. Evaluate helper lanes in the same triangle
+for fine 2×2 differences of normalized normals. Add half the sum of squared
+differences (capped at 0.18) to roughness⁴, then clamp to [0.08⁴,1]. This
+filters within triangles, not silhouettes or jumps between flat faces; a
+subpixel highlight can still shimmer. No temporal filtering or motion verdict.
+Use light direction (0.6,0,0.8), radiance 3.5, Schlick with F0 interpolated
+from 0.04 × specular to base by metallic, (1−F)(1−metal) Lambert and GGX D.
+The independent reference uses 1/(1+ΛV+ΛL) for correlated Smith, not a
+separable approximation. Floor N·V at 1e−4, return zero for N·L ≤ 0. The
+shader guards half-vector length² at 1e−10 and visibility denominator at
+1e−6, uses |N×H|² to avoid cancellation and caps radiance at binary16 max.
+
+Require every HDR channel finite, alpha exactly one, RGB absolute error ≤
+0.00015 + 0.005 × |binary16 reference| (half conversion and binary32
+interpolation/derivatives), display RGB within one code, opaque alpha exact.
+No pixel masks. Before launching, require over ten rejected samples per size
+for fixed specular, no variance, wrong floor, wrong roughness power and
+separable Smith. `check-window` replays the same lit recordings after resize
+to a texture on the same device; require identical HDR and display within
+one code. Also run `check-texture` independently. Each `.rgba16f` is top-down
+in view order with the reported row stride. Check the reported backend, not
+just the requested one. One submission per recording per sink and size, no
+warmup. GPU frame time includes the diagnostic HDR copies; mesh pass time
+excludes them. Use individual observations, not tail or hardware claims.
+
+## pickup-material-v1: standard slots (#43)
+
+Use the same `ax.mesh` table and [direct light](#pickup-direct-v1-one-directional-light-19).
+`{}` works without images or a shader. For example, `{base_map=1, orme=2,
+normal=3, metallic=1, vertex_color=true}` uses the first three images in
+`mesh.json`. Each field is optional. IDs are positive one-based integers, not
+GPU handles. An unknown ID fails the draw. Change a field before another call
+to override just that instance; set it to `nil` to restore its default. See the
+[editable pickup draw](../examples/pickup/material.luau), including three
+neighbors sharing a table. Numeric RGB24 remains unlit.
+
+| Input | Evaluation in linear light |
+|---|---|
+| `base_map` | Decode only RGB from sRGB. Multiply by linear RGB24 `base` (white). Multiply straight linear A by `opacity` (1). If `vertex_color=true`, multiply both by interpolated linear vertex RGBA. Missing or disabled color is white. |
+| `orme` | Linear R × `ao` (1), G × perceptual `roughness` (0.8), B × `metallic` (0), A × `emission` (0). Missing multipliers are one. Set `metallic=1` to use B as authored, or omit the map for scalar metal. |
+| `normal` | Linear tangent-space RGB, not a color. Map UNORM to −1…1, taking byte 128 as exact zero in X/Y. Ignore A. Flat `[128,128,255,255]` and omission preserve the smooth normal. |
+
+Scalar factors are finite in [0,1] except nonnegative binary32 emission
+strength, which may exceed one. Dielectric F0 is `0.04 × specular` (default
+specular 1), not a texture. Add evaluated albedo × emission mask × strength
+once outside lighting. AO scales only indirect diffuse, currently zero (#44).
+The HDR pass blends straight RGB over the previous color using evaluated
+opacity once and stores that opacity in A. Zero discards; other fragments
+use the existing less/write depth test, so submit translucent layers far to
+near. Display alpha is opaque. No automatic transparency sorting here.
+
+### Authoring and packing
+
+For this unpacked development path add `normals` and a `surface` object to
+the [static JSON mesh](adr/0004-cartridge-budget-and-export.md#envelope-3-one-unpacked-static-mesh-214).
+Provide `uv` pairs, `tangents` XYZW and optional `colors` RGBA in position
+order. Use finite binary32 values, color in [0,1], orthogonal unit N and T
+(squared lengths and dot product within 1e−6), W = ±1 constant across each
+triangle. Split mirrored seams. T follows increasing U. Reproject T against
+interpolated N, normalize, use `B = W × cross(N,T)` for increasing V and
+normalize `T*x + B*y + N*z`. A collapsed T falls back to N. The existing
+normal-variance filter runs on the perturbed result.
+
+Optional `surface.images` example: `{"size":[2,1],"layers":[[[8,128,220,153],[232,96,64,240]]]}`.
+Each layer is width × height RGBA8 pixels, row-major, top left first. One UV
+set, U right, V down, nearest repeat in both axes (including negative UVs),
+level zero, no implicit transforms. Bake any common transform into UVs and
+recompute tangents for the final basis. Reuse a layer ID rather than duplicating
+pixels. This is a reference source, not automatic image or glTF import (#24).
+
+For conversion, glTF metallic-roughness supplies G/B; occlusion has its own
+R reference. Pack together only when UV sets, transforms, grids and samplers
+agree with the destination. Otherwise explicitly bake to a common domain
+within agreed error or diagnose the material and incompatible inputs. Neutral
+missing channels use 255. A glTF emissive RGB result after decoding and factors
+must equal evaluated albedo times a nonnegative scalar at every sample,
+including vertex tint. Black albedo cannot emit a nonblack result. Choose a
+common strength and encode the ratio divided by strength in ORME.A; verify
+after quantization. Independent colors that fail this test need an explicitly
+approved faithful bake or a source/material-specific refusal. Never tint,
+drop or store them in opacity. The static glTF/GLB profile still refuses materials.
+
+`surface-v4` keeps the mesh header, indices, winding and checksum; version 4,
+stride 64: XYZ, normal, UV, tangent and RGBA as little-endian binary32. An
+optional tail before the digest holds positive little-endian u32 width, height
+and layer count then exactly the RGBA8 bytes. Validate in place and charge
+the full payload once as resident. Planned graphics is `64V + 4I + 4WHL`;
+temporary upload reserves geometry plus `align256(4W) × H × L` until drain.
+Reject unsupported device dimensions or insufficient staging before upload.
+Views using extra factors, tint or maps add 28 bytes per instance to the 36-byte
+draw and reserve CPU and upload copies. These are payloads, not physical VRAM.
+
+### Check the Player
+
+```sh
+cargo test --locked --release --test script_export surface_mesh_charges_and_recovers
+cargo build --locked --release --bin ax-export --bin ax-player
+python -B tools/material_check.py "$TMPDIR/pickup-material-v1"
+```
+
+The [check](../tools/material_check.py) freezes every HDR and display pixel
+and rejecting controls before capture. Same two sizes, ticks, seats, camera,
+light and output checks as pickup-direct-v1. Compare finite binary16 RGBA
+within `0.00015 + 0.005 × |reference|`, exact opaque alpha, display RGB ±1
+code. The split square has N=(0,0.6,0.8), T=±X, W=∓1; the mirrored halves
+share B. Test both sides of the seam and all four texels without masking.
+Require unchanged direct and emissive output as AO varies; this does not
+qualify an environment. A separate diagnostic can substitute 0.5 for the
+zero indirect term: first-row fourth and third-row first two squares must
+gain 0.5, `0.5 × 48/255` and zero respectively, not sRGB-decoded gains.
+
+Compare the moved image-free and mapped ROMs with drawing off, CPU drawing,
+Vulkan and DX12 window and texture checks. Require a single retained upload,
+same-device replay, matching gameplay, zero live charges after unload and
+refusal of an invalid reference or oversized staging. `draws_by_map_count`
+counts standard instances using 0/1/2/3 loads per covered fragment. Each
+nonoverlapping square covers `(height/8)²` pixels; verify actual coverage
+and exclude the discarded unmapped squares. The image-free case uses zero
+image bytes and loads. Nine 2×2 layers use 144 bytes and 4,608 staging bytes;
+the mapped workload needs 49,152 / 76,800 logical loads per frame at the two
+sizes. These are not hardware counters, helper lanes or cache traffic.
+
+## pickup-pose-v2: one clip (#20)
+
+In `draw`, use `ax.mesh(x,y,z,rgb,"lift",seconds)` for the [pickup variant](../examples/pickup/pose.luau). Omit both final arguments for the unanimated pose. The game chooses finite binary32 seconds, e.g. from a checkpointed move counter. Only the admitted clip ID works. No pose or host clock enters `update`.
+
+The Player samples each [channel](adr/0004-cartridge-budget-and-export.md#development-mesh-with-one-clip-20) at its own times. Clamp outside the keys, including one-key holds. STEP holds until the next key, LINEAR uses vector lerp or shortest-arc quaternion slerp, CUBICSPLINE uses component Hermite with tangents multiplied by the interval in seconds, without quaternion sign flips. Normalize sampled rotations; reject a zero quaternion or overflowing pose. In right-handed metres (+Y up, +Z facing), compose parent × T × R × S, then multiply each model matrix by its inverse bind. The unlit vertex shader sums weighted transformed positions before the instance offset and camera. Each instance adds 64 bytes per joint to the view's storage buffer; charge CPU palette and upload staging as temporary, GPU palette as planned graphics. Check the device binding size and frame budgets before allocation.
+
+Run on Windows with both backends and a fresh output directory, without opening a window:
+
+```sh
+cargo test --locked --release --bin ax-player presentation::pose -- --include-ignored --nocapture --test-threads=1
+cargo build --locked --release --bin ax-export --bin ax-player
+python -B tools/pose_check.py "$TMPDIR/pickup-pose-v2"
+```
+
+The [check](../tools/pose_check.py) replaces only the pickup mesh and draw callback, exports and removes the source copy. Same camera, sizes, clear and inputs as `pickup-unlit-v1`. Tick 0 shows bind and 0.25 s; tick 1 shows 0.75 and 2.25 s. Nine vertices, three isolated triangles. The second ROM weights the last triangle across joints 1–4 of five by 0.1/0.2/0.3/0.4. Before launching the Player, compute projected vertices, silhouettes and centroids independently using the authored polynomial and angle. Compare every BGRA pixel: opaque alpha, RGB within one code, either adjacent color within 0.03 px of the contour, maximum centroid error 0.65 px. Substituting the first key for 0.75 s must fail by over 100 pixels; substituting rigid for four weights must fail by over 50.
+
+Compare `run`, `draw` and both `check-texture` results. Verify actual `graphics.backend`, not just `WGPU_BACKEND`. Each backend directory contains `report.json` and raw frames; `expected-N.json` and `.bgra` are the reference, not GPU captures. `mesh_pass_ns` brackets each view's indexed pass including clear, not the blit; `gpu_ns` covers the whole render, `mesh_encode_ns` includes CPU sampling and view encoding. Missing or null timestamps are unmeasured. These small offscreen draws do not qualify hardware, window behavior or artistic quality.
+
+## Two named clips from glTF or GLB (#278)
+
+Declare `mesh = "pickup"` and `mesh_source = "mesh.gltf"` or `"mesh.glb"` before `[modes]` in `ax.toml`. Use the [same root files, buffer rules and import allowances](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221). The catalog and exporter read the source directly. No `mesh.json`, animation conversion step or source files at play time.
+
+In `draw`, call `ax.mesh(0, 0, 0, 16777215, "clip-1", seconds)` for the second animation. Omit both final arguments for bind. The IDs `clip-0` and `clip-1` follow the glTF animation array, not the display names: renaming or duplicating a label leaves selection alone; reordering changes it. `Skin::clip_ids()` and `Skin::named` give the corresponding IDs, original labels and durations (last key in seconds across all channels). The game supplies each time, including any loop or hold. No autoplay, blend, simulation pose or joint math. The [single-clip sampling rules](#pickup-pose-v2-one-clip-20) apply independently, starting from local bind TRS on every draw.
+
+Development import profile:
+
+- One scene with two roots: an identity leaf referencing mesh 0 and skin 0, and the root of a joint-only tree. Use joint-local TRS, not matrices. One indexed CCW relief as above, with source-space POSITION bounds. Do not bake joint transforms into the vertices. Use metres, +Y up and +Z facing. The importer remaps nodes, palette slots and FLOAT MAT4 inverse binds together to parent-first order; omitted inverse binds mean identity.
+- Use dense views, unsigned byte or short VEC4 `JOINTS_0` and FLOAT VEC4 `WEIGHTS_0`. An optional matching `_1` pair is scanned too. Ignore zero weights before resolving indices. Require one to four distinct nonzero influences, positive and summing to one within 1e-6. Never truncate or renormalize.
+- Two nonblank named animations. Target a joint's translation, rotation or scale at most once per clip. Supply FLOAT SCALAR seconds with min/max and FLOAT VEC3 or XYZW VEC4 outputs; STEP, LINEAR (default) and CUBICSPLINE are sampled directly. Keep incoming/value/outgoing vectors for each cubic key. Reused samplers count each time against the tool's 16 MiB expanded key-data allowance. No materials, morphs, extensions, inferred collision or key reduction.
+
+The [v5 packer](adr/0004-cartridge-budget-and-export.md#compressed-presentation-meshes-42) also accepts target 6 for this pair. Use v2 vertex, index and joint data with two differences: replace the single ID with two records (`u16` UTF-8 byte length, name, binary32 duration), and store two `u8` channel counts per joint followed by the two channel lists in order. One hierarchy and one set of inverse binds. Admission checks both lists and durations, even for an unplayed clip. Lossy vertices must qualify across both clips; the rotating fixture uses compressed float rows. Neither the old skin record nor the mesh upload changes.
+
+Run `cargo test --locked --release -p ax-bench --test cpu_player skinned_gltf -- --nocapture --test-threads=1`. The [fixture and oracle](../tests/support/skinned.rs) check input and whole-ROM SHA-256 on the normal test path. Add `--include-ignored` after `--` for offscreen GPU evidence under `TMPDIR` (sources, two exports, moved ROMs, reports and raw frames). Compare the hashes across Windows and Linux, not GPU timestamps or exact pixels across adapters.
+
+Two white squares mark the rigid tip and four-weight patch. Compare decoded centres within 0.000002 m and all bright pixel centroids within 1 px, at both sizes. One view turns around (0.125, 0) by π/4 radians per second with a local STEP jump at 0.75 s. The other scales about that pivot and follows two cubic arcs with equal endpoint values and opposite slopes: displacement `slope × interval × u × (1−u)` over 0.5 and 2 seconds. Check bind, interior samples, either side of the jump, endpoints and clamping. Wrong clip, omitted binds and redistributed weights must each miss the affected marker by more than 5 px. Compare the confirmed result with no draw and require zero live charges after unload.
+
+## bitmap-hud-v1: Player display pass (#21)
+
+Run from the checkout with a Vulkan or DX12 adapter and a new output directory. No window is opened.
+
+```sh
+cargo test --locked --release -p ax-graphics
+AX_HUD_OUT="$TMPDIR/bitmap-hud-v1" cargo test --locked --release --bin ax-player presentation::bitmap:: -- --ignored --nocapture --test-threads=1
+cargo build --locked --release --bin ax-player --bin ax-export
+python tools/hud_check.py "$TMPDIR/hud-edges"
+```
+
+The [split-view check](../tools/hud_check.py) exports each case and compares both complete Player `check-texture` frames (640×256 and 768×320). At 640×256, logical bottom 13 excludes row 100, top 13 includes it, and bottom 14 retains it. Left and right clips meet at local x=7.5. Both the 200-unit and two-billion-unit sprites change texel at local x=100; moving the latter left one unit moves the transition to 99. Clip, destination and internal texel edges are projected during CPU frame preparation, outside `hud.encode_ns`.
+
+The [reference entry and independent oracle](../tools/player/presentation/bitmap.rs) use the ordinary exporter, ROM admission, read-only Game draw and Player texture sink. The development graphics modes still require a static mesh; this entry draws no geometry over the scene clear. The existing rectangle receipt is not a GPU layer. During `draw()`:
+
+- Optionally call `ax.canvas(width, height)` once before the first sprite or text. Otherwise use view-local target pixels. [Canvas](../crates/ax-graphics/src/canvas.rs) centers the largest fitting integer scale, or fits fractionally below 1×. Its `pointer` inverts that offset and scale, excluding bars and other views. Bars retain the scene underneath.
+- `ax.sprite(id, sx, sy, sw, sh, x, y, width, height, rgba, clip)` scales a nearest region to a top-left destination. Coordinates are integers, sizes positive, tint straight linear RGBA8 packed red first (white: `4294967295`). Bundled 4×3 sRGB atlases 1 and 2 have white at (1,1) with alpha 255 and 128 respectively, opaque gray at (2,1) and magenta guard texels elsewhere.
+- `ax.text(font, string, x, y, rgba, clip)` uses bundled font 1: digits, blank space, hollow replacement box otherwise. Each Unicode scalar advances eight units, with 3×5 ink cells drawn at 2×. Both calls copy an optional half-open `{left, top, right, bottom}`. Empty clips paint nothing. Missing handles and invalid source regions increment frame diagnostics per affected quad and skip only that quad.
+
+The recorder uses its existing development capacity of 32 entries per view for the combined sprite/glyph list, counting spaces and rejected handles. This is not a machine limit. Each quad counts as two triangles for frame admission. One display pass follows tone mapping, with linear premultiplied source-over in submission order. Only consecutive matching texture and scissor runs merge. The first visible batch charges the three textures once (756 bytes each in resident and planned graphics, 11 aligned upload rows temporary); the scene holds them until teardown. Frame charges include CPU plan capacity, actual 52-byte instances, staging and any padded readback and packing. The separate admission check refuses one byte short in each pool before submission, then retries at capacity.
+
+Compare every top-down BGRA8 sRGB pixel in `frame-1.raw` (640×480, 2× with 60-pixel bars) and `frame-2.raw` (240×135, 0.75×) with the corresponding `expected-WIDTH.rgba` after channel swap. Allow ±1 display code for RGB conversion and rounding, exact opaque alpha. Swapping blue and green or removing the text clip must each fail the base reference at both sizes and pass its own. `report.json` records actual batch and byte counts. `hud.encode_ns` times instance-buffer creation and pass encoding on the CPU, excluding preparation, pipeline creation, queue submission and readback. `hud.gpu_ns` spans encoder timestamps immediately around the HUD only, or null when unavailable. One observation per size, no warmup, first upload then retained reuse; not a performance threshold.
 
 ## Reproduce and compare
 

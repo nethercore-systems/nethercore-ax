@@ -1,4 +1,5 @@
-//! The host's retained indexed mesh and single-light forward draw. No cartridge API.
+//! Host-owned forward rendering and display composition. No cartridge GPU API.
+pub mod canvas;
 pub mod display;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use glam::{Mat4, Vec3};
@@ -41,6 +42,7 @@ pub struct Mesh {
     vertices: w::Buffer,
     indices: w::Buffer,
     count: u32,
+    images: Option<w::TextureView>,
 }
 impl Mesh {
     /// Trusted baked little-endian position/normal/UV vertices and triangle indices.
@@ -53,24 +55,51 @@ impl Mesh {
             vertices: buffer(device, "mesh vertices", vertices, w::BufferUsages::VERTEX),
             indices: buffer(device, "mesh indices", indices, w::BufferUsages::INDEX),
             count: u32::try_from(indices.len() / 4).unwrap(),
+            images: None,
         }
     }
 }
+/// Additional values copied at submission. Map IDs are one-based, zero is absent.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct Surface {
+    pub opacity: f32,
+    pub ao: f32,
+    pub emission: f32,
+    pub vertex_color: u32,
+    pub maps: [u32; 3],
+}
+
+impl Default for Surface {
+    fn default() -> Self {
+        Self {
+            opacity: 1.,
+            ao: 1.,
+            ..Self::zeroed()
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Material {
     base: [f32; 3],
     roughness: f32,
     metallic: f32,
+    specular: f32,
 }
 impl Material {
     pub fn new(base: [f32; 3], roughness: f32, metallic: f32) -> Option<Self> {
+        Self::standard(base, roughness, metallic, 1.)
+    }
+    pub fn standard(base: [f32; 3], roughness: f32, metallic: f32, specular: f32) -> Option<Self> {
         base.into_iter()
-            .chain([roughness, metallic])
+            .chain([roughness, metallic, specular])
             .all(|v| (0.0..=1.0).contains(&v))
             .then_some(Self {
                 base,
                 roughness,
                 metallic,
+                specular,
             })
     }
 }
@@ -79,10 +108,19 @@ impl Material {
 pub struct Draw {
     offset_rough: [f32; 4],
     base_metal: [f32; 4],
+    specular: f32,
 }
 impl Draw {
+    pub fn unlit(offset: Vec3, base: [f32; 3]) -> Self {
+        Self {
+            offset_rough: offset.extend(0.).to_array(),
+            base_metal: Vec3::from(base).extend(0.).to_array(),
+            specular: -1.,
+        }
+    }
     pub fn at(offset: Vec3, material: Material) -> Self {
         Self {
+            specular: material.specular,
             offset_rough: offset.extend(material.roughness).to_array(),
             base_metal: Vec3::from(material.base)
                 .extend(material.metallic)
@@ -95,7 +133,7 @@ fn pipeline(
     device: &w::Device,
     shader: &w::ShaderModule,
     entries: (&str, &str),
-    format: w::TextureFormat,
+    target: w::ColorTargetState,
     buffers: &[Option<w::VertexBufferLayout>],
     depth_stencil: Option<w::DepthStencilState>,
 ) -> w::RenderPipeline {
@@ -116,7 +154,7 @@ fn pipeline(
             module: shader,
             entry_point: Some(fragment),
             compilation_options: Default::default(),
-            targets: &[Some(format.into())],
+            targets: &[Some(target)],
         }),
         multiview_mask: None,
         cache: None,
@@ -142,10 +180,16 @@ pub struct Targets {
 }
 impl Targets {
     pub fn new(device: &w::Device, size: [u32; 2]) -> Self {
+        Self::with_readback(device, size, false)
+    }
+    pub fn with_readback(device: &w::Device, size: [u32; 2], copy: bool) -> Self {
         use w::TextureUsages as U;
+        let mut usage = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING;
+        if copy {
+            usage |= U::COPY_SRC;
+        }
         Self {
-            color: texture(device, size, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)
-                .create_view(&Default::default()),
+            color: texture(device, size, HDR, usage).create_view(&Default::default()),
             depth: texture(device, size, DEPTH, U::RENDER_ATTACHMENT)
                 .create_view(&Default::default()),
         }
@@ -162,7 +206,7 @@ impl MeshRenderer {
     pub fn new(device: &w::Device) -> Self {
         Self::with_layout(
             device,
-            "vertex",
+            ("vertex", "fragment"),
             32,
             &w::vertex_attr_array![0=>Float32x3,1=>Float32x3],
         )
@@ -171,15 +215,85 @@ impl MeshRenderer {
     pub fn positions(device: &w::Device, xyz: &[u8], indices: &[u8]) -> (Self, Mesh) {
         let renderer = Self::with_layout(
             device,
-            "position_only",
+            ("position_only", "fragment"),
             12,
             &w::vertex_attr_array![0=>Float32x3],
         );
         (renderer, Mesh::buffers(device, xyz, indices))
     }
+    /// Admitted XYZ and normal, using the inspector's vertex entry without UV padding.
+    pub fn smooth(device: &w::Device, vertices: &[u8], indices: &[u8]) -> (Self, Mesh) {
+        let renderer = Self::with_layout(
+            device,
+            ("vertex", "fragment"),
+            24,
+            &w::vertex_attr_array![0=>Float32x3,1=>Float32x3],
+        );
+        (renderer, Mesh::buffers(device, vertices, indices))
+    }
+    /// Admitted XYZ, normal, UV, signed tangent, linear color and optional RGBA8 layers.
+    pub fn surface(
+        device: &w::Device,
+        queue: &w::Queue,
+        vertices: &[u8],
+        indices: &[u8],
+        images: Option<(w::Extent3d, &[u8])>,
+    ) -> (Self, Mesh) {
+        let mut mesh = Mesh::buffers(device, vertices, indices);
+        mesh.images = images.map(|(size, pixels)| {
+            let image = device.create_texture(&w::TextureDescriptor {
+                label: Some("mesh images"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format: w::TextureFormat::Rgba8Unorm,
+                usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            queue.write_texture(
+                image.as_image_copy(),
+                pixels,
+                w::TexelCopyBufferLayout {
+                    bytes_per_row: Some(size.width * 4),
+                    rows_per_image: Some(size.height),
+                    ..Default::default()
+                },
+                size,
+            );
+            image.create_view(&w::TextureViewDescriptor {
+                dimension: Some(w::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
+        });
+        let fragment = if images.is_some() {
+            "mapped"
+        } else {
+            "fragment"
+        };
+        let renderer = Self::with_layout(
+            device,
+            ("surface", fragment),
+            64,
+            &w::vertex_attr_array![0=>Float32x3,1=>Float32x3,7=>Float32x2,8=>Float32x4,9=>Float32x4],
+        );
+        (renderer, mesh)
+    }
+
+    /// Admitted XYZ, four joint indices and four weights per vertex.
+    pub fn skinned(device: &w::Device, vertices: &[u8], indices: &[u8]) -> (Self, Mesh) {
+        let renderer = Self::with_layout(
+            device,
+            ("skinned", "fragment"),
+            44,
+            &w::vertex_attr_array![0=>Float32x3,4=>Uint32x4,5=>Float32x4],
+        );
+        (renderer, Mesh::buffers(device, vertices, indices))
+    }
     fn with_layout(
         device: &w::Device,
-        vertex: &str,
+        entries: (&str, &str),
         array_stride: u64,
         attributes: &[w::VertexAttribute],
     ) -> Self {
@@ -187,8 +301,15 @@ impl MeshRenderer {
         Self(pipeline(
             device,
             &shader,
-            (vertex, "fragment"),
-            HDR,
+            entries,
+            w::ColorTargetState {
+                format: HDR,
+                blend: Some(w::BlendState {
+                    color: w::BlendState::ALPHA_BLENDING.color,
+                    alpha: w::BlendComponent::REPLACE,
+                }),
+                write_mask: w::ColorWrites::ALL,
+            },
             &[
                 w::VertexBufferLayout {
                     array_stride,
@@ -196,9 +317,9 @@ impl MeshRenderer {
                     attributes,
                 },
                 w::VertexBufferLayout {
-                    array_stride: 32,
+                    array_stride: size_of::<Draw>() as u64,
                     step_mode: w::VertexStepMode::Instance,
-                    attributes: &w::vertex_attr_array![2=>Float32x4,3=>Float32x4],
+                    attributes: &w::vertex_attr_array![2=>Float32x4,3=>Float32x4,6=>Float32],
                 },
             ]
             .map(Some),
@@ -221,9 +342,25 @@ impl MeshRenderer {
         mesh: &Mesh,
         draws: &[Draw],
     ) -> usize {
+        self.render_instances(device, encoder, target, lighting, mesh, (draws, &[], &[]))
+    }
+
+    /// One contiguous column-major palette per skinned instance, in draw order.
+    pub fn render_instances(
+        &self,
+        device: &w::Device,
+        encoder: &mut w::CommandEncoder,
+        target: &Targets,
+        lighting: Lighting,
+        mesh: &Mesh,
+        (draws, palettes, surfaces): (&[Draw], &[[f32; 16]], &[Surface]),
+    ) -> usize {
         let mut frame = [0f32; 24];
         frame[..16].copy_from_slice(&lighting.clip.to_cols_array());
         frame[16..19].copy_from_slice(&lighting.eye.to_array());
+        if !palettes.is_empty() {
+            frame[19] = (palettes.len() / draws.len()) as f32;
+        }
         frame[20..24].copy_from_slice(
             &lighting
                 .toward_light
@@ -231,13 +368,15 @@ impl MeshRenderer {
                 .extend(u8::from(lighting.lit) as f32)
                 .to_array(),
         );
+        if lighting.lit && !surfaces.is_empty() {
+            frame[23] = 2.;
+        }
         let uniform = buffer(
             device,
             "view and light",
             cast_slice(&frame),
-            w::BufferUsages::UNIFORM,
+            w::BufferUsages::UNIFORM | w::BufferUsages::STORAGE,
         );
-        let group = bind(device, &self.0, uniform.as_entire_binding());
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("AX forward"),
             color_attachments: &[Some(attachment(
@@ -262,6 +401,43 @@ impl MeshRenderer {
         if draws.is_empty() {
             return 0;
         }
+        // With default factors the shader never reads binding 2. Reuse the
+        // read-only view buffer rather than uploading dummy values per draw.
+        let extra = (!surfaces.is_empty()).then(|| {
+            buffer(
+                device,
+                "surface factors",
+                cast_slice(surfaces),
+                w::BufferUsages::STORAGE,
+            )
+        });
+        let entry = |binding, resource| w::BindGroupEntry { binding, resource };
+        let mut entries = [
+            entry(0, uniform.as_entire_binding()),
+            entry(2, extra.as_ref().unwrap_or(&uniform).as_entire_binding()),
+            entry(0, uniform.as_entire_binding()),
+        ];
+        let poses;
+        let entries = if let Some(images) = &mesh.images {
+            entries[2] = entry(3, w::BindingResource::TextureView(images));
+            &entries[..]
+        } else if !palettes.is_empty() {
+            poses = buffer(
+                device,
+                "joint palettes",
+                cast_slice(palettes),
+                w::BufferUsages::STORAGE,
+            );
+            entries[2] = entry(1, poses.as_entire_binding());
+            &entries[..]
+        } else {
+            &entries[..2]
+        };
+        let group = device.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("mesh view"),
+            layout: &self.0.get_bind_group_layout(0),
+            entries,
+        });
         let instances = buffer(
             device,
             "frame-local draws",
@@ -297,7 +473,7 @@ impl Blit {
             device,
             &shader,
             ("vertex", if tone_map { "tonemap" } else { "display" }),
-            format,
+            format.into(),
             &[],
             None,
         ))

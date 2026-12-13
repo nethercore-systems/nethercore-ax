@@ -4,6 +4,8 @@ The CPU-only `ax-player run` command runs an exported Game with local seats and 
 
 ## Try the pickup duel
 
+The [pickup game](../examples/pickup/main.luau) uses `ax.random_u16()` in `init()` and reads the [action sample](luau-reference.md#read-actions-in-update) in `update()`. Its [schema-2 manifest](../examples/pickup/ax.toml) declares one button, `move`.
+
 From the repository root in Bash (including Git Bash), use the [contributor toolchain](../CONTRIBUTING.md#fresh-checkout). Use a private, stable local directory on a filesystem supporting hard links. Start with a fresh directory each time.
 
 ```sh
@@ -52,6 +54,34 @@ From the checkout, `cargo test --locked --release -p ax-bench --bin ax-player --
 
 The [declared pickup mesh](../examples/pickup/mesh.json) travels inside the ROM. For [envelope 3](adr/0004-cartridge-budget-and-export.md#envelope-3-one-unpacked-static-mesh-214), `identity.mesh` reports the admitted ID, vertex and index counts, min/max XYZ and SHA-256 of the raw position and index buffers together. Change the tip's Z from 0.25 to 0.5 and re-export: the maximum Z and geometry hash change, not the `pickup` ID or score. Neither CPU command renders the mesh.
 
+## Read two placements of one pickup
+
+From `play`, try the [record declarations](../examples/pickup/records.toml) and [Luau rules](../examples/pickup/records.luau) in a separate project. The original duel stays unchanged.
+
+```sh
+mkdir ../records
+cp ../source/records.toml ../records/ax.toml
+cp ../source/records.luau ../records/main.luau
+cp ../source/mesh.json ../records/
+"$bin/ax-export" ../records ../records/first.axrom
+mv ../records/first.axrom .
+"$bin/ax-player" run first.axrom --session duel.json --ticks 4 --neutral --out first
+```
+
+`ax.record("lane")` returns an immutable region; its `properties.start` names the `west` marker. Look up either kind by stable ID, not file order. A missing ID or absent scene returns nil. Each record has `id`, `kind`, optional `mesh` ID, `properties` and `world`. The latter holds four XYZ columns: the transformed X, Y and Z axes, then position in metres at indices 10–12. Records and their nested tables are read-only even through aliases. No collision or movement is implied.
+
+The Luau runners collect 25 and 10 on tick 0. In `../records/ax.toml`, change only `west` to `amount = 40` and `translation = [1, 1, 3]`. Repeat the export, move and run with `second.axrom` and `--out second`. Parent scale and rotation move west from world X = 1 to 3. Expect 40 and 10 on tick 2, a different ROM hash, and identical mesh, rules and Player hashes. See [development encoding and limits](adr/0004-cartridge-budget-and-export.md#envelope-4-flat-scene-records-220).
+
+### Edit the source without a window
+
+Run `cargo test --locked --release -p ax-bench --test cpu_player --test script_export records -- --nocapture --test-threads=1` from the repository root. The [authoring check](../tests/support/document.rs) starts with west unbound and a developer range of 1–40. The [Luau command](../examples/pickup/edit.luau) moves west, changes 25 to 40 and binds it to east's `pickup` in one edit. A second VM undoes and redoes it. A blocked save leaves 25:10 playable; retry, reopen and ordinary export produce 40:10 at tick 2 with unchanged geometry. The check also measures a grouped edit of two custom records among 255, not a UI drag or a performance target.
+
+The trusted host opens [one project](../src/cartridge/export/document.rs) with per-input and history byte allowances. `Project::grant` creates a fresh metered Editor VM and a revocable lease before trusted code runs. `Read` grants `project.list()` (document names and mesh ID → source name) and `project.read("ax.toml")` (source text, detached typed scene, opaque revision and dirty flag). `Edit` adds `project.edit(name, revision, fullSource)`, `undo(name, revision)` and `redo(name, revision)` on that same table. Only `EditAndSave` adds `save(name, revision)`. The host drops the lease on teardown. Opening a project never loads a tool.
+
+Mutations return true or, like failed reads, `nil, diagnostic` with `code` and human-readable `detail`. For field faults, use `context`, `field` and, when applicable, `record`. Context identifies `root`, `modes`, `scene`, `fields` (property declarations), `records` (ID, record shape or composed transform), `record` (direct keys) or `properties` (developer values). For example, `east.parent` and `east.properties.parent` both report `record = "east"` and `field = "parent"`, but their contexts are `record` and `properties` respectively. Keys longer than 255 UTF-8 bytes or matching `sha256:` plus 64 lowercase hex digits are represented by `sha256:` plus the key's SHA-256 hex digest.
+
+Edits cannot redefine the schema, Game declarations or catalog. History counts whole source versions including the current one, evicts oldest first and refuses an edit if both endpoints cannot fit. On `external`, retain both versions for reconciliation; only deliberate host `reload()` replaces the buffer and clears history. As in [ADR 0011](adr/0011-document-transactions.md), use stable local files: a sibling stage and final byte comparison are not a concurrent-writer lock or power-loss guarantee.
+
 ## Check the final draw without a display
 
 From the same `play` directory, use `draw` instead of `run` to record one frame after the final confirmed update, once per local slot in order:
@@ -79,7 +109,7 @@ From the same `play` directory, use the ordinary pickup ROM and `duel.json`. Thi
 The 120 Hz clock runs for 30 seconds including unfocused time. Focus the window, move the pointer inside and press **F8** to enable input. The title shows seat assignments, held state and the number of ticks with a press. No input is armed at launch. Closing early aborts the recording.
 
 1. Run the commands separately. In `keyboard`, hold **Space** alone first for at least two ticks. In `mouse`, hold the **physical right mouse button** alone first instead. Only the corresponding slot should go down. Expect `result.outcome.values` of `{"1":1,"2":0}` and `{"1":0,"2":1}` respectively. Only the first confirmed result counts. Shorter taps can register both edges without moving. The mesh is not a score display.
-2. Hold both, then release one. The other stays down. Press **F2** to move the mouse between slot 2 and slot 1 at the next tick boundary. Its old contribution releases; it cannot press on the new slot until released and pressed again. Space stays on slot 1. On slot 1 either control can hold the action.
+2. Hold both, then release Space. With only the right button down, press **F2** to move the mouse from slot 2 to slot 1 at the next tick boundary. Both slots should be up until you release and press right again. Space stays on slot 1. On slot 1 either control can hold the action. Repeat the held-right transfer with Space up to return the mouse to slot 2.
 3. Return to split controls. With Space down, switch focus to a safe window and back without releasing it. Both actions should be up. A fresh right click works immediately; Space must go up before it can press again.
 4. Only with a safely removable mouse and a way to restore focus, hold both and unplug that mouse. Only slot 2 releases. Press F8 while disconnected. Reconnect with right held: slot 2 must remain up before and after pressing F8 again. Release right, then press it once; only now should slot 2 fire. Also try a fresh run with right already down at F8: unplug before releasing it, reconnect with right up, press F8, then check that the first right press works. Use a new output name for each extra run.
 
@@ -107,7 +137,7 @@ Use `Game::start` for admitted source or `Game::from_rom` for a validated ROM. W
 
 ## Inputs and receipt v1
 
-Use the argument order above, choosing either `--neutral` or both script options. Use regular files in the working directory and a new output directory name. Names start with an ASCII letter or digit, then ASCII letters, digits, dots, underscores or hyphens (128 bytes total; no final dot or device names). No symlinks, reparse points, path components or concurrent changes to the directory. Windows inherits its permissions. Linux needs `/proc/self/exe` to identify the running binary.
+Use the argument order above, choosing either `--neutral` or both script options. Only `window` on Windows also accepts `--split-kbm` instead; it is already paced. Use regular files in the working directory and a new output directory name. Names start with an ASCII letter or digit, then ASCII letters, digits, dots, underscores or hyphens (128 bytes total; no final dot or device names). No symlinks, reparse points, path components or concurrent changes to the directory. Windows inherits its permissions. Linux needs `/proc/self/exe` to identify the running binary.
 
 - The [project](../examples/pickup/ax.toml) declares actions in [manifest schema 2](adr/0004-cartridge-budget-and-export.md#export-a-script-project). Every script declares its own ordered names and kinds in JSON v1. Both must match exactly before any sample decode or guest execution. Neutral generates zeros. Supply exactly `ticks × player_count × 44` bytes for a script.
 - Session v1 requires every field shown. Use 1–16 ordered slots numbered from 1, a declared mode/layout, all null teams or assigned team IDs (1–255), a 0–65535 seed, up to 32 integer parameters (signed 32-bit, valid AX IDs), and one null save per seat. Each JSON file is limited to 16 KiB.
@@ -118,4 +148,4 @@ Use the argument order above, choosing either `--neutral` or both script options
 - Require exit 0 and a complete `report.json` (UTF-8, at most 64 KiB, published only after writing). `identity` includes hashes of the executable, ROM, source rules, canonical session, ordered actions and sample bytes plus runtime, rate, prediction and capability settings. Keep the original inputs and binary for reproduction; the receipt is not a recording. No cross-build promise.
 - Exit 2 means invalid input; 3 invalid ROM, source or callbacks; 4 guest error or budget exhaustion; 5 host, I/O, timeout or stall failure; 6 unsupported compiler input size. Where writable, failures return `partial: true`, a safe reason, field, phase and relevant zero-based tick, without a winner or guest logs. Invalid output or publication failure can leave no report. Stdout is silent; stderr is bounded to 4 KiB. Use a different output name for retry.
 
-[ADR 0028](adr/0028-cpu-player.md) separates run/report from proposed recording, inspection, comparison and media features. No such artifacts are emitted here.
+[ADR 0028](adr/0028-cpu-player.md) separates run/report from proposed recording, inspection, comparison and media features. The split window writes only the input schema and canonical samples alongside the receipt, not a correction timeline or media capture.

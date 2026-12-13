@@ -6,9 +6,11 @@ mod arena;
 use super::{Context, Fault, Game, Outcome, OutcomeKind, View};
 use crate::{
     Sample,
+    cartridge::scene::{Property, Scene},
     host::{Meter, Stop},
 };
 use arena::{Arena, allocator};
+use ax_graphics::canvas::{Image as HudImage, Quad};
 use mlua::ffi;
 use std::{
     collections::BTreeMap,
@@ -40,6 +42,8 @@ pub(super) struct Vm {
     meter: Box<Meter>,
     #[cfg(test)]
     pub(super) calls: Vec<&'static str>,
+    #[cfg(test)]
+    pub(super) spent: u32,
 }
 
 impl Drop for Vm {
@@ -62,7 +66,16 @@ unsafe extern "C-unwind" fn interrupt(l: State, gc: i32) {
 }
 
 impl Vm {
-    pub(super) fn new(source: &str, context: &Context) -> Result<Self, Fault> {
+    pub(super) fn new(
+        source: &str,
+        context: &Context,
+        scene: Option<&Scene<'_>>,
+        mesh: Option<&crate::cartridge::StaticMesh<'_>>,
+    ) -> Result<Self, Fault> {
+        let clips = mesh
+            .and_then(|m| m.skin.as_ref())
+            .map_or(&[][..], |s| s.clip_ids());
+        let layers = mesh.and_then(|m| m.images).map_or(0, |i| i.layers);
         let (wrapper, guest) = super::compile::compile(source)?;
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
@@ -75,6 +88,8 @@ impl Vm {
             meter: Box::default(),
             #[cfg(test)]
             calls: Vec::new(),
+            #[cfg(test)]
+            spent: 0,
         };
         unsafe {
             // The stable Box outlives lua_close, including after an arena restore.
@@ -86,13 +101,17 @@ impl Vm {
         let mut missing = None;
         vm.run(
             "load",
-            (context.teams.len() * 2 + context.params.len()) as u32,
+            (context.teams.len() * 2 + context.params.len()) as u32
+                + scene.map_or(0, |s| s.work)
+                + clips.len() as u32
+                + 1,
             |l| unsafe {
                 ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
                 for open in [
                     ffi::luaopen_base as ffi::lua_CFunction,
                     ffi::luaopen_math,
                     ffi::luaopen_table,
+                    ffi::luaopen_utf8,
                 ] {
                     ffi::lua_pushcfunction(l, open);
                     ffi::lua_call(l, 0, 0);
@@ -100,11 +119,23 @@ impl Vm {
                 load(l, c"authority", &wrapper, 0);
                 ffi::lua_call(l, 0, 1);
                 push_context(l, context);
+                if let Some(scene) = scene {
+                    push_scene(l, scene);
+                } else {
+                    ffi::lua_pushnil(l);
+                }
+                ffi::lua_createtable(l, 0, clips.len() as _);
+                for (index, id) in clips.iter().enumerate() {
+                    ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
+                    ffi::lua_pushnumber(l, index as f64);
+                    ffi::lua_rawset(l, -3);
+                }
+                ffi::lua_pushnumber(l, f64::from(layers));
                 // Never resolve guest imports against trusted globals, even at load time.
                 ffi::lua_newtable(l);
                 load(l, c"game", &guest, ffi::lua_gettop(l));
                 ffi::lua_remove(l, -2);
-                ffi::lua_call(l, 2, 3);
+                ffi::lua_call(l, 5, 3);
                 for (key, name) in [
                     (c"ax.draw", "draw"),
                     (c"ax.update", "update"),
@@ -144,17 +175,19 @@ impl Vm {
             }
             0
         }
-        #[cfg(test)]
-        self.calls.push(phase);
         let deadline = self.meter.begin(Game::WORK_PER_CALL, Game::WATCHDOG);
-        if let Err(reason) = self.meter.charge(native_units) {
+        #[cfg(test)]
+        self.meter.charge(self.spent).unwrap();
+        if self.meter.charge(native_units).is_err() {
             self.meter.end();
-            return Err(Fault::Guest(phase, Some(reason)));
+            return Err(Fault::Guest(phase, self.meter.take_stop()));
         }
         // cpcall protects even the initial closure/stack allocation, unlike pushing
         // a C closure and then entering pcall. The work borrow is synchronous only.
         let status =
             unsafe { ffi::lua_cpcall(self.l, invoke::<F>, ptr::from_mut(&mut work).cast()) };
+        #[cfg(test)]
+        self.calls.push(phase);
         self.meter.end();
         // Guest error objects are neither trusted reason codes nor public diagnostics.
         let stop = if Instant::now() >= deadline {
@@ -189,18 +222,33 @@ impl Vm {
     // Called only inside Game::draw's save/restore pair. The trusted wrapper
     // bounds and validates the private dense list; no guest references escape.
     pub(super) fn draw(&mut self, slot: Option<u8>) -> Result<View, Fault> {
-        // 16 full views still fit comfortably in the development 64 KiB report.
         const LIMIT: usize = View::CAPACITY;
+        const RESULTS: usize = 5;
+        const RECT_FIELDS: usize = 5;
+        const MESH_FIELDS: usize = 16;
+        const HUD_FIELDS: usize = 15;
+        // Reserve each list independently, including one lookup per row.
+        const NATIVE_UNITS: usize =
+            RESULTS + LIMIT * ((1 + RECT_FIELDS) + (1 + MESH_FIELDS) + (1 + HUD_FIELDS));
         let mut rects = Vec::with_capacity(LIMIT);
         let mut meshes = Vec::with_capacity(LIMIT);
-        self.run("draw", (2 + 11 * LIMIT) as u32, |l| unsafe {
+        let mut hud = Vec::with_capacity(LIMIT);
+        let mut canvas = None;
+        self.run("draw", NATIVE_UNITS as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.draw".as_ptr());
             match slot {
                 Some(s) => ffi::lua_pushinteger(l, s.into()),
                 None => ffi::lua_pushnil(l),
             }
             ffi::lua_pushinteger(l, LIMIT as _);
-            ffi::lua_call(l, 2, 2);
+            ffi::lua_call(l, 2, RESULTS as _);
+            if ffi::lua_isnil(l, -2) == 0 {
+                canvas = Some([
+                    ffi::lua_tonumber(l, -2) as u32,
+                    ffi::lua_tonumber(l, -1) as u32,
+                ]);
+            }
+            ffi::lua_pop(l, 2);
             ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
             let count = ffi::lua_objlen(l, -1);
             if count > LIMIT {
@@ -208,15 +256,24 @@ impl Vm {
             }
             for i in 1..=count {
                 ffi::lua_rawgeti(l, -1, i as _);
-                let mut values = [0.; 4];
-                for (j, value) in values.iter_mut().enumerate() {
+                let values: [i64; HUD_FIELDS] = std::array::from_fn(|j| {
                     ffi::lua_rawgeti(l, -1, (j + 1) as _);
-                    *value = ffi::lua_tonumber(l, -1) as f32;
+                    let n = ffi::lua_tonumber(l, -1) as i64;
                     ffi::lua_pop(l, 1);
-                }
+                    n
+                });
                 ffi::lua_pop(l, 1);
-                let [x, y, z, rgb] = values;
-                meshes.push(([x, y, z], rgb as u32));
+                let [id, code, sx, sy, sw, sh, x, y, w, h, rgba, l, t, r, b] = values;
+                hud.push(Quad {
+                    image: if code < 0 {
+                        HudImage::Sprite(id as u32, [sx, sy, sw, sh].map(|n| n as u32))
+                    } else {
+                        HudImage::Glyph(id as u32, code as u32)
+                    },
+                    dst: [x, y, w, h].map(|n| n as i32),
+                    rgba: rgba as u32,
+                    clip: [l, t, r, b].map(|n| n as i32),
+                });
             }
             ffi::lua_pop(l, 1);
             ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
@@ -226,7 +283,63 @@ impl Vm {
             }
             for i in 1..=count {
                 ffi::lua_rawgeti(l, -1, i as _);
-                let mut rect = [0; 5];
+                let mut seconds = None;
+                let mut lit = false;
+                let values: [f32; MESH_FIELDS] = std::array::from_fn(|j| {
+                    ffi::lua_rawgeti(l, -1, (j + 1) as _);
+                    let value = ffi::lua_tonumber(l, -1) as f32;
+                    if j == 4 && ffi::lua_isnil(l, -1) == 0 {
+                        seconds = Some(value);
+                    }
+                    if j == 5 {
+                        lit = ffi::lua_isnil(l, -1) == 0;
+                    }
+                    ffi::lua_pop(l, 1);
+                    value
+                });
+                ffi::lua_pop(l, 1);
+                let [
+                    x,
+                    y,
+                    z,
+                    rgb,
+                    _,
+                    rough,
+                    metal,
+                    spec,
+                    opacity,
+                    ao,
+                    emission,
+                    tint,
+                    base,
+                    orme,
+                    normal,
+                    clip,
+                ] = values;
+                meshes.push(super::MeshDraw {
+                    offset: [x, y, z],
+                    rgb: rgb as u32,
+                    clip: clip as u8,
+                    seconds,
+                    standard: lit.then_some([rough, metal, spec]),
+                    surface: ax_graphics::Surface {
+                        opacity,
+                        ao,
+                        emission,
+                        vertex_color: tint as u32,
+                        maps: [base, orme, normal].map(|id| id as u32),
+                    },
+                });
+            }
+            ffi::lua_pop(l, 1);
+            ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
+            let count = ffi::lua_objlen(l, -1);
+            if count > LIMIT {
+                ffi::lua_error(l);
+            }
+            for i in 1..=count {
+                ffi::lua_rawgeti(l, -1, i as _);
+                let mut rect = [0; RECT_FIELDS];
                 for (j, value) in rect.iter_mut().enumerate() {
                     ffi::lua_rawgeti(l, -1, (j + 1) as _);
                     *value = ffi::lua_tonumber(l, -1) as i32;
@@ -240,6 +353,8 @@ impl Vm {
             slot,
             rects,
             meshes,
+            canvas,
+            hud,
         })
     }
 
@@ -313,6 +428,46 @@ unsafe fn int_field(l: State, key: &CStr, value: i32) {
     unsafe {
         ffi::lua_pushinteger(l, value.into());
         ffi::lua_rawsetfield(l, -2, key.as_ptr());
+    }
+}
+
+// Called under the protected load with scratch and work reserved. Copy only
+// scalars into the metered arena; no ROM or native handles survive a restore.
+unsafe fn push_scene(l: State, scene: &Scene<'_>) {
+    unsafe {
+        let text = |s: &str| {
+            ffi::lua_pushlstring(l, s.as_ptr().cast(), s.len());
+        };
+        ffi::lua_newtable(l);
+        scene.visit(|record| {
+            text(record.id);
+            ffi::lua_createtable(l, 0, 5);
+            text(record.id);
+            ffi::lua_rawsetfield(l, -2, c"id".as_ptr());
+            text(record.kind);
+            ffi::lua_rawsetfield(l, -2, c"kind".as_ptr());
+            if !record.mesh.is_empty() {
+                text(record.mesh);
+                ffi::lua_rawsetfield(l, -2, c"mesh".as_ptr());
+            }
+            ffi::lua_createtable(l, 12, 0);
+            for (i, n) in record.world.into_iter().enumerate() {
+                ffi::lua_pushnumber(l, n.into());
+                ffi::lua_rawseti(l, -2, (i + 1) as _);
+            }
+            ffi::lua_rawsetfield(l, -2, c"world".as_ptr());
+            ffi::lua_createtable(l, 0, record.properties.len() as _);
+            for &(name, value) in record.properties {
+                text(name);
+                match value {
+                    Property::Number(n) => ffi::lua_pushnumber(l, n),
+                    Property::Text(s) => text(s),
+                }
+                ffi::lua_rawset(l, -3);
+            }
+            ffi::lua_rawsetfield(l, -2, c"properties".as_ptr());
+            ffi::lua_rawset(l, -3);
+        });
     }
 }
 
@@ -405,6 +560,8 @@ mod tests {
         let mut vm = Vm::new(
             "local function noop() end; return {init=noop,update=noop,draw=noop}",
             &context,
+            None,
+            None,
         )?;
         vm.run("update", Game::WORK_PER_CALL, |_| {})?;
         assert_eq!(

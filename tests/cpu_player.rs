@@ -1,4 +1,13 @@
 //! No in-process Player, exporter or sample encoder as the oracle.
+#[path = "support/compact.rs"]
+mod compact;
+#[path = "support/document.rs"]
+mod document;
+#[path = "support/glb.rs"]
+mod glb;
+#[path = "support/skinned.rs"]
+mod skinned;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -202,6 +211,17 @@ fn unarmed_window_records_and_replays_without_devices() {
     let dir = c.cwd.join("live");
     let live: Value = serde_json::from_slice(&fs::read(dir.join("report.json")).unwrap()).unwrap();
     assert_eq!(live["graphics"]["last_frame"]["presented"], true);
+    let frame = &live["graphics"]["last_frame"];
+    assert!(
+        frame["tick"].as_i64().unwrap() >= 0,
+        "only the initial draw was shown"
+    );
+    assert_eq!(frame["views"], 2);
+    assert_eq!(frame["predicted"], false);
+    assert_eq!(frame["mesh_upload"], false);
+    for pool in ["resident", "temporary", "planned_graphics"] {
+        assert_eq!(live["graphics"]["unloaded"][pool]["live"], 0);
+    }
     assert_eq!(live["identity"]["neutral"], false);
     assert_eq!(live["identity"]["paced"], true);
     assert_eq!(live["artifacts"].as_array().unwrap().len(), 2);
@@ -230,6 +250,114 @@ fn unarmed_window_records_and_replays_without_devices() {
     ] {
         assert_eq!(live["identity"][key], replay["identity"][key]);
     }
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires a Windows desktop and GPU; do not enable input"]
+fn unarmed_window_retains_split_capability_when_lighting_changes() {
+    let mut c = Case::new("split-lit");
+    c.command = "window";
+    let entry = ENTRY
+        .replace(
+            "local pickup, x, score",
+            "duel.lit = true; local pickup, x, score",
+        )
+        .replace(
+            "ax.mesh(0.25, 0, 0, 16711680)",
+            "if s.lit then ax.mesh(0.25, 0, 0, {}) else ax.mesh(0.25, 0, 0, 16711680) end",
+        );
+    c.export(PROJECT, &entry);
+    c.invoke("lit", "120", "--split-kbm", 0);
+    let r: Value =
+        serde_json::from_slice(&fs::read(c.cwd.join("lit/report.json")).unwrap()).unwrap();
+    assert!(r["graphics"]["last_frame"]["tick"].as_i64().unwrap() >= 0);
+    let expected = json!(["cpu_game", "standard_mesh", "window", "split_kbm"]);
+    assert_eq!(r["identity"]["required"], expected);
+    assert_eq!(r["identity"]["effective"], expected);
+}
+
+#[test]
+fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
+    let c = Case::new("records");
+    let project = include_str!("../examples/pickup/records.toml");
+    let entry = include_str!("../examples/pickup/records.luau");
+    let edited = project
+        .replace("amount = 25", "amount = 40")
+        .replace("[2, 1, 3]", "[1, 1, 3]");
+    let entry = &entry.replace(
+        "local x, score",
+        r#"
+        local function check(record, expected)
+            for i = 1, 12 do assert(record.world[i] == expected[i]) end
+        end
+        check(lane, {-2,0,0, 0,1,0, 0,0,-1, 5,2,-1})
+        check(east, {1,0,0, 0,1,0, 0,0,1, 6,3,-4})
+        check(west, {-2,0,0, 0,1,0, 0,0,-1, if west.properties.amount == 25 then 1 else 3,3,-4})
+        assert(lane.properties.start == "west" and west.parent == nil)
+        local x, score"#,
+    );
+    c.export(project, entry);
+    let first = c.run("first", "4", "--neutral", 0);
+    c.export(&edited, entry);
+    let moved = c.run("moved", "4", "--neutral", 0);
+    // Parent T(5,2,-1) Ry(pi) S(2,1,1): world X goes from 1 to 3.
+    for (receipt, tick, amount) in [(&first, 0, 25), (&moved, 2, 40)] {
+        assert_eq!(receipt["identity"]["format"]["envelope"], 4);
+        assert_eq!(receipt["identity"]["mesh"]["id"], "pickup");
+        let mut expected = score(amount, 10);
+        expected["tick"] = json!(tick);
+        println!("expected {expected}, confirmed {}", receipt["result"]);
+        assert_eq!(receipt["result"], expected);
+    }
+    for key in ["player_sha256", "rules_sha256", "inputs_sha256", "mesh"] {
+        assert_eq!(first["identity"][key], moved["identity"][key]);
+    }
+    assert_ne!(
+        first["identity"]["rom_sha256"],
+        moved["identity"]["rom_sha256"]
+    );
+
+    let mut bad = fs::read(c.cwd.join("game.axrom")).unwrap();
+    let id = bad.windows(5).position(|w| w == b"\x04west").unwrap();
+    bad[id + 1] = b'W';
+    c.put("game.axrom", bad);
+    assert_eq!(c.run("invalid", "4", "--neutral", 3)["reason"], "admission");
+    c.export(&project.replacen("healthpack", "key", 1), entry);
+    assert!(c.run("key", "4", "--neutral", 0)["result"].is_null());
+
+    for (i, write) in [
+        "west.id = 'east'",
+        "west.world[10] = 9",
+        "local p = west.properties; p.amount = 0",
+    ]
+    .iter()
+    .enumerate()
+    {
+        c.export(project, &entry.replace("collect(1, west, 1)", write));
+        let r = c.run(&format!("write-{i}"), "1", "--neutral", 4);
+        assert_eq!(r["phase"], "update");
+        assert_eq!(r["forward"], 0);
+    }
+    // Ordinary ROM size and valid data, but copying it alone would exceed load work.
+    let mut heavy = format!("{PROJECT}\n[scene.fields]\n");
+    let name = "x".repeat(255);
+    let mut values = String::new();
+    for i in 0..240 {
+        heavy.push_str(&format!("f{i}='string'\n"));
+        values.push_str(&format!("f{i}='{name}'\n"));
+    }
+    for id in ["a", "b", "c"] {
+        heavy.push_str(&format!(
+            "[scene.records.{id}]\nkind='marker'\n[scene.records.{id}.properties]\n{values}"
+        ));
+    }
+    c.export(&heavy, "error('guest executed')");
+    let r = c.run("heavy", "1", "--neutral", 4);
+    assert_eq!(r["phase"], "load");
+    assert_eq!(r["reason"], "work_budget");
+    c.export(project, entry);
+    assert_eq!(first, c.run("retry", "4", "--neutral", 0));
 }
 
 #[test]
@@ -402,6 +530,59 @@ fn compiler_limits_are_separate_from_entry_size_and_gameplay() {
     assert_eq!(
         c.run("over", "4", BOTH, 6)["reason"],
         "compiler_input_limit"
+    );
+}
+
+#[test]
+fn canonical_actions_and_compatibility_aliases_reach_the_player() {
+    let c = Case::new("canonical");
+    let mut actions: Vec<_> = (0..33).map(|i| (format!("b{i}"), "button")).collect();
+    actions.extend([("look".into(), "delta"), ("wheel".into(), "delta")]);
+    let project = PROJECT.replace(r#"[["move", "button"]]"#, &json!(actions).to_string());
+    let entry = r#"
+        local first = ax.random_u16()
+        local second
+        return {
+            init = function() second = random_u16() end,
+            update = function()
+                local s = ax.input(1)
+                assert(s.buttons.held[1] == 256 and s.buttons.held[2] == 1 and s.held == 0)
+                assert(s.buttons.pressed[1] == 256 and s.pressed == 0)
+                assert(s.deltas[1][1] == -18 and s.deltas[1][2] == 19)
+                assert(s.deltas[2][1] == 32767 and s.deltas[2][2] == -21)
+                assert(s.motion[1] == -18 and s.motion[2] == 19)
+                ax.finish_match({scores = {first, second}})
+            end,
+            draw = function() end,
+        }
+    "#;
+    c.export(&project, entry);
+    let schema: Vec<_> = actions
+        .iter()
+        .map(|(name, kind)| json!({"name":name,"kind":kind}))
+        .collect();
+    c.put(
+        "actions.json",
+        json!({"version":1,"actions":schema}).to_string(),
+    );
+    // Slot 1 holds bits 8 and 32, newly pressing bit 8. Slot 2 stays neutral.
+    let mut tick = [0; 88];
+    tick[1] = 1;
+    tick[4] = 1;
+    tick[9] = 1;
+    tick[36..44].copy_from_slice(&[0xee, 0xff, 19, 0, 0xff, 0x7f, 0xeb, 0xff]);
+    c.put("tick.bin", tick);
+    let r = c.run(
+        "mixed",
+        "1",
+        "--input-schema actions.json --inputs tick.bin",
+        0,
+    );
+    // First two pinned Luau draws for seed 2, not two separately seeded streams.
+    assert_eq!(r["result"]["tick"], 0);
+    assert_eq!(
+        r["result"]["outcome"]["values"],
+        json!({"1":16692,"2":18192})
     );
 }
 

@@ -1,0 +1,494 @@
+//! Validate borrowed records once; sample one selected clip directly from
+//! the admitted slices into the frame's palette, without a second rig allocation.
+use super::{scene, valid_id};
+use glam::{DQuat, DVec4, Mat4, Quat};
+use serde::Deserialize;
+
+type Result<T> = std::result::Result<T, &'static str>;
+const ROOT: u32 = u32::MAX;
+const STEP: u8 = 1;
+const LINEAR: u8 = 2;
+const CUBIC: u8 = 3;
+const ROTATION: u8 = 1;
+pub(super) const IDS: [&str; 2] = ["clip-0", "clip-1"];
+// Fixed-size borrowed validation state: joint TRS, track and affine checks.
+pub(super) const SCRATCH: usize = size_of::<Track>()
+    + scene::BASIS_SCRATCH
+    + size_of::<[DVec4; 4]>()
+    + size_of::<[f32; 16 + 12 + 4]>()
+    + size_of::<[u32; 4]>()
+    + size_of::<[f32; 2]>();
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Source {
+    pub clip: String,
+    #[serde(skip)]
+    pub names: Option<[String; 2]>,
+    pub influences: Vec<Vec<(u32, f32)>>,
+    pub joints: Vec<Joint>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Joint {
+    pub parent: Option<u32>,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    pub inverse_bind: [f32; 16],
+    pub channels: Vec<Channel>,
+    #[serde(skip)]
+    pub second: Vec<Channel>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Channel {
+    pub path: String,
+    pub interpolation: String,
+    pub times: Vec<f32>,
+    pub values: Vec<Vec<f32>>,
+}
+
+// Wire tag and output vectors per key.
+pub(super) fn interpolation(name: &str) -> Result<(u8, usize)> {
+    match name {
+        "STEP" => Ok((STEP, 1)),
+        "LINEAR" => Ok((LINEAR, 1)),
+        "CUBICSPLINE" => Ok((CUBIC, 3)),
+        _ => Err("unsupported interpolation; use STEP, LINEAR or CUBICSPLINE"),
+    }
+}
+
+impl Source {
+    // Bound the shared binary32 palette, including bind and interior samples.
+    // STEP/linear translations stay in the key hull before rounding. Allow
+    // one full epsilon for the f64 lerp and cast, then one per parent add.
+    // Summing all joints covers every parent chain without a second walk.
+    pub(super) fn translation_bound(&self) -> Option<f64> {
+        let up = 1. + f64::from(f32::EPSILON);
+        let length = |v: &[f32]| v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+        let mut bound = 0.;
+        for j in &self.joints {
+            if j.rotation != [0., 0., 0., 1.]
+                || j.scale != [1.; 3]
+                || j.inverse_bind != Mat4::IDENTITY.to_cols_array()
+            {
+                return None;
+            }
+            let mut offset = length(&j.translation);
+            for c in j.channels.iter().chain(&j.second) {
+                if c.path != "translation" || !matches!(c.interpolation.as_str(), "LINEAR" | "STEP")
+                {
+                    return None;
+                }
+                for v in &c.values {
+                    offset = offset.max(length(v));
+                }
+            }
+            bound = (bound + offset * up) * up;
+        }
+        Some(bound)
+    }
+
+    pub fn vertex(&self, i: usize, out: &mut Vec<u8>) -> Result<()> {
+        let row = &self.influences[i];
+        if !(1..=4).contains(&row.len()) {
+            return Err("expected one to four influences per vertex");
+        }
+        let mut indices = [0u32; 4];
+        let mut weights = [0f32; 4];
+        for (k, &(joint, weight)) in row.iter().enumerate() {
+            if weight <= 0. {
+                return Err("supply positive weights; omit unused influences");
+            }
+            indices[k] = joint;
+            weights[k] = weight;
+        }
+        out.extend(indices.into_iter().flat_map(u32::to_le_bytes));
+        out.extend(weights.into_iter().flat_map(f32::to_le_bytes));
+        Ok(())
+    }
+
+    pub fn encode(self, out: &mut Vec<u8>) -> Result<()> {
+        if let Some(names) = &self.names {
+            for (i, name) in names.iter().enumerate() {
+                let len = u16::try_from(name.len()).map_err(|_| "clip name too long")?;
+                out.extend(len.to_le_bytes());
+                out.extend(name.as_bytes());
+                let duration = self
+                    .joints
+                    .iter()
+                    .flat_map(|j| if i == 0 { &j.channels } else { &j.second })
+                    .filter_map(|c| c.times.last().copied())
+                    .fold(0f32, f32::max);
+                out.extend(duration.to_le_bytes());
+            }
+        } else {
+            if !valid_id(&self.clip) {
+                return Err("invalid clip ID");
+            }
+            out.push(self.clip.len() as u8);
+            out.extend(self.clip.as_bytes());
+        }
+        let count = |n| {
+            u32::try_from(n)
+                .map(u32::to_le_bytes)
+                .map_err(|_| "skin count exceeds u32")
+        };
+        out.extend(count(self.joints.len())?);
+        for joint in &self.joints {
+            out.extend(joint.inverse_bind.into_iter().flat_map(f32::to_le_bytes));
+        }
+        for j in self.joints {
+            if j.parent == Some(ROOT) {
+                return Err("invalid parent index");
+            }
+            out.extend(j.parent.unwrap_or(ROOT).to_le_bytes());
+            out.extend(
+                j.translation
+                    .into_iter()
+                    .chain(j.rotation)
+                    .chain(j.scale)
+                    .flat_map(f32::to_le_bytes),
+            );
+            out.push(u8::try_from(j.channels.len()).map_err(|_| "too many joint channels")?);
+            if self.names.is_some() {
+                out.push(u8::try_from(j.second.len()).map_err(|_| "too many joint channels")?);
+            }
+            for c in j.channels.into_iter().chain(j.second) {
+                let path = match c.path.as_str() {
+                    "translation" => 0,
+                    "rotation" => ROTATION,
+                    "scale" => 2,
+                    "weights" => return Err("unsupported morph-weight channel"),
+                    _ => {
+                        return Err(
+                            "unsupported skeletal channel; use translation, rotation or scale",
+                        );
+                    }
+                };
+                let (mode, factor) = interpolation(&c.interpolation)?;
+                if c.values.len() != c.times.len().saturating_mul(factor)
+                    || c.values.iter().any(|v| v.len() != width(path))
+                {
+                    return Err(
+                        "channel value count or width mismatch; cubic requires in/value/out per key",
+                    );
+                }
+                out.extend([path, mode]);
+                out.extend(count(c.times.len())?);
+                out.extend(
+                    c.times
+                        .into_iter()
+                        .chain(c.values.into_iter().flatten())
+                        .flat_map(f32::to_le_bytes),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn take<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    let (part, rest) = data.split_at_checked(n).ok_or("truncated skin record")?;
+    *data = rest;
+    Ok(part)
+}
+fn word(b: &[u8]) -> u32 {
+    u32::from_le_bytes(b[..4].try_into().unwrap())
+}
+pub(super) fn floats<const N: usize>(b: &[u8]) -> [f32; N] {
+    std::array::from_fn(|i| f32::from_bits(word(&b[i * 4..])))
+}
+fn width(path: u8) -> usize {
+    if path == ROTATION { 4 } else { 3 }
+}
+fn vector(b: &[u8], path: u8) -> DVec4 {
+    if path == ROTATION {
+        DVec4::from_array(floats(b).map(f64::from))
+    } else {
+        let [x, y, z] = floats(b);
+        DVec4::new(x.into(), y.into(), z.into(), 0.)
+    }
+}
+fn valid_value(v: DVec4, path: u8) -> Result<()> {
+    if !v.is_finite() || path == ROTATION && (v.length() - 1.).abs() > 1e-6 {
+        return Err("expected finite TRS and unit XYZW rotation");
+    }
+    Ok(())
+}
+
+struct Track<'a> {
+    path: u8,
+    mode: u8,
+    times: &'a [u8],
+    values: &'a [u8],
+}
+impl<'a> Track<'a> {
+    fn read(data: &mut &'a [u8]) -> Result<Self> {
+        let h = take(data, 6)?;
+        let (path, mode, n) = (h[0], h[1], word(&h[2..]) as usize);
+        if path > 2 || !matches!(mode, STEP | LINEAR | CUBIC) {
+            return Err("unsupported channel or interpolation");
+        }
+        let stride = 4 * width(path) * if mode == CUBIC { 3 } else { 1 };
+        if n == 0 || n > data.len() / (4 + stride) || mode == CUBIC && n < 2 {
+            return Err("invalid key count or channel length");
+        }
+        Ok(Self {
+            path,
+            mode,
+            times: take(data, n * 4)?,
+            values: take(data, n * stride)?,
+        })
+    }
+    fn value(&self, i: usize) -> DVec4 {
+        vector(&self.values[i * 4 * width(self.path)..], self.path)
+    }
+    fn time(&self, i: usize) -> f64 {
+        f32::from_bits(word(&self.times[i * 4..])).into()
+    }
+    fn validate(&self) -> Result<()> {
+        let mut prev = -1.;
+        for i in 0..self.times.len() / 4 {
+            let t = self.time(i);
+            if !t.is_finite() || t < 0. || t <= prev {
+                return Err("expected increasing finite nonnegative key times");
+            }
+            prev = t;
+            if self.mode == CUBIC {
+                if !self.value(i * 3).is_finite() || !self.value(i * 3 + 2).is_finite() {
+                    return Err("non-finite spline tangent");
+                }
+                valid_value(self.value(i * 3 + 1), self.path)?;
+            } else {
+                valid_value(self.value(i), self.path)?;
+            }
+        }
+        Ok(())
+    }
+    fn sample(&self, t: f64) -> DVec4 {
+        let n = self.times.len() / 4;
+        let mut lo = 0;
+        let mut hi = n;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.time(mid) <= t {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let i = lo.saturating_sub(1);
+        let key = |k| self.value(if self.mode == CUBIC { 3 * k + 1 } else { k });
+        let a = key(i);
+        if lo == 0 || lo == n || self.mode == STEP || t == self.time(i) {
+            return a;
+        }
+        let b = key(lo);
+        let dt = self.time(lo) - self.time(i);
+        let u = (t - self.time(i)) / dt;
+        if self.mode == CUBIC {
+            // glTF tangents are derivatives per second. Do not flip cubic quaternion signs.
+            let s = 1. - u;
+            a * (s * s * (1. + 2. * u))
+                + b * (u * u * (1. + 2. * s))
+                + (self.value(3 * i + 2) * s - self.value(3 * lo) * u) * (dt * u * s)
+        } else if self.path == ROTATION {
+            let q = |v: DVec4| DQuat::from_array(v.to_array()).normalize();
+            DVec4::from_array(q(a).slerp(q(b), u).to_array())
+        } else {
+            a.lerp(b, u)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Skin<'a> {
+    pub clip: &'a str,
+    /// Imported display names and durations in seconds, in glTF animation order.
+    pub named: Option<[(&'a str, f32); 2]>,
+    binds: &'a [u8],
+    joints: &'a [u8],
+}
+
+impl<'a> Skin<'a> {
+    pub(super) fn layout(mut data: &'a [u8], paired: bool) -> Result<Self> {
+        let (clip, named) = if paired {
+            let mut clips = [("", 0.); 2];
+            for item in &mut clips {
+                let len = u16::from_le_bytes(take(&mut data, 2)?.try_into().unwrap());
+                let name = std::str::from_utf8(take(&mut data, len.into())?)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("expected nonblank UTF-8 clip name")?;
+                *item = (name, floats::<1>(take(&mut data, 4)?)[0]);
+            }
+            (IDS[0], Some(clips))
+        } else {
+            let len = take(&mut data, 1)?[0] as usize;
+            let id = std::str::from_utf8(take(&mut data, len)?)
+                .ok()
+                .filter(|s| valid_id(s))
+                .ok_or("invalid clip ID")?;
+            (id, None)
+        };
+        let count = word(take(&mut data, 4)?) as usize;
+        if count == 0 || count > data.len() / (64 + 45 + usize::from(paired)) {
+            return Err("invalid joint count");
+        }
+        Ok(Self {
+            clip,
+            named,
+            binds: take(&mut data, 64 * count)?,
+            joints: data,
+        })
+    }
+
+    pub fn joint_count(self) -> usize {
+        self.binds.len() / 64
+    }
+
+    pub(super) fn validate(self, vertices: &[u8]) -> Result<()> {
+        for row in vertices.chunks_exact(44) {
+            let weights: [f32; 4] = floats(&row[28..]);
+            let mut indices = [0; 4];
+            for (i, &weight) in weights.iter().enumerate() {
+                let index = word(&row[12 + i * 4..]);
+                if index as usize >= self.joint_count() {
+                    return Err("skin joint index out of range");
+                }
+                if !(0.0..=1.0).contains(&weight)
+                    || weight > 0.
+                        && (indices[..i].contains(&index) || i > 0 && weights[i - 1] == 0.)
+                {
+                    return Err("invalid weight or duplicate influence");
+                }
+                indices[i] = index;
+            }
+            if (weights.into_iter().map(f64::from).sum::<f64>() - 1.).abs() > 1e-6 {
+                return Err("skin weights must sum to one");
+            }
+        }
+        for bind in self.binds.chunks_exact(64) {
+            let m: [f32; 16] = floats(bind);
+            let affine = std::array::from_fn(|i| m[i + i / 3]);
+            if [m[3], m[7], m[11], m[15]] != [0., 0., 0., 1.] || !scene::valid_world(&affine) {
+                return Err("expected finite nonsingular affine inverse bind");
+            }
+        }
+        self.walk(0, None, None)
+    }
+
+    pub fn clip_ids(&self) -> &[&str] {
+        if self.named.is_some() {
+            &IDS
+        } else {
+            std::slice::from_ref(&self.clip)
+        }
+    }
+
+    /// Model-space palette for a single instance. None selects the unanimated TRS.
+    pub fn sample(self, seconds: Option<f32>, palette: &mut [[f32; 16]]) -> Result<()> {
+        self.sample_clip(0, seconds, palette)
+    }
+
+    pub fn sample_clip(
+        self,
+        index: usize,
+        seconds: Option<f32>,
+        palette: &mut [[f32; 16]],
+    ) -> Result<()> {
+        if index >= self.clip_ids().len() {
+            return Err("invalid clip index");
+        }
+        if seconds.is_some_and(|t| !t.is_finite()) || palette.len() != self.joint_count() {
+            return Err("invalid pose time or palette size");
+        }
+        self.walk(index, seconds, Some(palette))?;
+        // Keep model matrices intact until every descendant has consumed its parent.
+        for (model, bind) in palette.iter_mut().zip(self.binds.chunks_exact(64)) {
+            let matrix = Mat4::from_cols_array(model) * Mat4::from_cols_array(&floats(bind));
+            if !matrix.is_finite() {
+                return Err("skin matrix overflow");
+            }
+            *model = matrix.to_cols_array();
+        }
+        Ok(())
+    }
+
+    fn walk(
+        self,
+        selected: usize,
+        seconds: Option<f32>,
+        mut models: Option<&mut [[f32; 16]]>,
+    ) -> Result<()> {
+        let mut data = self.joints;
+        let mut durations = [-1f32; 2];
+        let clips = self.clip_ids().len();
+        for i in 0..self.joint_count() {
+            let j = take(&mut data, 44 + clips)?;
+            let parent = word(j);
+            if (i == 0 && parent != ROOT) || (i != 0 && parent as usize >= i) {
+                return Err("expected one root and parent before child");
+            }
+            let mut trs = [vector(&j[4..], 0), vector(&j[16..], 1), vector(&j[32..], 2)];
+            for (k, &count) in j[44..].iter().enumerate() {
+                let mut seen = [false; 3];
+                for _ in 0..count {
+                    let track = Track::read(&mut data)?;
+                    let path = track.path as usize;
+                    if seen[path] {
+                        return Err("duplicate joint channel");
+                    }
+                    seen[path] = true;
+                    if models.is_none() {
+                        track.validate()?;
+                        durations[k] =
+                            durations[k].max(track.time(track.times.len() / 4 - 1) as f32);
+                    }
+                    if k == selected
+                        && let Some(t) = seconds
+                    {
+                        trs[path] = track.sample(t.into());
+                    }
+                }
+            }
+            if let Some(output) = models.as_deref_mut() {
+                let [t, r, s] = trs;
+                let rotation = r.try_normalize().ok_or("invalid sampled rotation")?;
+                let local = Mat4::from_scale_rotation_translation(
+                    s.truncate().as_vec3(),
+                    Quat::from_array(rotation.as_vec4().to_array()),
+                    t.truncate().as_vec3(),
+                );
+                let model = if i == 0 {
+                    local
+                } else {
+                    Mat4::from_cols_array(&output[parent as usize]) * local
+                };
+                if !model.is_finite() {
+                    return Err("joint transform overflow");
+                }
+                output[i] = model.to_cols_array();
+            } else {
+                for (path, v) in trs.into_iter().enumerate() {
+                    valid_value(v, path as u8)?;
+                }
+            }
+        }
+        if !data.is_empty() || models.is_none() && durations[..clips].contains(&-1.) {
+            return Err("empty clip or trailing skin bytes");
+        }
+        if models.is_none()
+            && self
+                .named
+                .is_some_and(|pair| pair.map(|(_, t)| t) != durations)
+        {
+            return Err("clip duration must match its final key");
+        }
+        Ok(())
+    }
+}

@@ -11,6 +11,7 @@ use ggrs::{
 };
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
+mod correction;
 #[path = "../../tests/support/link.rs"]
 mod link;
 use link::{Link, Port};
@@ -47,6 +48,93 @@ fn start(source: &str, delivery: Delivery) -> Game {
 // Count protected calls outside the VM so restoring an image cannot hide a callback.
 fn take_calls(game: &mut Game) -> Vec<&'static str> {
     std::mem::take(&mut game.vm.as_mut().unwrap().calls)
+}
+
+#[test]
+fn draw_reserves_all_three_lists_before_invocation() {
+    let mut game = start(
+        r#"
+        local function noop() end
+        return {init=noop, update=noop, draw=function()
+            ax.canvas(320,180)
+            for i=1,32 do
+                ax.rect(i,0,1,1,0)
+                ax.mesh(i,0,0,0)
+                ax.text(1,'8',i,0,4294967295)
+            end
+        end}
+        "#,
+        Delivery::Live,
+    );
+    // Five paint results, 32 rows of 5 rect + 16 mesh + 15 HUD fields and three lookups.
+    // Exact native fit leaves nothing for even the first Luau interrupt.
+    for (available, expected_calls) in [(1_253, 1), (1_252, 0)] {
+        game.vm.as_mut().unwrap().spent = Game::WORK_PER_CALL - available;
+        assert!(matches!(
+            game.draw(&[None]),
+            Err(Fault::Guest("draw", Some(Stop::Work)))
+        ));
+        assert_eq!(take_calls(&mut game).len(), expected_calls, "{available}");
+
+        game.vm.as_mut().unwrap().spent = 0;
+        let views = game.draw(&[None]).unwrap();
+        let view = &views[0];
+        assert_eq!(
+            (view.rects.len(), view.meshes.len(), view.hud.len()),
+            (32, 32, 32)
+        );
+        assert_eq!(take_calls(&mut game), ["draw"]);
+    }
+}
+
+#[test]
+fn standard_material_copies_and_rejects_overrides() {
+    let source = r#"
+        local function noop() end
+        return {init=noop, update=noop, draw=function()
+            local m = {}
+            ax.mesh(0,0,0,m)
+            m.base, m.roughness, m.metallic, m.specular = 255, 0, 0.5, 0
+            ax.mesh(0,0,0,m)
+            m.specular = 1
+        end}
+    "#;
+    let mut game = start(source, Delivery::Live);
+    let views = game.draw(BOTH).unwrap();
+    assert_eq!(views[0].meshes.len(), 2);
+    let draws = &views[0].meshes;
+    assert_eq!(
+        (draws[0].rgb, draws[0].standard),
+        (0xffffff, Some([0.8, 0., 1.]))
+    );
+    assert_eq!(
+        (draws[1].rgb, draws[1].standard),
+        (255, Some([0., 0.5, 0.]))
+    );
+    for invalid in [
+        "specular=0/0",
+        "specular=1/0",
+        "roughness=-0.01",
+        "metallic=1.00000001",
+        "base=0.5",
+        "specular=false",
+        "metal=1",
+        "ao=1.1",
+        "opacity=false",
+        "emission=-1",
+        "emission=1/0",
+        "vertex_color=1",
+        "base_map=1",
+        "orme=0",
+        "normal=0.5",
+    ] {
+        let mut bad = start(
+            &source.replace("m = {}", &format!("m = {{{invalid}}}")),
+            Delivery::Live,
+        );
+        assert!(matches!(bad.draw(BOTH), Err(Fault::Guest("draw", None))));
+    }
+    assert_eq!(game.draw(BOTH).unwrap(), views);
 }
 
 #[test]
@@ -110,6 +198,11 @@ fn draw_effects_are_discarded_even_on_error() {
         "ax.rect(1.5,0,1,1,1)",
         "ax.rect(1,2,0,4,5)",
         "ax.rect(1,2,3,4,16777216)",
+        "ax.canvas(0,180)",
+        "ax.canvas(320,180); ax.canvas(640,360)",
+        "ax.sprite(1,0,0,0,1,0,0,1,1,0)",
+        "ax.text(1,'8',0,0,0,{1,2,3,0/0})",
+        "ax.text(1,'123456789012345678901234567890123',0,0,0)",
         "for i=1,32 do ax.rect(i,0,1,1,1) end",
         "while true do end",
         "local s='x'; for i=1,24 do s=s..s end",
@@ -145,6 +238,37 @@ fn draw_effects_are_discarded_even_on_error() {
 }
 
 #[test]
+fn bitmap_recording_is_view_local_and_copies_clip_and_scalars() {
+    let mut game = start(
+        r#"
+        local function noop() end
+        return {init=noop,update=noop,draw=function()
+            if ax.view().slot == 1 then ax.canvas(320,180) end
+            local clip={-1,0,12,10}
+            ax.text(1,'☃1',-2,0,4294967295,clip)
+            clip[1]=99
+            for i=1,30 do ax.sprite(2,1,1,1,1,i,0,1,1,0) end
+        end}
+    "#,
+        Delivery::Live,
+    );
+    let views = game.draw(BOTH).unwrap();
+    assert_eq!(views[0].canvas, Some([320, 180]));
+    assert_eq!(views[1].canvas, None);
+    assert_eq!(views[0].hud, views[1].hud);
+    let items = &views[0].hud;
+    assert_eq!(items.len(), 32);
+    assert_eq!(
+        items[0].image,
+        ax_graphics::canvas::Image::Glyph(1, '☃' as u32)
+    );
+    assert_eq!(items[0].clip, [-1, 0, 12, 10]);
+    assert_eq!(items[0].rgba, u32::MAX);
+    assert_eq!(items[1].dst, [6, 0, 6, 10]);
+    assert_eq!(game.draw(BOTH).unwrap(), views);
+}
+
+#[test]
 fn recording_is_bounded_and_only_available_in_draw() {
     let noop = "local function f() end; return {init=f,update=f,draw=f}";
     let mut game = start(noop, Delivery::Live);
@@ -166,6 +290,8 @@ fn recording_is_bounded_and_only_available_in_draw() {
         (1, "0/0,0,0,0", false),
         (1, "0,1000000000000000000000000000000000000000,0,0", false),
         (1, "0,0,0,-1", false),
+        (1, "0,0,0,0,'missing',0", false),
+        (1, "0,0,0,0,nil,0", false),
     ] {
         let entry = noop.replace(
             "draw=f",
@@ -174,7 +300,17 @@ fn recording_is_bounded_and_only_available_in_draw() {
         let mut game = start(&entry, Delivery::Live);
         let result = game.draw(BOTH);
         if valid {
-            assert_eq!(result.unwrap()[1].meshes, [([0.25, 0., 1.], 0xffffff); 32]);
+            assert_eq!(
+                result.unwrap()[1].meshes,
+                [MeshDraw {
+                    offset: [0.25, 0., 1.],
+                    rgb: 0xffffff,
+                    clip: 0,
+                    seconds: None,
+                    standard: None,
+                    surface: Default::default(),
+                }; 32]
+            );
         } else {
             assert!(matches!(result, Err(Fault::Guest("draw", None))));
         }
@@ -206,6 +342,12 @@ fn pickup() -> Game {
         local update, n = cart.update, 0
         local wait = {{-1,1,0,0}, {-1,0,0,1}, {-2,2,0,1}, {-1,1,0,1}}
         local predicted = {[2]={0,0,1,0}, [3]={-2,2,1,0}}
+        local draw = cart.draw
+        cart.draw = function()
+            draw()
+            local score = ax.view().sample.score
+            ax.mesh(0,0,0,{metallic=score[1], specular=score[2], emission=score[1]*2, opacity=1-score[2]*0.5})
+        end
         cart.update = function()
             assert(ax.view()==nil)
             update()
@@ -260,9 +402,35 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
         let mut expected = vec![];
         if x1 != 80 && x2 != 80 {
             let tint = if slot == Some(2) { 0x00ff00 } else { 0x00ffff };
-            expected.push(([-0.25, 0., 1.], tint));
+            expected.push(MeshDraw {
+                offset: [-0.25, 0., 1.],
+                rgb: tint,
+                clip: 0,
+                seconds: None,
+                standard: None,
+                surface: Default::default(),
+            });
         }
-        expected.push(([0.25, 0., 0.], 0xff0000));
+        expected.push(MeshDraw {
+            offset: [0.25, 0., 0.],
+            rgb: 0xff0000,
+            clip: 0,
+            seconds: None,
+            standard: None,
+            surface: Default::default(),
+        });
+        expected.push(MeshDraw {
+            offset: [0.; 3],
+            rgb: 0xffffff,
+            clip: 0,
+            seconds: None,
+            standard: Some([0.8, f32::from(w1 == 9), f32::from(w2 == 9)]),
+            surface: ax_graphics::Surface {
+                emission: if w1 == 9 { 2. } else { 0. },
+                opacity: if w2 == 9 { 0.5 } else { 1. },
+                ..Default::default()
+            },
+        });
         assert_eq!(view.meshes, expected);
         assert_eq!(
             view.rects,

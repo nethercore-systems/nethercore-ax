@@ -9,7 +9,12 @@ mod vm;
 pub use compile::{init_compiler, init_test_compiler};
 pub use source::check_source;
 
-use crate::{Step, cartridge::Manifest, host::Stop, scheduler::FixedClock};
+use crate::{
+    Step,
+    cartridge::{Manifest, scene::Scene},
+    host::Stop,
+    scheduler::FixedClock,
+};
 pub use contract::{Context, Outcome, OutcomeKind};
 use ggrs::{Frame, GgrsError, GgrsRequest, InputStatus};
 use std::time::Duration;
@@ -69,23 +74,41 @@ pub struct Checkpoint {
     candidate: Option<MatchResult>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshDraw {
+    pub offset: [f32; 3],
+    pub rgb: u32,
+    pub clip: u8,
+    pub seconds: Option<f32>,
+    /// Perceptual roughness, metallic, dielectric specular; absent for unlit.
+    pub standard: Option<[f32; 3]>,
+    pub surface: ax_graphics::Surface,
+}
+
 /// One frame-local recording. None is a spectator, never an implicit first seat.
 #[derive(Debug, PartialEq, serde::Serialize)]
 pub struct View {
     pub slot: Option<u8>,
     /// Filled rectangles in painter order: view-local x, y, width, height, RGB24.
     pub rects: Vec<[i32; 5]>,
-    /// Translation in metres and linear RGB24 for the ROM's static mesh.
+    /// Translation in metres, linear RGB24 and optional seconds for the resolved clip.
     /// The CPU draw receipt remains a rectangle-only projection.
     #[serde(skip)]
-    pub meshes: Vec<([f32; 3], u32)>,
+    pub meshes: Vec<MeshDraw>,
+    #[serde(skip)]
+    pub canvas: Option<[u32; 2]>,
+    #[serde(skip)]
+    pub hud: Vec<ax_graphics::canvas::Quad>,
 }
 
 impl View {
     const CAPACITY: usize = 32;
     /// Host payload reserved per recorded view, excluding allocator overhead.
-    pub const RECORDING_BYTES: usize =
-        size_of::<Self>() + Self::CAPACITY * (size_of::<[i32; 5]>() + size_of::<([f32; 3], u32)>());
+    pub const RECORDING_BYTES: usize = size_of::<Self>()
+        + Self::CAPACITY
+            * (size_of::<[i32; 5]>()
+                + size_of::<MeshDraw>()
+                + size_of::<ax_graphics::canvas::Quad>());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,7 +154,7 @@ impl Game {
     ) -> Result<Self, String> {
         contract::validate(manifest, &context)?;
         check_source(entry).map_err(|e| e.to_string())?;
-        Self::launch(&context, entry, delivery).map_err(Into::into)
+        Self::launch(&context, entry, delivery, None, None).map_err(Into::into)
     }
 
     /// Borrow the reader's validated mode views without rebuilding an owned manifest.
@@ -141,7 +164,7 @@ impl Game {
         context: &Context,
         delivery: Delivery,
     ) -> Result<Self, Fault> {
-        let mut selected = Err("unknown session mode");
+        let mut selected = context.check_mode(rom.contract_version(), None);
         rom.visit_modes(|mode| {
             if mode.id == context.mode {
                 selected = context.check_mode(rom.contract_version(), Some(&mode));
@@ -151,10 +174,23 @@ impl Game {
         selected.map_err(|message| Fault::Invalid(message.into()))?;
         source::check_chunk(rom.source(), true)
             .map_err(|_| Fault::Invalid("unsupported Game syntax".into()))?;
-        Self::launch(context, rom.source(), delivery)
+        let scene = rom.scene().map_err(|e| Fault::Host(e.to_string()))?;
+        Self::launch(
+            context,
+            rom.source(),
+            delivery,
+            scene.as_ref(),
+            rom.mesh().as_ref(),
+        )
     }
 
-    fn launch(context: &Context, entry: &str, delivery: Delivery) -> Result<Self, Fault> {
+    fn launch(
+        context: &Context,
+        entry: &str,
+        delivery: Delivery,
+        scene: Option<&Scene<'_>>,
+        mesh: Option<&crate::cartridge::StaticMesh<'_>>,
+    ) -> Result<Self, Fault> {
         Ok(Self {
             clock: FixedClock::default(),
             state: Authority {
@@ -166,7 +202,7 @@ impl Game {
                 final_result: None,
             },
             delivery,
-            vm: Some(Vm::new(entry, context)?),
+            vm: Some(Vm::new(entry, context, scene, mesh)?),
         })
     }
 
@@ -212,6 +248,27 @@ impl Game {
             views.push(result?);
         }
         Ok(views)
+    }
+
+    /// Diagnostic spectator view of the confirmed boundary immediately before
+    /// the latest forward update. Read the GGRS save only after the whole
+    /// correction batch succeeded, never by drawing inside resimulation.
+    pub fn draw_previous(&mut self, checkpoint: &Checkpoint) -> Result<View, Fault> {
+        if checkpoint.frame < 1
+            || checkpoint.frame != self.frame() - 1
+            || checkpoint.frame - 1 > self.state.confirmed
+        {
+            return Err("expected previous confirmed boundary".into());
+        }
+        let vm = self.vm.as_mut().ok_or("Game instance stopped")?;
+        let current = vm.save();
+        vm.restore(&checkpoint.image).map_err(Fault::Host)?;
+        let view = vm.draw(None);
+        vm.restore(&current).map_err(Fault::Host)?;
+        if matches!(view, Err(Fault::Guest(_, Some(Stop::HostTimeout)))) {
+            self.vm = None;
+        }
+        view
     }
 
     /// Supply one `InputSession::step` batch per due forward tick. Live results leave

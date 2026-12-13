@@ -1,6 +1,7 @@
 //! `run` and `draw` remain device-free. Only explicit graphics modes open a GPU.
 #[cfg(test)]
 mod compile_tests;
+mod direct;
 mod files;
 mod input;
 #[cfg(windows)]
@@ -36,6 +37,11 @@ const WINDOW: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 type Result<T> = std::result::Result<T, Failure>;
+type Check<'a> = (
+    &'a [Option<u8>],
+    &'a presentation::Generation,
+    &'a mut Vec<presentation::Recording>,
+);
 
 #[derive(Serialize, Debug)]
 struct Failure {
@@ -106,6 +112,7 @@ impl From<Fault> for Failure {
 #[derive(Default, Serialize)]
 struct Run<'a> {
     identity: Value,
+    limits: Value,
     requested: Option<u16>,
     initialized: bool,
     forward: Frame,
@@ -114,6 +121,8 @@ struct Run<'a> {
     #[serde(flatten)]
     work: Work,
     result: Option<MatchResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peer: Option<direct::Receipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     views: Option<Vec<View>>,
     // The receipt owns the vectors until after serialization. Drop them first.
@@ -144,6 +153,18 @@ impl NonBlockingSocket<u8> for LocalOnly {
     }
 }
 
+fn check_compiler_input(source: &str) -> Result<()> {
+    if source.len() > Game::COMPILER_INPUT {
+        return Err(Failure::new(
+            6,
+            "unsupported",
+            "compiler_input_limit",
+            "entry",
+        ));
+    }
+    Ok(())
+}
+
 fn reserve_views(budgets: &Budgets, count: usize) -> Result<Reservation<'_>> {
     budgets
         .reserve(Pool::Temporary, count * View::RECORDING_BYTES)
@@ -157,6 +178,12 @@ impl<'a> Run<'a> {
         dir: &std::path::Path,
         budgets: &'a Budgets,
     ) -> Result<()> {
+        if args.first() == Some(&"peer") {
+            return direct::execute(self, args, dir, budgets);
+        }
+        self.limits["attempts"] = json!(MAX_STEPS);
+        self.limits["updates"] = json!(MAX_UPDATES);
+        self.limits["consecutive_stalls"] = json!(MAX_STALLS);
         let usage = || Failure::input("usage", "arguments");
         let [
             mode @ ("run" | "draw" | "window" | "check-window" | "check-texture"),
@@ -190,7 +217,7 @@ impl<'a> Run<'a> {
             _ => return Err(usage()),
         };
         self.identity = json!({
-            "player_sha256": files::player_hash().map_err(|_| Failure::host("hash_failed", "player"))?,
+            "player_sha256": format!("{:x}", files::player_hash().map_err(|_| Failure::host("hash_failed", "player"))?),
             "runtime": "Luau 748 / O0 / debug 1", "hz": 120, "paced": paced,
             "prediction_window": WINDOW, "input_delay": 0, "roster": "local",
             "required": ["cpu_game"], "effective": ["cpu_game"], "neutral": !split && sample_file.is_none()
@@ -223,14 +250,7 @@ impl<'a> Run<'a> {
             .actions()
             .map_err(|_| Failure::host("read_failed", "actions"))?
             .ok_or_else(|| Failure::rom("missing_schema", "actions"))?;
-        if rom.source().len() > Game::COMPILER_INPUT {
-            return Err(Failure::new(
-                6,
-                "unsupported",
-                "compiler_input_limit",
-                "entry",
-            ));
-        }
+        check_compiler_input(rom.source())?;
         self.identity["format"] = json!({"envelope": rom.envelope_version(), "manifest": 2, "contract": rom.contract_version(), "sample_bytes": Sample::BYTE_LEN});
         let graphics = !matches!(*mode, "run" | "draw");
         if graphics {
@@ -289,6 +309,7 @@ impl<'a> Run<'a> {
             .then(|| reserve_views(budgets, capacity * slots))
             .transpose()?;
         let mut frames = Vec::with_capacity(capacity);
+        let generation = graphics.then(presentation::Generation::default);
         if !split {
             self.drive(
                 &mut game,
@@ -300,36 +321,62 @@ impl<'a> Run<'a> {
                     slots,
                     paced,
                 },
-                check.then_some((&seats, &mut frames)),
+                generation
+                    .as_ref()
+                    .filter(|_| check)
+                    .map(|g| (seats.as_slice(), g, &mut frames)),
             )?;
         }
         if *mode == "draw" {
             self.draw_receipt(budgets, &mut game, &seats)?;
-        } else if graphics {
-            frames.push((self.forward - 1, game.draw(&seats)?));
+        } else if let Some(generation) = generation {
+            frames.push(generation.record(self.forward - 1, game.draw(&seats)?));
+            if frames.iter().any(|f| f.standard_draws() != 0) {
+                self.identity["required"][1] = json!("standard_mesh");
+            }
             let mesh = rom.mesh().expect("checked before Game launch");
-            #[cfg(windows)]
-            let mut graphics = if let Some(local) = local {
-                let mut artifacts = Vec::new();
-                let mut desktop =
-                    presentation::Desktop::open(mesh, budgets, frames, dir, &mut artifacts, local)?;
-                self.drive(
-                    &mut game,
-                    ticks,
-                    &mut history,
-                    Feed::Desktop(&mut desktop, source),
-                    None,
-                )?;
-                let (report, seats) = desktop.finish()?;
-                seats.publish(dir, &mut artifacts, &mut self.identity)?;
-                self.artifacts = artifacts;
-                report
+            let mut graphics = if split {
+                #[cfg(not(windows))]
+                unreachable!("split input rejected at admission");
+                #[cfg(windows)]
+                {
+                    let mut artifacts = Vec::new();
+                    let mut desktop = presentation::Desktop::open(
+                        mesh,
+                        budgets,
+                        generation,
+                        &mut frames,
+                        dir,
+                        &mut artifacts,
+                        local.unwrap(),
+                    )?;
+                    self.drive(
+                        &mut game,
+                        ticks,
+                        &mut history,
+                        Feed::Desktop(&mut desktop, source),
+                        None,
+                    )?;
+                    if desktop.used_standard {
+                        self.identity["required"][1] = json!("standard_mesh");
+                    }
+                    let (report, seats) = desktop.finish()?;
+                    seats.publish(dir, &mut artifacts, &mut self.identity)?;
+                    self.artifacts = artifacts;
+                    report
+                }
             } else {
-                presentation::show(mode, mesh, budgets, frames, dir, &mut self.artifacts)?
+                presentation::show(
+                    mode,
+                    mesh,
+                    budgets,
+                    generation,
+                    &mut frames,
+                    dir,
+                    &mut self.artifacts,
+                )?
             };
-            #[cfg(not(windows))]
-            let mut graphics =
-                presentation::show(mode, mesh, budgets, frames, dir, &mut self.artifacts)?;
+            drop(frames);
             drop(recording);
             slot.unload();
             graphics["unloaded"] = presentation::usage(budgets);
@@ -358,7 +405,7 @@ impl<'a> Run<'a> {
         ticks: u16,
         history: &mut InputSession<Checkpoint>,
         mut feed: Feed<'_, '_>,
-        mut check: Option<(&[Option<u8>], &mut Vec<presentation::Recording>)>,
+        mut check: Option<Check<'_>>,
     ) -> Result<()> {
         let paced = !matches!(feed, Feed::Script { paced: false, .. });
         let origin = Instant::now();
@@ -438,9 +485,9 @@ impl<'a> Run<'a> {
             if ran > 0 {
                 stalled = 0;
                 if self.forward == i32::from(ticks) - 1
-                    && let Some((seats, frames)) = check.take()
+                    && let Some((seats, generation, frames)) = check.take()
                 {
-                    frames.push((self.forward - 1, game.draw(seats)?));
+                    frames.push(generation.record(self.forward - 1, game.draw(seats)?));
                 }
             }
             stalled += self.work.stalls - before;
@@ -463,7 +510,7 @@ impl<'a> Run<'a> {
 
 fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let usage = || Failure::input("usage", "arguments");
-    let args: Vec<_> = args.take(14).collect();
+    let args: Vec<_> = args.take(18).collect();
     let args = args
         .iter()
         .map(|a| a.to_str().filter(|s| s.len() <= 128).ok_or_else(usage))
@@ -471,22 +518,29 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let [args @ .., "--out", name] = args.as_slice() else {
         return Err(usage());
     };
-    if args.len() > 11 || args.contains(&"--out") {
+    let limit = if args.first() == Some(&"peer") {
+        15
+    } else {
+        11
+    };
+    if args.len() > limit || args.contains(&"--out") {
         return Err(usage());
     }
     let dir = files::create_output(name)?;
     let budgets = Budgets::new(32 << 20);
-    let mut run = Run::default();
+    let mut run = Run {
+        limits: json!({"ticks": MAX_TICKS,
+            "vm_heap_bytes": Game::HEAP_BYTES, "work_per_call": Game::WORK_PER_CALL,
+            "call_timeout_seconds": Game::WATCHDOG.as_secs(),
+            "rom_bytes": MAX_PACKAGED_BYTES, "compiler_input_bytes": Game::COMPILER_INPUT,
+            "compiler_process_bytes": Game::COMPILER_BYTES, "compiler_cpu_seconds": Game::COMPILER_SECONDS,
+            "compiler_timeout_seconds": Game::COMPILER_TIMEOUT.as_secs(), "compiler_reply_bytes": Game::COMPILER_REPLY,
+            "json_bytes_each": input::JSON_LIMIT, "report_bytes": files::REPORT_LIMIT, "timeout_seconds": TIMEOUT.as_secs()}),
+        ..Default::default()
+    };
     let result = run.execute(args, dir, &budgets);
     let mut report = json!({
         "version": 1, "partial": result.is_err(), "artifacts": [], "first_difference": null,
-        "limits": {"ticks": MAX_TICKS, "attempts": MAX_STEPS, "updates": MAX_UPDATES,
-            "vm_heap_bytes": Game::HEAP_BYTES, "work_per_call": Game::WORK_PER_CALL,
-            "call_timeout_seconds": Game::WATCHDOG.as_secs(),
-            "consecutive_stalls": MAX_STALLS, "rom_bytes": MAX_PACKAGED_BYTES, "compiler_input_bytes": Game::COMPILER_INPUT,
-            "compiler_process_bytes": Game::COMPILER_BYTES, "compiler_cpu_seconds": Game::COMPILER_SECONDS,
-            "compiler_timeout_seconds": Game::COMPILER_TIMEOUT.as_secs(), "compiler_reply_bytes": Game::COMPILER_REPLY,
-            "json_bytes_each": input::JSON_LIMIT, "report_bytes": files::REPORT_LIMIT, "timeout_seconds": TIMEOUT.as_secs()}
     });
     let status = match &result {
         Ok(()) => {
@@ -582,13 +636,15 @@ fn draw_receipt_reserves_both_vectors() {
             .iter()
             .map(|v| {
                 v.rects.capacity() * size_of::<[i32; 5]>()
-                    + v.meshes.capacity() * size_of::<([f32; 3], u32)>()
+                    + v.meshes.capacity() * size_of::<ax_bench::game::MeshDraw>()
+                    + v.hud.capacity() * size_of::<ax_graphics::canvas::Quad>()
             })
             .sum::<usize>();
     assert_eq!(payload, bytes);
     let receipt = json!(run);
     assert_eq!(receipt["views"].as_array().unwrap().len(), 2);
     assert!(receipt["views"][0].get("meshes").is_none());
+    assert!(receipt["views"][0].get("hud").is_none());
     assert_eq!(budgets.usage(Pool::Temporary).live, bytes);
     drop(run);
     assert_eq!(budgets.usage(Pool::Temporary).live, 0);

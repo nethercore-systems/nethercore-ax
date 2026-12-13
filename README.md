@@ -7,15 +7,15 @@ Nethercore AX is a virtual console in early development for small, competitive 3
 
 AX specifies the machine, not how you build your game. Your Luau code owns movement, entities and rules; there’s no required scene graph or ECS. The host is designed to rewind and replay simulation ticks when input arrives late, without game-specific save and restore code. The target is 120 ticks per second for up to 16 players, not a qualified performance claim.
 
-A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB** is the aim for ordinary arcade games. Source projects have no AX size cap. The [development exporter](docs/adr/0004-cartridge-budget-and-export.md#export-a-script-project) builds a single Luau entry and its match declarations. From the repository root, run `cargo run --locked --release --bin ax-export -- examples/duel target/duel.axrom`.
+A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB** is the aim for ordinary arcade games. Source projects have no AX size cap. The [development exporter](docs/adr/0004-cartridge-budget-and-export.md#export-a-script-project) packages a Luau entry, its declarations and assets.
+
+**[Start here: export and play the pickup duel](docs/cpu-player.md#try-the-pickup-duel).** Move the ROM, run four ticks in the CPU Player, then double the winning score with one Luau edit. The [game](examples/pickup/main.luau) places the pickup with `ax.random_u16()` and reads each player's move from `ax.input(slot).buttons.held[1]`.
 
 The [planned editor](docs/adr/0008-luau-first-applications.md) is itself a Luau application built on AX. Its tools will use the same project and asset operations as command-line builds. Playtesting will run a separate game instance with ordinary cartridge restrictions.
 
 [Luau author reference](docs/luau-reference.md) · [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Local contributor preflight](CONTRIBUTING.md#fresh-checkout) · [Security](SECURITY.md)
 
-**[Start here: change the pickup duel’s scoring rule](docs/first-duel.md).** Run four recorded ticks, change one line of Luau, and check who gets the points.
-
-To run an exported cartridge instead of the fixture, [use the CPU-only Player](docs/cpu-player.md). For contributors: [run one trusted Luau tick](CONTRIBUTING.md#run-one-trusted-luau-tick).
+For contributors: [run one trusted Luau tick](CONTRIBUTING.md#run-one-trusted-luau-tick) or [change the trusted duel fixture](docs/first-duel.md). Neither runs a packaged cartridge.
 
 ## Run the material inspector
 

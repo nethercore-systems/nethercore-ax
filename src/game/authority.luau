@@ -56,8 +56,9 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, guestChunk)
+return function(ctx, records, clips, imageCount, guestChunk)
     freeze_tree(ctx)
+    if records then freeze_tree(records) end
     local players = ctx.player_count
     local team_ids, team_count = {}, 0
     for slot = 1, players do
@@ -69,18 +70,79 @@ return function(ctx, guestChunk)
     end
 
     local inputs, first, view, rects, meshes, limit
+    local hud, canvasWidth, canvasHeight
+    local function coordinate(n) return integer(n, -2147483648, 2147483647) end
+    local function quad(id, code, sx, sy, sw, sh, x, y, w, h, rgba, clip)
+        assert(hud and #hud < limit, "HUD requires draw and available space")
+        assert(integer(id, 0, 4294967295) and integer(rgba, 0, 4294967295))
+        assert(coordinate(x) and coordinate(y) and integer(w, 1, 2147483647) and integer(h, 1, 2147483647))
+        local l, t, r, b = 0, 0, 2147483647, 2147483647
+        if clip ~= nil then
+            assert(type(clip) == "table")
+            l, t, r, b = clip[1], clip[2], clip[3], clip[4]
+            assert(coordinate(l) and coordinate(t) and coordinate(r) and coordinate(b))
+        end
+        hud[#hud + 1] = {id, code, sx, sy, sw, sh, x, y, w, h, rgba, l, t, r, b}
+    end
     local function random_u16() return math.random(0, 65535) end
     local ax = table.freeze({
         session = function() return ctx end,
+        record = function(id) return if records then records[id] else nil end,
         view = function() return view end,
+        canvas = function(w, h)
+            assert(hud and #hud == 0 and not canvasWidth)
+            assert(integer(w, 1, 2147483647) and integer(h, 1, 2147483647))
+            canvasWidth, canvasHeight = w, h
+        end,
+        sprite = function(id, sx, sy, sw, sh, x, y, w, h, rgba, clip)
+            assert(integer(sx, 0, 2147483647) and integer(sy, 0, 2147483647))
+            assert(integer(sw, 1, 2147483647) and integer(sh, 1, 2147483647))
+            quad(id, -1, sx, sy, sw, sh, x, y, w, h, rgba, clip)
+        end,
+        text = function(font, s, x, y, rgba, clip)
+            assert(hud and type(s) == "string" and #s <= 4 * (limit - #hud))
+            for _, code in utf8.codes(s) do
+                quad(font, code, 0, 0, 0, 0, x, y, 6, 10, rgba, clip)
+                x += 8
+            end
+        end,
         -- The development envelope has one immutable mesh. No resource handles.
-        mesh = function(x, y, z, rgb)
+        mesh = function(x, y, z, rgb, clip, seconds)
             assert(meshes and #meshes < limit, "mesh requires draw and available space")
             local function position(v)
                 return type(v) == "number" and math.abs(v) <= 3.4028234663852886e38
             end
+            local roughness, metallic, specular
+            local opacity, ao, emission, tint = 1, 1, 0, 0
+            local baseMap, orme, normal = 0, 0, 0
+            if type(rgb) == "table" then
+                local material = rgb
+                for key, value in next, material do
+                    if key == "base_map" or key == "orme" or key == "normal" then
+                        assert(integer(value, 1, imageCount), "unknown mesh image")
+                    elseif key == "vertex_color" then
+                        assert(type(value) == "boolean")
+                    elseif key == "emission" then
+                        assert(position(value) and value >= 0)
+                    elseif key ~= "base" then
+                        assert(key == "roughness" or key == "metallic" or key == "specular" or key == "opacity" or key == "ao")
+                        assert(type(value) == "number" and value >= 0 and value <= 1)
+                    end
+                end
+                rgb = if material.base == nil then 16777215 else material.base
+                roughness, metallic, specular = material.roughness or 0.8, material.metallic or 0, material.specular or 1
+                opacity, ao, emission = material.opacity or 1, material.ao or 1, material.emission or 0
+                tint = if material.vertex_color then 1 else 0
+                baseMap, orme, normal = material.base_map or 0, material.orme or 0, material.normal or 0
+            end
             assert(position(x) and position(y) and position(z) and integer(rgb, 0, 16777215))
-            meshes[#meshes + 1] = {x, y, z, rgb}
+            local index = 0
+            if clip ~= nil or seconds ~= nil then
+                index = clips[clip]
+                assert(index and position(seconds), "expected clip ID and finite seconds")
+            end
+            meshes[#meshes + 1] = {x, y, z, rgb, seconds, roughness, metallic, specular,
+                opacity, ao, emission, tint, baseMap, orme, normal, index}
         end,
         rect = function(x, y, w, h, rgb)
             assert(rects and #rects < limit, "rect requires draw and available space")
@@ -126,9 +188,9 @@ return function(ctx, guestChunk)
     local function paint(slot, capacity)
         view = {slot = slot, sample = cart.sample}
         freeze_tree(view)
-        rects, meshes, limit = {}, {}, capacity
+        rects, meshes, hud, limit = {}, {}, {}, capacity
         draw()
-        return rects, meshes
+        return rects, meshes, hud, canvasWidth, canvasHeight
     end
     -- Signal absent callbacks by type, never by matching guest error text.
     return init, update and tick, draw and paint

@@ -158,6 +158,88 @@ fn corrected_game_restores_vm_and_candidate_through_next_forward_tick() -> Resul
 }
 
 #[test]
+fn records_survive_failed_alias_writes_and_input_correction() -> Result<(), String> {
+    use ax_bench::cartridge::{
+        budget::{Budgets, CartridgeSlot},
+        export,
+    };
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("ax-records-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("ax.toml"),
+        r#"
+        contract = 1
+        entry = "main.luau"
+        actions = [["travel", "vector"]]
+        [modes]
+        race = [[2]]
+        [scene.fields]
+        laps = "number"
+        [scene.records.finish]
+        kind = "region"
+        translation = [4, 0, 0]
+        properties = {laps = 3}
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.luau"),
+        r#"
+        local goal = ax.record("finish")
+        local laps = goal.properties
+        local x = 0
+        return {
+            init = function() assert(goal.world[10] == 4 and laps.laps == 3) end,
+            draw = function() laps.laps = 99 end,
+            update = function()
+                assert(goal == ax.record("finish") and laps.laps == 3)
+                x += ax.input(1).axis
+                ax.finish_match({scores={x * laps.laps, goal.world[10]}})
+            end,
+        }
+    "#,
+    )
+    .unwrap();
+    let build = export::build(&dir)?;
+    fs::remove_dir_all(dir).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(build.bytes(), None).unwrap();
+    let start = || Game::from_rom(slot.installed().unwrap(), &context(7), Delivery::Live).unwrap();
+    let mut straight = start();
+    let mut corrected = start();
+    slot.unload();
+    run(&mut straight, (vec![advance(2)], 0), &mut vec![])?;
+    let mut emitted = vec![];
+    let cell = GameStateCell::default();
+    let save = GgrsRequest::SaveGameState {
+        cell: cell.clone(),
+        frame: 0,
+    };
+    run(&mut corrected, (vec![save, advance(-5)], -1), &mut emitted)?;
+    assert!(emitted.is_empty());
+    assert!(corrected.draw(&[None]).is_err());
+    let restore = GgrsRequest::LoadGameState { cell, frame: 0 };
+    run(
+        &mut corrected,
+        (vec![restore, advance(2), advance(1)], 1),
+        &mut emitted,
+    )?;
+    assert!(corrected.draw(&[None]).is_err());
+    run(&mut corrected, (vec![advance(1)], 2), &mut emitted)?;
+    assert_eq!(corrected.work().restores, 1);
+    assert_eq!(corrected.work().resimulated, 1);
+    assert_eq!(emitted, [(0, OutcomeKind::Scores)]);
+    assert_eq!(corrected.confirmed_result(), straight.confirmed_result());
+    assert_eq!(
+        corrected.confirmed_result().unwrap().outcome.values,
+        [(1, 6), (2, 4)].into()
+    );
+    Ok(())
+}
+
+#[test]
 fn ordered_actions_reach_update_and_corrected_replay() {
     let entry = r#"
         local travel, wheel
@@ -235,6 +317,38 @@ fn callbacks(update: &str) -> String {
 }
 
 #[test]
+fn rom_launch_rechecks_version_before_reporting_a_missing_mode() {
+    use ax_bench::cartridge::{
+        budget::{Budgets, CartridgeSlot},
+        export,
+    };
+    use ax_bench::game::Fault;
+
+    let build = export::build(std::path::Path::new("examples/duel")).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    let mut valid = context(7);
+    valid.mode = "pickup-duel".into();
+    let invalid = Context {
+        version: 2,
+        mode: "missing".into(),
+        ..valid.clone()
+    };
+    let reason = "session contract version does not match manifest";
+    let err = slot.read_rom(build.bytes(), Some(&invalid)).unwrap_err();
+    assert!(err.is_session_error() && err.to_string().contains(reason));
+    for inspected in [None, Some(&valid)] {
+        slot.read_rom(build.bytes(), inspected).unwrap();
+        let rom = slot.installed().unwrap();
+        assert!(matches!(
+            Game::from_rom(rom, &invalid, Delivery::Live),
+            Err(Fault::Invalid(message)) if message == reason
+        ));
+        Game::from_rom(rom, &valid, Delivery::Live).unwrap();
+    }
+}
+
+#[test]
 fn invalid_context_and_callback_are_load_errors_before_init() {
     let mut invalid = context(7);
     invalid.teams = vec![Some(1), Some(1)];
@@ -242,15 +356,46 @@ fn invalid_context_and_callback_are_load_errors_before_init() {
         .err()
         .unwrap();
     assert!(err.contains("layout"), "{err}");
-    for callback in ["init", "update", "draw"] {
+    for (callback, value) in [
+        ("init", "false"),
+        ("update", "false"),
+        ("draw", "false"),
+        ("draw", "true"),
+        ("draw", "nil"),
+    ] {
         let src = format!(
-            "local c={{init=function() error('init ran') end, update=function() end, draw=function() end}}; c.{callback}=false; return c"
+            "local c={{init=function() error('init ran') end, update=function() end, draw=function() end}}; c.{callback}={value}; return c"
         );
         let err = Game::start(&MANIFEST, context(7), &src, Delivery::Live)
             .err()
             .unwrap();
-        assert!(err.contains(callback) && !err.contains("init ran"), "{err}");
+        assert_eq!(err, format!("missing or non-callable callback: {callback}"));
     }
+}
+
+#[test]
+fn module_and_init_share_one_seeded_stream() -> Result<(), String> {
+    let source = r#"
+        local first, second = ax.random_u16(), nil
+        return {
+            init=function() second=ax.random_u16() end,
+            update=function() ax.finish_match({scores={first,second}}) end,
+            draw=function() end,
+        }
+    "#;
+    // First two draws from the pinned Luau math.randomseed(seed); math.random(0,65535).
+    // Seeding only at init would put the first draw in the second slot.
+    for (seed, first, second) in [(2, 16692, 18192), (7, 63054, 57259)] {
+        let mut game = Game::start(&MANIFEST, context(seed), source, Delivery::OfflineReplay)?;
+        let mut emitted = vec![];
+        run(&mut game, (vec![advance(0)], 0), &mut emitted)?;
+        assert!(emitted.is_empty());
+        assert_eq!(
+            game.confirmed_result().unwrap().outcome.values,
+            [(1, first), (2, second)].into()
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -261,6 +406,10 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
         "ax.input(1).buttons.held[2]=1",
         "ax.input(2).deltas[2][1]=1",
         "ax.finish_match({winners={3}})",
+        "ax.finish_match({winners={1,1}})",
+        "ax.finish_match({draw=true,scores={0,0}})",
+        "ax.finish_match({ranks={0,1}})",
+        "ax.finish_match({scores={2147483648}})",
         "ax.finish_match({draw=true}); error('failed tick')",
         "while true do end",
         "local x='x'; for i=1,24 do x=x..x end",
