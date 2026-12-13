@@ -324,15 +324,46 @@ fn invalid_context_and_callback_are_load_errors_before_init() {
         .err()
         .unwrap();
     assert!(err.contains("layout"), "{err}");
-    for callback in ["init", "update", "draw"] {
+    for (callback, value) in [
+        ("init", "false"),
+        ("update", "false"),
+        ("draw", "false"),
+        ("draw", "true"),
+        ("draw", "nil"),
+    ] {
         let src = format!(
-            "local c={{init=function() error('init ran') end, update=function() end, draw=function() end}}; c.{callback}=false; return c"
+            "local c={{init=function() error('init ran') end, update=function() end, draw=function() end}}; c.{callback}={value}; return c"
         );
         let err = Game::start(&MANIFEST, context(7), &src, Delivery::Live)
             .err()
             .unwrap();
-        assert!(err.contains(callback) && !err.contains("init ran"), "{err}");
+        assert_eq!(err, format!("missing or non-callable callback: {callback}"));
     }
+}
+
+#[test]
+fn module_and_init_share_one_seeded_stream() -> Result<(), String> {
+    let source = r#"
+        local first, second = ax.random_u16(), nil
+        return {
+            init=function() second=ax.random_u16() end,
+            update=function() ax.finish_match({scores={first,second}}) end,
+            draw=function() end,
+        }
+    "#;
+    // First two draws from the pinned Luau math.randomseed(seed); math.random(0,65535).
+    // Seeding only at init would put the first draw in the second slot.
+    for (seed, first, second) in [(2, 16692, 18192), (7, 63054, 57259)] {
+        let mut game = Game::start(&MANIFEST, context(seed), source, Delivery::OfflineReplay)?;
+        let mut emitted = vec![];
+        run(&mut game, (vec![advance(0)], 0), &mut emitted)?;
+        assert!(emitted.is_empty());
+        assert_eq!(
+            game.confirmed_result().unwrap().outcome.values,
+            [(1, first), (2, second)].into()
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -343,6 +374,10 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
         "ax.input(1).buttons.held[2]=1",
         "ax.input(2).deltas[2][1]=1",
         "ax.finish_match({winners={3}})",
+        "ax.finish_match({winners={1,1}})",
+        "ax.finish_match({draw=true,scores={0,0}})",
+        "ax.finish_match({ranks={0,1}})",
+        "ax.finish_match({scores={2147483648}})",
         "ax.finish_match({draw=true}); error('failed tick')",
         "while true do end",
         "local x='x'; for i=1,24 do x=x..x end",
