@@ -12,8 +12,7 @@ pub(super) struct Material {
     normal_texture: Map,
     occlusion_texture: Option<Map>,
     emissive_texture: Option<Map>,
-    #[serde(default)]
-    emissive_factor: [f64; 3],
+    emissive_factor: Option<[Box<serde_json::value::RawValue>; 3]>,
     alpha_mode: Option<String>,
 }
 
@@ -175,9 +174,23 @@ impl Material {
         }
         let mut color = decoded[base].clone();
         let mut orme = decoded[mr].clone();
-        let factor = self.emissive_factor;
-        if !factor.iter().all(|v| (0.0..=1.).contains(v)) {
-            return Err("emissiveFactor must be in [0,1]".into());
+        let mut factor = [0.; 3];
+        if let Some(tokens) = &self.emissive_factor {
+            for (value, token) in factor.iter_mut().zip(tokens) {
+                let raw = token.get();
+                *value = serde_json::from_str::<f64>(raw)
+                    .map_err(|_| "emissiveFactor must contain numbers")?;
+                if !(0.0..=1.).contains(value) {
+                    return Err("emissiveFactor must be in [0,1]".into());
+                }
+                // Exponent digits don't make an authored zero nonzero.
+                let significand = raw.split(['e', 'E']).next().unwrap();
+                if *value == 0. && significand.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+                    return Err(
+                        "emissiveFactor underflows binary64; use a representable value".into(),
+                    );
+                }
+            }
         }
         for (i, (c, packed)) in color.iter_mut().zip(&mut orme).enumerate() {
             if opaque {

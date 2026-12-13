@@ -86,6 +86,13 @@ def project(source, packed, edited=False, *, green=None):
     (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
     if packed:
         pack_pickup(source, len(data))
+    if isinstance(factor[1], str):
+        # Insert the numeric token after both serializers, keeping GLB lengths intact.
+        path = source/name
+        blob = path.read_bytes()
+        quoted = json.dumps(factor[1]).encode()
+        assert blob.count(quoted) == 1
+        path.write_bytes(blob.replace(quoted, b' '+quoted[1:-1]+b' '))
     return doc
 
 
@@ -137,15 +144,22 @@ class MaterialImport(unittest.TestCase):
                 zero = export(exe, root/'zero', out)
                 project(root/'black', packed, green=(0,1e-323))
                 self.assertEqual(export(exe, root/'black', out), zero)
+                for token in ('0e-400', '-0.00E+23', '0.000e-324'):
+                    project(root/token, packed, green=(1,token))
+                    self.assertEqual(export(exe, root/token, out), zero)
                 project(root/'good', packed)
                 good = export(exe, root/'good', out)
                 self.assertNotEqual(good, zero)
                 name = 'mesh.glb' if packed else 'mesh.gltf'
                 error = f'{name}: material 0: unrepresentable emission at texel 0'
-                for green in [(255,1e-323), (1,1e-310), (1,1e-323)]:
+                for green in [(255,1e-323), (1,1e-310), (1,1e-323), (1,'5e-324'), (1,'1e0')]:
                     source = root/str(green)
                     project(source, packed, green=green)
                     self.assertEqual(export(exe, source, out, error), good)
+                for token in ('2.4703282292062328e-324', '1e-400', '-1e-400', '-5e-324', '1.00001'):
+                    with self.subTest(token=token):
+                        project(root/token, packed, green=(1,token))
+                        self.assertEqual(export(exe, root/token, out, f'{name}: material 0: emissiveFactor'), good)
                 self.assertEqual(export(exe, root/'good', out), good)
 
     def test_portable(self):
