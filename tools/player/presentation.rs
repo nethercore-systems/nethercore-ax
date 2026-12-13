@@ -181,6 +181,8 @@ pub(super) struct Scene<'a> {
     hdr_copy: bool,
     report: Value,
     submissions: u64,
+    #[cfg(test)]
+    capture_work: [usize; 2], // readback layouts, completion channels
     origin: Instant,
 }
 
@@ -327,6 +329,8 @@ impl<'a> Scene<'a> {
             format,
             report,
             submissions: 0,
+            #[cfg(test)]
+            capture_work: [0; 2],
             origin: Instant::now(),
         };
         scene.drain()?;
@@ -520,40 +524,44 @@ impl<'a> Scene<'a> {
             hud.view(size, canvas, &view.hud);
         }
         let output = width as usize * height as usize * 4;
+        let (standard, stride, padded, packing) = if proof.check {
+            #[cfg(test)]
+            {
+                self.capture_work[0] += 1;
+            }
+            let stride = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let padded = stride as usize * height as usize;
+            let packing = if padded != output { output } else { 0 };
+            (frame.standard_draws(), stride, padded, packing)
+        } else {
+            (0, 0, 0, 0)
+        };
+        let (hdr_stride, hdr_bytes) = if standard != 0 {
+            if !self.hdr_copy {
+                return Err(unsupported("hdr_copy"));
+            }
+            let pitch = (span * 8).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+            (pitch, count * height as usize * pitch as usize)
+        } else {
+            (0, 0)
+        };
         let timed = proof.check
             && self
                 .device
                 .features()
                 .contains(w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-        let standard = frame.standard_draws();
-        let mesh_queries = if self.asset.skin.is_some() || standard != 0 {
-            2 * count as u32
+        let (mesh_queries, query_count, query_bytes) = if timed {
+            let mesh = if self.asset.skin.is_some() || standard != 0 {
+                2 * count as u32
+            } else {
+                0
+            };
+            let total = 2 + mesh + u32::from(hud.bytes() != 0);
+            (mesh, total, total as usize * 8)
         } else {
-            0
+            (0, 0, 0)
         };
-        let query_count = 2 + mesh_queries + u32::from(hud.bytes() != 0);
-        let query_bytes = if timed { query_count as usize * 8 } else { 0 };
-        let stride = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let padded = stride as usize * height as usize;
-        let hdr_stride = (span * 8).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let hdr_bytes = if proof.check && standard != 0 {
-            if !self.hdr_copy {
-                return Err(unsupported("hdr_copy"));
-            }
-            count * height as usize * hdr_stride as usize
-        } else {
-            0
-        };
-        let staging = if proof.check {
-            hdr_bytes + padded + query_bytes
-        } else {
-            0
-        };
-        let packing = if proof.check && padded != output {
-            output
-        } else {
-            0
-        };
+        let staging = hdr_bytes + padded + query_bytes;
         let joint_bytes = self.asset.skin.map_or(0, |s| s.joint_count() * 64);
         if views.iter().any(|v| {
             v.meshes.len().saturating_mul(joint_bytes)
@@ -719,12 +727,17 @@ impl<'a> Scene<'a> {
             window.pre_present_notify();
             self.queue.present(frame);
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        if let Some(buffer) = &readback {
+        let pending = readback.map(|buffer| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            #[cfg(test)]
+            {
+                self.capture_work[1] += 1;
+            }
             buffer.slice(..).map_async(w::MapMode::Read, move |s| {
                 let _ = tx.send(s);
             });
-        }
+            (buffer, rx)
+        });
         self.drain()?;
         let mesh_upload = self.upload.take().is_some();
         let mut metrics = json!({"tick":frame.tick, "predicted":frame.predicted, "presentation_ns":presentation_ns,
@@ -737,7 +750,7 @@ impl<'a> Scene<'a> {
                 "missing_sprite":hud.missing_sprite,"missing_font":hud.missing_font,"invalid_region":hud.invalid_region,
                 "encode_ns":encode_ns,"gpu_ns":null});
         }
-        if let Some(buffer) = readback {
+        if let Some((buffer, rx)) = pending {
             rx.try_recv()
                 .map_err(|_| fault("map_pending"))?
                 .map_err(|_| fault("map_failed"))?;
@@ -1155,6 +1168,8 @@ fn surface_admission() {
         .run_app(&mut probe)
         .unwrap();
     assert!(probe.1, "surface admission probe did not complete");
+    let scene = &probe.0.active.as_ref().unwrap().2;
+    assert_eq!(scene.capture_work, [0, 0]);
     drop(probe);
     assert_eq!(b.usage(PlannedGraphics).live, 108);
     slot.unload();
@@ -1210,6 +1225,7 @@ fn retained_installation() {
             scene.drain().unwrap();
         }
         scene.frame(&recording, SIZES[0], None, &mut proof).unwrap();
+        assert_eq!(scene.capture_work, [1, 1]);
         if pass == "installed" {
             // The old ROM cannot be unloaded while its GPU scene borrows it.
             // Stage the replacement privately under the very same host ledger.
@@ -1295,6 +1311,13 @@ fn retained_installation() {
             let check = proof.artifacts.pop().unwrap();
             assert_eq!(check["frame"]["mesh_upload"], false);
             assert_ne!(check["sha256"], proof.artifacts[0]["sha256"]);
+            // Each 322-pixel HDR view keeps its row padding; display rows do not.
+            scene.frame(&lit, [644, 256], None, &mut proof).unwrap();
+            let padded = proof.artifacts.pop().unwrap();
+            assert_eq!(padded["bytes"], 644 * 256 * 4);
+            assert_eq!(padded["frame"]["hdr"]["stride"], 2816);
+            assert_eq!(padded["frame"]["hdr"]["bytes"], 2 * 256 * 2816);
+            println!("aligned: {check}\npadded: {padded}");
             assert_eq!(b.usage(Temporary).live, 2 * View::RECORDING_BYTES);
         }
         retired = Some((recording, Box::new(scene.generation.failure_callback())));
