@@ -50,6 +50,43 @@ fn take_calls(game: &mut Game) -> Vec<&'static str> {
 }
 
 #[test]
+fn draw_reserves_all_three_lists_before_invocation() {
+    let mut game = start(
+        r#"
+        local function noop() end
+        return {init=noop, update=noop, draw=function()
+            ax.canvas(320,180)
+            for i=1,32 do
+                ax.rect(i,0,1,1,0)
+                ax.mesh(i,0,0,0)
+                ax.text(1,'8',i,0,4294967295)
+            end
+        end}
+        "#,
+        Delivery::Live,
+    );
+    // Five paint results, 32 rows of 5 rect + 16 mesh + 15 HUD fields and three lookups.
+    // Exact native fit leaves nothing for even the first Luau interrupt.
+    for (available, expected_calls) in [(1_253, 1), (1_252, 0)] {
+        game.vm.as_mut().unwrap().spent = Game::WORK_PER_CALL - available;
+        assert!(matches!(
+            game.draw(&[None]),
+            Err(Fault::Guest("draw", Some(Stop::Work)))
+        ));
+        assert_eq!(take_calls(&mut game).len(), expected_calls, "{available}");
+
+        game.vm.as_mut().unwrap().spent = 0;
+        let views = game.draw(&[None]).unwrap();
+        let view = &views[0];
+        assert_eq!(
+            (view.rects.len(), view.meshes.len(), view.hud.len()),
+            (32, 32, 32)
+        );
+        assert_eq!(take_calls(&mut game), ["draw"]);
+    }
+}
+
+#[test]
 fn standard_material_copies_and_rejects_overrides() {
     let source = r#"
         local function noop() end
