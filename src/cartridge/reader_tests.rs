@@ -42,6 +42,12 @@ fn independent_golden_and_changed_entry() {
         assert_eq!(mode.layouts.len(), 1);
         assert_eq!(mode.layouts[0].players, 2);
         assert!(mode.layouts[0].team_sizes.is_empty());
+        validate_manifest(&Manifest {
+            contract_version: rom.contract_version(),
+            modes: &[mode],
+            expected_match_duration: rom.expected_match_duration(),
+        })
+        .unwrap();
     })
     .unwrap();
     assert_eq!(seen, 1);
@@ -83,6 +89,42 @@ fn with_manifest(records: &[u8]) -> Vec<u8> {
     bytes[8..12].copy_from_slice(&m.to_le_bytes());
     bytes.extend_from_slice(ENTRY.as_bytes());
     bytes
+}
+
+#[test]
+fn manifest_records_require_exact_slices() {
+    // AX normally checks lengths before bitcode sees them. Exercise the codec's
+    // own consumption of each schema-1 record, including one byte of its neighbor.
+    fn exact<'a, T: bitcode::Decode<'a>>(bytes: &'a [u8]) {
+        let len = bytes.len() - 1;
+        for end in 0..len {
+            assert!(bitcode::decode::<T>(&bytes[..end]).is_err());
+        }
+        bitcode::decode::<T>(&bytes[..len]).unwrap();
+        assert!(bitcode::decode::<T>(bytes).is_err());
+    }
+    exact::<(u16, u16, u8, u16, u16)>(&GOLDEN[16..26]);
+    exact::<(&str, u8)>(&GOLDEN[25..32]);
+    exact::<(u8, u8)>(&GOLDEN[31..34]);
+    exact::<u8>(&[1, 2]);
+
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    for (records, expected) in [
+        (&b"\x04duel"[..], "ROM @25: truncated record; re-export"),
+        (b"\x04duel\x01\x02", "ROM @31: missing layouts; re-export"),
+        (
+            b"\x04duel\x01\x02\0\0",
+            "ROM @33: trailing manifest data; re-export",
+        ),
+    ] {
+        let bytes = with_manifest(records);
+        let err = slot.read_rom(bytes.as_slice(), None).unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        assert_eq!(b.usage(Resident).peak, 0);
+        assert_eq!(b.usage(Temporary).live, 0);
+    }
+    slot.read_rom(GOLDEN, None).unwrap();
 }
 
 #[test]
