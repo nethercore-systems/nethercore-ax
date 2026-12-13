@@ -1,6 +1,7 @@
 """Opt-in pickup-unlit-v1. Run from the checkout with a fresh evidence directory."""
 import hashlib
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -10,10 +11,49 @@ from pathlib import Path
 SIZES = [(640, 256), (768, 320)]
 SESSION = dict(version=1, mode='pickup-duel', player_count=2, slots=[1, 2], teams=[1, 2],
                seed=2, params={'spawn_distance': 2}, starting_saves=[None, None])
+BOTH = b''.join(struct.pack('<QQQ20x', 1, p == 'P', 0) for p in 'PPHH')
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def write_pickup_inputs(play):
+    (play / 'session.json').write_text(json.dumps(SESSION))
+    (play / 'move.json').write_text('{"version":1,"actions":[{"name":"move","kind":"button"}]}')
+    (play / 'both.bin').write_bytes(BOTH)
+
+
+def run_pickup(player, play, *, mode, out, backend='', cart='game', code=0):
+    result = subprocess.run([player, mode, cart + '.axrom', '--session', 'session.json', '--ticks', '2',
+                             '--input-schema', 'move.json', '--inputs', 'both.bin', '--out', out],
+                            cwd=play, timeout=45, env=dict(os.environ, WGPU_BACKEND=backend.lower()) if backend else None)
+    report = json.loads((play / out / 'report.json').read_bytes())
+    assert report['exit'] == result.returncode == code, (out, report.get('reason'))
+    return report
+
+
+def pickup_trace(report, binary, rom, *, mode):
+    assert report['exit'] == 0 and not report['partial'] and report['last_confirmed'] == 1 and report['forward'] == 2
+    identity = report['identity']
+    if mode in ('run', 'draw'):
+        expected = ['cpu_game', 'draw_rects'] if mode == 'draw' else ['cpu_game']
+        assert identity['required'] == identity['effective'] == expected, (mode, 'capabilities')
+        if mode == 'draw':
+            views = report.get('views')
+            assert isinstance(views, list) and len(views) == SESSION['player_count'], (mode, 'views')
+            for view in views:
+                assert isinstance(view, dict) and type(view.get('slot')) is int, (mode, 'slot')
+                assert isinstance(view.get('rects'), list), (mode, 'rects')
+            assert [view['slot'] for view in views] == SESSION['slots'], (mode, 'slots')
+        else:
+            assert 'views' not in report, (mode, 'views')
+    assert identity['player_sha256'] == binary, 'player_sha256'
+    assert identity['rom_sha256'] == rom, 'rom_sha256'
+    assert identity['inputs_sha256'] == digest(BOTH), 'inputs_sha256'
+    result = report['result']
+    assert result['tick'] == 1 and result['outcome']['values'] == {'1': 1, '2': 0}
+    return result, identity['context_sha256'], identity['rules_sha256'], identity['mesh']
 
 
 def display(linear):
@@ -62,14 +102,11 @@ def verify(play, variant, binary, modes):
     reports = {m: json.loads((play / m / 'report.json').read_bytes())
                for m in modes}
     cpu = reports['run']
-    for mode, r in reports.items():
-        assert r['exit'] == 0 and not r['partial'] and r['last_confirmed'] == 1 and r['forward'] == 2
-        assert r['result'] == cpu['result'] and r['result']['tick'] == 1
-        assert r['result']['outcome']['values'] == {'1': 1, '2': 0}
-        assert r['identity']['player_sha256'] == binary
-        assert r['identity']['rom_sha256'] == digest((play / 'game.axrom').read_bytes())
-        for key in ('inputs_sha256', 'context_sha256', 'mesh', 'rules_sha256'):
-            assert r['identity'][key] == cpu['identity'][key]
+    rom = digest((play / 'game.axrom').read_bytes())
+    baseline = pickup_trace(cpu, binary, rom, mode='run')
+    for mode in modes[1:]:
+        r = reports[mode]
+        assert pickup_trace(r, binary, rom, mode=mode) == baseline, mode
         if not mode.startswith('check-'):
             continue
         g = r['graphics']
@@ -167,9 +204,7 @@ def main(root, gltf=False):
         subprocess.run([exporter, 'source', 'build.axrom'], cwd=root, check=True, timeout=30)
         (root / 'build.axrom').rename(play / 'game.axrom')
         shutil.rmtree(source)
-        (play / 'session.json').write_text(json.dumps(SESSION))
-        (play / 'move.json').write_text('{"version":1,"actions":[{"name":"move","kind":"button"}]}')
-        (play / 'both.bin').write_bytes(b''.join(struct.pack('<QQQ20x', 1, p == 'P', 0) for p in 'PPHH'))
+        write_pickup_inputs(play)
         for mode in modes:
             subprocess.run([player, mode, 'game.axrom', '--session', 'session.json', '--ticks', '2',
                             '--input-schema', 'move.json', '--inputs', 'both.bin', '--out', mode],
