@@ -11,6 +11,7 @@ use ggrs::{
 };
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
+mod correction;
 #[path = "../../tests/support/link.rs"]
 mod link;
 use link::{Link, Port};

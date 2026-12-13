@@ -206,6 +206,8 @@ fn replay() -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
+    ax_bench::game::init_compiler();
+
     if std::env::args().nth(1).as_deref() == Some("bursts") {
         return bursts::run();
     }
@@ -235,6 +237,15 @@ fn main() -> Result<()> {
         captures[50], captures[95], restores[50], restores[95]
     );
     Ok(())
+}
+#[test]
+fn ax_compile_worker() {
+    ax_bench::game::init_test_compiler(|_, _| {});
+}
+#[test]
+fn confirmed_duel() -> Result<()> {
+    ax_compile_worker();
+    correction::demo()
 }
 #[test]
 fn reuses_only_released_checkpoint_storage() -> Result<()> {
