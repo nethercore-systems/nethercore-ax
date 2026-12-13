@@ -7,6 +7,7 @@ mod input;
 #[cfg(windows)]
 mod local;
 mod presentation;
+mod surface;
 
 use ax_bench::{
     InputSession, Sample,
