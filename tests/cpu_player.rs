@@ -5,8 +5,17 @@ mod compact;
 mod document;
 #[path = "support/glb.rs"]
 mod glb;
+#[path = "support/link.rs"]
+mod link;
+#[path = "support/queries.rs"]
+mod queries;
 #[path = "support/skinned.rs"]
 mod skinned;
+
+#[test]
+fn ax_compile_worker() {
+    ax_bench::game::init_test_compiler(|_, _| {});
+}
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -63,9 +72,13 @@ impl Case {
     }
 
     fn new(name: &str) -> Self {
+        Self::with_project(name, PROJECT, ENTRY)
+    }
+
+    fn with_project(name: &str, manifest: &str, entry: &str) -> Self {
         let case = Self::empty(name);
         fs::create_dir(&case.cwd).unwrap();
-        case.export(PROJECT, ENTRY);
+        case.export(manifest, entry);
         assert_eq!(case.cwd.read_dir().unwrap().count(), 1);
         case.put("session.json", SESSION);
         case.put("move.json", SCHEMA);

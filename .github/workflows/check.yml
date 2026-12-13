@@ -67,6 +67,13 @@ jobs:
           persist-credentials: false
       - run: ./tools/check.sh ci
         if: steps.path.outputs.skip_full != '1'
+      - name: Qualify Game axis rays on the native release Player
+        if: steps.path.outputs.skip_full != '1'
+        run: |
+          mkdir -p target/report
+          cargo build --locked --release -p ax-bench --bin ax-player --bin ax-export -v 2> target/query-build.log
+          cargo test --locked --release -p ax-bench --test cpu_player -v queries:: -- --nocapture --test-threads=1 2>> target/query-build.log | tee target/query-run.log
+          python tools/query_profile.py target/query-build.log target/query-run.log target/report/query-profile.json axis-box.trace
       - name: Record hot-copy calibration
         if: steps.path.outputs.skip_full != '1'
         run: |
@@ -147,3 +154,6 @@ jobs:
           for run in both-2 wait-2 both-1; do
             python tools/tick_trace.py "traces/tick-trace-Linux/$run.trace" "traces/tick-trace-Windows/$run.trace"
           done
+      - name: Compare exact Game query observations, correction and confirmed result
+        if: steps.path.outputs.skip_full != '1'
+        run: diff -u traces/tick-trace-Linux/axis-box.trace traces/tick-trace-Windows/axis-box.trace

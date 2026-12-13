@@ -31,6 +31,7 @@ pub(crate) const FIXTURE_WATCHDOG: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub(crate) struct Meter {
     remaining: Cell<u32>,
+    query_bytes: Cell<usize>,
     deadline: Cell<Option<Instant>>,
     stopped: Cell<Option<Stop>>,
 }
@@ -39,12 +40,23 @@ impl Meter {
     pub(crate) fn begin(&self, work: u32, watchdog: Duration) -> Instant {
         let deadline = Instant::now() + watchdog;
         self.remaining.set(work);
+        self.query_bytes.set(12 * 1024);
         self.deadline.set(Some(deadline));
         deadline
     }
 
     pub(crate) fn end(&self) {
         self.deadline.set(None);
+    }
+
+    // Cumulative payload reservations, not a peak-live allocator. Replay starts
+    // a fresh dispatch too. A refused batch leaves room for a smaller one.
+    pub(crate) fn reserve_query(&self, bytes: usize) -> bool {
+        let Some(left) = self.query_bytes.get().checked_sub(bytes) else {
+            return false;
+        };
+        self.query_bytes.set(left);
+        true
     }
 
     pub(crate) fn interrupt(&self) -> std::result::Result<(), Stop> {

@@ -11,13 +11,18 @@ use parry3d::{
     query::{Ray as Ray3, RayCast as _},
 };
 
-enum BoxRay {
+pub(super) enum BoxRay {
     D2(Ray2),
     D3(Ray3),
 }
 
 impl BoxRay {
-    fn new(dimension: usize, origin: [f32; 3], direction: [f32; 3], limit: f32) -> Result<Self> {
+    pub(super) fn new(
+        dimension: usize,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        limit: f32,
+    ) -> Result<Self> {
         if !valid_ray(origin, direction, limit) {
             return Err(Error::runtime("invalid ray"));
         }
@@ -43,7 +48,7 @@ impl BoxRay {
         })
     }
 
-    fn cast(&self, lo: [f32; 3], hi: [f32; 3], limit: f32) -> Option<f32> {
+    pub(super) fn cast(&self, lo: [f32; 3], hi: [f32; 3], limit: f32) -> Option<f32> {
         match self {
             Self::D2(ray) => Aabb2::new(Vec2::new(lo[0], lo[1]), Vec2::new(hi[0], hi[1]))
                 .cast_local_ray(ray, limit, true),
