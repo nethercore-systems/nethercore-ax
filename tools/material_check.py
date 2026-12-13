@@ -120,6 +120,18 @@ def oracle(root, w, h, tick, mapped):
                             witnesses[name] = 1,offsets[26],correct[i]
     if mapped:
         assert set(faults) <= witnesses.keys(), witnesses.keys()
+    bgra = display_frame(root, w, h, tick, hdr)
+    # Each nonoverlapping tile covers exactly tile² samples, no hidden fragments.
+    counts = [0]*6
+    if mapped:
+        counts += [3,1,1,1,1,1, 1,1,1,1,1,1, 1,2,3,0,1, 1,1,1]
+    histogram = [2*counts.count(i) for i in range(4)]
+    print(w,tick,'reject',list(witnesses),'draws',histogram,'logical loads',2*sum(counts)*tile**2,flush=True)
+    return (w,h,tick,hdr,bgra,witnesses,histogram)
+
+
+def display_frame(root, w, h, tick, hdr):
+    span = w//2
     bgra = bytearray(w*h*4)
     for i,(r,g,b,_) in enumerate(struct.iter_unpack('<4e',hdr)):
         seat, pos = divmod(i,span*h)
@@ -128,23 +140,18 @@ def oracle(root, w, h, tick, mapped):
     name = root/f'expected-{w}-{tick}'
     name.with_suffix('.rgba16f').write_bytes(hdr)
     name.with_suffix('.bgra').write_bytes(bgra)
-    # Each nonoverlapping tile covers exactly tile² samples, no hidden fragments.
-    counts = [0]*6
-    if mapped:
-        counts += [3,1,1,1,1,1, 1,1,1,1,1,1, 1,2,3,0,1, 1,1,1]
-    histogram = [2*counts.count(i) for i in range(4)]
-    print(name.name,'reject',list(witnesses),'draws',histogram,'logical loads',2*sum(counts)*tile**2,flush=True)
-    return (w,h,tick,hdr,bgra,witnesses,histogram)
+    return bgra
 
 
-def verify(folder, report, cases, backend, window, mapped):
+def verify(folder, report, cases, backend, window, mapped, *, imported=False):
     g = report['graphics']
     print(folder.name, {k:g[k] for k in ('adapter','backend','driver','driver_info','mesh_bytes','image_bytes','image_staging','upload_charges','unloaded')})
     assert g['backend'] == backend and g['format'] == 'Bgra8UnormSrgb'
     assert g['hdr'] == 'Rgba16Float' and g['depth'] == 'Depth24Plus' and g['samples'] == 1
     assert not window or g['resize_ack']
     assert g['mesh_uploads'] == 1 and g['mesh_bytes'] == 8*64+12*4
-    assert g['image_bytes'] == (9*16 if mapped else 0) and g['image_staging'] == (9*2*256 if mapped else 0)
+    layers = 3 if imported else 9 if mapped else 0
+    assert g['image_bytes'] == layers*16 and g['image_staging'] == layers*2*256
     assert g['upload_charges']['planned_graphics']['live'] == g['mesh_bytes']+g['image_bytes']
     assert g['upload_charges']['temporary']['live'] >= g['mesh_bytes']+g['image_staging']
     assert all(p['live'] == 0 for p in g['unloaded'].values())
@@ -155,7 +162,7 @@ def verify(folder, report, cases, backend, window, mapped):
         assert f['size'] == [w,h] and f['tick'] == tick and f['submission'] == i+1 and item['complete']
         assert f['presented'] == (window and i < len(cases)) and f['mesh_upload'] == (i == 0)
         assert f['draws_by_map_count'] == histogram and f['standard_draws'] == sum(histogram)
-        assert f['instances'] == (54 if mapped else 12) and f['frame_upload_bytes'] == 192+64*f['instances']
+        assert f['instances'] == (2 if imported else 54 if mapped else 12) and f['frame_upload_bytes'] == 192+64*f['instances']
         assert f['views'] == f['indexed_draws'] == 2 and f['bind_groups'] == 4 and f['hdr']['stride'] == w*4
         data,raw = [(folder / a['path']).read_bytes() for a in (f['hdr'],item)]
         for buf,meta in [(data,f['hdr']),(raw,item)]:
@@ -172,7 +179,7 @@ def verify(folder, report, cases, backend, window, mapped):
             worst = max(worst, *(abs(c-e)/(.00015+.005*e) for c,e in zip(actual,ref)))
         error = compare(raw,bgra,w)
         # The mapped run has one discarded (zero-alpha, no maps) square per seat.
-        visible = f['instances'] - (2 if mapped else 0)
+        visible = f['instances'] - (2 if mapped and not imported else 0)
         assert covered == visible*(h//8)**2
         loads = (covered//visible)*sum(n*draws for n,draws in enumerate(f['draws_by_map_count']))
         print(i+1,w,tick,'covered/loads, HDR bad/max ratio, display max, submit/gpu ns',covered,loads,bad,round(worst,5),error['maximum'],f['submit_ns'],f['gpu_ns'],flush=True)
@@ -183,6 +190,7 @@ def verify(folder, report, cases, backend, window, mapped):
             original,surface = images[i-len(cases)]
             assert data == original and not compare(raw,surface,w)['bad_channels']
         images.append((data,raw))
+    return images
 
 
 def main(root):

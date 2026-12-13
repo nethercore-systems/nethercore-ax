@@ -161,7 +161,7 @@ including vertex tint. Black albedo cannot emit a nonblack result. Choose a
 common strength and encode the ratio divided by strength in ORME.A; verify
 after quantization. Independent colors that fail this test need an explicitly
 approved faithful bake or a source/material-specific refusal. Never tint,
-drop or store them in opacity. The static glTF/GLB profile still refuses materials.
+drop or store them in opacity.
 
 `surface-v4` keeps the mesh header, indices, winding and checksum; version 4,
 stride 64: XYZ, normal, UV, tangent and RGBA as little-endian binary32. An
@@ -202,6 +202,59 @@ and exclude the discarded unmapped squares. The image-free case uses zero
 image bytes and loads. Nine 2×2 layers use 144 bytes and 4,608 staging bytes;
 the mapped workload needs 49,152 / 76,800 logical loads per frame at the two
 sizes. These are not hardware counters, helper lanes or cache traffic.
+
+## pickup-import-v1: static glTF and GLB (#318)
+
+Select `mesh.gltf` or `mesh.glb` as in [ADR 0004](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221).
+Use material 0 on the sole indexed primitive. Add dense FLOAT `NORMAL` VEC3,
+`TANGENT` VEC4 and `TEXCOORD_0` VEC2 in separate views, no min/max on these
+three. Supply unit orthogonal directions and split mirrored seams. The importer
+uses inverse transpose for N, transforms and reprojects T, keeps W and leaves
+UVs untouched. No vertex tint, skin, extra UVs, extensions or texture transforms.
+The existing v5 packer preserves triangle order and decides compact versus float.
+
+Provide `pbrMetallicRoughness` with base color and metallic-roughness textures,
+unit factors, and a normal texture with implicit unit scale. Use explicit nearest
+min/mag (9728), repeat (10497 or omitted), one matching grid and no unused
+maps, images or samplers. Use `BLEND` for straight opacity; default `OPAQUE`
+ignores source alpha. Optional occlusion takes its own R (implicit full strength;
+absent means 255). Optional emissive RGB is sRGB times linear `emissiveFactor`
+after decoding (white if the map is absent, zero factor by default). At fixed
+strength 1 require a single UNORM8 mask per texel matching all three linear
+components within 1e−12 relative error, exact zero. Otherwise export fails;
+there is no resampling or color approximation. Draw with ordinary Luau:
+
+```luau
+ax.mesh(0, 0, 0, {base_map=1, orme=2, normal=3, roughness=1, metallic=1, emission=1})
+```
+
+Use noninterlaced 8-bit RGB or RGBA PNG with only IHDR, IDAT and IEND.
+External image index N uses the literal root file `imageN.png` (zero-based);
+GLB uses one separate untargeted, unstrided `bufferView` per image with
+`mimeType` `image/png`. Count external PNG bytes with mesh.bin against the
+16 MiB binary import allowance; embedded bytes already count in BIN. Apply
+the host read limit per file. Before inflation bound pixels × (4 × (input image
+count + 3 layers) + 5 filtered bytes) to 16 MiB for decoded working data.
+These are offline safeguards, not new cartridge limits.
+
+```sh
+cargo build --locked --bin ax-export
+python -B -m unittest discover -s tools -p test_gltf_material.py
+cargo build --locked --release --bin ax-export --bin ax-player
+python -B tools/test_gltf_material.py "$TMPDIR/pickup-import-v1"
+```
+
+The first check runs in ordinary CI after Cargo tests on each host. It compares
+repeat builds to a fixed whole-ROM hash, independently unpacks v5 including AO
+(no indirect light yet), and checks rejection, last-good preservation and retry.
+The last command needs a new directory and Vulkan. It retains editable projects
+beside separate play directories, moving only the ROM. Before capture it freezes
+reference frames and rejecting controls for both versions of a split, mirrored
+pickup. Use the #43 tolerances above on every HDR and display pixel at both
+sizes, seats and ticks. Reject flipped normal X or Y, swapped G/B, AO as roughness,
+dropped emission, opacity as emission mask and ignored opacity. Changing only
+the lower-left base texel must change exactly its projected footprint. Compare
+CPU and GPU gameplay, one retained upload and zero live charges after unload.
 
 ## pickup-pose-v2: one clip (#20)
 

@@ -5,6 +5,8 @@ use glam::{DAffine3, DQuat, DVec3};
 use serde::Deserialize;
 use std::{io::Read, path::Path};
 
+mod material;
+mod png;
 mod rig;
 
 pub(super) const NAME: &str = "mesh.gltf";
@@ -26,6 +28,10 @@ struct Document {
     buffers: [Buffer; 1],
     skins: Option<Vec<rig::Skin>>,
     animations: Option<Vec<rig::Animation>>,
+    materials: Option<[material::Material; 1]>,
+    textures: Option<Vec<material::Texture>>,
+    samplers: Option<Vec<material::Sampler>>,
+    images: Option<Vec<material::Image>>,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +76,7 @@ struct Mesh {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Primitive {
+    material: Option<usize>,
     attributes: Attributes,
     indices: usize,
     mode: Option<u32>,
@@ -80,6 +87,12 @@ struct Primitive {
 struct Attributes {
     #[serde(rename = "POSITION")]
     position: usize,
+    #[serde(rename = "NORMAL")]
+    normal: Option<usize>,
+    #[serde(rename = "TANGENT")]
+    tangent: Option<usize>,
+    #[serde(rename = "TEXCOORD_0")]
+    uv: Option<usize>,
     #[serde(rename = "JOINTS_0")]
     joints: Option<usize>,
     #[serde(rename = "WEIGHTS_0")]
@@ -192,7 +205,18 @@ impl Document {
             ]
             .iter()
             .any(Option::is_some);
-        if !skinned && (self.accessors.len() != 2 || self.buffer_views.len() != 2) {
+        let textured = primitive.material.is_some()
+            || self.materials.is_some()
+            || self.textures.is_some()
+            || self.images.is_some()
+            || self.samplers.is_some()
+            || attr.normal.is_some()
+            || attr.tangent.is_some()
+            || attr.uv.is_some();
+        if textured && (skinned || primitive.material != Some(0) || self.materials.is_none()) {
+            return Err("use one static material 0 with NORMAL, TANGENT and TEXCOORD_0; no skin");
+        }
+        if !textured && !skinned && (self.accessors.len() != 2 || self.buffer_views.len() != 2) {
             return Err("use two accessors and two bufferViews for a static mesh");
         }
         let pos = self.accessor(attr.position)?;
@@ -431,7 +455,14 @@ pub(super) fn load(
         }
         (sidecar.as_slice(), text.len() + length)
     };
-    Ok((doc.geometry(data).map_err(invalid)?, original))
+    let mut source = doc.geometry(data).map_err(invalid)?;
+    let mut original = original;
+    if let Some([material]) = &doc.materials {
+        original += material
+            .convert(&doc, data, root, limit, &mut source)
+            .map_err(|e| Diagnostic::new(e.code, format!("{name}: material 0: {}", e.detail)))?;
+    }
+    Ok((source, original))
 }
 
 fn parse(text: &str) -> Result<Document, String> {
@@ -445,11 +476,26 @@ fn parse(text: &str) -> Result<Document, String> {
             &name[..name.floor_char_boundary(80)]
         ));
     }
+    if value.get("materials").is_some() && value.get("extensionsUsed").is_some() {
+        return Err(
+            "material: unsupported extensionsUsed; use core glTF without texture transforms".into(),
+        );
+    }
     fn shape(v: &serde_json::Value) -> bool {
         match v {
             serde_json::Value::Null => false,
             serde_json::Value::Object(fields) => fields.iter().all(|(k, v)| {
-                (!matches!(k.as_str(), "attributes" | "asset") || v.is_object())
+                (!matches!(
+                    k.as_str(),
+                    "attributes"
+                        | "asset"
+                        | "pbrMetallicRoughness"
+                        | "baseColorTexture"
+                        | "metallicRoughnessTexture"
+                        | "normalTexture"
+                        | "occlusionTexture"
+                        | "emissiveTexture"
+                ) || v.is_object())
                     && !(k == "target" && v.is_array())
                     && shape(v)
             }),

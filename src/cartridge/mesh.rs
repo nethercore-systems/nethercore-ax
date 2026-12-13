@@ -277,19 +277,19 @@ pub(super) struct Source {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Surface {
-    uv: Vec<[f32; 2]>,
-    tangents: Vec<[f32; 4]>,
+    pub uv: Vec<[f32; 2]>,
+    pub tangents: Vec<[f32; 4]>,
     #[serde(default, deserialize_with = "present")]
-    colors: Option<Vec<[f32; 4]>>,
+    pub colors: Option<Vec<[f32; 4]>>,
     #[serde(default, deserialize_with = "present")]
-    images: Option<ImageSource>,
+    pub images: Option<ImageSource>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ImageSource {
-    size: [u32; 2],
-    layers: Vec<Vec<[u8; 4]>>,
+pub(super) struct ImageSource {
+    pub size: [u32; 2],
+    pub layers: Vec<Vec<[u8; 4]>>,
 }
 
 pub(super) fn json(source: &str) -> Result<Source, String> {
