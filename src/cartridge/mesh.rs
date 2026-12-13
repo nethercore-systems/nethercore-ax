@@ -8,6 +8,7 @@ const STATIC: usize = 12;
 const SMOOTH: usize = 24;
 const SKINNED: usize = 44;
 const SURFACE: usize = 64;
+const SKIN_SURFACE: usize = 96;
 const HEADER: usize = 37;
 pub(super) const CHECKSUM: usize = 32;
 
@@ -31,11 +32,11 @@ impl<'a> StaticMesh<'a> {
     }
 
     pub fn has_normals(&self) -> bool {
-        matches!(self.stride, SMOOTH | SURFACE)
+        self.stride == SMOOTH || self.has_surface()
     }
 
     pub fn has_surface(&self) -> bool {
-        self.stride == SURFACE
+        matches!(self.stride, SURFACE | SKIN_SURFACE)
     }
 
     pub fn positions(&self) -> impl ExactSizeIterator<Item = [f32; 3]> + '_ {
@@ -62,6 +63,7 @@ impl<'a> StaticMesh<'a> {
             [2 | 6, 0, 44, 0] => SKINNED,
             [3, 0, 24, 0] => SMOOTH,
             [4, 0, 64, 0] => SURFACE,
+            [7, 0, 96, 0] => SKIN_SURFACE,
             _ => return Err("unsupported mesh version or stride"),
         };
         let (name, data) = rest
@@ -81,10 +83,19 @@ impl<'a> StaticMesh<'a> {
         {
             return Err("invalid mesh counts or length");
         }
-        let (data, tail) = data.split_at(v * stride + i * 4);
-        let skin = if stride == SKINNED {
-            Some(skin::Skin::layout(tail, header[0] == 6)?)
-        } else if tail.is_empty() || stride == SURFACE {
+        let (data, mut tail) = data.split_at(v * stride + i * 4);
+        let images = if stride == SKIN_SURFACE || (stride == SURFACE && !tail.is_empty()) {
+            let images = Images::take(&mut tail)?;
+            if stride == SKIN_SURFACE && images.layers != 3 {
+                return Err("expected three skinned surface layers");
+            }
+            Some(images)
+        } else {
+            None
+        };
+        let skin = if matches!(stride, SKINNED | SKIN_SURFACE) {
+            Some(skin::Skin::layout(tail, header[0] != 2)?)
+        } else if tail.is_empty() {
             None
         } else {
             return Err("invalid mesh length");
@@ -92,11 +103,7 @@ impl<'a> StaticMesh<'a> {
         Ok(Self {
             id,
             skin,
-            images: if stride == SURFACE && !tail.is_empty() {
-                Some(Images::layout(tail)?)
-            } else {
-                None
-            },
+            images,
             bounds: [point(&header[12..]), point(&header[24..])],
             data,
             vertex_bytes: v * stride,
@@ -114,20 +121,19 @@ pub struct Images<'a> {
 }
 
 impl<'a> Images<'a> {
-    fn layout(bytes: &'a [u8]) -> Result<Self, &'static str> {
-        let (header, pixels) = bytes
+    fn take(bytes: &mut &'a [u8]) -> Result<Self, &'static str> {
+        let (header, rest) = bytes
             .split_first_chunk::<12>()
             .ok_or("short image header")?;
         let [w, h, layers] =
             std::array::from_fn(|i| u32::from_le_bytes(header[i * 4..][..4].try_into().unwrap()));
-        if pixels.is_empty()
-            || [w, h, layers]
-                .into_iter()
-                .try_fold(4usize, |n, x| n.checked_mul(x as usize))
-                != Some(pixels.len())
-        {
-            return Err("invalid RGBA8 dimensions or layer count");
-        }
+        let (pixels, tail) = [w, h, layers]
+            .into_iter()
+            .try_fold(4usize, |n, x| n.checked_mul(x as usize))
+            .filter(|&n| n != 0)
+            .and_then(|n| rest.split_at_checked(n))
+            .ok_or("invalid RGBA8 dimensions or layer count")?;
+        *bytes = tail;
         Ok(Self {
             size: [w, h],
             layers,
@@ -229,7 +235,7 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
         }
     }
     if let Some(skin) = mesh.skin {
-        skin.validate(mesh.vertices())?;
+        skin.validate(mesh.vertices().chunks_exact(mesh.stride))?;
     }
     Ok(mesh.data.len() + mesh.images.map_or(0, |i| i.pixels.len()))
 }
@@ -329,21 +335,26 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
             );
         }
     }
-    if let Some(normals) = &normals {
-        if skin.is_some() || normals.len() != positions.len() {
-            return Err("expected one normal per static vertex and no skin");
-        }
-        bytes.extend(if surface.is_some() {
-            [4, 0, SURFACE as u8, 0]
-        } else {
-            [3, 0, SMOOTH as u8, 0]
-        });
-    } else if let Some(skin) = &skin {
+    if normals.as_ref().is_some_and(|n| n.len() != positions.len()) {
+        return Err("expected one normal per vertex");
+    }
+    if let Some(skin) = &skin {
         if skin.influences.len() != positions.len() {
             return Err("expected influences for every vertex");
         }
-        let version = if skin.names.is_some() { 6 } else { 2 };
-        bytes.extend([version, 0, SKINNED as u8, 0]);
+        if normals.is_some() {
+            if skin.names.is_none() || surface.as_ref().and_then(|s| s.images.as_ref()).is_none() {
+                return Err("use a textured glTF or GLB with two named clips for skinned normals");
+            }
+            bytes.extend([7, 0, SKIN_SURFACE as u8, 0]);
+        } else {
+            let version = if skin.names.is_some() { 6 } else { 2 };
+            bytes.extend([version, 0, SKINNED as u8, 0]);
+        }
+    } else if surface.is_some() {
+        bytes.extend([4, 0, SURFACE as u8, 0]);
+    } else if normals.is_some() {
+        bytes.extend([3, 0, SMOOTH as u8, 0]);
     } else {
         bytes.extend([1, 0, STATIC as u8, 0]);
     }
@@ -379,9 +390,6 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
         }
     }
     bytes.extend(triangles.into_iter().flatten().flat_map(u32::to_le_bytes));
-    if let Some(skin) = skin {
-        skin.encode(&mut bytes)?;
-    }
     if let Some(images) = surface.and_then(|s| s.images) {
         let [w, h] = images.size;
         let count = u32::try_from(images.layers.len()).map_err(|_| "layer count exceeds u32")?;
@@ -392,6 +400,9 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
             }
             bytes.extend_from_slice(layer.as_flattened());
         }
+    }
+    if let Some(skin) = skin {
+        skin.encode(&mut bytes)?;
     }
     let upload = validate(&bytes)?;
     if let Some(options) = packing {

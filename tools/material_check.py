@@ -143,13 +143,13 @@ def display_frame(root, w, h, tick, hdr):
     return bgra
 
 
-def verify(folder, report, cases, backend, window, mapped, *, imported=False):
+def verify(folder, report, cases, backend, window, mapped, *, imported=False, animated=False):
     g = report['graphics']
     print(folder.name, {k:g[k] for k in ('adapter','backend','driver','driver_info','mesh_bytes','image_bytes','image_staging','upload_charges','unloaded')})
     assert g['backend'] == backend and g['format'] == 'Bgra8UnormSrgb'
     assert g['hdr'] == 'Rgba16Float' and g['depth'] == 'Depth24Plus' and g['samples'] == 1
     assert not window or g['resize_ack']
-    assert g['mesh_uploads'] == 1 and g['mesh_bytes'] == 8*64+12*4
+    assert g['mesh_uploads'] == 1 and g['mesh_bytes'] == 8*(96 if animated else 64)+12*4
     layers = 3 if imported else 9 if mapped else 0
     assert g['image_bytes'] == layers*16 and g['image_staging'] == layers*2*256
     assert g['upload_charges']['planned_graphics']['live'] == g['mesh_bytes']+g['image_bytes']
@@ -162,7 +162,8 @@ def verify(folder, report, cases, backend, window, mapped, *, imported=False):
         assert f['size'] == [w,h] and f['tick'] == tick and f['submission'] == i+1 and item['complete']
         assert f['presented'] == (window and i < len(cases)) and f['mesh_upload'] == (i == 0)
         assert f['draws_by_map_count'] == histogram and f['standard_draws'] == sum(histogram)
-        assert f['instances'] == (2 if imported else 54 if mapped else 12) and f['frame_upload_bytes'] == 192+64*f['instances']
+        assert f['palette_bytes'] == (256 if animated else 0)
+        assert f['instances'] == (2 if imported else 54 if mapped else 12) and f['frame_upload_bytes'] == 192+64*f['instances']+f['palette_bytes']
         assert f['views'] == f['indexed_draws'] == 2 and f['bind_groups'] == 4 and f['hdr']['stride'] == w*4
         data,raw = [(folder / a['path']).read_bytes() for a in (f['hdr'],item)]
         for buf,meta in [(data,f['hdr']),(raw,item)]:

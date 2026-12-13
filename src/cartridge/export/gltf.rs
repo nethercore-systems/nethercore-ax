@@ -213,8 +213,8 @@ impl Document {
             || attr.normal.is_some()
             || attr.tangent.is_some()
             || attr.uv.is_some();
-        if textured && (skinned || primitive.material != Some(0) || self.materials.is_none()) {
-            return Err("use one static material 0 with NORMAL, TANGENT and TEXCOORD_0; no skin");
+        if textured && (primitive.material != Some(0) || self.materials.is_none()) {
+            return Err("use one material 0 with NORMAL, TANGENT and TEXCOORD_0");
         }
         if !textured && !skinned && (self.accessors.len() != 2 || self.buffer_views.len() != 2) {
             return Err("use two accessors and two bufferViews for a static mesh");
@@ -253,6 +253,17 @@ impl Document {
                 .ok_or("bufferView exceeds buffer")?;
             if v.buffer != 0 || v.byte_length == 0 {
                 return Err("expected a nonempty view of buffer 0");
+            }
+        }
+        // A combined mesh has a variable accessor set. Check even unconsumed
+        // declarations without counting references (tracks can share times).
+        if textured && skinned {
+            for accessor in &self.accessors {
+                let view = self
+                    .buffer_views
+                    .get(accessor.buffer_view)
+                    .ok_or("invalid bufferView index")?;
+                accessor.check_extent(view)?;
             }
         }
         // Both accessors fit actual bytes before either count drives allocation.
@@ -307,6 +318,71 @@ impl Document {
 }
 
 impl Accessor {
+    fn check_extent(&self, view: &View) -> Result<(), &'static str> {
+        let component: usize = match self.component_type {
+            5120 | 5121 => 1,
+            5122 | 5123 => 2,
+            5125 | 5126 => 4,
+            _ => return Err("invalid accessor component type"),
+        };
+        let (rows, columns) = match self.kind.as_str() {
+            "SCALAR" => (1, 1),
+            "VEC2" => (2, 1),
+            "VEC3" => (3, 1),
+            "VEC4" => (4, 1),
+            "MAT2" => (2, 2),
+            "MAT3" => (3, 3),
+            "MAT4" => (4, 4),
+            _ => return Err("invalid accessor type"),
+        };
+        // Matrix columns start on four-byte boundaries; the last may omit padding.
+        let column = rows * component;
+        let pitch = if columns == 1 {
+            column
+        } else {
+            column.next_multiple_of(4)
+        };
+        let alignment = if columns == 1 { component } else { 4 };
+        let stride = self.checked_stride(view, alignment, columns * pitch)?;
+        self.check_count(view.byte_length, (columns - 1) * pitch + column, stride)
+    }
+
+    fn checked_stride(
+        &self,
+        view: &View,
+        alignment: usize,
+        packed: usize,
+    ) -> Result<usize, &'static str> {
+        // Checking each offset also aligns their sum without adding untrusted sizes.
+        if !self.byte_offset.is_multiple_of(alignment)
+            || !view.byte_offset.is_multiple_of(alignment)
+        {
+            return Err("invalid accessor alignment");
+        }
+        if let Some(stride) = view.byte_stride
+            && (!(4..=252).contains(&stride) || !stride.is_multiple_of(4) || stride < packed)
+        {
+            return Err(
+                "invalid accessor stride; use a multiple of 4 from 4 to 252 at least as large as the padded element",
+            );
+        }
+        Ok(view.byte_stride.unwrap_or(packed))
+    }
+
+    fn check_count(&self, length: usize, size: usize, stride: usize) -> Result<(), &'static str> {
+        let available = length
+            .checked_sub(self.byte_offset)
+            .ok_or("invalid accessor offset")?;
+        if stride < size
+            || self.count == 0
+            || available < size
+            || self.count - 1 > (available - size) / stride
+        {
+            return Err("accessor count exceeds bufferView or is zero");
+        }
+        Ok(())
+    }
+
     fn elements<'a>(
         &self,
         doc: &Document,
@@ -323,30 +399,18 @@ impl Accessor {
             .and_then(|b| b.get(..v.byte_length))
             .ok_or("bufferView exceeds buffer")?;
 
-        let alignment = size.min(4);
-        let stride = v.byte_stride.unwrap_or(size);
         if v.buffer != 0
             || v.target.is_some() && v.target != target
             || self.normalized
-            || !self.byte_offset.is_multiple_of(alignment)
-            || !v.byte_offset.is_multiple_of(alignment)
-            || v.byte_stride.is_some()
-                && (target != Some(34962)
-                    || !(size..=252).contains(&stride)
-                    || !stride.is_multiple_of(4))
+            || v.byte_stride.is_some() && target != Some(34962)
         {
-            return Err("invalid buffer, target, normalization, alignment or stride");
+            return Err("invalid buffer, target, normalization or stride");
         }
-        let bytes = view
-            .get(self.byte_offset..)
-            .ok_or("invalid accessor offset")?;
-        let count = self.count;
-        if count == 0 || bytes.len() < size || count - 1 > (bytes.len() - size) / stride {
-            return Err("accessor count exceeds bufferView or is zero");
-        }
-        Ok(bytes
+        let stride = self.checked_stride(v, size.min(4), size)?;
+        self.check_count(view.len(), size, stride)?;
+        Ok(view[self.byte_offset..]
             .chunks(stride)
-            .take(count)
+            .take(self.count)
             .map(move |chunk| &chunk[..size]))
     }
 }
