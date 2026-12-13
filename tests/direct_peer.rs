@@ -255,6 +255,15 @@ fn state(rects: &Value) -> [i64; 5] {
 
 #[test]
 fn failed_update_during_correction() {
+    check_failed_update(false);
+}
+
+#[test]
+fn failed_update_after_publication() {
+    check_failed_update(true);
+}
+
+fn check_failed_update(publish: bool) {
     let root = prepare();
     let dir = root.join("fault");
     fs::create_dir(&dir).unwrap();
@@ -264,11 +273,19 @@ fn failed_update_during_correction() {
     for file in ["ax.toml", "mesh.json"] {
         fs::copy(Path::new("examples/pickup").join(file), dir.join(file)).unwrap();
     }
+    // Both players press on tick 0, before any delayed input.
+    let finish = if publish {
+        "if ax.input(1).pressed == 1 then ax.finish_match({winners={2}}) end"
+    } else {
+        ""
+    };
     // Only tick 1 has two releases. Prediction clears the remote edge, so
     // late delivery reaches this fault only after a successful restore.
     let entry = include_str!("../examples/pickup/main.luau").replace(
         "update = function()",
-        "update = function()\n        assert(ax.input(1).released + ax.input(2).released < 2)",
+        &format!(
+            "update = function()\n{finish}\nassert(ax.input(1).released + ax.input(2).released < 2)"
+        ),
     );
     fs::write(dir.join("main.luau"), entry).unwrap();
     ax_bench::cartridge::export::build(&dir)
@@ -291,13 +308,14 @@ fn failed_update_during_correction() {
             assert_eq!(r["phase"], "update");
             assert_eq!(r["forward"], if late { 2 } else { 1 });
             assert_eq!(r["last_confirmed"], 0);
-            assert_eq!(r["result"], Value::Null);
-            assert_eq!(r["peer"]["publications"], 0);
+            assert_eq!(r["peer"]["publications"], u8::from(publish));
             assert_eq!(r["peer"]["confirmed"].as_array().unwrap().len(), 1);
+            assert_eq!(state(&r["peer"]["confirmed"][0]), [0, -1, 1, 0, 0]);
             assert_eq!(r["failed_tick"], 1);
             assert_eq!(r["restores"], u8::from(late));
             assert_eq!(r["max_depth"], u8::from(late));
             assert_eq!(r["resimulated"], 0);
+            assert_eq!(r.get("result"), Some(&Value::Null));
         }
     }
 }

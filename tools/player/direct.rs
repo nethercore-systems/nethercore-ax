@@ -314,10 +314,7 @@ pub(super) fn execute<'a>(
                     }
                     Ok(step)
                 },
-                |result| {
-                    receipt.publications += 1;
-                    run.result = Some(result.clone());
-                },
+                |_| receipt.publications += 1,
             );
             // A restore can succeed before a replayed update faults. Its
             // cursor identifies that update, not completed forward progress.
@@ -372,6 +369,8 @@ pub(super) fn execute<'a>(
         receipt.trace_sha256 = trace.map(|hash| format!("{:x}", hash.finalize()));
         run.graphics = scene.map(presentation::Scene::finish);
         wire.exchange(Phase::Done, &[])?;
+        // Live publication survives a later fault; only a complete run reports a winner.
+        run.result = game.confirmed_result().cloned();
         Ok(())
     })();
     // The scene and both installation references are gone. Only the
