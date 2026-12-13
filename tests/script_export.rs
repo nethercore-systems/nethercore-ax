@@ -479,7 +479,19 @@ fn check_pickup<'a>(
     let start = Instant::now();
     slot.read_rom(good, None).unwrap();
     let admission = start.elapsed();
-    let view = slot.installed().unwrap().mesh().unwrap();
+    assert_pickup_geometry(&slot.installed().unwrap().mesh().unwrap());
+    writeln!(
+        std::io::stdout().lock(),
+        "{format} {} sha256={:x} export={export:?} admission={admission:?} temporary_peak={}\n{report}",
+        std::env::consts::OS,
+        Sha256::digest(good),
+        budgets.usage(Temporary).peak
+    )
+    .unwrap();
+    slot
+}
+
+fn assert_pickup_geometry(view: &ax_bench::cartridge::StaticMesh<'_>) {
     assert_eq!(view.id, "pickup");
     assert_eq!(
         view.positions().collect::<Vec<_>>(),
@@ -496,15 +508,6 @@ fn check_pickup<'a>(
         [0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4]
     );
     assert_eq!(view.bounds, [[-0.5, -0.75, 0.], [0.5, 0.75, 0.25]]);
-    writeln!(
-        std::io::stdout().lock(),
-        "{format} {} sha256={:x} export={export:?} admission={admission:?} temporary_peak={}\n{report}",
-        std::env::consts::OS,
-        Sha256::digest(good),
-        budgets.usage(Temporary).peak
-    )
-    .unwrap();
-    slot
 }
 
 #[test]
@@ -810,22 +813,7 @@ fn static_mesh_clean_exports_and_recovery() {
     assert_eq!(rom.source(), source);
     assert_eq!(rom.envelope_version(), 3);
     let view = rom.mesh().unwrap();
-    assert_eq!(view.id, "pickup");
-    assert_eq!(
-        view.positions().collect::<Vec<_>>(),
-        [
-            [0., 0.75, 0.],
-            [-0.5, 0., 0.],
-            [0., -0.75, 0.],
-            [0.5, 0., 0.],
-            [0., 0., 0.25]
-        ]
-    );
-    assert_eq!(
-        view.indices().collect::<Vec<_>>(),
-        [0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4]
-    );
-    assert_eq!(view.bounds, [[-0.5, -0.75, 0.], [0.5, 0.75, 0.25]]);
+    assert_pickup_geometry(&view);
     let c = u32::from_le_bytes(good[12..16].try_into().unwrap()) as usize;
     assert_eq!(good.len(), 20 + 35 + c + 183);
     assert!(report.contains(&format!(
