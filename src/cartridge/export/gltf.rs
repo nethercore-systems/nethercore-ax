@@ -226,6 +226,7 @@ impl Document {
             return Err("incorrect index min/max");
         }
         Ok(mesh::Source {
+            packing: None,
             positions,
             triangles,
             normals: None,

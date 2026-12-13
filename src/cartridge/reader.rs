@@ -69,6 +69,25 @@ fn temporary(_: Pool) -> RomError {
 }
 const ALLOCATION: RomError = RomError(0, "allocation failed", "free memory and retry", Cause::Host);
 
+// The destination supplies the history window. Charge the decoder and its
+// Huffman scratch for either stream, never two simultaneous inflates.
+const DECODE: usize =
+    size_of::<DecompressorOxide>() + size_of::<[u16; 16]>() + size_of::<[u32; 17]>();
+
+pub(super) fn inflate(input: &[u8], output: &mut [u8]) -> Result<(), &'static str> {
+    let decoded = decompress(
+        &mut DecompressorOxide::new(),
+        input,
+        output,
+        0,
+        TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    );
+    if decoded != (TINFLStatus::Done, input.len(), output.len()) {
+        return Err("invalid zlib stream or length");
+    }
+    Ok(())
+}
+
 /// Immutable compiler input, not proof of valid syntax or permission to execute.
 /// Retain compact declarations, borrowing one decoded mode at a time on demand.
 pub struct Rom<'a> {
@@ -199,7 +218,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             }
             let start = HEADER + manifest.len() + if expanded.is_some() { 4 } else { 0 };
             let mesh_at = bytes.len() - mesh.map_or(0, |m| m.len());
-            let (payload, upload) = if let Some(section) = mesh {
+            let (payload, packed, mut upload) = if let Some(section) = mesh {
                 let at = mesh_at;
                 let _work = budgets
                     .reserve(Pool::Temporary, mesh::SCRATCH)
@@ -207,28 +226,44 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 let (payload, digest) = section
                     .split_last_chunk::<{ mesh::CHECKSUM }>()
                     .ok_or(invalid(at, "truncated mesh"))?;
-                let upload = mesh::validate(payload).map_err(|cause| invalid(at, cause))?;
+                let (packed, upload) = if payload.starts_with(&[5, 0]) {
+                    let work = budgets
+                        .reserve(Pool::Temporary, mesh::compact::SCRATCH)
+                        .map_err(temporary)?;
+                    let record =
+                        mesh::compact::Record::parse(payload).map_err(|e| invalid(at, e))?;
+                    (Some((record, work)), 0)
+                } else {
+                    (
+                        None,
+                        mesh::validate(payload).map_err(|cause| invalid(at, cause))?,
+                    )
+                };
                 if Sha256::digest(payload)[..] != *digest {
                     return Err(invalid(at, "mesh checksum mismatch"));
                 }
-                (payload, upload)
+                (payload, packed, upload)
             } else {
-                (&[][..], 0)
+                (&[][..], None, 0)
             };
             let scene_work = if !scene.is_empty() {
                 let _work = budgets
                     .reserve(Pool::Temporary, scene::SCRATCH)
                     .map_err(temporary)?;
-                let id = mesh.map(|_| {
-                    mesh::StaticMesh::layout(payload)
-                        .expect("validated mesh")
-                        .id
+                let id = mesh.map(|_| match &packed {
+                    Some((record, _)) => record.id,
+                    None => {
+                        mesh::StaticMesh::layout(payload)
+                            .expect("validated mesh")
+                            .id
+                    }
                 });
                 scene::scan(scene, id, |_| {})
                     .map_err(|cause| invalid(mesh_at - scene.len(), cause))?
             } else {
                 0
             };
+            let mesh_len = packed.as_ref().map_or(payload.len(), |(p, _)| p.resident);
             if expanded.is_none() {
                 std::str::from_utf8(entry)
                     .map_err(|e| invalid(start + e.valid_up_to(), "expected UTF-8 Luau source"))?;
@@ -238,16 +273,15 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let total = manifest
                 .len()
                 .checked_add(len)
-                .and_then(|n| n.checked_add(payload.len()))
+                .and_then(|n| n.checked_add(mesh_len))
                 .and_then(|n| n.checked_add(scene.len()))
                 .ok_or(invalid(start, "length overflow"))?;
-            // The non-wrapping decoder uses the resident destination as its dictionary.
-            // Its only additional tables outside DecompressorOxide are Huffman scratch.
             let _decoder = if expanded.is_some() {
-                let work = size_of::<DecompressorOxide>()
-                    + size_of::<[u16; 16]>()
-                    + size_of::<[u32; 17]>();
-                Some(budgets.reserve(Pool::Temporary, work).map_err(temporary)?)
+                Some(
+                    budgets
+                        .reserve(Pool::Temporary, DECODE)
+                        .map_err(temporary)?,
+                )
             } else {
                 None
             };
@@ -259,6 +293,23 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     Cause::Rom,
                 )
             })?;
+            let decoded = if let Some((record, _packed_work)) = packed {
+                let _work = budgets
+                    .reserve(Pool::Temporary, mesh::SCRATCH)
+                    .map_err(temporary)?;
+                let mut decoded = Vec::new();
+                decoded
+                    .try_reserve_exact(mesh_len)
+                    .map_err(|_| ALLOCATION)?;
+                decoded.resize(mesh_len, 0);
+                record
+                    .decode(&mut decoded)
+                    .map_err(|e| invalid(mesh_at, e))?;
+                upload = mesh::validate(&decoded).map_err(|e| invalid(mesh_at, e))?;
+                Some(decoded)
+            } else {
+                None
+            };
             let graphics = budgets
                 .reserve(Pool::PlannedGraphics, upload)
                 .map_err(|_| {
@@ -278,22 +329,16 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 Ok::<_, RomError>(owned)
             };
             let declarations = copy(manifest)?;
-            let mesh = copy(payload)?;
+            let mesh = match decoded {
+                Some(bytes) => bytes,
+                None => copy(payload)?,
+            };
             let scene = copy(scene)?;
             let mut text = Vec::new();
             text.try_reserve_exact(len).map_err(|_| ALLOCATION)?;
             if expanded.is_some() {
                 text.resize(len, 0);
-                let decoded = decompress(
-                    &mut DecompressorOxide::new(),
-                    entry,
-                    &mut text,
-                    0,
-                    TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
-                );
-                if decoded != (TINFLStatus::Done, entry.len(), len) {
-                    return Err(invalid(start, "invalid zlib stream or length"));
-                }
+                inflate(entry, &mut text).map_err(|e| invalid(start, e))?;
                 check_text(&text, start)?;
             } else {
                 text.extend_from_slice(entry);
