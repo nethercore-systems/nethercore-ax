@@ -14,17 +14,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(mesh.get::<[f32; 6]>("bounds")?, [-1., -1., -1., 1., 1., 1.]);
     assert_eq!(mesh.get::<u32>("materialSlot")?, 0);
     assert!(indices.iter().all(|&i| (i as usize) < vertices.len()));
-    for ring in vertices.chunks_exact(65) {
+    for (row, ring) in vertices.chunks_exact(65).enumerate() {
         assert_eq!(&ring[0][..6], &ring[64][..6]);
-        assert_eq!((ring[0][6], ring[64][6]), (0., 1.));
+        let v = row as f32 / 32.;
+        assert_eq!(&ring[0][6..], &[0., v]);
+        assert_eq!(&ring[64][6..], &[1., v]);
     }
     let out = env::var_os("OUT_DIR").unwrap();
     fs::write(
         Path::new(&out).join("vertices"),
         vertices
-            .into_iter()
-            .flatten()
-            .flat_map(f32::to_le_bytes)
+            .iter()
+            .flat_map(|vertex| &vertex[..6])
+            .flat_map(|value| value.to_le_bytes())
             .collect::<Vec<_>>(),
     )?;
     fs::write(

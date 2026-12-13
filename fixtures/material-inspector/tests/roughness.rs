@@ -1,10 +1,38 @@
 //! Run with `cargo test -p material-inspector --test roughness -- --ignored` on a graphics host.
-use ax_graphics::{Draw, HDR, Lighting, Material, Mesh, MeshRenderer, Targets, texture};
+use ax_graphics::{Draw, HDR, Lighting, Material, MeshRenderer, Targets, texture};
 use glam::{
     Vec3,
     camera::rh::{proj::directx::perspective, view::look_at_mat4},
 };
 use wgpu as w;
+
+const VERTICES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vertices"));
+const INDICES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/indices"));
+
+#[test]
+fn baked_smooth_sphere() {
+    assert_eq!(VERTICES.len(), 65 * 33 * 24);
+    assert_eq!(INDICES.len(), 64 * 31 * 6 * 4);
+    let points: Vec<_> = VERTICES
+        .chunks_exact(24)
+        .map(|v| {
+            // On a unit sphere the outward normal is the position.
+            assert_eq!(&v[..12], &v[12..]);
+            let p = Vec3::from_array(std::array::from_fn(|i| {
+                f32::from_le_bytes(v[i * 4..][..4].try_into().unwrap())
+            }));
+            assert!((p.length_squared() - 1.).abs() <= 1e-6);
+            p
+        })
+        .collect();
+    for face in INDICES.chunks_exact(12) {
+        let [a, b, c] = std::array::from_fn(|i| {
+            let index = u32::from_le_bytes(face[i * 4..][..4].try_into().unwrap());
+            points[index as usize]
+        });
+        assert!((b - a).cross(c - a).dot(a) > 0., "expected outward winding");
+    }
+}
 
 #[test]
 #[ignore = "requires a Vulkan or DX12 adapter"]
@@ -17,12 +45,7 @@ fn sphere_v1() {
         info.name, info.backend, info.driver, info.driver_info
     );
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-    let mesh = Mesh::upload(
-        &device,
-        include_bytes!(concat!(env!("OUT_DIR"), "/vertices")),
-        include_bytes!(concat!(env!("OUT_DIR"), "/indices")),
-    );
-    let renderer = MeshRenderer::new(&device);
+    let (renderer, mesh) = MeshRenderer::smooth(&device, VERTICES, INDICES);
     const SIZE: u32 = 128;
     let mut target = Targets::new(&device, [SIZE; 2]);
     let hdr = texture(

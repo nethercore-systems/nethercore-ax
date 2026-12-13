@@ -45,11 +45,6 @@ pub struct Mesh {
     images: Option<w::TextureView>,
 }
 impl Mesh {
-    /// Trusted baked little-endian position/normal/UV vertices and triangle indices.
-    pub fn upload(device: &w::Device, vertices: &[u8], indices: &[u8]) -> Self {
-        assert!(vertices.len().is_multiple_of(32) && indices.len().is_multiple_of(12));
-        Self::buffers(device, vertices, indices)
-    }
     fn buffers(device: &w::Device, vertices: &[u8], indices: &[u8]) -> Self {
         Self {
             vertices: buffer(device, "mesh vertices", vertices, w::BufferUsages::VERTEX),
@@ -203,14 +198,6 @@ pub struct Lighting {
 }
 pub struct MeshRenderer(w::RenderPipeline);
 impl MeshRenderer {
-    pub fn new(device: &w::Device) -> Self {
-        Self::with_layout(
-            device,
-            ("vertex", "fragment"),
-            32,
-            &w::vertex_attr_array![0=>Float32x3,1=>Float32x3],
-        )
-    }
     /// Use the admitted static-v1 buffers directly, without expanding normals/UVs.
     pub fn positions(device: &w::Device, xyz: &[u8], indices: &[u8]) -> (Self, Mesh) {
         let renderer = Self::with_layout(
@@ -221,12 +208,14 @@ impl MeshRenderer {
         );
         (renderer, Mesh::buffers(device, xyz, indices))
     }
-    /// Admitted XYZ and normal, using the inspector's vertex entry without UV padding.
+    /// Little-endian XYZ and normal, with u32 triangle indices.
     pub fn smooth(device: &w::Device, vertices: &[u8], indices: &[u8]) -> (Self, Mesh) {
+        const STRIDE: usize = 24;
+        assert!(vertices.len().is_multiple_of(STRIDE) && indices.len().is_multiple_of(12));
         let renderer = Self::with_layout(
             device,
             ("vertex", "fragment"),
-            24,
+            STRIDE as u64,
             &w::vertex_attr_array![0=>Float32x3,1=>Float32x3],
         );
         (renderer, Mesh::buffers(device, vertices, indices))
