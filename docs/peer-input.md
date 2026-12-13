@@ -49,6 +49,14 @@ The development invocation is `ax-player peer pickup.axrom --session duel.json -
 
 The Wait script changes the predicted tie (1–0) to 0–1 with one publication. Repeat with the owners swapped; holding instead of releasing should require no restore. Separate ordinary exports add guest assertions about the exact initial context and a deliberate one-sided update fault for disconnect. The test also exercises refused offers, bad packets, silent startup and fresh sessions on the same ports. This does not qualify WAN delivery, 16 processes, cross-host play, native host/join, visible presentation or audio.
 
+### Peer receipt v1
+
+`identity.presentation` names the requested sink, not proof of a draw. `limits.ticks` is 4096 for `rects` (default) and `disabled`, 8 for `slow` and `texture`. A nine-tick GPU request reports that sink and ceiling with `texture_tick_range` before opening any files or sockets for play. It has no admitted tick count, ROM digest or frames. When present, `identity.rom_sha256` is the whole packaged ROM digest from the local offer. Check `peer.agreed` before treating it as a shared identity.
+
+The [local driver](cpu-player.md#inputs-and-receipt-v1) alone reports `limits.attempts`, `updates` and `consecutive_stalls`. Peers attempt one dispatch per tick (`limits.stall_retries: 0`). Inbox overflow, failure to advance or missing confirmation on a non-predicted tick stops play with `peer_stall`. This need not increment the Game's `stalls` counter. Top-level `attempts` counts dispatches, not the remote input producer or replayed updates.
+
+`limits.sync_timeout_seconds` (2) applies to the in-process GGRS link after startup. `wait_timeout_seconds` (5) applies to the ticket and each socket wait, with socket waits also capped by the remaining `timeout_seconds` (60) from socket startup. A transport timeout is not a simulation stall. As for local runs, require a complete report (at most 64 KiB) and exit 0. A failed run has no result even if `peer.publications` records an earlier live publication.
+
 ## Offscreen rollback check (#74)
 
 Append one local option before `--out`, after any `--late T`. It does not change agreement or input delivery. `--no-draw` skips draw entirely. `--check-slow` draws odd ticks, plus the prediction, correction and next forward boundary. `--check-texture` draws twice per forward tick without pacing, plus one corrected draw. Both GPU checks use the [Player mesh and HUD passes](render-measurements.md) with one spectator, at most eight ticks and 17 readbacks. Only the default and full-rate paths hash every confirmed rectangle row.

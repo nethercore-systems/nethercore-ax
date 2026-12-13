@@ -14,7 +14,7 @@ use std::{
 };
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
-const WAIT: Duration = Duration::from_secs(5);
+pub(super) const WAIT: Duration = Duration::from_secs(5);
 const TAG: usize = 32;
 
 #[derive(Clone, Copy)]

@@ -270,6 +270,44 @@ fn finish_pair(
     reports
 }
 
+fn peer_limits(r: &Value, presentation: &str, ticks: u16) {
+    assert_eq!(r["version"], 1);
+    let limits = &r["limits"];
+    assert_eq!(limits["ticks"], ticks);
+    assert_eq!(limits["timeout_seconds"], 60);
+    assert_eq!(limits["wait_timeout_seconds"], 5);
+    assert_eq!(limits["sync_timeout_seconds"], 2);
+    assert_eq!(limits["stall_retries"], 0);
+    for local in ["attempts", "updates", "consecutive_stalls"] {
+        assert!(limits.get(local).is_none(), "{local}");
+    }
+    assert_eq!(r["identity"]["presentation"], presentation);
+}
+
+#[test]
+fn peer_limits_before_admission() {
+    let root = receipt_root(SystemTime::now());
+    for (flag, sink) in [("--check-slow", "slow"), ("--check-texture", "texture")] {
+        for (ticks, exit, reason) in [("8", 5, "read_failed"), ("9", 2, "texture_tick_range")] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-player"));
+            cmd.args(["peer", "missing", "--session", "missing", "--ticks", ticks])
+                .args(["--input-schema", "missing", "--inputs", "missing"])
+                .args(["--bind", "0", flag]);
+            let r = Player::spawn(&root, &format!("{sink}-{ticks}"), &mut cmd).finish(exit);
+            assert_eq!(r["reason"], reason);
+            peer_limits(&r, sink, 8);
+            assert!(r["identity"].get("rom_sha256").is_none());
+            assert_eq!(
+                r["requested"],
+                if ticks == "8" { json!(8) } else { Value::Null }
+            );
+            assert_eq!(r["initialized"], false);
+            assert_eq!(r["attempts"], 0);
+            assert!(r.get("peer").is_none() && r.get("graphics").is_none());
+        }
+    }
+}
+
 #[test]
 fn agreed_start_matches_local_player() {
     let root = prepare_inputs();
@@ -309,12 +347,23 @@ fn agreed_start_matches_local_player() {
             "--neutral",
         ]);
         let local = Player::spawn(&root, name, &mut cmd).finish(exit);
+        let rom = fs::read(root.join("pickup.axrom")).unwrap();
+        assert_eq!(
+            local["identity"]["rom_sha256"],
+            format!("{:x}", Sha256::digest(rom))
+        );
+        assert_eq!(local["limits"]["ticks"], 4096);
+        assert_eq!(local["limits"]["attempts"], 8192);
+        assert_eq!(local["limits"]["updates"], 8192);
+        assert_eq!(local["limits"]["consecutive_stalls"], 32);
+        assert!(local["limits"].get("sync_timeout_seconds").is_none());
         let launch = |id, port| {
             let out = format!("{name}-{id}");
             Player::launch(&root, &out, port, "duel.json", "idle", false)
         };
         let (a, b) = (launch('a', ports[0]), launch('b', ports[1]));
         for r in finish_pair(a, b, &mut ports, false, exit) {
+            peer_limits(&r, "rects", 4096);
             assert_eq!(r["peer"]["agreed"], true);
             assert_eq!(r["identity"]["rom_sha256"], local["identity"]["rom_sha256"]);
             for field in ["status", "reason", "field", "phase"] {
