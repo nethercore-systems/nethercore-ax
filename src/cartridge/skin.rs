@@ -351,12 +351,13 @@ impl<'a> Skin<'a> {
         self.binds.len() / 64
     }
 
-    pub(super) fn validate(self, vertices: &[u8]) -> Result<()> {
-        for row in vertices.chunks_exact(44) {
-            let weights: [f32; 4] = floats(&row[28..]);
+    pub(super) fn validate(self, vertices: impl Iterator<Item = &'a [u8]>) -> Result<()> {
+        for vertex in vertices {
+            let row = &vertex[vertex.len() - 32..];
+            let weights: [f32; 4] = floats(&row[16..]);
             let mut indices = [0; 4];
             for (i, &weight) in weights.iter().enumerate() {
-                let index = word(&row[12 + i * 4..]);
+                let index = word(&row[i * 4..]);
                 if index as usize >= self.joint_count() {
                     return Err("skin joint index out of range");
                 }

@@ -50,6 +50,32 @@ fn transform(p: vec3f, n: vec3f, offset_rough: vec4f, base_metal: vec4f, specula
     }
     return transform(point, vec3f(0), offset_rough, base_metal, specular, instance);
 }
+@vertex fn skinned_surface(@location(0) p: vec3f, @location(1) n: vec3f,
+                           @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f,
+                           @location(4) joints: vec4u, @location(5) weights: vec4f,
+                           @location(6) specular: f32, @builtin(instance_index) instance: u32,
+                           @location(7) uv: vec2f, @location(8) tangent: vec4f, @location(9) color: vec4f) -> Surface {
+    let base = instance * u32(frame.eye.w);
+    var point = vec3f(0);
+    var linear = mat3x3f();
+    for (var i = 0u; i < 4u; i++) {
+        let m = palettes[base + joints[i]];
+        point += weights[i] * (m * vec4f(p, 1)).xyz;
+        linear += weights[i] * mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz);
+    }
+    // Inverse transpose up to positive scale. Bound the cross products and
+    // carry reflections into both the normal and the tangent handedness.
+    let peak = max(max(abs(linear[0]), abs(linear[1])), abs(linear[2]));
+    let a = linear * (1 / max(max(peak.x, peak.y), max(peak.z, 1e-30)));
+    let cofactor = mat3x3f(cross(a[1],a[2]), cross(a[2],a[0]), cross(a[0],a[1]));
+    let orientation = sign(dot(a[0], cofactor[0]));
+    let normal = orientation * (cofactor * n);
+    let t = a * tangent.xyz;
+    var s = transform(point, normal * inverseSqrt(max(dot(normal,normal), 1e-30)), offset_rough, base_metal, specular, instance);
+    s.uv = uv; s.color = color;
+    s.tangent = vec4f(t * inverseSqrt(max(dot(t,t), 1e-30)), tangent.w * orientation);
+    return s;
+}
 fn overrides(s: Surface) -> Factors {
     if frame.light.w == 2 { return factors[s.instance]; }
     return Factors(1, 1, 0, 0u, 0u, 0u, 0u);

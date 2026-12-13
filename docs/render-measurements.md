@@ -238,7 +238,7 @@ count + 3 layers) + 5 filtered bytes) to 16 MiB for decoded working data.
 These are offline safeguards, not new cartridge limits.
 
 ```sh
-cargo build --locked --bin ax-export
+cargo build --locked --bin ax-export --bin ax-player
 python -B -m unittest discover -s tools -p test_gltf_material.py
 cargo build --locked --release --bin ax-export --bin ax-player
 python -B tools/test_gltf_material.py "$TMPDIR/pickup-import-v1"
@@ -286,13 +286,32 @@ Development import profile:
 
 - One scene with two roots: an identity leaf referencing mesh 0 and skin 0, and the root of a joint-only tree. Use joint-local TRS, not matrices. One indexed CCW relief as above, with source-space POSITION bounds. Do not bake joint transforms into the vertices. Use metres, +Y up and +Z facing. The importer remaps nodes, palette slots and FLOAT MAT4 inverse binds together to parent-first order; omitted inverse binds mean identity.
 - Use dense views, unsigned byte or short VEC4 `JOINTS_0` and FLOAT VEC4 `WEIGHTS_0`. An optional matching `_1` pair is scanned too. Ignore zero weights before resolving indices. Require one to four distinct nonzero influences, positive and summing to one within 1e-6. Never truncate or renormalize.
-- Two nonblank named animations. Target a joint's translation, rotation or scale at most once per clip. Supply FLOAT SCALAR seconds with min/max and FLOAT VEC3 or XYZW VEC4 outputs; STEP, LINEAR (default) and CUBICSPLINE are sampled directly. Keep incoming/value/outgoing vectors for each cubic key. Reused samplers count each time against the tool's 16 MiB expanded key-data allowance. No materials, morphs, extensions, inferred collision or key reduction.
+- Two nonblank named animations. Target a joint's translation, rotation or scale at most once per clip. Supply FLOAT SCALAR seconds with min/max and FLOAT VEC3 or XYZW VEC4 outputs; STEP, LINEAR (default) and CUBICSPLINE are sampled directly. Keep incoming/value/outgoing vectors for each cubic key. Reused samplers count each time against the tool's 16 MiB expanded key-data allowance. For materials see #320 below. No morphs, extensions, inferred collision or key reduction.
 
 The [v5 packer](adr/0004-cartridge-budget-and-export.md#compressed-presentation-meshes-42) also accepts target 6 for this pair. Use v2 vertex, index and joint data with two differences: replace the single ID with two records (`u16` UTF-8 byte length, name, binary32 duration), and store two `u8` channel counts per joint followed by the two channel lists in order. One hierarchy and one set of inverse binds. Admission checks both lists and durations, even for an unplayed clip. Lossy vertices must qualify across both clips; the rotating fixture uses compressed float rows. Neither the old skin record nor the mesh upload changes.
 
 Run `cargo test --locked --release -p ax-bench --test cpu_player skinned_gltf -- --nocapture --test-threads=1`. The [fixture and oracle](../tests/support/skinned.rs) check input and whole-ROM SHA-256 on the normal test path. Add `--include-ignored` after `--` for offscreen GPU evidence under `TMPDIR` (sources, two exports, moved ROMs, reports and raw frames). Compare the hashes across Windows and Linux, not GPU timestamps or exact pixels across adapters.
 
 Two white squares mark the rigid tip and four-weight patch. Compare decoded centres within 0.000002 m and all bright pixel centroids within 1 px, at both sizes. One view turns around (0.125, 0) by π/4 radians per second with a local STEP jump at 0.75 s. The other scales about that pivot and follows two cubic arcs with equal endpoint values and opposite slopes: displacement `slope × interval × u × (1−u)` over 0.5 and 2 seconds. Check bind, interior samples, either side of the jump, endpoints and clamping. Wrong clip, omitted binds and redistributed weights must each miss the affected marker by more than 5 px. Compare the confirmed result with no draw and require zero live charges after unload.
+
+## pickup-skin-v1: textured animation (#320)
+
+Use the [two-root skinned profile](#two-named-clips-from-gltf-or-glb-278), not the static transform chain. Add [material 0 and its PNGs](#pickup-import-v1-static-gltf-and-glb-318) to that same primitive. Keep each accessor and embedded image in its own non-overlapping view. Supply distinct surface and influence accessors. The same image, sampling, emission and path restrictions apply. Use the existing material table followed by clip ID and seconds:
+
+```luau
+ax.mesh(0, 0, 0, {base_map=1, orme=2, normal=3, roughness=1, metallic=1, emission=1}, "clip-1", 2)
+```
+
+The [development record](adr/0004-cartridge-budget-and-export.md#compressed-presentation-meshes-42) keeps the full row through welding and compression. The Player binds the image array and palette together. At each vertex, transform T by the weighted linear basis and N by its inverse transpose, adjusting handedness for reflection. A singular blend has no inverse; the existing face-normal fallback applies for a collapsed normal. UVs and colors remain attached to the vertex. No animation in gameplay or collision.
+
+Run the portable check above on both hosts. It requires repeated exports from both containers to match one fixed ROM digest, checks the edited digest, independently reads all rows, layers, binds and keys, and rejects corrupt records even with repaired checksums. Run this additional Windows Vulkan check in a new directory:
+
+```sh
+cargo build --locked --release --bin ax-export --bin ax-player
+python -B tools/test_gltf_material.py "$TMPDIR/pickup-skin-v1" --skin
+```
+
+Both seats swap clips after the pickup. At 1 s of Slide (2 s), half weight on a child translated to −0.25 m with inverse bind −0.125 m gives X −0.1875 m relative to rest. Root Z scale 2 changes the normal to normalized (0, 0.6, 0.4). At 2 s of Turn (4 s), a quarter turn about +Z and translation give (0.25 − y, x, z). Freeze both full frames and the one-texel edit before capture at each size. Apply the #43 HDR and display tolerances above without masking. Require disjoint wrong-clip coverage in each view, reject bind-space and inverted normal controls, and compare the exact changed footprint with all other pixels unchanged. Check the moved ROM with `run`, `draw` and `check-texture`, one retained mesh upload, 256 palette bytes per frame and zero live charges after unload. This does not qualify general glTF selection, mips, GPU compression or collision proxies.
 
 ## bitmap-hud-v1: Player display pass (#21)
 

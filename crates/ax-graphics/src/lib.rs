@@ -227,6 +227,7 @@ impl MeshRenderer {
         vertices: &[u8],
         indices: &[u8],
         images: Option<(w::Extent3d, &[u8])>,
+        skinned: bool,
     ) -> (Self, Mesh) {
         let mut mesh = Mesh::buffers(device, vertices, indices);
         mesh.images = images.map(|(size, pixels)| {
@@ -261,12 +262,12 @@ impl MeshRenderer {
         } else {
             "fragment"
         };
-        let renderer = Self::with_layout(
-            device,
-            ("surface", fragment),
-            64,
-            &w::vertex_attr_array![0=>Float32x3,1=>Float32x3,7=>Float32x2,8=>Float32x4,9=>Float32x4],
-        );
+        let attributes = w::vertex_attr_array![0=>Float32x3,1=>Float32x3,7=>Float32x2,8=>Float32x4,9=>Float32x4,4=>Uint32x4,5=>Float32x4];
+        let renderer = if skinned {
+            Self::with_layout(device, ("skinned_surface", fragment), 96, &attributes)
+        } else {
+            Self::with_layout(device, ("surface", fragment), 64, &attributes[..5])
+        };
         (renderer, mesh)
     }
 
@@ -405,27 +406,28 @@ impl MeshRenderer {
             entry(0, uniform.as_entire_binding()),
             entry(2, extra.as_ref().unwrap_or(&uniform).as_entire_binding()),
             entry(0, uniform.as_entire_binding()),
+            entry(0, uniform.as_entire_binding()),
         ];
+        let mut count = 2;
         let poses;
-        let entries = if let Some(images) = &mesh.images {
-            entries[2] = entry(3, w::BindingResource::TextureView(images));
-            &entries[..]
-        } else if !palettes.is_empty() {
+        if let Some(images) = &mesh.images {
+            entries[count] = entry(3, w::BindingResource::TextureView(images));
+            count += 1;
+        }
+        if !palettes.is_empty() {
             poses = buffer(
                 device,
                 "joint palettes",
                 cast_slice(palettes),
                 w::BufferUsages::STORAGE,
             );
-            entries[2] = entry(1, poses.as_entire_binding());
-            &entries[..]
-        } else {
-            &entries[..2]
-        };
+            entries[count] = entry(1, poses.as_entire_binding());
+            count += 1;
+        }
         let group = device.create_bind_group(&w::BindGroupDescriptor {
             label: Some("mesh view"),
             layout: &self.0.get_bind_group_layout(0),
-            entries,
+            entries: &entries[..count],
         });
         let instances = buffer(
             device,

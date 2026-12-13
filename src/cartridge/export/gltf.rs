@@ -213,8 +213,8 @@ impl Document {
             || attr.normal.is_some()
             || attr.tangent.is_some()
             || attr.uv.is_some();
-        if textured && (skinned || primitive.material != Some(0) || self.materials.is_none()) {
-            return Err("use one static material 0 with NORMAL, TANGENT and TEXCOORD_0; no skin");
+        if textured && (primitive.material != Some(0) || self.materials.is_none()) {
+            return Err("use one material 0 with NORMAL, TANGENT and TEXCOORD_0");
         }
         if !textured && !skinned && (self.accessors.len() != 2 || self.buffer_views.len() != 2) {
             return Err("use two accessors and two bufferViews for a static mesh");

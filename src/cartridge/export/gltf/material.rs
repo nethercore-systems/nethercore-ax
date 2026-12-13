@@ -1,4 +1,4 @@
-//! One static primitive, three ordinary surface layers, no runtime glTF state.
+//! One primitive, three ordinary surface layers, no runtime glTF state.
 use super::{
     DVec3, Deserialize, Diagnostic, Document, MAX_PACKAGED_BYTES, Path, binary, mesh, png,
 };
@@ -121,8 +121,10 @@ impl Material {
         let mut views: Vec<_> = doc.accessors.iter().map(|a| a.buffer_view).collect();
         views.extend(images.iter().filter_map(|i| i.buffer_view));
         views.sort_unstable();
-        if doc.accessors.len() != 5 || views.into_iter().ne(0..doc.buffer_views.len()) {
-            return Err("use separate views for five accessors and each embedded image".into());
+        if (source.skin.is_none() && doc.accessors.len() != 5)
+            || views.into_iter().ne(0..doc.buffer_views.len())
+        {
+            return Err("use separate views for each accessor and embedded image".into());
         }
         let mut grid = None;
         let mut decoded = Vec::new();
@@ -256,8 +258,13 @@ impl Document {
         };
         let mut ids = [a.position, primitive.indices, n, t, uv];
         ids.sort_unstable();
-        if ids != [0, 1, 2, 3, 4] {
-            return Err("use five distinct attribute and index accessors");
+        if ids.windows(2).any(|pair| pair[0] == pair[1])
+            || [a.joints, a.weights, a.more_joints, a.more_weights]
+                .into_iter()
+                .flatten()
+                .any(|id| ids.contains(&id))
+        {
+            return Err("use distinct surface, skin and index accessors");
         }
         let rows = |id, kind: &str, width| {
             let accessor = self.accessor(id)?;
@@ -276,7 +283,12 @@ impl Document {
         let normals = rows(n, "VEC3", 12)?;
         let tangents = rows(t, "VEC4", 16)?;
         let coords = rows(uv, "VEC2", 8)?;
-        let basis = self.transform()?.matrix3;
+        // rig() requires an identity mesh node. Joint transforms apply at draw time.
+        let basis = if source.skin.is_some() {
+            glam::DMat3::IDENTITY
+        } else {
+            self.transform()?.matrix3
+        };
         let inverse_transpose = basis.inverse().transpose();
         let mut ns = Vec::new();
         let mut ts = Vec::new();

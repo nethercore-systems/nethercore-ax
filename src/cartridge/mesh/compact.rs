@@ -1,5 +1,5 @@
 //! Mesh-v5: one bounded zlib stream. Installed meshes use the ordinary float layouts.
-use super::{HEADER, SKINNED, SURFACE, StaticMesh, point, valid_id};
+use super::{HEADER, SKIN_SURFACE, SKINNED, SURFACE, StaticMesh, point, valid_id};
 use glam::DVec3;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -243,7 +243,7 @@ fn candidate(header: &[u8], body: &[u8], mesh: &StaticMesh<'_>, motion: f64) -> 
 
 pub(super) fn prepare(raw: &[u8], options: &Packing) -> Result<(Vec<u8>, usize)> {
     let mesh = StaticMesh::layout(raw)?;
-    if !matches!(mesh.stride, SKINNED | SURFACE) {
+    if !matches!(mesh.stride, SKINNED | SURFACE | SKIN_SURFACE) {
         return Err("packing requires a surface or a skin");
     }
     let bytes = remap(raw, &mesh, options)?;
@@ -258,7 +258,9 @@ pub(super) fn encode(bytes: &[u8], motion: Option<f64>) -> Result<Vec<u8>> {
     let (header, body) = bytes.split_at(HEADER + mesh.id.len());
     let mut selected = compress(header, mesh.stride, body, &[])?;
     // All non-mesh bytes are identical. A tie is not a saving.
-    if let Some(bound) = motion
+    // Neither lossy layout encodes both a tangent frame and influences.
+    if mesh.stride != SKIN_SURFACE
+        && let Some(bound) = motion
         && let Some(compact) = candidate(header, body, &mesh, bound)
         && compact.len() < selected.len()
     {
@@ -546,6 +548,7 @@ impl<'a> Record<'a> {
         let target = match (h[2], stride) {
             (2 | 6, SKIN | SKINNED) => SKINNED,
             (4, MATERIAL | SURFACE) => SURFACE,
+            (7, SKIN_SURFACE) => SKIN_SURFACE,
             _ => return Err("unsupported packed layout or stride"),
         };
         let (header, rest) = bytes

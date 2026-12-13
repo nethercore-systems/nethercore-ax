@@ -16,11 +16,20 @@ from mesh_check import SIZES, digest, pack_pickup, pickup_trace, run_pickup, wri
 PICKUP = Path('examples/pickup')
 SUFFIX = '.exe' if sys.platform == 'win32' else ''
 ROM = 'ede54da0d38fb182c2d4fe834266f31eed0374862bf1b1a0f003e5f54ecba43a'
+SKIN_ROM = 'cc60fea172abd7a9dba851e9197957944206a22d86793a0b50481ac80a5c2c3a'
+SKIN_EDIT = '5258b55c987181c7517627226f419ef0594bf8ae87a27ea0fbf17aa3c95e5372'
 MR = [(15, 144, 96, 13), (31, 168, 77, 17), (39, 108, 177, 51), (56, 199, 48, 77)]
 AO = [(48, 97, 55, 11), (99, 31, 66, 12), (172, 88, 44, 13), (224, 64, 92, 14)]
 EMIT = [(*c[:3], 37) for c in BASE[:2]] + [(0, 0, 0, 255)]*2
 DRAW = '''    draw = function()
         ax.mesh(0, 0, 0, {base_map=1, orme=2, normal=3, roughness=1, metallic=1, emission=1})
+    end,
+}
+'''
+ANIMATED_DRAW = '''    draw = function()
+        local v = ax.view()
+        local turn = (v.slot == 2) ~= (v.sample.score[1] > 0)
+        ax.mesh(0, 0, 0, {base_map=1, orme=2, normal=3, roughness=1, metallic=1, emission=1}, if turn then "clip-1" else "clip-0", if turn then 2 else 1)
     end,
 }
 '''
@@ -36,11 +45,39 @@ def png(pixels, size=(2, 2), *, rgb=False, filtered=None):
     return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR', header)+chunks+chunk(b'IEND', b'')
 
 
-def project(source, packed, edited=False, *, green=None):
+def rig(doc, view):
+    def rows(kind, values, fmt='f'):
+        blob = b''.join(struct.pack('<'+len(row)*fmt, *row) for row in values)
+        doc['accessors'].append(dict(bufferView=view(blob), componentType=5126 if fmt=='f' else 5121,
+                                     count=len(values), type=kind))
+        return len(doc['accessors'])-1
+
+    doc['scenes'] = [dict(nodes=[0,1])]
+    doc['nodes'] = [dict(mesh=0,skin=0), dict(children=[2]), dict(translation=[.125,0,0])]
+    attrs = doc['meshes'][0]['primitives'][0]['attributes']
+    attrs.update(JOINTS_0=rows('VEC4', [(0,1,255,255)]*8,'B'), WEIGHTS_0=rows('VEC4',[(.5,.5,0,0)]*8))
+    binds = rows('MAT4', [(1,0,0,0, 0,1,0,0, 0,0,1,0, x,0,0,1) for x in (-.125,0)])
+    doc['skins'] = [dict(joints=[2,1], skeleton=1, inverseBindMatrices=binds)]
+    doc['animations'] = []
+    for name, duration, tracks in [
+        ('Slide', 2, [(1,'scale',(1,1,1),(1,1,3)), (2,'translation',(.125,0,0),(-.625,0,0))]),
+        ('Turn', 4, [(1,'translation',(0,0,0),(.5,0,0)), (1,'rotation',(0,0,0,1),(0,0,1,0))]),
+    ]:
+        time = rows('SCALAR', [(0,), (duration,)])
+        doc['accessors'][time].update(min=[0],max=[duration])
+        channels, samplers = [], []
+        for node,path,a,b in tracks:
+            channels.append(dict(sampler=len(samplers),target=dict(node=node,path=path)))
+            samplers.append(dict(input=time,output=rows(f'VEC{len(a)}',[a,b])))
+        doc['animations'].append(dict(name=name,channels=channels,samplers=samplers))
+
+
+def project(source, packed, edited=False, *, green=None, animated=False):
     source.mkdir()
     name = 'mesh.glb' if packed else 'mesh.gltf'
     (source/'ax.toml').write_text(f'mesh_source="{name}"\n'+(PICKUP/'ax.toml').read_text(), newline='\n')
-    (source/'main.luau').write_text((PICKUP/'main.luau').read_text().split('    draw = function()')[0]+DRAW, newline='\n')
+    draw = ANIMATED_DRAW if animated else DRAW
+    (source/'main.luau').write_text((PICKUP/'main.luau').read_text().split('    draw = function()')[0]+draw, newline='\n')
     data, views, accessors, images = bytearray(), [], [], []
 
     def view(blob):
@@ -50,7 +87,8 @@ def project(source, packed, edited=False, *, green=None):
         return len(views)-1
 
     m = mesh()
-    for kind, rows in [('VEC3', [(x*2-1,y,z) for x,y,z in m['positions']]), ('VEC3', m['normals']),
+    positions = m['positions'] if animated else [(x*2-1,y,z) for x,y,z in m['positions']]
+    for kind, rows in [('VEC3', positions), ('VEC3', m['normals']),
                        ('VEC2', m['surface']['uv']), ('VEC4', m['surface']['tangents'])]:
         index = view(b''.join(struct.pack('<'+len(row)*'f', *row) for row in rows))
         accessors.append(dict(bufferView=index, componentType=5126, count=len(rows), type=kind))
@@ -77,11 +115,15 @@ def project(source, packed, edited=False, *, green=None):
     pbr = dict(baseColorTexture=dict(index=0), metallicRoughnessTexture=dict(index=1))
     material = dict(pbrMetallicRoughness=pbr, alphaMode='BLEND', normalTexture=dict(index=2),
                     occlusionTexture=dict(index=3), emissiveTexture=dict(index=4), emissiveFactor=factor)
-    doc = dict(asset=dict(version='2.0'), scenes=[dict(nodes=[0])], nodes=[dict(translation=[.5,0,0], children=[1]),
+    doc: dict = dict(asset=dict(version='2.0'), scenes=[dict(nodes=[0])], nodes=[dict(translation=[.5,0,0], children=[1]),
                dict(mesh=0, scale=[.5,1,1])], meshes=[dict(primitives=[primitive])], accessors=accessors,
                buffers=[dict(uri='mesh.bin', byteLength=len(data))], bufferViews=views, images=images,
                textures=[dict(sampler=0, source=i) for i in range(5)], samplers=[dict(minFilter=9728, magFilter=9728)],
                materials=[material])
+    if animated:
+        accessors[0].update(min=[-.125,-.125,0], max=[.125,.125,0])
+        rig(doc, view)
+        doc['buffers'][0]['byteLength'] = len(data)
     (source/'mesh.bin').write_bytes(data)
     (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
     if packed:
@@ -96,25 +138,60 @@ def project(source, packed, edited=False, *, green=None):
     return doc
 
 
-def export(exe, source, out, error=None):
+def export(exe, source, out, error=None, *, animated=False):
     r = subprocess.run([exe, source, out], capture_output=True, text=True, timeout=30)
     if error:
-        assert r.returncode == 1 and error in r.stderr, (error, r.stderr)
+        assert r.returncode == 1 and error in r.stderr and 'mesh.' in r.stderr, (error, r.stderr)
     else:
         assert r.returncode == 0, r.stderr
         original = sum(p.stat().st_size for p in source.iterdir() if p.suffix in ('.png','.bin','.glb','.gltf'))
-        assert f'original={original} compiled=663' in r.stdout and 'resident=663 planned_gpu=608' in r.stdout, r.stdout
+        resident, gpu = (1324,864) if animated else (663,608)
+        assert f'original={original} compiled={resident} ' in r.stdout and f'resident={resident} planned_gpu={gpu}' in r.stdout, r.stdout
         print(r.stdout.splitlines()[2], digest(out.read_bytes()))
     return out.read_bytes()
 
 
-def decoded(rom, edited=False):
+def decoded_skin(record):
+    assert struct.unpack_from('<HBBII6f', record) == (5,7,96,8,12,-.125,-.125,0,.125,.125,0)
+    body = zlib.decompress(record[47:-32])
+    assert len(body) == struct.unpack_from('<I', record, 43)[0] == 1324-43
+    m = mesh()
+    for i,p in enumerate(m['positions']):
+        row = struct.unpack_from('<16f4I4f', body, 96*i)
+        assert row[:3] == p and math.dist(row[3:6], (0,.6,.8)) < 1e-7
+        assert row[6:8] == m['surface']['uv'][i] and row[8:12] == m['surface']['tangents'][i]
+        assert row[12:] == (1,1,1,1, 1,0,0,0, .5,.5,0,0)
+    assert struct.unpack_from('<15I', body, 768) == sum(m['triangles'], ())+(2,2,3)
+    # Parent first despite reversed source slots. Check every joint and key.
+    tail = struct.pack('<H5sfH4sfI', 5,b'Slide',2,4,b'Turn',4,2)
+    for x in (0,-.125):
+        tail += struct.pack('<16f',1,0,0,0, 0,1,0,0, 0,0,1,0, x,0,0,1)
+    tail += struct.pack('<I10fBB', 0xffffffff,0,0,0, 0,0,0,1, 1,1,1, 1,2)
+    tail += struct.pack('<BBI8f', 2,2,2, 0,2, 1,1,1, 1,1,3)
+    tail += struct.pack('<BBI8f', 0,2,2, 0,4, 0,0,0, .5,0,0)
+    tail += struct.pack('<BBI10f', 1,2,2, 0,4, 0,0,0,1, 0,0,1,0)
+    tail += struct.pack('<I10fBB', 0,.125,0,0, 0,0,0,1, 1,1,1, 1,0)
+    tail += struct.pack('<BBI8f', 0,2,2, 0,2, .125,0,0, -.625,0,0)
+    assert body[876:] == tail
+    return body[828:876]
+
+
+def decoded(rom, edited=False, *, animated=False):
     # Independent v5 wire landmarks, not the exporter's unpacker.
     manifest, script = struct.unpack_from('<II', rom, 8)
     record = rom[20+manifest+script:]
     assert digest(record[:-32]) == record[-32:].hex()
-    assert struct.unpack_from('<HBBII6f', record) == (5,4,27,8,12,-.125,-.125,0,.125,.125,0)
     assert record[36:43] == b'\x06pickup'
+    pixels = decoded_skin(record) if animated else decoded_static(record)
+    layers = list(struct.iter_unpack('4B', pixels))
+    base = BASE.copy()
+    if edited:
+        base[2] = (214,37,83,128)
+    assert layers == base + [(48,144,96,255),(99,168,77,255),(172,108,177,0),(224,199,48,0)] + [NORMAL]*4
+
+
+def decoded_static(record):
+    assert struct.unpack_from('<HBBII6f', record) == (5,4,27,8,12,-.125,-.125,0,.125,.125,0)
     assert struct.unpack_from('<4f', record, 47) == (-1,0,-1,0)
     body = zlib.decompress(record[63:-32])
     assert len(body) == struct.unpack_from('<I', record, 43)[0] == 300
@@ -126,14 +203,108 @@ def decoded(rom, edited=False):
         assert nx == ty == 0 and abs(ny/32767-3/7) < 1/32767
         assert (tx,sign) == ((32767,1) if i<4 else (-32767,0))
     assert struct.unpack_from('<12H3I', body, 216) == sum(m['triangles'], ())+(2,2,3)
-    layers = list(struct.iter_unpack('4B', body[252:]))
-    base = BASE.copy()
-    if edited:
-        base[2] = (214,37,83,128)
-    assert layers == base + [(48,144,96,255),(99,168,77,255),(172,108,177,0),(224,199,48,0)] + [NORMAL]*4
+    return body[252:]
 
 
 class MaterialImport(unittest.TestCase):
+    def reject_bad_png(self, exe, source, out, rom):
+        asset = source/'mesh.glb'
+        blob = asset.read_bytes()
+        bad = bytearray(blob)
+        bad[bad.index(b'IDAT')+4] ^= 1
+        asset.write_bytes(bad)
+        self.assertEqual(export(exe, source, out, 'mesh.glb: material 0: image 0: bad PNG CRC'), rom)
+        asset.write_bytes(blob)
+
+    def test_textured_skin(self):
+        exe = Path('target/debug/ax-export'+SUFFIX).resolve()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root/'game.axrom'
+            for packed in (False, True):
+                source = root/str(packed)
+                doc = project(source, packed, animated=True)
+                rom = export(exe, source, out, animated=True)
+                self.assertEqual(rom, export(exe, source, out, animated=True))
+                decoded(rom, animated=True)
+                self.assertEqual(digest(rom), SKIN_ROM)
+                if not packed:
+                    reference = rom
+                    self.skin_refusals(exe, source, out, rom, doc)
+                else:
+                    self.reject_bad_png(exe,source,out,rom)
+                self.assertEqual(rom, reference)
+                tiny = root/f'tiny-{packed}'
+                project(tiny, packed, green=(1,'1e-400'), animated=True)
+                self.assertEqual(export(exe,tiny,out,'material 0: emissiveFactor'),rom)
+                self.assertEqual(rom, export(exe, source, out, animated=True))
+                edit = root/f'edit-{packed}'
+                project(edit, packed, True, animated=True)
+                edited = export(exe, edit, root/'edit.axrom', animated=True)
+                decoded(edited, True, animated=True)
+                self.assertEqual(digest(edited), SKIN_EDIT)
+            play = root/'play'
+            play.mkdir()
+            out.rename(play/'game.axrom')
+            write_pickup_inputs(play)
+            player = exe.with_name('ax-player'+SUFFIX)
+            binary = digest(player.read_bytes())
+            # Recompute both checksums: admission must check each region itself.
+            manifest, stored = struct.unpack_from('<II',rom,8)
+            at = 20+manifest+stored
+            body = zlib.decompress(rom[at+47:-32])
+            for pos, fmt, value in [(44,'<f',0), (64,'<I',2), (80,'<f',math.nan),
+                                    (816+8,'<I',2), (876+17,'<f',5)]:
+                bad = bytearray(body)
+                struct.pack_into(fmt,bad,pos,value)
+                record = rom[at:at+47]+zlib.compress(bad)
+                (play/'bad.axrom').write_bytes(rom[:at]+record+bytes.fromhex(digest(record)))
+                error = run_pickup(player, play, mode='run', out=f'bad-{pos}', cart='bad', code=3)
+                self.assertEqual(error['reason'],'admission')
+                self.assertFalse(error['initialized'])
+            script = source/'main.luau'
+            script.write_bytes(script.read_bytes().replace(b'clip-1',b'Turn'))
+            export(exe, source, play/'bad.axrom', animated=True)
+            error = run_pickup(player,play,mode='draw',out='bad-clip',cart='bad',code=4)
+            self.assertEqual(error['phase'],'draw')
+            for mode in ('run','draw'):
+                result = run_pickup(player,play,mode=mode,out=mode)
+                trace = pickup_trace(result,binary,digest(rom),mode=mode)
+                if mode == 'run':
+                    baseline = trace
+                self.assertEqual(trace,baseline)
+
+    def skin_refusals(self, exe, source, out, rom, doc):
+        asset = source/'mesh.gltf'
+        original = asset.read_bytes()
+        for reason, mutate in [
+            ('EXT_missing', lambda d: d.update(extensionsRequired=['EXT_missing'])),
+            ('material 0: incompatible sampler', lambda d: d['samplers'][0].update(wrapT=33071)),
+            ('material 0: disallowed image URI', lambda d: d['images'][0].update(uri='../image0.png')),
+            ('material 0: incompatible UVs', lambda d: d['materials'][0]['occlusionTexture'].update(texCoord=1)),
+            ('invalid animation sampler', lambda d: d['animations'][1]['channels'][0].update(sampler=99)),
+            ('identity mesh node', lambda d: d['nodes'][0].update(translation=[1,0,0])),
+            ('separate views', lambda d: d['accessors'][2].update(bufferView=6)),
+        ]:
+            bad = json.loads(original)
+            mutate(bad)
+            asset.write_bytes(json.dumps(bad).encode())
+            self.assertEqual(export(exe,source,out,reason),rom)
+        asset.write_bytes(original)
+        buf = source/'mesh.bin'
+        data = buf.read_bytes()
+        for index, value, reason in [(6,math.nan,'weight'),(6,.125,'sum'),(7,0,'inverse bind')]:
+            bad = bytearray(data)
+            struct.pack_into('<f',bad,doc['bufferViews'][index]['byteOffset'],value)
+            buf.write_bytes(bad)
+            self.assertEqual(export(exe,source,out,reason),rom)
+        buf.write_bytes(data)
+        image = source/'image0.png'
+        saved = image.read_bytes()
+        image.write_bytes(png(BASE,(2**32-1,2**32-1)))
+        self.assertEqual(export(exe,source,out,'mesh.gltf: material 0: image 0: empty or oversized'),rom)
+        image.write_bytes(saved)
+
     def test_emission_underflow(self):
         exe = Path('target/debug/ax-export'+SUFFIX).resolve()
         for packed in (False, True):
@@ -178,13 +349,7 @@ class MaterialImport(unittest.TestCase):
                 self.assertEqual(digest(rom), ROM)
                 decoded(rom)
                 if packed:
-                    asset = source/'mesh.glb'
-                    data = asset.read_bytes()
-                    bad = bytearray(data)
-                    bad[bad.index(b'IDAT')+4] ^= 1
-                    asset.write_bytes(bad)
-                    self.assertEqual(export(exe, source, out, 'PNG CRC'), rom)
-                    asset.write_bytes(data)
+                    self.reject_bad_png(exe,source,out,rom)
                 else:
                     self.refusals(exe, source, out, rom)
                 self.assertEqual(export(exe, source, out), rom)
@@ -262,7 +427,7 @@ class MaterialImport(unittest.TestCase):
         outside.replace(path)
 
 
-def shade(i, side, edited, fault=''):
+def shade(i, side, edited, fault='', pose='bind'):
     # Evaluate source RGB emission directly, without consulting the ORME conversion.
     rgba = (214,37,83,128) if edited and i == 2 else BASE[i]
     base = [linear(c/255) for c in rgba[:3]]
@@ -273,7 +438,12 @@ def shade(i, side, edited, fault=''):
     if fault == 'invert-x':
         x = -x
     length = math.hypot(x,y,z)
-    n = (side*x/length, (.6*z-.8*y)/length, (.8*z+.6*y)/length)
+    # Slide doubles Z at midpoint: inverse transpose halves the normal's Z.
+    ny,nz = (.6,.4) if pose == 'slide' and fault != 'bind-normal' else (.6,.8)
+    yz = length*math.hypot(ny,nz)
+    n = (side*x/length, (ny*z-nz*y)/yz, (nz*z+ny*y)/yz)
+    if pose == 'turn' and fault != 'bind-normal':
+        n = (-n[1],n[0],n[2])
     rough, metal = MR[i][1]/255, MR[i][2]/255
     if fault == 'swap-gb':
         rough, metal = metal, rough
@@ -290,35 +460,49 @@ def shade(i, side, edited, fault=''):
     return tuple((d+e)*alpha+c*(1-alpha) for d,e,c in zip(direct,emission,CLEAR))+(alpha,)
 
 
-def oracle(root, w, h, edited):
+def oracle(root, w, h, edited, *, animated=False, tick=0):
     span, tile = w//2, h//8
     hdr = bytearray(struct.pack('<4e', *CLEAR)*(w*h))
     faults = 'invert-x invert-y swap-gb ao-as-roughness drop-emission opacity-as-mask ignore-opacity'.split()
+    if animated:
+        faults.append('bind-normal')
     witnesses = {}
     for seat in range(2):
+        pose = ('turn' if seat != tick else 'slide') if animated else 'bind'
+        # Half child weight × (-.25 - .125 inverse bind offset); or +.25 and a quarter turn.
+        cx = span//2 + {'slide': -3*h//32, 'turn': h//8, 'bind': 0}[pose]
+        cy = seat*h+h//2
         for col,pixel in enumerate((0,1,1,0)):
             for row in range(2):
                 i,side = pixel+2*row, 1 if col<2 else -1
-                right = shade(i,side,edited)
-                x = span//2-tile//2+col*tile//4
-                y = seat*h+h//2-tile//2+row*tile//2
+                right = shade(i,side,edited,pose=pose)
+                dx,dy = tile//4,tile//2
+                x,y = col*dx,row*dy
+                if pose == 'turn':
+                    x,y,dx,dy = y,tile-x-dx,dy,dx
+                x += cx-tile//2
+                y += cy-tile//2
                 offset = (y*span+x)*8
                 for fault in faults:
-                    wrong = shade(i,side,edited,fault)
+                    wrong = shade(i,side,edited,fault,pose)
                     gap = math.dist(right,wrong)
-                    if not close(wrong,right) and gap > witnesses.get(fault,(0,))[0]:
-                        witnesses[fault] = gap,offset,wrong
-                line = struct.pack('<4e', *right)*(tile//4)
-                for j in range(tile//2):
+                    key = fault+'-'+pose if fault == 'bind-normal' else fault
+                    if not close(wrong,right) and gap > witnesses.get(key,(0,))[0]:
+                        witnesses[key] = gap,offset,wrong
+                line = struct.pack('<4e', *right)*dx
+                for j in range(dy):
                     start = offset+j*span*8
                     hdr[start:start+len(line)] = line
-    assert set(witnesses) == set(faults)
-    bgra = display_frame(root,w,h,0,hdr)
+    if animated:
+        faults.remove('bind-normal')
+        faults.extend(['bind-normal-slide','bind-normal-turn'])
+    assert set(witnesses) == set(faults), witnesses.keys()
+    bgra = display_frame(root,w,h,tick,hdr)
     print('frozen', w,h,edited,digest(hdr),digest(bgra),list(witnesses),flush=True)
-    return [(w,h,tick,hdr,bgra,witnesses,[0,0,0,2]) for tick in (0,1)]
+    return w,h,tick,hdr,bgra,witnesses,[0,0,0,2]
 
 
-def capture(root):
+def capture(root, animated=False):
     if not __debug__:
         raise RuntimeError('enable assertions')
     root.mkdir()
@@ -330,19 +514,22 @@ def capture(root):
     for edited in (False,True):
         folder = root/('edit' if edited else 'original')
         folder.mkdir()
-        cases[edited] = [case for w,h in SIZES for case in oracle(folder,w,h,edited)]
+        cases[edited] = [oracle(folder,w,h,edited,animated=animated,tick=t) for w,h in SIZES for t in (0,1)]
         (folder/'controls.json').write_text(json.dumps([c[5] for c in cases[edited]]))
     for packed in (False,True):
         for edited in (False,True):
             label = ('glb' if packed else 'gltf')+('-edited' if edited else '')
             source,play = root/(label+'-project'),root/label
-            project(source,packed,edited)
+            project(source,packed,edited,animated=animated)
             out = root/'build.axrom'
-            data = export(exporter,source,out)
-            assert data == export(exporter,source,out)
-            decoded(data,edited)
+            data = export(exporter,source,out,animated=animated)
+            assert data == export(exporter,source,out,animated=animated)
+            decoded(data,edited,animated=animated)
             rom = digest(data)
-            assert (rom == ROM) != edited
+            if animated:
+                assert rom == (SKIN_EDIT if edited else SKIN_ROM)
+            else:
+                assert (rom == ROM) != edited
             if packed:
                 assert data == (root/label.replace('glb','gltf')/'game.axrom').read_bytes()
             play.mkdir()
@@ -354,10 +541,23 @@ def capture(root):
                 if mode == 'run':
                     baseline = trace
                 assert trace == baseline
-            frames = verify(play/mode,result,cases[edited],'Vulkan',False,True,imported=True)
+            frames = verify(play/mode,result,cases[edited],'Vulkan',False,True,imported=True,animated=animated)
+            if animated:
+                # Each seat actually draws the opposite clip on the next tick.
+                # The two projected squares must have disjoint coverage in both views.
+                for i,(hdr,_) in enumerate(frames):
+                    w,h,_,wrong = cases[edited][i^1][:4]
+                    for offset in (0,w*h*4):
+                        def footprint(data):
+                            return {p for p in range(offset,offset+w*h*4,8) if data[p:p+8] != data[:8]}
+                        a,b = footprint(hdr),footprint(wrong)
+                        assert len(a) == len(b) == (h//8)**2 and a.isdisjoint(b)
+                print(label,'opposite clip rejected in both views')
             if not edited:
                 original = frames
+                original_trace = trace
             else:
+                assert trace == original_trace
                 for before,after,a,b in zip(original,frames,cases[False],cases[True],strict=True):
                     for old,new,left,right,stride in zip(before,after,a[3:5],b[3:5],(8,4),strict=True):
                         def changes(first,second):
@@ -368,4 +568,6 @@ def capture(root):
 
 
 if __name__ == '__main__':
-    capture(Path(sys.argv[1]))
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--skin']):
+        raise SystemExit('usage: test_gltf_material.py NEW_DIRECTORY [--skin]')
+    capture(Path(sys.argv[1]), animated=sys.argv[2:] == ['--skin'])

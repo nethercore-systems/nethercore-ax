@@ -238,10 +238,17 @@ impl<'a> Scene<'a> {
         );
         let (vertices, indices) = bytes.split_at(asset.vertices().len());
         let begin = Instant::now();
-        let (renderer, mesh) = if asset.skin.is_some() {
+        let (renderer, mesh) = if asset.has_surface() {
+            MeshRenderer::surface(
+                &device,
+                &queue,
+                vertices,
+                indices,
+                images,
+                asset.skin.is_some(),
+            )
+        } else if asset.skin.is_some() {
             MeshRenderer::skinned(&device, vertices, indices)
-        } else if asset.has_surface() {
-            MeshRenderer::surface(&device, &queue, vertices, indices, images)
         } else if asset.has_normals() {
             MeshRenderer::smooth(&device, vertices, indices)
         } else {
