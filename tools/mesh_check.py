@@ -33,9 +33,17 @@ def run_pickup(player, play, *, mode, out, backend='', cart='game', code=0):
     return report
 
 
-def pickup_trace(report, binary, rom):
+def pickup_trace(report, binary, rom, *, mode):
     assert report['exit'] == 0 and not report['partial'] and report['last_confirmed'] == 1 and report['forward'] == 2
     identity = report['identity']
+    if mode in ('run', 'draw'):
+        expected = ['cpu_game', 'draw_rects'] if mode == 'draw' else ['cpu_game']
+        assert identity['required'] == identity['effective'] == expected, (mode, 'capabilities')
+        if mode == 'draw':
+            views = report.get('views')
+            assert isinstance(views, list) and len(views) == SESSION['player_count'], (mode, 'views')
+        else:
+            assert 'views' not in report, (mode, 'views')
     assert identity['player_sha256'] == binary, 'player_sha256'
     assert identity['rom_sha256'] == rom, 'rom_sha256'
     assert identity['inputs_sha256'] == digest(BOTH), 'inputs_sha256'
@@ -91,10 +99,10 @@ def verify(play, variant, binary, modes):
                for m in modes}
     cpu = reports['run']
     rom = digest((play / 'game.axrom').read_bytes())
-    baseline = pickup_trace(cpu, binary, rom)
+    baseline = pickup_trace(cpu, binary, rom, mode='run')
     for mode in modes[1:]:
         r = reports[mode]
-        assert pickup_trace(r, binary, rom) == baseline, mode
+        assert pickup_trace(r, binary, rom, mode=mode) == baseline, mode
         if not mode.startswith('check-'):
             continue
         g = r['graphics']

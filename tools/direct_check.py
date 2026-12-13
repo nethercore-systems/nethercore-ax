@@ -238,7 +238,7 @@ return cart
     for name, mode, backend in [('run','run',''),('draw','draw','')] + [
             (b+'-'+m,m,b) for b in ('Vulkan','Dx12') for m in ('check-texture','check-window')]:
         report = run_pickup(player, play, mode=mode, out=name, backend=backend)
-        trace = pickup_trace(report, binary, rom)
+        trace = pickup_trace(report, binary, rom, mode=mode)
         if mode == 'run':
             baseline = trace
         assert trace == baseline, name
