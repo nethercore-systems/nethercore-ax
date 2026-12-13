@@ -70,7 +70,9 @@ impl Vm {
         scene: Option<&Scene<'_>>,
         mesh: Option<&crate::cartridge::StaticMesh<'_>>,
     ) -> Result<Self, Fault> {
-        let clip = mesh.and_then(|m| m.skin).map(|s| s.clip);
+        let clips = mesh
+            .and_then(|m| m.skin.as_ref())
+            .map_or(&[][..], |s| s.clip_ids());
         let layers = mesh.and_then(|m| m.images).map_or(0, |i| i.layers);
         let (wrapper, guest) = super::compile::compile(source)?;
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
@@ -97,7 +99,7 @@ impl Vm {
             "load",
             (context.teams.len() * 2 + context.params.len()) as u32
                 + scene.map_or(0, |s| s.work)
-                + u32::from(clip.is_some())
+                + clips.len() as u32
                 + 1,
             |l| unsafe {
                 ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
@@ -118,10 +120,11 @@ impl Vm {
                 } else {
                     ffi::lua_pushnil(l);
                 }
-                if let Some(id) = clip {
+                ffi::lua_createtable(l, 0, clips.len() as _);
+                for (index, id) in clips.iter().enumerate() {
                     ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
-                } else {
-                    ffi::lua_pushnil(l);
+                    ffi::lua_pushnumber(l, index as f64);
+                    ffi::lua_rawset(l, -3);
                 }
                 ffi::lua_pushnumber(l, f64::from(layers));
                 // Never resolve guest imports against trusted globals, even at load time.
@@ -300,10 +303,12 @@ impl Vm {
                     base,
                     orme,
                     normal,
+                    clip,
                 ] = values;
                 meshes.push(super::MeshDraw {
                     offset: [x, y, z],
                     rgb: rgb as u32,
+                    clip: clip as u8,
                     seconds,
                     standard: lit.then_some([rough, metal, spec]),
                     surface: ax_graphics::Surface {

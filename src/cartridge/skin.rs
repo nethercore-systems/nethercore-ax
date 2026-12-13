@@ -1,4 +1,4 @@
-//! One development clip. Validate borrowed records once; sample directly from
+//! Validate borrowed records once; sample one selected clip directly from
 //! the admitted slices into the frame's palette, without a second rig allocation.
 use super::{scene, valid_id};
 use glam::{DQuat, DVec4, Mat4, Quat};
@@ -10,39 +10,55 @@ const STEP: u8 = 1;
 const LINEAR: u8 = 2;
 const CUBIC: u8 = 3;
 const ROTATION: u8 = 1;
+pub(super) const IDS: [&str; 2] = ["clip-0", "clip-1"];
 // Fixed-size borrowed validation state: joint TRS, track and affine checks.
 pub(super) const SCRATCH: usize = size_of::<Track>()
     + scene::BASIS_SCRATCH
     + size_of::<[DVec4; 4]>()
     + size_of::<[f32; 16 + 12 + 4]>()
-    + size_of::<[u32; 4]>();
+    + size_of::<[u32; 4]>()
+    + size_of::<[f32; 2]>();
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Source {
-    clip: String,
+    pub clip: String,
+    #[serde(skip)]
+    pub names: Option<[String; 2]>,
     pub influences: Vec<Vec<(u32, f32)>>,
-    joints: Vec<Joint>,
+    pub joints: Vec<Joint>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Joint {
-    parent: Option<u32>,
-    translation: [f32; 3],
-    rotation: [f32; 4],
-    scale: [f32; 3],
-    inverse_bind: [f32; 16],
-    channels: Vec<Channel>,
+pub(super) struct Joint {
+    pub parent: Option<u32>,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    pub inverse_bind: [f32; 16],
+    pub channels: Vec<Channel>,
+    #[serde(skip)]
+    pub second: Vec<Channel>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Channel {
-    path: String,
-    interpolation: String,
-    times: Vec<f32>,
-    values: Vec<Vec<f32>>,
+pub(super) struct Channel {
+    pub path: String,
+    pub interpolation: String,
+    pub times: Vec<f32>,
+    pub values: Vec<Vec<f32>>,
+}
+
+// Wire tag and output vectors per key.
+pub(super) fn interpolation(name: &str) -> Result<(u8, usize)> {
+    match name {
+        "STEP" => Ok((STEP, 1)),
+        "LINEAR" => Ok((LINEAR, 1)),
+        "CUBICSPLINE" => Ok((CUBIC, 3)),
+        _ => Err("unsupported interpolation; use STEP, LINEAR or CUBICSPLINE"),
+    }
 }
 
 impl Source {
@@ -62,7 +78,7 @@ impl Source {
                 return None;
             }
             let mut offset = length(&j.translation);
-            for c in &j.channels {
+            for c in j.channels.iter().chain(&j.second) {
                 if c.path != "translation" || !matches!(c.interpolation.as_str(), "LINEAR" | "STEP")
                 {
                     return None;
@@ -96,11 +112,26 @@ impl Source {
     }
 
     pub fn encode(self, out: &mut Vec<u8>) -> Result<()> {
-        if !valid_id(&self.clip) {
-            return Err("invalid clip ID");
+        if let Some(names) = &self.names {
+            for (i, name) in names.iter().enumerate() {
+                let len = u16::try_from(name.len()).map_err(|_| "clip name too long")?;
+                out.extend(len.to_le_bytes());
+                out.extend(name.as_bytes());
+                let duration = self
+                    .joints
+                    .iter()
+                    .flat_map(|j| if i == 0 { &j.channels } else { &j.second })
+                    .filter_map(|c| c.times.last().copied())
+                    .fold(0f32, f32::max);
+                out.extend(duration.to_le_bytes());
+            }
+        } else {
+            if !valid_id(&self.clip) {
+                return Err("invalid clip ID");
+            }
+            out.push(self.clip.len() as u8);
+            out.extend(self.clip.as_bytes());
         }
-        out.push(self.clip.len() as u8);
-        out.extend(self.clip.as_bytes());
         let count = |n| {
             u32::try_from(n)
                 .map(u32::to_le_bytes)
@@ -123,7 +154,10 @@ impl Source {
                     .flat_map(f32::to_le_bytes),
             );
             out.push(u8::try_from(j.channels.len()).map_err(|_| "too many joint channels")?);
-            for c in j.channels {
+            if self.names.is_some() {
+                out.push(u8::try_from(j.second.len()).map_err(|_| "too many joint channels")?);
+            }
+            for c in j.channels.into_iter().chain(j.second) {
                 let path = match c.path.as_str() {
                     "translation" => 0,
                     "rotation" => ROTATION,
@@ -135,16 +169,8 @@ impl Source {
                         );
                     }
                 };
-                let mode = match c.interpolation.as_str() {
-                    "STEP" => STEP,
-                    "LINEAR" => LINEAR,
-                    "CUBICSPLINE" => CUBIC,
-                    _ => return Err("unsupported interpolation; use STEP, LINEAR or CUBICSPLINE"),
-                };
-                if c.values.len()
-                    != c.times
-                        .len()
-                        .saturating_mul(if mode == CUBIC { 3 } else { 1 })
+                let (mode, factor) = interpolation(&c.interpolation)?;
+                if c.values.len() != c.times.len().saturating_mul(factor)
                     || c.values.iter().any(|v| v.len() != width(path))
                 {
                     return Err(
@@ -173,7 +199,7 @@ fn take<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
 fn word(b: &[u8]) -> u32 {
     u32::from_le_bytes(b[..4].try_into().unwrap())
 }
-fn floats<const N: usize>(b: &[u8]) -> [f32; N] {
+pub(super) fn floats<const N: usize>(b: &[u8]) -> [f32; N] {
     std::array::from_fn(|i| f32::from_bits(word(&b[i * 4..])))
 }
 fn width(path: u8) -> usize {
@@ -282,23 +308,40 @@ impl<'a> Track<'a> {
 #[derive(Clone, Copy)]
 pub struct Skin<'a> {
     pub clip: &'a str,
+    /// Imported display names and durations in seconds, in glTF animation order.
+    pub named: Option<[(&'a str, f32); 2]>,
     binds: &'a [u8],
     joints: &'a [u8],
 }
 
 impl<'a> Skin<'a> {
-    pub(super) fn layout(mut data: &'a [u8]) -> Result<Self> {
-        let len = take(&mut data, 1)?[0] as usize;
-        let clip = std::str::from_utf8(take(&mut data, len)?)
-            .ok()
-            .filter(|s| valid_id(s))
-            .ok_or("invalid clip ID")?;
+    pub(super) fn layout(mut data: &'a [u8], paired: bool) -> Result<Self> {
+        let (clip, named) = if paired {
+            let mut clips = [("", 0.); 2];
+            for item in &mut clips {
+                let len = u16::from_le_bytes(take(&mut data, 2)?.try_into().unwrap());
+                let name = std::str::from_utf8(take(&mut data, len.into())?)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("expected nonblank UTF-8 clip name")?;
+                *item = (name, floats::<1>(take(&mut data, 4)?)[0]);
+            }
+            (IDS[0], Some(clips))
+        } else {
+            let len = take(&mut data, 1)?[0] as usize;
+            let id = std::str::from_utf8(take(&mut data, len)?)
+                .ok()
+                .filter(|s| valid_id(s))
+                .ok_or("invalid clip ID")?;
+            (id, None)
+        };
         let count = word(take(&mut data, 4)?) as usize;
-        if count == 0 || count > data.len() / (64 + 45) {
+        if count == 0 || count > data.len() / (64 + 45 + usize::from(paired)) {
             return Err("invalid joint count");
         }
         Ok(Self {
             clip,
+            named,
             binds: take(&mut data, 64 * count)?,
             joints: data,
         })
@@ -336,15 +379,35 @@ impl<'a> Skin<'a> {
                 return Err("expected finite nonsingular affine inverse bind");
             }
         }
-        self.walk(None, None)
+        self.walk(0, None, None)
+    }
+
+    pub fn clip_ids(&self) -> &[&str] {
+        if self.named.is_some() {
+            &IDS
+        } else {
+            std::slice::from_ref(&self.clip)
+        }
     }
 
     /// Model-space palette for a single instance. None selects the unanimated TRS.
     pub fn sample(self, seconds: Option<f32>, palette: &mut [[f32; 16]]) -> Result<()> {
+        self.sample_clip(0, seconds, palette)
+    }
+
+    pub fn sample_clip(
+        self,
+        index: usize,
+        seconds: Option<f32>,
+        palette: &mut [[f32; 16]],
+    ) -> Result<()> {
+        if index >= self.clip_ids().len() {
+            return Err("invalid clip index");
+        }
         if seconds.is_some_and(|t| !t.is_finite()) || palette.len() != self.joint_count() {
             return Err("invalid pose time or palette size");
         }
-        self.walk(seconds, Some(palette))?;
+        self.walk(index, seconds, Some(palette))?;
         // Keep model matrices intact until every descendant has consumed its parent.
         for (model, bind) in palette.iter_mut().zip(self.binds.chunks_exact(64)) {
             let matrix = Mat4::from_cols_array(model) * Mat4::from_cols_array(&floats(bind));
@@ -356,30 +419,41 @@ impl<'a> Skin<'a> {
         Ok(())
     }
 
-    fn walk(self, seconds: Option<f32>, mut models: Option<&mut [[f32; 16]]>) -> Result<()> {
+    fn walk(
+        self,
+        selected: usize,
+        seconds: Option<f32>,
+        mut models: Option<&mut [[f32; 16]]>,
+    ) -> Result<()> {
         let mut data = self.joints;
-        let mut animated = false;
+        let mut durations = [-1f32; 2];
+        let clips = self.clip_ids().len();
         for i in 0..self.joint_count() {
-            let j = take(&mut data, 45)?;
+            let j = take(&mut data, 44 + clips)?;
             let parent = word(j);
             if (i == 0 && parent != ROOT) || (i != 0 && parent as usize >= i) {
                 return Err("expected one root and parent before child");
             }
             let mut trs = [vector(&j[4..], 0), vector(&j[16..], 1), vector(&j[32..], 2)];
-            let mut seen = [false; 3];
-            for _ in 0..j[44] {
-                let track = Track::read(&mut data)?;
-                let path = track.path as usize;
-                if seen[path] {
-                    return Err("duplicate joint channel");
-                }
-                seen[path] = true;
-                animated = true;
-                if models.is_none() {
-                    track.validate()?;
-                }
-                if let Some(t) = seconds {
-                    trs[path] = track.sample(t.into());
+            for (k, &count) in j[44..].iter().enumerate() {
+                let mut seen = [false; 3];
+                for _ in 0..count {
+                    let track = Track::read(&mut data)?;
+                    let path = track.path as usize;
+                    if seen[path] {
+                        return Err("duplicate joint channel");
+                    }
+                    seen[path] = true;
+                    if models.is_none() {
+                        track.validate()?;
+                        durations[k] =
+                            durations[k].max(track.time(track.times.len() / 4 - 1) as f32);
+                    }
+                    if k == selected
+                        && let Some(t) = seconds
+                    {
+                        trs[path] = track.sample(t.into());
+                    }
                 }
             }
             if let Some(output) = models.as_deref_mut() {
@@ -405,8 +479,15 @@ impl<'a> Skin<'a> {
                 }
             }
         }
-        if !animated || !data.is_empty() {
+        if !data.is_empty() || models.is_none() && durations[..clips].contains(&-1.) {
             return Err("empty clip or trailing skin bytes");
+        }
+        if models.is_none()
+            && self
+                .named
+                .is_some_and(|pair| pair.map(|(_, t)| t) != durations)
+        {
+            return Err("clip duration must match its final key");
         }
         Ok(())
     }

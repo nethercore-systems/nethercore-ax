@@ -59,7 +59,7 @@ impl<'a> StaticMesh<'a> {
             .ok_or("short mesh header")?;
         let stride = match header[..4] {
             [1, 0, 12, 0] => STATIC,
-            [2, 0, 44, 0] => SKINNED,
+            [2 | 6, 0, 44, 0] => SKINNED,
             [3, 0, 24, 0] => SMOOTH,
             [4, 0, 64, 0] => SURFACE,
             _ => return Err("unsupported mesh version or stride"),
@@ -83,7 +83,7 @@ impl<'a> StaticMesh<'a> {
         }
         let (data, tail) = data.split_at(v * stride + i * 4);
         let skin = if stride == SKINNED {
-            Some(skin::Skin::layout(tail)?)
+            Some(skin::Skin::layout(tail, header[0] == 6)?)
         } else if tail.is_empty() || stride == SURFACE {
             None
         } else {
@@ -340,7 +340,8 @@ pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'sta
         if skin.influences.len() != positions.len() {
             return Err("expected influences for every vertex");
         }
-        bytes.extend([2, 0, SKINNED as u8, 0]);
+        let version = if skin.names.is_some() { 6 } else { 2 };
+        bytes.extend([version, 0, SKINNED as u8, 0]);
     } else {
         bytes.extend([1, 0, STATIC as u8, 0]);
     }

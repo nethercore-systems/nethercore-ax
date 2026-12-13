@@ -3,6 +3,10 @@
 mod compact;
 #[path = "support/document.rs"]
 mod document;
+#[path = "support/glb.rs"]
+mod glb;
+#[path = "support/skinned.rs"]
+mod skinned;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
