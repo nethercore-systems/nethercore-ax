@@ -3,6 +3,7 @@ use ax_bench::input::{Action, ActionKind, ActionSample, ActionSchema};
 #[cfg(test)]
 use ax_bench::input::{ActionSampler, Button, DigitalEvent, Source, TimedDigitalEvent};
 use ax_bench::scheduler::FixedClock;
+use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 
 // Each tick is [slot 1 movement, slot 2 movement]. Only slot 1's contest input changes.
@@ -293,7 +294,12 @@ pub fn trace(mode: &str, recording: &str, seed: u16) -> Result<()> {
         "both" => (false, [None; 2]),
         "wait" => (true, [None; 2]),
         "loadout" => (false, [LOADOUT, None]),
-        _ => return Err(Error::runtime("expected recording both, wait or loadout")),
+        "loadout-swapped" => (false, [None, LOADOUT]),
+        _ => {
+            return Err(Error::runtime(
+                "expected recording both, wait, loadout or loadout-swapped",
+            ));
+        }
     };
     let inputs = replay_inputs(wait)?;
     let states = match mode {
@@ -305,6 +311,17 @@ pub fn trace(mode: &str, recording: &str, seed: u16) -> Result<()> {
     print!("seed {seed} inputs ");
     for [a, b] in inputs {
         print!("{:02x}", ((a as u8) << 4) | (b as u8 & 15));
+    }
+    print!(" saves");
+    for save in saves {
+        if let Some((version, bytes)) = save {
+            let id = Sha256::new()
+                .chain_update(version.to_le_bytes())
+                .chain_update(bytes);
+            print!(" {:x}", id.finalize());
+        } else {
+            print!(" -");
+        }
     }
     println!();
     for (tick, state) in states[1..].iter().enumerate() {

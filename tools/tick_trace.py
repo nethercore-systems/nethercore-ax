@@ -4,14 +4,26 @@ import sys
 from pathlib import Path
 
 
-def compare(left, right):
+def read_header(trace):
     # One input byte per tick: ordered slot moves packed into two signed nibbles.
-    header = left.readline()
-    inputs = re.fullmatch(rb"seed (0|[1-9][0-9]{0,4}) inputs ((?:[0-9a-f]{2})+)\n", header)
-    if header != right.readline() or not inputs or int(inputs[1]) > 65535:
-        raise ValueError("different or invalid input identity")
+    header = re.fullmatch(
+        rb"seed (0|[1-9][0-9]{0,4}) inputs ((?:[0-9a-f]{2})+)"
+        rb" saves((?: (?:-|[0-9a-f]{64})){2})\n", trace.readline(),
+    )
+    if not header or int(header[1]) > 65535:
+        raise ValueError("invalid input identity or starting saves")
+    return header.groups()
 
-    count = len(inputs[2]) // 2
+
+def compare(left, right):
+    seed, inputs, saves = read_header(left)
+    other_seed, other_inputs, other_saves = read_header(right)
+    if (seed, inputs) != (other_seed, other_inputs):
+        raise ValueError("different input identity")
+    if saves != other_saves:
+        raise ValueError("different starting saves")
+
+    count = len(inputs) // 2
     for tick in range(count):
         a, b = left.readline(), right.readline()
         prefix = f"{tick} ".encode()
