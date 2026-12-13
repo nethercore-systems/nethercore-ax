@@ -57,14 +57,13 @@ impl View {
         let display =
             ax_graphics::display::Display::new(&instance, surface, [width, height]).await?;
         let device = &display.device;
-        let mesh = Mesh::upload(
+        let (renderer, mesh) = MeshRenderer::smooth(
             device,
             include_bytes!(concat!(env!("OUT_DIR"), "/vertices")),
             include_bytes!(concat!(env!("OUT_DIR"), "/indices")),
         );
         let layout = Layout::new(width, height);
         let target = Targets::new(device, [width, layout.scene]);
-        let renderer = MeshRenderer::new(device);
         let scene = Blit::new(device, display.format(), true);
         let source = scene.source(device, &target.color);
         let panel = texture(
