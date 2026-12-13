@@ -375,7 +375,7 @@ impl<'a> Scene<'a> {
                 let mut bounds = self.asset.bounds;
                 if let Some(skin) = self.asset.skin {
                     let pose = &mut palettes[instance * joints..][..joints];
-                    skin.sample(draw.seconds, pose)
+                    skin.sample_clip(draw.clip.into(), draw.seconds, pose)
                         .map_err(|_| unsupported("pose_range"))?;
                     // Bound every product and partial sum, not just two opposite
                     // corners after rotation. Allow for weight rounding as well.

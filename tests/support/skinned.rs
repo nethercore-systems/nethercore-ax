@@ -1,0 +1,692 @@
+//! Two square markers, one at a rigid end effector and one with four weights.
+use super::*;
+use ax_bench::cartridge::budget::{Budgets, CartridgeSlot, Pool::*};
+use ax_bench::cartridge::export::document::{Limits, Project};
+use glam::{DVec2, Mat4, Vec3};
+use miniz_oxide::{deflate::compress_to_vec_zlib, inflate::decompress_to_vec_zlib};
+use std::io::Write;
+
+const GAME: &str = r#"local n = 0
+return {
+    init = function() end,
+    update = function()
+        assert(ax.view() == nil and n < 6)
+        n += 1
+        if n == 2 then ax.finish_match({scores={n,0}}) end
+    end,
+    draw = function()
+        if n == 1 then
+            ax.mesh(0,0,0,16777215)
+        elseif ax.view().slot == 1 then
+            local times = {0,0.5,0.749,0.75,2,3}
+            ax.mesh(0,0,0,16777215,"clip-0",times[n])
+        else
+            local times = {0,0.25,1.5,1.5,2.5,3}
+            ax.mesh(0,0,0,16777215,"clip-1",times[n])
+        end
+        n = 99
+    end,
+}
+"#;
+
+fn floats(values: &[f32]) -> Vec<u8> {
+    values.iter().copied().flat_map(f32::to_le_bytes).collect()
+}
+
+fn fixture() -> (Value, Vec<u8>) {
+    // Node order, skin palette and parent-first order are deliberately different.
+    let mut doc = json!({
+        "asset":{"version":"2.0"}, "scenes":[{"nodes":[0,2]}],
+        "nodes":[
+            {"mesh":0,"skin":0},
+            {"name":"tip","translation":[0.25,0.125,0]},
+            {"name":"base","translation":[-0.25,-0.125,0.125],"children":[4,3,5]},
+            {"name":"counter","translation":[0,-0.25,0]},
+            {"name":"pivot","translation":[0.375,0.125,0],"children":[1]},
+            {"name":"spare"}
+        ],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":2,"WEIGHTS_0":3,
+            "JOINTS_1":4,"WEIGHTS_1":5},"indices":1}]}],
+        "skins":[{"joints":[1,2,3,4,5],"skeleton":2,"inverseBindMatrices":6}],
+        "animations":[
+            {"name":"Turn & snap","samplers":[
+                {"input":7,"output":8,"interpolation":"LINEAR"},
+                {"input":9,"output":10,"interpolation":"STEP"},
+                {"input":7,"output":11}],
+             "channels":[{"sampler":1,"target":{"node":1,"path":"translation"}},
+                         {"sampler":0,"target":{"node":4,"path":"rotation"}},
+                         {"sampler":2,"target":{"node":3,"path":"translation"}}]},
+            {"name":"Slide","samplers":[{"input":12,"output":13,"interpolation":"CUBICSPLINE"},
+                {"input":14,"output":15}],
+             "channels":[{"sampler":0,"target":{"node":2,"path":"translation"}},
+                         {"sampler":1,"target":{"node":4,"path":"scale"}}]}
+        ]
+    });
+    let mut data = Vec::new();
+    let mut views = vec![];
+    let mut accessors = vec![];
+    let mut add = |kind: &str, component: u32, count: usize, bytes: Vec<u8>| {
+        accessors.push(
+            json!({"bufferView":views.len(),"type":kind,"componentType":component,"count":count}),
+        );
+        views.push(json!({"buffer":0,"byteOffset":data.len(),"byteLength":bytes.len()}));
+        data.extend(bytes);
+    };
+    let mut points = vec![];
+    for (x, y) in [(0.625, 0.125), (-0.375, -0.5)] {
+        for (u, v) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+            points.extend([x + u / 16., y + v / 16., 0.125]);
+        }
+    }
+    add("VEC3", 5126, 8, floats(&points));
+    add("SCALAR", 5121, 12, vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
+    add(
+        "VEC4",
+        5121,
+        8,
+        [[0, 0, 0, 0].repeat(4), [1, 3, 0, 2].repeat(4)].concat(),
+    );
+    add(
+        "VEC4",
+        5126,
+        8,
+        [
+            floats(&[0., 1., 0., 0.]).repeat(4),
+            floats(&[0.125, 0.25, 0.5, 0.125]).repeat(4),
+        ]
+        .concat(),
+    );
+    add("VEC4", 5121, 8, vec![0; 32]);
+    add("VEC4", 5126, 8, vec![0; 128]);
+    let mut binds = vec![];
+    for (x, y) in [
+        (0.375, 0.125),
+        (-0.25, -0.125),
+        (-0.25, -0.375),
+        (0.125, 0.),
+        (-0.25, -0.125),
+    ] {
+        binds.extend([
+            1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., -x, -y, -0.125, 1.,
+        ]);
+    }
+    add("MAT4", 5126, 5, floats(&binds));
+    add("SCALAR", 5126, 2, floats(&[0., 2.]));
+    let q = std::f32::consts::FRAC_1_SQRT_2;
+    add("VEC4", 5126, 2, floats(&[0., 0., 0., 1., 0., 0., -q, -q]));
+    add("SCALAR", 5126, 3, floats(&[0., 0.75, 2.]));
+    add(
+        "VEC3",
+        5126,
+        3,
+        floats(&[0.25, 0.125, 0., 0.25, 0.375, 0., 0.25, 0.25, 0.]),
+    );
+    add("VEC3", 5126, 2, floats(&[0., -0.25, 0., -0.5, -0.25, 0.]));
+    add("SCALAR", 5126, 3, floats(&[0., 0.5, 2.5]));
+    let mut spline = vec![];
+    for (incoming, outgoing) in [(0., 0.5), (-0.5, -0.5), (0.5, 0.)] {
+        spline.extend([incoming, 0., 0., -0.25, -0.125, 0.125, outgoing, 0., 0.]);
+    }
+    add("VEC3", 5126, 9, floats(&spline));
+    add("SCALAR", 5126, 2, floats(&[0., 2.5]));
+    add("VEC3", 5126, 2, floats(&[1., 1., 1., 1.5, 1., 1.]));
+    accessors[0]["min"] = json!([-0.4375, -0.5625, 0.125]);
+    accessors[0]["max"] = json!([0.6875, 0.1875, 0.125]);
+    for i in [7, 9, 12, 14] {
+        accessors[i]["min"] = json!([0]);
+        accessors[i]["max"] = if i < 12 { json!([2]) } else { json!([2.5]) };
+    }
+    doc["buffers"] = json!([{"byteLength":data.len()}]);
+    doc["accessors"] = json!(accessors);
+    doc["bufferViews"] = json!(views);
+    (doc, data)
+}
+
+fn source(dir: &Path, name: &str, mut doc: Value, data: &[u8]) {
+    if name == "mesh.glb" {
+        fs::write(dir.join(name), glb::pack(&doc.to_string(), data)).unwrap();
+    } else {
+        doc["buffers"][0]["uri"] = json!("mesh.bin");
+        fs::write(dir.join(name), doc.to_string()).unwrap();
+        fs::write(dir.join("mesh.bin"), data).unwrap();
+    }
+}
+
+fn project(c: &Case, name: &str) -> PathBuf {
+    let dir = c.root.join("source");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("ax.toml"),
+        format!("mesh_source='{name}'\n{PROJECT}"),
+    )
+    .unwrap();
+    fs::write(dir.join("main.luau"), GAME).unwrap();
+    let (doc, data) = fixture();
+    source(&dir, name, doc, &data);
+    dir
+}
+
+fn export(dir: &Path, rom: &Path) -> String {
+    let out = Command::new(EXPORT).arg(dir).arg(rom).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+// Independent closed forms. The two Hermite arcs have equal endpoints and
+// opposite slopes, hence displacement = slope * interval * u * (1-u).
+const TIMES: [[f32; 6]; 2] = [
+    [0., 0.5, 0.749, 0.75, 2., 3.],
+    [0., 0.25, 1.5, 1.5, 2.5, 3.],
+];
+const METRES: f64 = 0.000002;
+const PIXELS: f64 = 1.;
+const ROM: &str = "590ab8b7a3eb05f5bbcc95389a231504ff5e246907dec9eea5158e4895c15515";
+
+fn centers(clip: usize, time: f64) -> [DVec2; 2] {
+    let tip = DVec2::new(0.625, 0.125);
+    let patch = DVec2::new(-0.375, -0.5);
+    if clip == 1 {
+        let t = time.min(2.5);
+        let dx = if t <= 0.5 {
+            t * (0.5 - t)
+        } else {
+            -0.25 * (t - 0.5) * (2.5 - t)
+        };
+        return [
+            tip + DVec2::X * (dx + t / 10.),
+            patch + DVec2::X * (dx - 0.75 * t / 10.),
+        ];
+    }
+    let t = time.min(2.);
+    let rise = if t < 0.75 {
+        0.
+    } else if t < 2. {
+        0.25
+    } else {
+        0.125
+    };
+    let (s, c) = (t * std::f64::consts::FRAC_PI_4).sin_cos();
+    let turn = |p: DVec2| {
+        DVec2::new(
+            0.125 + c * (p.x - 0.125) - s * p.y,
+            s * (p.x - 0.125) + c * p.y,
+        )
+    };
+    let end = |p| turn(p + DVec2::Y * rise);
+    [
+        end(tip),
+        (patch * 2. - DVec2::X * (t / 4.) + turn(patch) * 2. + end(patch) * 4.) / 8.,
+    ]
+}
+
+fn measured(mesh: &ax_bench::cartridge::StaticMesh<'_>, clip: usize, t: Option<f32>) -> [DVec2; 2] {
+    let mut palette = [[0.; 16]; 5];
+    mesh.skin
+        .unwrap()
+        .sample_clip(clip, t, &mut palette)
+        .unwrap();
+    let mut sums = [Vec3::ZERO; 2];
+    for (i, row) in mesh.vertices().chunks_exact(44).enumerate() {
+        let word = |j: usize| u32::from_le_bytes(row[4 * j..4 * j + 4].try_into().unwrap());
+        let p = Vec3::from_array(std::array::from_fn(|j| f32::from_bits(word(j))));
+        for k in 0..4 {
+            let m = Mat4::from_cols_array(&palette[word(k + 3) as usize]);
+            sums[i / 4] += m.transform_point3(p) * f32::from_bits(word(k + 7));
+        }
+    }
+    sums.map(|p| {
+        assert!((p.z / 4. - 0.125).abs() < METRES as f32);
+        p.truncate().as_dvec2() / 4.
+    })
+}
+
+#[test]
+fn skinned_gltf_moved() {
+    let mut c = Case::new("skinned");
+    let mut baseline = None;
+    for name in ["mesh.gltf", "mesh.glb"] {
+        let dir = project(&c, name);
+        Project::open(
+            &dir,
+            Limits {
+                input_bytes: 8192,
+                history_bytes: 8192,
+            },
+        )
+        .unwrap();
+        let cart = dir.join("game.axrom");
+        let report = export(&dir, &cart);
+        let bytes = fs::read(&cart).unwrap();
+        assert_eq!(export(&dir, &cart), report);
+        assert_eq!(fs::read(&cart).unwrap(), bytes);
+        let input = hash(dir.join(name));
+        let bin = if name == "mesh.gltf" {
+            hash(dir.join("mesh.bin"))
+        } else {
+            "embedded".into()
+        };
+        let digest = hash(&cart);
+        assert_eq!(digest, ROM);
+        if name == "mesh.gltf" {
+            assert_eq!(
+                input,
+                "98a9abe5c0cd8ae5d14147ef2b79a01a8e212996b0ef20aa8f20e37f9e6a6ff7"
+            );
+            assert_eq!(
+                bin,
+                "de57d1f1b1899fe5ea1538b929c4bf32e13343152e6100e8731ea3f5dcfbe106"
+            );
+        } else {
+            assert_eq!(
+                input,
+                "53d9946b74c28cbd6ffeaad42d90be5725afb96dd642479ebd8e9e94512cb89a"
+            );
+        }
+        writeln!(
+            std::io::stdout().lock(),
+            "{} {name} sha256={input} bin={bin} builds=2 rom={digest}\n{report}",
+            std::env::consts::OS
+        )
+        .unwrap();
+        assert_eq!(baseline.get_or_insert_with(|| bytes.clone()), &bytes);
+        fs::rename(cart, c.cwd.join("game.axrom")).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        c.command = "run";
+        let off = c.run(&format!("off-{name}"), "6", "--neutral", 0);
+        c.command = "draw";
+        let on = c.run(&format!("on-{name}"), "6", "--neutral", 0);
+        assert_eq!(on["result"], score(2, 0));
+        assert_eq!(off["result"], on["result"]);
+        assert_eq!(
+            off["identity"]["inputs_sha256"],
+            on["identity"]["inputs_sha256"]
+        );
+        let b = Budgets::new(32 << 20);
+        let mut slot = CartridgeSlot::new(&b);
+        let start = Instant::now();
+        slot.read_rom(&bytes[..], None).unwrap();
+        let elapsed = start.elapsed();
+        let mesh = slot.installed().unwrap().mesh().unwrap();
+        let skin = mesh.skin.unwrap();
+        assert_eq!(skin.clip_ids(), ["clip-0", "clip-1"]);
+        assert_eq!(skin.named, Some([("Turn & snap", 2.), ("Slide", 2.5)]));
+        assert_eq!(skin.joint_count(), 5);
+        assert_eq!(
+            mesh.bounds,
+            [[-0.4375, -0.5625, 0.125], [0.6875, 0.1875, 0.125]]
+        );
+        assert_eq!(
+            mesh.indices().collect::<Vec<_>>(),
+            [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]
+        );
+        assert_eq!(b.usage(PlannedGraphics).live, 8 * 44 + 12 * 4);
+        // Header, geometry, two length/name/duration records, one shared rig and five tracks.
+        let decoded = 43 + 400 + (6 + 11 + 6 + 5) + 4 + 5 * (64 + 46) + (46 + 54 + 38 + 126 + 38);
+        assert_eq!(b.usage(Resident).live, 35 + GAME.len() + decoded);
+        assert!(report.contains(&format!("resident={decoded} planned_gpu=400")));
+        assert_eq!(b.usage(Temporary).live, 0);
+        let mut worst = 0f64;
+        for (clip, times) in TIMES.iter().enumerate() {
+            for time in [None, Some(0.)]
+                .into_iter()
+                .chain(times.iter().copied().map(Some))
+            {
+                let expected = centers(clip, time.unwrap_or_default().into());
+                let actual = measured(&mesh, clip, time);
+                for (a, e) in actual.into_iter().zip(expected) {
+                    worst = worst.max(a.distance(e));
+                    assert!(a.distance(e) <= METRES, "{clip} {time:?}: {a} != {e}");
+                }
+            }
+        }
+        println!(
+            "{name} worst_m={worst} admission={elapsed:?} scratch_peak={}",
+            b.usage(Temporary).peak
+        );
+        slot.unload();
+        for pool in [Resident, Temporary, PlannedGraphics] {
+            assert_eq!(b.usage(pool).live, 0);
+        }
+    }
+}
+
+fn offset(doc: &Value, view: usize) -> usize {
+    doc["bufferViews"][view]["byteOffset"].as_u64().unwrap() as usize
+}
+
+#[test]
+fn skinned_gltf_admission() {
+    let mut c = Case::new("rig-admission");
+    let dir = project(&c, "mesh.glb");
+    let cart = c.cwd.join("game.axrom");
+    export(&dir, &cart);
+    let good = fs::read(&cart).unwrap();
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(&good[..], None).unwrap();
+    let live = || [Resident, Temporary, PlannedGraphics].map(|p| b.usage(p).live);
+    let charges = live();
+    let at = good.len() - 412;
+    assert_eq!(&good[at..at + 4], &[5, 0, 6, 44]);
+    let stream = at + 43 + 4;
+    let body = decompress_to_vec_zlib(&good[stream..good.len() - 32]).unwrap();
+    // Repair both checksums so the reader must inspect the second clip.
+    let second = 400 + 2 + "Turn & snap".len() + 4;
+    for (pos, byte, reason) in [
+        (second + 1, 255, "truncated"),
+        (second + 2, 255, "clip name"),
+        (second + 2 + "Slide".len(), 1, "duration"),
+    ] {
+        let mut bad = body.clone();
+        bad[pos] = byte;
+        let mut bytes = good[..stream].to_vec();
+        bytes.extend(compress_to_vec_zlib(&bad, 1));
+        bytes.extend(Sha256::digest(&bytes[at..]));
+        let error = slot.read_rom(&bytes[..], None).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(live(), charges);
+        assert_eq!(
+            slot.installed()
+                .unwrap()
+                .mesh()
+                .unwrap()
+                .skin
+                .unwrap()
+                .named
+                .unwrap()[1],
+            ("Slide", 2.5)
+        );
+    }
+    for p in [Resident, Temporary, PlannedGraphics] {
+        let cap = if p == Temporary { 32 } else { 128 } << 20;
+        let pressure = b.reserve(p, cap - b.usage(p).live).unwrap();
+        let error = slot.read_rom(&good[..], None).unwrap_err();
+        assert!(error.to_string().contains("budget"), "{error}");
+        drop(pressure);
+        assert_eq!(live(), charges);
+    }
+    let (mut doc, data) = fixture();
+    doc["animations"][0]["name"] = json!("Slide");
+    source(&dir, "mesh.glb", doc, &data);
+    export(&dir, &cart);
+    slot.read_rom(&fs::read(&cart).unwrap()[..], None).unwrap();
+    let mesh = slot.installed().unwrap().mesh().unwrap();
+    assert_eq!(
+        mesh.skin.unwrap().named,
+        Some([("Slide", 2.), ("Slide", 2.5)])
+    );
+    assert_ne!(measured(&mesh, 0, Some(0.5)), measured(&mesh, 1, Some(0.5)));
+    c.command = "draw";
+    c.run("duplicate-label", "2", "--neutral", 0);
+    fs::write(dir.join("main.luau"), GAME.replace("clip-1", "Slide")).unwrap();
+    export(&dir, &cart);
+    c.invoke("label-not-id", "2", "--neutral", 4);
+}
+
+#[test]
+fn skinned_gltf_refusal_and_recovery() {
+    let mut c = Case::new("skinned-reject");
+    let (doc, data) = fixture();
+    for name in ["mesh.gltf", "mesh.glb"] {
+        let dir = project(&c, name);
+        let cart = dir.join("game.axrom");
+        export(&dir, &cart);
+        let reject = |reason: &str| {
+            let out = Command::new(EXPORT).arg(&dir).arg(&cart).output().unwrap();
+            let error = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(out.status.code(), Some(1), "{reason}: {error}");
+            assert!(
+                error.contains("mesh.") && error.contains(reason),
+                "{reason}: {error}"
+            );
+            assert_eq!(hash(&cart), ROM);
+            println!("{}", error.trim());
+        };
+        if name == "mesh.gltf" {
+            fs::remove_file(dir.join("mesh.bin")).unwrap();
+            reject("regular project file");
+            fs::File::create(dir.join("mesh.bin"))
+                .unwrap()
+                .set_len(16_777_217)
+                .unwrap();
+            reject("oversized");
+            let text = fs::read_to_string(dir.join(name)).unwrap();
+            fs::write(dir.join(name), text.replace("mesh.bin", "../mesh.bin")).unwrap();
+            reject("disallowed buffer URI");
+        } else {
+            let mut escape = doc.clone();
+            escape["buffers"][0]["uri"] = json!("../mesh.bin");
+            source(&dir, name, escape, &data);
+            reject("remove buffer URI");
+            let mut truncated = fs::read(dir.join(name)).unwrap();
+            truncated.pop();
+            fs::write(dir.join(name), truncated).unwrap();
+            reject("GLB length");
+        }
+        let primitive = &doc["meshes"][0]["primitives"][0];
+        for (pointer, value, reason) in [
+            (
+                "/meshes/0/primitives",
+                json!([primitive, primitive]),
+                "one primitive",
+            ),
+            ("/nodes/0/skin", json!(1), "skin 0"),
+            ("/skins/0/joints/0", json!(2), "duplicate joint"),
+            ("/nodes/4/children", json!([2]), "cyclic"),
+            ("/accessors/6/count", json!(4), "inverse bind"),
+            ("/accessors/8/count", json!(1), "TRS keys"),
+            (
+                "/bufferViews/13/byteLength",
+                json!(100),
+                "exceeds bufferView",
+            ),
+            ("/animations/1/name", json!(" "), "clip name"),
+            (
+                "/animations/0/channels/0/target/node",
+                json!(0),
+                "target a joint",
+            ),
+            (
+                "/animations/0/channels/0/target/path",
+                json!("weights"),
+                "morph-weight",
+            ),
+            (
+                "/animations/1/samplers/0/interpolation",
+                json!("BEZIER"),
+                "interpolation",
+            ),
+            (
+                "/animations/1/channels/1/sampler",
+                json!(9),
+                "sampler index",
+            ),
+            (
+                "/animations/1/channels/1/target/path",
+                json!("translation"),
+                "duplicate joint channel",
+            ),
+            (
+                "/animations/1/channels/0/target",
+                json!([2, "translation"]),
+                "named objects",
+            ),
+        ] {
+            let mut bad = doc.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            if reason == "duplicate joint channel" {
+                bad["animations"][1]["channels"][1]["target"]["node"] = json!(2);
+            }
+            source(&dir, name, bad, &data);
+            reject(reason);
+        }
+        let mut required = doc.clone();
+        required["extensionsRequired"] = json!(["EXT_missing"]);
+        source(&dir, name, required, &data);
+        reject("EXT_missing");
+        for (view, start, edit, reason) in [
+            (2, 1, vec![255], "joint index"),
+            (3, 4, floats(&[0.5]), "sum"),
+            (3, 4, floats(&[-1.]), "positive weights"),
+            (3, 4, floats(&[f32::NAN]), "weight"),
+            (5, 64, floats(&[0.0625]), "more than four"),
+            (6, 0, floats(&[0.]), "inverse bind"),
+            (8, 12, floats(&[0.]), "unit XYZW"),
+            (9, 4, floats(&[0.]), "increasing"),
+            (13, 24, floats(&[f32::INFINITY]), "tangent"),
+        ] {
+            let mut bad = data.clone();
+            let at = offset(&doc, view) + start;
+            bad[at..at + edit.len()].copy_from_slice(&edit);
+            if view == 5 {
+                bad[offset(&doc, 4) + 16] = 4;
+                let at = offset(&doc, 3) + 64;
+                bad[at..at + 4].copy_from_slice(&0.0625f32.to_le_bytes());
+            }
+            source(&dir, name, doc.clone(), &bad);
+            reject(reason);
+        }
+        fs::copy(&cart, c.cwd.join("game.axrom")).unwrap();
+        c.command = "draw";
+        assert_eq!(
+            c.run(&format!("last-{name}"), "2", "--neutral", 0)["result"],
+            score(2, 0)
+        );
+        let mut unused = data.clone();
+        unused[offset(&doc, 2)] = 255;
+        // Move one real fourth influence across the set boundary. The zero
+        // lane in front of it must neither count nor affect the packed bytes.
+        unused.swap(offset(&doc, 2) + 19, offset(&doc, 4) + 17);
+        for i in 0..4 {
+            unused.swap(offset(&doc, 3) + 76 + i, offset(&doc, 5) + 68 + i);
+        }
+        source(&dir, name, doc.clone(), &unused);
+        export(&dir, &cart);
+        assert_eq!(hash(&cart), ROM);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+// Each view has a white rigid marker above the horizontal axis and a
+// four-weight marker below it. Measure all covered pixel centres, no ROI fit.
+fn landmarks(raw: &[u8], width: usize, height: usize) -> [DVec2; 4] {
+    assert_eq!(raw.len(), width * height * 4);
+    let mut sums = [(DVec2::ZERO, 0); 4];
+    for (i, pixel) in raw.chunks_exact(4).enumerate() {
+        assert_eq!(pixel[3], 255);
+        if pixel[..3].iter().all(|&v| v > 150) {
+            let (x, y) = (i % width, i / width);
+            let side = usize::from(x >= width / 2);
+            let point = DVec2::new((x % (width / 2)) as f64 + 0.5, y as f64 + 0.5);
+            let (sum, count) = &mut sums[2 * side + usize::from(y >= height / 2)];
+            *sum += point;
+            *count += 1;
+        } else {
+            assert_eq!(pixel, &raw[..4]);
+        }
+    }
+    sums.map(|(sum, count)| {
+        assert!(count >= 100, "missing marker: {count} pixels");
+        sum / f64::from(count)
+    })
+}
+
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter; retains sources, ROMs and captures under TMPDIR"]
+fn skinned_gltf_readback() {
+    let mut c = Case::new("rig-gpu");
+    let proof = c.root.with_extension("proof");
+    fs::create_dir(&proof).unwrap();
+    println!("evidence: {}", proof.display());
+    let expected = [0, 1].map(|clip| TIMES[clip].map(|t| centers(clip, t.into())));
+    for case in ["mesh.gltf", "mesh.glb", "wrong-clip", "no-bind", "weights"] {
+        let valid = case.starts_with("mesh.");
+        let dir = project(&c, if valid { case } else { "mesh.glb" });
+        if case == "wrong-clip" {
+            fs::write(dir.join("main.luau"), GAME.replace("clip-0", "clip-1")).unwrap();
+        } else if !valid {
+            let (mut doc, mut data) = fixture();
+            if case == "no-bind" {
+                doc["skins"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("inverseBindMatrices");
+            } else {
+                let start = offset(&doc, 3) + 64;
+                data[start..start + 64]
+                    .copy_from_slice(&floats(&[0.5, 0.25, 0.125, 0.125]).repeat(4));
+            }
+            source(&dir, "mesh.glb", doc, &data);
+        }
+        let first = dir.join("first.axrom");
+        let second = dir.join("second.axrom");
+        let report = export(&dir, &first);
+        assert_eq!(export(&dir, &second), report);
+        assert_eq!(hash(&first), hash(&second));
+        assert_eq!(hash(&first) == ROM, valid);
+        fs::write(dir.join("export.txt"), report).unwrap();
+        fs::rename(second, c.cwd.join("game.axrom")).unwrap();
+        fs::rename(dir, proof.join(case)).unwrap();
+        for &count in if valid { &[2, 4, 6][..] } else { &[2][..] } {
+            let label = format!("{case}-{count}");
+            let ticks = count.to_string();
+            c.command = "run";
+            let off = c.run(&format!("off-{label}"), &ticks, "--neutral", 0);
+            c.command = "check-texture";
+            c.invoke(&label, &ticks, "--neutral", 0);
+            let out = c.cwd.join(&label);
+            let r: Value =
+                serde_json::from_slice(&fs::read(out.join("report.json")).unwrap()).unwrap();
+            assert_eq!(r["result"], score(2, 0));
+            for key in ["result", "forward", "last_confirmed", "attempts"] {
+                assert_eq!(r[key], off[key]);
+            }
+            for key in ["rom_sha256", "inputs_sha256", "player_sha256"] {
+                assert_eq!(r["identity"][key], off["identity"][key]);
+            }
+            let g = &r["graphics"];
+            assert_eq!(g["mesh_uploads"], 1);
+            assert_eq!(g["mesh_bytes"], 400);
+            for pool in ["resident", "temporary", "planned_graphics"] {
+                assert_eq!(g["unloaded"][pool]["live"], 0);
+            }
+            let frames = r["artifacts"].as_array().unwrap();
+            assert_eq!(frames.len(), 4);
+            for (i, a) in frames.iter().enumerate() {
+                let f = &a["frame"];
+                let tick = count - 2 + i % 2;
+                assert_eq!(f["tick"], tick);
+                assert_eq!(f["indexed_draws"], 2);
+                assert_eq!(f["palette_bytes"], 2 * 5 * 64);
+                let [w, h] = [[640, 256], [768, 320]][i / 2];
+                assert_eq!(f["size"], json!([w, h]));
+                let path = out.join(a["path"].as_str().unwrap());
+                assert_eq!(a["sha256"], hash(&path));
+                let got = landmarks(&fs::read(path).unwrap(), w, h);
+                let errors: [f64; 4] = std::array::from_fn(|j| {
+                    let p = expected[j / 2][tick][j % 2];
+                    let px = DVec2::new(
+                        w as f64 / 4. + p.x * h as f64 / 2.,
+                        (1. - p.y) * h as f64 / 2.,
+                    );
+                    got[j].distance(px)
+                });
+                println!(
+                    "{label} {} {w} tick={tick} {} errors_px={errors:?} gpu_ns={}",
+                    g["backend"], a["sha256"], f["gpu_ns"]
+                );
+                if valid {
+                    assert!(errors.into_iter().all(|e| e <= PIXELS));
+                } else if tick == 1 {
+                    assert!(errors[usize::from(case == "weights")] > 5. * PIXELS);
+                }
+            }
+        }
+        fs::rename(
+            c.cwd.join("game.axrom"),
+            proof.join(format!("{case}.axrom")),
+        )
+        .unwrap();
+    }
+    fs::rename(&c.cwd, proof.join("play")).unwrap();
+}

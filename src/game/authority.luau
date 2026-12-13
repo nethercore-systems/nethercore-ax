@@ -56,7 +56,7 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, clipId, imageCount, guestChunk)
+return function(ctx, records, clips, imageCount, guestChunk)
     freeze_tree(ctx)
     if records then freeze_tree(records) end
     local players = ctx.player_count
@@ -136,11 +136,13 @@ return function(ctx, records, clipId, imageCount, guestChunk)
                 baseMap, orme, normal = material.base_map or 0, material.orme or 0, material.normal or 0
             end
             assert(position(x) and position(y) and position(z) and integer(rgb, 0, 16777215))
+            local index = 0
             if clip ~= nil or seconds ~= nil then
-                assert(clipId and clip == clipId and position(seconds), "expected clip ID and finite seconds")
+                index = clips[clip]
+                assert(index and position(seconds), "expected clip ID and finite seconds")
             end
             meshes[#meshes + 1] = {x, y, z, rgb, seconds, roughness, metallic, specular,
-                opacity, ao, emission, tint, baseMap, orme, normal}
+                opacity, ao, emission, tint, baseMap, orme, normal, index}
         end,
         rect = function(x, y, w, h, rgb)
             assert(rects and #rects < limit, "rect requires draw and available space")
