@@ -48,19 +48,23 @@ struct Case {
 }
 
 impl Case {
-    fn new(name: &str) -> Self {
+    fn empty(name: &str) -> Self {
         let root = std::env::var_os("TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
             .join(format!("ax-player-{name}-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let cwd = root.join("private-workspace");
-        fs::create_dir(&cwd).unwrap();
-        let case = Self {
+        Self {
             root,
             cwd,
             command: "run",
-        };
+        }
+    }
+
+    fn new(name: &str) -> Self {
+        let case = Self::empty(name);
+        fs::create_dir(&case.cwd).unwrap();
         case.export(PROJECT, ENTRY);
         assert_eq!(case.cwd.read_dir().unwrap().count(), 1);
         case.put("session.json", SESSION);

@@ -409,7 +409,8 @@ fn records_document_round_trip() {
 
 #[test]
 fn records_document_field_context() {
-    let c = Case::new("context");
+    let c = Case::empty("context");
+    assert_eq!(c.root.read_dir().unwrap().count(), 0);
     let path = c.root.join("ax.toml");
     let source = "contract=1
 entry='main.luau'
@@ -562,7 +563,8 @@ fn records_document_restart() {
 
 #[test]
 fn records_document_history_and_external_change() {
-    let c = Case::new("history");
+    let c = Case::empty("history");
+    assert_eq!(c.root.read_dir().unwrap().count(), 0);
     let path = c.root.join("ax.toml");
     let source = RECORDS.replace("\"number\"", "{ type = 'number', min = 1, max = 40 }");
     fs::write(&path, &source).unwrap();
@@ -622,7 +624,8 @@ fn records_document_history_and_external_change() {
 
 #[test]
 fn records_document_group_at_development_record_bound() {
-    let c = Case::new("group");
+    let c = Case::empty("group");
+    assert_eq!(c.root.read_dir().unwrap().count(), 0);
     let mut text = String::from(
         "contract=1\nentry='main.luau'\n[modes]\nduel=[[2]]\n[scene.fields]\nframes='number'\nfollow='record'\n[scene.records]\n",
     );
