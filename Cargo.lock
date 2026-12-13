@@ -138,6 +138,7 @@ version = "0.0.0"
 dependencies = [
  "ax-graphics",
  "bitcode",
+ "font8x8",
  "getrandom 0.2.17",
  "ggrs",
  "glam",

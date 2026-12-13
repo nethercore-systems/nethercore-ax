@@ -5,6 +5,7 @@ mod direct;
 mod files;
 mod input;
 mod presentation;
+mod surface;
 
 use ax_bench::{
     InputSession, Sample,
