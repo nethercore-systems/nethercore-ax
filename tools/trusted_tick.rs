@@ -107,7 +107,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(Error::runtime(
-                "usage: trusted-tick [editor | (trace|trace-paced|trace-paced-draw) (both|wait|loadout) SEED]",
+                "usage: trusted-tick [editor | (trace|trace-paced|trace-paced-draw) (both|wait|loadout|loadout-swapped) SEED]",
             ));
         }
     }
