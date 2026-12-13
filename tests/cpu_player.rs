@@ -180,6 +180,157 @@ fn score(one: i32, two: i32) -> Value {
 }
 
 #[test]
+fn split_input_requires_an_explicit_window_and_supported_schema() {
+    let mut c = Case::new("split-mode");
+    for mode in ["run", "draw", "check-window", "check-texture"] {
+        c.command = mode;
+        assert_eq!(c.run(mode, "4", "--split-kbm", 2)["reason"], "usage");
+    }
+    c.command = "window";
+    c.run("mixed", "4", "--split-kbm --neutral", 2);
+    c.export(&PROJECT.replace("button", "vector"), ENTRY);
+    #[cfg(windows)]
+    assert_eq!(
+        c.run("wrong", "4", "--split-kbm", 2)["reason"],
+        "expected_one_button"
+    );
+    #[cfg(not(windows))]
+    assert_eq!(
+        c.run("unsupported", "4", "--split-kbm", 6)["reason"],
+        "split_kbm"
+    );
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires a Windows desktop and GPU; do not enable input"]
+fn unarmed_window_records_and_replays_without_devices() {
+    let mut c = Case::new("split-window");
+    c.command = "window";
+    c.invoke("live", "120", "--split-kbm", 0);
+    let dir = c.cwd.join("live");
+    let live: Value = serde_json::from_slice(&fs::read(dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(live["graphics"]["last_frame"]["presented"], true);
+    let frame = &live["graphics"]["last_frame"];
+    assert!(
+        frame["tick"].as_i64().unwrap() >= 0,
+        "only the initial draw was shown"
+    );
+    assert_eq!(frame["views"], 2);
+    assert_eq!(frame["predicted"], false);
+    assert_eq!(frame["mesh_upload"], false);
+    for pool in ["resident", "temporary", "planned_graphics"] {
+        assert_eq!(live["graphics"]["unloaded"][pool]["live"], 0);
+    }
+    assert_eq!(live["identity"]["neutral"], false);
+    assert_eq!(live["identity"]["paced"], true);
+    assert_eq!(live["artifacts"].as_array().unwrap().len(), 2);
+    for (i, name) in ["schema.json", "inputs.bin"].into_iter().enumerate() {
+        let path = dir.join(name);
+        assert_eq!(live["artifacts"][i]["sha256"], hash(&path));
+        fs::copy(path, c.cwd.join(name)).unwrap();
+    }
+    let recorded = fs::read(c.cwd.join("inputs.bin")).unwrap();
+    assert_eq!(recorded, vec![0; 120 * 2 * 44]);
+    c.command = "run";
+    let script = "--input-schema schema.json --inputs inputs.bin";
+    c.put("inputs.bin", &recorded[1..]);
+    assert_eq!(c.run("bad", "120", script, 2)["reason"], "truncated");
+    c.put("inputs.bin", recorded);
+    let replay = c.run("replay", "120", script, 0);
+    for key in ["forward", "last_confirmed", "result"] {
+        assert_eq!(live[key], replay[key]);
+    }
+    for key in [
+        "inputs_sha256",
+        "actions_sha256",
+        "context_sha256",
+        "rom_sha256",
+        "player_sha256",
+    ] {
+        assert_eq!(live["identity"][key], replay["identity"][key]);
+    }
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires a Windows desktop and GPU; do not enable input"]
+fn unarmed_window_retains_split_capability_when_lighting_changes() {
+    let mut c = Case::new("split-lit");
+    c.command = "window";
+    let entry = ENTRY
+        .replace(
+            "local pickup, x, score",
+            "duel.lit = true; local pickup, x, score",
+        )
+        .replace(
+            "ax.mesh(0.25, 0, 0, 16711680)",
+            "if s.lit then ax.mesh(0.25, 0, 0, {}) else ax.mesh(0.25, 0, 0, 16711680) end",
+        );
+    c.export(PROJECT, &entry);
+    c.invoke("lit", "120", "--split-kbm", 0);
+    let r: Value =
+        serde_json::from_slice(&fs::read(c.cwd.join("lit/report.json")).unwrap()).unwrap();
+    assert!(r["graphics"]["last_frame"]["tick"].as_i64().unwrap() >= 0);
+    let expected = json!(["cpu_game", "standard_mesh", "window", "split_kbm"]);
+    assert_eq!(r["identity"]["required"], expected);
+    assert_eq!(r["identity"]["effective"], expected);
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires a Windows desktop and GPU; do not enable input"]
+fn unarmed_window_fault_keeps_observed_capabilities_and_boundary() {
+    let mut c = Case::new("split-fault");
+    c.command = "window";
+    let entry = ENTRY
+        .replace("local duel = {}", "local duel = {n = 0}")
+        .replace(
+            "local pickup, x, score",
+            "duel.n += 1; local pickup, x, score",
+        )
+        .replace("16711680)", "if s.n > 0 then {} else 16711680)");
+    let expected = json!(["cpu_game", "standard_mesh", "window", "split_kbm"]);
+    for (phase, anchor, counter) in [
+        ("draw", "local s = view.sample", "s.n"),
+        ("update", "duel.n += 1", "duel.n"),
+    ] {
+        // A paced dispatch may cross several ticks before the next draw.
+        let fault = format!("{anchor}; if {counter} >= 48 then error('private') end");
+        c.export(PROJECT, &entry.replace(anchor, &fault));
+        for (name, ticks, exit) in [("before", "32", 0), ("fault", "120", 4), ("after", "32", 0)] {
+            let out = format!("{phase}-{name}");
+            c.invoke(&out, ticks, "--split-kbm", exit);
+            let dir = c.cwd.join(out);
+            let bytes = fs::read_to_string(dir.join("report.json")).unwrap();
+            assert!(!bytes.contains("private"));
+            let r: Value = serde_json::from_str(&bytes).unwrap();
+            assert_eq!(r["identity"]["required"], expected);
+            assert_eq!(r["identity"]["effective"], expected);
+            if exit == 0 {
+                assert_eq!(r["forward"], 32);
+                assert_eq!(r["artifacts"].as_array().unwrap().len(), 2);
+                continue;
+            }
+            assert_eq!(r["phase"], phase);
+            assert_eq!(r["partial"], true);
+            assert!(r["result"].is_null());
+            assert_eq!(r["artifacts"], json!([]));
+            assert_eq!(dir.read_dir().unwrap().count(), 1);
+            let forward = r["forward"].as_i64().unwrap();
+            assert_eq!(r["last_confirmed"], forward - 1);
+            if phase == "draw" {
+                assert!(forward >= 48);
+                assert_eq!(r["failed_tick"], forward - 1);
+            } else {
+                assert_eq!(forward, 47);
+                assert_eq!(r["failed_tick"], 47);
+            }
+        }
+    }
+}
+
+#[test]
 fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
     let c = Case::new("records");
     let project = include_str!("../examples/pickup/records.toml");
