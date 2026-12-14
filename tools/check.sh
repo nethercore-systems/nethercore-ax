@@ -16,6 +16,7 @@ case "$1" in
     python -m unittest discover -s tools
     ;;
   ci)
+    export CARGO_PROFILE_DEV_DEBUG=0
     "$0" check
     "$0" test
     ;;

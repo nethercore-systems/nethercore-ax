@@ -39,6 +39,7 @@ struct Buffer {
     root: PathBuf,
     limits: Limits,
     declarations: Declarations,
+    tracker_files: u32,
     saved: Rc<str>,
     versions: VecDeque<Rc<str>>,
     cursor: usize,
@@ -58,7 +59,8 @@ impl Buffer {
     fn load(root: PathBuf, limits: Limits) -> Result<Self, Diagnostic> {
         let saved: Rc<str> = input(&root, NAME, limits)?.into();
         let declarations = encode_manifest(&saved)?;
-        let buffer = Self {
+        let mut buffer = Self {
+            tracker_files: 0,
             root,
             limits,
             declarations,
@@ -67,16 +69,24 @@ impl Buffer {
             cursor: 0,
             revision: revision()?,
         };
-        buffer.catalog()?;
+        // Only reload can change declarations; count the files actually validated.
+        buffer.tracker_files = buffer.catalog()?;
         Ok(buffer)
     }
 
-    fn catalog(&self) -> Result<(), Diagnostic> {
+    fn catalog(&self) -> Result<u32, Diagnostic> {
         if let Some(mesh) = &self.declarations.mesh {
             check_root(&self.root)?;
             mesh.validate(&self.root, self.limits.input_bytes)?;
         }
-        Ok(())
+        let mut seen = std::collections::BTreeSet::new();
+        for (id, name) in &self.declarations.trackers {
+            if seen.insert(name) {
+                check_root(&self.root)?;
+                super::trackers::load(&self.root, id, name, self.limits.input_bytes)?;
+            }
+        }
+        Ok(seen.len() as u32)
     }
 
     fn unchanged(&self) -> Result<(), Diagnostic> {
@@ -92,6 +102,7 @@ impl Buffer {
         // A record grant cannot rewrite its own schema, asset ID or Game contract.
         if candidate.fields != base.fields
             || candidate.mesh != base.mesh
+            || candidate.trackers != base.trackers
             || candidate.schema != base.schema
             || candidate.manifest != base.manifest
         {
@@ -262,12 +273,17 @@ impl Project {
                         }
                         let mut b = project.borrow_mut();
                         // Reserve work at the host's worst-case input size per call.
-                        charge_native(
-                            lua,
-                            u32::try_from(b.limits.input_bytes.div_ceil(1024))
-                                .unwrap_or(u32::MAX)
-                                .max(1),
-                        )?;
+                        let units = u32::try_from(b.limits.input_bytes.div_ceil(1024))
+                            .unwrap_or(u32::MAX)
+                            .max(1);
+                        let work = if op == "read" {
+                            units
+                        } else {
+                            units
+                                .saturating_mul(1 + b.tracker_files)
+                                .saturating_add(b.declarations.trackers.len() as u32)
+                        };
+                        charge_native(lua, work)?;
                         let result = match op {
                             "list" => {
                                 if let Err(e) = b.catalog() {
@@ -278,6 +294,9 @@ impl Project {
                                 let assets = lua.create_table()?;
                                 if let Some(mesh) = &b.declarations.mesh {
                                     assets.set(mesh.id.as_str(), mesh.source)?;
+                                }
+                                for (id, source) in &b.declarations.trackers {
+                                    assets.set(id.as_str(), source.as_str())?;
                                 }
                                 t.set("assets", assets)?;
                                 Value::Table(t)

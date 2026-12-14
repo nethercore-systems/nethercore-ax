@@ -6,6 +6,7 @@ mod mesh;
 mod reader;
 pub(crate) mod scene;
 mod skin;
+mod tracker;
 pub use mesh::StaticMesh;
 pub use reader::{Rom, RomError};
 pub use skin::Skin;
