@@ -245,7 +245,7 @@ fn decision(profile: &str, path: &str) -> Value {
             "supported",
             "base",
             "Game argument selection",
-            "src/game/authority.luau",
+            "src/host.rs",
         ),
         "editor_clock" if profile == "Editor.on" => (
             "supported",

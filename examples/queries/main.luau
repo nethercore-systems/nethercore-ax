@@ -1,6 +1,7 @@
 -- A lane sensor. Moving the gate behind the tied pair changes the winner.
 local tick, gate, score, rows = 0, 1.5, 0, {}
 local function update()
+    assert(not project and not editor_clock)
     if tick == 14 then return end
     if ax.input(1).buttons.pressed[1] == 1 then gate = 5.5 end
     local dim = if tick == 0 or rows[tick].dim == 3 then 2 else 3

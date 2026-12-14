@@ -10,12 +10,12 @@ use std::{env, fs, process::Command, time::Instant};
 const EDIT: &str = include_str!("../../examples/pickup/edit.luau");
 const RECORDS: &str = include_str!("../../examples/pickup/records.toml");
 const RULES: &str = include_str!("../../examples/pickup/records.luau");
-const LIMITS: Limits = Limits {
+pub(super) const LIMITS: Limits = Limits {
     input_bytes: 8192,
     history_bytes: 8192,
 };
 
-fn run(vm: &HostVm, code: &str) {
+pub(super) fn run(vm: &HostVm, code: &str) {
     vm.run(|lua| lua.load(code).set_name("document-check").exec())
         .unwrap();
 }
