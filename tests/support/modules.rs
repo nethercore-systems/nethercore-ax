@@ -45,13 +45,15 @@ fn import_errors_point_to_the_declaration() {
         "--@import end tally",
         "--@import require tally",
         "--@import class tally",
+        "--@import end tally\nreturn end",
+        "--@import require tally\nreturn require",
+        "--@import class tally\nreturn class",
+        "--@module game 1",
+        "--@module game 2",
         "--@import",
         "--@import points tally extra",
     ] {
-        c.put(
-            "face.luau",
-            format!("--@module game 1\n{directive}\nreturn points"),
-        );
+        c.put("face.luau", format!("--@module game 1\n{directive}"));
         let out = export();
         let err = String::from_utf8_lossy(&out.stderr);
         println!("{directive}: {err}");
@@ -67,6 +69,16 @@ fn import_errors_point_to_the_declaration() {
     );
     assert!(export().status.success());
     assert_eq!(c.run("points", "4", BOTH, 0)["result"], score(1, 0));
+    // A chunk gets no varargs, even when the linker passes named dependencies.
+    let check = "local maybe = ...\nassert(maybe == nil)";
+    c.put(
+        "main.luau",
+        format!("--@import face face\n{check}\nassert(face == 7)\n{ENTRY}"),
+    );
+    c.put("face.luau", format!("--@module game 1\n{check}\nreturn 7"));
+    let out = export();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(c.run("varargs", "4", BOTH, 0)["result"], score(1, 0));
 }
 
 #[test]

@@ -6,8 +6,6 @@ use std::fmt::Write;
 use std::path::Path;
 
 fn validate(name: &str, source: &str) -> Result<usize, String> {
-    check_text(source.as_bytes(), 0)
-        .map_err(|_| format!("{name}:1: expected nonempty text, not bytecode"))?;
     for (index, line) in source.split_inclusive('\n').enumerate() {
         game::source::check_chunk(line, true).map_err(|_| {
             format!(
@@ -38,6 +36,9 @@ fn imports<'a>(
     header: &str,
     root: bool,
 ) -> Result<Vec<(&'a str, &'a str)>, String> {
+    // Admit text first, then diagnose declarations before any uses in the body.
+    check_text(source.as_bytes(), 0)
+        .map_err(|_| format!("{name}:1: expected nonempty text, not bytecode"))?;
     let mut names = BTreeSet::new();
     let mut ids = BTreeSet::new();
     let mut edges = Vec::new();
@@ -45,16 +46,20 @@ fn imports<'a>(
         let line = line.trim_ascii();
         let mut parts = line.split_ascii_whitespace();
         let directive = parts.next();
-        if (index == 0 && !root || directive == Some("--@module")) && (index != 0 || line != header)
-        {
+        let at = index + 1;
+        if index != 0 && directive == Some("--@module") {
             return Err(format!(
-                "expected {header} on line 1; check role and API revision"
+                "{name}:{at}: unexpected --@module; declare it only on line 1"
+            ));
+        }
+        if index == 0 && (!root || directive == Some("--@module")) && line != header {
+            return Err(format!(
+                "{name}:1: expected {header}; check role and API revision"
             ));
         }
         if directive != Some("--@import") {
             continue;
         }
-        let at = index + 1;
         let alias = parts.next().unwrap_or_default();
         let id = parts.next().unwrap_or_default();
         if !valid_id(alias)
@@ -118,9 +123,9 @@ impl Linker {
                 let text = limited_input(project, &name, Game::COMPILER_INPUT - self.original)
                     .map_err(|e| e.detail)?;
                 self.original += text.len();
+                let edges = imports(&name, &text, header, false)?;
                 // Each source must also parse independently: no closing a neighbour's scope.
                 validate(&name, &text)?;
-                let edges = imports(&name, &text, header, false)?;
                 let slot = self.visit(project, dep, &text, edges, header)?;
                 self.chain.pop();
                 slot
@@ -130,6 +135,8 @@ impl Linker {
         }
         let slot = self.slots.len() + 1;
         self.slots.insert(id.to_owned(), slot);
+        // Like guestChunk(), each chunk sees zero varargs. Imports are named parameters.
+        params.push("...");
         writeln!(
             self.factories,
             "function({})\n{source}\nend,",
@@ -148,9 +155,9 @@ pub(super) fn link(
 ) -> Result<(String, usize, usize), String> {
     let name = format!("{root}.luau");
     let source = input(project, &name)?;
+    let edges = imports(&name, &source, header, true).map_err(|e| format!("{root}: {e}"))?;
     let compiled = validate(&name, &source)?;
     let original = source.len();
-    let edges = imports(&name, &source, header, true).map_err(|e| format!("{root}: {e}"))?;
     if edges.is_empty() {
         return Ok((source, original, compiled));
     }
