@@ -10,7 +10,7 @@ use ax_bench::cartridge::{
     },
 };
 
-fn fixtures() -> [(&'static str, Vec<u8>); 4] {
+pub(super) fn fixtures() -> [(&'static str, Vec<u8>); 4] {
     let mut wave = [64u8; 32];
     wave[16..].fill(192);
     let mut module = vec![0; 2108];
@@ -80,10 +80,10 @@ fn fixtures() -> [(&'static str, Vec<u8>); 4] {
     [("mod", module), ("s3m", s3m), ("xm", xm), ("it", it)]
 }
 
-const CONFIG: &str =
+pub(super) const CONFIG: &str =
     "contract=1\nentry='main.luau'\nactions=[['move','button']]\n[modes]\npickup-duel=[[2,1,1]]\n";
 
-fn export(dir: &Path, ok: bool) -> String {
+pub(super) fn export(dir: &Path, ok: bool) -> String {
     let out = Command::new(EXPORT)
         .arg(dir)
         .arg(dir.join("game.axrom"))

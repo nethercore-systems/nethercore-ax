@@ -1,0 +1,371 @@
+use super::{Diagnostic, regular_file, trackers, valid_id};
+use crate::cartridge::{
+    budget::RESIDENT_LIMIT,
+    opus::{self, STEP, Usage},
+};
+use ogg::reading::{BasePacketReader, PageParser};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, fmt, io::Read, ops::Range, path::Path};
+use toml_edit::Item;
+
+pub(super) type Inputs = BTreeMap<String, Input>;
+#[derive(PartialEq)]
+pub(super) struct Input {
+    pub name: String,
+    usage: Usage,
+    range: Range<u32>,
+}
+
+pub(super) fn declarations(
+    item: Option<&Item>,
+    mesh: Option<&str>,
+    modules: &trackers::Inputs,
+) -> Result<Inputs, Diagnostic> {
+    let mut inputs = Inputs::new();
+    let Some(item) = item else { return Ok(inputs) };
+    let table = item
+        .as_table()
+        .filter(|t| (1..=255).contains(&t.len()))
+        .ok_or_else(|| Diagnostic::new("invalid", "expected [streams] with 1-255 IDs"))?;
+    for (id, value) in table {
+        if !valid_id(id) || mesh == Some(id) || modules.contains_key(id) {
+            return Err(Diagnostic::located(
+                "streams",
+                Some(id),
+                "id",
+                "expected a valid, distinct stream ID",
+            ));
+        }
+        let error = |field, why| Diagnostic::at("streams", id, field, why);
+        let row = value
+            .as_inline_table()
+            .ok_or_else(|| error("source", "expected { source, usage, optional loop }"))?;
+        for (field, _) in row {
+            if !matches!(field, "source" | "usage" | "loop") {
+                return Err(error(field, "unsupported setting; Opus passthrough only"));
+            }
+        }
+        let name = row
+            .get("source")
+            .and_then(|v| v.as_str())
+            .filter(|n| trackers::filename(n, &["opus", "ogg"]))
+            .ok_or_else(|| error("source", "use a regular root file named id.opus or id.ogg"))?;
+        let usage = match row.get("usage").and_then(|v| v.as_str()) {
+            Some("music") => Usage::Music,
+            Some("dialogue") => Usage::Dialogue,
+            Some("ambience") => Usage::Ambience,
+            _ => return Err(error("usage", "expected music, dialogue or ambience")),
+        };
+        let mut range = 0..0;
+        if let Some(v) = row.get("loop") {
+            let invalid = || {
+                error(
+                    "loop",
+                    "expected [start, exclusive end] in trimmed 48 kHz frames",
+                )
+            };
+            let a = v.as_array().filter(|a| a.len() == 2).ok_or_else(invalid)?;
+            let frame = |i| {
+                a.get(i)
+                    .and_then(|v| v.as_integer())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(invalid)
+            };
+            range = frame(0)?..frame(1)?;
+            if range.is_empty() {
+                return Err(invalid());
+            }
+        }
+        inputs.insert(
+            id.to_owned(),
+            Input {
+                name: name.to_owned(),
+                usage,
+                range,
+            },
+        );
+    }
+    Ok(inputs)
+}
+
+fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8], &'static str> {
+    bytes.split_off(..n).ok_or("truncated Ogg Opus source")
+}
+fn tags(mut bytes: &[u8]) -> Result<(), &'static str> {
+    if take(&mut bytes, 8)? != b"OpusTags" {
+        return Err("missing OpusTags");
+    }
+    fn len(b: &mut &[u8]) -> Result<usize, &'static str> {
+        Ok(u32::from_le_bytes(take(b, 4)?.try_into().unwrap()) as usize)
+    }
+    let n = len(&mut bytes)?;
+    take(&mut bytes, n)?;
+    for _ in 0..len(&mut bytes)? {
+        let n = len(&mut bytes)?;
+        let tag = take(&mut bytes, n)?;
+        let (key, _) = std::str::from_utf8(tag)
+            .ok()
+            .and_then(|s| s.split_once('='))
+            .ok_or("invalid Opus comment")?;
+        if key.is_empty()
+            || !key.bytes().all(|b| (32..=125).contains(&b))
+            || key.get(..4).is_some_and(|k| k.eq_ignore_ascii_case("loop"))
+        {
+            return Err("invalid comment or embedded loop; declare loop in ax.toml");
+        }
+    }
+    if !bytes.is_empty() {
+        return Err("unsupported OpusTags padding");
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Recording {
+    channels: u8,
+    skip: u16,
+    frames: u32,
+    offsets: Vec<u8>,
+    packets: Vec<u8>,
+}
+
+// Feed exact pages to the upstream reader. No resynchronization, multiplexing,
+// partial packets or continuation chains in this development profile.
+fn parse(mut bytes: &[u8]) -> Result<Recording, &'static str> {
+    let mut reader = BasePacketReader::new();
+    let mut out = Recording::default();
+    let serial = bytes.get(14..18).ok_or("truncated Ogg header")?;
+    let mut sequence = 0u32;
+    let mut decoded = 0u32;
+    loop {
+        let h: [u8; 27] = take(&mut bytes, 27)?.try_into().unwrap();
+        let eos = h[5] == 4;
+        let flags_ok = match sequence {
+            0 => h[5] == 2,
+            1 => h[5] == 0,
+            _ => h[5] == 0 || eos,
+        };
+        if &h[..4] != b"OggS"
+            || !flags_ok
+            || h[18..22] != sequence.to_le_bytes()
+            || serial != &h[14..18]
+        {
+            return Err("invalid Ogg capture, flags, stream serial or sequence");
+        }
+        let (mut parser, n) = PageParser::new(h).map_err(|_| "invalid Ogg header")?;
+        let lace = take(&mut bytes, n)?;
+        if n == 0 || lace.last() == Some(&255) {
+            return Err("empty or continued Ogg page");
+        }
+        let size = parser.parse_segments(lace.to_vec());
+        let page = parser
+            .parse_packet_data(take(&mut bytes, size)?.to_vec())
+            .map_err(|_| "invalid Ogg checksum")?;
+        reader
+            .push_page(page)
+            .map_err(|_| "invalid Ogg packet sequence")?;
+        let granule = u64::from_le_bytes(h[6..14].try_into().unwrap());
+        while let Some(p) = reader.read_packet() {
+            let b = p.data.as_slice();
+            if sequence < 2 && (granule != 0 || b.len() != size) {
+                return Err("expected one Opus header per page at zero");
+            }
+            match sequence {
+                0 => {
+                    if b.starts_with(b"\x01vorbis") {
+                        return Err("Ogg Vorbis is not Opus");
+                    }
+                    if b.len() != 19
+                        || &b[..9] != b"OpusHead\x01"
+                        || !matches!(b[9], 1 | 2)
+                        || b[16..] != [0; 3]
+                    {
+                        return Err(
+                            "expected OpusHead v1, mono/stereo, zero gain and mapping family 0",
+                        );
+                    }
+                    out.channels = b[9];
+                    out.skip = u16::from_le_bytes([b[10], b[11]]);
+                    if out.skip >= 960 {
+                        return Err("unsupported Opus pre-skip");
+                    }
+                }
+                1 => tags(b)?,
+                _ => {
+                    opus::packet(b, out.channels)?;
+                    decoded = decoded.checked_add(STEP).ok_or("Opus duration overflow")?;
+                    out.offsets.extend((out.packets.len() as u32).to_le_bytes());
+                    out.packets.extend_from_slice(b);
+                }
+            }
+        }
+        if eos {
+            if !bytes.is_empty()
+                || granule > u64::from(decoded)
+                || granule <= u64::from(decoded - STEP)
+                || granule <= u64::from(out.skip)
+            {
+                return Err("invalid final Opus trim or chained stream");
+            }
+            out.frames = granule as u32 - u32::from(out.skip);
+            out.offsets.extend((out.packets.len() as u32).to_le_bytes());
+            return Ok(out);
+        }
+        if granule != u64::from(decoded) {
+            return Err("inconsistent Opus page duration");
+        }
+        sequence += 1;
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct StreamReport {
+    pub assets: Vec<RecordingCost>,
+    pub stored: usize,
+    pub resident: usize,
+}
+#[derive(Debug)]
+pub struct RecordingCost {
+    pub id: String,
+    pub name: String,
+    pub original: usize,
+    pub packets: usize,
+    pub index: usize,
+    pub alias: Option<String>,
+}
+impl fmt::Display for StreamReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (mut original, mut packets, mut index) = (0, 0, 0);
+        for a in &self.assets {
+            original += a.original;
+            packets += a.packets;
+            index += a.index;
+            write!(
+                f,
+                "opus {} id={} original={} packets={} index={} loop=8 stored={}",
+                a.name,
+                a.id,
+                a.original,
+                a.packets,
+                a.index,
+                11 + a.id.len() + a.packets + a.index + if a.alias.is_none() { 15 } else { 0 }
+            )?;
+            if let Some(id) = &a.alias {
+                write!(f, " alias={id}")?;
+            }
+            writeln!(f)?;
+        }
+        if self.stored != 0 {
+            let loops = 8 * self.assets.len();
+            writeln!(
+                f,
+                "streams original={original} packets={packets} index={index} loops={loops} metadata={} stored={} resident={} admission_scratch={}",
+                self.stored - packets - index - loops,
+                self.stored,
+                self.resident,
+                opus::SCRATCH
+            )?;
+        }
+        Ok(())
+    }
+}
+
+// One read and parse per path, one indexed payload per distinct recording.
+// Catalog validation uses the same traversal but retains no packet bytes.
+pub(super) fn process(
+    root: &Path,
+    inputs: &Inputs,
+    limit: usize,
+    mut output: Option<&mut Vec<u8>>,
+) -> Result<StreamReport, Diagnostic> {
+    let mut report = StreamReport::default();
+    if inputs.is_empty() {
+        return Ok(report);
+    }
+    let mut sources = BTreeMap::new();
+    let mut unique = BTreeMap::new();
+    let mut remaining = RESIDENT_LIMIT;
+    let mut bodies = Vec::new();
+    let start = output.as_ref().map_or(0, |v| v.len());
+    if let Some(v) = &mut output {
+        v.extend([0; 4]);
+        v.push(inputs.len() as u8);
+    }
+    for (id, input) in inputs {
+        let name = &input.name;
+        let error = |why: &str| Diagnostic::at("streams", id, name, why);
+        let mut cost = RecordingCost {
+            id: id.clone(),
+            name: name.clone(),
+            original: 0,
+            packets: 0,
+            index: 0,
+            alias: None,
+        };
+        let &(index, owner, frames) = if let Some(row) = sources.get(name) {
+            row
+        } else {
+            let cap = limit.min(remaining);
+            let mut data = Vec::new();
+            regular_file(root, name)
+                .map_err(|e| error(&e.detail))?
+                .take((cap + 1) as u64)
+                .read_to_end(&mut data)
+                .map_err(|_| error("cannot read recording"))?;
+            if data.len() > cap {
+                let mut e = error("recording exceeds input allowance; shorten audio");
+                e.code = "limit";
+                return Err(e);
+            }
+            remaining -= data.len();
+            cost.original = data.len();
+            let rec = parse(&data).map_err(error)?;
+            let count = rec.offsets.len() / 4 - 1;
+            let mut header = vec![rec.channels];
+            header.extend(rec.skip.to_le_bytes());
+            header.extend(rec.frames.to_le_bytes());
+            header.extend((count as u32).to_le_bytes());
+            let key = Sha256::new()
+                .chain_update(&header)
+                .chain_update(&rec.offsets)
+                .chain_update(&rec.packets)
+                .finalize();
+            let next = unique.len() as u8;
+            let row = *unique.entry(key).or_insert_with(|| {
+                cost.index = rec.offsets.len();
+                cost.packets = rec.packets.len();
+                if output.is_some() {
+                    bodies
+                        .extend(((header.len() + cost.index + cost.packets) as u32).to_le_bytes());
+                    bodies.extend(header);
+                    bodies.extend(rec.offsets);
+                    bodies.extend(rec.packets);
+                }
+                (next, id, rec.frames)
+            });
+            sources.entry(name).or_insert(row)
+        };
+        if input.range.end > frames {
+            return Err(error("loop exceeds trimmed Opus duration"));
+        }
+        if owner != id {
+            cost.alias = Some(owner.clone());
+        }
+        if let Some(v) = &mut output {
+            v.push(id.len() as u8);
+            v.extend(id.as_bytes());
+            v.extend([index, input.usage as u8]);
+            v.extend(input.range.start.to_le_bytes());
+            v.extend(input.range.end.to_le_bytes());
+        }
+        report.assets.push(cost);
+    }
+    if let Some(v) = output {
+        v.extend(bodies);
+        report.resident = v.len() - start - 4;
+        v.extend(Sha256::digest(&v[start + 4..]));
+        report.stored = report.resident + 32;
+        v[start..start + 4].copy_from_slice(&(report.stored as u32).to_le_bytes());
+    }
+    Ok(report)
+}

@@ -1,0 +1,192 @@
+//! Borrowed 48 kHz Opus packet views. No decoder state or file handles.
+use super::{tracker, valid_id};
+use sha2::{Digest, Sha256};
+use std::ops::Range;
+
+type Check<T> = Result<T, &'static str>;
+pub(super) const SCRATCH: usize = 255 * (32 + 4) + size_of::<Sha256>() + 256;
+pub(super) const STEP: u32 = 960;
+
+pub(super) fn packet(data: &[u8], channels: u8) -> Check<()> {
+    // RFC 6716 table 2: one nonempty 20 ms frame, no channel switching.
+    if !(2..=1276).contains(&data.len())
+        || data[0] & 3 != 0
+        || (data[0] >> 2 & 1) + 1 != channels
+        || !matches!(data[0] >> 3, 1 | 5 | 9 | 13 | 15 | 19 | 23 | 27 | 31)
+    {
+        return Err("expected a single 20 ms Opus frame matching the declared channels");
+    }
+    Ok(())
+}
+
+fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Check<&'a [u8]> {
+    bytes.split_off(..n).ok_or("truncated Opus record")
+}
+fn word(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes(bytes[..4].try_into().unwrap())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(u8)]
+pub enum Usage {
+    Music = 1,
+    Dialogue,
+    Ambience,
+}
+
+#[derive(Debug)]
+pub struct Stream<'a> {
+    pub usage: Usage,
+    pub loop_frames: Option<Range<u32>>,
+    pub channels: u8,
+    pub pre_skip: u16,
+    pub frames: u32,
+    offsets: &'a [u8],
+    data: &'a [u8],
+}
+
+impl<'a> Stream<'a> {
+    pub fn packet_count(&self) -> usize {
+        self.offsets.len() / 4 - 1
+    }
+    pub fn packet(&self, index: usize) -> Option<&'a [u8]> {
+        if index >= self.packet_count() {
+            return None;
+        }
+        let pair = &self.offsets[index * 4..];
+        self.data
+            .get(word(pair) as usize..word(&pair[4..]) as usize)
+    }
+    /// First packet for a fresh decoder and frames to discard from that packet's
+    /// start. RFC 7845 §4.6: roll back 80 ms, or start at BOS for early seeks.
+    pub fn seek(&self, frame: u32) -> Option<(usize, u32)> {
+        if frame >= self.frames {
+            return None;
+        }
+        let target = frame.checked_add(u32::from(self.pre_skip))?;
+        let first = if frame < 3840 {
+            0
+        } else {
+            (target - 3840) / STEP
+        };
+        Some((first as usize, target - first * STEP))
+    }
+}
+
+fn row<'a>(bytes: &mut &'a [u8]) -> Check<(&'a str, usize, Usage, Range<u32>)> {
+    let len = take(bytes, 1)?[0];
+    let id = std::str::from_utf8(take(bytes, len.into())?).map_err(|_| "invalid stream ID")?;
+    let fields = take(bytes, 10)?;
+    let usage = match fields[1] {
+        1 => Usage::Music,
+        2 => Usage::Dialogue,
+        3 => Usage::Ambience,
+        _ => return Err("invalid stream usage"),
+    };
+    Ok((
+        id,
+        fields[0] as usize,
+        usage,
+        word(&fields[2..])..word(&fields[6..]),
+    ))
+}
+
+fn payload<'a>(bytes: &mut &'a [u8]) -> Check<&'a [u8]> {
+    let len = word(take(bytes, 4)?) as usize;
+    take(bytes, len)
+}
+fn view(mut bytes: &[u8], usage: Usage, range: Range<u32>) -> Check<Stream<'_>> {
+    let header = take(&mut bytes, 11)?;
+    let count = word(&header[7..]);
+    let size = count
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("invalid Opus index size")?;
+    let offsets = take(&mut bytes, size as usize)?;
+    Ok(Stream {
+        usage,
+        loop_frames: (range != (0..0)).then_some(range),
+        channels: header[0],
+        pre_skip: u16::from_le_bytes([header[1], header[2]]),
+        frames: word(&header[3..]),
+        offsets,
+        data: bytes,
+    })
+}
+
+pub(super) fn lookup<'a>(mut bytes: &'a [u8], name: &str) -> Option<Stream<'a>> {
+    let count = take(&mut bytes, 1).ok()?[0];
+    let mut found = None;
+    for _ in 0..count {
+        let (id, index, usage, range) = row(&mut bytes).ok()?;
+        if id == name {
+            found = Some((index, usage, range));
+        }
+    }
+    let (index, usage, range) = found?;
+    for _ in 0..index {
+        payload(&mut bytes).ok()?;
+    }
+    view(payload(&mut bytes).ok()?, usage, range).ok()
+}
+
+pub(super) fn validate(block: &[u8], mesh: Option<&str>, trackers: &[u8]) -> Check<()> {
+    let (mut bytes, digest) = block
+        .split_last_chunk::<32>()
+        .ok_or("missing Opus digest")?;
+    if Sha256::digest(bytes)[..] != *digest {
+        return Err("Opus checksum mismatch");
+    }
+    let count = take(&mut bytes, 1)?[0];
+    if count == 0 {
+        return Err("empty stream directory");
+    }
+    let mut ends = [0u32; 255];
+    let mut previous = "";
+    let mut unique = 0;
+    for _ in 0..count {
+        let (id, index, _, range) = row(&mut bytes)?;
+        if !valid_id(id)
+            || id <= previous
+            || index > unique
+            || Some(id) == mesh
+            || tracker::contains(trackers, id)
+        {
+            return Err("invalid or duplicate stream ID or index");
+        }
+        previous = id;
+        unique += usize::from(index == unique);
+        if range != (0..0) && range.is_empty() {
+            return Err("invalid stream loop");
+        }
+        ends[index] = ends[index].max(range.end);
+    }
+    let mut seen = [[0u8; 32]; 255];
+    for i in 0..unique {
+        let body = payload(&mut bytes)?;
+        let hash: [u8; 32] = Sha256::digest(body).into();
+        if seen[..i].contains(&hash) {
+            return Err("duplicate Opus payload; share one index");
+        }
+        seen[i] = hash;
+        let s = view(body, Usage::Music, 0..0)?;
+        let end = u64::from(s.frames) + u64::from(s.pre_skip);
+        if s.frames == 0
+            || end > u64::from(u32::MAX)
+            || s.pre_skip >= 960
+            || ends[i] > s.frames
+            || end.div_ceil(960) != s.packet_count() as u64
+            || word(s.offsets) != 0
+            || word(s.offsets.last_chunk::<4>().unwrap()) as usize != s.data.len()
+        {
+            return Err("invalid Opus duration, loop or index");
+        }
+        for n in 0..s.packet_count() {
+            packet(s.packet(n).ok_or("invalid Opus packet offset")?, s.channels)?;
+        }
+    }
+    if !bytes.is_empty() {
+        return Err("trailing Opus bytes");
+    }
+    Ok(())
+}

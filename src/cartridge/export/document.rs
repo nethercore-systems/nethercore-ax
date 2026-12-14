@@ -39,7 +39,7 @@ struct Buffer {
     root: PathBuf,
     limits: Limits,
     declarations: Declarations,
-    tracker_files: u32,
+    audio_files: u32,
     saved: Rc<str>,
     versions: VecDeque<Rc<str>>,
     cursor: usize,
@@ -60,7 +60,7 @@ impl Buffer {
         let saved: Rc<str> = input(&root, NAME, limits)?.into();
         let declarations = encode_manifest(&saved)?;
         let mut buffer = Self {
-            tracker_files: 0,
+            audio_files: 0,
             root,
             limits,
             declarations,
@@ -70,7 +70,7 @@ impl Buffer {
             revision: revision()?,
         };
         // Only reload can change declarations; count the files actually validated.
-        buffer.tracker_files = buffer.catalog()?;
+        buffer.audio_files = buffer.catalog()?;
         Ok(buffer)
     }
 
@@ -85,6 +85,16 @@ impl Buffer {
                 check_root(&self.root)?;
                 super::trackers::load(&self.root, id, name, self.limits.input_bytes)?;
             }
+        }
+        if !self.declarations.streams.is_empty() {
+            check_root(&self.root)?;
+            super::streams::process(
+                &self.root,
+                &self.declarations.streams,
+                self.limits.input_bytes,
+                None,
+            )?;
+            seen.extend(self.declarations.streams.values().map(|s| &s.name));
         }
         Ok(seen.len() as u32)
     }
@@ -103,6 +113,7 @@ impl Buffer {
         if candidate.fields != base.fields
             || candidate.mesh != base.mesh
             || candidate.trackers != base.trackers
+            || candidate.streams != base.streams
             || candidate.schema != base.schema
             || candidate.manifest != base.manifest
         {
@@ -280,7 +291,8 @@ impl Project {
                             units
                         } else {
                             units
-                                .saturating_mul(1 + b.tracker_files)
+                                .saturating_mul(1 + b.audio_files)
+                                .saturating_add(b.declarations.streams.len() as u32)
                                 .saturating_add(b.declarations.trackers.len() as u32)
                         };
                         charge_native(lua, work)?;
@@ -297,6 +309,9 @@ impl Project {
                                 }
                                 for (id, source) in &b.declarations.trackers {
                                     assets.set(id.as_str(), source.as_str())?;
+                                }
+                                for (id, stream) in &b.declarations.streams {
+                                    assets.set(id.as_str(), stream.name.as_str())?;
                                 }
                                 t.set("assets", assets)?;
                                 Value::Table(t)

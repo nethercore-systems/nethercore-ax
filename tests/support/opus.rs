@@ -1,0 +1,542 @@
+use super::trackers::{CONFIG, export, fixtures};
+use super::*;
+use ax_bench::cartridge::{
+    MAX_PACKAGED_BYTES,
+    budget::{Budgets, CartridgeSlot, Pool},
+    export::{
+        build,
+        document::{Access, Limits, Project},
+    },
+    opus::{Stream, Usage},
+};
+use ogg::{
+    PacketReader,
+    PacketWriteEndInfo::{EndPage, EndStream, NormalPacket},
+    PacketWriter,
+};
+use std::io::Cursor;
+
+const PAIR: &[u8] = include_bytes!("../opus/pair.opus");
+const TONE: &[u8] = include_bytes!("../opus/tone.opus");
+const EDIT: &[u8] = include_bytes!("../opus/edit.opus");
+const MUSIC: &str = "pair={source='pair.ogg',usage='music',loop=[12345,81234]}\n";
+const VOICE: &str = "voice={source='tone.opus',usage='dialogue'}\n";
+
+fn project(dir: &Path, rows: &str) {
+    fs::write(dir.join("ax.toml"), format!("{CONFIG}[streams]\n{rows}")).unwrap();
+    fs::write(dir.join("main.luau"), ENTRY).unwrap();
+}
+
+fn identity(s: &Stream, expected: &str, sizes: &[usize]) {
+    let mut digest = Sha256::new();
+    assert_eq!(s.packet_count(), sizes.len());
+    for (i, &size) in sizes.iter().enumerate() {
+        let p = s.packet(i).unwrap();
+        assert_eq!(p.len(), size, "packet {i}");
+        digest.update(p);
+    }
+    assert_eq!(format!("{:x}", digest.finalize()), expected);
+    assert!(s.packet(sizes.len()).is_none());
+    assert!(s.packet(usize::MAX).is_none());
+    assert_eq!(s.seek(s.frames), None);
+    let start = Instant::now();
+    let mut max = (0, 0);
+    for frame in 0..s.frames {
+        let (first, skip) = s.seek(frame).unwrap();
+        let target = frame + u32::from(s.pre_skip);
+        assert_eq!(first * 960 + skip as usize, target as usize);
+        assert!(first == 0 || skip >= 3840);
+        assert!(skip < 4800);
+        let last = target as usize / 960;
+        max.0 = max.0.max(last + 1 - first);
+        max.1 = max.1.max(s.packet(last).unwrap().len());
+    }
+    println!(
+        "{} seeks {:?}, max packets={} largest read={}",
+        s.frames,
+        start.elapsed(),
+        max.0,
+        max.1
+    );
+    assert_eq!(max, (5, *sizes.iter().max().unwrap()));
+}
+
+#[test]
+fn moved_recordings() {
+    let case = Case::with_project("opus", CONFIG, ENTRY);
+    assert_eq!(case.run("plain", "4", BOTH, 0)["result"], score(1, 0));
+    let dir = case.root.join("source");
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    for (file, raw, rom, packets, lengths) in [
+        (
+            TONE,
+            "3b9c61e598fadb4900a3db073957ddbd3dbc39191b5203b28522705dbe87c606",
+            "478754d8080ceaaa6cb0410f610a3b79b382b7c517505cd90c1aab78ded37c12",
+            "9e4f8aad287b6e214567aaacd6c5c6e71a5610c4e8142e17387a4eefba664f8b",
+            [
+                307, 168, 175, 175, 176, 177, 174, 175, 175, 176, 178, 177, 317,
+            ],
+        ),
+        (
+            EDIT,
+            "5f4e1ef2d485d4efa3c21b79a2105ad4b698f28352edeaeb9bf52693c2ee299b",
+            "bcfdff18943be0ad0f05b71097de9a6cfe2212dddd60ccc48292eaca09cdbd17",
+            "4d3603fe74508a7abe35c831943c771499b40a3ebec37c6e4fe2d416ba447e58",
+            [
+                317, 181, 186, 184, 182, 186, 182, 186, 186, 185, 186, 187, 284,
+            ],
+        ),
+    ] {
+        fs::create_dir(&dir).unwrap();
+        project(&dir, &format!("{MUSIC}{VOICE}"));
+        fs::write(dir.join("tone.opus"), file).unwrap();
+        fs::write(dir.join("pair.ogg"), PAIR).unwrap();
+        assert_eq!(hash(dir.join("tone.opus")), raw);
+        assert_eq!(
+            hash(dir.join("pair.ogg")),
+            "23fe6c6374275946a649d8e4dc5c44c0b6d6d5344a1c1de974cc83eb02cb1d1c"
+        );
+        let path = dir.join("game.axrom");
+        let report = export(&dir, true);
+        assert_eq!(hash(&path), rom);
+        project(&dir, &format!("{VOICE}{MUSIC}"));
+        assert_eq!(export(&dir, true), report);
+        assert_eq!(hash(&path), rom);
+        let out = case.cwd.join("game.axrom");
+        fs::rename(path, &out).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let bytes = fs::read(out).unwrap();
+        let start = Instant::now();
+        for _ in 0..32 {
+            slot.read_rom(bytes.as_slice(), None).unwrap();
+            slot.unload();
+        }
+        println!(
+            "{rom} admission+unload {:?} temporary={} {report}",
+            start.elapsed() / 32,
+            b.usage(Pool::Temporary).peak
+        );
+        slot.read_rom(bytes.as_slice(), None).unwrap();
+        let cart = slot.installed().unwrap();
+        let s = cart.stream("pair").unwrap();
+        assert_eq!(
+            (s.channels, s.pre_skip, s.frames, s.usage),
+            (2, 120, 96624, Usage::Music)
+        );
+        assert_eq!(s.loop_frames, Some(12345..81234));
+        let mut sizes = vec![479, 358, 341, 364, 352, 352, 356, 341, 364, 363];
+        sizes.extend([362, 358, 351, 364, 363].repeat(18));
+        sizes.push(477);
+        identity(
+            &s,
+            "7a062bd0cfbb8fb9de043bc49963779c21a39ffb664c96e619e20153acb48840",
+            &sizes,
+        );
+        let voice = cart.stream("voice").unwrap();
+        assert_eq!(
+            (voice.channels, voice.pre_skip, voice.frames, voice.usage),
+            (1, 312, 12000, Usage::Dialogue)
+        );
+        assert_eq!(voice.loop_frames, None);
+        identity(&voice, packets, &lengths);
+        assert_eq!(
+            b.usage(Pool::Resident).live,
+            bytes.len() - 32 - 32 - 810 + ENTRY.len()
+        );
+        assert!(report.contains(&format!("final={} ", bytes.len())));
+        let run = case.run(&rom[..8], "4", BOTH, 0);
+        assert_eq!(run["identity"]["format"]["envelope"], 6);
+        assert_eq!(run["result"], score(1, 0));
+        slot.unload();
+    }
+}
+
+// Rewrap actual frames with the upstream writer, not the AX source reader.
+fn wrap(head: &[u8], tags: &[u8], packets: &[&[u8]], end: u64) -> Vec<u8> {
+    let mut w = PacketWriter::new(Vec::new());
+    w.write_packet(head, 7, EndPage, 0).unwrap();
+    w.write_packet(tags, 7, EndPage, 0).unwrap();
+    for (i, &p) in packets.iter().enumerate() {
+        let n = i + 1;
+        let (flag, pos) = if n == packets.len() {
+            (EndStream, end)
+        } else if n % 50 == 0 {
+            (EndPage, n as u64 * 960)
+        } else {
+            (NormalPacket, n as u64 * 960)
+        };
+        w.write_packet(p, 7, flag, pos).unwrap();
+    }
+    w.into_inner()
+}
+
+fn packets(source: &[u8]) -> Vec<Vec<u8>> {
+    let mut r = PacketReader::new(Cursor::new(source));
+    let mut all = Vec::new();
+    while let Some(p) = r.read_packet().unwrap() {
+        all.push(p.data);
+    }
+    all
+}
+
+#[test]
+#[ignore = "independent reference: requires FFmpeg with libopus"]
+fn reference_decode() {
+    let c = Case::empty("opus-reference");
+    let dir = &c.root;
+    let path = dir.join("pair.ogg");
+    let decode = |bytes: &[u8]| {
+        fs::write(&path, bytes).unwrap();
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-xerror", "-c:a", "libopus", "-i"])
+            .arg(&path)
+            .args(["-f", "s16le", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        out.stdout
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect::<Vec<_>>()
+    };
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    for source in [PAIR, TONE, EDIT] {
+        let pcm = decode(source);
+        project(dir, &format!("{MUSIC}{VOICE}"));
+        fs::write(&path, PAIR).unwrap();
+        fs::write(
+            dir.join("tone.opus"),
+            if source == PAIR { TONE } else { source },
+        )
+        .unwrap();
+        let cart = build(dir).unwrap();
+        slot.read_rom(cart.bytes(), None).unwrap();
+        let id = if source == PAIR { "pair" } else { "voice" };
+        let s = slot.installed().unwrap().stream(id).unwrap();
+        let channels = usize::from(s.channels);
+        assert_eq!(pcm.len(), channels * s.frames as usize);
+        let mut parts = packets(source);
+        let audio: Vec<_> = (0..s.packet_count())
+            .map(|i| s.packet(i).unwrap())
+            .collect();
+        let end = u64::from(s.frames) + u64::from(s.pre_skip);
+        assert_eq!(decode(&wrap(&parts[0], &parts[1], &audio, end)), pcm);
+        // The original left and right tones have different crossing counts.
+        let mut landmarks = vec![0, s.frames / 2, s.frames - 480];
+        if let Some(range) = &s.loop_frames {
+            landmarks.extend([range.start, range.end - 480]);
+            for (channel, expected) in [(0, 440), (1, 1320)] {
+                let crossings = pcm[channel..]
+                    .iter()
+                    .step_by(2)
+                    .skip(4800)
+                    .take(48000)
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .filter(|w| *w[0] < 0 && *w[1] >= 0)
+                    .count();
+                assert!(crossings.abs_diff(expected) <= 1, "{crossings}");
+            }
+        }
+        // Reset without container pre-skip: discard exactly what AX requested.
+        parts[0][10..12].fill(0);
+        for frame in landmarks {
+            let (first, skip) = s.seek(frame).unwrap();
+            let n = (skip as usize + 480).div_ceil(960);
+            let window = decode(&wrap(
+                &parts[0],
+                &parts[1],
+                &audio[first..first + n],
+                n as u64 * 960,
+            ));
+            let actual = &window[skip as usize * channels..][..480 * channels];
+            let expected = &pcm[frame as usize * channels..][..480 * channels];
+            let error = actual
+                .iter()
+                .zip(expected)
+                .map(|(&a, &b)| f64::from(a.abs_diff(b)).powi(2))
+                .sum::<f64>();
+            let signal = expected.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+            println!(
+                "{id} frame={frame} first={first} discard={skip} relative RMS={:.5}",
+                (error / signal).sqrt()
+            );
+            assert!(signal > 0.0 && error < 0.01 * signal);
+        }
+    }
+}
+
+#[test]
+fn refusals_and_replacement() {
+    let c = Case::empty("opus-bad");
+    let dir = &c.root;
+    project(dir, VOICE);
+    let path = dir.join("tone.opus");
+    assert!(export(dir, false).contains("tone.opus"));
+    fs::write(&path, TONE).unwrap();
+    export(dir, true);
+    let output = dir.join("game.axrom");
+    let good = fs::read(&output).unwrap();
+    let parts = packets(TONE);
+    let mut bad = TONE.to_vec();
+    *bad.last_mut().unwrap() ^= 1;
+    let mut head = parts[0].clone();
+    head[10..12].copy_from_slice(&960u16.to_le_bytes());
+    let mut serial = TONE.to_vec();
+    serial[47 + 14] ^= 1;
+    let mut sequence = TONE.to_vec();
+    sequence[47 + 18] ^= 1;
+    let mut duration = PacketWriter::new(Vec::new());
+    duration.write_packet(&parts[0][..], 7, EndPage, 0).unwrap();
+    duration.write_packet(&parts[1][..], 7, EndPage, 0).unwrap();
+    duration
+        .write_packet(&parts[2][..], 7, EndPage, 959)
+        .unwrap();
+    duration
+        .write_packet(&parts[3][..], 7, EndStream, 1920)
+        .unwrap();
+    for (source, why) in [
+        (serial, "serial"),
+        (sequence, "sequence"),
+        (duration.into_inner(), "duration"),
+        (include_bytes!("../opus/vorbis.ogg").to_vec(), "Vorbis"),
+        (TONE[..TONE.len() - 1].to_vec(), "truncated"),
+        (bad, "checksum"),
+        ([TONE, TONE].concat(), "chained"),
+        (wrap(&head, &parts[1], &[&parts[2]], 960), "pre-skip"),
+        (wrap(&parts[0], &parts[1], &[&parts[2]], 961), "trim"),
+        (wrap(&parts[0], &parts[1], &[&parts[2]], 312), "trim"),
+        (wrap(&parts[0], &parts[1], &[&[0xfb, 1]], 960), "20 ms"),
+        (wrap(&parts[0], &parts[1], &[&[0xfc, 1]], 960), "channels"),
+        (wrap(&parts[0], b"OpusTags", &[&parts[2]], 960), "truncated"),
+    ] {
+        fs::write(&path, source).unwrap();
+        let message = export(dir, false);
+        assert!(
+            message.contains("tone.opus") && message.contains(why),
+            "{message}"
+        );
+        assert_eq!(fs::read(&output).unwrap(), good);
+    }
+    fs::write(&path, TONE).unwrap();
+    for row in [
+        "source='../tone.opus',usage='music'",
+        "source='con.opus',usage='music'",
+        "source='tone.opus',usage='effect'",
+        "source='tone.opus',usage='music',bitrate=64",
+        "source='tone.opus',usage='music',loop=[0,12001]",
+        "source='tone.opus',usage='music',loop=[5,5]",
+    ] {
+        project(dir, &format!("voice={{{row}}}"));
+        assert!(build(dir).err().unwrap().contains("voice"));
+    }
+    project(dir, VOICE);
+    let candidate = build(dir).unwrap();
+    assert_eq!(candidate.bytes(), good);
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(good.as_slice(), None).unwrap();
+    let peak = b.usage(Pool::Temporary).peak;
+    let live = candidate.report().resident_bytes();
+    // One directory row (17 bytes including count), body length, header, index.
+    let start = 24 + 33 + 810;
+    let end = good.len() - 8 - 32;
+    let mut damaged = good.clone();
+    damaged[end - 1] ^= 1;
+    assert!(
+        slot.read_rom(damaged.as_slice(), None)
+            .unwrap_err()
+            .to_string()
+            .contains("checksum")
+    );
+    assert!(slot.read_rom(&good[..end], None).is_err());
+    for at in [0, 1, 7, 8, 16, 20, 21, 23, 27, 31, 35, 87] {
+        let mut bad = good.clone();
+        bad[start + at] = 255;
+        let digest = Sha256::digest(&bad[start..end]);
+        bad[end..end + 32].copy_from_slice(&digest);
+        assert!(slot.read_rom(bad.as_slice(), None).is_err(), "{at}");
+        assert_eq!(
+            slot.installed().unwrap().stream("voice").unwrap().frames,
+            12000
+        );
+        assert_eq!(b.usage(Pool::Temporary).live, 0);
+        assert_eq!(b.usage(Pool::Resident).live, live);
+    }
+    let exact = b.reserve(Pool::Temporary, (32 << 20) - peak).unwrap();
+    let one = b.reserve(Pool::Temporary, 1).unwrap();
+    assert!(
+        slot.read_rom(good.as_slice(), None)
+            .unwrap_err()
+            .is_host_error()
+    );
+    drop(one);
+    let pressure = b.reserve(Pool::Resident, (128 << 20) - 2 * live).unwrap();
+    let one = b.reserve(Pool::Resident, 1).unwrap();
+    assert!(
+        slot.read_rom(good.as_slice(), None)
+            .unwrap_err()
+            .to_string()
+            .contains("resident")
+    );
+    drop(one);
+    slot.read_rom(good.as_slice(), None).unwrap();
+    drop((pressure, exact));
+    slot.unload();
+    for pool in [Pool::Temporary, Pool::Resident, Pool::PlannedGraphics] {
+        assert_eq!(b.usage(pool).live, 0);
+    }
+}
+
+#[test]
+fn mixed_catalog() {
+    let c = Case::with_project("opus-mixed", CONFIG, ENTRY);
+    let dir = &c.root.join("project");
+    fs::create_dir(dir).unwrap();
+    let records = include_str!("../../examples/pickup/records.toml");
+    fs::write(dir.join("mesh.json"), MESH).unwrap();
+    fs::write(dir.join("main.luau"), ENTRY).unwrap();
+    let song = &fixtures()[0].1;
+    fs::write(dir.join("song.mod"), song).unwrap();
+    fs::write(dir.join("tone.opus"), TONE).unwrap();
+    fs::write(dir.join("copy.ogg"), TONE).unwrap();
+    let base = format!("{records}\n[trackers]\nsong='song.mod'\n[streams]\n{VOICE}");
+    let rows = "a={source='tone.opus',usage='ambience',loop=[0,12000]}\nb={source='copy.ogg',usage='music'}";
+    let config = dir.join("ax.toml");
+    fs::write(&config, format!("{base}{rows}")).unwrap();
+    let limits = Limits {
+        input_bytes: 4096,
+        history_bytes: 8192,
+    };
+    let p = Project::open(dir, limits).unwrap();
+    let (vm, _lease) = p.grant(Access::Edit).unwrap();
+    vm.run(|lua| lua.load(r#"
+        local t = project.list().assets
+        assert(t.a == 'tone.opus' and t.voice == t.a and t.b == 'copy.ogg' and t.song == 'song.mod')
+        local d = project.read('ax.toml')
+        local ok, e = project.edit('ax.toml', d.revision, (string.gsub(d.source,'ambience','music')))
+        assert(not ok and e.code == 'scope')
+    "#).exec()).unwrap();
+    let cart = build(dir).unwrap();
+    let report = cart.report();
+    cart.publish(&c.cwd.join("game.axrom")).unwrap();
+    assert!(
+        report
+            .to_string()
+            .contains("streams original=5458 packets=2550 index=56 loops=24")
+    );
+    assert_eq!(report.to_string().matches("alias=a").count(), 2);
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(cart.bytes(), None).unwrap();
+    assert_eq!(b.usage(Pool::Resident).live, report.resident_bytes());
+    let rom = slot.installed().unwrap();
+    assert_eq!(rom.mesh().unwrap().id, "pickup");
+    assert_eq!(rom.tracker("song").unwrap(), song);
+    let a = rom.stream("a").unwrap();
+    assert_eq!(a.loop_frames, Some(0..12000));
+    for id in ["b", "voice"] {
+        let alias = rom.stream(id).unwrap();
+        assert_eq!(alias.loop_frames, None);
+        assert!(std::ptr::eq(a.packet(0).unwrap(), alias.packet(0).unwrap()));
+    }
+    fs::write(dir.join("tone.opus"), PAIR).unwrap();
+    assert_eq!(p.reload().unwrap_err().code, "limit");
+    fs::write(dir.join("tone.opus"), TONE).unwrap();
+    p.reload().unwrap();
+    for id in ["pickup", "song"] {
+        fs::write(
+            &config,
+            format!("{base}{id}={{source='tone.opus',usage='music'}}"),
+        )
+        .unwrap();
+        assert!(build(dir).is_err());
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(c.run("mixed", "4", BOTH, 0)["result"], score(1, 0));
+}
+
+#[test]
+fn catalog_work() {
+    let c = Case::empty("opus-work");
+    let mut rows = String::new();
+    for i in 0..255 {
+        rows.push_str(&format!("s{i}={{source='a.opus',usage='music'}}\n"));
+    }
+    fs::write(c.root.join("a.opus"), TONE).unwrap();
+    fs::write(c.root.join("b.opus"), TONE).unwrap();
+    for (text, limit, ok) in [
+        (rows.clone(), 4000, true),
+        (rows.replacen("a.opus", "b.opus", 1), 4000, false),
+        (rows, 4900, false),
+    ] {
+        project(&c.root, &text);
+        let limits = Limits {
+            input_bytes: limit * 1024,
+            history_bytes: 32768,
+        };
+        let p = Project::open(&c.root, limits).unwrap();
+        let (vm, _lease) = p.grant(Access::Read).unwrap();
+        let result = vm.run(|lua| {
+            lua.load("assert(project.list().assets.s254 == 'a.opus')")
+                .exec()
+        });
+        assert_eq!(result.is_ok(), ok, "{result:?}");
+        if !ok {
+            assert!(format!("{result:?}").contains("Work"));
+        }
+    }
+}
+
+#[test]
+fn ceiling() {
+    let c = Case::empty("opus-cap");
+    let dir = &c.root;
+    let p = packets(TONE);
+    // Select two actual frames differing by one byte to fill the exact budget.
+    let available = MAX_PACKAGED_BYTES - (32 + 33 + 810 + 32 + 17 + 15 + 4);
+    let count = available / 179;
+    let mut audio = vec![p[4].as_slice(); count];
+    audio[..available % 179].fill(&p[6]);
+    fs::write(
+        dir.join("tone.opus"),
+        wrap(&p[0], &p[1], &audio, count as u64 * 960),
+    )
+    .unwrap();
+    let dest = dir.join("game.axrom");
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    let mut last = String::new();
+    for (id, size) in [
+        ("voic", 16777215),
+        ("voice", 16777216),
+        ("voices", 16777217),
+    ] {
+        project(dir, &VOICE.replace("voice", id));
+        let cart = build(dir).unwrap();
+        assert_eq!(cart.bytes().len(), size);
+        assert_eq!(cart.report().final_bytes, size);
+        println!("{}", cart.report());
+        if size <= MAX_PACKAGED_BYTES {
+            cart.publish(&dest).unwrap();
+            last = hash(&dest);
+            slot.read_rom(cart.bytes(), None).unwrap();
+            assert_eq!(
+                slot.installed().unwrap().stream(id).unwrap().packet_count(),
+                count
+            );
+        } else {
+            assert!(
+                cart.report()
+                    .to_string()
+                    .contains("over=1\ntone.opus: shorten")
+            );
+            assert!(cart.publish(&dest).is_err());
+            assert_eq!(hash(&dest), last);
+            assert!(slot.read_rom(cart.bytes(), None).is_err());
+            slot.read_rom(fs::File::open(&dest).unwrap(), None).unwrap();
+        }
+    }
+}

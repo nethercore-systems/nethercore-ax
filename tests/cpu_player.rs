@@ -7,6 +7,8 @@ mod document;
 mod glb;
 #[path = "support/link.rs"]
 mod link;
+#[path = "support/opus.rs"]
+mod opus;
 #[path = "support/queries.rs"]
 mod queries;
 #[path = "support/skinned.rs"]
