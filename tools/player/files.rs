@@ -1,5 +1,5 @@
 //! A stable, caller-owned working directory is the only root. No paths from the cart.
-use super::{Failure, Result};
+use super::{Failure, Result, launch, launch::leaf};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -9,38 +9,13 @@ use std::{
 
 pub const REPORT_LIMIT: usize = 64 << 10;
 
-// Portable leaf names only, including on Unix. Exclude Win32 devices and streams.
-fn leaf(name: &str) -> bool {
-    if !(1..=128).contains(&name.len())
-        || !name.as_bytes()[0].is_ascii_alphanumeric()
-        || name.ends_with('.')
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    {
-        return false;
-    }
-    let stem = name.split('.').next().unwrap().to_ascii_uppercase();
-    !(matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || stem.len() == 4
-            && matches!(&stem[..3], "COM" | "LPT")
-            && stem.as_bytes()[3].is_ascii_digit())
-}
-
 pub fn open(name: &str, field: &'static str) -> Result<File> {
     let unsafe_path = Failure::input("unsafe_path", field);
     if !leaf(name) {
         return Err(unsafe_path);
     }
     let meta = fs::symlink_metadata(name).map_err(|_| Failure::host("read_failed", field))?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return Err(unsafe_path);
-        } // reparse point
-    }
-    if !meta.is_file() {
+    if !launch::regular(&meta) {
         return Err(unsafe_path);
     }
     File::open(name).map_err(|_| Failure::host("read_failed", field))
@@ -62,16 +37,7 @@ pub fn create_output(name: &str) -> Result<&Path> {
     if !leaf(name) {
         return Err(Failure::input("unsafe_path", "out"));
     }
-    let builder = &mut fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(name)
-        .map_err(|_| Failure::host("create_failed", "out"))?;
-    Ok(Path::new(name))
+    launch::create(name).map_err(|_| Failure::host("create_failed", "out"))
 }
 
 pub fn publish(dir: &Path, report: &[u8]) -> io::Result<()> {

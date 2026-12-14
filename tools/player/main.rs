@@ -4,6 +4,8 @@ mod compile_tests;
 mod direct;
 mod files;
 mod input;
+#[path = "../launch.rs"]
+mod launch;
 #[cfg(windows)]
 mod local;
 mod presentation;

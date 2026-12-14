@@ -10,7 +10,7 @@ use serde::{
 };
 use std::{collections::BTreeMap, fmt};
 
-pub const JSON_LIMIT: usize = 16 << 10;
+pub use super::launch::JSON_LIMIT;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
