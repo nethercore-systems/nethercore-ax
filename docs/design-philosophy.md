@@ -2,7 +2,7 @@
 
 AX is a virtual console for shipping small, polished multiplayer games. Be opinionated about the environment a cartridge runs in and deliberately unopinionated about how its author constructs a game.
 
-Players open cartridges in **AX Player**, the console Core. Authors use **AX DevKit**: the same Core plus authoring tools, including the visual editor, exporter, matching Player, documentation and code-editor support. The [workflow](cpu-player.md#planned-devkit-workflow) keeps the visual editor optional. `Game`, `Editor` and `System` are host-selected execution profiles, not products.
+Players open cartridges in **Nethercore AX Console** (`ax-console`). Authors add **Nethercore AX DevKit** (`ax-devkit`) for editing, importing, baking, exporting and playtesting. [Both applications](adr/0029-production-applications.md) use AX Core, the same internal runtime library. The [workflow](cpu-player.md#planned-devkit-workflow) keeps the visual editor optional. `Game`, `Editor` and `System` are host-selected execution profiles, not products.
 
 ## Draw the line at the cartridge boundary
 

@@ -2,6 +2,8 @@
 
 **Status:** Accepted. See the [owner decision](https://github.com/nethercore-systems/nethercore-ax/issues/105#issuecomment-7394165679) and [proposal and experiment](https://github.com/nethercore-systems/nethercore-ax/issues/105#issuecomment-7394092701).
 
+[Distribution decision](0029-production-applications.md): The ordinary playtest child is Nethercore AX Console (`ax-console`), launched by Nethercore AX DevKit (`ax-devkit`). Process isolation does not imply another runtime.
+
 **Decision.** The editor launches the ordinary Game runtime in a separate process, in its own window first. It uses the normal compiler, admission checks, scheduling and Game grants. No in-process fallback. A future editor panel may display the same player; it must not run a second simulation or change Game permissions.
 
 The editor owns the unsaved document, compile request, its devices and the child's lifetime. The player owns its VM, window/surface, input, game audio stream and session jobs. Do not pass project-write handles, mutable document references or VM pointers. Inspection copies bounded, named observations at tick boundaries; no evaluation in the guest. Resize or hide changes presentation, not ticks. Route input to one owner and release held controls on focus loss. The host controls player mute/routing. On stop, load failure or disconnect, cancel session jobs, discard watches, release devices and reap the child. Force-stop only the failed session; a restart gets new handles.

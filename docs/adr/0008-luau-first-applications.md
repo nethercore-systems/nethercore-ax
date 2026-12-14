@@ -2,6 +2,8 @@
 
 **Status:** Owner-approved architecture ([#99](https://github.com/nethercore-systems/nethercore-ax/issues/99)); not an implementation or compatibility claim. This replaces the native egui editor plan, not the cartridge machine, rendering, audio, collision or multiplayer decisions.
 
+[Distribution decision](0029-production-applications.md): Two applications share AX Core; Game, System and Editor are authority profiles, not executable boundaries. Export is a DevKit operation.
+
 ## One host, three execution profiles
 
 The trusted host chooses a profile and registers only the services granted to that instance. A cart manifest, module import or project file cannot select a more privileged profile. Share Luau embedding, renderer, resource accounting, audio, math, input acquisition, asset representations/loading and diagnostics. Keep policy at service registration and scheduling boundaries, not scattered through renderer or application code.
@@ -18,7 +20,7 @@ Rust owns VM lifecycle and limits, deterministic scheduling/snapshots, transport
 
 **The editor is itself an AX app.** Its first useful slice opens a project/scene and shows a hierarchy and navigable 3D viewport with selection. Add typed inspection and transforms, an asset browser, save/reopen, compilation, local playtest and diagnostics. Keep source editing in external IDEs. An authoring hierarchy bakes to immutable records; editor document abstractions do not impose a scene graph, ECS, components or engine-owned entities on games.
 
-**Preview is a separate Game instance.** Compile the working copy through the ordinary exporter; admit it through the production loader, budgets, scheduler and rollback path. Do not execute gameplay in the editor VM. The editor requests lifecycle operations and reads bounded tick observations, not mutable references. The host owns the preview target and its lifetime, directs input only to the focused consumer, releases held input on focus loss, and arbitrates audio output. On stop or failure it stops delivery, cancels outstanding work, releases Game VM/GPU/audio resources and returns focus and diagnostics to a usable editor with its document intact. Separate process versus in-process isolation depends on containment and recovery evidence; neither choice allows a second gameplay implementation.
+**Preview runs in a separate Console process.** Compile the working copy through the ordinary DevKit export operation; admit it through the production loader, budgets, scheduler and rollback path. [ADR 0013](0013-playtest-isolation.md) rules out an in-process fallback. The editor requests lifecycle operations and reads bounded tick observations, not mutable references. The host owns the preview target and its lifetime, directs input only to the focused consumer, releases held input on focus loss, and arbitrates audio output. On stop or failure it stops delivery, cancels outstanding work, releases Game VM/GPU/audio resources, reaps the child and returns focus and diagnostics to a usable editor with its document intact.
 
 **UI grows from two actual consumers.** Layer native drawing/input/platform mechanisms → shared Luau layout and widgets → application-specific interaction → complete applications. Share text measurement/glyph rendering, shapes and images, clipping, transforms, DPI and window geometry. Use authorized platform services for pointer/keyboard, scrolling, focus, text composition and clipboard. Reuse mature native shaping, rasterization, accessibility and OS integration where justified. Buttons, trees, panels, inspectors and timelines belong in Luau; docking can wait. In Game, canonical input changes authoritative menu state at `update()`; `draw()` may render zero or many times without changing that state. An editor widget handling arbitrary text, IME or clipboard does not make those gameplay APIs. No mandatory native widgets or commitment to immediate, retained or hybrid UI.
 
@@ -34,11 +36,11 @@ A native editor with scriptable panels would leave first-party workflows using a
 
 Prepare the architecture and backlog (A); prove a small non-deterministic app, shared widgets and headless authoring (B); deliver the minimal editor (C); generalize proven tools into extensions (D); reuse them in System apps only as product needs arise (E). These are dependencies of the authoring work, not new board statuses or gates for headless simulation, rollback, networking, the exporter or first playable games. Validate extensions later with a developer-defined fighting-game frame/hitbox editor and a seeded procedural generator, not native genre features.
 
-The following decisions need evidence and owner review; no API names, directory layout, package format or isolation mechanism are frozen here:
+These workstreams have their own decisions and evidence. This list does not freeze API names, directory layout or package format:
 
 - [Application lifecycle, events and grants](https://github.com/nethercore-systems/nethercore-ax/issues/100); [shared Luau UI model](https://github.com/nethercore-systems/nethercore-ax/issues/101).
 - [Documents, custom schemas, transactions and undo](https://github.com/nethercore-systems/nethercore-ax/issues/102); [extension permissions, registration and lifecycle](https://github.com/nethercore-systems/nethercore-ax/issues/103).
-- [Job ownership, progress and cancellation](https://github.com/nethercore-systems/nethercore-ax/issues/104); [preview isolation and resource ownership](https://github.com/nethercore-systems/nethercore-ax/issues/105).
+- [Job ownership, progress and cancellation](https://github.com/nethercore-systems/nethercore-ax/issues/104); [separate-process preview and resource ownership](0013-playtest-isolation.md).
 - [Module packaging and API compatibility](https://github.com/nethercore-systems/nethercore-ax/issues/106); [reproducible scripted generation](https://github.com/nethercore-systems/nethercore-ax/issues/107).
 
 Revisit a native/guest boundary when an actual application shows a missing capability, unsafe ownership, unacceptable cost or platform requirement. Prefer an ordinary Luau library first; justify new native surface with evidence. Do not spend the first games’ qualification budget building a general desktop platform.
