@@ -3,6 +3,10 @@ use std::{fs, io, path::Path};
 
 pub const JSON_LIMIT: usize = 16 << 10;
 
+// Private output switch, not a credential. Older Consoles require literal
+// --out and will refuse this before creating a receipt or admitting Game.
+pub const DEVKIT_OUT: &str = concat!("--devkit-out=", env!("AX_BUILD_PAIR"));
+
 #[cfg(windows)]
 pub fn attach_cli(uses_stdout: bool) {
     use windows_sys::Win32::{

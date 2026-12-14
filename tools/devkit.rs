@@ -123,7 +123,7 @@ fn console(dir: &Path, window: bool) -> Result<PathBuf, Error> {
             "--ticks",
             ticks,
             input,
-            "--out",
+            launch::DEVKIT_OUT,
             "receipt",
         ])
         .status()

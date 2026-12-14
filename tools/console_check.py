@@ -103,7 +103,23 @@ def check_devkit(bin_dir, root, env):
     assert json.loads(run('inspect rom standalone.axrom').stdout)['packaged'] == rom.stat().st_size
     assert b'matching ax-console' in run('check source missing', 1).stderr
     assert not (root / 'missing/receipt').exists()
+    # CI builds both profiles. A real but stale sibling must fail before
+    # admission, even with valid inputs and a matching Console on PATH.
+    other = bin_dir.parent / 'debug' / console.name
+    assert digest(other.read_bytes()) != digest((bin_dir / console.name).read_bytes())
+    shutil.copy2(other, console)
+    for command in ('try queries', 'check source', 'play source'):
+        name = 'mixed-' + command.split()[0]
+        failure = run(f'{command} {name}', 1)
+        assert b'matching ax-console' in failure.stderr and b'Receipt:' not in failure.stdout
+        assert (root / name / 'game.axrom').read_bytes() == rom.read_bytes()
+        assert not (root / name / 'receipt').exists()
     shutil.copy2(bin_dir / console.name, console)
+    run('try queries mixed-try', 1)
+    assert not (root / 'mixed-try/receipt').exists()
+    run('try queries matched')
+    retry = json.loads((root / 'matched/receipt/report.json').read_bytes())
+    assert retry['forward'] == 14 and retry['identity']['player_sha256'] == digest(console.read_bytes())
     session = project / 'session.json'
     original = session.read_bytes()
     session.write_text(json.dumps(dict(json.loads(original), mode='other')))

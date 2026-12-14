@@ -36,7 +36,9 @@ impl fmt::Display for Error {
                 write!(f, "Nethercore AX Console failed ({status}); ")?;
                 match receipt {
                     Some(path) => write!(f, "check {}", path.display()),
-                    None => f.write_str("no receipt written"),
+                    None => f.write_str(
+                        "no receipt written; verify the matching ax-console is beside ax-devkit",
+                    ),
                 }
             }
         }

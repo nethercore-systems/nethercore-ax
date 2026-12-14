@@ -1,10 +1,31 @@
 use std::{env, path::Path, process::Command};
 
 fn main() {
+    // Both applications share one Cargo build-script output per build/profile.
+    // Refresh the pairing tag even for changes confined to just one binary.
+    for input in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "src",
+        "crates/ax-graphics",
+        "examples",
+        "tools/player",
+        "tools/launch.rs",
+        "tools/ax_devkit.rs",
+        "tools/devkit.rs",
+        "tools/examples.rs",
+    ] {
+        println!("cargo:rerun-if-changed={input}");
+    }
+    let mut tag = [0; 16];
+    getrandom::getrandom(&mut tag).unwrap();
+    println!(
+        "cargo:rustc-env=AX_BUILD_PAIR={:032x}",
+        u128::from_le_bytes(tag)
+    );
+
     // luau0-src doesn't export its Ast headers. Resolve the same source as
     // mlua-sys, including vendored Cargo sources, without building Luau again.
-    println!("cargo:rerun-if-changed=Cargo.lock");
-    println!("cargo:rerun-if-changed=src/game/source.cpp");
     let metadata = Command::new(env::var_os("CARGO").unwrap())
         .args([
             "metadata",

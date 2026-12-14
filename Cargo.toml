@@ -61,6 +61,7 @@ parry3d = { version = "=0.31.1", features = ["enhanced-determinism"] }
 robust = "=1.2.0"
 
 [build-dependencies]
+getrandom = "0.2"
 # Compile only the admission visitor, against mlua's locked Luau headers.
 cc = "1"
 serde_json = "1"

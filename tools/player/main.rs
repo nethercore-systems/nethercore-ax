@@ -537,7 +537,7 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
         .iter()
         .map(|a| a.to_str().filter(|s| s.len() <= 128).ok_or_else(usage))
         .collect::<Result<Vec<_>>>()?;
-    let [args @ .., "--out", name] = args.as_slice() else {
+    let [args @ .., "--out" | launch::DEVKIT_OUT, name] = args.as_slice() else {
         return Err(usage());
     };
     let limit = if args.first() == Some(&"peer") {
