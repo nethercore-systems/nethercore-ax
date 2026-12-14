@@ -5,12 +5,12 @@ use ax_bench::cartridge::export::build;
 use examples::EXAMPLES;
 use std::{
     env, fs,
-    io::Read,
+    io::{Read, Write},
     path::Path,
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "usage: ax-export PROJECT_DIR OUTPUT.axrom | examples | try NAME NEW_DIR | copy NAME NEW_DIR | play PROJECT_DIR NEW_DIR | check PROJECT_DIR NEW_DIR";
+const USAGE: &str = "usage: ax-export PROJECT_DIR OUTPUT.axrom | inspect rom FILE.axrom | examples | try NAME NEW_DIR | copy NAME NEW_DIR | play PROJECT_DIR NEW_DIR | check PROJECT_DIR NEW_DIR";
 
 fn export(project: &Path, output: &Path) -> Result<(), String> {
     let candidate = build(project)?;
@@ -83,6 +83,15 @@ fn player(dir: &Path, window: bool) -> Result<(), String> {
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
+        [cmd, kind, path] if cmd == "inspect" && kind == "rom" => {
+            let path = Path::new(path);
+            if !path.symlink_metadata().is_ok_and(|m| launch::regular(&m)) {
+                return Err("choose a regular ROM file".into());
+            }
+            let file = fs::File::open(path).map_err(|e| format!("cannot open ROM: {e}"))?;
+            let view = ax_bench::cartridge::inspect(file).map_err(|e| e.to_string())?;
+            writeln!(std::io::stdout().lock(), "{view:#}").map_err(|e| e.to_string())
+        }
         [project, output] => export(Path::new(project), Path::new(output)),
         [cmd] if cmd == "examples" => {
             for example in EXAMPLES {

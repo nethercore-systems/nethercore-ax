@@ -91,7 +91,7 @@ fn row<'a>(bytes: &mut &'a [u8]) -> Check<(&'a str, usize, Usage, Range<u32>)> {
     ))
 }
 
-fn payload<'a>(bytes: &mut &'a [u8]) -> Check<&'a [u8]> {
+pub(super) fn payload<'a>(bytes: &mut &'a [u8]) -> Check<&'a [u8]> {
     let len = word(take(bytes, 4)?) as usize;
     take(bytes, len)
 }
@@ -114,15 +114,27 @@ fn view(mut bytes: &[u8], usage: Usage, range: Range<u32>) -> Check<Stream<'_>> 
     })
 }
 
-pub(super) fn lookup<'a>(mut bytes: &'a [u8], name: &str) -> Option<Stream<'a>> {
-    let count = take(&mut bytes, 1).ok()?[0];
-    let mut found = None;
+pub(super) fn directory<'a>(
+    bytes: &mut &'a [u8],
+    mut visit: impl FnMut(&'a str, usize, Usage, Range<u32>, usize),
+) -> Check<()> {
+    let count = take(bytes, 1)?[0];
     for _ in 0..count {
-        let (id, index, usage, range) = row(&mut bytes).ok()?;
+        let before = bytes.len();
+        let (id, index, usage, range) = row(bytes)?;
+        visit(id, index, usage, range, before - bytes.len());
+    }
+    Ok(())
+}
+
+pub(super) fn lookup<'a>(mut bytes: &'a [u8], name: &str) -> Option<Stream<'a>> {
+    let mut found = None;
+    directory(&mut bytes, |id, index, usage, range, _| {
         if id == name {
             found = Some((index, usage, range));
         }
-    }
+    })
+    .ok()?;
     let (index, usage, range) = found?;
     for _ in 0..index {
         payload(&mut bytes).ok()?;

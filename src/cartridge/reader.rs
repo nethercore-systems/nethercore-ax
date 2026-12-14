@@ -15,6 +15,9 @@ use miniz_oxide::inflate::{
 use sha2::{Digest, Sha256};
 use std::{fmt, io::Read, time::Duration};
 
+mod inspect;
+pub use inspect::inspect;
+
 const HEADER: usize = 16;
 const ACQUISITION: usize = MAX_PACKAGED_BYTES + 1;
 const MAX_MANIFEST: usize = 9 + MAX_MODES * (MAX_ID_BYTES + 2 + MAX_LAYOUTS * (2 + MAX_SLOTS));
@@ -92,6 +95,13 @@ pub(super) fn inflate(input: &[u8], output: &mut [u8]) -> Result<(), &'static st
 /// Retain compact declarations, borrowing one decoded mode at a time on demand.
 pub struct Rom<'a> {
     envelope: u16,
+    packaged: usize,
+    entry_stored: usize,
+    mesh_stored: usize,
+    packing: Option<&'static str>,
+    tracker_stored: usize,
+    stream_stored: usize,
+    module_info: Vec<(&'static str, usize, usize)>,
     manifest: Vec<u8>,
     mesh: Vec<u8>,
     scene: Vec<u8>,
@@ -276,10 +286,12 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 let _work = budgets
                     .reserve(Pool::Temporary, tracker::SCRATCH)
                     .map_err(temporary)?;
-                tracker::scan(trackers, mesh_id, None).map_err(|e| invalid(tracker_at, e))?
+                tracker::scan(trackers, mesh_id, None, |_, _, _| {})
+                    .map_err(|e| invalid(tracker_at, e))?
             } else {
                 0
             };
+            let stream_stored = streams.len();
             let streams = if streams.is_empty() {
                 streams
             } else {
@@ -330,6 +342,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     Cause::Rom,
                 )
             })?;
+            let packing = packed.as_ref().map(|(record, _)| record.encoding());
             let decoded = if let Some((record, _packed_work)) = packed {
                 let _work = budgets
                     .reserve(Pool::Temporary, mesh::SCRATCH)
@@ -373,6 +386,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let scene = copy(scene)?;
             let streams = copy(streams)?;
             let mut modules = Vec::new();
+            let mut module_info = Vec::new();
             if tracker_len != 0 {
                 let _work = budgets
                     .reserve(Pool::Temporary, tracker::SCRATCH)
@@ -381,8 +395,23 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     .try_reserve_exact(tracker_len)
                     .map_err(|_| ALLOCATION)?;
                 modules.resize(tracker_len, 0);
-                tracker::scan(trackers, mesh_id, Some(&mut modules))
-                    .map_err(|e| invalid(tracker_at, e))?;
+                // Host diagnostics only, bounded by the validated u8 directory.
+                if session.is_none() {
+                    module_info
+                        .try_reserve_exact(usize::from(trackers[0]))
+                        .map_err(|_| ALLOCATION)?;
+                }
+                tracker::scan(
+                    trackers,
+                    mesh_id,
+                    Some(&mut modules),
+                    |kind, stored, decoded| {
+                        if session.is_none() {
+                            module_info.push((kind, stored, decoded));
+                        }
+                    },
+                )
+                .map_err(|e| invalid(tracker_at, e))?;
             }
             let mut text = Vec::new();
             text.try_reserve_exact(len).map_err(|_| ALLOCATION)?;
@@ -404,6 +433,13 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             );
             Ok(Rom {
                 envelope,
+                packaged: bytes.len(),
+                entry_stored: entry.len(),
+                mesh_stored: bytes.len() - mesh_at,
+                packing,
+                tracker_stored: trackers.len(),
+                stream_stored,
+                module_info,
                 mesh,
                 scene,
                 scene_work,

@@ -118,6 +118,16 @@ impl Case {
         fs::remove_dir_all(project).unwrap();
     }
 
+    fn inspect(&self) -> Value {
+        let out = Command::new(EXPORT)
+            .current_dir(&self.cwd)
+            .args(["inspect", "rom", "game.axrom"])
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
     fn invoke(&self, out: &str, ticks: &str, args: &str, exit: i32) -> Duration {
         let start = Instant::now();
         let child = Command::new(PLAYER)
@@ -200,6 +210,77 @@ impl Drop for Case {
 
 fn score(one: i32, two: i32) -> Value {
     json!({"tick":1,"outcome":{"kind":"scores","teams":false,"values":{"1":one,"2":two}}})
+}
+
+#[test]
+fn inspect_moved_round_without_a_session() {
+    let c = Case::empty("inspect");
+    fs::create_dir(&c.cwd).unwrap();
+    c.export(PROJECT, include_str!("../examples/pickup/round.luau"));
+    let path = c.cwd.join("game.axrom");
+    let good = fs::read(&path).unwrap();
+    let view = c.inspect();
+    assert_eq!(view["packaged"], good.len());
+    assert_eq!(view["envelope"], 3);
+    assert_eq!(view["manifest"], 2);
+    assert_eq!(view["contract"], 1);
+    assert_eq!(view["duration_seconds"], Value::Null);
+    assert_eq!(view["actions"], json!([["move", "button"]]));
+    assert_eq!(
+        view["modes"]["pickup-duel"],
+        json!([{ "seats":2,"teams":[] },{ "seats":2,"teams":[1,1] }])
+    );
+    assert_eq!(view["mesh"]["id"], "pickup");
+    assert_eq!(view["mesh"]["stored"], 183);
+    assert_eq!(view["mesh"]["decoded"], 151);
+    assert_eq!(view["planned_gpu"], 108);
+    assert_eq!(
+        view["resident"],
+        35 + include_bytes!("../examples/pickup/round.luau").len() + 151
+    );
+    assert_eq!(fs::read(&path).unwrap(), good);
+    assert_eq!(c.cwd.read_dir().unwrap().count(), 1);
+    for len in [12, 16_777_217] {
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        let out = Command::new(EXPORT)
+            .current_dir(&c.cwd)
+            .args(["inspect", "rom", "game.axrom"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .contains(if len == 12 {
+                    "truncated header"
+                } else {
+                    "exceeds 16777216"
+                })
+        );
+    }
+    c.put("game.axrom", &good);
+    assert_eq!(c.inspect(), view);
+    c.put("session.json", SESSION.replace("pickup-duel", "other"));
+    assert_eq!(
+        c.run("mismatch", "4", "--neutral", 2)["reason"],
+        "context_mismatch"
+    );
+    c.put(
+        "session.json",
+        SESSION.replace("distance\":2", "distance\":1"),
+    );
+    c.put("move.json", SCHEMA);
+    c.put("both.bin", script(b"PPHHHHRR"));
+    assert_eq!(
+        c.run("round", "4", BOTH, 0)["result"],
+        json!({"tick":2,"outcome":{"kind":"scores","teams":false,"values":{"1":1,"2":0}}})
+    );
+    assert_eq!(fs::read(path).unwrap(), good);
 }
 
 #[test]
@@ -921,6 +1002,7 @@ fn callbacks_and_failed_tick_are_not_guest_diagnostics() {
         assert_eq!(c.run(name, "4", BOTH, 3)["field"], name);
     }
     c.export(PROJECT, "error('private')");
+    assert_eq!(c.inspect()["execution"], "not run");
     c.put("move.json", SCHEMA.replace("move", "fire"));
     assert_eq!(
         c.run("before-load", "4", BOTH, 2)["reason"],
