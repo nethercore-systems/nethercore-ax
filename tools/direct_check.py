@@ -200,7 +200,7 @@ def main(root):
     mesh = sphere()
     cases = [case for size in SIZES for case in oracle(mesh,*size,root)]
     player = Path('target/release/ax-console' + ('.exe' if sys.platform == 'win32' else '')).resolve()
-    exporter = player.with_name('ax-export'+player.suffix)
+    exporter = player.with_name('ax-devkit'+player.suffix)
     play, source = root/'play', root/'source'
     play.mkdir()
     shutil.copytree('examples/pickup',source)
@@ -223,7 +223,7 @@ return cart
 '''
     for name, script in [('invalid',entry.replace('specular = view.slot - 1','specular = 0/0')), ('game',entry)]:
         path.write_text(script)
-        subprocess.run([exporter,'source','build.axrom'],cwd=root,timeout=30,check=True)
+        subprocess.run([exporter,'export','source','build.axrom'],cwd=root,timeout=30,check=True)
         (root/'build.axrom').rename(play/f'{name}.axrom')
     shutil.rmtree(source)
     write_pickup_inputs(play)

@@ -11,7 +11,7 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 
 **Playing?** Get the trusted `.axrom`, matching **Nethercore AX Console**, session settings and controls from the author. Use the [Windows pickup round command](docs/cpu-player.md#give-the-round-to-a-player). Opening a ROM by filename alone isn't supported yet.
 
-**Making a game?** With the development exporter and matching Console, run `./ax-export.exe examples` to [play the Windows pickup round and change its score](docs/cpu-player.md#play-and-copy-staged-examples). No checkout or build tools needed. The [DevKit application and visual editor](docs/cpu-player.md#planned-devkit-workflow) are planned; there’s no public bundle yet. Contributors can also [replay four ticks from source](docs/cpu-player.md#try-the-pickup-duel).
+**Making a game?** With DevKit and the matching Console, [list examples, play the Windows pickup round and change its score](docs/cpu-player.md#play-and-copy-staged-examples). No checkout or build tools needed. The [visual editor](docs/cpu-player.md#planned-devkit-workflow) is planned; there’s no public bundle yet. Contributors can also [replay four ticks from source](docs/cpu-player.md#try-the-pickup-duel).
 
 [Luau author reference](docs/luau-reference.md) · [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Local contributor preflight](CONTRIBUTING.md#fresh-checkout) · [Security](SECURITY.md)
 

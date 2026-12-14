@@ -33,7 +33,13 @@ use std::{
 };
 
 const PLAYER: &str = env!("CARGO_BIN_EXE_ax-console");
-const EXPORT: &str = env!("CARGO_BIN_EXE_ax-export");
+const DEVKIT: &str = env!("CARGO_BIN_EXE_ax-devkit");
+
+fn export_command() -> Command {
+    let mut command = Command::new(DEVKIT);
+    command.arg("export");
+    command
+}
 const PROJECT: &str = include_str!("../examples/pickup/ax.toml");
 const ENTRY: &str = include_str!("../examples/pickup/main.luau");
 const MESH: &str = include_str!("../examples/pickup/mesh.json");
@@ -108,18 +114,14 @@ impl Case {
         fs::write(project.join("main.luau"), entry).unwrap();
         fs::write(project.join("mesh.json"), mesh).unwrap();
         let cart = project.join("game.axrom");
-        let out = Command::new(EXPORT)
-            .arg(&project)
-            .arg(&cart)
-            .output()
-            .unwrap();
+        let out = export_command().arg(&project).arg(&cart).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         fs::rename(cart, self.cwd.join("game.axrom")).unwrap();
         fs::remove_dir_all(project).unwrap();
     }
 
     fn inspect(&self) -> Value {
-        let out = Command::new(EXPORT)
+        let out = Command::new(DEVKIT)
             .current_dir(&self.cwd)
             .args(["inspect", "rom", "game.axrom"])
             .output()
@@ -247,7 +249,7 @@ fn inspect_moved_round_without_a_session() {
             .unwrap()
             .set_len(len)
             .unwrap();
-        let out = Command::new(EXPORT)
+        let out = Command::new(DEVKIT)
             .current_dir(&c.cwd)
             .args(["inspect", "rom", "game.axrom"])
             .output()
@@ -287,7 +289,7 @@ fn inspect_moved_round_without_a_session() {
 fn staged_examples_use_portable_projects_and_fresh_outputs() {
     let c = Case::empty("examples");
     let cli = |args: &str, success: bool| {
-        let out = Command::new(EXPORT)
+        let out = Command::new(DEVKIT)
             .current_dir(&c.root)
             .args(args.split_ascii_whitespace())
             .output()
@@ -295,6 +297,7 @@ fn staged_examples_use_portable_projects_and_fresh_outputs() {
         assert_eq!(out.status.success(), success, "{args}: {out:?}");
         String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
     };
+    assert!(cli("", true).contains("export PROJECT_DIR OUTPUT.axrom"));
     let list = cli("examples", true);
     for label in [
         "pickup: Playable",
@@ -318,6 +321,18 @@ fn staged_examples_use_portable_projects_and_fresh_outputs() {
         json!({"1":126,"2":3})
     );
     cli("copy pickup source", true);
+    for args in [
+        "source bad.axrom",
+        "unknown source bad.axrom",
+        "export source",
+        "export source bad.axrom extra",
+        "inspect source bad.axrom",
+        "try pickup",
+        "copy pickup bad extra",
+    ] {
+        assert!(cli(args, false).contains("usage:"));
+        assert!(!c.root.join("bad.axrom").exists() && !c.root.join("bad").exists());
+    }
     fs::rename(c.root.join("source"), &c.cwd).unwrap();
     let entry = c.cwd.join("main.luau");
     let round = include_str!("../examples/pickup/round.luau");

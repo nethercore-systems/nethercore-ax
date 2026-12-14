@@ -97,7 +97,7 @@ fn project(name: &str) -> PathBuf {
     let dir = std::env::var_os("TMPDIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join(format!("ax-export-{name}-{}", std::process::id()));
+        .join(format!("ax-devkit-{name}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("ax.toml"), PROJECT).unwrap();
     fs::write(dir.join("main.luau"), ENTRY).unwrap();
@@ -105,7 +105,8 @@ fn project(name: &str) -> PathBuf {
 }
 
 fn cli(dir: &Path, output: &Path, success: bool) -> String {
-    let run = Command::new(env!("CARGO_BIN_EXE_ax-export"))
+    let run = Command::new(env!("CARGO_BIN_EXE_ax-devkit"))
+        .arg("export")
         .arg(dir)
         .arg(output)
         .output()
@@ -113,6 +114,33 @@ fn cli(dir: &Path, output: &Path, success: bool) -> String {
     let text = String::from_utf8([run.stdout, run.stderr].concat()).unwrap();
     assert_eq!(run.status.success(), success, "{text}");
     text
+}
+
+#[test]
+fn devkit_matches_direct_build_and_failed_publication() {
+    let dir = project("devkit");
+    let output = dir.join("game.axrom");
+    let good = build(&dir).unwrap();
+    assert_eq!(cli(&dir, &output, true), format!("{}\n", good.report()));
+    assert_eq!(fs::read(&output).unwrap(), good.bytes());
+    assert_eq!(good.report().final_bytes, good.bytes().len());
+    fs::write(dir.join("main.luau"), "return 7").unwrap();
+    let edit = build(&dir).unwrap();
+    assert_ne!(edit.bytes(), good.bytes());
+    let stage = output.with_added_extension("partial");
+    fs::write(&stage, "busy").unwrap();
+    let reason = edit.publish(&output).unwrap_err();
+    assert!(cli(&dir, &output, false).contains(&reason));
+    assert_eq!(fs::read(&output).unwrap(), good.bytes());
+    assert_eq!(fs::read(&stage).unwrap(), b"busy");
+    fs::remove_file(stage).unwrap();
+    cli(&dir, &output, true);
+    assert_eq!(fs::read(&output).unwrap(), edit.bytes());
+    fs::write(dir.join("main.luau"), "return )").unwrap();
+    let error = build(&dir).err().unwrap();
+    assert!(cli(&dir, &output, false).contains(&error));
+    assert_eq!(fs::read(&output).unwrap(), edit.bytes());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -6,38 +6,41 @@ For a script-only obstacle sensor, see [Game lane queries](collision-queries.md)
 
 ## Play and copy staged examples
 
-Open PowerShell in a private, writable Windows folder containing the matching `ax-export.exe` and `ax-console.exe`. Use a stable local filesystem with hard links. The exporter carries the example sources; no checkout, network, Cargo, Python or session setup is needed. Use a new, simple folder name for each output (letters, digits, hyphens or underscores; start with a letter or digit).
+Open PowerShell in a private, writable Windows folder containing `ax-devkit.exe` and `ax-console.exe` from the same trusted build. Keep the installation separate from untrusted projects. Use a stable local filesystem with hard links. DevKit carries the example sources; no checkout, network, Cargo, Python or session setup is needed. Use a new, simple folder name for each output (letters, digits, hyphens or underscores; start with a letter or digit). Both applications are GUI executables; wait explicitly and check the exit code before continuing.
 
 ```powershell
-./ax-export.exe examples
-./ax-export.exe try pickup original
-./ax-export.exe copy pickup mine
+Start-Process .\ax-devkit.exe -ArgumentList 'examples' -Wait -PassThru
+Start-Process .\ax-devkit.exe -ArgumentList 'try pickup original' -Wait -PassThru
+Start-Process .\ax-devkit.exe -ArgumentList 'copy pickup mine' -Wait -PassThru
 Move-Item mine moved
 ```
 
-`try` copies, builds and runs the project. For the 30-second [race](#race-for-one-pickup), focus the window with the pointer inside and both controls up. Press F8, then hold Space or the right mouse button to win one point. Release both, press together, then release to restart. For a nonvisual CPU example, `./ax-export.exe try queries sensor` runs 14 neutral ticks. Look for scores 126 and 3 in `sensor/receipt/report.json`.
+`try` copies, builds and runs the project. For the 30-second [race](#race-for-one-pickup), focus the window with the pointer inside and both controls up. Press F8, then hold Space or the right mouse button to win one point. Release both, press together, then release to restart. For a nonvisual CPU example, use `try queries sensor` as the argument list. Look for scores 126 and 3 after 14 neutral ticks in `sensor/receipt/report.json`.
 
 `copy` only writes the editable project: `ax.toml`, [round.luau](../examples/pickup/round.luau) as `main.luau`, `mesh.json` and [session.json](../examples/pickup/session.json). In your external editor change `local reward = 1` to `local reward = 2` in `moved/main.luau`, save and run:
 
 ```powershell
-./ax-export.exe play moved edited
+Start-Process .\ax-devkit.exe -ArgumentList 'play moved edited' -Wait -PassThru
 ```
 
-Win again: the winner now gets two. Try `local reward = )` and run `./ax-export.exe play moved retry`. Expect `main.luau:2:` and no launch. Restore `2`, save and repeat the same command. The original and previous runs stay intact. Existing destinations are refused, even empty folders. After a disk or Player failure, keep any partial folder for diagnosis and choose a fresh name.
+Win again: the winner now gets two. Try `local reward = )` and repeat with `play moved retry`. Expect `main.luau:2:` and no launch. Restore `2`, save and repeat the same command. The original and previous runs stay intact. Existing destinations are refused, even empty folders. After a disk or Player failure, keep any partial folder for diagnosis and choose a fresh name.
 
-`play` builds `game.axrom` and copies the project's session into the new directory, then runs the sibling `ax-console.exe window game.axrom --session session.json --ticks 3600 --split-kbm --out receipt` there. `check` instead runs `run` with `--ticks 14 --neutral` (no GPU or input). Neither activates project tools. Check `receipt/report.json` for the Player and ROM SHA-256. For export alone use `./ax-export.exe moved my.axrom` (replaces that ROM on success).
+`play` builds `game.axrom` and copies the project's session into the new directory, then runs the sibling Console there. The standalone equivalent is `ax-console.exe window game.axrom --session session.json --ticks 3600 --split-kbm --out receipt`. `check` instead runs `run` with `--ticks 14 --neutral` (a smoke check without GPU or input devices, not exhaustive validation). Neither activates project tools. Check `receipt/report.json` for the Console and ROM SHA-256. For export alone use `ax-devkit export moved my.axrom` (replaces that ROM on success). In cmd.exe use `start "" /b /wait ".\ax-devkit.exe" export moved my.axrom > build.txt 2> build.err` and check `echo %ERRORLEVEL%` on the next line.
 
-Contributors: run `cargo build --locked --release --bin ax-export --bin ax-console` and stage those two executables from `target/release` together outside the checkout. For the independent score and pixel checks see [Race for one pickup](#race-for-one-pickup).
+DevKit launches carry a private build tag checked before Game admission. This catches mixed installations, not tampering. If Console rejects the launch without a receipt, replace both applications from one trusted build and retry in a fresh folder. Independently rebuilt copies can differ even at the same revision.
+
+Contributors: run `cargo build --locked --release --bin ax-devkit --bin ax-console` and stage those two executables from `target/release` together outside the checkout. For the independent score and pixel checks see [Race for one pickup](#race-for-one-pickup).
 
 ## Inspect a moved ROM
 
-In PowerShell, put `ax-export.exe` and the regular file `game.axrom` in a stable local folder. No project, session or Player is needed:
+In PowerShell, put `ax-devkit.exe` and the regular file `game.axrom` in a stable local folder. No project, session or Console is needed:
 
 ```powershell
-./ax-export.exe inspect rom game.axrom
+$p = Start-Process .\ax-devkit.exe -ArgumentList 'inspect rom game.axrom' -Wait -PassThru -RedirectStandardOutput view.json -RedirectStandardError view.err
+if ($p.ExitCode -eq 0) { Get-Content view.json } else { Get-Content view.err }
 ```
 
-This reads only the selected file. It prints JSON after structural validation, never opens a project, compiles or runs Luau, activates tools or writes back. On refusal, discard the view, check the error on stderr and retry with a complete export. The three arguments distinguish inspection from exporting a project named `inspect`.
+This reads only the selected file. It prints JSON after structural validation, never opens a project, compiles or runs Luau, activates tools or writes back. On refusal, discard the view, check the error on stderr and retry with a complete export.
 
 For the staged pickup round expect envelope 3, manifest 2, contract 1, `pickup-duel` with two seats (empty `teams` means unteamed; `[1,1]` means two teams of one), one `move` button and no advisory duration. `actions: null` means the schema is missing and the Player will refuse it; `[]` declares no actions. Reader support does not establish session compatibility, code validity or successful play.
 
@@ -68,14 +71,14 @@ The [pickup game](../examples/pickup/main.luau) uses `ax.random_u16()` in `init(
 **Works now (tested on Windows at `2e90cca`).** Authors need the [build tools](../CONTRIBUTING.md#fresh-checkout) for the first build and Python 3 for the sample inputs. No visual editor is needed. From the repository root in Bash (including Git Bash), use a private, stable local directory on a filesystem supporting hard links. Start with a fresh directory each time.
 
 ```sh
-cargo build --locked --release --bin ax-export --bin ax-console
+cargo build --locked --release --bin ax-devkit --bin ax-console
 bin="$PWD/target/release"
 work=$(mktemp -d)
 cp -R examples/pickup "$work/source"
 mkdir "$work/play"
 cd "$work"
 pwd
-"$bin/ax-export" source pickup.axrom
+"$bin/ax-devkit" export source pickup.axrom
 mv pickup.axrom play/
 cd play
 ```
@@ -103,7 +106,7 @@ Look for `forward: 4` and `last_confirmed: 3` in each report. Neutral never reac
 Open `source` under the printed directory in your external Luau editor. In `main.luau`, change `score[slot] += 1` to `score[slot] += 2` and save. From `play` in the same shell, export and rerun without rebuilding AX. Stop on export errors; an old ROM is not your new game. Use a fresh `--out` name each run.
 
 ```sh
-"$bin/ax-export" ../source edited.axrom &&
+"$bin/ax-devkit" export ../source edited.axrom &&
 "$bin/ax-console" run edited.axrom --session duel.json --ticks 4 --input-schema move.json --inputs both.bin --out edited &&
 python -m json.tool edited/report.json
 ```
@@ -131,7 +134,7 @@ mkdir ../records
 cp ../source/records.toml ../records/ax.toml
 cp ../source/records.luau ../records/main.luau
 cp ../source/mesh.json ../records/
-"$bin/ax-export" ../records ../records/first.axrom
+"$bin/ax-devkit" export ../records ../records/first.axrom
 mv ../records/first.axrom .
 "$bin/ax-console" run first.axrom --session duel.json --ticks 4 --neutral --out first
 ```
@@ -172,7 +175,7 @@ The [staged pickup project](#play-and-copy-staged-examples) uses [round.luau](..
 From the checkout in Git Bash, choose a fresh private directory. The [check](../tools/round_check.py) needs a GPU but no devices. It leaves editable projects `one` and `two` differing only in `local reward = 1` → `2`, moves both exports to `play`, rejects a truncated ROM, then runs the same release Player with recorded controls. It compares every pixel of both final views at both sizes against independent layouts, including a wrong-winner control. Keep the reports and raw BGRA frames private.
 
 ```sh
-cargo build --locked --release --bin ax-export --bin ax-console
+cargo build --locked --release --bin ax-devkit --bin ax-console
 cargo test --locked --release --lib pickup_round_retracts_a_predicted_tie
 bin="$PWD/target/release"
 python tools/round_check.py "$(cygpath -m "$HOME/ax-round")"

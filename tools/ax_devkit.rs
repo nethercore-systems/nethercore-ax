@@ -1,0 +1,104 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
+mod devkit;
+mod examples;
+mod launch;
+
+use devkit::{Error, Job};
+use examples::EXAMPLES;
+use std::{
+    env, fmt,
+    io::{self, Write},
+    path::Path,
+    process::ExitCode,
+};
+
+const USAGE: &str = "usage: ax-devkit COMMAND
+  examples                      List projects and controls
+  copy NAME NEW_DIR             Copy editable sources
+  try NAME NEW_DIR              Copy, build and run an example
+  export PROJECT_DIR OUTPUT.axrom
+  inspect rom FILE.axrom        Read metadata without running Game
+  play PROJECT_DIR NEW_DIR      Open a Console window
+  check PROJECT_DIR NEW_DIR     Run 14 neutral ticks without a window
+Use a new folder name in the current directory for NEW_DIR.";
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Build(s) | Self::Publish(s) | Self::Stage(s) => f.write_str(s),
+            Self::InvalidFile => f.write_str("choose a regular ROM file"),
+            Self::Open(e) => write!(f, "cannot open ROM: {e}"),
+            Self::Inspect(e) => write!(f, "{e}"),
+            Self::MissingConsole => f.write_str("place the matching ax-console beside ax-devkit"),
+            Self::Start(e) => write!(f, "cannot start ax-console: {e}"),
+            Self::Child(status, receipt) => {
+                write!(f, "Nethercore AX Console failed ({status}); ")?;
+                match receipt {
+                    Some(path) => write!(f, "check {}", path.display()),
+                    None => f.write_str(
+                        "no receipt written; verify the matching ax-console is beside ax-devkit",
+                    ),
+                }
+            }
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let mut out = io::stdout().lock();
+    let job = match args.as_slice() {
+        [] => return Ok(writeln!(out, "Nethercore AX DevKit\n{USAGE}")?),
+        [cmd] if cmd == "examples" => {
+            for example in EXAMPLES {
+                writeln!(out, "{}: {}", example.name, example.description)?;
+            }
+            return Ok(writeln!(out, "{USAGE}")?);
+        }
+        [cmd, kind, path] if cmd == "inspect" && kind == "rom" => {
+            let view = devkit::inspect(Path::new(path))?;
+            return Ok(writeln!(out, "{view:#}")?);
+        }
+        [cmd, project, output] if cmd == "export" => {
+            Job::export(Path::new(project), Path::new(output))?
+        }
+        [cmd, arg, dest] if cmd == "copy" || cmd == "try" => {
+            let name = dest.to_str().ok_or(USAGE)?;
+            let example = EXAMPLES
+                .iter()
+                .find(|e| arg == e.name)
+                .ok_or("unknown example; run ax-devkit examples")?;
+            if cmd == "copy" {
+                return Ok(example.copy(name)?);
+            }
+            writeln!(out, "{}", example.description)?;
+            Job::example(example, name)?
+        }
+        [cmd, project, dest] if cmd == "play" || cmd == "check" => Job::project(
+            Path::new(project),
+            dest.to_str().ok_or(USAGE)?,
+            cmd == "play",
+        )?,
+        _ => return Err(USAGE.into()),
+    };
+    writeln!(out, "{}", job.candidate.report())?;
+    if let Some(receipt) = job.publish()? {
+        writeln!(out, "Receipt: {}", receipt.display())?;
+    }
+    Ok(())
+}
+
+impl std::error::Error for Error {}
+
+fn main() -> ExitCode {
+    #[cfg(windows)]
+    launch::attach_cli(true);
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "ax-devkit: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

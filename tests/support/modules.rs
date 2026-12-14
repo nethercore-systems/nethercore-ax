@@ -69,13 +69,7 @@ fn import_errors_point_to_the_declaration() {
         format!("--@import face face\nassert(face == 7)\n{ENTRY}"),
     );
     c.put("tally.luau", "--@module game 1\nreturn 7");
-    let export = || {
-        Command::new(EXPORT)
-            .arg(&c.cwd)
-            .arg(&cart)
-            .output()
-            .unwrap()
-    };
+    let export = || export_command().arg(&c.cwd).arg(&cart).output().unwrap();
     for directive in [
         "--@import end tally",
         "--@import require tally",
@@ -128,11 +122,7 @@ fn linked_register_errors_point_to_the_import_or_local() {
     let cart = c.cwd.join("game.axrom");
     let export = |body: &str| {
         c.put("face.luau", format!("--@module game 1\n{body}return a0"));
-        Command::new(EXPORT)
-            .arg(&c.cwd)
-            .arg(&cart)
-            .output()
-            .unwrap()
+        export_command().arg(&c.cwd).arg(&cart).output().unwrap()
     };
     let mut imports = String::new();
     let mut locals = String::new();
@@ -204,7 +194,7 @@ fn linked_game_modules() {
     let file = |name: &str| project.join(format!("{name}.luau"));
     let cart = project.join("out.axrom");
     let export = || {
-        Command::new(EXPORT)
+        export_command()
             .current_dir(&c.cwd)
             .arg(&project)
             .arg(&cart)

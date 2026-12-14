@@ -71,13 +71,13 @@ jobs:
         if: steps.path.outputs.skip_full != '1'
         run: |
           mkdir -p target/report
-          cargo build --locked --release -p ax-bench --bin ax-console --bin ax-export -v 2> target/query-build.log
+          cargo build --locked --release -p ax-bench --bin ax-console --bin ax-devkit -v 2> target/query-build.log
           cargo test --locked --release -p ax-bench --test cpu_player -v queries:: -- --nocapture --test-threads=1 2>> target/query-build.log | tee target/query-run.log
           python tools/query_profile.py target/query-build.log target/query-run.log target/report/query-profile.json axis-box.trace
-      - name: Exercise release Console processes
+      - name: Exercise release Console and DevKit processes
         if: steps.path.outputs.skip_full != '1'
         run: |
-          cargo test --locked --release -p ax-bench --bin ax-console --test cpu_player --test direct_peer -- --skip queries:: --test-threads=1
+          cargo test --locked --release -p ax-bench --bin ax-console --bin ax-devkit --test cpu_player --test direct_peer --test script_export -- --skip queries:: --test-threads=1
           python tools/console_check.py target/release
       - name: Record hot-copy calibration
         if: steps.path.outputs.skip_full != '1'

@@ -386,11 +386,7 @@ fn compact_mesh_requires_named_order_opt_in() {
         // Keep the raw field spelling so duplicate keys reach the parser.
         let source = mesh.to_string().replacen('{', &format!("{{{packing}"), 1);
         fs::write(c.root.join("mesh.json"), source).unwrap();
-        let run = Command::new(EXPORT)
-            .arg(&c.root)
-            .arg(&output)
-            .output()
-            .unwrap();
+        let run = export_command().arg(&c.root).arg(&output).output().unwrap();
         assert_eq!(run.status.success(), success, "{packing}: {run:?}");
         if !success {
             assert!(String::from_utf8_lossy(&run.stderr).contains("mesh.json"));

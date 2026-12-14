@@ -141,7 +141,7 @@ def project(source, packed, edited=False, *, green=None, animated=False, extra_c
 
 
 def export(exe, source, out, error=None, *, animated=False):
-    r = subprocess.run([exe, source, out], capture_output=True, text=True, timeout=30)
+    r = subprocess.run([exe, 'export', source, out], capture_output=True, text=True, timeout=30)
     if error:
         assert r.returncode == 1 and error in r.stderr and 'mesh.' in r.stderr, (error, r.stderr)
     else:
@@ -210,7 +210,7 @@ def decoded_static(record):
 
 class MaterialImport(unittest.TestCase):
     def test_unused_accessor_extent(self):
-        exe = Path('target/debug/ax-export'+SUFFIX).resolve()
+        exe = Path('target/debug/ax-devkit'+SUFFIX).resolve()
         for name in ('mesh.gltf', 'mesh.glb'):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
@@ -236,7 +236,7 @@ class MaterialImport(unittest.TestCase):
         asset.write_bytes(blob)
 
     def test_textured_skin(self):
-        exe = Path('target/debug/ax-export'+SUFFIX).resolve()
+        exe = Path('target/debug/ax-devkit'+SUFFIX).resolve()
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             out = root/'game.axrom'
@@ -325,7 +325,7 @@ class MaterialImport(unittest.TestCase):
         image.write_bytes(saved)
 
     def test_emission_underflow(self):
-        exe = Path('target/debug/ax-export'+SUFFIX).resolve()
+        exe = Path('target/debug/ax-devkit'+SUFFIX).resolve()
         for packed in (False, True):
             with self.subTest(packed=packed), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
@@ -353,7 +353,7 @@ class MaterialImport(unittest.TestCase):
                 self.assertEqual(export(exe, root/'good', out), good)
 
     def test_portable(self):
-        exe = Path('target/debug/ax-export'+SUFFIX).resolve()
+        exe = Path('target/debug/ax-devkit'+SUFFIX).resolve()
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             out = root/'game.axrom'
@@ -526,7 +526,7 @@ def capture(root, animated=False):
         raise RuntimeError('enable assertions')
     root.mkdir()
     player = Path('target/release/ax-console'+SUFFIX).resolve()
-    exporter = player.with_name('ax-export'+SUFFIX)
+    exporter = player.with_name('ax-devkit'+SUFFIX)
     binary = digest(player.read_bytes())
     print('player',binary,'exporter',digest(exporter.read_bytes()),'oracle',digest(Path(__file__).read_bytes()))
     cases = {}

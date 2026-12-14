@@ -100,7 +100,7 @@ The original dual-licensed fixture uses the pickup's five points in local coordi
 ```sh
 cargo test --locked --release -p ax-bench --test script_export --test cpu_player gltf -- --nocapture --test-threads=1
 # Separate hardware check; use a fresh directory and a Vulkan or DX12 adapter.
-cargo build --locked --release --bin ax-export --bin ax-console
+cargo build --locked --release --bin ax-devkit --bin ax-console
 python tools/mesh_check.py "$TMPDIR/pickup-gltf" --gltf-texture
 ```
 
@@ -215,7 +215,7 @@ Append the 67 bytes `local function noop() end; return {init=noop,update=noop,dr
 From the repository root, with the [pinned build prerequisites](../../CONTRIBUTING.md#fresh-checkout):
 
 ```sh
-cargo run --locked --release --bin ax-export -- examples/duel target/duel.axrom
+cargo run --locked --release --bin ax-devkit -- export examples/duel target/duel.axrom
 cargo test --locked --release -p ax-bench --test script_export -- --nocapture --test-threads=1
 ```
 
@@ -236,7 +236,7 @@ Copy [the two editable files](../../examples/duel) to start a project. Pass its 
 | [Two named clips](../render-measurements.md#two-named-clips-from-gltf-or-glb-278), no material | v5 target 6 | `Rom::mesh`, one skeleton and both clips | Pose gates above or float; no key reduction |
 | [Two named clips with material](../render-measurements.md#pickup-skin-v1-textured-animation-320) | v5 target 7 | `Rom::mesh`, `96V + 4I + 12WH` planned graphics bytes, separate draw palettes | Float rows, same layers and keys as targets 4 and 6 |
 
-The [CLI](../../tools/ax_export.rs) uses `cartridge::export::build`, `Build::report` and `Build::publish`. Use regular files, not symlinks, in a stable local project. Only the literal root entry, fixed Game imports and declared root assets are addressable; unknown fields, tools, alternate paths and bytecode are refused. No directory discovery or generation. Use the [Game syntax subset](../../src/game/source.rs) without runtime imports or dynamic code. The locked Luau 748 compiler (`mlua` 0.12.3, optimization 0, debug 1, type info and coverage 0) checks the entry without executing it. Errors identify the file and line. No compiler output, project paths or report ship. Callback resolution and gameplay are Player work (#212); release optimization is separate (#208).
+The [DevKit CLI](../../tools/ax_devkit.rs) uses [shared operations](../../tools/devkit.rs) over `cartridge::export::build`, `Build::report` and `Build::publish`. Use regular files, not symlinks, in a stable local project. Only the literal root entry, fixed Game imports and declared root assets are addressable; unknown fields, tools, alternate paths and bytecode are refused. No directory discovery or generation. Use the [Game syntax subset](../../src/game/source.rs) without runtime imports or dynamic code. The locked Luau 748 compiler (`mlua` 0.12.3, optimization 0, debug 1, type info and coverage 0) checks the entry without executing it. Errors identify the file and line. No compiler output, project paths or report ship. Callback resolution and gameplay are Player work (#212); release optimization is separate (#208).
 
 For the [CPU Player](../cpu-player.md), declare e.g. `actions = [["move", "button"]]` or `actions = []` for no actions. Omission still exports schema 1 for inspection, not play. Schema 2 adds only the count and bounded records to `M`; charge them to the same package and resident budgets. See [fresh Player and malformed input checks](../../tests/cpu_player.rs).
 

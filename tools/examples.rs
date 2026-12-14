@@ -1,4 +1,4 @@
-//! Ship ordinary source files with the exporter, never prebuilt carts or project tools.
+//! Ship ordinary source files with DevKit, never prebuilt carts or project tools.
 use super::launch;
 use std::{fs::File, io::Write, path::Path};
 

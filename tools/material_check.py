@@ -199,7 +199,7 @@ def main(root):
         raise RuntimeError('enable assertions')
     root.mkdir()
     player = Path('target/release/ax-console'+('.exe' if sys.platform == 'win32' else '')).resolve()
-    exporter = player.with_name('ax-export'+player.suffix)
+    exporter = player.with_name('ax-devkit'+player.suffix)
     binary = digest(player.read_bytes())
     print('Console',binary,'oracle',digest(Path(__file__).read_bytes()))
     cases = {}
@@ -235,7 +235,7 @@ return cart
         def export(label, text, asset):
             (source/'main.luau').write_text(text, newline='\n')
             (source/'mesh.json').write_text(json.dumps(asset))
-            subprocess.run([exporter,'source','build.axrom'],cwd=root,check=True,timeout=30)
+            subprocess.run([exporter,'export','source','build.axrom'],cwd=root,check=True,timeout=30)
             (root/'build.axrom').rename(play/(label+'.axrom'))
         if mapped:
             export('invalid',entry.replace('normal=4','normal=10'),geometry)
