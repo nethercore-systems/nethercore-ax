@@ -79,14 +79,74 @@ def check_attachment(exe):
     assert attached == ['stderr'], attached
 
 
+def check_devkit(bin_dir, root, env):
+    kit = root / ('ax-devkit' + SUFFIX)
+    console = root / ('ax-console' + SUFFIX)
+    shutil.copy2(bin_dir / kit.name, kit)
+    # A real Console on PATH and in the project must not rescue a missing sibling.
+    project = root / 'source'
+    isolated = dict(env, PATH=str(project))
+
+    def run(args, code=0):
+        p = sp.run([kit, *args.split()], cwd=root, env=isolated, timeout=45,
+                   stdin=sp.DEVNULL, capture_output=True, start_new_session=not WINDOWS,
+                   creationflags=sp.CREATE_NO_WINDOW if WINDOWS else 0)
+        assert p.returncode == code and bool(p.stderr) == bool(code), p
+        print('DevKit', args, code, p.stderr.decode().strip())
+        return p
+
+    assert b'export PROJECT_DIR' in run('').stdout
+    run('copy queries source')
+    shutil.copy2(bin_dir / console.name, project / console.name)
+    run('export source standalone.axrom')
+    rom = root / 'standalone.axrom'
+    assert json.loads(run('inspect rom standalone.axrom').stdout)['packaged'] == rom.stat().st_size
+    assert b'matching ax-console' in run('check source missing', 1).stderr
+    assert not (root / 'missing/receipt').exists()
+    shutil.copy2(bin_dir / console.name, console)
+    session = project / 'session.json'
+    original = session.read_bytes()
+    session.write_text(json.dumps(dict(json.loads(original), mode='other')))
+    failure = run('check source refused', 1)
+    assert b'Console failed' in failure.stderr and b'report.json' in failure.stderr
+    refused = json.loads((root / 'refused/receipt/report.json').read_bytes())
+    assert refused['exit'] == 2 and not refused['initialized']
+    session.write_bytes(original)
+    run('check source repaired')
+    report = json.loads((root / 'repaired/receipt/report.json').read_bytes())
+    assert report['result']['outcome']['values'] == {'1': 126, '2': 3}
+    assert report['identity']['player_sha256'] == digest(console.read_bytes())
+    assert 'graphics' not in report and report['identity']['rom_sha256'] == digest(rom.read_bytes())
+    if WINDOWS:
+        image = kit.read_bytes()
+        pe = int.from_bytes(image[60:64], 'little')
+        assert image[pe:pe+4] == b'PE\0\0' and image[pe+92:pe+94] == b'\x02\0'
+        for args, code in [('inspect rom standalone.axrom', 0), ('inspect rom absent.axrom', 1)]:
+            assert sp.run([kit, *args.split()], cwd=root, close_fds=True, timeout=15,
+                          creationflags=sp.CREATE_NO_WINDOW).returncode == code
+            for shell in ('cmd', 'powershell'):
+                name = shell + str(code)
+                if shell == 'cmd':
+                    script = root / 'kit.cmd'
+                    script.write_text(f'@start "" /b /wait ".\\ax-devkit.exe" {args} > {name}.out 2> {name}.err\n@exit /b %ERRORLEVEL%\n')
+                    call = ['cmd.exe', '/d', '/c', script.name]
+                else:
+                    call = ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                            f"$p = Start-Process .\\ax-devkit.exe -ArgumentList '{args}' -Wait -PassThru -RedirectStandardOutput {name}.out -RedirectStandardError {name}.err; exit $p.ExitCode"]
+                assert sp.run(call, cwd=root, timeout=30).returncode == code
+                out, err = [(root / (name + ext)).read_bytes() for ext in ('.out', '.err')]
+                assert (not out and b'ax-devkit:' in err) if code else (not err and json.loads(out)['packaged'] == rom.stat().st_size)
+                print(shell, args, code, len(out), len(err))
+
+
 def check(bin_dir, root):
     play = root / 'moved game'
     play.mkdir()
     exe = play / ('ax-console' + SUFFIX)
     shutil.copy2(bin_dir / exe.name, exe)
-    exporter = bin_dir / ('ax-export' + SUFFIX)
+    exporter = bin_dir / ('ax-devkit' + SUFFIX)
     cart = root / 'game.axrom'
-    sp.run([exporter, 'examples/pickup', cart], check=True, timeout=45, stdout=sp.PIPE)
+    sp.run([exporter, 'export', 'examples/pickup', cart], check=True, timeout=45, stdout=sp.PIPE)
     cart = cart.rename(play / cart.name)
     write_pickup_inputs(play)
     binary, rom = digest(exe.read_bytes()), digest(cart.read_bytes())
@@ -94,6 +154,7 @@ def check(bin_dir, root):
     env = os.environ.copy()
     for key in ('DISPLAY', 'WAYLAND_DISPLAY'):
         env.pop(key, None)
+    check_devkit(bin_dir, root, env)
 
     def invoke(args, code, stdout=sp.PIPE, stderr=sp.PIPE):
         p = sp.run(args, cwd=play, env=env, timeout=45, stdin=sp.DEVNULL,

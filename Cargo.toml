@@ -18,8 +18,8 @@ name = "trusted-tick"
 path = "tools/trusted_tick.rs"
 
 [[bin]]
-name = "ax-export"
-path = "tools/ax_export.rs"
+name = "ax-devkit"
+path = "tools/ax_devkit.rs"
 
 [[bin]]
 name = "ax-console"

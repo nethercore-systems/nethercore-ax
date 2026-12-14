@@ -1,7 +1,35 @@
-//! Shared by the staged exporter and the standalone Player.
+//! Shared by DevKit and the standalone Console.
 use std::{fs, io, path::Path};
 
 pub const JSON_LIMIT: usize = 16 << 10;
+
+#[cfg(windows)]
+pub fn attach_cli(uses_stdout: bool) {
+    use windows_sys::Win32::{
+        Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType},
+        System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+            STD_OUTPUT_HANDLE, SetStdHandle,
+        },
+    };
+    // SAFETY: single-threaded startup. Attachment can replace all three handles.
+    unsafe {
+        let streams = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| {
+            let handle = GetStdHandle(id);
+            (id, handle, GetFileType(handle) != FILE_TYPE_UNKNOWN)
+        });
+        if streams[2].2 && (!uses_stdout || streams[1].2) {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            for (id, handle, valid) in streams {
+                if valid {
+                    SetStdHandle(id, handle);
+                }
+            }
+        }
+    }
+}
 
 pub fn regular(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]

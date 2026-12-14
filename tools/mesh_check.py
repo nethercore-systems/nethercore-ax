@@ -173,7 +173,7 @@ def main(root, gltf=False):
     root.mkdir()
     suffix = '.exe' if sys.platform == 'win32' else ''
     player = Path('target/release/ax-console' + suffix).resolve()
-    exporter = player.with_name('ax-export' + suffix)
+    exporter = player.with_name('ax-devkit' + suffix)
     binary = digest(player.read_bytes())
     print('Console', binary, 'exporter', digest(exporter.read_bytes()))
     modes = ('run', 'draw', 'check-texture')
@@ -202,7 +202,7 @@ def main(root, gltf=False):
         if variant == 'short':
             path = source / 'mesh.json'
             path.write_bytes(path.read_bytes().replace(b'[0, 0.75, 0]', b'[0, 0.375, 0]'))
-        subprocess.run([exporter, 'source', 'build.axrom'], cwd=root, check=True, timeout=30)
+        subprocess.run([exporter, 'export', 'source', 'build.axrom'], cwd=root, check=True, timeout=30)
         (root / 'build.axrom').rename(play / 'game.axrom')
         shutil.rmtree(source)
         write_pickup_inputs(play)

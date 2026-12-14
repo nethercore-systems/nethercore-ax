@@ -47,7 +47,7 @@ def main(root):
         raise RuntimeError('enable Python assertions')
     root.mkdir()
     player = Path('target/release/ax-console' + ('.exe' if sys.platform == 'win32' else '')).resolve()
-    exporter = player.with_name('ax-export' + player.suffix)
+    exporter = player.with_name('ax-devkit' + player.suffix)
     binary = digest(player.read_bytes())
     print('Console', binary, 'exporter', digest(exporter.read_bytes()))
     failures = []
@@ -61,7 +61,7 @@ def main(root):
         (source / 'main.luau').write_text('local function noop() end\nreturn {init=noop,update=noop,draw=function()\n'
                                           + draw + '\nend}\n')
         (path / 'session.json').write_text(json.dumps(SESSION))
-        subprocess.run([exporter, 'source', 'hud.axrom'], cwd=path, check=True, timeout=30)
+        subprocess.run([exporter, 'export', 'source', 'hud.axrom'], cwd=path, check=True, timeout=30)
         subprocess.run([player, 'check-texture', 'hud.axrom', '--session', 'session.json', '--ticks', '1',
                         '--neutral', '--out', 'frames'], cwd=path, check=True, timeout=45)
         frames = path / 'frames'

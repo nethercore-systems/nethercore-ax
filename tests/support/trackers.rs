@@ -84,7 +84,7 @@ pub(super) const CONFIG: &str =
     "contract=1\nentry='main.luau'\nactions=[['move','button']]\n[modes]\npickup-duel=[[2,1,1]]\n";
 
 pub(super) fn export(dir: &Path, ok: bool) -> String {
-    let out = Command::new(EXPORT)
+    let out = export_command()
         .arg(dir)
         .arg(dir.join("game.axrom"))
         .output()

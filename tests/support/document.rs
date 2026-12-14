@@ -1,5 +1,5 @@
 //! Headless authoring through the same Luau operations in separate trusted VMs.
-use super::{Case, EXPORT, MESH, glb, hash, score};
+use super::{Case, MESH, export_command, glb, hash, score};
 use ax_bench::{
     cartridge::export::document::{Access, Limits, Project},
     host::{HostVm, Profile},
@@ -86,7 +86,7 @@ fn catalog_player(source: &str) -> String {
     "#,
     );
     let cart = dir.join("game.axrom");
-    let export = || Command::new(EXPORT).arg(&dir).arg(&cart).output().unwrap();
+    let export = || export_command().arg(&dir).arg(&cart).output().unwrap();
     assert!(export().status.success());
     let good = hash(&cart);
     assert!(export().status.success());
@@ -149,7 +149,7 @@ fn records_document_round_trip() {
     fs::write(dir.join("main.luau"), rules).unwrap();
     let bake = || {
         let cart = dir.join("game.axrom");
-        let out = Command::new(EXPORT).arg(&dir).arg(&cart).output().unwrap();
+        let out = export_command().arg(&dir).arg(&cart).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         let report = String::from_utf8(out.stdout).unwrap();
         assert!(report.contains("mesh mesh.json id=pickup encoding=static-v1"));

@@ -23,7 +23,7 @@ cargo test --locked --release --lib game::draw_tests -- --nocapture --test-threa
 cargo test --locked --release --bin ax-console presentation::retained_installation -- --ignored --exact --nocapture
 cargo test --locked --release --bin ax-console draw_receipt_reserves_both_vectors -- --exact --nocapture
 cargo test --locked --release --bin ax-console presentation::surface_admission -- --ignored --exact --nocapture  # Windows desktop
-cargo build --locked --release --bin ax-export --bin ax-console
+cargo build --locked --release --bin ax-devkit --bin ax-console
 python tools/mesh_check.py "$TMPDIR/pickup-unlit-v1"
 cd "$TMPDIR/pickup-unlit-v1/base"
 ```
@@ -177,7 +177,7 @@ draw and reserve CPU and upload copies. These are payloads, not physical VRAM.
 
 ```sh
 cargo test --locked --release --test script_export surface_mesh_charges_and_recovers
-cargo build --locked --release --bin ax-export --bin ax-console
+cargo build --locked --release --bin ax-devkit --bin ax-console
 python -B tools/material_check.py "$TMPDIR/pickup-material-v1"
 ```
 
@@ -238,9 +238,9 @@ count + 3 layers) + 5 filtered bytes) to 16 MiB for decoded working data.
 These are offline safeguards, not new cartridge limits.
 
 ```sh
-cargo build --locked --bin ax-export --bin ax-console
+cargo build --locked --bin ax-devkit --bin ax-console
 python -B -m unittest discover -s tools -p test_gltf_material.py
-cargo build --locked --release --bin ax-export --bin ax-console
+cargo build --locked --release --bin ax-devkit --bin ax-console
 python -B tools/test_gltf_material.py "$TMPDIR/pickup-import-v1"
 ```
 
@@ -268,7 +268,7 @@ Run on Windows with both backends and a fresh output directory, without opening 
 
 ```sh
 cargo test --locked --release --bin ax-console presentation::pose::palette_pressure -- --ignored --exact --nocapture
-cargo build --locked --release --bin ax-export --bin ax-console
+cargo build --locked --release --bin ax-devkit --bin ax-console
 python -B tools/pose_check.py "$TMPDIR/pickup-pose-v2"
 ```
 
@@ -307,7 +307,7 @@ The [development record](adr/0004-cartridge-budget-and-export.md#compressed-pres
 Run the portable check above on both hosts. It requires repeated exports from both containers to match one fixed ROM digest, checks the edited digest, independently reads all rows, layers, binds and keys, and rejects corrupt records even with repaired checksums. Run this additional Windows Vulkan check in a new directory:
 
 ```sh
-cargo build --locked --release --bin ax-export --bin ax-console
+cargo build --locked --release --bin ax-devkit --bin ax-console
 python -B tools/test_gltf_material.py "$TMPDIR/pickup-skin-v1" --skin
 ```
 
@@ -320,7 +320,7 @@ Run from the checkout with a Vulkan or DX12 adapter and a new output directory. 
 ```sh
 cargo test --locked --release -p ax-graphics
 AX_HUD_OUT="$TMPDIR/bitmap-hud-v1" cargo test --locked --release --bin ax-console presentation::bitmap:: -- --ignored --nocapture --test-threads=1
-cargo build --locked --release --bin ax-console --bin ax-export
+cargo build --locked --release --bin ax-console --bin ax-devkit
 python tools/hud_check.py "$TMPDIR/hud-edges"
 ```
 

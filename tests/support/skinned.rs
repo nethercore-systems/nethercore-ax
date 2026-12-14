@@ -167,7 +167,7 @@ fn project(c: &Case, name: &str) -> PathBuf {
 }
 
 fn export(dir: &Path, rom: &Path) -> String {
-    let out = Command::new(EXPORT).arg(dir).arg(rom).output().unwrap();
+    let out = export_command().arg(dir).arg(rom).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     String::from_utf8(out.stdout).unwrap()
 }
@@ -545,7 +545,7 @@ fn skinned_gltf_unused_layout() {
             case["buffers"][0]["byteLength"] = json!(bytes.len());
             source(&dir, name, case, &bytes);
             let catalog = Project::open(&dir, limits);
-            let out = Command::new(EXPORT).arg(&dir).arg(&cart).output().unwrap();
+            let out = export_command().arg(&dir).arg(&cart).output().unwrap();
             let actual = fs::read(&cart).unwrap();
             if valid {
                 catalog.unwrap();
@@ -576,7 +576,7 @@ fn skinned_gltf_refusal_and_recovery() {
         let cart = dir.join("game.axrom");
         export(&dir, &cart);
         let reject = |reason: &str| {
-            let out = Command::new(EXPORT).arg(&dir).arg(&cart).output().unwrap();
+            let out = export_command().arg(&dir).arg(&cart).output().unwrap();
             let error = String::from_utf8(out.stderr).unwrap();
             assert_eq!(out.status.code(), Some(1), "{reason}: {error}");
             assert!(

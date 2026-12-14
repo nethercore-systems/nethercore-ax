@@ -581,36 +581,6 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     result
 }
 
-#[cfg(windows)]
-fn attach_cli() {
-    use windows_sys::Win32::{
-        Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType},
-        System::Console::{
-            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
-            STD_OUTPUT_HANDLE, SetStdHandle,
-        },
-    };
-    // Only diagnostics use the parent console. stdout is silent and peer
-    // tickets come from a private pipe, never from interactive input.
-    // SAFETY: single-threaded startup. Attachment can replace all three handles.
-    unsafe {
-        if GetFileType(GetStdHandle(STD_ERROR_HANDLE)) != FILE_TYPE_UNKNOWN {
-            return;
-        }
-        let streams = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE].map(|id| {
-            let handle = GetStdHandle(id);
-            (id, handle, GetFileType(handle) != FILE_TYPE_UNKNOWN)
-        });
-        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
-            for (id, handle, valid) in streams {
-                if valid {
-                    SetStdHandle(id, handle);
-                }
-            }
-        }
-    }
-}
-
 fn main() -> ExitCode {
     ax_bench::game::init_compiler();
     let mut args = env::args_os().skip(1).peekable();
@@ -618,7 +588,7 @@ fn main() -> ExitCode {
         return desktop::open();
     }
     #[cfg(windows)]
-    attach_cli();
+    launch::attach_cli(false);
     match command(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

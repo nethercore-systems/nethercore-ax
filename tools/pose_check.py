@@ -99,7 +99,7 @@ def main(root):
         raise RuntimeError('enable Python assertions')
     root.mkdir()
     player = Path('target/release/ax-console.exe' if sys.platform == 'win32' else 'target/release/ax-console').resolve()
-    exporter = player.with_name('ax-export' + player.suffix)
+    exporter = player.with_name('ax-devkit' + player.suffix)
     workloads = []
     for four in (False, True):
         play = root / ('four' if four else 'two')
@@ -116,7 +116,7 @@ def main(root):
         (source / 'mesh.json').write_text(json.dumps(mesh))
         entry = source / 'main.luau'
         entry.write_text(entry.read_text().split('    draw = function()')[0] + (source / 'pose.luau').read_text())
-        subprocess.run([exporter, 'source', 'build.axrom'], cwd=root, timeout=30, check=True)
+        subprocess.run([exporter, 'export', 'source', 'build.axrom'], cwd=root, timeout=30, check=True)
         (root / 'build.axrom').rename(play / 'game.axrom')
         shutil.rmtree(source)
         (play / 'session.json').write_text(json.dumps(SESSION))
