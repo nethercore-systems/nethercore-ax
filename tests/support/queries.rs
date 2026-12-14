@@ -1,7 +1,9 @@
+use super::document::run;
 use super::*;
 use ax_bench::{
     InputSession, Sample,
     cartridge::budget::{Budgets, CartridgeSlot},
+    cartridge::export::document::{Access, Project},
     game::{Checkpoint, Context, Delivery, Game},
 };
 use ggrs::{
@@ -111,8 +113,32 @@ fn moved_rom_and_deep_correction() {
     let mut want = score(48, 11);
     want["tick"] = json!(13);
     assert_eq!(cpu["result"], want);
+    // Keep the author's working copy outside the Player's directory.
+    fs::write(c.root.join("ax.toml"), CART).unwrap();
+    let project = Project::open(&c.root, document::LIMITS).unwrap();
+    let (editor, lease) = project.grant(Access::Edit).unwrap();
+    run(
+        &editor,
+        r#"
+        name = 'ax.toml'
+        function edit(note)
+            local d = assert(project.read(name))
+            assert(project.edit(name, d.revision, d.source .. '\n# ' .. note))
+            return assert(project.read(name))
+        end
+        function check(expected)
+            local d = assert(project.read(name))
+            assert(d.dirty and d.source == expected.source and d.revision == expected.revision)
+            assert(not ax and not random_u16 and not editor_clock)
+            local ok, err = project.save(name, d.revision)
+            assert(not ok and err.code == 'denied')
+        end
+        first = edit('before launch')
+    "#,
+    );
     c.command = "draw";
     let straight = c.run("straight", "14", args, 0);
+    run(&editor, "check(first)");
     assert_eq!(straight["result"], want);
     let rows: Vec<[i32; 5]> =
         serde_json::from_value(straight["views"][0]["rects"].clone()).unwrap();
@@ -177,6 +203,8 @@ fn moved_rom_and_deep_correction() {
                 correction = started.elapsed();
             }
         }
+        // Draw the on-time peer every tick, the late peer only around correction.
+        assert_eq!(b.draw(&[None]).unwrap()[0].rects, rows[..2 * (tick + 1)]);
         if tick == 12 {
             assert_eq!(a.last_confirmed(), Some(0));
             assert!(publications.is_empty());
@@ -184,6 +212,10 @@ fn moved_rom_and_deep_correction() {
             assert_eq!(prediction.len(), 26);
             assert_eq!(difference(&prediction, false), None);
             assert_eq!(difference(&prediction, true), Some((1, "nearest")));
+            run(
+                &editor,
+                "pending = edit('after prediction'); assert(pending.revision ~= first.revision and pending.source ~= first.source)",
+            );
         }
     }
     let work = a.work();
@@ -193,6 +225,10 @@ fn moved_rom_and_deep_correction() {
     );
     assert_eq!(a.last_confirmed(), Some(13));
     assert_eq!(publications.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&publications[0]).unwrap(),
+        cpu["result"]
+    );
     assert_eq!(
         serde_json::to_value(a.confirmed_result().unwrap()).unwrap(),
         want
@@ -204,6 +240,23 @@ fn moved_rom_and_deep_correction() {
         "corrected {corrected:?}"
     );
     assert_eq!(corrected, rows);
+    run(&editor, "check(pending)");
+    drop((a, b, receiver, sender));
+    slot.unload();
+    run(
+        &editor,
+        r#"
+        check(pending)
+        assert(project.undo(name, pending.revision))
+        assert(project.read(name).source == first.source)
+    "#,
+    );
+    drop(lease);
+    run(
+        &editor,
+        "local d,e = project.read(name); assert(not d and e.code == 'expired')",
+    );
+    assert_eq!(fs::read_to_string(c.root.join("ax.toml")).unwrap(), CART);
     println!("12 repeated updates + forward (including GGRS): {correction:?}");
     println!(
         "AX-QUERIES {}",
