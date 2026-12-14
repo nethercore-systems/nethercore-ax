@@ -108,6 +108,20 @@ def main(root):
         print(rom, digest((play / rom).read_bytes()))
     (play / 'bad.axrom').write_bytes((play / 'one.axrom').read_bytes()[:-1])
 
+    for distance in (0, -1, 1, 2):
+        session = f'distance-{distance}.json'
+        (play / session).write_text(json.dumps(dict(SESSION, params={'spawn_distance': distance})))
+        for mode in ('run', 'check-texture'):
+            out = f'{mode}-{distance}'
+            proc = subprocess.run([player, mode, 'one.axrom', '--session', session, '--ticks', '2',
+                                   '--neutral', '--out', out], cwd=play, timeout=45)
+            report = json.loads((play / out / 'report.json').read_bytes())
+            assert proc.returncode == report['exit'] == (4 if distance <= 0 else 0), out
+            assert report['result'] is None and report['forward'] == (0 if distance <= 0 else 2), out
+            if distance <= 0:
+                assert report['phase'] == 'load' and report['reason'] == 'guest_error', out
+                assert not report['initialized'] and not report['artifacts'], out
+
     def run(cart, name, segments, result, mode='check-texture', error=0):
         data = recording(segments)
         ticks = len(data)//88

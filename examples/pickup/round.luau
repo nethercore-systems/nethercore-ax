@@ -1,6 +1,7 @@
 -- Playable entry for the pickup project. One action per seat.
 local reward = 1
 local distance = ax.session().params.spawn_distance
+assert(distance and distance > 0, "spawn_distance must be positive")
 local duel = {}
 
 local function reset()
