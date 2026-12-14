@@ -8,7 +8,7 @@ For a script-only obstacle sensor, see [Game lane queries](collision-queries.md)
 
 The [pickup game](../examples/pickup/main.luau) uses `ax.random_u16()` in `init()` and reads the [action sample](luau-reference.md#read-actions-in-update) in `update()`. Its [schema-2 manifest](../examples/pickup/ax.toml) declares one button, `move`.
 
-From the repository root in Bash (including Git Bash), use the [contributor toolchain](../CONTRIBUTING.md#fresh-checkout). Use a private, stable local directory on a filesystem supporting hard links. Start with a fresh directory each time.
+**Works now (tested on Windows at `2e90cca`).** Authors need the [build tools](../CONTRIBUTING.md#fresh-checkout) for the first build and Python 3 for the sample inputs. No visual editor is needed. From the repository root in Bash (including Git Bash), use a private, stable local directory on a filesystem supporting hard links. Start with a fresh directory each time.
 
 ```sh
 cargo build --locked --release --bin ax-export --bin ax-player
@@ -17,6 +17,7 @@ work=$(mktemp -d)
 cp -R examples/pickup "$work/source"
 mkdir "$work/play"
 cd "$work"
+pwd
 "$bin/ax-export" source pickup.axrom
 mv pickup.axrom play/
 cd play
@@ -42,15 +43,23 @@ python -m json.tool tie/report.json
 
 Look for `forward: 4` and `last_confirmed: 3` in each report. Neutral never reaches the pickup (`result: null`). Both players start two moves away. On tick 1 they arrive together; slot 1 wins the tie, so `result.outcome.values` is `{"1":1,"2":0}`. In Wait, slot 1 releases instead; slot 2 wins 0–1. `--paced` uses the same 120 Hz fixed updates against elapsed time instead of making all ticks immediately due. It changes the pacing flag, not the confirmed result.
 
-In `../source/main.luau`, change `score[slot] += 1` to `score[slot] += 2`. Re-export with no Rust rebuild:
+Open `source` under the printed directory in your external Luau editor. In `main.luau`, change `score[slot] += 1` to `score[slot] += 2` and save. From `play` in the same shell, export and rerun without rebuilding AX. Stop on export errors; an old ROM is not your new game. Use a fresh `--out` name each run.
 
 ```sh
-"$bin/ax-export" ../source edited.axrom
-"$bin/ax-player" run edited.axrom --session duel.json --ticks 4 --input-schema move.json --inputs both.bin --out edited
+"$bin/ax-export" ../source edited.axrom &&
+"$bin/ax-player" run edited.axrom --session duel.json --ticks 4 --input-schema move.json --inputs both.bin --out edited &&
 python -m json.tool edited/report.json
 ```
 
 Expect **2–0 on tick 1**. Compare `identity.player_sha256`, `context_sha256` and `inputs_sha256` with the tie run: they stay the same; `rom_sha256` and `rules_sha256` change. To test refusal, change only `move` to `fire` in `move.json` and rerun the tie command with `--out refused`. Expect exit 2, `schema_mismatch` at `actions[0].name`, zero forward ticks and no confirmed tick. Restore `move` and use another fresh output name.
+
+To share this replay, put the matching `ax-player` build, `edited.axrom`, `duel.json`, `move.json` and `both.bin` together in a fresh folder. From there run:
+
+```sh
+./ax-player run edited.axrom --session duel.json --ticks 4 --input-schema move.json --inputs both.bin --out edited
+```
+
+Read `edited/report.json` for the score. For live controls use the [Windows round](#race-for-one-pickup) instead.
 
 From the checkout, `cargo test --locked --release -p ax-bench --bin ax-player --test cpu_player -- --nocapture --test-threads=1` runs the [binary regression](../tests/cpu_player.rs) and [compiler limit checks](../tools/player/compile_tests.rs). The former removes the project before launch and checks all three scripts with and without pacing. The latter uses the exported pickup ROM and a test-only host to request one over-budget reservation and, separately, repeat compilation under the CPU limit. Neither refusal may reach Game load. The same ROM must then run normally.
 
@@ -122,9 +131,28 @@ For the second run use `two.axrom` and `--out race2`. Each window lasts 30 secon
 
 The unarmed window and scripted runs do not qualify physical input or replace a human playtest. The device walkthrough below uses the original four-tick example, not the round.
 
+### Give the round to a player
+
+Send `two.axrom` and `session.json` from `play`, the matching `target/release/ax-player.exe`, the command below and the [round controls](#race-for-one-pickup). Give another author the editable `two` folder separately. Players need Windows, a GPU, keyboard and mouse, not the project, Cargo, Python or AX DevKit. In a fresh folder containing just those three files, run from PowerShell or Git Bash:
+
+```sh
+./ax-player.exe window two.axrom --session session.json --ticks 3600 --split-kbm --out race2
+```
+
+Use a new output name on replay. The [graphical launcher](https://github.com/nethercore-systems/nethercore-ax/issues/119) and [open/reset controls](https://github.com/nethercore-systems/nethercore-ax/issues/257) are planned. [#218](https://github.com/nethercore-systems/nethercore-ax/issues/218) will check the independent author handoff with prebuilt tools outside the checkout.
+
+## Planned DevKit workflow
+
+The exporter already accepts [specific mesh and audio inputs](adr/0004-cartridge-budget-and-export.md#export-a-script-project). Packaging is not audition or playback. The [integrated workflow](https://github.com/nethercore-systems/nethercore-ax/issues/261) is still ahead:
+
+1. Open the same project in the AX DevKit editor beside your external Luau editor. Keep changing rules and rerunning as above; [autocomplete](https://github.com/nethercore-systems/nethercore-ax/issues/247) is separate.
+2. Import art and sound, inspect the mesh, [scrub a clip](https://github.com/nethercore-systems/nethercore-ax/issues/164) and [audition a cue](https://github.com/nethercore-systems/nethercore-ax/issues/165). Place two player spawns and [two instances of one pickup mesh](https://github.com/nethercore-systems/nethercore-ax/issues/256). Set their numeric `amount` fields to 25 and 10, then save.
+3. Use stable IDs in Luau, not source paths. In the [working records example](#read-two-placements-of-one-pickup), `west.mesh` identifies `pickup` and `west.properties.amount` sets the reward. [Completing references and keeping them through reimport](https://github.com/nethercore-systems/nethercore-ax/issues/248) is planned.
+4. [Run and stop](https://github.com/nethercore-systems/nethercore-ax/issues/222) an isolated Game in a separate AX Player process with ordinary grants. [Export the saved scene](https://github.com/nethercore-systems/nethercore-ax/issues/259) through the same compiler as the CLI and hand off the ROM, matching Player and controls.
+
 ## Record two local seats in a Windows window
 
-From the same `play` directory, use the ordinary pickup ROM and `duel.json`. This explicit split overrides the usual shared keyboard/mouse assignment. It requires one keyboard, one mouse, two slots, a mesh and exactly one declared button (`move` here). No controller is required. Use a fresh output name each run.
+Return to the [four-tick duel’s](#try-the-pickup-duel) `play` directory with `pickup.axrom` and `duel.json`. This explicit split overrides the usual shared keyboard/mouse assignment. It requires one keyboard, one mouse, two slots, a mesh and exactly one declared button (`move` here). No controller is required. Use a fresh output name each run.
 
 ```sh
 "$bin/ax-player" window pickup.axrom --session duel.json --ticks 3600 --split-kbm --out keyboard
