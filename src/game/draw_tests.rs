@@ -457,6 +457,81 @@ fn winner() -> MatchResult {
 }
 
 #[test]
+fn pickup_round_retracts_a_predicted_tie() {
+    let source = include_str!("../../examples/pickup/round.luau");
+    let schema = schema();
+    let wire = Rc::<RefCell<Link>>::default();
+    let session =
+        |roster, id| InputSession::new(roster, 3, schema.clone(), Port(id, wire.clone())).unwrap();
+    let mut receiver = session(&[Remote(1), Local], 0);
+    let mut sender = session(&[Local, Remote(0)], 1);
+    let mut local =
+        InputSession::new(&[Local; 2], 3, schema.clone(), Port(0, Default::default())).unwrap();
+    let mut peer = start(source, Delivery::OfflineReplay);
+    let mut game = start(source, Delivery::Live);
+    let mut straight = start(source, Delivery::OfflineReplay);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (receiver.poll().unwrap(), sender.poll().unwrap())
+        != (SessionState::Running, SessionState::Running)
+    {
+        assert!(Instant::now() < deadline);
+    }
+    let mut published = vec![];
+    // Two pixels at three ticks each. Slot one releases just before contact.
+    for tick in 0..8 {
+        let inputs = [5, 6].map(|release| Sample {
+            buttons: DigitalSample {
+                held: u64::from(tick < release),
+                pressed: u64::from(tick == 0),
+                released: u64::from(tick == release),
+            },
+            ..Default::default()
+        });
+        wire.borrow_mut().hold_a = tick == 5;
+        peer.dispatch(
+            Duration::MAX,
+            1,
+            |f| sender.step(f, &schema, &inputs[..1]),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        straight
+            .dispatch(
+                Duration::MAX,
+                1,
+                |f| local.step(f, &schema, &inputs),
+                |_| unreachable!(),
+            )
+            .unwrap();
+        game.dispatch(
+            Duration::MAX,
+            1,
+            |f| receiver.step(f, &schema, &inputs[1..]),
+            |r| published.push(r.clone()),
+        )
+        .unwrap();
+        let views = game.draw(BOTH).unwrap();
+        let clean = straight.draw(BOTH).unwrap();
+        if tick == 5 {
+            assert!(published.is_empty() && game.confirmed_result().is_none());
+            assert_eq!(game.state.candidate.as_ref().unwrap().outcome.values[&1], 1);
+            assert_ne!(views, clean);
+        } else {
+            assert_eq!(views, clean);
+        }
+    }
+    assert_eq!(game.work().max_depth, 1);
+    assert_eq!(
+        published,
+        [MatchResult {
+            tick: 5,
+            ..winner()
+        }]
+    );
+    assert_eq!(game.confirmed_result(), straight.confirmed_result());
+}
+
+#[test]
 fn local_views_across_a_real_late_correction() {
     let schema = schema();
     for slots in [&[][..], &[Some(1)], &[Some(2)], BOTH, SWAPPED, &[None]] {

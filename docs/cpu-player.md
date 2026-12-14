@@ -99,6 +99,29 @@ The [pickup entry](../examples/pickup/main.luau) exposes its gameplay table as `
 
 `Game::draw` saves one temporary 4 MiB image and restores it after each view, including errors. Draw-local changes, including captured values and RNG progress, do not persist even to the next view. Run `cargo test --locked --release -p ax-bench --lib game::draw_tests -- --nocapture --test-threads=1` for rollback, effect isolation and cadence. A frame here covers both seats; maximum update burst excludes drawing.
 
+## Race for one pickup
+
+Use [round.luau](../examples/pickup/round.luau) as `main.luau` with the pickup project's `ax.toml` and `mesh.json`. This is the playable entry; keep the four-tick entry above for the existing replay and media checks. Both use the same `move` button. The round draws [bitmap sprites and digits](render-measurements.md) rather than CPU receipt rectangles.
+
+From the checkout in Git Bash, choose a fresh private directory. The [check](../tools/round_check.py) needs a GPU but no devices. It leaves editable projects `one` and `two` differing only in `local reward = 1` → `2`, moves both exports to `play`, rejects a truncated ROM, then runs the same release Player with recorded controls. It compares every pixel of both final views at both sizes against independent layouts, including a wrong-winner control. Keep the reports and raw BGRA frames private.
+
+```sh
+cargo build --locked --release --bin ax-export --bin ax-player
+cargo test --locked --release --lib pickup_round_retracts_a_predicted_tie
+bin="$PWD/target/release"
+python tools/round_check.py "$(cygpath -m "$HOME/ax-round")"
+cd "$HOME/ax-round/play"
+"$bin/ax-player" window one.axrom --session session.json --ticks 3600 --split-kbm --out race1
+```
+
+For the second run use `two.axrom` and `--out race2`. Each window lasts 30 seconds (120 Hz, including unfocused time). The generated session uses `pickup-duel`, slots and teams `[1,2]`, seed 2, no saves and `spawn_distance` 60. Leave F8 untouched for an unarmed window check. For manual play only:
+
+1. Focus the window, put the pointer inside and press **F8** with both controls up. The underline identifies your seat. Hold **Space** for the square 1 or the **physical right mouse button** for the winged 2. Release to stop. Each three held ticks move one step toward the white diamond; continuous movement takes 1.5 seconds.
+2. The first arrival takes the diamond. A same-tick tie goes to 1. The winner's panel turns white; the number beside the badge is the score. Holding won't score again.
+3. Up arrows mean **release both**. At **1 + 2** press both controls so they overlap. The score clears and the diamond returns. Release both again before racing. This restarts the round, not the host: `report.json` keeps the first confirmed result even if the other player wins next.
+
+The unarmed window and scripted runs do not qualify physical input or replace a human playtest. The device walkthrough below uses the original four-tick example, not the round.
+
 ## Record two local seats in a Windows window
 
 From the same `play` directory, use the ordinary pickup ROM and `duel.json`. This explicit split overrides the usual shared keyboard/mouse assignment. It requires one keyboard, one mouse, two slots, a mesh and exactly one declared button (`move` here). No controller is required. Use a fresh output name each run.
