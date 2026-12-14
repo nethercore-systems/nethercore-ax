@@ -52,8 +52,8 @@ fn difference(rows: &[[i32; 5]], moved: bool) -> Option<(usize, &'static str)> {
 fn admission_and_recovery() {
     let mut c = Case::with_project("query-errors", CART, include_str!("invalid_queries.luau"));
     c.command = "draw";
-    let r = c.run("validation", "7", "--neutral", 0);
-    assert_eq!(r["result"]["tick"], 6);
+    let r = c.run("validation", "10", "--neutral", 0);
+    assert_eq!(r["result"]["tick"], 9);
     c.command = "run";
     let full = r#"
         local t = {}
