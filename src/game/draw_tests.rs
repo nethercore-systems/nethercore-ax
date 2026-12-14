@@ -20,7 +20,7 @@ const PICKUP: &str = include_str!("../../examples/pickup/main.luau");
 const BOTH: &[Option<u8>] = &[Some(1), Some(2)];
 const SWAPPED: &[Option<u8>] = &[Some(2), Some(1)];
 
-fn start(source: &str, delivery: Delivery) -> Game {
+pub(super) fn start(source: &str, delivery: Delivery) -> Game {
     ax_compile_worker();
     let manifest = Manifest {
         contract_version: 1,

@@ -2,6 +2,9 @@
 //! arena are immutable native code/data and host hooks whose owners outlive the VM.
 #[path = "arena.rs"]
 mod arena;
+#[cfg(test)]
+#[path = "baseline.rs"]
+mod baseline;
 
 use super::{Context, Fault, Game, Outcome, OutcomeKind, View};
 use crate::{

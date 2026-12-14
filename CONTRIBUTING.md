@@ -36,6 +36,16 @@ The fixture uses 10,000 interrupt points per call, a 2 MiB aggregate VM heap and
 
 Run `cargo run --locked --bin trusted-tick -- editor` for the headless Editor fixture. The launcher grants its requested elapsed-time clock before loading the bundled app, then delivers press, focus loss and redraw in order. Game and System cannot request that clock. The Editor owns its VM, callback, input state and clock; cancelling between callbacks or returning an error drops the instance. No project files, GUI, cartridge manifest parser or public event API are involved.
 
+## Reproduce the linked Luau inventory (#334)
+
+Run `cargo test --locked -p ax-bench --lib game::vm::baseline -- --nocapture` on the native host. The test generates schema 1 twice in fresh states, compares bytes and writes `target/luau-baseline.json`. Keep it out of Git. The build record uses offline Cargo metadata, lock checksums and the matched crate sources. Registration checks cover the pinned `luaL_Reg` arrays plus separate globals, constants and conditional branches. Review source gates, compiler settings and the sorted path-to-kind SHA-256 before updating the pin; a different target need not produce identical build metadata.
+
+`build.flags` checks candidate names against the test executable's NUL-terminated `FValue` names. Values are the pinned `Common.h` defaults: AX sets none and mlua JIT is disabled. A string alone isn't proof of registration. Before revising the membership digest, compare the test and Player's `FFlag`, `DFFlag`, `FInt` and `DFInt` names with `llvm-pdbutil dump -publics` on Windows or `nm -C` on unstripped Linux binaries. Don't reference the C++ list heads from the probe: doing so pulls in otherwise unlinked objects.
+
+`observations` records raw upstream libraries, the pickup Game's `init` environment, Editor handlers (clock off, allowed but unrequested, on; refusal has no instance), and document Read/Edit/EditAndSave grants. `$` is the root; `ancestor` is a zero-based cycle edge. `@meta` records primitive routes, `@runtime` the results of trusted operator, method and type examples, not extra globals. Strings are byte arrays and numbers are decimal strings (`nan`, `inf`, `-inf`, `-0`). A document call with an invalid name can return `denied` before `scope` even when the binding exists.
+
+`policy` classifies each path for each active variant. Supported and modified describe the current scoped contract, not a compatibility promise. Pending is neither authorization nor a finding of absence: for example, document scripts already see string methods. `feature_off` isn't a denial. This is not System evidence (#119), full guest reachability or identity enforcement (#340), or a change to registrations (#429).
+
 ## Replay the headless pickup duel
 
 Run `cargo test --locked --bin trusted-tick duel::pickup_duel -- --exact`. The [Luau cart](fixtures/duel/duel.luau) puts two players on opposite sides of one pickup. Both arrive together in the first recording: slot 1 wins the tie. In the second, slot 1 waits one tick and slot 2 scores instead. The next tick returns both to spawn without clearing the point. The [recordings and expected positions and scores](fixtures/duel/replay.rs) run twice each in fresh VMs; no devices, renderer or networking are involved.
