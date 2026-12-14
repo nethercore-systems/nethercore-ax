@@ -14,6 +14,7 @@ use std::{
 };
 use toml_edit::Item;
 
+mod compressed;
 mod wav;
 
 pub(super) type Inputs = BTreeMap<String, Input>;
@@ -61,11 +62,11 @@ pub(super) fn declarations(
         let name = row
             .get("source")
             .and_then(|v| v.as_str())
-            .filter(|n| trackers::filename(n, &["opus", "ogg", "wav"]))
+            .filter(|n| trackers::filename(n, &["opus", "ogg", "wav", "flac", "mp3"]))
             .ok_or_else(|| {
                 error(
                     "source",
-                    "use a regular root file named id.opus, id.ogg or id.wav",
+                    "use a regular root file named id.opus, id.ogg, id.wav, id.flac or id.mp3",
                 )
             })?;
         let bitrate = row
@@ -74,14 +75,14 @@ pub(super) fn declarations(
                 v.as_integer()
                     .filter(|n| (32..=128).contains(n))
                     .map(|n| n as i32)
-                    .ok_or_else(|| error("bitrate", "expected 32–128 total kbps for WAV"))
+                    .ok_or_else(|| error("bitrate", "expected 32–128 total kbps"))
             })
             .transpose()?;
         let mono = row
             .get("mono")
             .map(|v| {
                 v.as_bool()
-                    .ok_or_else(|| error("mono", "expected true or false for WAV"))
+                    .ok_or_else(|| error("mono", "expected true or false"))
             })
             .transpose()?;
         let usage = match row.get("usage").and_then(|v| v.as_str()) {
@@ -125,24 +126,33 @@ pub(super) fn declarations(
 }
 
 fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8], &'static str> {
-    bytes.split_off(..n).ok_or("truncated Ogg Opus source")
+    bytes.split_off(..n).ok_or("truncated recording")
 }
 fn tags(mut bytes: &[u8]) -> Result<(), &'static str> {
     if take(&mut bytes, 8)? != b"OpusTags" {
         return Err("missing OpusTags");
     }
+    comments(bytes, false)
+}
+fn comments(mut bytes: &[u8], flac: bool) -> Result<(), &'static str> {
     fn len(b: &mut &[u8]) -> Result<usize, &'static str> {
         Ok(u32::from_le_bytes(take(b, 4)?.try_into().unwrap()) as usize)
     }
     let n = len(&mut bytes)?;
-    std::str::from_utf8(take(&mut bytes, n)?).map_err(|_| "invalid Opus vendor UTF-8")?;
+    std::str::from_utf8(take(&mut bytes, n)?).map_err(|_| "invalid vendor UTF-8")?;
     for _ in 0..len(&mut bytes)? {
         let n = len(&mut bytes)?;
         let tag = take(&mut bytes, n)?;
         let (key, _) = std::str::from_utf8(tag)
             .ok()
             .and_then(|s| s.split_once('='))
-            .ok_or("invalid Opus comment")?;
+            .ok_or("invalid audio comment")?;
+        if flac
+            && (key.eq_ignore_ascii_case("metadata_block_picture")
+                || key.eq_ignore_ascii_case("coverart"))
+        {
+            return Err("remove embedded FLAC artwork");
+        }
         if key.is_empty()
             || !key.bytes().all(|b| (32..=125).contains(&b))
             || key.get(..4).is_some_and(|k| k.eq_ignore_ascii_case("loop"))
@@ -151,7 +161,7 @@ fn tags(mut bytes: &[u8]) -> Result<(), &'static str> {
         }
     }
     if !bytes.is_empty() {
-        return Err("unsupported OpusTags padding");
+        return Err("unsupported comment padding");
     }
     Ok(())
 }
@@ -165,10 +175,16 @@ struct Recording {
     packets: Vec<u8>,
 }
 
+enum Source<T> {
+    Passthrough(T),
+    Wave(wav::Wave),
+}
+
 // Feed exact pages to the upstream reader. No resynchronization, multiplexing,
 // partial packets or continuation chains in this development profile.
-fn parse(mut bytes: &[u8]) -> Result<Recording, &'static str> {
+fn parse(mut bytes: &[u8], budget: &mut usize) -> Result<Source<Recording>, &'static str> {
     let mut reader = BasePacketReader::new();
+    let mut vorbis: Option<compressed::Vorbis> = None;
     let mut out = Recording::default();
     let serial = bytes.get(14..18).ok_or("truncated Ogg header")?;
     let mut sequence = 0u32;
@@ -201,6 +217,18 @@ fn parse(mut bytes: &[u8]) -> Result<Recording, &'static str> {
             .push_page(page)
             .map_err(|_| "invalid Ogg packet sequence")?;
         let granule = u64::from_le_bytes(h[6..14].try_into().unwrap());
+        if let Some(mut v) = vorbis {
+            v.page(&mut reader, sequence, granule, eos, budget)?;
+            if eos {
+                if !bytes.is_empty() {
+                    return Err("chained Vorbis stream");
+                }
+                return Ok(Source::Wave(v.finish()?));
+            }
+            vorbis = Some(v);
+            sequence += 1;
+            continue;
+        }
         while let Some(p) = reader.read_packet() {
             let b = p.data.as_slice();
             if sequence < 2 && (granule != 0 || b.len() != size) {
@@ -209,7 +237,8 @@ fn parse(mut bytes: &[u8]) -> Result<Recording, &'static str> {
             match sequence {
                 0 => {
                     if b.starts_with(b"\x01vorbis") {
-                        return Err("Ogg Vorbis is not Opus");
+                        vorbis = Some(compressed::Vorbis::new(b)?);
+                        continue;
                     }
                     if b.len() != 19
                         || &b[..9] != b"OpusHead\x01"
@@ -245,7 +274,7 @@ fn parse(mut bytes: &[u8]) -> Result<Recording, &'static str> {
             }
             out.frames = granule as u32 - u32::from(out.skip);
             out.offsets.extend((out.packets.len() as u32).to_le_bytes());
-            return Ok(out);
+            return Ok(Source::Passthrough(out));
         }
         if granule != u64::from(decoded) {
             return Err("inconsistent Opus page duration");
@@ -259,6 +288,7 @@ pub struct StreamReport {
     pub assets: Vec<RecordingCost>,
     pub stored: usize,
     pub resident: usize,
+    pub decode_work_bytes: usize,
 }
 #[derive(Debug)]
 pub struct RecordingCost {
@@ -301,6 +331,9 @@ impl fmt::Display for StreamReport {
                 self.resident,
                 opus::SCRATCH
             )?;
+            if self.decode_work_bytes != 0 {
+                writeln!(f, "source_decode_pcm16_bound={}", self.decode_work_bytes)?;
+            }
         }
         Ok(())
     }
@@ -318,15 +351,13 @@ pub(super) fn process(
     if inputs.is_empty() {
         return Ok(report);
     }
-    enum Source<'a> {
-        Passthrough(Row<'a>),
-        Wave(wav::Wave),
-    }
+
     let mut sources = BTreeMap::new();
     let mut recipes = BTreeMap::new();
     let mut work = RESIDENT_LIMIT / (2 * STEP as usize);
     let mut unique = BTreeMap::new();
     let mut remaining = RESIDENT_LIMIT;
+    let mut decoded = RESIDENT_LIMIT;
     let mut bodies = Vec::new();
     let start = output.as_ref().map_or(0, |v| v.len());
     if let Some(v) = &mut output {
@@ -367,14 +398,19 @@ pub(super) fn process(
             cost.original = data.len();
             entry.insert(if data.starts_with(b"RIFF") {
                 Source::Wave(wav::Wave::open(data).map_err(error)?)
+            } else if data.starts_with(b"OggS") {
+                match parse(&data, &mut decoded).map_err(error)? {
+                    Source::Passthrough(rec) => Source::Passthrough(store(rec, &mut cost)),
+                    Source::Wave(pcm) => Source::Wave(pcm),
+                }
             } else {
-                Source::Passthrough(store(parse(&data).map_err(error)?, &mut cost))
+                Source::Wave(compressed::read(&data, &mut decoded).map_err(error)?)
             });
         }
         let (index, owner, frames) = match sources.get_mut(name).unwrap() {
             Source::Passthrough(row) => {
                 if input.bitrate.is_some() || input.mono.is_some() {
-                    return Err(error("bitrate and mono require WAV, not Opus passthrough"));
+                    return Err(error("bitrate and mono cannot change Opus passthrough"));
                 }
                 *row
             }
@@ -408,6 +444,7 @@ pub(super) fn process(
         }
         report.assets.push(cost);
     }
+    report.decode_work_bytes = RESIDENT_LIMIT - decoded;
     if let Some(v) = output {
         v.extend(bodies);
         report.resident = v.len() - start - 4;

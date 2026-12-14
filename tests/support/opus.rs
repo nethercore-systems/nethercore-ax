@@ -22,6 +22,8 @@ const EDIT: &[u8] = include_bytes!("../opus/edit.opus");
 const MUSIC: &str = "pair={source='pair.ogg',usage='music',loop=[12345,81234]}\n";
 const VOICE: &str = "voice={source='tone.opus',usage='dialogue'}\n";
 
+#[path = "compressed.rs"]
+mod compressed;
 #[path = "wav.rs"]
 mod wav;
 
@@ -308,7 +310,7 @@ fn refusals_and_replacement() {
         (serial, "serial"),
         (sequence, "sequence"),
         (duration.into_inner(), "duration"),
-        (include_bytes!("../opus/vorbis.ogg").to_vec(), "Vorbis"),
+        (wrap(b"\x01vorbis", &parts[1], &[&parts[2]], 960), "Vorbis"),
         (TONE[..TONE.len() - 1].to_vec(), "truncated"),
         (bad, "checksum"),
         (wrap(&parts[0], &vendor, &[&parts[2]], 960), "vendor UTF-8"),
