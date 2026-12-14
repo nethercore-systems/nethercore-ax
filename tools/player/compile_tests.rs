@@ -1,5 +1,5 @@
 //! Exercise the real command in a fresh test host. Only its compiler child sees
-//! the probe; the shipped Player has neither switches nor alternate grants.
+//! the compiler probe; the shipped Console has neither switches nor alternate grants.
 use super::*;
 use std::{fs, process::Command};
 
@@ -29,11 +29,24 @@ pub fn probe(entry: &str, compiler: &mlua::chunk::Compiler) {
     }
 }
 
+// Stop before touching a real device, event loop or socket. Explicit graphics
+// commands are positive controls for the same trap used by CPU commands.
+pub fn device_boundary() {
+    if env::var_os("AX_TEST_COMPILE").is_some() {
+        std::process::exit(90);
+    }
+}
+
 #[test]
 fn compiler_quota_refusal_and_retry() {
-    if env::var_os("AX_TEST_COMPILE").is_some() {
+    if let Ok(probe) = env::var("AX_TEST_COMPILE") {
         ax_compile_worker();
-        let args = "run pickup.axrom --session session.json --ticks 4 --neutral --out receipt";
+        let mode = match probe.as_str() {
+            "draw" | "window" | "check-texture" => probe.as_str(),
+            _ => "run",
+        };
+        let args =
+            format!("{mode} pickup.axrom --session session.json --ticks 4 --neutral --out receipt");
         let result = command(args.split_whitespace().map(Into::into));
         std::process::exit(result.err().map_or(0, |e| e.exit.into()));
     }
@@ -46,14 +59,30 @@ fn compiler_quota_refusal_and_retry() {
     let build = ax_bench::cartridge::export::build(&project).unwrap();
     build.publish(&root.join("pickup.axrom")).unwrap();
     fs::write(root.join("session.json"), r#"{"version":1,"mode":"pickup-duel","player_count":2,"slots":[1,2],"teams":[1,2],"seed":2,"params":{"spawn_distance":2},"starting_saves":[null,null]}"#).unwrap();
-    for probe in ["memory", "cpu", "retry"] {
+    for probe in ["memory", "cpu", "retry", "draw", "window", "check-texture"] {
         let start = Instant::now();
-        let child = Command::new(env::current_exe().unwrap())
+        let mut child = Command::new(env::current_exe().unwrap())
             .current_dir(&root)
             .env("AX_TEST_COMPILE", probe)
             .args(["--exact", "compile_tests::compiler_quota_refusal_and_retry"])
-            .output()
+            .spawn()
             .unwrap();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > Duration::from_secs(30) {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("{probe} did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        if matches!(probe, "window" | "check-texture") {
+            assert_eq!(status.code(), Some(90));
+            fs::rename(root.join("receipt"), root.join(probe)).unwrap();
+            continue;
+        }
         let bytes = fs::read(root.join("receipt/report.json")).unwrap();
         let r: Value = serde_json::from_slice(&bytes).unwrap();
         println!(
@@ -66,11 +95,11 @@ fn compiler_quota_refusal_and_retry() {
         );
         assert!(bytes.len() <= files::REPORT_LIMIT);
         assert_eq!(r["identity"]["rom_sha256"], files::hash(build.bytes()));
-        if probe == "retry" {
-            assert!(child.status.success());
+        if matches!(probe, "retry" | "draw") {
+            assert!(status.success());
             assert_eq!(r["last_confirmed"], 3);
         } else {
-            assert_eq!(child.status.code(), Some(5));
+            assert_eq!(status.code(), Some(5));
             assert!(
                 root.join(if probe == "memory" {
                     "denied"

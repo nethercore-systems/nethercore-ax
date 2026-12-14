@@ -59,6 +59,8 @@ fn ticket() -> Result<[u8; 44]> {
 
 impl Wire {
     pub fn open(dir: &Path, port: u16) -> Result<Self> {
+        #[cfg(test)]
+        crate::compile_tests::device_boundary();
         let started = Instant::now();
         let socket = UdpSocket::bind((LOCAL, port)).map_err(lost)?;
         let port = socket.local_addr().map_err(lost)?.port();

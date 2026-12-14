@@ -172,10 +172,10 @@ def main(root, gltf=False):
         raise RuntimeError('enable Python assertions')
     root.mkdir()
     suffix = '.exe' if sys.platform == 'win32' else ''
-    player = Path('target/release/ax-player' + suffix).resolve()
+    player = Path('target/release/ax-console' + suffix).resolve()
     exporter = player.with_name('ax-export' + suffix)
     binary = digest(player.read_bytes())
-    print('Player', binary, 'exporter', digest(exporter.read_bytes()))
+    print('Console', binary, 'exporter', digest(exporter.read_bytes()))
     modes = ('run', 'draw', 'check-texture')
     if not gltf:
         modes += ('check-window',)

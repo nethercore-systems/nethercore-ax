@@ -46,10 +46,10 @@ def main(root):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
     root.mkdir()
-    player = Path('target/release/ax-player' + ('.exe' if sys.platform == 'win32' else '')).resolve()
+    player = Path('target/release/ax-console' + ('.exe' if sys.platform == 'win32' else '')).resolve()
     exporter = player.with_name('ax-export' + player.suffix)
     binary = digest(player.read_bytes())
-    print('Player', binary, 'exporter', digest(exporter.read_bytes()))
+    print('Console', binary, 'exporter', digest(exporter.read_bytes()))
     failures = []
 
     def check(name, draw, reference):

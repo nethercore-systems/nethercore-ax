@@ -2,6 +2,8 @@
 
 Read the [AX design philosophy](design-philosophy.md) for the boundary between console mechanisms and game policy. Accepted design, measured support and unresolved API questions are distinct.
 
+[ADR 0029](adr/0029-production-applications.md) defines the two production applications: Nethercore AX Console (`ax-console`) and Nethercore AX DevKit (`ax-devkit`). AX Core is their shared internal runtime library. This is the distribution target, not a claim that migration is complete.
+
 ## Cartridge capacity (hard limit)
 
 The complete, optimized, packaged and losslessly compressed ROM is limited to **16 MiB (16,777,216 bytes)**, including code, shaders, assets, metadata, game data and container overhead. Source project size is unrestricted. Aim for **1–8 MiB** for ordinary arcade games; that is guidance, not a minimum or maximum. The [export contract](adr/0004-cartridge-budget-and-export.md) defines automatic conversion, size reporting and rejection. This distribution ceiling does not change any runtime pool.
@@ -61,7 +63,7 @@ Cartridges implement exactly `init()`, `update()` and `draw()`. The host schedul
 
 [ADR 0023](adr/0023-player-save-slots.md) maps cart-scoped saves to session slots before initialization; only the local owner writes confirmed changes.
 
-[ADR 0028](adr/0028-cpu-player.md) selects one CPU-only command on the ordinary Player and a bounded, versioned receipt for same-build reproduction. The examples are proposals, not a shipped CLI or a media capture decision.
+[ADR 0028](adr/0028-cpu-player.md) selects one CPU-only command on Nethercore AX Console and a bounded, versioned receipt for same-build reproduction. See [current commands](cpu-player.md) for the implemented subset. Recording, replay inspection and media capture are not implied.
 
 ### Deterministic Luau: trusted pickup-duel profile
 

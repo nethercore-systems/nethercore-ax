@@ -100,7 +100,7 @@ The original dual-licensed fixture uses the pickup's five points in local coordi
 ```sh
 cargo test --locked --release -p ax-bench --test script_export --test cpu_player gltf -- --nocapture --test-threads=1
 # Separate hardware check; use a fresh directory and a Vulkan or DX12 adapter.
-cargo build --locked --release --bin ax-export --bin ax-player
+cargo build --locked --release --bin ax-export --bin ax-console
 python tools/mesh_check.py "$TMPDIR/pickup-gltf" --gltf-texture
 ```
 

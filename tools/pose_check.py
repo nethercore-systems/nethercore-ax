@@ -98,7 +98,7 @@ def main(root):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
     root.mkdir()
-    player = Path('target/release/ax-player.exe' if sys.platform == 'win32' else 'target/release/ax-player').resolve()
+    player = Path('target/release/ax-console.exe' if sys.platform == 'win32' else 'target/release/ax-console').resolve()
     exporter = player.with_name('ax-export' + player.suffix)
     workloads = []
     for four in (False, True):

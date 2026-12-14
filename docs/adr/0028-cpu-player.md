@@ -1,21 +1,23 @@
-# ADR 0028: Run a ROM on the ordinary Player and return a bounded receipt
+# ADR 0028: Run a ROM on Nethercore AX Console and return a bounded receipt
 
-**Accepted CPU direction ([#175](https://github.com/nethercore-systems/nethercore-ax/issues/175#issuecomment-7538868706)).** Use one production Player command with an explicit, bounded, versioned machine-readable report for same-build reproduction. A thin CLI over the same host isolates startup but adds another entry point to ship and maintain. Logs and filenames cannot reliably distinguish completion from a prefix. No second runtime, debugger service, scenario language or cross-build promise.
+**Accepted CPU direction ([#175](https://github.com/nethercore-systems/nethercore-ax/issues/175#issuecomment-7538868706)).** Use one production Console command with an explicit, bounded, versioned machine-readable report for same-build reproduction. A thin CLI over the same host isolates startup but adds another entry point to ship and maintain. Logs and filenames cannot reliably distinguish completion from a prefix. No second runtime, debugger service, scenario language or cross-build promise.
 
 [#212](https://github.com/nethercore-systems/nethercore-ax/issues/212) owns run and report; [#49](https://github.com/nethercore-systems/nethercore-ax/issues/49) adds recording, correction replay, watches and seek. Neither replay nor media blocks CPU boot.
 
 [#213](https://github.com/nethercore-systems/nethercore-ax/issues/213) retains the late-input capture example and decision: initial/confirmed versus diagnostic timeline, view and canvas without changing context, exact frame and 48 kHz stereo interval, rounding, block splits, pauses, stalls, bounded tails and rerun settings. [Frames #177](https://github.com/nethercore-systems/nethercore-ax/issues/177) and [PCM #178](https://github.com/nethercore-systems/nethercore-ax/issues/178) use that decision and #212's report. No change to the renderer, mixer, live presentation or finality.
+
+[Distribution decision](0029-production-applications.md): The ordinary Player here means Nethercore AX Console (`ax-console`). The bounded CPU command and graphical application use one executable.
 
 ## Proposed CPU examples
 
 The [#227 examples](https://github.com/nethercore-systems/nethercore-ax/issues/175#issuecomment-7639466723) illustrate expected behavior, not a frozen API or machine limits. See [the runnable commands](../cpu-player.md) for the implemented subset and [editable pickup game](../../examples/pickup). Expectation, recording and inspection commands below remain proposals.
 
 ```sh
-ax-player run pickup.axrom --session duel.json --ticks 4 --neutral --out neutral
-ax-player run pickup.axrom --session duel.json --ticks 4 --input-schema both.schema.json --inputs both.bin --out tie
-ax-player run pickup.axrom --session duel.json --ticks 4 --input-schema wait.schema.json --inputs wait.bin --expect both.json --out changed
-ax-player run pickup.axrom --session duel.json --ticks 4 --input-schema wait.schema.json --inputs wait.bin --schedule late.json --record --out late
-ax-player run pickup.axrom --replay late/run.axr --inspect confirmed:1 --watch x1 --out check
+ax-console run pickup.axrom --session duel.json --ticks 4 --neutral --out neutral
+ax-console run pickup.axrom --session duel.json --ticks 4 --input-schema both.schema.json --inputs both.bin --out tie
+ax-console run pickup.axrom --session duel.json --ticks 4 --input-schema wait.schema.json --inputs wait.bin --expect both.json --out changed
+ax-console run pickup.axrom --session duel.json --ticks 4 --input-schema wait.schema.json --inputs wait.bin --schedule late.json --record --out late
+ax-console run pickup.axrom --replay late/run.axr --inspect confirmed:1 --watch x1 --out check
 ```
 
 In a fresh process use [bounded ROM admission](0004-cartridge-budget-and-export.md), validate the session and inputs, then start [Game](0008-luau-first-applications.md) with host-selected grants and limits. Resolve `init/update/draw`, call `init` once and drive fixed updates through host rollback. No fixture globals, editor, extensions, display, GPU, audio device, controller, live service, sleeps or draws. Wall time, diagnostics and artifact I/O never feed simulation.

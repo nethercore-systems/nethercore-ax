@@ -32,7 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PLAYER: &str = env!("CARGO_BIN_EXE_ax-player");
+const PLAYER: &str = env!("CARGO_BIN_EXE_ax-console");
 const EXPORT: &str = env!("CARGO_BIN_EXE_ax-export");
 const PROJECT: &str = include_str!("../examples/pickup/ax.toml");
 const ENTRY: &str = include_str!("../examples/pickup/main.luau");
@@ -67,7 +67,7 @@ impl Case {
         let root = std::env::var_os("TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
-            .join(format!("ax-player-{name}-{}", std::process::id()));
+            .join(format!("ax-console-{name}-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let cwd = root.join("private-workspace");
         Self {

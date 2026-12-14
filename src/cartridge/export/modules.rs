@@ -224,7 +224,7 @@ pub(super) fn link(
     }
     if original > Game::COMPILER_INPUT {
         return Err(format!(
-            "{name}: reduce linked source to the Player compiler allowance"
+            "{name}: reduce linked source to the Console compiler allowance"
         ));
     }
     let mut linker = Linker {
@@ -243,7 +243,7 @@ pub(super) fn link(
     );
     if linked.len() > Game::COMPILER_INPUT {
         return Err(format!(
-            "{name}: reduce linked source to the Player compiler allowance"
+            "{name}: reduce linked source to the Console compiler allowance"
         ));
     }
     let compiled = validate(
