@@ -93,10 +93,42 @@ struct Linker {
     slots: BTreeMap<String, usize>,
     original: usize,
     factories: String,
+    origins: Vec<(usize, String)>,
     calls: String,
 }
 
 impl Linker {
+    // Keep factory boundaries off-ROM. Only walk the emitted text on failure.
+    fn diagnostic(&self, error: &str) -> Option<String> {
+        let (line, reason) = error.strip_prefix("linked entry:")?.split_once(':')?;
+        // The first factory starts on line two, after `local f={`.
+        let mut offset = line.parse::<usize>().ok()?.checked_sub(2)?;
+        let mut start = 0;
+        for (end, origin) in &self.origins {
+            let factory = &self.factories[start..*end];
+            start = *end;
+            let lines = factory.lines().count();
+            if offset >= lines {
+                offset -= lines;
+                continue;
+            }
+            // The closing `end,` has no authored location.
+            if offset == lines - 1 {
+                return None;
+            }
+            if offset == 0 {
+                // All parameters share one generated line. Luau names the failed binding.
+                let alias = reason.split_once("allocate ")?.1.split_once(':')?.0;
+                offset = factory.lines().position(|line| {
+                    let mut words = line.split_ascii_whitespace();
+                    words.next() == Some("--@import") && words.next() == Some(alias)
+                })?;
+            }
+            return Some(format!("{origin}:{offset}:{reason}"));
+        }
+        None
+    }
+
     fn visit(
         &mut self,
         project: &Path,
@@ -143,6 +175,10 @@ impl Linker {
             params.join(",")
         )
         .unwrap();
+        self.origins.push((
+            self.factories.len(),
+            format!("{} -> {id}.luau", self.chain.join(" -> ")),
+        ));
         writeln!(self.calls, "v[{slot}]=f[{slot}]({})", args.join(",")).unwrap();
         Ok(slot)
     }
@@ -185,6 +221,7 @@ pub(super) fn link(
             "{name}: reduce linked source to the Player compiler allowance"
         ));
     }
-    let compiled = validate("linked entry", &linked)?;
+    let compiled = validate("linked entry", &linked)
+        .map_err(|error| linker.diagnostic(&error).unwrap_or(error))?;
     Ok((linked, linker.original, compiled))
 }

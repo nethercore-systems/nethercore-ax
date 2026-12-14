@@ -82,6 +82,64 @@ fn import_errors_point_to_the_declaration() {
 }
 
 #[test]
+fn linked_register_errors_point_to_the_import_or_local() {
+    let c = Case::new("registers");
+    c.put("ax.toml", PROJECT);
+    c.put("mesh.json", MESH);
+    c.put(
+        "main.luau",
+        format!("--@import face face\nassert(face == 1)\n{ENTRY}"),
+    );
+    let cart = c.cwd.join("game.axrom");
+    let export = |body: &str| {
+        c.put("face.luau", format!("--@module game 1\n{body}return a0"));
+        Command::new(EXPORT)
+            .arg(&c.cwd)
+            .arg(&cart)
+            .output()
+            .unwrap()
+    };
+    let mut imports = String::new();
+    let mut locals = String::new();
+    for i in 0..200 {
+        c.put(&format!("m{i}.luau"), "--@module game 1\nreturn 1");
+        imports.push_str(&format!("--@import a{i} m{i}\n"));
+        locals.push_str(&format!("local a{i} = 1\n"));
+    }
+    c.put("base.luau", "--@module game 1\nreturn 1");
+    for (name, good, bad, binding) in [
+        (
+            "imports",
+            &imports,
+            format!("{imports}--@import a200 base\n"),
+            "a200",
+        ),
+        (
+            "locals",
+            &locals,
+            format!("--@import unused base\n{locals}"),
+            "a199",
+        ),
+    ] {
+        let out = export(good);
+        assert!(out.status.success(), "{out:?}");
+        let before = hash(&cart);
+        let out = export(&bad);
+        let err = String::from_utf8_lossy(&out.stderr);
+        println!("{name} {before}: {err}");
+        assert!(
+            !out.status.success()
+                && err.contains("main -> face")
+                && err.contains("face.luau:202:")
+                && err.contains(binding),
+            "{err}"
+        );
+        assert_eq!(hash(&cart), before);
+        assert_eq!(c.run(name, "4", BOTH, 0)["result"], score(1, 0));
+    }
+}
+
+#[test]
 fn linked_game_modules() {
     ax_compile_worker();
     let c = Case::empty("modules");
