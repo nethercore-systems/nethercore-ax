@@ -1,6 +1,9 @@
 //! axis-box-v1. Raw access inside the protected Game call, not mlua handles
 //! that would outlive a restored arena. No guest callbacks or heap scratch.
-use super::{parry_boxes::BoxRay, valid};
+use super::{
+    parry_boxes::{BoxRay, TARGET_WORK, target},
+    valid,
+};
 use crate::host::Meter;
 use mlua::ffi;
 use std::ffi::CStr;
@@ -124,7 +127,7 @@ unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
         if cap > MAX || limit < 0.0 || direction == [0.0; 3] {
             return Err(INVALID);
         }
-        if direction.iter().filter(|&&v| v != 0.0).count() != 1 {
+        if !super::axis_aligned(direction) {
             return Err(UNSUPPORTED);
         }
         ffi::lua_rawgeti(l, -1, 6);
@@ -135,7 +138,7 @@ unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
         if !meter.reserve_query(1024 + 128 * n) {
             return Err(c"budget");
         }
-        charge(l, meter, 96 * n as u32);
+        charge(l, meter, TARGET_WORK * n as u32);
         let ray = BoxRay::new(dim, origin, direction, limit).map_err(|_| INVALID)?;
         ffi::lua_rawgeti(l, -1, 8);
         let mut excluded = [0; MAX];
@@ -159,30 +162,18 @@ unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
             let category = uint(l, 3)?;
             let lo = vector(l, 4, dim)?;
             let hi = vector(l, 5, dim)?;
-            if id == 0 || boxes[..i].iter().any(|b| b.0 == id) || (0..dim).any(|j| lo[j] >= hi[j]) {
+            if id == 0 {
                 return Err(INVALID);
             }
-            boxes[i] = (id, category, lo, hi);
+            boxes[i] = target(dim, &boxes[..i], (id, category, lo, hi)).map_err(|_| INVALID)?;
             ffi::lua_pop(l, 1);
         }
-        let mut hits = [(0.0, 0); MAX];
-        let mut count = 0;
-        for &(id, category, lo, hi) in &boxes[..n] {
-            if category & mask != 0
-                && !excluded.contains(&id)
-                && let Some(distance) = ray.cast(lo, hi, limit)
-            {
-                if !valid(distance) || !(0.0..=limit).contains(&distance) {
-                    return Err(INVALID);
-                }
-                hits[count] = (distance + 0.0, id);
-                count += 1;
-            }
-        }
-        hits[..count].sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let len = count.min(cap);
-        ffi::lua_createtable(l, len as _, 0);
-        for (i, &(distance, id)) in hits[..len].iter().enumerate() {
+        let mut storage = [(0.0, 0); MAX];
+        let hits = ray
+            .hits(limit, &boxes[..n], mask, excluded, cap, &mut storage)
+            .map_err(|_| INVALID)?;
+        ffi::lua_createtable(l, hits.len() as _, 0);
+        for (i, &(distance, id)) in hits.iter().enumerate() {
             ffi::lua_createtable(l, 2, 0);
             ffi::lua_pushnumber(l, distance.into());
             ffi::lua_rawseti(l, -2, 1);
