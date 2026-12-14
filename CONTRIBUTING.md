@@ -10,7 +10,7 @@ For a bug, open an issue with the commit, platform, minimal reproduction and exp
 
 ## Fresh checkout
 
-Install Git, rustup and a C++ compiler (MSVC Build Tools on Windows, for example `g++` on Linux). The repository pins Rust and the fmt/clippy components. Cargo builds Luau from the locked source; no separate Luau installation is needed.
+Install Git, rustup, CMake 3.16 or newer and C/C++ build tools (MSVC Build Tools on Windows, for example GCC and Make on Linux). The repository pins Rust and the fmt/clippy components. Cargo builds Luau and libopus from locked sources; no separate codec, converter or Luau installation is needed. If Ninja is on PATH the Opus build selects it automatically.
 
 Use `check` while iterating on formatting and Clippy, or `test` while iterating on the Rust and Python tests. Before pushing, run `fmt` to apply formatting, then `ci` to run the complete preflight on the exact changes you intend to push. `ci` includes both `check` and `test`, matching hosted CI; rerun it after any subsequent edits.
 

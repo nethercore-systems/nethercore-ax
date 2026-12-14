@@ -5,8 +5,16 @@ use crate::cartridge::{
 };
 use ogg::reading::{BasePacketReader, PageParser};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fmt, io::Read, ops::Range, path::Path};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    fmt,
+    io::Read,
+    ops::Range,
+    path::Path,
+};
 use toml_edit::Item;
+
+mod wav;
 
 pub(super) type Inputs = BTreeMap<String, Input>;
 #[derive(PartialEq)]
@@ -14,6 +22,8 @@ pub(super) struct Input {
     pub name: String,
     usage: Usage,
     range: Range<u32>,
+    bitrate: Option<i32>,
+    mono: Option<bool>,
 }
 
 pub(super) fn declarations(
@@ -28,7 +38,7 @@ pub(super) fn declarations(
         .filter(|t| (1..=255).contains(&t.len()))
         .ok_or_else(|| Diagnostic::new("invalid", "expected [streams] with 1-255 IDs"))?;
     for (id, value) in table {
-        if !valid_id(id) || mesh == Some(id) || modules.contains_key(id) {
+        if !valid_id(id) {
             return Err(Diagnostic::located(
                 "streams",
                 Some(id),
@@ -37,19 +47,43 @@ pub(super) fn declarations(
             ));
         }
         let error = |field, why| Diagnostic::at("streams", id, field, why);
+        if mesh == Some(id) || modules.contains_key(id) {
+            return Err(error("id", "stream ID already used by a mesh or tracker"));
+        }
         let row = value
             .as_inline_table()
             .ok_or_else(|| error("source", "expected { source, usage, optional loop }"))?;
         for (field, _) in row {
-            if !matches!(field, "source" | "usage" | "loop") {
-                return Err(error(field, "unsupported setting; Opus passthrough only"));
+            if !matches!(field, "source" | "usage" | "loop" | "bitrate" | "mono") {
+                return Err(error(field, "unsupported stream setting"));
             }
         }
         let name = row
             .get("source")
             .and_then(|v| v.as_str())
-            .filter(|n| trackers::filename(n, &["opus", "ogg"]))
-            .ok_or_else(|| error("source", "use a regular root file named id.opus or id.ogg"))?;
+            .filter(|n| trackers::filename(n, &["opus", "ogg", "wav"]))
+            .ok_or_else(|| {
+                error(
+                    "source",
+                    "use a regular root file named id.opus, id.ogg or id.wav",
+                )
+            })?;
+        let bitrate = row
+            .get("bitrate")
+            .map(|v| {
+                v.as_integer()
+                    .filter(|n| (32..=128).contains(n))
+                    .map(|n| n as i32)
+                    .ok_or_else(|| error("bitrate", "expected 32–128 total kbps for WAV"))
+            })
+            .transpose()?;
+        let mono = row
+            .get("mono")
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| error("mono", "expected true or false for WAV"))
+            })
+            .transpose()?;
         let usage = match row.get("usage").and_then(|v| v.as_str()) {
             Some("music") => Usage::Music,
             Some("dialogue") => Usage::Dialogue,
@@ -82,6 +116,8 @@ pub(super) fn declarations(
                 name: name.to_owned(),
                 usage,
                 range,
+                bitrate,
+                mono,
             },
         );
     }
@@ -99,7 +135,7 @@ fn tags(mut bytes: &[u8]) -> Result<(), &'static str> {
         Ok(u32::from_le_bytes(take(b, 4)?.try_into().unwrap()) as usize)
     }
     let n = len(&mut bytes)?;
-    take(&mut bytes, n)?;
+    std::str::from_utf8(take(&mut bytes, n)?).map_err(|_| "invalid Opus vendor UTF-8")?;
     for _ in 0..len(&mut bytes)? {
         let n = len(&mut bytes)?;
         let tag = take(&mut bytes, n)?;
@@ -270,7 +306,7 @@ impl fmt::Display for StreamReport {
     }
 }
 
-// One read and parse per path, one indexed payload per distinct recording.
+// One read per path, one encode per distinct recipe, one body per compiled payload.
 // Catalog validation uses the same traversal but retains no packet bytes.
 pub(super) fn process(
     root: &Path,
@@ -282,7 +318,13 @@ pub(super) fn process(
     if inputs.is_empty() {
         return Ok(report);
     }
+    enum Source<'a> {
+        Passthrough(Row<'a>),
+        Wave(wav::Wave),
+    }
     let mut sources = BTreeMap::new();
+    let mut recipes = BTreeMap::new();
+    let mut work = RESIDENT_LIMIT / (2 * STEP as usize);
     let mut unique = BTreeMap::new();
     let mut remaining = RESIDENT_LIMIT;
     let mut bodies = Vec::new();
@@ -302,9 +344,13 @@ pub(super) fn process(
             index: 0,
             alias: None,
         };
-        let &(index, owner, frames) = if let Some(row) = sources.get(name) {
-            row
-        } else {
+        let mut store = |rec: Recording, cost: &mut RecordingCost| {
+            if output.is_none() {
+                return (0, id, rec.frames);
+            }
+            store(rec, id, cost, &mut unique, &mut bodies)
+        };
+        if let Entry::Vacant(entry) = sources.entry(name) {
             let cap = limit.min(remaining);
             let mut data = Vec::new();
             regular_file(root, name)
@@ -319,31 +365,33 @@ pub(super) fn process(
             }
             remaining -= data.len();
             cost.original = data.len();
-            let rec = parse(&data).map_err(error)?;
-            let count = rec.offsets.len() / 4 - 1;
-            let mut header = vec![rec.channels];
-            header.extend(rec.skip.to_le_bytes());
-            header.extend(rec.frames.to_le_bytes());
-            header.extend((count as u32).to_le_bytes());
-            let key = Sha256::new()
-                .chain_update(&header)
-                .chain_update(&rec.offsets)
-                .chain_update(&rec.packets)
-                .finalize();
-            let next = unique.len() as u8;
-            let row = *unique.entry(key).or_insert_with(|| {
-                cost.index = rec.offsets.len();
-                cost.packets = rec.packets.len();
-                if output.is_some() {
-                    bodies
-                        .extend(((header.len() + cost.index + cost.packets) as u32).to_le_bytes());
-                    bodies.extend(header);
-                    bodies.extend(rec.offsets);
-                    bodies.extend(rec.packets);
-                }
-                (next, id, rec.frames)
+            entry.insert(if data.starts_with(b"RIFF") {
+                Source::Wave(wav::Wave::open(data).map_err(error)?)
+            } else {
+                Source::Passthrough(store(parse(&data).map_err(error)?, &mut cost))
             });
-            sources.entry(name).or_insert(row)
+        }
+        let (index, owner, frames) = match sources.get_mut(name).unwrap() {
+            Source::Passthrough(row) => {
+                if input.bitrate.is_some() || input.mono.is_some() {
+                    return Err(error("bitrate and mono require WAV, not Opus passthrough"));
+                }
+                *row
+            }
+            Source::Wave(wave) => {
+                let kbps = input.bitrate.unwrap_or(64);
+                let mono = input.mono.unwrap_or(false) && wave.stereo;
+                let entry = recipes.entry((name, kbps, mono));
+                *match entry {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        let rec = wave
+                            .convert(kbps, mono, &mut work, output.is_some())
+                            .map_err(error)?;
+                        e.insert(store(rec, &mut cost))
+                    }
+                }
+            }
         };
         if input.range.end > frames {
             return Err(error("loop exceeds trimmed Opus duration"));
@@ -368,4 +416,35 @@ pub(super) fn process(
         v[start..start + 4].copy_from_slice(&(report.stored as u32).to_le_bytes());
     }
     Ok(report)
+}
+
+type Row<'a> = (u8, &'a String, u32);
+
+fn store<'a>(
+    rec: Recording,
+    id: &'a String,
+    cost: &mut RecordingCost,
+    unique: &mut BTreeMap<[u8; 32], Row<'a>>,
+    bodies: &mut Vec<u8>,
+) -> Row<'a> {
+    let count = rec.offsets.len() / 4 - 1;
+    let mut header = vec![rec.channels];
+    header.extend(rec.skip.to_le_bytes());
+    header.extend(rec.frames.to_le_bytes());
+    header.extend((count as u32).to_le_bytes());
+    let key = Sha256::new()
+        .chain_update(&header)
+        .chain_update(&rec.offsets)
+        .chain_update(&rec.packets)
+        .finalize();
+    let next = unique.len() as u8;
+    *unique.entry(key.into()).or_insert_with(|| {
+        cost.index = rec.offsets.len();
+        cost.packets = rec.packets.len();
+        bodies.extend(((header.len() + cost.index + cost.packets) as u32).to_le_bytes());
+        bodies.extend(header);
+        bodies.extend(rec.offsets);
+        bodies.extend(rec.packets);
+        (next, id, rec.frames)
+    })
 }
