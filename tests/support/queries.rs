@@ -63,10 +63,19 @@ fn admission_and_recovery() {
             assert(hits[1] == nil)
         end
     "#;
+    // Pinned two-seat update: 72 input/result units, four 128 + 16*96
+    // casts and 385 interpreter interrupts. Removing one target per cast
+    // (not one loop iteration) must buy exactly 4*96 extra loop edges.
+    let fewer = full.replace("for i=1,4", "t[16]=nil; for i=1,4");
     for (name, body, exit) in [
         ("control", "for i=1,4000 do end", 0),
         ("wrong-type", "for i=1,80 do ax.query(false) end", 4),
         ("full", full, 0),
+        ("below", &format!("for i=1,2886 do end; {full}"), 0),
+        ("at", &format!("for i=1,2887 do end; {full}"), 0),
+        ("one-over", &format!("for i=1,2888 do end; {full}"), 4),
+        ("fewer", &format!("for i=1,3271 do end; {fewer}"), 0),
+        ("fewer-over", &format!("for i=1,3272 do end; {fewer}"), 4),
         ("over", &format!("for i=1,4000 do end; {full}"), 4),
         ("fresh", full, 0),
     ] {

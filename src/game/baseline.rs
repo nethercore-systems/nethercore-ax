@@ -222,6 +222,8 @@ fn restore_replays_game_rng_not_document_state() {
         assert(not editor_clock and not project and not string and not math)
         assert(random_u16 == ax.random_u16)
         return {init=function() end, draw=function() end, update=function()
+            local x='x'
+            for i=1,19 do x=x..x end
             ax.finish_match({scores={random_u16(), ax.random_u16()}})
         end}
     "#,
@@ -232,18 +234,78 @@ fn restore_replays_game_rng_not_document_state() {
     let vm = game.vm.as_mut().unwrap();
     let image = vm.save();
     let inputs = [crate::Sample::default(); 2];
-    let before = vm.update(&inputs).unwrap().unwrap();
+    let update = |vm: &mut super::Vm| {
+        let result = vm.update(&inputs).unwrap().unwrap();
+        // Quiescent VM: these queries neither allocate nor advance the GC.
+        unsafe {
+            assert_eq!(lua_gc(vm.l, LUA_GCISRUNNING, 0), 0);
+            assert!(lua_gc(vm.l, LUA_GCCOUNT, 0) < 512);
+        }
+        result
+    };
+    let before = update(vm);
     doc.run(|lua| lua.load("cached = project.read; marker = 42").exec())
         .unwrap();
     drop(lease);
     vm.restore(&image).unwrap();
-    assert_eq!(vm.update(&inputs).unwrap().unwrap(), before);
+    assert_eq!(update(vm), before);
     drop(game);
     doc.run(|lua| {
         lua.load("local _, e = cached('ax.toml'); assert(e.code == 'expired' and marker == 42)")
             .exec()
     })
     .unwrap();
+}
+
+#[test]
+fn document_native_work_shares_the_callback_budget() {
+    let project = project();
+    let (vm, _lease) = project.grant(Access::Read).unwrap();
+    // The iterator's cursor and subject survive a collection in this VM only.
+    vm.run(|lua| {
+        lua.load("scan = ('ab'):gmatch('.'); assert(scan() == 'a')")
+            .exec()
+    })
+    .unwrap();
+    vm.run(|lua| lua.load("assert(scan() == 'b' and scan() == nil)").exec())
+        .unwrap();
+    // A native substitution re-enters Luau. Each replacement must see the
+    // same allowance, not a new host entry or an unmetered nested callback.
+    let replace = |edges| {
+        format!(
+            "return (string.gsub('ab', '.', function(c) for i=1,{edges} do end; return c..c end))"
+        )
+    };
+    assert_eq!(
+        vm.run(|lua| lua.load(replace(4000)).eval::<String>())
+            .unwrap(),
+        "aabb"
+    );
+    let err = vm.run(|lua| lua.load(replace(5000)).exec()).unwrap_err();
+    assert_eq!(err.downcast_ref(), Some(&crate::host::Stop::Work));
+    assert!(vm.run::<()>(|_| panic!("reentered stopped VM")).is_err());
+
+    let (fresh, _lease) = project.grant(Access::Read).unwrap();
+    fresh
+        .run(|lua| lua.load("assert(scan == nil)").exec())
+        .unwrap();
+    // 64 KiB input allowance: 64 native units plus call and return.
+    for edges in [9933, 9934, 9936] {
+        let code = format!("for i=1,{edges} do end; return project.read('ax.toml').source");
+        let result = fresh.run(|lua| lua.load(code).eval::<String>());
+        if edges == 9936 {
+            // After the call interrupt only 63 remain: fail in charge_native.
+            assert_eq!(
+                result.unwrap_err().downcast_ref(),
+                Some(&crate::host::Stop::Work)
+            );
+        } else {
+            assert_eq!(
+                result.unwrap(),
+                fs::read_to_string("examples/pickup/ax.toml").unwrap()
+            );
+        }
+    }
 }
 
 #[test]

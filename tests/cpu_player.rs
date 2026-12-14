@@ -811,6 +811,45 @@ fn admission_and_output_fail_closed() {
 }
 
 #[test]
+fn collected_updates_or_terminal_fault() {
+    // Each call creates a different 1 MiB string plus its predecessors.
+    // Six successful calls cannot fit without reclaiming the dead strings.
+    let entry = r#"
+        local n=0
+        return {init=function() end, draw=function() end, update=function()
+            n+=1
+            if n==2 then ax.finish_match({scores={n,7}}) end
+            local x=n..''
+            for i=1,20 do x=x..x end
+        end}
+    "#;
+    let c = Case::with_project("collection", PROJECT, entry);
+    let ok = c.run("at", "6", "--neutral", 0);
+    assert_eq!(ok["result"], score(2, 7));
+    for (reason, body) in [
+        ("memory_budget", "x=x..x"),
+        ("work_budget", "for i=1,10000 do end"),
+    ] {
+        c.export(
+            PROJECT,
+            &entry.replace(
+                "do x=x..x end",
+                &format!("do x=x..x end; if n==2 then {body} end"),
+            ),
+        );
+        let r = c.run(reason, "6", "--neutral", 4);
+        assert_eq!(r["reason"], reason);
+        assert_eq!(r["phase"], "update");
+        assert_eq!(r["failed_tick"], 1);
+        assert_eq!(r["forward"], 1);
+        assert_eq!(r["last_confirmed"], 0);
+        assert_eq!(r, c.run(&format!("repeat-{reason}"), "6", "--neutral", 4));
+    }
+    c.export(PROJECT, entry);
+    assert_eq!(ok, c.run("fresh", "6", "--neutral", 0));
+}
+
+#[test]
 fn callbacks_and_failed_tick_are_not_guest_diagnostics() {
     let c = Case::new("faults");
     for name in ["init", "update", "draw"] {

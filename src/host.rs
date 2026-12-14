@@ -407,6 +407,47 @@ mod tests {
     }
 
     #[test]
+    fn editor_dispatch_boundaries() -> Result<()> {
+        // One interrupt per numeric loop edge and one on return. Distinct
+        // strings prevent interning from masking missed boundary collections.
+        for (edges, doubles, stop) in [
+            (9998, 18, None),
+            (9999, 19, None),
+            (10000, 19, Some(Stop::Work)),
+            (9999, 20, Some(Stop::Memory)),
+            (9999, 19, None),
+        ] {
+            let source = format!(
+                "local n=0; return function() n+=1; local x=n..'';
+                 for i=1,{doubles} do x=x..x end; for i=1,{} do end end",
+                edges - doubles
+            );
+            let mut app = Editor::start(&source, true, true)?;
+            let clock = Rc::downgrade(app.active_handler().0.clock.as_ref().unwrap());
+            if let Some(reason) = stop {
+                let err = app.dispatch(Event::Press).unwrap_err();
+                assert_eq!(err.downcast_ref(), Some(&reason), "{err}");
+                assert!(!app.held && clock.upgrade().is_none());
+                assert!(
+                    app.dispatch(Event::Redraw)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("stopped")
+                );
+            } else {
+                for _ in 0..6 {
+                    app.dispatch(Event::Press)?;
+                    let vm = &app.active_handler().0;
+                    assert_eq!(vm.meter.remaining.get(), FIXTURE_WORK - edges - 1);
+                    assert!(!vm.lua.gc_is_running());
+                    assert!(vm.lua.used_memory() < 1 << 19);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn work_allowance_resets_only_at_host_entry() -> Result<()> {
         let vm = HostVm::new(2 << 20, 100, Duration::from_secs(5))?;
         let f = vm.lua.load("for i = 1, 60 do end").into_function()?;
@@ -424,6 +465,31 @@ mod tests {
             vm.run(|_| Ok(())).unwrap_err().downcast_ref(),
             Some(&Stop::Work)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn editor_live_heap_exact_fit() -> Result<()> {
+        // Host-only allocations, not a new guest binding. Keep the handler
+        // rooted and measure the pinned allocator's large-buffer overhead.
+        let app = Editor::start("return function() end", false, false)?;
+        let vm = &app.active_handler().0;
+        let overhead = vm.run(|lua| {
+            let _probe = lua.create_buffer_with_capacity(64 << 10)?;
+            Ok(lua.used_memory() - (64 << 10))
+        })?;
+        let cap = 2 << 20;
+        for total in [cap - 1, cap, cap + 1] {
+            let result = vm.run(|lua| {
+                let _buffer = lua.create_buffer_with_capacity(total - overhead)?;
+                Ok(lua.used_memory())
+            });
+            if total > cap {
+                assert_eq!(result.unwrap_err().downcast_ref(), Some(&Stop::Memory));
+            } else {
+                assert_eq!(result?, total);
+            }
+        }
         Ok(())
     }
 
