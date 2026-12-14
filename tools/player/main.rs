@@ -590,15 +590,18 @@ fn attach_cli() {
             STD_OUTPUT_HANDLE, SetStdHandle,
         },
     };
-    // SAFETY: single-threaded startup. Borrow the process's handles; attachment
-    // can replace all three even when only one stream needs the parent console.
+    // Only diagnostics use the parent console. stdout is silent and peer
+    // tickets come from a private pipe, never from interactive input.
+    // SAFETY: single-threaded startup. Attachment can replace all three handles.
     unsafe {
-        let streams = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| {
+        if GetFileType(GetStdHandle(STD_ERROR_HANDLE)) != FILE_TYPE_UNKNOWN {
+            return;
+        }
+        let streams = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE].map(|id| {
             let handle = GetStdHandle(id);
             (id, handle, GetFileType(handle) != FILE_TYPE_UNKNOWN)
         });
-        if streams.iter().any(|&(_, _, valid)| !valid) && AttachConsole(ATTACH_PARENT_PROCESS) != 0
-        {
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
             for (id, handle, valid) in streams {
                 if valid {
                     SetStdHandle(id, handle);

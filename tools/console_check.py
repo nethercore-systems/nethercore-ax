@@ -14,6 +14,71 @@ WINDOWS = os.name == 'nt'
 SUFFIX = '.exe' if WINDOWS else ''
 
 
+def check_attachment(exe):
+    # This parent has a private console. Observe membership, never send signals.
+    import ctypes as c
+    import msvcrt
+    import time
+
+    kernel = c.WinDLL('kernel32')
+
+    def members():
+        ids = (c.c_ulong * 32)()
+        n = kernel.GetConsoleProcessList(ids, len(ids))
+        assert 0 < n <= len(ids) and os.getpid() in ids[:n]
+        return ids[:n]
+
+    attached = []
+    for missing in ('stdin', 'stdout', 'none', 'stderr'):
+        info = sp.STARTUPINFO()
+        info.dwFlags |= sp.STARTF_USESTDHANDLES
+        handles = []
+        with open(os.devnull, 'rb') as inp, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            for name, attr, stream in [('stdin', 'hStdInput', inp), ('stdout', 'hStdOutput', out),
+                                       ('stderr', 'hStdError', err)]:
+                handle = 0
+                if missing != name:
+                    handle = msvcrt.get_osfhandle(stream.fileno())
+                    os.set_handle_inheritable(handle, True)
+                    handles.append(handle)
+                setattr(info, attr, handle)
+            info.lpAttributeList = {'handle_list': handles}
+            args = 'run game.axrom --session session.json --ticks 120 --neutral --paced --out'
+            p = sp.Popen([exe, *args.split(), missing], cwd=exe.parent, startupinfo=info)
+            try:
+                deadline = time.monotonic() + 15
+                seen = sampled = False
+                while p.poll() is None and time.monotonic() < deadline:
+                    if (exe.parent / missing).is_dir():
+                        seen |= p.pid in members()
+                        sampled = True
+                    time.sleep(.02)
+                assert p.wait(timeout=1) == 0 and sampled
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=5)
+            report = json.loads((exe.parent / missing / 'report.json').read_bytes())
+            assert report['last_confirmed'] == 119
+            if seen:
+                attached.append(missing)
+            print('missing', missing, 'attached', seen, 'confirmed', report['last_confirmed'])
+            assert sp.run([exe, 'unknown'], startupinfo=info, timeout=10).returncode == 2
+            err.seek(0)
+            assert (b'invalid_input: usage' in err.read()) == (missing != 'stderr')
+            assert out.seek(0, 2) == 0
+    screen = os.open('CONOUT$', os.O_RDONLY)
+    try:
+        text = c.create_unicode_buffer(4096)
+        count = c.c_ulong()
+        assert kernel.ReadConsoleOutputCharacterW(c.c_void_p(msvcrt.get_osfhandle(screen)),
+                                                 text, len(text), 0, c.byref(count))
+        assert text[:count.value].count('invalid_input: usage') == 1
+    finally:
+        os.close(screen)
+    assert attached == ['stderr'], attached
+
+
 def check(bin_dir, root):
     play = root / 'moved game'
     play.mkdir()
@@ -61,6 +126,12 @@ def check(bin_dir, root):
             assert digest(frame) == p.stderr[-32:].hex()
             assert 0 < int.from_bytes(frame[:4], 'little') < len(frame) - 4
     if WINDOWS:
+        info = sp.STARTUPINFO()
+        info.dwFlags |= sp.STARTF_USESHOWWINDOW
+        info.wShowWindow = sp.SW_HIDE
+        sp.run([sys.executable, '-B', __file__, '--attachment', exe], startupinfo=info,
+               creationflags=sp.CREATE_NEW_CONSOLE, stdin=sp.DEVNULL, stdout=sys.stdout,
+               stderr=sys.stderr, check=True, timeout=120)
         image = exe.read_bytes()
         pe = int.from_bytes(image[60:64], 'little')
         assert image[pe:pe+4] == b'PE\0\0' and image[pe+92:pe+94] == b'\x02\0'
@@ -116,5 +187,8 @@ def check(bin_dir, root):
 if __name__ == '__main__':
     if not __debug__:
         raise RuntimeError('enable assertions')
+    if WINDOWS and sys.argv[1] == '--attachment':
+        check_attachment(Path(sys.argv[2]))
+        sys.exit(0)
     with tempfile.TemporaryDirectory(prefix='AX Console ') as directory:
         check(Path(sys.argv[1]).resolve(), Path(directory))
