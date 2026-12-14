@@ -117,12 +117,21 @@ impl Linker {
                 return None;
             }
             if offset == 0 {
-                // All parameters share one generated line. Luau names the failed binding.
-                let alias = reason.split_once("allocate ")?.1.split_once(':')?.0;
-                offset = factory.lines().position(|line| {
+                // Parameters share one generated line. Count only authored imports.
+                let mut imports = factory.lines().enumerate().filter_map(|(at, line)| {
                     let mut words = line.split_ascii_whitespace();
-                    words.next() == Some("--@import") && words.next() == Some(alias)
-                })?;
+                    (words.next()? == "--@import").then_some((at, words.next()?))
+                });
+                let (allocation, limit) = reason
+                    .split_once("allocate ")?
+                    .1
+                    .split_once(": exceeded limit ")?;
+                offset = if allocation.ends_with(" registers") {
+                    // Aggregate failure: point to the first import beyond Luau's reported limit.
+                    imports.nth(limit.parse().ok()?)?.0
+                } else {
+                    imports.find(|&(_, alias)| alias == allocation)?.0
+                };
             }
             return Some(format!("{origin}:{offset}:{reason}"));
         }

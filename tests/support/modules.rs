@@ -137,6 +137,27 @@ fn linked_register_errors_point_to_the_import_or_local() {
         assert_eq!(hash(&cart), before);
         assert_eq!(c.run(name, "4", BOTH, 0)["result"], score(1, 0));
     }
+    // Above 255 Luau reports the whole parameter list, not a named local.
+    let before = hash(&cart);
+    imports.push_str("-- skip this line when counting bindings\n");
+    for i in 200..257 {
+        c.put(&format!("m{i}.luau"), "--@module game 1\nreturn 1");
+        imports.push_str(&format!("--@import a{i} m{i}\n"));
+        if i >= 254 {
+            let out = export(&imports);
+            let err = String::from_utf8_lossy(&out.stderr);
+            let expected = if i == 254 {
+                "face.luau:203:"
+            } else {
+                "face.luau:258:"
+            };
+            assert!(
+                !out.status.success() && err.contains("main -> face") && err.contains(expected),
+                "{err}"
+            );
+            assert_eq!(hash(&cart), before);
+        }
+    }
 }
 
 #[test]
