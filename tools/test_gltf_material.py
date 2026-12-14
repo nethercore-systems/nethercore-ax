@@ -1,6 +1,7 @@
 """Portable pickup import. CPU qualification in CI; explicit Player capture only."""
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -15,6 +16,8 @@ from mesh_check import SIZES, digest, pack_pickup, pickup_trace, run_pickup, wri
 
 PICKUP = Path('examples/pickup')
 SUFFIX = '.exe' if sys.platform == 'win32' else ''
+TARGET = Path(os.environ.get('CARGO_TARGET_DIR', 'target')).resolve()
+DEVKIT = TARGET / 'debug' / ('ax-devkit' + SUFFIX)
 ROM = 'ede54da0d38fb182c2d4fe834266f31eed0374862bf1b1a0f003e5f54ecba43a'
 SKIN_ROM = 'cc60fea172abd7a9dba851e9197957944206a22d86793a0b50481ac80a5c2c3a'
 SKIN_EDIT = '5258b55c987181c7517627226f419ef0594bf8ae87a27ea0fbf17aa3c95e5372'
@@ -210,7 +213,7 @@ def decoded_static(record):
 
 class MaterialImport(unittest.TestCase):
     def test_unused_accessor_extent(self):
-        exe = Path('target/debug/ax-devkit'+SUFFIX).resolve()
+        exe = DEVKIT
         for name in ('mesh.gltf', 'mesh.glb'):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
@@ -236,7 +239,7 @@ class MaterialImport(unittest.TestCase):
         asset.write_bytes(blob)
 
     def test_textured_skin(self):
-        exe = Path('target/debug/ax-devkit'+SUFFIX).resolve()
+        exe = DEVKIT
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             out = root/'game.axrom'
@@ -325,7 +328,7 @@ class MaterialImport(unittest.TestCase):
         image.write_bytes(saved)
 
     def test_emission_underflow(self):
-        exe = Path('target/debug/ax-devkit'+SUFFIX).resolve()
+        exe = DEVKIT
         for packed in (False, True):
             with self.subTest(packed=packed), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
@@ -353,7 +356,7 @@ class MaterialImport(unittest.TestCase):
                 self.assertEqual(export(exe, root/'good', out), good)
 
     def test_portable(self):
-        exe = Path('target/debug/ax-devkit'+SUFFIX).resolve()
+        exe = DEVKIT
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             out = root/'game.axrom'
@@ -525,7 +528,7 @@ def capture(root, animated=False):
     if not __debug__:
         raise RuntimeError('enable assertions')
     root.mkdir()
-    player = Path('target/release/ax-console'+SUFFIX).resolve()
+    player = TARGET / 'release' / ('ax-console' + SUFFIX)
     exporter = player.with_name('ax-devkit'+SUFFIX)
     binary = digest(player.read_bytes())
     print('player',binary,'exporter',digest(exporter.read_bytes()),'oracle',digest(Path(__file__).read_bytes()))

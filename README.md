@@ -19,7 +19,7 @@ For contributors: [run one trusted Luau tick](CONTRIBUTING.md#run-one-trusted-lu
 
 ## Open Nethercore AX Console on Windows
 
-1. In File Explorer, copy just `ax-console.exe` to an ordinary folder outside the checkout. Double-click it without a cartridge. Expect one **Nethercore AX Console** window showing **No cartridge loaded**, with no terminal, setup or sign-in.
+1. In File Explorer, double-click `ax-console.exe` without a cartridge. Expect one **Nethercore AX Console** window showing **No cartridge loaded**, with no terminal, setup or sign-in. Contributors can [verify the two applications](CONTRIBUTING.md#check-the-distribution) separately from this interactive check.
 2. Drag a window edge, minimize and restore from the taskbar, then switch to another app and back. The message should stay centered. Close with **×**, then double-click the executable again for a fresh window.
 
 With no arguments the same executable uses the [presentation surface](docs/render-measurements.md#pickup-unlit-v1-ordinary-player-215) and a grant-free [System](docs/adr/0010-application-lifecycle.md) startup. Cartridge selection and switching aren't available yet. For scripts, [wait for Console and check its exit code](docs/cpu-player.md#wait-for-console-on-windows).
@@ -31,7 +31,7 @@ CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-Ctarget-feature=+crt-static' car
 cargo test --locked --release --bin ax-console desktop::idle_surface -- --ignored --exact --nocapture --test-threads=1
 ```
 
-Copy `target/x86_64-pc-windows-msvc/release/ax-console.exe`. The opt-in surface test requires a desktop and GPU. Before consolidation, on Windows 11 x64 (build 26200) it refused a frame before acquisition under memory pressure, then presented at 800×450 and released the window and all 1,444,864 charged graphics bytes on close. Isolated process launches from an empty working directory showed the message before and after resize/minimize/restore, exited 0 on close and reopened. An oversized window request produced a readable Windows error, then exit 1 on dismissal. These checks didn't exercise File Explorer, real focus switching or a disconnected machine; repeat the steps above offline for interactive acceptance.
+This standalone build produces `target/x86_64-pc-windows-msvc/release/ax-console.exe`. Don't mix it with DevKit from another build. The opt-in surface test requires a desktop and GPU. Before consolidation, on Windows 11 x64 (build 26200) it refused a frame before acquisition under memory pressure, then presented at 800×450 and released the window and all 1,444,864 charged graphics bytes on close. Isolated process launches from an empty working directory showed the message before and after resize/minimize/restore, exited 0 on close and reopened. An oversized window request produced a readable Windows error, then exit 1 on dismissal. These checks didn't exercise File Explorer, real focus switching or a disconnected machine; repeat the steps above offline for interactive acceptance.
 
 ## Run the material inspector
 

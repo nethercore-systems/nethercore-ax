@@ -21,6 +21,11 @@ def recording(segments):
     return data
 
 
+def round_result(scores):
+    return dict(tick=179, outcome=dict(kind='scores', teams=False,
+                                      values={'1': scores[0], '2': scores[1]}))
+
+
 def expected(w, h, positions, scores, prompt):
     # Independent 2x bitmap reference, including both views and the scene at the margins.
     clear = bytes([*map(display, (.024, .031, .044)), 255])
@@ -87,7 +92,7 @@ def main(root):
     player = Path('target/release/ax-console' + ('.exe' if sys.platform == 'win32' else '')).resolve()
     exporter = player.with_name('ax-devkit' + player.suffix)
     binary = digest(player.read_bytes())
-    print('Console', binary, 'exporter', digest(exporter.read_bytes()))
+    print('Console', binary, 'DevKit', digest(exporter.read_bytes()))
     root.mkdir()
     play = root / 'play'
     play.mkdir()
@@ -144,8 +149,7 @@ def main(root):
         assert identity['player_sha256'] == binary and identity['inputs_sha256'] == digest(data)
         assert identity['rom_sha256'] == digest((play / (cart+'.axrom')).read_bytes())
         assert identity['hz'] == 120 and identity['paced'] == (mode == 'run')
-        assert report['result'] == (None if not result else dict(tick=179, outcome=dict(
-            kind='scores', teams=False, values={'1': result[0], '2': result[1]}))), (name, report['result'])
+        assert report['result'] == (round_result(result) if result else None), (name, report['result'])
         return report
 
     spawn, zero = (20, 140), (0, 0)

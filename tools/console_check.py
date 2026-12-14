@@ -1,4 +1,4 @@
-"""Exercise the shipped Console from a moved directory, without a terminal."""
+"""Qualify a clean native Console + DevKit installation, then test process edges."""
 import json
 import os
 from pathlib import Path
@@ -8,10 +8,50 @@ import sys
 import tempfile
 
 from mesh_check import SESSION, digest, pickup_trace, write_pickup_inputs
+from round_check import recording, round_result
 
 
 WINDOWS = os.name == 'nt'
 SUFFIX = '.exe' if WINDOWS else ''
+APPS = ('ax-console' + SUFFIX, 'ax-devkit' + SUFFIX)
+
+
+def metadata():
+    return json.loads(sp.check_output(['cargo', 'metadata', '--locked', '--offline',
+                                      '--no-deps', '--format-version', '1']))
+
+
+def check_bins(data):
+    root = Path(data['workspace_root'])
+    actual = sorted((p['name'], t['name'], Path(t['src_path']).relative_to(root).as_posix())
+                    for p in data['packages'] for t in p['targets'] if 'bin' in t['kind'])
+    if actual != [
+        ('ax-bench', 'ax-console', 'tools/player/main.rs'),
+        ('ax-bench', 'ax-devkit', 'tools/ax_devkit.rs'),
+        ('ax-bench', 'copy-floor', 'tools/copy_floor.rs'),
+        ('ax-bench', 'trusted-tick', 'tools/trusted_tick.rs'),
+        ('material-inspector', 'material-inspector', 'fixtures/material-inspector/src/main.rs'),
+    ]:
+        raise ValueError(f'unreviewed workspace bins: {actual}')
+
+
+def check_files(install, expected):
+    names = sorted(p.name for p in install.iterdir())
+    if names != list(APPS):
+        raise ValueError(f'unexpected stage contents: {names}')
+    for name in names:
+        path = install / name
+        if path.is_symlink() or not path.is_file() or digest(path.read_bytes()) != expected[name]:
+            raise ValueError(f'wrong stage identity: {name}')
+
+
+def stage_pair(source, install):
+    install.mkdir()
+    expected = {name: digest((source / name).read_bytes()) for name in APPS}
+    for name in APPS:
+        shutil.copy2(source / name, install / name)
+    check_files(install, expected)
+    return expected
 
 
 def check_attachment(exe):
@@ -79,6 +119,96 @@ def check_attachment(exe):
     assert attached == ['stderr'], attached
 
 
+def devkit(kit, root, env, args, code=0):
+    p = sp.run([kit, *args.split()], cwd=root, env=env, timeout=45,
+               stdin=sp.DEVNULL, capture_output=True, start_new_session=not WINDOWS,
+               creationflags=sp.CREATE_NO_WINDOW if WINDOWS else 0)
+    assert p.returncode == code and bool(p.stderr) == bool(code), p
+    assert not code or b'Receipt:' not in p.stdout, p
+    print('DevKit', args, code, p.stderr.decode().strip())
+    return p
+
+
+def check_distribution(bin_dir, root, env):
+    install = root / 'apps'
+    hashes = stage_pair(bin_dir, install)
+    console, kit = (install / name for name in APPS)
+    print('Stage', sp.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), hashes)
+
+    def run(args, code=0):
+        return devkit(kit, root, env, args, code)
+
+    def smoke(name):
+        folder = root / name
+        report = json.loads((folder / 'receipt/report.json').read_bytes())
+        rom = digest((folder / 'game.axrom').read_bytes())
+        assert report['exit'] == 0 and not report['partial'] and report['forward'] == 14
+        assert report['identity']['player_sha256'] == hashes[console.name]
+        assert report['identity']['rom_sha256'] == rom and 'graphics' not in report
+        assert report['identity']['effective'] == ['cpu_game']
+        print(name, 'Console', report['exit'], rom, report['result'])
+        return report
+
+    run('try queries sensor')
+    assert smoke('sensor')['result']['outcome']['values'] == {'1': 126, '2': 3}
+    run('copy pickup original')
+    run('copy pickup edited')
+    entry = root / 'edited/main.luau'
+    original = entry.read_bytes()
+    assert original == Path('examples/pickup/round.luau').read_bytes()
+    assert original.count(b'local reward = 1') == 1
+    run('check original first')
+    assert smoke('first')['result'] is None
+    good = (root / 'first/receipt/report.json').read_bytes()
+    entry.write_bytes(original.replace(b'local reward = 1', b'local reward = )'))
+    assert b'main.luau:2:' in run('check edited retry', 1).stderr
+    assert not (root / 'retry').exists()
+    entry.write_bytes(original.replace(b'local reward = 1', b'local reward = 2'))
+    run('check edited first', 1)
+    assert (root / 'first/receipt/report.json').read_bytes() == good
+    run('check edited retry')
+    assert smoke('retry')['result'] is None
+    check_files(install, hashes)
+
+    # Separate the applications before author-only exports and Console-only play.
+    play = root / 'offline'
+    play.mkdir()
+    exe = console.rename(play / console.name)
+    assert b'matching ax-console' in run('check edited missing-kit-peer', 1).stderr
+    assert not (root / 'missing-kit-peer/receipt').exists()
+    with (play / 'oversize.axrom').open('wb') as f:
+        f.truncate(16_777_217)
+    refused = run('inspect rom offline/oversize.axrom', 1)
+    assert not refused.stdout and b'exceeds 16777216' in refused.stderr
+    write_pickup_inputs(play)
+    shutil.copyfile(root / 'original/session.json', play / 'session.json')
+    inputs = recording([(180, 3)])
+    (play / 'both.bin').write_bytes(inputs)
+    for project, check_dir, points in [('edited', 'retry', 2), ('original', 'first', 1)]:
+        run(f'export {project} {project}.axrom')
+        rom = (root / (project + '.axrom')).rename(play / (project + '.axrom'))
+        data = rom.read_bytes()
+        assert data == (root / check_dir / 'game.axrom').read_bytes()
+        view = json.loads(run(f'inspect rom offline/{rom.name}').stdout)
+        assert view['packaged'] == len(data) and view['mesh']['id'] == 'pickup'
+        assert rom.read_bytes() == data
+        args = '--session session.json --ticks 180 --input-schema move.json --inputs both.bin --out'
+        p = sp.run([exe, 'run', rom.name, *args.split(), project], cwd=play, env=env,
+                   stdin=sp.DEVNULL, capture_output=True, timeout=45)
+        assert p.returncode == 0 and not p.stdout and not p.stderr, p
+        report = json.loads((play / project / 'report.json').read_bytes())
+        assert report['exit'] == 0 and not report['partial'] and report['last_confirmed'] == 179
+        assert report['result'] == round_result((points, 0)) and 'graphics' not in report
+        identity = report['identity']
+        assert identity['required'] == identity['effective'] == ['cpu_game']
+        assert identity['player_sha256'] == hashes[exe.name] and identity['rom_sha256'] == digest(data)
+        assert identity['inputs_sha256'] == digest(inputs)
+        print(project, 'Console', p.returncode, digest(data), report['result'])
+    assert (root / 'original/main.luau').read_bytes() == original
+    exe.rename(console)
+    check_files(install, hashes)
+
+
 def check_devkit(bin_dir, root, env):
     kit = root / ('ax-devkit' + SUFFIX)
     console = root / ('ax-console' + SUFFIX)
@@ -88,12 +218,7 @@ def check_devkit(bin_dir, root, env):
     isolated = dict(env, PATH=str(project))
 
     def run(args, code=0):
-        p = sp.run([kit, *args.split()], cwd=root, env=isolated, timeout=45,
-                   stdin=sp.DEVNULL, capture_output=True, start_new_session=not WINDOWS,
-                   creationflags=sp.CREATE_NO_WINDOW if WINDOWS else 0)
-        assert p.returncode == code and bool(p.stderr) == bool(code), p
-        print('DevKit', args, code, p.stderr.decode().strip())
-        return p
+        return devkit(kit, root, isolated, args, code)
 
     assert b'export PROJECT_DIR' in run('').stdout
     run('copy queries source')
@@ -156,6 +281,14 @@ def check_devkit(bin_dir, root, env):
 
 
 def check(bin_dir, root):
+    data = metadata()
+    check_bins(data)
+    assert bin_dir == Path(data['target_directory']).resolve() / 'release'
+    assert not root.resolve().is_relative_to(Path(data['workspace_root']).resolve())
+    env = dict(os.environ, PATH='')
+    for key in ('DISPLAY', 'WAYLAND_DISPLAY'):
+        env.pop(key, None)
+    check_distribution(bin_dir, root, env)
     play = root / 'moved game'
     play.mkdir()
     exe = play / ('ax-console' + SUFFIX)
@@ -166,10 +299,7 @@ def check(bin_dir, root):
     cart = cart.rename(play / cart.name)
     write_pickup_inputs(play)
     binary, rom = digest(exe.read_bytes()), digest(cart.read_bytes())
-    print('Console', binary, 'ROM', rom, 'exporter', digest(exporter.read_bytes()))
-    env = os.environ.copy()
-    for key in ('DISPLAY', 'WAYLAND_DISPLAY'):
-        env.pop(key, None)
+    print('Console', binary, 'ROM', rom, 'DevKit', digest(exporter.read_bytes()))
     check_devkit(bin_dir, root, env)
 
     def invoke(args, code, stdout=sp.PIPE, stderr=sp.PIPE):

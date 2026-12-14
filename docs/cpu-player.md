@@ -29,7 +29,7 @@ Win again: the winner now gets two. Try `local reward = )` and repeat with `play
 
 DevKit launches carry a private build tag checked before Game admission. This catches mixed installations, not tampering. If Console rejects the launch without a receipt, replace both applications from one trusted build and retry in a fresh folder. Independently rebuilt copies can differ even at the same revision.
 
-Contributors: run `cargo build --locked --release --bin ax-devkit --bin ax-console` and stage those two executables from `target/release` together outside the checkout. For the independent score and pixel checks see [Race for one pickup](#race-for-one-pickup).
+Contributors: [verify a fresh installation](../CONTRIBUTING.md#check-the-distribution) without copying a release directory. For the independent score and pixel checks see [Race for one pickup](#race-for-one-pickup).
 
 ## Inspect a moved ROM
 

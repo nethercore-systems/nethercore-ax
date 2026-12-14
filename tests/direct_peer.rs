@@ -173,7 +173,8 @@ fn ticket() -> [u8; 40] {
 }
 
 fn receipt_root(now: SystemTime) -> PathBuf {
-    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let target =
+        PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into()));
     fs::create_dir_all(&target).unwrap();
     let pid = std::process::id();
     let stamp = now.duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -208,10 +209,7 @@ fn prepare() -> PathBuf {
 
 fn prepare_inputs() -> PathBuf {
     let root = receipt_root(SystemTime::now());
-    println!(
-        "receipts: target/{}",
-        root.file_name().unwrap().to_string_lossy()
-    );
+    println!("receipts: {}", root.file_name().unwrap().to_string_lossy());
     let session = json!({"version":1,"mode":"pickup-duel","player_count":2,"slots":[1,2],"teams":[1,2],"seed":2,"params":{"spawn_distance":2},"starting_saves":[null,null]});
     fs::write(root.join("duel.json"), session.to_string()).unwrap();
     fs::write(

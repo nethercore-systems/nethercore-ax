@@ -544,6 +544,7 @@ fn inventory() {
     let first = generate();
     let second = generate();
     assert!(first == second, "non-deterministic Luau baseline");
-    fs::create_dir_all("target").unwrap();
-    fs::write("target/luau-baseline.json", first).unwrap();
+    let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
+    fs::create_dir_all(&target).unwrap();
+    fs::write(Path::new(&target).join("luau-baseline.json"), first).unwrap();
 }
