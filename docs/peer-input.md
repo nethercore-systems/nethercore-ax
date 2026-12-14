@@ -57,6 +57,16 @@ The [local driver](cpu-player.md#inputs-and-receipt-v1) alone reports `limits.at
 
 `limits.sync_timeout_seconds` (2) applies to the in-process GGRS link after startup. `wait_timeout_seconds` (5) applies to the ticket and each socket wait, with socket waits also capped by the remaining `timeout_seconds` (60) from socket startup. A transport timeout is not a simulation stall. As for local runs, require a complete report (at most 64 KiB) and exit 0. A failed run has no result even if `peer.publications` records an earlier live publication.
 
+### Confirmed spectator HUD (#428)
+
+On a complete, successful `rects` or `texture` run, compare `peer.hud_trace` alongside the unchanged rectangle trace and the separate `result`. `rows` must equal the requested tick count. `quads` counts sprites and glyphs across those rows: zero means the spectator emitted no HUD quads, not that a winner was visible. `hud_trace` is null for `disabled`, `slow` or failed runs with a peer receipt; a missing field (including older receipts) is not evidence either. Never use a partial report's prefix or digest as a completed run.
+
+`sha256` covers one validated command list per confirmed tick in order, including empty lists. The late row comes from the corrected boundary, never initialization, prediction or an extra redraw. Each row starts with canvas width and height (both zero if unset), then quad count. In painter order, encode `0, image, source x/y/w/h` for a sprite or `1, font, scalar` for a glyph, then destination x/y/w/h, RGBA and clip left/top/right/bottom. All words are little-endian 32-bit integers; signed coordinates use two's complement. This compares commands, not mesh draws, asset contents, pixels, hidden VM state or a peer's honesty.
+
+The host streams at most 32 quads per existing view (12 header bytes plus at most 60 bytes per quad) into one extra hash with two counters. No extra draw, stored HUD history, guest work or network bytes. At 4096 ticks the added compact report field costs at most 117 bytes including its comma. The 64 KiB report cap still applies.
+
+The ordinary workspace test `peer_hud::confirmed_round` exports the two-point [round](../examples/pickup/round.luau) at distance 60. Over 182 ticks both held gives 2–0; releasing slot 1 on tick 179 gives 0–2. Both hash 182 empty rectangle arrays. Compare HUD hashes across owners and delivery schedules, then change only the winning digit at fixed input. On a graphics host run `cargo test --locked --release -p ax-bench --test direct_peer peer_hud -- --include-ignored --nocapture --test-threads=1` to include distance 2 with the same ROM. The wrong prediction at tick 5 must match the held control; the corrected and next frames must match straight delivery on that host.
+
 ## Offscreen rollback check (#74)
 
 Append one local option before `--out`, after any `--late T`. It does not change agreement or input delivery. `--no-draw` skips draw entirely. `--check-slow` draws odd ticks, plus the prediction, correction and next forward boundary. `--check-texture` draws twice per forward tick without pacing, plus one corrected draw. Both GPU checks use the [Player mesh and HUD passes](render-measurements.md) with one spectator, at most eight ticks and 17 readbacks. Only the default and full-rate paths hash every confirmed rectangle row.

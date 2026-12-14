@@ -1,0 +1,179 @@
+use super::*;
+
+fn round(distance: usize, entry: &str) -> PathBuf {
+    let root = prepare_inputs();
+    let project = root.join("source");
+    fs::create_dir(&project).unwrap();
+    for name in ["ax.toml", "mesh.json"] {
+        fs::copy(Path::new("examples/pickup").join(name), project.join(name)).unwrap();
+    }
+    fs::write(project.join("main.luau"), entry).unwrap();
+    ax_bench::cartridge::export::build(&project)
+        .unwrap()
+        .publish(&root.join("pickup.axrom"))
+        .unwrap();
+    let session = root.join("duel.json");
+    let mut context: Value = serde_json::from_slice(&fs::read(&session).unwrap()).unwrap();
+    context["params"]["spawn_distance"] = json!(distance);
+    fs::write(session, context.to_string()).unwrap();
+    let contact = distance * 3 - 1;
+    for (name, end) in [("hold", contact + 3), ("release", contact)] {
+        let mut bytes = vec![0; (contact + 3) * 44];
+        for (tick, row) in bytes.chunks_exact_mut(44).enumerate() {
+            row[0] = u8::from(tick < end);
+            row[8] = u8::from(tick == 0);
+            row[16] = u8::from(tick == end);
+        }
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    root
+}
+
+fn play(
+    root: &Path,
+    ticks: usize,
+    release: bool,
+    late: bool,
+    swap: bool,
+    options: &[&str],
+) -> [Value; 2] {
+    let contact = ticks - 3;
+    let launch = |id, first| {
+        let name = format!(
+            "{}-{release}-{late}-{swap}-{id}",
+            options.first().unwrap_or(&"cpu").trim_start_matches('-')
+        );
+        Player::with_options(
+            root,
+            &name,
+            0,
+            "duel.json",
+            if first && release { "release" } else { "hold" },
+            (ticks, late.then_some(contact)),
+            options,
+        )
+    };
+    let reports = finish_pair(launch('a', !swap), launch('b', swap), &mut [0, 0], swap, 0);
+    for r in &reports {
+        let peer = &r["peer"];
+        assert_eq!(r["forward"], ticks);
+        assert_eq!(r["last_confirmed"], ticks - 1);
+        assert_eq!(peer["publications"], 1);
+        assert_eq!(r["result"]["tick"], contact);
+        assert_eq!(
+            r["result"]["outcome"]["values"],
+            if release {
+                json!({"1":0,"2":2})
+            } else {
+                json!({"1":2,"2":0})
+            }
+        );
+        for field in ["restores", "max_depth", "resimulated"] {
+            assert_eq!(r[field], u8::from(late && release && peer["slot"] == 2));
+        }
+        if options == ["--no-draw"] {
+            assert_eq!(peer["trace_sha256"], Value::Null);
+            assert_eq!(peer["confirmed"], json!([]));
+            assert_eq!(peer["prediction"], Value::Null);
+            continue;
+        }
+        if late {
+            assert_eq!(peer["prediction"]["confirmed"], contact - 1);
+            assert_eq!(peer["prediction"]["publications"], 0);
+        }
+        assert_eq!(peer["confirmed"], json!([[], [], [], [], [], [], [], []]));
+        assert_eq!(peer["hud_trace"]["rows"], ticks);
+        // Spectator: 18 quads before contact, 27 on each of three win frames.
+        assert_eq!(peer["hud_trace"]["quads"], contact * 18 + 3 * 27);
+        assert_eq!(peer["hud_trace"]["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(
+            peer["trace_sha256"],
+            format!("{:x}", Sha256::digest("[]".repeat(ticks)))
+        );
+        println!(
+            "scores={} rectangles={} hud={}",
+            r["result"]["outcome"]["values"], peer["trace_sha256"], peer["hud_trace"]
+        );
+    }
+    assert_eq!(
+        reports[0]["peer"]["hud_trace"],
+        reports[1]["peer"]["hud_trace"]
+    );
+    reports
+}
+
+fn edited() -> String {
+    include_str!("../../examples/pickup/round.luau").replace("local reward = 1", "local reward = 2")
+}
+
+#[test]
+fn confirmed_round() {
+    let entry = edited();
+    let root = round(60, &entry);
+    let held = play(&root, 182, false, false, false, &[]);
+    let straight = play(&root, 182, true, false, false, &[]);
+    let correct = &straight[0]["peer"]["hud_trace"];
+    assert_ne!(correct["sha256"], held[0]["peer"]["hud_trace"]["sha256"]);
+    let swapped = play(&root, 182, true, false, true, &[]);
+    assert_eq!(&swapped[0]["peer"]["hud_trace"], correct);
+    for swap in [false, true] {
+        let late = play(&root, 182, true, true, swap, &[]);
+        assert_eq!(&late[0]["peer"]["hud_trace"], correct);
+    }
+    let unchanged = play(&root, 182, false, true, false, &[]);
+    play(&root, 182, true, true, false, &["--no-draw"]);
+    assert_eq!(
+        unchanged[0]["peer"]["hud_trace"],
+        held[0]["peer"]["hud_trace"]
+    );
+
+    // Only change the winning digit. A different ROM with identical commands
+    // must still compare equal; neither ROM nor inputs are the observation.
+    for (digits, visible) in [(r#""0", "1", "1""#, true), (r#""0", "1", ("2")"#, false)] {
+        let variant = round(60, &entry.replace(r#""0", "1", "2""#, digits));
+        let other = play(&variant, 182, true, false, false, &[]);
+        for (a, b) in straight.iter().zip(other) {
+            assert_ne!(a["identity"]["rom_sha256"], b["identity"]["rom_sha256"]);
+            assert_eq!(
+                a["identity"]["inputs_sha256"],
+                b["identity"]["inputs_sha256"]
+            );
+            assert_eq!(a["result"], b["result"]);
+            assert_eq!(
+                correct["sha256"] != b["peer"]["hud_trace"]["sha256"],
+                visible
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an offscreen graphics adapter"]
+fn texture_round() {
+    let root = round(2, &edited());
+    let cpu = play(&root, 8, true, false, false, &[]);
+    let texture = &["--check-texture"];
+    let held = play(&root, 8, false, false, false, texture);
+    let straight = play(&root, 8, true, false, false, texture);
+    let late = play(&root, 8, true, true, false, texture);
+    for (a, b) in straight.iter().zip(late) {
+        for r in [a, &b] {
+            assert_eq!(r["peer"]["hud_trace"], cpu[0]["peer"]["hud_trace"]);
+        }
+        let frames = b["artifacts"].as_array().unwrap();
+        assert_eq!(frames.len(), 17);
+        assert_eq!(frames[10]["frame"]["predicted"], true);
+        if b["peer"]["slot"] == 2 {
+            assert_eq!(frames[10]["sha256"], held[1]["artifacts"][10]["sha256"]);
+        }
+        assert_eq!(
+            frames[10]["sha256"] != frames[12]["sha256"],
+            b["peer"]["slot"] == 2
+        );
+        for (index, tick) in [(12, 5), (13, 6)] {
+            assert_eq!(frames[index]["frame"]["tick"], tick);
+            assert_eq!(frames[index]["frame"]["predicted"], false);
+            assert_eq!(frames[index]["sha256"], a["artifacts"][tick * 2]["sha256"]);
+        }
+    }
+}
