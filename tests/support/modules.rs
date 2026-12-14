@@ -9,6 +9,67 @@ const SIDE: &str = "--@module game 1\n--@import next_value counter\nreturn next_
 const COUNTER: &str = "--@module game 1\nassert(not editor_clock and not project and not io and not os and not debug)\nlocal n = 0\nreturn function() n += 1 return n end -- once";
 
 #[test]
+fn directive_prefixes_are_verbatim_comments() {
+    let entry = format!(
+        "--@important keep this note\r\n--@moduleName pickup\n--@imports are handled elsewhere\n{ENTRY}"
+    );
+    let c = Case::with_project("directive-prefixes", PROJECT, &entry);
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(fs::File::open(c.cwd.join("game.axrom")).unwrap(), None)
+        .unwrap();
+    assert_eq!(slot.installed().unwrap().source(), entry);
+    assert_eq!(c.run("comments", "4", BOTH, 0)["result"], score(1, 0));
+}
+
+#[test]
+fn import_errors_point_to_the_declaration() {
+    let c = Case::new("import-errors");
+    let cart = c.cwd.join("game.axrom");
+    let before = hash(&cart);
+    c.put("ax.toml", PROJECT);
+    c.put("mesh.json", MESH);
+    c.put(
+        "main.luau",
+        format!("--@import face face\nassert(face == 7)\n{ENTRY}"),
+    );
+    c.put("tally.luau", "--@module game 1\nreturn 7");
+    let export = || {
+        Command::new(EXPORT)
+            .arg(&c.cwd)
+            .arg(&cart)
+            .output()
+            .unwrap()
+    };
+    for directive in [
+        "--@import end tally",
+        "--@import require tally",
+        "--@import class tally",
+        "--@import",
+        "--@import points tally extra",
+    ] {
+        c.put(
+            "face.luau",
+            format!("--@module game 1\n{directive}\nreturn points"),
+        );
+        let out = export();
+        let err = String::from_utf8_lossy(&out.stderr);
+        println!("{directive}: {err}");
+        assert!(
+            !out.status.success() && err.contains("main -> face") && err.contains("face.luau:2:"),
+            "{err}"
+        );
+        assert_eq!(hash(&cart), before);
+    }
+    c.put(
+        "face.luau",
+        "--@module game 1\n--@import points tally\nreturn points",
+    );
+    assert!(export().status.success());
+    assert_eq!(c.run("points", "4", BOTH, 0)["result"], score(1, 0));
+}
+
+#[test]
 fn linked_game_modules() {
     ax_compile_worker();
     let c = Case::empty("modules");

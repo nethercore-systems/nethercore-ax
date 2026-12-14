@@ -33,6 +33,7 @@ fn validate(name: &str, source: &str) -> Result<usize, String> {
 }
 
 fn imports<'a>(
+    name: &str,
     source: &'a str,
     header: &str,
     root: bool,
@@ -42,34 +43,38 @@ fn imports<'a>(
     let mut edges = Vec::new();
     for (index, line) in source.lines().enumerate() {
         let line = line.trim_ascii();
-        if (index == 0 && !root || line.starts_with("--@module")) && (index != 0 || line != header)
+        let mut parts = line.split_ascii_whitespace();
+        let directive = parts.next();
+        if (index == 0 && !root || directive == Some("--@module")) && (index != 0 || line != header)
         {
             return Err(format!(
                 "expected {header} on line 1; check role and API revision"
             ));
         }
-        if !line.starts_with("--@import") {
+        if directive != Some("--@import") {
             continue;
         }
-        let mut parts = line.split_ascii_whitespace();
-        let directive = parts.next();
+        let at = index + 1;
         let alias = parts.next().unwrap_or_default();
         let id = parts.next().unwrap_or_default();
-        if directive != Some("--@import")
-            || !valid_id(alias)
+        if !valid_id(alias)
             || alias.contains('-')
             || !trackers::filename(&format!("{id}.luau"), &["luau"])
             || parts.next().is_some()
         {
             return Err(format!(
-                "line {}: use --@import name ID with a regular root file stem",
-                index + 1
+                "{name}:{at}: use --@import name ID with a regular root file stem"
+            ));
+        }
+        // Check the generated parameter here, while its original location is known.
+        if validate(name, &format!("return function({alias}) end")).is_err() {
+            return Err(format!(
+                "{name}:{at}: invalid import binding '{alias}'; choose a Game identifier"
             ));
         }
         if !names.insert(alias) || !ids.insert(id) {
             return Err(format!(
-                "line {}: ambiguous import {alias} {id}; use each name and ID once",
-                index + 1
+                "{name}:{at}: ambiguous import {alias} {id}; use each name and ID once"
             ));
         }
         edges.push((alias, id));
@@ -115,7 +120,7 @@ impl Linker {
                 self.original += text.len();
                 // Each source must also parse independently: no closing a neighbour's scope.
                 validate(&name, &text)?;
-                let edges = imports(&text, header, false)?;
+                let edges = imports(&name, &text, header, false)?;
                 let slot = self.visit(project, dep, &text, edges, header)?;
                 self.chain.pop();
                 slot
@@ -145,7 +150,7 @@ pub(super) fn link(
     let source = input(project, &name)?;
     let compiled = validate(&name, &source)?;
     let original = source.len();
-    let edges = imports(&source, header, true).map_err(|e| format!("{root}: {e}"))?;
+    let edges = imports(&name, &source, header, true).map_err(|e| format!("{root}: {e}"))?;
     if edges.is_empty() {
         return Ok((source, original, compiled));
     }
