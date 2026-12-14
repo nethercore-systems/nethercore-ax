@@ -17,6 +17,10 @@ ffmpeg -f lavfi -i 'aevalsrc=0.35*sin(2*PI*443*t)|0.3*sin(2*PI*1331*t):s=44100:d
 ffmpeg -f lavfi -i 'aevalsrc=0.35*sin(2*PI*887*t)|0.3*sin(2*PI*1331*t):s=44100:d=1.25' -c:a libmp3lame -b:a 160k -id3v2_version 0 change.mp3
 ffmpeg -f lavfi -i 'sine=frequency=777:sample_rate=48000:duration=0.25' -c:a flac -sample_fmt s16 mono.flac -c:a libmp3lame -b:a 128k mono.mp3
 ffmpeg -f lavfi -i 'anullsrc=r=48000:cl=stereo:d=1' -c:a flac -sample_fmt s16 -metadata_header_padding 0 -fflags +bitexact silence.flac
+ffmpeg -f lavfi -i 'aevalsrc=0.3*sin(2*PI*345*t):s=48000:d=2' -c:a libvorbis -q:a 5 mono48.ogg
+ffmpeg -f lavfi -i 'aevalsrc=0.3*sin(2*PI*345*t)|0.2*sin(2*PI*1205*t):s=48000:d=2' -c:a libvorbis -q:a 4 stereo48.ogg
 ```
 
-The stereo sources have 55,125 audible frames. `ffprobe -show_packets left.mp3` reports 1,105 skipped samples and 218 discarded at the end. [Tests](../support/compressed.rs) decode packaged packets against the analytic signals on both CI hosts. The optional `independent_decode` compares FFmpeg source decoding and resampling against independently rewrapped libopus output. The 216-byte silent FLAC expands to 192,000 PCM bytes; the library test checks exact and one-byte-short allowances.
+The 48 kHz Vorbis controls have 96,000 audible frames. To reproduce the setup table, vary `s` over 44100 and 48000 and `-q:a` over 3, 4 and 5 for each layout. Hash the third Ogg packet including `05 76 6f 72 62 69 73`, not the page or file. Equal packet lengths do not imply equal setups across rates.
+
+The 44.1 kHz stereo sources have 55,125 audible frames. `ffprobe -show_packets left.mp3` reports 1,105 skipped samples and 218 discarded at the end. [Tests](../support/compressed.rs) decode packaged packets against the analytic signals on both CI hosts. The optional `independent_decode` compares FFmpeg source decoding and resampling against independently rewrapped libopus output. The 216-byte silent FLAC expands to 192,000 PCM bytes; the library test checks exact and one-byte-short allowances.

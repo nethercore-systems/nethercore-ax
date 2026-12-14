@@ -40,6 +40,72 @@ fn content_not_suffix() {
     }
 }
 
+fn rewrap_vorbis(p: &[Vec<u8>], end: u64) -> Vec<u8> {
+    let mut w = PacketWriter::new(Vec::new());
+    w.write_packet(&p[0][..], 1, EndPage, 0).unwrap();
+    w.write_packet(&p[1][..], 1, NormalPacket, 0).unwrap();
+    w.write_packet(&p[2][..], 1, EndPage, 0).unwrap();
+    for packet in &p[3..p.len() - 1] {
+        w.write_packet(&packet[..], 1, NormalPacket, 0).unwrap();
+    }
+    w.write_packet(&p.last().unwrap()[..], 1, EndStream, end)
+        .unwrap();
+    w.into_inner()
+}
+
+#[test]
+fn vorbis_48khz() {
+    let c = Case::with_project("vorbis-48", CONFIG, ENTRY);
+    let dir = c.root.join("source");
+    fs::create_dir(&dir).unwrap();
+    project(
+        &dir,
+        "track={source='music.ogg',usage='music',loop=[1111,90000]}",
+    );
+    let path = dir.join("music.ogg");
+    let dest = dir.join("game.axrom");
+    let limits = Limits {
+        input_bytes: 65536,
+        history_bytes: 32768,
+    };
+    let mono = include_bytes!("../opus/mono48.ogg").as_slice();
+    let stereo = include_bytes!("../opus/stereo48.ogg").as_slice();
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    for (source, channels) in [(mono, 1), (stereo, 2)] {
+        fs::write(&path, source).unwrap();
+        Project::open(&dir, limits).unwrap();
+        export(&dir, true);
+        slot.read_rom(fs::File::open(&dest).unwrap(), None).unwrap();
+        let s = slot.installed().unwrap().stream("track").unwrap();
+        assert_eq!((s.channels, s.frames, s.pre_skip), (channels, 96000, 120));
+        assert_eq!(s.loop_frames, Some(1111..90000));
+    }
+    let good = hash(&dest);
+    // Valid Ogg checksums, but the setup belongs to a different rate or layout.
+    for other in [VORBIS, mono] {
+        let mut p = packets(stereo);
+        p[2] = packets(other).remove(2);
+        fs::write(&path, rewrap_vorbis(&p, 96000)).unwrap();
+        assert!(
+            Project::open(&dir, limits)
+                .err()
+                .unwrap()
+                .detail
+                .contains("setup")
+        );
+        assert!(export(&dir, false).contains("setup"));
+        assert_eq!(hash(&dest), good);
+    }
+    fs::write(path, stereo).unwrap();
+    Project::open(&dir, limits).unwrap();
+    export(&dir, true);
+    assert_eq!(hash(&dest), good);
+    fs::rename(dest, c.cwd.join("game.axrom")).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(c.run("vorbis", "4", BOTH, 0)["result"], score(1, 0));
+}
+
 #[test]
 fn moved_pack() {
     let c = Case::with_project("compressed-move", CONFIG, ENTRY);
@@ -212,16 +278,7 @@ fn rejection_and_retry() {
         if end == 55125 {
             p[2][12] ^= 1;
         }
-        let mut w = PacketWriter::new(Vec::new());
-        w.write_packet(&p[0][..], 1, EndPage, 0).unwrap();
-        w.write_packet(&p[1][..], 1, NormalPacket, 0).unwrap();
-        w.write_packet(&p[2][..], 1, EndPage, 0).unwrap();
-        for packet in &p[3..p.len() - 1] {
-            w.write_packet(&packet[..], 1, NormalPacket, 0).unwrap();
-        }
-        w.write_packet(&p.last().unwrap()[..], 1, EndStream, end)
-            .unwrap();
-        check("three.ogg", &w.into_inner());
+        check("three.ogg", &rewrap_vorbis(&p, end));
     }
     pack(dir, MP3);
     for field in ["loop=[0,60001]", "bitrate=129", "mono=1"] {

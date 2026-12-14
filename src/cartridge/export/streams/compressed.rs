@@ -271,17 +271,28 @@ impl Vorbis {
             // Upstream limits each codebook, not their sum. Admit known bounded
             // libvorbis setups only, before any decoder allocation (not song IDs).
             let hash = format!("{:x}", Sha256::digest(&setup.data));
-            let known = match self.pcm.channels {
-                1 => [
+            let known = match (self.pcm.rate, self.pcm.channels) {
+                (44100, 1) => [
                     "15204c180b5425de9e2c6402ed9a8487300943ed8013ac3ea63e5f073011a732",
                     "1a6785f8c979186c86ecee059a76609e6f44cdfbd7e9cd6ba6361f5bdb019a92",
                     "00830733c1983d78a0c4310d04ce6d80ec6077c73ff9464a86d10e1e97a49a06",
                 ],
-                _ => [
+                (44100, 2) => [
                     "86fb99a97cc994e8359346ccc14f4e81c418d5955c11550a75ed1cd283175e7d",
                     "8dbb400d1883f8e30fd473a66978e934dfd4029393d187050f82e2069ceef7eb",
                     "936eace142731fecb7dff30e8eb7d4f858fa7d1be96675338d65bca0e289effe",
                 ],
+                (48000, 1) => [
+                    "b27f80cb28852e2c96e62c51c8a6fa49123a589161888185c4089edd7215ef70",
+                    "b1a3a1c2751584eea2585654ae118c35bd490ccb8870bf2494ea391a352ee704",
+                    "b31b8ab438221970929ce5efe2b1d3e09dd923b23d2c2599573b48fb674f35ca",
+                ],
+                (48000, 2) => [
+                    "a3286e615432ebd190bd804bc7970f4ae3ef33e2164145a20260c948d4bc7124",
+                    "12f062eaac0fbe65db9c4f84da5c68a019ac14c21a24310ce0405328a03b6d0d",
+                    "e29696dc86b52d72b5611c41a93605302dd96b1e8781ac48ab180fff4cc093fd",
+                ],
+                _ => return Err(VORBIS),
             };
             if granule != 0 || reader.read_packet().is_some() || !known.contains(&hash.as_str()) {
                 return Err(VORBIS);
