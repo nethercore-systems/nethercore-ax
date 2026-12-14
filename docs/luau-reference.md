@@ -10,7 +10,7 @@ AX has three host-selected profiles. Start with the profile that runs your code.
 | --- | --- | --- |
 | `init()` | Once for a fresh session, after context is available | Set up game-owned data. Restoring the initial checkpoint does not call it again. |
 | `update()` | Once per simulation tick, including ticks replayed after a correction | Read the tick’s ordered input and update game state. Do not read wall time or tell an external service about a predicted outcome. |
-| `draw()` | At presentation cadence; zero calls are valid | Present the read-only `ax.view().sample` without changing authoritative state. `ax-player run` skips drawing; [draw](cpu-player.md#check-the-final-draw-without-a-display) records the final views. |
+| `draw()` | At presentation cadence; zero calls are valid | Present the read-only `ax.view().sample` without changing authoritative state. `ax-console run` skips drawing; [draw](cpu-player.md#check-the-final-draw-without-a-display) records the final views. |
 
 Read the agreed, immutable context with `ax.session()`. Game seeds one random stream from the session before loading the entry. `ax.random_u16()` returns an integer from 0 through 65535. Pickup calls it once in `init()` to choose the pickup position. Keep simulation calls in the same order to reproduce a run. Random calls during `draw()` do not advance the simulation stream.
 
@@ -37,7 +37,7 @@ For vectors, scalars and deltas, `i` is 1 or 2. With look and wheel declared as 
 
 Older Game entries can still read `s.held`, `s.pressed` and `s.released` (low eight bits only), `s.axis` (first vector X) and `s.motion` (first delta pair only). Holding just the ninth button gives `s.buttons.held[1] == 256` but `s.held == 0`. The global `random_u16()` is an alias, not a second stream. The [schema-1 duel](../examples/duel) uses `axis` and omits actions. It tests export; the Player rejects it with `missing_schema`.
 
-**DevKit editor preview (planned):** The [playtest design](adr/0013-playtest-isolation.md) calls for a separate ordinary AX Player process. Editor events and tools are not Game inputs.
+**DevKit editor preview (planned):** The [playtest design](adr/0013-playtest-isolation.md) calls for a separate Nethercore AX Console process. Editor events and tools are not Game inputs.
 
 **Trusted fixture only:** The [duel walkthrough](first-duel.md) runs bundled source in a [fixture environment](../tools/duel_surface.rs) without `ax`. It reads `fixture_session` and `fixture.input`, calls the global `random_u16()` and writes observations to `fixture`. These observations are not match results. For the one-tick fixture, `cargo run --locked --quiet --bin trusted-tick` prints `7` (two players plus input five). See the [trusted subset and limits](machine.md#deterministic-luau-trusted-pickup-duel-profile).
 

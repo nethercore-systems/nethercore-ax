@@ -199,7 +199,7 @@ def main(root):
     root.mkdir()
     mesh = sphere()
     cases = [case for size in SIZES for case in oracle(mesh,*size,root)]
-    player = Path('target/release/ax-player' + ('.exe' if sys.platform == 'win32' else '')).resolve()
+    player = Path('target/release/ax-console' + ('.exe' if sys.platform == 'win32' else '')).resolve()
     exporter = player.with_name('ax-export'+player.suffix)
     play, source = root/'play', root/'source'
     play.mkdir()
@@ -233,7 +233,7 @@ return cart
     missing = run_pickup(player, play, mode='check-texture', out='unavailable', backend='gl', code=6)
     assert missing['reason'] == 'adapter' and missing['artifacts'] == []
     binary, rom = digest(player.read_bytes()), digest((play/'game.axrom').read_bytes())
-    print('Player',binary,'ROM',rom)
+    print('Console',binary,'ROM',rom)
     pixels = frames = 0
     for name, mode, backend in [('run','run',''),('draw','draw','')] + [
             (b+'-'+m,m,b) for b in ('Vulkan','Dx12') for m in ('check-texture','check-window')]:

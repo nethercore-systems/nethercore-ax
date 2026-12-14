@@ -9,29 +9,29 @@ AX specifies the machine, not how you build your game. Your Luau code owns movem
 
 A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB** is the aim for ordinary arcade games. Source projects have no AX size cap. The [development exporter](docs/adr/0004-cartridge-budget-and-export.md#export-a-script-project) packages a Luau entry, its declarations and assets.
 
-**Playing?** Open a trusted `.axrom` in **AX Player**. For now, get the matching development Player, session settings and controls from the author. Use the [Windows pickup round command](docs/cpu-player.md#give-the-round-to-a-player), not the empty desktop window below.
+**Playing?** Get the trusted `.axrom`, matching **Nethercore AX Console**, session settings and controls from the author. Use the [Windows pickup round command](docs/cpu-player.md#give-the-round-to-a-player). Opening a ROM by filename alone isn't supported yet.
 
-**Making a game?** With the AX DevKit exporter and matching Player, run `./ax-export.exe examples` to [play the Windows pickup round and change its score](docs/cpu-player.md#play-and-copy-staged-examples). No checkout or build tools needed. The [visual editor](docs/cpu-player.md#planned-devkit-workflow), documentation and code-editor support are planned as part of the DevKit; there’s no public bundle yet. Contributors can also [replay four ticks from source](docs/cpu-player.md#try-the-pickup-duel).
+**Making a game?** With the development exporter and matching Console, run `./ax-export.exe examples` to [play the Windows pickup round and change its score](docs/cpu-player.md#play-and-copy-staged-examples). No checkout or build tools needed. The [DevKit application and visual editor](docs/cpu-player.md#planned-devkit-workflow) are planned; there’s no public bundle yet. Contributors can also [replay four ticks from source](docs/cpu-player.md#try-the-pickup-duel).
 
 [Luau author reference](docs/luau-reference.md) · [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Local contributor preflight](CONTRIBUTING.md#fresh-checkout) · [Security](SECURITY.md)
 
 For contributors: [run one trusted Luau tick](CONTRIBUTING.md#run-one-trusted-luau-tick) or [change the trusted duel fixture](docs/first-duel.md). Neither runs a packaged cartridge.
 
-## Open AX Player on Windows
+## Open Nethercore AX Console on Windows
 
-1. In File Explorer, copy just `ax-player-desktop.exe` to an ordinary folder outside the checkout. Double-click it without a cartridge. Expect one **AX Player** window showing **No cartridge loaded**, with no console, setup or sign-in.
+1. In File Explorer, copy just `ax-console.exe` to an ordinary folder outside the checkout. Double-click it without a cartridge. Expect one **Nethercore AX Console** window showing **No cartridge loaded**, with no terminal, setup or sign-in.
 2. Drag a window edge, minimize and restore from the taskbar, then switch to another app and back. The message should stay centered. Close with **×**, then double-click the executable again for a fresh window.
 
-This is the no-cartridge entry point only. It uses the [Player surface](docs/render-measurements.md#pickup-unlit-v1-ordinary-player-215) and a grant-free [System](docs/adr/0010-application-lifecycle.md) startup. Cartridge selection and switching aren't available yet. The separate `ax-player` console command still requires arguments; running it without any returned `invalid_input: usage (arguments)` (exit 2) before this work and still does.
+With no arguments the same executable uses the [presentation surface](docs/render-measurements.md#pickup-unlit-v1-ordinary-player-215) and a grant-free [System](docs/adr/0010-application-lifecycle.md) startup. Cartridge selection and switching aren't available yet. For scripts, [wait for Console and check its exit code](docs/cpu-player.md#wait-for-console-on-windows).
 
 For a single-file build with the MSVC runtime linked statically, run from the repository root in Git Bash on Windows:
 
 ```sh
-CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-Ctarget-feature=+crt-static' cargo build --locked --release --bin ax-player-desktop --target x86_64-pc-windows-msvc
-cargo test --locked --release --bin ax-player-desktop -- --include-ignored --nocapture --test-threads=1
+CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-Ctarget-feature=+crt-static' cargo build --locked --release --bin ax-console --target x86_64-pc-windows-msvc
+cargo test --locked --release --bin ax-console desktop::idle_surface -- --ignored --exact --nocapture --test-threads=1
 ```
 
-Copy `target/x86_64-pc-windows-msvc/release/ax-player-desktop.exe`. The opt-in surface test requires a desktop and GPU. On Windows 11 x64 (build 26200) it refused a frame before acquisition under memory pressure, then presented at 800×450 and released the window and all 1,444,864 charged graphics bytes on close. Isolated process launches from an empty working directory showed the message before and after resize/minimize/restore, exited 0 on close and reopened. An oversized window request produced a readable Windows error, then exit 1 on dismissal. These checks didn't exercise File Explorer, real focus switching or a disconnected machine; repeat the steps above offline for interactive acceptance.
+Copy `target/x86_64-pc-windows-msvc/release/ax-console.exe`. The opt-in surface test requires a desktop and GPU. Before consolidation, on Windows 11 x64 (build 26200) it refused a frame before acquisition under memory pressure, then presented at 800×450 and released the window and all 1,444,864 charged graphics bytes on close. Isolated process launches from an empty working directory showed the message before and after resize/minimize/restore, exited 0 on close and reopened. An oversized window request produced a readable Windows error, then exit 1 on dismissal. These checks didn't exercise File Explorer, real focus switching or a disconnected machine; repeat the steps above offline for interactive acceptance.
 
 ## Run the material inspector
 

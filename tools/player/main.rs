@@ -1,6 +1,9 @@
-//! `run` and `draw` remain device-free. Only explicit graphics modes open a GPU.
+//! No arguments open the idle surface. `run` and `draw` remain device-free.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 #[cfg(test)]
 mod compile_tests;
+mod desktop;
 mod direct;
 mod files;
 mod input;
@@ -520,6 +523,16 @@ impl<'a> Run<'a> {
 fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let usage = || Failure::input("usage", "arguments");
     let args: Vec<_> = args.take(18).collect();
+    if let [path] = args.as_slice()
+        && std::path::Path::new(path)
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("axrom"))
+    {
+        return Err(Failure::input(
+            "opening a ROM requires an explicit command and session",
+            "arguments",
+        ));
+    }
     let args = args
         .iter()
         .map(|a| a.to_str().filter(|s| s.len() <= 128).ok_or_else(usage))
@@ -568,14 +581,47 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     result
 }
 
+#[cfg(windows)]
+fn attach_cli() {
+    use windows_sys::Win32::{
+        Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType},
+        System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+            STD_OUTPUT_HANDLE, SetStdHandle,
+        },
+    };
+    // SAFETY: single-threaded startup. Borrow the process's handles; attachment
+    // can replace all three even when only one stream needs the parent console.
+    unsafe {
+        let streams = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| {
+            let handle = GetStdHandle(id);
+            (id, handle, GetFileType(handle) != FILE_TYPE_UNKNOWN)
+        });
+        if streams.iter().any(|&(_, _, valid)| !valid) && AttachConsole(ATTACH_PARENT_PROCESS) != 0
+        {
+            for (id, handle, valid) in streams {
+                if valid {
+                    SetStdHandle(id, handle);
+                }
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     ax_bench::game::init_compiler();
-    match command(env::args_os().skip(1)) {
+    let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_none() {
+        return desktop::open();
+    }
+    #[cfg(windows)]
+    attach_cli();
+    match command(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = writeln!(
                 std::io::stderr(),
-                "ax-player: {}: {} ({})",
+                "Nethercore AX Console: {}: {} ({})",
                 e.status,
                 e.reason,
                 e.field

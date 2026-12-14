@@ -35,7 +35,7 @@ fn play(project: &Path, name: &str, window: bool) -> Result<(), String> {
         })
         .map_err(|e| format!("cannot read session.json: {e}"))?;
     if bytes.len() > launch::JSON_LIMIT {
-        return Err("session.json exceeds the Player limit".into());
+        return Err("session.json exceeds the Console limit".into());
     }
     let dir = examples::fresh(name)?;
     examples::write(&dir.join("session.json"), &bytes)?;
@@ -47,9 +47,9 @@ fn play(project: &Path, name: &str, window: bool) -> Result<(), String> {
 fn player(dir: &Path, window: bool) -> Result<(), String> {
     let exe = env::current_exe()
         .map_err(|e| e.to_string())?
-        .with_file_name(format!("ax-player{}", env::consts::EXE_SUFFIX));
+        .with_file_name(format!("ax-console{}", env::consts::EXE_SUFFIX));
     if !exe.symlink_metadata().is_ok_and(|m| launch::regular(&m)) {
-        return Err("place the matching ax-player beside ax-export".into());
+        return Err("place the matching ax-console beside ax-export".into());
     }
     let (mode, ticks, input) = if window {
         ("window", "3600", "--split-kbm")
@@ -70,10 +70,10 @@ fn player(dir: &Path, window: bool) -> Result<(), String> {
             "receipt",
         ])
         .status()
-        .map_err(|e| format!("cannot start ax-player: {e}"))?;
+        .map_err(|e| format!("cannot start ax-console: {e}"))?;
     if !status.success() {
         return Err(format!(
-            "Player failed ({status}); check {}/receipt/report.json",
+            "Nethercore AX Console failed ({status}); check {}/receipt/report.json",
             dir.display()
         ));
     }

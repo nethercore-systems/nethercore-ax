@@ -140,6 +140,8 @@ impl<'a> Scene<'a> {
         budgets: &'a Budgets,
         generation: Generation,
     ) -> Result<Self> {
+        #[cfg(test)]
+        crate::compile_tests::device_boundary();
         let mut desc = w::InstanceDescriptor::new_without_display_handle();
         desc.backends = desc.backends.with_env();
         let instance = w::Instance::new(desc);
@@ -787,6 +789,8 @@ pub fn show(
         }
         return Ok(scene.report);
     }
+    #[cfg(test)]
+    crate::compile_tests::device_boundary();
     let events = EventLoop::new().map_err(|_| unsupported("event_loop"))?;
     let mut host = Host::new(asset, budgets, generation, frames, proof);
     events.run_app(&mut host).map_err(|_| fault("event_loop"))?;
@@ -861,7 +865,7 @@ impl<'a> Host<'a> {
         };
         let attrs = Window::default_attributes()
             .with_active(!self.proof.check && !cfg!(test))
-            .with_title("AX Player")
+            .with_title("Nethercore AX Console")
             .with_inner_size(PhysicalSize::<u32>::from(SIZES[0]));
         #[cfg(windows)]
         let attrs = if let Some((_, seats)) = &self.local {
@@ -1018,6 +1022,8 @@ impl<'a> Desktop<'a> {
         artifacts: &'a mut Vec<Value>,
         seats: super::local::Seats,
     ) -> Result<Self> {
+        #[cfg(test)]
+        crate::compile_tests::device_boundary();
         let events = EventLoop::new().map_err(|_| unsupported("event_loop"))?;
         let mut host = Host::new(
             asset,

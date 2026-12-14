@@ -55,7 +55,7 @@ impl Player {
         (ticks, late): (usize, Option<usize>),
         options: &[&str],
     ) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-player"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-console"));
         cmd.stdin(Stdio::piped()).args([
             "peer",
             "pickup.axrom",
@@ -97,7 +97,7 @@ impl Player {
             }
             assert!(
                 self.child.try_wait().unwrap().is_none(),
-                "Player exited before binding loopback"
+                "Console exited before binding loopback"
             );
             self.pause();
         }
@@ -308,7 +308,7 @@ fn peer_limits_before_admission() {
     let root = receipt_root(SystemTime::now());
     for (flag, sink) in [("--check-slow", "slow"), ("--check-texture", "texture")] {
         for (ticks, exit, reason) in [("8", 5, "read_failed"), ("9", 2, "texture_tick_range")] {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-player"));
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-console"));
             cmd.args(["peer", "missing", "--session", "missing", "--ticks", ticks])
                 .args(["--input-schema", "missing", "--inputs", "missing"])
                 .args(["--bind", "0", flag]);
@@ -355,7 +355,7 @@ fn agreed_start_matches_local_player() {
         let cart = ax_bench::cartridge::export::build(&project).unwrap();
         assert_eq!(cart.report().source_bytes, entry.len());
         cart.publish(&root.join("pickup.axrom")).unwrap();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-player"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-console"));
         cmd.args([
             "run",
             "pickup.axrom",

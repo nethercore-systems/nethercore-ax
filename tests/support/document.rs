@@ -512,7 +512,7 @@ fn records_document_restart() {
         dir.file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("ax-player-restart-")
+            .starts_with("ax-console-restart-")
     );
     let project = Project::open(&dir, LIMITS).unwrap();
     let (vm, _lease) = project.grant(Access::EditAndSave).unwrap();

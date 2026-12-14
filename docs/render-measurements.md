@@ -20,15 +20,15 @@ From the checkout with a visible desktop and a fresh evidence directory outside 
 
 ```sh
 cargo test --locked --release --lib game::draw_tests -- --nocapture --test-threads=1
-cargo test --locked --release --bin ax-player presentation::retained_installation -- --ignored --exact --nocapture
-cargo test --locked --release --bin ax-player draw_receipt_reserves_both_vectors -- --exact --nocapture
-cargo test --locked --release --bin ax-player presentation::surface_admission -- --ignored --exact --nocapture  # Windows desktop
-cargo build --locked --release --bin ax-export --bin ax-player
+cargo test --locked --release --bin ax-console presentation::retained_installation -- --ignored --exact --nocapture
+cargo test --locked --release --bin ax-console draw_receipt_reserves_both_vectors -- --exact --nocapture
+cargo test --locked --release --bin ax-console presentation::surface_admission -- --ignored --exact --nocapture  # Windows desktop
+cargo build --locked --release --bin ax-export --bin ax-console
 python tools/mesh_check.py "$TMPDIR/pickup-unlit-v1"
 cd "$TMPDIR/pickup-unlit-v1/base"
 ```
 
-Set `TMPDIR` to an existing private scratch directory first. For an interactive view, run the built `ax-player window game.axrom --session session.json --ticks 1 --neutral --out view` from `base` using the executable's absolute path. Resize and close the window to finish the receipt. This presents the final confirmed mesh recording, not a live arena. `run` still skips drawing and `draw` still reports only rectangles. No native HUD, physical input, GGX qualification or general tick-selection/capture interface here.
+Set `TMPDIR` to an existing private scratch directory first. For an interactive view, run the built `ax-console window game.axrom --session session.json --ticks 1 --neutral --out view` from `base` using the executable's absolute path. Resize and close the window to finish the receipt. This presents the final confirmed mesh recording, not a live arena. `run` still skips drawing and `draw` still reports only rectangles. No native HUD, physical input, GGX qualification or general tick-selection/capture interface here.
 
 The [regression](../tools/mesh_check.py) exports the ordinary pickup, moves only the ROM, removes the source copy and starts fresh Player processes. Seed 2, local slots 1 and 2, both press then hold. `check-texture` and `check-window` replay the last two completed local recordings (one for a single update) at 640×256 then 768×320, one sample. The latter copies the actual acquired surface before presenting and requires a matching OS size event before the second pair. Both use the same indexed pass, Depth24Plus less/write, linear RGBA16F and tone-mapped sRGB blit. Read `report.json` for adapter, format, frame identity, charges, CPU queue submission and optional GPU encoder timestamps in ns (null = not measured). No warmup; these are individual observations, not performance thresholds. Raw, tightly packed top-down `frame-N.raw` bytes follow the reported BGRA/RGBA order. Compare with `expected-N.rgba`, not a captured golden.
 
@@ -177,7 +177,7 @@ draw and reserve CPU and upload copies. These are payloads, not physical VRAM.
 
 ```sh
 cargo test --locked --release --test script_export surface_mesh_charges_and_recovers
-cargo build --locked --release --bin ax-export --bin ax-player
+cargo build --locked --release --bin ax-export --bin ax-console
 python -B tools/material_check.py "$TMPDIR/pickup-material-v1"
 ```
 
@@ -238,9 +238,9 @@ count + 3 layers) + 5 filtered bytes) to 16 MiB for decoded working data.
 These are offline safeguards, not new cartridge limits.
 
 ```sh
-cargo build --locked --bin ax-export --bin ax-player
+cargo build --locked --bin ax-export --bin ax-console
 python -B -m unittest discover -s tools -p test_gltf_material.py
-cargo build --locked --release --bin ax-export --bin ax-player
+cargo build --locked --release --bin ax-export --bin ax-console
 python -B tools/test_gltf_material.py "$TMPDIR/pickup-import-v1"
 ```
 
@@ -262,13 +262,13 @@ In `draw`, use `ax.mesh(x,y,z,rgb,"lift",seconds)` for the [pickup variant](../e
 
 The Player samples each [channel](adr/0004-cartridge-budget-and-export.md#development-mesh-with-one-clip-20) at its own times. Clamp outside the keys, including one-key holds. STEP holds until the next key, LINEAR uses vector lerp or shortest-arc quaternion slerp, CUBICSPLINE uses component Hermite with tangents multiplied by the interval in seconds, without quaternion sign flips. Normalize sampled rotations; reject a zero quaternion or overflowing pose. In right-handed metres (+Y up, +Z facing), compose parent × T × R × S, then multiply each model matrix by its inverse bind. The unlit vertex shader sums weighted transformed positions before the instance offset and camera. Each instance adds 64 bytes per joint to the view's storage buffer; charge CPU palette and upload staging as temporary, GPU palette as planned graphics. Check the device binding size and frame budgets before allocation.
 
-Ordinary tests check bind, authored and intermediate times, seeking, errors and redraw cadence. For CPU timing alone, run `cargo test --locked --release --bin ax-player presentation::pose::sample_cost -- --ignored --exact --nocapture`. After one warm-up, it times 10,000 two-joint samples at `i / 5000` seconds starting at zero, without drawing or opening a GPU device.
+Ordinary tests check bind, authored and intermediate times, seeking, errors and redraw cadence. For CPU timing alone, run `cargo test --locked --release --bin ax-console presentation::pose::sample_cost -- --ignored --exact --nocapture`. After one warm-up, it times 10,000 two-joint samples at `i / 5000` seconds starting at zero, without drawing or opening a GPU device.
 
 Run on Windows with both backends and a fresh output directory, without opening a window:
 
 ```sh
-cargo test --locked --release --bin ax-player presentation::pose::palette_pressure -- --ignored --exact --nocapture
-cargo build --locked --release --bin ax-export --bin ax-player
+cargo test --locked --release --bin ax-console presentation::pose::palette_pressure -- --ignored --exact --nocapture
+cargo build --locked --release --bin ax-export --bin ax-console
 python -B tools/pose_check.py "$TMPDIR/pickup-pose-v2"
 ```
 
@@ -307,7 +307,7 @@ The [development record](adr/0004-cartridge-budget-and-export.md#compressed-pres
 Run the portable check above on both hosts. It requires repeated exports from both containers to match one fixed ROM digest, checks the edited digest, independently reads all rows, layers, binds and keys, and rejects corrupt records even with repaired checksums. Run this additional Windows Vulkan check in a new directory:
 
 ```sh
-cargo build --locked --release --bin ax-export --bin ax-player
+cargo build --locked --release --bin ax-export --bin ax-console
 python -B tools/test_gltf_material.py "$TMPDIR/pickup-skin-v1" --skin
 ```
 
@@ -319,8 +319,8 @@ Run from the checkout with a Vulkan or DX12 adapter and a new output directory. 
 
 ```sh
 cargo test --locked --release -p ax-graphics
-AX_HUD_OUT="$TMPDIR/bitmap-hud-v1" cargo test --locked --release --bin ax-player presentation::bitmap:: -- --ignored --nocapture --test-threads=1
-cargo build --locked --release --bin ax-player --bin ax-export
+AX_HUD_OUT="$TMPDIR/bitmap-hud-v1" cargo test --locked --release --bin ax-console presentation::bitmap:: -- --ignored --nocapture --test-threads=1
+cargo build --locked --release --bin ax-console --bin ax-export
 python tools/hud_check.py "$TMPDIR/hud-edges"
 ```
 

@@ -1,7 +1,5 @@
-//! No-cartridge bootstrap. Keep the Windows GUI subsystem off the console Player.
-#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
-
-mod surface;
+//! No-cartridge bootstrap.
+use crate::surface;
 
 use ax_bench::{
     cartridge::budget::{Budgets, Pool, Reservation},
@@ -47,7 +45,7 @@ impl<'a> Idle<'a> {
     ) -> Result<Self> {
         let text = status()?;
         let attrs = Window::default_attributes()
-            .with_title(format!("AX Player — {text}"))
+            .with_title(format!("Nethercore AX Console — {text}"))
             .with_inner_size(LogicalSize::new(800, 450))
             .with_min_inner_size(LogicalSize::new(240, 100));
         let window = Arc::new(events.create_window(attrs).map_err(|_| "window")?);
@@ -232,6 +230,8 @@ impl ApplicationHandler for Desktop<'_> {
 }
 
 fn run() -> Result<()> {
+    #[cfg(test)]
+    crate::compile_tests::device_boundary();
     let events = EventLoop::new().map_err(|_| "event_loop")?;
     let budgets = Budgets::new(32 << 20);
     let mut desktop = Desktop {
@@ -247,21 +247,21 @@ fn run() -> Result<()> {
 fn message(reason: &str) -> &'static str {
     match reason {
         "window" | "event_loop" => {
-            "AX Player couldn't open a window. Close other apps and try again."
+            "Nethercore AX Console couldn't open a window. Close other apps and try again."
         }
-        "system" => "AX Player couldn't start. Try a fresh copy of the app.",
+        "system" => "Nethercore AX Console couldn't start. Try a fresh copy of the app.",
         "surface_size" | "frame_memory" => {
-            "AX Player couldn't display a window this large. Reopen the app and use a smaller window."
+            "Nethercore AX Console couldn't display a window this large. Reopen the app and use a smaller window."
         }
         "adapter"
         | "device"
         | "surface"
         | "no_presentable_surface"
         | "unsupported_surface_format" => {
-            "AX Player couldn't start graphics. Check your graphics driver and reopen the app."
+            "Nethercore AX Console couldn't start graphics. Check your graphics driver and reopen the app."
         }
         _ => {
-            "AX Player stopped displaying the window. Reopen the app. If this continues, check your graphics driver."
+            "Nethercore AX Console stopped displaying the window. Reopen the app. If this continues, check your graphics driver."
         }
     }
 }
@@ -276,13 +276,13 @@ fn report(text: &str) {
         MessageBoxW(
             std::ptr::null_mut(),
             body.as_ptr(),
-            windows_sys::w!("AX Player"),
+            windows_sys::w!("Nethercore AX Console"),
             MB_OK | MB_ICONERROR,
         );
     }
 }
 
-fn main() -> ExitCode {
+pub(super) fn open() -> ExitCode {
     // A backend panic also has no console on Windows. Never resume a failed session.
     match std::panic::catch_unwind(run).unwrap_or(Err("presentation")) {
         Ok(()) => ExitCode::SUCCESS,
@@ -322,7 +322,10 @@ fn idle_surface() {
             let idle = host.idle.as_mut().unwrap();
             let window = Arc::downgrade(&idle.window);
             let id = idle.window.id();
-            assert_eq!(idle.window.title(), "AX Player — No cartridge loaded");
+            assert_eq!(
+                idle.window.title(),
+                "Nethercore AX Console — No cartridge loaded"
+            );
             assert_eq!(b.usage(Pool::Temporary).live, 0);
             let label = b.usage(Pool::PlannedGraphics).live;
             let pressure = b

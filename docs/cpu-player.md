@@ -1,12 +1,12 @@
 # Run a cartridge without devices
 
-The CPU-only `ax-player run` command runs an exported Game with local seats and no editor, graphics, audio, controllers or service. It requires `init`, `update` and `draw`, calls `init` once and never draws. It returns the first confirmed `ax.finish_match` outcome, if any, and continues to the requested tick count.
+The CPU-only `ax-console run` command runs an exported Game with local seats and no editor, graphics, audio, controllers or service. It requires `init`, `update` and `draw`, calls `init` once and never draws. It returns the first confirmed `ax.finish_match` outcome, if any, and continues to the requested tick count.
 
 For a script-only obstacle sensor, see [Game lane queries](collision-queries.md). The example uses the same two-seat session and one-button schema as the duel below.
 
 ## Play and copy staged examples
 
-Open PowerShell in a private, writable Windows folder containing the matching `ax-export.exe` and `ax-player.exe`. Use a stable local filesystem with hard links. The exporter carries the example sources; no checkout, network, Cargo, Python or session setup is needed. Use a new, simple folder name for each output (letters, digits, hyphens or underscores; start with a letter or digit).
+Open PowerShell in a private, writable Windows folder containing the matching `ax-export.exe` and `ax-console.exe`. Use a stable local filesystem with hard links. The exporter carries the example sources; no checkout, network, Cargo, Python or session setup is needed. Use a new, simple folder name for each output (letters, digits, hyphens or underscores; start with a letter or digit).
 
 ```powershell
 ./ax-export.exe examples
@@ -25,9 +25,9 @@ Move-Item mine moved
 
 Win again: the winner now gets two. Try `local reward = )` and run `./ax-export.exe play moved retry`. Expect `main.luau:2:` and no launch. Restore `2`, save and repeat the same command. The original and previous runs stay intact. Existing destinations are refused, even empty folders. After a disk or Player failure, keep any partial folder for diagnosis and choose a fresh name.
 
-`play` builds `game.axrom` and copies the project's session into the new directory, then runs the sibling `ax-player.exe window game.axrom --session session.json --ticks 3600 --split-kbm --out receipt` there. `check` instead runs `run` with `--ticks 14 --neutral` (no GPU or input). Neither activates project tools. Check `receipt/report.json` for the Player and ROM SHA-256. For export alone use `./ax-export.exe moved my.axrom` (replaces that ROM on success).
+`play` builds `game.axrom` and copies the project's session into the new directory, then runs the sibling `ax-console.exe window game.axrom --session session.json --ticks 3600 --split-kbm --out receipt` there. `check` instead runs `run` with `--ticks 14 --neutral` (no GPU or input). Neither activates project tools. Check `receipt/report.json` for the Player and ROM SHA-256. For export alone use `./ax-export.exe moved my.axrom` (replaces that ROM on success).
 
-Contributors: run `cargo build --locked --release --bin ax-export --bin ax-player` and stage those two executables from `target/release` together outside the checkout. For the independent score and pixel checks see [Race for one pickup](#race-for-one-pickup).
+Contributors: run `cargo build --locked --release --bin ax-export --bin ax-console` and stage those two executables from `target/release` together outside the checkout. For the independent score and pixel checks see [Race for one pickup](#race-for-one-pickup).
 
 ## Inspect a moved ROM
 
@@ -43,10 +43,20 @@ For the staged pickup round expect envelope 3, manifest 2, contract 1, `pickup-d
 
 Sizes are bytes. Compare `packaged` with export `final`, not a sum of assets. The pickup mesh stores 183 including its digest, decodes to 151 and plans 108 graphics bytes. Images and clips belong to their mesh. Scene records share an uncompressed block. Tracker costs count each compressed module once; stream rows include their directory entry and the first use of each indexed Opus payload. Follow `alias` to the owner. Block totals include shared metadata. `resident`, `planned_gpu` and `reader_temporary_peak` are reader reservations, not measured runtime memory. Original project sizes and decoded PCM are unavailable. This CLI has no media previews.
 
-To test a trusted pickup export separately, add the matching `ax-player.exe` and the [pickup session](../examples/pickup/session.json) as `session.json`. Use a fresh output name:
+## Wait for Console on Windows
+
+Console is a GUI executable. A shell prompt can return before the process exits. For a trusted pickup export, put the matching `ax-console.exe`, `game.axrom` and [session.json](../examples/pickup/session.json) together. Choose one form below and use a fresh output name. Wait before reading the receipt. In PowerShell:
 
 ```powershell
-./ax-player.exe run game.axrom --session session.json --ticks 14 --neutral --out receipt
+$p = Start-Process .\ax-console.exe -ArgumentList 'run game.axrom --session session.json --ticks 14 --neutral --out receipt' -Wait -PassThru -RedirectStandardError receipt.err
+$p.ExitCode
+```
+
+In cmd.exe, read the status on the next line:
+
+```bat
+start "" /b /wait ".\ax-console.exe" run game.axrom --session session.json --ticks 14 --neutral --out receipt 2> receipt.err
+echo %ERRORLEVEL%
 ```
 
 Check `receipt/report.json` for initialization, confirmed ticks and ROM hash. An unsupported mode reports `context_mismatch` before initialization. For interactive play use the [window command](#play-and-copy-staged-examples).
@@ -58,7 +68,7 @@ The [pickup game](../examples/pickup/main.luau) uses `ax.random_u16()` in `init(
 **Works now (tested on Windows at `2e90cca`).** Authors need the [build tools](../CONTRIBUTING.md#fresh-checkout) for the first build and Python 3 for the sample inputs. No visual editor is needed. From the repository root in Bash (including Git Bash), use a private, stable local directory on a filesystem supporting hard links. Start with a fresh directory each time.
 
 ```sh
-cargo build --locked --release --bin ax-export --bin ax-player
+cargo build --locked --release --bin ax-export --bin ax-console
 bin="$PWD/target/release"
 work=$(mktemp -d)
 cp -R examples/pickup "$work/source"
@@ -81,10 +91,10 @@ Path('move.json').write_text('{"version":1,"actions":[{"name":"move","kind":"but
 for name, pairs in [('both', 'PPHHRRPP'), ('wait', 'PPRHIRPP')]:
     Path(name + '.bin').write_bytes(b''.join(pack('<QQQ20x', p in 'PH', p == 'P', p == 'R') for p in pairs))
 PY
-"$bin/ax-player" run pickup.axrom --session duel.json --ticks 4 --neutral --out neutral
-"$bin/ax-player" run pickup.axrom --session duel.json --ticks 4 --input-schema move.json --inputs both.bin --out tie
-"$bin/ax-player" run pickup.axrom --session duel.json --ticks 4 --input-schema move.json --inputs wait.bin --out wait
-"$bin/ax-player" run pickup.axrom --session duel.json --ticks 4 --input-schema move.json --inputs both.bin --paced --out paced
+"$bin/ax-console" run pickup.axrom --session duel.json --ticks 4 --neutral --out neutral
+"$bin/ax-console" run pickup.axrom --session duel.json --ticks 4 --input-schema move.json --inputs both.bin --out tie
+"$bin/ax-console" run pickup.axrom --session duel.json --ticks 4 --input-schema move.json --inputs wait.bin --out wait
+"$bin/ax-console" run pickup.axrom --session duel.json --ticks 4 --input-schema move.json --inputs both.bin --paced --out paced
 python -m json.tool tie/report.json
 ```
 
@@ -94,21 +104,21 @@ Open `source` under the printed directory in your external Luau editor. In `main
 
 ```sh
 "$bin/ax-export" ../source edited.axrom &&
-"$bin/ax-player" run edited.axrom --session duel.json --ticks 4 --input-schema move.json --inputs both.bin --out edited &&
+"$bin/ax-console" run edited.axrom --session duel.json --ticks 4 --input-schema move.json --inputs both.bin --out edited &&
 python -m json.tool edited/report.json
 ```
 
 Expect **2–0 on tick 1**. Compare `identity.player_sha256`, `context_sha256` and `inputs_sha256` with the tie run: they stay the same; `rom_sha256` and `rules_sha256` change. To test refusal, change only `move` to `fire` in `move.json` and rerun the tie command with `--out refused`. Expect exit 2, `schema_mismatch` at `actions[0].name`, zero forward ticks and no confirmed tick. Restore `move` and use another fresh output name.
 
-To share this replay, put the matching `ax-player` build, `edited.axrom`, `duel.json`, `move.json` and `both.bin` together in a fresh folder. From there run:
+To share this replay, put the matching `ax-console` build, `edited.axrom`, `duel.json`, `move.json` and `both.bin` together in a fresh folder. From there run:
 
 ```sh
-./ax-player run edited.axrom --session duel.json --ticks 4 --input-schema move.json --inputs both.bin --out edited
+./ax-console run edited.axrom --session duel.json --ticks 4 --input-schema move.json --inputs both.bin --out edited
 ```
 
 Read `edited/report.json` for the score. For live controls use the [Windows round](#race-for-one-pickup) instead.
 
-From the checkout, `cargo test --locked --release -p ax-bench --bin ax-player --test cpu_player -- --nocapture --test-threads=1` runs the [binary regression](../tests/cpu_player.rs) and [compiler limit checks](../tools/player/compile_tests.rs). The former removes the project before launch and checks all three scripts with and without pacing. The latter uses the exported pickup ROM and a test-only host to request one over-budget reservation and, separately, repeat compilation under the CPU limit. Neither refusal may reach Game load. The same ROM must then run normally.
+From the checkout, `cargo test --locked --release -p ax-bench --bin ax-console --test cpu_player -- --nocapture --test-threads=1` runs the [binary regression](../tests/cpu_player.rs) and [compiler limit checks](../tools/player/compile_tests.rs). The former removes the project before launch and checks all three scripts with and without pacing. The latter uses the exported pickup ROM and a test-only host to request one over-budget reservation and, separately, repeat compilation under the CPU limit. Neither refusal may reach Game load. The same ROM must then run normally.
 
 The [declared pickup mesh](../examples/pickup/mesh.json) travels inside the ROM. For [envelope 3](adr/0004-cartridge-budget-and-export.md#envelope-3-one-unpacked-static-mesh-214), `identity.mesh` reports the admitted ID, vertex and index counts, min/max XYZ and SHA-256 of the raw position and index buffers together. Change the tip's Z from 0.25 to 0.5 and re-export: the maximum Z and geometry hash change, not the `pickup` ID or score. Neither CPU command renders the mesh.
 
@@ -123,7 +133,7 @@ cp ../source/records.luau ../records/main.luau
 cp ../source/mesh.json ../records/
 "$bin/ax-export" ../records ../records/first.axrom
 mv ../records/first.axrom .
-"$bin/ax-player" run first.axrom --session duel.json --ticks 4 --neutral --out first
+"$bin/ax-console" run first.axrom --session duel.json --ticks 4 --neutral --out first
 ```
 
 `ax.record("lane")` returns an immutable region; its `properties.start` names the `west` marker. Look up either kind by stable ID, not file order. A missing ID or absent scene returns nil. Each record has `id`, `kind`, optional `mesh` ID, `properties` and `world`. The latter holds four XYZ columns: the transformed X, Y and Z axes, then position in metres at indices 10–12. Records and their nested tables are read-only even through aliases. No collision or movement is implied.
@@ -145,7 +155,7 @@ Edits cannot redefine the schema, Game declarations or catalog. History counts w
 From the same `play` directory, use `draw` instead of `run` to record one frame after the final confirmed update, once per local slot in order:
 
 ```sh
-"$bin/ax-player" draw pickup.axrom --session duel.json --ticks 4 --input-schema move.json --inputs wait.bin --out views
+"$bin/ax-console" draw pickup.axrom --session duel.json --ticks 4 --input-schema move.json --inputs wait.bin --out views
 python -m json.tool views/report.json
 ```
 
@@ -162,12 +172,12 @@ The [staged pickup project](#play-and-copy-staged-examples) uses [round.luau](..
 From the checkout in Git Bash, choose a fresh private directory. The [check](../tools/round_check.py) needs a GPU but no devices. It leaves editable projects `one` and `two` differing only in `local reward = 1` → `2`, moves both exports to `play`, rejects a truncated ROM, then runs the same release Player with recorded controls. It compares every pixel of both final views at both sizes against independent layouts, including a wrong-winner control. Keep the reports and raw BGRA frames private.
 
 ```sh
-cargo build --locked --release --bin ax-export --bin ax-player
+cargo build --locked --release --bin ax-export --bin ax-console
 cargo test --locked --release --lib pickup_round_retracts_a_predicted_tie
 bin="$PWD/target/release"
 python tools/round_check.py "$(cygpath -m "$HOME/ax-round")"
 cd "$HOME/ax-round/play"
-"$bin/ax-player" window one.axrom --session session.json --ticks 3600 --split-kbm --out race1
+"$bin/ax-console" window one.axrom --session session.json --ticks 3600 --split-kbm --out race1
 ```
 
 For the second run use `two.axrom` and `--out race2`. Each window lasts 30 seconds (120 Hz, including unfocused time). The supplied session uses `pickup-duel`, slots and teams `[1,2]`, seed 2, no saves and `spawn_distance` 60. Leave F8 untouched for an unarmed window check. For manual play only:
@@ -180,10 +190,11 @@ The unarmed window and scripted runs do not qualify physical input or replace a 
 
 ### Give the round to a player
 
-Send `two.axrom` and `session.json` from `play`, the matching `target/release/ax-player.exe`, the command below and the [round controls](#race-for-one-pickup). Give another author the editable `two` folder separately. Players need Windows, a GPU, keyboard and mouse, not the project, Cargo, Python or AX DevKit. In a fresh folder containing just those three files, run from PowerShell or Git Bash:
+Send `two.axrom` and `session.json` from `play`, the matching `target/release/ax-console.exe`, the command below and the [round controls](#race-for-one-pickup). Give another author the editable `two` folder separately. Players need Windows, a GPU, keyboard and mouse, not the project, Cargo, Python or AX DevKit. In a fresh folder containing just those three files, run from PowerShell:
 
-```sh
-./ax-player.exe window two.axrom --session session.json --ticks 3600 --split-kbm --out race2
+```powershell
+$p = Start-Process .\ax-console.exe -ArgumentList 'window two.axrom --session session.json --ticks 3600 --split-kbm --out race2' -Wait -PassThru
+$p.ExitCode
 ```
 
 Use a new output name on replay. The [graphical launcher](https://github.com/nethercore-systems/nethercore-ax/issues/119) and [open/reset controls](https://github.com/nethercore-systems/nethercore-ax/issues/257) are planned. [#218](https://github.com/nethercore-systems/nethercore-ax/issues/218) will check the independent author handoff with prebuilt tools outside the checkout.
@@ -195,15 +206,15 @@ The exporter already accepts [specific mesh and audio inputs](adr/0004-cartridge
 1. Open the same project in the AX DevKit editor beside your external Luau editor. Keep changing rules and rerunning as above; [autocomplete](https://github.com/nethercore-systems/nethercore-ax/issues/247) is separate.
 2. Import art and sound, inspect the mesh, [scrub a clip](https://github.com/nethercore-systems/nethercore-ax/issues/164) and [audition a cue](https://github.com/nethercore-systems/nethercore-ax/issues/165). Place two player spawns and [two instances of one pickup mesh](https://github.com/nethercore-systems/nethercore-ax/issues/256). Set their numeric `amount` fields to 25 and 10, then save.
 3. Use stable IDs in Luau, not source paths. In the [working records example](#read-two-placements-of-one-pickup), `west.mesh` identifies `pickup` and `west.properties.amount` sets the reward. [Completing references and keeping them through reimport](https://github.com/nethercore-systems/nethercore-ax/issues/248) is planned.
-4. [Run and stop](https://github.com/nethercore-systems/nethercore-ax/issues/222) an isolated Game in a separate AX Player process with ordinary grants. [Export the saved scene](https://github.com/nethercore-systems/nethercore-ax/issues/259) through the same compiler as the CLI and hand off the ROM, matching Player and controls.
+4. [Run and stop](https://github.com/nethercore-systems/nethercore-ax/issues/222) an isolated Game in a separate Console process with ordinary grants. [Export the saved scene](https://github.com/nethercore-systems/nethercore-ax/issues/259) through the same compiler as the CLI and hand off the ROM, matching Console and controls.
 
 ## Record two local seats in a Windows window
 
 Return to the [four-tick duel’s](#try-the-pickup-duel) `play` directory with `pickup.axrom` and `duel.json`. This explicit split overrides the usual shared keyboard/mouse assignment. It requires one keyboard, one mouse, two slots, a mesh and exactly one declared button (`move` here). No controller is required. Use a fresh output name each run.
 
 ```sh
-"$bin/ax-player" window pickup.axrom --session duel.json --ticks 3600 --split-kbm --out keyboard
-"$bin/ax-player" window pickup.axrom --session duel.json --ticks 3600 --split-kbm --out mouse
+"$bin/ax-console" window pickup.axrom --session duel.json --ticks 3600 --split-kbm --out keyboard
+"$bin/ax-console" window pickup.axrom --session duel.json --ticks 3600 --split-kbm --out mouse
 ```
 
 The 120 Hz clock runs for 30 seconds including unfocused time. Focus the window, move the pointer inside and press **F8** to enable input. The title shows seat assignments, held state and the number of ticks with a press. No input is armed at launch. Closing early aborts the recording.
@@ -219,7 +230,7 @@ After successful completion, replay each recording without opening the window or
 for run in keyboard mouse; do
     cp "$run/schema.json" "$run.json"
     cp "$run/inputs.bin" "$run.bin"
-    "$bin/ax-player" run pickup.axrom --session duel.json --ticks 3600 --input-schema "$run.json" --inputs "$run.bin" --out "$run-replay"
+    "$bin/ax-console" run pickup.axrom --session duel.json --ticks 3600 --input-schema "$run.json" --inputs "$run.bin" --out "$run-replay"
 done
 ```
 
@@ -227,7 +238,7 @@ Compare each `report.json` with its own replay: same Player, ROM, context, actio
 
 Windows raw events are timestamped on delivery against the drive's monotonic origin, not the hardware clock. Equal times retain delivery order. More than 4096 pending transitions and transfer requests aborts instead of dropping edges. The first bound event per class selects its device until removal. An arrival or unidentified removal requires F8 again for any still-unclaimed class, not for an established owner. F8 and focus recovery read the window thread's message state, not later queued changes. Windows aggregates acquisition state by class. Alt, Windows or Ctrl held at Space-down reserves that press through Space-up. Multiple keyboards or mice, other layouts, gamepads and other OS backends are outside this check.
 
-Windows 11 (build 26200): `cargo test --locked --release --bin ax-player local:: -- --nocapture` exercises generated events across dispatch cadences. `cargo test --locked --release --test cpu_player unarmed_window -- --ignored` exercises a real unarmed window, recording, rejection and CPU replay. Neither demonstrates physical presses, focus recovery or unplug. Those checks remain pending; this is not hardware qualification.
+Windows 11 (build 26200): `cargo test --locked --release --bin ax-console local:: -- --nocapture` exercises generated events across dispatch cadences. `cargo test --locked --release --test cpu_player unarmed_window -- --ignored` exercises a real unarmed window, recording, rejection and CPU replay. Neither demonstrates physical presses, focus recovery or unplug. Those checks remain pending; this is not hardware qualification.
 
 ## Embedding Game in a Rust executable
 

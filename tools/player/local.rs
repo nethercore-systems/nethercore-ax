@@ -305,7 +305,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             ""
         };
         format!(
-            "AX Player | {join}Space: 1 | Right mouse: {mouse} (F2) | 1: {} ({}) | 2: {} ({})",
+            "Nethercore AX Console | {join}Space: 1 | Right mouse: {mouse} (F2) | 1: {} ({}) | 2: {} ({})",
             state(0),
             self.presses[0],
             state(1),

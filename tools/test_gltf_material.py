@@ -266,7 +266,7 @@ class MaterialImport(unittest.TestCase):
             play.mkdir()
             out.rename(play/'game.axrom')
             write_pickup_inputs(play)
-            player = exe.with_name('ax-player'+SUFFIX)
+            player = exe.with_name('ax-console'+SUFFIX)
             binary = digest(player.read_bytes())
             # Recompute both checksums: admission must check each region itself.
             manifest, stored = struct.unpack_from('<II',rom,8)
@@ -525,7 +525,7 @@ def capture(root, animated=False):
     if not __debug__:
         raise RuntimeError('enable assertions')
     root.mkdir()
-    player = Path('target/release/ax-player'+SUFFIX).resolve()
+    player = Path('target/release/ax-console'+SUFFIX).resolve()
     exporter = player.with_name('ax-export'+SUFFIX)
     binary = digest(player.read_bytes())
     print('player',binary,'exporter',digest(exporter.read_bytes()),'oracle',digest(Path(__file__).read_bytes()))
