@@ -393,6 +393,51 @@ fn generate() -> Vec<u8> {
 }
 
 #[test]
+fn game_author_help() {
+    let profiles = profiles();
+    let game = &profiles["Game"];
+    let mut shipped = Vec::new();
+    for (path, row) in game {
+        if path.starts_with("ax.") || path == "random_u16" {
+            assert_eq!(row["kind"], "function", "{path}");
+            shipped.push(path.clone());
+        }
+    }
+
+    // One field per line in the declared ax table; include standalone aliases.
+    let definitions = include_str!("../../docs/ax-game.d.luau");
+    let fields = definitions.split_once("declare ax: {").unwrap().1;
+    let mut declared: Vec<_> = fields
+        .lines()
+        .take_while(|line| line.trim() != "}")
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("--"))
+        .map(|line| format!("ax.{}", line.split_once(": (").unwrap().0))
+        .collect();
+    for line in definitions
+        .lines()
+        .filter_map(|s| s.trim().strip_prefix("declare "))
+    {
+        if line != "ax: {" {
+            declared.push(line.split_once(": (").unwrap().0.to_owned());
+        }
+    }
+    declared.sort();
+    assert_eq!(declared, shipped, "Game definitions");
+
+    let mut documented: Vec<_> = include_str!("../../docs/game-api.md")
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("| `")?
+                .split_once('(')
+                .map(|(name, _)| name)
+        })
+        .collect();
+    documented.sort();
+    assert_eq!(documented, shipped, "Game examples");
+}
+
+#[test]
 fn inventory() {
     let first = generate();
     let second = generate();

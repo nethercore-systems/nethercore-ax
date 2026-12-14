@@ -4,6 +4,8 @@ AX has three host-selected profiles. Start with the profile that runs your code.
 
 ## Game
 
+For signatures, examples and optional external editor definitions, see [Game API help](game-api.md).
+
 **[Run the pickup duel in the CPU Player](cpu-player.md#try-the-pickup-duel).** The [project](../examples/pickup/ax.toml) declares `actions = [["move", "button"]]` before `[modes]` (manifest schema 2). Its [Luau entry](../examples/pickup/main.luau) returns a table with three required functions. None takes a frame delta or returns a score to the host.
 
 | Contract | When it runs | What it does |
