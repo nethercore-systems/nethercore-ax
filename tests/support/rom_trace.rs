@@ -89,16 +89,25 @@ fn production_rom() {
     let mut want = score(320, 149480); // seed 7: init and three pinned PCG draws
     want["tick"] = json!(2);
     let cpu = c.run("no-draw", "4", WAIT, 0);
-    assert_eq!(cpu["result"], want);
-    assert_eq!(cpu["identity"]["inputs_sha256"], trace["inputs"]);
-    assert_eq!(cpu["identity"]["player_sha256"], trace["build"]["console"]);
+    assert_eq!(cpu["result"], want, "no_draw tick 2 result: {identity}");
+    assert_eq!(
+        cpu["identity"]["inputs_sha256"], trace["inputs"],
+        "no_draw inputs"
+    );
+    assert_eq!(
+        cpu["identity"]["player_sha256"], trace["build"]["console"],
+        "no_draw build"
+    );
     trace["no_draw"] = cpu["result"].clone();
     c.command = "draw";
     let cold = c.run("cold", "4", WAIT, 0);
     let repeat = c.run("repeat", "4", WAIT, 0);
-    assert_eq!(cold["views"], repeat["views"]);
-    assert_eq!(cold["result"], want);
-    assert_eq!(repeat["result"], want);
+    assert_eq!(cold["result"], want, "cold tick 2 result: {identity}");
+    assert_eq!(repeat["result"], want, "repeat tick 2 result: {identity}");
+    assert_eq!(
+        cold["views"], repeat["views"],
+        "cold/repeat tick 3 views: {identity}"
+    );
     trace["cold"] = cold["views"].clone();
     let changed = c.run("changed-input", "4", BOTH, 0);
     assert_eq!(
@@ -343,8 +352,16 @@ fn production_rom() {
     c.command = "draw";
     let allocated = c.run("allocated", "4", WAIT, 0);
     assert_ne!(allocated["identity"]["rom_sha256"], trace["rom"]);
-    assert_eq!(allocated["result"], want);
-    assert_eq!(allocated["views"], cold["views"]);
+    assert_eq!(
+        allocated["result"], want,
+        "allocated tick 2 result: {}",
+        allocated["identity"]
+    );
+    assert_eq!(
+        allocated["views"], cold["views"],
+        "allocated tick 3 views: {}",
+        allocated["identity"]
+    );
     trace["allocated"] = json!([allocated["identity"]["rom_sha256"], allocated["views"]]);
     if let Some(path) = std::env::var_os("AX_ROM_TRACE") {
         fs::write(path, serde_json::to_vec(&trace).unwrap()).unwrap();
