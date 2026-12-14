@@ -262,6 +262,56 @@ fn restore_replays_game_rng_not_document_state() {
 }
 
 #[test]
+fn document_protected_setup_can_cross_the_checked_threshold() {
+    use crate::host::Stop;
+    const LIMIT: usize = 2 << 20;
+    let project = Project::open(
+        Path::new("examples/queries"),
+        Limits {
+            input_bytes: 65536,
+            history_bytes: 65536,
+        },
+    )
+    .unwrap();
+    let sample = |lists: usize, bytes: usize| {
+        let (vm, _lease) = project.grant(Access::Read).unwrap();
+        let result = vm.run(|lua| {
+            let (len, name) = lua
+                .load(
+                    "local n,size=...; local s=string.rep('a',size); local catalog; \
+                 for i=1,n do catalog=project.list() end; return #s, catalog.documents[1]",
+                )
+                .call::<(usize, String)>((lists, bytes))?;
+            assert_eq!(len, bytes);
+            assert_eq!(name, "ax.toml");
+            Ok(lua.used_memory()) // before HostVm collects
+        });
+        match result {
+            Ok(before) => {
+                let after = vm.run(|lua| Ok(lua.used_memory())).unwrap();
+                assert!(after < LIMIT && after < before);
+                Some(before)
+            }
+            Err(err) => {
+                assert_eq!(err.downcast_ref(), Some(&Stop::Memory), "{err}");
+                let stopped = vm
+                    .run::<()>(|_| panic!("reentered stopped VM"))
+                    .unwrap_err();
+                assert_eq!(stopped.downcast_ref(), Some(&Stop::Memory));
+                None
+            }
+        }
+    };
+    // Calibrate the large string on this build. Locate a helper page growth
+    // without pinning the page size or the call that triggers it.
+    let probe = LIMIT / 2;
+    let fit = probe + LIMIT - sample(1, probe).unwrap();
+    assert_eq!(sample(1, fit), Some(LIMIT));
+    assert_eq!(sample(1, fit + 1), None);
+    assert!((2..=32).any(|n| sample(n, fit).is_some_and(|before| before > LIMIT)));
+}
+
+#[test]
 fn document_native_work_shares_the_callback_budget() {
     let project = project();
     let (vm, _lease) = project.grant(Access::Read).unwrap();
