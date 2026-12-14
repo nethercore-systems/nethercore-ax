@@ -8,11 +8,14 @@ use std::{
     process::Command,
 };
 
-// The linked API has a flag setter, not an enumerator. The pinned Common.h
-// initializes static booleans to false; dynamic flags and integers carry defaults.
+// Common.h stores each registered name as a C string. Check the unmodified
+// image: even referencing FValue::list pulls extra archive members into the link.
+// The independent symbol digest below guards against incidental string matches.
 fn flags(root: &Path) -> Surface {
-    let mut flags = Surface::new();
-    for part in ["VM", "Ast", "Bytecode", "Compiler"] {
+    let mut candidates = Surface::new();
+    for part in [
+        "VM", "Ast", "Bytecode", "Compiler", "Common", "Config", "Require", "Inliner",
+    ] {
         for file in fs::read_dir(root.join(part).join("src")).unwrap() {
             let file = file.unwrap().path();
             if file.extension().is_none_or(|e| e != "cpp") {
@@ -27,10 +30,32 @@ fn flags(root: &Path) -> Surface {
                 }
                 let args = args.split_once(')').unwrap().0;
                 let (name, default) = args.split_once(',').unwrap_or((args, "false"));
-                flags.insert(name.into(), json!(default.trim()));
+                insert(&mut candidates, name, json!(default.trim())).unwrap();
             }
         }
     }
+    let shortest = candidates.keys().map(String::len).min().unwrap();
+    let image = fs::read(std::env::current_exe().unwrap()).unwrap();
+    let mut flags = Surface::new();
+    // The preceding bytes need not end in NUL. Avoid decoding a whole binary
+    // as text or rescanning debug information once per candidate.
+    for bytes in image.split_inclusive(|b| *b == 0) {
+        if bytes.len() > shortest && bytes.last() == Some(&0) {
+            for (name, value) in &candidates {
+                if bytes[..bytes.len() - 1].ends_with(name.as_bytes()) {
+                    flags.insert(name.clone(), value.clone());
+                }
+            }
+        }
+    }
+    // Independent test and Player PDB publics and Linux nm: sorted FFlag/DFFlag/FInt/DFInt
+    // names, LF-separated without a trailing newline. Counts alone missed a swap.
+    let names = flags.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(names.join("\n"))),
+        "9f2e1ac2987b963e56584d3842dd44c1237dcd3abbc20862a1ecff4fc83b28ae",
+        "review linked flag membership: {names:?}"
+    );
     flags
 }
 
@@ -103,7 +128,7 @@ fn build() -> (Value, PathBuf) {
     (
         json!({"target":host,"packages":chain,"vector_width":3,"codegen":false,"max_cstack":1000000,
         "test_debug_assertions":cfg!(debug_assertions),"longjmp":false,
-        "flag_source":"VM, Ast, Bytecode and Compiler source defaults; no AX overrides or mlua JIT",
+        "flag_source":"FValue names in linked image, symbol-set checked; Common.h defaults, no AX overrides or mlua JIT",
         "flags":flags(src.ancestors().nth(2).unwrap()),
         "compiler":{"Game_and_probe":{"optimization":0},"Editor_and_document":{"optimization":1},"debug":1,"coverage":0,"type_info":0,"other":"mlua Compiler::new defaults"}}),
         src,
