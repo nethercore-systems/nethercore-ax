@@ -3,6 +3,7 @@
 pub mod budget;
 pub mod export;
 mod mesh;
+pub mod opus;
 mod reader;
 pub(crate) mod scene;
 mod skin;

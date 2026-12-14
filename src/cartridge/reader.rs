@@ -2,7 +2,7 @@
 use super::{
     Layout, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES, Mode,
     budget::{Budgets, CartridgeSlot, Pool, Reservation},
-    check_packaged_size, mesh, scene, tracker, valid_counts, valid_id, valid_sizes,
+    check_packaged_size, mesh, opus, scene, tracker, valid_counts, valid_id, valid_sizes,
 };
 use crate::{
     game::Context,
@@ -96,6 +96,7 @@ pub struct Rom<'a> {
     mesh: Vec<u8>,
     scene: Vec<u8>,
     trackers: Vec<u8>,
+    streams: Vec<u8>,
     scene_work: u32,
     modes_end: usize,
     source: String,
@@ -106,6 +107,9 @@ pub struct Rom<'a> {
 }
 
 impl Rom<'_> {
+    pub fn stream(&self, id: &str) -> Option<opus::Stream<'_>> {
+        opus::lookup(&self.streams, id)
+    }
     /// Borrow the original self-contained module; no playback or file lookup.
     pub fn tracker(&self, id: &str) -> Option<&[u8]> {
         tracker::lookup(&self.trackers, id)
@@ -193,6 +197,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 entry,
                 expanded,
                 trackers,
+                streams,
                 scene,
                 mesh,
             } = sections(&bytes)?;
@@ -223,7 +228,13 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     })?;
             }
             let start = HEADER + manifest.len() + if expanded.is_some() { 4 } else { 0 };
-            let tracker_at = start + entry.len() + 4;
+            let stream_at = start + entry.len() + 4;
+            let tracker_at = stream_at
+                + if streams.is_empty() {
+                    0
+                } else {
+                    streams.len() + 4
+                };
             let mesh_at = bytes.len() - mesh.map_or(0, |m| m.len());
             let (payload, packed, mut upload) = if let Some(section) = mesh {
                 let at = mesh_at;
@@ -269,6 +280,15 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             } else {
                 0
             };
+            let streams = if streams.is_empty() {
+                streams
+            } else {
+                let _work = budgets
+                    .reserve(Pool::Temporary, opus::SCRATCH)
+                    .map_err(temporary)?;
+                opus::validate(streams, mesh_id, trackers).map_err(|e| invalid(stream_at, e))?;
+                &streams[..streams.len() - 32]
+            };
             let scene_work = if !scene.is_empty() {
                 let _work = budgets
                     .reserve(Pool::Temporary, scene::SCRATCH)
@@ -291,6 +311,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 .and_then(|n| n.checked_add(mesh_len))
                 .and_then(|n| n.checked_add(scene.len()))
                 .and_then(|n| n.checked_add(tracker_len))
+                .and_then(|n| n.checked_add(streams.len()))
                 .ok_or(invalid(start, "length overflow"))?;
             let _decoder = if expanded.is_some() {
                 Some(
@@ -350,6 +371,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 None => copy(payload)?,
             };
             let scene = copy(scene)?;
+            let streams = copy(streams)?;
             let mut modules = Vec::new();
             if tracker_len != 0 {
                 let _work = budgets
@@ -376,6 +398,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     + text.capacity()
                     + mesh.capacity()
                     + scene.capacity()
+                    + streams.capacity()
                     + modules.capacity(),
                 total
             );
@@ -385,6 +408,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 scene,
                 scene_work,
                 trackers: modules,
+                streams,
                 manifest: declarations,
                 modes_end,
                 source: String::from_utf8(text)
@@ -448,6 +472,7 @@ struct Sections<'a> {
     mesh: Option<&'a [u8]>,
     scene: &'a [u8],
     trackers: &'a [u8],
+    streams: &'a [u8],
 }
 
 fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
@@ -460,7 +485,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let envelope = u16::from_le_bytes(header[4..6].try_into().unwrap());
     let compressed = match envelope {
         1 => false,
-        2..=5 => true,
+        2..=6 => true,
         _ => return Err(invalid(4, "unsupported envelope")),
     };
     let actions = match &header[6..8] {
@@ -496,18 +521,33 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     };
     let mut scene = &[][..];
     let mut trackers = &[][..];
+    let mut streams = &[][..];
     let (entry, mesh) = if envelope >= 3 {
         let (stream, section) = entry
             .split_at_checked(s)
             .ok_or(invalid(12, "truncated source"))?;
-        let section = if envelope == 5 {
+        let section = if envelope == 6 {
+            let at = bytes.len() - section.len();
+            let (word, rest) = section
+                .split_first_chunk::<4>()
+                .ok_or(invalid(at, "missing stream length"))?;
+            let (block, tail) = rest
+                .split_at_checked(u32::from_le_bytes(*word) as usize)
+                .filter(|(b, _)| !b.is_empty())
+                .ok_or(invalid(at, "invalid stream length"))?;
+            streams = block;
+            tail
+        } else {
+            section
+        };
+        let section = if envelope >= 5 {
             let at = bytes.len() - section.len();
             let (word, rest) = section
                 .split_first_chunk::<4>()
                 .ok_or(invalid(at, "missing tracker length"))?;
             let (block, tail) = rest
                 .split_at_checked(u32::from_le_bytes(*word) as usize)
-                .filter(|(b, _)| !b.is_empty())
+                .filter(|(b, _)| !b.is_empty() || envelope == 6)
                 .ok_or(invalid(at, "invalid tracker length"))?;
             trackers = block;
             tail
@@ -522,7 +562,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
             let len = u32::from_le_bytes(*word) as usize;
             let (data, tail) = rest
                 .split_at_checked(len)
-                .filter(|_| len != 0 || envelope == 5)
+                .filter(|_| len != 0 || envelope >= 5)
                 .ok_or(invalid(at, "invalid scene length"))?;
             scene = data;
             (stream, (!tail.is_empty()).then_some(tail))
@@ -538,6 +578,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     Ok(Sections {
         envelope,
         trackers,
+        streams,
         mesh,
         scene,
         manifest,

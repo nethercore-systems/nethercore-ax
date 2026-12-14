@@ -47,6 +47,11 @@ fn directory<'a>(data: &mut &'a [u8], mut visit: impl FnMut(&'a str, u8)) -> Che
     Ok(unique)
 }
 
+pub(super) fn contains(mut block: &[u8], name: &str) -> bool {
+    let mut found = false;
+    directory(&mut block, |id, _| found |= id == name).is_ok() && found
+}
+
 pub(super) fn lookup<'a>(mut data: &'a [u8], name: &str) -> Option<&'a [u8]> {
     let mut target = None;
     directory(&mut data, |id, i| {

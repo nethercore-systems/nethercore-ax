@@ -8,12 +8,12 @@ use std::{collections::BTreeMap, fmt, io::Read, path::Path};
 
 pub(super) type Inputs = BTreeMap<String, String>;
 
-pub(super) fn filename(name: &str) -> bool {
+pub(super) fn filename(name: &str, extensions: &[&str]) -> bool {
     let Some((stem, suffix)) = name.split_once('.') else {
         return false;
     };
     valid_id(stem)
-        && matches!(suffix, "mod" | "s3m" | "xm" | "it")
+        && extensions.contains(&suffix)
         && !matches!(stem, "con" | "prn" | "aux" | "nul")
         && !matches!(
             stem.as_bytes(),
