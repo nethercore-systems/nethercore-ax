@@ -30,7 +30,7 @@ pub(super) fn wave(rate: u32, channels: u16, left: u32) -> Vec<u8> {
     v
 }
 
-fn digest(s: &Stream) -> String {
+pub(super) fn digest(s: &Stream) -> String {
     let mut hash = Sha256::new();
     for n in 0..s.packet_count() {
         hash.update(s.packet(n).unwrap());

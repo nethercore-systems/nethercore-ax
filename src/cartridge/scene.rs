@@ -21,7 +21,7 @@ pub(super) fn number(value: &Value) -> Option<f64> {
 }
 
 fn local(node: &dyn TableLike) -> Result<DAffine3, &'static str> {
-    let read = |key, out: &mut [f64]| {
+    let read = |key, out: &mut [f64]| -> Result<(), &'static str> {
         if let Some(item) = node.get(key) {
             let a = item
                 .as_array()
