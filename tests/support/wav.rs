@@ -1,0 +1,300 @@
+//! Original MIT OR Apache-2.0 PCM fixtures. Integer triangles keep inputs portable.
+use super::*;
+
+pub(super) const THEME: &str = "theme={source='theme.wav',usage='music',loop=[12345,41234]}\n";
+
+fn tone(i: u32, rate: u32, hz: u32) -> i16 {
+    let phase = (i * hz % rate) * 48000 / rate;
+    (phase.abs_diff(24000) as i32 - 12000) as i16
+}
+
+pub(super) fn wave(rate: u32, channels: u16, left: u32) -> Vec<u8> {
+    let frames = rate + 17;
+    let stride = channels * 2;
+    let bytes = frames * u32::from(stride);
+    let mut v = b"RIFF".to_vec();
+    v.extend((bytes + 36).to_le_bytes());
+    v.extend(b"WAVEfmt \x10\0\0\0\x01\0");
+    v.extend(channels.to_le_bytes());
+    v.extend(rate.to_le_bytes());
+    v.extend((rate * u32::from(stride)).to_le_bytes());
+    v.extend(stride.to_le_bytes());
+    v.extend(b"\x10\0data");
+    v.extend(bytes.to_le_bytes());
+    for i in 0..frames {
+        v.extend(tone(i, rate, left).to_le_bytes());
+        if channels == 2 {
+            v.extend(tone(i, rate, 1320).to_le_bytes());
+        }
+    }
+    v
+}
+
+fn digest(s: &Stream) -> String {
+    let mut hash = Sha256::new();
+    for n in 0..s.packet_count() {
+        hash.update(s.packet(n).unwrap());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+#[test]
+fn moved_wav() {
+    let case = Case::with_project("wav", CONFIG, ENTRY);
+    let dir = case.root.join("source");
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    for (hz, expected) in [
+        (
+            440,
+            "0343b823cc3cb2bab3125994f7a80c15e9c9c8e5827c57bd2a247de124cdd3c3",
+        ),
+        (
+            880,
+            "78fb92b50870573143c7b16f664700c9aab941f3d306ca47345fca9ff66caaf2",
+        ),
+    ] {
+        fs::create_dir(&dir).unwrap();
+        project(&dir, &format!("{THEME}{VOICE}"));
+        fs::write(dir.join("tone.opus"), TONE).unwrap();
+        fs::write(dir.join("theme.wav"), wave(44100, 2, hz)).unwrap();
+        let path = dir.join("game.axrom");
+        let start = Instant::now();
+        let report = export(&dir, true);
+        let elapsed = start.elapsed();
+        let rom = hash(&path);
+        assert_eq!(rom, expected);
+        assert!(report.contains("streams original=179241 packets=10921 index=264 loops=16 metadata=79 stored=11280 resident=11248"));
+        println!(
+            "{hz} Hz source={} ROM={rom} CLI={elapsed:?}\n{report}",
+            hash(dir.join("theme.wav"))
+        );
+        project(&dir, &format!("{VOICE}{THEME}"));
+        assert_eq!(export(&dir, true), report);
+        assert_eq!(hash(&path), rom);
+        let moved = case.cwd.join("game.axrom");
+        fs::rename(path, &moved).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        slot.read_rom(fs::File::open(moved).unwrap(), None).unwrap();
+        let cart = slot.installed().unwrap();
+        let s = cart.stream("theme").unwrap();
+        assert_eq!(
+            (s.channels, s.pre_skip, s.frames, s.packet_count()),
+            (2, 120, 48019, 51)
+        );
+        assert_eq!(s.loop_frames, Some(12345..41234));
+        assert_eq!(s.seek(48018), Some((46, 3978)));
+        assert_eq!(s.seek(48019), None);
+        println!("theme packets={}", digest(&s));
+        assert_eq!(
+            digest(&cart.stream("voice").unwrap()),
+            "9e4f8aad287b6e214567aaacd6c5c6e71a5610c4e8142e17387a4eefba664f8b"
+        );
+        assert_eq!(case.run(&rom[..8], "4", BOTH, 0)["result"], score(1, 0));
+        slot.unload();
+    }
+}
+
+#[test]
+fn settings_and_recovery() {
+    let c = Case::empty("wav-settings");
+    let dir = &c.root;
+    let path = dir.join("theme.wav");
+    let dest = dir.join("game.axrom");
+    let original = wave(48000, 2, 440);
+    fs::write(&path, &original).unwrap();
+    fs::write(dir.join("copy.ogg"), &original).unwrap();
+    let rows = format!(
+        "{THEME}wide={{source='theme.wav',usage='music',bitrate=128}}\nz={{source='theme.wav',usage='dialogue',bitrate=64}}\nzz={{source='copy.ogg',usage='ambience'}}"
+    );
+    project(dir, &rows);
+    let report = export(dir, true);
+    let good = hash(&dest);
+    assert_eq!(report.matches("alias=theme").count(), 2);
+    assert!(report.contains("streams original=384224 "));
+    let cart = build(dir).unwrap();
+    let assets = &cart.report().streams.assets;
+    assert!(assets[1].packets > assets[0].packets);
+    assert_eq!(assets[1].original, 0);
+    assert_eq!(
+        cart.report().streams.stored,
+        33 + assets
+            .iter()
+            .map(|a| 11 + a.id.len() + a.packets + a.index + if a.alias.is_none() { 15 } else { 0 })
+            .sum::<usize>()
+    );
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(cart.bytes(), None).unwrap();
+    assert_eq!(
+        budgets.usage(Pool::Resident).live,
+        cart.report().resident_bytes()
+    );
+    let rom = slot.installed().unwrap();
+    assert_eq!(rom.stream("z").unwrap().loop_frames, None);
+    assert_eq!(rom.stream("theme").unwrap().frames, 48017);
+    let limits = Limits {
+        input_bytes: original.len(),
+        history_bytes: 4096,
+    };
+    let catalog = Project::open(dir, limits).unwrap();
+    for at in [0, 4, 8, 12, 16, 20, 22, 24, 28, 32, 34, 36, 40] {
+        let mut bad = original.clone();
+        bad[at] ^= 128;
+        fs::write(&path, bad).unwrap();
+        assert!(export(dir, false).contains("theme.wav"));
+        assert!(catalog.reload().is_err());
+        assert_eq!(hash(&dest), good);
+    }
+    fs::write(&path, &original[..original.len() - 1]).unwrap();
+    assert!(export(dir, false).contains("theme.wav"));
+    fs::write(&path, &original).unwrap();
+    for field in [
+        "usage='music',bitrate=31",
+        "usage='music',bitrate=129",
+        "usage='music',bitrate=64.0",
+        "usage='music',mono=1",
+        "usage='music',loop=[0,48018]",
+        "usage='effect'",
+    ] {
+        project(dir, &format!("theme={{source='theme.wav',{field}}}"));
+        assert!(export(dir, false).contains("theme"));
+        assert_eq!(hash(&dest), good);
+    }
+    project(dir, &rows);
+    catalog.reload().unwrap();
+    assert_eq!(export(dir, true), report);
+    assert_eq!(hash(&dest), good);
+}
+
+#[test]
+fn conversion_work() {
+    let c = Case::empty("wav-work");
+    let dir = &c.root;
+    let mut data = wave(48000, 1, 440);
+    data.resize(44 + 2 * 48000 * 16, 0);
+    data[4..8].copy_from_slice(&(36u32 + 2 * 48000 * 16).to_le_bytes());
+    data[40..44].copy_from_slice(&(2u32 * 48000 * 16).to_le_bytes());
+    fs::write(dir.join("theme.wav"), &data).unwrap();
+    let limits = Limits {
+        input_bytes: data.len(),
+        history_bytes: 32768,
+    };
+    let rows = |shared: bool| {
+        (32..=128)
+            .map(|n| {
+                let rate = if shared { 64 } else { n };
+                format!("s{n}={{source='theme.wav',usage='music',bitrate={rate}}}\n")
+            })
+            .collect::<String>()
+    };
+    project(dir, &rows(false));
+    let e = Project::open(dir, limits).err().unwrap();
+    assert!(e.detail.contains("conversion allowance"));
+    project(dir, &rows(true));
+    Project::open(dir, limits).unwrap();
+    let cart = build(dir).unwrap();
+    assert_eq!(
+        cart.report()
+            .streams
+            .assets
+            .iter()
+            .filter(|a| a.alias.is_some())
+            .count(),
+        96
+    );
+}
+
+#[test]
+fn channel_matrix() {
+    check_matrix(false);
+}
+
+#[test]
+#[ignore = "independent reference: requires FFmpeg with libopus"]
+fn landmarks() {
+    check_matrix(true);
+}
+
+fn check_matrix(reference: bool) {
+    let c = Case::empty(if reference {
+        "wav-reference"
+    } else {
+        "wav-matrix"
+    });
+    let dir = &c.root;
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    for (rate, channels, hz, mix) in [
+        (44100, 2, 440, false),
+        (44100, 2, 880, false),
+        (48000, 2, 440, false),
+        (44100, 2, 440, true),
+        (48000, 1, 440, false),
+        (44100, 1, 440, false),
+    ] {
+        project(dir, &THEME.replace('}', &format!(",mono={mix}}}")));
+        fs::write(dir.join("theme.wav"), wave(rate, channels, hz)).unwrap();
+        let cart = build(dir).unwrap();
+        slot.read_rom(cart.bytes(), None).unwrap();
+        let s = slot.installed().unwrap().stream("theme").unwrap();
+        let ch = if mix { 1 } else { channels as usize };
+        let frames = if rate == 44100 { 48019 } else { 48017 };
+        assert_eq!(
+            (s.channels as usize, s.frames, s.pre_skip),
+            (ch, frames, 120)
+        );
+        assert_eq!(s.packet_count(), 51);
+        assert_eq!(s.loop_frames, Some(12345..41234));
+        if !reference {
+            assert_eq!(build(dir).unwrap().bytes(), cart.bytes());
+            continue;
+        }
+        let mut headers = packets(TONE);
+        headers[0][9] = s.channels;
+        headers[0][10..12].copy_from_slice(&s.pre_skip.to_le_bytes());
+        let audio: Vec<_> = (0..s.packet_count())
+            .map(|i| s.packet(i).unwrap())
+            .collect();
+        let pcm = decode_pcm(
+            &dir.join("ref.ogg"),
+            &wrap(&headers[0], &headers[1], &audio, u64::from(s.frames) + 120),
+        );
+        assert_eq!(pcm.len(), frames as usize * ch);
+        let range = s.loop_frames.unwrap();
+        assert_eq!(range, 12345..41234);
+        for start in [0, range.start, 24000, range.end - 960, frames - 960] {
+            for lane in 0..ch {
+                let rms = |left, right| {
+                    let mut err = 0.;
+                    let mut power = 0.;
+                    for i in start..start + 960 {
+                        let l = f64::from(tone(i, 48000, left));
+                        let r = f64::from(tone(i, 48000, right));
+                        let expected = if mix {
+                            (l + r) / 2.
+                        } else if lane == 0 {
+                            l
+                        } else {
+                            r
+                        };
+                        err += (f64::from(pcm[i as usize * ch + lane]) - expected).powi(2);
+                        power += expected.powi(2);
+                    }
+                    (err / power).sqrt()
+                };
+                let error = rms(hz, 1320);
+                println!(
+                    "{rate} Hz {channels}ch mix={mix} {hz}Hz frame={start} lane={lane} RMS={error:.5}"
+                );
+                assert!(error < 0.10);
+                if !mix {
+                    assert!(rms(1320, hz) > 1.0);
+                }
+                if lane == 0 {
+                    assert!(rms(if hz == 440 { 880 } else { 440 }, 1320) > 0.7);
+                }
+            }
+        }
+    }
+}

@@ -22,6 +22,9 @@ const EDIT: &[u8] = include_bytes!("../opus/edit.opus");
 const MUSIC: &str = "pair={source='pair.ogg',usage='music',loop=[12345,81234]}\n";
 const VOICE: &str = "voice={source='tone.opus',usage='dialogue'}\n";
 
+#[path = "wav.rs"]
+mod wav;
+
 fn project(dir: &Path, rows: &str) {
     fs::write(dir.join("ax.toml"), format!("{CONFIG}[streams]\n{rows}")).unwrap();
     fs::write(dir.join("main.luau"), ENTRY).unwrap();
@@ -186,20 +189,7 @@ fn reference_decode() {
     let c = Case::empty("opus-reference");
     let dir = &c.root;
     let path = dir.join("pair.ogg");
-    let decode = |bytes: &[u8]| {
-        fs::write(&path, bytes).unwrap();
-        let out = Command::new("ffmpeg")
-            .args(["-v", "error", "-xerror", "-c:a", "libopus", "-i"])
-            .arg(&path)
-            .args(["-f", "s16le", "-"])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{:?}", out.stderr);
-        out.stdout
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
-            .collect::<Vec<_>>()
-    };
+    let decode = |bytes: &[u8]| decode_pcm(&path, bytes);
     let b = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&b);
     for source in [PAIR, TONE, EDIT] {
@@ -268,6 +258,21 @@ fn reference_decode() {
     }
 }
 
+fn decode_pcm(path: &Path, bytes: &[u8]) -> Vec<i16> {
+    fs::write(path, bytes).unwrap();
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-xerror", "-c:a", "libopus", "-i"])
+        .arg(path)
+        .args(["-f", "s16le", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    out.stdout
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect::<Vec<_>>()
+}
+
 #[test]
 fn refusals_and_replacement() {
     let c = Case::empty("opus-bad");
@@ -283,6 +288,8 @@ fn refusals_and_replacement() {
     let mut bad = TONE.to_vec();
     *bad.last_mut().unwrap() ^= 1;
     let mut head = parts[0].clone();
+    let mut vendor = parts[1].clone();
+    vendor[12] = 255;
     head[10..12].copy_from_slice(&960u16.to_le_bytes());
     let mut serial = TONE.to_vec();
     serial[47 + 14] ^= 1;
@@ -304,6 +311,7 @@ fn refusals_and_replacement() {
         (include_bytes!("../opus/vorbis.ogg").to_vec(), "Vorbis"),
         (TONE[..TONE.len() - 1].to_vec(), "truncated"),
         (bad, "checksum"),
+        (wrap(&parts[0], &vendor, &[&parts[2]], 960), "vendor UTF-8"),
         ([TONE, TONE].concat(), "chained"),
         (wrap(&head, &parts[1], &[&parts[2]], 960), "pre-skip"),
         (wrap(&parts[0], &parts[1], &[&parts[2]], 961), "trim"),
@@ -453,6 +461,7 @@ fn mixed_catalog() {
         )
         .unwrap();
         assert!(build(dir).is_err());
+        assert!(export(dir, false).contains(&format!("{id}.\"id\"")));
     }
     fs::remove_dir_all(dir).unwrap();
     assert_eq!(c.run("mixed", "4", BOTH, 0)["result"], score(1, 0));
@@ -494,9 +503,15 @@ fn catalog_work() {
 fn ceiling() {
     let c = Case::empty("opus-cap");
     let dir = &c.root;
+    check_ceiling(dir, "", 0);
+    fs::write(dir.join("theme.wav"), wav::wave(44100, 2, 440)).unwrap();
+    check_ceiling(dir, wav::THEME, 8610);
+}
+
+fn check_ceiling(dir: &Path, extra: &str, stored: usize) {
     let p = packets(TONE);
     // Select two actual frames differing by one byte to fill the exact budget.
-    let available = MAX_PACKAGED_BYTES - (32 + 33 + 810 + 32 + 17 + 15 + 4);
+    let available = MAX_PACKAGED_BYTES - (32 + 33 + 810 + 32 + 17 + 15 + 4) - stored;
     let count = available / 179;
     let mut audio = vec![p[4].as_slice(); count];
     audio[..available % 179].fill(&p[6]);
@@ -514,7 +529,7 @@ fn ceiling() {
         ("voice", 16777216),
         ("voices", 16777217),
     ] {
-        project(dir, &VOICE.replace("voice", id));
+        project(dir, &format!("{extra}{}", VOICE.replace("voice", id)));
         let cart = build(dir).unwrap();
         assert_eq!(cart.bytes().len(), size);
         assert_eq!(cart.report().final_bytes, size);
@@ -523,6 +538,12 @@ fn ceiling() {
             cart.publish(&dest).unwrap();
             last = hash(&dest);
             slot.read_rom(cart.bytes(), None).unwrap();
+            if !extra.is_empty() {
+                assert_eq!(
+                    slot.installed().unwrap().stream("theme").unwrap().frames,
+                    48019
+                );
+            }
             assert_eq!(
                 slot.installed().unwrap().stream(id).unwrap().packet_count(),
                 count
