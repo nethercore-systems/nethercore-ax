@@ -56,7 +56,7 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, clips, imageCount, query, guestChunk)
+return function(ctx, records, clips, imageCount, query, env, guestChunk)
     freeze_tree(ctx)
     if records then freeze_tree(records) end
     local players = ctx.player_count
@@ -163,9 +163,8 @@ return function(ctx, records, clips, imageCount, query, guestChunk)
         end,
         random_u16 = random_u16,
     })
-    setfenv(guestChunk, table.freeze({
-        ax = ax, assert = assert, error = error, select = select, random_u16 = random_u16,
-    }))
+    env.ax, env.random_u16 = ax, random_u16
+    table.freeze(env)
     math.randomseed(ctx.seed)
     local cart = guestChunk()
     local function callback(name)
