@@ -58,6 +58,10 @@ Run `cargo test --locked -p ax-bench --test cpu_player queries::moved_rom_and_de
 
 `Game::from_rom` checks the mode and source before `Vm::new` installs Game bindings. Raw `lua_cpcall` protects even initial allocation; a dispatch fault drops the VM and `lua_close` runs before arena release. `Editor::start` and `Project::grant` use `HostVm` with mlua's heap limit and protected calls instead. Both paths use `Meter` and `Stop`, but Game reports phase-specific faults and the Editor cancels its handler on failure. Document operations check weak project and grant references on each call. The host test exercises isolated states, not an in-process playtest option. ADR 0013 still requires a separate Player process and window for interactive Run/Stop (#222); this does not qualify focus, devices or crash recovery.
 
+## Check Core VM invariants (#336)
+
+See [work, state and terminal faults](docs/core-vm.md) for the implementation boundaries and controls. Run `cargo test --locked --release -p ax-bench --lib -- game::vm:: host::tests:: game::draw_tests::` and `cargo test --locked --release -p ax-bench --test game_host --test cpu_player -- guest_fault_stops collected_updates_or_terminal_fault callbacks_and_failed_tick queries:: modules::linked_game_modules`. The Player cases export and move ordinary ROMs. A passing callback example is not approval of a whole library.
+
 ## Replay the headless pickup duel
 
 Run `cargo test --locked --bin trusted-tick duel::pickup_duel -- --exact`. The [Luau cart](fixtures/duel/duel.luau) puts two players on opposite sides of one pickup. Both arrive together in the first recording: slot 1 wins the tie. In the second, slot 1 waits one tick and slot 2 scores instead. The next tick returns both to spawn without clearing the point. The [recordings and expected positions and scores](fixtures/duel/replay.rs) run twice each in fresh VMs; no devices, renderer or networking are involved.

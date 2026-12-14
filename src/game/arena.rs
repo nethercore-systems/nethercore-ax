@@ -158,6 +158,24 @@ impl Drop for Arena {
         }
     }
 }
+
+#[test]
+fn arena_exact_fit_after_restore() {
+    // One live byte costs an aligned block. The next allocation must also
+    // fit its header; restoring must recover precisely that free extent.
+    let capacity = 4 << 20;
+    let arena = Arena::new(capacity);
+    let fit = capacity - 2 * HEADER - ALIGN;
+    // No guest or aliases; probes never dereference or retain a freed pointer.
+    assert!(!unsafe { arena.allocate(1) }.is_null());
+    let image = arena.snapshot();
+    for bytes in [fit - 1, fit, fit + 1, fit] {
+        let refused = unsafe { arena.allocate(bytes).is_null() };
+        assert_eq!(refused, bytes > fit);
+        arena.restore(&image);
+    }
+}
+
 pub(super) unsafe extern "C" fn allocator(
     ud: *mut c_void,
     p: *mut c_void,

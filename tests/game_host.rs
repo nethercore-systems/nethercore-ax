@@ -411,6 +411,8 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
         "ax.finish_match({ranks={0,1}})",
         "ax.finish_match({scores={2147483648}})",
         "ax.finish_match({draw=true}); error('failed tick')",
+        "ax.finish_match({draw=true}); while true do end",
+        "ax.finish_match({draw=true}); local x='x'; for i=1,24 do x=x..x end",
         "while true do end",
         "local x='x'; for i=1,24 do x=x..x end",
     ] {
@@ -435,6 +437,8 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
         }
         assert_eq!(attempted, [0]);
         assert_eq!(game.frame(), 0);
+        assert_eq!(game.last_confirmed(), None);
+        assert!(game.confirmed_result().is_none());
         assert!(
             game.dispatch(
                 elapsed,

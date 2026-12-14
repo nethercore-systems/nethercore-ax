@@ -195,10 +195,14 @@ fn editor(vm: &HostVm, env: Option<mlua::Table>) -> Result<Surface, &'static CSt
 }
 
 fn project() -> Project {
+    project_with_input_limit(65536)
+}
+
+fn project_with_input_limit(input_bytes: usize) -> Project {
     Project::open(
         Path::new("examples/pickup"),
         Limits {
-            input_bytes: 65536,
+            input_bytes,
             history_bytes: 65536,
         },
     )
@@ -222,6 +226,8 @@ fn restore_replays_game_rng_not_document_state() {
         assert(not editor_clock and not project and not string and not math)
         assert(random_u16 == ax.random_u16)
         return {init=function() end, draw=function() end, update=function()
+            local x='x'
+            for i=1,19 do x=x..x end
             ax.finish_match({scores={random_u16(), ax.random_u16()}})
         end}
     "#,
@@ -232,18 +238,152 @@ fn restore_replays_game_rng_not_document_state() {
     let vm = game.vm.as_mut().unwrap();
     let image = vm.save();
     let inputs = [crate::Sample::default(); 2];
-    let before = vm.update(&inputs).unwrap().unwrap();
+    let update = |vm: &mut super::Vm| {
+        let result = vm.update(&inputs).unwrap().unwrap();
+        // Quiescent VM: these queries neither allocate nor advance the GC.
+        unsafe {
+            assert_eq!(lua_gc(vm.l, LUA_GCISRUNNING, 0), 0);
+            assert!(lua_gc(vm.l, LUA_GCCOUNT, 0) < 512);
+        }
+        result
+    };
+    let before = update(vm);
     doc.run(|lua| lua.load("cached = project.read; marker = 42").exec())
         .unwrap();
     drop(lease);
     vm.restore(&image).unwrap();
-    assert_eq!(vm.update(&inputs).unwrap().unwrap(), before);
+    assert_eq!(update(vm), before);
     drop(game);
     doc.run(|lua| {
         lua.load("local _, e = cached('ax.toml'); assert(e.code == 'expired' and marker == 42)")
             .exec()
     })
     .unwrap();
+}
+
+#[test]
+fn document_protected_setup_can_cross_the_checked_threshold() {
+    use crate::host::Stop;
+    const LIMIT: usize = 2 << 20;
+    let project = Project::open(
+        Path::new("examples/queries"),
+        Limits {
+            input_bytes: 65536,
+            history_bytes: 65536,
+        },
+    )
+    .unwrap();
+    let sample = |lists: usize, bytes: usize| {
+        let (vm, _lease) = project.grant(Access::Read).unwrap();
+        let result = vm.run(|lua| {
+            let (len, name) = lua
+                .load(
+                    "local n,size=...; local s=string.rep('a',size); local catalog; \
+                 for i=1,n do catalog=project.list() end; return #s, catalog.documents[1]",
+                )
+                .call::<(usize, String)>((lists, bytes))?;
+            assert_eq!(len, bytes);
+            assert_eq!(name, "ax.toml");
+            Ok(lua.used_memory()) // before HostVm collects
+        });
+        match result {
+            Ok(before) => {
+                let after = vm.run(|lua| Ok(lua.used_memory())).unwrap();
+                assert!(after < LIMIT && after < before);
+                Some(before)
+            }
+            Err(err) => {
+                assert_eq!(err.downcast_ref(), Some(&Stop::Memory), "{err}");
+                let stopped = vm
+                    .run::<()>(|_| panic!("reentered stopped VM"))
+                    .unwrap_err();
+                assert_eq!(stopped.downcast_ref(), Some(&Stop::Memory));
+                None
+            }
+        }
+    };
+    // Calibrate the large string on this build. Locate a helper page growth
+    // without pinning the page size or the call that triggers it.
+    let probe = LIMIT / 2;
+    let fit = probe + LIMIT - sample(1, probe).unwrap();
+    assert_eq!(sample(1, fit), Some(LIMIT));
+    assert_eq!(sample(1, fit + 1), None);
+    assert!((2..=32).any(|n| sample(n, fit).is_some_and(|before| before > LIMIT)));
+}
+
+#[test]
+fn document_native_work_shares_the_callback_budget() {
+    let project = project();
+    let (vm, _lease) = project.grant(Access::Read).unwrap();
+    // The iterator's cursor and subject survive a collection in this VM only.
+    vm.run(|lua| {
+        lua.load("scan = ('ab'):gmatch('.'); assert(scan() == 'a')")
+            .exec()
+    })
+    .unwrap();
+    vm.run(|lua| lua.load("assert(scan() == 'b' and scan() == nil)").exec())
+        .unwrap();
+    // A native substitution re-enters Luau. Each replacement must see the
+    // same allowance, not a new host entry or an unmetered nested callback.
+    let replace = |edges| {
+        format!(
+            "return (string.gsub('ab', '.', function(c) for i=1,{edges} do end; return c..c end))"
+        )
+    };
+    assert_eq!(
+        vm.run(|lua| lua.load(replace(4000)).eval::<String>())
+            .unwrap(),
+        "aabb"
+    );
+    let err = vm.run(|lua| lua.load(replace(5000)).exec()).unwrap_err();
+    assert_eq!(err.downcast_ref(), Some(&crate::host::Stop::Work));
+    assert!(vm.run::<()>(|_| panic!("reentered stopped VM")).is_err());
+
+    let (fresh, _lease) = project.grant(Access::Read).unwrap();
+    fresh
+        .run(|lua| lua.load("assert(scan == nil)").exec())
+        .unwrap();
+    // Stops latch. Use a fresh grant for each independent boundary.
+    let check = |owner: &Project, edges: u32, expression: &str, expected: Option<&str>| {
+        let (vm, _lease) = owner.grant(Access::Read).unwrap();
+        let code = format!("for i=1,{edges} do end; return {expression}");
+        let result = vm.run(|lua| lua.load(&code).eval::<String>());
+        match expected {
+            Some(value) => assert_eq!(result.unwrap(), value, "{code}"),
+            None => assert_eq!(
+                result.unwrap_err().downcast_ref(),
+                Some(&crate::host::Stop::Work),
+                "{code}"
+            ),
+        }
+    };
+    // No replacement callback: call + initial match + return, plus one
+    // native interrupt for each recursive suffix attempt (including empty).
+    for (subject, pattern, cost) in [
+        ("aaa", "^b", 3),
+        ("aaa", "^a*b", 7),
+        ("aaa", "^a-b", 7),
+        ("aaaaaa", "^a*b", 10),
+        ("aaaaaa", "^a-b", 10),
+    ] {
+        let expr = format!("(string.gsub('{subject}', '{pattern}', 'x'))");
+        check(&project, 10000 - cost, &expr, Some(subject));
+        check(&project, 10001 - cost, &expr, None);
+    }
+
+    let read = "project.read('ax.toml').source";
+    let source = fs::read_to_string("examples/pickup/ax.toml").unwrap();
+    check(&project, 9933, read, Some(&source));
+    check(&project, 9934, read, Some(&source));
+    // 64 units left after the call: a 63-unit read also fits the return.
+    check(
+        &project_with_input_limit(63 << 10),
+        9935,
+        read,
+        Some(&source),
+    );
+    check(&project, 9935, read, None); // return interrupt
+    check(&project, 9936, read, None); // native reservation
 }
 
 #[test]
