@@ -203,6 +203,11 @@ pub struct Editor {
 }
 
 impl Editor {
+    #[cfg(test)]
+    pub(crate) fn active_handler(&self) -> &(HostVm, Function) {
+        self.active.as_ref().unwrap()
+    }
+
     pub fn start(source: &str, allow_clock: bool, request_clock: bool) -> Result<Self> {
         let vm = HostVm::fixture(Profile::Editor { allow_clock }, request_clock)?;
         let handler = vm.run(|lua| {
