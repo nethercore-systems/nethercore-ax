@@ -136,16 +136,142 @@ fn raw(source: &str) -> Surface {
     }
 }
 
-fn editor(vm: &HostVm, env: Option<mlua::Table>) -> Surface {
+// Trusted globals and installed guest environment are rooted, in that order.
+// Compare values, not C entry points (distinct closures can share a function).
+unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CStr> {
+    unsafe {
+        for name in [c"assert", c"error"].into_iter().chain(extra) {
+            lua_rawgetfield(l, -2, name.as_ptr());
+            lua_rawgetfield(l, -2, name.as_ptr());
+            let same = lua_iscfunction(l, -1) != 0 && lua_rawequal(l, -1, -2) != 0;
+            lua_pop(l, 2);
+            if !same {
+                return Some(name);
+            }
+        }
+        if extra == Some(c"next") {
+            // Direct and method calls must use the very same upstream library.
+            lua_rawgetfield(l, -2, c"string".as_ptr());
+            lua_rawgetfield(l, -2, c"string".as_ptr());
+            lua_pushliteral(l, c"");
+            let mut same = lua_rawequal(l, -2, -3) != 0;
+            if lua_getmetatable(l, -1) != 0 {
+                lua_rawgetfield(l, -1, c"__index".as_ptr());
+                same &= lua_rawequal(l, -1, -4) != 0;
+                lua_pop(l, 2);
+            } else {
+                same = false;
+            }
+            lua_pop(l, 3);
+            if !same {
+                return Some(c"string");
+            }
+        }
+        None
+    }
+}
+
+fn editor(vm: &HostVm, env: Option<mlua::Table>) -> Result<Surface, &'static CStr> {
     let mut rows = None;
     vm.run(|lua| unsafe {
-        // exec_raw roots the table for this protected call; observe pops it.
-        lua.exec_raw::<()>(env.unwrap_or_else(|| lua.globals()), |l| {
-            rows = Some(observe(l))
+        let (trusted, guest, extra) = match env {
+            Some(handler) => (lua.globals(), handler, None),
+            None => (
+                lua.named_registry_value::<mlua::Table>("ax.trusted")?,
+                lua.globals(),
+                Some(c"next"),
+            ),
+        };
+        lua.exec_raw::<()>((trusted, guest), |l| {
+            rows = Some(match mismatch(l, extra) {
+                Some(name) => Err(name),
+                None => Ok(observe(l)),
+            });
+            lua_settop(l, 0);
         })
     })
     .unwrap();
     rows.unwrap()
+}
+
+fn project() -> Project {
+    Project::open(
+        Path::new("examples/pickup"),
+        Limits {
+            input_bytes: 65536,
+            history_bytes: 65536,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn inconsistent_common_grant_is_detected() {
+    let project = project();
+    let (vm, _lease) = project.grant(Access::Read).unwrap();
+    editor(&vm, None).unwrap();
+    // Still a native function with the expected name and kind, but the wrong value.
+    vm.run(|lua| lua.load("assert = error").exec()).unwrap();
+    assert_eq!(editor(&vm, None).unwrap_err(), c"assert");
+}
+
+#[test]
+fn restore_replays_game_rng_not_document_state() {
+    let mut game = draw_tests::start(
+        r#"
+        assert(not editor_clock and not project and not string and not math)
+        assert(random_u16 == ax.random_u16)
+        return {init=function() end, draw=function() end, update=function()
+            ax.finish_match({scores={random_u16(), ax.random_u16()}})
+        end}
+    "#,
+        Delivery::OfflineReplay,
+    );
+    let project = project();
+    let (doc, lease) = project.grant(Access::Read).unwrap();
+    let vm = game.vm.as_mut().unwrap();
+    let image = vm.save();
+    let inputs = [crate::Sample::default(); 2];
+    let before = vm.update(&inputs).unwrap().unwrap();
+    doc.run(|lua| lua.load("cached = project.read; marker = 42").exec())
+        .unwrap();
+    drop(lease);
+    vm.restore(&image).unwrap();
+    assert_eq!(vm.update(&inputs).unwrap().unwrap(), before);
+    drop(game);
+    doc.run(|lua| {
+        lua.load("local _, e = cached('ax.toml'); assert(e.code == 'expired' and marker == 42)")
+            .exec()
+    })
+    .unwrap();
+}
+
+#[test]
+fn document_library_is_protected_but_globals_are_local() {
+    let project = project();
+    let (vm, _lease) = project.grant(Access::Read).unwrap();
+    vm.run(|lua| lua.load("marker = 42").exec()).unwrap();
+    for write in ["string.sub = error", "project.read = error"] {
+        let err = vm.run(|lua| lua.load(write).exec()).unwrap_err();
+        assert!(err.to_string().contains("readonly"), "{err}");
+    }
+    vm.run(|lua| {
+        lua.load("assert(marker == 42 and ('abc'):sub(2) == 'bc')")
+            .exec()
+    })
+    .unwrap();
+    let err = vm
+        .run(|lua| lua.load("while true do end").exec())
+        .unwrap_err();
+    assert_eq!(err.downcast_ref(), Some(&crate::host::Stop::Work));
+    assert!(vm.run(|_| Ok(())).is_err());
+    let (fresh, _owner) = project.grant(Access::Edit).unwrap();
+    fresh
+        .run(|lua| {
+            lua.load("assert(not marker and project.read('ax.toml'))")
+                .exec()
+        })
+        .unwrap();
 }
 
 fn profiles() -> BTreeMap<&'static str, Surface> {
@@ -156,8 +282,11 @@ fn profiles() -> BTreeMap<&'static str, Surface> {
     let l = game.vm.as_ref().unwrap().l;
     // ax.init holds the actual guest closure, unlike the update/draw wrappers.
     let game_rows = unsafe {
+        lua_pushvalue(l, LUA_GLOBALSINDEX);
         lua_rawgetfield(l, LUA_REGISTRYINDEX, c"ax.init".as_ptr());
         lua_getfenv(l, -1);
+        lua_remove(l, -2);
+        assert_eq!(mismatch(l, Some(c"select")), None);
         let rows = observe(l);
         lua_pop(l, 1);
         rows
@@ -175,23 +304,19 @@ fn profiles() -> BTreeMap<&'static str, Surface> {
         let mut app = Editor::start(source, allow, request).unwrap();
         app.dispatch(Event::Redraw).unwrap();
         let (vm, handler) = app.active_handler();
-        profiles.insert(name, editor(vm, Some(handler.environment().unwrap())));
+        profiles.insert(
+            name,
+            editor(vm, Some(handler.environment().unwrap())).unwrap(),
+        );
     }
-    let project = Project::open(
-        Path::new("examples/pickup"),
-        Limits {
-            input_bytes: 65536,
-            history_bytes: 65536,
-        },
-    )
-    .unwrap();
+    let project = project();
     for (name, access) in [
         ("Document.read", Access::Read),
         ("Document.edit", Access::Edit),
         ("Document.save", Access::EditAndSave),
     ] {
         let (vm, _lease) = project.grant(access).unwrap();
-        let mut rows = editor(&vm, None);
+        let mut rows = editor(&vm, None).unwrap();
         // Invalid scope distinguishes a granted operation from denial before
         // validation, without ever modifying or saving the example project.
         for op in ["list", "read", "edit", "undo", "redo", "save"] {
@@ -234,6 +359,30 @@ fn generate() -> Vec<u8> {
     let upstream = raw(PROBE);
     let grants = profiles();
     let (build, disabled, policy) = classification::expand(&upstream, &grants);
+    for (profile, rows) in &grants {
+        let doc = profile.starts_with("Document.");
+        for (path, rule) in policy[profile].as_object().unwrap() {
+            let denied = rule["decision"] == "intentionally denied";
+            // Document operations refuse at call time. Pending next and string
+            // routes are preserved observations, not newly supported features.
+            let present = if doc && path.starts_with("project.") {
+                let expected = if denied { "denied" } else { "scope" };
+                assert_eq!(rows[path]["invalid_scope"], expected, "{profile}:{path}");
+                true
+            } else if rule["decision"] == "pending qualification" {
+                doc && (matches!(path.as_str(), "next" | "string" | "@meta.string")
+                    || path.starts_with("string.")
+                    || path.starts_with("@meta.string."))
+            } else {
+                !denied
+            };
+            assert_eq!(rows.contains_key(path), present, "{profile}:{path}");
+            if present && rule["kind"] == "table" {
+                let writable = doc && matches!(path.as_str(), "$" | "@meta.string");
+                assert_eq!(rows[path]["readonly"], !writable, "{profile}:{path}");
+            }
+        }
+    }
     serde_json::to_vec_pretty(&json!({
         "schema":1,"build":build,"feature_off":disabled,
         "static_types":"not runtime entries; no type checker linked",

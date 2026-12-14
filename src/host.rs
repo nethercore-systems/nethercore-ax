@@ -1,4 +1,4 @@
-use mlua::{Error, Function, Lua, Result, StdLib, VmState, chunk::ChunkMode};
+use mlua::{Error, Function, Lua, Result, StdLib, Table, VmState, chunk::ChunkMode, ffi};
 use std::{
     cell::Cell,
     fmt,
@@ -111,6 +111,66 @@ pub enum Profile {
     System,
 }
 
+/// Guest bindings, not the libraries opened for trusted host code. Document
+/// automation is an Editor grant; System has no application environment yet.
+#[derive(Clone, Copy)]
+pub(crate) enum Bindings {
+    Game,
+    Editor,
+    Document,
+}
+
+impl Bindings {
+    /// Push a fresh environment inside a protected call on a state with base open.
+    /// No borrowed values or destructors cross an allocating Luau operation.
+    pub(crate) unsafe fn push(self, l: *mut ffi::lua_State) {
+        let extra = match self {
+            Self::Game => Some(c"select"),
+            Self::Editor => None,
+            Self::Document => Some(c"next"),
+        };
+        unsafe {
+            ffi::lua_newtable(l);
+            for name in [c"assert", c"error"].into_iter().chain(extra) {
+                ffi::lua_rawgetfield(l, ffi::LUA_GLOBALSINDEX, name.as_ptr());
+                if ffi::lua_iscfunction(l, -1) == 0 {
+                    ffi::luaL_error(l, c"missing native binding".as_ptr());
+                }
+                ffi::lua_rawsetfield(l, -2, name.as_ptr());
+            }
+        }
+    }
+
+    pub(crate) fn environment(self, lua: &Lua) -> Result<Table> {
+        // exec_raw protects allocation and roots the returned table in this VM.
+        let env: Table = unsafe { lua.exec_raw((), |l| self.push(l))? };
+        if matches!(self, Self::Document) {
+            // Preserve the existing document surface (#334), not a qualification
+            // decision. The primitive method route aliases this same table.
+            const METHODS: &[&str] = &[
+                "byte", "char", "find", "format", "gmatch", "gsub", "len", "lower", "match",
+                "pack", "packsize", "rep", "reverse", "split", "sub", "unpack", "upper",
+            ];
+            lua.load_std_libs(StdLib::STRING)?;
+            let string: Table = lua.globals().raw_get("string")?;
+            let mut count = 0;
+            string.for_each::<String, Function>(|name, _| {
+                if !METHODS.contains(&name.as_str()) {
+                    return Err(Error::runtime("unreviewed document string method"));
+                }
+                count += 1;
+                Ok(())
+            })?;
+            if count != METHODS.len() {
+                return Err(Error::runtime("missing document string method"));
+            }
+            string.set_readonly(true);
+            env.raw_set("string", string)?;
+        }
+        Ok(env)
+    }
+}
+
 pub struct HostVm {
     lua: Lua,
     clock: Option<Rc<Instant>>,
@@ -211,10 +271,7 @@ impl Editor {
     pub fn start(source: &str, allow_clock: bool, request_clock: bool) -> Result<Self> {
         let vm = HostVm::fixture(Profile::Editor { allow_clock }, request_clock)?;
         let handler = vm.run(|lua| {
-            let env = lua.create_table()?;
-            for name in ["assert", "error"] {
-                env.set(name, lua.globals().get::<Function>(name)?)?;
-            }
+            let env = Bindings::Editor.environment(lua)?;
             if let Some(clock) = &vm.clock {
                 let clock = Rc::downgrade(clock);
                 env.set(

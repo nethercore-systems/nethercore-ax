@@ -1,7 +1,7 @@
 //! Single-document authoring service. The host owns the project and grants;
 //! Luau decides what constitutes an edit and when to undo, redo or save it.
 use super::{Declarations, Diagnostic, encode_manifest, limited_input, replace};
-use crate::host::{HostVm, Profile, charge_native};
+use crate::host::{Bindings, HostVm, Profile, charge_native};
 use mlua::{Lua, Table, Value};
 use std::{
     cell::RefCell,
@@ -258,7 +258,7 @@ impl Project {
         let vm = HostVm::fixture(Profile::Editor { allow_clock: false }, false)?;
         let grant = Grant(Rc::new(access));
         vm.run(|lua| {
-            lua.load_std_libs(mlua::StdLib::STRING)?;
+            let env = Bindings::Document.environment(lua)?;
             let api = lua.create_table()?;
             for op in ["list", "read", "edit", "undo", "redo", "save"] {
                 let project = Rc::downgrade(&self.0);
@@ -341,11 +341,9 @@ impl Project {
                 api.set(op, call)?;
             }
             api.set_readonly(true);
-            // mlua's default Luau globals include filesystem-backed require.
-            let env = lua.create_table()?;
-            for name in ["assert", "error", "next", "string"] {
-                env.set(name, lua.globals().get::<Value>(name)?)?;
-            }
+            // Replace, never inherit, mlua's filesystem-backed require.
+            #[cfg(test)]
+            lua.set_named_registry_value("ax.trusted", lua.globals())?;
             env.set("project", api)?;
             lua.set_globals(env)
         })?;

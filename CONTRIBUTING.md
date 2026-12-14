@@ -44,7 +44,13 @@ Run `cargo test --locked -p ax-bench --lib game::vm::baseline -- --nocapture` on
 
 `observations` records raw upstream libraries, the pickup Game's `init` environment, Editor handlers (clock off, allowed but unrequested, on; refusal has no instance), and document Read/Edit/EditAndSave grants. `$` is the root; `ancestor` is a zero-based cycle edge. `@meta` records primitive routes, `@runtime` the results of trusted operator, method and type examples, not extra globals. Strings are byte arrays and numbers are decimal strings (`nan`, `inf`, `-inf`, `-0`). A document call with an invalid name can return `denied` before `scope` even when the binding exists.
 
-`policy` classifies each path for each active variant. Supported and modified describe the current scoped contract, not a compatibility promise. Pending is neither authorization nor a finding of absence: for example, document scripts already see string methods. `feature_off` isn't a denial. This is not System evidence (#119), full guest reachability or identity enforcement (#340), or a change to registrations (#429).
+`policy` classifies each path for each active variant. Supported and modified describe the current scoped contract, not a compatibility promise. Pending is neither authorization nor a finding of absence: document `next` and string methods retain their observed scope. `feature_off` isn't a denial. System (#119), native work qualification (#336) and full guest reachability (#340) remain separate.
+
+## Check Core registration (#429)
+
+The inventory command above also checks installed grants against the independent classifications and compares native values with `lua_rawequal` in each state. Substituting `error` for `assert` in one document must fail identity even though the name and kind still match. Compared with #334, only the document `string` table and its alias `@meta.string.__index` become read-only. The globals remain writable. `Bindings` in `src/host.rs` installs upstream values directly; trusted libraries are not guest grants. The host adds the requested and allowed clock, scoped project operations or Game authority before dispatch.
+
+Game needs its fixed-address arena: restoring a checkpoint copies pointer-bearing VM state, including the seeded RNG. Editor and document VMs instead hold revocable references to live host resources. Rewinding those resources could revive an expired grant. `restore_replays_game_rng_not_document_state` checks that replay repeats the draws without rewinding a document global or its lease. Run `cargo test --locked -p ax-bench --test cpu_player document::records_document_round_trip -- --nocapture` for edit, save, export and ordinary Player evidence, and `cargo test --locked -p ax-bench --lib host::tests` for clock cancellation and limits.
 
 ## Replay the headless pickup duel
 

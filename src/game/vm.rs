@@ -10,7 +10,7 @@ use super::{Context, Fault, Game, Outcome, OutcomeKind, View};
 use crate::{
     Sample,
     cartridge::scene::{Property, Scene},
-    host::{Meter, Stop},
+    host::{Bindings, Meter, Stop},
 };
 use arena::{Arena, allocator};
 use ax_graphics::canvas::{Image as HudImage, Quad};
@@ -135,11 +135,10 @@ impl Vm {
                 }
                 ffi::lua_pushnumber(l, f64::from(layers));
                 ffi::lua_pushcfunction(l, crate::collision::game::query);
-                // Never resolve guest imports against trusted globals, even at load time.
-                ffi::lua_newtable(l);
+                // The loader and authority share only the guest table, never trusted globals.
+                Bindings::Game.push(l);
                 load(l, c"game", &guest, ffi::lua_gettop(l));
-                ffi::lua_remove(l, -2);
-                ffi::lua_call(l, 6, 3);
+                ffi::lua_call(l, 7, 3);
                 for (key, name) in [
                     (c"ax.draw", "draw"),
                     (c"ax.update", "update"),
