@@ -2,6 +2,8 @@
 
 AX is a virtual console for shipping small, polished multiplayer games. Be opinionated about the environment a cartridge runs in and deliberately unopinionated about how its author constructs a game.
 
+Players open cartridges in **AX Player**, the console Core. Authors use **AX DevKit**: the same Core plus authoring tools, including the visual editor, exporter, matching Player, documentation and code-editor support. The [workflow](cpu-player.md#planned-devkit-workflow) keeps the visual editor optional. `Game`, `Editor` and `System` are host-selected execution profiles, not products.
+
 ## Draw the line at the cartridge boundary
 
 - **Provide mechanisms, not policies.** A collision sweep tells the cart what it hit; the cart decides whether to stop, slide or bounce. Luau owns entities, movement, menus, collision response, rules and internal organization. A scene asset is data, not an obligation to use a scene graph, ECS or engine-owned character controller.
@@ -17,6 +19,14 @@ AX is a virtual console for shipping small, polished multiplayer games. Be opini
 - **Reuse standards and mature implementations.** Try established interchange formats, libraries and relevant ZX code before inventing replacements. Reuse the technique where it fits; do not inherit an old ABI, arbitrary limit or compatibility burden by accident.
 - **Optimize from evidence.** Start with the conventional implementation. Compare alternatives under the same game workload and image, audio or gameplay expectations. Name the hardware, tail cost and memory tradeoff. A fast microbenchmark is not proof that a whole rollback correction meets its deadline.
 - **Prioritize shipping games.** Ask which game gets easier to make, what it can now do, or which measured bottleneck this removes. If the answer is unclear, keep the question in the backlog rather than the feature in the runtime.
+
+## Build tools that other authors could build
+
+First-party DevKit tools must use the same documented services as authorized Luau project tools. Rust enforces validation, resource limits and platform access and handles justified heavy work such as mesh conversion. Opening a project runs no extensions. [Explicit consent](adr/0025-editor-tool-consent.md) covers an exact tool and scoped operations; neither editor code nor extra privileges travel in the cartridge.
+
+Test that boundary with a [shape command](https://github.com/nethercore-systems/nethercore-ax/issues/47), an independently authored [frame-data editor](https://github.com/nethercore-systems/nethercore-ax/issues/117) and a [seeded generator](https://github.com/nethercore-systems/nethercore-ax/issues/118). These are tools, not native game rules.
+
+Use external applications today. Integrated mesh, UV, texture, material and shader, animation and audio creation by first-party or community tools is **deferred, not rejected**. Let [real editing needs](https://github.com/nethercore-systems/nethercore-ax/issues/249) drive new public capabilities before deciding [how to share extensions](https://github.com/nethercore-systems/nethercore-ax/issues/250). This is not support for arbitrary plugins.
 
 ## How to read a design decision
 

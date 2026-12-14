@@ -31,7 +31,7 @@ For vectors, scalars and deltas, `i` is 1 or 2. With look and wheel declared as 
 
 Older Game entries can still read `s.held`, `s.pressed` and `s.released` (low eight bits only), `s.axis` (first vector X) and `s.motion` (first delta pair only). Holding just the ninth button gives `s.buttons.held[1] == 256` but `s.held == 0`. The global `random_u16()` is an alias, not a second stream. The [schema-1 duel](../examples/duel) uses `axis` and omits actions. It tests export; the Player rejects it with `missing_schema`.
 
-**Editor preview:** The [playtest design](adr/0013-playtest-isolation.md) calls for a separate ordinary Player. Editor events and tools are not Game inputs.
+**DevKit editor preview (planned):** The [playtest design](adr/0013-playtest-isolation.md) calls for a separate ordinary AX Player process. Editor events and tools are not Game inputs.
 
 **Trusted fixture only:** The [duel walkthrough](first-duel.md) runs bundled source in a [fixture environment](../tools/duel_surface.rs) without `ax`. It reads `fixture_session` and `fixture.input`, calls the global `random_u16()` and writes observations to `fixture`. These observations are not match results. For the one-tick fixture, `cargo run --locked --quiet --bin trusted-tick` prints `7` (two players plus input five). See the [trusted subset and limits](machine.md#deterministic-luau-trusted-pickup-duel-profile).
 
