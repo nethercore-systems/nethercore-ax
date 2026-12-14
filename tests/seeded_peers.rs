@@ -254,7 +254,8 @@ fn run(seed: u32, n: usize, mode: Mode, wrong: bool) -> Receipt {
             format!("timeout frontier={min}")
         }
     });
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/peer-schedules");
+    let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
+    let dir = std::path::Path::new(&target).join("peer-schedules");
     std::fs::create_dir_all(&dir).unwrap();
     writeln!(schedule, "{result}").unwrap();
     std::fs::write(

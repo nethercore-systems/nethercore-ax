@@ -24,6 +24,25 @@ cargo run --locked --release --bin copy-floor
 
 Only PRs proven to change the regular file `benchmarks/correction-reuse-v1/win11-12900k/README.md` alone may skip the expensive steps. All three required jobs still report their decision. This historical report is linked by ADR 0026 but is not consumed by builds, tests, fixtures, packaging or workflow inputs. Remove it from the allowlist if a machine reader is added. Other Markdown, adjacent CSVs, classifier or workflow changes, uncertain classifications, main pushes and manual runs take the full path. The full path runs on Windows and Linux. Both host checks and the cross-host trace comparison must pass before merge. Only newer revisions of the same PR cancel older work. Keep optional extended benchmarks or additional hosts manual; do not move the two-host determinism check out of PR CI. Both test the same little-endian calibration fixture against fixed golden bytes. This catches wire-order mistakes in the harness; it is **not** a test of Luau gameplay determinism. Cross-host trace comparison is separate from the one-tick check below. Do not bless a new golden just to make CI pass.
 
+## Check the distribution
+
+Only Nethercore AX Console and Nethercore AX DevKit ship ([ADR 0029](docs/adr/0029-production-applications.md)). From a fresh native target directory run `./tools/check.sh ci` first. It checks the workspace inventory and negative controls and provides the deliberately mismatched debug Console. It must not prebuild release dependencies: [CI](.github/workflows/check.yml) records cold query compilation, verifies the pair's SHA-256 after release tests and reuses those binaries. To run just the release handoff after preflight, outside a cold measurement:
+
+```sh
+cargo build --locked --release -p ax-bench --bin ax-console --bin ax-devkit
+python tools/console_check.py "${CARGO_TARGET_DIR:-target}/release"
+```
+
+Use a system temporary directory outside the checkout. The check creates and removes a private installation containing only `ax-console` and `ax-devkit` (`.exe` on Windows), runs embedded projects with an empty PATH and prints revision, application and ROM hashes, exits and scores. Additional process controls deliberately put a decoy Console on PATH. CI retains `apps.sha256` and `distribution.log`, not the executables. This does not qualify Explorer, graphics, physical controls or a human playtest.
+
+Reviewed internal Cargo binaries, never distribution contents:
+
+- `copy-floor` and `tools/compare.py` measure raw byte copies independently of gameplay.
+- `trusted-tick` feeds cross-host traces, pacing, `tools/test_tick_trace.py`, duel and Editor clock checks. Move overlapping work to ordinary projects, #335 and scoped validators only with comparable restore, fault, timing and cross-OS evidence.
+- `fixtures/material-inspector` retains the sphere reference, roughness test and #171/#176 checks until an ordinary material project (#206/#27) reproduces those observations. It isn't a shipped editor.
+
+When coverage transfers, remove redundant fixture targets, scripts, selectors and instructions together. Keep independent oracles. These migrations do not block distribution checks.
+
 ## Run one trusted Luau tick
 
 `cargo run --locked --bin trusted-tick` prints `7`: a fresh VM initializes the score from the agreed player count (`2`), then adds the host's tick input (`5`). `cargo test --locked --bin trusted-tick` also checks a changed input, rejected fixtures and a fresh run after each error.
