@@ -1172,6 +1172,14 @@ fn refusals_preserve_the_last_good_file() {
         "local n=1\nlocal = 2",
         "-- require\nlocal f=require",
         "-- hello\nloadstring('')",
+        "--!strict\n--!optimize 2",
+        "--!strict\n--!native",
+        "-- hello\n@native local function f() end",
+        "-- hello\nfor k in {} do end",
+        "-- hello\nlocal n=#{}",
+        "-- hello\nlocal s=`{ {1} }`",
+        "-- hello\nlocal n=2; n%=1",
+        "-- hello\n-- bare\rCR",
     ] {
         fs::write(&entry, input).unwrap();
         reject("main.luau:2:");

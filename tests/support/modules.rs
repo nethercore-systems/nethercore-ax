@@ -6,7 +6,42 @@ use ax_bench::{
 
 const MAIN: &str = "--@import a left\n--@import b right\n--@import shared counter\nassert(a == 1 and b == 2 and shared() == 3)\n";
 const SIDE: &str = "--@module game 1\n--@import next_value counter\nreturn next_value()";
-const COUNTER: &str = "--@module game 1\nassert(not editor_clock and not project and not io and not os and not debug)\nlocal n = 0\nreturn function() n += 1 return n end -- once";
+const COUNTER: &str = "--@module game 1\n--!strict\nassert(not editor_clock and not project and not io and not os and not debug)\nlocal n: number = 0\nreturn function(): number n += 1 return n end -- once";
+
+#[test]
+fn idiomatic_game() {
+    let prefix = r#"--!strict
+--[=[
+--@import fake missing
+--!native
+]=]
+type Box<T> = {value: T}
+local function box<T>(x: T): Box<typeof(x)> return {value=x} end
+local counter = box(0b10)
+function counter:add(n: number)
+    for i = 1, n do
+        if i == 2 then continue end
+        self.value += 0x1
+    end
+end
+counter:add(3)
+local text = [==[require('absent')
+--@module editor 1
+--@import fake missing]==] -- trailing comment isn't an import
+assert(text == "require('absent')\n--@module editor 1\n--@import fake missing")
+local points = if (counter.value :: number) == 4 then 3_0e-1 else 0
+"#;
+    let entry = format!(
+        "{prefix}{}",
+        ENTRY.replace("score[slot] += 1", "score[slot] += points")
+    );
+    let c = Case::with_project("idiomatic", PROJECT, &entry);
+    let player = hash(PLAYER);
+    assert_eq!(c.run("typed", "4", BOTH, 0)["result"], score(3, 0));
+    c.export(PROJECT, &entry.replace("3_0e-1", "5_0e-1"));
+    assert_eq!(c.run("edited", "4", BOTH, 0)["result"], score(5, 0));
+    assert_eq!(hash(PLAYER), player);
+}
 
 #[test]
 fn directive_prefixes_are_verbatim_comments() {
@@ -230,6 +265,23 @@ fn linked_game_modules() {
                 ("--@module game 2\nerror('incompatible')", "revision"),
                 ("--@module game 1\n--@import x ../outside", "ID"),
                 ("--@module game 1\nreturn require('tool')", "syntax"),
+                ("--@module game 1\n--!native\nreturn 1", "counter.luau:2:"),
+                (
+                    "--@module game 1\ntype A = typeof(`text`)",
+                    "counter.luau:2:",
+                ),
+                (
+                    "--@module game 1\ntype A = typeof(`id {1}`)",
+                    "counter.luau:2:",
+                ),
+                (
+                    "--@module game 1\ntype F = () -> (number, typeof(#{}))",
+                    "counter.luau:2:",
+                ),
+                (
+                    "--@module game 1\n--[[ok]]\nlocal x = #{}",
+                    "counter.luau:3:",
+                ),
                 ("\x1bLua", "bytecode"),
             ] {
                 fs::write(file("counter"), text).unwrap();

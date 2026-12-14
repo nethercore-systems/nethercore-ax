@@ -153,7 +153,7 @@ impl Game {
         delivery: Delivery,
     ) -> Result<Self, String> {
         contract::validate(manifest, &context)?;
-        check_source(entry).map_err(|e| e.to_string())?;
+
         Self::launch(&context, entry, delivery, None, None).map_err(Into::into)
     }
 
@@ -172,8 +172,7 @@ impl Game {
         })
         .map_err(|e| Fault::Host(e.to_string()))?;
         selected.map_err(|message| Fault::Invalid(message.into()))?;
-        source::check_chunk(rom.source(), true)
-            .map_err(|_| Fault::Invalid("unsupported Game syntax".into()))?;
+
         let scene = rom.scene().map_err(|e| Fault::Host(e.to_string()))?;
         Self::launch(
             context,

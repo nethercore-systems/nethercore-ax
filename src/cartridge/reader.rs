@@ -489,7 +489,7 @@ fn acquire(mut input: impl Read) -> Result<Vec<u8>, RomError> {
     Ok(bytes)
 }
 
-pub(super) fn check_text(entry: &[u8], start: usize) -> Result<(), RomError> {
+pub(crate) fn check_text(entry: &[u8], start: usize) -> Result<(), RomError> {
     // Luau bytecode can be valid UTF-8. Versions overlapping whitespace
     // are followed by a control byte. Never auto-detect at launch.
     let first = entry.iter().find(|&&b| !matches!(b, 9..=13 | b' '));

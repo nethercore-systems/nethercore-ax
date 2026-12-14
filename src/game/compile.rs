@@ -133,6 +133,9 @@ fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compil
         process::exit(STOPPED)
     };
     probe(&source, &compiler);
+    if super::check_source(&source).is_err() {
+        process::exit(SYNTAX);
+    }
     let Ok(guest) = compiler.compile(&source) else {
         process::exit(SYNTAX)
     };

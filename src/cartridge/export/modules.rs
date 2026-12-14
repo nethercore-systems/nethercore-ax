@@ -5,16 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
 
-fn validate(name: &str, source: &str) -> Result<usize, String> {
-    for (index, line) in source.split_inclusive('\n').enumerate() {
-        game::source::check_chunk(line, true).map_err(|_| {
-            format!(
-                "{name}:{}: use Game syntax without runtime imports or dynamic code",
-                index + 1
-            )
-        })?;
+fn validate(name: &str, source: &str, status: i32) -> Result<usize, String> {
+    if status == i32::MIN {
+        return Err(format!("{name}:1: Game parser stopped"));
     }
-    game::compiler()
+    if status > 0 {
+        return Err(format!(
+            "{name}:{status}: unsupported Game syntax or runtime import"
+        ));
+    }
+    let size = game::compiler()
         .compile(source)
         .map(|code| code.len())
         .map_err(|error| match error {
@@ -27,25 +27,37 @@ fn validate(name: &str, source: &str) -> Result<usize, String> {
                     .collect::<String>()
             ),
             _ => format!("{name}:1: compilation failed"),
-        })
+        })?;
+    if status < 0 {
+        return Err(format!(
+            "{name}:{}: invalid Game syntax",
+            status.unsigned_abs()
+        ));
+    }
+    Ok(size)
 }
+
+type Import<'a> = (&'a str, &'a str, usize);
 
 fn imports<'a>(
     name: &str,
     source: &'a str,
     header: &str,
     root: bool,
-) -> Result<Vec<(&'a str, &'a str)>, String> {
+) -> Result<(Vec<Import<'a>>, usize), String> {
     // Admit text first, then diagnose declarations before any uses in the body.
     check_text(source.as_bytes(), 0)
         .map_err(|_| format!("{name}:1: expected nonempty text, not bytecode"))?;
     let mut names = BTreeSet::new();
     let mut ids = BTreeSet::new();
     let mut edges = Vec::new();
+    let mut comments = vec![0; source.lines().count()];
+    let status = game::source::parse(source, &mut comments);
     for (index, line) in source.lines().enumerate() {
+        let standalone = comments[index] as usize == line.len() - line.trim_ascii_start().len() + 1;
         let line = line.trim_ascii();
         let mut parts = line.split_ascii_whitespace();
-        let directive = parts.next();
+        let directive = parts.next().filter(|_| standalone);
         let at = index + 1;
         if index != 0 && directive == Some("--@module") {
             return Err(format!(
@@ -72,7 +84,8 @@ fn imports<'a>(
             ));
         }
         // Check the generated parameter here, while its original location is known.
-        if validate(name, &format!("return function({alias}) end")).is_err() {
+        let parameter = format!("return function({alias}) end");
+        if game::check_source(&parameter).is_err() {
             return Err(format!(
                 "{name}:{at}: invalid import binding '{alias}'; choose a Game identifier"
             ));
@@ -82,9 +95,9 @@ fn imports<'a>(
                 "{name}:{at}: ambiguous import {alias} {id}; use each name and ID once"
             ));
         }
-        edges.push((alias, id));
+        edges.push((alias, id, at));
     }
-    Ok(edges)
+    Ok((edges, validate(name, source, status)?))
 }
 
 #[derive(Default)]
@@ -93,7 +106,7 @@ struct Linker {
     slots: BTreeMap<String, usize>,
     original: usize,
     factories: String,
-    origins: Vec<(usize, String)>,
+    origins: Vec<(usize, String, Vec<usize>)>,
     calls: String,
 }
 
@@ -104,7 +117,7 @@ impl Linker {
         // The first factory starts on line two, after `local f={`.
         let mut offset = line.parse::<usize>().ok()?.checked_sub(2)?;
         let mut start = 0;
-        for (end, origin) in &self.origins {
+        for (end, origin, declarations) in &self.origins {
             let factory = &self.factories[start..*end];
             start = *end;
             let lines = factory.lines().count();
@@ -118,19 +131,21 @@ impl Linker {
             }
             if offset == 0 {
                 // Parameters share one generated line. Count only authored imports.
-                let mut imports = factory.lines().enumerate().filter_map(|(at, line)| {
-                    let mut words = line.split_ascii_whitespace();
-                    (words.next()? == "--@import").then_some((at, words.next()?))
-                });
+                let mut imports = factory
+                    .lines()
+                    .next()?
+                    .strip_prefix("function(")?
+                    .split(',')
+                    .zip(declarations);
                 let (allocation, limit) = reason
                     .split_once("allocate ")?
                     .1
                     .split_once(": exceeded limit ")?;
                 offset = if allocation.ends_with(" registers") {
                     // Aggregate failure: point to the first import beyond Luau's reported limit.
-                    imports.nth(limit.parse().ok()?)?.0
+                    *imports.nth(limit.parse().ok()?)?.1
                 } else {
-                    imports.find(|&(_, alias)| alias == allocation)?.0
+                    *imports.find(|&(alias, _)| alias == allocation)?.1
                 };
             }
             return Some(format!("{origin}:{offset}:{reason}"));
@@ -143,12 +158,14 @@ impl Linker {
         project: &Path,
         id: &str,
         source: &str,
-        edges: Vec<(&str, &str)>,
+        edges: Vec<Import<'_>>,
         header: &str,
     ) -> Result<usize, String> {
         let mut params = Vec::new();
         let mut args = Vec::new();
-        for (alias, dep) in edges {
+        let mut declarations = Vec::new();
+        for (alias, dep, line) in edges {
+            declarations.push(line);
             let slot = if let Some(&slot) = self.slots.get(dep) {
                 slot
             } else {
@@ -164,9 +181,7 @@ impl Linker {
                 let text = limited_input(project, &name, Game::COMPILER_INPUT - self.original)
                     .map_err(|e| e.detail)?;
                 self.original += text.len();
-                let edges = imports(&name, &text, header, false)?;
-                // Each source must also parse independently: no closing a neighbour's scope.
-                validate(&name, &text)?;
+                let (edges, _) = imports(&name, &text, header, false)?;
                 let slot = self.visit(project, dep, &text, edges, header)?;
                 self.chain.pop();
                 slot
@@ -187,6 +202,7 @@ impl Linker {
         self.origins.push((
             self.factories.len(),
             format!("{} -> {id}.luau", self.chain.join(" -> ")),
+            declarations,
         ));
         writeln!(self.calls, "v[{slot}]=f[{slot}]({})", args.join(",")).unwrap();
         Ok(slot)
@@ -200,8 +216,8 @@ pub(super) fn link(
 ) -> Result<(String, usize, usize), String> {
     let name = format!("{root}.luau");
     let source = input(project, &name)?;
-    let edges = imports(&name, &source, header, true).map_err(|e| format!("{root}: {e}"))?;
-    let compiled = validate(&name, &source)?;
+    let (edges, compiled) =
+        imports(&name, &source, header, true).map_err(|e| format!("{root}: {e}"))?;
     let original = source.len();
     if edges.is_empty() {
         return Ok((source, original, compiled));
@@ -230,7 +246,11 @@ pub(super) fn link(
             "{name}: reduce linked source to the Player compiler allowance"
         ));
     }
-    let compiled = validate("linked entry", &linked)
-        .map_err(|error| linker.diagnostic(&error).unwrap_or(error))?;
+    let compiled = validate(
+        "linked entry",
+        &linked,
+        game::source::parse(&linked, &mut []),
+    )
+    .map_err(|error| linker.diagnostic(&error).unwrap_or(error))?;
     Ok((linked, linker.original, compiled))
 }

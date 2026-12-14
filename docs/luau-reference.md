@@ -14,6 +14,12 @@ AX has three host-selected profiles. Start with the profile that runs your code.
 
 Read the agreed, immutable context with `ax.session()`. Game seeds one random stream from the session before loading the entry. `ax.random_u16()` returns an integer from 0 through 65535. Pickup calls it once in `init()` to choose the pickup position. Keep simulation calls in the same order to reproduce a run. Random calls during `draw()` do not advance the simulation stream.
 
+### Game source
+
+Use UTF-8 Luau with LF or CRLF. Type annotations, generics, casts, methods, `continue`, conditionals, escaped and long strings, long comments and binary, hexadecimal and exponent literals work without new library grants. `--!strict` does not run a type checker. Numeric `for`, `//` and `//=` remain available. Use [fixed imports](adr/0014-offline-modules.md) on their own comment lines; text inside a string or block comment never declares an import.
+
+Game reserves `require`, `loadfile`, `loadstring`, `dofile` and `class`. It rejects generic iteration, `#`, backticks, power and remainder (including compound forms), attributes, `--!native` and `--!optimize`. These are admission restrictions, not Luau syntax errors. Export checks each reachable file and the single linked entry without running it. Reading a ROM checks framing and text; starting Game checks the entry again inside the bounded compiler worker. Supplied bytecode is not accepted.
+
 ### Read actions in `update()`
 
 `local s = ax.input(slot)` gives the read-only [tick sample](adr/0002-player-input.md#development-sample-209) for one slot, numbered from 1. Declaration order **within each kind** assigns bits or array positions. Undeclared fields are zero. Pickup checks `s.buttons.held[1] == 1` because its only button is `move` (bit 0). With more buttons, other bits can be set at the same time.

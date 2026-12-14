@@ -5,6 +5,7 @@ pub mod export;
 mod mesh;
 pub mod opus;
 mod reader;
+pub(crate) use reader::check_text;
 pub(crate) mod scene;
 mod skin;
 mod tracker;
