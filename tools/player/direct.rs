@@ -62,14 +62,62 @@ pub(super) struct Receipt {
     prediction: Value,
     confirmed: Vec<Vec<[i32; 5]>>,
     trace_sha256: Option<String>,
+    hud_trace: Option<HudTrace>,
+}
+
+#[derive(Serialize)]
+struct HudTrace {
+    rows: u16,
+    quads: u32,
+    sha256: String,
+}
+
+#[derive(Default)]
+struct Trace {
+    rects: Sha256,
+    hud: Sha256,
+    rows: u16,
+    quads: u32,
 }
 
 impl Receipt {
-    fn record(&mut self, trace: &mut Sha256, rects: Vec<[i32; 5]>) {
-        serde_json::to_writer(trace, &rects).unwrap();
+    fn record(&mut self, trace: &mut Trace, view: View) {
+        use ax_graphics::canvas::Image;
+
+        // View serialization intentionally omits HUD. Frame the validated
+        // commands in painter order, independent of Rust layout and GPU state.
+        let mut word = |n: u32| trace.hud.update(n.to_le_bytes());
+        let [width, height] = view.canvas.unwrap_or([0, 0]);
+        word(width);
+        word(height);
+        word(view.hud.len() as u32);
+        for quad in view.hud {
+            match quad.image {
+                Image::Sprite(id, src) => {
+                    word(0);
+                    word(id);
+                    src.into_iter().for_each(&mut word);
+                }
+                Image::Glyph(font, code) => {
+                    word(1);
+                    word(font);
+                    word(code);
+                }
+            }
+            for n in quad.dst {
+                word(n as u32);
+            }
+            word(quad.rgba);
+            for n in quad.clip {
+                word(n as u32);
+            }
+            trace.quads += 1;
+        }
+        trace.rows += 1;
+        serde_json::to_writer(&mut trace.rects, &view.rects).unwrap();
         // Keep a short diagnostic prefix even for a full 4096-tick run.
         if self.confirmed.len() < PREFIX {
-            self.confirmed.push(rects);
+            self.confirmed.push(view.rects);
         }
     }
 }
@@ -302,9 +350,9 @@ pub(super) fn execute<'a>(
         }
         let mut present = |tick, predicted, view: View| match &mut scene {
             Some(s) => s.check_view(tick, predicted, view, dir, &mut run.artifacts),
-            None => Ok(view.rects),
+            None => Ok(view),
         };
-        let mut trace = matches!(sink, Sink::Rects | Sink::Texture).then(Sha256::new);
+        let mut trace = matches!(sink, Sink::Rects | Sink::Texture).then(Trace::default);
         for (index, sample) in samples.iter().enumerate() {
             let tick = index as Frame;
             let predict = Some(index as u16) == late;
@@ -366,16 +414,17 @@ pub(super) fn execute<'a>(
                         .as_ref()
                         .and_then(|cell| cell.data())
                         .ok_or_else(|| Failure::host("peer_checkpoint", "game"))?;
-                    let rects = present(tick - 1, false, game.draw_previous(&image)?)?;
-                    if let Some(hash) = &mut trace {
-                        receipt.record(hash, rects);
+                    let view = present(tick - 1, false, game.draw_previous(&image)?)?;
+                    if let Some(trace) = &mut trace {
+                        receipt.record(trace, view);
                     }
                 }
-                let rects = present(tick, predict, game.draw(&[None])?.remove(0))?;
+                let view = present(tick, predict, game.draw(&[None])?.remove(0))?;
                 if predict {
-                    receipt.prediction = json!({"tick":tick,"confirmed":run.last_confirmed,"publications":receipt.publications,"rects":rects});
-                } else if let Some(hash) = &mut trace {
-                    receipt.record(hash, rects);
+                    receipt.prediction = json!({"tick":tick,"confirmed":run.last_confirmed,"publications":receipt.publications,"rects":view.rects});
+                    drop(view);
+                } else if let Some(trace) = &mut trace {
+                    receipt.record(trace, view);
                 }
                 if sink == Sink::Texture {
                     // An immediate independent redraw, without an update or a pacing wait.
@@ -387,9 +436,17 @@ pub(super) fn execute<'a>(
                 deliver(history.tick())?;
             }
         }
-        receipt.trace_sha256 = trace.map(|hash| format!("{:x}", hash.finalize()));
+        let hud_trace = trace.map(|trace| {
+            receipt.trace_sha256 = Some(format!("{:x}", trace.rects.finalize()));
+            HudTrace {
+                rows: trace.rows,
+                quads: trace.quads,
+                sha256: format!("{:x}", trace.hud.finalize()),
+            }
+        });
         run.graphics = scene.map(presentation::Scene::finish);
         wire.exchange(Phase::Done, &[])?;
+        receipt.hud_trace = hud_trace;
         // Live publication survives a later fault; only a complete run reports a winner.
         run.result = game.confirmed_result().cloned();
         Ok(())

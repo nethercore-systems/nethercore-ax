@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[path = "support/peer_hud.rs"]
+mod peer_hud;
 #[path = "support/rollback_presentation.rs"]
 mod rollback_presentation;
 
@@ -34,7 +36,15 @@ impl Drop for Player {
 }
 impl Player {
     fn launch(root: &Path, name: &str, port: u16, session: &str, input: &str, late: bool) -> Self {
-        Self::with_options(root, name, port, session, input, late, &[])
+        Self::with_options(
+            root,
+            name,
+            port,
+            session,
+            input,
+            (4, late.then_some(1)),
+            &[],
+        )
     }
     fn with_options(
         root: &Path,
@@ -42,7 +52,7 @@ impl Player {
         port: u16,
         session: &str,
         input: &str,
-        late: bool,
+        (ticks, late): (usize, Option<usize>),
         options: &[&str],
     ) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-player"));
@@ -52,7 +62,7 @@ impl Player {
             "--session",
             session,
             "--ticks",
-            "4",
+            &ticks.to_string(),
             "--input-schema",
             "actions.json",
             "--inputs",
@@ -60,8 +70,8 @@ impl Player {
             "--bind",
             &port.to_string(),
         ]);
-        if late {
-            cmd.args(["--late", "1"]);
+        if let Some(tick) = late {
+            cmd.args(["--late", &tick.to_string()]);
         }
         Self::spawn(root, name, cmd.args(options))
     }
@@ -143,6 +153,15 @@ impl Player {
         assert_eq!(status.code(), Some(exit), "{r}");
         assert_eq!(r["exit"], exit);
         assert_eq!(r["partial"], exit != 0);
+        if let Some(peer) = r.get("peer")
+            && (exit != 0
+                || matches!(
+                    r["identity"]["presentation"].as_str(),
+                    Some("disabled" | "slow")
+                ))
+        {
+            assert_eq!(peer.get("hud_trace"), Some(&Value::Null));
+        }
         r
     }
 }
@@ -476,6 +495,12 @@ fn direct_peer() {
                 let correction = late && peer["slot"] == 2;
                 assert_eq!(peer["agreed"], true);
                 assert_eq!(peer["sent_bytes"], 779);
+                assert_eq!(peer["hud_trace"]["rows"], 4);
+                assert_eq!(peer["hud_trace"]["quads"], 0);
+                assert_eq!(
+                    peer["hud_trace"]["sha256"],
+                    format!("{:x}", Sha256::digest([0; 4 * 12]))
+                );
                 assert_eq!(peer["received_bytes"], 779);
                 assert!((1..=64).contains(&peer["queue_peak"].as_u64().unwrap()));
                 assert_eq!(r["last_confirmed"], 3);

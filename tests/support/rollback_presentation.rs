@@ -67,7 +67,7 @@ fn exercise(root: &Path, option: &str, late: bool, swap: bool) {
             0,
             "duel.json",
             if seat == 1 { "wait" } else { "move" },
-            late,
+            (4, late.then_some(1)),
             &[option],
         )
     };

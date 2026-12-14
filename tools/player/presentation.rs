@@ -155,7 +155,7 @@ impl<'a> Scene<'a> {
         view: View,
         dir: &Path,
         artifacts: &mut Vec<Value>,
-    ) -> Result<Vec<[i32; 5]>> {
+    ) -> Result<View> {
         let mut frame = self.generation.record(tick, vec![view]);
         frame.predicted = predicted;
         self.frame(
@@ -168,7 +168,7 @@ impl<'a> Scene<'a> {
                 artifacts,
             },
         )?;
-        Ok(frame.views.remove(0).rects)
+        Ok(frame.views.remove(0))
     }
 
     pub(super) fn finish(self) -> Value {
@@ -1449,7 +1449,7 @@ fn visual_deformation() {
         let markers = scene
             .check_view(-1, false, view, &dir, &mut frames)
             .unwrap();
-        assert_eq!(markers[0][0], 80); // Seed 2: pickup at the origin.
+        assert_eq!(markers.rects[0][0], 80); // Seed 2: pickup at the origin.
         let pixels = fs::read(dir.join(format!("frame-{}.raw", i + 1))).unwrap();
         let at = |y: usize| &pixels[(640 * y + 288) * 4..][..4];
         assert_eq!(at(128), &[188, 188, 0, 255]);
