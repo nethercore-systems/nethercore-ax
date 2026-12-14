@@ -195,10 +195,14 @@ fn editor(vm: &HostVm, env: Option<mlua::Table>) -> Result<Surface, &'static CSt
 }
 
 fn project() -> Project {
+    project_with_input_limit(65536)
+}
+
+fn project_with_input_limit(input_bytes: usize) -> Project {
     Project::open(
         Path::new("examples/pickup"),
         Limits {
-            input_bytes: 65536,
+            input_bytes,
             history_bytes: 65536,
         },
     )
@@ -289,23 +293,47 @@ fn document_native_work_shares_the_callback_budget() {
     fresh
         .run(|lua| lua.load("assert(scan == nil)").exec())
         .unwrap();
-    // 64 KiB input allowance: 64 native units plus call and return.
-    for edges in [9933, 9934, 9936] {
-        let code = format!("for i=1,{edges} do end; return project.read('ax.toml').source");
-        let result = fresh.run(|lua| lua.load(code).eval::<String>());
-        if edges == 9936 {
-            // After the call interrupt only 63 remain: fail in charge_native.
-            assert_eq!(
+    // Stops latch. Use a fresh grant for each independent boundary.
+    let check = |owner: &Project, edges: u32, expression: &str, expected: Option<&str>| {
+        let (vm, _lease) = owner.grant(Access::Read).unwrap();
+        let code = format!("for i=1,{edges} do end; return {expression}");
+        let result = vm.run(|lua| lua.load(&code).eval::<String>());
+        match expected {
+            Some(value) => assert_eq!(result.unwrap(), value, "{code}"),
+            None => assert_eq!(
                 result.unwrap_err().downcast_ref(),
-                Some(&crate::host::Stop::Work)
-            );
-        } else {
-            assert_eq!(
-                result.unwrap(),
-                fs::read_to_string("examples/pickup/ax.toml").unwrap()
-            );
+                Some(&crate::host::Stop::Work),
+                "{code}"
+            ),
         }
+    };
+    // No replacement callback: call + initial match + return, plus one
+    // native interrupt for each recursive suffix attempt (including empty).
+    for (subject, pattern, cost) in [
+        ("aaa", "^b", 3),
+        ("aaa", "^a*b", 7),
+        ("aaa", "^a-b", 7),
+        ("aaaaaa", "^a*b", 10),
+        ("aaaaaa", "^a-b", 10),
+    ] {
+        let expr = format!("(string.gsub('{subject}', '{pattern}', 'x'))");
+        check(&project, 10000 - cost, &expr, Some(subject));
+        check(&project, 10001 - cost, &expr, None);
     }
+
+    let read = "project.read('ax.toml').source";
+    let source = fs::read_to_string("examples/pickup/ax.toml").unwrap();
+    check(&project, 9933, read, Some(&source));
+    check(&project, 9934, read, Some(&source));
+    // 64 units left after the call: a 63-unit read also fits the return.
+    check(
+        &project_with_input_limit(63 << 10),
+        9935,
+        read,
+        Some(&source),
+    );
+    check(&project, 9935, read, None); // return interrupt
+    check(&project, 9936, read, None); // native reservation
 }
 
 #[test]
