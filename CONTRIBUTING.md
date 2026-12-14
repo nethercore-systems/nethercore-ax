@@ -87,6 +87,14 @@ Run `cargo test --locked -p ax-bench --test cpu_player queries::moved_rom_and_de
 
 See [work, state and terminal faults](docs/core-vm.md) for the implementation boundaries and controls. Run `cargo test --locked --release -p ax-bench --lib -- game::vm:: host::tests:: game::draw_tests::` and `cargo test --locked --release -p ax-bench --test game_host --test cpu_player -- guest_fault_stops collected_updates_or_terminal_fault callbacks_and_failed_tick queries:: modules::linked_game_modules`. The Player cases export and move ordinary ROMs. A passing callback example is not approval of a whole library.
 
+## Compare exported Game traces (#335)
+
+After cold query qualification, CI sets `AX_ROM_TRACE=production-rom.trace` on the existing locked release tests. To reproduce separately, run `AX_ROM_TRACE=production-rom.trace cargo test --locked --release -p ax-bench --test cpu_player rom_trace::production_rom -- --exact --nocapture`, then `python tools/rom_trace.py production-rom.trace`. Pass a second host's file as the next argument for comparison. Keep traces out of Git.
+
+The [alternate pickup entry](tests/support/trace.luau) uses the ordinary pickup manifest and mesh. DevKit exports it; fresh Console processes run the moved ROM without drawing and with final rectangle receipts. Independent Core instances read that same ROM. The test supplies explicit GGRS requests to repeat a checkpoint twice, not a transport simulation. At seed 7 the ordered held bits give 3 → 32 → 320 → 3203. Retract speculative 33 at tick 1, retain the pending tick-2 score (320, 149480) through save/load, publish once and check the next branch. Releasing both buttons instead faults on a nested session write. A separately identified export retains extra tables with unchanged inputs.
+
+Compare seat-one commands after each confirmed tick, never during replay. Mesh floats use binary32 bits; text uses UTF-8 bytes including NUL. Rectangle tags 1–11 distinguish nil, false, true, string `1`, number 1, positive/negative zero, positive/negative infinity, NaN (not its payload) and one half. Build hashes are diagnostic only. This tests observable behavior, not arbitrary VM equivalence, rendered pixels, hardware limits or a replay format. Keep the independent pacing, peer and query checks.
+
 ## Replay the headless pickup duel
 
 Run `cargo test --locked --bin trusted-tick duel::pickup_duel -- --exact`. The [Luau cart](fixtures/duel/duel.luau) puts two players on opposite sides of one pickup. Both arrive together in the first recording: slot 1 wins the tie. In the second, slot 1 waits one tick and slot 2 scores instead. The next tick returns both to spawn without clearing the point. The [recordings and expected positions and scores](fixtures/duel/replay.rs) run twice each in fresh VMs; no devices, renderer or networking are involved.

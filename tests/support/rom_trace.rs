@@ -1,0 +1,299 @@
+//! Production Game observations, not checkpoint bytes or a cartridge API.
+use super::*;
+use ax_bench::{
+    Sample, Step,
+    cartridge::budget::{Budgets, CartridgeSlot},
+    game::{Checkpoint, Context, Delivery, Fault, Game, MatchResult, View},
+};
+use ax_graphics::canvas::Image;
+use ggrs::{GameStateCell, GgrsRequest::*, InputStatus};
+
+// View's public receipt deliberately projects only rectangles. Preserve painter
+// order and exact binary32 components (including the sign of zero) here.
+fn observe(view: &View) -> Value {
+    let meshes: Vec<_> = view.meshes.iter().map(|m| {
+        let s = m.surface;
+        json!({"offset":m.offset.map(f32::to_bits), "rgb":m.rgb, "clip":m.clip,
+            "seconds":m.seconds.map(f32::to_bits), "standard":m.standard.map(|v| v.map(f32::to_bits)),
+            "surface":[s.opacity.to_bits(),s.ao.to_bits(),s.emission.to_bits(),s.vertex_color,s.maps]})
+    }).collect();
+    let mut bytes = vec![];
+    let hud: Vec<_> = view
+        .hud
+        .iter()
+        .map(|q| {
+            let image = match q.image {
+                Image::Sprite(id, src) => json!(["sprite", id, src]),
+                Image::Glyph(font, code) => {
+                    bytes.extend_from_slice(
+                        char::from_u32(code)
+                            .unwrap()
+                            .encode_utf8(&mut [0; 4])
+                            .as_bytes(),
+                    );
+                    json!(["glyph", font, code])
+                }
+            };
+            json!([image, q.dst, q.rgba, q.clip])
+        })
+        .collect();
+    assert_eq!(bytes, "A\0é".as_bytes());
+    assert_eq!(view.rects.len(), 13);
+    let tags: Vec<_> = view.rects[2..].iter().map(|r| r[1]).collect();
+    assert_eq!(tags, (1..=11).collect::<Vec<_>>());
+    json!({"slot":view.slot,"rects":view.rects,"meshes":meshes,"canvas":view.canvas,
+        "hud":hud,"bytes":bytes,"tags":tags})
+}
+
+fn dispatch(
+    game: &mut Game,
+    step: Step<Checkpoint>,
+    published: &mut Vec<MatchResult>,
+) -> Result<u16, Fault> {
+    let mut step = Some(step);
+    game.dispatch_checked(
+        Duration::from_secs(1),
+        1,
+        |_| Ok(step.take().unwrap()),
+        |r| published.push(r.clone()),
+    )
+}
+
+fn advance(pair: [Sample; 2], status: InputStatus) -> ggrs::GgrsRequest<ax_bench::Ax<Checkpoint>> {
+    AdvanceFrame {
+        inputs: pair.into_iter().map(|s| (s, status)).collect(),
+    }
+}
+
+#[test]
+fn production_rom() {
+    ax_compile_worker();
+    let source = include_str!("trace.luau");
+    let mut c = Case::with_project("rom-trace", PROJECT, source);
+    c.put("session.json", SESSION.replace("\"seed\":2", "\"seed\":7"));
+    let mut trace = json!({"build":{"console":hash(PLAYER),"devkit":hash(DEVKIT),
+        "test":hash(std::env::current_exe().unwrap()),"os":std::env::consts::OS},
+        "rom":hash(c.cwd.join("game.axrom")),"seed":7,"inputs":hash(c.cwd.join("wait.bin")),
+        "session":hash(c.cwd.join("session.json"))});
+    println!("ROM trace identity {trace}");
+    let mut want = score(320, 149480); // seed 7: init and three pinned PCG draws
+    want["tick"] = json!(2);
+    let cpu = c.run("no-draw", "4", WAIT, 0);
+    assert_eq!(cpu["result"], want);
+    assert_eq!(cpu["identity"]["inputs_sha256"], trace["inputs"]);
+    assert_eq!(cpu["identity"]["player_sha256"], trace["build"]["console"]);
+    trace["no_draw"] = cpu["result"].clone();
+    c.command = "draw";
+    let cold = c.run("cold", "4", WAIT, 0);
+    let repeat = c.run("repeat", "4", WAIT, 0);
+    assert_eq!(cold["views"], repeat["views"]);
+    assert_eq!(cold["result"], want);
+    assert_eq!(repeat["result"], want);
+    trace["cold"] = cold["views"].clone();
+    let changed = c.run("changed-input", "4", BOTH, 0);
+    assert_eq!(changed["result"]["tick"], 1);
+    assert_eq!(changed["result"]["outcome"]["values"]["1"], 33);
+    trace["changed_input"] = json!([changed["identity"]["inputs_sha256"], changed["result"]]);
+    c.put("session.json", SESSION);
+    let seed = c.run("changed-seed", "4", WAIT, 0);
+    assert_ne!(seed["result"], want);
+    trace["changed_seed"] = json!([seed["identity"]["seed"], seed["result"]]);
+    c.put("session.json", SESSION.replace("\"seed\":2", "\"seed\":7"));
+    c.put("fault.bin", script(b"PPRRIIPP"));
+    c.command = "run";
+    let fault = c.run(
+        "immutable",
+        "4",
+        "--input-schema move.json --inputs fault.bin",
+        4,
+    );
+    trace["fault"] = json!([
+        fault["failed_tick"],
+        fault["reason"],
+        fault["phase"],
+        fault["identity"]["inputs_sha256"]
+    ]);
+    assert_eq!(fault["failed_tick"], 1);
+    assert_eq!(fault["reason"], "guest_error");
+    assert_eq!(fault["phase"], "update");
+    assert_eq!(
+        fault["identity"]["inputs_sha256"],
+        hash(c.cwd.join("fault.bin"))
+    );
+
+    let ctx = Context {
+        version: 1,
+        mode: "pickup-duel".into(),
+        teams: vec![Some(1), Some(2)],
+        seed: 7,
+        params: [("spawn_distance".into(), 2)].into(),
+    };
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(
+        fs::File::open(c.cwd.join("game.axrom")).unwrap(),
+        Some(&ctx),
+    )
+    .unwrap();
+    let start = || Game::from_rom(slot.installed().unwrap(), &ctx, Delivery::Live).unwrap();
+    let mut samples = [[Sample::default(); 2]; 4];
+    for (s, b) in samples.iter_mut().flatten().zip(b"PPRHIRPP") {
+        s.buttons.held = u64::from(matches!(b, b'P' | b'H'));
+        s.buttons.pressed = u64::from(*b == b'P');
+        s.buttons.released = u64::from(*b == b'R');
+    }
+    assert_eq!(
+        samples
+            .iter()
+            .flatten()
+            .flat_map(|s| s.to_le_bytes())
+            .collect::<Vec<_>>(),
+        script(b"PPRHIRPP")
+    );
+    let mut published = vec![];
+    // The same failing update during correction must not publish the prediction.
+    let mut faulty = start();
+    let confirmed = InputStatus::Confirmed;
+    let first = advance(samples[0], confirmed);
+    dispatch(&mut faulty, (vec![first], 0), &mut published).unwrap();
+    let cell = GameStateCell::default();
+    let save = SaveGameState {
+        cell: cell.clone(),
+        frame: 1,
+    };
+    let held = advance([samples[1][1]; 2], InputStatus::Predicted);
+    dispatch(&mut faulty, (vec![save, held], 0), &mut published).unwrap();
+    let load = LoadGameState { cell, frame: 1 };
+    let released = advance([samples[1][0]; 2], confirmed);
+    let error = dispatch(&mut faulty, (vec![load, released], 1), &mut published);
+    assert!(matches!(error, Err(Fault::Guest("update", None))));
+    assert_eq!(faulty.frame(), 1);
+    assert_eq!(faulty.work().restores, 1);
+    assert!(published.is_empty());
+
+    let mut foreign = start();
+    for (name, draws, restores) in [("straight", 1, 0), ("frequent", 3, 0), ("corrected", 1, 2)] {
+        let mut game = start();
+        let mut rows = vec![];
+        published.clear();
+        for (tick, pair) in samples.into_iter().enumerate() {
+            let frame = tick as i32;
+            let actual = || advance(pair, InputStatus::Confirmed);
+            if restores > 0 {
+                let cell = GameStateCell::default();
+                let save = SaveGameState {
+                    cell: cell.clone(),
+                    frame,
+                };
+                let load = || LoadGameState {
+                    cell: cell.clone(),
+                    frame,
+                };
+                // Predict held without edges at tick 1. This branch allocates
+                // extra tables and finishes early, just like changed-input.
+                let mut guess = pair;
+                if tick == 1 {
+                    guess[0] = pair[1];
+                }
+                let before = published.clone();
+                let predicted = advance(guess, InputStatus::Predicted);
+                let step = (vec![save, predicted], frame - 1);
+                assert_eq!(dispatch(&mut game, step, &mut published).unwrap(), 1);
+                if tick == 0 {
+                    let error = dispatch(&mut foreign, (vec![load()], -1), &mut published);
+                    assert!(
+                        matches!(error, Err(Fault::Host(s)) if s == "incompatible Game checkpoint")
+                    );
+                }
+                if tick == 1 {
+                    let prediction = game.draw(&[None]).unwrap().remove(0);
+                    assert_eq!(prediction.rects[0][1], 33);
+                    trace["prediction"] = observe(&prediction);
+                }
+                for _ in 0..restores {
+                    let replay = (vec![load(), actual()], frame - 1);
+                    assert_eq!(dispatch(&mut game, replay, &mut published).unwrap(), 0);
+                }
+                if tick == 2 {
+                    // The pending result must survive a checkpoint too. Clearing
+                    // every candidate would pass the earlier retraction check.
+                    let cell = GameStateCell::default();
+                    let save = SaveGameState {
+                        cell: cell.clone(),
+                        frame: 3,
+                    };
+                    let load = LoadGameState { cell, frame: 3 };
+                    let pending = (vec![save, load], 1);
+                    assert_eq!(dispatch(&mut game, pending, &mut published).unwrap(), 0);
+                }
+                assert_eq!(published, before);
+                assert_eq!(
+                    dispatch(&mut game, (vec![], frame), &mut published).unwrap(),
+                    0
+                );
+            } else {
+                let step = (vec![actual()], frame);
+                let ran = dispatch(&mut game, step, &mut published)
+                    .unwrap_or_else(|e| panic!("{name} tick {tick} dispatch: {e:?}"));
+                assert_eq!(ran, 1);
+            }
+            assert_eq!(game.last_confirmed(), Some(frame));
+            let result = json!(game.confirmed_result());
+            assert_eq!(
+                result,
+                if tick < 2 { Value::Null } else { want.clone() },
+                "{name} tick {tick} result"
+            );
+            assert!(published.iter().eq(game.confirmed_result()));
+            let draw = |g: &mut Game| g.draw(&[Some(1)]).unwrap().remove(0);
+            let view = draw(&mut game);
+            for _ in 1..draws {
+                assert_eq!(
+                    observe(&draw(&mut game)),
+                    observe(&view),
+                    "{name} tick {tick} redraw"
+                );
+            }
+            let row = json!({"tick":tick,"result":result,"draw":observe(&view)});
+            if name != "straight" {
+                for field in ["rects", "meshes", "canvas", "hud"] {
+                    assert_eq!(
+                        row["draw"][field], trace["straight"][tick]["draw"][field],
+                        "{name} tick {tick} {field}"
+                    );
+                }
+            }
+            assert_eq!(view.rects[0][1], [3, 32, 320, 3203][tick]);
+            if tick == 3 {
+                assert_eq!(view.rects[1][0], view.rects[0][4]);
+                assert_eq!(json!(view.rects), cold["views"][0]["rects"]);
+            }
+            rows.push(row);
+        }
+        assert_eq!(dispatch(&mut game, (vec![], 3), &mut published).unwrap(), 0);
+        assert_eq!(json!(published), json!([want]));
+        let w = game.work();
+        let counts = (w.restores, w.resimulated, w.max_depth);
+        assert_eq!(counts, if restores > 0 { (9, 8, 1) } else { (0, 0, 0) });
+        if restores > 0 {
+            trace["work"] = json!(w);
+        }
+        trace[name] = json!(rows);
+    }
+    // A second layout, not a different seed or input. Retain otherwise inert
+    // objects across collections, including the last forward branch.
+    let padded = source.replace(
+        "local alias = state",
+        "local alias = state\nstate.pad = {}\nfor i=1,64 do state.pad[i] = {i} end",
+    );
+    c.export(PROJECT, &padded);
+    c.command = "draw";
+    let allocated = c.run("allocated", "4", WAIT, 0);
+    assert_ne!(allocated["identity"]["rom_sha256"], trace["rom"]);
+    assert_eq!(allocated["result"], want);
+    assert_eq!(allocated["views"], cold["views"]);
+    trace["allocated"] = json!([allocated["identity"]["rom_sha256"], allocated["views"]]);
+    if let Some(path) = std::env::var_os("AX_ROM_TRACE") {
+        fs::write(path, serde_json::to_vec(&trace).unwrap()).unwrap();
+    }
+}

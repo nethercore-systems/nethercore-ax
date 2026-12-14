@@ -80,7 +80,8 @@ jobs:
       - name: Qualify the clean Console and DevKit distribution
         if: steps.path.outputs.skip_full != '1'
         run: |
-          cargo test --locked --release -p ax-bench --bin ax-console --bin ax-devkit --test cpu_player --test direct_peer --test script_export -- --skip queries:: --test-threads=1
+          AX_ROM_TRACE=production-rom.trace cargo test --locked --release -p ax-bench --bin ax-console --bin ax-devkit --test cpu_player --test direct_peer --test script_export -- --skip queries:: --test-threads=1
+          python tools/rom_trace.py production-rom.trace
           sha256sum -c target/report/apps.sha256
           set -o pipefail
           python tools/console_check.py target/release | tee target/report/distribution.log
@@ -167,3 +168,6 @@ jobs:
       - name: Compare exact Game query observations, correction and confirmed result
         if: steps.path.outputs.skip_full != '1'
         run: diff -u traces/tick-trace-Linux/axis-box.trace traces/tick-trace-Windows/axis-box.trace
+      - name: Compare production ROM outcomes and confirmed draw commands
+        if: steps.path.outputs.skip_full != '1'
+        run: python tools/rom_trace.py traces/tick-trace-Linux/production-rom.trace traces/tick-trace-Windows/production-rom.trace
