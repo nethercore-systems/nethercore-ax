@@ -4,6 +4,31 @@ The CPU-only `ax-player run` command runs an exported Game with local seats and 
 
 For a script-only obstacle sensor, see [Game lane queries](collision-queries.md). The example uses the same two-seat session and one-button schema as the duel below.
 
+## Play and copy staged examples
+
+Open PowerShell in a private, writable Windows folder containing the matching `ax-export.exe` and `ax-player.exe`. Use a stable local filesystem with hard links. The exporter carries the example sources; no checkout, network, Cargo, Python or session setup is needed. Use a new, simple folder name for each output (letters, digits, hyphens or underscores; start with a letter or digit).
+
+```powershell
+./ax-export.exe examples
+./ax-export.exe try pickup original
+./ax-export.exe copy pickup mine
+Move-Item mine moved
+```
+
+`try` copies, builds and runs the project. For the 30-second [race](#race-for-one-pickup), focus the window with the pointer inside and both controls up. Press F8, then hold Space or the right mouse button to win one point. Release both, press together, then release to restart. For a nonvisual CPU example, `./ax-export.exe try queries sensor` runs 14 neutral ticks. Look for scores 126 and 3 in `sensor/receipt/report.json`.
+
+`copy` only writes the editable project: `ax.toml`, [round.luau](../examples/pickup/round.luau) as `main.luau`, `mesh.json` and [session.json](../examples/pickup/session.json). In your external editor change `local reward = 1` to `local reward = 2` in `moved/main.luau`, save and run:
+
+```powershell
+./ax-export.exe play moved edited
+```
+
+Win again: the winner now gets two. Try `local reward = )` and run `./ax-export.exe play moved retry`. Expect `main.luau:2:` and no launch. Restore `2`, save and repeat the same command. The original and previous runs stay intact. Existing destinations are refused, even empty folders. After a disk or Player failure, keep any partial folder for diagnosis and choose a fresh name.
+
+`play` builds `game.axrom` and copies the project's session into the new directory, then runs the sibling `ax-player.exe window game.axrom --session session.json --ticks 3600 --split-kbm --out receipt` there. `check` instead runs `run` with `--ticks 14 --neutral` (no GPU or input). Neither activates project tools. Check `receipt/report.json` for the Player and ROM SHA-256. For export alone use `./ax-export.exe moved my.axrom` (replaces that ROM on success).
+
+Contributors: run `cargo build --locked --release --bin ax-export --bin ax-player` and stage those two executables from `target/release` together outside the checkout. For the independent score and pixel checks see [Race for one pickup](#race-for-one-pickup).
+
 ## Try the pickup duel
 
 The [pickup game](../examples/pickup/main.luau) uses `ax.random_u16()` in `init()` and reads the [action sample](luau-reference.md#read-actions-in-update) in `update()`. Its [schema-2 manifest](../examples/pickup/ax.toml) declares one button, `move`.
@@ -110,7 +135,7 @@ The [pickup entry](../examples/pickup/main.luau) exposes its gameplay table as `
 
 ## Race for one pickup
 
-Use [round.luau](../examples/pickup/round.luau) as `main.luau` with the pickup project's `ax.toml` and `mesh.json`. This is the playable entry; keep the four-tick entry above for the existing replay and media checks. Both use the same `move` button. The round draws [bitmap sprites and digits](render-measurements.md) rather than CPU receipt rectangles.
+The [staged pickup project](#play-and-copy-staged-examples) uses [round.luau](../examples/pickup/round.luau), not the four-tick entry above. Both use the same `move` button. The round draws [bitmap sprites and digits](render-measurements.md) rather than CPU receipt rectangles.
 
 From the checkout in Git Bash, choose a fresh private directory. The [check](../tools/round_check.py) needs a GPU but no devices. It leaves editable projects `one` and `two` differing only in `local reward = 1` → `2`, moves both exports to `play`, rejects a truncated ROM, then runs the same release Player with recorded controls. It compares every pixel of both final views at both sizes against independent layouts, including a wrong-winner control. Keep the reports and raw BGRA frames private.
 
@@ -123,7 +148,7 @@ cd "$HOME/ax-round/play"
 "$bin/ax-player" window one.axrom --session session.json --ticks 3600 --split-kbm --out race1
 ```
 
-For the second run use `two.axrom` and `--out race2`. Each window lasts 30 seconds (120 Hz, including unfocused time). The generated session uses `pickup-duel`, slots and teams `[1,2]`, seed 2, no saves and `spawn_distance` 60. Leave F8 untouched for an unarmed window check. For manual play only:
+For the second run use `two.axrom` and `--out race2`. Each window lasts 30 seconds (120 Hz, including unfocused time). The supplied session uses `pickup-duel`, slots and teams `[1,2]`, seed 2, no saves and `spawn_distance` 60. Leave F8 untouched for an unarmed window check. For manual play only:
 
 1. Focus the window, put the pointer inside and press **F8** with both controls up. The underline identifies your seat. Hold **Space** for the square 1 or the **physical right mouse button** for the winged 2. Release to stop. Each three held ticks move one step toward the white diamond; continuous movement takes 1.5 seconds.
 2. The first arrival takes the diamond. A same-tick tie goes to 1. The winner's panel turns white; the number beside the badge is the score. Holding won't score again.

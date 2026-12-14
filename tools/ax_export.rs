@@ -1,14 +1,119 @@
+mod examples;
+mod launch;
+
 use ax_bench::cartridge::export::build;
-use std::{env, path::Path, process::ExitCode};
+use examples::EXAMPLES;
+use std::{
+    env, fs,
+    io::Read,
+    path::Path,
+    process::{Command, ExitCode},
+};
+
+const USAGE: &str = "usage: ax-export PROJECT_DIR OUTPUT.axrom | examples | try NAME NEW_DIR | copy NAME NEW_DIR | play PROJECT_DIR NEW_DIR | check PROJECT_DIR NEW_DIR";
+
+fn export(project: &Path, output: &Path) -> Result<(), String> {
+    let candidate = build(project)?;
+    println!("{}", candidate.report());
+    candidate.publish(output)
+}
+
+fn play(project: &Path, name: &str, window: bool) -> Result<(), String> {
+    let candidate = build(project)?;
+    let session = project.join("session.json");
+    if !session
+        .symlink_metadata()
+        .is_ok_and(|m| launch::regular(&m))
+    {
+        return Err("expected a regular session.json in the project".into());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(session)
+        .and_then(|file| {
+            file.take(launch::JSON_LIMIT as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|e| format!("cannot read session.json: {e}"))?;
+    if bytes.len() > launch::JSON_LIMIT {
+        return Err("session.json exceeds the Player limit".into());
+    }
+    let dir = examples::fresh(name)?;
+    examples::write(&dir.join("session.json"), &bytes)?;
+    println!("{}", candidate.report());
+    candidate.publish(&dir.join("game.axrom"))?;
+    player(dir, window)
+}
+
+fn player(dir: &Path, window: bool) -> Result<(), String> {
+    let exe = env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name(format!("ax-player{}", env::consts::EXE_SUFFIX));
+    if !exe.symlink_metadata().is_ok_and(|m| launch::regular(&m)) {
+        return Err("place the matching ax-player beside ax-export".into());
+    }
+    let (mode, ticks, input) = if window {
+        ("window", "3600", "--split-kbm")
+    } else {
+        ("run", "14", "--neutral")
+    };
+    let status = Command::new(exe)
+        .current_dir(dir)
+        .args([
+            mode,
+            "game.axrom",
+            "--session",
+            "session.json",
+            "--ticks",
+            ticks,
+            input,
+            "--out",
+            "receipt",
+        ])
+        .status()
+        .map_err(|e| format!("cannot start ax-player: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "Player failed ({status}); check {}/receipt/report.json",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
 
 fn run() -> Result<(), String> {
-    let mut args = env::args_os().skip(1);
-    let (Some(project), Some(output), None) = (args.next(), args.next(), args.next()) else {
-        return Err("usage: ax-export PROJECT_DIR OUTPUT.axrom".into());
-    };
-    let candidate = build(Path::new(&project))?;
-    println!("{}", candidate.report());
-    candidate.publish(Path::new(&output))
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [project, output] => export(Path::new(project), Path::new(output)),
+        [cmd] if cmd == "examples" => {
+            for example in EXAMPLES {
+                println!("{}: {}", example.name, example.description);
+            }
+            println!("{USAGE}");
+            Ok(())
+        }
+        [cmd, arg, dest] => {
+            let name = dest.to_str().ok_or(USAGE)?;
+            match cmd.to_str() {
+                Some("copy" | "try") => {
+                    let example = EXAMPLES
+                        .iter()
+                        .find(|e| arg == e.name)
+                        .ok_or("unknown example; run ax-export examples")?;
+                    example.copy(name)?;
+                    if cmd == "try" {
+                        println!("{}", example.description);
+                        let dir = Path::new(name);
+                        export(dir, &dir.join("game.axrom"))?;
+                        player(dir, example.window)?;
+                    }
+                    Ok(())
+                }
+                Some("play" | "check") => play(Path::new(arg), name, cmd == "play"),
+                _ => Err(USAGE.into()),
+            }
+        }
+        _ => Err(USAGE.into()),
+    }
 }
 
 fn main() -> ExitCode {

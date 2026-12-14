@@ -1,0 +1,5 @@
+{
+  "version": 1, "mode": "pickup-duel", "player_count": 2,
+  "slots": [1, 2], "teams": [1, 2], "seed": 2,
+  "params": {"spawn_distance": 60}, "starting_saves": [null, null]
+}

@@ -203,6 +203,67 @@ fn score(one: i32, two: i32) -> Value {
 }
 
 #[test]
+fn staged_examples_use_portable_projects_and_fresh_outputs() {
+    let c = Case::empty("examples");
+    let cli = |args: &str, success: bool| {
+        let out = Command::new(EXPORT)
+            .current_dir(&c.root)
+            .args(args.split_ascii_whitespace())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), success, "{args}: {out:?}");
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    };
+    let list = cli("examples", true);
+    for label in [
+        "pickup: Playable",
+        "F8",
+        "Space",
+        "right mouse",
+        "queries: Nonvisual",
+    ] {
+        assert!(list.contains(label));
+    }
+    for invalid in ["../escape", "NUL.txt", "a:b", "a/b", "a."] {
+        cli(&format!("copy pickup {invalid}"), false);
+    }
+    cli("try queries sensor", true);
+    let report = |dir: &str| -> Value {
+        serde_json::from_slice(&fs::read(c.root.join(dir).join("receipt/report.json")).unwrap())
+            .unwrap()
+    };
+    assert_eq!(
+        report("sensor")["result"]["outcome"]["values"],
+        json!({"1":126,"2":3})
+    );
+    cli("copy pickup source", true);
+    fs::rename(c.root.join("source"), &c.cwd).unwrap();
+    let entry = c.cwd.join("main.luau");
+    let round = include_str!("../examples/pickup/round.luau");
+    assert_eq!(fs::read_to_string(&entry).unwrap(), round);
+    assert_eq!(fs::read_to_string(c.cwd.join("mesh.json")).unwrap(), MESH);
+    c.put("edit.luau", "error('not a Game input')");
+    cli("check private-workspace one", true);
+    let first = hash(c.root.join("one/game.axrom"));
+    c.put("main.luau", round.replace("reward = 1", "reward = )"));
+    let bad = hash(&entry);
+    cli("copy pickup private-workspace", false);
+    assert_eq!(hash(&entry), bad);
+    assert!(cli("play private-workspace two", false).contains("main.luau:2:"));
+    assert!(!c.root.join("two").exists());
+    c.put("main.luau", round.replace("reward = 1", "reward = 2"));
+    cli("check private-workspace one", false);
+    cli("check private-workspace two", true);
+    assert_eq!(hash(c.root.join("one/game.axrom")), first);
+    assert_ne!(report("two")["identity"]["rom_sha256"], first);
+    assert_eq!(report("two")["identity"]["player_sha256"], hash(PLAYER));
+    assert_eq!(
+        fs::read_to_string(c.cwd.join("edit.luau")).unwrap(),
+        "error('not a Game input')"
+    );
+}
+
+#[test]
 fn split_input_requires_an_explicit_window_and_supported_schema() {
     let mut c = Case::new("split-mode");
     for mode in ["run", "draw", "check-window", "check-texture"] {

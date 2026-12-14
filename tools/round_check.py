@@ -91,20 +91,22 @@ def main(root):
     root.mkdir()
     play = root / 'play'
     play.mkdir()
-    (play / 'session.json').write_text(json.dumps(dict(SESSION, params={'spawn_distance': 60})))
     (play / 'move.json').write_text('{"version":1,"actions":[{"name":"move","kind":"button"}]}')
-    pickup = Path('examples/pickup')
-    entry = (pickup / 'round.luau').read_bytes()
+    for name in ('one', 'copy'):
+        subprocess.run([exporter, 'copy', 'pickup', name], cwd=root, check=True, timeout=30)
+    (root / 'copy').rename(root / 'two')
+    original = root / 'one'
+    entry = (original / 'main.luau').read_bytes()
+    assert entry == Path('examples/pickup/round.luau').read_bytes()
     assert entry.count(b'local reward = 1') == 1
-    for name, code in [('one', entry), ('two', entry.replace(b'local reward = 1', b'local reward = 2'))]:
-        source = root / name
-        source.mkdir()
-        for file in ('ax.toml', 'mesh.json'):
-            shutil.copyfile(pickup / file, source / file)
-        (source / 'main.luau').write_bytes(code)
+    (root / 'two/main.luau').write_bytes(entry.replace(b'local reward = 1', b'local reward = 2'))
+    shutil.copyfile(original / 'session.json', play / 'session.json')
+    assert json.loads((play / 'session.json').read_bytes()) == dict(SESSION, params={'spawn_distance': 60})
+    for name in ('one', 'two'):
         rom = name + '.axrom'
-        subprocess.run([exporter, name, rom], cwd=root, check=True, timeout=30)
-        (root / rom).rename(play / rom)
+        out = name + '-check'
+        subprocess.run([exporter, 'check', name, out], cwd=root, check=True, timeout=30)
+        (root / out / 'game.axrom').rename(play / rom)
         print(rom, digest((play / rom).read_bytes()))
     (play / 'bad.axrom').write_bytes((play / 'one.axrom').read_bytes()[:-1])
 
@@ -192,6 +194,10 @@ def main(root):
                     assert diff > 0
                     print('wrong winner rejected:', diff, 'channels')
     assert digest(player.read_bytes()) == binary
+    assert (original / 'main.luau').read_bytes() == entry
+    for file in ('ax.toml', 'mesh.json', 'session.json'):
+        assert (original / file).read_bytes() == (Path('examples/pickup') / file).read_bytes()
+        assert (original / file).read_bytes() == (root / 'two' / file).read_bytes()
 
 
 if __name__ == '__main__':

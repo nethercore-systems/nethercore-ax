@@ -11,7 +11,7 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 
 **Playing?** Open a trusted `.axrom` in **AX Player**. For now, get the matching development Player, session settings and controls from the author. Use the [Windows pickup round command](docs/cpu-player.md#give-the-round-to-a-player), not the empty desktop window below.
 
-**Making a game?** AX DevKit will bring together the visual editor, exporter, matching Player, documentation and code-editor support. There’s no bundle to download yet. [Start from source](docs/cpu-player.md#try-the-pickup-duel): export the pickup duel, run four ticks, then double the winning score in your own Luau editor. [See how the DevKit editor will fit in](docs/cpu-player.md#planned-devkit-workflow).
+**Making a game?** With the AX DevKit exporter and matching Player, run `./ax-export.exe examples` to [play the Windows pickup round and change its score](docs/cpu-player.md#play-and-copy-staged-examples). No checkout or build tools needed. The [visual editor](docs/cpu-player.md#planned-devkit-workflow), documentation and code-editor support are planned as part of the DevKit; there’s no public bundle yet. Contributors can also [replay four ticks from source](docs/cpu-player.md#try-the-pickup-duel).
 
 [Luau author reference](docs/luau-reference.md) · [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Local contributor preflight](CONTRIBUTING.md#fresh-checkout) · [Security](SECURITY.md)
 
