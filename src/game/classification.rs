@@ -124,6 +124,29 @@ fn build() -> (Value, PathBuf) {
         "review registrations and flags on upgrade"
     );
     assert_eq!(chain["mlua"]["features"], json!(["luau"]));
+    // A package bump alone must not bless new tokens, productions or AST nodes.
+    let ast = src.ancestors().nth(2).unwrap().join("Ast");
+    for (path, expected) in [
+        (
+            "src/Lexer.cpp",
+            "b6b3c51611cc33224df397c2d64899d9f2969b92941b96b0b15011e9bf8bdd7b",
+        ),
+        (
+            "src/Parser.cpp",
+            "9c0ec3ed7fd4c3acf74e7dffb0f5ab662ab8c2fb0425bb8af9197028d78a9bb5",
+        ),
+        (
+            "include/Luau/Ast.h",
+            "f8d63ddaf6e62165764a599f038b987fd7f69807357555b232770e00a74906a0",
+        ),
+    ] {
+        let digest = Sha256::digest(fs::read(ast.join(path)).unwrap());
+        assert_eq!(
+            format!("{digest:x}"),
+            expected,
+            "review {path} against game/source/corpus.rs"
+        );
+    }
     assert_eq!(chain["mlua-sys"]["features"], json!(["luau", "luau0-src"]));
     (
         json!({"target":host,"packages":chain,"vector_width":3,"codegen":false,"max_cstack":1000000,

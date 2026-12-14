@@ -427,6 +427,13 @@ fn profiles() -> BTreeMap<&'static str, Surface> {
         lua_getfenv(l, -1);
         lua_remove(l, -2);
         assert_eq!(mismatch(l, Some(c"select")), None);
+        // Import names are now refused even by Game::start. Preserve the
+        // independent nil lookup through the actual guest environment.
+        for key in [c"require", c"loadstring", c"dofile", c"loadfile"] {
+            lua_getfield(l, -1, key.as_ptr());
+            assert_eq!(lua_type(l, -1), LUA_TNIL, "{key:?}");
+            lua_pop(l, 1);
+        }
         let rows = observe(l);
         lua_pop(l, 1);
         rows

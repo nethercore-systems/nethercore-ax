@@ -867,6 +867,21 @@ fn admission_and_output_fail_closed() {
     };
     inject(b"return require('private')");
     assert_eq!(c.run("import", "4", BOTH, 3)["phase"], "compile");
+    for (name, prefix) in [
+        ("optimize", "--!optimize 2"),
+        ("native", "--!native"),
+        ("attribute", "@native local function f() end"),
+        ("iteration", "for k in {} do end"),
+        ("length", "local n=#{}"),
+        ("identity", "local s=`{ {1} }`"),
+        ("numeric", "local n=2^3"),
+        ("cr", "-- comment\rhidden"),
+    ] {
+        inject(format!("{prefix}\n{ENTRY}").as_bytes());
+        let report = c.run(name, "4", BOTH, 3);
+        assert_eq!(report["reason"], "invalid_source");
+        assert_eq!(report["phase"], "compile");
+    }
     inject(b"return { private = ");
     assert_eq!(c.run("syntax", "4", BOTH, 3)["reason"], "invalid_source");
     inject(&mlua::chunk::Compiler::new().compile(ENTRY).unwrap());

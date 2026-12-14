@@ -1,4 +1,6 @@
 //! Initial trusted-source profile, not packaged cartridge admission.
+#[path = "duel_source.rs"]
+mod source;
 use mlua::{
     Function, Lua, Result, Table,
     chunk::{ChunkMode, Compiler},
@@ -13,7 +15,7 @@ pub fn load(
     saves: &StartingSaves<'_>,
     install: impl FnOnce(&Table) -> Result<()>,
 ) -> Result<(Table, Table)> {
-    ax_bench::game::check_source(source)?;
+    source::check_source(source)?;
     let globals = lua.globals();
     let env = lua.create_table()?;
     for name in ["assert", "error", "select"] {

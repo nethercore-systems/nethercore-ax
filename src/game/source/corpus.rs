@@ -1,0 +1,101 @@
+//! Independent expectations for Luau 0.748 Parser.test.cpp (numbers, continue,
+//! compound assignment, attributes, classes) and conformance/{literals,ifelseexpr}.
+use super::parse;
+use crate::cartridge::{Layout, Manifest, Mode};
+use crate::game::{Context, Delivery, Game, compiler};
+
+#[test]
+fn grammar() {
+    crate::ax_compile_worker();
+    let manifest = Manifest {
+        contract_version: 1,
+        modes: &[Mode {
+            id: "solo",
+            layouts: &[Layout {
+                players: 1,
+                team_sizes: &[],
+            }],
+        }],
+        expected_match_duration: None,
+    };
+    let context = Context {
+        version: 1,
+        mode: "solo".into(),
+        teams: vec![None],
+        seed: 1,
+        params: Default::default(),
+    };
+    let registers = "local x = 1\n".repeat(201);
+    // Parsed by Luau, compiled by unfiltered O0, admitted by the production
+    // worker, ran the assertions in Game. No type checker participates.
+    let run = [true; 4];
+    let gated = [true, true, false, false];
+    let malformed = [false; 4];
+    for (body, expected) in [
+        ("--!strict\nlocal n: string = 42; assert(n == 42)", run),
+        (
+            "--!nocheck\nlocal function id<T>(x:T):T return x end; assert((id(3) :: number)==3)",
+            run,
+        ),
+        (
+            "local a={n=2}; function a:f() return self.n end; assert(a:f()==2)",
+            run,
+        ),
+        ("assert(0xff == 255 and 0b1_1 == 3 and .5e1 == 5)", run),
+        (r#"assert('\065\x42\u{43}\0' == 'ABC\000')"#, run),
+        (
+            "--[=[--!native\nrequire]=]\nassert([[a\nb]] == 'a\\nb')",
+            run,
+        ),
+        (
+            "local n=0; for i=1,3 do if i==2 then continue end n+=i end; assert((if n==4 then 1 else 0)==1)",
+            run,
+        ),
+        (
+            "local n=7; n-=1; n*=2; n/=3; n//=3; assert(n==1 and -7//3==-3)",
+            run,
+        ),
+        ("local s='a'; s..='b'; assert(s=='ab')", run),
+        ("--!native", gated),
+        ("--!optimize 2", gated),
+        ("--!strict\r\n--!optimize 0", gated),
+        (
+            "local function outer() @native local function f() end end",
+            gated,
+        ),
+        ("for k,v in {} do end", gated),
+        ("local function hidden() return #{} end", gated),
+        ("local x=`text`", gated),
+        ("local x=`id { {1} }`", gated),
+        ("local n=1%2", gated),
+        ("local n=2^3", gated),
+        ("local n=1; n%=2", gated),
+        ("local n=2; n^=3", gated),
+        ("local f=require", gated),
+        ("local f=loadfile", gated),
+        ("local f=dofile", gated),
+        ("local f=loadstring", gated),
+        ("class C end", malformed), // DebugLuauUserDefinedClasses off
+        ("@unknown local function f() end", malformed),
+        ("local a: = 1", malformed),
+        ("local s=[=[unfinished", malformed),
+        ("--[[unfinished", malformed),
+        ("local n=0b102", malformed),
+        (registers.as_str(), [true, false, false, false]),
+        ("error('ran')", [true, true, true, false]),
+    ] {
+        let source = format!(
+            "{body}\nreturn {{init=function() end,update=function() end,draw=function() end}}"
+        );
+        let parsed = parse(&source, &mut []) >= 0;
+        let compiled = compiler().compile(&source).is_ok();
+        let (admitted, ran) =
+            match Game::start(&manifest, context.clone(), &source, Delivery::OfflineReplay) {
+                Ok(_) => (true, true),
+                Err(e) if e == "invalid Game source" => (false, false),
+                Err(e) if e == "Game error during load" => (true, false),
+                Err(other) => panic!("{body}: {other:?}"),
+            };
+        assert_eq!([parsed, compiled, admitted, ran], expected, "{body}");
+    }
+}

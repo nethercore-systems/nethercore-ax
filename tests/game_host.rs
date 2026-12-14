@@ -449,7 +449,8 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
             .is_err()
         );
     }
-    let body = "assert(os==nil and io==nil and loadstring==nil and getfenv==nil and require==nil and debug==nil and math==nil and ax.session().viewer==nil); ax.finish_match({draw=true})";
+    // The baseline now checks the reserved names on the guest environment.
+    let body = "assert(os==nil and io==nil and getfenv==nil and debug==nil and math==nil and ax.session().viewer==nil); ax.finish_match({draw=true})";
     let mut game = Game::start(&MANIFEST, context(7), &callbacks(body), Delivery::Live)?;
     let mut emitted = vec![];
     run(&mut game, (vec![advance(1)], 0), &mut emitted)?;
