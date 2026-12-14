@@ -1,0 +1,178 @@
+//! Fixed imports are build inputs, never a guest lookup service.
+use super::{check_text, input, limited_input, trackers, valid_id};
+use crate::game::{self, Game};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+use std::path::Path;
+
+fn validate(name: &str, source: &str) -> Result<usize, String> {
+    check_text(source.as_bytes(), 0)
+        .map_err(|_| format!("{name}:1: expected nonempty text, not bytecode"))?;
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        game::source::check_chunk(line, true).map_err(|_| {
+            format!(
+                "{name}:{}: use Game syntax without runtime imports or dynamic code",
+                index + 1
+            )
+        })?;
+    }
+    game::compiler()
+        .compile(source)
+        .map(|code| code.len())
+        .map_err(|error| match error {
+            mlua::Error::SyntaxError { message, .. } => format!(
+                "{name}:{}",
+                message
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(200)
+                    .collect::<String>()
+            ),
+            _ => format!("{name}:1: compilation failed"),
+        })
+}
+
+fn imports<'a>(
+    source: &'a str,
+    header: &str,
+    root: bool,
+) -> Result<Vec<(&'a str, &'a str)>, String> {
+    let mut names = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    let mut edges = Vec::new();
+    for (index, line) in source.lines().enumerate() {
+        let line = line.trim_ascii();
+        if (index == 0 && !root || line.starts_with("--@module")) && (index != 0 || line != header)
+        {
+            return Err(format!(
+                "expected {header} on line 1; check role and API revision"
+            ));
+        }
+        if !line.starts_with("--@import") {
+            continue;
+        }
+        let mut parts = line.split_ascii_whitespace();
+        let directive = parts.next();
+        let alias = parts.next().unwrap_or_default();
+        let id = parts.next().unwrap_or_default();
+        if directive != Some("--@import")
+            || !valid_id(alias)
+            || alias.contains('-')
+            || !trackers::filename(&format!("{id}.luau"), &["luau"])
+            || parts.next().is_some()
+        {
+            return Err(format!(
+                "line {}: use --@import name ID with a regular root file stem",
+                index + 1
+            ));
+        }
+        if !names.insert(alias) || !ids.insert(id) {
+            return Err(format!(
+                "line {}: ambiguous import {alias} {id}; use each name and ID once",
+                index + 1
+            ));
+        }
+        edges.push((alias, id));
+    }
+    Ok(edges)
+}
+
+#[derive(Default)]
+struct Linker {
+    chain: Vec<String>,
+    slots: BTreeMap<String, usize>,
+    original: usize,
+    factories: String,
+    calls: String,
+}
+
+impl Linker {
+    fn visit(
+        &mut self,
+        project: &Path,
+        id: &str,
+        source: &str,
+        edges: Vec<(&str, &str)>,
+        header: &str,
+    ) -> Result<usize, String> {
+        let mut params = Vec::new();
+        let mut args = Vec::new();
+        for (alias, dep) in edges {
+            let slot = if let Some(&slot) = self.slots.get(dep) {
+                slot
+            } else {
+                if self.chain.iter().any(|ancestor| ancestor == dep) {
+                    return Err(format!("{dep}: cycle; remove the back edge"));
+                }
+                // Bound native recursion and diagnostic length, not the number of siblings.
+                if self.chain.len() >= 32 {
+                    return Err("flatten the import chain to at most 32 files".into());
+                }
+                self.chain.push(dep.to_owned());
+                let name = format!("{dep}.luau");
+                let text = limited_input(project, &name, Game::COMPILER_INPUT - self.original)
+                    .map_err(|e| e.detail)?;
+                self.original += text.len();
+                // Each source must also parse independently: no closing a neighbour's scope.
+                validate(&name, &text)?;
+                let edges = imports(&text, header, false)?;
+                let slot = self.visit(project, dep, &text, edges, header)?;
+                self.chain.pop();
+                slot
+            };
+            params.push(alias);
+            args.push(format!("v[{slot}]"));
+        }
+        let slot = self.slots.len() + 1;
+        self.slots.insert(id.to_owned(), slot);
+        writeln!(
+            self.factories,
+            "function({})\n{source}\nend,",
+            params.join(",")
+        )
+        .unwrap();
+        writeln!(self.calls, "v[{slot}]=f[{slot}]({})", args.join(",")).unwrap();
+        Ok(slot)
+    }
+}
+
+pub(super) fn link(
+    project: &Path,
+    root: &str,
+    header: &str,
+) -> Result<(String, usize, usize), String> {
+    let name = format!("{root}.luau");
+    let source = input(project, &name)?;
+    let compiled = validate(&name, &source)?;
+    let original = source.len();
+    let edges = imports(&source, header, true).map_err(|e| format!("{root}: {e}"))?;
+    if edges.is_empty() {
+        return Ok((source, original, compiled));
+    }
+    if original > Game::COMPILER_INPUT {
+        return Err(format!(
+            "{name}: reduce linked source to the Player compiler allowance"
+        ));
+    }
+    let mut linker = Linker {
+        chain: vec![root.to_owned()],
+        original,
+        ..Default::default()
+    };
+    let entry = linker
+        .visit(project, root, &source, edges, header)
+        .map_err(|e| format!("{} -> {e}", linker.chain.join(" -> ")))?;
+    // Neither local is in scope inside the factories. Only explicit arguments
+    // cross module boundaries. Values and closure cells live in this Game heap.
+    let linked = format!(
+        "local f={{\n{}}}\nlocal v={{}}\n{}return v[{entry}]\n",
+        linker.factories, linker.calls
+    );
+    if linked.len() > Game::COMPILER_INPUT {
+        return Err(format!(
+            "{name}: reduce linked source to the Player compiler allowance"
+        ));
+    }
+    let compiled = validate("linked entry", &linked)?;
+    Ok((linked, linker.original, compiled))
+}

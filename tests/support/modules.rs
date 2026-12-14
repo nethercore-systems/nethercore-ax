@@ -1,0 +1,154 @@
+use super::*;
+use ax_bench::{
+    cartridge::budget::{Budgets, CartridgeSlot, Pool},
+    game::{Context, Delivery, Game},
+};
+
+const MAIN: &str = "--@import a left\n--@import b right\n--@import shared counter\nassert(a == 1 and b == 2 and shared() == 3)\n";
+const SIDE: &str = "--@module game 1\n--@import next_value counter\nreturn next_value()";
+const COUNTER: &str = "--@module game 1\nassert(not editor_clock and not project and not io and not os and not debug)\nlocal n = 0\nreturn function() n += 1 return n end -- once";
+
+#[test]
+fn linked_game_modules() {
+    ax_compile_worker();
+    let c = Case::empty("modules");
+    fs::create_dir(&c.cwd).unwrap();
+    let project = c.root.join("source");
+    let file = |name: &str| project.join(format!("{name}.luau"));
+    let cart = project.join("out.axrom");
+    let export = || {
+        Command::new(EXPORT)
+            .current_dir(&c.cwd)
+            .arg(&project)
+            .arg(&cart)
+            .output()
+            .unwrap()
+    };
+    let moved = c.cwd.join("game.axrom");
+    c.put("counter.luau", "error('wrong root')");
+    for attempt in 0..2 {
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("ax.toml"), PROJECT).unwrap();
+        fs::write(project.join("mesh.json"), MESH).unwrap();
+        fs::write(
+            file("main"),
+            format!(
+                "{MAIN}{}",
+                ENTRY.replace("score[slot] += 1", "score[slot] += shared()")
+            ),
+        )
+        .unwrap();
+        for name in ["left", "right"] {
+            fs::write(file(name), SIDE).unwrap();
+        }
+        fs::write(file("counter"), COUNTER).unwrap();
+        if attempt == 0 {
+            fs::write(file("tool"), "--@module editor 1\nerror('tool-only')").unwrap();
+            fs::write(file("unused"), [0, 1]).unwrap();
+        }
+        let start = Instant::now();
+        let out = export();
+        assert!(out.status.success(), "{out:?}");
+        println!(
+            "export {:?} {} {}",
+            start.elapsed(),
+            hash(&cart),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        if attempt == 0 {
+            fs::rename(&cart, &moved).unwrap();
+        } else {
+            assert_eq!(fs::read(&cart).unwrap(), fs::read(&moved).unwrap());
+            for (text, reason) in [
+                ("--@module game 1\n--@import x absent", "counter -> absent"),
+                (
+                    "--@module game 1\n--@import x left",
+                    "counter -> left: cycle",
+                ),
+                (
+                    "--@module game 1\n--@import x left\n--@import x right",
+                    "ambiguous",
+                ),
+                ("--@module editor 1\nerror('tool-only')", "game"),
+                (
+                    "--@module game 1\n--@import x left\n--@import y left",
+                    "ambiguous",
+                ),
+                ("return 1", "revision"),
+                ("--@module game 2\nerror('incompatible')", "revision"),
+                ("--@module game 1\n--@import x ../outside", "ID"),
+                ("--@module game 1\nreturn require('tool')", "syntax"),
+                ("\x1bLua", "bytecode"),
+            ] {
+                fs::write(file("counter"), text).unwrap();
+                let out = export();
+                let err = String::from_utf8_lossy(&out.stderr);
+                print!("{err}");
+                assert!(
+                    !out.status.success()
+                        && err.contains("main -> left -> counter")
+                        && err.contains(reason),
+                    "{err}"
+                );
+                assert_eq!(hash(&cart), hash(&moved));
+            }
+            let padding = Game::COMPILER_INPUT
+                - fs::metadata(file("main")).unwrap().len() as usize
+                - 2 * SIDE.len()
+                - COUNTER.len();
+            fs::write(file("counter"), format!("{COUNTER}{}", "x".repeat(padding))).unwrap();
+            let over = export();
+            assert!(
+                !over.status.success()
+                    && String::from_utf8_lossy(&over.stderr).contains("compiler allowance")
+            );
+            assert_eq!(hash(&cart), hash(&moved));
+            fs::write(file("counter"), "--@module game 1\nerror('only at launch')").unwrap();
+            assert!(export().status.success());
+            assert_ne!(hash(&cart), hash(&moved));
+            fs::rename(&cart, c.root.join("trap.axrom")).unwrap();
+        }
+        fs::remove_dir_all(&project).unwrap();
+    }
+    fs::remove_file(c.cwd.join("counter.luau")).unwrap();
+    c.put("session.json", SESSION);
+    c.put("move.json", SCHEMA);
+    c.put("both.bin", script(b"PPHHRRPP"));
+    let r = c.run("linked", "4", BOTH, 0);
+    assert_eq!(r["result"], score(4, 0));
+    println!("Player {}", r["identity"]["player_sha256"]);
+    let ctx = Context {
+        version: 1,
+        mode: "pickup-duel".into(),
+        teams: vec![Some(1), Some(2)],
+        seed: 2,
+        params: [("spawn_distance".into(), 2)].into(),
+    };
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(fs::File::open(&moved).unwrap(), Some(&ctx))
+        .unwrap();
+    let rom = slot.installed().unwrap();
+    assert_eq!(rom.source().matches(COUNTER).count(), 1);
+    assert!(!rom.source().contains("tool-only"));
+    // Manifest plus the pickup mesh and the complete expanded entry.
+    assert_eq!(
+        budgets.usage(Pool::Resident).live,
+        35 + 151 + rom.source().len()
+    );
+    let start = Instant::now();
+    let _first = Game::from_rom(rom, &ctx, Delivery::Live).unwrap();
+    let _second = Game::from_rom(rom, &ctx, Delivery::Live).unwrap();
+    println!(
+        "two live Games {:?}; linked bytes {}; result {}",
+        start.elapsed(),
+        rom.source().len(),
+        r["result"]
+    );
+    slot.unload();
+    assert_eq!(budgets.usage(Pool::Resident).live, 0);
+    fs::copy(c.root.join("trap.axrom"), &moved).unwrap();
+    let trap = c.run("trap", "4", BOTH, 4);
+    assert_eq!(trap["phase"], "load");
+    assert_eq!(trap["initialized"], false);
+}

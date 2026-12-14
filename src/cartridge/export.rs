@@ -20,6 +20,7 @@ use toml_edit::{Document, Item};
 
 pub mod document;
 mod gltf;
+mod modules;
 mod streams;
 pub use streams::{RecordingCost, StreamReport};
 mod trackers;
@@ -94,6 +95,7 @@ impl From<&str> for Diagnostic {
 pub struct Report {
     pub project_bytes: usize,
     pub manifest_bytes: usize,
+    pub original_source_bytes: usize,
     pub source_bytes: usize,
     pub compiled_bytes: usize,
     pub compressed_bytes: usize,
@@ -135,8 +137,11 @@ impl fmt::Display for Report {
         writeln!(
             f,
             "code main.luau original={} compiled={} stored={}",
-            self.source_bytes, self.compiled_bytes, self.compressed_bytes
+            self.original_source_bytes, self.compiled_bytes, self.compressed_bytes
         )?;
+        if self.source_bytes != self.original_source_bytes {
+            writeln!(f, "linked main.luau resident={}", self.source_bytes)?;
+        }
         writeln!(
             f,
             "metadata ax.toml original={} compiled={} stored={}",
@@ -341,31 +346,8 @@ pub fn build(project: &Path) -> Result<Build, String> {
         scene,
         ..
     } = encode_manifest(&config).map_err(|e| e.detail)?;
-    let source = input(project, "main.luau")?;
-    check_text(source.as_bytes(), 0)
-        .map_err(|_| "main.luau:1: expected nonempty text, not bytecode")?;
-    for (index, line) in source.split_inclusive('\n').enumerate() {
-        crate::game::source::check_chunk(line, true).map_err(|_| {
-            format!(
-                "main.luau:{}: use single-entry Game syntax without imports or dynamic code",
-                index + 1
-            )
-        })?;
-    }
-    let compiled_bytes = crate::game::compiler()
-        .compile(&source)
-        .map_err(|error| match error {
-            mlua::Error::SyntaxError { message, .. } => format!(
-                "main.luau:{}",
-                message
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(200)
-                    .collect::<String>()
-            ),
-            _ => "main.luau:1: compilation failed".into(),
-        })?
-        .len();
+    let (source, original_source_bytes, compiled_bytes) =
+        modules::link(project, "main", "--@module game 1")?;
     let word = |n| {
         u32::try_from(n)
             .map(u32::to_le_bytes)
@@ -412,6 +394,7 @@ pub fn build(project: &Path) -> Result<Build, String> {
     let report = Report {
         project_bytes: config.len(),
         manifest_bytes: manifest.len(),
+        original_source_bytes,
         source_bytes: source.len(),
         compiled_bytes,
         compressed_bytes: compressed.len(),
