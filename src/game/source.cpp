@@ -15,6 +15,19 @@ struct Policy : AstVisitor {
         return false;
     }
 
+    // Source restrictions also apply to expressions erased by typeof.
+    bool visit(AstType*) override { return true; }
+    bool visit(AstTypePack*) override { return true; }
+    bool visit(AstExprCall* call) override {
+        // Luau 0.748 walks the callee and values, but not explicit method type arguments.
+        for (const auto& arg : call->typeArguments) {
+            if (arg.type)
+                arg.type->visit(this);
+            else
+                arg.typePack->visit(this);
+        }
+        return true;
+    }
     bool visit(AstStatForIn* node) override { return reject(node->location); }
     bool visit(AstStatClass* node) override { return reject(node->location); }
     bool visit(AstExprInterpString* node) override { return reject(node->location); }

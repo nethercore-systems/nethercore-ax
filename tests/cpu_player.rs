@@ -874,6 +874,9 @@ fn admission_and_output_fail_closed() {
         ("iteration", "for k in {} do end"),
         ("length", "local n=#{}"),
         ("identity", "local s=`{ {1} }`"),
+        ("type-plain", "type A = typeof(`text`)"),
+        ("type-interp", "type A = typeof(`id {1}`)"),
+        ("type-pack", "type F = () -> (number, typeof(#{}))"),
         ("numeric", "local n=2^3"),
         ("cr", "-- comment\rhidden"),
     ] {

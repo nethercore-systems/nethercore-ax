@@ -33,6 +33,26 @@ fn grammar() {
     let malformed = [false; 4];
     for (body, expected) in [
         ("--!strict\nlocal n: string = 42; assert(n == 42)", run),
+        ("type A = typeof(error('erased'))", run),
+        ("type A = typeof(`text`)", gated),
+        ("type A = typeof(`id { {1} }`)", gated),
+        ("type A = typeof(#{})", gated),
+        ("local a: {f: () -> (number, typeof(2^3))}", gated),
+        ("type F = () -> ...typeof(1%2)", gated),
+        ("type A = typeof(function() for k in {} do end end)", gated),
+        ("local a = {} :: {x: typeof(1 :: typeof(#{}))}", gated),
+        (
+            "local t={}; function t:id<T>(v:T) return v end; assert(t:id<<typeof(1)>>(3)==3)",
+            run,
+        ),
+        (
+            "local t={}; function t:id<T>(v:T) return v end; t:id<<typeof(#{})>>(3)",
+            gated,
+        ),
+        (
+            "local t={}; function t:f<T...>() end; t:f<<(number, typeof(#{}))>>()",
+            gated,
+        ),
         (
             "--!nocheck\nlocal function id<T>(x:T):T return x end; assert((id(3) :: number)==3)",
             run,

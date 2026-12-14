@@ -16,7 +16,7 @@ fn idiomatic_game() {
 --!native
 ]=]
 type Box<T> = {value: T}
-local function box<T>(x: T): Box<T> return {value=x} end
+local function box<T>(x: T): Box<typeof(x)> return {value=x} end
 local counter = box(0b10)
 function counter:add(n: number)
     for i = 1, n do
@@ -266,6 +266,18 @@ fn linked_game_modules() {
                 ("--@module game 1\n--@import x ../outside", "ID"),
                 ("--@module game 1\nreturn require('tool')", "syntax"),
                 ("--@module game 1\n--!native\nreturn 1", "counter.luau:2:"),
+                (
+                    "--@module game 1\ntype A = typeof(`text`)",
+                    "counter.luau:2:",
+                ),
+                (
+                    "--@module game 1\ntype A = typeof(`id {1}`)",
+                    "counter.luau:2:",
+                ),
+                (
+                    "--@module game 1\ntype F = () -> (number, typeof(#{}))",
+                    "counter.luau:2:",
+                ),
                 (
                     "--@module game 1\n--[[ok]]\nlocal x = #{}",
                     "counter.luau:3:",
