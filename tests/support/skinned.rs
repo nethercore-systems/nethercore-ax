@@ -291,6 +291,13 @@ fn skinned_gltf_moved() {
         assert_eq!(baseline.get_or_insert_with(|| bytes.clone()), &bytes);
         fs::rename(cart, c.cwd.join("game.axrom")).unwrap();
         fs::remove_dir_all(dir).unwrap();
+        let view = c.inspect();
+        assert_eq!(view["mesh"]["compression"], "zlib");
+        assert_eq!(view["mesh"]["clips"]["ids"], json!(["clip-0", "clip-1"]));
+        assert_eq!(
+            view["mesh"]["clips"]["named"],
+            json!([["Turn & snap", 2.0], ["Slide", 2.5]])
+        );
         c.command = "run";
         let off = c.run(&format!("off-{name}"), "6", "--neutral", 0);
         c.command = "draw";

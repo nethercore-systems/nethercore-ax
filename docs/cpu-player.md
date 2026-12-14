@@ -29,6 +29,28 @@ Win again: the winner now gets two. Try `local reward = )` and run `./ax-export.
 
 Contributors: run `cargo build --locked --release --bin ax-export --bin ax-player` and stage those two executables from `target/release` together outside the checkout. For the independent score and pixel checks see [Race for one pickup](#race-for-one-pickup).
 
+## Inspect a moved ROM
+
+In PowerShell, put `ax-export.exe` and the regular file `game.axrom` in a stable local folder. No project, session or Player is needed:
+
+```powershell
+./ax-export.exe inspect rom game.axrom
+```
+
+This reads only the selected file. It prints JSON after structural validation, never opens a project, compiles or runs Luau, activates tools or writes back. On refusal, discard the view, check the error on stderr and retry with a complete export. The three arguments distinguish inspection from exporting a project named `inspect`.
+
+For the staged pickup round expect envelope 3, manifest 2, contract 1, `pickup-duel` with two seats (empty `teams` means unteamed; `[1,1]` means two teams of one), one `move` button and no advisory duration. `actions: null` means the schema is missing and the Player will refuse it; `[]` declares no actions. Reader support does not establish session compatibility, code validity or successful play.
+
+Sizes are bytes. Compare `packaged` with export `final`, not a sum of assets. The pickup mesh stores 183 including its digest, decodes to 151 and plans 108 graphics bytes. Images and clips belong to their mesh. Scene records share an uncompressed block. Tracker costs count each compressed module once; stream rows include their directory entry and the first use of each indexed Opus payload. Follow `alias` to the owner. Block totals include shared metadata. `resident`, `planned_gpu` and `reader_temporary_peak` are reader reservations, not measured runtime memory. Original project sizes and decoded PCM are unavailable. This CLI has no media previews.
+
+To test a trusted pickup export separately, add the matching `ax-player.exe` and the [pickup session](../examples/pickup/session.json) as `session.json`. Use a fresh output name:
+
+```powershell
+./ax-player.exe run game.axrom --session session.json --ticks 14 --neutral --out receipt
+```
+
+Check `receipt/report.json` for initialization, confirmed ticks and ROM hash. An unsupported mode reports `context_mismatch` before initialization. For interactive play use the [window command](#play-and-copy-staged-examples).
+
 ## Try the pickup duel
 
 The [pickup game](../examples/pickup/main.luau) uses `ax.random_u16()` in `init()` and reads the [action sample](luau-reference.md#read-actions-in-update) in `update()`. Its [schema-2 manifest](../examples/pickup/ax.toml) declares one button, `move`.

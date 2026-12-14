@@ -26,7 +26,7 @@ fn end(data: &[u8]) -> Check {
 
 // IDs in byte order, indices assigned at first use. The resident copy keeps
 // the directory and length-prefixed native bytes, never a second alias copy.
-fn directory<'a>(data: &mut &'a [u8], mut visit: impl FnMut(&'a str, u8)) -> Check<u8> {
+pub(super) fn directory<'a>(data: &mut &'a [u8], mut visit: impl FnMut(&'a str, u8)) -> Check<u8> {
     let count = byte(data)?;
     let mut previous = "";
     let mut unique = 0;
@@ -79,6 +79,7 @@ pub(super) fn scan(
     block: &[u8],
     mesh: Option<&str>,
     mut output: Option<&mut [u8]>,
+    mut describe: impl FnMut(&'static str, usize, usize),
 ) -> Check<usize> {
     let (mut data, digest) = block
         .split_last_chunk::<32>()
@@ -114,7 +115,7 @@ pub(super) fn scan(
             out.split_off_mut(..4).unwrap().copy_from_slice(&h[..4]);
             let native = out.split_off_mut(..n).unwrap();
             inflate(input, native)?;
-            validate(native)?;
+            describe(validate(native)?, input.len(), native.len());
             *payload = native;
         }
     }

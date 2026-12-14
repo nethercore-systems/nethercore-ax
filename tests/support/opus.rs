@@ -466,6 +466,27 @@ fn mixed_catalog() {
         assert!(export(dir, false).contains(&format!("{id}.\"id\"")));
     }
     fs::remove_dir_all(dir).unwrap();
+    let view = c.inspect();
+    assert_eq!(view["packaged"], report.final_bytes);
+    assert_eq!(view["resident"], report.resident_bytes());
+    assert_eq!(view["entry"]["stored"], report.compressed_bytes);
+    assert_eq!(view["scene"]["stored"], report.scene_bytes);
+    assert_eq!(view["scene"]["records"]["west"]["mesh"], "pickup");
+    assert_eq!(view["trackers"]["stored"], report.trackers.stored);
+    assert_eq!(
+        view["trackers"]["assets"]["song"],
+        json!({"format":"MOD","stored":67,"decoded":2140})
+    );
+    assert_eq!(view["streams"]["stored"], report.streams.stored);
+    assert_eq!(view["streams"]["resident"], report.streams.resident);
+    assert_eq!(
+        view["streams"]["assets"]["a"]["stored"],
+        12 + 15 + 2550 + 56
+    );
+    assert_eq!(
+        view["streams"]["assets"]["voice"],
+        json!({"alias":"a","stored":16})
+    );
     assert_eq!(c.run("mixed", "4", BOTH, 0)["result"], score(1, 0));
 }
 

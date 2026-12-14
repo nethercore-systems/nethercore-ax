@@ -1,0 +1,103 @@
+//! DevKit diagnostics. Only copy declarations and costs, never guest text or media.
+use super::{Budgets, CartridgeSlot, Pool, Read, Rom, RomError, opus, tracker};
+use serde_json::{Value, json};
+
+/// Inspect one complete stream in a fresh admission domain. No session or Game.
+pub fn inspect(input: impl Read) -> Result<Value, RomError> {
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(input, None)?;
+    let rom = slot.installed().unwrap();
+    let actions = rom.actions()?;
+    let mut modes = json!({});
+    rom.visit_modes(|mode| {
+        modes[mode.id] = mode
+            .layouts
+            .iter()
+            .map(|layout| json!({"seats":layout.players, "teams":layout.team_sizes}))
+            .collect();
+    })?;
+    let mesh = rom.mesh().map(|m| {
+        let images = m
+            .images
+            .as_ref()
+            .map(|i| json!({"size": i.size, "layers": i.layers, "rgba8_bytes": i.pixels.len()}));
+        json!({
+            "id": m.id, "stored": rom.mesh_stored, "decoded": rom.mesh.len(),
+            "compression": if rom.packing.is_some() { "zlib" } else { "none" },
+            "packing": rom.packing, "surface": m.has_surface(), "images": images,
+            "clips": m.skin.map(|s| json!({"ids": s.clip_ids(), "named": s.named}))
+        })
+    });
+    let mut records = json!({});
+    if let Some(scene) = rom.scene()? {
+        scene.visit(|r| records[r.id] = json!({"kind":r.kind,"mesh":r.mesh}));
+    }
+    let compatibility = if actions.is_some() {
+        "reader supported; Player not tested"
+    } else {
+        "inspection only; Player requires an action schema"
+    };
+    let mut report = json!({
+        "structure": "valid", "session": "not checked", "execution": "not run",
+        "compatibility": compatibility, "envelope": rom.envelope_version(),
+        "manifest": if actions.is_some() { 2 } else { 1 }, "contract": rom.contract_version(),
+        "duration_seconds": rom.expected_match_duration().map(|d| d.as_secs()),
+        "actions": actions.as_ref().map(|a| a.declarations()),
+        "packaged": rom.packaged, "manifest_bytes": rom.manifest.len(),
+        "entry": {
+            "stored": rom.entry_stored, "decoded": rom.source.len(),
+            "compression": if rom.envelope == 1 { "none" } else { "zlib" }
+        },
+        "resident": budgets.usage(Pool::Resident).live,
+        "planned_gpu": budgets.usage(Pool::PlannedGraphics).live,
+        "reader_temporary_peak": budgets.usage(Pool::Temporary).peak,
+        "mesh": mesh, "scene": {"stored": rom.scene.len(), "decoded": rom.scene.len(), "compression": "none", "records": records},
+        "original_sizes": null, "runtime_usage": null, "previews": "unsupported"
+    });
+    report["modes"] = modes;
+    report["trackers"] = trackers(rom);
+    report["streams"] = streams(rom);
+    Ok(report)
+}
+
+fn trackers(rom: &Rom<'_>) -> Value {
+    let mut assets = json!({});
+    if !rom.trackers.is_empty() {
+        let mut owners = Vec::new();
+        tracker::directory(&mut rom.trackers.as_slice(), |id, index| {
+            let i = usize::from(index);
+            let (format, stored, decoded) = rom.module_info[i];
+            assets[id] = if let Some(owner) = owners.get(i) {
+                json!({"format":format, "alias":owner})
+            } else {
+                owners.push(id);
+                json!({"format":format, "stored":stored, "decoded":decoded})
+            };
+        })
+        .expect("validated tracker directory");
+    }
+    json!({"stored":rom.tracker_stored, "resident":rom.trackers.len(), "compression":"zlib", "assets":assets})
+}
+
+fn streams(rom: &Rom<'_>) -> Value {
+    let mut bytes = rom.streams.as_slice();
+    let mut assets = json!({});
+    if !bytes.is_empty() {
+        let mut rows = Vec::new();
+        opus::directory(&mut bytes, |id, i, _, _, size| rows.push((id, i, size)))
+            .expect("validated stream directory");
+        let mut owners = Vec::new();
+        for (id, i, size) in rows {
+            assets[id] = if let Some(owner) = owners.get(i) {
+                json!({"alias":owner, "stored":size})
+            } else {
+                owners.push(id);
+                let before = bytes.len();
+                opus::payload(&mut bytes).expect("validated stream payload");
+                json!({"stored":size + before - bytes.len()})
+            };
+        }
+    }
+    json!({"stored":rom.stream_stored, "resident":rom.streams.len(), "compression":"Opus", "decoded_pcm":null, "assets":assets})
+}
