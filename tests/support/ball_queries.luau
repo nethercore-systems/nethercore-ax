@@ -1,8 +1,8 @@
 -- Analytic controls in both dimensions, each batch in a fresh update.
 local tick = 0
 local function update()
-    local dim = if tick < 11 then 2 else 3
-    local batch = if dim == 2 then tick else tick-11
+    local dim = if tick < 13 then 2 else 3
+    local batch = if dim == 2 then tick else tick-13
     local function v(x,y) return if dim == 2 then {x,y} else {0,y,x} end
     local function ball(id,x,y) return {"ball",id,1,v(x,y),1} end
     local zero = v(-0,0)
@@ -150,7 +150,7 @@ local function update()
         q[3] = v(-gap/2,0); reject("invalid")
         q[3],q[5] = v(gap,0),zero
         assert(check("contact")[1] == gap)
-    else
+    elseif batch == 10 then
         -- Residual (1,2,2)*8191/k is perpendicular and exactly three units long in this basis.
         local k = if dim == 2 then 1 else 16384
         q[2],q[3],q[4],a[5] = 3,{0,0,0},8191/k,16382/k
@@ -159,8 +159,38 @@ local function update()
         q[5] = {-32776/k,16382/k,6/k}; assert(check("sweep")[1] == 0.5)
         a[4][3] = (16385-1/512)/k; assert(check("sweep")[1] < 0.5)
         a[4][3] = (16385+1/512)/k; assert(not check("sweep"))
+    elseif batch == 11 then
+        -- At entry B-A is 16u; subtracting rounded travel can reverse it.
+        local u = 1/72057594037927936
+        q[4],a[5] = 8*u,8*u
+        for sign=-1,1,2 do
+            q[3],q[5],a[4] = v(-sign,0),v(23*sign,0),v(5*u*sign,0)
+            local h = check("sweep")
+            assert(h[3][axis] == sign and h[4][axis] == -3*u*sign and h[5][axis] == -3*u*sign)
+        end
+        -- Along (3,4), entry offset (6,8)u; B's radius is 6u.
+        q[3],q[4],q[5],a[4],a[5] = v(-3,-4),4*u,v(69,92),v(3*u,4*u),6*u
+        local h = check("sweep")
+        close(h[3][axis],0.6); close(h[3][2],0.8)
+        for i=4,5 do close(h[i][axis]/u,-0.6); close(h[i][2]/u,-0.8) end
+    else
+        local r = 1/67108864
+        q[4],q[5],a[4],a[5] = r,v(786431,0),v(500001,2*r),r
+        local h = check("sweep")
+        assert(h[3][axis] == 0 and h[3][2] == 1 and h[4][2] == r and h[5][2] == r)
+        a[4] = v(500001,2*r*(1-1/16777216))
+        h = check("sweep")
+        close(h[3][axis],0.0003452669778563649)
+        for i=4,5 do assert(h[i][axis] == 500001); close(h[i][2]/r,1-1/16777216) end
+        a[4] = v(500001,2*r*(1+1/8388608)); assert(not check("sweep"))
+        -- Squaring the unscaled diameter would underflow in Parry.
+        local k = 1
+        for i=1,126 do k /= 2 end
+        q[4],q[5],a[4],a[5] = k,v(0,4*k),v(0,4*k),k
+        h = check("sweep")
+        assert(h[1] == 0.5 and h[3][2] == 1 and h[4][2] == 3*k and h[5][2] == 3*k)
     end
     tick += 1
-    if tick == 22 then ax.finish_match({draw=true}) end
+    if tick == 26 then ax.finish_match({draw=true}) end
 end
 return {init=function() end,update=update,draw=function() end}

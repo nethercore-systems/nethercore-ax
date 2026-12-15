@@ -64,8 +64,8 @@ fn admission_and_recovery() {
     let r = c.run("validation", "10", "--neutral", 0);
     assert_eq!(r["result"]["tick"], 9);
     c.export(CART, include_str!("ball_queries.luau"));
-    let balls = c.run("balls", "22", "--neutral", 0);
-    assert_eq!(balls["result"]["tick"], 21);
+    let balls = c.run("balls", "26", "--neutral", 0);
+    assert_eq!(balls["result"]["tick"], 25);
     c.command = "run";
     let full = r#"
         local t = {}

@@ -65,9 +65,29 @@ fn value(digits: &[i64]) -> f64 {
         .fold(0.0, |n, &d| n * (1_u64 << 60) as f64 + d as f64)
 }
 
+// At entry d-tv = (v × (d × v) + v√D)/s, d=B-A. Form each minor
+// exactly before conversion. For an accepted hit |d × v| and √D are
+// both <= r|v|, so each term after division is bounded by r, not travel.
+// The minors, √D and s share the same 2^-298 scale, which cancels.
+fn entry_offset(a: Ball, b: Ball, v: [f32; 3], chord: f64, speed2: f64) -> [f64; 3] {
+    let velocity = v.map(f64::from);
+    let mut offset = velocity.map(|x| x * chord);
+    for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+        let mut minor = [0; 6];
+        add_product(&mut minor, b.center[i], v[j]);
+        add_product(&mut minor, -a.center[i], v[j]);
+        add_product(&mut minor, -b.center[j], v[i]);
+        add_product(&mut minor, a.center[j], v[i]);
+        let area = value(&balance(minor));
+        offset[i] += velocity[j] * area;
+        offset[j] -= velocity[i] * area;
+    }
+    offset.map(|x| x / speed2)
+}
+
 // Solve |B-A-tv|²-r² = gap - 2pt + st² on the closed segment.
-// Return the signed squared gap and, for separated starts, the entry time.
-fn entry(a: Ball, b: Ball, v: [f32; 3]) -> Option<(f64, f64)> {
+// Return the signed squared gap, entry time and relative contact pose.
+fn entry(a: Ball, b: Ball, v: [f32; 3]) -> Option<(f64, f64, [f64; 3])> {
     let mut gap = [0; 6];
     for (x, y) in a.center.into_iter().zip(b.center) {
         for u in [y, -x] {
@@ -83,7 +103,8 @@ fn entry(a: Ball, b: Ball, v: [f32; 3]) -> Option<(f64, f64)> {
     let gap = value(&g);
     let metres2 = gap * 2_f64.powi(-298);
     if gap <= 0.0 {
-        return Some((metres2, 0.0));
+        let delta = from_fn(|i| f64::from(b.center[i]) - f64::from(a.center[i]));
+        return Some((metres2, 0.0, delta));
     }
     if v == [0.0; 3] {
         return None;
@@ -102,6 +123,7 @@ fn entry(a: Ball, b: Ball, v: [f32; 3]) -> Option<(f64, f64)> {
         return None;
     }
     let residual = |i: usize| i128::from(p[i] - s[i]);
+    let mut endpoint = false;
     if value(&balance::<6>(from_fn(residual))) >= 0.0 {
         let end = value(&balance::<6>(from_fn(|i| {
             i128::from(g[i] - p[i]) - residual(i)
@@ -109,9 +131,7 @@ fn entry(a: Ball, b: Ball, v: [f32; 3]) -> Option<(f64, f64)> {
         if end > 0.0 {
             return None;
         }
-        if end == 0.0 {
-            return Some((metres2, 1.0));
-        }
+        endpoint = end == 0.0;
     }
     // p² - sg. At most twelve products of balanced digits per bin, each
     // <= 2^118. The common quadratic scale cancels in the first root.
@@ -126,7 +146,13 @@ fn entry(a: Ball, b: Ball, v: [f32; 3]) -> Option<(f64, f64)> {
     if disc < 0.0 {
         return None;
     }
-    Some((metres2, gap / (approach + disc.sqrt())))
+    let chord = disc.sqrt();
+    let t = if endpoint {
+        1.0
+    } else {
+        gap / (approach + chord)
+    };
+    Some((metres2, t, entry_offset(a, b, v, chord, value(&s))))
 }
 
 pub(super) fn hit(
@@ -137,14 +163,12 @@ pub(super) fn hit(
     b: Ball,
     id: u32,
 ) -> Result<Option<Hit>> {
-    let delta = from_fn(|i| f64::from(b.center[i]) - f64::from(a.center[i]));
-    let radius = f64::from(a.radius) + f64::from(b.radius);
-    let distance2 = dot(delta, delta);
-    let Some((gap, t)) = entry(a, b, motion) else {
+    let Some((gap, t, at)) = entry(a, b, motion) else {
         return Ok(None);
     };
+    let radius = f64::from(a.radius) + f64::from(b.radius);
+    let distance2 = dot(at, at);
     let moving = gap > 0.0;
-    let velocity = motion.map(f64::from);
     let mut result = Hit {
         id,
         ..Hit::default()
@@ -160,20 +184,26 @@ pub(super) fn hit(
             return Err(INVALID);
         }
     }
-    if op == Op::Overlap || distance2 == 0.0 {
+    if op == Op::Overlap || (!moving && distance2 == 0.0) {
         return Ok(Some(result));
     }
 
-    let at: [f64; 3] = from_fn(|i| delta[i] - velocity[i] * t);
+    // A moving hit is at touch. Scale tiny pairs uniformly so Parry can
+    // square the separation without underflow, even at minimum radius.
+    let scale = if moving && radius < 2_f64.powi(-60) {
+        2_f32.powi(80)
+    } else {
+        1.0
+    };
     // Parry supplies geometry at the accepted pose for both initial and
     // moving contacts. Prediction only bypasses its strict < at tangency.
     macro_rules! pair {
         ($backend:ident, $($i:literal),+) => {{
             use $backend::{math::Pose, query::details, shape::Ball};
-            let pos = Pose::translation($(at[$i] as f32),+);
-            let first = Ball::new(a.radius);
-            let second = Ball::new(b.radius);
-            let contact = details::contact_ball_ball(&pos, &first, &second, radius as f32).ok_or(INVALID)?;
+            let pos = Pose::translation($((at[$i] * f64::from(scale)) as f32),+);
+            let first = Ball::new(a.radius * scale);
+            let second = Ball::new(b.radius * scale);
+            let contact = details::contact_ball_ball(&pos, &first, &second, radius as f32 * scale).ok_or(INVALID)?;
             [contact.normal1, contact.point1, contact.point2].map(|v| {
                 let mut point = [0.0; 3];
                 point[..dim].copy_from_slice(&v.to_array());
@@ -193,12 +223,21 @@ pub(super) fn hit(
     // from an underflowed separation, rather than publishing a false normal.
     let mut geometry = [normal, wa, wb];
     for i in 0..dim {
-        if (at[i] / length - n[i]).abs() > 0.00001 {
+        let direction = at[i] / length;
+        if (direction - n[i]).abs() > 0.00001 {
             return Err(INVALID);
         }
-        let center = f64::from(a.center[i]) + velocity[i] * t;
-        geometry[1][i] = (center + f64::from(wa[i])) as f32;
-        geometry[2][i] += b.center[i];
+        if moving {
+            // At first touch both witnesses coincide. Anchor to B before
+            // narrowing; neither rounded travel nor a rounded local point
+            // can recover a small world coordinate after cancellation.
+            let point = f64::from(b.center[i]) - f64::from(b.radius) * direction;
+            geometry[1][i] = point as f32;
+            geometry[2][i] = point as f32;
+        } else {
+            geometry[1][i] += a.center[i];
+            geometry[2][i] += b.center[i];
+        }
     }
     if (dot(n, n) - 1.0).abs() > 0.00001
         || geometry
