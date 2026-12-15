@@ -34,6 +34,11 @@ fn transform(p: vec3f, n: vec3f, offset_rough: vec4f, base_metal: vec4f, specula
     s.uv = uv; s.tangent = tangent; s.color = color;
     return s;
 }
+@vertex fn placed(@location(0) p: vec3f, @location(2) offset_rough: vec4f,
+                  @location(3) base_metal: vec4f, @location(6) specular: f32,
+                  @builtin(instance_index) instance: u32) -> Surface {
+    return transform((palettes[instance] * vec4f(p, 1)).xyz, vec3f(0), offset_rough, base_metal, specular, instance);
+}
 @vertex fn position_only(@location(0) p: vec3f, @location(2) offset_rough: vec4f,
                          @location(3) base_metal: vec4f, @location(6) specular: f32,
                          @builtin(instance_index) instance: u32) -> Surface {

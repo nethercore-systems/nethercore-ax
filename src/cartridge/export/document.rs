@@ -77,7 +77,7 @@ impl Buffer {
     fn catalog(&self) -> Result<u32, Diagnostic> {
         if let Some(mesh) = &self.declarations.mesh {
             check_root(&self.root)?;
-            mesh.validate(&self.root, self.limits.input_bytes)?;
+            mesh.prepare(&self.root, self.limits.input_bytes)?;
         }
         let mut seen = std::collections::BTreeSet::new();
         for (id, name) in &self.declarations.trackers {
@@ -239,6 +239,49 @@ fn refused(lua: &Lua, error: Diagnostic) -> mlua::Result<(Value, Option<Table>)>
 }
 
 impl Project {
+    pub fn mesh_id(&self) -> Option<String> {
+        self.0
+            .borrow()
+            .declarations
+            .mesh
+            .as_ref()
+            .map(|mesh| mesh.id.clone())
+    }
+
+    /// Borrow the same validated geometry used for export without loading Game source.
+    pub fn visit_mesh<T>(
+        &self,
+        visit: impl FnOnce(crate::cartridge::StaticMesh<'_>) -> T,
+    ) -> Result<Option<T>, Diagnostic> {
+        let b = self.0.borrow();
+        let Some(mesh) = &b.declarations.mesh else {
+            return Ok(None);
+        };
+        check_root(&b.root)?;
+        let bytes = mesh.prepare(&b.root, b.limits.input_bytes)?;
+        Ok(Some(visit(crate::cartridge::StaticMesh::layout(&bytes)?)))
+    }
+
+    /// Preview a candidate with the production baker, without publishing a revision.
+    pub fn preview(
+        &self,
+        source: &str,
+        mut visit: impl FnMut(&str, [f32; 12]),
+    ) -> Result<(), Diagnostic> {
+        if source.len() > self.0.borrow().limits.input_bytes {
+            return Err("document too large".into());
+        }
+        let data = encode_manifest(source)?;
+        if !data.scene.is_empty() {
+            super::scene::scan(
+                &data.scene,
+                data.mesh.as_ref().map(|m| m.id.as_str()),
+                |r| visit(r.id, r.world),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn open(root: &Path, limits: Limits) -> Result<Self, Diagnostic> {
         let root = root
             .canonicalize()

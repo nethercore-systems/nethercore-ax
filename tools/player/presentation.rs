@@ -346,7 +346,7 @@ impl<'a> Scene<'a> {
                         return Err(unsupported("transform_range"));
                     }
                 }
-                let color = [16, 8, 0].map(|shift| ((draw.rgb >> shift) & 255u32) as f32 / 255.);
+                let color = Draw::rgb24(draw.rgb);
                 if extended {
                     let s = draw.surface;
                     if !(0.0..=1.).contains(&s.opacity)

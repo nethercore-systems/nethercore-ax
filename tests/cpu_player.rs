@@ -299,8 +299,8 @@ fn staged_examples_use_portable_projects_and_fresh_outputs() {
         assert_eq!(out.status.success(), success, "{args}: {out:?}");
         String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
     };
-    assert!(cli("", true).contains("export PROJECT_DIR OUTPUT.axrom"));
     let list = cli("examples", true);
+    assert!(list.contains("export PROJECT_DIR OUTPUT.axrom"));
     for label in [
         "pickup: Playable",
         "F8",

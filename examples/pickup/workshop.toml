@@ -1,0 +1,17 @@
+contract = 1
+entry = "main.luau"
+mesh = "pickup"
+actions = [["move", "button"]]
+
+[modes]
+pickup-duel = [[2], [2, 1, 1]]
+
+[scene.fields]
+amount = { type = "number", min = 1, max = 40 }
+"pickup type" = "string"
+target = "number"
+
+[scene.records.training]
+kind = "region"
+translation = [-4, 2, 0]
+properties = { target = 5 }

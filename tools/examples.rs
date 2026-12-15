@@ -11,6 +11,38 @@ pub struct Example {
 
 pub const EXAMPLES: &[Example] = &[
     Example {
+        name: "workshop",
+        description: "Editable scene: place west and east under arena. Check scores with ax-devkit check.",
+        window: false,
+        files: &[
+            (
+                "ax.toml",
+                include_bytes!("../examples/pickup/workshop.toml"),
+            ),
+            (
+                "main.luau",
+                include_bytes!("../examples/pickup/workshop.luau"),
+            ),
+            ("mesh.json", include_bytes!("../examples/pickup/mesh.json")),
+        ],
+    },
+    Example {
+        name: "materials",
+        description: "Shared mesh: select west, change material from blue to red, then save.",
+        window: false,
+        files: &[
+            (
+                "ax.toml",
+                include_bytes!("../examples/pickup/materials.toml"),
+            ),
+            (
+                "main.luau",
+                include_bytes!("../examples/pickup/materials.luau"),
+            ),
+            ("mesh.json", include_bytes!("../examples/pickup/mesh.json")),
+        ],
+    },
+    Example {
         name: "pickup",
         description: "Playable (Windows GPU): two seats, split views, sprites and score. Focus with pointer inside, release both, press F8. Hold Space (1) or right mouse (2) to race. Release both, press together, release to restart.",
         window: true,

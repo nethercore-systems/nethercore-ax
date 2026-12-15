@@ -1,0 +1,645 @@
+use crate::surface;
+mod source;
+#[cfg(test)]
+mod tests;
+use ax_bench::cartridge::export::document::{Access, Grant, Limits, Project};
+use ax_bench::{
+    cartridge::budget::{Budgets, Pool, Reservation},
+    host::{HostVm, Profile},
+};
+use ax_graphics::{Blit, Draw, Lighting, Material, Mesh, MeshRenderer, Targets};
+use ax_graphics::{
+    attachment,
+    canvas::{self, Bitmap, Canvas, Frame, Image, Quad},
+    display::Display,
+};
+use font8x8::{BASIC_FONTS, UnicodeFonts};
+use glam::{Affine3A, Mat4, Vec3, camera::rh::proj::directx::orthographic};
+use mlua::{Function, Table};
+use std::{path::Path, rc::Rc};
+use std::{sync::Arc, time::Instant};
+use wgpu as w;
+use winit::{
+    application::ApplicationHandler,
+    dpi::PhysicalSize,
+    event::{ElementState, MouseButton, WindowEvent},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
+    keyboard::{Key, NamedKey},
+    window::{Window, WindowId},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+struct App {
+    handler: Function,
+    vm: HostVm,
+    _lease: Option<Grant>,
+    project: Option<Rc<Project>>,
+    state: Table,
+}
+
+fn camera([_, _, width, height]: [f32; 4], angle: f32, zoom: f32) -> Mat4 {
+    let half = width / height * zoom;
+    orthographic(-half, half, -zoom, zoom, 0., 2000.)
+        * Mat4::from_translation(-Vec3::Z * 1000.)
+        * Mat4::from_rotation_x(0.22)
+        * Mat4::from_rotation_y(angle)
+}
+
+impl App {
+    fn start(root: Option<&Path>) -> Result<Self> {
+        let project = root
+            .map(|p| {
+                Project::open(
+                    p,
+                    Limits {
+                        input_bytes: 256 << 10,
+                        history_bytes: 2 << 20,
+                    },
+                )
+                .map(Rc::new)
+                .map_err(|e| e.detail)
+            })
+            .transpose()?;
+        let (vm, lease) = if let Some(p) = &project {
+            let (vm, grant) = p.grant(Access::EditAndSave)?;
+            (vm, Some(grant))
+        } else {
+            (
+                HostVm::fixture(Profile::Editor { allow_clock: false }, false)?,
+                None,
+            )
+        };
+
+        let (handler, state) = vm.run(|lua| {
+            let env = if project.is_some() {
+                lua.globals()
+            } else {
+                lua.create_table()?
+            };
+            let widgets: Table = lua
+                .load(include_str!("../examples/menu/widgets.luau"))
+                .set_environment(lua.create_table()?)
+                .eval()?;
+            let state = lua.create_table()?;
+            if let Some(p) = &project {
+                state.set("mesh", p.mesh_id())?;
+            }
+            let p = project.clone();
+            let preview = lua.create_function(move |lua, src: String| {
+                let worlds = lua.create_table()?;
+                let mut entries = Vec::new();
+                if let Some(p) = &p
+                    && let Err(e) = p.preview(&src, |id, w| entries.push((id.to_owned(), w)))
+                {
+                    return Ok((None, Some(e.detail)));
+                }
+                for (id, w) in entries {
+                    worlds.set(id, lua.create_sequence_from(w)?)?;
+                }
+                Ok((Some(worlds), None))
+            })?;
+            let replace = lua.create_function(
+                |_, (src, id, prop, key, v): (String, String, bool, String, String)| {
+                    Ok(match source::replace(&src, &id, prop, &key, &v) {
+                        Ok(s) => (Some(s), None),
+                        Err(e) => (None, Some(e)),
+                    })
+                },
+            )?;
+            let quote = lua.create_function(|_, s: String| Ok(source::quote(&s)))?;
+            let number = lua.create_function(|_, s: String| {
+                Ok(s.trim().parse::<f64>().ok().filter(|n| n.is_finite()))
+            })?;
+            let project_point = lua.create_function(
+                |_, (view, angle, zoom, x, y, z): ([f32; 4], f32, f32, f32, f32, f32)| {
+                    let p = camera(view, angle, zoom).transform_point3(Vec3::new(x, y, z));
+                    Ok((
+                        view[0] + (1. + p.x) * view[2] * 0.5,
+                        view[1] + (1. - p.y) * view[3] * 0.5,
+                    ))
+                },
+            )?;
+            let factory: Function = lua
+                .load(include_str!("workshop.luau"))
+                .set_environment(env)
+                .eval()?;
+            let handler = factory.call((
+                widgets,
+                state.clone(),
+                preview,
+                replace,
+                quote,
+                number,
+                project_point,
+            ))?;
+            Ok((handler, state))
+        })?;
+        Ok(Self {
+            handler,
+            vm,
+            _lease: lease,
+            project,
+            state,
+        })
+    }
+
+    fn dispatch(
+        &self,
+        event: &str,
+        key: &str,
+        [x, y]: [f64; 2],
+        [width, height]: [u32; 2],
+    ) -> Result<Vec<Quad>> {
+        let start = Instant::now();
+        let (quads, bytes) = self.vm.run(|lua| {
+            let before = lua.used_memory();
+            let rows: Table = self.handler.call((event, key, x, y, width, height))?;
+            let mut out = Vec::new();
+            if event == "paint" {
+                for row in rows.sequence_values::<Table>() {
+                    let row = row?;
+                    let [x, y, w, h] = [row.get::<i32>(1)?, row.get(2)?, row.get(3)?, row.get(4)?];
+                    let clip = [x, y, x + w, y + h];
+                    let mut rect = |dst, rgba| {
+                        out.push(Quad {
+                            image: Image::Sprite(1, [1, 1, 1, 1]),
+                            dst,
+                            rgba,
+                            clip,
+                        })
+                    };
+                    rect([x, y, w, h], row.get(6)?);
+                    let label: String = row.get(5)?;
+                    for (i, ch) in label.chars().take((w.max(0) / 8) as usize).enumerate() {
+                        let glyph = BASIC_FONTS
+                            .get(ch)
+                            .unwrap_or_else(|| BASIC_FONTS.get('?').unwrap());
+                        for (j, bits) in glyph.into_iter().enumerate() {
+                            for k in 0..8 {
+                                if bits & (1 << k) != 0 {
+                                    rect(
+                                        [
+                                            x + 8 + i as i32 * 8 + k,
+                                            y + (h - 8) / 2 + j as i32,
+                                            1,
+                                            1,
+                                        ],
+                                        0xe2eeffff,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok((out, lua.used_memory().saturating_sub(before)))
+        })?;
+        if std::env::var_os("AX_WORKSHOP_TRACE").is_some() {
+            eprintln!(
+                "{event} {width}x{height} {} quads {bytes} VM growth {:?} activations={}",
+                quads.len(),
+                start.elapsed(),
+                self.state.get::<u32>("activations")?
+            );
+        }
+        Ok(quads)
+    }
+}
+
+struct Screen<'a> {
+    window: Arc<Window>,
+    native: surface::Native<'a>,
+    bitmap: Bitmap,
+    _atlas: Reservation<'a>,
+    pointer: [f64; 2],
+    app: App,
+    asset: Option<(MeshRenderer, Mesh, Reservation<'a>)>,
+    blit: Blit,
+    shift: bool,
+}
+
+impl<'a> Screen<'a> {
+    fn open(
+        events: &ActiveEventLoop,
+        errors: EventLoopProxy<()>,
+        budgets: &'a Budgets,
+    ) -> Result<Self> {
+        let window = Arc::new(
+            events.create_window(
+                Window::default_attributes()
+                    .with_title("Nethercore AX DevKit")
+                    .with_inner_size(PhysicalSize::new(1152, 768))
+                    .with_min_inner_size(PhysicalSize::new(560, 540)),
+            )?,
+        );
+        let (instance, surface) = surface::create(events, window.clone(), false)?;
+        let (adapter, device, queue) =
+            surface::device(&instance, Some(&surface), false, move || {
+                let _ = errors.send_event(());
+            })?;
+        let display = Display::unconfigured(
+            &adapter,
+            device,
+            queue,
+            surface,
+            window.inner_size().into(),
+            false,
+        )?;
+        let atlas = budgets
+            .reserve(Pool::PlannedGraphics, canvas::TEXTURE_BYTES)
+            .map_err(|_| "atlas memory")?;
+        let _upload = budgets
+            .reserve(Pool::Temporary, canvas::STAGING_BYTES)
+            .map_err(|_| "upload memory")?;
+        let bitmap = Bitmap::upload(&display.device, &display.queue, display.format());
+        display.queue.submit([]);
+        surface::drain(&display.device)?;
+        window.request_redraw();
+        let blit = Blit::new(&display.device, display.format(), true);
+        let mut screen = Self {
+            window,
+            native: surface::Native::new(display),
+            bitmap,
+            _atlas: atlas,
+            pointer: [-1.; 2],
+            app: App::start(None)?,
+            asset: None,
+            blit,
+            shift: false,
+        };
+        if Path::new("ax.toml").is_file() {
+            screen.load(Path::new("."), budgets)?;
+        }
+        Ok(screen)
+    }
+
+    fn load(&mut self, path: &Path, budgets: &'a Budgets) -> Result<()> {
+        let open = || -> Result<_> {
+            if self.app.state.get::<bool>("dirty")? {
+                return Err("Save changes before opening another project".into());
+            }
+            let root = if path.file_name().is_some_and(|n| n == "ax.toml") {
+                path.parent().ok_or("Invalid project folder")?
+            } else {
+                path
+            };
+            let app = App::start(Some(root))?;
+            let display = &self.native.display;
+            let asset = app
+                .project
+                .as_ref()
+                .unwrap()
+                .visit_mesh(|mesh| -> Result<_> {
+                    let size = mesh.geometry().len();
+                    let charge = budgets
+                        .reserve(Pool::PlannedGraphics, size)
+                        .map_err(|_| "Mesh exceeds graphics budget")?;
+                    let _stage = budgets
+                        .reserve(Pool::Temporary, size * 2)
+                        .map_err(|_| "Mesh exceeds upload budget")?;
+                    let (renderer, mesh) = placed(&display.device, mesh);
+                    surface::drain(&display.device)?;
+                    Ok((renderer, mesh, charge))
+                })
+                .map_err(|e| e.detail)?
+                .transpose()?;
+            Ok((app, asset))
+        };
+        match open() {
+            Ok((app, asset)) => {
+                (self.app, self.asset) = (app, asset);
+                self.window
+                    .set_title(&format!("Nethercore AX DevKit — {}", path.display()));
+            }
+            Err(e) => {
+                self.app.dispatch(
+                    "error",
+                    &e.to_string(),
+                    self.pointer,
+                    self.window.inner_size().into(),
+                )?;
+            }
+        }
+        self.window.request_redraw();
+        Ok(())
+    }
+
+    fn event(
+        &mut self,
+        events: &ActiveEventLoop,
+        event: WindowEvent,
+        budgets: &'a Budgets,
+    ) -> Result<()> {
+        let size @ [width, height]: [u32; 2] = self.window.inner_size().into();
+        let mut text = String::new();
+        let kind = match event {
+            WindowEvent::Destroyed => {
+                events.exit();
+                return Ok(());
+            }
+            WindowEvent::CloseRequested => "close",
+            WindowEvent::DroppedFile(path) => return self.load(&path, budgets),
+            WindowEvent::ModifiersChanged(m) => {
+                self.shift = m.state().shift_key();
+                return Ok(());
+            }
+            WindowEvent::Resized(_) => {
+                self.native.reconfigure = true;
+                "resize"
+            }
+            WindowEvent::Focused(false) => "blur",
+            WindowEvent::Focused(true)
+            | WindowEvent::Occluded(false)
+            | WindowEvent::ScaleFactorChanged { .. } => "focus",
+            WindowEvent::CursorMoved { position, .. } => {
+                self.pointer = position.into();
+                "move"
+            }
+            WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state,
+                ..
+            } => {
+                if state.is_pressed() {
+                    "down"
+                } else {
+                    "up"
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state == ElementState::Pressed && !event.repeat => match event.logical_key {
+                Key::Named(NamedKey::Enter) => "Enter",
+                Key::Named(NamedKey::ArrowDown) => "Down",
+                Key::Named(NamedKey::ArrowUp) => "Up",
+                Key::Named(NamedKey::Tab) => {
+                    if self.shift {
+                        "Back"
+                    } else {
+                        "Tab"
+                    }
+                }
+                Key::Named(NamedKey::Escape) => "Escape",
+                Key::Named(NamedKey::Backspace) => "Backspace",
+                _ => {
+                    let Some(s) = event.text else { return Ok(()) };
+                    text = s.to_string();
+                    "text"
+                }
+            },
+            WindowEvent::RedrawRequested => "paint",
+            _ => return Ok(()),
+        };
+        if size.contains(&0) && !matches!(kind, "close" | "blur") {
+            return Ok(());
+        }
+        let quads = self.app.dispatch(kind, &text, self.pointer, size)?;
+        if kind == "close" && self.app.state.get::<bool>("close")? {
+            events.exit();
+            return Ok(());
+        }
+        if kind != "paint" {
+            self.window.request_redraw();
+            return Ok(());
+        }
+        if size.contains(&0) || self.window.is_minimized() == Some(true) {
+            return Ok(());
+        }
+        if width.max(height) > self.native.display.device.limits().max_texture_dimension_2d {
+            return Err("surface size".into());
+        }
+        let replacement = (self.native.output.as_ref().map(|c| c.0) != Some(size))
+            .then(|| budgets.reserve(Pool::PlannedGraphics, width as usize * height as usize * 4))
+            .transpose()
+            .map_err(|_| "surface memory")?;
+        let Some(frame) = self.native.acquire(&self.window, size, replacement)? else {
+            return Ok(());
+        };
+        let display = &self.native.display;
+        let view = frame.texture.create_view(&Default::default());
+        let mut encoder = display.device.create_command_encoder(&Default::default());
+        let _cpu = budgets
+            .reserve(Pool::Temporary, quads.len() * Frame::CPU_PER_QUAD)
+            .map_err(|_| "canvas memory")?;
+        let mut ui = Frame::new(quads.len());
+        ui.view(size, Canvas::new([0, 0, width, height], None), &quads);
+        let _gpu = budgets
+            .reserve(Pool::PlannedGraphics, ui.bytes())
+            .map_err(|_| "canvas upload")?;
+        drop(encoder.begin_render_pass(&w::RenderPassDescriptor {
+            color_attachments: &[Some(attachment(
+                &view,
+                w::Color {
+                    r: 0.006,
+                    g: 0.012,
+                    b: 0.023,
+                    a: 1.,
+                },
+            ))],
+            ..Default::default()
+        }));
+        let scene_charge = if let Some((renderer, mesh, _)) = &self.asset {
+            self.app.viewport(
+                &display.device,
+                &mut encoder,
+                &view,
+                (&self.blit, renderer, mesh),
+                size,
+                budgets,
+            )?
+        } else {
+            None
+        };
+        self.bitmap.draw(&display.device, &mut encoder, &view, &ui);
+        display.queue.submit([encoder.finish()]);
+        self.window.pre_present_notify();
+        display.queue.present(frame);
+        surface::drain(&display.device)?;
+        drop(scene_charge);
+        Ok(())
+    }
+}
+
+fn placed(device: &w::Device, mesh: ax_bench::cartridge::StaticMesh<'_>) -> (MeshRenderer, Mesh) {
+    let (vertices, indices) = mesh.geometry().split_at(mesh.vertices().len());
+    MeshRenderer::placed(
+        device,
+        vertices,
+        (vertices.len() / mesh.positions().len()) as u64,
+        indices,
+    )
+}
+
+impl App {
+    fn viewport<'a>(
+        &self,
+        device: &w::Device,
+        encoder: &mut w::CommandEncoder,
+        view: &w::TextureView,
+        (blit, renderer, mesh): (&Blit, &MeshRenderer, &Mesh),
+        [width, height]: [u32; 2],
+        budgets: &'a Budgets,
+    ) -> Result<Option<Reservation<'a>>> {
+        let s = &self.state;
+        let rect: [f32; 4] = s.get("view")?;
+        let [x, y, w, h] = rect;
+        if w > 0. && h > 0. && x + w <= width as f32 && y + h <= height as f32 {
+            let clip = camera(rect, s.get("angle")?, s.get("zoom")?);
+            let mut draws = Vec::new();
+            let mut worlds = Vec::new();
+            for item in s.get::<Table>("draws")?.sequence_values::<Table>() {
+                let item = item?;
+                let world = Mat4::from(Affine3A::from_cols_array(&item.get(1)?));
+                if !(clip * world).is_finite() {
+                    continue;
+                }
+                worlds.push(world.to_cols_array());
+                draws.push(if let Some(rgb) = item.get::<Option<u32>>(3)? {
+                    Draw::at(
+                        Vec3::ZERO,
+                        Material::new(Draw::rgb24(rgb), 0.8, 0.).unwrap(),
+                    )
+                } else {
+                    Draw::unlit(
+                        Vec3::ZERO,
+                        if item.get(2)? {
+                            [1., 0.55, 0.08]
+                        } else {
+                            [0.15, 0.65, 0.9]
+                        },
+                    )
+                });
+            }
+            let scene_charge = Some(
+                budgets
+                    .reserve(
+                        Pool::PlannedGraphics,
+                        w as usize * h as usize * 12 + 96 + draws.len() * (64 + size_of::<Draw>()),
+                    )
+                    .map_err(|_| "viewport memory")?,
+            );
+            let target = Targets::new(device, [w as u32, h as u32]);
+            let light = Lighting {
+                clip,
+                eye: Vec3::Z,
+                toward_light: Vec3::new(3., 0., 4.),
+                lit: true,
+            };
+            renderer.render_instances(
+                device,
+                encoder,
+                &target,
+                light,
+                mesh,
+                (&draws, &worlds, &[]),
+            );
+            let source = blit.source(device, &target.color);
+            let mut color = attachment(view, w::Color::BLACK);
+            color.ops.load = w::LoadOp::Load;
+            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                color_attachments: &[Some(color)],
+                ..Default::default()
+            });
+            blit.draw(&mut pass, &source, rect);
+            return Ok(scene_charge);
+        }
+        Ok(None)
+    }
+}
+
+struct Host<'a> {
+    budgets: &'a Budgets,
+    errors: EventLoopProxy<()>,
+    screen: Option<Screen<'a>>,
+    result: Result<()>,
+}
+
+impl ApplicationHandler for Host<'_> {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        if self.screen.is_none() && !events.exiting() {
+            match Screen::open(events, self.errors.clone(), self.budgets) {
+                Ok(screen) => self.screen = Some(screen),
+                Err(e) => {
+                    self.result = Err(e);
+                    events.exit()
+                }
+            }
+        }
+    }
+    fn user_event(&mut self, events: &ActiveEventLoop, (): ()) {
+        if !events.exiting() {
+            self.result = Err("graphics device failed".into());
+            events.exit()
+        }
+    }
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(screen) = &mut self.screen
+            && !events.exiting()
+            && screen.window.id() == id
+            && let Err(e) = screen.event(events, event, self.budgets)
+        {
+            self.result = Err(e);
+            events.exit();
+        }
+    }
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.screen.take();
+    }
+}
+
+pub fn run() -> Result<()> {
+    let events = EventLoop::new()?;
+    let budgets = Budgets::new(32 << 20);
+    let mut host = Host {
+        budgets: &budgets,
+        errors: events.create_proxy(),
+        screen: None,
+        result: Ok(()),
+    };
+    events.run_app(&mut host)?;
+    host.result
+}
+
+#[test]
+fn resize_activate_restart() -> Result<()> {
+    for draws in [0, 1, 8] {
+        let app = App::start(None)?;
+        let send = |event| app.dispatch(event, "", [620., 20.], [720, 600]);
+        app.dispatch("resize", "", [0.; 2], [1152, 768])?;
+        send("resize")?;
+        let initial = send("paint")?;
+        for event in ["down", "blur", "up"] {
+            send(event)?;
+        }
+        assert_eq!(initial, send("paint")?);
+        assert_eq!(app.state.get::<u32>("activations")?, 0);
+        send("down")?;
+        for _ in 0..draws {
+            send("paint")?;
+        }
+        send("up")?;
+        let changed = send("paint")?;
+        assert_ne!(initial, changed);
+        for _ in 0..draws {
+            assert_eq!(changed, send("paint")?);
+        }
+        assert_eq!(app.state.get::<u32>("activations")?, 1);
+        send("Enter")?;
+        assert_eq!(app.state.get::<u32>("activations")?, 2);
+        assert_eq!(initial, send("paint")?);
+        send("down")?;
+        send("close")?;
+        assert!(app.state.get::<bool>("close")?);
+        drop(app);
+        let fresh = App::start(None)?;
+        fresh.dispatch("up", "", [620., 20.], [720, 600])?;
+        assert_eq!(
+            initial,
+            fresh.dispatch("paint", "", [620., 20.], [720, 600])?
+        );
+    }
+    Ok(())
+}

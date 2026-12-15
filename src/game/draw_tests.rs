@@ -20,6 +20,67 @@ const PICKUP: &str = include_str!("../../examples/pickup/main.luau");
 const BOTH: &[Option<u8>] = &[Some(1), Some(2)];
 const SWAPPED: &[Option<u8>] = &[Some(2), Some(1)];
 
+#[test]
+fn menu_cadence() {
+    use crate::cartridge::{
+        budget::{Budgets, CartridgeSlot, Pool},
+        export,
+    };
+    ax_compile_worker();
+    let build = export::build(std::path::Path::new("examples/menu")).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    let context = Context {
+        version: 1,
+        mode: "pickup-duel".into(),
+        teams: vec![Some(1), Some(2)],
+        seed: 2,
+        params: Default::default(),
+    };
+    slot.read_rom(std::io::Cursor::new(build.bytes()), Some(&context))
+        .unwrap();
+    for draws in [0, 1, 8] {
+        let mut game =
+            Game::from_rom(slot.installed().unwrap(), &context, Delivery::OfflineReplay).unwrap();
+        let schema = schema();
+        let mut local =
+            InputSession::new(&[Local; 2], 3, schema.clone(), Port(0, Default::default())).unwrap();
+        for (tick, pair) in [*b"II", *b"PI", *b"RI", *b"IP", *b"IR"]
+            .into_iter()
+            .enumerate()
+        {
+            let input = buttons(pair);
+            let before = game.vm.as_ref().unwrap().requested_bytes();
+            let now = Instant::now();
+            game.dispatch(
+                Duration::MAX,
+                1,
+                |f| local.step(f, &schema, &input),
+                |_| unreachable!(),
+            )
+            .unwrap();
+            assert_eq!(game.state.candidate.is_some(), tick >= 3);
+            for _ in 0..draws {
+                let views = game.draw(BOTH).unwrap();
+                assert_eq!(views.len(), 2);
+                for view in views {
+                    assert_eq!(view.hud[0].rgba == 0x116699ff, tick < 3);
+                    assert_eq!(view.hud[1].rgba == 0xffcc33ff, tick == 0);
+                    assert_eq!(view.hud[2].rgba == 0x116699ff, tick >= 3);
+                }
+            }
+            println!(
+                "menu {pair:?} draws={draws} {:?} VM requested={} resident={} temporary peak={}",
+                now.elapsed(),
+                game.vm.as_ref().unwrap().requested_bytes() - before,
+                budgets.usage(Pool::Resident).live,
+                budgets.usage(Pool::Temporary).peak
+            );
+        }
+        assert_eq!(game.state.candidate.as_ref().unwrap().outcome.values[&1], 2);
+    }
+}
+
 pub(super) fn start(source: &str, delivery: Delivery) -> Game {
     ax_compile_worker();
     let manifest = Manifest {

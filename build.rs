@@ -12,6 +12,9 @@ fn main() {
         "tools/player",
         "tools/launch.rs",
         "tools/ax_devkit.rs",
+        "tools/workshop.rs",
+        "tools/workshop.luau",
+        "tools/workshop",
         "tools/devkit.rs",
         "tools/examples.rs",
     ] {

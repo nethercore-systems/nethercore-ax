@@ -423,10 +423,11 @@ impl MeshInput {
         }
     }
 
-    fn validate(&self, root: &Path, limit: usize) -> Result<(), Diagnostic> {
+    fn prepare(&self, root: &Path, limit: usize) -> Result<Vec<u8>, Diagnostic> {
         let (geometry, _) = self.load(root, limit)?;
-        mesh::prepare(&self.id, geometry).map_err(|why| format!("{}: {why}", self.source))?;
-        Ok(())
+        let (bytes, _) =
+            mesh::prepare(&self.id, geometry).map_err(|why| format!("{}: {why}", self.source))?;
+        Ok(bytes)
     }
 
     fn export(&self, root: &Path) -> Result<(Vec<u8>, MeshReport), Diagnostic> {
