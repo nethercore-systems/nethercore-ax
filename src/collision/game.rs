@@ -154,7 +154,8 @@ unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
         // Fixed arrays plus worst-case result payload, even for excluded
         // candidates and zero caps. Nothing has been cast or published yet.
         let (bytes, work) = if op.is_some() {
-            (1280 + 448 * n, 192)
+            // Include the fixed exact predicate even on a filtered target.
+            (1280 + 448 * n, 320)
         } else {
             (1024 + 128 * n, TARGET_WORK)
         };

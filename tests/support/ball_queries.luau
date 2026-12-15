@@ -1,8 +1,8 @@
 -- Analytic controls in both dimensions, each batch in a fresh update.
 local tick = 0
 local function update()
-    local dim = if tick < 8 then 2 else 3
-    local batch = if dim == 2 then tick else tick-8
+    local dim = if tick < 11 then 2 else 3
+    local batch = if dim == 2 then tick else tick-11
     local function v(x,y) return if dim == 2 then {x,y} else {0,y,x} end
     local function ball(id,x,y) return {"ball",id,1,v(x,y),1} end
     local zero = v(-0,0)
@@ -106,7 +106,7 @@ local function update()
         for i=3,5 do close(h[i][2],1-1/16777216) end
         for i=4,5 do close(h[i][axis],3.9996547330221435) end
         a[4] = v(4,2+1/4194304); assert(check("sweep") == nil)
-    else
+    elseif batch == 7 then
         -- In units of 2^-24 the gaps are 6 and 7, the step is 16.
         q[3],q[5],a[4] = v(1-3/8388608,0),v(1/1048576,0),v(3,0)
         local b = ball(3,3,0); b[5] = 1-1/16777216
@@ -126,8 +126,41 @@ local function update()
         q[3],q[4],q[5],q[6] = zero,tiny,v(1048576,0),{a}
         a[4],a[5] = v(3*tiny,0),tiny
         reject("invalid")
+    elseif batch == 8 then
+        -- 4 + y² rounds to 4 even in binary64. Only y=0 touches.
+        a[4] = v(2,1/134217728)
+        assert(not check("overlap") and not check("contact") and not check("sweep"))
+        q[5] = v(0,1/33554432)
+        local b = ball(3,2,1/67108864)
+        q[6],q[9] = {a,b},2
+        local hits = ax.query(q)
+        assert(hits[1][2] == 9 and hits[1][1] == 1/4 and hits[2][2] == 3 and hits[2][1] == 1/2)
+        q[6],q[9] = {b,a},1
+        assert(check("sweep")[2] == 9)
+        q[8] = {9}; assert(check("sweep")[1] == 1/2)
+    elseif batch == 9 then
+        q[5],a[4] = v(1,0),v(1,2)
+        q[3] = v(-1/67108864,0); assert(not check("sweep"))
+        q[3] = zero; assert(check("sweep")[1] == 1)
+        -- At speed 2^20 a gap of 2^-106 gives the least normal time.
+        local gap = 1
+        for i=1,106 do gap /= 2 end
+        q[3],q[5],a[4] = v(-gap,0),v(1048576,0),v(2,0)
+        assert(check("sweep")[1] == gap/1048576)
+        q[3] = v(-gap/2,0); reject("invalid")
+        q[3],q[5] = v(gap,0),zero
+        assert(check("contact")[1] == gap)
+    else
+        -- Residual (1,2,2)*8191/k is perpendicular and exactly three units long in this basis.
+        local k = if dim == 2 then 1 else 16384
+        q[2],q[3],q[4],a[5] = 3,{0,0,0},8191/k,16382/k
+        a[4] = {-8197/k,24573/k,16385/k}
+        q[5] = {-16388/k,8191/k,3/k}; assert(check("sweep")[1] == 1)
+        q[5] = {-32776/k,16382/k,6/k}; assert(check("sweep")[1] == 0.5)
+        a[4][3] = (16385-1/512)/k; assert(check("sweep")[1] < 0.5)
+        a[4][3] = (16385+1/512)/k; assert(not check("sweep"))
     end
     tick += 1
-    if tick == 16 then ax.finish_match({draw=true}) end
+    if tick == 22 then ax.finish_match({draw=true}) end
 end
 return {init=function() end,update=update,draw=function() end}

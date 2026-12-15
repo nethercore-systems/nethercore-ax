@@ -1,4 +1,4 @@
-//! Binary32 Parry geometry, with a single widened closed-boundary test.
+//! Binary32 Parry geometry, with exact closed-boundary predicates.
 use super::{INVALID, Result};
 use std::array::from_fn;
 
@@ -26,6 +26,109 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+// A nonzero admitted component is a signed 24-bit integer times
+// 2^(biased exponent - 1) in units of 2^-149. Accumulate products BEFORE
+// subtracting centres or adding radii: even f64 can lose the entire gap.
+// At most 16 terms, each < 2^(48+59); shifts are 0..=292.
+fn add_product(bins: &mut [i128; 6], x: f32, y: f32) {
+    if x == 0.0 || y == 0.0 {
+        return;
+    }
+    let parts = |x: f32| {
+        let bits = x.to_bits();
+        let m = i128::from((bits & 0x7fffff) | 0x800000);
+        (if x < 0.0 { -m } else { m }, ((bits >> 23) & 255) - 1)
+    };
+    let (a, i) = parts(x);
+    let (b, j) = parts(y);
+    bins[((i + j) / 60) as usize] += (a * b) << ((i + j) % 60);
+}
+
+// Balanced radix 2^60: lower digits cannot cancel the leading digit when
+// converted to f64. Six digits cover squared quantities (< 2^343 in units
+// of 2^-298), twelve cover the discriminant. No heap or adaptive retries.
+fn balance<const N: usize>(bins: [i128; N]) -> [i64; N] {
+    let mut carry = 0;
+    let digits = bins.map(|bin| {
+        let sum = bin + carry;
+        carry = (sum + (1 << 59)) >> 60;
+        (sum - (carry << 60)) as i64
+    });
+    debug_assert_eq!(carry, 0);
+    digits
+}
+
+fn value(digits: &[i64]) -> f64 {
+    digits
+        .iter()
+        .rev()
+        .fold(0.0, |n, &d| n * (1_u64 << 60) as f64 + d as f64)
+}
+
+// Solve |B-A-tv|²-r² = gap - 2pt + st² on the closed segment.
+// Return the signed squared gap and, for separated starts, the entry time.
+fn entry(a: Ball, b: Ball, v: [f32; 3]) -> Option<(f64, f64)> {
+    let mut gap = [0; 6];
+    for (x, y) in a.center.into_iter().zip(b.center) {
+        for u in [y, -x] {
+            add_product(&mut gap, u, y);
+            add_product(&mut gap, u, -x);
+        }
+    }
+    for r in [a.radius, b.radius] {
+        add_product(&mut gap, -r, a.radius);
+        add_product(&mut gap, -r, b.radius);
+    }
+    let g = balance(gap);
+    let gap = value(&g);
+    let metres2 = gap * 2_f64.powi(-298);
+    if gap <= 0.0 {
+        return Some((metres2, 0.0));
+    }
+    if v == [0.0; 3] {
+        return None;
+    }
+    let mut p = [0; 6];
+    let mut s = [0; 6];
+    for (i, speed) in v.into_iter().enumerate() {
+        add_product(&mut p, b.center[i], speed);
+        add_product(&mut p, -a.center[i], speed);
+        add_product(&mut s, speed, speed);
+    }
+    let p = balance(p);
+    let s = balance(s);
+    let approach = value(&p);
+    if approach <= 0.0 {
+        return None;
+    }
+    let residual = |i: usize| i128::from(p[i] - s[i]);
+    if value(&balance::<6>(from_fn(residual))) >= 0.0 {
+        let end = value(&balance::<6>(from_fn(|i| {
+            i128::from(g[i] - p[i]) - residual(i)
+        })));
+        if end > 0.0 {
+            return None;
+        }
+        if end == 0.0 {
+            return Some((metres2, 1.0));
+        }
+    }
+    // p² - sg. At most twelve products of balanced digits per bin, each
+    // <= 2^118. The common quadratic scale cancels in the first root.
+    let mut disc = [0; 12];
+    for i in 0..6 {
+        for j in 0..6 {
+            disc[i + j] +=
+                i128::from(p[i]) * i128::from(p[j]) - i128::from(s[i]) * i128::from(g[j]);
+        }
+    }
+    let disc = value(&balance(disc));
+    if disc < 0.0 {
+        return None;
+    }
+    Some((metres2, gap / (approach + disc.sqrt())))
+}
+
 pub(super) fn hit(
     dim: usize,
     op: Op,
@@ -37,52 +140,23 @@ pub(super) fn hit(
     let delta = from_fn(|i| f64::from(b.center[i]) - f64::from(a.center[i]));
     let radius = f64::from(a.radius) + f64::from(b.radius);
     let distance2 = dot(delta, delta);
-    let moving = distance2 > radius * radius;
+    let Some((gap, t)) = entry(a, b, motion) else {
+        return Ok(None);
+    };
+    let moving = gap > 0.0;
     let velocity = motion.map(f64::from);
     let mut result = Hit {
         id,
         ..Hit::default()
     };
-    let mut t = 0.0;
     if moving {
-        if op != Op::Sweep || motion == [0.0; 3] {
-            return Ok(None);
-        }
-        let speed2 = dot(velocity, velocity);
-        let approach = dot(delta, velocity);
-        if approach <= 0.0 {
-            return Ok(None);
-        }
-        if approach >= speed2 {
-            let end = from_fn(|i| delta[i] - velocity[i]);
-            if dot(end, end) > radius * radius {
-                return Ok(None);
-            }
-        }
-        // Compare before dividing: rounding a projected point can lose an
-        // exact tangent. The cross product avoids subtracting two large
-        // longitudinal terms for a long sweep past a small ball.
-        let area = |i: usize, j: usize| delta[i] * velocity[j] - delta[j] * velocity[i];
-        let cross = [area(1, 2), area(2, 0), area(0, 1)];
-        let disc = speed2 * (radius * radius) - dot(cross, cross);
-        if disc < 0.0 {
-            return if approach >= speed2 {
-                Err(INVALID)
-            } else {
-                Ok(None)
-            };
-        }
-        // Rationalized first root. Parry's binary32 cast can collapse
-        // distinct gaps before it even solves for time. Round only for rank
-        // and publication, not for constructing the relative contact pose.
-        t = (distance2 - radius * radius) / (approach + disc.sqrt());
         result.metric = t as f32;
-        if !result.metric.is_normal() || result.metric > 1.0 {
+        if !result.metric.is_normal() || t > 1.0 {
             return Err(INVALID);
         }
     } else if op == Op::Contact {
-        result.metric = (radius - distance2.sqrt()).max(0.0) as f32;
-        if result.metric.is_subnormal() {
+        result.metric = (-gap / (radius + distance2.sqrt())) as f32 + 0.0;
+        if gap < 0.0 && !result.metric.is_normal() {
             return Err(INVALID);
         }
     }
