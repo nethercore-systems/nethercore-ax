@@ -22,7 +22,11 @@ Game reserves `require`, `loadfile`, `loadstring`, `dofile` and `class`. It reje
 
 ### Read actions in `update()`
 
-`local s = ax.input(slot)` gives the read-only [tick sample](adr/0002-player-input.md#development-sample-209) for one slot, numbered from 1. Declaration order **within each kind** assigns bits or array positions. Undeclared fields are zero. Pickup checks `s.buttons.held[1] == 1` because its only button is `move` (bit 0). With more buttons, other bits can be set at the same time.
+In `update()` only, `ax.held(slot, button)`, `ax.pressed(slot, button)` and `ax.released(slot, button)` return booleans for one button. Slots start at 1. Number buttons from 1 to 64 in button declaration order, skipping other action kinds. Invalid indices raise an error; undeclared buttons in range return `false`.
+
+The [playable round](../examples/pickup/round.luau) uses `ax.held(slot, 1)` for movement. A tap can set both edges even when the button ends up unheld. [Prediction](adr/0009-input-prediction.md) carries held state without repeating edges.
+
+`local s = ax.input(slot)` gives the same read-only [tick sample](adr/0002-player-input.md#development-sample-209). Declaration order **within each kind** assigns bits or array positions. Undeclared fields are zero. Comparing an entire button word to `1` misses the first button when another bit is also set.
 
 | Field | Value |
 | --- | --- |

@@ -1,5 +1,6 @@
 -- Playable entry for the pickup project. One action per seat.
 local reward = 1
+local move = 1
 local distance = ax.session().params.spawn_distance
 assert(distance and distance > 0, "spawn_distance must be positive")
 local duel = {}
@@ -12,15 +13,16 @@ local function reset()
 end
 
 local function update()
-    local a, b = ax.input(1).buttons, ax.input(2).buttons
-    local up = a.held[1] == 0 and b.held[1] == 0
     if duel.release then
-        if up then duel.release = false end
+        -- A release followed by a press in the same tick can end held.
+        if (ax.released(1, move) or ax.released(2, move)) and not ax.held(1, move) and not ax.held(2, move) then
+            duel.release = false
+        end
         return
     end
     if duel.winner then
         -- Both players must opt in after letting go. Consume the chord.
-        if a.held[1] == 1 and b.held[1] == 1 and (a.pressed[1] == 1 or b.pressed[1] == 1) then
+        if ax.held(1, move) and ax.held(2, move) and (ax.pressed(1, move) or ax.pressed(2, move)) then
             reset()
             duel.release = true
         end
@@ -29,8 +31,7 @@ local function update()
 
     -- Three held ticks per pixel. Resolve both moves before breaking ties.
     for slot = 1, 2 do
-        local button = if slot == 1 then a else b
-        duel.ticks[slot] += button.held[1]
+        if ax.held(slot, move) then duel.ticks[slot] += 1 end
         if duel.ticks[slot] == 3 then
             duel.ticks[slot] = 0
             duel.x[slot] += if slot == 1 then 1 else -1

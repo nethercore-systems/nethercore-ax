@@ -21,7 +21,7 @@ pub(super) use access_diff::diff;
 
 pub(super) fn completed(profile: &str, actual: Option<i32>) -> Result<i32, Value> {
     let expected = match profile {
-        "Game" => 52,
+        "Game" => 55,
         p if p.starts_with("Editor.") => 40,
         _ => 80,
     };

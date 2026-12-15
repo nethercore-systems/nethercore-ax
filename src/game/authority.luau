@@ -85,6 +85,15 @@ return function(ctx, records, clips, imageCount, query, env, guestChunk)
         hud[#hud + 1] = {id, code, sx, sy, sw, sh, x, y, w, h, rgba, l, t, r, b}
     end
     local function random_u16() return math.random(0, 65535) end
+    local function input(slot)
+        assert(inputs and integer(slot, 1, players), "input requires update and a valid slot")
+        return inputs[slot]
+    end
+    local function button(words, index)
+        assert(integer(index, 1, 64), "expected button 1-64")
+        local bit = index - 1
+        return bit32.extract(words[1 + bit // 32], bit % 32) == 1
+    end
     local ax = table.freeze({
         session = function() return ctx end,
         query = function(...) return query(inputs ~= nil, ...) end,
@@ -152,10 +161,10 @@ return function(ctx, records, clips, imageCount, query, env, guestChunk)
             assert(integer(rgb, 0, 16777215))
             rects[#rects + 1] = {x, y, w, h, rgb}
         end,
-        input = function(slot)
-            assert(inputs and integer(slot, 1, players), "input requires update and a valid slot")
-            return inputs[slot]
-        end,
+        input = input,
+        held = function(slot, index) return button(input(slot).buttons.held, index) end,
+        pressed = function(slot, index) return button(input(slot).buttons.pressed, index) end,
+        released = function(slot, index) return button(input(slot).buttons.released, index) end,
         finish_match = function(payload)
             assert(inputs, "finish_match requires update")
             local result = copy_outcome(payload, players, team_ids, team_count)

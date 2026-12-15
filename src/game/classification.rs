@@ -350,7 +350,7 @@ fn insert(rows: &mut Surface, path: &str, row: Value) -> Result<(), String> {
 }
 
 pub(super) const MEMBERSHIP: &str =
-    "be850ea1b314b3774b04fca531baf4a28922224f492dc61a1a3a1a0f090a6359";
+    "230c1c957a21176192f3bcb01dcaf2c492fa82c807f6a11f47b6a8f67e439914";
 pub(super) const PROFILES: [&str; 7] = [
     "Game",
     "Editor.off",
@@ -380,8 +380,8 @@ pub(super) fn expand(up: &Surface) -> (Value, Surface, Value) {
         .map(|(k, v)| (k.as_str(), v["kind"].as_str().unwrap()))
         .collect();
     for path in "ax project editor_clock random_u16
-        ax.canvas ax.finish_match ax.input ax.mesh ax.query ax.random_u16 ax.record
-        ax.rect ax.session ax.sprite ax.text ax.view
+        ax.canvas ax.finish_match ax.held ax.input ax.mesh ax.pressed ax.query ax.random_u16
+        ax.record ax.rect ax.released ax.session ax.sprite ax.text ax.view
         project.list project.read project.edit project.undo project.redo project.save"
         .split_whitespace()
     {
