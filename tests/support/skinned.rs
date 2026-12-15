@@ -607,6 +607,18 @@ fn skinned_gltf_refusal_and_recovery() {
             fs::write(dir.join(name), truncated).unwrap();
             reject("GLB length");
         }
+        // Untextured skin: neither declaration changes the sampled data.
+        let mut unused = doc.clone();
+        let mut extra = doc["accessors"][8].clone();
+        extra["bufferView"] = json!(999);
+        unused["accessors"].as_array_mut().unwrap().push(extra);
+        let mut output = doc.clone();
+        output["accessors"][8]["max"] = json!([1, 1, 1, 1]);
+        for variant in [unused, output] {
+            source(&dir, name, variant, &data);
+            export(&dir, &cart);
+            assert_eq!(hash(&cart), ROM);
+        }
         let primitive = &doc["meshes"][0]["primitives"][0];
         for (pointer, value, reason) in [
             (
@@ -618,6 +630,12 @@ fn skinned_gltf_refusal_and_recovery() {
             ("/skins/0/joints/0", json!(2), "duplicate joint"),
             ("/nodes/4/children", json!([2]), "cyclic"),
             ("/accessors/6/count", json!(4), "inverse bind"),
+            ("/accessors/7/max", json!([3]), "animation time min/max"),
+            (
+                "/accessors/8/bufferView",
+                json!(999),
+                "invalid bufferView index",
+            ),
             ("/accessors/8/count", json!(1), "TRS keys"),
             (
                 "/bufferViews/13/byteLength",
