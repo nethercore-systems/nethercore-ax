@@ -63,7 +63,15 @@ Run `cargo test --locked -p ax-bench --lib game::vm::baseline -- --nocapture` on
 
 `observations` records raw upstream libraries, the pickup Game's `init` environment, Editor handlers (clock off, allowed but unrequested, on; refusal has no instance), and document Read/Edit/EditAndSave grants. `$` is the root; `ancestor` is a zero-based cycle edge. `@meta` records primitive routes, `@runtime` the results of trusted operator, method and type examples, not extra globals. Strings are byte arrays and numbers are decimal strings (`nan`, `inf`, `-inf`, `-0`). A document call with an invalid name can return `denied` before `scope` even when the binding exists.
 
-`policy` classifies each path for each active variant. Supported and modified describe the current scoped contract, not a compatibility promise. Pending is neither authorization nor a finding of absence: document `next` and string methods retain their observed scope. `feature_off` isn't a denial. System (#119), native work qualification (#336) and full guest reachability (#340) remain separate.
+`policy` classifies each path for each active variant. Supported and modified describe the current scoped contract, not a compatibility promise. Pending is neither authorization nor a finding of absence: document `next` and string methods retain their observed scope. `feature_off` isn't a denial. System (#119) is inactive.
+
+## Check installed Luau access (#340)
+
+An existing `luau-baseline.json` (`luau-baseline-release.json` without debug assertions) must match both fresh generations. On mismatch, preserve it for comparison and rerun with a fresh target directory before reviewing the change.
+
+Run the inventory command above and `cargo test --locked -p ax-bench --test cpu_player profile_access -- --exact --nocapture`. The inventory pins AX names independently of registration, walks actual callback environments and nested metatables, and checks native closure identity in each state. Document strings use a protected table of reviewed functions shared with method lookup, not the trusted namespace. The drift controls print JSON differences; the inventory compares its saved output with a fresh run in the same build.
+
+The generated pickup export checks direct and captured lookups in update. The separate DevKit → moved ROM → Console control expects scores 2 and 3 at tick 1 and a rectangle; input during init, an API write, a string method and a math builtin each stop at init. These are guest faults, not source refusals. Runtime import names and `class` are refused before execution. Editor handlers and document scripts exercise normal optimized compilation, including dotted imports and builtin call forms. This checks results, not which interpreter fast path ran. A missing parent prevents child lookup; primitive routes without guest constructors are host observations only. The refused clock has no handler. No guest reflection, exhaustive signatures or new library qualification.
 
 ## Check Game source admission (#337)
 
