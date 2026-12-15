@@ -112,7 +112,7 @@ impl App {
                 move |lua,
                       (src, id, prop, key, v, axis): (
                     LuaString,
-                    LuaString,
+                    Option<LuaString>,
                     bool,
                     LuaString,
                     LuaString,
@@ -122,10 +122,11 @@ impl App {
                         .as_ref()
                         .ok_or_else(|| mlua::Error::runtime("No project"))?;
                     p.charge_source(lua, &src)?;
+                    let id = id.as_ref().map(LuaString::to_str).transpose()?;
                     Ok(
                         match source::replace(
                             &src.to_str()?,
-                            &id.to_str()?,
+                            id.as_deref(),
                             prop,
                             &key.to_str()?,
                             &v.to_str()?,

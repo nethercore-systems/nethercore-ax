@@ -58,17 +58,16 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
         if edit.create then
             if records[value] then s.message = 'ID already exists: '..value return end
             if not value:match('^[a-z][a-z0-9_-]*$') then s.message = 'Use a lowercase ID starting with a letter' return end
-            local src = doc.source..'\n[scene.records.'..value..']\n'
-            if edit.create == 'scene' then
-                src ..= 'kind = "region"\nproperties = {}\n'
-            else
+            local record = 'kind = "region"'
+            if edit.create == 'place' then
                 local parent = records[s.selected].kind == 'region' and s.selected or records[s.selected].parent
                 local count = 0
                 for _,r in records do if r.mesh and r.parent == parent then count += 1 end end
-                src ..= 'kind = "marker"\nmesh = '..quote(s.mesh)..'\ntranslation = ['..(2*count-1)..', 0, 0]\nproperties = {}\n'
-                if parent then src ..= 'parent = '..quote(parent)..'\n' end
+                record = 'kind = "marker", mesh = '..quote(s.mesh)..', translation = ['..(2*count-1)..', 0, 0]'
+                if parent then record ..= ', parent = '..quote(parent) end
             end
-            change('edit',src,value)
+            local src,err = replace(doc.source,nil,false,value,'{ '..record..', properties = {} }')
+            if src then change('edit',src,value) else s.message = err end
             return
         end
         local src, err
@@ -89,8 +88,8 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
 
     return function(event, key, x, y, width, height)
         local rows = {n=0}
-        local function row(id,label,l,t,w,h,selected,right,bottom)
-            ui.row(rows,id,label,l-l%1,t-t%1,w-w%1,h-h%1,right or width,bottom or height,selected)
+        local function row(id,label,l,t,w,h,selected,right,bottom,group)
+            ui.row(rows,id,label,l-l%1,t-t%1,w-w%1,h-h%1,right or width,bottom or height,selected,group or id)
         end
         local narrow = width < 900
         local left = hidden and 8 or (narrow and 156 or 206)
@@ -117,7 +116,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
                     for _,id in children[parent] do
                         if line >= bottom then break end
                         visible[id] = true
-                        row('node:'..id,string.rep('  ',depth)..id,8,line,left-16,26,s.selected == id,left,bottom)
+                        row('node:'..id,string.rep('  ',depth)..id,8,line,left-16,26,s.selected == id,left,bottom,'node:'..parent)
                         line += 28
                         if children[id] then tree(id,depth+1) end
                     end
@@ -154,7 +153,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
                         if id == s.selected then label.labelId,label.selected = id,true end
                         label[5] = '+'..label.labelId
                     else
-                        row('point:'..id,id,left+col*66,86+(slot-base)*24,64,22,id==s.selected,right,bottom)
+                        row('point:'..id,id,left+col*66,86+(slot-base)*24,64,22,id==s.selected,right,bottom,'points')
                         label = rows[rows.n]
                         label.labelId = id
                         slots[slot] = label
@@ -183,14 +182,17 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
                         local id = k..i
                         local n = if drag and k == 'translation' and i == 1 then drag.value else a[i]
                         controls[id] = {key=k,axis=i,kind='number',label=k..' '..('XYZW'):sub(i,i)}
-                        row(id,string.format('%.4g',n),l+84+(i-1)*cell,t,cell-2,26)
+                        row(id,string.format('%.4g',n),l+84+(i-1)*cell,t,cell-2,26,false,width,height,k)
                     end
                     t += 28
+                end
+                if picker and t >= height-38 and event ~= 'paint' then
+                    s.focus,s.group,s.message,picker = picker.control,picker.group,'',nil
                 end
                 if picker then
                     for _,value in picker.values do
                         if t >= height-38 then break end
-                        row('choose:'..value,if value == '' then 'None' else value,l,t,span,26,value == picker.current,width,height-38)
+                        row('choose:'..value,if value == '' then 'None' else value,l,t,span,26,value == picker.current,width,height-38,'choices')
                         t += 28
                     end
                 else
@@ -200,7 +202,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
                         if kind ~= 'string' and kind ~= 'record' then kind = 'number' end
                         local id = 'field:'..k
                         controls[id] = {key=k,kind=kind}
-                        row(id,k..'   '..(node.properties and node.properties[k] or '-'),l,t,span,26,false,width,height-38)
+                        row(id,k..'   '..(node.properties and node.properties[k] or '-'),l,t,span,26,false,width,height-38,'fields')
                         t += 28
                     end
                 end
@@ -217,7 +219,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
             if drag then s.world = drag.original end
             drag, s.capture = nil,nil
             if event == 'Escape' then
-                if picker then s.focus = picker.control end
+                if picker then s.focus,s.group = picker.control,picker.group end
                 edit,s.message,s.confirm,picker = nil,'',nil,nil
                 return rows
             end
@@ -257,11 +259,12 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
         end
         if drag then return rows end
         local focused = doc and s.focus and s.focus:match('^node:(.+)$')
+        s.fallback = nil
         if focused and records[focused] then
             local parent = records[focused].parent
             while parent and not visible[parent] do parent = records[parent].parent end
-            s.fallback = if parent then 'node:'..parent else 'tree'
-        elseif not focused then s.fallback = nil end
+            if parent then s.fallback = 'node:'..parent end
+        end
         local action = ui.update(rows,s,event,x,y)
         local group = stacked[action]
         if group then
@@ -279,7 +282,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
             local choice = picker
             picker,s.message = nil,''
             if value then
-                s.focus = choice.control
+                s.focus,s.group = choice.control,choice.group
                 if value ~= choice.current then
                     local src,err = replace(doc.source,s.selected,choice.control ~= 'mesh',choice.key,if value == '' then '' else quote(value))
                     if src then change('edit',src) else s.message = err end
@@ -297,7 +300,8 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
                 for _,id in ids do if colors[id] then values[#values+1] = id end end
                 if #values == 0 then s.message = 'No records with an RGB24 base color' return rows end
             end
-            picker = {control=action,key=field,current=current,values=values}
+            picker = {control=action,group=s.group,key=field,current=current,values=values}
+            s.group = 'choices'
             s.focus,s.message = 'choose:'..(current or values[1]),'Select '..field..' or press Escape to cancel'
         elseif action == 'tree' then hidden = not hidden
         elseif action == 'orbit' then s.angle += 0.25

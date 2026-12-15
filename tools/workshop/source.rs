@@ -10,7 +10,7 @@ pub(super) fn quote(text: &str) -> String {
 
 pub(super) fn replace(
     source: &str,
-    id: &str,
+    id: Option<&str>,
     property: bool,
     key: &str,
     value: &str,
@@ -19,24 +19,26 @@ pub(super) fn replace(
     let doc = Document::parse(source).map_err(|_| "Invalid project")?;
     // Only an explicit table header or a literal brace starts a new scope.
     // Dotted tables contribute path components, not insertion points.
-    let mut parent = doc.as_item();
-    let mut scope = parent;
+    let mut scope = doc.as_item();
+    let mut parent = Some(scope);
     let mut name = String::new();
-    let mut missing = false;
-    for part in ["scene", "records", id]
+    // Without an existing record ID, insert a member of the collection itself.
+    for part in ["scene", "records"]
         .into_iter()
+        .chain(id)
         .chain(property.then_some("properties"))
     {
-        let Some(child) = parent.get(part) else {
-            if part != "properties" {
+        parent = parent.and_then(|p| p.get(part));
+        let Some(child) = parent else {
+            if id.is_some() && part != "properties" {
                 return Err("Unknown record");
             }
-            name.push_str("properties.");
-            missing = true;
-            break;
+            name += &format!("{}.", quote(part));
+            continue;
         };
-        parent = child;
-        if child.as_table_like().ok_or("Expected table")?.is_dotted() {
+        if child.as_table_like().ok_or("Expected table")?.is_dotted()
+            || child.as_table().is_some_and(|t| t.is_implicit())
+        {
             name += &format!("{}.", quote(part));
         } else {
             scope = child;
@@ -44,7 +46,10 @@ pub(super) fn replace(
         }
     }
     let mut result = source.to_owned();
-    if let Some(item) = parent.get(key).filter(|_| !missing) {
+    if let Some(parent) = parent
+        && let Some(item) = parent.get(key)
+    {
+        let id = id.ok_or("Record already exists")?;
         let mut span = item.span().ok_or("Missing value")?;
         if let Some(i) = axis {
             span = item

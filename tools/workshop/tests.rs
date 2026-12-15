@@ -268,6 +268,165 @@ fn recover_dirty_editor() -> Result<()> {
 }
 
 #[test]
+fn clipped_groups() -> Result<()> {
+    let mut source = START.replace("[scene.fields]", "[scene.fields]\nlink='record'");
+    for i in 0..10 {
+        source += &format!("\n[scene.records.s{i}]\nkind='region'\n");
+    }
+    let dir = variant("fix2-focus", &source)?;
+    let small = [720, 540];
+    for picker in [false, true] {
+        for (steps, size) in [(10, SIZE), (2, small), (10, small)] {
+            let app = App::start(Some(&dir))?;
+            let prefix = if picker { "choose:" } else { "node:" };
+            if picker {
+                app.click("node:training")?;
+                app.click("field:link")?;
+            } else {
+                app.click("place")?;
+                app.dispatch("Escape", "", [0.; 2], SIZE)?;
+                app.dispatch("Down", "", [0.; 2], SIZE)?;
+            }
+            for _ in 0..steps {
+                app.dispatch("Down", "", [0.; 2], SIZE)?;
+            }
+            let old = app.state.get::<String>("focus")?;
+            assert!(old.starts_with(prefix));
+            let visible = app.at(&old, size).is_ok();
+            assert_eq!(visible, steps == 2 || size == SIZE);
+            app.dispatch("resize", "", [0.; 2], size)?;
+            let new = app.state.get::<String>("focus")?;
+            app.dispatch("Enter", "", [0.; 2], size)?;
+            println!("{size:?} {old} -> {new}");
+            assert!(new.starts_with(prefix), "{old} -> {new}");
+            app.at("place", size)?;
+            if visible {
+                assert_eq!(old, new);
+            }
+            let id = &new[prefix.len()..];
+            if picker {
+                app.check(&format!(
+                    "r.training.properties.link=='{id}' and s.focus=='field:link'"
+                ))?;
+            } else {
+                app.check(&format!("s.selected=='{id}' and not d.dirty"))?;
+            }
+        }
+    }
+    let app = App::start(Some(&dir))?;
+    app.click("node:training")?;
+    app.click("field:link")?;
+    let short = [1152, 240];
+    app.dispatch("resize", "", [0.; 2], short)?;
+    app.dispatch("Enter", "", [0.; 2], short)?;
+    app.dispatch("resize", "", [0.; 2], SIZE)?;
+    app.check("s.focus=='field:link' and not d.dirty and not s.capture")?;
+    app.point("node:training")?;
+    app.dispatch("Enter", "", [0.; 2], SIZE)?;
+    app.check("s.focus:match('^choose:')")?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn collection_creation() -> Result<()> {
+    let (header, _) = START.split_once("[scene.fields]").unwrap();
+    let (top, modes) = header.split_once("[modes]").unwrap();
+    let fields = "amount='number',target='number'";
+    let body = "kind='region',properties={target=5}";
+    let mut expected = None;
+    let forms = [
+        format!(
+            "[scene]\nfields={{{fields}}}\n[scene.records.training]\nkind='region'\nproperties.target=5"
+        ),
+        format!(
+            "[scene]\nfields={{{fields}}}\n[scene.records]\ntraining.kind='region'\ntraining.properties.target=5"
+        ),
+        format!("[scene]\nfields={{{fields}}}\n[scene.records]\ntraining={{{body}}}"),
+        format!(
+            "[scene]\nfields={{{fields}}}\nrecords={{training.kind='region',training.properties.target=5}}"
+        ),
+        format!("[scene]\nfields={{{fields}}}\nrecords={{training={{{body}}}}}"),
+        format!("scene={{fields={{{fields}}},records={{training={{{body}}}}}}}"),
+        format!("scene={{fields={{{fields}}},records.training={{{body}}}}}"),
+        format!("scene.fields={{{fields}}}\nscene.records.training={{{body}}}"),
+    ];
+    for (i, form) in forms.iter().enumerate() {
+        let src = format!("{top}{form} # keep\n[modes]{modes}# end").replace('\n', "\r\n");
+        let dir = variant(&format!("fix2-form{i}"), &src)?;
+        let path = dir.join("ax.toml");
+        for (op, id) in [("scene", "arena"), ("place", "west")] {
+            let app = App::start(Some(&dir))?;
+            let text = || {
+                app.vm.run(|lua| {
+                    lua.load("return project.read('ax.toml').source")
+                        .eval::<String>()
+                })
+            };
+            app.enter(op, id)?;
+            app.check(&format!(
+                "d.dirty and r.{id} and r.training.properties.target==5"
+            ))?;
+            // A single insertion must leave every other byte intact.
+            let edited = text()?;
+            let prefix = src
+                .bytes()
+                .zip(edited.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            assert!(edited.ends_with(&src[prefix..]));
+            app.click("undo")?;
+            app.check("not d.dirty")?;
+            assert_eq!(text()?, src);
+            app.click("redo")?;
+            assert_eq!(text()?, edited);
+            app.check(&format!("d.dirty and r.{id}"))?;
+            assert_eq!(fs::read_to_string(&path)?, src);
+        }
+        let a = App::start(Some(&dir))?;
+        a.enter("scene", "training")?;
+        a.check("not d.dirty and s.message:find('already exists')")?;
+        a.dispatch("Escape", "", [0.; 2], SIZE)?;
+        a.enter("scene", "arena")?;
+        a.enter("field:target", "50")?;
+        for (id, n) in [("west", "40"), ("east", "10")] {
+            a.enter("place", id)?;
+            a.enter("field:amount", n)?;
+        }
+        a.click("save")?;
+        drop(a);
+        let saved = fs::read_to_string(path)?;
+        assert!(saved.contains(&format!("# keep\n[modes]{modes}# end").replace('\n', "\r\n")));
+        App::start(Some(&dir))?.check("not d.dirty and r.training.properties.target==5 and r.arena.properties.target==50 and r.west.parent=='arena' and r.east.parent=='arena' and r.west.properties.amount==40 and r.east.properties.amount==10")?;
+        let rom = ax_bench::cartridge::export::build(&dir)?;
+        assert_eq!(
+            expected
+                .get_or_insert_with(|| rom.bytes().to_vec())
+                .as_slice(),
+            rom.bytes()
+        );
+        if std::env::var_os("AX_WORKSHOP_TRACE").is_some() {
+            println!("Project {}", dir.display());
+        } else {
+            fs::remove_dir_all(dir)?;
+        }
+    }
+    // Absent scene is supported. An explicitly empty records table is not.
+    let dir = variant("fix2-empty", header)?;
+    let app = App::start(Some(&dir))?;
+    app.enter("scene", "arena")?;
+    app.click("undo")?;
+    assert!(!app.state.get::<bool>("dirty")?);
+    app.click("redo")?;
+    app.enter("place", "west")?;
+    app.click("save")?;
+    App::start(Some(&dir))?
+        .check("not d.dirty and r.west.parent=='arena' and r.west.mesh=='pickup'")?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn tree_focus() -> Result<()> {
     let dir = children(10)?;
     let app = App::start(Some(&dir))?;
@@ -453,15 +612,21 @@ fn author_scene() -> Result<()> {
         app.click("undo")?;
         app.check("r.west.properties.amount == 25")?;
         app.click("redo")?;
-        app.vm.run(|lua| lua.load(r#"
+        app.vm.run(|lua| {
+            lua.load(
+                r#"
             local d = project.read('ax.toml')
             local ok,e = project.edit('ax.toml','stale',d.source)
             assert(not ok and e.code == 'stale')
-            local broken = d.source:gsub('kind = "marker"\nmesh = "pickup"','kind = "marker"\nmesh = "broken"',1)
+            local broken,count = d.source:gsub('("west" = {.-mesh = )"pickup"','%1"broken"',1)
+            assert(count == 1)
             ok,e = project.edit('ax.toml',d.revision,broken)
             assert(not ok and e.record == 'west' and e.field == 'mesh')
             assert(project.read('ax.toml').revision == d.revision)
-        "#).exec())?;
+        "#,
+            )
+            .exec()
+        })?;
         app.click("undo")?;
         app.check("r.west.properties.amount == 25")?;
         app.click("redo")?;
@@ -541,6 +706,18 @@ fn widget_identity_and_clip() -> Result<()> {
             rows.n = 1
             ui.update(rows,s,'resize',0,0)
             assert(s.focus == 'b' and not s.capture)
+            local list = {n=0}
+            ui.row(list,'toolbar','Save',0,0,40,20,40,80,false,'toolbar')
+            ui.row(list,'field','Link',0,30,40,20,40,80,false,'fields')
+            ui.row(list,'other','Amount',0,60,40,20,40,80,false,'fields')
+            ui.update(list,s,'down',10,70)
+            list.n = 2
+            assert(ui.update(list,s,'Enter',0,0)=='field' and not s.capture)
+            list.n = 1
+            assert(not ui.update(list,s,'Enter',0,0))
+            list.n = 3
+            list[2],list[3] = list[3],list[2]
+            assert(ui.update(list,s,'Enter',0,0)=='field')
         "#,
         )
         .call::<()>(widgets)
