@@ -9,26 +9,25 @@ local function row(rows, id, label, x, y, w, h, right, bottom, selected)
 end
 
 local function update(rows, state, event, x, y)
-    local index, hit, captured, first
+    local index, hit, captured, first, fallback
     for i = 1, rows.n do
         local r = rows[i]
         if not r.id then continue end
         first = first or i
         if r.id == state.focus then index = i end
+        if r.id == state.fallback then fallback = i end
         if r.id == state.capture then captured = true end
         if x >= r[1] and x < r[1]+r[3] and y >= r[2] and y < r[2]+r[4] then hit = r.id end
     end
     if not captured or event == 'blur' then state.capture = nil end
     if not first then state.focus = nil return end
-    index = index or state.index or 1
-    if index > rows.n then index = rows.n end
+    index = index or fallback or first
     if event == 'Down' or event == 'Tab' then
         repeat index = if index == rows.n then 1 else index+1 until rows[index].id
     elseif event == 'Up' or event == 'Back' then
         repeat index = if index == 1 then rows.n else index-1 until rows[index].id
     end
-    if not rows[index].id then index = first end
-    state.focus, state.index = rows[index].id, index
+    state.focus = rows[index].id
     if event == 'down' then
         state.capture = hit
         if hit then state.focus = hit end

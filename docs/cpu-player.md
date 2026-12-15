@@ -206,6 +206,10 @@ Use a new output name on replay. The [graphical launcher](https://github.com/net
 
 With both executables together, run `ax-devkit copy workshop mine` in a writable folder. Launch `ax-devkit` with no arguments and drop `mine` or its `ax.toml` on the window. Starting in `mine` opens it directly. CLI commands bypass the window. Opening a project does not run its scripts.
 
+The host passes private helpers only to the bundled Workshop, not to Game or project tools. `preview` runs the scene baker, `replace` splices a candidate using TOML spans, and `projectPoint` projects a position with the viewport camera. Preview and splicing charge the active Editor meter for the project input allowance before parsing. Projection, string quoting and single-token number validation charge per call. None can publish a revision or save a file. If the VM stops, a fresh Editor grant reads the same host document and history; uncommitted typing and drags are discarded.
+
+Click a viewport label marked `+` repeatedly to cycle through overlapping records. The inspector shows the selected ID. Large windows may use a lower-resolution 3D preview. If the window itself exceeds the graphics budget, resize it to resume editing.
+
 1. Select **New scene**, type `arena` and press Enter. Select `target`, type `50` and press Enter. Fields take replacement values; Escape cancels.
 2. Select **Place pickup**, enter `west`, set `amount` to `25` and `pickup type` to `healthpack`. Repeat for `east` with `10` and `healthpack`. Save. These are project fields, not built-in pickup rules.
 3. Select `west` in the hierarchy or by its viewport label. Use **Move X** to drag left or enter `-2` in the first Position field. Change `amount` to `40`. Undo and redo; `east` should stay at `10`. Tab or Shift-Tab moves focus; Enter activates. Orbit and zoom change only the view.

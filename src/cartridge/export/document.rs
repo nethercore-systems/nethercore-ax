@@ -21,6 +21,14 @@ pub struct Limits {
     pub history_bytes: usize,
 }
 
+impl Limits {
+    fn units(self) -> u32 {
+        u32::try_from(self.input_bytes.div_ceil(1024))
+            .unwrap_or(u32::MAX)
+            .max(1)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Access {
     Read,
@@ -239,6 +247,24 @@ fn refused(lua: &Lua, error: Diagnostic) -> mlua::Result<(Value, Option<Table>)>
 }
 
 impl Project {
+    /// Charge trusted Editor callbacks before parsing or copying a document.
+    pub fn charge_source(&self, lua: &Lua, source: &mlua::LuaString) -> mlua::Result<()> {
+        let limits = self.0.borrow().limits;
+        charge_native(lua, limits.units())?;
+        if source.as_bytes().len() > limits.input_bytes {
+            return Err(mlua::Error::runtime("document too large"));
+        }
+        Ok(())
+    }
+
+    /// Parse one complete inspector token using the baker's numeric policy.
+    pub fn number(token: &str) -> Option<f64> {
+        let text = format!("n={token}");
+        let doc = Document::parse(text.as_str()).ok()?;
+        let value = doc.as_table().get("n")?.as_value()?;
+        (value.span()? == (2..text.len())).then(|| super::scene::number(value))?
+    }
+
     pub fn mesh_id(&self) -> Option<String> {
         self.0
             .borrow()
@@ -327,9 +353,7 @@ impl Project {
                         }
                         let mut b = project.borrow_mut();
                         // Reserve work at the host's worst-case input size per call.
-                        let units = u32::try_from(b.limits.input_bytes.div_ceil(1024))
-                            .unwrap_or(u32::MAX)
-                            .max(1);
+                        let units = b.limits.units();
                         let work = if op == "read" {
                             units
                         } else {

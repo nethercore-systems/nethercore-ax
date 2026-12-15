@@ -3,6 +3,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
     local records, fields, ids, names = {}, {}, {}, {}
     local doc, edit, drag, hidden, picker, palette
     local colors = {}
+    local children = {}
     s.focus, s.zoom, s.angle, s.activations = 'tree', 6, 0, 0
     s.world, s.message = {}, ''
 
@@ -12,12 +13,16 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
         records = doc.scene and doc.scene.records or {}
         fields = doc.scene and doc.scene.fields or {}
         s.world = assert(preview(doc.source))
-        ids, names, colors = {}, {}, {}
+        ids, names, colors, children = {}, {}, {}, {}
         -- Optional project convention: record references to RGB24 base colors.
         local base = fields.base
         palette = fields.material == 'record' and base and base.min == 0 and base.max == 16777215
         for id,r in records do
             ids[#ids+1] = id
+            local parent = r.parent or ''
+            local group = children[parent] or {}
+            group[#group+1] = id
+            children[parent] = group
             local rgb = palette and r.properties and r.properties.base
             if rgb and rgb%1 == 0 then colors[id] = rgb end
         end
@@ -39,10 +44,11 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
 
     local defaults = {translation={0,0,0}, rotation={0,0,0,1}, scale={1,1,1}}
     local function vector(key, axis, value)
-        local a = records[s.selected][key] or defaults[key]
+        if records[s.selected][key] then return replace(doc.source,s.selected,false,key,value,axis) end
+        local a = defaults[key]
         local text = '['
         for i = 1, #a do
-            text ..= string.format('%.17g', if i == axis then value else a[i])..','
+            text ..= (if i == axis then value else a[i])..','
         end
         return replace(doc.source,s.selected,false,key,text..']')
     end
@@ -68,13 +74,13 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
         local src, err
         if edit.kind == 'number' then
             local n = number(value)
-            if not n then s.message = edit.key..': Enter a finite number' return end
+            if not n then s.message = s.selected..' / '..edit.key..': Enter a valid finite number' return end
             if palette and not edit.axis and edit.key == 'base' and n%1 ~= 0 then
                 s.message = 'Base color: Enter an RGB24 integer'
                 return
             end
-            if edit.axis then src,err = vector(edit.key,edit.axis,n)
-            else src,err = replace(doc.source,s.selected,true,edit.key,string.format('%.17g',n)) end
+            if edit.axis then src,err = vector(edit.key,edit.axis,value)
+            else src,err = replace(doc.source,s.selected,true,edit.key,value) end
         else
             src,err = replace(doc.source,s.selected,true,edit.key,quote(value))
         end
@@ -93,6 +99,8 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
         s.view = {left,52,right-left,bottom-52}
         row('tree',hidden and 'Show hierarchy' or 'Hide hierarchy',width-176,8,168,32,hidden)
         local controls = {}
+        local visible = {}
+        local stacked = {}
         local node = records[s.selected]
         if doc then
             row('scene','New scene',8,8,98,32)
@@ -106,29 +114,55 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
                 if s.mesh and node then row('place','Place '..s.mesh,8,54,left-16,32) end
                 local line = 92
                 local function tree(parent, depth)
-                    for _,id in ids do
-                        local r = records[id]
-                        if r.parent == parent then
-                            row('node:'..id,string.rep('  ',depth)..id,8,line,left-16,26,s.selected == id,left,bottom)
-                            line += 28
-                            if line < bottom then tree(id,depth+1) end
-                        end
+                    for _,id in children[parent] do
+                        if line >= bottom then break end
+                        visible[id] = true
+                        row('node:'..id,string.rep('  ',depth)..id,8,line,left-16,26,s.selected == id,left,bottom)
+                        line += 28
+                        if children[id] then tree(id,depth+1) end
                     end
                 end
-                tree(nil,0)
+                if children[''] then tree('',0) end
             end
             s.draws = {}
+            -- Probe only adjacent cells; repeated clicks cycle denser clusters.
+            local slots = {}
+            local heightSlots = (bottom-86)//24
+            local columns = (right-left)//66
+            local handle
             for _,id in ids do
                 local w = s.world[id]
                 local u,v = projectPoint(s.view,s.angle,s.zoom,w[10],w[11],w[12])
                 local r = records[id]
                 if r.mesh then s.draws[#s.draws+1] = {w,id==s.selected,r.properties and colors[r.properties.material]} end
-                if u >= left and u < right and v >= 86 and v < bottom then
-                    local start = if u-16 < left then left else u-16
-                    row('point:'..id,id,start,v,56,22,id==s.selected,right,bottom)
-                    if id == s.selected and v+44 <= bottom then row('drag','Move X',start,v+24,64,20,true,right,bottom) end
+                if columns > 0 and heightSlots > 0 and u >= left and u < right and v >= 86 and v < bottom then
+                    local col = (u-left)//66
+                    if col >= columns then col = columns-1 end
+                    local base = col*heightSlots
+                    local line = (v-86)//24+1
+                    if line >= heightSlots then line = heightSlots-1 end
+                    local slot = base+line
+                    for offset = 1,2 do
+                        if not slots[slot] then break end
+                        slot = base+(line+offset)%heightSlots
+                    end
+                    local label = slots[slot]
+                    if label then
+                        local group = stacked[label.id] or {label.labelId}
+                        group[#group+1] = id
+                        stacked[label.id] = group
+                        if id == s.selected then label.labelId,label.selected = id,true end
+                        label[5] = '+'..label.labelId
+                    else
+                        row('point:'..id,id,left+col*66,86+(slot-base)*24,64,22,id==s.selected,right,bottom)
+                        label = rows[rows.n]
+                        label.labelId = id
+                        slots[slot] = label
+                    end
+                    if id == s.selected then handle = label end
                 end
             end
+            if handle then row('drag','Move X',right-68,56,64,26,true,right,bottom) end
             if node then
                 local l,t = narrow and 8 or right+8,narrow and bottom+4 or 52
                 local span = width-l-8
@@ -155,11 +189,13 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
                 end
                 if picker then
                     for _,value in picker.values do
+                        if t >= height-38 then break end
                         row('choose:'..value,if value == '' then 'None' else value,l,t,span,26,value == picker.current,width,height-38)
                         t += 28
                     end
                 else
                     for _,k in names do
+                        if t >= height-38 then break end
                         local kind = fields[k]
                         if kind ~= 'string' and kind ~= 'record' then kind = 'number' end
                         local id = 'field:'..k
@@ -170,7 +206,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
                 end
             end
         end
-        if event == 'error' then s.message = key end
+
         if event == 'down' or event == 'Enter' or event == 'text' then s.confirm = nil end
         if event == 'close' then
             s.close = not s.dirty or s.confirm
@@ -197,14 +233,18 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
             return rows
         end
         if edit then
-            if event == 'text' and #edit.text + #key <= 255 then edit.text ..= key s.message = ''
+            if event == 'text' and #edit.text + #key > 255 then edit.overflow = true end
+            if edit.overflow then
+                if event == 'Backspace' then edit.overflow,edit.text,s.message = nil,'',''
+                else s.message = (s.selected or file)..' / '..edit.key..': 255 UTF-8 bytes maximum. Backspace to retype.' end
+            elseif event == 'text' then edit.text ..= key s.message = ''
             elseif event == 'Backspace' then edit.text = edit.text:gsub('[%z\1-\127\194-\244][\128-\191]*$', '') s.message = ''
             elseif event == 'Enter' then commit() end
             return rows
         end
         if drag and (event == 'move' or event == 'up') then
             drag.value = drag.start + (x-drag.x)/40
-            local src,err = vector('translation',1,drag.value)
+            local src,err = vector('translation',1,string.format('%.17g',drag.value))
             local worlds
             if src then worlds,err = preview(src) end
             s.world,s.message = worlds or drag.original,err or ''
@@ -216,7 +256,19 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
             return rows
         end
         if drag then return rows end
+        local focused = doc and s.focus and s.focus:match('^node:(.+)$')
+        if focused and records[focused] then
+            local parent = records[focused].parent
+            while parent and not visible[parent] do parent = records[parent].parent end
+            s.fallback = if parent then 'node:'..parent else 'tree'
+        elseif not focused then s.fallback = nil end
         local action = ui.update(rows,s,event,x,y)
+        local group = stacked[action]
+        if group then
+            local i = 0
+            for j,id in group do if id == s.selected then i = j break end end
+            action = 'point:'..group[i%#group+1]
+        end
         if event == 'down' and s.capture == 'drag' then
             local n = (node.translation or defaults.translation)[1]
             drag = {x=x,start=n,value=n,original=s.world}

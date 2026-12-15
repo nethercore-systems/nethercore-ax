@@ -5,7 +5,7 @@ mod tests;
 use ax_bench::cartridge::export::document::{Access, Grant, Limits, Project};
 use ax_bench::{
     cartridge::budget::{Budgets, Pool, Reservation},
-    host::{HostVm, Profile},
+    host::{HostVm, Profile, charge_native},
 };
 use ax_graphics::{Blit, Draw, Lighting, Material, Mesh, MeshRenderer, Targets};
 use ax_graphics::{
@@ -15,7 +15,7 @@ use ax_graphics::{
 };
 use font8x8::{BASIC_FONTS, UnicodeFonts};
 use glam::{Affine3A, Mat4, Vec3, camera::rh::proj::directx::orthographic};
-use mlua::{Function, Table};
+use mlua::{Function, LuaString, Table};
 use std::{path::Path, rc::Rc};
 use std::{sync::Arc, time::Instant};
 use wgpu as w;
@@ -61,6 +61,10 @@ impl App {
                 .map_err(|e| e.detail)
             })
             .transpose()?;
+        Self::bind(project)
+    }
+
+    fn bind(project: Option<Rc<Project>>) -> Result<Self> {
         let (vm, lease) = if let Some(p) = &project {
             let (vm, grant) = p.grant(Access::EditAndSave)?;
             (vm, Some(grant))
@@ -86,33 +90,64 @@ impl App {
                 state.set("mesh", p.mesh_id())?;
             }
             let p = project.clone();
-            let preview = lua.create_function(move |lua, src: String| {
+            let preview = lua.create_function(move |lua, src: LuaString| {
+                let p = p
+                    .as_ref()
+                    .ok_or_else(|| mlua::Error::runtime("No project"))?;
+                p.charge_source(lua, &src)?;
                 let worlds = lua.create_table()?;
-                let mut entries = Vec::new();
-                if let Some(p) = &p
-                    && let Err(e) = p.preview(&src, |id, w| entries.push((id.to_owned(), w)))
-                {
+                let mut result = Ok(());
+                if let Err(e) = p.preview(&src.to_str()?, |id, w| {
+                    if result.is_ok() {
+                        result = lua.create_sequence_from(w).and_then(|v| worlds.set(id, v));
+                    }
+                }) {
                     return Ok((None, Some(e.detail)));
                 }
-                for (id, w) in entries {
-                    worlds.set(id, lua.create_sequence_from(w)?)?;
-                }
+                result?;
                 Ok((Some(worlds), None))
             })?;
+            let p = project.clone();
             let replace = lua.create_function(
-                |_, (src, id, prop, key, v): (String, String, bool, String, String)| {
-                    Ok(match source::replace(&src, &id, prop, &key, &v) {
-                        Ok(s) => (Some(s), None),
-                        Err(e) => (None, Some(e)),
-                    })
+                move |lua,
+                      (src, id, prop, key, v, axis): (
+                    LuaString,
+                    LuaString,
+                    bool,
+                    LuaString,
+                    LuaString,
+                    Option<usize>,
+                )| {
+                    let p = p
+                        .as_ref()
+                        .ok_or_else(|| mlua::Error::runtime("No project"))?;
+                    p.charge_source(lua, &src)?;
+                    Ok(
+                        match source::replace(
+                            &src.to_str()?,
+                            &id.to_str()?,
+                            prop,
+                            &key.to_str()?,
+                            &v.to_str()?,
+                            axis,
+                        ) {
+                            Ok(s) => (Some(s), None),
+                            Err(e) => (None, Some(e)),
+                        },
+                    )
                 },
             )?;
-            let quote = lua.create_function(|_, s: String| Ok(source::quote(&s)))?;
-            let number = lua.create_function(|_, s: String| {
-                Ok(s.trim().parse::<f64>().ok().filter(|n| n.is_finite()))
+            let quote = lua.create_function(|lua, s: LuaString| {
+                charge_native(lua, 1)?;
+                Ok(source::quote(&s.to_str()?))
+            })?;
+            let number = lua.create_function(|lua, s: LuaString| {
+                charge_native(lua, 1)?;
+                Ok(Project::number(&s.to_str()?))
             })?;
             let project_point = lua.create_function(
-                |_, (view, angle, zoom, x, y, z): ([f32; 4], f32, f32, f32, f32, f32)| {
+                |lua, (view, angle, zoom, x, y, z): ([f32; 4], f32, f32, f32, f32, f32)| {
+                    charge_native(lua, 1)?;
                     let p = camera(view, angle, zoom).transform_point3(Vec3::new(x, y, z));
                     Ok((
                         view[0] + (1. + p.x) * view[2] * 0.5,
@@ -144,19 +179,46 @@ impl App {
         })
     }
 
+    #[cfg(test)]
     fn dispatch(
+        &self,
+        event: &str,
+        key: &str,
+        point: [f64; 2],
+        size: [u32; 2],
+    ) -> Result<Vec<Quad>> {
+        let budgets = Budgets::new(32 << 20);
+        Ok(self.deliver(event, key, point, size, &budgets)?.0)
+    }
+
+    fn deliver<'a>(
         &self,
         event: &str,
         key: &str,
         [x, y]: [f64; 2],
         [width, height]: [u32; 2],
-    ) -> Result<Vec<Quad>> {
+        budgets: &'a Budgets,
+    ) -> Result<(Vec<Quad>, Option<Reservation<'a>>)> {
         let start = Instant::now();
+        let mut charge = None;
         let (quads, bytes) = self.vm.run(|lua| {
             let before = lua.used_memory();
             let rows: Table = self.handler.call((event, key, x, y, width, height))?;
             let mut out = Vec::new();
             if event == "paint" {
+                // One background and at most 8x8 lit pixels per visible character.
+                let mut capacity = 0;
+                for row in rows.clone().sequence_values::<Table>() {
+                    let row = row?;
+                    let label: LuaString = row.get(5)?;
+                    capacity += 1 + 64 * label.as_bytes().len().min(row.get::<usize>(3)? / 8);
+                }
+                charge = Some(
+                    budgets
+                        .reserve(Pool::Temporary, capacity * size_of::<Quad>())
+                        .map_err(|_| mlua::Error::runtime("Canvas exceeds temporary budget"))?,
+                );
+                out.reserve_exact(capacity);
                 for row in rows.sequence_values::<Table>() {
                     let row = row?;
                     let [x, y, w, h] = [row.get::<i32>(1)?, row.get(2)?, row.get(3)?, row.get(4)?];
@@ -170,8 +232,13 @@ impl App {
                         })
                     };
                     rect([x, y, w, h], row.get(6)?);
-                    let label: String = row.get(5)?;
-                    for (i, ch) in label.chars().take((w.max(0) / 8) as usize).enumerate() {
+                    let label: LuaString = row.get(5)?;
+                    for (i, ch) in label
+                        .to_str()?
+                        .chars()
+                        .take((w.max(0) / 8) as usize)
+                        .enumerate()
+                    {
                         let glyph = BASIC_FONTS
                             .get(ch)
                             .unwrap_or_else(|| BASIC_FONTS.get('?').unwrap());
@@ -203,12 +270,25 @@ impl App {
                 self.state.get::<u32>("activations")?
             );
         }
-        Ok(quads)
+        Ok((quads, charge))
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        // Never replay an event: its transaction may already have succeeded.
+        let fresh = Self::bind(self.project.clone())?;
+        fresh.state.set(
+            "message",
+            "Editor restarted. Check your changes before saving.",
+        )?;
+        *self = fresh;
+        Ok(())
     }
 }
 
 struct Screen<'a> {
     window: Arc<Window>,
+    title: String,
+    deferred: bool,
     native: surface::Native<'a>,
     bitmap: Bitmap,
     _atlas: Reservation<'a>,
@@ -259,6 +339,8 @@ impl<'a> Screen<'a> {
         let blit = Blit::new(&display.device, display.format(), true);
         let mut screen = Self {
             window,
+            title: "Nethercore AX DevKit".into(),
+            deferred: false,
             native: surface::Native::new(display),
             bitmap,
             _atlas: atlas,
@@ -309,16 +391,11 @@ impl<'a> Screen<'a> {
         match open() {
             Ok((app, asset)) => {
                 (self.app, self.asset) = (app, asset);
-                self.window
-                    .set_title(&format!("Nethercore AX DevKit — {}", path.display()));
+                self.title = format!("Nethercore AX DevKit — {}", path.display());
+                self.window.set_title(&self.title);
             }
             Err(e) => {
-                self.app.dispatch(
-                    "error",
-                    &e.to_string(),
-                    self.pointer,
-                    self.window.inner_size().into(),
-                )?;
+                self.app.state.set("message", e.to_string())?;
             }
         }
         self.window.request_redraw();
@@ -396,7 +473,24 @@ impl<'a> Screen<'a> {
         if size.contains(&0) && !matches!(kind, "close" | "blur") {
             return Ok(());
         }
-        let quads = self.app.dispatch(kind, &text, self.pointer, size)?;
+        // Do not activate controls against the last, differently sized image.
+        if self.deferred && !matches!(kind, "paint" | "resize" | "blur" | "close") {
+            return Ok(());
+        }
+        let (quads, _quad_charge) = match self.app.deliver(kind, &text, self.pointer, size, budgets)
+        {
+            Ok(output) => output,
+            Err(_) => {
+                self.app.restart()?;
+                self.deferred = true;
+                self.window
+                    .set_title("Nethercore AX DevKit — Editor restarted. Resize to continue.");
+                if kind != "paint" {
+                    self.window.request_redraw();
+                }
+                return Ok(());
+            }
+        };
         if kind == "close" && self.app.state.get::<bool>("close")? {
             events.exit();
             return Ok(());
@@ -408,27 +502,39 @@ impl<'a> Screen<'a> {
         if size.contains(&0) || self.window.is_minimized() == Some(true) {
             return Ok(());
         }
+        let mut defer = || {
+            self.deferred = true;
+            self.window
+                .set_title("Nethercore AX DevKit — Window too large. Resize to continue.")
+        };
         if width.max(height) > self.native.display.device.limits().max_texture_dimension_2d {
-            return Err("surface size".into());
+            defer();
+            return Ok(());
         }
-        let replacement = (self.native.output.as_ref().map(|c| c.0) != Some(size))
+        let Ok(replacement) = (self.native.output.as_ref().map(|c| c.0) != Some(size))
             .then(|| budgets.reserve(Pool::PlannedGraphics, width as usize * height as usize * 4))
             .transpose()
-            .map_err(|_| "surface memory")?;
+        else {
+            defer();
+            return Ok(());
+        };
+        let Ok(_cpu) = budgets.reserve(Pool::Temporary, quads.len() * Frame::CPU_PER_QUAD) else {
+            defer();
+            return Ok(());
+        };
+        let mut ui = Frame::new(quads.len());
+        ui.view(size, Canvas::new([0, 0, width, height], None), &quads);
+        let Ok(_gpu) = budgets.reserve(Pool::PlannedGraphics, ui.bytes()) else {
+            defer();
+            return Ok(());
+        };
         let Some(frame) = self.native.acquire(&self.window, size, replacement)? else {
             return Ok(());
         };
         let display = &self.native.display;
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = display.device.create_command_encoder(&Default::default());
-        let _cpu = budgets
-            .reserve(Pool::Temporary, quads.len() * Frame::CPU_PER_QUAD)
-            .map_err(|_| "canvas memory")?;
-        let mut ui = Frame::new(quads.len());
-        ui.view(size, Canvas::new([0, 0, width, height], None), &quads);
-        let _gpu = budgets
-            .reserve(Pool::PlannedGraphics, ui.bytes())
-            .map_err(|_| "canvas upload")?;
+
         drop(encoder.begin_render_pass(&w::RenderPassDescriptor {
             color_attachments: &[Some(attachment(
                 &view,
@@ -458,6 +564,10 @@ impl<'a> Screen<'a> {
         self.window.pre_present_notify();
         display.queue.present(frame);
         surface::drain(&display.device)?;
+        if self.deferred {
+            self.deferred = false;
+            self.window.set_title(&self.title);
+        }
         drop(scene_charge);
         Ok(())
     }
@@ -474,6 +584,21 @@ fn placed(device: &w::Device, mesh: ax_bench::cartridge::StaticMesh<'_>) -> (Mes
 }
 
 impl App {
+    fn preview_target(
+        budgets: &Budgets,
+        mut size: [u32; 2],
+        buffers: usize,
+    ) -> Option<([u32; 2], Reservation<'_>)> {
+        while !size.contains(&0) {
+            let bytes = size[0] as usize * size[1] as usize * 12 + 96 + buffers;
+            if let Ok(charge) = budgets.reserve(Pool::PlannedGraphics, bytes) {
+                return Some((size, charge));
+            }
+            size = size.map(|n| n / 2);
+        }
+        None
+    }
+
     fn viewport<'a>(
         &self,
         device: &w::Device,
@@ -488,9 +613,19 @@ impl App {
         let [x, y, w, h] = rect;
         if w > 0. && h > 0. && x + w <= width as f32 && y + h <= height as f32 {
             let clip = camera(rect, s.get("angle")?, s.get("zoom")?);
-            let mut draws = Vec::new();
-            let mut worlds = Vec::new();
-            for item in s.get::<Table>("draws")?.sequence_values::<Table>() {
+            let items = s.get::<Table>("draws")?;
+            let count = items.raw_len();
+            let buffers = count * (64 + size_of::<Draw>());
+            let Ok(_staging) = budgets.reserve(Pool::Temporary, buffers) else {
+                return Ok(None);
+            };
+            let Some((size, charge)) = Self::preview_target(budgets, [w as u32, h as u32], buffers)
+            else {
+                return Ok(None);
+            };
+            let mut draws = Vec::with_capacity(count);
+            let mut worlds = Vec::with_capacity(count);
+            for item in items.sequence_values::<Table>() {
                 let item = item?;
                 let world = Mat4::from(Affine3A::from_cols_array(&item.get(1)?));
                 if !(clip * world).is_finite() {
@@ -513,15 +648,7 @@ impl App {
                     )
                 });
             }
-            let scene_charge = Some(
-                budgets
-                    .reserve(
-                        Pool::PlannedGraphics,
-                        w as usize * h as usize * 12 + 96 + draws.len() * (64 + size_of::<Draw>()),
-                    )
-                    .map_err(|_| "viewport memory")?,
-            );
-            let target = Targets::new(device, [w as u32, h as u32]);
+            let target = Targets::new(device, size);
             let light = Lighting {
                 clip,
                 eye: Vec3::Z,
@@ -544,7 +671,7 @@ impl App {
                 ..Default::default()
             });
             blit.draw(&mut pass, &source, rect);
-            return Ok(scene_charge);
+            return Ok(Some(charge));
         }
         Ok(None)
     }

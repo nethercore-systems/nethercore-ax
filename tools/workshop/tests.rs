@@ -5,13 +5,20 @@ const SIZE: [u32; 2] = [1152, 768];
 
 impl App {
     fn point(&self, id: &str) -> Result<[f64; 2]> {
+        self.at(id, SIZE)
+    }
+
+    fn at(&self, id: &str, size: [u32; 2]) -> Result<[f64; 2]> {
         self.vm
             .run(|_| {
-                let rows: Table = self.handler.call(("paint", "", 0, 0, SIZE[0], SIZE[1]))?;
+                let rows: Table = self.handler.call(("paint", "", 0, 0, size[0], size[1]))?;
                 for row in rows.sequence_values::<Table>() {
                     let r = row?;
                     if matches!(r.get::<mlua::Value>("id")?, mlua::Value::String(s) if s == id) {
-                        return Ok([r.get::<f64>(1)? + 10., r.get::<f64>(2)? + 10.]);
+                        return Ok([
+                            r.get::<f64>(1)? + r.get::<f64>(3)? / 2.,
+                            r.get::<f64>(2)? + r.get::<f64>(4)? / 2.,
+                        ]);
                     }
                 }
                 Err(mlua::Error::runtime(format!("missing {id}")))
@@ -40,6 +47,297 @@ impl App {
                 .call::<()>(self.state.clone())
         }).map_err(|e| format!("{expression}: {e}").into())
     }
+}
+
+const START: &str = include_str!("../../examples/pickup/workshop.toml");
+
+fn variant(name: &str, source: &str) -> Result<std::path::PathBuf> {
+    let dir = materials(name)?;
+    fs::write(dir.join("ax.toml"), source)?;
+    fs::copy("examples/pickup/workshop.luau", dir.join("main.luau"))?;
+    Ok(dir)
+}
+
+#[test]
+fn property_paths() -> Result<()> {
+    for (i, form) in [
+        "properties.mesh = 'pickup'",
+        "properties = { mesh = 'pickup' }",
+        "[scene.records.training.properties]\nmesh = 'pickup'",
+        "[scene.records.training.properties]",
+        "properties = {}",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let src = START
+            .replace("[scene.fields]", "[scene.fields]\nmesh = 'string'")
+            .replace("properties = { target = 5 }", &format!("{form} # keep"));
+        let dir = variant(&format!("paths{i}"), &src)?;
+        let app = App::start(Some(&dir))?;
+        app.enter("field:amount", "25")?;
+        app.check("d.dirty and r.training.properties.amount == 25")?;
+        app.click("undo")?;
+        app.check("not d.dirty")?;
+        app.click("redo")?;
+        app.click("save")?;
+        drop(app);
+        let reopened = App::start(Some(&dir))?;
+        reopened
+            .check("not d.dirty and not r.training.mesh and r.training.properties.amount == 25")?;
+        if i < 3 {
+            reopened.check("r.training.properties.mesh == 'pickup'")?;
+        }
+        assert!(fs::read_to_string(dir.join("ax.toml"))?.contains("# keep"));
+        fs::write(
+            dir.join("main.luau"),
+            "local t=ax.record('training') return {init=function() assert(t.properties.amount==25) end,update=function() ax.finish_match({scores={if t.mesh then 1 else 0,if t.properties.mesh=='pickup' then 1 else 0}}) end,draw=function() end}",
+        )?;
+        if std::env::var_os("AX_WORKSHOP_TRACE").is_some() {
+            println!("Project {}", dir.display());
+        } else {
+            fs::remove_dir_all(dir)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mesh_paths() -> Result<()> {
+    let (header, _) = START.split_once("[scene.records.training]").unwrap();
+    for (i,record) in [
+        "[scene.records]\ntraining.kind='marker'\ntraining.mesh='pickup' # keep\ntraining.properties.mesh='metadata'",
+        "[scene.records]\ntraining={mesh='pickup',kind='marker',properties.mesh='metadata'} # keep",
+        "[scene.records]\ntraining={kind='marker',properties.mesh='metadata',mesh='pickup'} # keep",
+        "[scene]\nrecords={training.kind='marker', training.mesh='pickup', training.properties.mesh='metadata'} # keep",
+        "[scene.records.training]\nkind='marker'\nmesh='pickup' # keep\ntranslation=[1, # X\n2, 3]",
+    ].iter().enumerate() {
+        let src=format!("{header}mesh='string'\n{record}\n").replace('\n',"\r\n");
+        let dir=variant(&format!("detach{i}"),&src)?;
+        let app=App::start(Some(&dir))?;
+        app.click("mesh")?;
+        app.click("choose:")?;
+        app.check("d.dirty and not r.training.mesh")?;
+        app.click("mesh")?;
+        app.click("choose:pickup")?;
+        app.enter("field:mesh","changed")?;
+        app.enter("translation1","-1.25")?;
+        app.click("save")?;
+        App::start(Some(&dir))?.check("r.training.mesh=='pickup' and r.training.properties.mesh=='changed' and r.training.translation[1]==-1.25")?;
+        let saved=fs::read_to_string(dir.join("ax.toml"))?;
+        assert!(saved.contains("# keep\r\n"));
+        if i==4 {assert!(saved.contains("[-1.25, # X\r\n2, 3]"));}
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn numeric_tokens() -> Result<()> {
+    let dir = variant("tokens", START)?;
+    let app = App::start(Some(&dir))?;
+    app.vm.run(|lua| {
+        lua.load("local s=...; s.before=project.read('ax.toml').revision")
+            .call::<()>(app.state.clone())
+    })?;
+    for field in ["field:target", "translation1", "rotation1", "scale1"] {
+        for token in [
+            "9007199254740993",
+            "-9007199254740993",
+            "1 # comment",
+            "1\nmesh='pickup'",
+            "nan",
+        ] {
+            app.enter(field, token)?;
+            app.check("d.revision==s.before and not d.dirty and s.message ~= '' and r.training.properties.target == 5")?;
+            app.dispatch("Escape", "", [0.; 2], SIZE)?;
+        }
+    }
+    app.enter("field:target", "9007199254740992")?;
+    app.check("r.training.properties.target == 9007199254740992")?;
+    app.click("undo")?;
+    app.check("not d.dirty")?;
+    assert_eq!(fs::read_to_string(dir.join("ax.toml"))?, START);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn text_overflow() -> Result<()> {
+    let dir = variant("text", START)?;
+    let app = App::start(Some(&dir))?;
+    app.enter("field:target", "9")?;
+    app.click("undo")?;
+    for tail in ["x", "é"] {
+        app.click("field:pickup type")?;
+        for _ in 0..255 {
+            app.dispatch("text", "x", [0.; 2], SIZE)?;
+        }
+        app.dispatch("text", tail, [0.; 2], SIZE)?;
+        for _ in 0..2 {
+            app.dispatch("Enter", "", [0.; 2], SIZE)?;
+            app.check("not d.dirty and s.message:find('255') and not r.training.properties['pickup type']")?;
+        }
+        app.dispatch("Escape", "", [0.; 2], SIZE)?;
+    }
+    app.click("redo")?;
+    app.check("r.training.properties.target==9")?;
+    app.click("undo")?;
+    assert_eq!(fs::read_to_string(dir.join("ax.toml"))?, START);
+    app.enter("field:pickup type", &format!("{}é", "x".repeat(253)))?;
+    app.check("#r.training.properties['pickup type']==255")?;
+    app.click("undo")?;
+    app.check("not d.dirty")?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+fn children(count: usize) -> Result<std::path::PathBuf> {
+    let mut src = START.to_owned();
+    for i in 0..count {
+        src +=
+            &format!("\n[scene.records.obj{i}]\nkind='marker'\nparent='training'\nmesh='pickup'\n");
+    }
+    variant(&format!("children{count}"), &src)
+}
+
+#[test]
+fn dirty_resize() -> Result<()> {
+    for count in [240, 254] {
+        let dir = children(count)?;
+        let app = App::start(Some(&dir))?;
+        app.click("node:training")?;
+        app.enter("field:target", "9")?;
+        app.check("d.dirty and r.training.properties.target==9")?;
+        let budgets = Budgets::new(32 << 20);
+        for size in [[1920, 1080], [3840, 2160], [5120, 2880], [720, 540]] {
+            app.dispatch("resize", "", [0.; 2], size)?;
+            let (quads, _charge) = app.deliver("paint", "", [0.; 2], size, &budgets)?;
+            assert!(budgets.usage(Pool::Temporary).live >= quads.capacity() * size_of::<Quad>());
+            let _output = budgets
+                .reserve(
+                    Pool::PlannedGraphics,
+                    size[0] as usize * size[1] as usize * 4,
+                )
+                .unwrap();
+            let [_, _, w, h]: [u32; 4] = app.state.get("view")?;
+            let (target, _scene) =
+                App::preview_target(&budgets, [w, h], count * (64 + size_of::<Draw>())).unwrap();
+            assert_eq!(target == [w, h], size[0] != 5120);
+            println!(
+                "{count} children {size:?} target {target:?} temporary {:?} graphics {:?}",
+                budgets.usage(Pool::Temporary),
+                budgets.usage(Pool::PlannedGraphics)
+            );
+        }
+        assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+        assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
+        let size = [1920, 1080];
+        let point = app.at("save", size)?;
+        for event in ["down", "up"] {
+            app.dispatch(event, "", point, size)?;
+        }
+        App::start(Some(&dir))?.check("not d.dirty and r.training.properties.target==9")?;
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn recover_dirty_editor() -> Result<()> {
+    let dir = variant("recover", START)?;
+    let mut app = App::start(Some(&dir))?;
+    app.enter("field:target", "9")?;
+    let small = Budgets::new(1);
+    assert!(app.deliver("paint", "", [0.; 2], SIZE, &small).is_err());
+    assert_eq!(small.usage(Pool::Temporary).peak, 0);
+    let full = small.reserve(Pool::PlannedGraphics, 128 << 20).unwrap();
+    assert!(App::preview_target(&small, SIZE, 0).is_none());
+    drop(full);
+    assert!(app.vm.run(|lua| charge_native(lua, u32::MAX)).is_err());
+    assert!(app.dispatch("paint", "", [0.; 2], SIZE).is_err());
+    app.restart()?;
+    app.check("d.dirty and r.training.properties.target==9 and not s.capture")?;
+    app.click("undo")?;
+    app.check("not d.dirty and r.training.properties.target==5")?;
+    app.click("redo")?;
+    app.click("save")?;
+    App::start(Some(&dir))?.check("not d.dirty and r.training.properties.target==9")?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn tree_focus() -> Result<()> {
+    let dir = children(10)?;
+    let app = App::start(Some(&dir))?;
+    let small = [720, 540];
+    let id = (0..10)
+        .map(|i| format!("node:obj{i}"))
+        .find(|id| app.at(id, small).is_err())
+        .unwrap();
+    app.click(&id)?;
+    app.dispatch("down", "", app.point(&id)?, SIZE)?;
+    app.check("s.capture==s.focus")?;
+    app.dispatch("resize", "", [0.; 2], small)?;
+    app.check("not s.capture and s.focus=='node:training'")?;
+    app.dispatch("Enter", "", [0.; 2], small)?;
+    app.check("s.focus=='node:training' and s.selected=='training' and not s.capture")?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn dense_labels_cycle() -> Result<()> {
+    let dir = children(9)?;
+    let app = App::start(Some(&dir))?;
+    let mut selected = std::collections::BTreeSet::new();
+    let size = [720, 540];
+    app.dispatch("resize", "", [0.; 2], size)?;
+    for id in (0..9)
+        .map(|i| format!("obj{i}"))
+        .chain(["training".to_owned()])
+    {
+        if let Ok(p) = app.at(&format!("point:{id}"), size) {
+            for _ in 0..10 {
+                for event in ["down", "up"] {
+                    app.dispatch(event, "", p, size)?;
+                }
+                selected.insert(app.state.get::<String>("selected")?);
+            }
+        }
+    }
+    assert_eq!(selected.len(), 10);
+    app.check("not d.dirty")?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn coincident_labels() -> Result<()> {
+    let dir = variant("coincident", START)?;
+    let app = App::start(Some(&dir))?;
+    app.enter("scene", "arena")?;
+    app.enter("scene", "extra")?;
+    app.enter("place", "child")?;
+    app.enter("translation1", "0")?;
+    app.click("save")?;
+    let saved = fs::read(dir.join("ax.toml"))?;
+    for size in [SIZE, [720, 540], SIZE] {
+        app.dispatch("resize", "", [0.; 2], size)?;
+        for id in ["arena", "extra", "child"] {
+            let p = app.at(&format!("point:{id}"), size)?;
+            for event in ["down", "up"] {
+                app.dispatch(event, "", p, size)?;
+            }
+            app.check(&format!(
+                "s.selected=='{id}' and s.world['{id}'][10]==0 and not d.dirty"
+            ))?;
+        }
+    }
+    assert_eq!(saved, fs::read(dir.join("ax.toml"))?);
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 #[test]

@@ -95,7 +95,8 @@ impl Meter {
     }
 }
 
-pub(crate) fn charge_native(lua: &Lua, units: u32) -> Result<()> {
+/// Charge host callbacks against the active protected dispatch, never a guest binding.
+pub fn charge_native(lua: &Lua, units: u32) -> Result<()> {
     let meter = lua
         .app_data_ref::<Rc<Meter>>()
         .filter(|meter| meter.deadline.get().is_some())
