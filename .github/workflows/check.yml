@@ -67,7 +67,7 @@ jobs:
           persist-credentials: false
       - run: ./tools/check.sh ci
         if: steps.path.outputs.skip_full != '1'
-      - name: Qualify Game axis rays on the native release Console
+      - name: Qualify Game axis rays and ball pairs on the native release Console
         if: steps.path.outputs.skip_full != '1'
         run: |
           mkdir -p target/report

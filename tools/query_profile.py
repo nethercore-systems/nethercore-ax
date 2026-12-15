@@ -94,10 +94,13 @@ if __name__ == "__main__":
     build, test, report, trace = map(Path, sys.argv[1:])
     evidence = profile(build.read_text(encoding="utf-8"))
     data = test.read_text(encoding="utf-8")
-    record, = re.findall(r"AX-QUERIES (\{.*\})", data)
+    records = re.findall(r"AX-QUERIES (\{.*\})", data)
     check("test result: ok. 2 passed; 0 failed;" in data, "missing release observation")
-    result = json.loads(record)
-    check(result["straight"] == result["corrected"] and len(result["straight"]) == 28, "incomplete replay")
+    results = [json.loads(record) for record in records]
+    check([r["profile"] for r in results] == ["axis-box-v1", "ball-v1"], "missing query profile")
+    for result in results:
+        check(result["straight"] == result["corrected"] and len(result["straight"]) == 28
+              and len(result["prediction"]) == 26, "incomplete replay: " + result["profile"])
+        print(evidence["host"], result["profile"], result["rom"], result["work"])
     report.write_text(json.dumps(evidence, indent=2), encoding="utf-8")
-    trace.write_bytes((record + "\n").encode())
-    print(evidence["host"], result["profile"], result["rom"], result["work"])
+    trace.write_bytes(("\n".join(records) + "\n").encode())
