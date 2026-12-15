@@ -1,8 +1,8 @@
 -- Analytic controls in both dimensions, each batch in a fresh update.
 local tick = 0
 local function update()
-    local dim = if tick < 13 then 2 else 3
-    local batch = if dim == 2 then tick else tick-13
+    local dim = if tick < 15 then 2 else 3
+    local batch = if dim == 2 then tick else tick-15
     local function v(x,y) return if dim == 2 then {x,y} else {0,y,x} end
     local function ball(id,x,y) return {"ball",id,1,v(x,y),1} end
     local zero = v(-0,0)
@@ -173,7 +173,7 @@ local function update()
         local h = check("sweep")
         close(h[3][axis],0.6); close(h[3][2],0.8)
         for i=4,5 do close(h[i][axis]/u,-0.6); close(h[i][2]/u,-0.8) end
-    else
+    elseif batch == 12 then
         local r = 1/67108864
         q[4],q[5],a[4],a[5] = r,v(786431,0),v(500001,2*r),r
         local h = check("sweep")
@@ -189,8 +189,37 @@ local function update()
         q[4],q[5],a[4],a[5] = k,v(0,4*k),v(0,4*k),k
         h = check("sweep")
         assert(h[1] == 0.5 and h[3][2] == 1 and h[4][2] == 3*k and h[5][2] == 3*k)
+    elseif batch == 13 then
+        -- The large surface passes through zero. Both local offsets
+        -- cancel their centres at touch, also after swapping roles.
+        local u = 1/1048576
+        q[3],q[4],a[4],a[5] = v(-480000,-640000),800000,v(3*u,4*u),5*u
+        local function touch(op)
+            local h = check(op)
+            assert(h[1] == 0)
+            for i=4,5 do assert(h[i][axis] == 0 and h[i][2] == 0) end
+        end
+        touch("contact"); touch("sweep")
+        q[5] = v(-3,-4); touch("sweep")
+        q[5],q[3],q[4],a[4],a[5] = zero,a[4],a[5],q[3],q[4]
+        touch("contact")
+        q[3] = zero
+        local h = check("contact")
+        assert(h[4][axis] == -3*u and h[4][2] == -4*u and h[5][axis] == 0 and h[5][2] == 0)
+        close((h[4][axis]*h[3][axis]+h[4][2]*h[3][2])/u,5)
+    else
+        -- With c=sqrt((5+u)^2-16), A enters at x=3-c. Rationalize
+        -- (3-c)/u=-(10+u)/(3+c); the B surface gives the same point.
+        local u = 1/1152921504606846976
+        for sign=-1,1,2 do
+            q[3],q[4],q[5],a[4],a[5] = v(-sign,0),u,v(2*sign,0),v(3*sign,4),5
+            local h = check("sweep")
+            close(h[4][axis]/u*sign+5/3,3/5); close(h[4][2]/u,4/5)
+            close(h[5][axis]/u*sign,-16/15); close(h[5][2]/u,4/5)
+            assert(h[4][axis] == h[5][axis] and h[4][2] == h[5][2])
+        end
     end
     tick += 1
-    if tick == 26 then ax.finish_match({draw=true}) end
+    if tick == 30 then ax.finish_match({draw=true}) end
 end
 return {init=function() end,update=update,draw=function() end}
