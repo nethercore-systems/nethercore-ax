@@ -38,13 +38,15 @@ ANIMATED_DRAW = '''    draw = function()
 '''
 
 
+def chunk(tag, data):
+    return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag+data))
+
+
 def png(pixels, size=(2, 2), *, rgb=False, filtered=None):
-    def chunk(tag, data):
-        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag+data))
     header = struct.pack('>2I5B', *size, 8, 2 if rgb else 6, 0, 0, 0)
     rows = filtered or b''.join(b'\0'+bytes(pixels[i]+pixels[i+1]) for i in (0, 2))
     stream = zlib.compress(rows)
-    chunks = chunk(b'IDAT', stream) if not rgb else chunk(b'IDAT', stream[:3])+chunk(b'IDAT', stream[3:])
+    chunks = chunk(b'IDAT', stream) if not rgb else b''.join(chunk(b'IDAT', bytes([x])) for x in stream)
     return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR', header)+chunks+chunk(b'IEND', b'')
 
 
@@ -75,7 +77,7 @@ def rig(doc, view):
         doc['animations'].append(dict(name=name,channels=channels,samplers=samplers))
 
 
-def project(source, packed, edited=False, *, green=None, animated=False, extra_count=None):
+def project(source, packed, edited=False, *, green=None, animated=False, extra_count=None, hidden=False):
     source.mkdir()
     name = 'mesh.glb' if packed else 'mesh.gltf'
     (source/'ax.toml').write_text(f'mesh_source="{name}"\n'+(PICKUP/'ax.toml').read_text(), newline='\n')
@@ -98,6 +100,8 @@ def project(source, packed, edited=False, *, green=None, animated=False, extra_c
     accessors[0].update(min=[-1.25,-.125,0], max=[-.75,.125,0])
     accessors.append(dict(bufferView=view(bytes(sum(m['triangles'], ()))), componentType=5121, count=12, type='SCALAR'))
     base = BASE.copy()
+    if hidden:
+        base[0] = (*base[0][:3], 0)
     if edited:
         base[2] = (214, 37, 83, 128)
     emission, factor = EMIT, [1,1,1]
@@ -108,6 +112,8 @@ def project(source, packed, edited=False, *, green=None, animated=False, extra_c
         factor = [0,scale,0]
     for i, pixels in enumerate([base, MR, [NORMAL]*4, AO, emission]):
         blob = png(pixels)
+        if hidden and i == 2:
+            blob = png(None, rgb=True, filtered=(b'\0'+bytes(NORMAL[:3])*2)*2)
         if packed:
             images.append(dict(bufferView=view(blob), mimeType='image/png'))
         else:
@@ -355,6 +361,21 @@ class MaterialImport(unittest.TestCase):
                         self.assertEqual(export(exe, root/token, out, f'{name}: material 0: emissiveFactor'), good)
                 self.assertEqual(export(exe, root/'good', out), good)
 
+    def test_hidden_rgb(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for packed in (False, True):
+                source = root/str(packed)
+                project(source, packed, hidden=True)
+                rom = export(DEVKIT, source, root/'game.axrom')
+                if not packed:
+                    reference = rom
+                self.assertEqual(rom, reference)
+                manifest, script = struct.unpack_from('<II', rom, 8)
+                pixels = decoded_static(rom[20+manifest+script:])
+                self.assertEqual(pixels[:4], bytes((*BASE[0][:3], 0)))
+                self.assertEqual(pixels[-16:], bytes(NORMAL)*4)
+
     def test_portable(self):
         exe = DEVKIT
         with tempfile.TemporaryDirectory() as folder:
@@ -418,7 +439,15 @@ class MaterialImport(unittest.TestCase):
             asset.write_bytes(json.dumps(doc).encode())
             reject(reason)
         asset.write_bytes(original)
+        valid_png = png(BASE)
+        stream = valid_png[41:-16]
+        def idat(data):
+            return valid_png[:33]+chunk(b'IDAT', data)+valid_png[-12:]
+        ceiling = (16<<20)//(4*(5+3)+5)
         for i, blob, reason in [
+            (0, idat(stream[:-1]), 'zlib'), (0, idat(stream+b'\0'), 'zlib'),
+            (0, valid_png[:33]+chunk(b'tEXt', b'k\0v')+valid_png[33:], 'IHDR'),
+            (0, png(BASE, (ceiling,1)), 'zlib'), (0, png(BASE, (ceiling+1,1)), 'oversized'),
             (3, png(AO, (1,4)), 'grids'), (0, png(BASE, (2**32-1,2**32-1)), 'oversized'),
             (0, png(BASE, (1,1)), 'zlib'), (0, png(BASE)[:-1], 'truncated'),
             (0, png(None, filtered=b'\5'+bytes(17)), 'row filter'),
