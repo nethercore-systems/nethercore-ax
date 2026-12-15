@@ -69,6 +69,11 @@ unsafe extern "C-unwind" fn interrupt(l: State, gc: i32) {
 }
 
 impl Vm {
+    #[cfg(test)]
+    pub(super) fn requested_bytes(&self) -> u64 {
+        self.arena.requested.get()
+    }
+
     pub(super) fn new(
         source: &str,
         context: &Context,

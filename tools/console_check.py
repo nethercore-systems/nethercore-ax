@@ -220,7 +220,7 @@ def check_devkit(bin_dir, root, env):
     def run(args, code=0):
         return devkit(kit, root, isolated, args, code)
 
-    assert b'export PROJECT_DIR' in run('').stdout
+    assert b'export PROJECT_DIR' in run('examples').stdout
     run('copy queries source')
     shutil.copy2(bin_dir / console.name, project / console.name)
     run('export source standalone.axrom')

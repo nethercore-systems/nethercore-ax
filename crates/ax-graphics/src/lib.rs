@@ -106,6 +106,10 @@ pub struct Draw {
     specular: f32,
 }
 impl Draw {
+    pub fn rgb24(rgb: u32) -> [f32; 3] {
+        [16, 8, 0].map(|shift| ((rgb >> shift) & 255u32) as f32 / 255.)
+    }
+
     pub fn unlit(offset: Vec3, base: [f32; 3]) -> Self {
         Self {
             offset_rough: offset.extend(0.).to_array(),
@@ -198,6 +202,21 @@ pub struct Lighting {
 }
 pub struct MeshRenderer(w::RenderPipeline);
 impl MeshRenderer {
+    /// Unlit positions with one world matrix per draw in the existing palette buffer.
+    pub fn placed(
+        device: &w::Device,
+        vertices: &[u8],
+        stride: u64,
+        indices: &[u8],
+    ) -> (Self, Mesh) {
+        let renderer = Self::with_layout(
+            device,
+            ("placed", "fragment"),
+            stride,
+            &w::vertex_attr_array![0=>Float32x3],
+        );
+        (renderer, Mesh::buffers(device, vertices, indices))
+    }
     /// Use the admitted static-v1 buffers directly, without expanding normals/UVs.
     pub fn positions(device: &w::Device, xyz: &[u8], indices: &[u8]) -> (Self, Mesh) {
         let renderer = Self::with_layout(

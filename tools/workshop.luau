@@ -1,0 +1,356 @@
+return function(ui, s, preview, replace, quote, number, projectPoint)
+    local file = 'ax.toml'
+    local records, fields, ids, names = {}, {}, {}, {}
+    local doc, edit, drag, hidden, picker, palette
+    local colors = {}
+    local children = {}
+    s.focus, s.zoom, s.angle, s.activations = 'tree', 6, 0, 0
+    s.world, s.message = {}, ''
+
+    local function refresh()
+        doc = assert(project.read(file))
+        s.dirty = doc.dirty
+        records = doc.scene and doc.scene.records or {}
+        fields = doc.scene and doc.scene.fields or {}
+        s.world = assert(preview(doc.source))
+        ids, names, colors, children = {}, {}, {}, {}
+        -- Optional project convention: record references to RGB24 base colors.
+        local base = fields.base
+        palette = fields.material == 'record' and base and base.min == 0 and base.max == 16777215
+        for id,r in records do
+            ids[#ids+1] = id
+            local parent = r.parent or ''
+            local group = children[parent] or {}
+            group[#group+1] = id
+            children[parent] = group
+            local rgb = palette and r.properties and r.properties.base
+            if rgb and rgb%1 == 0 then colors[id] = rgb end
+        end
+        for name in fields do names[#names+1] = name end
+        if not records[s.selected] then s.selected = ids[1] end
+    end
+    if project then refresh() end
+
+    local function change(op, source, selectId)
+        local ok, err = project[op](file, doc.revision, source)
+        if not ok then
+            s.message = (err.record and err.record..' / ' or '')..(err.field and err.field..': ' or '')..err.detail
+            return
+        end
+        s.message, edit, s.confirm, picker = '', nil, nil, nil
+        if selectId then s.selected = selectId end
+        refresh()
+    end
+
+    local defaults = {translation={0,0,0}, rotation={0,0,0,1}, scale={1,1,1}}
+    local function vector(key, axis, value)
+        if records[s.selected][key] then return replace(doc.source,s.selected,false,key,value,axis) end
+        local a = defaults[key]
+        local text = '['
+        for i = 1, #a do
+            text ..= (if i == axis then value else a[i])..','
+        end
+        return replace(doc.source,s.selected,false,key,text..']')
+    end
+
+    local function commit()
+        local value = edit.text
+        if edit.create then
+            if records[value] then s.message = 'ID already exists: '..value return end
+            if not value:match('^[a-z][a-z0-9_-]*$') then s.message = 'Use a lowercase ID starting with a letter' return end
+            local record = 'kind = "region"'
+            if edit.create == 'place' then
+                local parent = records[s.selected].kind == 'region' and s.selected or records[s.selected].parent
+                local count = 0
+                for _,r in records do if r.mesh and r.parent == parent then count += 1 end end
+                record = 'kind = "marker", mesh = '..quote(s.mesh)..', translation = ['..(2*count-1)..', 0, 0]'
+                if parent then record ..= ', parent = '..quote(parent) end
+            end
+            local src,err = replace(doc.source,nil,false,value,'{ '..record..', properties = {} }')
+            if src then change('edit',src,value) else s.message = err end
+            return
+        end
+        local src, err
+        if edit.kind == 'number' then
+            local n = number(value)
+            if not n then s.message = s.selected..' / '..edit.key..': Enter a valid finite number' return end
+            if palette and not edit.axis and edit.key == 'base' and n%1 ~= 0 then
+                s.message = 'Base color: Enter an RGB24 integer'
+                return
+            end
+            if edit.axis then src,err = vector(edit.key,edit.axis,value)
+            else src,err = replace(doc.source,s.selected,true,edit.key,value) end
+        else
+            src,err = replace(doc.source,s.selected,true,edit.key,quote(value))
+        end
+        if src then change('edit',src) else s.message = err end
+    end
+
+    return function(event, key, x, y, width, height)
+        local rows = {n=0}
+        local function row(id,label,l,t,w,h,selected,right,bottom,group)
+            ui.row(rows,id,label,l-l%1,t-t%1,w-w%1,h-h%1,right or width,bottom or height,selected,group or id)
+        end
+        local narrow = width < 900
+        local left = hidden and 8 or (narrow and 156 or 206)
+        local right = narrow and width-8 or width-304
+        local bottom = narrow and height-322 or height-42
+        s.view = {left,52,right-left,bottom-52}
+        row('tree',hidden and 'Show hierarchy' or 'Hide hierarchy',width-176,8,168,32,hidden)
+        local controls = {}
+        local visible = {}
+        local stacked = {}
+        local node = records[s.selected]
+        local choices
+        if doc then
+            row('scene','New scene',8,8,98,32)
+            row('undo','Undo',110,8,54,32)
+            row('redo','Redo',168,8,54,32)
+            row('save',s.dirty and 'Save *' or 'Save',226,8,68,32)
+            row('orbit','Orbit',left+4,56,58,26)
+            row('in','Zoom +',left+66,56,70,26)
+            row('out','Zoom -',left+140,56,70,26)
+            if not hidden then
+                if s.mesh and node then row('place','Place '..s.mesh,8,54,left-16,32) end
+                local line = 92
+                local function tree(parent, depth)
+                    for _,id in children[parent] do
+                        if line >= bottom then break end
+                        visible[id] = true
+                        row('node:'..id,string.rep('  ',depth)..id,8,line,left-16,26,s.selected == id,left,bottom,'node:'..parent)
+                        line += 28
+                        if children[id] then tree(id,depth+1) end
+                    end
+                end
+                if children[''] then tree('',0) end
+            end
+            s.draws = {}
+            -- Probe only adjacent cells; repeated clicks cycle denser clusters.
+            local slots = {}
+            local heightSlots = (bottom-86)//24
+            local columns = (right-left)//66
+            local handle
+            for _,id in ids do
+                local w = s.world[id]
+                local u,v = projectPoint(s.view,s.angle,s.zoom,w[10],w[11],w[12])
+                local r = records[id]
+                if r.mesh then s.draws[#s.draws+1] = {w,id==s.selected,r.properties and colors[r.properties.material]} end
+                if columns > 0 and heightSlots > 0 and u >= left and u < right and v >= 86 and v < bottom then
+                    local col = (u-left)//66
+                    if col >= columns then col = columns-1 end
+                    local base = col*heightSlots
+                    local line = (v-86)//24+1
+                    if line >= heightSlots then line = heightSlots-1 end
+                    local slot = base+line
+                    for offset = 1,2 do
+                        if not slots[slot] then break end
+                        slot = base+(line+offset)%heightSlots
+                    end
+                    local label = slots[slot]
+                    if label then
+                        local group = stacked[label.id] or {label.labelId}
+                        group[#group+1] = id
+                        stacked[label.id] = group
+                        if id == s.selected then label.labelId,label.selected = id,true end
+                        label[5] = '+'..label.labelId
+                    else
+                        row('point:'..id,id,left+col*66,86+(slot-base)*24,64,22,id==s.selected,right,bottom,'points')
+                        label = rows[rows.n]
+                        label.labelId = id
+                        slots[slot] = label
+                    end
+                    if id == s.selected then handle = label end
+                end
+            end
+            if handle then row('drag','Move X',right-68,56,64,26,true,right,bottom) end
+            if node then
+                local l,t = narrow and 8 or right+8,narrow and bottom+4 or 52
+                local span = width-l-8
+                local w = s.world[s.selected]
+                local path = if node.parent then node.parent..' / '..s.selected else s.selected
+                row(false,path,l,t,span,26,true)
+                row(false,string.format('World  %.3g  %.3g  %.3g',w[10],w[11],w[12]),l,t+28,span,24)
+                t += 54
+                if s.mesh then
+                    row('mesh','Mesh   '..(node.mesh or 'None'),l,t,span,26)
+                    t += 28
+                end
+                for _,k in {'translation','rotation','scale'} do
+                    local a = node[k] or defaults[k]
+                    local cell = (span-84)/#a
+                    row(false,k == 'translation' and 'Position' or k == 'rotation' and 'Rotation' or 'Scale',l,t,82,26)
+                    for i = 1,#a do
+                        local id = k..i
+                        local n = if drag and k == 'translation' and i == 1 then drag.value else a[i]
+                        controls[id] = {key=k,axis=i,kind='number',label=k..' '..('XYZW'):sub(i,i)}
+                        row(id,string.format('%.4g',n),l+84+(i-1)*cell,t,cell-2,26,false,width,height,k)
+                    end
+                    t += 28
+                end
+                local start,origin = rows.n,t
+                -- Navigation can fall back to a sibling. A live draft or choice owns its row.
+                local function slice(anchor)
+                    local count = (height-38-origin+2)//28
+                    local first = if anchor > count then anchor-count+1 else 1
+                    return first,first+count-1
+                end
+                choices = function()
+                    rows.n = start
+                    local first,last = slice(picker.anchor)
+                    for i = first,last do
+                        local value = picker.values[i]
+                        if value == nil then break end
+                        local top = origin+(i-first)*28
+                        if value == false then
+                            row('cancel','Keep '..picker.current,l,top,span,26,true,width,height-38,'choices')
+                        else
+                            row('choose:'..value,if value == '' then 'None' else value,l,top,span,26,value == picker.current,width,height-38,'choices')
+                        end
+                    end
+                    return rows.n > start
+                end
+                if picker then
+                    if not choices() and event ~= 'paint' then
+                        s.focus,s.group,s.message,picker = picker.control,picker.group,'',nil
+                        if event == 'Enter' then return rows end
+                    end
+                else
+                    local first,last = slice(edit and edit.anchor or 1)
+                    for i = first,last do
+                        local k = names[i]
+                        if not k then break end
+                        local kind = fields[k]
+                        if kind ~= 'string' and kind ~= 'record' then kind = 'number' end
+                        local id = 'field:'..k
+                        controls[id] = {key=k,kind=kind,anchor=i}
+                        row(id,k..'   '..(node.properties and node.properties[k] or '-'),l,t,span,26,false,width,height-38,'fields')
+                        t += 28
+                    end
+                end
+            end
+        end
+
+        if event == 'down' or event == 'Enter' or event == 'text' then s.confirm = nil end
+        if event == 'close' then
+            s.close = not s.dirty or s.confirm
+            s.confirm = true
+            s.message = 'Unsaved changes. Save or close again to discard.'
+        end
+        if event == 'blur' or event == 'Escape' or event == 'resize' or event == 'close' then
+            if drag then s.world = drag.original end
+            drag, s.capture = nil,nil
+            if event == 'Escape' then
+                if picker then s.focus,s.group = picker.control,picker.group end
+                edit,s.message,s.confirm,picker = nil,'',nil,nil
+                return rows
+            end
+        end
+        local ancestor
+        local focused = doc and s.focus and s.focus:match('^node:(.+)$')
+        if focused and records[focused] then
+            local parent = records[focused].parent
+            while parent and not visible[parent] do parent = records[parent].parent end
+            if parent then ancestor = 'node:'..parent end
+        end
+        if event == 'paint' then
+            local focus = ui.resolve(rows,s,nil,nil,ancestor)
+            local status = s.message
+            if status == '' then status = if not doc then 'Drop a project folder or ax.toml to open' elseif edit then (edit.label or edit.key)..': '..edit.text..'_' else 'Scene  /  ax.toml' end
+            row(false,status,8,height-34,width-16,28)
+            for i = 1,rows.n do
+                local r = rows[i]
+                if i == focus then r[6] = 0x12578aff elseif r.selected then r[6] = 0x075040ff end
+            end
+            return rows
+        end
+        if edit then
+            if event == 'text' and #edit.text + #key > 255 then edit.overflow = true end
+            if edit.overflow then
+                if event == 'Backspace' then edit.overflow,edit.text,s.message = nil,'',''
+                else s.message = (s.selected or file)..' / '..edit.key..': 255 UTF-8 bytes maximum. Backspace to retype.' end
+            elseif event == 'text' then edit.text ..= key s.message = ''
+            elseif event == 'Backspace' then edit.text = edit.text:gsub('[%z\1-\127\194-\244][\128-\191]*$', '') s.message = ''
+            elseif event == 'Enter' and (edit.create or controls[s.focus]) then commit() end
+            return rows
+        end
+        if drag and (event == 'move' or event == 'up') then
+            drag.value = drag.start + (x-drag.x)/40
+            local src,err = vector('translation',1,string.format('%.17g',drag.value))
+            local worlds
+            if src then worlds,err = preview(src) end
+            s.world,s.message = worlds or drag.original,err or ''
+            if event == 'up' then
+                s.world = drag.original
+                if worlds and drag.start ~= drag.value then change('edit',src) end
+                drag,s.capture = nil,nil
+            end
+            return rows
+        end
+        if drag then return rows end
+        local action = ui.update(rows,s,event,x,y,ancestor)
+        local group = stacked[action]
+        if group then
+            local i = 0
+            for j,id in group do if id == s.selected then i = j break end end
+            action = 'point:'..group[i%#group+1]
+        end
+        if event == 'down' and s.capture == 'drag' then
+            local n = (node.translation or defaults.translation)[1]
+            drag = {x=x,start=n,value=n,original=s.world}
+        end
+        if action then
+            s.capture = nil -- Enter consumes the pending click before changing controls.
+            s.activations += 1
+        end
+        if action and picker then
+            local value = action:match('^choose:(.*)$')
+            local choice = picker
+            picker,s.message = nil,''
+            if value or action == 'cancel' then
+                s.focus,s.group = choice.control,choice.group
+                if value and value ~= choice.current then
+                    local src,err = replace(doc.source,s.selected,choice.control ~= 'mesh',choice.key,if value == '' then '' else quote(value))
+                    if src then change('edit',src) else s.message = err end
+                end
+                return rows
+            end
+        end
+        if action == 'mesh' or (controls[action] and controls[action].kind == 'record') then
+            local mesh = action == 'mesh'
+            local field = if mesh then 'mesh' else controls[action].key
+            local current = if mesh then node.mesh or '' else node.properties and node.properties[field]
+            local values = if mesh then {'',s.mesh} else ids
+            if not mesh and field == 'material' and palette then
+                values = {}
+                for _,id in ids do if colors[id] then values[#values+1] = id end end
+                if #values == 0 then s.message = 'No records with an RGB24 base color' return rows end
+                -- A valid reference can be outside the palette. Enter must keep it.
+                if current and not colors[current] then values[#values+1] = false end
+            end
+            local anchor = 1
+            while current and values[anchor] and values[anchor] ~= current do anchor += 1 end
+            picker = {control=action,group=s.group,key=field,current=current,values=values,anchor=anchor}
+            if choices() then
+                local value = values[picker.anchor]
+                local index = ui.resolve(rows,{focus=if value then 'choose:'..value else 'cancel',group='choices'})
+                s.focus,s.group = rows[index].id,'choices'
+                s.message = 'Select '..field..' or press Escape to cancel'
+            else
+                picker = nil
+            end
+        elseif action == 'tree' then hidden = not hidden
+        elseif action == 'orbit' then s.angle += 0.25
+        elseif action == 'in' and s.zoom > 0.5 then s.zoom *= 0.8
+        elseif action == 'out' and s.zoom < 500 then s.zoom *= 1.25
+        elseif action == 'undo' or action == 'redo' or action == 'save' then change(action)
+        elseif action == 'scene' or action == 'place' then
+            edit = {create=action,key=action == 'scene' and 'Scene ID' or 'Instance ID',text=''}
+            s.message = ''
+        elseif action and controls[action] then edit = controls[action] edit.text = '' s.message = ''
+        elseif action and doc then
+            local id = action:match('^node:(.+)$') or action:match('^point:(.+)$')
+            if id then s.selected = id end
+        end
+        return rows
+    end
+end

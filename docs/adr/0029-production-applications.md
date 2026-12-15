@@ -2,7 +2,7 @@
 
 **Decision:** Owner-directed [distribution boundary](https://github.com/nethercore-systems/nethercore-ax/issues/447); migration pending. This supersedes the application names in [#246](https://github.com/nethercore-systems/nethercore-ax/issues/246) and amends [0008](0008-luau-first-applications.md), [0013](0013-playtest-isolation.md) and [0028](0028-cpu-player.md), not the cartridge contract. Command examples below describe the target; see [current commands](../cpu-player.md) for shipped behavior.
 
-**Current commands:** [Console](https://github.com/nethercore-systems/nethercore-ax/issues/448) combines idle startup and explicit ROM commands. [DevKit](https://github.com/nethercore-systems/nethercore-ax/issues/449) provides CLI authoring and no-argument help. Opening a lone ROM and the visual editor are not yet supported.
+**Current commands:** [Console](https://github.com/nethercore-systems/nethercore-ax/issues/448) combines idle startup and explicit ROM commands. [DevKit](https://github.com/nethercore-systems/nethercore-ax/issues/449) provides CLI authoring and opens the [scene editor](../cpu-player.md#edit-a-scene-in-devkit) without arguments. Opening a lone ROM is not yet supported.
 
 Ship exactly two production executables. AX Core is the shared internal runtime library, not an application, a third process image or a required crate rename. Both applications consume the same implementation and locked baseline. Share policy, not VM state: preserve host-selected grants, distinct allocators where required, metering, immutable admission inputs, fixed ticks, rollback, confirmation and read-only presentation. A project cannot select its privileges.
 

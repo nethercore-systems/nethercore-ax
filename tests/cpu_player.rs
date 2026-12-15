@@ -288,6 +288,55 @@ fn inspect_moved_round_without_a_session() {
 }
 
 #[test]
+#[ignore = "requires an offscreen GPU adapter"]
+fn menu_pixels() {
+    let mut c = Case::empty("menu");
+    fs::create_dir(&c.cwd).unwrap();
+    assert!(
+        export_command()
+            .arg("examples/menu")
+            .arg(c.cwd.join("game.axrom"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    c.put(
+        "session.json",
+        include_bytes!("../examples/menu/session.json"),
+    );
+    c.put("move.json", SCHEMA);
+    c.put("both.bin", script(b"IIPIRIIP"));
+    c.command = "check-texture";
+    for (out, input) in [("first", "--neutral"), ("second", BOTH)] {
+        c.invoke(out, "4", input, 0);
+        // The texture check replays the first and last tick at each size.
+        for (name, w, h) in [("frame-2.raw", 640, 256), ("frame-4.raw", 768, 320)] {
+            let bytes = fs::read(c.cwd.join(out).join(name)).unwrap();
+            assert_eq!(bytes.len(), w * h * 4);
+            for seat in [0, w / 2] {
+                for (row, top) in [("first", 24), ("second", 64)] {
+                    let mut gold = false;
+                    let edge = |y| (h - w * 128 / 320) / 2 + y * w / 320;
+                    for y in edge(top + 2)..edge(top + 30) {
+                        for x in 0..w / 2 {
+                            let i = (y * w + seat + x) * 4;
+                            let [b, g, r, _] = bytes[i..i + 4] else {
+                                unreachable!()
+                            };
+                            if x == w / 4 && y == edge(top + 16) {
+                                assert_eq!(b > 150 && g > 120, row == out);
+                            }
+                            gold |= r > 240 && g > 200 && b < 150;
+                        }
+                    }
+                    assert_eq!(gold, row == out, "{out} {name} seat {seat} row {row}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn staged_examples_use_portable_projects_and_fresh_outputs() {
     let c = Case::empty("examples");
     let cli = |args: &str, success: bool| {
@@ -299,8 +348,8 @@ fn staged_examples_use_portable_projects_and_fresh_outputs() {
         assert_eq!(out.status.success(), success, "{args}: {out:?}");
         String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
     };
-    assert!(cli("", true).contains("export PROJECT_DIR OUTPUT.axrom"));
     let list = cli("examples", true);
+    assert!(list.contains("export PROJECT_DIR OUTPUT.axrom"));
     for label in [
         "pickup: Playable",
         "F8",

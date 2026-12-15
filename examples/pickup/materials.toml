@@ -1,0 +1,40 @@
+contract = 1
+entry = "main.luau"
+mesh = "pickup"
+actions = [["move", "button"]]
+
+[modes]
+pickup-duel = [[2], [2, 1, 1]]
+
+[scene.fields]
+material = "record"
+base = { type = "number", min = 0, max = 16777215 }
+
+[scene.records.red]
+kind = "marker"
+translation = [-4, 3, 0]
+properties = { base = 0xff0000 }
+
+[scene.records.blue]
+kind = "marker"
+translation = [4, 3, 0]
+properties = { base = 0x0000ff }
+
+[scene.records.lane]
+kind = "region"
+translation = [0, 1, 0]
+scale = [2, 1, 1]
+
+[scene.records.west]
+kind = "marker"
+parent = "lane"
+mesh = "pickup"
+translation = [-1, 0, 0]
+properties = { material = "blue" }
+
+[scene.records.east]
+kind = "marker"
+parent = "lane"
+mesh = "pickup"
+translation = [1, 0, 0]
+properties = { material = "blue" }

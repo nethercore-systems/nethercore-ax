@@ -3,6 +3,9 @@
 mod devkit;
 mod examples;
 mod launch;
+#[path = "player/surface.rs"]
+mod surface;
+mod workshop;
 
 use devkit::{Error, Job};
 use examples::EXAMPLES;
@@ -49,7 +52,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let mut out = io::stdout().lock();
     let job = match args.as_slice() {
-        [] => return Ok(writeln!(out, "Nethercore AX DevKit\n{USAGE}")?),
+        [] => return workshop::run(),
         [cmd] if cmd == "examples" => {
             for example in EXAMPLES {
                 writeln!(out, "{}: {}", example.name, example.description)?;
@@ -93,7 +96,7 @@ impl std::error::Error for Error {}
 
 fn main() -> ExitCode {
     #[cfg(windows)]
-    launch::attach_cli(true);
+    launch::attach_cli(env::args_os().len() > 1);
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
