@@ -1026,14 +1026,47 @@ fn collected_updates_or_terminal_fault() {
     assert_eq!(ok, c.run("fresh", "6", "--neutral", 0));
 }
 
+#[path = "support/access_diff.rs"]
+mod access_diff;
+const ACCESS_TEST: &str = "--test cpu_player profile_access";
+
+fn access_report(c: &Case, name: &str, exit: i32) -> Value {
+    // Keep the shared exit, privacy and report assertions intact. A failed
+    // invocation has no trustworthy report to include in the diagnostic.
+    std::panic::catch_unwind(|| c.run(name, "4", BOTH, exit)).unwrap_or_else(|_| {
+        panic!(
+            "{}",
+            access_diff::diff(
+                "Game",
+                name,
+                json!({"exit":exit,"report":"valid"}),
+                json!({"fault":"Player invocation or report failed"})
+            )
+        )
+    })
+}
+
+fn access_value(path: &str, expected: Value, actual: &Value) {
+    if actual != &expected {
+        panic!(
+            "{}",
+            access_diff::diff("Game", path, expected, actual.clone())
+        );
+    }
+}
+
 #[test]
 fn profile_access() {
     let entry = include_str!("support/access.luau");
     let mut c = Case::with_project("access", PROJECT, entry);
     c.command = "draw";
-    let report = c.run("access", "4", BOTH, 0);
-    assert_eq!(report["result"], score(2, 3));
-    assert_eq!(report["views"][0]["rects"], json!([[1, 2, 3, 4, 5]]));
+    let report = access_report(&c, "access", 0);
+    access_value("finish_match.result", score(2, 3), &report["result"]);
+    access_value(
+        "draw.rect",
+        json!([[1, 2, 3, 4, 5]]),
+        &report["views"][0]["rects"],
+    );
     println!("access: {} {}", report["identity"], report["result"]);
     c.command = "run";
     for (name, statement) in [
@@ -1049,9 +1082,13 @@ fn profile_access() {
                 &format!("init = function() {statement}"),
             ),
         );
-        let fault = c.run(name, "4", BOTH, 4);
-        assert_eq!(fault["phase"], "init", "{name}");
-        assert_eq!(fault["reason"], "guest_error", "{name}");
+        let fault = access_report(&c, name, 4);
+        access_value(&format!("{name}.phase"), json!("init"), &fault["phase"]);
+        access_value(
+            &format!("{name}.reason"),
+            json!("guest_error"),
+            &fault["reason"],
+        );
     }
 }
 

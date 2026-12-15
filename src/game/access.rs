@@ -14,9 +14,36 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt::Write, fs};
 
-pub(super) fn diff(profile: &str, path: &str, expected: Value, actual: Value) -> Value {
-    json!({"profile":profile,"path":path,"expected":expected,"actual":actual,
-        "reproduce":"cargo test --locked -p ax-bench --lib game::vm::baseline -- --nocapture"})
+const ACCESS_TEST: &str = "--lib game::vm::baseline";
+#[path = "../../tests/support/access_diff.rs"]
+mod access_diff;
+pub(super) use access_diff::diff;
+
+pub(super) fn completed(profile: &str, actual: Option<i32>) -> Result<i32, Value> {
+    let expected = match profile {
+        "Game" => 52,
+        p if p.starts_with("Editor.") => 40,
+        _ => 80,
+    };
+    match actual {
+        Some(n) if n == expected => Ok(n),
+        _ => Err(diff(profile, "guest.reads", json!(expected), json!(actual))),
+    }
+}
+
+pub(super) fn probe<T, E: std::fmt::Debug>(
+    profile: &str,
+    path: &str,
+    expected: &str,
+    result: Result<T, E>,
+) -> T {
+    result.unwrap_or_else(|error| {
+        let fault: String = format!("{error:?}").chars().take(160).collect();
+        panic!(
+            "{}",
+            diff(profile, path, json!(expected), json!({"fault":fault}))
+        )
+    })
 }
 
 fn expected(profile: &str, rules: &Value) -> Result<Surface, Value> {
@@ -126,7 +153,7 @@ pub(super) fn fresh(want: &[u8], got: &[u8]) -> Result<(), Value> {
 // lookup: do not count its children as independent successful nil reads.
 pub(super) fn reads(profile: &str, policy: &Value) -> String {
     let rules = &policy[profile];
-    let want = expected(profile, rules).unwrap();
+    let want = expected(profile, rules).unwrap_or_else(|error| panic!("{error}"));
     let mut source = String::from("local checked = 0\n");
     for path in rules.as_object().unwrap().keys() {
         if path == "$"
@@ -151,13 +178,6 @@ pub(super) fn reads(profile: &str, policy: &Value) -> String {
             .unwrap();
         }
     }
-    let count = match profile {
-        "Game" => 52,
-        p if p.starts_with("Editor.") => 40,
-        _ => 80,
-    };
-    writeln!(source, "assert(checked == {count})").unwrap();
-    println!("{profile}: {count} guest reads");
     source
 }
 
@@ -172,20 +192,43 @@ pub(super) fn game(policy: &Value) -> Game {
     for name in ["require", "loadstring", "loadfile", "dofile", "class"] {
         let source = format!("local f = {name}");
         fs::write(&entry, &source).unwrap();
-        assert!(
-            build(&dir)
-                .err()
-                .unwrap()
-                .contains("unsupported Game syntax or runtime import")
-        );
-        assert!(crate::game::check_source(&source).is_err());
+        let rejection = build(&dir).err();
+        let refused = crate::game::check_source(&source).is_err();
+        if !refused
+            || !rejection
+                .as_deref()
+                .is_some_and(|s| s.contains("unsupported Game syntax or runtime import"))
+        {
+            panic!(
+                "{}",
+                diff(
+                    "Game",
+                    name,
+                    json!("source and export refusal"),
+                    json!({"refused":refused,"export":rejection})
+                )
+            );
+        }
     }
     let (before, after) = include_str!("../../tests/support/access.luau")
         .split_once("ticks += 1")
         .unwrap();
-    let source = format!("{before}{}ticks += 1{after}", reads("Game", policy));
+    // Preserve the ordinary fixture's score checks and return one receipt per update.
+    let source = format!(
+        r#"local receipts = {{}}
+        {before}{}
+        ticks += 1
+        receipts[ticks] = checked
+        local submit = finish
+        local function finish(result)
+            assert(result.scores[1] == 2 and result.scores[2] == 3)
+            submit({{scores = receipts}})
+        end
+        {after}"#,
+        reads("Game", policy)
+    );
     fs::write(entry, source).unwrap();
-    let rom = build(&dir).unwrap();
+    let rom = probe("Game", "export", "accepted probe source", build(&dir));
     fs::remove_dir_all(dir).unwrap();
     let ctx = Context {
         version: 1,
@@ -196,8 +239,18 @@ pub(super) fn game(policy: &Value) -> Game {
     };
     let budgets = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&budgets);
-    slot.read_rom(rom.bytes(), Some(&ctx)).unwrap();
-    Game::from_rom(slot.installed().unwrap(), &ctx, Delivery::OfflineReplay).unwrap()
+    probe(
+        "Game",
+        "install",
+        "valid ROM",
+        slot.read_rom(rom.bytes(), Some(&ctx)),
+    );
+    probe(
+        "Game",
+        "init",
+        "session, RNG alias and select checks pass",
+        Game::from_rom(slot.installed().unwrap(), &ctx, Delivery::OfflineReplay),
+    )
 }
 
 #[test]

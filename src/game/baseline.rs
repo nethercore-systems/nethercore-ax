@@ -11,6 +11,7 @@ use std::{collections::BTreeMap, ffi::CStr, fs, path::Path};
 
 #[path = "access.rs"]
 mod access;
+use access::{completed, diff, probe};
 #[path = "classification.rs"]
 mod classification;
 
@@ -463,6 +464,103 @@ fn identity(profile: &str, path: &CStr) -> ! {
     panic!("{error}")
 }
 
+fn editor_batch(
+    name: &str,
+    allow: bool,
+    request: bool,
+    policy: &Value,
+    reads: &str,
+) -> Result<Surface, Value> {
+    // Only the test handler knows this receipt. Dispatch still discards returns.
+    let source = format!(
+        r#"
+        local clock = editor_clock
+        local done, captured, direct
+        return function(event)
+            if event == nil then return done, captured, direct end
+            {reads}
+            if clock then captured, direct = clock(), editor_clock() end
+            done = checked
+        end"#
+    );
+    let mut app = probe(
+        name,
+        "start",
+        "active handler",
+        Editor::start(&source, allow, request),
+    );
+    let (vm, handler) = app.active_handler();
+    let rows = editor(vm, Some(handler.environment().unwrap()))
+        .unwrap_or_else(|path| identity(name, path));
+    access::installed(name, policy, &rows);
+    probe(
+        name,
+        "redraw",
+        "guest lookups and clock calls succeed",
+        app.dispatch(Event::Redraw),
+    );
+    let (vm, handler) = app.active_handler();
+    let (count, captured, direct): (Option<i32>, Option<f64>, Option<f64>) = probe(
+        name,
+        "receipt",
+        "read count and clock samples",
+        vm.run(|_| handler.call(())),
+    );
+    let count = completed(name, count)?;
+    for (path, sample) in [
+        ("editor_clock.captured", captured),
+        ("editor_clock.direct", direct),
+    ] {
+        if request && !sample.is_some_and(|v| v.is_finite() && v >= 0.) {
+            return Err(diff(
+                name,
+                path,
+                json!("finite seconds >= 0"),
+                json!(sample),
+            ));
+        }
+    }
+    println!("{name}: {count} guest reads");
+    Ok(rows)
+}
+
+#[test]
+fn editor_receipt_controls() {
+    let policy = classification::expand(&raw(PROBE)).2;
+    let name = "Editor.on";
+    let reads = access::reads(name, &policy);
+    for (batch, path, want, got) in [
+        (
+            format!("if clock then return end\n{reads}"),
+            "guest.reads",
+            json!(40),
+            Value::Null,
+        ),
+        (
+            reads.replacen("checked += 1", "", 1),
+            "guest.reads",
+            json!(40),
+            json!(39),
+        ),
+        (
+            format!("local clock = function() return -1.0 end\n{reads}"),
+            "editor_clock.captured",
+            json!("finite seconds >= 0"),
+            json!(-1.0),
+        ),
+    ] {
+        let error = editor_batch(name, true, true, &policy, &batch).unwrap_err();
+        assert_eq!(error["profile"], name);
+        assert_eq!(error["path"], path);
+        assert_eq!(error["expected"], want);
+        assert_eq!(error["actual"], got);
+        let command = error["reproduce"].as_str().unwrap();
+        assert!(command.contains("--lib game::vm::baseline"));
+        assert_eq!(command.contains("--release"), !cfg!(debug_assertions));
+        println!("{error}");
+    }
+}
+
 fn profiles(policy: &Value) -> BTreeMap<&'static str, Surface> {
     let mut game = access::game(policy);
     let l = game.vm.as_ref().unwrap().l;
@@ -479,7 +577,18 @@ fn profiles(policy: &Value) -> BTreeMap<&'static str, Surface> {
         // independent nil lookup through the actual guest environment.
         for key in [c"require", c"loadstring", c"dofile", c"loadfile", c"class"] {
             lua_getfield(l, -1, key.as_ptr());
-            assert_eq!(lua_type(l, -1), LUA_TNIL, "{key:?}");
+            let kind = lua_type(l, -1);
+            if kind != LUA_TNIL {
+                panic!(
+                    "{}",
+                    diff(
+                        "Game",
+                        key.to_str().unwrap(),
+                        json!("nil"),
+                        json!({"lua_type":kind})
+                    )
+                );
+            }
             lua_pop(l, 1);
         }
         let rows = observe(l);
@@ -490,30 +599,41 @@ fn profiles(policy: &Value) -> BTreeMap<&'static str, Surface> {
     let mut profiles = BTreeMap::from([("Game", game_rows)]);
     let vm = game.vm.as_mut().unwrap();
     let inputs = [crate::Sample::default(); 2];
-    assert!(vm.update(&inputs).unwrap().is_none());
-    assert_eq!(
-        vm.update(&inputs).unwrap().unwrap().values,
-        BTreeMap::from([(1, 2), (2, 3)])
-    );
+    if let Some(early) = probe("Game", "update.1", "no result", vm.update(&inputs)) {
+        panic!("{}", diff("Game", "update.1", Value::Null, json!(early)));
+    }
+    let result = probe("Game", "update.2", "two read receipts", vm.update(&inputs));
+    for tick in [1, 2] {
+        let count = result.as_ref().and_then(|r| r.values.get(&tick)).copied();
+        let count = completed("Game", count).unwrap_or_else(|error| panic!("{error}"));
+        println!("Game update {tick}: {count} guest reads");
+    }
     let source = "return function() end";
-    assert!(
-        matches!(Editor::start(source,false,true),Err(e) if e.to_string().contains("editor clock not granted"))
-    );
+    let refusal = Editor::start(source, false, true)
+        .err()
+        .map(|e| e.to_string());
+    if !refusal
+        .as_deref()
+        .is_some_and(|e| e.contains("editor clock not granted"))
+    {
+        panic!(
+            "{}",
+            diff(
+                "Editor.refused",
+                "start",
+                json!("editor clock not granted"),
+                json!(refusal)
+            )
+        );
+    }
     for (name, allow, request) in [
         ("Editor.off", false, false),
         ("Editor.unrequested", true, false),
         ("Editor.on", true, true),
     ] {
         let reads = access::reads(name, policy);
-        let source = format!(
-            "local clock = editor_clock; return function() {reads} if clock then assert(clock() >= 0 and editor_clock() >= 0) end end"
-        );
-        let mut app = Editor::start(&source, allow, request).unwrap();
-        let (vm, handler) = app.active_handler();
-        let rows = editor(vm, Some(handler.environment().unwrap()))
-            .unwrap_or_else(|path| identity(name, path));
-        access::installed(name, policy, &rows);
-        app.dispatch(Event::Redraw).unwrap();
+        let rows = editor_batch(name, allow, request, policy, &reads)
+            .unwrap_or_else(|error| panic!("{error}"));
         profiles.insert(name, rows);
     }
     let project = project();
@@ -522,7 +642,7 @@ fn profiles(policy: &Value) -> BTreeMap<&'static str, Surface> {
         ("Document.edit", Access::Edit),
         ("Document.save", Access::EditAndSave),
     ] {
-        let (vm, _lease) = project.grant(access).unwrap();
+        let (vm, _lease) = probe(name, "grant", "active document", project.grant(access));
         let mut rows = editor(&vm, None).unwrap_or_else(|path| identity(name, path));
         access::installed(name, policy, &rows);
         let source = access::reads(name, policy)
@@ -533,13 +653,26 @@ fn profiles(policy: &Value) -> BTreeMap<&'static str, Surface> {
             assert(string.sub('abcd',2,3) == 'bc' and sub('abc',-1) == 'c' and ('abc'):sub(2) == 'bc')
             local k,v = next({only=7}); assert(k == 'only' and v == 7)
             assert(read('ax.toml').dirty == false and project.list().documents[1] == 'ax.toml')
+            return checked
         "#;
-        vm.run(|lua| lua.load(source).exec()).unwrap();
+        let count = probe(
+            name,
+            "document.reads",
+            "string, next and project assertions pass",
+            vm.run(|lua| lua.load(source).call::<Option<i32>>(())),
+        );
+        let count = completed(name, count).unwrap_or_else(|error| panic!("{error}"));
+        println!("{name}: {count} guest reads");
         // Invalid scope distinguishes a granted operation from denial before
         // validation, without ever modifying or saving the example project.
         for op in ["list", "read", "edit", "undo", "redo", "save"] {
             let code = format!("local _, e = project.{op}('outside'); return e.code");
-            let result = vm.run(|lua| lua.load(&code).call::<String>(())).unwrap();
+            let result = probe(
+                name,
+                &format!("project.{op}"),
+                "scope or denial code",
+                vm.run(|lua| lua.load(&code).call::<String>(())),
+            );
             rows.get_mut(&format!("project.{op}")).unwrap()["invalid_scope"] = json!(result);
         }
         profiles.insert(name, rows);
