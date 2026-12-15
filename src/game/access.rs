@@ -1,7 +1,7 @@
 //! Independent expectations for the linked inventory. Never read Bindings here.
 use super::{
     Surface, Value,
-    classification::{MEMBERSHIP, PROFILES},
+    classification::{MEMBERSHIP, PROFILES, RESERVED},
     json,
 };
 use crate::{
@@ -21,9 +21,9 @@ pub(super) use access_diff::diff;
 
 pub(super) fn completed(profile: &str, actual: Option<i32>) -> Result<i32, Value> {
     let expected = match profile {
-        "Game" => 55,
-        p if p.starts_with("Editor.") => 40,
-        _ => 80,
+        "Game" => 59,
+        p if p.starts_with("Editor.") => 48,
+        _ => 88,
     };
     match actual {
         Some(n) if n == expected => Ok(n),
@@ -98,6 +98,9 @@ pub(super) fn installed(profile: &str, policy: &Value, rows: &Surface) {
 }
 
 pub(super) fn verify(policy: &Value, runs: &BTreeMap<&str, Surface>) -> Result<(), Value> {
+    if let Some(extra) = runs.keys().find(|p| !PROFILES.contains(p)) {
+        return Err(diff(extra, "$", json!("inactive"), json!("observed")));
+    }
     for profile in PROFILES {
         let Some(rows) = runs.get(profile) else {
             return Err(diff(profile, "$", json!("completed"), Value::Null));
@@ -158,6 +161,7 @@ pub(super) fn reads(profile: &str, policy: &Value) -> String {
     for path in rules.as_object().unwrap().keys() {
         if path == "$"
             || path.starts_with('@')
+            || (profile == "Game" && RESERVED.contains(&path.as_str()))
             || path
                 .split_once('.')
                 .is_some_and(|(root, _)| !want.contains_key(root))
@@ -167,7 +171,7 @@ pub(super) fn reads(profile: &str, policy: &Value) -> String {
         let op = if want.contains_key(path) { "~=" } else { "==" };
         writeln!(
             source,
-            "do local f = {path}; assert(f {op} nil and f == {path}, '{path}'); checked += 1 end"
+            "do local f = {path}; local t = {{ref = f}}; assert(f {op} nil and t.ref == {path}, '{path}'); checked += 1 end"
         )
         .unwrap();
         if let Some(method) = path.strip_prefix("string.") {
@@ -189,7 +193,7 @@ pub(super) fn game(policy: &Value) -> Game {
         fs::copy(format!("examples/pickup/{name}"), dir.join(name)).unwrap();
     }
     let entry = dir.join("main.luau");
-    for name in ["require", "loadstring", "loadfile", "dofile", "class"] {
+    for name in RESERVED {
         let source = format!("local f = {name}");
         fs::write(&entry, &source).unwrap();
         let rejection = build(&dir).err();
@@ -279,6 +283,10 @@ fn drift() {
     rules[method]["decision"] = json!("unknown");
     for (error, path) in [
         (expected(profile, &rules).unwrap_err(), method),
+        (
+            verify(&json!({}), &BTreeMap::from([("System", Surface::new())])).unwrap_err(),
+            "$",
+        ),
         (verify(&json!({}), &BTreeMap::new()).unwrap_err(), "$"),
         (
             verify(

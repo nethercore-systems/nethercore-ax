@@ -318,11 +318,71 @@ fn decision(profile: &str, path: &str) -> Value {
             "scoped document lease",
             "ADR 0011; document.rs: Project::grant",
         ),
-        "os.clock" | "os.date" | "os.time" if game => (
+        "os.difftime" => (
+            "pending qualification",
+            "time arithmetic",
+            "pure difference; no clock read, not yet qualified",
+            "#350",
+        ),
+        "os" | "os.clock" | "os.date" | "os.time" => (
             "intentionally denied",
-            "ambient",
-            "no wall time in simulation",
+            "ambient time",
+            "no ambient time or calendar; Editor clock is a separate grant",
+            "ADR 0008; src/host.rs",
+        ),
+        "debug" | "debug.info" | "debug.traceback" => (
+            "intentionally denied",
+            "diagnostics",
+            "no guest stack inspection",
+            "#350",
+        ),
+        "print" => (
+            "intentionally denied",
+            "output",
+            "no host log grant",
+            "#350",
+        ),
+        "gcinfo" => (
+            "intentionally denied",
+            "GC counter",
+            "host heap usage is not guest input",
+            "#350",
+        ),
+        "collectgarbage" => (
+            "intentionally denied",
+            "GC control",
+            "collection belongs to the host",
+            "#350",
+        ),
+        "newproxy" => (
+            "pending qualification",
+            "proxy",
+            "userdata identity and lifetime unqualified",
+            "#350",
+        ),
+        "_G" | "getfenv" | "setfenv" => (
+            "intentionally denied",
+            "globals",
+            "host selects the guest environment",
             "ADR 0008",
+        ),
+        "tostring" | "string.format" | "@meta.string.__index.format" => (
+            "pending qualification",
+            "formatting",
+            "object identity text is not a stable representation",
+            "#350",
+        ),
+        "load" | "loadstring" => (
+            "intentionally denied",
+            "dynamic code",
+            "no guest compiler grant",
+            "docs/machine.md",
+        ),
+        "require" | "loadfile" | "dofile" | "io" | "package" => (
+            "intentionally denied",
+            "host loading",
+            "no filesystem loader; #217 fixed imports link offline",
+            "ADR 0014",
         ),
         _ => (
             "pending qualification",
@@ -349,8 +409,9 @@ fn insert(rows: &mut Surface, path: &str, row: Value) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) const RESERVED: [&str; 5] = ["require", "loadstring", "loadfile", "dofile", "class"];
 pub(super) const MEMBERSHIP: &str =
-    "230c1c957a21176192f3bcb01dcaf2c492fa82c807f6a11f47b6a8f67e439914";
+    "e4bb30b683fa3fe8f1c4a9aa370c816a7ce730380421f96e1cc7b606fb923b70";
 pub(super) const PROFILES: [&str; 7] = [
     "Game",
     "Editor.off",
@@ -392,6 +453,25 @@ pub(super) fn expand(up: &Surface) -> (Value, Surface, Value) {
         };
         assert!(paths.insert(path, kind).is_none(), "duplicate: {path}");
     }
+    // Negative controls, not registrations in the linked VM.
+    let extras = [
+        "collectgarbage",
+        "load",
+        "loadstring",
+        "require",
+        "loadfile",
+        "dofile",
+        "io",
+        "package",
+    ];
+    for name in extras {
+        let kind = if matches!(name, "io" | "package") {
+            "table"
+        } else {
+            "function"
+        };
+        assert!(paths.insert(name, kind).is_none(), "now upstream: {name}");
+    }
     let pin = format!("{:x}", Sha256::digest(serde_json::to_vec(&paths).unwrap()));
     assert_eq!(pin, MEMBERSHIP, "unreviewed path/kind membership");
     build["membership_sha256"] = json!(pin);
@@ -403,6 +483,8 @@ pub(super) fn expand(up: &Surface) -> (Value, Surface, Value) {
             row["kind"] = json!(kind);
             row["origin"] = json!(if up.contains_key(*path) {
                 "upstream"
+            } else if extras.contains(path) {
+                "CLI/embedding only"
             } else {
                 "AX"
             });

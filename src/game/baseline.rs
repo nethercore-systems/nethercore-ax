@@ -511,6 +511,9 @@ fn editor_batch(
         ("editor_clock.captured", captured),
         ("editor_clock.direct", direct),
     ] {
+        if !request && sample.is_some() {
+            return Err(diff(name, path, Value::Null, json!(sample)));
+        }
         if request && !sample.is_some_and(|v| v.is_finite() && v >= 0.) {
             return Err(diff(
                 name,
@@ -527,20 +530,25 @@ fn editor_batch(
 #[test]
 fn editor_receipt_controls() {
     let policy = classification::expand(&raw(PROBE)).2;
+    let off = "Editor.unrequested";
+    let injected = format!("{}\ncaptured = 1", access::reads(off, &policy));
+    let error = editor_batch(off, true, false, &policy, &injected).unwrap_err();
+    assert_eq!(error["path"], "editor_clock.captured");
+    println!("{error}");
     let name = "Editor.on";
     let reads = access::reads(name, &policy);
     for (batch, path, want, got) in [
         (
             format!("if clock then return end\n{reads}"),
             "guest.reads",
-            json!(40),
+            json!(48),
             Value::Null,
         ),
         (
             reads.replacen("checked += 1", "", 1),
             "guest.reads",
-            json!(40),
-            json!(39),
+            json!(48),
+            json!(47),
         ),
         (
             format!("local clock = function() return -1.0 end\n{reads}"),
