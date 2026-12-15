@@ -162,6 +162,7 @@ fn records_document_round_trip() {
     let (command, _owner) = project.grant(Access::EditAndSave).unwrap();
     let (script, lease) = project.grant(Access::EditAndSave).unwrap();
     let (reader, _read) = project.grant(Access::Read).unwrap();
+    let (editor, _edit) = project.grant(Access::Edit).unwrap();
     for profile in [
         Profile::Game,
         Profile::System,
@@ -172,7 +173,7 @@ fn records_document_round_trip() {
             "assert(project == nil)",
         );
     }
-    for vm in [&command, &script, &reader] {
+    for vm in [&command, &script, &reader, &editor] {
         run(vm, READ);
         run(
             vm,
@@ -195,7 +196,7 @@ fn records_document_round_trip() {
     "#,
     );
     let start = Instant::now();
-    command
+    editor
         .run(|lua| lua.load(EDIT).eval::<bool>())
         .map(|ok| assert!(ok))
         .unwrap();
@@ -204,6 +205,27 @@ fn records_document_round_trip() {
         start.elapsed(),
         source.len(),
         expected.len()
+    );
+    for vm in [&reader, &editor] {
+        run(
+            vm,
+            r#"
+            local current = check(40, 'pickup', 1, true)
+            local ops = {save = project.save}
+            reject('denied', ops.save(name, current.revision))
+            assert(read().revision == current.revision and read().dirty)
+        "#,
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    }
+    run(
+        &reader,
+        r#"
+        local d = read()
+        reject('denied', project.undo(name, d.revision))
+        reject('denied', project.edit(name, d.revision, initial.source))
+        assert(read().revision == d.revision and read().source == d.source)
+    "#,
     );
     run(
         &script,
@@ -342,6 +364,10 @@ fn records_document_round_trip() {
     fs::remove_file(&mesh).unwrap();
     run(&script, "reject('io', project.redo(name, before.revision))");
     fs::write(&mesh, MESH).unwrap();
+    run(
+        &reader,
+        "local d = read(); reject('denied', project.redo(name, d.revision)); assert(read().revision == d.revision)",
+    );
     run(
         &script,
         r#"

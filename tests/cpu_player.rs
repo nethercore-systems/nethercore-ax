@@ -1081,6 +1081,13 @@ fn profile_access() {
         ("released", "ax.released(1,1)"),
         ("readonly", "ax.session = error"),
         ("method", "local suffix = ('abc'):sub(2)"),
+        ("identity", "local s = ('%s'):format({})"),
+        ("clock", "local t = os.clock()"),
+        ("debug", "local d = debug; local trace = d.traceback()"),
+        (
+            "output",
+            "local log = {write = print}; log.write('private')",
+        ),
         ("builtin", "local n = math.abs(-1)"),
     ] {
         c.export(
