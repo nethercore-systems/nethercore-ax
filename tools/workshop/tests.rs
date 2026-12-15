@@ -34,6 +34,13 @@ impl App {
         Ok(())
     }
 
+    fn source(&self) -> Result<String> {
+        Ok(self.vm.run(|lua| {
+            lua.load("return project.read('ax.toml').source")
+                .eval::<String>()
+        })?)
+    }
+
     fn enter(&self, id: &str, value: &str) -> Result<()> {
         self.click(id)?;
         self.dispatch("text", value, [0.; 2], SIZE)?;
@@ -128,6 +135,50 @@ fn mesh_paths() -> Result<()> {
         assert!(saved.contains("# keep\r\n"));
         if i==4 {assert!(saved.contains("[-1.25, # X\r\n2, 3]"));}
         fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn first_line_mesh() -> Result<()> {
+    let (header, _) = START.split_once("[scene.records.training]").unwrap();
+    let rest = format!(
+        " # café\nscene.records.training.kind='marker'\nscene.records.training.properties.mesh='metadata'\n{header}mesh='string'"
+    );
+    let mut plain = None;
+    for mark in ["", "\u{feff}"] {
+        let src = format!("{mark}scene.records.training.mesh='pickup'{rest}");
+        let dir = variant(&format!("first-line-{}", mark.len()), &src)?;
+        let a = App::start(Some(&dir))?;
+        a.click("mesh")?;
+        a.click("choose:")?;
+        assert_eq!(a.source()?, format!("{mark}{rest}"));
+        a.click("undo")?;
+        assert_eq!(a.source()?, src);
+        a.click("redo")?;
+        a.click("mesh")?;
+        a.click("choose:pickup")?;
+        a.enter("field:amount", "25")?;
+        a.enter("translation1", "1")?;
+        a.enter("translation1", "2")?;
+        a.click("save")?;
+        drop(a);
+        let reopened = App::start(Some(&dir))?;
+        reopened.check("not d.dirty and r.training.mesh=='pickup' and r.training.properties.mesh=='metadata' and r.training.properties.amount==25 and r.training.translation[1]==2")?;
+        let saved = reopened.source()?;
+        assert_eq!(
+            saved.strip_prefix(mark),
+            Some(plain.get_or_insert_with(|| saved.clone()).as_str())
+        );
+        if std::env::var_os("AX_WORKSHOP_TRACE").is_some() {
+            fs::write(
+                dir.join("main.luau"),
+                "local t=ax.record('training') return {init=function() assert(t.mesh=='pickup' and t.properties.mesh=='metadata') end,update=function() ax.finish_match({scores={t.properties.amount,t.world[10]}}) end,draw=function() end}",
+            )?;
+            println!("Project {}", dir.display());
+        } else {
+            fs::remove_dir_all(dir)?;
+        }
     }
     Ok(())
 }
@@ -350,25 +401,28 @@ fn collection_creation() -> Result<()> {
         format!("scene={{fields={{{fields}}},records={{training={{{body}}}}}}}"),
         format!("scene={{fields={{{fields}}},records.training={{{body}}}}}"),
         format!("scene.fields={{{fields}}}\nscene.records.training={{{body}}}"),
+        "[scene.fields]\namount='number'\ntarget='number'\n[scene.records.'training']\nkind='region'\nproperties.target=5".to_string(),
+        format!(
+            "[scene.records.training]\nkind='region'\nproperties.target=5\n[scene]\nfields={{{fields}}}"
+        ),
     ];
-    for (i, form) in forms.iter().enumerate() {
-        let src = format!("{top}{form} # keep\n[modes]{modes}# end").replace('\n', "\r\n");
-        let dir = variant(&format!("fix2-form{i}"), &src)?;
+    let mut plain = String::new();
+    for (i, form, mark) in forms
+        .iter()
+        .enumerate()
+        .flat_map(|(i, f)| [(i, f, ""), (i, f, "\u{feff}")])
+    {
+        let src = format!("{mark}{top}{form} # keep\n[modes]{modes}# end").replace('\n', "\r\n");
+        let dir = variant(&format!("collection{i}-{}", mark.len()), &src)?;
         let path = dir.join("ax.toml");
         for (op, id) in [("scene", "arena"), ("place", "west")] {
             let app = App::start(Some(&dir))?;
-            let text = || {
-                app.vm.run(|lua| {
-                    lua.load("return project.read('ax.toml').source")
-                        .eval::<String>()
-                })
-            };
             app.enter(op, id)?;
             app.check(&format!(
                 "d.dirty and r.{id} and r.training.properties.target==5"
             ))?;
             // A single insertion must leave every other byte intact.
-            let edited = text()?;
+            let edited = app.source()?;
             let prefix = src
                 .bytes()
                 .zip(edited.bytes())
@@ -377,9 +431,16 @@ fn collection_creation() -> Result<()> {
             assert!(edited.ends_with(&src[prefix..]));
             app.click("undo")?;
             app.check("not d.dirty")?;
-            assert_eq!(text()?, src);
+            assert_eq!(app.source()?, src);
+            app.enter(op, "training")?;
+            app.check("not d.dirty and s.message:find('already exists')")?;
+            app.dispatch("Escape", "", [0.; 2], SIZE)?;
+            app.vm.run(|lua| lua.load("local d=project.read('ax.toml'); local ok,e=project.edit('ax.toml','stale',d.source); assert(not ok and e.code=='stale' and d.revision==project.read('ax.toml').revision)").exec())?;
+            app.enter("field:target", "invalid")?;
+            app.check("not d.dirty and s.message:find('finite number')")?;
+            app.dispatch("Escape", "", [0.; 2], SIZE)?;
             app.click("redo")?;
-            assert_eq!(text()?, edited);
+            assert_eq!(app.source()?, edited);
             app.check(&format!("d.dirty and r.{id}"))?;
             assert_eq!(fs::read_to_string(&path)?, src);
         }
@@ -396,6 +457,11 @@ fn collection_creation() -> Result<()> {
         a.click("save")?;
         drop(a);
         let saved = fs::read_to_string(path)?;
+        if mark.is_empty() {
+            plain.clone_from(&saved);
+        } else {
+            assert_eq!(saved.strip_prefix(mark), Some(plain.as_str()));
+        }
         assert!(saved.contains(&format!("# keep\n[modes]{modes}# end").replace('\n', "\r\n")));
         App::start(Some(&dir))?.check("not d.dirty and r.training.properties.target==5 and r.arena.properties.target==50 and r.west.parent=='arena' and r.east.parent=='arena' and r.west.properties.amount==40 and r.east.properties.amount==10")?;
         let rom = ax_bench::cartridge::export::build(&dir)?;
@@ -412,17 +478,25 @@ fn collection_creation() -> Result<()> {
         }
     }
     // Absent scene is supported. An explicitly empty records table is not.
-    let dir = variant("fix2-empty", header)?;
-    let app = App::start(Some(&dir))?;
-    app.enter("scene", "arena")?;
-    app.click("undo")?;
-    assert!(!app.state.get::<bool>("dirty")?);
-    app.click("redo")?;
-    app.enter("place", "west")?;
-    app.click("save")?;
-    App::start(Some(&dir))?
-        .check("not d.dirty and r.west.parent=='arena' and r.west.mesh=='pickup'")?;
-    fs::remove_dir_all(dir)?;
+    for mark in ["", "\u{feff}"] {
+        let dir = variant("empty", &format!("{mark}{header}"))?;
+        let app = App::start(Some(&dir))?;
+        app.enter("scene", "arena")?;
+        app.click("undo")?;
+        assert!(!app.state.get::<bool>("dirty")?);
+        app.click("redo")?;
+        app.enter("place", "west")?;
+        app.click("save")?;
+        App::start(Some(&dir))?
+            .check("not d.dirty and r.west.parent=='arena' and r.west.mesh=='pickup'")?;
+        let saved = fs::read_to_string(dir.join("ax.toml"))?;
+        if mark.is_empty() {
+            plain = saved;
+        } else {
+            assert_eq!(saved.strip_prefix(mark), Some(plain.as_str()));
+        }
+        fs::remove_dir_all(dir)?;
+    }
     Ok(())
 }
 

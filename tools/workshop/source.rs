@@ -17,6 +17,10 @@ pub(super) fn replace(
     axis: Option<usize>,
 ) -> Result<String, &'static str> {
     let doc = Document::parse(source).map_err(|_| "Invalid project")?;
+    // Spans refer to the original bytes, but the first line begins after the BOM.
+    let content = source
+        .strip_prefix('\u{feff}')
+        .map_or(0, |s| source.len() - s.len());
     // Only an explicit table header or a literal brace starts a new scope.
     // Dotted tables contribute path components, not insertion points.
     let mut scope = doc.as_item();
@@ -93,7 +97,7 @@ pub(super) fn replace(
                         .len();
                 }
             } else {
-                span.start = source[..start].rfind('\n').map_or(0, |i| i + 1);
+                span.start = source[..start].rfind('\n').map_or(content, |i| i + 1);
             }
         }
         result.replace_range(span, value);
@@ -111,7 +115,7 @@ pub(super) fn replace(
         );
     } else {
         let pos = if std::ptr::eq(scope, doc.as_item()) {
-            0
+            content
         } else {
             let start = scope.span().ok_or("Missing table header")?.start;
             if !source[start..].starts_with('[') {
@@ -126,7 +130,7 @@ pub(super) fn replace(
         } else {
             "\n"
         };
-        let prefix = if pos > 0 && !source[..pos].ends_with('\n') {
+        let prefix = if pos > content && !source[..pos].ends_with('\n') {
             nl
         } else {
             ""
