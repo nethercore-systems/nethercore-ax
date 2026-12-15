@@ -14,6 +14,8 @@ mod access;
 use access::{completed, diff, probe};
 #[path = "classification.rs"]
 mod classification;
+#[path = "reference.rs"]
+mod reference;
 
 type Surface = BTreeMap<String, Value>;
 
@@ -733,6 +735,7 @@ fn inventory() {
     let first = generate();
     let second = generate();
     access::fresh(&first, &second).unwrap_or_else(|error| panic!("{error}"));
+    reference::check(&first, &second);
     let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
     fs::create_dir_all(&target).unwrap();
     let path = Path::new(&target).join(access::OUTPUT);

@@ -291,7 +291,13 @@ fn decision(profile: &str, path: &str) -> Value {
         _ if family == "ax" && game => (
             "supported",
             "Game API",
-            "phase-scoped Game service",
+            match path {
+                "ax.input" | "ax.held" | "ax.pressed" | "ax.released" | "ax.finish_match"
+                | "ax.query" => "update only",
+                "ax.canvas" | "ax.sprite" | "ax.text" | "ax.mesh" | "ax.rect" => "draw only",
+                "ax.view" => "nil outside draw",
+                _ => "read-only Game API and context",
+            },
             "src/game/authority.luau",
         ),
         _ if matches!(family, "ax" | "random_u16") || (family == "project" && !doc) => (

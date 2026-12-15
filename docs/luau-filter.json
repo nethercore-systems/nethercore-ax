@@ -1,0 +1,91 @@
+{
+  "allow": {
+    "Document.edit": [
+      "assert",
+      "error",
+      "project",
+      "project.edit",
+      "project.list",
+      "project.read",
+      "project.redo",
+      "project.undo"
+    ],
+    "Document.read": [
+      "assert",
+      "error",
+      "project",
+      "project.list",
+      "project.read"
+    ],
+    "Document.save": [
+      "assert",
+      "error",
+      "project",
+      "project.edit",
+      "project.list",
+      "project.read",
+      "project.redo",
+      "project.save",
+      "project.undo"
+    ],
+    "Editor.off": [
+      "assert",
+      "error"
+    ],
+    "Editor.on": [
+      "assert",
+      "editor_clock",
+      "error"
+    ],
+    "Editor.unrequested": [
+      "assert",
+      "error"
+    ],
+    "Game": [
+      "assert",
+      "ax",
+      "ax.canvas",
+      "ax.finish_match",
+      "ax.held",
+      "ax.input",
+      "ax.mesh",
+      "ax.pressed",
+      "ax.query",
+      "ax.random_u16",
+      "ax.record",
+      "ax.rect",
+      "ax.released",
+      "ax.session",
+      "ax.sprite",
+      "ax.text",
+      "ax.view",
+      "error",
+      "random_u16",
+      "select"
+    ]
+  },
+  "membership_sha256": "e4bb30b683fa3fe8f1c4a9aa370c816a7ce730380421f96e1cc7b606fb923b70",
+  "packages": {
+    "luau0-src": {
+      "checksum": "ab2f621c6f730cd6bce953ba86144e1c3acd1e7b4f0032bfac14d31ea2c9fb34",
+      "features": [],
+      "version": "0.24.1+luau748"
+    },
+    "mlua": {
+      "checksum": "b9d9ed6deb2d17dbd89b71140f7fb8c6a3e5d897cd1bbc82ffaec1658bed6983",
+      "features": [
+        "luau"
+      ],
+      "version": "0.12.3"
+    },
+    "mlua-sys": {
+      "checksum": "8db86de232224cf3909104dd1a2b46eaf94f0f31e137dd15f1ff185a1e54a31f",
+      "features": [
+        "luau",
+        "luau0-src"
+      ],
+      "version": "0.14.0"
+    }
+  },
+  "schema": 1
+}
