@@ -37,12 +37,14 @@ harness = false
 ax-graphics = { path = "crates/ax-graphics" }
 font8x8 = "0.3"
 glam = "0.33"
+gltf = { version = "=1.4.1", default-features = false, features = ["utils", "names"] }
 pollster = "1.0"
 wgpu = { version = "31", default-features = false }
 winit = "0.30"
 ggrs = "=0.13.0"
 getrandom = "0.2"
 serde = { version = "1", features = ["derive"] }
+serde_ignored = "0.1"
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 hmac = "0.12"

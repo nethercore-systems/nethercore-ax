@@ -1,8 +1,14 @@
-//! Restricted glTF 2.0 source for indexed meshes. No URI resolution or scene selection
-//! at runtime. Require the entire scene to describe one indexed relief.
+//! One bounded authoring path. Never give a document URI to the filesystem.
 use super::{Diagnostic, MAX_PACKAGED_BYTES, limited_input, mesh, regular_file};
 use glam::{DAffine3, DQuat, DVec3};
-use serde::Deserialize;
+use gltf::{
+    Accessor,
+    Semantic::*,
+    accessor::{DataType::*, Dimensions::*, Item, Iter},
+    buffer::Target::{self, ArrayBuffer, ElementArrayBuffer},
+    json::{self, Index, validation::Checked::Valid},
+};
+use serde_json::Value;
 use std::{io::Read, path::Path};
 
 mod material;
@@ -14,133 +20,17 @@ pub(super) const GLB: &str = "mesh.glb";
 const MAX_JSON: usize = 64 << 10;
 const BUFFER: &str = "mesh.bin";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Document {
-    asset: Asset,
-    #[serde(default)]
-    scene: usize,
-    scenes: Vec<Scene>,
-    nodes: Vec<Node>,
-    meshes: Vec<Mesh>,
-    accessors: Vec<Accessor>,
-    buffer_views: Vec<View>,
-    buffers: [Buffer; 1],
-    skins: Option<Vec<rig::Skin>>,
-    animations: Option<Vec<rig::Animation>>,
-    materials: Option<[material::Material; 1]>,
-    textures: Option<Vec<material::Texture>>,
-    samplers: Option<Vec<material::Sampler>>,
-    images: Option<Vec<material::Image>>,
+    inner: gltf::Document,
+    // ADR 0004 bakes TRS in binary64; gltf's Node rounds to f32 on input.
+    raw: Value,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Asset {
-    version: String,
-    #[serde(rename = "copyright")]
-    _copyright: Option<String>,
-    #[serde(rename = "generator")]
-    _generator: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Scene {
-    nodes: Vec<usize>,
-    #[serde(rename = "name")]
-    _name: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Node {
-    mesh: Option<usize>,
-    skin: Option<usize>,
-    children: Option<Vec<usize>>,
-    translation: Option<[f64; 3]>,
-    rotation: Option<[f64; 4]>,
-    scale: Option<[f64; 3]>,
-    #[serde(rename = "name")]
-    _name: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Mesh {
-    primitives: Vec<Primitive>,
-    #[serde(rename = "name")]
-    _name: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Primitive {
-    material: Option<usize>,
-    attributes: Attributes,
-    indices: usize,
-    mode: Option<u32>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Attributes {
-    #[serde(rename = "POSITION")]
-    position: usize,
-    #[serde(rename = "NORMAL")]
-    normal: Option<usize>,
-    #[serde(rename = "TANGENT")]
-    tangent: Option<usize>,
-    #[serde(rename = "TEXCOORD_0")]
-    uv: Option<usize>,
-    #[serde(rename = "JOINTS_0")]
-    joints: Option<usize>,
-    #[serde(rename = "WEIGHTS_0")]
-    weights: Option<usize>,
-    #[serde(rename = "JOINTS_1")]
-    more_joints: Option<usize>,
-    #[serde(rename = "WEIGHTS_1")]
-    more_weights: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Accessor {
-    buffer_view: usize,
-    #[serde(default)]
-    byte_offset: usize,
-    component_type: u32,
-    count: usize,
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    normalized: bool,
-    min: Option<Vec<f64>>,
-    max: Option<Vec<f64>>,
-    #[serde(rename = "name")]
-    _name: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct View {
-    buffer: usize,
-    #[serde(default)]
-    byte_offset: usize,
-    byte_length: usize,
-    byte_stride: Option<usize>,
-    target: Option<u32>,
-    #[serde(rename = "name")]
-    _name: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Buffer {
-    uri: Option<String>,
-    byte_length: usize,
-    #[serde(rename = "name")]
-    _name: Option<String>,
+impl std::ops::Deref for Document {
+    type Target = json::Root;
+    fn deref(&self) -> &Self::Target {
+        self.inner.as_json()
+    }
 }
 
 impl Document {
@@ -151,26 +41,27 @@ impl Document {
         let [mut index] = scene.nodes[..] else {
             return Err("expected one scene root");
         };
-
         let mut world = DAffine3::IDENTITY;
-        // A single chain ending at the mesh must visit every node. A cycle
-        // cannot reach a leaf; stop after N steps without following it forever.
         for step in 1..=self.nodes.len() {
-            let node = self.nodes.get(index).ok_or("invalid node reference")?;
-            let scale = DVec3::from(node.scale.unwrap_or([1.; 3]));
-            let rotation = DQuat::from_array(node.rotation.unwrap_or([0., 0., 0., 1.]));
+            let node = self
+                .nodes
+                .get(index.value())
+                .ok_or("invalid node reference")?;
+            let raw = &self.raw["nodes"][index.value()];
+            let scale = DVec3::from_array(numbers(raw.get("scale"), [1.; 3])?);
+            let rotation = DQuat::from_array(numbers(raw.get("rotation"), [0., 0., 0., 1.])?);
             if scale.min_element() <= 0. || (rotation.length() - 1.).abs() > 1e-6 {
                 return Err("use positive scale and a unit XYZW rotation");
             }
             world *= DAffine3::from_scale_rotation_translation(
                 scale,
                 rotation.normalize(),
-                node.translation.unwrap_or_default().into(),
+                numbers(raw.get("translation"), [0.; 3])?.into(),
             );
             if !super::scene::valid_world(&world.to_cols_array().map(|n| n as f32)) {
                 return Err("invalid or singular node transform");
             }
-            match (node.mesh, node.children.as_deref()) {
+            match (node.mesh.map(|m| m.value()), node.children.as_deref()) {
                 (None, Some([child])) => index = *child,
                 (Some(0), None) if step == self.nodes.len() => return Ok(world),
                 _ => break,
@@ -179,12 +70,100 @@ impl Document {
         Err("export one node chain ending in mesh 0; ambiguous or cyclic scene")
     }
 
-    fn accessor(&self, index: usize) -> Result<&Accessor, &'static str> {
-        self.accessors.get(index).ok_or("invalid accessor index")
+    // gltf 1.4 assumes valid links and computes offset + stride * (count - 1)
+    // unchecked. Check before constructing readers, not after collecting rows.
+    fn accessor(&self, id: Index<json::Accessor>) -> Result<Accessor<'_>, &'static str> {
+        let a = self
+            .accessors
+            .get(id.value())
+            .ok_or("invalid accessor index")?;
+        if !matches!(a.component_type, Valid(_)) || !matches!(a.type_, Valid(_)) {
+            return Err("invalid accessor component or type");
+        }
+        self.inner
+            .accessors()
+            .nth(id.value())
+            .ok_or("invalid accessor index")
+    }
+
+    fn view(&self, a: &Accessor<'_>) -> Result<&json::buffer::View, &'static str> {
+        self.accessors[a.index()]
+            .buffer_view
+            .and_then(|i| self.buffer_views.get(i.value()))
+            .ok_or("invalid bufferView index")
+    }
+
+    fn check(&self, a: &Accessor<'_>, target: Option<Target>) -> Result<(), &'static str> {
+        let v = self.view(a)?;
+        if v.target.is_some() && v.target != target.map(Valid)
+            || a.normalized()
+            || v.byte_stride.is_some() && target != Some(ArrayBuffer)
+        {
+            return Err("invalid buffer, target, normalization or stride");
+        }
+        Self::extent(a, v, target == Some(ArrayBuffer))
+    }
+
+    fn extent(a: &Accessor<'_>, v: &json::buffer::View, vertex: bool) -> Result<(), &'static str> {
+        // Accessor::size excludes matrix column padding. Only unused declarations
+        // in a combined skin can have short columns; the final pad is optional.
+        let columns = match a.dimensions() {
+            Mat2 => 2,
+            Mat3 => 3,
+            Mat4 => 4,
+            _ => 1,
+        };
+        let column = a.size() / columns;
+        let pitch = if columns == 1 {
+            column
+        } else {
+            column.next_multiple_of(4)
+        };
+        let alignment = if columns > 1 || vertex {
+            4
+        } else {
+            a.data_type().size()
+        };
+        if !a.offset().is_multiple_of(alignment)
+            || !v
+                .byte_offset
+                .unwrap_or_default()
+                .0
+                .is_multiple_of(alignment as u64)
+        {
+            return Err("invalid accessor alignment");
+        }
+        let packed = columns * pitch;
+        let stride = v.byte_stride.map_or(packed, |s| s.0);
+        if v.byte_stride.is_some()
+            && (!(4..=252).contains(&stride) || !stride.is_multiple_of(4) || stride < packed)
+        {
+            return Err(
+                "invalid accessor stride; use a multiple of 4 from 4 to 252 at least as large as the padded element",
+            );
+        }
+        let available = (v.byte_length.0 as usize)
+            .checked_sub(a.offset())
+            .ok_or("invalid accessor offset")?;
+        let size = (columns - 1) * pitch + column;
+        if a.count() == 0 || available < size || a.count() - 1 > (available - size) / stride {
+            return Err("accessor count exceeds bufferView or is zero");
+        }
+        Ok(())
+    }
+
+    fn rows<'a, T: Item>(
+        &self,
+        a: Accessor<'_>,
+        data: &'a [u8],
+        target: Option<Target>,
+    ) -> Result<Iter<'a, T>, &'static str> {
+        self.check(&a, target)?;
+        Iter::new(a, |_| Some(data)).ok_or("invalid accessor data")
     }
 
     fn geometry(&self, data: &[u8]) -> Result<mesh::Source, &'static str> {
-        if self.asset.version != "2.0" || self.scene != 0 {
+        if self.asset.version != "2.0" || self.scene.is_some_and(|s| s.value() != 0) {
             return Err("expected glTF 2.0 and scene 0");
         }
         let [mesh] = self.meshes.as_slice() else {
@@ -194,90 +173,97 @@ impl Document {
             return Err("export exactly one primitive");
         };
         let attr = &primitive.attributes;
-        let skinned = self.skins.is_some()
-            || self.animations.is_some()
+
+        let skinned = !self.skins.is_empty()
+            || !self.animations.is_empty()
             || self.nodes.iter().any(|n| n.skin.is_some())
-            || [
-                attr.joints,
-                attr.weights,
-                attr.more_joints,
-                attr.more_weights,
-            ]
-            .iter()
-            .any(Option::is_some);
+            || attr
+                .keys()
+                .any(|k| matches!(k, Valid(Joints(_) | Weights(_))));
         let textured = primitive.material.is_some()
-            || self.materials.is_some()
-            || self.textures.is_some()
-            || self.images.is_some()
-            || self.samplers.is_some()
-            || attr.normal.is_some()
-            || attr.tangent.is_some()
-            || attr.uv.is_some();
-        if textured && (primitive.material != Some(0) || self.materials.is_none()) {
+            || !self.materials.is_empty()
+            || !self.textures.is_empty()
+            || !self.images.is_empty()
+            || !self.samplers.is_empty()
+            || attr
+                .keys()
+                .any(|k| matches!(k, Valid(Normals | Tangents | TexCoords(_))));
+        if textured
+            && (primitive.material.map(|m| m.value()) != Some(0) || self.materials.len() != 1)
+        {
             return Err("use one material 0 with NORMAL, TANGENT and TEXCOORD_0");
         }
         if !textured && !skinned && (self.accessors.len() != 2 || self.buffer_views.len() != 2) {
             return Err("use two accessors and two bufferViews for a static mesh");
         }
-        let pos = self.accessor(attr.position)?;
-        let idx = self.accessor(primitive.indices)?;
-        if primitive.mode.unwrap_or(4) != 4
-            || pos.kind != "VEC3"
-            || pos.component_type != 5126
-            || pos.count < 3
-            || idx.kind != "SCALAR"
-            || !idx.count.is_multiple_of(3)
-            || pos.buffer_view == idx.buffer_view
+        let pos = self.accessor(*attr.get(&Valid(Positions)).ok_or("missing POSITION")?)?;
+        let idx = self.accessor(primitive.indices.ok_or("missing indices")?)?;
+        if primitive.mode != Valid(gltf::mesh::Mode::Triangles)
+            || pos.dimensions() != Vec3
+            || pos.data_type() != F32
+            || pos.count() < 3
+            || idx.dimensions() != Scalar
+            || !idx.count().is_multiple_of(3)
+            || self.accessors[pos.index()].buffer_view == self.accessors[idx.index()].buffer_view
         {
             return Err("use indexed TRIANGLES and FLOAT VEC3 POSITION in separate views");
         }
-        let width = match idx.component_type {
-            5121 => 1,
-            5123 => 2,
-            5125 => 4,
+        let restart = match idx.data_type() {
+            U8 => 255,
+            U16 => 65535,
+            U32 => u32::MAX,
             _ => return Err("use unsigned byte, short or int indices"),
         };
-        let xyz = pos.elements(self, data, 12, Some(34962))?;
-        let indices = idx.elements(self, data, width, Some(34963))?;
-        let mut views: Vec<_> = self.buffer_views.iter().collect();
-        views.sort_unstable_by_key(|v| v.byte_offset);
+        self.check(&idx, Some(ElementArrayBuffer))?;
+        // View::new resolves its parent immediately, even for unused views.
+        if self
+            .buffer_views
+            .iter()
+            .any(|v| v.buffer.value() != 0 || v.byte_length.0 == 0)
+        {
+            return Err("expected a nonempty view of buffer 0");
+        }
+        let mut views: Vec<_> = self.inner.views().collect();
+        views.sort_unstable_by_key(|v| v.offset());
         let mut end = 0;
         for v in views {
-            if v.byte_offset < end {
+            if v.offset() < end {
                 return Err("use non-overlapping bufferViews");
             }
             end = v
-                .byte_offset
-                .checked_add(v.byte_length)
+                .offset()
+                .checked_add(v.length())
                 .filter(|&n| n <= data.len())
                 .ok_or("bufferView exceeds buffer")?;
-            if v.buffer != 0 || v.byte_length == 0 {
-                return Err("expected a nonempty view of buffer 0");
-            }
         }
-        // A combined mesh has a variable accessor set. Check even unconsumed
-        // declarations without counting references (tracks can share times).
         if textured && skinned {
-            for accessor in &self.accessors {
-                let view = self
-                    .buffer_views
-                    .get(accessor.buffer_view)
-                    .ok_or("invalid bufferView index")?;
-                accessor.check_extent(view)?;
+            for i in 0..self.accessors.len() {
+                let a = self.accessor(Index::new(i as u32))?;
+                Self::extent(&a, self.view(&a)?, false)?;
             }
         }
-        // Both accessors fit actual bytes before either count drives allocation.
-        let mut positions: Vec<_> = xyz.map(mesh::point).collect();
-        for (declared, actual) in [pos.min.as_deref(), pos.max.as_deref()]
+
+        let mut positions: Vec<[f32; 3]> =
+            self.rows(pos.clone(), data, Some(ArrayBuffer))?.collect();
+        for (declared, actual) in [pos.min(), pos.max()]
             .into_iter()
             .zip(mesh::bounds(positions.iter().copied())?)
         {
-            if !declared.is_some_and(|d| d.iter().map(|&n| n as f32).eq(actual)) {
+            if numbers(declared.as_ref(), [f64::NAN; 3])?.map(|n| n as f32) != actual {
                 return Err("POSITION min/max must match local bounds");
             }
         }
+        let primitive = self
+            .inner
+            .meshes()
+            .next()
+            .unwrap()
+            .primitives()
+            .next()
+            .unwrap();
+        let reader = primitive.reader(|_| Some(data));
         let skin = if skinned {
-            Some(self.rig(attr, data, pos.count)?)
+            Some(self.rig(&primitive, data, pos.count())?)
         } else {
             let world = self.transform()?;
             for p in &mut positions {
@@ -288,23 +274,21 @@ impl Document {
             }
             None
         };
-        let mut triangles = vec![[0; 3]; idx.count / 3];
+        let indices = reader.read_indices().ok_or("invalid indices")?.into_u32();
+        let mut triangles = vec![[0; 3]; idx.count() / 3];
         let (mut min, mut max) = (u32::MAX, 0);
-        for (out, bytes) in triangles.as_flattened_mut().iter_mut().zip(indices) {
-            if bytes.iter().all(|&b| b == 255) {
+        for (out, index) in triangles.as_flattened_mut().iter_mut().zip(indices) {
+            if index == restart {
                 return Err("reserved primitive restart index");
             }
-            let mut word = [0; 4];
-            word[..width].copy_from_slice(bytes);
-            let index = u32::from_le_bytes(word);
             min = min.min(index);
             max = max.max(index);
             *out = index;
         }
-        if idx.min.as_deref().is_some_and(|a| a != [f64::from(min)])
-            || idx.max.as_deref().is_some_and(|a| a != [f64::from(max)])
-        {
-            return Err("incorrect index min/max");
+        for (bound, n) in [(idx.min(), min), (idx.max(), max)] {
+            if numbers(bound.as_ref(), [f64::from(n)])? != [f64::from(n)] {
+                return Err("incorrect index min/max");
+            }
         }
         Ok(mesh::Source {
             packing: skin.as_ref().map(|_| Default::default()),
@@ -317,102 +301,18 @@ impl Document {
     }
 }
 
-impl Accessor {
-    fn check_extent(&self, view: &View) -> Result<(), &'static str> {
-        let component: usize = match self.component_type {
-            5120 | 5121 => 1,
-            5122 | 5123 => 2,
-            5125 | 5126 => 4,
-            _ => return Err("invalid accessor component type"),
-        };
-        let (rows, columns) = match self.kind.as_str() {
-            "SCALAR" => (1, 1),
-            "VEC2" => (2, 1),
-            "VEC3" => (3, 1),
-            "VEC4" => (4, 1),
-            "MAT2" => (2, 2),
-            "MAT3" => (3, 3),
-            "MAT4" => (4, 4),
-            _ => return Err("invalid accessor type"),
-        };
-        // Matrix columns start on four-byte boundaries; the last may omit padding.
-        let column = rows * component;
-        let pitch = if columns == 1 {
-            column
-        } else {
-            column.next_multiple_of(4)
-        };
-        let alignment = if columns == 1 { component } else { 4 };
-        let stride = self.checked_stride(view, alignment, columns * pitch)?;
-        self.check_count(view.byte_length, (columns - 1) * pitch + column, stride)
-    }
-
-    fn checked_stride(
-        &self,
-        view: &View,
-        alignment: usize,
-        packed: usize,
-    ) -> Result<usize, &'static str> {
-        // Checking each offset also aligns their sum without adding untrusted sizes.
-        if !self.byte_offset.is_multiple_of(alignment)
-            || !view.byte_offset.is_multiple_of(alignment)
-        {
-            return Err("invalid accessor alignment");
-        }
-        if let Some(stride) = view.byte_stride
-            && (!(4..=252).contains(&stride) || !stride.is_multiple_of(4) || stride < packed)
-        {
-            return Err(
-                "invalid accessor stride; use a multiple of 4 from 4 to 252 at least as large as the padded element",
-            );
-        }
-        Ok(view.byte_stride.unwrap_or(packed))
-    }
-
-    fn check_count(&self, length: usize, size: usize, stride: usize) -> Result<(), &'static str> {
-        let available = length
-            .checked_sub(self.byte_offset)
-            .ok_or("invalid accessor offset")?;
-        if stride < size
-            || self.count == 0
-            || available < size
-            || self.count - 1 > (available - size) / stride
-        {
-            return Err("accessor count exceeds bufferView or is zero");
-        }
-        Ok(())
-    }
-
-    fn elements<'a>(
-        &self,
-        doc: &Document,
-        data: &'a [u8],
-        size: usize,
-        target: Option<u32>,
-    ) -> Result<impl Iterator<Item = &'a [u8]> + 'a, &'static str> {
-        let v = doc
-            .buffer_views
-            .get(self.buffer_view)
-            .ok_or("invalid bufferView index")?;
-        let view = data
-            .get(v.byte_offset..)
-            .and_then(|b| b.get(..v.byte_length))
-            .ok_or("bufferView exceeds buffer")?;
-
-        if v.buffer != 0
-            || v.target.is_some() && v.target != target
-            || self.normalized
-            || v.byte_stride.is_some() && target != Some(34962)
-        {
-            return Err("invalid buffer, target, normalization or stride");
-        }
-        let stride = self.checked_stride(v, size.min(4), size)?;
-        self.check_count(view.len(), size, stride)?;
-        Ok(view[self.byte_offset..]
-            .chunks(stride)
-            .take(self.count)
-            .map(move |chunk| &chunk[..size]))
-    }
+fn numbers<const N: usize>(
+    value: Option<&Value>,
+    default: [f64; N],
+) -> Result<[f64; N], &'static str>
+where
+    [f64; N]: serde::de::DeserializeOwned,
+{
+    value
+        .map(serde::Deserialize::deserialize)
+        .transpose()
+        .map(|v| v.unwrap_or(default))
+        .map_err(|_| "invalid bounds or transform")
 }
 
 fn binary(root: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Diagnostic> {
@@ -424,39 +324,27 @@ fn binary(root: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Diagnostic> 
     Ok(data)
 }
 
-// Borrow both chunks only after checking their extents against actual input.
-fn unpack(bytes: &[u8]) -> Result<(&str, &[u8]), &'static str> {
-    fn chunk<'a>(bytes: &'a [u8], tag: &[u8; 4]) -> Result<(&'a [u8], &'a [u8]), &'static str> {
-        let (length, rest) = bytes.split_first_chunk().ok_or("truncated chunk length")?;
-        let rest = rest
-            .strip_prefix(tag)
-            .ok_or("expected JSON then BIN chunks")?;
-        let length = u32::from_le_bytes(*length) as usize;
-        if !length.is_multiple_of(4) {
-            return Err("expected 4-byte aligned chunk length");
-        }
-        rest.split_at_checked(length).ok_or("truncated chunk data")
-    }
-    let rest = bytes
-        .strip_prefix(b"glTF\x02\0\0\0")
-        .ok_or("expected GLB 2 header")?;
-    let (length, rest) = rest.split_first_chunk().ok_or("truncated GLB header")?;
-    if u32::from_le_bytes(*length) as usize != bytes.len() {
+fn packed_source(bytes: &[u8]) -> Result<gltf::Glb<'_>, &'static str> {
+    // 1.4 subtracts the header size before validating the declared length.
+    let header = bytes.first_chunk::<12>().ok_or("truncated GLB header")?;
+    if header[8..] != (bytes.len() as u32).to_le_bytes() {
         return Err("GLB length does not match file");
     }
-    let (json, rest) = chunk(rest, b"JSON")?;
-    let (bin, tail) = chunk(rest, b"BIN\0")?;
-    if !tail.is_empty() {
+    let glb = gltf::Glb::from_slice(bytes).map_err(|e| match e {
+        gltf::Error::Binary(gltf::binary::Error::ChunkLength { .. }) => "truncated chunk data",
+        _ => "expected GLB 2 header and aligned JSON then BIN chunks",
+    })?;
+    let bin = glb.bin.as_ref().ok_or("missing BIN chunk")?;
+    if !glb.json.len().is_multiple_of(4) || !bin.len().is_multiple_of(4) {
+        return Err("expected 4-byte aligned chunk length");
+    }
+    if 28 + glb.json.len() + bin.len() != bytes.len() {
         return Err("unsupported trailing chunks or bytes after BIN");
     }
-    if json.len() > MAX_JSON || bin.len() > MAX_PACKAGED_BYTES {
+    if glb.json.len() > MAX_JSON || bin.len() > MAX_PACKAGED_BYTES {
         return Err("JSON or BIN chunk exceeds import allowance");
     }
-    let text = std::str::from_utf8(json).map_err(|_| "expected UTF-8 JSON")?;
-    if !text.trim_end_matches(' ').ends_with('}') {
-        return Err("expected a JSON object with space padding");
-    }
-    Ok((text, bin))
+    Ok(glb)
 }
 
 pub(super) fn load(
@@ -466,9 +354,9 @@ pub(super) fn load(
 ) -> Result<(mesh::Source, usize), Diagnostic> {
     let invalid = |why: &str| Diagnostic::new("invalid", format!("{name}: {why}"));
     let packed;
+    let glb;
     let external;
     let (text, embedded) = if name == GLB {
-        // One host input including the 12-byte header and two chunk headers.
         let cap = limit.min(28 + MAX_JSON + MAX_PACKAGED_BYTES);
         packed = binary(root, GLB, cap)?;
         if packed.len() > cap {
@@ -477,24 +365,29 @@ pub(super) fn load(
                 "mesh.glb: input exceeds host allowance",
             ));
         }
-        let (text, bin) = unpack(&packed).map_err(invalid)?;
-        (text, Some((bin, packed.len())))
+        glb = packed_source(&packed).map_err(invalid)?;
+        let text = std::str::from_utf8(&glb.json).map_err(|_| invalid("expected UTF-8 JSON"))?;
+        if !text.trim_end_matches(' ').ends_with('}') {
+            return Err(invalid("expected a JSON object with space padding"));
+        }
+        (text, glb.bin.as_deref())
     } else {
         external = limited_input(root, NAME, limit.min(MAX_JSON))?;
         (external.as_str(), None)
     };
     let doc = parse(text).map_err(|why| invalid(&why))?;
-    let [buffer] = &doc.buffers;
-    let length = buffer.byte_length;
+    let [buffer] = doc.buffers.as_slice() else {
+        return Err(invalid("use exactly one buffer"));
+    };
+    let length = buffer.byte_length.0 as usize;
     if length == 0 || length > limit.min(MAX_PACKAGED_BYTES) {
         return Err(Diagnostic::new(
             "limit",
             format!("{name}: buffer byteLength is zero or exceeds host allowance"),
         ));
     }
-    // Never pass a URI from the document to the OS, even for a local file.
     let sidecar;
-    let (data, original) = if let Some((bin, size)) = embedded {
+    let (data, mut original) = if let Some(bin) = embedded {
         if buffer.uri.is_some() {
             return Err(invalid("remove buffer URI; use the packed BIN chunk"));
         }
@@ -504,7 +397,7 @@ pub(super) fn load(
         if padding.len() > 3 || padding.iter().any(|&b| b != 0) {
             return Err(invalid("expected at most three zero bytes of BIN padding"));
         }
-        (data, size)
+        (data, 28 + text.len() + bin.len())
     } else {
         if buffer.uri.as_deref() != Some(BUFFER) {
             return Err(invalid(
@@ -520,63 +413,176 @@ pub(super) fn load(
         (sidecar.as_slice(), text.len() + length)
     };
     let mut source = doc.geometry(data).map_err(invalid)?;
-    let mut original = original;
-    if let Some([material]) = &doc.materials {
-        original += material
-            .convert(&doc, data, root, limit, &mut source)
+    if let [material] = doc.materials.as_slice() {
+        original += doc
+            .convert(material, text, data, root, limit, &mut source)
             .map_err(|e| Diagnostic::new(e.code, format!("{name}: material 0: {}", e.detail)))?;
     }
     Ok((source, original))
 }
 
+// Both Value and gltf's attribute map silently overwrite repeated keys.
+// Check decoded keys while building the existing source tree, before insertion.
+struct SourceValue(Value);
+
+impl<'de> serde::Deserialize<'de> for SourceValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(SourceVisitor).map(Self)
+    }
+}
+
+struct SourceVisitor;
+impl<'de> serde::de::Visitor<'de> for SourceVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("named objects, no nulls")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+        let mut fields = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let serde_json::map::Entry::Vacant(slot) = fields.entry(key) else {
+                return Err(serde::de::Error::custom("duplicate glTF field"));
+            };
+            slot.insert(map.next_value::<SourceValue>()?.0);
+        }
+        Ok(Value::Object(fields))
+    }
+
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<Value, S::Error> {
+        let mut items = Vec::new();
+        while let Some(SourceValue(v)) = seq.next_element()? {
+            items.push(v);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+}
+
 fn parse(text: &str) -> Result<Document, String> {
-    // Report a required extension even if its payload precedes the declaration.
-    // Also exclude positional arrays (accepted as structs by Serde) and nulls.
-    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    if let Some(required) = value.get("extensionsRequired") {
+    let SourceValue(raw) = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    if let Some(required) = raw.get("extensionsRequired") {
         let name = required[0].as_str().unwrap_or("invalid declaration");
         return Err(format!(
             "unsupported required extension {:?}; export core glTF 2.0",
             &name[..name.floor_char_boundary(80)]
         ));
     }
-    if value.get("materials").is_some() && value.get("extensionsUsed").is_some() {
-        return Err(
-            "material: unsupported extensionsUsed; use core glTF without texture transforms".into(),
-        );
-    }
-    fn shape(v: &serde_json::Value) -> bool {
+    // gltf-json ignores extensions, accepts positional structs and narrows
+    // indices/enums with `as u32` (4294967296 otherwise aliases index 0).
+    fn profile(v: &Value) -> Result<(), String> {
         match v {
-            serde_json::Value::Null => false,
-            serde_json::Value::Object(fields) => fields.iter().all(|(k, v)| {
-                (!matches!(
-                    k.as_str(),
-                    "attributes"
-                        | "asset"
+            Value::Object(fields) => {
+                for (k, v) in fields {
+                    match k.as_str() {
+                        "extensionsUsed" | "extensions" => {
+                            return Err("unsupported extensions or texture transforms".into());
+                        }
+                        "matrix" | "targets" | "weights" | "extras" | "sparse" | "camera"
+                        | "cameras" | "minVersion" | "doubleSided" | "alphaCutoff" | "strength" => {
+                            return Err(format!("unsupported glTF field {k}"));
+                        }
+                        "normalTexture" if v.get("scale").is_some() => {
+                            return Err("unsupported normalTexture scale".into());
+                        }
+                        // Upstream parses numeric suffixes, merging TEXCOORD_00 with TEXCOORD_0.
+                        "attributes" => {
+                            let attrs = v.as_object().ok_or("expected named objects")?;
+                            if attrs.keys().any(|key| {
+                                !matches!(
+                                    key.as_str(),
+                                    "POSITION"
+                                        | "NORMAL"
+                                        | "TANGENT"
+                                        | "TEXCOORD_0"
+                                        | "JOINTS_0"
+                                        | "WEIGHTS_0"
+                                        | "JOINTS_1"
+                                        | "WEIGHTS_1"
+                                )
+                            }) {
+                                return Err("unsupported vertex attribute".into());
+                            }
+                        }
+                        "asset"
                         | "pbrMetallicRoughness"
                         | "baseColorTexture"
                         | "metallicRoughnessTexture"
                         | "normalTexture"
                         | "occlusionTexture"
                         | "emissiveTexture"
-                ) || v.is_object())
-                    && !(k == "target" && v.is_array())
-                    && shape(v)
-            }),
-            serde_json::Value::Array(items) => items.iter().all(|v| !v.is_array() && shape(v)),
-            _ => true,
+                            if !v.is_object() =>
+                        {
+                            return Err("expected named objects, no nulls".into());
+                        }
+                        "target" if v.is_array() => {
+                            return Err("expected named objects, no nulls".into());
+                        }
+                        "min" | "max" | "translation" | "rotation" | "scale" | "emissiveFactor"
+                        | "baseColorFactor"
+                            if v.as_array().is_some_and(|a| a.iter().all(Value::is_number)) =>
+                        {
+                            continue;
+                        }
+                        "count" | "byteLength" | "byteOffset" | "byteStride" if v.is_u64() => {
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    profile(v)?;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    if item.is_array() {
+                        return Err("expected named objects, no nulls".into());
+                    }
+                    profile(item)?;
+                }
+            }
+            Value::Number(n) if n.as_u64().is_some_and(|n| n > u32::MAX as u64) => {
+                return Err("glTF index or enum exceeds u32".into());
+            }
+            _ => {}
         }
+        Ok(())
     }
-    if !value.is_object() || !shape(&value) {
-        return Err("expected named objects, no nulls".into());
+    if !raw.is_object() {
+        return Err("expected named objects".into());
     }
-    // Read the original bytes, not the map: duplicate fields must be errors.
-    serde_json::from_str(text).map_err(|e| {
-        let msg = e.to_string();
-        format!(
-            "invalid or unsupported glTF data at line {}: {:?}",
-            e.line(),
-            &msg[..msg.floor_char_boundary(180)]
-        )
+    profile(&raw)?;
+    let mut ignored = None;
+    let root: json::Root =
+        serde_ignored::deserialize(&mut serde_json::Deserializer::from_str(text), |path| {
+            ignored = Some(path.to_string());
+        })
+        .map_err(|e| e.to_string())?;
+    if let Some(path) = ignored {
+        return Err(format!(
+            "unsupported glTF field {:?}",
+            &path[..path.floor_char_boundary(180)]
+        ));
+    }
+    // #280 permits unused missing views on untextured skins. Only follow
+    // checked references; whole-document validation has a different contract.
+    Ok(Document {
+        inner: gltf::Document::from_json_without_validation(root),
+        raw,
     })
 }

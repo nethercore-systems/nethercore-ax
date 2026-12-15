@@ -538,6 +538,29 @@ fn assert_pickup_geometry(view: &ax_bench::cartridge::StaticMesh<'_>) {
     assert_eq!(view.bounds, [[-0.5, -0.75, 0.], [0.5, 0.75, 0.25]]);
 }
 
+fn check_attribute_recovery(dir: &Path, text: &str, write: impl Fn(&str)) {
+    let output = dir.join("game.axrom");
+    let good = fs::read(&output).unwrap();
+    let changed = text.replace("0.75", "0.375");
+    for bindings in [
+        r#""POSITION":0,"POSITION":1"#,
+        r#""POSITION":1,"POSITION":0"#,
+        r#""POSITION":0,"POS\u0049TION":1"#,
+        r#""NORMAL":0,"POSITION":1,"NORMAL":1"#,
+    ] {
+        write(&changed.replace(r#""POSITION": 1"#, bindings));
+        let message = cli(dir, &output, false);
+        println!("{bindings}: {}", message.trim_end());
+        assert!(message.contains("duplicate"), "{message}");
+        assert_eq!(fs::read(&output).unwrap(), good);
+    }
+    write(&changed);
+    cli(dir, &output, true);
+    let edited = fs::read(output).unwrap();
+    assert_ne!(edited, good);
+    println!("recovered changed ROM {:x}", Sha256::digest(edited));
+}
+
 #[test]
 fn gltf_packed_export_and_recovery() {
     let dir = project("glb");
@@ -587,6 +610,7 @@ fn gltf_packed_export_and_recovery() {
     for (offset, word, why) in [
         (0, *b"GLTF", "header"),
         (4, 1u32.to_le_bytes(), "header"),
+        (8, 0u32.to_le_bytes(), "GLB length"),
         (12, 3u32.to_le_bytes(), "aligned"),
         (16, *b"BIN\0", "JSON"),
         (bin, 88u32.to_le_bytes(), "truncated"),
@@ -615,6 +639,14 @@ fn gltf_packed_export_and_recovery() {
             "URI",
         ),
         ("\"indices\": 0", r#""indices":0,"material":0"#, "material"),
+        ("\"indices\": 0", r#""indices":4294967296"#, "index"),
+        ("\"buffer\": 0", r#""buffer":1"#, "buffer 0"),
+        ("\"count\": 12", r#""count":0"#, "count"),
+        (
+            "\"byteLength\": 60",
+            r#""byteLength":60,"byteStride":8"#,
+            "stride",
+        ),
         ("\"byteLength\": 84", "\"byteLength\": 85", "byteLength"),
         ("\"byteLength\": 84", "\"byteLength\": 80", "padding"),
         ("\"byteLength\": 84", "\"byteLength\": 83", "bufferView"),
@@ -634,6 +666,9 @@ fn gltf_packed_export_and_recovery() {
     fs::write(&asset, packed).unwrap();
     assert_eq!(cli(&dir, &output, true), report);
     assert_eq!(fs::read(output).unwrap(), good);
+    check_attribute_recovery(&dir, &text, |s| {
+        fs::write(&asset, glb::pack(s, data)).unwrap()
+    });
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -717,6 +752,20 @@ fn gltf_static_mesh_export_and_recovery() {
         ),
         ("\"mesh\": 0", "\"mesh\": 0, \"skin\": 0", "skin"),
         ("\"mesh\": 0", "\"mesh\": 1, \"mesh\": 0", "duplicate"),
+        ("\"mesh\": 0", r#""mesh":4294967296"#, "index"),
+        ("\"buffer\": 0", r#""buffer":1"#, "buffer 0"),
+        ("\"mesh\": 0", r#""mesh":0,"unexpected":1"#, "unexpected"),
+        (
+            "\"POSITION\": 1",
+            r#""POSITION":1,"COLOR_0":1"#,
+            "attribute",
+        ),
+        ("\"count\": 12", r#""count":0"#, "count"),
+        (
+            "\"byteLength\": 60",
+            r#""byteLength":60,"byteStride":0"#,
+            "stride",
+        ),
         ("\"mesh\": 0", "\"mesh\": 0, \"matrix\": []", "matrix"),
         ("\"nodes\": [1]", "\"nodes\": [0, 1]", "one scene root"),
         ("\"children\": [0]", "\"children\": [1]", "cyclic"),
@@ -778,6 +827,7 @@ fn gltf_static_mesh_export_and_recovery() {
     slot.read_rom(File::open(&output).unwrap(), None).unwrap();
     assert_eq!(cli(&dir, &output, true), report);
     assert_eq!(fs::read(&output).unwrap(), good);
+    check_attribute_recovery(&dir, text, |s| fs::write(&asset, s).unwrap());
     fs::remove_dir_all(dir).unwrap();
 }
 

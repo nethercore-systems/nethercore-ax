@@ -1,128 +1,116 @@
 //! One primitive, three ordinary surface layers, no runtime glTF state.
-use super::{
-    DVec3, Deserialize, Diagnostic, Document, MAX_PACKAGED_BYTES, Path, binary, mesh, png,
+use super::{DVec3, Diagnostic, Document, MAX_PACKAGED_BYTES, Path, binary, mesh, numbers, png};
+use gltf::{
+    Semantic::*,
+    accessor::{DataType::F32, Dimensions::*},
+    buffer::Target::ArrayBuffer,
+    json::{
+        Material,
+        material::AlphaMode,
+        texture::{MagFilter, MinFilter, WrappingMode},
+        validation::Checked::Valid,
+    },
 };
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct Material {
-    #[serde(rename = "name")]
-    _name: Option<String>,
-    pbr_metallic_roughness: Pbr,
-    normal_texture: Map,
-    occlusion_texture: Option<Map>,
-    emissive_texture: Option<Map>,
-    emissive_factor: Option<[Box<serde_json::value::RawValue>; 3]>,
-    alpha_mode: Option<String>,
+// gltf stores f32 factors. The mask contract distinguishes 112/255 from its
+// f32 rounding and authored zero from a nonzero token below binary64.
+#[derive(serde::Deserialize)]
+struct Emission {
+    #[serde(rename = "emissiveFactor")]
+    factor: Option<[Box<serde_json::value::RawValue>; 3]>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Pbr {
-    base_color_texture: Map,
-    metallic_roughness_texture: Map,
-    base_color_factor: Option<[f64; 4]>,
-    metallic_factor: Option<f64>,
-    roughness_factor: Option<f64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Map {
-    index: usize,
-    #[serde(default)]
-    tex_coord: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Texture {
-    sampler: usize,
-    source: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct Sampler {
-    mag_filter: u32,
-    min_filter: u32,
-    wrap_s: Option<u32>,
-    wrap_t: Option<u32>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct Image {
-    uri: Option<String>,
-    buffer_view: Option<usize>,
-    mime_type: Option<String>,
-}
-
-impl Material {
+impl Document {
     pub(super) fn convert(
         &self,
-        doc: &Document,
+        material: &Material,
+        text: &str,
         data: &[u8],
         root: &Path,
         limit: usize,
         source: &mut mesh::Source,
     ) -> Result<usize, Diagnostic> {
-        let p = &self.pbr_metallic_roughness;
-        if p.base_color_factor.unwrap_or([1.; 4]) != [1.; 4]
-            || p.metallic_factor.unwrap_or(1.) != 1.
-            || p.roughness_factor.unwrap_or(1.) != 1.
+        let p = &material.pbr_metallic_roughness;
+        let raw = &self.raw["materials"][0]["pbrMetallicRoughness"];
+        if numbers(raw.get("baseColorFactor"), [1.; 4])? != [1.; 4]
+            || ["metallicFactor", "roughnessFactor"]
+                .iter()
+                .any(|k| raw.get(k).is_some_and(|v| v.as_f64() != Some(1.)))
         {
             return Err("use unit base color, roughness and metallic factors".into());
         }
-        let opaque = match self.alpha_mode.as_deref().unwrap_or("OPAQUE") {
-            "BLEND" => false,
-            "OPAQUE" => true,
+        let opaque = match material.alpha_mode {
+            Valid(AlphaMode::Blend) => false,
+            Valid(AlphaMode::Opaque) => true,
             _ => return Err("use BLEND or OPAQUE alphaMode".into()),
         };
-        let textures = doc.textures.as_deref().unwrap_or_default();
-        let images = doc.images.as_deref().unwrap_or_default();
-        let samplers = doc.samplers.as_deref().unwrap_or_default();
+        let (textures, images, samplers) = (&self.textures, &self.images, &self.samplers);
         let mut used = vec![false; textures.len()];
         let mut sampled = vec![false; samplers.len()];
         let mut referenced = vec![false; images.len()];
-        let mut resolve = |map: &Map| -> Result<usize, &'static str> {
-            if map.tex_coord != 0 {
+        let mut resolve = |index: usize, uv: u32| -> Result<usize, &'static str> {
+            if uv != 0 {
                 return Err("incompatible UVs; use TEXCOORD_0 for all maps");
             }
-            let t = textures.get(map.index).ok_or("invalid texture reference")?;
-            let s = samplers.get(t.sampler).ok_or("invalid sampler reference")?;
-            if s.mag_filter != 9728
-                || s.min_filter != 9728
-                || s.wrap_s.unwrap_or(10497) != 10497
-                || s.wrap_t.unwrap_or(10497) != 10497
+            let t = textures.get(index).ok_or("invalid texture reference")?;
+            let sampler = t.sampler.ok_or("missing sampler")?.value();
+            let s = samplers.get(sampler).ok_or("invalid sampler reference")?;
+            if s.mag_filter != Some(Valid(MagFilter::Nearest))
+                || s.min_filter != Some(Valid(MinFilter::Nearest))
+                || s.wrap_s != Valid(WrappingMode::Repeat)
+                || s.wrap_t != Valid(WrappingMode::Repeat)
             {
                 return Err("incompatible sampler; use NEAREST and REPEAT on both axes");
             }
-            used[map.index] = true;
-            sampled[t.sampler] = true;
+            used[index] = true;
+            sampled[sampler] = true;
             *referenced
-                .get_mut(t.source)
+                .get_mut(t.source.value())
                 .ok_or("invalid image reference")? = true;
-            Ok(t.source)
+            Ok(t.source.value())
         };
-        let base = resolve(&p.base_color_texture)?;
-        let mr = resolve(&p.metallic_roughness_texture)?;
-        let normal = resolve(&self.normal_texture)?;
-        let ao = self
+        let base = p
+            .base_color_texture
+            .as_ref()
+            .ok_or("missing base color texture")?;
+        let mr = p
+            .metallic_roughness_texture
+            .as_ref()
+            .ok_or("missing metallic roughness texture")?;
+        let normal = material
+            .normal_texture
+            .as_ref()
+            .ok_or("missing normal texture")?;
+        let base = resolve(base.index.value(), base.tex_coord)?;
+        let mr = resolve(mr.index.value(), mr.tex_coord)?;
+        let normal = resolve(normal.index.value(), normal.tex_coord)?;
+        let ao = material
             .occlusion_texture
             .as_ref()
-            .map(&mut resolve)
+            .map(|m| resolve(m.index.value(), m.tex_coord))
             .transpose()?;
-        let emission = self.emissive_texture.as_ref().map(resolve).transpose()?;
+        let emission = material
+            .emissive_texture
+            .as_ref()
+            .map(|m| resolve(m.index.value(), m.tex_coord))
+            .transpose()?;
         if used.contains(&false) || sampled.contains(&false) || referenced.contains(&false) {
             return Err("remove unused textures, samplers and images".into());
         }
-        let packed = doc.buffers[0].uri.is_none();
-        let mut views: Vec<_> = doc.accessors.iter().map(|a| a.buffer_view).collect();
-        views.extend(images.iter().filter_map(|i| i.buffer_view));
+        let packed = self.buffers[0].uri.is_none();
+        let mut views: Vec<_> = self
+            .accessors
+            .iter()
+            .filter_map(|a| a.buffer_view.map(|i| i.value()))
+            .collect();
+        views.extend(
+            images
+                .iter()
+                .filter_map(|i| i.buffer_view.map(|v| v.value())),
+        );
         views.sort_unstable();
-        if (source.skin.is_none() && doc.accessors.len() != 5)
-            || views.into_iter().ne(0..doc.buffer_views.len())
+        if (source.skin.is_none() && self.accessors.len() != 5)
+            || views.into_iter().ne(0..self.buffer_views.len())
         {
             return Err("use separate views for each accessor and embedded image".into());
         }
@@ -135,15 +123,16 @@ impl Material {
                 packed,
                 image.buffer_view,
                 image.uri.as_deref(),
-                image.mime_type.as_deref(),
+                image.mime_type.as_ref().map(|m| m.0.as_str()),
             ) {
                 (true, Some(index), None, Some("image/png")) => {
                     // geometry() checked every nonempty, disjoint range against logical BIN.
-                    let v = &doc.buffer_views[index];
+                    let v = &self.buffer_views[index.value()];
                     if v.byte_stride.is_some() || v.target.is_some() {
                         return Err("remove image bufferView stride and target".into());
                     }
-                    &data[v.byte_offset..][..v.byte_length]
+                    &data[v.byte_offset.unwrap_or_default().0 as usize..]
+                        [..v.byte_length.0 as usize]
                 }
                 (false, None, Some(uri), None | Some("image/png")) => {
                     let name = format!("image{i}.png");
@@ -177,7 +166,12 @@ impl Material {
         let mut color = decoded[base].clone();
         let mut orme = decoded[mr].clone();
         let mut factor = [0.; 3];
-        if let Some(tokens) = &self.emissive_factor {
+        #[derive(serde::Deserialize)]
+        struct Factors {
+            materials: [Emission; 1],
+        }
+        let factors: Factors = serde_json::from_str(text).map_err(|_| "invalid emissiveFactor")?;
+        if let Some(tokens) = &factors.materials[0].factor {
             for (value, token) in factor.iter_mut().zip(tokens) {
                 let raw = token.get();
                 *value = serde_json::from_str::<f64>(raw)
@@ -209,7 +203,7 @@ impl Material {
             size: grid.unwrap(),
             layers,
         };
-        doc.surface(data, source, images)?;
+        self.surface(data, source, images)?;
         Ok(external)
     }
 }
@@ -253,36 +247,36 @@ impl Document {
     ) -> Result<(), &'static str> {
         let primitive = &self.meshes[0].primitives[0];
         let a = &primitive.attributes;
-        let (Some(n), Some(t), Some(uv)) = (a.normal, a.tangent, a.uv) else {
+        let [Some(n), Some(t), Some(uv)] =
+            [Normals, Tangents, TexCoords(0)].map(|k| a.get(&Valid(k)).copied())
+        else {
             return Err("provide NORMAL, TANGENT and TEXCOORD_0");
         };
-        let mut ids = [a.position, primitive.indices, n, t, uv];
-        ids.sort_unstable();
+        let mut ids = [a[&Valid(Positions)], primitive.indices.unwrap(), n, t, uv];
+        ids.sort_unstable_by_key(|i| i.value());
         if ids.windows(2).any(|pair| pair[0] == pair[1])
-            || [a.joints, a.weights, a.more_joints, a.more_weights]
-                .into_iter()
-                .flatten()
-                .any(|id| ids.contains(&id))
+            || a.iter()
+                .any(|(k, id)| matches!(k, Valid(Joints(_) | Weights(_))) && ids.contains(id))
         {
             return Err("use distinct surface, skin and index accessors");
         }
-        let rows = |id, kind: &str, width| {
+        let attribute = |id, kind| {
             let accessor = self.accessor(id)?;
-            if accessor.component_type != 5126
-                || accessor.kind != kind
-                || accessor.count != source.positions.len()
-                || accessor.min.is_some()
-                || accessor.max.is_some()
+            if accessor.data_type() != F32
+                || accessor.dimensions() != kind
+                || accessor.count() != source.positions.len()
+                || accessor.min().is_some()
+                || accessor.max().is_some()
             {
                 return Err(
                     "use dense FLOAT NORMAL, TANGENT and TEXCOORD_0 without bounds in vertex order",
                 );
             }
-            accessor.elements(self, data, width, Some(34962))
+            Ok(accessor)
         };
-        let normals = rows(n, "VEC3", 12)?;
-        let tangents = rows(t, "VEC4", 16)?;
-        let coords = rows(uv, "VEC2", 8)?;
+        let normals = self.rows::<[f32; 3]>(attribute(n, Vec3)?, data, Some(ArrayBuffer))?;
+        let tangents = self.rows::<[f32; 4]>(attribute(t, Vec4)?, data, Some(ArrayBuffer))?;
+        let coords = self.rows::<[f32; 2]>(attribute(uv, Vec2)?, data, Some(ArrayBuffer))?;
         // rig() requires an identity mesh node. Joint transforms apply at draw time.
         let basis = if source.skin.is_some() {
             glam::DMat3::IDENTITY
@@ -292,10 +286,9 @@ impl Document {
         let inverse_transpose = basis.inverse().transpose();
         let mut ns = Vec::new();
         let mut ts = Vec::new();
-        for (n, t) in normals.zip(tangents) {
-            let n = DVec3::from(mesh::point(n).map(f64::from));
-            let sign = f32::from_le_bytes(t[12..].try_into().unwrap());
-            let t = DVec3::from(mesh::point(t).map(f64::from));
+        for (n, [x, y, z, sign]) in normals.zip(tangents) {
+            let n = DVec3::from(n.map(f64::from));
+            let t = DVec3::from([x, y, z].map(f64::from));
             if ![n, t]
                 .iter()
                 .all(|v| (0.999999..=1.000001).contains(&v.length_squared()))
@@ -310,12 +303,10 @@ impl Document {
             ns.push(n.as_vec3().to_array());
             ts.push(t.as_vec3().extend(sign).to_array());
         }
-        let uv = coords
-            .map(|b| [0, 4].map(|i| f32::from_le_bytes(b[i..i + 4].try_into().unwrap())))
-            .collect();
+
         source.normals = Some(ns);
         source.surface = Some(mesh::Surface {
-            uv,
+            uv: coords.collect(),
             tangents: ts,
             colors: None,
             images: Some(images),
