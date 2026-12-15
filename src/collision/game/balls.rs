@@ -30,9 +30,9 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
 // 2^(biased exponent - 1) in units of 2^-149. Accumulate products BEFORE
 // subtracting centres or adding radii: even f64 can lose the entire gap.
 // At most 16 terms, each < 2^(48+59); shifts are 0..=292.
-fn add_product(bins: &mut [i128; 6], x: f32, y: f32) {
+fn product(x: f32, y: f32) -> (i128, usize) {
     if x == 0.0 || y == 0.0 {
-        return;
+        return (0, 0);
     }
     let parts = |x: f32| {
         let bits = x.to_bits();
@@ -41,56 +41,121 @@ fn add_product(bins: &mut [i128; 6], x: f32, y: f32) {
     };
     let (a, i) = parts(x);
     let (b, j) = parts(y);
-    bins[((i + j) / 60) as usize] += (a * b) << ((i + j) % 60);
+    (a * b, (i + j) as usize)
+}
+
+fn add_product(bins: &mut [i128; 6], x: f32, y: f32) {
+    let (m, shift) = product(x, y);
+    bins[shift / 60] += m << (shift % 60);
 }
 
 // Balanced radix 2^60: lower digits cannot cancel the leading digit when
 // converted to f64. Six digits cover squared quantities (< 2^343 in units
 // of 2^-298), twelve cover the discriminant. No heap or adaptive retries.
-fn balance<const N: usize>(bins: [i128; N]) -> [i64; N] {
+fn normalize(bins: &mut [i128]) {
     let mut carry = 0;
-    let digits = bins.map(|bin| {
-        let sum = bin + carry;
+    for bin in bins {
+        let sum = *bin + carry;
         carry = (sum + (1 << 59)) >> 60;
-        (sum - (carry << 60)) as i64
-    });
+        *bin = sum - (carry << 60);
+    }
     debug_assert_eq!(carry, 0);
-    digits
 }
 
-fn value(digits: &[i64]) -> f64 {
+fn balance<const N: usize>(mut bins: [i128; N]) -> [i64; N] {
+    normalize(&mut bins);
+    bins.map(|x| x as i64)
+}
+
+fn value<T: Copy + Into<i128>>(digits: &[T]) -> f64 {
     digits
         .iter()
         .rev()
-        .fold(0.0, |n, &d| n * (1_u64 << 60) as f64 + d as f64)
+        .fold(0.0, |n, &d| n * (1_u64 << 60) as f64 + d.into() as f64)
 }
 
-// At entry d-tv = (v × (d × v) + v√D)/s, d=B-A. Form each minor
-// exactly before conversion. For an accepted hit |d × v| and √D are
-// both <= r|v|, so each term after division is bounded by r, not travel.
-// The minors, √D and s share the same 2^-298 scale, which cancels.
-fn projected(a: [f32; 3], b: [f32; 3], v: [f32; 3], along: f64, speed2: f64) -> [f64; 3] {
-    let velocity = v.map(f64::from);
-    let mut offset = velocity.map(|x| x * along);
-    for (i, j) in [(0, 1), (0, 2), (1, 2)] {
-        let mut minor = [0; 6];
-        add_product(&mut minor, b[i], v[j]);
-        add_product(&mut minor, -a[i], v[j]);
-        add_product(&mut minor, -b[j], v[i]);
-        add_product(&mut minor, a[j], v[i]);
-        let area = value(&balance(minor));
-        offset[i] += velocity[j] * area;
-        offset[j] -= velocity[i] * area;
+// Split before shifting: a coefficient digit times two significands can
+// already occupy 107 bits. Each half contributes at most 119 bits.
+fn shifted(bins: &mut [i128], m: i128, shift: usize) {
+    let (i, k) = (shift / 60, shift % 60);
+    bins[i] += (m & ((1 << 60) - 1)) << k;
+    bins[i + 1] += (m >> 60) << k;
+}
+
+fn reduced(bins: &mut [i128]) -> f64 {
+    normalize(bins);
+    value(bins)
+}
+
+// Retain p-√D as digits, not a rounded projection. Each new chunk uses
+// the exact residual D-root². Padding small D by six radix places makes
+// all four 45-bit chunks integral, even for the smallest nonzero D.
+fn travel(mut disc: [i128; 12], p: [i64; 6], chord: f64) -> ([i64; 9], usize) {
+    let pad = if chord > 0.0 && chord < 2_f64.powi(179) {
+        3
+    } else {
+        0
+    };
+    if pad != 0 {
+        disc.copy_within(..6, 6);
+        disc[..6].fill(0);
     }
-    offset.map(|x| x / speed2)
+    let root = chord * 2_f64.powi(60 * pad as i32);
+    let bits = ((root.to_bits() >> 52) as usize).saturating_sub(1022);
+    let mut chunks = [0_i64; 4];
+    let mut correction = root;
+    for i in 0..4 {
+        let shift = bits.saturating_sub(45 * (i + 1));
+        let x = (correction / 2_f64.powi(shift as i32)).round() as i64;
+        chunks[i] = x;
+        if correction == 0.0 {
+            break;
+        }
+        if i < 3 {
+            for (j, &y) in chunks[..=i].iter().enumerate() {
+                let term = -i128::from(x) * i128::from(y);
+                shifted(
+                    &mut disc,
+                    if i == j { term } else { 2 * term },
+                    shift + bits - 45 * (j + 1),
+                );
+            }
+            correction = reduced(&mut disc) / (2.0 * root);
+        }
+    }
+    let mut bins = [0; 9];
+    for (i, x) in p.into_iter().enumerate() {
+        bins[i + pad] = i128::from(x);
+    }
+    for (i, x) in chunks.into_iter().enumerate() {
+        shifted(&mut bins, -i128::from(x), bits.saturating_sub(45 * (i + 1)));
+    }
+    (balance(bins), pad)
+}
+
+// Evaluate (x*y + z*w + t*v*k) before narrowing any component.
+fn component(s: &[i64; 6], time: &[i64; 9], pad: usize, factors: [(f32, f32); 3]) -> f64 {
+    let mut bins = [0; 15];
+    for (i, (x, y)) in factors.into_iter().enumerate() {
+        let (m, shift) = product(x, y);
+        if m == 0 {
+            continue;
+        }
+        let (digits, start): (&[i64], _) = if i == 2 { (time, 0) } else { (s, pad) };
+        for (j, &d) in digits.iter().enumerate() {
+            if d != 0 {
+                shifted(&mut bins, i128::from(d) * m, shift + 60 * (start + j));
+            }
+        }
+    }
+    reduced(&mut bins) * 2_f64.powi(-298 - 60 * pad as i32) / value(s)
 }
 
 struct Entry {
     gap: f64,
     t: f64,
     at: [f64; 3],
-    // Centre of the smaller ball at contact, independent of rounded travel.
-    anchor: [f64; 3],
+    point: [f64; 3],
 }
 
 // Solve |B-A-tv|²-r² = gap - 2pt + st² on the closed segment.
@@ -111,12 +176,11 @@ fn entry(a: Ball, b: Ball, v: [f32; 3]) -> Option<Entry> {
     let metres2 = gap * 2_f64.powi(-298);
     if gap <= 0.0 {
         let delta = from_fn(|i| f64::from(b.center[i]) - f64::from(a.center[i]));
-        let smaller = if a.radius < b.radius { a } else { b };
         return Some(Entry {
             gap: metres2,
             t: 0.0,
             at: delta,
-            anchor: smaller.center.map(f64::from),
+            point: [0.0; 3],
         });
     }
     if v == [0.0; 3] {
@@ -155,7 +219,7 @@ fn entry(a: Ball, b: Ball, v: [f32; 3]) -> Option<Entry> {
                 i128::from(p[i]) * i128::from(p[j]) - i128::from(s[i]) * i128::from(g[j]);
         }
     }
-    let discriminant = value(&balance(disc));
+    let discriminant = reduced(&mut disc);
     if discriminant < 0.0 {
         return None;
     }
@@ -165,38 +229,33 @@ fn entry(a: Ball, b: Ball, v: [f32; 3]) -> Option<Entry> {
     } else {
         gap / (approach + chord)
     };
-    let speed2 = value(&s);
-    let anchor = if a.radius < b.radius {
-        // A(t) retains A's perpendicular component. Its dot with v is
-        // q-√D, q=B·v. Rationalize before conversion when q is positive:
-        // q²-D can be tiny even when both terms are large. Reuse the
-        // discriminant bins (at most 18 products <= 2^118 per bin).
-        let mut q = [0; 6];
-        for (x, y) in b.center.into_iter().zip(v) {
-            add_product(&mut q, x, y);
-        }
-        let q = balance(q);
-        let projection = value(&q);
-        let along = if projection > 0.0 {
-            for i in 0..6 {
-                for j in 0..6 {
-                    disc[i + j] -= i128::from(q[i]) * i128::from(q[j]);
-                }
-            }
-            -value(&balance(disc)) / (projection + chord)
-        } else {
-            projection - chord
-        };
-        projected([0.0; 3], a.center, v, along, speed2)
-    } else {
-        b.center.map(f64::from)
-    };
-    let at = projected(a.center, b.center, v, chord, speed2);
+    let (time, pad) = travel(disc, p, chord);
+    let radius = f64::from(a.radius) + f64::from(b.radius);
+    let at = from_fn(|i| {
+        component(
+            &s,
+            &time,
+            pad,
+            [(b.center[i], 1.0), (-a.center[i], 1.0), (-v[i], 1.0)],
+        )
+    });
+    let point = from_fn(|i| {
+        component(
+            &s,
+            &time,
+            pad,
+            [
+                (b.center[i], a.radius),
+                (a.center[i], b.radius),
+                (v[i], b.radius),
+            ],
+        ) / radius
+    });
     Some(Entry {
         gap: metres2,
         t,
         at,
-        anchor,
+        point,
     })
 }
 
@@ -208,7 +267,7 @@ pub(super) fn hit(
     b: Ball,
     id: u32,
 ) -> Result<Option<Hit>> {
-    let Some(Entry { gap, t, at, anchor }) = entry(a, b, motion) else {
+    let Some(Entry { gap, t, at, point }) = entry(a, b, motion) else {
         return Ok(None);
     };
     let radius = f64::from(a.radius) + f64::from(b.radius);
@@ -277,7 +336,9 @@ pub(super) fn hit(
         }
         // The smaller surface point and signed penetration determine both
         // witnesses. Never translate a rounded binary32 local offset.
-        let (wa, wb) = if gap == 0.0 {
+        let (wa, wb) = if moving {
+            (point[i], point[i])
+        } else if gap == 0.0 {
             // Both weighted products are exact in binary64, including
             // when they cancel at a translated tangent.
             let point = (f64::from(a.center[i]) * f64::from(b.radius)
@@ -285,10 +346,10 @@ pub(super) fn hit(
                 / radius;
             (point, point)
         } else if a.radius < b.radius {
-            let point = anchor[i] + f64::from(a.radius) * direction;
+            let point = f64::from(a.center[i]) + f64::from(a.radius) * direction;
             (point, point - depth * direction)
         } else {
-            let point = anchor[i] - f64::from(b.radius) * direction;
+            let point = f64::from(b.center[i]) - f64::from(b.radius) * direction;
             (point + depth * direction, point)
         };
         geometry[1][i] = wa as f32;

@@ -1,8 +1,8 @@
 -- Analytic controls in both dimensions, each batch in a fresh update.
 local tick = 0
 local function update()
-    local dim = if tick < 15 then 2 else 3
-    local batch = if dim == 2 then tick else tick-15
+    local dim = if tick < 16 then 2 else 3
+    local batch = if dim == 2 then tick else tick-16
     local function v(x,y) return if dim == 2 then {x,y} else {0,y,x} end
     local function ball(id,x,y) return {"ball",id,1,v(x,y),1} end
     local zero = v(-0,0)
@@ -207,7 +207,7 @@ local function update()
         local h = check("contact")
         assert(h[4][axis] == -3*u and h[4][2] == -4*u and h[5][axis] == 0 and h[5][2] == 0)
         close((h[4][axis]*h[3][axis]+h[4][2]*h[3][2])/u,5)
-    else
+    elseif batch == 14 then
         -- With c=sqrt((5+u)^2-16), A enters at x=3-c. Rationalize
         -- (3-c)/u=-(10+u)/(3+c); the B surface gives the same point.
         local u = 1/1152921504606846976
@@ -218,8 +218,30 @@ local function update()
             close(h[5][axis]/u*sign,-16/15); close(h[5][2]/u,4/5)
             assert(h[4][axis] == h[5][axis] and h[4][2] == h[5][2])
         end
+    else
+        -- Translation along Y must not erase X. At entry the source
+        -- centre is -4u or -12u along the mirrored axis; its surface
+        -- adds 4u. The target surface independently gives 0 or -8u.
+        local u = 1/1152921504606846976
+        for sign=-1,1,2 do
+            q[3],q[4],q[5] = v(-4*sign,-2),5*u,v(8*sign,6)
+            for k=0,1 do
+                a[4],a[5] = v(4*sign,4),5
+                if k == 1 then a[4],a[5] = v(0,1),10*u end
+                local h = check("sweep")
+                for j=4,5 do
+                    assert(h[j][axis] == -8*k*u*sign and h[j][2] == 1)
+                end
+            end
+            -- Off-axis entry: the X component of the normal itself
+            -- cancels to sign*u/5 to first order, not zero.
+            q[3],q[4],q[5],a[4],a[5] = v(-sign,0),u,v(2*sign,2),v(0,6),5
+            local h = check("sweep")
+            close(h[3][axis]*sign/u,1/5)
+            for j=4,5 do close(h[j][axis]*sign/u,-1); assert(h[j][2] == 1) end
+        end
     end
     tick += 1
-    if tick == 30 then ax.finish_match({draw=true}) end
+    if tick == 32 then ax.finish_match({draw=true}) end
 end
 return {init=function() end,update=update,draw=function() end}
