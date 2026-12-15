@@ -22,10 +22,11 @@ return {
         local s = ax.view().sample
         ax.canvas(160,128)
         local rows = layout(s.selected)
+        local focus = ui.resolve(rows, s)
         for i = 1, rows.n do
             local r = rows[i]
             ax.sprite(1,1,1,1,1,r[1],r[2],r[3],r[4],if r.selected then 0x116699ff else r[6])
-            ax.text(1,r[5],r[1]+10,r[2]+10,if r.id == s.focus then 0xffcc33ff else 0xffffffff)
+            ax.text(1,r[5],r[1]+10,r[2]+10,if i == focus then 0xffcc33ff else 0xffffffff)
         end
     end,
 }

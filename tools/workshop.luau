@@ -101,6 +101,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
         local visible = {}
         local stacked = {}
         local node = records[s.selected]
+        local choices
         if doc then
             row('scene','New scene',8,8,98,32)
             row('undo','Undo',110,8,54,32)
@@ -186,14 +187,29 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
                     end
                     t += 28
                 end
-                if picker and t >= height-38 and event ~= 'paint' then
-                    s.focus,s.group,s.message,picker = picker.control,picker.group,'',nil
+                local start,origin = rows.n,t
+                choices = function()
+                    -- Replace only the inspector tail. Keep the current value in the clipped slice.
+                    rows.n = start
+                    -- Never focus a clipped sliver with no room for its label.
+                    local count = (height-38-origin+2)//28
+                    local first = if picker.anchor > count then picker.anchor-count+1 else 1
+                    for i = first,first+count-1 do
+                        local value = picker.values[i]
+                        if value == nil then break end
+                        local top = origin+(i-first)*28
+                        if value == false then
+                            row('cancel','Keep '..picker.current,l,top,span,26,true,width,height-38,'choices')
+                        else
+                            row('choose:'..value,if value == '' then 'None' else value,l,top,span,26,value == picker.current,width,height-38,'choices')
+                        end
+                    end
+                    return rows.n > start
                 end
                 if picker then
-                    for _,value in picker.values do
-                        if t >= height-38 then break end
-                        row('choose:'..value,if value == '' then 'None' else value,l,t,span,26,value == picker.current,width,height-38,'choices')
-                        t += 28
+                    if not choices() and event ~= 'paint' then
+                        s.focus,s.group,s.message,picker = picker.control,picker.group,'',nil
+                        if event == 'Enter' then return rows end
                     end
                 else
                     for _,k in names do
@@ -224,13 +240,21 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
                 return rows
             end
         end
+        local ancestor
+        local focused = doc and s.focus and s.focus:match('^node:(.+)$')
+        if focused and records[focused] then
+            local parent = records[focused].parent
+            while parent and not visible[parent] do parent = records[parent].parent end
+            if parent then ancestor = 'node:'..parent end
+        end
         if event == 'paint' then
+            local focus = ui.resolve(rows,s,nil,nil,ancestor)
             local status = s.message
             if status == '' then status = if not doc then 'Drop a project folder or ax.toml to open' elseif edit then (edit.label or edit.key)..': '..edit.text..'_' else 'Scene  /  ax.toml' end
             row(false,status,8,height-34,width-16,28)
             for i = 1,rows.n do
                 local r = rows[i]
-                if r.id == s.focus then r[6] = 0x12578aff elseif r.selected then r[6] = 0x075040ff end
+                if i == focus then r[6] = 0x12578aff elseif r.selected then r[6] = 0x075040ff end
             end
             return rows
         end
@@ -258,14 +282,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
             return rows
         end
         if drag then return rows end
-        local focused = doc and s.focus and s.focus:match('^node:(.+)$')
-        s.fallback = nil
-        if focused and records[focused] then
-            local parent = records[focused].parent
-            while parent and not visible[parent] do parent = records[parent].parent end
-            if parent then s.fallback = 'node:'..parent end
-        end
-        local action = ui.update(rows,s,event,x,y)
+        local action = ui.update(rows,s,event,x,y,ancestor)
         local group = stacked[action]
         if group then
             local i = 0
@@ -281,9 +298,9 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
             local value = action:match('^choose:(.*)$')
             local choice = picker
             picker,s.message = nil,''
-            if value then
+            if value or action == 'cancel' then
                 s.focus,s.group = choice.control,choice.group
-                if value ~= choice.current then
+                if value and value ~= choice.current then
                     local src,err = replace(doc.source,s.selected,choice.control ~= 'mesh',choice.key,if value == '' then '' else quote(value))
                     if src then change('edit',src) else s.message = err end
                 end
@@ -299,10 +316,20 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
                 values = {}
                 for _,id in ids do if colors[id] then values[#values+1] = id end end
                 if #values == 0 then s.message = 'No records with an RGB24 base color' return rows end
+                -- A valid reference can be outside the palette. Enter must keep it.
+                if current and not colors[current] then values[#values+1] = false end
             end
-            picker = {control=action,group=s.group,key=field,current=current,values=values}
-            s.group = 'choices'
-            s.focus,s.message = 'choose:'..(current or values[1]),'Select '..field..' or press Escape to cancel'
+            local anchor = 1
+            while current and values[anchor] and values[anchor] ~= current do anchor += 1 end
+            picker = {control=action,group=s.group,key=field,current=current,values=values,anchor=anchor}
+            if choices() then
+                local value = values[picker.anchor]
+                local index = ui.resolve(rows,{focus=if value then 'choose:'..value else 'cancel',group='choices'})
+                s.focus,s.group = rows[index].id,'choices'
+                s.message = 'Select '..field..' or press Escape to cancel'
+            else
+                picker = nil
+            end
         elseif action == 'tree' then hidden = not hidden
         elseif action == 'orbit' then s.angle += 0.25
         elseif action == 'in' and s.zoom > 0.5 then s.zoom *= 0.8

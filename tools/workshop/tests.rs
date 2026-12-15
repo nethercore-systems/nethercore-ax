@@ -27,9 +27,13 @@ impl App {
     }
 
     fn click(&self, id: &str) -> Result<()> {
-        let p = self.point(id)?;
+        self.click_at(id, SIZE)
+    }
+
+    fn click_at(&self, id: &str, size: [u32; 2]) -> Result<()> {
+        let p = self.at(id, size)?;
         for event in ["down", "up"] {
-            self.dispatch(event, "", p, SIZE)?;
+            self.dispatch(event, "", p, size)?;
         }
         Ok(())
     }
@@ -375,6 +379,169 @@ fn clipped_groups() -> Result<()> {
     app.point("node:training")?;
     app.dispatch("Enter", "", [0.; 2], SIZE)?;
     app.check("s.focus:match('^choose:')")?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn picker_current() -> Result<()> {
+    for (node, field) in [("training", "link"), ("west", "material")] {
+        let mut src = if field == "link" {
+            START.replace("[scene.fields]", "[scene.fields]\nlink='record'")
+        } else {
+            include_str!("../../examples/pickup/materials.toml").to_string()
+        };
+        for i in 0..8 {
+            src += &format!("\n[scene.records.tint{i}]\nkind='marker'\n");
+            if field == "material" {
+                src += &format!("properties.base={}\n", (i + 1) * 10000);
+            }
+        }
+        let dir = variant(field, &src)?;
+        let control = format!("field:{field}");
+        let select = format!("node:{node}");
+        let a = App::start(Some(&dir))?;
+        a.click(&select)?;
+        a.click(&control)?;
+        // Choices end the tab order. Use the actual last ID, not table iteration order.
+        for _ in 0..100 {
+            a.dispatch("Tab", "", [0.; 2], SIZE)?;
+            if a.state.get::<String>("focus")? == "tree" {
+                break;
+            }
+        }
+        a.dispatch("Back", "", [0.; 2], SIZE)?;
+        let target = a.state.get::<String>("focus")?;
+        let id = target.strip_prefix("choose:").unwrap();
+        a.click(&target)?;
+        a.click("save")?;
+        drop(a);
+        let before = fs::read_to_string(dir.join("ax.toml"))?;
+        let a = App::start(Some(&dir))?;
+        a.click(&select)?;
+        a.enter("translation1", "8")?;
+        a.click("undo")?;
+        a.vm.run(|lua| {
+            lua.load("local s=...; s.rev=project.read('ax.toml').revision")
+                .call::<()>(a.state.clone())
+        })?;
+        for (size, paints, pointer, resize_after) in [
+            (SIZE, 1, false, false),
+            ([720, 540], 8, false, false),
+            ([560, 540], 0, true, false),
+            ([720, 540], 1, true, true),
+        ] {
+            let start = if resize_after { SIZE } else { size };
+            a.dispatch("resize", "", [0.; 2], start)?;
+            if pointer {
+                a.click_at(&control, start)?;
+            } else {
+                for _ in 0..100 {
+                    if a.state.get::<String>("focus")? == control {
+                        break;
+                    }
+                    a.dispatch("Tab", "", [0.; 2], start)?;
+                }
+                assert_eq!(a.state.get::<String>("focus")?, control);
+                a.dispatch("Enter", "", [0.; 2], start)?;
+            }
+            if resize_after {
+                a.dispatch("resize", "", [0.; 2], size)?;
+            }
+            // Locate the row on a cancelled opening; don't add paints to the measured sequence.
+            let center = a.at(&target, size)?;
+            a.dispatch("Escape", "", [0.; 2], size)?;
+            a.check(&format!(
+                "s.focus=='{control}' and d.revision==s.rev and not d.dirty"
+            ))?;
+            if pointer {
+                a.click_at(&control, start)?;
+            } else {
+                a.dispatch("Enter", "", [0.; 2], start)?;
+            }
+            if resize_after {
+                a.dispatch("resize", "", [0.; 2], size)?;
+            }
+            for _ in 0..paints {
+                let q = a.dispatch("paint", "", [0.; 2], size)?;
+                let mut focus = q.iter().filter(|q| q.rgba == 0x12578aff);
+                let [x, y, w, h] = focus.next().expect("missing choice highlight").dst;
+                assert!(focus.next().is_none());
+                assert_eq!(center, [x as f64 + w as f64 / 2., y as f64 + h as f64 / 2.]);
+            }
+            assert_eq!(a.state.get::<String>("focus")?, target);
+            a.dispatch("Enter", "", [0.; 2], size)?;
+            a.check(&format!("s.focus=='{control}' and d.revision==s.rev and not d.dirty and r.{node}.properties.{field}=='{id}'"))?;
+            assert_eq!(a.source()?, before);
+            println!("{field} {size:?} {paints} paints: retained {target}");
+        }
+        a.click("redo")?;
+        a.check(&format!("r.{node}.translation[1]==8"))?;
+        a.click("undo")?;
+        a.click_at(&control, [720, 540])?;
+        a.dispatch("Up", "", [0.; 2], [720, 540])?;
+        let other = a.state.get::<String>("focus")?;
+        assert_ne!(other, target);
+        let next = other.strip_prefix("choose:").unwrap();
+        a.dispatch("Enter", "", [0.; 2], [720, 540])?;
+        a.check(&format!(
+            "d.dirty and r.{node}.properties.{field}=='{next}'"
+        ))?;
+        a.click("undo")?;
+        assert_eq!(a.source()?, before);
+        a.click("save")?;
+        drop(a);
+        App::start(Some(&dir))?.check(&format!("r.{node}.properties.{field}=='{id}'"))?;
+        if std::env::var_os("AX_WORKSHOP_TRACE").is_some() {
+            if field == "material" {
+                fs::copy("examples/pickup/materials.luau", dir.join("main.luau"))?;
+            } else {
+                fs::write(
+                    dir.join("main.luau"),
+                    format!(
+                        "local id=ax.record('training').properties.link return {{init=function() assert(ax.record(id).id=='{id}') end,update=function() ax.finish_match({{scores={{1,0}}}}) end,draw=function() end}}"
+                    ),
+                )?;
+            }
+            println!("Project {}", dir.display());
+        } else {
+            fs::remove_dir_all(dir)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn filtered_material() -> Result<()> {
+    let dir = materials("filtered")?;
+    let path = dir.join("ax.toml");
+    let src = fs::read_to_string(&path)?.replacen("material = \"blue\"", "material = \"lane\"", 1);
+    fs::write(&path, &src)?;
+    let a = App::start(Some(&dir))?;
+    a.click("node:west")?;
+    a.click("field:material")?;
+    assert!(a.point("choose:lane").is_err());
+    a.check("s.focus=='cancel'")?;
+    a.point("cancel")?;
+    a.dispatch("Enter", "", [0.; 2], SIZE)?;
+    assert_eq!(a.source()?, src);
+    a.dispatch("Escape", "", [0.; 2], SIZE)?;
+    a.click("field:material")?;
+    a.click("choose:red")?;
+    a.check("r.west.properties.material=='red' and r.east.properties.material=='blue'")?;
+    a.click("undo")?;
+    assert_eq!(a.source()?, src);
+    drop(a);
+    let empty = src
+        .replace("properties = { base = 0xff0000 }", "")
+        .replace("properties = { base = 0x0000ff }", "");
+    fs::write(&path, &empty)?;
+    let a = App::start(Some(&dir))?;
+    a.click("node:west")?;
+    a.click("field:material")?;
+    a.dispatch("Enter", "", [0.; 2], SIZE)?;
+    a.check("not d.dirty and s.focus=='field:material' and s.message:find('No records')")?;
+    assert_eq!(a.source()?, empty);
     fs::remove_dir_all(dir)?;
     Ok(())
 }
