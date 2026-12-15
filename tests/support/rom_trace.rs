@@ -75,6 +75,29 @@ fn advance(pair: [Sample; 2], status: InputStatus) -> ggrs::GgrsRequest<ax_bench
 }
 
 #[test]
+fn pickup_round_buttons() {
+    let c = Case::with_project(
+        "round-buttons",
+        PROJECT,
+        include_str!("../../examples/pickup/round.luau"),
+    );
+    println!("DevKit {}", hash(DEVKIT));
+    // Six held ticks reach the pickup. Release seat one a tick early to lose the tie.
+    for (name, finish, mut want) in [
+        ("tie", b"HHHHRRII", score(1, 0)),
+        ("early", b"HHRHIRII", score(0, 1)),
+    ] {
+        c.put("race.bin", [script(b"PPHHHHHH"), script(finish)].concat());
+        let r = c.run(name, "8", "--input-schema move.json --inputs race.bin", 0);
+        assert_eq!(r["identity"]["player_sha256"], hash(PLAYER));
+        assert_eq!(r["identity"]["inputs_sha256"], hash(c.cwd.join("race.bin")));
+        want["tick"] = json!(5);
+        assert_eq!(r["result"], want);
+        println!("{name}: {} {}", r["identity"], r["result"]);
+    }
+}
+
+#[test]
 fn production_rom() {
     ax_compile_worker();
     let source = include_str!("trace.luau");

@@ -192,6 +192,9 @@ fn draw_effects_are_discarded_even_on_error() {
         "v.slot=1",
         "ax.session().teams[1]=2",
         "ax.input(1)",
+        "ax.held(1,1)",
+        "ax.pressed(1,1)",
+        "ax.released(1,1)",
         "ax.finish_match({draw=true})",
         "ax.rect(0,0,1,1,0/0)",
         "ax.rect('3',0,1,1,1)",
@@ -371,7 +374,11 @@ fn schema() -> ActionSchema {
 }
 
 fn wait(frame: Frame) -> [Sample; 2] {
-    [b"PP", b"RH", b"IR", b"PP"][frame as usize].map(|key| Sample {
+    buttons(*[b"PP", b"RH", b"IR", b"PP"][frame as usize])
+}
+
+fn buttons(pair: [u8; 2]) -> [Sample; 2] {
+    pair.map(|key| Sample {
         buttons: DigitalSample {
             held: u64::from(matches!(key, b'P' | b'H')),
             pressed: u64::from(key == b'P'),
@@ -478,15 +485,11 @@ fn pickup_round_retracts_a_predicted_tie() {
     }
     let mut published = vec![];
     // Two pixels at three ticks each. Slot one releases just before contact.
-    for tick in 0..8 {
-        let inputs = [5, 6].map(|release| Sample {
-            buttons: DigitalSample {
-                held: u64::from(tick < release),
-                pressed: u64::from(tick == 0),
-                released: u64::from(tick == release),
-            },
-            ..Default::default()
-        });
+    // Overlap both presses to reset, hold the chord, release, then race again.
+    let one = b"PHHHHRIPHHRPHHHHH";
+    let two = b"PHHHHHRIPHRIIIIII";
+    for (tick, (&a, &b)) in one.iter().zip(two).enumerate() {
+        let inputs = buttons([a, b]);
         wire.borrow_mut().hold_a = tick == 5;
         peer.dispatch(
             Duration::MAX,
@@ -519,8 +522,22 @@ fn pickup_round_retracts_a_predicted_tie() {
         } else {
             assert_eq!(views, clean);
         }
+        // Winner highlight, then cleared scores and the diamond, then the other winner.
+        let has = |dst| views[0].hud.iter().any(|q| q.dst == dst);
+        match tick {
+            6 | 7 => assert!(has([100, 6, 52, 22])),
+            8..=10 => {
+                assert!(has([73, 62, 14, 4]) && !has([100, 6, 52, 22]));
+                assert_eq!(has([53, 89, 2, 9]), tick < 10);
+            }
+            15 => assert!(has([73, 62, 14, 4])),
+            16 => assert!(has([8, 6, 52, 22])),
+            _ => {}
+        }
     }
-    assert_eq!(game.work().max_depth, 1);
+    assert_eq!(game.last_confirmed(), Some(16));
+    let work = game.work();
+    assert_eq!((work.restores, work.max_depth, work.resimulated), (1, 1, 1));
     assert_eq!(
         published,
         [MatchResult {
