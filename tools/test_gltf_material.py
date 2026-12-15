@@ -396,6 +396,13 @@ class MaterialImport(unittest.TestCase):
                 else:
                     self.refusals(exe, source, out, rom)
                 self.assertEqual(export(exe, source, out), rom)
+                play = root/f'play-{packed}'
+                play.mkdir()
+                out.rename(play/'game.axrom')
+                write_pickup_inputs(play)
+                player = exe.with_name('ax-console'+SUFFIX)
+                report = run_pickup(player, play, mode='draw', out='draw')
+                pickup_trace(report, digest(player.read_bytes()), ROM, mode='draw')
 
     def refusals(self, exe, source, out, rom):
         def reject(reason):
@@ -433,6 +440,7 @@ class MaterialImport(unittest.TestCase):
             ('unrepresentable emission', lambda d: d['materials'][0].update(emissiveFactor=[.5]*3)),
             ('vertex order', lambda d: d['accessors'][2].update(count=2**64-1)),
             ('distinct', lambda d: d['meshes'][0]['primitives'][0]['attributes'].update(NORMAL=0)),
+            ('attribute', lambda d: d['meshes'][0]['primitives'][0]['attributes'].update(TEXCOORD_00=2)),
         ]:
             doc = json.loads(original)
             mutate(doc)
