@@ -27,7 +27,7 @@ local function update()
     local miss, ok = ray(targets,3,{},1,1)
     assert(ok == nil and miss[1] == nil)
     local bad, invalid = ax.query(false)
-    local absent, unsupported = ax.query({"sweep",dim,point(0,0),point(1,0),1,{},3,{},1})
+    local absent, unsupported = ax.query({"distance",dim,point(0,0),point(1,0),1,{},3,{},1})
     assert(bad == nil and absent == nil)
     local pair = ray({b,a,c},3,{},2,6)
     for i=1,2 do assert(pair[i][1] == hits[i][1] and pair[i][2] == hits[i][2]) end

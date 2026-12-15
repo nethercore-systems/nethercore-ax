@@ -15,12 +15,21 @@ use std::{cell::RefCell, rc::Rc};
 const CART: &str = include_str!("../../examples/queries/ax.toml");
 const SOURCE: &str = include_str!("../../examples/queries/main.luau");
 
-// Each row is lossless: metres x 2, ID for all three hits, dimension,
+// Axis-box rows: metres x 2, ID for all three hits, dimension,
 // mask/exclusion winners, then invalid/unsupported/budget status digits.
 // The ray grazes y=0. Gate 9 at 1.5 m moves to 5.5 m on press;
 // 3 and 7 both enter at 3 m. No backend or captured output as oracle.
-fn expected(tick: usize, moved: bool) -> [[i32; 5]; 2] {
+fn expected(tick: usize, moved: bool, balls: bool) -> [[i32; 5]; 2] {
     let dim = 2 + (tick % 2) as i32;
+    if balls {
+        // Unit radii: travel = target centre minus two. Witness is one metre further.
+        let sign = if dim == 2 { 1 } else { -1 };
+        return if moved && tick >= 1 {
+            [[4, 3, 4, 7, dim], [8, 9, 1, 3, 1000 + 155 * sign]]
+        } else {
+            [[2, 9, 4, 3, dim], [4, 7, 2, 3, 1000 + 133 * sign]]
+        };
+    }
     if moved && tick >= 1 {
         [[6, 3, 6, 7, dim], [11, 9, 3, 3, 123]]
     } else {
@@ -28,17 +37,17 @@ fn expected(tick: usize, moved: bool) -> [[i32; 5]; 2] {
     }
 }
 
-fn difference(rows: &[[i32; 5]], moved: bool) -> Option<(usize, &'static str)> {
+fn difference(rows: &[[i32; 5]], moved: bool, balls: bool) -> Option<(usize, &'static str)> {
     for (tick, row) in rows.chunks_exact(2).enumerate() {
-        let expected = expected(tick, moved);
+        let expected = expected(tick, moved, balls);
         for (range, name) in [
             (0..2, "nearest"),
             (2..4, "second"),
             (4..5, "dimension"),
             (5..7, "third"),
-            (7..8, "mask"),
+            (7..8, if balls { "overlap/contact" } else { "mask" }),
             (8..9, "exclude"),
-            (9..10, "errors"),
+            (9..10, if balls { "normal/witnesses" } else { "errors" }),
         ] {
             if row.as_flattened()[range.clone()] != expected.as_flattened()[range] {
                 return Some((tick, name));
@@ -54,6 +63,9 @@ fn admission_and_recovery() {
     c.command = "draw";
     let r = c.run("validation", "10", "--neutral", 0);
     assert_eq!(r["result"]["tick"], 9);
+    c.export(CART, include_str!("ball_queries.luau"));
+    let balls = c.run("balls", "16", "--neutral", 0);
+    assert_eq!(balls["result"]["tick"], 15);
     c.command = "run";
     let full = r#"
         local t = {}
@@ -67,9 +79,25 @@ fn admission_and_recovery() {
     // casts and 385 interpreter interrupts. Removing one target per cast
     // (not one loop iteration) must buy exactly 4*96 extra loop edges.
     let fewer = full.replace("for i=1,4", "t[16]=nil; for i=1,4");
+    let ball_batch = r#"
+        local t = {}
+        for i=1,16 do t[i] = {"ball",i,1,{1,0},1} end
+        assert(ax.query({"contact",2,{0,0},1,{0,0},t,0,{},0})[1] == nil)
+    "#;
     for (name, body, exit) in [
         ("control", "for i=1,4000 do end", 0),
         ("wrong-type", "for i=1,80 do ax.query(false) end", 4),
+        ("ball-control", ball_batch, 0),
+        (
+            "ball-work",
+            &format!("for i=1,7000 do end; {ball_batch}"),
+            4,
+        ),
+        (
+            "ball-empty",
+            &format!("for i=1,7000 do end; {}", ball_batch.replace(",t,", ",{},")),
+            0,
+        ),
         ("full", full, 0),
         ("below", &format!("for i=1,2886 do end; {full}"), 0),
         ("at", &format!("for i=1,2887 do end; {full}"), 0),
@@ -97,7 +125,18 @@ fn admission_and_recovery() {
 #[test]
 fn moved_rom_and_deep_correction() {
     ax_compile_worker();
-    let mut c = Case::with_project("queries", CART, SOURCE);
+    replay("axis-box-v1", SOURCE, false);
+    replay(
+        "ball-v1",
+        include_str!("../../examples/queries/balls.luau"),
+        true,
+    );
+}
+
+fn replay(profile: &str, source: &str, balls: bool) {
+    println!("query profile {profile}");
+    let mut c = Case::with_project(profile, CART, source);
+    let difference = |rows: &[[i32; 5]], moved| difference(rows, moved, balls);
     let mut samples = [[Sample::default(); 2]; 14];
     samples[1][0].buttons.held = 1;
     samples[1][0].buttons.pressed = 1;
@@ -119,7 +158,7 @@ fn moved_rom_and_deep_correction() {
     assert_eq!(cpu["identity"]["player_sha256"], hash(PLAYER));
     println!("Player SHA-256: {}", cpu["identity"]["player_sha256"]);
     assert!(cpu["identity"].get("mesh").is_none());
-    let mut want = score(48, 11);
+    let mut want = score(48, if balls { 10 } else { 11 });
     want["tick"] = json!(13);
     assert_eq!(cpu["result"], want);
     // Keep the author's working copy outside the Player's directory.
@@ -270,7 +309,7 @@ fn moved_rom_and_deep_correction() {
     println!(
         "AX-QUERIES {}",
         json!({
-            "profile":"axis-box-v1", "rom":cpu["identity"]["rom_sha256"],
+            "profile":profile, "rom":cpu["identity"]["rom_sha256"],
             "input":cpu["identity"]["inputs_sha256"], "seed":2,
             "straight":rows, "prediction":prediction, "corrected":corrected,
             "result":publications[0], "work":work
