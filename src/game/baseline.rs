@@ -9,6 +9,8 @@ use mlua::ffi::*;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, ffi::CStr, fs, path::Path};
 
+#[path = "access.rs"]
+mod access;
 #[path = "classification.rs"]
 mod classification;
 
@@ -55,6 +57,10 @@ unsafe fn walk(l: State, path: &str, ancestors: &mut Vec<usize>, rows: &mut Surf
                     row["ancestor"] = json!(i);
                 } else {
                     ancestors.push(id);
+                    if path != "$" && lua_getmetatable(l, -1) != 0 {
+                        walk(l, &format!("{path}.@meta"), ancestors, rows);
+                        lua_pop(l, 1);
+                    }
                     lua_pushnil(l);
                     while lua_next(l, -2) != 0 {
                         assert_eq!(lua_type(l, -2), LUA_TSTRING, "non-name key at {path}");
@@ -150,15 +156,31 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
             }
         }
         if extra == Some(c"next") {
-            // Direct and method calls must use the very same upstream library.
+            // The protected copy retains each upstream closure. Its primitive
+            // lookup route must alias the guest table, not the trusted one.
             lua_rawgetfield(l, -2, c"string".as_ptr());
             lua_rawgetfield(l, -2, c"string".as_ptr());
+            if lua_type(l, -1) != LUA_TTABLE {
+                lua_pop(l, 2);
+                return Some(c"string");
+            }
+            let mut same = true;
+            lua_pushnil(l);
+            while lua_next(l, -2) != 0 {
+                lua_pushvalue(l, -2);
+                lua_rawget(l, -5);
+                same &= lua_iscfunction(l, -1) != 0 && lua_rawequal(l, -1, -2) != 0;
+                lua_pop(l, 2);
+            }
             lua_pushliteral(l, c"");
-            let mut same = lua_rawequal(l, -2, -3) != 0;
             if lua_getmetatable(l, -1) != 0 {
                 lua_rawgetfield(l, -1, c"__index".as_ptr());
-                same &= lua_rawequal(l, -1, -4) != 0;
+                let alias = lua_rawequal(l, -1, -4) != 0;
                 lua_pop(l, 2);
+                if !alias {
+                    lua_pop(l, 3);
+                    return Some(c"@meta.string.__index");
+                }
             } else {
                 same = false;
             }
@@ -217,6 +239,23 @@ fn inconsistent_common_grant_is_detected() {
     // Still a native function with the expected name and kind, but the wrong value.
     vm.run(|lua| lua.load("assert = error").exec()).unwrap();
     assert_eq!(editor(&vm, None).unwrap_err(), c"assert");
+}
+
+#[test]
+fn method_only_drift() {
+    let project = project();
+    let (vm, _lease) = project.grant(Access::Read).unwrap();
+    vm.run(|lua| {
+        let methods = lua.create_table()?;
+        methods.raw_set("sub", lua.globals().raw_get::<mlua::Function>("error")?)?;
+        lua.type_metatable::<mlua::LuaString>()
+            .unwrap()
+            .raw_set("__index", methods)?;
+        lua.load("assert(string.sub('abc',2) == 'bc' and ('abc').sub == error)")
+            .exec()
+    })
+    .unwrap();
+    assert_eq!(editor(&vm, None).unwrap_err(), c"@meta.string.__index");
 }
 
 #[test]
@@ -414,11 +453,18 @@ fn document_library_is_protected_but_globals_are_local() {
         .unwrap();
 }
 
-fn profiles() -> BTreeMap<&'static str, Surface> {
-    let game = draw_tests::start(
-        include_str!("../../examples/pickup/main.luau"),
-        Delivery::OfflineReplay,
+fn identity(profile: &str, path: &CStr) -> ! {
+    let error = access::diff(
+        profile,
+        path.to_str().unwrap(),
+        json!("same native value or alias"),
+        json!("different or absent"),
     );
+    panic!("{error}")
+}
+
+fn profiles(policy: &Value) -> BTreeMap<&'static str, Surface> {
+    let mut game = access::game(policy);
     let l = game.vm.as_ref().unwrap().l;
     // ax.init holds the actual guest closure, unlike the update/draw wrappers.
     let game_rows = unsafe {
@@ -426,10 +472,12 @@ fn profiles() -> BTreeMap<&'static str, Surface> {
         lua_rawgetfield(l, LUA_REGISTRYINDEX, c"ax.init".as_ptr());
         lua_getfenv(l, -1);
         lua_remove(l, -2);
-        assert_eq!(mismatch(l, Some(c"select")), None);
+        if let Some(path) = mismatch(l, Some(c"select")) {
+            identity("Game", path);
+        }
         // Import names are now refused even by Game::start. Preserve the
         // independent nil lookup through the actual guest environment.
-        for key in [c"require", c"loadstring", c"dofile", c"loadfile"] {
+        for key in [c"require", c"loadstring", c"dofile", c"loadfile", c"class"] {
             lua_getfield(l, -1, key.as_ptr());
             assert_eq!(lua_type(l, -1), LUA_TNIL, "{key:?}");
             lua_pop(l, 1);
@@ -438,8 +486,16 @@ fn profiles() -> BTreeMap<&'static str, Surface> {
         lua_pop(l, 1);
         rows
     };
+    access::installed("Game", policy, &game_rows);
     let mut profiles = BTreeMap::from([("Game", game_rows)]);
-    let source = "return function() if editor_clock then assert(editor_clock() >= 0) end end";
+    let vm = game.vm.as_mut().unwrap();
+    let inputs = [crate::Sample::default(); 2];
+    assert!(vm.update(&inputs).unwrap().is_none());
+    assert_eq!(
+        vm.update(&inputs).unwrap().unwrap().values,
+        BTreeMap::from([(1, 2), (2, 3)])
+    );
+    let source = "return function() end";
     assert!(
         matches!(Editor::start(source,false,true),Err(e) if e.to_string().contains("editor clock not granted"))
     );
@@ -448,13 +504,17 @@ fn profiles() -> BTreeMap<&'static str, Surface> {
         ("Editor.unrequested", true, false),
         ("Editor.on", true, true),
     ] {
-        let mut app = Editor::start(source, allow, request).unwrap();
-        app.dispatch(Event::Redraw).unwrap();
-        let (vm, handler) = app.active_handler();
-        profiles.insert(
-            name,
-            editor(vm, Some(handler.environment().unwrap())).unwrap(),
+        let reads = access::reads(name, policy);
+        let source = format!(
+            "local clock = editor_clock; return function() {reads} if clock then assert(clock() >= 0 and editor_clock() >= 0) end end"
         );
+        let mut app = Editor::start(&source, allow, request).unwrap();
+        let (vm, handler) = app.active_handler();
+        let rows = editor(vm, Some(handler.environment().unwrap()))
+            .unwrap_or_else(|path| identity(name, path));
+        access::installed(name, policy, &rows);
+        app.dispatch(Event::Redraw).unwrap();
+        profiles.insert(name, rows);
     }
     let project = project();
     for (name, access) in [
@@ -463,7 +523,18 @@ fn profiles() -> BTreeMap<&'static str, Surface> {
         ("Document.save", Access::EditAndSave),
     ] {
         let (vm, _lease) = project.grant(access).unwrap();
-        let mut rows = editor(&vm, None).unwrap();
+        let mut rows = editor(&vm, None).unwrap_or_else(|path| identity(name, path));
+        access::installed(name, policy, &rows);
+        let source = access::reads(name, policy)
+            + r#"
+            local sub, read = string.sub, project.read
+            local byte = string.byte
+            assert(string.byte('Ax',2) == 120 and byte('Ax') == 65 and ('Ax'):byte(2) == 120)
+            assert(string.sub('abcd',2,3) == 'bc' and sub('abc',-1) == 'c' and ('abc'):sub(2) == 'bc')
+            local k,v = next({only=7}); assert(k == 'only' and v == 7)
+            assert(read('ax.toml').dirty == false and project.list().documents[1] == 'ax.toml')
+        "#;
+        vm.run(|lua| lua.load(source).exec()).unwrap();
         // Invalid scope distinguishes a granted operation from denial before
         // validation, without ever modifying or saving the example project.
         for op in ["list", "read", "edit", "undo", "redo", "save"] {
@@ -504,32 +575,9 @@ fn aliases_and_cycles() {
 
 fn generate() -> Vec<u8> {
     let upstream = raw(PROBE);
-    let grants = profiles();
-    let (build, disabled, policy) = classification::expand(&upstream, &grants);
-    for (profile, rows) in &grants {
-        let doc = profile.starts_with("Document.");
-        for (path, rule) in policy[profile].as_object().unwrap() {
-            let denied = rule["decision"] == "intentionally denied";
-            // Document operations refuse at call time. Pending next and string
-            // routes are preserved observations, not newly supported features.
-            let present = if doc && path.starts_with("project.") {
-                let expected = if denied { "denied" } else { "scope" };
-                assert_eq!(rows[path]["invalid_scope"], expected, "{profile}:{path}");
-                true
-            } else if rule["decision"] == "pending qualification" {
-                doc && (matches!(path.as_str(), "next" | "string" | "@meta.string")
-                    || path.starts_with("string.")
-                    || path.starts_with("@meta.string."))
-            } else {
-                !denied
-            };
-            assert_eq!(rows.contains_key(path), present, "{profile}:{path}");
-            if present && rule["kind"] == "table" {
-                let writable = doc && matches!(path.as_str(), "$" | "@meta.string");
-                assert_eq!(rows[path]["readonly"], !writable, "{profile}:{path}");
-            }
-        }
-    }
+    let (build, disabled, policy) = classification::expand(&upstream);
+    let grants = profiles(&policy);
+    access::verify(&policy, &grants).unwrap_or_else(|error| panic!("{error}"));
     serde_json::to_vec_pretty(&json!({
         "schema":1,"build":build,"feature_off":disabled,
         "static_types":"not runtime entries; no type checker linked",
@@ -543,8 +591,12 @@ fn generate() -> Vec<u8> {
 fn inventory() {
     let first = generate();
     let second = generate();
-    assert!(first == second, "non-deterministic Luau baseline");
+    access::fresh(&first, &second).unwrap_or_else(|error| panic!("{error}"));
     let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
     fs::create_dir_all(&target).unwrap();
-    fs::write(Path::new(&target).join("luau-baseline.json"), first).unwrap();
+    let path = Path::new(&target).join(access::OUTPUT);
+    if !path.try_exists().unwrap() {
+        fs::write(&path, first).unwrap();
+    }
+    access::fresh(&second, &fs::read(path).unwrap()).unwrap_or_else(|error| panic!("{error}"));
 }

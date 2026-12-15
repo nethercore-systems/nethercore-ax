@@ -152,19 +152,23 @@ impl Bindings {
                 "pack", "packsize", "rep", "reverse", "split", "sub", "unpack", "upper",
             ];
             lua.load_std_libs(StdLib::STRING)?;
-            let string: Table = lua.globals().raw_get("string")?;
+            let upstream: Table = lua.globals().raw_get("string")?;
+            let string = lua.create_table_with_capacity(0, METHODS.len())?;
             let mut count = 0;
-            string.for_each::<String, Function>(|name, _| {
-                if !METHODS.contains(&name.as_str()) {
+            upstream.for_each::<String, Function>(|name, function| {
+                if !METHODS.contains(&name.as_str()) || function.info().what != "C" {
                     return Err(Error::runtime("unreviewed document string method"));
                 }
                 count += 1;
-                Ok(())
+                string.raw_set(name, function)
             })?;
             if count != METHODS.len() {
                 return Err(Error::runtime("missing document string method"));
             }
             string.set_readonly(true);
+            lua.type_metatable::<mlua::LuaString>()
+                .ok_or_else(|| Error::runtime("missing document string metatable"))?
+                .raw_set("__index", &string)?;
             env.raw_set("string", string)?;
         }
         Ok(env)
@@ -334,6 +338,17 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_rejects_non_native_method() -> Result<()> {
+        let lua = Lua::new_with(StdLib::STRING, Default::default())?;
+        lua.load("string.sub = function() return 'changed' end")
+            .exec()?;
+        assert!(
+            matches!(Bindings::Document.environment(&lua), Err(e) if e.to_string().contains("unreviewed document string method"))
+        );
+        Ok(())
+    }
 
     #[test]
     fn editor_grants_events_and_teardown() -> Result<()> {

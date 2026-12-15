@@ -349,7 +349,19 @@ fn insert(rows: &mut Surface, path: &str, row: Value) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn expand(up: &Surface, profiles: &BTreeMap<&str, Surface>) -> (Value, Surface, Value) {
+pub(super) const MEMBERSHIP: &str =
+    "be850ea1b314b3774b04fca531baf4a28922224f492dc61a1a3a1a0f090a6359";
+pub(super) const PROFILES: [&str; 7] = [
+    "Game",
+    "Editor.off",
+    "Editor.unrequested",
+    "Editor.on",
+    "Document.read",
+    "Document.edit",
+    "Document.save",
+];
+
+pub(super) fn expand(up: &Surface) -> (Value, Surface, Value) {
     let (mut build, src) = build();
     let (names, disabled) = registrations(&src);
     let globals = up
@@ -362,23 +374,29 @@ pub(super) fn expand(up: &Surface, profiles: &BTreeMap<&str, Surface>) -> (Value
         let flag = gate.as_str().unwrap().split_whitespace().next().unwrap();
         assert_eq!(build["flags"][flag], "false", "review gate {flag}");
     }
-    let mut paths = BTreeMap::new();
-    for rows in std::iter::once(up).chain(profiles.values()) {
-        for (path, row) in rows {
-            let kind = row["kind"].as_str().unwrap();
-            if let Some(previous) = paths.insert(path, kind) {
-                assert_eq!(previous, kind, "kind conflict: {path}");
-            }
-        }
+    // AX-only paths come from the reviewed contract, never a guest observation.
+    let mut paths: BTreeMap<_, _> = up
+        .iter()
+        .map(|(k, v)| (k.as_str(), v["kind"].as_str().unwrap()))
+        .collect();
+    for path in "ax project editor_clock random_u16
+        ax.canvas ax.finish_match ax.input ax.mesh ax.query ax.random_u16 ax.record
+        ax.rect ax.session ax.sprite ax.text ax.view
+        project.list project.read project.edit project.undo project.redo project.save"
+        .split_whitespace()
+    {
+        let kind = if matches!(path, "ax" | "project") {
+            "table"
+        } else {
+            "function"
+        };
+        assert!(paths.insert(path, kind).is_none(), "duplicate: {path}");
     }
     let pin = format!("{:x}", Sha256::digest(serde_json::to_vec(&paths).unwrap()));
-    assert_eq!(
-        pin, "be850ea1b314b3774b04fca531baf4a28922224f492dc61a1a3a1a0f090a6359",
-        "unreviewed path/kind membership"
-    );
+    assert_eq!(pin, MEMBERSHIP, "unreviewed path/kind membership");
     build["membership_sha256"] = json!(pin);
     let mut policy = json!({});
-    for profile in profiles.keys() {
+    for profile in PROFILES {
         let mut rows = Surface::new();
         for (path, kind) in &paths {
             let mut row = decision(profile, path);
@@ -391,13 +409,13 @@ pub(super) fn expand(up: &Surface, profiles: &BTreeMap<&str, Surface>) -> (Value
             insert(&mut rows, path, row).unwrap();
         }
         assert_eq!(rows.len(), paths.len());
-        policy[*profile] = json!(rows);
+        policy[profile] = json!(rows);
     }
     println!(
         "{} upstream, {} paths x {} variants, {} feature-off",
         up.len(),
         paths.len(),
-        profiles.len(),
+        PROFILES.len(),
         disabled.len()
     );
     (build, disabled, policy)

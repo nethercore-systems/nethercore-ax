@@ -1027,6 +1027,35 @@ fn collected_updates_or_terminal_fault() {
 }
 
 #[test]
+fn profile_access() {
+    let entry = include_str!("support/access.luau");
+    let mut c = Case::with_project("access", PROJECT, entry);
+    c.command = "draw";
+    let report = c.run("access", "4", BOTH, 0);
+    assert_eq!(report["result"], score(2, 3));
+    assert_eq!(report["views"][0]["rects"], json!([[1, 2, 3, 4, 5]]));
+    println!("access: {} {}", report["identity"], report["result"]);
+    c.command = "run";
+    for (name, statement) in [
+        ("phase", "ax.input(1)"),
+        ("readonly", "ax.session = error"),
+        ("method", "local suffix = ('abc'):sub(2)"),
+        ("builtin", "local n = math.abs(-1)"),
+    ] {
+        c.export(
+            PROJECT,
+            &entry.replace(
+                "init = function()",
+                &format!("init = function() {statement}"),
+            ),
+        );
+        let fault = c.run(name, "4", BOTH, 4);
+        assert_eq!(fault["phase"], "init", "{name}");
+        assert_eq!(fault["reason"], "guest_error", "{name}");
+    }
+}
+
+#[test]
 fn callbacks_and_failed_tick_are_not_guest_diagnostics() {
     let c = Case::new("faults");
     for name in ["init", "update", "draw"] {
