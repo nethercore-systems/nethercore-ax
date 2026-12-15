@@ -421,8 +421,62 @@ pub(super) fn load(
     Ok((source, original))
 }
 
+// Both Value and gltf's attribute map silently overwrite repeated keys.
+// Check decoded keys while building the existing source tree, before insertion.
+struct SourceValue(Value);
+
+impl<'de> serde::Deserialize<'de> for SourceValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(SourceVisitor).map(Self)
+    }
+}
+
+struct SourceVisitor;
+impl<'de> serde::de::Visitor<'de> for SourceVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("named objects, no nulls")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+        let mut fields = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let serde_json::map::Entry::Vacant(slot) = fields.entry(key) else {
+                return Err(serde::de::Error::custom("duplicate glTF field"));
+            };
+            slot.insert(map.next_value::<SourceValue>()?.0);
+        }
+        Ok(Value::Object(fields))
+    }
+
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<Value, S::Error> {
+        let mut items = Vec::new();
+        while let Some(SourceValue(v)) = seq.next_element()? {
+            items.push(v);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+}
+
 fn parse(text: &str) -> Result<Document, String> {
-    let raw: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let SourceValue(raw) = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if let Some(required) = raw.get("extensionsRequired") {
         let name = required[0].as_str().unwrap_or("invalid declaration");
         return Err(format!(
@@ -434,7 +488,6 @@ fn parse(text: &str) -> Result<Document, String> {
     // indices/enums with `as u32` (4294967296 otherwise aliases index 0).
     fn profile(v: &Value) -> Result<(), String> {
         match v {
-            Value::Null => return Err("expected named objects, no nulls".into()),
             Value::Object(fields) => {
                 for (k, v) in fields {
                     match k.as_str() {
