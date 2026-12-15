@@ -188,13 +188,16 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
                     t += 28
                 end
                 local start,origin = rows.n,t
-                choices = function()
-                    -- Replace only the inspector tail. Keep the current value in the clipped slice.
-                    rows.n = start
-                    -- Never focus a clipped sliver with no room for its label.
+                -- Navigation can fall back to a sibling. A live draft or choice owns its row.
+                local function slice(anchor)
                     local count = (height-38-origin+2)//28
-                    local first = if picker.anchor > count then picker.anchor-count+1 else 1
-                    for i = first,first+count-1 do
+                    local first = if anchor > count then anchor-count+1 else 1
+                    return first,first+count-1
+                end
+                choices = function()
+                    rows.n = start
+                    local first,last = slice(picker.anchor)
+                    for i = first,last do
                         local value = picker.values[i]
                         if value == nil then break end
                         local top = origin+(i-first)*28
@@ -212,12 +215,14 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
                         if event == 'Enter' then return rows end
                     end
                 else
-                    for _,k in names do
-                        if t >= height-38 then break end
+                    local first,last = slice(edit and edit.anchor or 1)
+                    for i = first,last do
+                        local k = names[i]
+                        if not k then break end
                         local kind = fields[k]
                         if kind ~= 'string' and kind ~= 'record' then kind = 'number' end
                         local id = 'field:'..k
-                        controls[id] = {key=k,kind=kind}
+                        controls[id] = {key=k,kind=kind,anchor=i}
                         row(id,k..'   '..(node.properties and node.properties[k] or '-'),l,t,span,26,false,width,height-38,'fields')
                         t += 28
                     end
@@ -265,7 +270,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
                 else s.message = (s.selected or file)..' / '..edit.key..': 255 UTF-8 bytes maximum. Backspace to retype.' end
             elseif event == 'text' then edit.text ..= key s.message = ''
             elseif event == 'Backspace' then edit.text = edit.text:gsub('[%z\1-\127\194-\244][\128-\191]*$', '') s.message = ''
-            elseif event == 'Enter' then commit() end
+            elseif event == 'Enter' and (edit.create or controls[s.focus]) then commit() end
             return rows
         end
         if drag and (event == 'move' or event == 'up') then

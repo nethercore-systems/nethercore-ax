@@ -384,6 +384,154 @@ fn clipped_groups() -> Result<()> {
 }
 
 #[test]
+fn active_edit() -> Result<()> {
+    let header = START.split_once("[scene.fields]").unwrap().0;
+    let compact = [1152, 562];
+    for (kind, value, token) in [("number", "37", "37"), ("string", "gem", "\"gem\"")] {
+        let fields: String = (0..14).map(|i| format!("v{i}='{kind}'\n")).collect();
+        let src = format!(
+            "{header}[scene.fields]\n{fields}[scene.records.training]\nkind='region'\nproperties={{}} # keep"
+        );
+        let dir = variant(&format!("draft-{kind}"), &src)?;
+        let a = App::start(Some(&dir))?;
+        let send = |event, size| a.dispatch(event, "", [0.; 2], size);
+        // Back from the first toolbar item selects the last field in actual layout order.
+        send("Back", SIZE)?;
+        let target = a.state.get::<String>("focus")?;
+        send("resize", compact)?;
+        let sibling = a.state.get::<String>("focus")?;
+        assert_ne!(target, sibling);
+        let key = target.strip_prefix("field:").unwrap();
+        let other = sibling.strip_prefix("field:").unwrap();
+        let path = dir.join("ax.toml");
+        let trace = |case: &str, source: &str| -> Result<()> {
+            if std::env::var_os("AX_WORKSHOP_TRACE").is_some() {
+                let copy = variant(&format!("draft-{kind}-{case}"), source)?;
+                fs::write(
+                    copy.join("main.luau"),
+                    format!(
+                        "local p=ax.record('training').properties return {{init=function() assert(not project and not editor_clock) end,update=function() ax.finish_match({{scores={{p.{key}=={token} and 37 or 0,p.{other}=={token} and 37 or 0}}}}) end,draw=function() end}}"
+                    ),
+                )?;
+                println!("Project {}: {key} vs {other}", copy.display());
+            }
+            Ok(())
+        };
+        for (size, paints, pointer, before, id) in [
+            (compact, 1, false, false, &target),
+            ([560, 540], 8, true, true, &target),
+            ([720, 540], 0, false, true, &target),
+            (compact, 1, true, false, &sibling),
+            (SIZE, 1, false, true, &target),
+            ([720, 540], 1, true, false, &target),
+        ] {
+            let field = &id[6..];
+            let start = if id == &sibling { compact } else { SIZE };
+            let begin = || -> Result<()> {
+                send("resize", start)?;
+                if pointer {
+                    a.click_at(id, start)?;
+                } else {
+                    a.click_at("scene", start)?;
+                    send("Escape", start)?;
+                    send("Back", start)?;
+                    send("Back", start)?;
+                    a.check(&format!("s.focus=='{id}'"))?;
+                    send("Enter", start)?;
+                }
+                if before {
+                    a.dispatch("text", value, [0.; 2], start)?;
+                }
+                send("resize", size)?;
+                if !before {
+                    a.dispatch("text", value, [0.; 2], size)?;
+                }
+                Ok(())
+            };
+            begin()?;
+            // Read labels in a cancelled pass, without adding paints to the measured sequence.
+            let rect = a.vm.run(|_| {
+                let rows: Table = a.handler.call(("paint", "", 0, 0, size[0], size[1]))?;
+                let status: Table = rows.get(rows.get::<usize>("n")?)?;
+                assert_eq!(status.get::<String>(5)?, format!("{field}: {value}_"));
+                for row in rows.sequence_values::<Table>() {
+                    let r = row?;
+                    if r.get::<u32>(6)? == 0x12578aff {
+                        assert_eq!(r.get::<String>("id")?, *id);
+                        assert_eq!(r.get::<String>(5)?, format!("{field}   -"));
+                        assert_eq!(r.get::<i32>(4)?, 26);
+                        return Ok([r.get::<i32>(1)?, r.get(2)?, r.get(3)?, 26]);
+                    }
+                }
+                Err(mlua::Error::runtime("missing draft highlight"))
+            })?;
+            send("Escape", size)?;
+            assert_eq!(a.source()?, src);
+            if size == compact && id == &target {
+                trace("cancel", &fs::read_to_string(&path)?)?;
+            }
+            begin()?;
+            for _ in 0..paints {
+                let q = send("paint", size)?;
+                let mut lit = q.iter().filter(|q| q.rgba == 0x12578aff);
+                assert_eq!(lit.next().unwrap().dst, rect);
+                assert!(lit.next().is_none());
+            }
+            send("Enter", size)?;
+            let edited = src.replace(
+                "properties={}",
+                &format!("properties={{\"{field}\" = {token}}}"),
+            );
+            assert_eq!(a.source()?, edited);
+            println!("{kind} {size:?} {paints} paints: {id} {rect:?} -> {token}");
+            a.click_at("undo", size)?;
+            assert_eq!(a.source()?, src);
+            a.click_at("redo", size)?;
+            assert_eq!(a.source()?, edited);
+            if size == compact {
+                a.click_at("save", size)?;
+                let cold = App::start(Some(&dir))?.source()?;
+                assert_eq!(cold, edited);
+                trace(field, &cold)?;
+            }
+            a.click_at("undo", size)?;
+            if size == compact {
+                a.click_at("save", size)?;
+            }
+        }
+        a.click(&target)?;
+        if kind == "number" {
+            a.dispatch("text", "x", [0.; 2], SIZE)?;
+            send("Enter", compact)?;
+            a.check("not d.dirty and s.message:find('finite number')")?;
+            send("Backspace", compact)?;
+        }
+        a.dispatch("text", value, [0.; 2], compact)?;
+        for short in [[1152, 240], [1152, 281]] {
+            send("resize", short)?;
+            assert!(!send("paint", short)?.iter().any(|q| q.rgba == 0x12578aff));
+            send("Enter", short)?;
+            assert_eq!(a.source()?, src);
+        }
+        send("resize", SIZE)?;
+        a.check(&format!("s.focus=='{target}' and not d.dirty"))?;
+        let center = a.point(&target)?;
+        let quads = send("paint", SIZE)?;
+        let [x, y, w, h] = quads.iter().find(|q| q.rgba == 0x12578aff).unwrap().dst;
+        assert_eq!(center, [x as f64 + w as f64 / 2., y as f64 + h as f64 / 2.]);
+        send("Enter", SIZE)?;
+        assert_eq!(fs::read_to_string(&path)?, src);
+        a.click("save")?;
+        drop(a);
+        let reopened = App::start(Some(&dir))?;
+        reopened.check(&format!("not d.dirty and r.training.properties.{key}=={token} and not r.training.properties.{other}"))?;
+        trace("back", &reopened.source()?)?;
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn picker_current() -> Result<()> {
     for (node, field) in [("training", "link"), ("west", "material")] {
         let mut src = if field == "link" {
