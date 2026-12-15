@@ -112,6 +112,7 @@ impl Vm {
                 ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
                 for open in [
                     ffi::luaopen_base as ffi::lua_CFunction,
+                    ffi::luaopen_bit32,
                     ffi::luaopen_math,
                     ffi::luaopen_table,
                     ffi::luaopen_utf8,

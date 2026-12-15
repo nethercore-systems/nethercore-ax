@@ -253,12 +253,18 @@ fn ordered_actions_reach_update_and_corrected_replay() {
                 assert(m.held[1]==2147483907 and m.held[2]==2147483649)
                 assert(m.pressed[1]==2147483906 and m.pressed[2]==2147483648)
                 assert(m.released[1]==2147483652 and m.released[2]==3221225472)
+                assert(ax.held(1,1)==true and ax.pressed(1,1)==false and ax.held(2,1)==false)
+                assert(ax.held(1,32) and ax.pressed(1,32) and ax.released(1,32))
+                assert(ax.held(1,33) and not ax.pressed(1,33) and not ax.released(1,33))
+                assert(ax.held(1,64) and ax.pressed(1,64) and ax.released(1,64))
+                assert(not ax.held(1,63) and not ax.pressed(1,63) and ax.released(1,63))
                 assert(a.scalars[1]==31 and a.scalars[2]==65534)
                 assert(a.vectors[1][1]==-13 and a.vectors[1][2]==14)
                 assert(a.vectors[2][1]==15 and a.vectors[2][2]==-16)
                 assert(a.deltas[1][1]==-18 and a.deltas[1][2]==19)
                 assert(a.deltas[2][1]==32767 and a.deltas[2][2]==-21)
             else
+                assert(ax.held(1,64) and ax.pressed(1,64)==false and ax.released(1,64)==false)
                 ax.finish_match({scores={travel+b.scalars[1], wheel+b.deltas[2][2]}})
             end
         end}
@@ -299,7 +305,8 @@ fn ordered_actions_reach_update_and_corrected_replay() {
             run(&mut game, (vec![actual], 0), &mut emitted)?;
         }
         assert!(emitted.is_empty());
-        let next = tick(Sample::default(), remote(7, 11), InputStatus::Confirmed);
+        let predicted = <ax_bench::Ax<Checkpoint> as ggrs::InputPredictor<Sample>>::predict(local);
+        let next = tick(predicted, remote(7, 11), InputStatus::Confirmed);
         assert_eq!(run(&mut game, (vec![next], 1), &mut emitted)?, 1);
         assert_eq!(emitted, [(1, OutcomeKind::Scores)]);
         let scores = &game.confirmed_result().unwrap().outcome.values;
@@ -405,6 +412,14 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
         "ax.session().slots[1]=2",
         "ax.input(1).buttons.held[2]=1",
         "ax.input(2).deltas[2][1]=1",
+        "ax.held(0,1)",
+        "ax.pressed(3,1)",
+        "ax.released(1.5,1)",
+        "ax.held(1,0)",
+        "ax.pressed(1,65)",
+        "ax.released(1,2.5)",
+        "ax.held(1,'1')",
+        "ax.pressed(1)",
         "ax.finish_match({winners={3}})",
         "ax.finish_match({winners={1,1}})",
         "ax.finish_match({draw=true,scores={0,0}})",

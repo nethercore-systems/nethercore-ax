@@ -783,6 +783,9 @@ fn canonical_actions_and_compatibility_aliases_reach_the_player() {
                 local s = ax.input(1)
                 assert(s.buttons.held[1] == 256 and s.buttons.held[2] == 1 and s.held == 0)
                 assert(s.buttons.pressed[1] == 256 and s.pressed == 0)
+                assert(ax.held(1,9) and ax.pressed(1,9) and ax.held(1,33))
+                assert(not ax.pressed(1,33) and ax.held(1,64)==false)
+                assert(not ax.held(2,1) and ax.pressed(2,1)==true and ax.released(2,1)==true)
                 assert(s.deltas[1][1] == -18 and s.deltas[1][2] == 19)
                 assert(s.deltas[2][1] == 32767 and s.deltas[2][2] == -21)
                 assert(s.motion[1] == -18 and s.motion[2] == 19)
@@ -800,8 +803,10 @@ fn canonical_actions_and_compatibility_aliases_reach_the_player() {
         "actions.json",
         json!({"version":1,"actions":schema}).to_string(),
     );
-    // Slot 1 holds bits 8 and 32, newly pressing bit 8. Slot 2 stays neutral.
+    // Slot 1 holds bits 8 and 32, newly pressing bit 8. Slot 2 taps within the tick.
     let mut tick = [0; 88];
+    tick[44 + 8] = 1;
+    tick[44 + 16] = 1;
     tick[1] = 1;
     tick[4] = 1;
     tick[9] = 1;
@@ -1071,6 +1076,9 @@ fn profile_access() {
     c.command = "run";
     for (name, statement) in [
         ("phase", "ax.input(1)"),
+        ("held", "ax.held(1,1)"),
+        ("pressed", "ax.pressed(1,1)"),
+        ("released", "ax.released(1,1)"),
         ("readonly", "ax.session = error"),
         ("method", "local suffix = ('abc'):sub(2)"),
         ("builtin", "local n = math.abs(-1)"),
