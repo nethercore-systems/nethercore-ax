@@ -27,10 +27,15 @@ end
 
 local function update(rows, state, event, x, y, ancestor)
     local index, hit, captured, first = resolve(rows, state, x, y, ancestor)
+    local activate = event == 'Enter'
     if not captured or event == 'blur' then state.capture = nil end
     if event == 'down' then
         state.capture = hit and rows[hit].id
         index = hit or index
+    elseif event == 'up' then
+        activate = hit and rows[hit].id == state.capture
+        state.capture = nil
+        if activate then index = hit end
     elseif not index then
         if event ~= 'Tab' and event ~= 'Back' then return end
         index = first
@@ -41,11 +46,7 @@ local function update(rows, state, event, x, y, ancestor)
     end
     if not index then return end
     state.focus, state.group = rows[index].id, rows[index].group
-    if event == 'up' then
-        local target = state.capture
-        state.capture = nil
-        if hit and rows[hit].id == target then return target end
-    elseif event == 'Enter' then return state.focus end
+    if activate then return state.focus end
 end
 
 return {row=row, resolve=resolve, update=update}

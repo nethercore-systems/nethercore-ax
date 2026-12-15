@@ -370,6 +370,20 @@ fn clipped_groups() -> Result<()> {
     }
     let app = App::start(Some(&dir))?;
     app.click("node:training")?;
+    let link = app.point("field:link")?;
+    app.dispatch("down", "", link, SIZE)?;
+    app.dispatch("Tab", "", link, SIZE)?;
+    app.dispatch("up", "", link, SIZE)?;
+    app.check("s.group=='choices' and not s.capture")?;
+    app.dispatch("Escape", "", link, SIZE)?;
+    app.check("s.focus=='field:link' and s.group=='fields'")?;
+    for event in ["down", "Enter", "up"] {
+        app.dispatch(event, "", link, SIZE)?;
+    }
+    app.check("s.group=='choices' and not s.capture and not d.dirty")?;
+    app.dispatch("Enter", "", link, SIZE)?;
+    app.check("s.focus=='field:link' and s.group=='fields' and d.dirty")?;
+    app.click("undo")?;
     app.click("field:link")?;
     let short = [1152, 240];
     app.dispatch("resize", "", [0.; 2], short)?;
@@ -379,6 +393,48 @@ fn clipped_groups() -> Result<()> {
     app.point("node:training")?;
     app.dispatch("Enter", "", [0.; 2], SIZE)?;
     app.check("s.focus:match('^choose:')")?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn keyboard_before_release() -> Result<()> {
+    let dir = variant("held", START)?;
+    let a = App::start(Some(&dir))?;
+    let tree = a.point("tree")?;
+    for cancel in ["resize", "Escape", "blur"] {
+        for event in ["down", "Tab", cancel, "up"] {
+            a.dispatch(event, "", tree, SIZE)?;
+        }
+        a.check("not s.capture and s.activations==0")?;
+    }
+    for event in ["down", "Enter", "up"] {
+        a.dispatch(event, "", tree, SIZE)?;
+    }
+    assert_eq!(a.state.get::<u32>("activations")?, 1);
+    assert!(a.point("node:training").is_err());
+    a.dispatch("Enter", "", tree, SIZE)?;
+    a.point("node:training")?;
+    for early in [true, false] {
+        let p = a.point("translation1")?;
+        for event in ["down", "Tab", "Enter"] {
+            a.dispatch(event, "", p, SIZE)?;
+        }
+        a.check("s.focus=='translation2' and not s.capture")?;
+        let n = a.state.get::<u32>("activations")?;
+        if early {
+            a.dispatch("up", "", p, SIZE)?;
+        }
+        a.dispatch("text", "7", p, SIZE)?;
+        a.dispatch("Enter", "", p, SIZE)?;
+        if !early {
+            a.dispatch("up", "", p, SIZE)?;
+        }
+        assert_eq!(a.state.get::<u32>("activations")?, n);
+        a.check("r.training.translation[1]==-4 and r.training.translation[2]==7")?;
+        a.click("undo")?;
+        assert_eq!(a.source()?, START);
+    }
     fs::remove_dir_all(dir)?;
     Ok(())
 }
@@ -398,13 +454,16 @@ fn active_edit() -> Result<()> {
         // Back from the first toolbar item selects the last field in actual layout order.
         send("Back", SIZE)?;
         let target = a.state.get::<String>("focus")?;
+        send("Back", SIZE)?;
+        let prev = a.state.get::<String>("focus")?;
+        send("Tab", SIZE)?;
         send("resize", compact)?;
         let sibling = a.state.get::<String>("focus")?;
         assert_ne!(target, sibling);
         let key = target.strip_prefix("field:").unwrap();
         let other = sibling.strip_prefix("field:").unwrap();
         let path = dir.join("ax.toml");
-        let trace = |case: &str, source: &str| -> Result<()> {
+        let trace = |case: &str, source: &str, other: &str| -> Result<()> {
             if std::env::var_os("AX_WORKSHOP_TRACE").is_some() {
                 let copy = variant(&format!("draft-{kind}-{case}"), source)?;
                 fs::write(
@@ -417,27 +476,46 @@ fn active_edit() -> Result<()> {
             }
             Ok(())
         };
-        for (size, paints, pointer, before, id) in [
-            (compact, 1, false, false, &target),
-            ([560, 540], 8, true, true, &target),
-            ([720, 540], 0, false, true, &target),
-            (compact, 1, true, false, &sibling),
-            (SIZE, 1, false, true, &target),
-            ([720, 540], 1, true, false, &target),
+        for (size, paints, open, before, id) in [
+            (compact, 1, "Up", false, &target),
+            (compact, 1, "Tab", false, &prev),
+            (SIZE, 1, "Up", true, &target),
+            ([560, 540], 8, "Back", true, &target),
+            ([720, 540], 0, "Tab", false, &prev),
+            ([560, 540], 8, "Tab", true, &prev),
+            (SIZE, 1, "Tab", false, &target),
+            (compact, 1, "Enter", false, &target),
+            ([560, 540], 8, "click", true, &target),
+            ([720, 540], 0, "Enter", true, &target),
+            (compact, 1, "click", false, &sibling),
+            (SIZE, 1, "Enter", true, &target),
+            ([720, 540], 1, "click", false, &target),
         ] {
             let field = &id[6..];
             let start = if id == &sibling { compact } else { SIZE };
+            a.vm.run(|lua| {
+                lua.load("local s=...; s.rev=project.read('ax.toml').revision")
+                    .call::<()>(a.state.clone())
+            })?;
             let begin = || -> Result<()> {
                 send("resize", start)?;
-                if pointer {
+                if open == "click" {
                     a.click_at(id, start)?;
-                } else {
+                } else if open == "Enter" {
                     a.click_at("scene", start)?;
                     send("Escape", start)?;
                     send("Back", start)?;
                     send("Back", start)?;
                     a.check(&format!("s.focus=='{id}'"))?;
                     send("Enter", start)?;
+                } else {
+                    let p = a.at(id, start)?;
+                    let n = a.state.get::<u32>("activations")?;
+                    a.dispatch("down", "", p, start)?;
+                    a.dispatch(open, "", p, start)?;
+                    a.check(&format!("s.capture=='{id}' and s.focus~='{id}'"))?;
+                    a.dispatch("up", "", p, start)?;
+                    a.check(&format!("not s.capture and s.focus=='{id}' and s.group=='fields' and s.activations=={}", n + 1))?;
                 }
                 if before {
                     a.dispatch("text", value, [0.; 2], start)?;
@@ -467,8 +545,11 @@ fn active_edit() -> Result<()> {
             })?;
             send("Escape", size)?;
             assert_eq!(a.source()?, src);
-            if size == compact && id == &target {
-                trace("cancel", &fs::read_to_string(&path)?)?;
+            if size == compact && open == "Up" {
+                trace("escape", &a.source()?, &prev[6..])?;
+            }
+            if size == compact && id == &target && open == "Enter" {
+                trace("cancel", &fs::read_to_string(&path)?, other)?;
             }
             begin()?;
             for _ in 0..paints {
@@ -477,13 +558,15 @@ fn active_edit() -> Result<()> {
                 assert_eq!(lit.next().unwrap().dst, rect);
                 assert!(lit.next().is_none());
             }
+            a.check("d.revision==s.rev and not d.dirty")?;
             send("Enter", size)?;
+            a.check("d.revision~=s.rev and d.dirty")?;
             let edited = src.replace(
                 "properties={}",
                 &format!("properties={{\"{field}\" = {token}}}"),
             );
             assert_eq!(a.source()?, edited);
-            println!("{kind} {size:?} {paints} paints: {id} {rect:?} -> {token}");
+            println!("{kind} {open} {size:?} {paints} paints: {id} {rect:?} -> {token}");
             a.click_at("undo", size)?;
             assert_eq!(a.source()?, src);
             a.click_at("redo", size)?;
@@ -492,7 +575,11 @@ fn active_edit() -> Result<()> {
                 a.click_at("save", size)?;
                 let cold = App::start(Some(&dir))?.source()?;
                 assert_eq!(cold, edited);
-                trace(field, &cold)?;
+                if open == "Tab" || open == "Up" {
+                    trace(open, &cold, &prev[6..])?;
+                } else {
+                    trace(field, &cold, other)?;
+                }
             }
             a.click_at("undo", size)?;
             if size == compact {
@@ -525,7 +612,7 @@ fn active_edit() -> Result<()> {
         drop(a);
         let reopened = App::start(Some(&dir))?;
         reopened.check(&format!("not d.dirty and r.training.properties.{key}=={token} and not r.training.properties.{other}"))?;
-        trace("back", &reopened.source()?)?;
+        trace("back", &reopened.source()?, other)?;
         fs::remove_dir_all(dir)?;
     }
     Ok(())
@@ -971,6 +1058,10 @@ fn author_scene() -> Result<()> {
         let [x, y] = app.point("drag")?;
         for finish in ["blur", "up"] {
             app.dispatch("down", "", [x, y], SIZE)?;
+            for event in ["Tab", "Enter"] {
+                app.dispatch(event, "", [x, y], SIZE)?;
+                app.check("s.focus=='drag' and s.capture=='drag'")?;
+            }
             for offset in [10., 20., 40.] {
                 app.dispatch("move", "", [x - offset, y], SIZE)?;
             }
@@ -1107,6 +1198,30 @@ fn widget_identity_and_clip() -> Result<()> {
             list.n = 3
             list[2],list[3] = list[3],list[2]
             assert(ui.update(list,s,'Enter',0,0)=='field')
+            ui.update(list,s,'down',10,40)
+            ui.update(list,s,'Tab',0,0)
+            list[2],list[3] = list[3],list[2]
+            assert(ui.update(list,s,'up',10,40)=='field' and s.focus=='field' and not s.capture)
+            for _,point in {{10,40},{40,10},{10,20},{-1,0}} do
+                ui.update(list,s,'down',10,10)
+                ui.update(list,s,'Tab',0,0)
+                assert(not ui.update(list,s,'up',point[1],point[2]) and not s.capture)
+                assert(not ui.update(list,s,'up',10,10))
+            end
+            for _,x in {39,40} do
+                ui.update(list,s,'down',10,10)
+                ui.update(list,s,'Down',0,0)
+                assert(s.group=='fields' and s.capture=='toolbar')
+                list.n = 1 -- No keyboard candidate remains, but the press survived.
+                local action = ui.update(list,s,'up',x,19)
+                assert(not s.capture)
+                if x==39 then assert(action=='toolbar' and s.focus==action and s.group=='toolbar')
+                else assert(not action) end
+                list.n = 3
+            end
+            ui.update(list,s,'down',10,10)
+            list.n = 0
+            assert(not ui.update(list,s,'up',10,10) and not s.capture)
         "#,
         )
         .call::<()>(widgets)

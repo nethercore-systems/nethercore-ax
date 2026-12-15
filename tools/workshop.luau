@@ -298,7 +298,10 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
             local n = (node.translation or defaults.translation)[1]
             drag = {x=x,start=n,value=n,original=s.world}
         end
-        if action then s.activations += 1 end
+        if action then
+            s.capture = nil -- Enter consumes the pending click before changing controls.
+            s.activations += 1
+        end
         if action and picker then
             local value = action:match('^choose:(.*)$')
             local choice = picker
