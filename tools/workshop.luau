@@ -46,6 +46,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             return
         end
         s.message, edit, s.confirm, picker = '', nil, nil, nil
+        if op=='save' and s.costs then s.costs[3]=true end
         if selectId then s.selected = selectId end
         refresh()
     end
@@ -137,7 +138,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         if s.assets then
             local i = index[s.mesh]
             row('sceneBack','Scene',8,8,74,32)
-            if s.costs then row('ledger','Saved sizes',86,8,106,32) end
+            if s.costs then row('ledger',s.costs[3] and 'Last import' or 'Saved sizes',86,8,106,32) end
             row('refresh',s.importing and 'Cancel' or 'Refresh',196,8,88,32)
             if i then
                 row('previousMesh','Previous',8,52,82,28)
@@ -149,10 +150,10 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             end
             if s.costs then
                 row(false,s.costs[s.mesh] or '',8,110,width-16,24)
-                row(false,s.costs[1],8,134,width-16,24)
+                row(false,(s.costs[3] and 'Outdated: ' or '')..s.costs[1],8,134,width-16,24)
             end
             s.view = {8,160,width-16,height-224}
-            s.draws = i and {{{1,0,0,0,1,0,0,0,1,0,0,0},false,0xbbeeff,i}} or {}
+            s.draws = i and {{nil,false,0xbbeeff,i}} or {}
             if event == 'paint' then
                 local n = (width-24)//8
                 row(false,s.message:sub(1,n),8,height-58,width-16,24)
@@ -411,7 +412,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
                 picker = nil
             end
         elseif action == 'assets' then
-            if not s.costs and not s.importing then s.request='refresh' end
+            if (not s.costs or s.costs[3]) and not s.importing then s.request='refresh' end
             s.assets,s.sceneAngle,s.sceneZoom,s.focus,s.message=true,s.angle,s.zoom,'sceneBack',''
             s.angle,s.zoom=0,1.3
         elseif action == 'examples' then

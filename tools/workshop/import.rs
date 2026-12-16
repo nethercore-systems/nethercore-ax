@@ -2,6 +2,7 @@
 //! background VM thread. The event loop alone commits the validated result.
 use super::{App, Budgets, INPUT_BYTES, Pool, Reservation, Result, Screen, projects::Scratch};
 use ax_bench::cartridge::{MAX_PACKAGED_BYTES, budget::CartridgeSlot, export::document::Inputs};
+use ax_bench::game::{Game, limit_worker};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -12,6 +13,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+const LEDGER: usize = 2 * INPUT_BYTES;
+const DIAGNOSTIC: usize = 2048;
+const TIMEOUT: Duration = Duration::from_secs(60);
+const STAGING: usize = MAX_PACKAGED_BYTES + LEDGER + DIAGNOSTIC;
+pub(super) const JOB: usize = STAGING + Game::COMPILER_BYTES;
+const TOO_LARGE: &str =
+    "Import report exceeds the staging budget. Reduce the asset list and refresh.";
+
 #[derive(Serialize, Deserialize)]
 struct Ledger {
     inputs: Inputs,
@@ -20,16 +29,28 @@ struct Ledger {
     sizes: BTreeMap<String, String>,
 }
 
-pub(crate) fn export(root: &Path, output: &Path, out: impl Write) -> Result<()> {
+// The private reply is either a complete ledger or a bounded diagnostic.
+// Never redirect arbitrary runtime stderr (including panics) into staging.
+pub(crate) fn worker(root: &Path, output: &Path, mut out: impl Write) -> Result<()> {
+    let limits = limit_worker(TIMEOUT.as_secs());
+    let result = if limits.is_some() {
+        export(root, output, &mut out)
+    } else {
+        Err("Cannot bound import worker. Check host resources and retry.".into())
+    };
+    if let Err(e) = result {
+        let text = e.to_string();
+        let message = &text[..text.floor_char_boundary(DIAGNOSTIC)];
+        out.write_all(message.as_bytes())?;
+        return Err(message.into());
+    }
+    Ok(())
+}
+
+pub(super) fn export(root: &Path, output: &Path, mut out: impl Write) -> Result<()> {
     let (build, inputs) = Inputs::compile(root, INPUT_BYTES)?;
     let report = build.report();
-    if let Err(error) = build.publish(output) {
-        return Err(format!(
-            "{}: {error}",
-            report.to_string().lines().last().unwrap_or_default()
-        )
-        .into());
-    }
+
     let mut sizes = BTreeMap::new();
     for m in &report.meshes {
         sizes.insert(
@@ -40,15 +61,27 @@ pub(crate) fn export(root: &Path, output: &Path, out: impl Write) -> Result<()> 
             ),
         );
     }
+    let mut bytes = vec![0; LEDGER];
+    let mut reply = std::io::Cursor::new(bytes.as_mut_slice());
     serde_json::to_writer(
-        out,
+        &mut reply,
         &Ledger {
             inputs,
             report: report.to_string(),
             total: report.final_bytes,
             sizes,
         },
-    )?;
+    )
+    .map_err(|_| TOO_LARGE)?;
+    let len = reply.position() as usize;
+    if let Err(error) = build.publish(output) {
+        return Err(format!(
+            "{}: {error}",
+            report.to_string().lines().last().unwrap_or_default()
+        )
+        .into());
+    }
+    out.write_all(&bytes[..len])?;
     Ok(())
 }
 
@@ -57,7 +90,8 @@ pub(super) struct Import<'a> {
     scratch: Scratch,
     revision: String,
     started: Instant,
-    charge: Option<Reservation<'a>>,
+    _staging: Reservation<'a>,
+    worker: Option<Reservation<'a>>,
 }
 
 impl Drop for Import<'_> {
@@ -73,9 +107,13 @@ impl<'a> Import<'a> {
     pub(super) fn start(app: &App, budgets: &'a Budgets, executable: &Path) -> Result<Self> {
         let project = app.project.as_ref().ok_or("Open a project first")?;
         let (root, _) = project.preview_inputs().map_err(|e| e.detail)?;
-        let charge = budgets
-            .reserve(Pool::Temporary, MAX_PACKAGED_BYTES + 2 * INPUT_BYTES)
-            .map_err(|_| "Not enough import space. Close the preview and retry.")?;
+        let reserve = |n| {
+            budgets.reserve(Pool::Temporary, n).map_err(
+                |_| "Not enough import space. Wait for the current import to finish and retry.",
+            )
+        };
+        let staging = reserve(STAGING)?;
+        let worker = reserve(Game::COMPILER_BYTES)?;
         let scratch = Scratch::new()?;
         let child = Command::new(executable)
             .current_dir(&scratch.0)
@@ -84,25 +122,29 @@ impl<'a> Import<'a> {
             .args(["preview.axrom", "--workshop"])
             .stdin(Stdio::null())
             .stdout(File::create_new(scratch.0.join("ledger"))?)
-            .stderr(File::create_new(scratch.0.join("error"))?)
+            .stderr(Stdio::null())
             .spawn()?;
         Ok(Self {
             child,
             scratch,
             revision: project.revision(),
             started: Instant::now(),
-            charge: Some(charge),
+            _staging: staging,
+            worker: Some(worker),
         })
     }
 
     fn ready(&mut self) -> Result<bool> {
         if let Some(status) = self.child.try_wait()? {
-            self.charge.take(); // Reaped; read_rom now owns acquisition accounting.
+            self.worker.take(); // Staging stays charged until scratch is removed.
             if !status.success() {
                 let mut text = String::new();
-                File::open(self.scratch.0.join("error"))?
-                    .take(2048)
+                File::open(self.scratch.0.join("ledger"))?
+                    .take(DIAGNOSTIC as u64)
                     .read_to_string(&mut text)?;
+                if text.is_empty() {
+                    return Err("Import stopped. Reduce source size and retry.".into());
+                }
                 return Err(format!(
                     "{} Check the source and refresh.",
                     text.trim().trim_start_matches("ax-devkit: ")
@@ -111,7 +153,7 @@ impl<'a> Import<'a> {
             }
             return Ok(true);
         }
-        if self.started.elapsed() > Duration::from_secs(60) {
+        if self.started.elapsed() > TIMEOUT {
             return Err("Import timed out. Reduce the source size and retry.".into());
         }
         Ok(false)
@@ -137,12 +179,17 @@ fn import_process() -> Result<()> {
         .copy(&root)?;
     let app = App::start(Some(&root))?;
     let budgets = Budgets::new(32 << 20);
-    let start = || Import::start(&app, &budgets, &kit);
+    let jobs = Budgets::new(JOB);
+    let start = || Import::start(&app, &jobs, &kit);
+    let pressure = jobs.reserve(Pool::Temporary, 1).unwrap();
+    assert!(start().is_err());
+    drop(pressure);
     let cancelled = start()?;
     let path = cancelled.scratch.0.clone();
-    assert!(budgets.usage(Pool::Temporary).live > 0);
+    assert_eq!(jobs.usage(Pool::Temporary).live, JOB);
     drop(cancelled);
     assert!(!path.exists());
+    assert_eq!(jobs.usage(Pool::Temporary).live, 0);
     assert_eq!(budgets.usage(Pool::Temporary).live, 0);
     let run = || -> Result<_> {
         let mut job = start()?;
@@ -157,8 +204,20 @@ fn import_process() -> Result<()> {
         })
     };
     let job = run()?;
+    assert_eq!(jobs.usage(Pool::Temporary).live, STAGING);
+    assert!(start().is_err());
+    let ledger = job.scratch.0.join("ledger");
+    let mut reply = std::fs::read(&ledger)?;
+    let parsed: Ledger = serde_json::from_slice(&reply)?;
+    assert!(serde_json::to_string(&parsed.inputs)?.contains("ax.toml"));
+    reply.resize(LEDGER, b' ');
+    std::fs::write(&ledger, &reply)?;
     assert_eq!(commit(&job)?.1, [240, 384]);
     let prior = app.state.get::<mlua::Table>("costs")?;
+    reply.push(b' ');
+    std::fs::write(&ledger, &reply)?;
+    assert_eq!(commit(&job).err().unwrap().to_string(), TOO_LARGE);
+    std::fs::write(&ledger, &reply[..LEDGER])?;
     let failed = app.refresh(&job.revision, &job.scratch.0, &budgets, |m| {
         if m.id == "globe" {
             Err("upload refused".into())
@@ -178,6 +237,25 @@ fn import_process() -> Result<()> {
     bytes.push(b' ');
     std::fs::write(&source, &bytes)?;
     assert!(commit(&job).err().unwrap().to_string().contains("changed"));
+    drop(job);
+    // A valid catalog can exhaust the report budget before the source budget.
+    let manifest = root.join("ax.toml");
+    let original = std::fs::read_to_string(&manifest)?;
+    let mut rows = String::from("[meshes]\n");
+    for i in 0..1900 {
+        let name = format!("prop{i:04}");
+        let dir = root.join(&name);
+        std::fs::create_dir(&dir)?;
+        std::fs::write(
+            dir.join("mesh.json"),
+            r#"{"positions":[[0,0,0],[0,0,1],[1,0,0]],"triangles":[[0,1,2]]}"#,
+        )?;
+        rows.push_str(&format!("{name} = \"{name}/mesh.json\"\n"));
+    }
+    std::fs::write(&manifest, original.replace("[meshes]", &rows))?;
+    assert!(run().err().unwrap().to_string().contains(TOO_LARGE));
+    assert_eq!(prior, app.state.get::<mlua::Table>("costs")?);
+    std::fs::write(&manifest, original)?;
     let allowance = INPUT_BYTES - std::fs::metadata(root.join("block/mesh.json"))?.len() as usize;
     bytes.resize(allowance + 1, b' ');
     std::fs::write(&source, &bytes)?;
@@ -190,6 +268,7 @@ fn import_process() -> Result<()> {
     );
     std::fs::write(&source, &bytes[..allowance])?;
     assert_eq!(commit(&run()?)?.1, [240, 384]);
+    assert_eq!(jobs.usage(Pool::Temporary).live, 0);
     assert_eq!(budgets.usage(Pool::Temporary).live, 0);
     Ok(())
 }
@@ -226,9 +305,18 @@ impl App {
             return Err("Document changed. Refresh again.".into());
         }
         let (root, limit) = project.preview_inputs().map_err(|e| e.detail)?;
-        let ledger: Ledger = serde_json::from_reader(
-            File::open(dir.join("ledger"))?.take((2 * INPUT_BYTES) as u64),
-        )?;
+        let _read = budgets
+            .reserve(Pool::Temporary, LEDGER + limit + 1)
+            .map_err(|_| "Not enough space to verify import. Close the preview and retry.")?;
+        let mut bytes = Vec::with_capacity(LEDGER + 1);
+        File::open(dir.join("ledger"))?
+            .take((LEDGER + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > LEDGER {
+            return Err(TOO_LARGE.into());
+        }
+        let ledger: Ledger = serde_json::from_slice(&bytes)?;
+        drop(bytes);
         let file = File::open(dir.join("preview.axrom"))?;
         if ledger.total > MAX_PACKAGED_BYTES || file.metadata()?.len() != ledger.total as u64 {
             return Err("Incomplete import. Refresh again.".into());

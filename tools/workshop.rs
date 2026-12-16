@@ -259,7 +259,34 @@ impl App {
     }
 }
 
-type Placement<'a> = (MeshRenderer, Mesh, Reservation<'a>);
+struct Fit {
+    center: Vec3,
+    radius: f32,
+    extent: Vec3,
+}
+
+impl Fit {
+    fn new([lo, hi]: [[f32; 3]; 2]) -> Self {
+        let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
+        let center = lo * 0.5 + hi * 0.5;
+        let radius = (hi.as_dvec3() - center.as_dvec3()).length() as f32;
+        Self {
+            center,
+            radius,
+            extent: lo.abs().max(hi.abs()),
+        }
+    }
+
+    fn transform(&self, view: Mat4) -> Option<Mat4> {
+        let clip = view
+            * Mat4::from_scale(Vec3::splat(1. / self.radius))
+            * Mat4::from_translation(-self.center);
+        // Bound products before cancellation, including intermediate poses.
+        (clip.is_finite() && (clip.abs() * self.extent.extend(1.)).is_finite()).then_some(clip)
+    }
+}
+
+type Placement<'a> = (MeshRenderer, Mesh, Reservation<'a>, Fit);
 
 fn placement<'a>(
     device: &w::Device,
@@ -273,9 +300,10 @@ fn placement<'a>(
     let _stage = budgets
         .reserve(Pool::Temporary, size * 2)
         .map_err(|_| "Mesh exceeds upload budget")?;
+    let fit = Fit::new(mesh.bounds);
     let (renderer, mesh) = placed(device, mesh);
     surface::drain(device).map_err(|e| e.to_string())?;
-    Ok((renderer, mesh, charge))
+    Ok((renderer, mesh, charge, fit))
 }
 
 struct Screen<'a> {
@@ -438,6 +466,7 @@ impl<'a> Screen<'a> {
         events: &ActiveEventLoop,
         event: WindowEvent,
         budgets: &'a Budgets,
+        imports: &'a Budgets,
     ) -> Result<()> {
         let size @ [width, height]: [u32; 2] = self.window.inner_size().into();
         let mut text = String::new();
@@ -543,7 +572,7 @@ impl<'a> Screen<'a> {
                 self.app.rom = None;
             }
             match self.app.state.get::<Option<String>>("request")?.as_deref() {
-                Some("refresh" | "cancelImport") => self.request_import(budgets)?,
+                Some("refresh" | "cancelImport") => self.request_import(imports)?,
                 _ => match self.app.serve(Path::new(".")) {
                     Ok(Some(path)) => return self.load(&path, budgets),
                     Ok(None) => (),
@@ -682,19 +711,27 @@ impl App {
         let rect: [f32; 4] = s.get("view")?;
         let [x, y, w, h] = rect;
         if w > 0. && h > 0. && x + w <= width as f32 && y + h <= height as f32 {
-            let overhead = model.is_none() && s.get::<bool>("high")? && !s.get::<bool>("assets")?;
-            let mut clip = camera(rect, s.get("angle")?, s.get("zoom")?, overhead);
+            let asset = s.get::<bool>("assets")?;
+            let overhead = model.is_none() && s.get::<bool>("high")? && !asset;
+            let aspect = (h / w).max(1.);
+            let zoom = s.get::<f32>("zoom")?;
+            let mut clip = camera(
+                rect,
+                s.get("angle")?,
+                if asset { zoom * aspect } else { zoom },
+                overhead,
+            );
             let items = s.get::<Table>("draws")?;
             let count = items.raw_len();
             let mut factor = None;
             let pose = if let Some(m) = model {
-                clip = camera(rect, s.get("orbit")?, 1.15 * (h / w).max(1.), false)
-                    * Mat4::from_scale(Vec3::splat(1. / m.radius))
-                    * Mat4::from_translation(-m.center);
-                // Finite coefficients alone don't bound products before cancellation.
-                if !clip.is_finite() || !(clip.abs() * m.arithmetic_extent.extend(1.)).is_finite() {
+                let Some(fitted) =
+                    m.fit
+                        .transform(camera(rect, s.get("orbit")?, 1.15 * aspect, false))
+                else {
                     return Ok(None);
-                }
+                };
+                clip = fitted;
                 let layer = s.get::<u32>("layer")?;
                 factor = Some(ax_graphics::Surface {
                     vertex_color: u32::from(layer == 0),
@@ -727,15 +764,23 @@ impl App {
             }
             for item in items.sequence_values::<Table>() {
                 let item = item?;
-                let world = Mat4::from(Affine3A::from_cols_array(&item.get(1)?));
-                if !(clip * world).is_finite() {
-                    continue;
-                }
                 let index = item
                     .get::<usize>(4)?
                     .checked_sub(1)
                     .ok_or("Invalid mesh index")?;
-                let (_, mesh, _) = assets.get(index).ok_or("Missing project mesh")?;
+                let (_, mesh, _, fit) = assets.get(index).ok_or("Missing project mesh")?;
+                // Normalize before lighting: face normals use world-space derivatives.
+                let world = if asset {
+                    let Some(world) = fit.transform(Mat4::IDENTITY) else {
+                        return Ok(None);
+                    };
+                    world
+                } else {
+                    Mat4::from(Affine3A::from_cols_array(&item.get(1)?))
+                };
+                if !(clip * world).is_finite() {
+                    continue;
+                }
                 indices.push(index);
                 triangles += mesh.triangles(1);
                 worlds.push(world.to_cols_array());
@@ -786,7 +831,7 @@ impl App {
             } else {
                 let mut start = 0;
                 for batch in indices.chunk_by(|a, b| a == b) {
-                    let (renderer, mesh, _) = &assets[batch[0]];
+                    let (renderer, mesh, ..) = &assets[batch[0]];
                     let end = start + batch.len();
                     renderer.render_batch(
                         device,
@@ -816,6 +861,7 @@ impl App {
 
 struct Host<'a> {
     budgets: &'a Budgets,
+    imports: &'a Budgets,
     errors: EventLoopProxy<()>,
     screen: Option<Screen<'a>>,
     result: Result<()>,
@@ -843,7 +889,7 @@ impl ApplicationHandler for Host<'_> {
         if let Some(screen) = &mut self.screen
             && !events.exiting()
             && screen.window.id() == id
-            && let Err(e) = screen.event(events, event, self.budgets)
+            && let Err(e) = screen.event(events, event, self.budgets, self.imports)
         {
             self.result = Err(e);
             events.exit();
@@ -882,6 +928,7 @@ pub fn run() -> Result<()> {
     let budgets = Budgets::new(32 << 20);
     let mut host = Host {
         budgets: &budgets,
+        imports: &Budgets::new(import::JOB),
         errors: events.create_proxy(),
         screen: None,
         result: Ok(()),

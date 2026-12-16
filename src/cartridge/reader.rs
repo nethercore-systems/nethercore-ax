@@ -113,7 +113,7 @@ pub struct Rom<'a> {
     duration: Option<Duration>,
     budgets: &'a Budgets,
     _resident: Reservation<'a>,
-    _graphics: Reservation<'a>,
+    _graphics: [Reservation<'a>; 2],
 }
 
 impl Rom<'_> {
@@ -399,6 +399,19 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             } else {
                 None
             };
+            let graphics = |bytes| {
+                budgets.reserve(Pool::PlannedGraphics, bytes).map_err(|_| {
+                    RomError(
+                        mesh_at,
+                        "planned graphics budget exceeded",
+                        "free assets and retry",
+                        Cause::Rom,
+                    )
+                })
+            };
+            // Raw costs are known before allocation. Packed costs require validated output.
+            let raw = graphics(upload)?;
+            let mut packed_upload = 0usize;
             let resident = budgets.reserve(Pool::Resident, total).map_err(|_| {
                 RomError(
                     HEADER,
@@ -424,7 +437,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                         .decode(&mut mesh[start..])
                         .map_err(|e| invalid(at, e))?;
                     let cost = mesh::validate(&mesh[start..]).map_err(|e| invalid(at, e))?;
-                    upload = upload
+                    packed_upload = packed_upload
                         .checked_add(cost)
                         .ok_or(invalid(at, "graphics overflow"))?;
                     Some(record.encoding())
@@ -443,16 +456,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     rest.push(entry);
                 }
             }
-            let graphics = budgets
-                .reserve(Pool::PlannedGraphics, upload)
-                .map_err(|_| {
-                    RomError(
-                        mesh_at,
-                        "planned graphics budget exceeded",
-                        "free assets and retry",
-                        Cause::Rom,
-                    )
-                })?;
+            let graphics = [raw, graphics(packed_upload)?];
             let copy = |bytes: &[u8]| {
                 let mut owned = Vec::new();
                 owned

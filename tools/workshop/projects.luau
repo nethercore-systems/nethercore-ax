@@ -37,7 +37,7 @@ return function(ui,s,examples)
                     row(false,'Drop a complete .axrom to retry.',8,80,width-16,26)
                 end
             elseif s.panel=='ledger' then
-                row(false,'Saved project / Bytes',88,8,width-96,32)
+                row(false,s.costs[3] and 'Last import / Outdated sizes in bytes' or 'Saved project / Bytes',88,8,width-96,32)
             elseif item then
                 row('run',item.window and 'Run' or 'Check',88,8,76,32)
                 row('copy','Duplicate',168,8,92,32)

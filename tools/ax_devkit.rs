@@ -78,7 +78,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(writeln!(out, "{view:#}")?);
         }
         [cmd, project, output, flag] if cmd == "export" && flag == "--workshop" => {
-            return workshop::import::export(Path::new(project), Path::new(output), &mut out);
+            return workshop::import::worker(Path::new(project), Path::new(output), &mut out);
         }
         [cmd, project, output] if cmd == "export" => {
             Job::export(Path::new(project), Path::new(output))?

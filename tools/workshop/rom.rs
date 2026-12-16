@@ -182,9 +182,7 @@ pub(super) struct Model<'a> {
     pub renderer: MeshRenderer,
     pub mesh: Mesh,
     pub poses: Vec<Vec<[f32; 16]>>,
-    pub center: Vec3,
-    pub radius: f32,
-    pub arithmetic_extent: Vec3,
+    pub fit: super::Fit,
     _gpu: Reservation<'a>,
     _cpu: Reservation<'a>,
 }
@@ -226,10 +224,9 @@ impl<'a> Model<'a> {
                 }
             }
         }
-        let [lo, hi] = m.displayed_bounds(&poses, budgets)?.map(Vec3::from);
-        let center = lo * 0.5 + hi * 0.5;
-        let radius = (hi - center).length();
-        if !radius.is_normal() || !center.is_finite() || !(1. / radius).is_finite() {
+        let mut fit = super::Fit::new(m.displayed_bounds(&poses, budgets)?);
+        fit.extent = arithmetic_extent;
+        if !fit.radius.is_normal() || !fit.center.is_finite() || !(1. / fit.radius).is_finite() {
             return Err("mesh scale".into());
         }
         let (renderer, mesh, _stage, _) = surface::upload(device, queue, m, budgets, usage, None)?;
@@ -239,9 +236,7 @@ impl<'a> Model<'a> {
             renderer,
             mesh,
             poses,
-            center,
-            radius,
-            arithmetic_extent,
+            fit,
             _gpu: gpu,
             _cpu: cpu,
         })

@@ -196,6 +196,45 @@ def room_landmarks(pixels, width, height):
     return None
 
 
+def winding(src, force_float):
+    # A legal CCW face rounds to grid points (0,0), (3,2), (2,1): clockwise.
+    # Offscreen faces set unit bounds and make the lossy record smaller.
+    points = [[0, 0, 0], [3.49/65535, 1.51/65535, 0], [1.51/65535, 1.49/65535, 0],
+              [1, 1, 0], [.5, 1, 0], [.5, .5, 0]]
+    for i in range(1, 9):
+        x, y = .6 + .031*i, .52 + .021*i
+        points.extend([[x, y, 0], [x+.005, y, 0], [x, y+.01, 0]])
+    n = len(points)
+    mesh = dict(positions=points, triangles=[[i, i+1, i+2] for i in range(0, n, 3)],
+                normals=[[0, 0, 1]]*n, packing={'float': force_float},
+                surface=dict(uv=[[0, 0]]*n, tangents=[[1, 0, 0, 1]]*n,
+                             colors=[[1, 0, 0, 1], [0, 1, 0, 1], [0, 0, 1, 1]]*(n//3)))
+    (src / 'mesh.json').write_text(json.dumps(mesh))
+    path = src / 'main.luau'
+    text = path.read_text()
+    path.write_text(text[:text.index('local function draw()')] + '''local function draw()
+    ax.mesh("pickup", {32767.5,0,0, 0,32767.5,0, 0,0,1, -1,-0.5,0}, {vertex_color=true, emission=0.28})
+end
+''' + text[text.index('return {sample = duel'):])
+
+
+def check_front(pixels, w, h):
+    for seat in range(2):
+        groups = [[], [], []]
+        for y in range(h):
+            for x in range(seat*w//2, (seat+1)*w//2):
+                k = 4*(y*w+x)
+                rgb = pixels[k:k+3][::-1]
+                _, mid, high = sorted(rgb)
+                if high-mid > 60:  # exclude interpolated edges
+                    groups[rgb.index(high)].append((x, y))
+        assert min(map(len, groups)) >= 30
+        (x, y), (u, v), (s, t) = [tuple(sum(a)/len(a) for a in zip(*g)) for g in groups]
+        area = (u-x)*(t-y)-(v-y)*(s-x)
+        print('RGB screen area', w, seat+1, area)
+        assert area < 0  # screen Y points down
+
+
 def room(root, player, exporter, binary):
     for case, edit in {
         'base': None,
@@ -209,12 +248,18 @@ def room(root, player, exporter, binary):
         'material': ('ax.toml', '0xffbb18', '0x0011ff'),
         'transform': ('ax.toml', '[-1.6, 0, 0]', '[-3.6, 0, 0]'),
         'camera': ('main.luau', '{0, 400}', '{0, 0}'),
+        'front-float': None,
+        'front-auto': None,
     }.items():
         play = root / case
         play.mkdir()
-        subprocess.run([exporter, 'copy', 'room', 'source'], cwd=play, check=True, timeout=45)
+        front = case.startswith('front-')
+        subprocess.run([exporter, 'copy', 'pickup' if front else 'room', 'source'], cwd=play, check=True, timeout=45)
         src = play / 'source'
-        assert b'ax-console check-texture' in (src / 'ROOM.txt').read_bytes()
+        if front:
+            winding(src, case == 'front-float')
+        else:
+            assert b'ax-console check-texture' in (src / 'ROOM.txt').read_bytes()
         if case == 'narrow':
             path = src / 'globe/mesh.json'
             mesh = json.loads(path.read_bytes())
@@ -257,6 +302,15 @@ def room(root, player, exporter, binary):
                 context = identity['context_sha256']
         assert identity['context_sha256'] == context
         g = report['graphics']
+        if front:
+            assert len(report['artifacts']) == 4 and g['format'] == 'Bgra8UnormSrgb'
+            for n, artifact in enumerate(report['artifacts']):
+                w, h = SIZES[n//2]
+                assert artifact['frame']['size'] == [w, h] and artifact['frame']['tick'] == n%2
+                pixels = (play / 'check-texture' / artifact['path']).read_bytes()
+                assert len(pixels) == w*h*4 and digest(pixels) == artifact['sha256']
+                check_front(pixels, w, h)
+            continue
         assert g['format'] == 'Bgra8UnormSrgb' and g['mesh_uploads'] == 2
         if case == 'shared':
             assert g['mesh_bytes'] == 20*64 + 96*4

@@ -239,6 +239,17 @@ pub(super) const SCRATCH: usize = size_of::<StaticMesh>()
     + size_of::<Sha256>()
     + CHECKSUM;
 
+// Each projection gives the sign of one normal component, without first
+// rounding edge differences. Neither winding is privileged.
+fn orientation(face: [[f32; 3]; 3]) -> [std::cmp::Ordering; 3] {
+    [(0, 1), (1, 2), (2, 0)].map(|(x, y)| {
+        let [a, b, c] = face.map(|p| Coord { x: p[x], y: p[y] });
+        orient2d(a, b, c)
+            .partial_cmp(&0.)
+            .expect("finite binary32 positions")
+    })
+}
+
 pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
     let mesh = StaticMesh::layout(bytes)?;
     if mesh.bounds != bounds(mesh.positions())? {
@@ -265,12 +276,7 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
             }
             *p = point(vertex);
         }
-        // Each projection tests one cross-product component without rounding
-        // the edge differences first. Winding selects a side, not validity.
-        if [(0, 1), (1, 2), (2, 0)].into_iter().all(|(x, y)| {
-            let [a, b, c] = face.map(|p| Coord { x: p[x], y: p[y] });
-            orient2d(a, b, c) == 0.0
-        }) {
+        if orientation(face) == [std::cmp::Ordering::Equal; 3] {
             return Err("degenerate mesh face");
         }
     }

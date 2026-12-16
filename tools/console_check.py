@@ -150,9 +150,12 @@ def check_distribution(bin_dir, root, env):
         print(name, 'Console', report['exit'], rom, report['result'])
         return report
 
+    def passed(output, name):
+        return any(line.startswith(name + b' passed: ') for line in output.splitlines())
+
     run('try queries sensor')
     assert smoke('sensor')['result']['outcome']['values'] == {'1': 126, '2': 3}
-    assert b'lanes passed:' in run('test sensor').stdout
+    assert passed(run('test sensor').stdout, b'lanes')
     run('copy room catalog')
     catalog = root / 'catalog'
     with wave.open(str(catalog / 'note.wav'), 'wb') as note:
@@ -178,8 +181,19 @@ def check_distribution(bin_dir, root, env):
     prior = set(root.glob('ax-test-*'))
     suite = run('test original').stdout
     staged, = set(root.glob('ax-test-*')) - prior
-    assert b'tie passed:' in suite and b'second passed:' in suite
+    assert passed(suite, b'tie') and passed(suite, b'second')
     run('test original --scenario missing', 1)
+    for project, name, other in [('sensor', 'lanes', 'two-lanes'), ('edited', 'second', 'millisecond')]:
+        spec = root / project / 'tests.json'
+        saved = spec.read_bytes()
+        cases = json.loads(saved)
+        next(c for c in cases['scenarios'] if c['name'] == name)['name'] = other
+        spec.write_text(json.dumps(cases))
+        renamed = run(f'test {project}').stdout
+        assert passed(renamed, other.encode()) and not passed(renamed, name.encode())
+        assert b'scenario not found' in run(f'test {project} --scenario {name}', 1).stderr
+        spec.write_bytes(saved)
+        assert passed(run(f'test {project} --scenario {name}').stdout, name.encode())
     assert b'unsupported' in run('test original --capture', 1).stderr
     entry = root / 'edited/main.luau'
     original = entry.read_bytes()
@@ -197,7 +211,7 @@ def check_distribution(bin_dir, root, env):
     assert b'result_mismatch' in mismatch and b'expected' in mismatch and b'actual' in mismatch
     entry.write_bytes(original)
     recovered = run(command).stdout
-    assert b'tie passed:' in recovered and b'second passed:' not in recovered
+    assert passed(recovered, b'tie') and not passed(recovered, b'second')
     spec = root / 'edited/tests.json'
     saved = spec.read_bytes()
     suite = json.loads(saved)
@@ -211,7 +225,7 @@ def check_distribution(bin_dir, root, env):
     failure = run('test edited', 1).stdout
     assert b'tie failed: tick 179:' in failure and b'"expected":null' in failure and b'second ' not in failure
     spec.write_bytes(saved)
-    assert b'second passed:' in run('test edited').stdout
+    assert passed(run('test edited').stdout, b'second')
     entry.write_bytes(original.replace(b'local reward = 1', b'local reward = 2'))
     run('check edited first', 1)
     assert (root / 'first/receipt/report.json').read_bytes() == good

@@ -251,7 +251,7 @@ impl<'a> Launcher<'a> {
         self.recent.truncate(6);
         Ok((game, schema))
     }
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub fn rom(&self) -> &ax_bench::cartridge::Rom<'_> {
         self.slot.installed().unwrap()
     }

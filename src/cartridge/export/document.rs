@@ -18,19 +18,29 @@ const NAME: &str = "ax.toml";
 use sha2::{Digest, Sha256};
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Inputs(std::collections::BTreeMap<PathBuf, [u8; 32]>);
+struct Reads {
+    root: PathBuf,
+    inputs: Inputs,
+    remaining: usize,
+}
+const INPUT_TOTAL: usize = super::super::budget::RESIDENT_LIMIT;
 thread_local! {
-    static READS: RefCell<Option<Inputs>> = const { RefCell::new(None) };
+    static READS: RefCell<Option<Reads>> = const { RefCell::new(None) };
 }
 
 pub(super) fn observe(root: &Path, name: &str, bytes: &[u8]) -> Result<(), Diagnostic> {
     READS.with_borrow_mut(|reads| {
-        if let Some(inputs) = reads {
+        if let Some(job) = reads {
+            job.remaining = job
+                .remaining
+                .checked_sub(bytes.len())
+                .ok_or("Import input budget exceeded. Reduce source size.")?;
+            let path = root
+                .strip_prefix(&job.root)
+                .map_err(|_| "Invalid source folder")?
+                .join(name);
             let hash = Sha256::digest(bytes).into();
-            if inputs
-                .0
-                .insert(root.join(name), hash)
-                .is_some_and(|h| h != hash)
-            {
+            if job.inputs.0.insert(path, hash).is_some_and(|h| h != hash) {
                 return Err(format!("{name} changed during import; refresh again").into());
             }
         }
@@ -40,18 +50,30 @@ pub(super) fn observe(root: &Path, name: &str, bytes: &[u8]) -> Result<(), Diagn
 
 impl Inputs {
     pub fn compile(root: &Path, limit: usize) -> Result<(super::Build, Self), String> {
-        READS.set(Some(Self::default()));
+        READS.set(Some(Reads {
+            root: root.to_owned(),
+            inputs: Self::default(),
+            remaining: INPUT_TOTAL,
+        }));
         let result = super::build_with_limit(root, limit);
-        let inputs = READS.take().unwrap();
+        let inputs = READS.take().unwrap().inputs;
         Ok((result?, inputs))
     }
 
     pub fn verify(&self, root: &Path, limit: usize) -> Result<(), String> {
         check_root(root).map_err(|e| e.detail)?;
-        if !self.0.contains_key(&root.join(NAME)) {
+        if !self.0.contains_key(Path::new(NAME)) {
             return Err("Missing project revision".into());
         }
-        for (file, expected) in &self.0 {
+        let mut remaining = INPUT_TOTAL;
+        for (relative, expected) in &self.0 {
+            if !relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err("Invalid source path".into());
+            }
+            let file = root.join(relative);
             let parent = file.parent().ok_or("Invalid source folder")?;
             if (parent != root && parent.parent() != Some(root))
                 || parent.canonicalize().ok().as_deref() != Some(parent)
@@ -62,13 +84,12 @@ impl Inputs {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or("Invalid source name")?;
-            let bytes = super::read_bytes(parent, name, limit).map_err(|e| e.detail)?;
-            if bytes.len() > limit || Sha256::digest(&bytes)[..] != expected[..] {
-                return Err(format!(
-                    "{} changed. Refresh again.",
-                    file.strip_prefix(root).unwrap().display()
-                ));
+            let bytes =
+                super::read_bytes(parent, name, limit.min(remaining)).map_err(|e| e.detail)?;
+            if bytes.len() > limit.min(remaining) || Sha256::digest(&bytes)[..] != expected[..] {
+                return Err(format!("{} changed. Refresh again.", relative.display()));
             }
+            remaining -= bytes.len();
         }
         Ok(())
     }

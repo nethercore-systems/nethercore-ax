@@ -6,7 +6,7 @@ mod contract;
 mod draw_tests;
 pub(crate) mod source;
 mod vm;
-pub use compile::{init_compiler, init_test_compiler};
+pub use compile::{init_compiler, init_test_compiler, limit_worker};
 pub use source::check_source;
 
 use crate::{

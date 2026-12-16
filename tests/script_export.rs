@@ -924,6 +924,23 @@ fn room_directory_identity_and_recovery() {
     assert_eq!((&*good[0].0, &*good[1].0), ("block", "globe"));
     let costs = [original.report().resident_bytes(), 0, 624];
     assert_eq!(live(), costs);
+    for cart in [&single, &original] {
+        let isolated = Budgets::new(32 << 20);
+        let mut fresh = CartridgeSlot::new(&isolated);
+        let available = cart.report().planned_graphics();
+        let _fill = isolated
+            .reserve(
+                PlannedGraphics,
+                isolated.remaining(PlannedGraphics) - available,
+            )
+            .unwrap();
+        let last = isolated.reserve(PlannedGraphics, 1).unwrap();
+        assert!(fresh.read_rom(cart.bytes(), None).is_err());
+        assert_eq!(isolated.usage(Resident).peak, 0);
+        drop(last);
+        fresh.read_rom(cart.bytes(), None).unwrap();
+        assert_eq!(isolated.remaining(PlannedGraphics), 0);
+    }
     for (pool, bytes_needed) in [(Resident, costs[0]), (PlannedGraphics, costs[2])] {
         let spare = (128 << 20) - budgets.usage(pool).live - bytes_needed;
         let fill = budgets.reserve(pool, spare).unwrap();

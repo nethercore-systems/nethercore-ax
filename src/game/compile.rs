@@ -18,17 +18,17 @@ const SYNTAX: i32 = 73;
 const STOPPED: i32 = 5;
 
 #[cfg(target_os = "linux")]
-fn install() -> Option<()> {
+pub fn limit_worker(seconds: u64) -> Option<()> {
     for (resource, limit) in [
         (libc::RLIMIT_AS, Game::COMPILER_BYTES as libc::rlim_t),
-        (libc::RLIMIT_CPU, Game::COMPILER_SECONDS as libc::rlim_t),
+        (libc::RLIMIT_CPU, seconds as libc::rlim_t),
         (libc::RLIMIT_CORE, 0),
     ] {
         let bounds = libc::rlimit {
             rlim_cur: limit,
             rlim_max: limit,
         };
-        // Only the disposable compiler process; both bounds are set together.
+        // Only the disposable worker process; both bounds are set together.
         if unsafe { libc::setrlimit(resource, &bounds) } != 0 {
             return None;
         }
@@ -37,7 +37,7 @@ fn install() -> Option<()> {
 }
 
 #[cfg(windows)]
-fn install() -> Option<std::os::windows::io::OwnedHandle> {
+pub fn limit_worker(seconds: u64) -> Option<std::os::windows::io::OwnedHandle> {
     use std::{
         os::windows::io::{FromRawHandle, OwnedHandle},
         ptr,
@@ -46,7 +46,7 @@ fn install() -> Option<std::os::windows::io::OwnedHandle> {
     let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
         BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
             LimitFlags: JOB_OBJECT_LIMIT_JOB_TIME | JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-            PerJobUserTimeLimit: Game::COMPILER_SECONDS as i64 * 10_000_000,
+            PerJobUserTimeLimit: seconds as i64 * 10_000_000,
             ..Default::default()
         },
         ProcessMemoryLimit: Game::COMPILER_BYTES,
@@ -71,7 +71,7 @@ fn install() -> Option<std::os::windows::io::OwnedHandle> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn install() -> Option<()> {
+pub fn limit_worker(_: u64) -> Option<()> {
     None
 }
 
@@ -116,7 +116,7 @@ fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compil
         WORKER_ARGS.get_or_init(|| args);
         return;
     }
-    let Some(_limits) = install() else {
+    let Some(_limits) = limit_worker(Game::COMPILER_SECONDS) else {
         process::exit(STOPPED);
     };
     let mut source = String::new();

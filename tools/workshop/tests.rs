@@ -106,6 +106,30 @@ fn editable_room() -> Result<()> {
     app.click("back")?;
     app.click("sceneBack")?;
     app.check("s.selected=='plinth' and s.angle==0")?;
+    app.click("node:pickup")?;
+    app.click("mesh")?;
+    app.click("choose:")?;
+    let before = app.state.get::<Table>("costs")?.get::<String>(1)?;
+    app.check("d.dirty and not s.costs[3]")?;
+    app.click("save")?;
+    app.click("assets")?;
+    app.check("s.costs[3] and s.request=='refresh'")?;
+    app.state.set("request", mlua::Nil)?;
+    let path = root.join("globe/mesh.json");
+    let original = fs::read(&path)?;
+    fs::remove_file(&path)?;
+    assert!(stage(&app).is_err());
+    app.check("s.costs[3]")?;
+    assert_eq!(app.state.get::<Table>("costs")?.get::<String>(1)?, before);
+    fs::write(&path, original)?;
+    stage(&app)?;
+    app.check("not s.costs[3]")?;
+    assert_ne!(app.state.get::<Table>("costs")?.get::<String>(1)?, before);
+    app.click("sceneBack")?;
+    app.click("undo")?;
+    app.click("save")?;
+    stage(&app)?;
+    app.click("node:plinth")?;
     app.click("mesh")?;
     app.click("choose:globe")?;
     app.check("r.plinth.mesh=='globe'")?;
@@ -1927,7 +1951,13 @@ fn placed_viewport() -> Result<()> {
         if model.is_none() {
             assert_eq!(
                 app.state.get::<Table>("draws")?.raw_len(),
-                if room { 8 } else { 2 }
+                if app.state.get::<bool>("assets")? {
+                    1
+                } else if room {
+                    8
+                } else {
+                    2
+                }
             );
         }
         let output = ax_graphics::texture(
@@ -1967,7 +1997,9 @@ fn placed_viewport() -> Result<()> {
         });
         let [left, top, span, h]: [u32; 4] = app.state.get("view")?;
         let center = left + span / 2;
-        let points = if room {
+        let points = if app.state.get::<bool>("assets")? {
+            [center - h / 10, center + h / 10].map(|x| (x, top + h / 2))
+        } else if room {
             // Top view: (-1,-.6) is .85 along local X, beyond .75 but inside 1.
             [
                 (center - h / 12, top + h / 2 - h / 20),
@@ -2067,6 +2099,36 @@ fn placed_viewport() -> Result<()> {
     assert_eq!(sample(&open()?)?, wide);
     identity("scale")?;
     drop(props);
+    let globe = root.join("globe/mesh.json");
+    let source = fs::read(&globe)?;
+    for (scale, offset) in [(1., 1000.), (1e-12, 0.)] {
+        let mut data: serde_json::Value = serde_json::from_slice(&source)?;
+        for p in data["positions"].as_array_mut().unwrap() {
+            for i in 0..3 {
+                p[i] = (p[i].as_f64().unwrap() * scale + if i == 1 { offset } else { 0. }).into();
+            }
+        }
+        fs::write(&globe, data.to_string())?;
+        let app = open()?;
+        let fitted = app
+            .project
+            .as_ref()
+            .unwrap()
+            .visit_meshes(|m| placement(&device, &budgets, m))
+            .map_err(|e| e.detail)?;
+        app.click("assets")?;
+        app.click("nextMesh")?;
+        app.click("orbit")?;
+        let colors = sample_view(&app, &fitted, SIZE, None)?;
+        assert!(
+            colors.iter().all(|p| p[2] > 100 && p[2] > p[0]),
+            "{colors:?}"
+        );
+        app.click("previousMesh")?;
+        assert!(sample_view(&app, &fitted, SIZE, None)?[0][2] > 100);
+        app.click("sceneBack")?;
+        assert_eq!(sample_view(&app, &fitted, SIZE, None)?, wide);
+    }
     let render =
         |app: &App, size, model: Option<&rom::Model<'_>>| sample_view(app, &assets, size, model);
     let sizes = [SIZE, [720, 600]];
