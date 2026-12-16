@@ -212,10 +212,13 @@ impl<'a> Model<'a> {
                 for t in [0., skin.named.map_or(0.5, |pair| pair[i].1 * 0.5)] {
                     let mut pose = vec![[0.; 16]; skin.joint_count()];
                     skin.sample_clip(i, Some(t), &mut pose)?;
-                    // Keep a stable frame across pose changes, including root motion.
+                    // Raw vertices are only displayed without a palette. Fit the sampled poses together.
                     let [min, max] = surface::pose_bounds(m.bounds, &pose)?.map(Vec3::from);
-                    lo = lo.min(min);
-                    hi = hi.max(max);
+                    [lo, hi] = if poses.is_empty() {
+                        [min, max]
+                    } else {
+                        [lo.min(min), hi.max(max)]
+                    };
                     poses.push(pose);
                 }
             }

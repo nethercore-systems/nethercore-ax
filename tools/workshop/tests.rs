@@ -1921,6 +1921,16 @@ fn placed_viewport() -> Result<()> {
         "joints":[{"translation":[0,0,0],"rotation":[0,0,0,1],"scale":[1,1,1],
         "inverse_bind":[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1],
         "channels":[{"path":"translation","interpolation":"LINEAR","times":[0,0.5],"values":[[0,0,0],[0,4,0]]}]}]});
+    // Same displayed lift, with local XY units compensated by the root.
+    let mut scaled = lifted.clone();
+    scaled["positions"] = serde_json::json!([
+        [0, 750, 0],
+        [-500, 0, 0],
+        [0, -750, 0],
+        [500, 0, 0],
+        [0, 0, 0.25]
+    ]);
+    scaled["skin"]["joints"][0]["scale"] = serde_json::json!([0.001, 0.001, 1]);
     let mut dense = lifted.clone();
     dense["skin"]["joints"][0]["channels"][0]["values"][1][1] = (-4).into();
     dense["triangles"] =
@@ -1932,6 +1942,7 @@ fn placed_viewport() -> Result<()> {
         include_str!("../../examples/pickup/pose.json").into(),
         lifted.to_string(),
         dense.to_string(),
+        scaled.to_string(),
     ]
     .into_iter()
     .enumerate()
@@ -1962,16 +1973,18 @@ fn placed_viewport() -> Result<()> {
             assert!(red.iter().all(|p| p[0] > p[2]) && blue.iter().all(|p| p[2] > p[0]));
         } else {
             assert_ne!(m.poses[0], m.poses[1]);
-            let rest = render(&viewer, SIZE, Some(&m))?;
+            let sample = || sizes.map(|size| render(&viewer, size, Some(&m)));
+            let rest = sample();
             viewer.click("pose")?;
             assert_eq!(viewer.state.get::<usize>("pose")?, 1);
-            for size in sizes {
-                let raised = render(&viewer, size, Some(&m))?;
+            let shifted = sample();
+            println!("Lift {i} {sizes:?}: {rest:?} -> {shifted:?}");
+            for (rest, shifted) in rest.into_iter().zip(shifted) {
+                let (rest, shifted) = (rest?, shifted?);
                 if i >= 2 {
-                    assert_eq!(m.mesh.triangles(2), if i == 2 { 8 } else { 3200 });
-                    println!("Lift {size:?} {rest:?} -> {raised:?}");
+                    assert_eq!(m.mesh.triangles(2), if i == 3 { 3200 } else { 8 });
                     assert!(rest[0][0] > rest[1][0].saturating_add(40));
-                    assert!(raised[1][0] > raised[0][0].saturating_add(40));
+                    assert!(shifted[1][0] > shifted[0][0].saturating_add(40));
                 }
             }
             viewer.click("model")?;
