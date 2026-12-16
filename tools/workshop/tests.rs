@@ -740,7 +740,7 @@ fn preview_input_limits() -> Result<()> {
             .unwrap()
             .to_string();
         assert!(
-            error.contains(file) && error.contains("allowance"),
+            error.contains(file) && error.contains("allowance") && !error.contains("ax-preview-"),
             "{file}: {error}"
         );
         assert!(!stage.exists());
@@ -819,6 +819,24 @@ fn paired_preview() -> Result<()> {
             .current_dir(root)
             .output()
     };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        assert!(kit(&["copy", "queries", "probe"])?.status.success());
+        let lock = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(bin("console"))?;
+        let failed = kit(&["test", "probe"])?;
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(
+            failed
+                .stderr
+                .starts_with(b"ax-devkit: cannot open ax-console.exe: ")
+        );
+        drop(lock);
+        assert!(kit(&["test", "probe"])?.status.success());
+    }
     assert!(kit(&["try", "queries", "cli"])?.status.success());
     assert!(kit(&["copy", "workshop", "edit"])?.status.success());
     let mut app = App::start(Some(&root.join("edit")))?;
@@ -900,6 +918,12 @@ fn paired_preview() -> Result<()> {
     assert_eq!(finish(&mut app)?, "Scores: 9 / 0");
     let session = root.join("edit/session.json");
     let valid = fs::read_to_string(&session)?;
+    fs::remove_file(&session)?;
+    app.click("check")?;
+    let error = app.serve(root).unwrap_err().to_string();
+    assert!(error.starts_with("cannot read session.json: ") && error.contains("os error"));
+    assert!(app.play.is_none());
+    app.check("not s.running and s.dirty and r.training.properties.target==25")?;
     fs::write(&session, valid.replace("pickup-duel", "other"))?;
     app.click("check")?;
     app.serve(root)?;

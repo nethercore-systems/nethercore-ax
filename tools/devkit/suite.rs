@@ -70,7 +70,7 @@ fn hash(data: &[u8]) -> String {
 }
 
 pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Result<(), Error> {
-    let data = input(&project.join("tests.json"), launch::JSON_LIMIT)?;
+    let data = input(project, "tests.json", launch::JSON_LIMIT)?;
     let Object(suite): Object<Suite> =
         serde_json::from_slice(&data).map_err(|e| Error::Stage(format!("tests.json: {e}")))?;
     let mut names = BTreeSet::new();
@@ -136,11 +136,12 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
         ));
     }
     let path = executable()?;
-    let file = fs::File::open(&path)
-        .map_err(|e| Error::Stage(format!("cannot open {}: {e}", path.display())))?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let file =
+        fs::File::open(&path).map_err(|e| Error::Stage(format!("cannot open {name}: {e}")))?;
     let mut exe = Hashed(file, Sha256::new());
     io::copy(&mut exe, &mut io::sink())
-        .map_err(|e| Error::Stage(format!("cannot hash {}: {e}", path.display())))?;
+        .map_err(|e| Error::Stage(format!("cannot hash {name}: {e}")))?;
     let player = format!("{:x}", exe.1.finalize());
     let mut nonce = [0; 8];
     getrandom::getrandom(&mut nonce)
@@ -149,10 +150,9 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
     let job = Job::project(project, &dir, false, usize::MAX)?;
     let rom = hash(job.candidate.bytes());
     job.candidate.publish(&job.output).map_err(Error::Publish)?;
-    let write =
-        |name: &str, bytes: &[u8]| examples::write(&dir.join(name), bytes).map_err(Error::Stage);
+    let write = |name: &str, bytes: &[u8]| examples::write(&dir, name, bytes).map_err(Error::Stage);
     write("schema.json", &schema)?;
-    let session = hash(&input(&dir.join("session.json"), launch::JSON_LIMIT)?);
+    let session = hash(&input(&dir, "session.json", launch::JSON_LIMIT)?);
     writeln!(out, "Test folder: {}", dir.display())
         .map_err(|e| Error::Output(dir.display().to_string(), e))?;
 
@@ -264,11 +264,11 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
                 }
                 std::thread::sleep(Duration::from_millis(10));
             };
-            let data = input(&child.receipt, launch::REPORT_LIMIT)?;
+            let data = input(&dir, &child.receipt, launch::REPORT_LIMIT)?;
             let report: Value = serde_json::from_slice(&data).map_err(|_| {
                 Error::Stage(format!(
                     "invalid Console receipt: {}",
-                    child.receipt.display()
+                    dir.join(&child.receipt).display()
                 ))
             })?;
             let id = &report["identity"];
@@ -331,7 +331,7 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
                     first = Some(report.clone());
                 }
                 if pass != 1 && matches!(status.code(), Some(0 | 1)) {
-                    let data = input(&dir.join(&receipt).join("run.axr"), 8 << 20)?;
+                    let data = input(&dir, format!("{receipt}/run.axr"), 8 << 20)?;
                     ok &= report["artifacts"]
                         == json!([{"role":"recording","path":"run.axr","bytes":data.len(),"sha256":hash(&data),"complete":true}]);
                     if pass == 0 {
@@ -362,7 +362,7 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
                     } else {
                         &report["first_difference"]
                     },
-                    child.receipt.display()
+                    dir.join(&child.receipt).display()
                 )
                 .map_err(output)?;
                 return Err(Error::Stage("project test failed".into()));

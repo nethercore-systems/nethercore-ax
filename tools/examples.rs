@@ -176,10 +176,10 @@ pub fn leaf(name: &str) -> Result<&Path, String> {
     Ok(Path::new(name))
 }
 
-pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    File::create_new(path)
+pub fn write(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    File::create_new(dir.join(name))
         .and_then(|mut file| file.write_all(bytes))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+        .map_err(|e| format!("cannot write {name}: {e}"))
 }
 
 impl Example {
@@ -195,7 +195,7 @@ impl Example {
                 launch::create(&dir.join(folder))
                     .map_err(|e| format!("Cannot create {folder}: {e}"))?;
             }
-            write(&dir.join(file), bytes)?;
+            write(dir, file, bytes)?;
         }
         Ok(())
     }

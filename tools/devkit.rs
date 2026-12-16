@@ -100,10 +100,10 @@ impl<'a> Job<'a> {
         limit: usize,
     ) -> Result<Self, Error> {
         let candidate = build_with_limit(project, limit).map_err(Error::Build)?;
-        let bytes = input(&project.join("session.json"), limit.min(launch::JSON_LIMIT))?;
+        let bytes = input(project, "session.json", limit.min(launch::JSON_LIMIT))?;
         launch::create(dir)
             .map_err(|e| Error::Stage(format!("Cannot create folder: {e}. Choose a new name.")))?;
-        examples::write(&dir.join("session.json"), &bytes).map_err(Error::Stage)?;
+        examples::write(dir, "session.json", &bytes).map_err(Error::Stage)?;
         Self::stage(dir, window, candidate)
     }
 
@@ -143,8 +143,10 @@ impl<'a> Job<'a> {
     }
 }
 
-fn input(path: &Path, cap: usize) -> Result<Vec<u8>, Error> {
-    let name = path.display();
+// Only the logical name may reach Workshop, never the host directory.
+fn input(dir: &Path, name: impl AsRef<Path>, cap: usize) -> Result<Vec<u8>, Error> {
+    let path = dir.join(&name);
+    let name = name.as_ref().display();
     let read_error = |e| Error::Stage(format!("cannot read {name}: {e}"));
     if !launch::regular(&path.symlink_metadata().map_err(read_error)?) {
         return Err(Error::Stage(format!("expected a regular file: {name}")));
@@ -170,21 +172,21 @@ fn console(dir: &Path, args: &[&str]) -> Result<Console, Error> {
 
 fn executable() -> Result<PathBuf, Error> {
     // The installation directory is trusted, not the project or PATH.
+    let name = format!("ax-console{}", env::consts::EXE_SUFFIX);
     let exe = env::current_exe()
         .map_err(|e| Error::Stage(format!("cannot locate ax-devkit: {e}")))?
-        .with_file_name(format!("ax-console{}", env::consts::EXE_SUFFIX));
+        .with_file_name(&name);
     match exe.symlink_metadata() {
         Ok(m) if launch::regular(&m) => Ok(exe),
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::Stage(format!(
-            "cannot inspect {}: {e}",
-            exe.display()
-        ))),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(Error::Stage(format!("cannot inspect {name}: {e}")))
+        }
         _ => Err(Error::MissingConsole),
     }
 }
 
 fn spawn(dir: &Path, args: &[&str], out: &str) -> Result<Console, Error> {
-    let receipt = dir.join(out).join("report.json");
+    let receipt = Path::new(out).join("report.json");
     let child = Command::new(executable()?)
         .current_dir(dir)
         .stdin(if cfg!(windows) {
@@ -199,22 +201,21 @@ fn spawn(dir: &Path, args: &[&str], out: &str) -> Result<Console, Error> {
         .map_err(|e| Error::Start(receipt.clone(), e))?;
     let console = Console {
         child,
+        dir: dir.to_owned(),
         receipt,
         #[cfg(windows)]
         job: None,
     };
     #[cfg(windows)]
-    let console = console.admit().map_err(|e| {
-        Error::Stage(format!(
-            "cannot admit ax-console ({}): {e}",
-            dir.join(out).display()
-        ))
-    })?;
+    let console = console
+        .admit()
+        .map_err(|e| Error::Stage(format!("cannot admit ax-console ({out}): {e}")))?;
     Ok(console)
 }
 
 pub struct Console {
     child: Child,
+    dir: PathBuf,
     receipt: PathBuf,
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
@@ -279,7 +280,7 @@ impl Console {
     }
 
     fn result(&self, status: ExitStatus) -> Result<PathBuf, Error> {
-        let receipt = self.receipt.clone();
+        let receipt = self.dir.join(&self.receipt);
         let present = receipt
             .symlink_metadata()
             .is_ok_and(|m| launch::regular(&m));
