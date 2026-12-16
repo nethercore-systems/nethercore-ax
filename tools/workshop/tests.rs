@@ -475,6 +475,24 @@ fn moved_rom() -> Result<()> {
         Ok(())
     };
     check(&mut app)?;
+    assert!(Screen::rom_drop(&path));
+    for name in ["lower.axrom", "mixed.aXrOm"] {
+        let copy = root.join(name);
+        fs::copy(&path, &copy)?;
+        assert!(Screen::rom_drop(&copy));
+        app.inspect(&copy, |_| {})?;
+        assert_eq!(app.rom.as_ref().unwrap().path, copy);
+        fs::remove_file(&copy)?;
+    }
+    assert!(!Screen::rom_drop(&root.join("other.bin")));
+    let missing = root.join("missing.axrom");
+    let error = app.inspect(&missing, |_| {}).unwrap_err().to_string();
+    assert!(error.starts_with("cannot open ROM:") && error.contains("os error"));
+    assert!(app.rom.is_none() && app.point("run").is_err());
+    fs::create_dir(&missing)?;
+    assert!(!Screen::rom_drop(&missing));
+    fs::remove_dir(&missing)?;
+    check(&mut app)?;
     println!("Moved {size} bytes SHA-256 {:x}", Sha256::digest(&good));
     for len in [12, 16_777_215, 16_777_216, 16_777_217] {
         let p = app.point("run")?;
@@ -538,6 +556,29 @@ fn preview_work() {
         );
     }
     assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
+}
+
+#[test]
+fn duplicate_folder_limit() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let mut app = App::start(None)?;
+    app.click("examples")?;
+    app.click("example:queries")?;
+    app.click("copy")?;
+    assert!(app.labels(SIZE)?.contains("128"));
+    let name = "a".repeat(128);
+    app.dispatch("text", &name, [0.; 2], SIZE)?;
+    app.dispatch("text", "a", [0.; 2], SIZE)?;
+    app.dispatch("Enter", "", [0.; 2], SIZE)?;
+    let error = app.serve(root).unwrap_err().to_string();
+    assert!(error.contains("128"), "{error}");
+    assert_eq!(fs::read_dir(root)?.count(), 0);
+    app.dispatch("Backspace", "", [0.; 2], SIZE)?;
+    app.dispatch("Enter", "", [0.; 2], SIZE)?;
+    assert_eq!(app.serve(root)?.unwrap(), root.join(&name));
+    assert!(root.join(name).join("tests.json").is_file());
+    Ok(())
 }
 
 #[test]
@@ -606,9 +647,16 @@ fn edited_pickup(root: &Path) -> Result<App> {
     }
     app.click("next")?;
     app.click("prev")?;
-    for bad in ["../escape", "CON", "a/b"] {
+    for (bad, reason) in [
+        ("../escape", "start"),
+        ("CON", "reserved"),
+        ("a/b", "ASCII"),
+    ] {
         app.enter("copy", bad)?;
-        assert!(app.serve(root).is_err());
+        let error = app.serve(root).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+        assert!(app.state.get::<bool>("typing")?);
+        app.dispatch("Escape", "", [0.; 2], SIZE)?;
     }
     app.enter("copy", "mine")?;
     let dir = app.serve(root)?.unwrap();
@@ -623,7 +671,11 @@ fn edited_pickup(root: &Path) -> Result<App> {
     let changed = original.replace("local reward = 1", "local reward = 2");
     fs::write(&entry, &changed)?; // External editor, not a Workshop grant.
     app.enter("copy", "mine")?;
-    assert!(app.serve(root).is_err());
+    let error = app.serve(root).unwrap_err().to_string();
+    assert!(error.contains("already exists"), "{error}");
+    app.dispatch("text", "2", [0.; 2], SIZE)?;
+    app.dispatch("Enter", "", [0.; 2], SIZE)?;
+    assert_eq!(app.serve(root)?.unwrap(), root.join("mine2"));
     assert_eq!(fs::read_to_string(&entry)?, changed);
     drop(copy);
     let mut fresh = App::start(Some(&dir))?;

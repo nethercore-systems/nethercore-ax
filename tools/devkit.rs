@@ -30,7 +30,7 @@ pub enum Error {
 }
 
 fn open_rom(path: &Path) -> Result<Hashed<fs::File>, Error> {
-    if !path.symlink_metadata().is_ok_and(|m| launch::regular(&m)) {
+    if !launch::regular(&path.symlink_metadata().map_err(Error::Open)?) {
         return Err(Error::InvalidFile);
     }
     Ok(Hashed(

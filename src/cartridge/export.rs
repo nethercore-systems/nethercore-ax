@@ -275,7 +275,9 @@ impl Build {
         let _graphics = budgets
             .reserve(Pool::PlannedGraphics, self.report.planned_graphics())
             .map_err(|_| "planned graphics budget exceeded; simplify the mesh")?;
-        if output.extension().is_none_or(|s| s != "axrom")
+        if output
+            .extension()
+            .is_none_or(|s| !s.eq_ignore_ascii_case("axrom"))
             || output
                 .file_name()
                 .is_none_or(|s| s.as_encoded_bytes().contains(&b':'))
@@ -317,10 +319,19 @@ fn replace(
 
 fn regular_file(project: &Path, name: &str) -> Result<File, Diagnostic> {
     let path = project.join(name);
-    if !path
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file() && !reparse(&m))
-    {
+    let open_error = |e: io::Error| {
+        let action = if e.kind() == io::ErrorKind::NotFound {
+            "restore the missing file or correct its path"
+        } else {
+            "check file access"
+        };
+        Diagnostic::new(
+            "io",
+            format!("{name}:1: cannot open project file: {action} ({e})"),
+        )
+    };
+    let meta = path.symlink_metadata().map_err(open_error)?;
+    if !meta.is_file() || reparse(&meta) {
         return Err(Diagnostic::new(
             "io",
             format!(
@@ -328,8 +339,7 @@ fn regular_file(project: &Path, name: &str) -> Result<File, Diagnostic> {
             ),
         ));
     }
-    File::open(path)
-        .map_err(|_| Diagnostic::new("io", format!("{name}:1: cannot open project file")))
+    File::open(path).map_err(open_error)
 }
 
 fn read_bytes(project: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Diagnostic> {
@@ -337,7 +347,7 @@ fn read_bytes(project: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Diagn
     regular_file(project, name)?
         .take((limit as u64).saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|_| Diagnostic::new("io", format!("{name}:1: cannot read project file")))?;
+        .map_err(|e| Diagnostic::new("io", format!("{name}:1: cannot read project file: {e}")))?;
     document::observe(project, name, &bytes)?;
     Ok(bytes)
 }

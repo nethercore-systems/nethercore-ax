@@ -170,9 +170,7 @@ pub const EXAMPLES: &[Example] = &[
 ];
 
 pub fn leaf(name: &str) -> Result<&Path, String> {
-    if !launch::leaf(name) {
-        return Err("choose a simple folder name in the current directory".into());
-    }
+    launch::leaf(name).map_err(|rule| format!("Invalid folder name: {rule}"))?;
     Ok(Path::new(name))
 }
 
@@ -184,8 +182,10 @@ pub fn write(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
 
 impl Example {
     pub fn copy(&self, dir: &Path) -> Result<(), String> {
-        launch::create(dir)
-            .map_err(|e| format!("Cannot create folder: {e}. Choose a new name."))?;
+        launch::create(dir).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => "Folder already exists. Choose a new name.".into(),
+            _ => format!("Cannot create folder: {e}. Choose a new name."),
+        })?;
 
         let mut folders = std::collections::BTreeSet::new();
         for (file, bytes) in self.sources() {

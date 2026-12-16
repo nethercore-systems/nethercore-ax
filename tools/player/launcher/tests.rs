@@ -24,6 +24,15 @@ fn round_trip() {
     let budgets = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();
     assert_eq!(route(&[]), Some(None));
+    for name in ["lower.axrom", "upper.AXROM", "mixed.aXrOm"] {
+        let path = root.join(name);
+        fs::copy(&cart, &path).unwrap();
+        let selected = route(&[path.clone().into()]).unwrap().unwrap();
+        assert_eq!(selected, path);
+        menu.select(selected).unwrap();
+        menu.back("");
+    }
+    assert_eq!(route(&["other.bin".into()]), None);
     for args in [
         vec!["run"],
         vec!["draw"],

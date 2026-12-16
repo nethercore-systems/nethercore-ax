@@ -124,8 +124,10 @@ pub fn regular(meta: &fs::Metadata) -> bool {
     meta.is_file()
 }
 
+pub const IDENTIFIER_BYTES: usize = 128;
+
 pub fn identifier(name: &str) -> Result<(), &'static str> {
-    if !(1..=128).contains(&name.len()) {
+    if !(1..=IDENTIFIER_BYTES).contains(&name.len()) {
         return Err("use 1–128 bytes");
     }
     if !name.as_bytes()[0].is_ascii_alphanumeric() {
@@ -144,15 +146,17 @@ pub fn identifier(name: &str) -> Result<(), &'static str> {
 }
 
 // Portable leaf names only, including on Unix. Exclude Win32 devices and streams.
-pub fn leaf(name: &str) -> bool {
-    if identifier(name).is_err() {
-        return false;
-    }
+pub fn leaf(name: &str) -> Result<(), &'static str> {
+    identifier(name)?;
     let stem = name.split('.').next().unwrap().to_ascii_uppercase();
-    !(matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || stem.len() == 4
             && matches!(&stem[..3], "COM" | "LPT")
-            && stem.as_bytes()[3].is_ascii_digit())
+            && stem.as_bytes()[3].is_ascii_digit()
+    {
+        return Err("reserved device name; choose another name");
+    }
+    Ok(())
 }
 
 pub fn create(name: &Path) -> io::Result<&Path> {

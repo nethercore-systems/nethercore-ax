@@ -18,7 +18,7 @@ ADR 0028 permits same-executable reproduction only. Keep the source ROM and orde
 
 ## Play and copy staged examples
 
-Open PowerShell in a private, writable Windows folder containing `ax-devkit.exe` and `ax-console.exe` from the same trusted build. Keep the installation separate from untrusted projects. Use a stable local filesystem with hard links. DevKit carries the example sources; no checkout, network, Cargo, Python or session setup is needed. Use a new, simple folder name for each output (letters, digits, hyphens or underscores; start with a letter or digit). Both applications are GUI executables; wait explicitly and check the exit code before continuing.
+Open PowerShell in a private, writable Windows folder containing `ax-devkit.exe` and `ax-console.exe` from the same trusted build. Keep the installation separate from untrusted projects. Use a stable local filesystem with hard links. DevKit carries the example sources; no checkout, network, Cargo, Python or session setup is needed. For `copy` and Workshop **Duplicate**, choose a new folder in the current directory: 1–128 ASCII letters, digits, dots, hyphens or underscores. Start with a letter or digit, avoid reserved device names and don’t end with a dot. In Workshop, use Backspace to correct a refused name, Enter to retry or Escape to cancel. Both applications are GUI executables; wait explicitly and check the exit code before continuing.
 
 ```powershell
 Start-Process .\ax-devkit.exe -ArgumentList 'examples' -Wait -PassThru
