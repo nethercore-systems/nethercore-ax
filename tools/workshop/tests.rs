@@ -62,6 +62,302 @@ impl App {
 
 const START: &str = include_str!("../../examples/pickup/workshop.toml");
 
+#[test]
+fn examples_to_source() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let mut fresh = edited_pickup(root)?;
+    let entry = root.join("mine/main.luau");
+    let original = include_str!("../../examples/pickup/round.luau");
+    assert!(fresh.point("line:2").is_err());
+    fs::write(
+        &entry,
+        original.replace("local reward = 1", "local reward = )"),
+    )?;
+    fresh.click("run")?;
+    assert!(
+        fresh
+            .serve(root)
+            .unwrap_err()
+            .to_string()
+            .contains("main.luau:2:")
+    );
+    assert!(fresh.play.is_none());
+    Ok(())
+}
+
+fn edited_pickup(root: &Path) -> Result<App> {
+    let mut app = App::start(None)?;
+    for key in ["Tab", "Enter", "Down", "Down", "Enter"] {
+        app.dispatch(key, "", [0.; 2], SIZE)?;
+    }
+    assert_eq!(app.state.get::<String>("focus")?, "example:pickup");
+    for (name, word) in [
+        ("session.json", "spawn_distance"),
+        ("ax.toml", "pickup-duel"),
+        ("mesh.json", "positions"),
+        ("main.luau", "local reward = 1"),
+    ] {
+        app.click_at(&format!("file:{name}"), [560, 540])?;
+        assert!(!app.dispatch("paint", "", [0.; 2], [560, 540])?.is_empty());
+        app.vm.run(|_| {
+            let rows: Table = app.handler.call(("paint", "", 0, 0, 560, 540))?;
+            assert!(
+                rows.sequence_values::<Table>().any(|r| r
+                    .unwrap()
+                    .get::<String>(5)
+                    .unwrap()
+                    .contains(word)),
+                "{word}"
+            );
+            Ok(())
+        })?;
+        assert!(app.play.is_none() && app.serve(root)?.is_none());
+    }
+    app.click("next")?;
+    app.click("prev")?;
+    for bad in ["../escape", "CON", "a/b"] {
+        app.enter("copy", bad)?;
+        assert!(app.serve(root).is_err());
+    }
+    app.enter("copy", "mine")?;
+    let dir = app.serve(root)?.unwrap();
+    let entry = dir.join("main.luau");
+    let original = include_str!("../../examples/pickup/round.luau");
+    assert_eq!(fs::read_to_string(&entry)?, original);
+    fs::write(dir.join("tool.luau"), "error('not authorized')")?;
+    let mut copy = App::start(Some(&dir))?;
+    copy.click("source")?;
+    copy.serve(root)?;
+    assert_eq!(copy.state.get::<String>("source")?, original);
+    let changed = original.replace("local reward = 1", "local reward = 2");
+    fs::write(&entry, &changed)?; // External editor, not a Workshop grant.
+    app.enter("copy", "mine")?;
+    assert!(app.serve(root).is_err());
+    assert_eq!(fs::read_to_string(&entry)?, changed);
+    drop(copy);
+    let mut fresh = App::start(Some(&dir))?;
+    fresh.click("source")?;
+    fresh.serve(root)?;
+    assert_eq!(fresh.state.get::<String>("source")?, changed);
+    Ok(fresh)
+}
+
+#[test]
+fn preview_input_limits() -> Result<()> {
+    use crate::devkit::Job;
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let pickup = crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "pickup")
+        .unwrap();
+    let dir = root.join("copy");
+    let limit = 1024;
+    let error = Job::example(pickup, &dir, limit).err().unwrap();
+    assert_eq!(error.to_string(), "main.luau: input exceeds host allowance");
+    let stage = root.join("stage");
+    let config = include_str!("../../examples/pickup/ax.toml");
+    for (file, extra) in [
+        ("dep.luau", ""),
+        ("song.mod", "[trackers]\ntheme='song.mod'"),
+        (
+            "tone.opus",
+            "[streams]\nvoice={source='tone.opus',usage='dialogue'}",
+        ),
+        ("session.json", ""),
+        ("mesh.json", ""),
+    ] {
+        fs::write(dir.join("ax.toml"), format!("{config}\n{extra}"))?;
+        let imports = if file == "dep.luau" {
+            "--@import value dep\n"
+        } else {
+            ""
+        };
+        fs::write(dir.join("main.luau"), format!("{imports}return {{}}"))?;
+        fs::write(dir.join(file), vec![b' '; limit + 1])?;
+        let error = Job::project(&dir, &stage, false, limit)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains(file) && error.contains("allowance"),
+            "{file}: {error}"
+        );
+        assert!(!stage.exists());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "stage this test executable beside the matching Console and DevKit"]
+fn paired_preview() -> Result<()> {
+    use std::process::Command;
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let exe = std::env::current_exe()?;
+    let bin = |name: &str| exe.with_file_name(format!("ax-{name}{}", std::env::consts::EXE_SUFFIX));
+    let kit = |args: &[&str]| {
+        Command::new(bin("devkit"))
+            .args(args)
+            .current_dir(root)
+            .output()
+    };
+    assert!(kit(&["try", "queries", "cli"])?.status.success());
+    assert!(kit(&["copy", "workshop", "edit"])?.status.success());
+    let mut app = App::start(Some(&root.join("edit")))?;
+    app.enter("field:target", "25")?;
+    app.click("examples")?;
+    app.click("example:queries")?;
+    app.click("run")?;
+    app.serve(root)?;
+    let stage = |a: &App| a.play.as_ref().unwrap().1.0.clone();
+    let first = stage(&app);
+    assert_eq!(
+        fs::read(first.join("run/game.axrom"))?,
+        fs::read(root.join("cli/game.axrom"))?
+    );
+    app.dispatch("blur", "", [0.; 2], SIZE)?;
+    app.click("restart")?;
+    app.serve(root)?;
+    assert!(!first.exists());
+    let second = stage(&app);
+    app.click("stop")?;
+    app.serve(root)?;
+    assert!(!second.exists());
+    app.check("s.dirty and s.focus=='run' and not s.capture and r.training.properties.target==25")?;
+    let finish = |a: &mut App| -> Result<String> {
+        let start = Instant::now();
+        while a.play.is_some() {
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            a.poll()?;
+        }
+        Ok(a.state.get("message")?)
+    };
+    app.dispatch("Enter", "", [0.; 2], SIZE)?;
+    app.serve(root)?;
+    assert_eq!(finish(&mut app)?, "Scores: 126 / 3");
+    app.click("back")?;
+    app.click("source")?;
+    app.serve(root)?;
+    let entry = root.join("edit/main.luau");
+    for (outcome, expected) in [
+        ("scores={7,0}", "Scores: 7 / 0"),
+        ("winners={2}", "Run complete"),
+        ("ranks={2,1}", "Run complete"),
+        ("draw=true", "Run complete"),
+        ("scores={[2]=0,[1]=9}", "Scores: 9 / 0"),
+    ] {
+        fs::write(
+            &entry,
+            format!(
+                "return {{init=function() assert(not project and not editor_clock) end,update=function() ax.finish_match({{{outcome}}}) end,draw=function() end}}"
+            ),
+        )?;
+        app.click("check")?;
+        app.serve(root)?;
+        assert_eq!(finish(&mut app)?, expected, "{outcome}");
+        app.check("s.dirty and r.training.properties.target==25")?;
+    }
+    let manifest = root.join("edit/ax.toml");
+    let saved = fs::read(&manifest)?;
+    let mut padded = saved.clone();
+    padded.extend(b"\n#");
+    padded.resize(256 << 10, b'x');
+    fs::write(&manifest, &padded)?;
+    app.click("check")?;
+    app.serve(root)?;
+    assert_eq!(finish(&mut app)?, "Scores: 9 / 0");
+    app.click("check")?;
+    app.serve(root)?;
+    let previous = stage(&app);
+    padded.push(b'x');
+    fs::write(&manifest, padded)?;
+    app.click("restart")?;
+    assert_eq!(
+        app.serve(root).unwrap_err().to_string(),
+        "ax.toml: input exceeds host allowance"
+    );
+    assert!(app.play.is_none() && !previous.exists());
+    app.check("not s.running and s.dirty and r.training.properties.target==25")?;
+    assert!(kit(&["check", "edit", "larger"])?.status.success());
+    fs::write(manifest, saved)?;
+    app.click("check")?;
+    app.serve(root)?;
+    assert_eq!(finish(&mut app)?, "Scores: 9 / 0");
+    let session = root.join("edit/session.json");
+    let valid = fs::read_to_string(&session)?;
+    fs::write(&session, valid.replace("pickup-duel", "other"))?;
+    app.click("check")?;
+    app.serve(root)?;
+    let dir = stage(&app).join("run");
+    let status = Command::new(bin("console"))
+        .current_dir(&dir)
+        .args([
+            "run",
+            "game.axrom",
+            "--session",
+            "session.json",
+            "--ticks",
+            "14",
+            "--neutral",
+            "--out",
+            "control",
+        ])
+        .output()?
+        .status;
+    assert_eq!(status.code(), Some(2));
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("control/report.json"))?)?;
+    assert_eq!(report["reason"], "context_mismatch");
+    assert_eq!(finish(&mut app)?, "Console: session / context_mismatch");
+    assert!(!dir.exists());
+    fs::write(session, valid)?;
+    app.click("check")?;
+    app.serve(root)?;
+    assert_eq!(finish(&mut app)?, "Scores: 9 / 0");
+    app.check("s.dirty and r.training.properties.target==25")?;
+    app.click("check")?;
+    app.serve(root)?;
+    let old = stage(&app);
+    fs::write(&entry, "-- external edit\nlocal reward = )")?;
+    app.click("restart")?;
+    assert!(
+        app.serve(root)
+            .unwrap_err()
+            .to_string()
+            .contains("main.luau:2:")
+    );
+    assert!(!old.exists() && app.play.is_none());
+    app.check("not s.running and s.dirty and r.training.properties.target==25")?;
+    fs::write(
+        &entry,
+        include_bytes!("../../examples/pickup/workshop.luau"),
+    )?;
+    app.click("check")?;
+    app.serve(root)?;
+    assert_eq!(finish(&mut app)?, "Run complete");
+    app.check("s.dirty and r.training.properties.target==25")?;
+
+    let mut pickup = edited_pickup(root)?;
+    assert!(kit(&["copy", "pickup", "original"])?.status.success());
+    let original = root.join("original/main.luau");
+    assert_eq!(
+        fs::read(&original)?,
+        include_bytes!("../../examples/pickup/round.luau")
+    );
+    pickup.click("check")?;
+    pickup.serve(root)?;
+    let rom = fs::read(stage(&pickup).join("run/game.axrom"))?;
+    assert_eq!(finish(&mut pickup)?, "Run complete");
+    assert!(kit(&["check", "mine", "same"])?.status.success());
+    assert_eq!(rom, fs::read(root.join("same/game.axrom"))?);
+    assert!(kit(&["check", "original", "baseline"])?.status.success());
+    assert_ne!(rom, fs::read(root.join("baseline/game.axrom"))?);
+    Ok(())
+}
+
 fn variant(name: &str, source: &str) -> Result<std::path::PathBuf> {
     let dir = materials(name)?;
     fs::write(dir.join("ax.toml"), source)?;

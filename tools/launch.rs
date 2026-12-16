@@ -64,7 +64,7 @@ pub fn leaf(name: &str) -> bool {
             && stem.as_bytes()[3].is_ascii_digit())
 }
 
-pub fn create(name: &str) -> io::Result<&Path> {
+pub fn create(name: &Path) -> io::Result<&Path> {
     let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -72,5 +72,5 @@ pub fn create(name: &str) -> io::Result<&Path> {
         builder.mode(0o700);
     }
     builder.create(name)?;
-    Ok(Path::new(name))
+    Ok(name)
 }

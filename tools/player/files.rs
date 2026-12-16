@@ -40,7 +40,7 @@ pub fn create_output(name: &str) -> Result<&Path> {
     if !leaf(name) {
         return Err(Failure::input("unsafe_path", "out"));
     }
-    launch::create(name).map_err(|_| Failure::host("create_failed", "out"))
+    launch::create(Path::new(name)).map_err(|_| Failure::host("create_failed", "out"))
 }
 
 pub fn publish(dir: &Path, report: &[u8]) -> io::Result<()> {

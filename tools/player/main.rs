@@ -119,6 +119,9 @@ impl From<Fault> for Failure {
 
 #[derive(Default, Serialize)]
 struct Run<'a> {
+    #[cfg(windows)]
+    #[serde(skip)]
+    paired: bool,
     identity: Value,
     limits: Value,
     requested: Option<u16>,
@@ -429,6 +432,26 @@ impl<'a> Run<'a> {
         while self.forward < i32::from(ticks) {
             #[cfg(windows)]
             if let Feed::Desktop(desktop, _) = &mut feed {
+                if self.paired {
+                    use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+                    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+                    // SAFETY: only probe our private launch pipe. No input data
+                    // enters Game. Closing the writer is equivalent to closing the window.
+                    let pipe = std::io::stdin();
+                    if unsafe {
+                        PeekNamedPipe(
+                            pipe.as_raw_handle(),
+                            null_mut(),
+                            0,
+                            null_mut(),
+                            null_mut(),
+                            null_mut(),
+                        )
+                    } == 0
+                    {
+                        return Err(Failure::host("window_closed", "window"));
+                    }
+                }
                 desktop.pump(game, origin)?;
             }
             let elapsed = origin.elapsed();
@@ -530,9 +553,17 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
         .iter()
         .map(|a| a.to_str().filter(|s| s.len() <= 128).ok_or_else(usage))
         .collect::<Result<Vec<_>>>()?;
-    let [args @ .., "--out" | launch::DEVKIT_OUT, name] = args.as_slice() else {
+    let [args @ .., _output @ ("--out" | launch::DEVKIT_OUT), name] = args.as_slice() else {
         return Err(usage());
     };
+    #[cfg(windows)]
+    if *_output == launch::DEVKIT_OUT {
+        use std::io::Read;
+        let mut ready = [0];
+        if std::io::stdin().read_exact(&mut ready).is_err() || ready != [1] {
+            return Err(usage());
+        }
+    }
     let limit = if args.first() == Some(&"peer") {
         15
     } else {
@@ -544,6 +575,8 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let dir = files::create_output(name)?;
     let budgets = Budgets::new(32 << 20);
     let mut run = Run {
+        #[cfg(windows)]
+        paired: *_output == launch::DEVKIT_OUT,
         limits: json!({"ticks": MAX_TICKS,
             "vm_heap_bytes": Game::HEAP_BYTES, "work_per_call": Game::WORK_PER_CALL,
             "call_timeout_seconds": Game::WATCHDOG.as_secs(),

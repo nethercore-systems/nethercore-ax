@@ -4,6 +4,7 @@ use std::{fs::File, io::Write, path::Path};
 
 pub struct Example {
     pub name: &'static str,
+    pub capability: &'static str,
     pub description: &'static str,
     pub window: bool,
     files: &'static [(&'static str, &'static [u8])],
@@ -12,7 +13,8 @@ pub struct Example {
 pub const EXAMPLES: &[Example] = &[
     Example {
         name: "workshop",
-        description: "Editable scene: place west and east under arena. Check scores with ax-devkit check.",
+        capability: "Scenes",
+        description: "Place west and east under arena. Check reports their amounts as scores once they meet the target.",
         window: false,
         files: &[
             (
@@ -28,6 +30,7 @@ pub const EXAMPLES: &[Example] = &[
     },
     Example {
         name: "materials",
+        capability: "Materials",
         description: "Shared mesh: select west, change material from blue to red, then save.",
         window: false,
         files: &[
@@ -44,7 +47,8 @@ pub const EXAMPLES: &[Example] = &[
     },
     Example {
         name: "pickup",
-        description: "Playable (Windows GPU): two seats, split views, sprites and score. Focus with pointer inside, release both, press F8. Hold Space (1) or right mouse (2) to race. Release both, press together, release to restart.",
+        capability: "Local play",
+        description: "Playable (Windows GPU): focus with pointer inside, release both controls, press F8. Hold Space (1) or right mouse (2) to race. A pickup scores one point. Release both, press together, release to restart.",
         window: true,
         files: &[
             ("ax.toml", include_bytes!("../examples/pickup/ax.toml")),
@@ -54,7 +58,8 @@ pub const EXAMPLES: &[Example] = &[
     },
     Example {
         name: "queries",
-        description: "Nonvisual: 2D/3D lane queries, 14 neutral ticks, no controls. See receipt/report.json.",
+        capability: "2D/3D queries",
+        description: "Nonvisual: 2D/3D lane queries, 14 neutral ticks, no controls. Expected scores: 126 and 3.",
         window: false,
         files: &[
             ("ax.toml", include_bytes!("../examples/queries/ax.toml")),
@@ -63,11 +68,11 @@ pub const EXAMPLES: &[Example] = &[
     },
 ];
 
-pub fn fresh(name: &str) -> Result<&Path, String> {
+pub fn leaf(name: &str) -> Result<&Path, String> {
     if !launch::leaf(name) {
         return Err("choose a simple folder name in the current directory".into());
     }
-    launch::create(name).map_err(|e| format!("cannot create {name}: {e}; choose a new folder"))
+    Ok(Path::new(name))
 }
 
 pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -77,14 +82,20 @@ pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 impl Example {
-    pub fn copy(&self, name: &str) -> Result<(), String> {
-        let dir = fresh(name)?;
-        for (file, bytes) in self.files {
+    pub fn copy(&self, dir: &Path) -> Result<(), String> {
+        launch::create(dir)
+            .map_err(|e| format!("Cannot create folder: {e}. Choose a new name."))?;
+
+        for (file, bytes) in self.sources() {
             write(&dir.join(file), bytes)?;
         }
-        write(
-            &dir.join("session.json"),
-            include_bytes!("../examples/pickup/session.json"),
-        )
+        Ok(())
+    }
+
+    pub fn sources(&self) -> impl Iterator<Item = (&'static str, &'static [u8])> {
+        self.files.iter().copied().chain([(
+            "session.json",
+            include_bytes!("../examples/pickup/session.json").as_slice(),
+        )])
     }
 }

@@ -1,14 +1,14 @@
-//! Synchronous authoring operations. Only a published, fresh stage can launch Game.
+//! Only a published, fresh stage can launch Game. CLI waits; Workshop polls.
 use crate::{examples, launch};
 use ax_bench::cartridge::{
     self,
-    export::{Build, build},
+    export::{Build, build, build_with_limit},
 };
 use std::{
     env, fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
 };
 
 #[derive(Debug)]
@@ -46,14 +46,26 @@ impl<'a> Job<'a> {
         })
     }
 
-    pub fn example(example: &examples::Example, name: &'a str) -> Result<Self, Error> {
-        example.copy(name).map_err(Error::Stage)?;
-        let dir = Path::new(name);
-        Self::stage(dir, example.window, build(dir).map_err(Error::Build)?)
+    pub fn example(
+        example: &examples::Example,
+        dir: &'a Path,
+        limit: usize,
+    ) -> Result<Self, Error> {
+        example.copy(dir).map_err(Error::Stage)?;
+        Self::stage(
+            dir,
+            example.window,
+            build_with_limit(dir, limit).map_err(Error::Build)?,
+        )
     }
 
-    pub fn project(project: &Path, name: &'a str, window: bool) -> Result<Self, Error> {
-        let candidate = build(project).map_err(Error::Build)?;
+    pub fn project(
+        project: &Path,
+        dir: &'a Path,
+        window: bool,
+        limit: usize,
+    ) -> Result<Self, Error> {
+        let candidate = build_with_limit(project, limit).map_err(Error::Build)?;
         let session = project.join("session.json");
         if !session
             .symlink_metadata()
@@ -63,19 +75,23 @@ impl<'a> Job<'a> {
                 "expected a regular session.json in the project".into(),
             ));
         }
+        let cap = limit.min(launch::JSON_LIMIT);
         let mut bytes = Vec::new();
         fs::File::open(session)
-            .and_then(|file| {
-                file.take(launch::JSON_LIMIT as u64 + 1)
-                    .read_to_end(&mut bytes)
-            })
+            .and_then(|file| file.take(cap as u64 + 1).read_to_end(&mut bytes))
             .map_err(|e| Error::Stage(format!("cannot read session.json: {e}")))?;
-        if bytes.len() > launch::JSON_LIMIT {
+        if bytes.len() > cap {
             return Err(Error::Stage(
-                "session.json exceeds the Console limit".into(),
+                if cap < launch::JSON_LIMIT {
+                    "session.json: input exceeds host allowance"
+                } else {
+                    "session.json exceeds the Console limit"
+                }
+                .into(),
             ));
         }
-        let dir = examples::fresh(name).map_err(Error::Stage)?;
+        launch::create(dir)
+            .map_err(|e| Error::Stage(format!("Cannot create folder: {e}. Choose a new name.")))?;
         examples::write(&dir.join("session.json"), &bytes).map_err(Error::Stage)?;
         Self::stage(dir, window, candidate)
     }
@@ -88,7 +104,7 @@ impl<'a> Job<'a> {
         })
     }
 
-    pub fn publish(self) -> Result<Option<PathBuf>, Error> {
+    pub fn publish(self) -> Result<Option<Console>, Error> {
         self.candidate
             .publish(&self.output)
             .map_err(Error::Publish)?;
@@ -98,7 +114,7 @@ impl<'a> Job<'a> {
     }
 }
 
-fn console(dir: &Path, window: bool) -> Result<PathBuf, Error> {
+fn console(dir: &Path, window: bool) -> Result<Console, Error> {
     // The installation directory is trusted, not the project or PATH.
     let exe = env::current_exe()
         .map_err(Error::Start)?
@@ -111,9 +127,13 @@ fn console(dir: &Path, window: bool) -> Result<PathBuf, Error> {
     } else {
         ("run", "14", "--neutral")
     };
-    let status = Command::new(exe)
+    let child = Command::new(exe)
         .current_dir(dir)
-        .stdin(Stdio::null())
+        .stdin(if cfg!(windows) {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::null())
         .args([
             mode,
@@ -126,14 +146,103 @@ fn console(dir: &Path, window: bool) -> Result<PathBuf, Error> {
             launch::DEVKIT_OUT,
             "receipt",
         ])
-        .status()
+        .spawn()
         .map_err(Error::Start)?;
-    let receipt = dir.join("receipt/report.json");
-    let present = receipt
-        .symlink_metadata()
-        .is_ok_and(|m| launch::regular(&m));
-    if !status.success() || !present {
-        return Err(Error::Child(status, present.then_some(receipt)));
+    let console = Console {
+        child,
+        receipt: dir.join("receipt/report.json"),
+        #[cfg(windows)]
+        job: None,
+    };
+    #[cfg(windows)]
+    let console = console.admit().map_err(Error::Start)?;
+    Ok(console)
+}
+
+pub struct Console {
+    child: Child,
+    receipt: PathBuf,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl Console {
+    #[cfg(windows)]
+    fn admit(mut self) -> io::Result<Self> {
+        use std::{
+            io::Write,
+            os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            ptr,
+        };
+        use windows_sys::Win32::System::JobObjects::*;
+        let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: one unnamed non-inheritable job per session. Console waits
+        // for the byte below before it can start its own compiler process.
+        unsafe {
+            let job = CreateJobObjectW(ptr::null(), ptr::null());
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            self.job = Some(OwnedHandle::from_raw_handle(job));
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                ptr::from_ref(&limits).cast(),
+                size_of_val(&limits) as u32,
+            ) == 0
+                || AssignProcessToJobObject(job, self.child.as_raw_handle()) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        self.child.stdin.as_mut().unwrap().write_all(&[1])?;
+        Ok(self)
     }
-    Ok(receipt)
+
+    pub fn wait(&mut self) -> Result<PathBuf, Error> {
+        let _keep_open = self.child.stdin.take();
+        let status = self.child.wait().map_err(Error::Start)?;
+        self.result(status)
+    }
+
+    pub fn poll(&mut self) -> Result<Option<PathBuf>, Error> {
+        self.child
+            .try_wait()
+            .map_err(Error::Start)?
+            .map(|s| self.result(s))
+            .transpose()
+    }
+
+    fn result(&self, status: ExitStatus) -> Result<PathBuf, Error> {
+        let receipt = self.receipt.clone();
+        let present = receipt
+            .symlink_metadata()
+            .is_ok_and(|m| launch::regular(&m));
+        if !status.success() || !present {
+            return Err(Error::Child(status, present.then_some(receipt)));
+        }
+        Ok(receipt)
+    }
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.child.stdin.take().is_some() {
+            let start = std::time::Instant::now();
+            while matches!(self.child.try_wait(), Ok(None)) && start.elapsed().as_millis() < 500 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
