@@ -167,7 +167,7 @@ def pack_pickup(source, expected_size=84):
     (source / 'mesh.bin').unlink()
 
 
-def room_landmarks(pixels, width, height):
+def room_landmarks(pixels, width, height, turned=False):
     # At z=4.8 the centre plane spans about 6.2 m vertically. Test interiors,
     # not raster edges. Channel order tolerates lighting and device rounding.
     def rgb(x, y):
@@ -193,6 +193,14 @@ def room_landmarks(pixels, width, height):
     north, south = rgb(160, 70), rgb(480, 70)
     if not (north[1] > north[0] and south[0] > south[1] > south[2]):
         return 'camera'
+    # Roll about local Z exposes sky on the left and extends both silhouettes.
+    # Perspective offsets from the seat centre scale with vertical resolution.
+    wall = rgb(100, 65)
+    def right(dx):
+        return 160 + dx * height / 256 * 640 / width
+    r, g, b = rgb(right(100), 150)
+    assert (wall[1] > wall[0] + 30, gold(right(30), 130), r > b > g) == (
+        not turned, turned, turned), (width, wall, rgb(right(30), 130), (r, g, b))
     return None
 
 
@@ -236,13 +244,20 @@ def check_front(pixels, w, h):
 
 
 def room(root, player, exporter, binary):
+    mapped = ('main.luau', 'emission = 0.28', 'emission = 0.28, base_map = 1')
     for case, edit in {
         'base': None,
+        'turned': None,
+        'top': None,
+        'top-wide': ('ax.toml', '[1.5, 1.2, 0.75]', '[2, 1.2, 0.75]'),
+        'top-rise': None,
+        'top-dive': None,
         'reordered': ('ax.toml', 'block = "block/mesh.json"\nglobe = "globe/mesh.json"',
                       'globe = "globe/mesh.json"\nblock = "block/mesh.json"'),
         'narrow': None,
         'scale': ('ax.toml', '[1.5, 1.2, 0.75]', '[2, 1.2, 0.75]'),
-        'shared': ('main.luau', 'emission = 0.28', 'emission = 0.28, base_map = 1'),
+        'shared': mapped,
+        'black': mapped,
         'omit': ('main.luau', '"plinth", "pickup", "cube"', '"plinth", "pickup"'),
         'mesh': ('ax.toml', 'mesh = "globe"', 'mesh = "block"'),
         'material': ('ax.toml', '0xffbb18', '0x0011ff'),
@@ -256,24 +271,56 @@ def room(root, player, exporter, binary):
         front = case.startswith('front-')
         subprocess.run([exporter, 'copy', 'pickup' if front else 'room', 'source'], cwd=play, check=True, timeout=45)
         src = play / 'source'
+        animated = case in ('top-rise', 'top-dive')
         if front:
             winding(src, case == 'front-float')
         else:
             assert b'ax-console check-texture' in (src / 'ROOM.txt').read_bytes()
+        if case.startswith('top'):
+            path = src / 'main.luau'
+            path.write_bytes(path.read_bytes().replace(
+                b'{0, 3, 5}, {0, 1, 0}, 5, 0.1, 30', b'{0, 100, 0.001}, {0, 0, 0}, 12, 0.1, 200'))
+        if animated:
+            subprocess.run([exporter, 'copy', 'flight', 'flight'], cwd=play, check=True, timeout=45)
+            (play / 'flight/kite').rename(src / 'kite')
+            shutil.rmtree(play / 'flight')
+            manifest = src / 'ax.toml'
+            text = manifest.read_text().replace('[meshes]', '[meshes]\nkite = "kite/mesh.gltf"')
+            manifest.write_bytes((text + '''
+[scene.records.signal]
+kind = "marker"
+mesh = "kite"
+parent = "stand"
+translation = [0, 2, 0]
+rotation = [-0.70710678, 0, 0, 0.70710678]
+scale = [6, 4, 1]
+''').encode())
+            clip = 'clip-0' if case == 'top-rise' else 'clip-1'
+            path.write_bytes(path.read_text().replace('    local i = 1', f'''    local signal = ax.record("signal")
+    ax.mesh(signal.mesh, signal.world, 0xff00ff, "{clip}", view.sample.travel[1] / distance)
+    local i = 1''').encode())
+        if case == 'turned':
+            path = src / 'ax.toml'
+            text = path.read_text()
+            for name in ('north', 'pickup', 'cube'):
+                section = f'[scene.records.{name}]'
+                text = text.replace(section, section + '\nrotation = [0, 0, 0.38268343, 0.92387953]')
+            path.write_bytes(text.encode())
         if case == 'narrow':
             path = src / 'globe/mesh.json'
             mesh = json.loads(path.read_bytes())
             for vertex in mesh['positions']:
                 vertex[0] *= 0.5
             path.write_text(json.dumps(mesh))
-        if case == 'shared':
+        if edit == mapped:
+            level = 0 if case == 'black' else 224
             for folder in ('block', 'globe'):
                 path = src / folder / 'mesh.json'
                 mesh = json.loads(path.read_bytes())
                 count = len(mesh['positions'])
                 mesh['normals'] = [[0, 0, 1]] * count
                 mesh['surface'] = dict(uv=[[0, 0]] * count, tangents=[[1, 0, 0, 1]] * count,
-                                       images=dict(size=[1, 1], layers=[[[224, 224, 224, 255]]]))
+                                       images=dict(size=[1, 1], layers=[[[level, level, level, 255]]]))
                 path.write_text(json.dumps(mesh))
         if edit:
             name, old, new = edit
@@ -311,32 +358,39 @@ def room(root, player, exporter, binary):
                 assert len(pixels) == w*h*4 and digest(pixels) == artifact['sha256']
                 check_front(pixels, w, h)
             continue
-        assert g['format'] == 'Bgra8UnormSrgb' and g['mesh_uploads'] == 2
-        if case == 'shared':
+        assert g['format'] == 'Bgra8UnormSrgb' and g['mesh_uploads'] == 2 + animated
+        if edit == mapped:
             assert g['mesh_bytes'] == 20*64 + 96*4
             assert (g['image_uploads'], g['image_bytes'], g['image_staging']) == (1, 4, 256)
             assert g['upload_charges']['planned_graphics']['live'] == g['mesh_bytes'] + 8
         else:
-            assert g['mesh_bytes'] == 624 and g['image_bytes'] == 0
+            assert g['mesh_bytes'] == 624 + animated*(4*44 + 6*4) and g['image_bytes'] == 0
         assert all(pool['live'] == 0 for pool in g['unloaded'].values())
         assert len(report['artifacts']) == 4
         for n, a in enumerate(report['artifacts']):
             f = a['frame']
             w, h = SIZES[n//2]
             assert f['size'] == [w, h] and f['tick'] == n%2 and f['views'] == 2
-            assert f['instances'] == (14 if case == 'omit' else 16)
-            assert f['indexed_draws'] == {'omit': 4, 'mesh': 2}.get(case, 6)
+            assert f['instances'] == (14 if case == 'omit' else 16 + 2*animated)
+            assert f['indexed_draws'] == {'omit': 4, 'mesh': 2}.get(case, 6 + 2*animated)
             assert f['mesh_upload'] == (n == 0) and a['complete']
             pixels = (play / 'check-texture' / f'frame-{n+1}.raw').read_bytes()
             assert len(pixels) == w*h*4 and digest(pixels) == a['sha256']
-            failed = room_landmarks(pixels, w, h)
+            failed = room_landmarks(pixels, w, h, case == 'turned')
             if case in ('base', 'scale'):
                 # Inside the extended diagonal only; keep clear of the silhouette.
                 k = 4*(round(150*h/256)*w + round(51*w/640))
                 b, green, r = pixels[k:k+3]
                 assert (b > green > r + 30) == (case == 'scale'), (case, n, b, green, r)
-            assert failed == {'base': None, 'shared': None, 'omit': 'camera', 'scale': None,
-                              'reordered': None, 'narrow': 'mesh'}.get(case, case), (case, n, failed)
+            if edit == mapped:
+                assert f['draws_by_map_count'] == [0, 16, 0, 0]
+                # Both IDs sample the same image. Allow dark specular reflections.
+                for x, y in ((160, 124), (68, 150), (236, 155)):
+                    k = 4*(round(y*h/256)*w + round(x*w/640))
+                    assert (max(pixels[k:k+3]) > 100) == (case == 'shared'), (case, x, y, pixels[k:k+3])
+            expected = {'omit': 'camera', 'narrow': 'mesh', 'black': 'material', 'mesh': 'mesh',
+                        'material': 'material', 'transform': 'transform', 'camera': 'camera'}
+            assert failed == expected.get(case), (case, n, failed)
             if case in ('narrow', 'reordered', 'scale'):
                 base = root / 'base'
                 original = (base / 'check-texture' / a['path']).read_bytes()
@@ -349,8 +403,7 @@ def room(root, player, exporter, binary):
                         k = 4*(round((124 if x in (160, 480) else 150)*h/256)*w+round(x*w/640))
                         assert pixels[k-16:k+16] == original[k-16:k+16]
         print(case, rom, context, 'landmarks:', failed or 'pass')
-        if case == 'base':
-            (stage / 'inputs-1.bin').rename(play / 'inputs-1.bin')
+        if case == 'base' or case.startswith('top'):
             subprocess.run([player, 'check-texture', 'game.axrom', '--session', 'session.json',
                             '--ticks', '180', '--input-schema', 'schema.json', '--inputs',
                             'inputs-0.bin', '--spectator', '--out', 'spectator'], cwd=play, check=True, timeout=60)
@@ -360,9 +413,25 @@ def room(root, player, exporter, binary):
             assert len(watch['artifacts']) == 4
             for n, a in enumerate(watch['artifacts']):
                 w, h = SIZES[n//2]
-                assert a['frame']['views'] == 1 and a['frame']['instances'] == 8
+                assert a['frame']['views'] == 1 and a['frame']['instances'] == 8 + animated
                 assert a['frame']['tick'] == (178, 179)[n%2] and a['frame']['size'] == [w, h]
                 pixels = (play / 'spectator' / a['path']).read_bytes()
+                assert len(pixels) == w*h*4 and digest(pixels) == a['sha256']
+                if case != 'base':
+                    # Same 12 m Top view as Workshop placed_viewport. A 1 mm
+                    # offset over 100 m keeps +Y usable as up (<0.01 px drift).
+                    for dx, dy, cyan in [(h//12, h//20, case == 'top-wide'), (h//10, h//30, True)]:
+                        k = 4*((h//2-dy)*w + w//2-dx)
+                        b, g, r = pixels[k:k+3]
+                        assert (b > g > r + 30) == cyan, (case, w, dx, dy, b, g, r)
+                    if animated:
+                        # ±0.25 m along local Y, scaled by four, tipped onto -Z,
+                        # then yawed 45 degrees about the stand at x=-1.6.
+                        for d in (-0.7071, 0.7071):
+                            k = 4*((h//2 + round(d*h/12))*w + w//2 + round((d-1.6)*h/12))
+                            b, g, r = pixels[k:k+3]
+                            assert (min(r, b) > g + 100) == ((d < 0) == (case == 'top-rise')), (case, w, d, b, g, r)
+                    continue
                 # Orthographic span is five metres: the cube centre is 1.7 m right.
                 k = 4*((h//2)*w+w//2)
                 b, g, r = pixels[k:k+3]
@@ -370,6 +439,8 @@ def room(root, player, exporter, binary):
                 k += 4*(round(1.7*h/5) + w*round(0.46*h/5))
                 b, g, r = pixels[k:k+3]
                 assert r > b > g
+        if case == 'base':
+            (stage / 'inputs-1.bin').rename(play / 'inputs-1.bin')
             for index, scores in enumerate(({'1': 1, '2': 0}, {'1': 0, '2': 1})):
                 out = f'orbit-{index}'
                 subprocess.run([player, 'check-texture', 'game.axrom', '--session', 'session.json',

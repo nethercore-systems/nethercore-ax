@@ -203,6 +203,14 @@ fn import_process() -> Result<()> {
             Ok(m.geometry().len())
         })
     };
+    // Closing after the worker exits but before publication discards staging.
+    let ready = run()?;
+    let staged = ready.scratch.0.clone();
+    assert!(staged.join("preview.axrom").is_file());
+    drop(ready);
+    assert!(!staged.exists());
+    assert_eq!(jobs.usage(Pool::Temporary).live, 0);
+    assert!(!app.state.get::<bool>("costs")?);
     let job = run()?;
     assert_eq!(jobs.usage(Pool::Temporary).live, STAGING);
     assert!(start().is_err());
@@ -336,12 +344,11 @@ impl App {
         let replacement = if project.saved_current() {
             None
         } else {
-            if self.state.get::<bool>("dirty")?
-                || self.state.get::<bool>("typing")?
-                || !self.state.get::<bool>("assets")?
-                || self.state.get::<bool>("panel")?
-            {
+            if self.state.get::<bool>("dirty")? || self.state.get::<bool>("typing")? {
                 return Err("ax.toml changed. Resolve unsaved edits before refreshing.".into());
+            }
+            if !self.state.get::<bool>("assets")? || self.state.get::<bool>("panel")? {
+                return Err("ax.toml changed. Return to Assets and refresh.".into());
             }
             let next = App::start(Some(&root))?;
             for key in [
