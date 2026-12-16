@@ -76,12 +76,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(example.copy(dir)?);
             }
             writeln!(out, "{}", example.description)?;
-            Job::example(example, dir)?
+            Job::example(example, dir, usize::MAX)?
         }
         [cmd, project, dest] if cmd == "play" || cmd == "check" => Job::project(
             Path::new(project),
             examples::leaf(dest.to_str().ok_or(USAGE)?)?,
             cmd == "play",
+            usize::MAX,
         )?,
         _ => return Err(USAGE.into()),
     };

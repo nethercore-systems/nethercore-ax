@@ -69,18 +69,7 @@ fn examples_to_source() -> Result<()> {
     let mut fresh = edited_pickup(root)?;
     let entry = root.join("mine/main.luau");
     let original = include_str!("../../examples/pickup/round.luau");
-    fresh.click("line:2")?;
-    fs::write(&entry, original)?;
-    fresh.dispatch("Enter", "", [0.; 2], SIZE)?;
-    assert!(
-        fresh
-            .serve(root)
-            .unwrap_err()
-            .to_string()
-            .contains("changed on disk")
-    );
-    assert_eq!(fs::read_to_string(&entry)?, original);
-    fresh.dispatch("Escape", "", [0.; 2], SIZE)?;
+    assert!(fresh.point("line:2").is_err());
     fs::write(
         &entry,
         original.replace("local reward = 1", "local reward = )"),
@@ -140,12 +129,9 @@ fn edited_pickup(root: &Path) -> Result<App> {
     let mut copy = App::start(Some(&dir))?;
     copy.click("source")?;
     copy.serve(root)?;
-    copy.click("line:2")?;
-    copy.dispatch("Backspace", "", [0.; 2], SIZE)?;
-    copy.dispatch("text", "2", [0.; 2], SIZE)?;
-    copy.dispatch("Enter", "", [0.; 2], SIZE)?;
-    copy.serve(root)?;
+    assert_eq!(copy.state.get::<String>("source")?, original);
     let changed = original.replace("local reward = 1", "local reward = 2");
+    fs::write(&entry, &changed)?; // External editor, not a Workshop grant.
     app.enter("copy", "mine")?;
     assert!(app.serve(root).is_err());
     assert_eq!(fs::read_to_string(&entry)?, changed);
@@ -155,6 +141,52 @@ fn edited_pickup(root: &Path) -> Result<App> {
     fresh.serve(root)?;
     assert_eq!(fresh.state.get::<String>("source")?, changed);
     Ok(fresh)
+}
+
+#[test]
+fn preview_input_limits() -> Result<()> {
+    use crate::devkit::Job;
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let pickup = crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "pickup")
+        .unwrap();
+    let dir = root.join("copy");
+    let limit = 1024;
+    let error = Job::example(pickup, &dir, limit).err().unwrap();
+    assert_eq!(error.to_string(), "main.luau: input exceeds host allowance");
+    let stage = root.join("stage");
+    let config = include_str!("../../examples/pickup/ax.toml");
+    for (file, extra) in [
+        ("dep.luau", ""),
+        ("song.mod", "[trackers]\ntheme='song.mod'"),
+        (
+            "tone.opus",
+            "[streams]\nvoice={source='tone.opus',usage='dialogue'}",
+        ),
+        ("session.json", ""),
+        ("mesh.json", ""),
+    ] {
+        fs::write(dir.join("ax.toml"), format!("{config}\n{extra}"))?;
+        let imports = if file == "dep.luau" {
+            "--@import value dep\n"
+        } else {
+            ""
+        };
+        fs::write(dir.join("main.luau"), format!("{imports}return {{}}"))?;
+        fs::write(dir.join(file), vec![b' '; limit + 1])?;
+        let error = Job::project(&dir, &stage, false, limit)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains(file) && error.contains("allowance"),
+            "{file}: {error}"
+        );
+        assert!(!stage.exists());
+    }
+    Ok(())
 }
 
 #[test]
@@ -210,18 +242,50 @@ fn paired_preview() -> Result<()> {
     app.click("source")?;
     app.serve(root)?;
     let entry = root.join("edit/main.luau");
-    for score in [7, 9] {
+    for (outcome, expected) in [
+        ("scores={7,0}", "Scores: 7 / 0"),
+        ("winners={2}", "Run complete"),
+        ("ranks={2,1}", "Run complete"),
+        ("draw=true", "Run complete"),
+        ("scores={[2]=0,[1]=9}", "Scores: 9 / 0"),
+    ] {
         fs::write(
             &entry,
             format!(
-                "return {{init=function() assert(not project and not editor_clock) end,update=function() ax.finish_match({{scores={{{score},0}}}}) end,draw=function() end}}"
+                "return {{init=function() assert(not project and not editor_clock) end,update=function() ax.finish_match({{{outcome}}}) end,draw=function() end}}"
             ),
         )?;
         app.click("check")?;
         app.serve(root)?;
-        assert_eq!(finish(&mut app)?, format!("Scores: {score} / 0"));
+        assert_eq!(finish(&mut app)?, expected, "{outcome}");
         app.check("s.dirty and r.training.properties.target==25")?;
     }
+    let manifest = root.join("edit/ax.toml");
+    let saved = fs::read(&manifest)?;
+    let mut padded = saved.clone();
+    padded.extend(b"\n#");
+    padded.resize(256 << 10, b'x');
+    fs::write(&manifest, &padded)?;
+    app.click("check")?;
+    app.serve(root)?;
+    assert_eq!(finish(&mut app)?, "Scores: 9 / 0");
+    app.click("check")?;
+    app.serve(root)?;
+    let previous = stage(&app);
+    padded.push(b'x');
+    fs::write(&manifest, padded)?;
+    app.click("restart")?;
+    assert_eq!(
+        app.serve(root).unwrap_err().to_string(),
+        "ax.toml: input exceeds host allowance"
+    );
+    assert!(app.play.is_none() && !previous.exists());
+    app.check("not s.running and s.dirty and r.training.properties.target==25")?;
+    assert!(kit(&["check", "edit", "larger"])?.status.success());
+    fs::write(manifest, saved)?;
+    app.click("check")?;
+    app.serve(root)?;
+    assert_eq!(finish(&mut app)?, "Scores: 9 / 0");
     let session = root.join("edit/session.json");
     let valid = fs::read_to_string(&session)?;
     fs::write(&session, valid.replace("pickup-duel", "other"))?;

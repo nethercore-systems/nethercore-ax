@@ -2,7 +2,7 @@
 use crate::{examples, launch};
 use ax_bench::cartridge::{
     self,
-    export::{Build, build},
+    export::{Build, build, build_with_limit},
 };
 use std::{
     env, fs,
@@ -46,13 +46,26 @@ impl<'a> Job<'a> {
         })
     }
 
-    pub fn example(example: &examples::Example, dir: &'a Path) -> Result<Self, Error> {
+    pub fn example(
+        example: &examples::Example,
+        dir: &'a Path,
+        limit: usize,
+    ) -> Result<Self, Error> {
         example.copy(dir).map_err(Error::Stage)?;
-        Self::stage(dir, example.window, build(dir).map_err(Error::Build)?)
+        Self::stage(
+            dir,
+            example.window,
+            build_with_limit(dir, limit).map_err(Error::Build)?,
+        )
     }
 
-    pub fn project(project: &Path, dir: &'a Path, window: bool) -> Result<Self, Error> {
-        let candidate = build(project).map_err(Error::Build)?;
+    pub fn project(
+        project: &Path,
+        dir: &'a Path,
+        window: bool,
+        limit: usize,
+    ) -> Result<Self, Error> {
+        let candidate = build_with_limit(project, limit).map_err(Error::Build)?;
         let session = project.join("session.json");
         if !session
             .symlink_metadata()
@@ -62,16 +75,19 @@ impl<'a> Job<'a> {
                 "expected a regular session.json in the project".into(),
             ));
         }
+        let cap = limit.min(launch::JSON_LIMIT);
         let mut bytes = Vec::new();
         fs::File::open(session)
-            .and_then(|file| {
-                file.take(launch::JSON_LIMIT as u64 + 1)
-                    .read_to_end(&mut bytes)
-            })
+            .and_then(|file| file.take(cap as u64 + 1).read_to_end(&mut bytes))
             .map_err(|e| Error::Stage(format!("cannot read session.json: {e}")))?;
-        if bytes.len() > launch::JSON_LIMIT {
+        if bytes.len() > cap {
             return Err(Error::Stage(
-                "session.json exceeds the Console limit".into(),
+                if cap < launch::JSON_LIMIT {
+                    "session.json: input exceeds host allowance"
+                } else {
+                    "session.json exceeds the Console limit"
+                }
+                .into(),
             ));
         }
         launch::create(dir)

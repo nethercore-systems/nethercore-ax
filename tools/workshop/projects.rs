@@ -62,17 +62,19 @@ fn outcome(path: &Path) -> Result<String> {
             "Console: {} / {reason}",
             data["field"].as_str().unwrap_or("Game")
         ),
-        None => match data["result"]["outcome"]["values"].as_object() {
-            Some(scores) => format!(
-                "Scores: {}",
-                scores
-                    .values()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>()
-                    .join(" / ")
-            ),
-            None => "Run complete".into(),
-        },
+        None => {
+            let outcome = &data["result"]["outcome"];
+            let values = &outcome["values"];
+            if outcome["kind"] == "scores"
+                && outcome["teams"] == false
+                && values.as_object().is_some_and(|v| v.len() == 2)
+                && let (Some(one), Some(two)) = (values["1"].as_i64(), values["2"].as_i64())
+            {
+                format!("Scores: {one} / {two}")
+            } else {
+                "Run complete".into()
+            }
+        }
     })
 }
 
@@ -115,10 +117,14 @@ impl App {
                 let stage = Scratch::new()?;
                 let dir = stage.0.join("run");
                 let job = if selected.is_some() {
-                    Job::example(example.ok_or("Select an example")?, &dir)?
+                    Job::example(
+                        example.ok_or("Select an example")?,
+                        &dir,
+                        super::INPUT_BYTES,
+                    )?
                 } else {
-                    let root = project?.root().map_err(|e| e.detail)?;
-                    Job::project(&root, &dir, op == "run")?
+                    let (root, limit) = project?.preview_inputs().map_err(|e| e.detail)?;
+                    Job::project(&root, &dir, op == "run", limit)?
                 };
                 self.play = Some(Preview(job.publish()?.ok_or("Missing preview")?, stage));
                 self.state.set("running", true)?;
@@ -139,15 +145,7 @@ impl App {
                 self.state.set("panel", "source")?;
                 self.state.set("focus", "back")?;
             }
-            "saveLine" => {
-                let before = self.state.get::<String>("source")?;
-                let text = self.state.get::<String>("candidate")?;
-                project?.save_entry(&before, &text).map_err(|e| e.detail)?;
-                self.state.set("source", text)?;
-                self.state.set("candidate", Nil)?;
-                self.state.set("typing", Nil)?;
-                self.state.set("message", "Saved main.luau")?;
-            }
+
             _ => return Err("Unknown Workshop command".into()),
         }
         Ok(None)

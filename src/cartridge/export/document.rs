@@ -322,32 +322,16 @@ impl Project {
         Ok(())
     }
 
-    /// Host-only: resolve the original root, never a path supplied by a tool.
-    pub fn root(&self) -> Result<PathBuf, Diagnostic> {
+    /// Host-only: preview saved inputs under the original grant, not the dirty buffer.
+    pub fn preview_inputs(&self) -> Result<(PathBuf, usize), Diagnostic> {
         let b = self.0.borrow();
         check_root(&b.root)?;
-        Ok(b.root.clone())
+        Ok((b.root.clone(), b.limits.input_bytes))
     }
 
     pub fn entry(&self) -> Result<String, Diagnostic> {
         let b = self.0.borrow();
         input(&b.root, "main.luau", b.limits)
-    }
-
-    /// Host-only save of the fixed Game entry, independent of the scene grant.
-    pub fn save_entry(&self, original: &str, text: &str) -> Result<(), Diagnostic> {
-        if text.len() > self.0.borrow().limits.input_bytes {
-            return Err(Diagnostic::new("limit", "main.luau exceeds host allowance"));
-        }
-        replace(&self.root()?.join("main.luau"), text.as_bytes(), || {
-            if self.entry()? != original {
-                return Err(Diagnostic::new(
-                    "external",
-                    "main.luau changed on disk. Reopen Source.",
-                ));
-            }
-            Ok(())
-        })
     }
 
     /// Workshop can browse bundled sources before a project is granted.

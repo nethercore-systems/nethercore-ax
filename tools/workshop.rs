@@ -49,6 +49,8 @@ fn camera([_, _, width, height]: [f32; 4], angle: f32, zoom: f32) -> Mat4 {
         * Mat4::from_rotation_y(angle)
 }
 
+const INPUT_BYTES: usize = 256 << 10;
+
 impl App {
     fn start(root: Option<&Path>) -> Result<Self> {
         let project = root
@@ -56,7 +58,7 @@ impl App {
                 Project::open(
                     p,
                     Limits {
-                        input_bytes: 256 << 10,
+                        input_bytes: INPUT_BYTES,
                         history_bytes: 2 << 20,
                     },
                 )

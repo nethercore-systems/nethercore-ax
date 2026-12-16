@@ -304,10 +304,6 @@ fn replace(
     result
 }
 
-fn input(project: &Path, name: &str) -> Result<String, String> {
-    limited_input(project, name, usize::MAX).map_err(|e| e.detail)
-}
-
 fn regular_file(project: &Path, name: &str) -> Result<File, Diagnostic> {
     let path = project.join(name);
     if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
@@ -336,7 +332,12 @@ fn limited_input(project: &Path, name: &str, limit: usize) -> Result<String, Dia
 }
 
 pub fn build(project: &Path) -> Result<Build, String> {
-    let config = input(project, "ax.toml")?;
+    build_with_limit(project, usize::MAX)
+}
+
+/// Apply the host's per-input allowance in addition to format and compiler limits.
+pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
+    let config = limited_input(project, "ax.toml", limit).map_err(|e| e.detail)?;
     let Declarations {
         schema,
         manifest,
@@ -347,7 +348,7 @@ pub fn build(project: &Path) -> Result<Build, String> {
         ..
     } = encode_manifest(&config).map_err(|e| e.detail)?;
     let (source, original_source_bytes, compiled_bytes) =
-        modules::link(project, "main", "--@module game 1")?;
+        modules::link(project, "main", "--@module game 1", limit)?;
     let word = |n| {
         u32::try_from(n)
             .map(u32::to_le_bytes)
@@ -375,17 +376,17 @@ pub fn build(project: &Path) -> Result<Build, String> {
     bytes.extend(expanded);
     bytes.extend_from_slice(&compressed);
     let streams =
-        streams::process(project, &streams, usize::MAX, Some(&mut bytes)).map_err(|e| e.detail)?;
+        streams::process(project, &streams, limit, Some(&mut bytes)).map_err(|e| e.detail)?;
     if envelope == 6 && trackers.is_empty() {
         bytes.extend([0; 4]);
     }
-    let trackers = trackers::pack(project, trackers, &mut bytes)?;
+    let trackers = trackers::pack(project, trackers, limit, &mut bytes)?;
     if envelope >= 4 {
         bytes.extend(word(scene.len())?);
         bytes.extend_from_slice(&scene);
     }
     let mesh = if let Some(input) = mesh {
-        let (section, report) = input.export(project).map_err(|e| e.detail)?;
+        let (section, report) = input.export(project, limit).map_err(|e| e.detail)?;
         bytes.extend(section);
         Some(report)
     } else {
@@ -430,8 +431,8 @@ impl MeshInput {
         Ok(bytes)
     }
 
-    fn export(&self, root: &Path) -> Result<(Vec<u8>, MeshReport), Diagnostic> {
-        let (geometry, original) = self.load(root, usize::MAX)?;
+    fn export(&self, root: &Path, limit: usize) -> Result<(Vec<u8>, MeshReport), Diagnostic> {
+        let (geometry, original) = self.load(root, limit)?;
         let error = |why| format!("{}: {why}", self.source);
         let (bytes, planned_graphics) = mesh::encode(&self.id, geometry).map_err(error)?;
         let payload = bytes.len() - mesh::CHECKSUM;

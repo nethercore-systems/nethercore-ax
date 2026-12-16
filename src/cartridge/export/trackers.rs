@@ -95,6 +95,7 @@ impl fmt::Display for TrackerReport {
 pub(super) fn pack(
     root: &Path,
     inputs: Inputs,
+    limit: usize,
     bytes: &mut Vec<u8>,
 ) -> Result<TrackerReport, String> {
     let mut report = TrackerReport::default();
@@ -115,7 +116,7 @@ pub(super) fn pack(
         let (index, owner, format) = if let Some(row) = sources.get(&name) {
             row.clone()
         } else {
-            let (data, format) = load(root, &id, &name, usize::MAX).map_err(|e| e.detail)?;
+            let (data, format) = load(root, &id, &name, limit).map_err(|e| e.detail)?;
             original = data.len();
             let row = if let Some((index, owner, _)) = unique.get(&data) {
                 (*index, owner.clone(), format)

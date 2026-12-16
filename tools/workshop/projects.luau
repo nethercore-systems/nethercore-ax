@@ -7,7 +7,7 @@ return function(ui,s,examples)
     return function(row,rows,event,key,x,y,width,height)
         local item = examples[s.example]
         local pos, nextLine, top = offset,line,48
-        local spans, actions = {},{}
+        local actions = {}
         local columns = (width-80)//8
         if columns < 1 then columns = 1 end
         if columns > 160 then columns = 160 end
@@ -41,7 +41,7 @@ return function(ui,s,examples)
             else
                 row('run','Run saved',88,8,86,32)
                 row('check','Check',178,8,64,32)
-                row(false,'main.luau  /  Select a line to edit',250,8,width-258,32)
+                row(false,'main.luau  /  Read only',250,8,width-258,32)
             end
         end
         local src = item and item.files[selected].source or s.source
@@ -50,10 +50,8 @@ return function(ui,s,examples)
             while pos <= #src and top+24 <= height-76 and nextLine-line < 24 do
                 local eol = src:find('\n',pos,true) or #src+1
                 local last = if src:sub(eol-1,eol-1)=='\r' then eol-2 else eol-1
-                local id = 'line:'..nextLine
-                spans[id] = {pos,last}
                 local text = src:sub(pos+column,if last<pos+column+columns then last else pos+column+columns-1):gsub('[\128-\255]','?')
-                row(not item and id,string.format('%5d  ',nextLine)..text,8,top,width-16,23)
+                row(false,string.format('%5d  ',nextLine)..text,8,top,width-16,23)
                 if last-pos+1 > column+columns then more = true end
                 pos,nextLine,top = eol+1,nextLine+1,top+24
             end
@@ -65,7 +63,7 @@ return function(ui,s,examples)
         if event == 'paint' then
             local status = s.message
             if status == '' and s.typing then
-                local prompt = s.typing=='copy' and 'New folder here: ' or 'Enter to save line: '
+                local prompt = 'New folder here: '
                 local visible = columns-#prompt
                 if visible < 1 then visible = 1 end
                 status = prompt..s.input:sub(-visible):gsub('[\128-\255]','?')..'_'
@@ -74,7 +72,7 @@ return function(ui,s,examples)
             return
         end
         if event == 'Escape' then
-            if s.typing then s.typing,s.candidate,s.message=nil,nil,'' return end
+            if s.typing then s.typing,s.message=nil,'' return end
             if s.running then s.request='stop' return end
         elseif s.typing then
             if event=='text' then
@@ -83,12 +81,7 @@ return function(ui,s,examples)
             elseif event=='Backspace' then
                 s.input,s.message,s.overflow=s.input:gsub('[%z\1-\127\194-\244][\128-\191]*$',''),'',nil
             elseif event=='Enter' and not s.overflow then
-                if s.typing=='copy' then
-                    s.folder,s.typing,s.request=s.input,nil,'copy'
-                else
-                    s.candidate=src:sub(1,s.first-1)..s.input..src:sub(s.last+1)
-                    s.request='saveLine'
-                end
+                s.folder,s.typing,s.request=s.input,nil,'copy'
             end
             return
         end
@@ -104,7 +97,7 @@ return function(ui,s,examples)
         elseif a=='run' or a=='check' or a=='stop' or a=='restart' then
             if a~='restart' then s.mode=a end
             s.request=s.mode
-        elseif a=='copy' then s.typing,s.input='copy',''
+        elseif a=='copy' then s.typing,s.input=true,''
         elseif actions[a] then
             if a:match('^example:') then s.example,selected=actions[a],1 else selected=actions[a] end
             reset()
@@ -118,10 +111,6 @@ return function(ui,s,examples)
             s.focus='next'
         elseif a=='left' then column=if column>columns then column-columns else 0
         elseif a=='right' then column+=columns
-        elseif spans[a] then
-            s.first,s.last=spans[a][1],spans[a][2]
-            if s.last-s.first>=255 then s.message='Use an external editor for long lines' return end
-            s.typing,s.input='line',src:sub(s.first,s.last)
         end
     end
 end

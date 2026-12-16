@@ -1,5 +1,5 @@
 //! Fixed imports are build inputs, never a guest lookup service.
-use super::{check_text, input, limited_input, trackers, valid_id};
+use super::{check_text, limited_input, trackers, valid_id};
 use crate::game::{self, Game};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -102,6 +102,7 @@ fn imports<'a>(
 
 #[derive(Default)]
 struct Linker {
+    limit: usize,
     chain: Vec<String>,
     slots: BTreeMap<String, usize>,
     original: usize,
@@ -178,8 +179,12 @@ impl Linker {
                 }
                 self.chain.push(dep.to_owned());
                 let name = format!("{dep}.luau");
-                let text = limited_input(project, &name, Game::COMPILER_INPUT - self.original)
-                    .map_err(|e| e.detail)?;
+                let text = limited_input(
+                    project,
+                    &name,
+                    self.limit.min(Game::COMPILER_INPUT - self.original),
+                )
+                .map_err(|e| e.detail)?;
                 self.original += text.len();
                 let (edges, _) = imports(&name, &text, header, false)?;
                 let slot = self.visit(project, dep, &text, edges, header)?;
@@ -213,9 +218,10 @@ pub(super) fn link(
     project: &Path,
     root: &str,
     header: &str,
+    limit: usize,
 ) -> Result<(String, usize, usize), String> {
     let name = format!("{root}.luau");
-    let source = input(project, &name)?;
+    let source = limited_input(project, &name, limit).map_err(|e| e.detail)?;
     let (edges, compiled) =
         imports(&name, &source, header, true).map_err(|e| format!("{root}: {e}"))?;
     let original = source.len();
@@ -228,6 +234,7 @@ pub(super) fn link(
         ));
     }
     let mut linker = Linker {
+        limit,
         chain: vec![root.to_owned()],
         original,
         ..Default::default()
