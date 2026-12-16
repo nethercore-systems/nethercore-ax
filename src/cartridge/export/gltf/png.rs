@@ -11,7 +11,7 @@ fn word(b: &[u8]) -> u32 {
     u32::from_be_bytes(b[..4].try_into().unwrap())
 }
 
-pub(super) fn decode(
+pub(in crate::cartridge::export) fn decode(
     bytes: &[u8],
     grid: &mut Option<[u32; 2]>,
     count: usize,

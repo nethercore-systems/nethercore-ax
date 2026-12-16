@@ -3,6 +3,12 @@ use super::{attachment, bind, buffer, pipeline, texture};
 use bytemuck::{Pod, Zeroable, cast_slice};
 use wgpu as w;
 
+pub struct Atlas<'a> {
+    pub id: u32,
+    pub size: [u32; 2],
+    pub pixels: &'a [u8],
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Image {
     Sprite(u32, [u32; 4]), // handle, source xywh in texels
@@ -128,6 +134,7 @@ struct Batch {
 
 pub struct Frame {
     instances: Vec<Instance>,
+    texels: Vec<u32>,
     batches: Vec<Batch>,
     pub missing_sprite: usize,
     pub missing_font: usize,
@@ -139,8 +146,23 @@ impl Frame {
 
     /// Reserve for the total recorded count before filtering missing or clipped images.
     pub fn new(count: usize) -> Self {
+        Self::with_texels(count, 0)
+    }
+
+    /// At most one index per target column or row beyond the inline cuts.
+    pub fn texel_capacity(image: Image, [width, height]: [u32; 2]) -> usize {
+        match image {
+            Image::Sprite(_, [_, _, w, h]) => {
+                usize::from(w > 4) * width as usize + usize::from(h > 5) * height as usize
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn with_texels(count: usize, texels: usize) -> Self {
         Self {
             instances: Vec::with_capacity(count),
+            texels: Vec::with_capacity(texels),
             batches: Vec::with_capacity(count),
             missing_sprite: 0,
             missing_font: 0,
@@ -152,19 +174,37 @@ impl Frame {
         self.instances.len() * size_of::<Instance>()
     }
 
+    pub fn texel_bytes(&self) -> usize {
+        size_of_val(self.texels.as_slice())
+    }
+
     pub fn view(&mut self, [width, height]: [u32; 2], canvas: Canvas, draws: &[Quad]) {
+        self.view_with_atlases([width, height], canvas, draws, &[]);
+    }
+
+    pub fn view_with_atlases(
+        &mut self,
+        [width, height]: [u32; 2],
+        canvas: Canvas,
+        draws: &[Quad],
+        atlases: &[Atlas<'_>],
+    ) {
         for q in draws {
             let (texture, region) = match q.image {
-                Image::Sprite(id @ 1..=2, region @ [x, y, w, h]) => {
-                    if w == 0 || h == 0 || x.saturating_add(w) > 4 || y.saturating_add(h) > 3 {
+                Image::Sprite(id, region @ [x, y, w, h]) => {
+                    let (index, [tw, th]) = if (1..=2).contains(&id) {
+                        (id as usize - 1, [4, 3])
+                    } else if let Ok(i) = atlases.binary_search_by_key(&id, |a| a.id) {
+                        (3 + i, atlases[i].size)
+                    } else {
+                        self.missing_sprite += 1;
+                        continue;
+                    };
+                    if w == 0 || h == 0 || x.saturating_add(w) > tw || y.saturating_add(h) > th {
                         self.invalid_region += 1;
                         continue;
                     }
-                    (id as usize - 1, region)
-                }
-                Image::Sprite(..) => {
-                    self.missing_sprite += 1;
-                    continue;
+                    (index, region)
                 }
                 Image::Glyph(1, code) => {
                     let index = match code {
@@ -187,20 +227,38 @@ impl Frame {
             }
             let nx = |v| 2. * v as f32 / width as f32 - 1.;
             let ny = |v| 1. - 2. * v as f32 / height as f32;
-            // The bundled regions span at most four columns or five rows. Project
-            // their internal boundaries here; f32 UVs lose small visible offsets
-            // when a very large sprite begins far outside the view.
+            // Inline short cut lists. Otherwise expand the same exact cuts into
+            // one index per visible column/row, never per destination texel.
             let [sx, sy, sw, sh] = region;
-            let cuts = |axis, start: i128, size: i128, count: u32, out: &mut [u32]| {
+            let mut cuts = |axis,
+                            start: i128,
+                            size: i128,
+                            count: u32,
+                            first: u32,
+                            last: u32,
+                            out: &mut [u32]| {
                 let n = i128::from(count);
-                for k in 1..count {
-                    out[k as usize - 1] = canvas.edge(axis, start * n + size * i128::from(k), n);
+                let edge = |k: u32| canvas.edge(axis, start * n + size * i128::from(k), n);
+                if count as usize <= out.len() + 1 {
+                    for k in 1..count {
+                        out[k as usize - 1] = edge(k);
+                    }
+                } else {
+                    let base = self.texels.len();
+                    out[..3].copy_from_slice(&[1 << 31, base as u32, first]);
+                    for k in 1..=count {
+                        let end = edge(k).clamp(first, last);
+                        self.texels.resize(base + (end - first) as usize, k - 1);
+                        if end == last {
+                            break;
+                        }
+                    }
                 }
             };
             let mut columns = [u32::MAX; 3];
             let mut rows = [u32::MAX; 4];
-            cuts(0, x, w, sw, &mut columns);
-            cuts(1, y, h, sh, &mut rows);
+            cuts(0, x, w, sw, x0.max(l), x1.min(r), &mut columns);
+            cuts(1, y, h, sh, y0.max(t), y1.min(b), &mut rows);
             self.instances.push(Instance {
                 edges: [nx(x0), ny(y0), nx(x1), ny(y1)],
                 columns,
@@ -219,11 +277,20 @@ impl Frame {
 
 pub struct Bitmap {
     pipeline: w::RenderPipeline,
-    textures: [w::BindGroup; 3],
+    textures: Vec<w::BindGroup>,
 }
 
 impl Bitmap {
     pub fn upload(device: &w::Device, queue: &w::Queue, format: w::TextureFormat) -> Self {
+        Self::upload_with_atlases(device, queue, format, &[])
+    }
+
+    pub fn upload_with_atlases(
+        device: &w::Device,
+        queue: &w::Queue,
+        format: w::TextureFormat,
+        atlases: &[Atlas<'_>],
+    ) -> Self {
         let shader = device.create_shader_module(w::include_wgsl!("canvas.wgsl"));
         let pipeline = pipeline(
             device,
@@ -241,7 +308,7 @@ impl Bitmap {
             })],
             None,
         );
-        let upload = |size: [u32; 2], pixels: &[[u8; 4]]| {
+        let upload = |size: [u32; 2], pixels: &[u8]| {
             let image = texture(
                 device,
                 size,
@@ -250,7 +317,7 @@ impl Bitmap {
             );
             queue.write_texture(
                 image.as_image_copy(),
-                cast_slice(pixels),
+                pixels,
                 w::TexelCopyBufferLayout {
                     bytes_per_row: Some(size[0] * 4),
                     ..Default::default()
@@ -258,13 +325,15 @@ impl Bitmap {
                 image.size(),
             );
             let view = image.create_view(&Default::default());
-            bind(device, &pipeline, w::BindingResource::TextureView(&view))
+            bind(device, &pipeline, 0, w::BindingResource::TextureView(&view))
         };
-        let textures = [
-            upload([4, 3], &SOLID),
-            upload([4, 3], &FADE),
-            upload([33, 5], &FONT),
-        ];
+        let mut textures = Vec::with_capacity(3 + atlases.len());
+        textures.extend([
+            upload([4, 3], SOLID.as_flattened()),
+            upload([4, 3], FADE.as_flattened()),
+            upload([33, 5], FONT.as_flattened()),
+        ]);
+        textures.extend(atlases.iter().map(|a| upload(a.size, a.pixels)));
         Self { pipeline, textures }
     }
 
@@ -283,7 +352,23 @@ impl Bitmap {
             device,
             "bitmap quads",
             cast_slice(&frame.instances),
-            w::BufferUsages::VERTEX,
+            w::BufferUsages::VERTEX | w::BufferUsages::STORAGE,
+        );
+        // Inline-only frames never read group 1. Bind the existing buffer rather
+        // than allocating a placeholder or a separate pipeline for them.
+        let indices = (!frame.texels.is_empty()).then(|| {
+            buffer(
+                device,
+                "bitmap texels",
+                cast_slice(&frame.texels),
+                w::BufferUsages::STORAGE,
+            )
+        });
+        let lookup = bind(
+            device,
+            &self.pipeline,
+            1,
+            indices.as_ref().unwrap_or(&instances).as_entire_binding(),
         );
         let mut color = attachment(output, w::Color::BLACK);
         color.ops.load = w::LoadOp::Load;
@@ -293,6 +378,7 @@ impl Bitmap {
             ..Default::default()
         });
         pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(1, &lookup, &[]);
         pass.set_vertex_buffer(0, instances.slice(..));
         let mut start = 0;
         for batch in &frame.batches {

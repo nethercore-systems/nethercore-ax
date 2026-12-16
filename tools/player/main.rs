@@ -285,16 +285,19 @@ impl<'a> Run<'a> {
         check_compiler_input(rom.source())?;
         self.identity["format"] = json!({"envelope": rom.envelope_version(), "manifest": 2, "contract": rom.contract_version(), "sample_bytes": Sample::BYTE_LEN});
         let graphics = !matches!(*mode, "run" | "draw");
+        let renderer = if rom.mesh().is_some() {
+            "unlit_mesh"
+        } else {
+            "canvas"
+        };
         if graphics {
-            self.identity["required"] = json!(["cpu_game", "unlit_mesh", mode]);
+            self.identity["required"] = json!(["cpu_game", renderer, mode]);
         }
         if let Some(mesh) = rom.mesh() {
             self.identity["mesh"] = json!({
                 "id": mesh.id, "vertices": mesh.positions().len(), "indices": mesh.indices().len(),
                 "bounds": mesh.bounds, "geometry_sha256": files::hash(mesh.geometry())
             });
-        } else if graphics {
-            return Err(Failure::rom("missing_mesh", "mesh"));
         }
         self.identity["rules_sha256"] = json!(files::hash(rom.source().as_bytes()));
         self.identity["actions_sha256"] = json!(files::hash(
@@ -308,7 +311,7 @@ impl<'a> Run<'a> {
         let source = source.as_ref().unwrap_or(&cart);
         #[cfg(windows)]
         let local = if split {
-            self.identity["required"] = json!(["cpu_game", "unlit_mesh", "window", "split_kbm"]);
+            self.identity["required"] = json!(["cpu_game", renderer, "window", "split_kbm"]);
             Some(local::Seats::new(&cart, slots, ticks)?)
         } else {
             None
@@ -368,6 +371,9 @@ impl<'a> Run<'a> {
             self.draw_receipt(budgets, &mut game, &seats)?;
         } else if let Some(generation) = generation {
             frames.push(generation.record(self.forward - 1, game.draw(&seats)?));
+            if rom.mesh().is_none() && frames.iter().any(presentation::Recording::draws_mesh) {
+                return Err(Failure::rom("missing_mesh", "mesh").phase("presentation"));
+            }
             if frames.iter().any(|f| f.standard_draws() != 0) {
                 self.identity["required"][1] = json!("standard_mesh");
             }

@@ -133,9 +133,7 @@ impl<'a> Launcher<'a> {
                 }
             })?;
         let rom = self.slot.installed().unwrap();
-        if rom.mesh().is_none() {
-            return Err("Windowed play requires a cartridge with a mesh.");
-        }
+
         super::check_compiler_input(rom.source())
             .map_err(|_| "Game source exceeds the compiler limit.")?;
         self.selected = Some(path);

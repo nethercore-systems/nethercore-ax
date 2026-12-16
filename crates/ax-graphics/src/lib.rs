@@ -169,11 +169,12 @@ fn pipeline(
 fn bind(
     device: &w::Device,
     pipeline: &w::RenderPipeline,
+    group: u32,
     resource: w::BindingResource,
 ) -> w::BindGroup {
     device.create_bind_group(&w::BindGroupDescriptor {
         label: None,
-        layout: &pipeline.get_bind_group_layout(0),
+        layout: &pipeline.get_bind_group_layout(group),
         entries: &[w::BindGroupEntry {
             binding: 0,
             resource,
@@ -185,6 +186,19 @@ pub struct Targets {
     depth: w::TextureView,
 }
 impl Targets {
+    const BACKGROUND: w::Color = w::Color {
+        r: 0.024,
+        g: 0.031,
+        b: 0.044,
+        a: 1.0,
+    };
+
+    pub fn clear_color(&self, encoder: &mut w::CommandEncoder) {
+        encoder.begin_render_pass(&w::RenderPassDescriptor {
+            color_attachments: &[Some(attachment(&self.color, Self::BACKGROUND))],
+            ..Default::default()
+        });
+    }
     pub fn new(device: &w::Device, size: [u32; 2]) -> Self {
         Self::with_readback(device, size, false)
     }
@@ -421,15 +435,7 @@ impl MeshRenderer {
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("AX forward"),
             color_attachments: &[Some({
-                let mut color = attachment(
-                    &target.color,
-                    w::Color {
-                        r: 0.024,
-                        g: 0.031,
-                        b: 0.044,
-                        a: 1.0,
-                    },
-                );
+                let mut color = attachment(&target.color, Targets::BACKGROUND);
                 if !first {
                     color.ops.load = w::LoadOp::Load;
                 }
@@ -535,7 +541,7 @@ impl Blit {
         ))
     }
     pub fn source(&self, device: &w::Device, image: &w::TextureView) -> w::BindGroup {
-        bind(device, &self.0, w::BindingResource::TextureView(image))
+        bind(device, &self.0, 0, w::BindingResource::TextureView(image))
     }
     pub fn draw(&self, pass: &mut w::RenderPass, source: &w::BindGroup, rect: [f32; 4]) {
         let [x, y, w, h] = rect;

@@ -97,6 +97,64 @@ pub const EXAMPLES: &[Example] = &[
             ),
         ],
     },
+    Example {
+        name: "riders",
+        capability: "2D race",
+        description: "Release both controls and press F8. Hold Space or right mouse to race to the gate. Restart for another race.",
+        window: true,
+        files: &[
+            ("ax.toml", include_bytes!("../examples/pickup/riders.toml")),
+            (
+                "main.luau",
+                include_bytes!("../examples/pickup/riders.luau"),
+            ),
+            (
+                "tests.json",
+                include_bytes!("../examples/pickup/tests.json"),
+            ),
+            (
+                "riders.png",
+                include_bytes!("../examples/pickup/riders.png"),
+            ),
+        ],
+    },
+    Example {
+        name: "flight",
+        capability: "3D race",
+        description: "Release both controls and press F8. Hold Space or right mouse to move the kites and race. Restart to reset.",
+        window: true,
+        files: &[
+            ("ax.toml", include_bytes!("../examples/pickup/flight.toml")),
+            (
+                "main.luau",
+                include_bytes!("../examples/pickup/riders.luau"),
+            ),
+            (
+                "tests.json",
+                include_bytes!("../examples/pickup/tests.json"),
+            ),
+            (
+                "riders.png",
+                include_bytes!("../examples/pickup/riders.png"),
+            ),
+            (
+                "kite/mesh.gltf",
+                include_bytes!("../examples/pickup/kite/mesh.gltf"),
+            ),
+            (
+                "kite/mesh.bin",
+                include_bytes!("../examples/pickup/kite/mesh.bin"),
+            ),
+            (
+                "wing/mesh.gltf",
+                include_bytes!("../examples/pickup/wing/mesh.gltf"),
+            ),
+            (
+                "wing/mesh.bin",
+                include_bytes!("../examples/pickup/wing/mesh.bin"),
+            ),
+        ],
+    },
 ];
 
 pub fn leaf(name: &str) -> Result<&Path, String> {
@@ -117,8 +175,11 @@ impl Example {
         launch::create(dir)
             .map_err(|e| format!("Cannot create folder: {e}. Choose a new name."))?;
 
+        let mut folders = std::collections::BTreeSet::new();
         for (file, bytes) in self.sources() {
-            if let Some((folder, _)) = file.split_once('/') {
+            if let Some((folder, _)) = file.split_once('/')
+                && folders.insert(folder)
+            {
                 launch::create(&dir.join(folder))
                     .map_err(|e| format!("Cannot create {folder}: {e}"))?;
             }

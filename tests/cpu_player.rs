@@ -685,12 +685,19 @@ fn moved_mesh_changes_geometry_not_the_rules() {
 }
 
 #[test]
-fn mesh_modes_reject_script_only_before_opening_devices() {
+fn mesh_draw_without_an_asset_is_rejected_before_opening_devices() {
     let mut c = Case::new("mesh-required");
     c.export(&PROJECT.replace("mesh = \"pickup\"\n", ""), ENTRY);
     for mode in ["window", "check-window", "check-texture"] {
         c.command = mode;
-        assert_eq!(c.run(mode, "4", BOTH, 3)["reason"], "missing_mesh");
+        c.invoke(mode, "4", BOTH, 3);
+        let report: Value =
+            serde_json::from_slice(&fs::read(c.cwd.join(mode).join("report.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["reason"], "missing_mesh");
+        assert_eq!(report["phase"], "presentation");
+        assert_eq!(report["forward"], 4);
+        assert!(report.get("graphics").is_none() && report["artifacts"] == json!([]));
     }
     c.command = "run";
     assert_eq!(c.run("cpu", "4", BOTH, 0)["result"], score(1, 0));

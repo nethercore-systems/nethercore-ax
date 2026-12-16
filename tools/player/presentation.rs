@@ -53,6 +53,10 @@ pub struct Recording {
 }
 
 impl Recording {
+    pub(super) fn draws_mesh(&self) -> bool {
+        self.views.iter().any(|view| !view.meshes.is_empty())
+    }
+
     pub(super) fn standard_draws(&self) -> usize {
         self.views
             .iter()
@@ -130,6 +134,9 @@ struct Retained<'a> {
 pub(super) struct Scene<'a> {
     generation: Generation,
     assets: Vec<Retained<'a>>,
+    atlases: Vec<canvas::Atlas<'a>>,
+    _atlas_directory: Reservation<'a>,
+    atlas_staging: usize,
     budgets: &'a Budgets,
     device: w::Device,
     queue: w::Queue,
@@ -262,8 +269,23 @@ impl<'a> Scene<'a> {
                 upload: Some(upload),
             });
         }
-        if assets.is_empty() {
-            return Err(unsupported("missing_mesh"));
+        let count = rom.atlases().count();
+        let directory = budgets
+            .reserve(
+                Pool::Resident,
+                count * (size_of::<canvas::Atlas>() + size_of::<w::BindGroup>()),
+            )
+            .map_err(|_| unsupported("bitmap_resident"))?;
+        let mut atlases = Vec::with_capacity(count);
+        let mut atlas_staging = 0usize;
+        for atlas in rom.atlases() {
+            let [w, h] = atlas.size;
+            if w.max(h) > device.limits().max_texture_dimension_2d {
+                return Err(unsupported("atlas_dimensions"));
+            }
+            atlas_staging +=
+                (w * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT) as usize * h as usize;
+            atlases.push(atlas);
         }
         let blit = Blit::new(&device, format, true);
         let report = json!({"adapter": info.name, "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
@@ -271,6 +293,9 @@ impl<'a> Scene<'a> {
             "image_bytes":image_bytes, "image_staging":image_staging, "image_uploads":images.len(),
             "mesh_uploads":assets.len(), "mesh_bytes":mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
         let scene = Self {
+            atlases,
+            _atlas_directory: directory,
+            atlas_staging,
             assets,
             budgets,
             device,
@@ -347,8 +372,11 @@ impl<'a> Scene<'a> {
             }
             let mut pending = view.meshes.as_slice();
             let mut first = true;
-            loop {
-                let id = pending.first().map_or(0, |d| d.asset);
+            if pending.is_empty() {
+                target.clear_color(encoder);
+            }
+            while let Some(draw) = pending.first() {
+                let id = draw.asset;
                 let retained = self.assets.get(id).ok_or_else(|| fault("unknown_mesh"))?;
                 let asset = &retained.asset;
                 let (batch, rest) =
@@ -415,9 +443,6 @@ impl<'a> Scene<'a> {
                     (&draws, &palettes, &surfaces),
                     (first, rest.is_empty()),
                 );
-                if rest.is_empty() {
-                    break;
-                }
                 first = false;
                 pending = rest;
             }
@@ -484,7 +509,7 @@ impl<'a> Scene<'a> {
         let quads: usize = views.iter().map(|v| v.hud.len()).sum();
         let mut triangles = 0usize;
         let mut palette_bytes = 0usize;
-        let mut batches = count;
+        let mut batches = views.iter().filter(|v| !v.meshes.is_empty()).count();
         for view in views {
             batches += view
                 .meshes
@@ -503,14 +528,22 @@ impl<'a> Scene<'a> {
         if !surface::fits_frame(pixels, triangles, quads) {
             return Err(unsupported("frame_work"));
         }
+        let texels = views
+            .iter()
+            .flat_map(|v| &v.hud)
+            .map(|q| canvas::Frame::texel_capacity(q.image, [span, height]))
+            .sum::<usize>();
         let _plan = self
             .budgets
-            .reserve(Pool::Temporary, quads * canvas::Frame::CPU_PER_QUAD)
+            .reserve(
+                Pool::Temporary,
+                quads * canvas::Frame::CPU_PER_QUAD + texels * size_of::<u32>(),
+            )
             .map_err(|_| unsupported("frame_staging"))?;
-        let mut hud = canvas::Frame::new(quads);
+        let mut hud = canvas::Frame::with_texels(quads, texels);
         for (i, view) in views.iter().enumerate() {
             let canvas = Canvas::new([i as u32 * span, 0, span, height], view.canvas);
-            hud.view(size, canvas, &view.hud);
+            hud.view_with_atlases(size, canvas, &view.hud, &self.atlases);
         }
         let output = width as usize * height as usize * 4;
         let (standard, stride, padded, packing) = if proof.check {
@@ -561,7 +594,10 @@ impl<'a> Scene<'a> {
             .sum();
         let scene_bytes = palette_bytes
             .saturating_add(batches * 96 + instances * size_of::<Draw>() + surface_bytes);
-        let dynamic = scene_bytes.saturating_add(hud.bytes());
+        if hud.texel_bytes() > self.device.limits().max_storage_buffer_binding_size as usize {
+            return Err(unsupported("bitmap_staging"));
+        }
+        let dynamic = scene_bytes.saturating_add(hud.bytes() + hud.texel_bytes());
         let reserve = |bytes| {
             self.budgets
                 .reserve(Pool::PlannedGraphics, bytes)
@@ -595,7 +631,11 @@ impl<'a> Scene<'a> {
             .budgets
             .reserve(
                 Pool::Temporary,
-                if install { canvas::STAGING_BYTES } else { 0 },
+                if install {
+                    canvas::STAGING_BYTES + self.atlas_staging
+                } else {
+                    0
+                },
             )
             .map_err(|_| unsupported("bitmap_staging"))?;
         let surface = if let Some((window, native)) = native {
@@ -653,7 +693,7 @@ impl<'a> Scene<'a> {
         let mesh_encode_ns = begin.elapsed().as_nanos();
         if let Some((resident, graphics)) = charges {
             self.bitmap = Some((
-                Bitmap::upload(device, &self.queue, self.format),
+                Bitmap::upload_with_atlases(device, &self.queue, self.format, &self.atlases),
                 resident,
                 graphics,
             ));
@@ -727,11 +767,11 @@ impl<'a> Scene<'a> {
             .fold(false, |any, a| a.upload.take().is_some() || any);
         let mut metrics = json!({"tick":frame.tick, "predicted":frame.predicted, "presentation_ns":presentation_ns,
             "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_encode_ns":mesh_encode_ns,
-            "size":size,"views":count,"instances":instances,"indexed_draws":indexed,"bind_groups":indexed+count+batches,
+            "size":size,"views":count,"instances":instances,"indexed_draws":indexed,"bind_groups":indexed+count+batches+usize::from(batches != 0),
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":dynamic,"charges":usage(self.budgets)});
         if quads != 0 {
             metrics["hud"] = json!({"batches":batches,"instance_bytes":hud.bytes(),"texture_upload":install,
-                "texture_bytes":if self.bitmap.is_some() {canvas::TEXTURE_BYTES} else {0},
+                "texture_bytes":if self.bitmap.is_some() {canvas::TEXTURE_BYTES + self.atlases.iter().map(|a| a.pixels.len()).sum::<usize>()} else {0},
                 "missing_sprite":hud.missing_sprite,"missing_font":hud.missing_font,"invalid_region":hud.invalid_region,
                 "encode_ns":encode_ns,"gpu_ns":null});
         }

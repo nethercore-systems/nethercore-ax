@@ -20,9 +20,13 @@ impl Document {
         data: &[u8],
         vertices: usize,
     ) -> Result<skin::Source> {
-        let ([skin], [first, second]) = (self.skins.as_slice(), self.animations.as_slice()) else {
-            return Err("export one skin and two named animations");
+        let [skin] = self.skins.as_slice() else {
+            return Err("export one skin");
         };
+        let clips = self.animations.len();
+        if !(1..=skin::CLIP_SLOTS).contains(&clips) {
+            return Err("expected named animations fitting the byte clip index");
+        }
         let [scene] = self.scenes.as_slice() else {
             return Err("export one scene");
         };
@@ -98,7 +102,6 @@ impl Document {
                 rotation: n.rotation.unwrap_or_default().0,
                 scale: n.scale.unwrap_or([1.; 3]),
                 channels: Vec::new(),
-                second: Vec::new(),
             });
         }
         if joints.len() != order.len() {
@@ -151,9 +154,12 @@ impl Document {
                 }
             }
         }
-        // Shared sampler data may expand many times. Bound total work before copying each track.
-        let mut remaining = MAX_PACKAGED_BYTES;
-        for (clip, animation) in [first, second].into_iter().enumerate() {
+        // The original pair already included two channel counts per joint outside
+        // the key allowance. Charge only additional directory bytes against it.
+        let mut remaining = MAX_PACKAGED_BYTES
+            .checked_sub(joints.len() * clips.saturating_sub(2))
+            .ok_or("expanded animation exceeds import allowance")?;
+        for (clip, animation) in self.animations.iter().enumerate() {
             let mut used = vec![false; animation.samplers.len()];
             for binding in &animation.channels {
                 let slot = slots
@@ -167,20 +173,22 @@ impl Document {
                     .get(binding.sampler.value())
                     .ok_or("invalid animation sampler index")?;
                 used[binding.sampler.value()] = true;
-                let track = self.track(&binding.target.path, sampler, data, &mut remaining)?;
-                if clip == 0 {
-                    joint.channels.push(track);
-                } else {
-                    joint.second.push(track);
-                }
+                let mut track = self.track(&binding.target.path, sampler, data, &mut remaining)?;
+                track.clip = clip;
+                joint.channels.push(track);
             }
             if used.contains(&false) {
                 return Err("remove unreferenced animation samplers");
             }
         }
         Ok(skin::Source {
-            clip: skin::IDS[0].into(),
-            names: Some([first, second].map(|a| a.name.clone().unwrap_or_default())),
+            clip: String::new(),
+            names: Some(
+                self.animations
+                    .iter()
+                    .map(|a| a.name.clone().unwrap_or_default())
+                    .collect(),
+            ),
             joints,
             influences,
         })
@@ -238,6 +246,7 @@ impl Document {
             }
         }
         Ok(Channel {
+            clip: 0,
             path: path.into(),
             interpolation: interpolation.into(),
             times,

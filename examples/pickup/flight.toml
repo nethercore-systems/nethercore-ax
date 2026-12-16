@@ -1,0 +1,28 @@
+contract = 1
+entry = "main.luau"
+actions = [["move", "button"]]
+
+[modes]
+pickup-duel = [[2], [2, 1, 1]]
+
+[atlases]
+17 = "riders.png"
+
+[meshes]
+kite = "kite/mesh.gltf"
+wing = "wing/mesh.gltf"
+
+[scene.records.lead]
+kind = "region"
+mesh = "kite"
+translation = [-0.25, 0, 0]
+
+[scene.records.chase]
+kind = "region"
+mesh = "kite"
+translation = [0.25, 0, 0]
+
+[scene.records.flag]
+kind = "region"
+mesh = "wing"
+translation = [0, -0.375, 0]

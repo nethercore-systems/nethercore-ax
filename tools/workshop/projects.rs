@@ -25,7 +25,11 @@ pub(super) fn catalog(lua: &Lua) -> mlua::Result<Table> {
         for (name, bytes) in e.sources() {
             let file = lua.create_table()?;
             file.set("name", name)?;
-            file.set("source", lua.create_string(bytes)?)?;
+            file.set(
+                "source",
+                std::str::from_utf8(bytes)
+                    .unwrap_or("Binary asset. Duplicate the project to edit it externally."),
+            )?;
             files.push(file)?;
         }
         item.set("files", files)?;

@@ -10,21 +10,22 @@ const STEP: u8 = 1;
 const LINEAR: u8 = 2;
 const CUBIC: u8 = 3;
 const ROTATION: u8 = 1;
-pub(super) const IDS: [&str; 2] = ["clip-0", "clip-1"];
+// The development draw command carries a byte index, scoped to its mesh.
+pub(super) const CLIP_SLOTS: usize = u8::MAX as usize + 1;
 // Fixed-size borrowed validation state: joint TRS, track and affine checks.
 pub(super) const SCRATCH: usize = size_of::<Track>()
     + scene::BASIS_SCRATCH
     + size_of::<[DVec4; 4]>()
     + size_of::<[f32; 16 + 12 + 4]>()
     + size_of::<[u32; 4]>()
-    + size_of::<[f32; 2]>();
+    + size_of::<[f32; CLIP_SLOTS]>();
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Source {
     pub clip: String,
     #[serde(skip)]
-    pub names: Option<[String; 2]>,
+    pub names: Option<Vec<String>>,
     pub influences: Vec<Vec<(u32, f32)>>,
     pub joints: Vec<Joint>,
 }
@@ -38,13 +39,13 @@ pub(super) struct Joint {
     pub scale: [f32; 3],
     pub inverse_bind: [f32; 16],
     pub channels: Vec<Channel>,
-    #[serde(skip)]
-    pub second: Vec<Channel>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Channel {
+    #[serde(skip)]
+    pub clip: usize,
     pub path: String,
     pub interpolation: String,
     pub times: Vec<f32>,
@@ -78,7 +79,7 @@ impl Source {
                 return None;
             }
             let mut offset = length(&j.translation);
-            for c in j.channels.iter().chain(&j.second) {
+            for c in &j.channels {
                 if c.path != "translation" || !matches!(c.interpolation.as_str(), "LINEAR" | "STEP")
                 {
                     return None;
@@ -112,18 +113,22 @@ impl Source {
     }
 
     pub fn encode(self, out: &mut Vec<u8>) -> Result<()> {
+        let clips = self.names.as_ref().map_or(1, Vec::len);
         if let Some(names) = &self.names {
+            if clips != 2 {
+                out.push(u8::try_from(clips - 1).map_err(|_| "invalid clip count")?);
+            }
+            let mut durations = vec![0f32; clips];
+            for channel in self.joints.iter().flat_map(|j| &j.channels) {
+                if let Some(&t) = channel.times.last() {
+                    durations[channel.clip] = durations[channel.clip].max(t);
+                }
+            }
             for (i, name) in names.iter().enumerate() {
                 let len = u16::try_from(name.len()).map_err(|_| "clip name too long")?;
                 out.extend(len.to_le_bytes());
                 out.extend(name.as_bytes());
-                let duration = self
-                    .joints
-                    .iter()
-                    .flat_map(|j| if i == 0 { &j.channels } else { &j.second })
-                    .filter_map(|c| c.times.last().copied())
-                    .fold(0f32, f32::max);
-                out.extend(duration.to_le_bytes());
+                out.extend(durations[i].to_le_bytes());
             }
         } else {
             if !valid_id(&self.clip) {
@@ -153,11 +158,12 @@ impl Source {
                     .chain(j.scale)
                     .flat_map(f32::to_le_bytes),
             );
-            out.push(u8::try_from(j.channels.len()).map_err(|_| "too many joint channels")?);
-            if self.names.is_some() {
-                out.push(u8::try_from(j.second.len()).map_err(|_| "too many joint channels")?);
-            }
-            for c in j.channels.into_iter().chain(j.second) {
+            // Import appends tracks in animation order, including sparse joints.
+            let start = out.len();
+            out.resize(start + clips, 0);
+            for c in j.channels {
+                let n = &mut out[start + c.clip];
+                *n = n.checked_add(1).ok_or("too many joint channels")?;
                 let path = match c.path.as_str() {
                     "translation" => 0,
                     "rotation" => ROTATION,
@@ -317,40 +323,50 @@ impl<'a> Track<'a> {
 #[derive(Clone, Copy)]
 pub struct Skin<'a> {
     pub clip: &'a str,
-    /// Imported display names and durations in seconds, in glTF animation order.
-    pub named: Option<[(&'a str, f32); 2]>,
+    names: &'a [u8],
+    clips: usize,
     binds: &'a [u8],
     joints: &'a [u8],
 }
 
 impl<'a> Skin<'a> {
-    pub(super) fn layout(mut data: &'a [u8], paired: bool) -> Result<Self> {
-        let (clip, named) = if paired {
-            let mut clips = [("", 0.); 2];
-            for item in &mut clips {
-                let len = u16::from_le_bytes(take(&mut data, 2)?.try_into().unwrap());
-                let name = std::str::from_utf8(take(&mut data, len.into())?)
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or("expected nonblank UTF-8 clip name")?;
-                *item = (name, floats::<1>(take(&mut data, 4)?)[0]);
+    fn metadata(data: &mut &'a [u8]) -> Result<(&'a str, f32)> {
+        let len = u16::from_le_bytes(take(data, 2)?.try_into().unwrap());
+        let name = std::str::from_utf8(take(data, len.into())?)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("expected nonblank UTF-8 clip name")?;
+        Ok((name, floats::<1>(take(data, 4)?)[0]))
+    }
+
+    pub(super) fn layout(mut data: &'a [u8], version: u8) -> Result<Self> {
+        let (clip, names, clips) = if version != 2 {
+            let clips = if version >= 8 {
+                usize::from(take(&mut data, 1)?[0]) + 1
+            } else {
+                2
+            };
+            let start = data;
+            for _ in 0..clips {
+                Self::metadata(&mut data)?;
             }
-            (IDS[0], Some(clips))
+            ("clip-0", &start[..start.len() - data.len()], clips)
         } else {
             let len = take(&mut data, 1)?[0] as usize;
             let id = std::str::from_utf8(take(&mut data, len)?)
                 .ok()
                 .filter(|s| valid_id(s))
                 .ok_or("invalid clip ID")?;
-            (id, None)
+            (id, &data[..0], 1)
         };
         let count = word(take(&mut data, 4)?) as usize;
-        if count == 0 || count > data.len() / (64 + 45 + usize::from(paired)) {
+        if count == 0 || count > data.len() / (64 + 44 + clips) {
             return Err("invalid joint count");
         }
         Ok(Self {
             clip,
-            named,
+            names,
+            clips,
             binds: take(&mut data, 64 * count)?,
             joints: data,
         })
@@ -389,12 +405,26 @@ impl<'a> Skin<'a> {
         self.walk(0, None, None)
     }
 
-    pub fn clip_ids(&self) -> &[&str] {
-        if self.named.is_some() {
-            &IDS
-        } else {
-            std::slice::from_ref(&self.clip)
-        }
+    pub fn clip_count(self) -> usize {
+        self.clips
+    }
+
+    pub fn clip_ids(self) -> impl Iterator<Item = String> + 'a {
+        (0..self.clips).map(move |i| {
+            if i == 0 {
+                self.clip.to_owned()
+            } else {
+                format!("clip-{i}")
+            }
+        })
+    }
+
+    pub fn named(self) -> Option<impl Iterator<Item = (&'a str, f32)>> {
+        let mut data = self.names;
+        (!data.is_empty()).then(|| {
+            (0..self.clips)
+                .map(move |_| Self::metadata(&mut data).expect("validated clip directory"))
+        })
     }
 
     /// Model-space palette for a single instance. None selects the unanimated TRS.
@@ -408,7 +438,7 @@ impl<'a> Skin<'a> {
         seconds: Option<f32>,
         palette: &mut [[f32; 16]],
     ) -> Result<()> {
-        if index >= self.clip_ids().len() {
+        if index >= self.clips {
             return Err("invalid clip index");
         }
         if seconds.is_some_and(|t| !t.is_finite()) || palette.len() != self.joint_count() {
@@ -433,8 +463,8 @@ impl<'a> Skin<'a> {
         mut models: Option<&mut [[f32; 16]]>,
     ) -> Result<()> {
         let mut data = self.joints;
-        let mut durations = [-1f32; 2];
-        let clips = self.clip_ids().len();
+        let mut durations = [-1f32; CLIP_SLOTS];
+        let clips = self.clips;
         for i in 0..self.joint_count() {
             let j = take(&mut data, 44 + clips)?;
             let parent = word(j);
@@ -491,8 +521,8 @@ impl<'a> Skin<'a> {
         }
         if models.is_none()
             && self
-                .named
-                .is_some_and(|pair| pair.map(|(_, t)| t) != durations)
+                .named()
+                .is_some_and(|names| names.enumerate().any(|(i, (_, t))| durations[i] != t))
         {
             return Err("clip duration must match its final key");
         }

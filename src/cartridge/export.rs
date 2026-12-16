@@ -100,6 +100,8 @@ pub struct Report {
     pub compiled_bytes: usize,
     pub compressed_bytes: usize,
     pub meshes: Vec<MeshReport>,
+    pub atlas_bytes: usize,
+    pub atlas_pixels: usize,
     pub scene_bytes: usize,
     pub trackers: TrackerReport,
     pub streams: StreamReport,
@@ -122,6 +124,7 @@ impl Report {
         self.source_bytes
             + self.manifest_bytes
             + self.scene_bytes
+            + self.atlas_bytes
             + self.trackers.resident
             + self.streams.resident
             + self.meshes.iter().map(|m| m.resident).sum::<usize>()
@@ -129,7 +132,12 @@ impl Report {
     }
 
     pub fn planned_graphics(&self) -> usize {
-        self.meshes.iter().map(|m| m.planned_graphics).sum()
+        self.atlas_pixels
+            + self
+                .meshes
+                .iter()
+                .map(|m| m.planned_graphics)
+                .sum::<usize>()
     }
 }
 
@@ -155,6 +163,13 @@ impl fmt::Display for Report {
                 self.scene_bytes
             )?;
         }
+        if self.atlas_bytes != 0 {
+            writeln!(
+                f,
+                "atlases rgba8 stored={} resident={} planned_gpu={}",
+                self.atlas_bytes, self.atlas_bytes, self.atlas_pixels
+            )?;
+        }
         let mesh_bytes = self.meshes.iter().map(|m| m.stored).sum::<usize>();
         for m in &self.meshes {
             let payload = m.resident;
@@ -175,6 +190,7 @@ impl fmt::Display for Report {
                 - self.manifest_bytes
                 - self.compressed_bytes
                 - self.scene_bytes
+                - self.atlas_bytes
                 - mesh_bytes,
             self.resident_bytes(),
             self.planned_graphics()
@@ -338,6 +354,40 @@ fn limited_input(project: &Path, name: &str, limit: usize) -> Result<String, Dia
     Ok(text)
 }
 
+fn pack_atlases(
+    project: &Path,
+    inputs: &[(u32, String)],
+    remaining: &mut usize,
+    mut output: Option<&mut Vec<u8>>,
+) -> Result<usize, Diagnostic> {
+    let mut total = 0;
+    for (id, name) in inputs {
+        let bytes = read_bytes(project, name, (*remaining).min(MAX_PACKAGED_BYTES))?;
+        if bytes.len() > (*remaining).min(MAX_PACKAGED_BYTES) {
+            return Err(Diagnostic::new(
+                "limit",
+                format!("{name}: oversized atlas source"),
+            ));
+        }
+        *remaining -= bytes.len();
+        let mut grid = None;
+        let pixels = gltf::png::decode(&bytes, &mut grid, 0).map_err(|e| format!("{name}: {e}"))?;
+        let [w, h] = grid.unwrap();
+        total += 12 + pixels.len() * 4;
+        if total > MAX_PACKAGED_BYTES || w.max(h) > u16::MAX.into() {
+            return Err(Diagnostic::new(
+                "limit",
+                format!("{name}: reduce atlas dimensions"),
+            ));
+        }
+        if let Some(out) = output.as_deref_mut() {
+            out.extend([*id, w, h].into_iter().flat_map(u32::to_le_bytes));
+            out.extend_from_slice(pixels.as_flattened());
+        }
+    }
+    Ok(total)
+}
+
 pub fn build(project: &Path) -> Result<Build, String> {
     build_with_limit(project, usize::MAX)
 }
@@ -350,6 +400,7 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
         manifest,
         trackers,
         streams,
+        atlases,
         mesh,
         scene,
         ..
@@ -364,7 +415,9 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
     let expanded = word(source.len())?;
     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(source.as_bytes(), 1);
     let mut bytes = b"AXCR".to_vec();
-    let envelope: u16 = if mesh.len() > 1 {
+    let envelope: u16 = if !atlases.is_empty() {
+        8
+    } else if mesh.len() > 1 {
         7
     } else if !streams.is_empty() {
         6
@@ -384,7 +437,7 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
     bytes.extend_from_slice(&manifest);
     bytes.extend(expanded);
     bytes.extend_from_slice(&compressed);
-    if envelope == 7 && streams.is_empty() {
+    if envelope >= 7 && streams.is_empty() {
         bytes.extend([0; 4]);
     }
     let streams =
@@ -398,22 +451,32 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
         bytes.extend_from_slice(&scene);
     }
     let mut meshes = Vec::new();
-    if envelope == 7 {
+    let mut remaining = limit.min(super::budget::RESIDENT_LIMIT);
+    let mut atlas_bytes = 0;
+    if envelope == 8 {
+        let at = bytes.len();
+        bytes.extend([0; 4]);
+        atlas_bytes = pack_atlases(project, &atlases, &mut remaining, Some(&mut bytes))
+            .map_err(|e| e.detail)?;
+        bytes[at..at + 4].copy_from_slice(&word(atlas_bytes)?);
+    }
+    if envelope >= 7 {
         bytes.extend(word(mesh.len())?);
     }
-    let mut remaining = limit.min(super::budget::RESIDENT_LIMIT);
     for input in mesh {
         let (section, report) = input.export(project, remaining).map_err(|e| e.detail)?;
         remaining = remaining
             .checked_sub(report.original)
             .ok_or("mesh sources exceed import allowance")?;
-        if envelope == 7 {
+        if envelope >= 7 {
             bytes.extend(word(section.len())?);
         }
         bytes.extend(section);
         meshes.push(report);
     }
     let report = Report {
+        atlas_bytes,
+        atlas_pixels: atlas_bytes - 12 * atlases.len(),
         project_bytes: config.len(),
         manifest_bytes: manifest.len(),
         original_source_bytes,
@@ -534,6 +597,7 @@ impl MeshInput {
 }
 
 struct Declarations {
+    atlases: Vec<(u32, String)>,
     trackers: trackers::Inputs,
     streams: streams::Inputs,
     schema: u16,
@@ -573,6 +637,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 | "actions"
                 | "mesh"
                 | "meshes"
+                | "atlases"
                 | "mesh_source"
                 | "trackers"
                 | "streams"
@@ -652,6 +717,32 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             });
         }
         mesh.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    }
+    let mut atlases = Vec::new();
+    if let Some(item) = root.get("atlases") {
+        let invalid = || {
+            field(
+                "atlases",
+                "use sprite IDs from 3 and local PNG files: 3 = 'tiles.png'",
+            )
+        };
+        for (key, value) in item
+            .as_table()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(invalid)?
+        {
+            let id = key
+                .parse::<u32>()
+                .ok()
+                .filter(|i| *i >= 3 && i.to_string() == key)
+                .ok_or_else(invalid)?;
+            let name = value
+                .as_str()
+                .filter(|s| trackers::filename(s, &["png"]))
+                .ok_or_else(invalid)?;
+            atlases.push((id, name.to_owned()));
+        }
+        atlases.sort_unstable_by_key(|a| a.0);
     }
     let ids: Vec<_> = mesh.iter().map(|m| m.id.as_str()).collect();
     let (scene, fields) = match root.get("scene") {
@@ -774,6 +865,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     // explicitly empty schema 2 declaration is distinct from an absent one.
     let Some(item) = root.get("actions") else {
         return Ok(Declarations {
+            atlases,
             schema: 1,
             streams,
             trackers,
@@ -820,6 +912,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         bytes.extend(bitcode::encode(&(name, kind as u8)));
     }
     Ok(Declarations {
+        atlases,
         schema: 2,
         streams,
         trackers,

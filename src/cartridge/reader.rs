@@ -107,6 +107,7 @@ pub struct Rom<'a> {
     scene: Vec<u8>,
     trackers: Vec<u8>,
     streams: Vec<u8>,
+    atlases: Vec<u8>,
     scene_work: u32,
     modes_end: usize,
     source: String,
@@ -126,6 +127,12 @@ impl Rom<'_> {
     }
     pub fn envelope_version(&self) -> u16 {
         self.envelope
+    }
+    pub fn atlases(&self) -> impl Iterator<Item = ax_graphics::canvas::Atlas<'_>> {
+        let mut bytes = self.atlases.as_slice();
+        std::iter::from_fn(move || {
+            (!bytes.is_empty()).then(|| atlas(&mut bytes).expect("validated atlas"))
+        })
     }
     pub fn mesh(&self) -> Option<mesh::StaticMesh<'_>> {
         self.meshes().next()
@@ -225,6 +232,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 expanded,
                 trackers,
                 streams,
+                atlases,
                 scene,
                 mesh,
             } = sections(&bytes)?;
@@ -264,13 +272,13 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 };
             let mesh_at = bytes.len() - mesh.map_or(0, |m| m.len());
             let mut tail = mesh.unwrap_or_default();
-            let count = if envelope == 7 {
+            let count = if envelope >= 7 {
                 let (word, rest) = tail
                     .split_first_chunk::<4>()
                     .ok_or(invalid(mesh_at, "missing mesh count"))?;
                 tail = rest;
                 let n = u32::from_le_bytes(*word) as usize;
-                if n < 2 || n > tail.len() / (4 + mesh::CHECKSUM + 37) {
+                if (envelope == 7 && n < 2) || n > tail.len() / (4 + mesh::CHECKSUM + 37) {
                     return Err(invalid(mesh_at, "invalid mesh count"));
                 }
                 n
@@ -290,9 +298,21 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             ids.try_reserve_exact(count).map_err(|_| ALLOCATION)?;
             let mut mesh_len = 0usize;
             let mut upload = 0usize;
+            let mut images = atlases;
+            let mut previous = 2;
+            while !images.is_empty() {
+                let at = mesh_at - images.len();
+                let image =
+                    atlas(&mut images).ok_or(invalid(at, "invalid atlas dimensions or length"))?;
+                if image.id <= previous {
+                    return Err(invalid(at, "reserved, duplicate or unordered atlas ID"));
+                }
+                previous = image.id;
+                upload += image.pixels.len();
+            }
             for _ in 0..count {
                 let at = bytes.len() - tail.len();
-                let section = if envelope == 7 {
+                let section = if envelope >= 7 {
                     let (word, body) = tail
                         .split_first_chunk::<4>()
                         .ok_or(invalid(at, "missing mesh length"))?;
@@ -369,8 +389,12 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 let _work = budgets
                     .reserve(Pool::Temporary, scene::SCRATCH)
                     .map_err(temporary)?;
-                scene::scan(scene, Some(mesh_id), |_| {})
-                    .map_err(|cause| invalid(mesh_at - scene.len(), cause))?
+                scene::scan(scene, Some(mesh_id), |_| {}).map_err(|cause| {
+                    invalid(
+                        mesh_at - atlases.len() - 4 * usize::from(envelope == 8) - scene.len(),
+                        cause,
+                    )
+                })?
             } else {
                 0
             };
@@ -385,6 +409,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 .len()
                 .checked_add(len)
                 .and_then(|n| n.checked_add(mesh_len))
+                .and_then(|n| n.checked_add(atlases.len()))
                 .and_then(|n| n.checked_add(mesh::directory_bytes(count)))
                 .and_then(|n| n.checked_add(scene.len()))
                 .and_then(|n| n.checked_add(tracker_len))
@@ -469,6 +494,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
 
             let scene = copy(scene)?;
             let streams = copy(streams)?;
+            let atlases = copy(atlases)?;
             let mut modules = Vec::new();
             let mut module_info = Vec::new();
             if tracker_len != 0 {
@@ -510,6 +536,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 declarations.capacity()
                     + text.capacity()
                     + mesh.capacity()
+                    + atlases.capacity()
                     + rest.capacity() * size_of::<mesh::Entry>()
                     + scene.capacity()
                     + streams.capacity()
@@ -526,6 +553,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 stream_stored,
                 module_info,
                 mesh,
+                atlases,
                 scene,
                 scene_work,
                 trackers: modules,
@@ -584,7 +612,25 @@ pub(crate) fn check_text(entry: &[u8], start: usize) -> Result<(), RomError> {
     Ok(())
 }
 
+fn atlas<'a>(bytes: &mut &'a [u8]) -> Option<ax_graphics::canvas::Atlas<'a>> {
+    let (header, data) = bytes.split_first_chunk::<12>()?;
+    let [id, w, h] =
+        std::array::from_fn(|i| u32::from_le_bytes(header[i * 4..i * 4 + 4].try_into().unwrap()));
+    if w.min(h) == 0 || w.max(h) > u32::from(u16::MAX) {
+        return None;
+    }
+    let (pixels, tail) =
+        data.split_at_checked(usize::try_from(u64::from(w) * u64::from(h) * 4).ok()?)?;
+    *bytes = tail;
+    Some(ax_graphics::canvas::Atlas {
+        id,
+        size: [w, h],
+        pixels,
+    })
+}
+
 struct Sections<'a> {
+    atlases: &'a [u8],
     envelope: u16,
     manifest: &'a [u8],
     actions: bool,
@@ -606,7 +652,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let envelope = u16::from_le_bytes(header[4..6].try_into().unwrap());
     let compressed = match envelope {
         1 => false,
-        2..=7 => true,
+        2..=8 => true,
         _ => return Err(invalid(4, "unsupported envelope")),
     };
     let actions = match &header[6..8] {
@@ -643,6 +689,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let mut scene = &[][..];
     let mut trackers = &[][..];
     let mut streams = &[][..];
+    let mut atlases = &[][..];
     let (entry, mesh) = if envelope >= 3 {
         let (stream, section) = entry
             .split_at_checked(s)
@@ -654,7 +701,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
                 .ok_or(invalid(at, "missing stream length"))?;
             let (block, tail) = rest
                 .split_at_checked(u32::from_le_bytes(*word) as usize)
-                .filter(|(b, _)| !b.is_empty() || envelope == 7)
+                .filter(|(b, _)| !b.is_empty() || envelope >= 7)
                 .ok_or(invalid(at, "invalid stream length"))?;
             streams = block;
             tail
@@ -686,6 +733,20 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
                 .filter(|_| len != 0 || envelope >= 5)
                 .ok_or(invalid(at, "invalid scene length"))?;
             scene = data;
+            let tail = if envelope == 8 {
+                let at = bytes.len() - tail.len();
+                let (len, rest) = tail
+                    .split_first_chunk::<4>()
+                    .ok_or(invalid(at, "missing atlas length"))?;
+                let (block, tail) = rest
+                    .split_at_checked(u32::from_le_bytes(*len) as usize)
+                    .filter(|(block, _)| !block.is_empty())
+                    .ok_or(invalid(at, "invalid atlas length"))?;
+                atlases = block;
+                tail
+            } else {
+                tail
+            };
             (stream, (!tail.is_empty()).then_some(tail))
         } else {
             (stream, Some(section))
@@ -697,6 +758,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         return Err(invalid(12, "source length must fill the remaining file"));
     }
     Ok(Sections {
+        atlases,
         envelope,
         trackers,
         streams,

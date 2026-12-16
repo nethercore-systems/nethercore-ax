@@ -34,11 +34,29 @@ fn room_switch() {
     }
     fs::write(file, globe.to_string()).unwrap();
     build(&source).unwrap().publish(&b).unwrap();
+    let riders = root.join("riders.axrom");
+    let flight = root.join("flight.axrom");
+    for folder in ["kite", "wing"] {
+        fs::create_dir(source.join(folder)).unwrap();
+        for name in ["mesh.gltf", "mesh.bin"] {
+            let file = Path::new(folder).join(name);
+            fs::copy(pickup.join(&file), source.join(file)).unwrap();
+        }
+    }
+    fs::copy(pickup.join("riders.png"), source.join("riders.png")).unwrap();
+    fs::copy(pickup.join("riders.luau"), source.join("main.luau")).unwrap();
+    for (manifest, cart) in [("riders.toml", &riders), ("flight.toml", &flight)] {
+        fs::copy(pickup.join(manifest), source.join("ax.toml")).unwrap();
+        build(&source).unwrap().publish(cart).unwrap();
+    }
     fs::remove_dir_all(source).unwrap();
     let budgets = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();
     let mut images = Vec::new();
-    for (i, path) in [&a, &b, &a].into_iter().enumerate() {
+    for (i, path) in [&a, &b, &a, &riders, &flight, &riders]
+        .into_iter()
+        .enumerate()
+    {
         let dir = root.join(i.to_string());
         fs::create_dir(&dir).unwrap();
         menu.select(path.clone()).unwrap();
@@ -67,8 +85,15 @@ fn room_switch() {
                 )
                 .unwrap();
             scene.drain().unwrap();
-            assert_eq!(scene.report["mesh_uploads"], 2);
-            assert_eq!(artifacts[0]["frame"]["indexed_draws"], 6);
+            let flat = path == &riders;
+            assert_eq!(scene.report["mesh_uploads"], if flat { 0 } else { 2 });
+            assert_eq!(
+                artifacts[0]["frame"]["indexed_draws"],
+                if flat { 0 } else { 6 }
+            );
+            if flat || path == &flight {
+                assert_eq!(artifacts[0]["frame"]["hud"]["texture_upload"], true);
+            }
             images.push(fs::read(dir.join("frame-1.raw")).unwrap());
             Ok(false)
         })
@@ -81,6 +106,7 @@ fn room_switch() {
         }
     }
     assert!(images[0] == images[2]);
+    assert!(images[3] != images[4] && images[3] == images[5]);
     for (x, y, same) in [(68, 150, true), (184, 124, false), (236, 155, true)] {
         let k = (640 * y + x) * 4;
         assert_eq!(images[0][k..k + 4] == images[1][k..k + 4], same);

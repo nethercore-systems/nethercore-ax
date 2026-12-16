@@ -166,6 +166,10 @@ impl Buffer {
 
     fn catalog(&self) -> Result<u32, Diagnostic> {
         let mut remaining = self.limits.input_bytes;
+        if !self.declarations.atlases.is_empty() {
+            check_root(&self.root)?;
+            super::pack_atlases(&self.root, &self.declarations.atlases, &mut remaining, None)?;
+        }
         for mesh in &self.declarations.mesh {
             check_root(&self.root)?;
             mesh.prepare(&self.root, &mut remaining)?;
@@ -203,6 +207,7 @@ impl Buffer {
         // A record grant cannot rewrite its own schema, asset ID or Game contract.
         if candidate.fields != base.fields
             || candidate.mesh != base.mesh
+            || candidate.atlases != base.atlases
             || candidate.trackers != base.trackers
             || candidate.streams != base.streams
             || candidate.schema != base.schema

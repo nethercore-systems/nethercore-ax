@@ -1,0 +1,226 @@
+{
+  "asset": {
+    "version": "2.0"
+  },
+  "scenes": [
+    {
+      "nodes": [
+        0,
+        1
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "mesh": 0,
+      "skin": 0
+    },
+    {
+      "name": "pivot"
+    }
+  ],
+  "meshes": [
+    {
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0,
+            "JOINTS_0": 1,
+            "WEIGHTS_0": 2
+          },
+          "indices": 8
+        }
+      ]
+    }
+  ],
+  "skins": [
+    {
+      "joints": [
+        1
+      ],
+      "skeleton": 1,
+      "inverseBindMatrices": 3
+    }
+  ],
+  "animations": [
+    {
+      "name": "Rise",
+      "samplers": [
+        {
+          "input": 4,
+          "output": 5
+        }
+      ],
+      "channels": [
+        {
+          "sampler": 0,
+          "target": {
+            "node": 1,
+            "path": "translation"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Dive",
+      "samplers": [
+        {
+          "input": 4,
+          "output": 6
+        }
+      ],
+      "channels": [
+        {
+          "sampler": 0,
+          "target": {
+            "node": 1,
+            "path": "translation"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Dash",
+      "samplers": [
+        {
+          "input": 4,
+          "output": 7
+        }
+      ],
+      "channels": [
+        {
+          "sampler": 0,
+          "target": {
+            "node": 1,
+            "path": "translation"
+          }
+        }
+      ]
+    }
+  ],
+  "buffers": [
+    {
+      "uri": "mesh.bin",
+      "byteLength": 278
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 48
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 48,
+      "byteLength": 16
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 64,
+      "byteLength": 64
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 128,
+      "byteLength": 64
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 192,
+      "byteLength": 8
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 200,
+      "byteLength": 24
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 224,
+      "byteLength": 24
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 248,
+      "byteLength": 24
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 272,
+      "byteLength": 6
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 4,
+      "min": [
+        -0.0625,
+        -0.0625,
+        0
+      ],
+      "max": [
+        0.0625,
+        0.0625,
+        0
+      ]
+    },
+    {
+      "bufferView": 1,
+      "type": "VEC4",
+      "componentType": 5121,
+      "count": 4
+    },
+    {
+      "bufferView": 2,
+      "type": "VEC4",
+      "componentType": 5126,
+      "count": 4
+    },
+    {
+      "bufferView": 3,
+      "type": "MAT4",
+      "componentType": 5126,
+      "count": 1
+    },
+    {
+      "bufferView": 4,
+      "type": "SCALAR",
+      "componentType": 5126,
+      "count": 2,
+      "min": [
+        0
+      ],
+      "max": [
+        1
+      ]
+    },
+    {
+      "bufferView": 5,
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 2
+    },
+    {
+      "bufferView": 6,
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 2
+    },
+    {
+      "bufferView": 7,
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 2
+    },
+    {
+      "bufferView": 8,
+      "type": "SCALAR",
+      "componentType": 5121,
+      "count": 6
+    }
+  ]
+}

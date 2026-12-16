@@ -70,6 +70,14 @@ fn lines(v: &Value) -> Vec<String> {
             }
         }
     }
+    if let Some(atlases) = v["atlases"].as_array() {
+        for a in atlases {
+            rows.push(format!(
+                "Atlas {} / {} x {}   RGBA bytes {}",
+                a["id"], a["size"][0], a["size"][1], a["rgba_bytes"]
+            ));
+        }
+    }
     for name in ["entry", "mesh", "scene", "trackers", "streams"] {
         let block = &v[name];
         if block.is_null() || block["stored"] == 0 {
@@ -202,9 +210,7 @@ impl<'a> Model<'a> {
         let gpu = budgets
             .reserve(Pool::PlannedGraphics, m.planned_graphics())
             .map_err(|_| "graphics budget")?;
-        let count = m
-            .skin
-            .map_or(0, |s| s.joint_count() * s.clip_ids().len() * 2);
+        let count = m.skin.map_or(0, |s| s.joint_count() * s.clip_count() * 2);
         let cpu = budgets
             .reserve(Pool::Resident, count * 64)
             .map_err(|_| "pose budget")?;
@@ -213,8 +219,12 @@ impl<'a> Model<'a> {
         let mut arithmetic_extent = lo.abs().max(hi.abs());
         if let Some(skin) = m.skin {
             arithmetic_extent = Vec3::ZERO;
-            for i in 0..skin.clip_ids().len() {
-                for t in [0., skin.named.map_or(0.5, |pair| pair[i].1 * 0.5)] {
+            let mut names = skin.named();
+            for i in 0..skin.clip_count() {
+                for t in [
+                    0.,
+                    names.as_mut().map_or(0.5, |n| n.next().unwrap().1 * 0.5),
+                ] {
                     let mut pose = vec![[0.; 16]; skin.joint_count()];
                     skin.sample_clip(i, Some(t), &mut pose)?;
                     // Check every joint, including intermediates that cancel in the blend.
