@@ -824,7 +824,14 @@ fn finish(mut host: Host<'_>) -> Result<Value> {
     Ok(report)
 }
 
+#[cfg(windows)]
+mod offline;
+#[cfg(windows)]
+pub use offline::play;
+
 struct Host<'a> {
+    #[cfg(windows)]
+    offline: Option<offline::Offline>,
     asset: Option<(StaticMesh<'a>, Generation)>,
     budgets: &'a Budgets,
     frames: &'a mut [Recording],
@@ -852,6 +859,8 @@ impl<'a> Host<'a> {
             proof,
             #[cfg(windows)]
             local: None,
+            #[cfg(windows)]
+            offline: None,
             active: None,
             failure: None,
             resized: false,
@@ -870,7 +879,9 @@ impl<'a> Host<'a> {
         #[cfg(windows)]
         let attrs = if let Some((_, seats)) = &self.local {
             events.listen_device_events(winit::event_loop::DeviceEvents::WhenFocused);
-            attrs.with_active(false).with_title(seats.title())
+            attrs
+                .with_active(self.offline.is_some())
+                .with_title(seats.title())
         } else {
             attrs
         };
@@ -892,6 +903,13 @@ impl<'a> Host<'a> {
         window.request_redraw();
         let native = Native::new(display.ok_or_else(|| fault("surface"))?);
         self.active = Some((window, native, scene));
+        #[cfg(windows)]
+        if self.offline.is_some()
+            && let Some((origin, _)) = &mut self.local
+        {
+            *origin = Instant::now();
+            events.set_control_flow(ControlFlow::Poll);
+        }
         Ok(())
     }
 
@@ -899,6 +917,24 @@ impl<'a> Host<'a> {
         let Some((window, native, scene)) = &mut self.active else {
             return Ok(());
         };
+        #[cfg(windows)]
+        if let Some(offline) = &mut self.offline
+            && let WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } = &event
+            && window.has_focus()
+            && event.state.is_pressed()
+            && !event.repeat
+        {
+            use winit::keyboard::KeyCode;
+            if event.physical_key == KeyCode::F5 || event.physical_key == KeyCode::Escape {
+                offline.reset = event.physical_key == KeyCode::F5;
+                events.exit();
+                return Ok(());
+            }
+        }
         #[cfg(windows)]
         if let Some((origin, seats)) = &mut self.local {
             seats.window(origin.elapsed().as_nanos() as u64, &event)?;
@@ -968,7 +1004,8 @@ impl ApplicationHandler for Host<'_> {
         id: winit::event::DeviceId,
         event: winit::event::DeviceEvent,
     ) {
-        if self.failure.is_none()
+        if !events.exiting()
+            && self.failure.is_none()
             && let Some((origin, seats)) = &mut self.local
             && let Err(e) = seats.device(origin.elapsed().as_nanos() as u64, id, event)
         {
@@ -982,8 +1019,10 @@ impl ApplicationHandler for Host<'_> {
             events.exit();
         }
     }
-    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        if self.failure.is_none()
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if !events.exiting()
+            && self.active.as_ref().is_some_and(|a| a.0.id() == id)
+            && self.failure.is_none()
             && let Err(e) = self.event(events, event)
         {
             self.failure = Some(e);
@@ -991,6 +1030,24 @@ impl ApplicationHandler for Host<'_> {
         }
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        #[cfg(windows)]
+        if !events.exiting()
+            && let Some(offline) = &mut self.offline
+            && let Some((origin, seats)) = &mut self.local
+            && let Some((window, _, scene)) = &self.active
+        {
+            match offline.advance(origin.elapsed(), seats).and_then(|()| {
+                refresh(&mut self.frames[0], &mut offline.game, scene, window, seats)
+            }) {
+                Ok(_) => events.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(1),
+                )),
+                Err(e) => {
+                    self.failure = Some(e);
+                    events.exit();
+                }
+            }
+        }
         if self.proof.check {
             if Instant::now() >= self.deadline {
                 self.failure = Some(fault("presentation_timeout"));
@@ -1000,6 +1057,29 @@ impl ApplicationHandler for Host<'_> {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn refresh(
+    current: &mut Recording,
+    game: &mut super::Game,
+    scene: &Scene<'_>,
+    window: &Window,
+    seats: &super::local::Seats,
+) -> Result<bool> {
+    let tick = game.frame() - 1;
+    if current.tick == tick {
+        return Ok(false);
+    }
+    // Release the previous recording before filling the one reserved slot.
+    drop(std::mem::take(&mut current.views));
+    let views = game
+        .draw(&[Some(1), Some(2)])
+        .map_err(|e| Failure::from(e).at(tick))?;
+    *current = scene.generation.record(tick, views);
+    window.set_title(&seats.title());
+    window.request_redraw();
+    Ok(current.standard_draws() != 0)
 }
 
 // Pump the same surface from the Player's bounded drive loop. Winit still
@@ -1057,20 +1137,8 @@ impl<'a> Desktop<'a> {
         let host = &mut self.host;
         let local = host.local.as_mut().unwrap();
         local.0 = origin;
-        let current = &mut host.frames[0];
-        let tick = game.frame() - 1;
-        if current.tick != tick
-            && let Some((window, _, scene)) = &host.active
-        {
-            // Release the previous recording before filling the one reserved slot.
-            drop(std::mem::take(&mut current.views));
-            let views = game
-                .draw(&[Some(1), Some(2)])
-                .map_err(|e| Failure::from(e).at(tick))?;
-            *current = scene.generation.record(tick, views);
-            self.used_standard = self.used_standard || current.standard_draws() != 0;
-            window.set_title(&local.1.title());
-            window.request_redraw();
+        if let Some((window, _, scene)) = &host.active {
+            self.used_standard |= refresh(&mut host.frames[0], game, scene, window, &local.1)?;
         }
         if let PumpStatus::Exit(_) = self
             .events
@@ -1214,6 +1282,7 @@ fn surface_admission() {
             budgets: &b,
             frames: &mut frames,
             local: None,
+            offline: None,
             proof: Proof {
                 check: false,
                 dir: Path::new("."),

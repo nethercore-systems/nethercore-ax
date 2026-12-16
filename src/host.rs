@@ -113,7 +113,7 @@ pub enum Profile {
 }
 
 /// Guest bindings, not the libraries opened for trusted host code. Document
-/// automation is an Editor grant; System has no application environment yet.
+/// automation is an Editor grant. System and clock-free Editor share the base.
 #[derive(Clone, Copy)]
 pub(crate) enum Bindings {
     Game,
@@ -185,6 +185,21 @@ pub struct HostVm {
 }
 
 impl HostVm {
+    /// Only bundled System code. The caller interprets requests after dispatch;
+    /// neither the environment nor its modules receive native file handles.
+    pub fn system(source: &str) -> Result<(Self, Function)> {
+        let vm = Self::fixture(Profile::System, false)?;
+        let handler = vm.run(|lua| {
+            let env = Bindings::Editor.environment(lua)?;
+            env.set_readonly(true);
+            lua.load(source)
+                .set_mode(ChunkMode::Text)
+                .set_environment(env)
+                .eval()
+        })?;
+        Ok((vm, handler))
+    }
+
     pub fn fixture(profile: Profile, request_clock: bool) -> Result<Self> {
         if request_clock && !matches!(profile, Profile::Editor { allow_clock: true }) {
             return Err(Error::runtime("editor clock not granted"));

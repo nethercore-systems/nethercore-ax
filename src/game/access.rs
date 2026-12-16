@@ -22,7 +22,7 @@ pub(super) use access_diff::diff;
 pub(super) fn completed(profile: &str, actual: Option<i32>) -> Result<i32, Value> {
     let expected = match profile {
         "Game" => 59,
-        p if p.starts_with("Editor.") => 48,
+        p if p.starts_with("Editor.") || p == "System" => 48,
         _ => 88,
     };
     match actual {
@@ -284,7 +284,7 @@ fn drift() {
     for (error, path) in [
         (expected(profile, &rules).unwrap_err(), method),
         (
-            verify(&json!({}), &BTreeMap::from([("System", Surface::new())])).unwrap_err(),
+            verify(&json!({}), &BTreeMap::from([("Unknown", Surface::new())])).unwrap_err(),
             "$",
         ),
         (verify(&json!({}), &BTreeMap::new()).unwrap_err(), "$"),

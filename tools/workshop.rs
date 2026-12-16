@@ -10,10 +10,11 @@ use ax_bench::{
 use ax_graphics::{Blit, Draw, Lighting, Material, Mesh, MeshRenderer, Targets};
 use ax_graphics::{
     attachment,
-    canvas::{self, Bitmap, Canvas, Frame, Image, Quad},
+    canvas::{self, Bitmap, Canvas, Frame, Quad},
     display::Display,
 };
-use font8x8::{BASIC_FONTS, UnicodeFonts};
+#[path = "player/rows.rs"]
+mod rows;
 use glam::{Affine3A, Mat4, Vec3, camera::rh::proj::directx::orthographic};
 use mlua::{Function, LuaString, Table};
 use std::{path::Path, rc::Rc};
@@ -205,62 +206,13 @@ impl App {
         let (quads, bytes) = self.vm.run(|lua| {
             let before = lua.used_memory();
             let rows: Table = self.handler.call((event, key, x, y, width, height))?;
-            let mut out = Vec::new();
-            if event == "paint" {
-                // One background and at most 8x8 lit pixels per visible character.
-                let mut capacity = 0;
-                for row in rows.clone().sequence_values::<Table>() {
-                    let row = row?;
-                    let label: LuaString = row.get(5)?;
-                    capacity += 1 + 64 * label.as_bytes().len().min(row.get::<usize>(3)? / 8);
-                }
-                charge = Some(
-                    budgets
-                        .reserve(Pool::Temporary, capacity * size_of::<Quad>())
-                        .map_err(|_| mlua::Error::runtime("Canvas exceeds temporary budget"))?,
-                );
-                out.reserve_exact(capacity);
-                for row in rows.sequence_values::<Table>() {
-                    let row = row?;
-                    let [x, y, w, h] = [row.get::<i32>(1)?, row.get(2)?, row.get(3)?, row.get(4)?];
-                    let clip = [x, y, x + w, y + h];
-                    let mut rect = |dst, rgba| {
-                        out.push(Quad {
-                            image: Image::Sprite(1, [1, 1, 1, 1]),
-                            dst,
-                            rgba,
-                            clip,
-                        })
-                    };
-                    rect([x, y, w, h], row.get(6)?);
-                    let label: LuaString = row.get(5)?;
-                    for (i, ch) in label
-                        .to_str()?
-                        .chars()
-                        .take((w.max(0) / 8) as usize)
-                        .enumerate()
-                    {
-                        let glyph = BASIC_FONTS
-                            .get(ch)
-                            .unwrap_or_else(|| BASIC_FONTS.get('?').unwrap());
-                        for (j, bits) in glyph.into_iter().enumerate() {
-                            for k in 0..8 {
-                                if bits & (1 << k) != 0 {
-                                    rect(
-                                        [
-                                            x + 8 + i as i32 * 8 + k,
-                                            y + (h - 8) / 2 + j as i32,
-                                            1,
-                                            1,
-                                        ],
-                                        0xe2eeffff,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let out = if event == "paint" {
+                let (out, reservation) = rows::paint(rows, budgets)?;
+                charge = Some(reservation);
+                out
+            } else {
+                Vec::new()
+            };
             Ok((out, lua.used_memory().saturating_sub(before)))
         })?;
         if std::env::var_os("AX_WORKSHOP_TRACE").is_some() {

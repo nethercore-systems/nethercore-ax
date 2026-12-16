@@ -1,4 +1,4 @@
-//! No arguments open the idle surface. `run` and `draw` remain device-free.
+//! No arguments or one ROM open System. `run` and `draw` remain device-free.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(test)]
@@ -9,9 +9,11 @@ mod files;
 mod input;
 #[path = "../launch.rs"]
 mod launch;
+mod launcher;
 #[cfg(windows)]
 mod local;
 mod presentation;
+mod rows;
 mod surface;
 
 use ax_bench::{
@@ -523,16 +525,7 @@ impl<'a> Run<'a> {
 fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let usage = || Failure::input("usage", "arguments");
     let args: Vec<_> = args.take(18).collect();
-    if let [path] = args.as_slice()
-        && std::path::Path::new(path)
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("axrom"))
-    {
-        return Err(Failure::input(
-            "opening a ROM requires an explicit command and session",
-            "arguments",
-        ));
-    }
+
     let args = args
         .iter()
         .map(|a| a.to_str().filter(|s| s.len() <= 128).ok_or_else(usage))
@@ -583,13 +576,13 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
 
 fn main() -> ExitCode {
     ax_bench::game::init_compiler();
-    let mut args = env::args_os().skip(1).peekable();
-    if args.peek().is_none() {
-        return desktop::open();
+    let args: Vec<_> = env::args_os().skip(1).take(18).collect();
+    if let Some(path) = launcher::route(&args) {
+        return desktop::open(path);
     }
     #[cfg(windows)]
     launch::attach_cli(false);
-    match command(args) {
+    match command(args.into_iter()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = writeln!(
