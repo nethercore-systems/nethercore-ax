@@ -62,6 +62,7 @@ fn outcome(path: &Path) -> Result<String> {
             "Console: {} / {reason}",
             data["field"].as_str().unwrap_or("Game")
         ),
+        None if data["identity"]["application"] == "Console" => "Console closed".into(),
         None => {
             let outcome = &data["result"]["outcome"];
             let values = &outcome["values"];
@@ -86,6 +87,7 @@ impl App {
         let result = match child.poll() {
             Ok(None) => return Ok(()),
             Ok(Some(path)) | Err(Error::Child(_, Some(path))) => outcome(&path),
+            Err(Error::Child(_, None)) => Err(Error::MissingConsole.into()),
             Err(e) => Err(e.into()),
         };
         self.finish(&result.unwrap_or_else(|e| e.to_string()))
@@ -112,21 +114,27 @@ impl App {
         let project = self.project.clone().ok_or("Open a project first");
         match op.as_str() {
             "stop" => self.finish("Stopped")?,
-            "run" | "check" => {
+            "run" | "check" | "console" => {
                 self.finish("")?;
                 let stage = Scratch::new()?;
                 let dir = stage.0.join("run");
-                let job = if selected.is_some() {
-                    Job::example(
-                        example.ok_or("Select an example")?,
-                        &dir,
-                        super::INPUT_BYTES,
-                    )?
+                let child = if op == "console" {
+                    let rom = self.rom.as_ref().ok_or("Drop a ROM first")?;
+                    crate::devkit::open_inspected(&stage.0, &rom.path, &rom.hash)?
                 } else {
-                    let (root, limit) = project?.preview_inputs().map_err(|e| e.detail)?;
-                    Job::project(&root, &dir, op == "run", limit)?
+                    let job = if selected.is_some() {
+                        Job::example(
+                            example.ok_or("Select an example")?,
+                            &dir,
+                            super::INPUT_BYTES,
+                        )?
+                    } else {
+                        let (root, limit) = project?.preview_inputs().map_err(|e| e.detail)?;
+                        Job::project(&root, &dir, op == "run", limit)?
+                    };
+                    job.publish()?.ok_or("Missing preview")?
                 };
-                self.play = Some(Preview(job.publish()?.ok_or("Missing preview")?, stage));
+                self.play = Some(Preview(child, stage));
                 self.state.set("running", true)?;
                 self.state.set("focus", "stop")?;
             }

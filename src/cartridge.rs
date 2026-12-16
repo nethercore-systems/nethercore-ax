@@ -10,7 +10,7 @@ pub(crate) mod scene;
 mod skin;
 mod tracker;
 pub use mesh::StaticMesh;
-pub use reader::{Rom, RomError, inspect};
+pub use reader::{Rom, RomError, inspect, inspect_mesh};
 pub use skin::Skin;
 #[cfg(test)]
 mod reader_tests;

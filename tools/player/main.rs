@@ -586,7 +586,17 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
             "json_bytes_each": input::JSON_LIMIT, "report_bytes": files::REPORT_LIMIT, "timeout_seconds": TIMEOUT.as_secs()}),
         ..Default::default()
     };
-    let result = run.execute(args, dir, &budgets);
+    let result = if *_output == launch::DEVKIT_OUT && args == ["open", "game.axrom"] {
+        // Only System selects a session and starts Game. Closing it is not a game result.
+        run.identity = json!({"application":"Console"});
+        if desktop::open(Some("game.axrom".into())) == ExitCode::SUCCESS {
+            Ok(())
+        } else {
+            Err(Failure::host("desktop_failed", "Console"))
+        }
+    } else {
+        run.execute(args, dir, &budgets)
+    };
     let mut report = json!({
         "version": 1, "partial": result.is_err(), "artifacts": [], "first_difference": null,
     });

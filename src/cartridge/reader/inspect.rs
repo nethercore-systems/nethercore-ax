@@ -4,6 +4,14 @@ use serde_json::{Value, json};
 
 /// Inspect one complete stream in a fresh admission domain. No session or Game.
 pub fn inspect(input: impl Read) -> Result<Value, RomError> {
+    inspect_mesh(input, |_| ())
+}
+
+/// Lend validated geometry to the editor before releasing the reader's reservations.
+pub fn inspect_mesh(
+    input: impl Read,
+    visit: impl FnOnce(&super::mesh::StaticMesh<'_>),
+) -> Result<Value, RomError> {
     let budgets = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&budgets);
     slot.read_rom(input, None)?;
@@ -18,6 +26,7 @@ pub fn inspect(input: impl Read) -> Result<Value, RomError> {
             .collect();
     })?;
     let mesh = rom.mesh().map(|m| {
+        visit(&m);
         let images = m
             .images
             .as_ref()

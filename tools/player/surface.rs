@@ -1,11 +1,86 @@
 //! Player window and surface ownership, shared by desktop startup and ROM presentation.
-use ax_bench::cartridge::budget::Reservation;
-use ax_graphics::display::Display;
+use ax_bench::cartridge::{
+    StaticMesh,
+    budget::{Budgets, Pool, Reservation},
+};
+use ax_graphics::{Mesh, MeshRenderer, display::Display};
+use glam::{Mat4, Vec3};
 use std::{sync::Arc, time::Duration};
 use wgpu as w;
 use winit::{event_loop::ActiveEventLoop, window::Window};
 
 type Result<T> = std::result::Result<T, &'static str>;
+
+pub fn upload<'a>(
+    device: &w::Device,
+    queue: &w::Queue,
+    asset: &StaticMesh<'_>,
+    budgets: &'a Budgets,
+    image_usage: w::TextureUsages,
+) -> Result<(MeshRenderer, Mesh, Reservation<'a>, usize)> {
+    let bytes = asset.geometry();
+    let mut image_staging = 0;
+    let images = if let Some(i) = asset.images {
+        let [width, height] = i.size;
+        if width.max(height) > device.limits().max_texture_dimension_2d
+            || i.layers > device.limits().max_texture_array_layers
+            || !image_usage.contains(w::TextureUsages::COPY_DST | w::TextureUsages::TEXTURE_BINDING)
+        {
+            return Err("material_images");
+        }
+        let pitch = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+        image_staging = (pitch as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(i.layers as usize);
+        Some((
+            w::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: i.layers,
+            },
+            i.pixels,
+        ))
+    } else {
+        None
+    };
+    let upload = budgets
+        .reserve(Pool::Temporary, bytes.len().saturating_add(image_staging))
+        .map_err(|_| "mesh_staging")?;
+    let (vertices, indices) = bytes.split_at(asset.vertices().len());
+    let (renderer, mesh) = if asset.has_surface() {
+        MeshRenderer::surface(
+            device,
+            queue,
+            vertices,
+            indices,
+            images,
+            asset.skin.is_some(),
+        )
+    } else if asset.skin.is_some() {
+        MeshRenderer::skinned(device, vertices, indices)
+    } else if asset.has_normals() {
+        MeshRenderer::smooth(device, vertices, indices)
+    } else {
+        MeshRenderer::positions(device, vertices, indices)
+    };
+    Ok((renderer, mesh, upload, image_staging))
+}
+
+pub fn pose_bounds(bounds: [[f32; 3]; 2], pose: &[[f32; 16]]) -> Result<[[f32; 3]; 2]> {
+    // Bound every product and partial sum, including weight rounding.
+    let [lo, hi] = bounds.map(Vec3::from);
+    let extent = lo.abs().max(hi.abs()).extend(1.);
+    let mut radius = Vec3::ZERO;
+    for joint in pose {
+        let m = Mat4::from_cols_array(joint);
+        let limit = (m.abs() * extent).truncate() * 1.00001;
+        if !limit.is_finite() {
+            return Err("pose_range");
+        }
+        radius = radius.max(limit);
+    }
+    Ok([(-radius).to_array(), radius.to_array()])
+}
 
 pub fn create(
     events: &ActiveEventLoop,

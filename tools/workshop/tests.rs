@@ -62,6 +62,112 @@ impl App {
 
 const START: &str = include_str!("../../examples/pickup/workshop.toml");
 
+fn moved_pickup(root: &Path) -> Result<(std::path::PathBuf, usize)> {
+    use crate::devkit::Job;
+    let src = root.join("source");
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "pickup")
+        .unwrap()
+        .copy(&src)?;
+    let path = root.join("Moved game.AXROM");
+    let output = root.join("export.axrom");
+    let job = Job::export(&src, &output)?;
+    let report = job.candidate.report();
+    let size = report.final_bytes;
+    let mesh = report.mesh.as_ref().unwrap();
+    assert_eq!(
+        (mesh.stored, mesh.resident, mesh.planned_graphics),
+        (183, 151, 108)
+    );
+    assert!(job.publish()?.is_none());
+    fs::rename(output, &path)?;
+    fs::remove_dir_all(src)?;
+    Ok((path, size))
+}
+
+#[test]
+fn moved_rom() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let (path, size) = moved_pickup(root)?;
+    let good = fs::read(&path)?;
+    let mut app = App::start(None)?;
+    let check = |a: &mut App| -> Result<()> {
+        a.inspect(&path, |m| assert_eq!(m.geometry().len(), 108))?;
+        assert_eq!(a.rom.as_ref().unwrap().hash[..], Sha256::digest(&good)[..]);
+        let labels =
+            a.vm.run(|_| {
+                let rows: Table = a.handler.call(("paint", "", 0, 0, 1152, 768))?;
+                rows.sequence_values::<Table>()
+                    .map(|r| r?.get::<String>(5))
+                    .collect::<mlua::Result<Vec<_>>>()
+            })?
+            .join("\n");
+        for expected in [
+            "Session: not checked",
+            "Execution: not run",
+            "pickup-duel",
+            "Seats 2   Teams [1,1]",
+            "move / button",
+            "stored 183   decoded 151",
+            "planned GPU 108",
+            &format!("Packaged {size}"),
+        ] {
+            assert!(labels.contains(expected), "{labels}");
+        }
+        assert!(!labels.contains("local reward"));
+        assert!(a.project.is_none() && a.play.is_none() && a.serve(root)?.is_none());
+        assert_eq!(fs::read_dir(root)?.count(), 1);
+        assert_eq!(fs::read(&path)?, good);
+        Ok(())
+    };
+    check(&mut app)?;
+    println!("Moved {size} bytes SHA-256 {:x}", Sha256::digest(&good));
+    for len in [12, 16_777_215, 16_777_216, 16_777_217] {
+        let p = app.point("run")?;
+        app.dispatch("down", "", p, SIZE)?;
+        fs::File::options().write(true).open(&path)?.set_len(len)?;
+        let error = app
+            .inspect(&path, |_| panic!("invalid mesh preview"))
+            .unwrap_err()
+            .to_string();
+        println!("{len}: {error}");
+        assert_eq!(error.contains("exceeds 16777216"), len > 16_777_216);
+        app.dispatch("up", "", p, SIZE)?;
+        assert!(app.rom.is_none() && app.point("run").is_err() && app.serve(root)?.is_none());
+        fs::write(&path, &good)?;
+        check(&mut app)?;
+    }
+    app.click("run")?;
+    assert_eq!(app.state.get::<String>("request")?, "console");
+    fs::write(&path, b"changed")?;
+    assert!(
+        app.serve(root)
+            .unwrap_err()
+            .to_string()
+            .contains("ROM changed")
+    );
+    assert!(app.play.is_none());
+    fs::write(&path, &good)?;
+    let project = root.join("edit");
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "workshop")
+        .unwrap()
+        .copy(&project)?;
+    let mut editor = App::start(Some(&project))?;
+    editor.enter("field:target", "25")?;
+    editor.dispatch("close", "", [0.; 2], SIZE)?;
+    editor.inspect(&path, |_| {})?;
+    editor.dispatch("close", "", [0.; 2], SIZE)?;
+    editor.check("not s.close and s.dirty")?;
+    editor.click("back")?;
+    editor.check("s.dirty and r.training.properties.target==25 and not s.romLine")?;
+    Ok(())
+}
+
 #[test]
 fn examples_to_source() -> Result<()> {
     let scratch = projects::Scratch::new()?;
@@ -189,6 +295,63 @@ fn preview_input_limits() -> Result<()> {
     Ok(())
 }
 
+fn wait_for_console(app: &mut App, seconds: u64) -> Result<String> {
+    let start = Instant::now();
+    while app.play.is_some() {
+        assert!(start.elapsed().as_secs() < seconds, "Console timed out");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        app.poll()?;
+    }
+    Ok(app.state.get("message")?)
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "interactive Windows desktop: stage beside matching release Console; close within 5 minutes"]
+fn paired_rom() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let (path, _) = moved_pickup(root)?;
+    let original = fs::read(&path)?;
+    let mut app = App::start(None)?;
+    app.inspect(&path, |_| {})?;
+    assert!(app.serve(root)?.is_none());
+    assert!(app.project.is_none() && app.play.is_none());
+    assert_eq!(fs::read_dir(root)?.count(), 1);
+    assert_eq!(fs::read(&path)?, original);
+    let session = include_str!("../../examples/pickup/session.json");
+    fs::write(
+        root.join("wrong.json"),
+        session.replace("pickup-duel", "wrong"),
+    )?;
+    fs::write(root.join("session.json"), session)?;
+    app.click("run")?;
+    assert_eq!(app.state.get::<String>("request")?, "console");
+    app.serve(root)?;
+    let projects::Preview(_, folder) = app.play.as_ref().unwrap();
+    let stage = folder.0.clone();
+    assert_eq!(fs::read(stage.join("game.axrom"))?, original);
+    println!(
+        "Source absent; no child before Open in Console. Staged SHA-256 {:x} at {}",
+        Sha256::digest(&original),
+        stage.display()
+    );
+    println!(
+        "Try wrong.json + Play, reopen {}, then session.json + Play. Sessions: {}. Close Console within 5 minutes.",
+        stage.join("game.axrom").display(),
+        root.display()
+    );
+    let message = wait_for_console(&mut app, 300)?;
+    assert!(!stage.try_exists()? && !app.state.get::<bool>("running")?);
+    assert_eq!(fs::read(path)?, original);
+    assert_eq!(message, "Console closed");
+    println!(
+        "Console closed; child reaped, stage removed, ROM unchanged. Admission and play require operator observation."
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "stage this test executable beside the matching Console and DevKit"]
 fn paired_preview() -> Result<()> {
@@ -226,15 +389,7 @@ fn paired_preview() -> Result<()> {
     app.serve(root)?;
     assert!(!second.exists());
     app.check("s.dirty and s.focus=='run' and not s.capture and r.training.properties.target==25")?;
-    let finish = |a: &mut App| -> Result<String> {
-        let start = Instant::now();
-        while a.play.is_some() {
-            assert!(start.elapsed().as_secs() < 30);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            a.poll()?;
-        }
-        Ok(a.state.get("message")?)
-    };
+    let finish = |a: &mut App| wait_for_console(a, 30);
     app.dispatch("Enter", "", [0.; 2], SIZE)?;
     app.serve(root)?;
     assert_eq!(finish(&mut app)?, "Scores: 126 / 3");
@@ -1612,7 +1767,7 @@ fn instance_references() -> Result<()> {
 fn placed_viewport() -> Result<()> {
     let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
     let (tx, rx) = std::sync::mpsc::channel();
-    let (_, device, queue) = surface::device(&instance, None, false, move || {
+    let (adapter, device, queue) = surface::device(&instance, None, false, move || {
         let _ = tx.send(());
     })?;
     let budgets = Budgets::new(32 << 20);
@@ -1628,11 +1783,18 @@ fn placed_viewport() -> Result<()> {
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let blit = Blit::new(&device, format, true);
     let bitmap = Bitmap::upload(&device, &queue, format);
-    let render = |app: &App, size @ [width, height]: [u32; 2]| -> Result<[[u8; 4]; 2]> {
-        app.click("node:lane")?;
+    let render = |app: &App,
+                  size @ [width, height]: [u32; 2],
+                  model: Option<&rom::Model<'_>>|
+     -> Result<[[u8; 4]; 2]> {
+        if model.is_none() {
+            app.click("node:lane")?;
+        }
         app.dispatch("resize", "", [0.; 2], size)?;
         let quads = app.dispatch("paint", "", [0.; 2], size)?;
-        assert_eq!(app.state.get::<Table>("draws")?.raw_len(), 2);
+        if model.is_none() {
+            assert_eq!(app.state.get::<Table>("draws")?.raw_len(), 2);
+        }
         let output = ax_graphics::texture(
             &device,
             size,
@@ -1646,7 +1808,12 @@ fn placed_viewport() -> Result<()> {
                 &device,
                 &mut encoder,
                 &view,
-                (&blit, &renderer, &mesh),
+                (
+                    &blit,
+                    model.map_or(&renderer, |m| &m.renderer),
+                    model.map_or(&mesh, |m| &m.mesh),
+                    model,
+                ),
                 size,
                 &budgets,
             )?
@@ -1697,7 +1864,7 @@ fn placed_viewport() -> Result<()> {
         Ok([bytes[..4].try_into()?, bytes[4..].try_into()?])
     };
     let sizes = [SIZE, [720, 600]];
-    let before = [render(&app, sizes[0])?, render(&app, sizes[1])?];
+    let before = [render(&app, sizes[0], None)?, render(&app, sizes[1], None)?];
     app.click("point:west")?;
     app.click("field:material")?;
     app.click("choose:red")?;
@@ -1705,12 +1872,59 @@ fn placed_viewport() -> Result<()> {
     drop(app);
     let reopened = App::start(Some(&dir))?;
     for (size, old) in sizes.into_iter().zip(before) {
-        let current = render(&reopened, size)?;
+        let current = render(&reopened, size, None)?;
         println!("{size:?} west/east RGBA {old:?} -> {current:?}");
         assert!(old.iter().all(|p| p[2] > p[0].max(p[1]).saturating_add(40)));
         assert!(current[0][0] > current[0][2].saturating_add(40));
         assert_eq!(current[1], old[1]);
     }
+    let mut viewer = App::start(None)?;
+    let scratch = projects::Scratch::new()?;
+    let path = scratch.0.join("model.axrom");
+    let mut source: serde_json::Value =
+        serde_json::from_str(include_str!("../../examples/pickup/mesh.json"))?;
+    source["normals"] = serde_json::json!(vec![[0, 0, 1]; 5]);
+    source["surface"] = serde_json::json!({"uv":vec![[0,0];5], "tangents":vec![[1,0,0,1];5],"images":{"size":[1,1],"layers":[[[255,0,0,255]],[[0,0,255,255]]]}});
+    for (i, data) in [
+        source.to_string(),
+        include_str!("../../examples/pickup/pose.json").into(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::write(dir.join("mesh.json"), data)?;
+        crate::devkit::Job::export(&dir, &path)?.publish()?;
+        let mut loaded = None;
+        viewer.inspect(&path, |m| {
+            loaded = Some(rom::Model::load(
+                &device,
+                &queue,
+                adapter
+                    .get_texture_format_features(w::TextureFormat::Rgba8Unorm)
+                    .allowed_usages,
+                &budgets,
+                m,
+            ))
+        })?;
+        let m = loaded.unwrap()?;
+        viewer.state.set("model", true)?;
+        viewer.click("model")?;
+        if i == 0 {
+            viewer.click("layer")?;
+            let red = render(&viewer, SIZE, Some(&m))?;
+            viewer.click("layer")?;
+            let blue = render(&viewer, SIZE, Some(&m))?;
+            println!("ROM layers {red:?} -> {blue:?}");
+            assert!(red.iter().all(|p| p[0] > p[2]) && blue.iter().all(|p| p[2] > p[0]));
+        } else {
+            assert_ne!(m.poses[0], m.poses[1]);
+            viewer.click("pose")?;
+            assert_eq!(viewer.state.get::<usize>("pose")?, 1);
+            render(&viewer, SIZE, Some(&m))?;
+        }
+    }
+    assert_eq!(budgets.usage(Pool::Resident).live, 0);
+    assert_eq!(budgets.usage(Pool::Temporary).live, 0);
     assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
     assert!(rx.try_recv().is_err());
     fs::remove_dir_all(dir)?;

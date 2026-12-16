@@ -54,6 +54,10 @@ impl<'a> StaticMesh<'a> {
         self.data
     }
 
+    pub fn planned_graphics(&self) -> usize {
+        self.data.len() + self.images.map_or(0, |i| i.pixels.len())
+    }
+
     pub(super) fn layout(bytes: &'a [u8]) -> Result<Self, &'static str> {
         let (header, rest) = bytes
             .split_first_chunk::<HEADER>()
@@ -237,7 +241,7 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
     if let Some(skin) = mesh.skin {
         skin.validate(mesh.vertices().chunks_exact(mesh.stride))?;
     }
-    Ok(mesh.data.len() + mesh.images.map_or(0, |i| i.pixels.len()))
+    Ok(mesh.planned_graphics())
 }
 
 // Optional fields may be absent but not explicitly null.

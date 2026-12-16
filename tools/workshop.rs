@@ -1,5 +1,6 @@
 use crate::surface;
 mod projects;
+mod rom;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -33,6 +34,7 @@ use winit::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 struct App {
+    rom: Option<rom::Inspection>,
     play: Option<projects::Preview>,
     handler: Function,
     vm: HostVm,
@@ -177,6 +179,7 @@ impl App {
         })?;
         Ok(Self {
             play: None,
+            rom: None,
             handler,
             vm,
             _lease: lease,
@@ -252,6 +255,8 @@ struct Screen<'a> {
     pointer: [f64; 2],
     app: App,
     asset: Option<(MeshRenderer, Mesh, Reservation<'a>)>,
+    model: Option<rom::Model<'a>>,
+    image_usage: w::TextureUsages,
     blit: Blit,
     shift: bool,
 }
@@ -304,6 +309,10 @@ impl<'a> Screen<'a> {
             pointer: [-1.; 2],
             app: App::start(None)?,
             asset: None,
+            model: None,
+            image_usage: adapter
+                .get_texture_format_features(w::TextureFormat::Rgba8Unorm)
+                .allowed_usages,
             blit,
             shift: false,
         };
@@ -314,6 +323,43 @@ impl<'a> Screen<'a> {
     }
 
     fn load(&mut self, path: &Path, budgets: &'a Budgets) -> Result<()> {
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("axrom"))
+            && !path.is_dir()
+        {
+            let s = self.app.state.clone();
+            if self.app.play.is_some() || s.get::<bool>("typing")? {
+                s.set(
+                    "message",
+                    "Stop the preview or finish naming the copy first.",
+                )?;
+            } else {
+                self.model = None;
+                let d = &self.native.display;
+                let mut preview = None;
+                let result = self.app.inspect(path, |m| {
+                    preview = Some(rom::Model::load(
+                        &d.device,
+                        &d.queue,
+                        self.image_usage,
+                        budgets,
+                        m,
+                    ));
+                });
+                match (result, preview) {
+                    (Err(e), _) => s.set("message", e.to_string())?,
+                    (_, Some(Ok(model))) => {
+                        s.set("model", true)?;
+                        self.model = Some(model);
+                    }
+                    (_, Some(Err(e))) => s.set("message", format!("Preview unavailable: {e}"))?,
+                    _ => (),
+                }
+            }
+            self.window.request_redraw();
+            return Ok(());
+        }
         let open = || -> Result<_> {
             if self.app.play.is_some() {
                 return Err("Stop the preview before opening another project".into());
@@ -350,6 +396,7 @@ impl<'a> Screen<'a> {
         };
         match open() {
             Ok((app, asset)) => {
+                self.model = None;
                 (self.app, self.asset) = (app, asset);
                 self.title = format!("Nethercore AX DevKit — {}", path.display());
                 self.window.set_title(&self.title);
@@ -451,6 +498,7 @@ impl<'a> Screen<'a> {
             Ok(output) => output,
             Err(_) => {
                 self.app.restart()?;
+                self.model = None;
                 self.deferred = true;
                 self.window
                     .set_title("Nethercore AX DevKit — Editor restarted. Resize to continue.");
@@ -465,6 +513,10 @@ impl<'a> Screen<'a> {
             return Ok(());
         }
         if kind != "paint" {
+            if !self.app.state.get::<bool>("romName")? {
+                self.model = None;
+                self.app.rom = None;
+            }
             match self.app.serve(Path::new(".")) {
                 Ok(Some(path)) => return self.load(&path, budgets),
                 Ok(None) => (),
@@ -521,18 +573,35 @@ impl<'a> Screen<'a> {
             ))],
             ..Default::default()
         }));
-        let scene_charge = if let Some((renderer, mesh, _)) = &self.asset {
+        let asset = self
+            .model
+            .as_ref()
+            .map(|m| (&m.renderer, &m.mesh))
+            .or_else(|| self.asset.as_ref().map(|(r, m, _)| (r, m)));
+        let scene_charge = if let Some((renderer, mesh)) = asset {
             self.app.viewport(
                 &display.device,
                 &mut encoder,
                 &view,
-                (&self.blit, renderer, mesh),
+                (&self.blit, renderer, mesh, self.model.as_ref()),
                 size,
                 budgets,
             )?
         } else {
             None
         };
+        if scene_charge.is_none()
+            && self.model.is_some()
+            && self.app.play.is_none()
+            && self.app.state.get::<bool>("showMesh")?
+        {
+            self.app.state.set("showMesh", false)?;
+            self.app.state.set(
+                "message",
+                "Preview unavailable at this size. Resize and try again.",
+            )?;
+            self.window.request_redraw();
+        }
         self.bitmap.draw(&display.device, &mut encoder, &view, &ui);
         display.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
@@ -578,7 +647,7 @@ impl App {
         device: &w::Device,
         encoder: &mut w::CommandEncoder,
         view: &w::TextureView,
-        (blit, renderer, mesh): (&Blit, &MeshRenderer, &Mesh),
+        (blit, renderer, mesh, model): (&Blit, &MeshRenderer, &Mesh, Option<&rom::Model<'_>>),
         [width, height]: [u32; 2],
         budgets: &'a Budgets,
     ) -> Result<Option<Reservation<'a>>> {
@@ -586,10 +655,34 @@ impl App {
         let rect: [f32; 4] = s.get("view")?;
         let [x, y, w, h] = rect;
         if w > 0. && h > 0. && x + w <= width as f32 && y + h <= height as f32 {
-            let clip = camera(rect, s.get("angle")?, s.get("zoom")?);
+            let mut clip = camera(rect, s.get("angle")?, s.get("zoom")?);
             let items = s.get::<Table>("draws")?;
             let count = items.raw_len();
-            let buffers = count * (64 + size_of::<Draw>());
+            let mut factor = None;
+            let pose = if let Some(m) = model {
+                clip = camera(rect, s.get("orbit")?, 1.15 * (h / w).max(1.))
+                    * Mat4::from_scale(Vec3::splat(1. / m.radius))
+                    * Mat4::from_translation(-m.center);
+                if !clip.is_finite() {
+                    return Ok(None);
+                }
+                let layer = s.get::<u32>("layer")?;
+                factor = Some(ax_graphics::Surface {
+                    vertex_color: u32::from(layer == 0),
+                    maps: [layer, 0, 0],
+                    ..Default::default()
+                });
+                m.poses.get(s.get::<usize>("pose")?)
+            } else {
+                None
+            };
+            let buffers = if model.is_some() {
+                size_of::<Draw>()
+                    + pose.map_or(0, |p| p.len() * 64)
+                    + size_of::<ax_graphics::Surface>()
+            } else {
+                count * (64 + size_of::<Draw>())
+            };
             let Ok(_staging) = budgets.reserve(Pool::Temporary, buffers) else {
                 return Ok(None);
             };
@@ -597,8 +690,14 @@ impl App {
             else {
                 return Ok(None);
             };
-            let mut draws = Vec::with_capacity(count);
+            let mut draws = Vec::with_capacity(count.max(usize::from(model.is_some())));
             let mut worlds = Vec::with_capacity(count);
+            if model.is_some() {
+                draws.push(Draw::at(
+                    Vec3::ZERO,
+                    Material::new([1.; 3], 0.8, 0.).unwrap(),
+                ));
+            }
             for item in items.sequence_values::<Table>() {
                 let item = item?;
                 let world = Mat4::from(Affine3A::from_cols_array(&item.get(1)?));
@@ -635,7 +734,7 @@ impl App {
                 &target,
                 light,
                 mesh,
-                (&draws, &worlds, &[]),
+                (&draws, pose.unwrap_or(&worlds), factor.as_slice()),
             );
             let source = blit.source(device, &target.color);
             let mut color = attachment(view, w::Color::BLACK);
