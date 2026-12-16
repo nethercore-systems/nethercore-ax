@@ -544,6 +544,18 @@ fn preview_work() {
 fn examples_to_source() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let root = &scratch.0;
+    for example in crate::examples::EXAMPLES {
+        let dir = root.join(example.name);
+        example.copy(&dir)?;
+        let mut sessions = example
+            .sources()
+            .filter(|(name, _)| *name == "session.json");
+        assert_eq!(
+            fs::read(dir.join("session.json"))?,
+            sessions.next().unwrap().1
+        );
+        assert!(sessions.next().is_none());
+    }
     let mut fresh = edited_pickup(root)?;
     let entry = root.join("mine/main.luau");
     let original = include_str!("../../examples/pickup/round.luau");
@@ -821,6 +833,10 @@ fn paired_preview() -> Result<()> {
         fs::read(first.join("run/game.axrom"))?,
         fs::read(root.join("cli/game.axrom"))?
     );
+    assert_eq!(
+        fs::read(first.join("run/session.json"))?,
+        fs::read(root.join("cli/session.json"))?
+    );
     app.dispatch("blur", "", [0.; 2], SIZE)?;
     app.click("restart")?;
     app.serve(root)?;
@@ -938,6 +954,10 @@ fn paired_preview() -> Result<()> {
 
     let mut pickup = edited_pickup(root)?;
     assert!(kit(&["copy", "pickup", "original"])?.status.success());
+    assert_eq!(
+        fs::read(root.join("mine/session.json"))?,
+        fs::read(root.join("original/session.json"))?
+    );
     let original = root.join("original/main.luau");
     assert_eq!(
         fs::read(&original)?,

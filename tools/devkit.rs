@@ -23,7 +23,9 @@ pub enum Error {
     InvalidFile,
     Inspect(cartridge::RomError),
     MissingConsole,
-    Start(io::Error),
+    Output(String, io::Error),
+    Start(PathBuf, io::Error),
+    Wait(PathBuf, io::Error),
     Child(ExitStatus, Option<PathBuf>),
 }
 
@@ -98,11 +100,7 @@ impl<'a> Job<'a> {
         limit: usize,
     ) -> Result<Self, Error> {
         let candidate = build_with_limit(project, limit).map_err(Error::Build)?;
-        let bytes = input(
-            &project.join("session.json"),
-            "session.json",
-            limit.min(launch::JSON_LIMIT),
-        )?;
+        let bytes = input(&project.join("session.json"), limit.min(launch::JSON_LIMIT))?;
         launch::create(dir)
             .map_err(|e| Error::Stage(format!("Cannot create folder: {e}. Choose a new name.")))?;
         examples::write(&dir.join("session.json"), &bytes).map_err(Error::Stage)?;
@@ -145,20 +143,17 @@ impl<'a> Job<'a> {
     }
 }
 
-fn input(session: &Path, name: &str, cap: usize) -> Result<Vec<u8>, Error> {
-    if !session
-        .symlink_metadata()
-        .is_ok_and(|m| launch::regular(&m))
-    {
-        return Err(Error::Stage(format!(
-            "expected a regular {name} in the project"
-        )));
+fn input(path: &Path, cap: usize) -> Result<Vec<u8>, Error> {
+    let name = path.display();
+    let read_error = |e| Error::Stage(format!("cannot read {name}: {e}"));
+    if !launch::regular(&path.symlink_metadata().map_err(read_error)?) {
+        return Err(Error::Stage(format!("expected a regular file: {name}")));
     }
 
     let mut bytes = Vec::new();
-    fs::File::open(session)
+    fs::File::open(path)
         .and_then(|file| file.take(cap as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|e| Error::Stage(format!("cannot read {name}: {e}")))?;
+        .map_err(read_error)?;
     if bytes.len() > cap {
         return Err(Error::Stage(if cap < launch::JSON_LIMIT {
             format!("{name}: input exceeds host allowance")
@@ -176,16 +171,20 @@ fn console(dir: &Path, args: &[&str]) -> Result<Console, Error> {
 fn executable() -> Result<PathBuf, Error> {
     // The installation directory is trusted, not the project or PATH.
     let exe = env::current_exe()
-        .map_err(Error::Start)?
+        .map_err(|e| Error::Stage(format!("cannot locate ax-devkit: {e}")))?
         .with_file_name(format!("ax-console{}", env::consts::EXE_SUFFIX));
-    if !exe.symlink_metadata().is_ok_and(|m| launch::regular(&m)) {
-        return Err(Error::MissingConsole);
+    match exe.symlink_metadata() {
+        Ok(m) if launch::regular(&m) => Ok(exe),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::Stage(format!(
+            "cannot inspect {}: {e}",
+            exe.display()
+        ))),
+        _ => Err(Error::MissingConsole),
     }
-
-    Ok(exe)
 }
 
 fn spawn(dir: &Path, args: &[&str], out: &str) -> Result<Console, Error> {
+    let receipt = dir.join(out).join("report.json");
     let child = Command::new(executable()?)
         .current_dir(dir)
         .stdin(if cfg!(windows) {
@@ -197,15 +196,20 @@ fn spawn(dir: &Path, args: &[&str], out: &str) -> Result<Console, Error> {
         .args(args)
         .args([launch::DEVKIT_OUT, out])
         .spawn()
-        .map_err(Error::Start)?;
+        .map_err(|e| Error::Start(receipt.clone(), e))?;
     let console = Console {
         child,
-        receipt: dir.join(out).join("report.json"),
+        receipt,
         #[cfg(windows)]
         job: None,
     };
     #[cfg(windows)]
-    let console = console.admit().map_err(Error::Start)?;
+    let console = console.admit().map_err(|e| {
+        Error::Stage(format!(
+            "cannot admit ax-console ({}): {e}",
+            dir.join(out).display()
+        ))
+    })?;
     Ok(console)
 }
 
@@ -257,16 +261,21 @@ impl Console {
 
     pub fn wait(&mut self) -> Result<PathBuf, Error> {
         let _keep_open = self.child.stdin.take();
-        let status = self.child.wait().map_err(Error::Start)?;
+        let status = self
+            .child
+            .wait()
+            .map_err(|e| Error::Wait(self.receipt.clone(), e))?;
         self.result(status)
     }
 
-    pub fn poll(&mut self) -> Result<Option<PathBuf>, Error> {
+    fn try_wait(&mut self) -> Result<Option<ExitStatus>, Error> {
         self.child
             .try_wait()
-            .map_err(Error::Start)?
-            .map(|s| self.result(s))
-            .transpose()
+            .map_err(|e| Error::Wait(self.receipt.clone(), e))
+    }
+
+    pub fn poll(&mut self) -> Result<Option<PathBuf>, Error> {
+        self.try_wait()?.map(|s| self.result(s)).transpose()
     }
 
     fn result(&self, status: ExitStatus) -> Result<PathBuf, Error> {

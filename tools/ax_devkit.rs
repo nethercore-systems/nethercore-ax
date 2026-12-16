@@ -35,7 +35,11 @@ impl fmt::Display for Error {
             Self::Open(e) => write!(f, "cannot open ROM: {e}"),
             Self::Inspect(e) => write!(f, "{e}"),
             Self::MissingConsole => f.write_str("place the matching ax-console beside ax-devkit"),
-            Self::Start(e) => write!(f, "cannot start ax-console: {e}"),
+            Self::Output(context, e) => write!(f, "cannot write test output ({context}): {e}"),
+            Self::Start(path, e) => write!(f, "cannot start ax-console ({}): {e}", path.display()),
+            Self::Wait(path, e) => {
+                write!(f, "cannot wait for ax-console ({}): {e}", path.display())
+            }
             Self::Child(status, receipt) => {
                 write!(f, "Nethercore AX Console failed ({status}); ")?;
                 match receipt {

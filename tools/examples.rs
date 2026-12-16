@@ -10,6 +10,11 @@ pub struct Example {
     files: &'static [(&'static str, &'static [u8])],
 }
 
+const DUEL_SESSION: (&str, &[u8]) = (
+    "session.json",
+    include_bytes!("../examples/pickup/session.json"),
+);
+
 pub const EXAMPLES: &[Example] = &[
     Example {
         name: "workshop",
@@ -26,6 +31,7 @@ pub const EXAMPLES: &[Example] = &[
                 include_bytes!("../examples/pickup/workshop.luau"),
             ),
             ("mesh.json", include_bytes!("../examples/pickup/mesh.json")),
+            DUEL_SESSION,
         ],
     },
     Example {
@@ -43,6 +49,7 @@ pub const EXAMPLES: &[Example] = &[
                 include_bytes!("../examples/pickup/materials.luau"),
             ),
             ("mesh.json", include_bytes!("../examples/pickup/mesh.json")),
+            DUEL_SESSION,
         ],
     },
     Example {
@@ -58,6 +65,7 @@ pub const EXAMPLES: &[Example] = &[
                 include_bytes!("../examples/pickup/round-tests.json"),
             ),
             ("mesh.json", include_bytes!("../examples/pickup/mesh.json")),
+            DUEL_SESSION,
         ],
     },
     Example {
@@ -72,6 +80,7 @@ pub const EXAMPLES: &[Example] = &[
                 "tests.json",
                 include_bytes!("../examples/queries/tests.json"),
             ),
+            DUEL_SESSION,
         ],
     },
     Example {
@@ -95,6 +104,7 @@ pub const EXAMPLES: &[Example] = &[
                 "tests.json",
                 include_bytes!("../examples/pickup/tests.json"),
             ),
+            DUEL_SESSION,
         ],
     },
     Example {
@@ -116,6 +126,7 @@ pub const EXAMPLES: &[Example] = &[
                 "riders.png",
                 include_bytes!("../examples/pickup/riders.png"),
             ),
+            DUEL_SESSION,
         ],
     },
     Example {
@@ -153,6 +164,7 @@ pub const EXAMPLES: &[Example] = &[
                 "wing/mesh.bin",
                 include_bytes!("../examples/pickup/wing/mesh.bin"),
             ),
+            DUEL_SESSION,
         ],
     },
 ];
@@ -189,9 +201,6 @@ impl Example {
     }
 
     pub fn sources(&self) -> impl Iterator<Item = (&'static str, &'static [u8])> {
-        self.files.iter().copied().chain([(
-            "session.json",
-            include_bytes!("../examples/pickup/session.json").as_slice(),
-        )])
+        self.files.iter().copied()
     }
 }

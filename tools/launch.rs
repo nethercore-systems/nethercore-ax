@@ -124,15 +124,28 @@ pub fn regular(meta: &fs::Metadata) -> bool {
     meta.is_file()
 }
 
+pub fn identifier(name: &str) -> Result<(), &'static str> {
+    if !(1..=128).contains(&name.len()) {
+        return Err("use 1–128 bytes");
+    }
+    if !name.as_bytes()[0].is_ascii_alphanumeric() {
+        return Err("start with an ASCII letter or digit");
+    }
+    if name.ends_with('.') {
+        return Err("do not end with a dot");
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err("use only ASCII letters, digits, dots, underscores and hyphens");
+    }
+    Ok(())
+}
+
 // Portable leaf names only, including on Unix. Exclude Win32 devices and streams.
 pub fn leaf(name: &str) -> bool {
-    if !(1..=128).contains(&name.len())
-        || !name.as_bytes()[0].is_ascii_alphanumeric()
-        || name.ends_with('.')
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    {
+    if identifier(name).is_err() {
         return false;
     }
     let stem = name.split('.').next().unwrap().to_ascii_uppercase();
