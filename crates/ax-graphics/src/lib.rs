@@ -45,6 +45,10 @@ pub struct Mesh {
     images: Option<w::TextureView>,
 }
 impl Mesh {
+    pub fn triangles(&self, instances: usize) -> usize {
+        (self.count as usize / 3).saturating_mul(instances)
+    }
+
     fn buffers(device: &w::Device, vertices: &[u8], indices: &[u8]) -> Self {
         Self {
             vertices: buffer(device, "mesh vertices", vertices, w::BufferUsages::VERTEX),

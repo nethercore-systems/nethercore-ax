@@ -396,12 +396,7 @@ impl<'a> Scene<'a> {
         let pixels = span as usize * height as usize;
         let instances: usize = views.iter().map(|view| view.meshes.len()).sum();
         let quads: usize = views.iter().map(|v| v.hud.len()).sum();
-        // Bound even adversarial overdraw (every triangle covers its entire view).
-        let triangles = self.asset.indices().len() / 3;
-        let work = triangles
-            .saturating_mul(instances)
-            .saturating_add(2 * quads);
-        if work.saturating_mul(pixels) > 1 << 30 {
+        if !surface::fits_frame(pixels, self.mesh.triangles(instances), quads) {
             return Err(unsupported("frame_work"));
         }
         let _plan = self

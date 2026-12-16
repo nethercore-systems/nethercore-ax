@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::{fmt, io::Read, time::Duration};
 
 mod inspect;
-pub use inspect::{inspect, inspect_mesh};
+pub use inspect::inspect_mesh;
 
 const HEADER: usize = 16;
 const ACQUISITION: usize = MAX_PACKAGED_BYTES + 1;

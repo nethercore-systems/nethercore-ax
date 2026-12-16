@@ -169,6 +169,27 @@ fn moved_rom() -> Result<()> {
 }
 
 #[test]
+fn preview_work() {
+    let budgets = Budgets::new(32 << 20);
+    assert!(surface::fits_frame(1024 * 1024, 1022, 1));
+    assert!(!surface::fits_frame(1024 * 1024, 1023, 1));
+    assert!(App::preview_target(&budgets, SIZE, 0, usize::MAX).is_none());
+    for (size, triangles, expected) in [
+        ([1024, 1024], 1023, [1024, 1024]),
+        ([1024, 1024], 1024, [1024, 1024]),
+        ([1024, 1024], 1025, [512, 512]),
+        ([1136, 614], 1600, [568, 307]),
+        ([704, 446], 1600, [704, 446]),
+    ] {
+        assert_eq!(
+            App::preview_target(&budgets, size, 0, triangles).unwrap().0,
+            expected
+        );
+    }
+    assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
+}
+
+#[test]
 fn examples_to_source() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let root = &scratch.0;
@@ -728,7 +749,7 @@ fn dirty_resize() -> Result<()> {
                 .unwrap();
             let [_, _, w, h]: [u32; 4] = app.state.get("view")?;
             let (target, _scene) =
-                App::preview_target(&budgets, [w, h], count * (64 + size_of::<Draw>())).unwrap();
+                App::preview_target(&budgets, [w, h], count * (64 + size_of::<Draw>()), 0).unwrap();
             assert_eq!(target == [w, h], size[0] != 5120);
             println!(
                 "{count} children {size:?} target {target:?} temporary {:?} graphics {:?}",
@@ -758,7 +779,7 @@ fn recover_dirty_editor() -> Result<()> {
     assert!(app.deliver("paint", "", [0.; 2], SIZE, &small).is_err());
     assert_eq!(small.usage(Pool::Temporary).peak, 0);
     let full = small.reserve(Pool::PlannedGraphics, 128 << 20).unwrap();
-    assert!(App::preview_target(&small, SIZE, 0).is_none());
+    assert!(App::preview_target(&small, SIZE, 0, 0).is_none());
     drop(full);
     assert!(app.vm.run(|lua| charge_native(lua, u32::MAX)).is_err());
     assert!(app.dispatch("paint", "", [0.; 2], SIZE).is_err());
@@ -1803,6 +1824,7 @@ fn placed_viewport() -> Result<()> {
         );
         let view = output.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
+        let prior = budgets.usage(Pool::PlannedGraphics).live;
         let _charge = app
             .viewport(
                 &device,
@@ -1818,6 +1840,12 @@ fn placed_viewport() -> Result<()> {
                 &budgets,
             )?
             .unwrap();
+        let dense = model.is_some_and(|m| m.mesh.triangles(1) == 1600);
+        if dense {
+            let bytes = budgets.usage(Pool::PlannedGraphics).live - prior;
+            let pixels = if size == SIZE { 568 * 307 } else { 704 * 446 };
+            assert!((pixels * 12..pixels * 12 + 1024).contains(&bytes));
+        }
         let mut ui = Frame::new(quads.len());
         ui.view(size, Canvas::new([0, 0, width, height], None), &quads);
         assert!(bitmap.draw(&device, &mut encoder, &view, &ui) > 0);
@@ -1830,13 +1858,16 @@ fn placed_viewport() -> Result<()> {
         });
         let [left, top, span, h]: [u32; 4] = app.state.get("view")?;
         let center = left + span / 2;
-        for (i, x) in [center - h / 6, center + h / 6].into_iter().enumerate() {
+        let points = if model.is_some_and(|m| !m.poses.is_empty()) {
+            // Pickup at rest and displaced four metres up or down.
+            let percent = if dense { 85 } else { 15 };
+            [(center, top + h / 2), (center, top + h * percent / 100)]
+        } else {
+            [center - h / 6, center + h / 6].map(|x| (x, top + h / 2 - h / 10))
+        };
+        for (i, (x, y)) in points.into_iter().enumerate() {
             let mut src = output.as_image_copy();
-            src.origin = w::Origin3d {
-                x,
-                y: top + h / 2 - h / 10,
-                z: 0,
-            };
+            src.origin = w::Origin3d { x, y, z: 0 };
             encoder.copy_texture_to_buffer(
                 src,
                 w::TexelCopyBufferInfo {
@@ -1878,16 +1909,29 @@ fn placed_viewport() -> Result<()> {
         assert!(current[0][0] > current[0][2].saturating_add(40));
         assert_eq!(current[1], old[1]);
     }
-    let mut viewer = App::start(None)?;
+    let edit = variant("viewport-dirty", START)?;
+    let mut viewer = App::start(Some(&edit))?;
+    viewer.enter("field:target", "25")?;
     let scratch = projects::Scratch::new()?;
     let path = scratch.0.join("model.axrom");
     let mut source: serde_json::Value =
         serde_json::from_str(include_str!("../../examples/pickup/mesh.json"))?;
+    let mut lifted = source.clone();
+    lifted["skin"] = serde_json::json!({"clip":"lift", "influences":vec![[[0,1]];5],
+        "joints":[{"translation":[0,0,0],"rotation":[0,0,0,1],"scale":[1,1,1],
+        "inverse_bind":[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1],
+        "channels":[{"path":"translation","interpolation":"LINEAR","times":[0,0.5],"values":[[0,0,0],[0,4,0]]}]}]});
+    let mut dense = lifted.clone();
+    dense["skin"]["joints"][0]["channels"][0]["values"][1][1] = (-4).into();
+    dense["triangles"] =
+        serde_json::json!([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]].repeat(400));
     source["normals"] = serde_json::json!(vec![[0, 0, 1]; 5]);
     source["surface"] = serde_json::json!({"uv":vec![[0,0];5], "tangents":vec![[1,0,0,1];5],"images":{"size":[1,1],"layers":[[[255,0,0,255]],[[0,0,255,255]]]}});
     for (i, data) in [
         source.to_string(),
         include_str!("../../examples/pickup/pose.json").into(),
+        lifted.to_string(),
+        dense.to_string(),
     ]
     .into_iter()
     .enumerate()
@@ -1918,11 +1962,26 @@ fn placed_viewport() -> Result<()> {
             assert!(red.iter().all(|p| p[0] > p[2]) && blue.iter().all(|p| p[2] > p[0]));
         } else {
             assert_ne!(m.poses[0], m.poses[1]);
+            let rest = render(&viewer, SIZE, Some(&m))?;
             viewer.click("pose")?;
             assert_eq!(viewer.state.get::<usize>("pose")?, 1);
-            render(&viewer, SIZE, Some(&m))?;
+            for size in sizes {
+                let raised = render(&viewer, size, Some(&m))?;
+                if i >= 2 {
+                    assert_eq!(m.mesh.triangles(2), if i == 2 { 8 } else { 3200 });
+                    println!("Lift {size:?} {rest:?} -> {raised:?}");
+                    assert!(rest[0][0] > rest[1][0].saturating_add(40));
+                    assert!(raised[1][0] > raised[0][0].saturating_add(40));
+                }
+            }
+            viewer.click("model")?;
+            viewer.check(
+                "s.romLine(0) and not s.showMesh and d.dirty and r.training.properties.target==25",
+            )?;
         }
     }
+    drop(viewer);
+    fs::remove_dir_all(edit)?;
     assert_eq!(budgets.usage(Pool::Resident).live, 0);
     assert_eq!(budgets.usage(Pool::Temporary).live, 0);
     assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);

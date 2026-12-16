@@ -206,21 +206,24 @@ impl<'a> Model<'a> {
             .reserve(Pool::Resident, count * 64)
             .map_err(|_| "pose budget")?;
         let mut poses = Vec::new();
-        let [lo, hi] = m.bounds.map(Vec3::from);
-        let center = lo * 0.5 + hi * 0.5;
-        let radius = (hi - center).length();
-        if !radius.is_normal() || !center.is_finite() || !(1. / radius).is_finite() {
-            return Err("mesh scale".into());
-        }
+        let [mut lo, mut hi] = m.bounds.map(Vec3::from);
         if let Some(skin) = m.skin {
             for i in 0..skin.clip_ids().len() {
                 for t in [0., skin.named.map_or(0.5, |pair| pair[i].1 * 0.5)] {
                     let mut pose = vec![[0.; 16]; skin.joint_count()];
                     skin.sample_clip(i, Some(t), &mut pose)?;
-                    surface::pose_bounds(m.bounds, &pose)?;
+                    // Keep a stable frame across pose changes, including root motion.
+                    let [min, max] = surface::pose_bounds(m.bounds, &pose)?.map(Vec3::from);
+                    lo = lo.min(min);
+                    hi = hi.max(max);
                     poses.push(pose);
                 }
             }
+        }
+        let center = lo * 0.5 + hi * 0.5;
+        let radius = (hi - center).length();
+        if !radius.is_normal() || !center.is_finite() || !(1. / radius).is_finite() {
+            return Err("mesh scale".into());
         }
         let (renderer, mesh, _stage, _) = surface::upload(device, queue, m, budgets, usage)?;
         queue.submit([]);

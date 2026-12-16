@@ -3,10 +3,6 @@ use super::{Budgets, CartridgeSlot, Pool, Read, Rom, RomError, opus, tracker};
 use serde_json::{Value, json};
 
 /// Inspect one complete stream in a fresh admission domain. No session or Game.
-pub fn inspect(input: impl Read) -> Result<Value, RomError> {
-    inspect_mesh(input, |_| ())
-}
-
 /// Lend validated geometry to the editor before releasing the reader's reservations.
 pub fn inspect_mesh(
     input: impl Read,

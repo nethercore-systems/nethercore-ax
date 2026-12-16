@@ -631,10 +631,14 @@ impl App {
         budgets: &Budgets,
         mut size: [u32; 2],
         buffers: usize,
+        triangles: usize,
     ) -> Option<([u32; 2], Reservation<'_>)> {
         while !size.contains(&0) {
-            let bytes = size[0] as usize * size[1] as usize * 12 + 96 + buffers;
-            if let Ok(charge) = budgets.reserve(Pool::PlannedGraphics, bytes) {
+            let pixels = size[0] as usize * size[1] as usize;
+            if surface::fits_frame(pixels, triangles, 0)
+                && let Ok(charge) =
+                    budgets.reserve(Pool::PlannedGraphics, pixels * 12 + 96 + buffers)
+            {
                 return Some((size, charge));
             }
             size = size.map(|n| n / 2);
@@ -686,10 +690,6 @@ impl App {
             let Ok(_staging) = budgets.reserve(Pool::Temporary, buffers) else {
                 return Ok(None);
             };
-            let Some((size, charge)) = Self::preview_target(budgets, [w as u32, h as u32], buffers)
-            else {
-                return Ok(None);
-            };
             let mut draws = Vec::with_capacity(count.max(usize::from(model.is_some())));
             let mut worlds = Vec::with_capacity(count);
             if model.is_some() {
@@ -721,6 +721,14 @@ impl App {
                     )
                 });
             }
+            let Some((size, charge)) = Self::preview_target(
+                budgets,
+                [w as u32, h as u32],
+                buffers,
+                mesh.triangles(draws.len()),
+            ) else {
+                return Ok(None);
+            };
             let target = Targets::new(device, size);
             let light = Lighting {
                 clip,
