@@ -206,6 +206,20 @@ $p.ExitCode
 
 Use a new output name on replay. The [graphical launcher](https://github.com/nethercore-systems/nethercore-ax/issues/119) and [open/reset controls](https://github.com/nethercore-systems/nethercore-ax/issues/257) are planned. [#218](https://github.com/nethercore-systems/nethercore-ax/issues/218) will check the independent author handoff with prebuilt tools outside the checkout.
 
+## Run project tests
+
+From a writable folder with the paired applications on PATH, run `ax-devkit copy pickup race`, then `ax-devkit test race` or `ax-devkit test race --scenario tie`. For Queries use `ax-devkit copy queries sensor` and `ax-devkit test sensor --scenario lanes`. `check` remains a short smoke run. `test` exports once and prints a fresh test folder, the Console replay command for each selected case and its receipt. Run that command inside the folder with a fresh output name. Only Console executes the game. A changed reward in `race/main.luau` should fail `tie`; restore it and rerun the same command.
+
+[tests.json](../examples/pickup/tests.json) version 1 lists button names in bit order and 1–32 uniquely named scenarios. Each supplies 1–4096 ticks, one held mask per seat (pressed on the first tick), and a version 1 expectation for the session seed, zero-based first result tick and ordered seat scores. Expanded inputs are limited to 8 MiB per suite. This CPU profile does not record live input or compare media; `--capture` is refused.
+
+## Edit and replay the 3D room
+
+Run `ax-devkit copy room studio`. Open `studio` in DevKit, select `plinth`, open **Assets**, orbit `block`, advance to `globe` and compare **Saved sizes**. Return to **Scene**. Change the first scale from 1.5 to 2, undo, redo, save and reopen. The plinth remains under the rotated `stand`; the other blocks keep their dimensions. Run `ax-devkit test studio`. Move the generated ROM and session to a fresh directory. On Windows, from that directory run `ax-console window game.axrom --session session.json --ticks 3600 --split-kbm --out play`. Press F8 with both controls released, then hold Space or the right mouse button to move the two cameras independently.
+
+In `draw`, `ax.mesh(id, world, material[, clip, seconds])` uses the twelve column-major affine values from `ax.record(idOfPlacement).world`. The translation-only form remains for single-mesh projects. `ax.camera(mode, eye, target, vertical, near, far)` sets one camera per draw with +Y up. Use `perspective` with vertical radians in (0, π) or `orthographic` with positive vertical span in metres. Use positive near and larger far. Omit the camera for the original fixed view. `check-texture` accepts `--spectator` after the input arguments for one slotless view of the same simulation.
+
+From the checkout after building both release binaries, run `python tools/mesh_check.py FRESH_DIRECTORY --room` with an offscreen adapter. It moves the exports, removes the editable copies and compares Console frames at two sizes. Seed 2, neutral ticks 0 and 1: gold globe between cyan and pink blocks, opposite walls. At tick 179 compare both buttons held with only seat two held. The wrong mesh, material, parent position and camera must each fail a landmark even though the score agrees.
+
 ## Edit a scene in DevKit
 
 With both executables together, run `ax-devkit copy workshop mine` in a writable folder. Launch `ax-devkit` with no arguments and drop `mine` or its `ax.toml` on the window. Starting in `mine` opens it directly. CLI commands bypass the window. Opening a project does not run its scripts.
@@ -219,7 +233,7 @@ Click a viewport label marked `+` repeatedly to cycle through overlapping record
 3. Select `west` in the hierarchy or by its viewport label. Use **Move X** to drag left or enter `-2` in the first Position field. Change `amount` to `40`. Undo and redo; `east` should stay at `10`. Tab or Shift-Tab moves focus; Enter activates. Orbit and zoom change only the view.
 4. Save, close and reopen `mine`. The scenes are named region records in one `ax.toml`; each placement has a distinct ID and references the same mesh. From the parent directory run `ax-devkit check mine result` with a fresh output name. The separate Console reports scores `40` and `10` in `result/receipt/report.json`. The untouched starter produces no result.
 
-For material editing, run `ax-devkit copy materials palette` and open `palette`. Select `west`, then `material` → `red`. Save and reopen. `east` stays blue. `ax-devkit check palette colors` reports the two RGB24 values, 16711680 and 255. This project declares `material` as a record reference and `base` as a number bounded by 0 and 16777215. The inspector offers records with integral base colors for this convention. **Mesh** attaches the project's single catalog mesh or detaches it with **None**; it does not edit the source asset.
+For material editing, run `ax-devkit copy materials palette` and open `palette`. Select `west`, then `material` → `red`. Save and reopen. `east` stays blue. `ax-devkit check palette colors` reports the two RGB24 values, 16711680 and 255. This project declares `material` as a record reference and `base` as a number bounded by 0 and 16777215. The inspector offers records with integral base colors for this convention. **Mesh** attaches a catalog mesh or detaches it with **None**; it does not edit the source asset.
 
 ## Planned DevKit workflow
 

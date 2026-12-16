@@ -213,12 +213,33 @@ fn candidate(header: &[u8], body: &[u8], mesh: &StaticMesh<'_>, motion: f64) -> 
     let mut decoded = vec![0; record.resident];
     record.decode(&mut decoded).ok()?;
     super::validate(&decoded).ok()?;
+    let vertices = &decoded[header.len()..];
+    for face in mesh.geometry()[mesh.vertex_bytes..].chunks_exact(12) {
+        let signs = |data: &[u8]| {
+            super::orientation(
+                [0, 4, 8].map(|i| point(&data[word(&face[i..]) as usize * mesh.stride..])),
+            )
+        };
+        // A strictly positive normal dot product is certain if at least one
+        // component agrees and none oppose. Otherwise retain the float record.
+        let mut agrees = false;
+        for (a, b) in signs(body).into_iter().zip(signs(vertices)) {
+            if !a.is_eq() && !b.is_eq() {
+                if a != b {
+                    return None;
+                }
+                agrees = true;
+            }
+        }
+        if !agrees {
+            return None;
+        }
+    }
     if let Some(images) = mesh.images {
         // Each interpolated texel boundary is a segment ending on triangle
         // edges. At any decoded crossing the original UV differs by at most
         // the larger endpoint error. Divide by the original edge span to
         // bound the shift of *every* crossing, regardless of repeat count.
-        let vertices = &decoded[header.len()..];
         for face in mesh.geometry()[mesh.vertex_bytes..].chunks_exact(12) {
             for (offset, size) in [24, 28].into_iter().zip(images.size) {
                 if size == 1 {
@@ -657,6 +678,34 @@ fn selected(mesh: &serde_json::Value) -> (bool, Vec<u8>) {
     let mut dst = vec![0; record.resident];
     record.decode(&mut dst).unwrap();
     (record.stride == record.target, dst)
+}
+
+#[test]
+fn compact_mesh_preserves_front() {
+    use serde_json::json;
+    for axis in 0..3 {
+        for reverse in [false, true] {
+            let (_, mut mesh) = compact_fixture::fixture(false);
+            for p in mesh["positions"].as_array_mut().unwrap() {
+                p.as_array_mut().unwrap().rotate_left(axis);
+            }
+            if reverse {
+                for face in mesh["triangles"].as_array_mut().unwrap() {
+                    face.as_array_mut().unwrap().swap(0, 1);
+                }
+            }
+            assert!(!selected(&mesh).0);
+            // In units of the quantization grid: reversal, collapse, safe.
+            for (x, y, float) in [(1.51, 1.49, true), (0.4, 0.4, true), (1.51, 2.51, false)] {
+                for (i, (x, y)) in [(0., 0.), (3.49, 1.51), (x, y)].into_iter().enumerate() {
+                    let mut p = [-0.9 + x * 1.8 / 65535., -0.33 + y * 0.66 / 65535., 0.];
+                    p.rotate_left(axis);
+                    mesh["positions"][i] = json!(p);
+                }
+                assert_eq!(selected(&mesh).0, float, "{axis} {reverse} {y}");
+            }
+        }
+    }
 }
 
 #[test]

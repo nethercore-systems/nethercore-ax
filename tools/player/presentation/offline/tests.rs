@@ -7,6 +7,88 @@ use ax_bench::cartridge::export::build;
 use std::fs;
 
 #[test]
+#[ignore = "requires an offscreen GPU adapter"]
+fn room_switch() {
+    use super::super::Scene;
+    crate::ax_compile_worker();
+    let root = std::env::temp_dir().join(format!("ax-room-switch-{}", std::process::id()));
+    let source = root.join("source");
+    fs::create_dir_all(&source).unwrap();
+    let pickup = Path::new("examples/pickup");
+    for folder in ["block", "globe"] {
+        fs::create_dir(source.join(folder)).unwrap();
+        let file = format!("{folder}/mesh.json");
+        fs::copy(pickup.join(&file), source.join(file)).unwrap();
+    }
+    fs::copy(pickup.join("room.toml"), source.join("ax.toml")).unwrap();
+    fs::copy(pickup.join("room.luau"), source.join("main.luau")).unwrap();
+    let session = root.join("session.json");
+    fs::copy(pickup.join("session.json"), &session).unwrap();
+    let a = root.join("a.axrom");
+    let b = root.join("b.axrom");
+    build(&source).unwrap().publish(&a).unwrap();
+    let file = source.join("globe/mesh.json");
+    let mut globe: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for point in globe["positions"].as_array_mut().unwrap() {
+        point[0] = (point[0].as_f64().unwrap() * 0.5).into();
+    }
+    fs::write(file, globe.to_string()).unwrap();
+    build(&source).unwrap().publish(&b).unwrap();
+    fs::remove_dir_all(source).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    let mut images = Vec::new();
+    for (i, path) in [&a, &b, &a].into_iter().enumerate() {
+        let dir = root.join(i.to_string());
+        fs::create_dir(&dir).unwrap();
+        menu.select(path.clone()).unwrap();
+        menu.event("reset", [-1.; 2], |_| unreachable!()).unwrap();
+        menu.event("Enter", [-1.; 2], |setup| {
+            assert!(setup);
+            Ok(Some(session.clone()))
+        })
+        .unwrap();
+        assert!(menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap());
+        menu.play(|launcher, mut game, _| {
+            let generation = Generation::default();
+            let frame = generation.record(-1, game.draw(&[Some(1), Some(2)]).unwrap());
+            let mut scene = Scene::offscreen(launcher.rom(), &budgets, generation).unwrap();
+            let mut artifacts = vec![];
+            scene
+                .frame(
+                    &frame,
+                    [640, 256],
+                    None,
+                    &mut Proof {
+                        check: true,
+                        dir: &dir,
+                        artifacts: &mut artifacts,
+                    },
+                )
+                .unwrap();
+            scene.drain().unwrap();
+            assert_eq!(scene.report["mesh_uploads"], 2);
+            assert_eq!(artifacts[0]["frame"]["indexed_draws"], 6);
+            images.push(fs::read(dir.join("frame-1.raw")).unwrap());
+            Ok(false)
+        })
+        .unwrap();
+        menu.back("");
+        menu.event("reset", [-1.; 2], |_| unreachable!()).unwrap();
+        assert!(menu.select(session.clone()).is_err());
+        for pool in [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics] {
+            assert_eq!(budgets.usage(pool).live, 0);
+        }
+    }
+    assert!(images[0] == images[2]);
+    for (x, y, same) in [(68, 150, true), (184, 124, false), (236, 155, true)] {
+        let k = (640 * y + x) * 4;
+        assert_eq!(images[0][k..k + 4] == images[1][k..k + 4], same);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reset_and_switch() {
     crate::ax_compile_worker();
     let root = std::env::temp_dir().join(format!("AX offline {}", std::process::id()));

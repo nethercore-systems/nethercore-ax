@@ -99,7 +99,7 @@ pub struct Report {
     pub source_bytes: usize,
     pub compiled_bytes: usize,
     pub compressed_bytes: usize,
-    pub mesh: Option<MeshReport>,
+    pub meshes: Vec<MeshReport>,
     pub scene_bytes: usize,
     pub trackers: TrackerReport,
     pub streams: StreamReport,
@@ -110,7 +110,7 @@ pub struct Report {
 pub struct MeshReport {
     pub encoding: &'static str,
     pub id: String,
-    pub source: &'static str,
+    pub source: String,
     pub original: usize,
     pub stored: usize,
     pub resident: usize,
@@ -124,11 +124,12 @@ impl Report {
             + self.scene_bytes
             + self.trackers.resident
             + self.streams.resident
-            + self.mesh.as_ref().map_or(0, |m| m.resident)
+            + self.meshes.iter().map(|m| m.resident).sum::<usize>()
+            + mesh::directory_bytes(self.meshes.len())
     }
 
     pub fn planned_graphics(&self) -> usize {
-        self.mesh.as_ref().map_or(0, |m| m.planned_graphics)
+        self.meshes.iter().map(|m| m.planned_graphics).sum()
     }
 }
 
@@ -154,7 +155,8 @@ impl fmt::Display for Report {
                 self.scene_bytes
             )?;
         }
-        if let Some(m) = &self.mesh {
+        let mesh_bytes = self.meshes.iter().map(|m| m.stored).sum::<usize>();
+        for m in &self.meshes {
             let payload = m.resident;
             writeln!(
                 f,
@@ -173,7 +175,7 @@ impl fmt::Display for Report {
                 - self.manifest_bytes
                 - self.compressed_bytes
                 - self.scene_bytes
-                - self.mesh.as_ref().map_or(0, |m| m.stored),
+                - mesh_bytes,
             self.resident_bytes(),
             self.planned_graphics()
         )?;
@@ -190,7 +192,7 @@ impl fmt::Display for Report {
                     .stored
                     .max(self.scene_bytes)
                     .max(self.compressed_bytes)
-                    .max(self.mesh.as_ref().map_or(0, |m| m.stored))
+                    .max(mesh_bytes)
             && let Some(a) = self
                 .streams
                 .assets
@@ -203,24 +205,17 @@ impl fmt::Display for Report {
                 a.name
             )?;
         } else if size > MAX_PACKAGED_BYTES
-            && self.trackers.stored
-                >= self
-                    .scene_bytes
-                    .max(self.compressed_bytes)
-                    .max(self.mesh.as_ref().map_or(0, |m| m.stored))
+            && self.trackers.stored >= self.scene_bytes.max(self.compressed_bytes).max(mesh_bytes)
             && let Some(m) = self.trackers.assets.iter().max_by_key(|m| m.stored)
         {
             write!(f, "\n{}: trim unused module samples", m.name)?;
         } else if size > MAX_PACKAGED_BYTES
-            && self.scene_bytes
-                > self
-                    .compressed_bytes
-                    .max(self.mesh.as_ref().map_or(0, |m| m.stored))
+            && self.scene_bytes > self.compressed_bytes.max(mesh_bytes)
         {
             write!(f, "\nax.toml: remove unused scene properties")?;
         } else if size > MAX_PACKAGED_BYTES
-            && let Some(m) = &self.mesh
-            && m.stored > self.compressed_bytes
+            && let Some(m) = self.meshes.iter().max_by_key(|m| m.stored)
+            && mesh_bytes > self.compressed_bytes
         {
             write!(
                 f,
@@ -306,21 +301,33 @@ fn replace(
 
 fn regular_file(project: &Path, name: &str) -> Result<File, Diagnostic> {
     let path = project.join(name);
-    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && !reparse(&m))
+    {
         return Err(Diagnostic::new(
             "io",
-            format!("{name}:1: expected a regular project file, not a link"),
+            format!(
+                "{name}:1: expected a regular project file, not a link; restore the file or correct its path"
+            ),
         ));
     }
     File::open(path)
         .map_err(|_| Diagnostic::new("io", format!("{name}:1: cannot open project file")))
 }
 
-fn limited_input(project: &Path, name: &str, limit: usize) -> Result<String, Diagnostic> {
-    let mut text = String::new();
+fn read_bytes(project: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Diagnostic> {
+    let mut bytes = Vec::new();
     regular_file(project, name)?
         .take((limit as u64).saturating_add(1))
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Diagnostic::new("io", format!("{name}:1: cannot read project file")))?;
+    document::observe(project, name, &bytes)?;
+    Ok(bytes)
+}
+
+fn limited_input(project: &Path, name: &str, limit: usize) -> Result<String, Diagnostic> {
+    let text = String::from_utf8(read_bytes(project, name, limit)?)
         .map_err(|_| Diagnostic::new("io", format!("{name}:1: expected readable UTF-8 text")))?;
     if text.len() > limit {
         return Err(Diagnostic::new(
@@ -357,13 +364,15 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
     let expanded = word(source.len())?;
     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(source.as_bytes(), 1);
     let mut bytes = b"AXCR".to_vec();
-    let envelope: u16 = if !streams.is_empty() {
+    let envelope: u16 = if mesh.len() > 1 {
+        7
+    } else if !streams.is_empty() {
         6
     } else if !trackers.is_empty() {
         5
     } else if !scene.is_empty() {
         4
-    } else if mesh.is_some() {
+    } else if !mesh.is_empty() {
         3
     } else {
         2
@@ -375,9 +384,12 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
     bytes.extend_from_slice(&manifest);
     bytes.extend(expanded);
     bytes.extend_from_slice(&compressed);
+    if envelope == 7 && streams.is_empty() {
+        bytes.extend([0; 4]);
+    }
     let streams =
         streams::process(project, &streams, limit, Some(&mut bytes)).map_err(|e| e.detail)?;
-    if envelope == 6 && trackers.is_empty() {
+    if envelope >= 6 && trackers.is_empty() {
         bytes.extend([0; 4]);
     }
     let trackers = trackers::pack(project, trackers, limit, &mut bytes)?;
@@ -385,13 +397,22 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
         bytes.extend(word(scene.len())?);
         bytes.extend_from_slice(&scene);
     }
-    let mesh = if let Some(input) = mesh {
-        let (section, report) = input.export(project, limit).map_err(|e| e.detail)?;
+    let mut meshes = Vec::new();
+    if envelope == 7 {
+        bytes.extend(word(mesh.len())?);
+    }
+    let mut remaining = limit.min(super::budget::RESIDENT_LIMIT);
+    for input in mesh {
+        let (section, report) = input.export(project, remaining).map_err(|e| e.detail)?;
+        remaining = remaining
+            .checked_sub(report.original)
+            .ok_or("mesh sources exceed import allowance")?;
+        if envelope == 7 {
+            bytes.extend(word(section.len())?);
+        }
         bytes.extend(section);
-        Some(report)
-    } else {
-        None
-    };
+        meshes.push(report);
+    }
     let report = Report {
         project_bytes: config.len(),
         manifest_bytes: manifest.len(),
@@ -402,7 +423,7 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
         scene_bytes: scene.len(),
         streams,
         trackers,
-        mesh,
+        meshes,
         final_bytes: bytes.len(),
     };
     Ok(Build { bytes, report })
@@ -411,11 +432,60 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
 #[derive(PartialEq)]
 struct MeshInput {
     id: String,
+    folder: Option<String>,
     source: &'static str,
 }
 
+fn reparse(_meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        _meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 impl MeshInput {
+    fn name(&self) -> String {
+        match &self.folder {
+            Some(folder) => format!("{folder}/{}", self.source),
+            None => self.source.to_owned(),
+        }
+    }
     fn load(&self, root: &Path, limit: usize) -> Result<(mesh::Source, usize), Diagnostic> {
+        let dir;
+        let root = if let Some(folder) = &self.folder {
+            dir = root.join(folder);
+            if !dir
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !reparse(&m))
+            {
+                return Err(format!(
+                    "{}: restore the project folder or update ax.toml; links are not allowed",
+                    self.name()
+                )
+                .into());
+            }
+            dir.as_path()
+        } else {
+            root
+        };
+        self.read(root, limit).map_err(|mut e| {
+            if e.code == "limit" {
+                e.detail
+                    .push_str(&format!("; reduce source size ({limit} bytes available)"));
+            }
+            if let Some(folder) = &self.folder {
+                e.detail = format!("{folder}/{}", e.detail);
+            }
+            e
+        })
+    }
+
+    fn read(&self, root: &Path, limit: usize) -> Result<(mesh::Source, usize), Diagnostic> {
         if matches!(self.source, gltf::NAME | gltf::GLB) {
             gltf::load(root, self.source, limit)
         } else {
@@ -424,16 +494,19 @@ impl MeshInput {
         }
     }
 
-    fn prepare(&self, root: &Path, limit: usize) -> Result<Vec<u8>, Diagnostic> {
-        let (geometry, _) = self.load(root, limit)?;
+    fn prepare(&self, root: &Path, remaining: &mut usize) -> Result<Vec<u8>, Diagnostic> {
+        let (geometry, original) = self.load(root, *remaining)?;
+        *remaining = remaining
+            .checked_sub(original)
+            .ok_or("mesh sources exceed import allowance")?;
         let (bytes, _) =
-            mesh::prepare(&self.id, geometry).map_err(|why| format!("{}: {why}", self.source))?;
+            mesh::prepare(&self.id, geometry).map_err(|why| format!("{}: {why}", self.name()))?;
         Ok(bytes)
     }
 
     fn export(&self, root: &Path, limit: usize) -> Result<(Vec<u8>, MeshReport), Diagnostic> {
         let (geometry, original) = self.load(root, limit)?;
-        let error = |why| format!("{}: {why}", self.source);
+        let error = |why| format!("{}: {why}", self.name());
         let (bytes, planned_graphics) = mesh::encode(&self.id, geometry).map_err(error)?;
         let payload = bytes.len() - mesh::CHECKSUM;
         let (encoding, resident) = match bytes[0] {
@@ -450,7 +523,7 @@ impl MeshInput {
         let report = MeshReport {
             encoding,
             id: self.id.clone(),
-            source: self.source,
+            source: self.name(),
             original,
             stored: bytes.len(),
             resident,
@@ -465,7 +538,7 @@ struct Declarations {
     streams: streams::Inputs,
     schema: u16,
     manifest: Vec<u8>,
-    mesh: Option<MeshInput>,
+    mesh: Vec<MeshInput>,
     scene: Vec<u8>,
     fields: scene::Schema,
 }
@@ -499,6 +572,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 | "modes"
                 | "actions"
                 | "mesh"
+                | "meshes"
                 | "mesh_source"
                 | "trackers"
                 | "streams"
@@ -540,8 +614,48 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             ));
         }
     };
+    let mut mesh: Vec<_> = mesh_id
+        .map(|id| MeshInput {
+            id,
+            source,
+            folder: None,
+        })
+        .into_iter()
+        .collect();
+    if let Some(item) = root.get("meshes") {
+        let table = item
+            .as_table()
+            .filter(|t| !t.is_empty() && mesh.is_empty())
+            .ok_or_else(|| field("meshes", "use either mesh or a nonempty [meshes] table"))?;
+        let mut folders = BTreeSet::new();
+        for (id, value) in table {
+            let (folder, file) = value
+                .as_str()
+                .and_then(|s| s.split_once('/'))
+                .filter(|(dir, _)| valid_id(id) && trackers::stem(dir) && folders.insert(*dir))
+                .ok_or_else(|| {
+                    field(
+                        "meshes",
+                        "use distinct IDs and project folders: id = 'folder/mesh.json'",
+                    )
+                })?;
+            let source = match file {
+                "mesh.json" => "mesh.json",
+                gltf::NAME => gltf::NAME,
+                gltf::GLB => gltf::GLB,
+                _ => return Err(field("meshes", "use mesh.json, mesh.gltf or mesh.glb")),
+            };
+            mesh.push(MeshInput {
+                id: id.into(),
+                folder: Some(folder.into()),
+                source,
+            });
+        }
+        mesh.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    }
+    let ids: Vec<_> = mesh.iter().map(|m| m.id.as_str()).collect();
     let (scene, fields) = match root.get("scene") {
-        Some(item) => scene::encode(item, mesh_id.as_deref()).map_err(|mut e| {
+        Some(item) => scene::encode(item, &ids).map_err(|mut e| {
             e.detail = detail(item.span(), &format!("scene: {}", e.detail));
             e
         })?,
@@ -554,7 +668,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             .filter(|t| (1..=255).contains(&t.len()))
             .ok_or_else(|| field("trackers", "expected [trackers] with 1-255 module IDs"))?;
         for (id, value) in table {
-            if !valid_id(id) || mesh_id.as_deref() == Some(id) {
+            if !valid_id(id) || ids.binary_search(&id).is_ok() {
                 return Err(field(
                     "trackers",
                     "use a valid tracker ID distinct from the mesh",
@@ -579,8 +693,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             trackers.insert(id.to_owned(), name.to_owned());
         }
     }
-    let streams = streams::declarations(root.get("streams"), mesh_id.as_deref(), &trackers)?;
-    let mesh = mesh_id.map(|id| MeshInput { id, source });
+    let streams = streams::declarations(root.get("streams"), &ids, &trackers)?;
     let duration = root
         .get("duration_seconds")
         .map(|item| {

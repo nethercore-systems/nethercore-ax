@@ -13,6 +13,88 @@ use toml_edit::{Document, Item};
 
 const NAME: &str = "ax.toml";
 
+// Only the isolated export worker records dependencies. Observe the actual
+// bounded reads, including glTF sidecars and linked modules, not a directory scan.
+use sha2::{Digest, Sha256};
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct Inputs(std::collections::BTreeMap<PathBuf, [u8; 32]>);
+struct Reads {
+    root: PathBuf,
+    inputs: Inputs,
+    remaining: usize,
+}
+const INPUT_TOTAL: usize = super::super::budget::RESIDENT_LIMIT;
+thread_local! {
+    static READS: RefCell<Option<Reads>> = const { RefCell::new(None) };
+}
+
+pub(super) fn observe(root: &Path, name: &str, bytes: &[u8]) -> Result<(), Diagnostic> {
+    READS.with_borrow_mut(|reads| {
+        if let Some(job) = reads {
+            job.remaining = job
+                .remaining
+                .checked_sub(bytes.len())
+                .ok_or("Import input budget exceeded. Reduce source size.")?;
+            let path = root
+                .strip_prefix(&job.root)
+                .map_err(|_| "Invalid source folder")?
+                .join(name);
+            let hash = Sha256::digest(bytes).into();
+            if job.inputs.0.insert(path, hash).is_some_and(|h| h != hash) {
+                return Err(format!("{name} changed during import; refresh again").into());
+            }
+        }
+        Ok(())
+    })
+}
+
+impl Inputs {
+    pub fn compile(root: &Path, limit: usize) -> Result<(super::Build, Self), String> {
+        READS.set(Some(Reads {
+            root: root.to_owned(),
+            inputs: Self::default(),
+            remaining: INPUT_TOTAL,
+        }));
+        let result = super::build_with_limit(root, limit);
+        let inputs = READS.take().unwrap().inputs;
+        Ok((result?, inputs))
+    }
+
+    pub fn verify(&self, root: &Path, limit: usize) -> Result<(), String> {
+        check_root(root).map_err(|e| e.detail)?;
+        if !self.0.contains_key(Path::new(NAME)) {
+            return Err("Missing project revision".into());
+        }
+        let mut remaining = INPUT_TOTAL;
+        for (relative, expected) in &self.0 {
+            if !relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err("Invalid source path".into());
+            }
+            let file = root.join(relative);
+            let parent = file.parent().ok_or("Invalid source folder")?;
+            if (parent != root && parent.parent() != Some(root))
+                || parent.canonicalize().ok().as_deref() != Some(parent)
+            {
+                return Err("Project folder changed. Refresh again.".into());
+            }
+            let name = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("Invalid source name")?;
+            let bytes =
+                super::read_bytes(parent, name, limit.min(remaining)).map_err(|e| e.detail)?;
+            if bytes.len() > limit.min(remaining) || Sha256::digest(&bytes)[..] != expected[..] {
+                return Err(format!("{} changed. Refresh again.", relative.display()));
+            }
+            remaining -= bytes.len();
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Limits {
     /// Each source read or candidate, before parsing.
@@ -83,9 +165,10 @@ impl Buffer {
     }
 
     fn catalog(&self) -> Result<u32, Diagnostic> {
-        if let Some(mesh) = &self.declarations.mesh {
+        let mut remaining = self.limits.input_bytes;
+        for mesh in &self.declarations.mesh {
             check_root(&self.root)?;
-            mesh.prepare(&self.root, self.limits.input_bytes)?;
+            mesh.prepare(&self.root, &mut remaining)?;
         }
         let mut seen = std::collections::BTreeSet::new();
         for (id, name) in &self.declarations.trackers {
@@ -265,27 +348,22 @@ impl Project {
         (value.span()? == (2..text.len())).then(|| super::scene::number(value))?
     }
 
-    pub fn mesh_id(&self) -> Option<String> {
-        self.0
-            .borrow()
-            .declarations
-            .mesh
-            .as_ref()
-            .map(|mesh| mesh.id.clone())
-    }
-
     /// Borrow the same validated geometry used for export without loading Game source.
-    pub fn visit_mesh<T>(
+    pub fn visit_meshes<T>(
         &self,
-        visit: impl FnOnce(crate::cartridge::StaticMesh<'_>) -> T,
-    ) -> Result<Option<T>, Diagnostic> {
+        mut visit: impl FnMut(crate::cartridge::StaticMesh<'_>) -> Result<T, String>,
+    ) -> Result<Vec<T>, Diagnostic> {
         let b = self.0.borrow();
-        let Some(mesh) = &b.declarations.mesh else {
-            return Ok(None);
-        };
-        check_root(&b.root)?;
-        let bytes = mesh.prepare(&b.root, b.limits.input_bytes)?;
-        Ok(Some(visit(crate::cartridge::StaticMesh::layout(&bytes)?)))
+        let mut remaining = b.limits.input_bytes;
+        b.declarations
+            .mesh
+            .iter()
+            .map(|mesh| {
+                check_root(&b.root)?;
+                let bytes = mesh.prepare(&b.root, &mut remaining)?;
+                visit(crate::cartridge::StaticMesh::layout(&bytes)?).map_err(Diagnostic::from)
+            })
+            .collect()
     }
 
     /// Preview a candidate with the production baker, without publishing a revision.
@@ -301,7 +379,7 @@ impl Project {
         if !data.scene.is_empty() {
             super::scene::scan(
                 &data.scene,
-                data.mesh.as_ref().map(|m| m.id.as_str()),
+                Some(&data.mesh.iter().map(|m| m.id.as_str()).collect::<Vec<_>>()),
                 |r| visit(r.id, r.world),
             )?;
         }
@@ -323,6 +401,14 @@ impl Project {
     }
 
     /// Host-only: preview saved inputs under the original grant, not the dirty buffer.
+    pub fn revision(&self) -> String {
+        self.0.borrow().revision.clone()
+    }
+
+    pub fn saved_current(&self) -> bool {
+        self.0.borrow().unchanged().is_ok()
+    }
+
     pub fn preview_inputs(&self) -> Result<(PathBuf, usize), Diagnostic> {
         let b = self.0.borrow();
         check_root(&b.root)?;
@@ -394,8 +480,8 @@ impl Project {
                                 let t = lua.create_table()?;
                                 t.set("documents", lua.create_sequence_from([NAME])?)?;
                                 let assets = lua.create_table()?;
-                                if let Some(mesh) = &b.declarations.mesh {
-                                    assets.set(mesh.id.as_str(), mesh.source)?;
+                                for mesh in &b.declarations.mesh {
+                                    assets.set(mesh.id.as_str(), mesh.name())?;
                                 }
                                 for (id, source) in &b.declarations.trackers {
                                     assets.set(id.as_str(), source.as_str())?;
@@ -404,6 +490,14 @@ impl Project {
                                     assets.set(id.as_str(), stream.name.as_str())?;
                                 }
                                 t.set("assets", assets)?;
+                                if !b.declarations.mesh.is_empty() {
+                                    t.set(
+                                        "meshes",
+                                        lua.create_sequence_from(
+                                            b.declarations.mesh.iter().map(|m| m.id.as_str()),
+                                        )?,
+                                    )?;
+                                }
                                 Value::Table(t)
                             }
                             "read" => {

@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "buttons": ["move"],
+  "scenarios": [
+    {"name":"lanes", "ticks":14, "held":[0,0], "expect":{"version":1,"seed":2,"tick":13,"scores":[126,3]}}
+  ]
+}

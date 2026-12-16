@@ -25,10 +25,11 @@ pub fn upload<'a>(
     asset: &StaticMesh<'_>,
     budgets: &'a Budgets,
     image_usage: w::TextureUsages,
+    shared: Option<&Mesh>,
 ) -> Result<(MeshRenderer, Mesh, Reservation<'a>, usize)> {
     let bytes = asset.geometry();
     let mut image_staging = 0;
-    let images = if let Some(i) = asset.images {
+    let images = if let Some(i) = asset.images.filter(|_| shared.is_none()) {
         let [width, height] = i.size;
         if width.max(height) > device.limits().max_texture_dimension_2d
             || i.layers > device.limits().max_texture_array_layers
@@ -62,6 +63,7 @@ pub fn upload<'a>(
             vertices,
             indices,
             images,
+            shared,
             asset.skin.is_some(),
         )
     } else if asset.skin.is_some() {

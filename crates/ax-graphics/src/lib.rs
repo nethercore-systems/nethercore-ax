@@ -108,6 +108,7 @@ pub struct Draw {
     offset_rough: [f32; 4],
     base_metal: [f32; 4],
     specular: f32,
+    pub basis: [f32; 9],
 }
 impl Draw {
     pub fn rgb24(rgb: u32) -> [f32; 3] {
@@ -119,11 +120,13 @@ impl Draw {
             offset_rough: offset.extend(0.).to_array(),
             base_metal: Vec3::from(base).extend(0.).to_array(),
             specular: -1.,
+            basis: glam::Mat3::IDENTITY.to_cols_array(),
         }
     }
     pub fn at(offset: Vec3, material: Material) -> Self {
         Self {
             specular: material.specular,
+            basis: glam::Mat3::IDENTITY.to_cols_array(),
             offset_rough: offset.extend(material.roughness).to_array(),
             base_metal: Vec3::from(material.base)
                 .extend(material.metallic)
@@ -250,37 +253,40 @@ impl MeshRenderer {
         vertices: &[u8],
         indices: &[u8],
         images: Option<(w::Extent3d, &[u8])>,
+        shared: Option<&Mesh>,
         skinned: bool,
     ) -> (Self, Mesh) {
         let mut mesh = Mesh::buffers(device, vertices, indices);
-        mesh.images = images.map(|(size, pixels)| {
-            let image = device.create_texture(&w::TextureDescriptor {
-                label: Some("mesh images"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: w::TextureDimension::D2,
-                format: w::TextureFormat::Rgba8Unorm,
-                usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            queue.write_texture(
-                image.as_image_copy(),
-                pixels,
-                w::TexelCopyBufferLayout {
-                    bytes_per_row: Some(size.width * 4),
-                    rows_per_image: Some(size.height),
+        mesh.images = shared.and_then(|m| m.images.clone()).or_else(|| {
+            images.map(|(size, pixels)| {
+                let image = device.create_texture(&w::TextureDescriptor {
+                    label: Some("mesh images"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: w::TextureDimension::D2,
+                    format: w::TextureFormat::Rgba8Unorm,
+                    usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                queue.write_texture(
+                    image.as_image_copy(),
+                    pixels,
+                    w::TexelCopyBufferLayout {
+                        bytes_per_row: Some(size.width * 4),
+                        rows_per_image: Some(size.height),
+                        ..Default::default()
+                    },
+                    size,
+                );
+                image.create_view(&w::TextureViewDescriptor {
+                    dimension: Some(w::TextureViewDimension::D2Array),
                     ..Default::default()
-                },
-                size,
-            );
-            image.create_view(&w::TextureViewDescriptor {
-                dimension: Some(w::TextureViewDimension::D2Array),
-                ..Default::default()
+                })
             })
         });
-        let fragment = if images.is_some() {
+        let fragment = if mesh.images.is_some() {
             "mapped"
         } else {
             "fragment"
@@ -332,7 +338,7 @@ impl MeshRenderer {
                 w::VertexBufferLayout {
                     array_stride: size_of::<Draw>() as u64,
                     step_mode: w::VertexStepMode::Instance,
-                    attributes: &w::vertex_attr_array![2=>Float32x4,3=>Float32x4,6=>Float32],
+                    attributes: &w::vertex_attr_array![2=>Float32x4,3=>Float32x4,6=>Float32,10=>Float32x3,11=>Float32x3,12=>Float32x3],
                 },
             ]
             .map(Some),
@@ -368,6 +374,28 @@ impl MeshRenderer {
         mesh: &Mesh,
         (draws, palettes, surfaces): (&[Draw], &[[f32; 16]], &[Surface]),
     ) -> usize {
+        self.render_batch(
+            device,
+            encoder,
+            target,
+            lighting,
+            mesh,
+            (draws, palettes, surfaces),
+            (true, true),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_batch(
+        &self,
+        device: &w::Device,
+        encoder: &mut w::CommandEncoder,
+        target: &Targets,
+        lighting: Lighting,
+        mesh: &Mesh,
+        (draws, palettes, surfaces): (&[Draw], &[[f32; 16]], &[Surface]),
+        (first, last): (bool, bool),
+    ) -> usize {
         let mut frame = [0f32; 24];
         frame[..16].copy_from_slice(&lighting.clip.to_cols_array());
         frame[16..19].copy_from_slice(&lighting.eye.to_array());
@@ -392,20 +420,34 @@ impl MeshRenderer {
         );
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("AX forward"),
-            color_attachments: &[Some(attachment(
-                &target.color,
-                w::Color {
-                    r: 0.024,
-                    g: 0.031,
-                    b: 0.044,
-                    a: 1.0,
-                },
-            ))],
+            color_attachments: &[Some({
+                let mut color = attachment(
+                    &target.color,
+                    w::Color {
+                        r: 0.024,
+                        g: 0.031,
+                        b: 0.044,
+                        a: 1.0,
+                    },
+                );
+                if !first {
+                    color.ops.load = w::LoadOp::Load;
+                }
+                color
+            })],
             depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
                 view: &target.depth,
                 depth_ops: Some(w::Operations {
-                    load: w::LoadOp::Clear(1.0),
-                    store: w::StoreOp::Discard,
+                    load: if first {
+                        w::LoadOp::Clear(1.0)
+                    } else {
+                        w::LoadOp::Load
+                    },
+                    store: if last {
+                        w::StoreOp::Discard
+                    } else {
+                        w::StoreOp::Store
+                    },
                 }),
                 stencil_ops: None,
             }),

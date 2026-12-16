@@ -333,7 +333,11 @@ fn compact_mesh_refusal_and_recovery() {
             bad[at + 47..][..4].copy_from_slice(&f32::INFINITY.to_le_bytes());
             reject(bad, "bounds");
         }
-        let mut edits = vec![(4, 1, "flat"), (indices, 255, "index"), (indices, 1, "CCW")];
+        let mut edits = vec![
+            (4, 1, "flat"),
+            (indices, 255, "index"),
+            (indices, 1, "degenerate"),
+        ];
         if skin {
             edits.extend([(6, 4, "joint"), (10, 1, "sum"), (25, 0, "duplicate")]);
         } else {
@@ -434,8 +438,8 @@ fn compact_mesh_seams_fallback_and_last_good() {
         compile(source)
             .unwrap()
             .report()
-            .mesh
-            .as_ref()
+            .meshes
+            .first()
             .unwrap()
             .encoding
     };
@@ -443,7 +447,7 @@ fn compact_mesh_seams_fallback_and_last_good() {
         let candidate = compile(source).unwrap();
         let rom = candidate.bytes();
         let report = candidate.report();
-        let m = report.mesh.as_ref().unwrap();
+        let m = report.meshes.first().unwrap();
         assert_eq!(m.stored, rom.len() - section(rom));
         let b = Budgets::new(32 << 20);
         let mut slot = CartridgeSlot::new(&b);

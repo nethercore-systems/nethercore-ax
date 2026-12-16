@@ -301,11 +301,10 @@ pub(super) fn execute<'a>(
         let rom = cart.installed().unwrap();
         check_compiler_input(rom.source())?;
         let mut scene = if graphics {
-            let mesh = rom
-                .mesh()
+            rom.mesh()
                 .ok_or_else(|| Failure::rom("missing_mesh", "mesh"))?;
             Some(presentation::Scene::offscreen(
-                mesh,
+                rom,
                 budgets,
                 Default::default(),
             )?)

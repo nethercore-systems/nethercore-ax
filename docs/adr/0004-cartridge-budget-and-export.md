@@ -39,7 +39,7 @@ Set the envelope word to **3**. Keep the header, schema 1 or 2 manifest, expande
 | 37 + K | V binary32 XYZ triples, then I zero-based `u32` indices in triangle order |
 | 37 + K + 12V + 4I | 32-byte SHA-256 of all preceding bytes of this record, for corruption detection, not authentication |
 
-The [validator](../../src/cartridge/mesh.rs) bounds counts by the exact remaining slice before traversal. Require finite positions and bounds, indices below V and positive signed XY area for every triangle (counterclockwise viewed from +Z). Use the adaptive orientation sign of the stored binary32 coordinates, with no minimum area. Cyclic index rotations preserve the sign. This first subset supports front-facing reliefs, including planar ones, not arbitrary closed surfaces. Use [ADR 0017](0017-spatial-conventions.md) metres and axes. Nothing here defines collision.
+The [validator](../../src/cartridge/mesh.rs) bounds counts by the exact remaining slice before traversal. Require finite positions and bounds, indices below V and nonzero 3D area for each triangle (#487). At least one adaptive orientation of the stored binary32 XY, YZ or ZX coordinates must be nonzero. There is no minimum area. Preserve authored index order: counterclockwise as viewed from the front defines that side, not an admission camera. Floors, back walls and closed surfaces use the same bytes and [ADR 0017](0017-spatial-conventions.md) axes. Nothing here defines collision.
 
 Validate in the charged acquisition buffer with fixed temporary space for the view, extrema, triangle, orientation expansions and hash state, released before inflate. Before allocating destinations reserve `M + S + 37 + K + 12V + 4I` resident bytes and separately `12V + 4I` planned graphics bytes. Keep both guards with the installed ROM. No device allocation or upload occurs.
 
@@ -87,7 +87,7 @@ For a Vulkan or DX12 adapter run `cargo test --locked --release -p ax-bench --te
 
 In a copy of [pickup](../../examples/pickup), add `mesh_source = "mesh.gltf"` before `[modes]`. Keep `mesh = "pickup"` as the stable ID. This explicitly selects [mesh.gltf](../../examples/pickup/mesh.gltf) and its external `mesh.bin` instead of `mesh.json`. The exporter and headless document catalog share [one import](../../src/cartridge/export/gltf.rs); no discovery, fallback or new ROM fields. Omit `mesh_source` for existing projects. A record edit cannot switch the source.
 
-This development input profile accepts a single glTF 2.0 scene, one chain of nodes ending at mesh 0 and one indexed TRIANGLES primitive. Use positive scale, unit XYZW rotation (length within 1e-6, normalized) and translation. Bake parent × T × R × S in binary64, checking each world basis at binary32. Keep metres, +Y up and +Z facing. Local POSITION bounds must match the binary32 values; recompute bounds after transforming all positions. Keep index order and the existing static-v1 XY winding check.
+This development input profile accepts a single glTF 2.0 scene, one chain of nodes ending at mesh 0 and one indexed TRIANGLES primitive. Use positive scale, unit XYZW rotation (length within 1e-6, normalized) and translation. Bake parent × T × R × S in binary64, checking each world basis at binary32. Keep metres, +Y up and +Z facing. Local POSITION bounds must match the binary32 values; recompute bounds after transforming all positions. Keep index order and apply the shared 3D area check.
 
 For untextured static meshes use two dense accessors in separate non-overlapping views: FLOAT VEC3 POSITION (optional aligned stride) and unsigned byte, short or int SCALAR indices. Use integer JSON tokens for counts and references. Only regular root files in a stable local project are read. For `mesh.gltf`, require the literal URI `mesh.bin` and exact `byteLength`; never decode a URI as a path. The [textured static profile](../render-measurements.md#pickup-import-v1-static-gltf-and-glb-318) adds three attributes and one material, using the same transforms and the v5 packer. Neither static profile accepts extensions, extras, matrices, morphs, skins, animation or inferred collision. Export a standalone static relief or resolve the reported unsupported field; the importer does not strip it for you.
 
@@ -209,6 +209,14 @@ Append the 67 bytes `local function noop() end; return {init=noop,update=noop,dr
 ```
 
 `M = 9 + 6 + 2 = 17`; source occupies `[33,100)`. Mode `duel` accepts two unteamed slots, not assigned teams; duration is absent. Change only byte 25 from `04` to `ff`: both lengths still fit, but stop before mode decode (`manifest mode 1 @25: ID length 255; use 1–32 ASCII bytes and re-export`). Independently change byte 30 from `01` to `41`: refuse 65 layouts before iteration.
+
+### Envelope 7: ordered mesh records (#487, #488)
+
+Use `[meshes]` instead of `mesh` to associate logical IDs with files, for example `block = "block/mesh.json"` and `globe = "globe/mesh.json"`. Each entry owns a distinct project subdirectory with a portable stem and one `mesh.json`, `mesh.gltf` or `mesh.glb` entry. Keep dependencies inside that directory. The [room](../../examples/pickup/room.toml) uses the same filename twice. Selection in Workshop does not filter export.
+
+Zero or one record retains the previous framing. For two or more, follow envelope 6 through the scene, writing zero lengths for absent stream, tracker and scene sections. Append a little-endian u32 count, then for each ID in strictly increasing byte order a little-endian u32 stored length and that many bytes of the existing complete mesh record, including checksum. No trailing bytes. Validate scene references against the whole directory. Reserve reader scratch for the bounded count, decoded bytes and directory storage against resident capacity, and each mesh's geometry and images against planned graphics before replacing the installed cartridge.
+
+The Console shares one texture view for identical dimensions, layer count and RGBA bytes within an installation. Planned graphics stays conservative per record; `image_uploads`, `image_bytes` and `image_staging` count actual distinct uploads. Instance transforms, clip choice and material overrides do not duplicate geometry. Adjacent equal IDs can batch; a change of ID preserves order and the current view's depth.
 
 ## Export a script project
 

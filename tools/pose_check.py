@@ -167,7 +167,7 @@ def main(root):
                 f = item['frame']
                 assert f['tick'] == tick and f['size'] == [w,h] and f['indexed_draws'] == 2
                 assert f['palette_bytes'] == 2*(5 if four else 2)*64
-                assert f['frame_upload_bytes'] == 2*(96+36) + f['palette_bytes']
+                assert f['frame_upload_bytes'] == 2*(96+72) + f['palette_bytes']
                 raw = (play / name / item['path']).read_bytes()
                 assert digest(raw) == item['sha256'] and item['complete']
                 bad, worst, error = compare(raw, oracle, w)

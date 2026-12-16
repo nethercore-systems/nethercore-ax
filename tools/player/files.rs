@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-pub const REPORT_LIMIT: usize = 64 << 10;
+pub use launch::REPORT_LIMIT;
 
 pub fn open(name: &str, field: &'static str) -> Result<File> {
     let unsafe_path = Failure::input("unsafe_path", field);

@@ -1,10 +1,10 @@
-use super::{Diagnostic, regular_file, valid_id};
+use super::{Diagnostic, read_bytes, valid_id};
 use crate::cartridge::{
     budget::{Budgets, Pool, RESIDENT_LIMIT},
     tracker,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fmt, io::Read, path::Path};
+use std::{collections::BTreeMap, fmt, path::Path};
 
 pub(super) type Inputs = BTreeMap<String, String>;
 
@@ -12,8 +12,11 @@ pub(super) fn filename(name: &str, extensions: &[&str]) -> bool {
     let Some((stem, suffix)) = name.split_once('.') else {
         return false;
     };
+    extensions.contains(&suffix) && self::stem(stem)
+}
+
+pub(super) fn stem(stem: &str) -> bool {
     valid_id(stem)
-        && extensions.contains(&suffix)
         && !matches!(stem, "con" | "prn" | "aux" | "nul")
         && !matches!(
             stem.as_bytes(),
@@ -29,12 +32,7 @@ pub(super) fn load(
 ) -> Result<(Vec<u8>, &'static str), Diagnostic> {
     let error = |why: &str| Diagnostic::at("trackers", id, name, why);
     let limit = limit.min(RESIDENT_LIMIT);
-    let mut bytes = Vec::new();
-    regular_file(root, name)
-        .map_err(|e| error(&e.detail))?
-        .take((limit + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| error("cannot read module"))?;
+    let bytes = read_bytes(root, name, limit).map_err(|e| error(&e.detail))?;
     if bytes.len() > limit {
         let mut e = error("module exceeds input allowance; reduce embedded samples");
         e.code = "limit";
@@ -65,10 +63,14 @@ pub struct Module {
 impl fmt::Display for TrackerReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (mut original, mut compiled, mut streams) = (0, 0, 0);
+        let mut payloads = BTreeMap::new();
         for m in &self.assets {
+            // Tracker payloads are the unmodified source module, including for aliases.
+            let size = m.alias.as_ref().map_or(m.compiled, |id| payloads[id]);
+            payloads.insert(&m.id, size);
             write!(
                 f,
-                "tracker {} id={} format={} original={} compiled={} stored={}",
+                "tracker {} id={} format={} source_bytes={size} compiled_bytes={size} original={} compiled={} stored={}",
                 m.name, m.id, m.format, m.original, m.compiled, m.stored
             )?;
             if let Some(id) = &m.alias {

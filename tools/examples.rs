@@ -53,6 +53,10 @@ pub const EXAMPLES: &[Example] = &[
         files: &[
             ("ax.toml", include_bytes!("../examples/pickup/ax.toml")),
             ("main.luau", include_bytes!("../examples/pickup/round.luau")),
+            (
+                "tests.json",
+                include_bytes!("../examples/pickup/tests.json"),
+            ),
             ("mesh.json", include_bytes!("../examples/pickup/mesh.json")),
         ],
     },
@@ -64,6 +68,33 @@ pub const EXAMPLES: &[Example] = &[
         files: &[
             ("ax.toml", include_bytes!("../examples/queries/ax.toml")),
             ("main.luau", include_bytes!("../examples/queries/main.luau")),
+            (
+                "tests.json",
+                include_bytes!("../examples/queries/tests.json"),
+            ),
+        ],
+    },
+    Example {
+        name: "room",
+        capability: "3D room",
+        description: "Press F8 with both controls released. Hold Space or right mouse to orbit each view. First to reach the target wins.",
+        window: true,
+        files: &[
+            ("ax.toml", include_bytes!("../examples/pickup/room.toml")),
+            ("main.luau", include_bytes!("../examples/pickup/room.luau")),
+            ("ROOM.txt", include_bytes!("../examples/pickup/ROOM.txt")),
+            (
+                "block/mesh.json",
+                include_bytes!("../examples/pickup/block/mesh.json"),
+            ),
+            (
+                "globe/mesh.json",
+                include_bytes!("../examples/pickup/globe/mesh.json"),
+            ),
+            (
+                "tests.json",
+                include_bytes!("../examples/pickup/tests.json"),
+            ),
         ],
     },
 ];
@@ -87,6 +118,10 @@ impl Example {
             .map_err(|e| format!("Cannot create folder: {e}. Choose a new name."))?;
 
         for (file, bytes) in self.sources() {
+            if let Some((folder, _)) = file.split_once('/') {
+                launch::create(&dir.join(folder))
+                    .map_err(|e| format!("Cannot create {folder}: {e}"))?;
+            }
             write(&dir.join(file), bytes)?;
         }
         Ok(())

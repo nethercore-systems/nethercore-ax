@@ -142,7 +142,7 @@ pub(super) fn lookup<'a>(mut bytes: &'a [u8], name: &str) -> Option<Stream<'a>> 
     view(payload(&mut bytes).ok()?, usage, range).ok()
 }
 
-pub(super) fn validate(block: &[u8], mesh: Option<&str>, trackers: &[u8]) -> Check<()> {
+pub(super) fn validate(block: &[u8], mesh: &[&str], trackers: &[u8]) -> Check<()> {
     let (mut bytes, digest) = block
         .split_last_chunk::<32>()
         .ok_or("missing Opus digest")?;
@@ -161,7 +161,7 @@ pub(super) fn validate(block: &[u8], mesh: Option<&str>, trackers: &[u8]) -> Che
         if !valid_id(id)
             || id <= previous
             || index > unique
-            || Some(id) == mesh
+            || mesh.binary_search(&id).is_ok()
             || tracker::contains(trackers, id)
         {
             return Err("invalid or duplicate stream ID or index");

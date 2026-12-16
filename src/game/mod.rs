@@ -6,7 +6,7 @@ mod contract;
 mod draw_tests;
 pub(crate) mod source;
 mod vm;
-pub use compile::{init_compiler, init_test_compiler};
+pub use compile::{init_compiler, init_test_compiler, limit_worker};
 pub use source::check_source;
 
 use crate::{
@@ -76,6 +76,8 @@ pub struct Checkpoint {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshDraw {
+    pub asset: usize,
+    pub basis: [f32; 9],
     pub offset: [f32; 3],
     pub rgb: u32,
     pub clip: u8,
@@ -88,6 +90,9 @@ pub struct MeshDraw {
 /// One frame-local recording. None is a spectator, never an implicit first seat.
 #[derive(Debug, PartialEq, serde::Serialize)]
 pub struct View {
+    /// Eye, target, signed vertical FOV (negative for ortho extent), near, far.
+    #[serde(skip)]
+    pub camera: Option<[f32; 9]>,
     pub slot: Option<u8>,
     /// Filled rectangles in painter order: view-local x, y, width, height, RGB24.
     pub rects: Vec<[i32; 5]>,
@@ -174,13 +179,7 @@ impl Game {
         selected.map_err(|message| Fault::Invalid(message.into()))?;
 
         let scene = rom.scene().map_err(|e| Fault::Host(e.to_string()))?;
-        Self::launch(
-            context,
-            rom.source(),
-            delivery,
-            scene.as_ref(),
-            rom.mesh().as_ref(),
-        )
+        Self::launch(context, rom.source(), delivery, scene.as_ref(), Some(rom))
     }
 
     fn launch(
@@ -188,7 +187,7 @@ impl Game {
         entry: &str,
         delivery: Delivery,
         scene: Option<&Scene<'_>>,
-        mesh: Option<&crate::cartridge::StaticMesh<'_>>,
+        rom: Option<&crate::cartridge::Rom<'_>>,
     ) -> Result<Self, Fault> {
         Ok(Self {
             clock: FixedClock::default(),
@@ -201,7 +200,7 @@ impl Game {
                 final_result: None,
             },
             delivery,
-            vm: Some(Vm::new(entry, context, scene, mesh)?),
+            vm: Some(Vm::new(entry, context, scene, rom)?),
         })
     }
 

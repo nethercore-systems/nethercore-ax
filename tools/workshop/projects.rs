@@ -150,7 +150,7 @@ impl App {
             "source" => {
                 let text = project?.entry().map_err(|e| e.detail)?;
                 self.state.set("source", text)?;
-                self.state.set("panel", "source")?;
+                self.state.set("panel", op)?;
                 self.state.set("focus", "back")?;
             }
 

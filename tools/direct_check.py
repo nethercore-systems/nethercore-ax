@@ -167,7 +167,7 @@ def check(folder, receipt, cases, backend, window, mesh_bytes):
         assert f['mesh_upload'] == (i == 0)
         assert f['instances'] == 16-2*tick and f['standard_draws'] == 14-2*tick
         assert f['views'] == f['indexed_draws'] == 2 and f['bind_groups'] == 4
-        assert f['frame_upload_bytes'] == 192+36*f['instances']
+        assert f['frame_upload_bytes'] == 192+72*f['instances']
         assert f['hdr']['stride'] == w*4
         hdr, raw = [(folder / item['path']).read_bytes() for item in (f['hdr'],a)]
         for data, item in [(hdr,f['hdr']), (raw,a)]:

@@ -538,6 +538,22 @@ fn assert_pickup_geometry(view: &ax_bench::cartridge::StaticMesh<'_>) {
     assert_eq!(view.bounds, [[-0.5, -0.75, 0.], [0.5, 0.75, 0.25]]);
 }
 
+fn reverse_faces(dir: &Path, write: impl Fn(&[u8])) {
+    let data = include_bytes!("../examples/pickup/mesh.bin");
+    let mut reversed = *data;
+    for face in reversed[60..].chunks_exact_mut(6) {
+        face.swap(0, 2);
+    }
+    write(&reversed);
+    let cart = build(dir).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(cart.bytes(), None).unwrap();
+    let mesh = slot.installed().unwrap().mesh().unwrap();
+    assert!(mesh.indices().eq([1, 0, 4, 2, 1, 4, 3, 2, 4, 0, 3, 4]));
+    write(data);
+}
+
 fn check_attribute_recovery(dir: &Path, text: &str, write: impl Fn(&str)) {
     let output = dir.join("game.axrom");
     let good = fs::read(&output).unwrap();
@@ -587,6 +603,9 @@ fn gltf_packed_export_and_recovery() {
     )));
     let budgets = Budgets::new(32 << 20);
     let mut slot = check_pickup(&budgets, &good, "glb", export, &report);
+    reverse_faces(&dir, |bytes| {
+        fs::write(&asset, glb::pack(&text, bytes)).unwrap()
+    });
     assert_eq!(cli(&dir, &output, true), report);
     assert_eq!(fs::read(&output).unwrap(), good);
 
@@ -699,6 +718,7 @@ fn gltf_static_mesh_export_and_recovery() {
     )));
     let budgets = Budgets::new(32 << 20);
     let mut slot = check_pickup(&budgets, &good, "gltf", export, &report);
+    reverse_faces(&dir, |bytes| fs::write(&buffer, bytes).unwrap());
     assert_eq!(cli(&dir, &output, true), report);
     assert_eq!(fs::read(&output).unwrap(), good);
     // The same five points, with leading padding in each 16-byte stride.
@@ -813,7 +833,11 @@ fn gltf_static_mesh_export_and_recovery() {
     reject("truncated");
     File::create(&buffer).unwrap().set_len(16_777_217).unwrap();
     reject("oversized");
-    for (at, byte, reason) in [(60, 5, "out of range"), (62, 0, "CCW"), (11, 127, "bounds")] {
+    for (at, byte, reason) in [
+        (60, 5, "out of range"),
+        (62, 0, "degenerate"),
+        (11, 127, "bounds"),
+    ] {
         let mut bad = *data;
         bad[at] = byte;
         fs::write(&buffer, bad).unwrap();
@@ -829,6 +853,129 @@ fn gltf_static_mesh_export_and_recovery() {
     assert_eq!(fs::read(&output).unwrap(), good);
     check_attribute_recovery(&dir, text, |s| fs::write(&asset, s).unwrap());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn room_directory_identity_and_recovery() {
+    let dir = project("room");
+    let config = include_str!("../examples/pickup/room.toml");
+    let manifest = dir.join("ax.toml");
+    fs::write(&manifest, config).unwrap();
+    fs::write(
+        dir.join("main.luau"),
+        include_bytes!("../examples/pickup/room.luau"),
+    )
+    .unwrap();
+    for id in ["block", "globe"] {
+        fs::create_dir(dir.join(id)).unwrap();
+        fs::copy(
+            format!("examples/pickup/{id}/mesh.json"),
+            dir.join(id).join("mesh.json"),
+        )
+        .unwrap();
+    }
+    let original = build(&dir).unwrap();
+    let bytes = original.bytes();
+    let block = "block = \"block/mesh.json\"";
+    let globe = "globe = \"globe/mesh.json\"";
+    fs::write(
+        &manifest,
+        config.replace(&format!("{block}\n{globe}"), &format!("{globe}\n{block}")),
+    )
+    .unwrap();
+    assert_eq!(build(&dir).unwrap().bytes(), bytes);
+    for bad in [
+        config.replace(globe, ""),
+        config.replace("globe/mesh.json", "../mesh.json"),
+        config.replace(globe, block),
+    ] {
+        fs::write(&manifest, bad).unwrap();
+        assert!(build(&dir).is_err());
+    }
+    fs::write(
+        &manifest,
+        config
+            .replace(globe, "")
+            .replace("mesh = \"globe\"", "mesh = \"block\""),
+    )
+    .unwrap();
+    let single = build(&dir).unwrap();
+    fs::write(&manifest, config).unwrap();
+    fs::write(
+        dir.join("globe/mesh.json"),
+        include_str!("../examples/pickup/globe/mesh.json").replace("0.850651", "0.9"),
+    )
+    .unwrap();
+    let edited = build(&dir).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    let live = || [Resident, Temporary, PlannedGraphics].map(|p| budgets.usage(p).live);
+    let geometry = |slot: &CartridgeSlot<'_, ax_bench::cartridge::Rom<'_>>| {
+        slot.installed()
+            .unwrap()
+            .meshes()
+            .map(|m| (m.id.to_owned(), m.geometry().to_vec()))
+            .collect::<Vec<_>>()
+    };
+    slot.read_rom(bytes, None).unwrap();
+    assert_eq!(slot.installed().unwrap().envelope_version(), 7);
+    let good = geometry(&slot);
+    assert_eq!((&*good[0].0, &*good[1].0), ("block", "globe"));
+    let costs = [original.report().resident_bytes(), 0, 624];
+    assert_eq!(live(), costs);
+    for cart in [&single, &original] {
+        let isolated = Budgets::new(32 << 20);
+        let mut fresh = CartridgeSlot::new(&isolated);
+        let available = cart.report().planned_graphics();
+        let _fill = isolated
+            .reserve(
+                PlannedGraphics,
+                isolated.remaining(PlannedGraphics) - available,
+            )
+            .unwrap();
+        let last = isolated.reserve(PlannedGraphics, 1).unwrap();
+        assert!(fresh.read_rom(cart.bytes(), None).is_err());
+        assert_eq!(isolated.usage(Resident).peak, 0);
+        drop(last);
+        fresh.read_rom(cart.bytes(), None).unwrap();
+        assert_eq!(isolated.remaining(PlannedGraphics), 0);
+    }
+    for (pool, bytes_needed) in [(Resident, costs[0]), (PlannedGraphics, costs[2])] {
+        let spare = (128 << 20) - budgets.usage(pool).live - bytes_needed;
+        let fill = budgets.reserve(pool, spare).unwrap();
+        let last = budgets.reserve(pool, 1).unwrap();
+        let prior = live();
+        assert!(slot.read_rom(bytes, None).is_err());
+        assert_eq!(geometry(&slot), good);
+        assert_eq!(live(), prior);
+        drop(last);
+        slot.read_rom(bytes, None).unwrap();
+        drop(fill);
+        assert_eq!(live(), costs);
+    }
+    // Directory = count, (length, record) x 2; lengths include digests.
+    let count = bytes.len() - (4 + 4 + 314 + 4 + 458);
+    assert_eq!(&bytes[count..count + 4], &2u32.to_le_bytes());
+    for offset in [count, count + 4, count + 8 + 314, bytes.len() - 1] {
+        let mut bad = bytes.to_vec();
+        bad[offset] ^= 0xff;
+        assert!(slot.read_rom(&bad[..], None).is_err());
+        assert_eq!(geometry(&slot), good);
+        assert_eq!(live(), costs);
+    }
+    slot.read_rom(edited.bytes(), None).unwrap();
+    let changed = geometry(&slot);
+    assert_eq!(changed[0], good[0]);
+    assert_ne!(changed[1], good[1]);
+    slot.read_rom(single.bytes(), None).unwrap();
+    assert_eq!(geometry(&slot), good[..1]);
+    assert_eq!(live()[2], 240);
+    slot.read_rom(bytes, None).unwrap();
+    assert_eq!(geometry(&slot), good);
+    assert_eq!(live(), costs);
+    drop(slot);
+    assert_eq!(live(), [0; 3]);
 }
 
 #[test]
@@ -852,7 +999,7 @@ fn static_mesh_clean_exports_and_recovery() {
     for invalid in [
         "[[[0,0,0],[1,0,0],[0,1,0]],[[0,1,2]]]".into(),
         mesh.replace("0.25", "1e80"),
-        mesh.replace("[0, 1, 4]", "[1, 0, 4]"),
+        mesh.replace("[0, 1, 4]", "[1, 1, 4]"),
         mesh.replace("[3, 0, 4]", "[3, 0, 5]"),
         mesh.replace("[3, 0, 4]", "[3, 0]"),
         mesh.replace("\"positions\"", "\"skin\": [], \"positions\""),
@@ -1054,8 +1201,8 @@ fn static_mesh_winding_survives_cancellation() {
     let destinations = || [Resident, PlannedGraphics].map(|p| budgets.usage(p));
     let baseline = destinations();
 
-    // The first lies on y = 3x. The second is clockwise in stored binary32;
-    // only its reversed order is valid. Changing the origin must not matter.
+    // The first lies on y = 3x. The second has nonzero area in stored
+    // binary32. Neither the origin nor which side faces us affects admission.
     for (positions, bounds, flat) in [
         (
             "[[1,3,0],[0,0,0],[6.938893903907228e-17,2.0816681711721685e-16,0]]",
@@ -1067,9 +1214,13 @@ fn static_mesh_winding_survives_cancellation() {
             [5e-17, 0., 0., 1., 1., 0.],
             false,
         ),
+        ("[[0,0,0],[1,0,0],[0,1,0]]", [0., 0., 0., 1., 1., 0.], false),
+        ("[[0,0,0],[0,0,1],[1,0,0]]", [0., 0., 0., 1., 0., 1.], false),
+        ("[[0,0,0],[0,1,0],[0,0,1]]", [0., 0., 0., 0., 1., 1.], false),
     ] {
         let xyz: [[f32; 3]; 3] = serde_json::from_str(positions).unwrap();
-        for (mut indices, valid) in [([0u32, 1, 2], false), ([1, 0, 2], !flat)] {
+        let valid = !flat;
+        for mut indices in [[0u32, 1, 2], [1, 0, 2]] {
             for _ in 0..3 {
                 let json = format!(r#"{{"positions":{positions},"triangles":[{indices:?}]}}"#);
                 fs::write(dir.join("mesh.json"), json).unwrap();
@@ -1089,8 +1240,8 @@ fn static_mesh_winding_survives_cancellation() {
                     assert_eq!(fs::read(&output).unwrap(), rom);
                     assert!(installed.indices().eq(indices));
                 } else {
-                    assert!(report.contains("CCW"));
-                    assert!(admission.unwrap_err().to_string().contains("CCW"));
+                    assert!(report.contains("degenerate"));
+                    assert!(admission.unwrap_err().to_string().contains("degenerate"));
                     assert_eq!(destinations(), baseline);
                     assert_eq!(fs::read(&output).unwrap(), good);
                     assert_eq!(installed.geometry(), &good[at + 43..at + 151]);
@@ -1149,8 +1300,8 @@ fn static_mesh_preflight_before_reservations() {
         (99, f32::INFINITY.to_bits(), "position"),
         (147, 5, "index"),
         (103, u32::MAX, "index"),
-        (103, 1, "CCW"),
-        (103, 2, "CCW"),
+        (103, 1, "degenerate"),
+        (103, 4, "degenerate"),
     ] {
         let mut bad = good.to_vec();
         let m = &mut bad[at..];

@@ -6,6 +6,7 @@ import shutil
 import subprocess as sp
 import sys
 import tempfile
+import wave
 
 from mesh_check import SESSION, digest, pickup_trace, write_pickup_inputs
 from round_check import recording, round_result
@@ -149,10 +150,51 @@ def check_distribution(bin_dir, root, env):
         print(name, 'Console', report['exit'], rom, report['result'])
         return report
 
+    def passed(output, name):
+        return any(line.startswith(name + b' passed: ') for line in output.splitlines())
+
     run('try queries sensor')
     assert smoke('sensor')['result']['outcome']['values'] == {'1': 126, '2': 3}
+    assert passed(run('test sensor').stdout, b'lanes')
+    run('copy room catalog')
+    catalog = root / 'catalog'
+    with wave.open(str(catalog / 'note.wav'), 'wb') as note:
+        note.setparams((1, 2, 48000, 0, 'NONE', ''))
+        note.writeframes(bytes(96000))
+    with (catalog / 'ax.toml').open('a') as manifest:
+        manifest.write('\n[streams]\n')
+        for name in ('a', 'b'):
+            manifest.write(name + "={source='note.wav',usage='music'}\n")
+    ledger = json.loads(run('export catalog staged.axrom --workshop').stdout)
+    assert ledger['total'] == (root / 'staged.axrom').stat().st_size
+    assert 'alias=a' in ledger['report'] and 'streams original=96044 ' in ledger['report']
+    owner, alias = [dict(field.split('=') for field in line.split()[2:])
+                    for line in ledger['report'].splitlines() if line.startswith('opus note.wav ')]
+    assert owner['source_bytes'] == alias['source_bytes'] == '96044'
+    assert owner['compiled_bytes'] == alias['compiled_bytes'] == str(int(owner['packets']) + int(owner['index']))
+    assert alias['original'] == alias['packets'] == alias['index'] == '0'
+    assert ledger['sizes']['globe'].startswith(f"Source {(catalog / 'globe/mesh.json').stat().st_size}   Compiled 426")
+    run('export catalog ordinary.axrom')
+    assert (root / 'ordinary.axrom').read_bytes() == (root / 'staged.axrom').read_bytes()
     run('copy pickup original')
     run('copy pickup edited')
+    prior = set(root.glob('ax-test-*'))
+    suite = run('test original').stdout
+    staged, = set(root.glob('ax-test-*')) - prior
+    assert passed(suite, b'tie') and passed(suite, b'second')
+    run('test original --scenario missing', 1)
+    for project, name, other in [('sensor', 'lanes', 'two-lanes'), ('edited', 'second', 'millisecond')]:
+        spec = root / project / 'tests.json'
+        saved = spec.read_bytes()
+        cases = json.loads(saved)
+        next(c for c in cases['scenarios'] if c['name'] == name)['name'] = other
+        spec.write_text(json.dumps(cases))
+        renamed = run(f'test {project}').stdout
+        assert passed(renamed, other.encode()) and not passed(renamed, name.encode())
+        assert b'scenario not found' in run(f'test {project} --scenario {name}', 1).stderr
+        spec.write_bytes(saved)
+        assert passed(run(f'test {project} --scenario {name}').stdout, name.encode())
+    assert b'unsupported' in run('test original --capture', 1).stderr
     entry = root / 'edited/main.luau'
     original = entry.read_bytes()
     assert original == Path('examples/pickup/round.luau').read_bytes()
@@ -163,6 +205,27 @@ def check_distribution(bin_dir, root, env):
     entry.write_bytes(original.replace(b'local reward = 1', b'local reward = )'))
     assert b'main.luau:2:' in run('check edited retry', 1).stderr
     assert not (root / 'retry').exists()
+    entry.write_bytes(original.replace(b'local reward = 1', b'local reward = 2'))
+    command = 'test edited --scenario tie'
+    mismatch = run(command, 1).stdout
+    assert b'result_mismatch' in mismatch and b'expected' in mismatch and b'actual' in mismatch
+    entry.write_bytes(original)
+    recovered = run(command).stdout
+    assert passed(recovered, b'tie') and not passed(recovered, b'second')
+    spec = root / 'edited/tests.json'
+    saved = spec.read_bytes()
+    suite = json.loads(saved)
+    suite['scenarios'][0]['expect']['tick'] = 178
+    spec.write_text(json.dumps(suite))
+    failure = run('test edited', 1).stdout
+    assert b'tie failed: tick 178:' in failure and b'"actual":null' in failure and b'second ' not in failure
+    suite['scenarios'][0].update(ticks=181)
+    suite['scenarios'][0]['expect']['tick'] = 180
+    spec.write_text(json.dumps(suite))
+    failure = run('test edited', 1).stdout
+    assert b'tie failed: tick 179:' in failure and b'"expected":null' in failure and b'second ' not in failure
+    spec.write_bytes(saved)
+    assert passed(run('test edited').stdout, b'second')
     entry.write_bytes(original.replace(b'local reward = 1', b'local reward = 2'))
     run('check edited first', 1)
     assert (root / 'first/receipt/report.json').read_bytes() == good
@@ -180,10 +243,11 @@ def check_distribution(bin_dir, root, env):
         f.truncate(16_777_217)
     refused = run('inspect rom offline/oversize.axrom', 1)
     assert not refused.stdout and b'exceeds 16777216' in refused.stderr
-    write_pickup_inputs(play)
-    shutil.copyfile(root / 'original/session.json', play / 'session.json')
-    inputs = recording([(180, 3)])
-    (play / 'both.bin').write_bytes(inputs)
+    for name in ('session.json', 'schema.json', 'inputs-0.bin'):
+        (staged / name).rename(play / name)
+    inputs = (play / 'inputs-0.bin').read_bytes()
+    assert inputs == recording([(180, 3)])
+    assert (play / 'session.json').read_bytes() == (root / 'original/session.json').read_bytes()
     for project, check_dir, points in [('edited', 'retry', 2), ('original', 'first', 1)]:
         run(f'export {project} {project}.axrom')
         rom = (root / (project + '.axrom')).rename(play / (project + '.axrom'))
@@ -192,7 +256,7 @@ def check_distribution(bin_dir, root, env):
         view = json.loads(run(f'inspect rom offline/{rom.name}').stdout)
         assert view['packaged'] == len(data) and view['mesh']['id'] == 'pickup'
         assert rom.read_bytes() == data
-        args = '--session session.json --ticks 180 --input-schema move.json --inputs both.bin --out'
+        args = '--session session.json --ticks 180 --input-schema schema.json --inputs inputs-0.bin --out'
         p = sp.run([exe, 'run', rom.name, *args.split(), project], cwd=play, env=env,
                    stdin=sp.DEVNULL, capture_output=True, timeout=45)
         assert p.returncode == 0 and not p.stdout and not p.stderr, p

@@ -23,6 +23,7 @@ const USAGE: &str = "usage: ax-devkit COMMAND
   export PROJECT_DIR OUTPUT.axrom
   inspect rom FILE.axrom        Read metadata without running Game
   play PROJECT_DIR NEW_DIR      Open a Console window
+  test PROJECT_DIR [--scenario NAME] [--capture]
   check PROJECT_DIR NEW_DIR     Run 14 neutral ticks without a window
 Use a new folder name in the current directory for NEW_DIR.";
 
@@ -53,6 +54,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = io::stdout().lock();
     let job = match args.as_slice() {
         [] => return workshop::run(),
+        [cmd, project, options @ ..] if cmd == "test" => {
+            if options.iter().any(|o| o == "--capture") {
+                return Err(
+                    "unsupported: Console media capture is not available for project tests".into(),
+                );
+            }
+            let selected = match options {
+                [] => None,
+                [flag, name] if flag == "--scenario" => Some(name.to_str().ok_or(USAGE)?),
+                _ => return Err(USAGE.into()),
+            };
+            return Ok(devkit::suite::run(Path::new(project), selected, &mut out)?);
+        }
         [cmd] if cmd == "examples" => {
             for example in EXAMPLES {
                 writeln!(out, "{}: {}", example.name, example.description)?;
@@ -62,6 +76,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [cmd, kind, path] if cmd == "inspect" && kind == "rom" => {
             let (view, _) = devkit::inspect(Path::new(path), |_| {})?;
             return Ok(writeln!(out, "{view:#}")?);
+        }
+        [cmd, project, output, flag] if cmd == "export" && flag == "--workshop" => {
+            return workshop::import::worker(Path::new(project), Path::new(output), &mut out);
         }
         [cmd, project, output] if cmd == "export" => {
             Job::export(Path::new(project), Path::new(output))?

@@ -16,6 +16,7 @@ fn main() {
         "tools/workshop.luau",
         "tools/workshop",
         "tools/devkit.rs",
+        "tools/devkit",
         "tools/examples.rs",
     ] {
         println!("cargo:rerun-if-changed={input}");

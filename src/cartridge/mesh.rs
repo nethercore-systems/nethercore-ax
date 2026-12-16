@@ -16,6 +16,17 @@ const SKIN_SURFACE: usize = 96;
 const HEADER: usize = 37;
 pub(super) const CHECKSUM: usize = 32;
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct Entry {
+    pub end: usize,
+    pub stored: usize,
+    pub packing: Option<&'static str>,
+}
+
+pub(super) fn directory_bytes(count: usize) -> usize {
+    count.saturating_sub(1) * size_of::<Entry>()
+}
+
 pub struct StaticMesh<'a> {
     pub id: &'a str,
     pub bounds: [[f32; 3]; 2],
@@ -221,11 +232,23 @@ pub(super) const SCRATCH: usize = size_of::<StaticMesh>()
     + skin::SCRATCH
     + size_of::<[f32; 10]>() // surface UV, tangent and color
     + size_of::<[[f32; 3]; 2]>()
+    + size_of::<[[f32; 3]; 3]>()
     + size_of::<[Coord<f64>; 3]>()
     // robust 1.2.0 orient2dadapt: B, three U expansions, C1, C2 and D.
     + size_of::<[f64; 4 + 3 * 4 + 8 + 12 + 16]>()
     + size_of::<Sha256>()
     + CHECKSUM;
+
+// Each projection gives the sign of one normal component, without first
+// rounding edge differences. Neither winding is privileged.
+fn orientation(face: [[f32; 3]; 3]) -> [std::cmp::Ordering; 3] {
+    [(0, 1), (1, 2), (2, 0)].map(|(x, y)| {
+        let [a, b, c] = face.map(|p| Coord { x: p[x], y: p[y] });
+        orient2d(a, b, c)
+            .partial_cmp(&0.)
+            .expect("finite binary32 positions")
+    })
+}
 
 pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
     let mesh = StaticMesh::layout(bytes)?;
@@ -234,7 +257,7 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
     }
     let mut indices = mesh.indices();
     while indices.len() != 0 {
-        let mut face = [Coord { x: 0.0, y: 0.0 }; 3];
+        let mut face = [[0.; 3]; 3];
         let mut handedness = None;
         for p in &mut face {
             let index = indices.next().unwrap() as usize;
@@ -251,17 +274,10 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
                     return Err("split vertices at mirrored tangent seams");
                 }
             }
-            let [x, y, _] = point(vertex);
-            *p = Coord {
-                x: f64::from(x),
-                y: f64::from(y),
-            };
+            *p = point(vertex);
         }
-        // Widening alone can lose the sign when edge differences cancel.
-        // Use the adaptive sign on the original XY coordinates, not rounded edges.
-        let [a, b, c] = face;
-        if orient2d(a, b, c) <= 0.0 {
-            return Err("expected nondegenerate CCW mesh face");
+        if orientation(face) == [std::cmp::Ordering::Equal; 3] {
+            return Err("degenerate mesh face");
         }
     }
     if mesh.has_normals() {

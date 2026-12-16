@@ -54,7 +54,7 @@ fn local(node: &dyn TableLike) -> Result<DAffine3, &'static str> {
     ))
 }
 
-pub(super) fn valid_world(w: &[f32; 12]) -> bool {
+pub(crate) fn valid_world(w: &[f32; 12]) -> bool {
     // Test the stored basis, including cancellation after parent composition.
     let col = |i| Coord3D {
         x: w[i],
@@ -111,7 +111,7 @@ fn field(item: &Item) -> Option<Field> {
     Some(Field { tag, bounds })
 }
 
-pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schema), Diagnostic> {
+pub(super) fn encode(scene: &Item, mesh: &[&str]) -> Result<(Vec<u8>, Schema), Diagnostic> {
     let scene = scene
         .as_table_like()
         .ok_or_else(|| Diagnostic::located("root", None, "scene", "expected a scene table"))?;
@@ -191,7 +191,7 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
             fields.insert(name.to_owned(), declaration);
         }
     }
-    let mut out = vec![u8::from(mesh.is_some()), nodes.len() as u8];
+    let mut out = vec![u8::from(!mesh.is_empty()), nodes.len() as u8];
     for id in nodes.keys() {
         text(&mut out, id)?;
     }
@@ -255,7 +255,7 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
             None => "",
             Some(item) => item
                 .as_str()
-                .filter(|&m| Some(m) == mesh)
+                .filter(|m| mesh.binary_search(m).is_ok())
                 .ok_or_else(|| Diagnostic::at("record", id, "mesh", "unknown mesh"))?,
         };
         text(&mut out, asset)?;
@@ -328,19 +328,19 @@ pub(super) fn encode(scene: &Item, mesh: Option<&str>) -> Result<(Vec<u8>, Schem
             }
         }
     }
-    scan(&out, mesh, |_| {})?;
+    scan(&out, Some(mesh), |_| {})?;
     Ok((out, fields))
 }
 
 pub(crate) struct Scene<'a> {
     pub(super) bytes: &'a [u8],
-    pub(super) mesh: Option<&'a str>,
+
     pub(super) _scratch: Reservation<'a>,
     pub work: u32,
 }
 impl Scene<'_> {
     pub fn visit(&self, visit: impl FnMut(Record<'_>)) {
-        scan(self.bytes, self.mesh, visit).expect("validated immutable scene");
+        scan(self.bytes, None, visit).expect("validated immutable scene");
     }
 }
 
@@ -391,11 +391,12 @@ impl<'a> Cursor<'a> {
 // guest-supplied graph. References resolve only to already validated IDs.
 pub(super) fn scan(
     bytes: &[u8],
-    mesh: Option<&str>,
+    mesh: Option<&[&str]>,
     mut visit: impl FnMut(Record<'_>),
 ) -> Result<u32, &'static str> {
     let mut r = Cursor(bytes);
-    if r.byte()? != u8::from(mesh.is_some()) {
+    let presence = r.byte()?;
+    if mesh.is_some_and(|ids| presence != u8::from(!ids.is_empty())) {
         return Err("scene mesh presence mismatch");
     }
     let count = usize::from(r.byte()?);
@@ -438,7 +439,7 @@ pub(super) fn scan(
             _ => return Err("invalid scene kind"),
         };
         let asset = r.text()?;
-        if !asset.is_empty() && Some(asset) != mesh {
+        if !asset.is_empty() && mesh.is_some_and(|ids| ids.binary_search(&asset).is_err()) {
             return Err("unknown scene mesh");
         }
         let mut world = [0.; 12];

@@ -21,19 +21,25 @@ pub fn inspect_mesh(
             .map(|layout| json!({"seats":layout.players, "teams":layout.team_sizes}))
             .collect();
     })?;
-    let mesh = rom.mesh().map(|m| {
-        visit(&m);
-        let images = m
-            .images
-            .as_ref()
-            .map(|i| json!({"size": i.size, "layers": i.layers, "rgba8_bytes": i.pixels.len()}));
-        json!({
-            "id": m.id, "stored": rom.mesh_stored, "decoded": rom.mesh.len(),
-            "compression": if rom.packing.is_some() { "zlib" } else { "none" },
-            "packing": rom.packing, "surface": m.has_surface(), "images": images,
-            "clips": m.skin.map(|s| json!({"ids": s.clip_ids(), "named": s.named}))
+    let mut preview = Some(visit);
+    let meshes: Vec<_> = rom
+        .entries()
+        .map(|(m, entry, decoded)| {
+            if let Some(visit) = preview.take() {
+                visit(&m);
+            }
+            let images = m.images.as_ref().map(
+                |i| json!({"size": i.size, "layers": i.layers, "rgba8_bytes": i.pixels.len()}),
+            );
+            json!({
+                "id": m.id, "stored": entry.stored, "decoded": decoded,
+                "compression": if entry.packing.is_some() { "zlib" } else { "none" },
+                "packing": entry.packing, "surface": m.has_surface(), "images": images,
+                "clips": m.skin.map(|s| json!({"ids": s.clip_ids(), "named": s.named}))
+            })
         })
-    });
+        .collect();
+    let mesh = meshes.first();
     let mut records = json!({});
     if let Some(scene) = rom.scene()? {
         scene.visit(|r| records[r.id] = json!({"kind":r.kind,"mesh":r.mesh}));
@@ -61,6 +67,9 @@ pub fn inspect_mesh(
         "original_sizes": null, "runtime_usage": null, "previews": "unsupported"
     });
     report["modes"] = modes;
+    if meshes.len() > 1 {
+        report["meshes"] = Value::Array(meshes);
+    }
     report["trackers"] = trackers(rom);
     report["streams"] = streams(rom);
     Ok(report)

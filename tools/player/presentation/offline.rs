@@ -1,7 +1,5 @@
 //! One live local installation. No recording files, transport or tick deadline.
-use super::{
-    Budgets, EventLoop, Failure, Generation, Host, Instant, Path, Proof, Result, StaticMesh,
-};
+use super::{Budgets, EventLoop, Failure, Generation, Host, Instant, Path, Proof, Result, Rom};
 use crate::{
     ActionSchema, Checkpoint, Game, InputSession, LocalOnly, MAX_STALLS, PlayerType, WINDOW,
     local::Seats, reserve_views,
@@ -50,7 +48,7 @@ impl Offline {
 
 pub fn play(
     events: &mut EventLoop<()>,
-    asset: StaticMesh<'_>,
+    asset: &Rom<'_>,
     budgets: &Budgets,
     mut game: Game,
     schema: ActionSchema,

@@ -57,7 +57,7 @@ fn json<T: de::DeserializeOwned>(file: &str, field: &'static str) -> Result<T> {
     parse(&bytes, field)
 }
 
-fn parse<T: de::DeserializeOwned>(bytes: &[u8], field: &'static str) -> Result<T> {
+pub fn parse<T: de::DeserializeOwned>(bytes: &[u8], field: &'static str) -> Result<T> {
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(Failure::input("invalid_json", field));
     }

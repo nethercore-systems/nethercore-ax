@@ -498,6 +498,13 @@ fn aliases_and_catalog() {
             .contains("trackers original=4280 compiled=2140 stored=117 metadata=50 resident=2154")
     );
     assert_eq!(report.to_string().matches("alias=a").count(), 2);
+    assert_eq!(
+        report
+            .to_string()
+            .matches("source_bytes=2140 compiled_bytes=2140")
+            .count(),
+        3
+    );
     config("c='a.mod'\nb='b.mod'\na='a.mod'");
     assert_eq!(build(dir).unwrap().bytes(), first.bytes());
     let limits = Limits {
