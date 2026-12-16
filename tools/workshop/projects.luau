@@ -124,7 +124,7 @@ return function(ui,s,examples,refreshAssets)
         if not a then return end
         s.capture,s.message,s.overflow=nil,'',nil
         if a=='back' then
-            s.focus = s.romName and 'tree' or item and 'examples' or 'source'
+            s.focus = ledger and 'ledger' or s.romName and 'tree' or item and 'examples' or 'source'
             s.romName,s.romLine,s.model,s.showMesh = nil,nil,nil,nil
             s.panel,s.source,s.example = nil,nil,nil
             selected=1

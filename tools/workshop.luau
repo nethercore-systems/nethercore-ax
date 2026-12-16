@@ -138,12 +138,12 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         local visible = {}
         local stacked = {}
         local node = records[s.selected]
-        local choices
+        local choices, previousChoices, nextChoices
         if s.assets then
             local i = index[s.mesh]
             row('sceneBack','Scene',8,8,74,32)
             if s.costs then row('ledger',s.costs[3] and 'Last import' or 'Saved sizes',86,8,106,32) end
-            row('refresh',s.importing and 'Cancel' or 'Refresh',196,8,88,32)
+            row(s.importing and 'cancelImport' or 'refresh',s.importing and 'Cancel' or 'Refresh',196,8,88,32)
             if i then
                 row('previousMesh','Previous',8,52,82,28)
                 row('nextMesh','Next',94,52,60,28)
@@ -168,8 +168,8 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
                 if action=='sceneBack' or event=='Escape' then
                     s.assets,s.angle,s.zoom,s.focus = nil,s.sceneAngle,s.sceneZoom,'assets'
                 elseif action=='ledger' then s.panel,s.focus='ledger','back'
-                elseif action=='refresh' then
-                    if s.importing then s.request='cancelImport' else refreshAssets() end
+                elseif action=='cancelImport' then s.request=action
+                elseif action=='refresh' then refreshAssets()
                 elseif action=='nextMesh' then s.mesh=meshes[i%#meshes+1]
                 elseif action=='previousMesh' then s.mesh=meshes[(i-2)%#meshes+1]
                 elseif action=='orbit' then s.angle+=0.25
@@ -275,14 +275,27 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
                 end
                 local start,origin = rows.n,t
                 -- Navigation can fall back to a sibling. A live draft or choice owns its row.
-                local function slice(anchor)
+                local function slice(anchor, total)
                     local count = (height-38-origin+2)//28
+                    if total and count > 1 and total > count then count -= 1 end
                     local first = if anchor > count then anchor-count+1 else 1
                     return first,first+count-1
                 end
                 choices = function()
                     rows.n = start
-                    local first,last = slice(picker.anchor)
+                    local first,last = slice(picker.anchor, #picker.values)
+                    local count = last-first+1
+                    if count > 0 and #picker.values > count then
+                        local top = origin+count*28
+                        if first > 1 then
+                            previousChoices = first-1
+                            row('previousChoices','Previous',l,top,span//2-2,26)
+                        end
+                        if last < #picker.values then
+                            nextChoices = if last+count > #picker.values then #picker.values else last+count
+                            row('nextChoices','Next',l+span//2,top,span//2,26)
+                        end
+                    end
                     for i = first,last do
                         local value = picker.values[i]
                         if value == nil then break end
@@ -380,6 +393,12 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             s.activations += 1
         end
         if action and picker then
+            if action == 'previousChoices' or action == 'nextChoices' then
+                picker.anchor = if action == 'previousChoices' then previousChoices else nextChoices
+                local value = picker.values[picker.anchor]
+                s.focus,s.group = if value then 'choose:'..value else 'cancel','choices'
+                return rows
+            end
             local value = action:match('^choose:(.*)$')
             local choice = picker
             picker,s.message = nil,''

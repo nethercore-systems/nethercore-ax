@@ -34,3 +34,40 @@ repeat the moved still capture. (51,150) changes from floor to cyan
 (blue > green > red + 30); the pink cube stays put. For a negative control
 change pickup's mesh from globe to block in ax.toml: the same score passes
 but (184,124) loses gold. Restore the source and repeat to reset.
+
+Use fresh copies for each comparison. Run test and move its output as above.
+In Assets, orbit block and globe with Next. Saved sizes lists both mesh.json
+paths. Back to Assets, then Scene: plinth should still be selected. In the
+Mesh picker use Previous or Next for longer lists; Escape keeps the assignment.
+
+Roll: add this line under each of [scene.records.north], [scene.records.cube]
+and [scene.records.pickup] in ax.toml:
+  rotation = [0, 0, 0.38268343, 0.92387953]
+In still/frame-1.raw the 45 degree turn uncovers sky at (100,65); the pink
+cube reaches (260,150) and the faceted gold sphere reaches (190,130).
+None of those three pixels should have that appearance in the original.
+
+Top: replace the orthographic camera line in main.luau with:
+  ax.camera("orthographic", {0, 100, 0.001}, {0, 0, 0}, 12, 0.1, 200)
+The slight offset avoids looking parallel to camera up. Compare DevKit Top
+at default zoom with the spectator view, not the perspective seat cameras:
+  ax-console check-texture game.axrom --session session.json --ticks 180 --input-schema schema.json --inputs inputs-0.bin --spectator --out top
+At tick 179 in top/frame-2.raw (299,116) changes to cyan when Scale X goes
+from 1.5 to 2; (295,120) stays cyan. Undo, redo, save and reopen to compare.
+
+Signal: in a fresh Top copy, run ax-devkit copy flight flight outside the
+project. Copy its kite folder into the room. Add kite = "kite/mesh.gltf"
+under [meshes] and append to ax.toml:
+  [scene.records.signal]
+  kind = "marker"
+  mesh = "kite"
+  parent = "stand"
+  translation = [0, 2, 0]
+  rotation = [-0.70710678, 0, 0, 0.70710678]
+  scale = [6, 4, 1]
+Before local i = 1 in draw, insert:
+  local signal = ax.record("signal")
+  ax.mesh(signal.mesh, signal.world, 0xff00ff, "clip-0", view.sample.travel[1] / distance)
+Repeat the Top replay. Rise puts the magenta kite above and left of the
+stand. Change clip-0 to clip-1: Dive moves it below and right, not the stand.
+Both runs must still score 1:0.

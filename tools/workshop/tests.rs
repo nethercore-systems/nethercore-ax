@@ -93,6 +93,18 @@ fn editable_room() -> Result<()> {
     app.check("s.mesh=='globe' and s.angle==0.5 and s.draws[1][4]==2")?;
     app.check("s.request=='refresh'")?;
     app.state.set("request", mlua::Nil)?;
+    // A completion between press and release must not start another export.
+    let cancel = app.point("refresh")?;
+    app.state.set("importing", true)?;
+    app.dispatch("down", "", cancel, SIZE)?;
+    app.state.set("importing", false)?;
+    app.dispatch("up", "", cancel, SIZE)?;
+    app.check("not s.request")?;
+    app.state.set("importing", true)?;
+    app.click("cancelImport")?;
+    app.check("s.request=='cancelImport'")?;
+    app.state.set("importing", false)?;
+    app.state.set("request", mlua::Nil)?;
     let budgets = Budgets::new(32 << 20);
     let stage = |app: &App| -> Result<_> {
         let dir = projects::Scratch::new()?;
@@ -116,6 +128,7 @@ fn editable_room() -> Result<()> {
             && ledger.contains("remaining=")
     );
     app.click("back")?;
+    app.check("s.focus=='ledger'")?;
     app.click("sceneBack")?;
     app.check("s.selected=='plinth' and s.angle==0")?;
     app.click("node:pickup")?;
@@ -222,6 +235,8 @@ fn editable_room() -> Result<()> {
     cold.click("node:plinth")?;
     cold.click("assets")?;
     cold.click("nextMesh")?;
+    stage(&cold)?;
+    cold.click("ledger")?;
     let config = root.join("ax.toml");
     let original_config = fs::read_to_string(&config)?;
     fs::rename(root.join("globe"), root.join("ball"))?;
@@ -229,6 +244,10 @@ fn editable_room() -> Result<()> {
         &config,
         original_config.replace("globe/mesh.json", "ball/mesh.json"),
     )?;
+    let error = stage(&cold).err().unwrap().to_string();
+    assert!(error.contains("Return to Assets"), "{error}");
+    assert!(cold.labels(SIZE)?.contains("globe/mesh.json"));
+    cold.click("back")?;
     let renamed = stage(&cold)?.0.unwrap();
     renamed.click("ledger")?;
     assert!(renamed.labels(SIZE)?.contains("ball/mesh.json"));
@@ -282,6 +301,14 @@ fn editable_room() -> Result<()> {
         assert!(page.contains(label), "{page}");
     }
     assert!(!page.contains("Previous") && !page.contains("Next"));
+    large.click("back")?;
+    large.click("sceneBack")?;
+    large.click("node:plinth")?;
+    large.click_at("mesh", small)?;
+    large.click_at("nextChoices", small)?;
+    large.click_at("previousChoices", small)?;
+    large.click_at("choose:globe", small)?;
+    large.check("r.plinth.mesh=='globe' and s.focus=='mesh'")?;
     Ok(())
 }
 
