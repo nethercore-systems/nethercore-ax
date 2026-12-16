@@ -56,7 +56,13 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, clips, imageCount, query, env, guestChunk)
+return function(ctx, records, assets, assetCount, query, env, guestChunk)
+    local _, default = next(assets)
+    default = default or {0, 0, {}}
+    local camera
+    local function position(v)
+        return type(v) == "number" and math.abs(v) <= 3.4028234663852886e38
+    end
     freeze_tree(ctx)
     if records then freeze_tree(records) end
     local players = ctx.player_count
@@ -116,12 +122,27 @@ return function(ctx, records, clips, imageCount, query, env, guestChunk)
                 x += 8
             end
         end,
-        -- The development envelope has one immutable mesh. No resource handles.
+        camera = function(mode, eye, target, vertical, near, far)
+            assert(meshes and not camera, "set one camera per draw")
+            assert(mode == "perspective" or mode == "orthographic", "unknown camera projection")
+            assert(position(vertical) and vertical > 0 and (mode == "orthographic" or vertical < math.pi))
+            assert(position(near) and position(far) and near > 0 and far > near)
+            for i = 1, 3 do assert(position(eye[i]) and position(target[i])) end
+            assert(eye[1] ~= target[1] or eye[3] ~= target[3], "camera direction must not be parallel to Y")
+            camera = {eye[1],eye[2],eye[3],target[1],target[2],target[3],if mode == "perspective" then vertical else -vertical,near,far}
+        end,
         mesh = function(x, y, z, rgb, clip, seconds)
             assert(meshes and #meshes < limit, "mesh requires draw and available space")
-            local function position(v)
-                return type(v) == "number" and math.abs(v) <= 3.4028234663852886e38
+            local asset, world = default, nil
+            if type(x) == "string" then
+                asset, world = assets[x], y
+                assert(asset and type(world) == "table" and #world == 12, "expected mesh ID and affine world")
+                for i = 1, 12 do assert(position(world[i])) end
+                x,y,z,rgb,clip,seconds = world[10],world[11],world[12],z,rgb,clip
+            else
+                assert(assetCount <= 1, "specify a mesh ID")
             end
+            local imageCount, clips = asset[2], asset[3]
             local roughness, metallic, specular
             local opacity, ao, emission, tint = 1, 1, 0, 0
             local baseMap, orme, normal = 0, 0, 0
@@ -152,7 +173,9 @@ return function(ctx, records, clips, imageCount, query, env, guestChunk)
                 assert(index and position(seconds), "expected clip ID and finite seconds")
             end
             meshes[#meshes + 1] = {x, y, z, rgb, seconds, roughness, metallic, specular,
-                opacity, ao, emission, tint, baseMap, orme, normal, index}
+                opacity, ao, emission, tint, baseMap, orme, normal, index, asset[1],
+                1,0,0,0,1,0,0,0,1}
+            if world then table.move(world, 1, 9, 18, meshes[#meshes]) end
         end,
         rect = function(x, y, w, h, rgb)
             assert(rects and #rects < limit, "rect requires draw and available space")
@@ -199,7 +222,7 @@ return function(ctx, records, clips, imageCount, query, env, guestChunk)
         freeze_tree(view)
         rects, meshes, hud, limit = {}, {}, {}, capacity
         draw()
-        return rects, meshes, hud, canvasWidth, canvasHeight
+        return rects, meshes, hud, canvasWidth, canvasHeight, camera
     end
     -- Signal absent callbacks by type, never by matching guest error text.
     return init, update and tick, draw and paint

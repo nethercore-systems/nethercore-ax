@@ -97,8 +97,8 @@ pub struct Rom<'a> {
     envelope: u16,
     packaged: usize,
     entry_stored: usize,
-    mesh_stored: usize,
-    packing: Option<&'static str>,
+    first: mesh::Entry,
+    rest: Vec<mesh::Entry>,
     tracker_stored: usize,
     stream_stored: usize,
     module_info: Vec<(&'static str, usize, usize)>,
@@ -128,8 +128,25 @@ impl Rom<'_> {
         self.envelope
     }
     pub fn mesh(&self) -> Option<mesh::StaticMesh<'_>> {
-        (!self.mesh.is_empty())
-            .then(|| mesh::StaticMesh::layout(&self.mesh).expect("validated immutable mesh"))
+        self.meshes().next()
+    }
+    pub fn meshes(&self) -> impl Iterator<Item = mesh::StaticMesh<'_>> {
+        self.entries().map(|(m, _, _)| m)
+    }
+    fn entries(&self) -> impl Iterator<Item = (mesh::StaticMesh<'_>, mesh::Entry, usize)> {
+        let mut start = 0;
+        std::iter::once(self.first)
+            .chain(self.rest.iter().copied())
+            .filter(|e| e.end != 0)
+            .map(move |e| {
+                let bytes = &self.mesh[start..e.end];
+                start = e.end;
+                (
+                    mesh::StaticMesh::layout(bytes).expect("validated immutable mesh"),
+                    e,
+                    bytes.len(),
+                )
+            })
     }
     pub(crate) fn scene(&self) -> Result<Option<scene::Scene<'_>>, RomError> {
         if self.scene.is_empty() {
@@ -141,7 +158,7 @@ impl Rom<'_> {
                 .reserve(Pool::Temporary, scene::SCRATCH)
                 .map_err(temporary)?,
             bytes: &self.scene,
-            mesh: self.mesh().map(|m| m.id),
+
             work: self.scene_work,
         }))
     }
@@ -246,42 +263,89 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     streams.len() + 4
                 };
             let mesh_at = bytes.len() - mesh.map_or(0, |m| m.len());
-            let (payload, packed, mut upload) = if let Some(section) = mesh {
-                let at = mesh_at;
+            let mut tail = mesh.unwrap_or_default();
+            let count = if envelope == 7 {
+                let (word, rest) = tail
+                    .split_first_chunk::<4>()
+                    .ok_or(invalid(mesh_at, "missing mesh count"))?;
+                tail = rest;
+                let n = u32::from_le_bytes(*word) as usize;
+                if n < 2 || n > tail.len() / (4 + mesh::CHECKSUM + 37) {
+                    return Err(invalid(mesh_at, "invalid mesh count"));
+                }
+                n
+            } else {
+                usize::from(mesh.is_some())
+            };
+            type Part<'a> = (&'a [u8], Option<mesh::compact::Record<'a>>, usize);
+            let _directory = budgets
+                .reserve(
+                    Pool::Temporary,
+                    count * (size_of::<Part>() + size_of::<&str>()),
+                )
+                .map_err(temporary)?;
+            let mut parts = Vec::new();
+            let mut ids = Vec::new();
+            parts.try_reserve_exact(count).map_err(|_| ALLOCATION)?;
+            ids.try_reserve_exact(count).map_err(|_| ALLOCATION)?;
+            let mut mesh_len = 0usize;
+            let mut upload = 0usize;
+            for _ in 0..count {
+                let at = bytes.len() - tail.len();
+                let section = if envelope == 7 {
+                    let (word, body) = tail
+                        .split_first_chunk::<4>()
+                        .ok_or(invalid(at, "missing mesh length"))?;
+                    let (section, next) = body
+                        .split_at_checked(u32::from_le_bytes(*word) as usize)
+                        .ok_or(invalid(at, "invalid mesh length"))?;
+                    tail = next;
+                    section
+                } else {
+                    std::mem::take(&mut tail)
+                };
                 let _work = budgets
                     .reserve(Pool::Temporary, mesh::SCRATCH)
                     .map_err(temporary)?;
                 let (payload, digest) = section
                     .split_last_chunk::<{ mesh::CHECKSUM }>()
                     .ok_or(invalid(at, "truncated mesh"))?;
-                let (packed, upload) = if payload.starts_with(&[5, 0]) {
-                    let work = budgets
+                let (id, packed) = if payload.starts_with(&[5, 0]) {
+                    let _work = budgets
                         .reserve(Pool::Temporary, mesh::compact::SCRATCH)
                         .map_err(temporary)?;
                     let record =
                         mesh::compact::Record::parse(payload).map_err(|e| invalid(at, e))?;
-                    (Some((record, work)), 0)
+                    (record.id, Some(record))
                 } else {
+                    let cost = mesh::validate(payload).map_err(|cause| invalid(at, cause))?;
+                    upload = upload
+                        .checked_add(cost)
+                        .ok_or(invalid(at, "graphics overflow"))?;
                     (
+                        mesh::StaticMesh::layout(payload)
+                            .expect("validated mesh")
+                            .id,
                         None,
-                        mesh::validate(payload).map_err(|cause| invalid(at, cause))?,
                     )
                 };
                 if Sha256::digest(payload)[..] != *digest {
                     return Err(invalid(at, "mesh checksum mismatch"));
                 }
-                (payload, packed, upload)
-            } else {
-                (&[][..], None, 0)
-            };
-            let mesh_id = mesh.map(|_| match &packed {
-                Some((record, _)) => record.id,
-                None => {
-                    mesh::StaticMesh::layout(payload)
-                        .expect("validated mesh")
-                        .id
+                if ids.last().is_some_and(|&prev| prev >= id) {
+                    return Err(invalid(at, "duplicate or unordered mesh ID"));
                 }
-            });
+                ids.push(id);
+                let size = packed.as_ref().map_or(payload.len(), |p| p.resident);
+                mesh_len = mesh_len
+                    .checked_add(size)
+                    .ok_or(invalid(at, "mesh length overflow"))?;
+                parts.push((payload, packed, at));
+            }
+            if !tail.is_empty() {
+                return Err(invalid(mesh_at, "trailing mesh data"));
+            }
+            let mesh_id = ids.as_slice();
             let tracker_len = if !trackers.is_empty() {
                 let _work = budgets
                     .reserve(Pool::Temporary, tracker::SCRATCH)
@@ -305,12 +369,12 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 let _work = budgets
                     .reserve(Pool::Temporary, scene::SCRATCH)
                     .map_err(temporary)?;
-                scene::scan(scene, mesh_id, |_| {})
+                scene::scan(scene, Some(mesh_id), |_| {})
                     .map_err(|cause| invalid(mesh_at - scene.len(), cause))?
             } else {
                 0
             };
-            let mesh_len = packed.as_ref().map_or(payload.len(), |(p, _)| p.resident);
+
             if expanded.is_none() {
                 std::str::from_utf8(entry)
                     .map_err(|e| invalid(start + e.valid_up_to(), "expected UTF-8 Luau source"))?;
@@ -321,6 +385,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 .len()
                 .checked_add(len)
                 .and_then(|n| n.checked_add(mesh_len))
+                .and_then(|n| n.checked_add(mesh::directory_bytes(count)))
                 .and_then(|n| n.checked_add(scene.len()))
                 .and_then(|n| n.checked_add(tracker_len))
                 .and_then(|n| n.checked_add(streams.len()))
@@ -342,24 +407,42 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     Cause::Rom,
                 )
             })?;
-            let packing = packed.as_ref().map(|(record, _)| record.encoding());
-            let decoded = if let Some((record, _packed_work)) = packed {
-                let _work = budgets
-                    .reserve(Pool::Temporary, mesh::SCRATCH)
-                    .map_err(temporary)?;
-                let mut decoded = Vec::new();
-                decoded
-                    .try_reserve_exact(mesh_len)
-                    .map_err(|_| ALLOCATION)?;
-                decoded.resize(mesh_len, 0);
-                record
-                    .decode(&mut decoded)
-                    .map_err(|e| invalid(mesh_at, e))?;
-                upload = mesh::validate(&decoded).map_err(|e| invalid(mesh_at, e))?;
-                Some(decoded)
-            } else {
-                None
-            };
+            let mut first = mesh::Entry::default();
+            let mut rest = Vec::new();
+            rest.try_reserve_exact(count.saturating_sub(1))
+                .map_err(|_| ALLOCATION)?;
+            let mut mesh = Vec::new();
+            mesh.try_reserve_exact(mesh_len).map_err(|_| ALLOCATION)?;
+            for (payload, packed, at) in parts {
+                let packing = if let Some(record) = packed {
+                    let _work = budgets
+                        .reserve(Pool::Temporary, mesh::SCRATCH + mesh::compact::SCRATCH)
+                        .map_err(temporary)?;
+                    let start = mesh.len();
+                    mesh.resize(start + record.resident, 0);
+                    record
+                        .decode(&mut mesh[start..])
+                        .map_err(|e| invalid(at, e))?;
+                    let cost = mesh::validate(&mesh[start..]).map_err(|e| invalid(at, e))?;
+                    upload = upload
+                        .checked_add(cost)
+                        .ok_or(invalid(at, "graphics overflow"))?;
+                    Some(record.encoding())
+                } else {
+                    mesh.extend_from_slice(payload);
+                    None
+                };
+                let entry = mesh::Entry {
+                    end: mesh.len(),
+                    stored: payload.len() + mesh::CHECKSUM,
+                    packing,
+                };
+                if first.end == 0 {
+                    first = entry;
+                } else {
+                    rest.push(entry);
+                }
+            }
             let graphics = budgets
                 .reserve(Pool::PlannedGraphics, upload)
                 .map_err(|_| {
@@ -379,10 +462,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 Ok::<_, RomError>(owned)
             };
             let declarations = copy(manifest)?;
-            let mesh = match decoded {
-                Some(bytes) => bytes,
-                None => copy(payload)?,
-            };
+
             let scene = copy(scene)?;
             let streams = copy(streams)?;
             let mut modules = Vec::new();
@@ -426,6 +506,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 declarations.capacity()
                     + text.capacity()
                     + mesh.capacity()
+                    + rest.capacity() * size_of::<mesh::Entry>()
                     + scene.capacity()
                     + streams.capacity()
                     + modules.capacity(),
@@ -435,8 +516,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 envelope,
                 packaged: bytes.len(),
                 entry_stored: entry.len(),
-                mesh_stored: bytes.len() - mesh_at,
-                packing,
+                first,
+                rest,
                 tracker_stored: trackers.len(),
                 stream_stored,
                 module_info,
@@ -521,7 +602,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let envelope = u16::from_le_bytes(header[4..6].try_into().unwrap());
     let compressed = match envelope {
         1 => false,
-        2..=6 => true,
+        2..=7 => true,
         _ => return Err(invalid(4, "unsupported envelope")),
     };
     let actions = match &header[6..8] {
@@ -562,14 +643,14 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         let (stream, section) = entry
             .split_at_checked(s)
             .ok_or(invalid(12, "truncated source"))?;
-        let section = if envelope == 6 {
+        let section = if envelope >= 6 {
             let at = bytes.len() - section.len();
             let (word, rest) = section
                 .split_first_chunk::<4>()
                 .ok_or(invalid(at, "missing stream length"))?;
             let (block, tail) = rest
                 .split_at_checked(u32::from_le_bytes(*word) as usize)
-                .filter(|(b, _)| !b.is_empty())
+                .filter(|(b, _)| !b.is_empty() || envelope == 7)
                 .ok_or(invalid(at, "invalid stream length"))?;
             streams = block;
             tail
@@ -583,7 +664,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
                 .ok_or(invalid(at, "missing tracker length"))?;
             let (block, tail) = rest
                 .split_at_checked(u32::from_le_bytes(*word) as usize)
-                .filter(|(b, _)| !b.is_empty() || envelope == 6)
+                .filter(|(b, _)| !b.is_empty() || envelope >= 6)
                 .ok_or(invalid(at, "invalid tracker length"))?;
             trackers = block;
             tail

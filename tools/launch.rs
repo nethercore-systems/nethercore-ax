@@ -2,6 +2,17 @@
 use std::{fs, io, path::Path};
 
 pub const JSON_LIMIT: usize = 16 << 10;
+pub const MAX_TICKS: u16 = 4096;
+pub const REPORT_LIMIT: usize = 64 << 10;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expect {
+    pub version: u16,
+    pub seed: u16,
+    pub tick: u16,
+    pub scores: Vec<i32>,
+}
 
 // Private output switch, not a credential. Older Consoles require literal
 // --out and will refuse this before creating a receipt or admitting Game.

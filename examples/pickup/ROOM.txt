@@ -1,0 +1,36 @@
+Pickup room | Two-seat replay
+
+Use matching ax-devkit and ax-console on PATH. Run from an empty writable
+folder. No checkout, network or compiler installation is needed.
+
+  ax-devkit copy room source
+  ax-devkit test source
+
+Already have this project? Substitute its folder for source. The seed is 2;
+paths start at 0 and 400, travel at zero. tests.json holds Move for both
+seats (tie) or just seat 2 (second), pressed on tick 0. At tick 179 expect
+scores 1:0 or 0:1 respectively. Select one with --scenario tie or --scenario
+second. Each invocation prints a fresh test folder. Move that whole folder
+outside the project, change into it and run:
+
+  ax-console run game.axrom --session session.json --ticks 180 --input-schema schema.json --inputs inputs-0.bin --expect expect-0.json --out tie
+  ax-console run game.axrom --session session.json --ticks 180 --input-schema schema.json --inputs inputs-1.bin --expect expect-1.json --out second
+  ax-console check-texture game.axrom --session session.json --ticks 2 --neutral --out still
+  ax-console check-texture game.axrom --session session.json --ticks 180 --input-schema schema.json --inputs inputs-1.bin --out moving
+
+Use new output names to repeat. Compare report.json identities (player,
+ROM, context, seed and inputs) and frame files. Open still/frame-1.raw
+as 640 x 256 BGRA8, top left origin. At tick 0 check gold at (160,124)
+and (184,124), cyan at (68,150), pink at (236,155) and (404,155), teal
+and rust walls above the globes. Use interior colors, not exact edge or
+lighting bytes. At tick 179 moving/frame-2.raw keeps the left view fixed
+but changes the right view. For live play use ax-devkit play source play1;
+release controls, focus the window, press F8, then Space and right mouse.
+
+Drop source into DevKit. At 1152 x 768 select plinth, Top. The stand turns
+the cyan block 45 degrees. Set Scale X from 1.5 to 2: the long diagonal
+extends over the floor. Undo, redo, save, close and reopen. Test again and
+repeat the moved still capture. (51,150) changes from floor to cyan
+(blue > green > red + 30); the pink cube stays put. For a negative control
+change pickup's mesh from globe to block in ax.toml: the same score passes
+but (184,124) loses gold. Restore the source and repeat to reset.

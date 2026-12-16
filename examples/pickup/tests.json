@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "buttons": ["move"],
+  "scenarios": [
+    {"name":"tie", "ticks":180, "held":[1,1], "expect":{"version":1,"seed":2,"tick":179,"scores":[1,0]}},
+    {"name":"second", "ticks":180, "held":[0,1], "expect":{"version":1,"seed":2,"tick":179,"scores":[0,1]}}
+  ]
+}

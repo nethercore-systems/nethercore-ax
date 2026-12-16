@@ -127,9 +127,9 @@ fn draw_reserves_all_three_lists_before_invocation() {
         "#,
         Delivery::Live,
     );
-    // Five paint results, 32 rows of 5 rect + 16 mesh + 15 HUD fields and three lookups.
+    // Six paint results, nine camera fields, 32 rows of 5 rect + 26 mesh + 15 HUD fields and three lookups.
     // Exact native fit leaves nothing for even the first Luau interrupt.
-    for (available, expected_calls) in [(1_253, 1), (1_252, 0)] {
+    for (available, expected_calls) in [(1_583, 1), (1_582, 0)] {
         game.vm.as_mut().unwrap().spent = Game::WORK_PER_CALL - available;
         assert!(matches!(
             game.draw(&[None]),
@@ -368,6 +368,8 @@ fn recording_is_bounded_and_only_available_in_draw() {
                 result.unwrap()[1].meshes,
                 [MeshDraw {
                     offset: [0.25, 0., 1.],
+                    asset: 0,
+                    basis: glam::Mat3::IDENTITY.to_cols_array(),
                     rgb: 0xffffff,
                     clip: 0,
                     seconds: None,
@@ -472,6 +474,8 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
             let tint = if slot == Some(2) { 0x00ff00 } else { 0x00ffff };
             expected.push(MeshDraw {
                 offset: [-0.25, 0., 1.],
+                asset: 0,
+                basis: glam::Mat3::IDENTITY.to_cols_array(),
                 rgb: tint,
                 clip: 0,
                 seconds: None,
@@ -481,6 +485,8 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
         }
         expected.push(MeshDraw {
             offset: [0.25, 0., 0.],
+            asset: 0,
+            basis: glam::Mat3::IDENTITY.to_cols_array(),
             rgb: 0xff0000,
             clip: 0,
             seconds: None,
@@ -489,6 +495,8 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
         });
         expected.push(MeshDraw {
             offset: [0.; 3],
+            asset: 0,
+            basis: glam::Mat3::IDENTITY.to_cols_array(),
             rgb: 0xffffff,
             clip: 0,
             seconds: None,

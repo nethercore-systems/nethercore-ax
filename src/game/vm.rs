@@ -78,12 +78,12 @@ impl Vm {
         source: &str,
         context: &Context,
         scene: Option<&Scene<'_>>,
-        mesh: Option<&crate::cartridge::StaticMesh<'_>>,
+        rom: Option<&crate::cartridge::Rom<'_>>,
     ) -> Result<Self, Fault> {
-        let clips = mesh
-            .and_then(|m| m.skin.as_ref())
-            .map_or(&[][..], |s| s.clip_ids());
-        let layers = mesh.and_then(|m| m.images).map_or(0, |i| i.layers);
+        let assets = || rom.into_iter().flat_map(|r| r.meshes());
+        let catalog_work: u32 = assets()
+            .map(|m| 3 + m.skin.map_or(0, |s| s.clip_ids().len() as u32))
+            .sum();
         let (wrapper, guest) = super::compile::compile(source)?;
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
@@ -111,7 +111,7 @@ impl Vm {
             "load",
             (context.teams.len() * 2 + context.params.len()) as u32
                 + scene.map_or(0, |s| s.work)
-                + clips.len() as u32
+                + catalog_work
                 + 1,
             |l| unsafe {
                 ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
@@ -133,13 +133,28 @@ impl Vm {
                 } else {
                     ffi::lua_pushnil(l);
                 }
-                ffi::lua_createtable(l, 0, clips.len() as _);
-                for (index, id) in clips.iter().enumerate() {
-                    ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
+                ffi::lua_createtable(l, 0, 0);
+                let mut count = 0;
+                for (index, mesh) in assets().enumerate() {
+                    ffi::lua_pushlstring(l, mesh.id.as_ptr().cast(), mesh.id.len());
+                    ffi::lua_createtable(l, 3, 0);
                     ffi::lua_pushnumber(l, index as f64);
+                    ffi::lua_rawseti(l, -2, 1);
+                    ffi::lua_pushnumber(l, f64::from(mesh.images.map_or(0, |i| i.layers)));
+                    ffi::lua_rawseti(l, -2, 2);
+                    ffi::lua_createtable(l, 0, 0);
+                    if let Some(skin) = mesh.skin {
+                        for (i, id) in skin.clip_ids().iter().enumerate() {
+                            ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
+                            ffi::lua_pushnumber(l, i as f64);
+                            ffi::lua_rawset(l, -3);
+                        }
+                    }
+                    ffi::lua_rawseti(l, -2, 3);
                     ffi::lua_rawset(l, -3);
+                    count += 1;
                 }
-                ffi::lua_pushnumber(l, f64::from(layers));
+                ffi::lua_pushinteger(l, count);
                 ffi::lua_pushcfunction(l, crate::collision::game::query);
                 // The loader and authority share only the guest table, never trusted globals.
                 Bindings::Game.push(l);
@@ -232,13 +247,14 @@ impl Vm {
     // bounds and validates the private dense list; no guest references escape.
     pub(super) fn draw(&mut self, slot: Option<u8>) -> Result<View, Fault> {
         const LIMIT: usize = View::CAPACITY;
-        const RESULTS: usize = 5;
+        const RESULTS: usize = 6;
         const RECT_FIELDS: usize = 5;
-        const MESH_FIELDS: usize = 16;
+        const MESH_FIELDS: usize = 26;
         const HUD_FIELDS: usize = 15;
         // Reserve each list independently, including one lookup per row.
         const NATIVE_UNITS: usize =
-            RESULTS + LIMIT * ((1 + RECT_FIELDS) + (1 + MESH_FIELDS) + (1 + HUD_FIELDS));
+            RESULTS + 9 + LIMIT * ((1 + RECT_FIELDS) + (1 + MESH_FIELDS) + (1 + HUD_FIELDS));
+        let mut camera = None;
         let mut rects = Vec::with_capacity(LIMIT);
         let mut meshes = Vec::with_capacity(LIMIT);
         let mut hud = Vec::with_capacity(LIMIT);
@@ -251,6 +267,15 @@ impl Vm {
             }
             ffi::lua_pushinteger(l, LIMIT as _);
             ffi::lua_call(l, 2, RESULTS as _);
+            if ffi::lua_isnil(l, -1) == 0 {
+                camera = Some(std::array::from_fn(|i| {
+                    ffi::lua_rawgeti(l, -1, (i + 1) as _);
+                    let value = ffi::lua_tonumber(l, -1) as f32;
+                    ffi::lua_pop(l, 1);
+                    value
+                }));
+            }
+            ffi::lua_pop(l, 1);
             if ffi::lua_isnil(l, -2) == 0 {
                 canvas = Some([
                     ffi::lua_tonumber(l, -2) as u32,
@@ -324,8 +349,12 @@ impl Vm {
                     orme,
                     normal,
                     clip,
+                    asset,
+                    basis @ ..,
                 ] = values;
                 meshes.push(super::MeshDraw {
+                    asset: asset as usize,
+                    basis,
                     offset: [x, y, z],
                     rgb: rgb as u32,
                     clip: clip as u8,
@@ -358,7 +387,16 @@ impl Vm {
                 rects.push(rect);
             }
         })?;
+        for draw in &meshes {
+            let mut world = [0.; 12];
+            world[..9].copy_from_slice(&draw.basis);
+            world[9..].copy_from_slice(&draw.offset);
+            if !crate::cartridge::scene::valid_world(&world) {
+                return Err(Fault::Guest("draw", None));
+            }
+        }
         Ok(View {
+            camera,
             slot,
             rects,
             meshes,

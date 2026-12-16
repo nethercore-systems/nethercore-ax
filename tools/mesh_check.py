@@ -167,15 +167,193 @@ def pack_pickup(source, expected_size=84):
     (source / 'mesh.bin').unlink()
 
 
-def main(root, gltf=False):
+def room_landmarks(pixels, width, height):
+    # At z=4.8 the centre plane spans about 6.2 m vertically. Test interiors,
+    # not raster edges. Channel order tolerates lighting and device rounding.
+    def rgb(x, y):
+        offset = 4 * (round(y * height / 256) * width + round(x * width / 640))
+        b, g, r, _ = pixels[offset:offset+4]
+        return r, g, b
+
+    def gold(x, y):
+        r, g, b = rgb(x, y)
+        return r > g > b + 30
+
+    if not all(gold(x, 124) for x in (160, 480)):
+        return 'material'
+    if not gold(184, 124):  # outside an 0.8 m box, inside the globe
+        return 'mesh'
+    r, g, b = rgb(68, 150)
+    if not (b > g > r + 30):
+        return 'transform'
+    for x in (236, 404):
+        r, g, b = rgb(x, 155)
+        if not (r > b > g):
+            return 'camera'
+    north, south = rgb(160, 70), rgb(480, 70)
+    if not (north[1] > north[0] and south[0] > south[1] > south[2]):
+        return 'camera'
+    return None
+
+
+def room(root, player, exporter, binary):
+    for case, edit in {
+        'base': None,
+        'reordered': ('ax.toml', 'block = "block/mesh.json"\nglobe = "globe/mesh.json"',
+                      'globe = "globe/mesh.json"\nblock = "block/mesh.json"'),
+        'narrow': None,
+        'scale': ('ax.toml', '[1.5, 1.2, 0.75]', '[2, 1.2, 0.75]'),
+        'shared': ('main.luau', 'emission = 0.28', 'emission = 0.28, base_map = 1'),
+        'omit': ('main.luau', '"plinth", "pickup", "cube"', '"plinth", "pickup"'),
+        'mesh': ('ax.toml', 'mesh = "globe"', 'mesh = "block"'),
+        'material': ('ax.toml', '0xffbb18', '0x0011ff'),
+        'transform': ('ax.toml', '[-1.6, 0, 0]', '[-3.6, 0, 0]'),
+        'camera': ('main.luau', '{0, 400}', '{0, 0}'),
+    }.items():
+        play = root / case
+        play.mkdir()
+        subprocess.run([exporter, 'copy', 'room', 'source'], cwd=play, check=True, timeout=45)
+        src = play / 'source'
+        assert b'ax-console check-texture' in (src / 'ROOM.txt').read_bytes()
+        if case == 'narrow':
+            path = src / 'globe/mesh.json'
+            mesh = json.loads(path.read_bytes())
+            for vertex in mesh['positions']:
+                vertex[0] *= 0.5
+            path.write_text(json.dumps(mesh))
+        if case == 'shared':
+            for folder in ('block', 'globe'):
+                path = src / folder / 'mesh.json'
+                mesh = json.loads(path.read_bytes())
+                count = len(mesh['positions'])
+                mesh['normals'] = [[0, 0, 1]] * count
+                mesh['surface'] = dict(uv=[[0, 0]] * count, tangents=[[1, 0, 0, 1]] * count,
+                                       images=dict(size=[1, 1], layers=[[[224, 224, 224, 255]]]))
+                path.write_text(json.dumps(mesh))
+        if edit:
+            name, old, new = edit
+            path = src / name
+            data = path.read_bytes()
+            assert data.count(old.encode()) == 1
+            path.write_bytes(data.replace(old.encode(), new.encode()))
+        select = [] if case == 'base' else ['--scenario', 'tie']
+        subprocess.run([exporter, 'test', 'source', *select], cwd=play, check=True, timeout=60)
+        stage, = play.glob('ax-test-*')
+        for name in ('game.axrom', 'session.json', 'schema.json', 'inputs-0.bin', 'expect-0.json'):
+            (stage / name).rename(play / name)
+        shutil.rmtree(src)
+        rom = digest((play / 'game.axrom').read_bytes())
+        for mode, args in [('run', ['--ticks', '180', '--input-schema', 'schema.json', '--inputs', 'inputs-0.bin', '--expect', 'expect-0.json']),
+                           ('check-texture', ['--ticks', '2', '--neutral'])]:
+            subprocess.run([player, mode, 'game.axrom', '--session', 'session.json', *args, '--out', mode], cwd=play, check=True, timeout=60)
+            report = json.loads((play / mode / 'report.json').read_bytes())
+            identity = report['identity']
+            assert identity['rom_sha256'] == rom and identity['player_sha256'] == binary
+            assert identity['slots'] == 2 and identity['seed'] == 2
+            assert json.loads((play / 'session.json').read_bytes())['slots'] == [1, 2]
+            if mode == 'run':
+                assert report['result']['tick'] == 179 and report['result']['outcome']['values'] == {'1': 1, '2': 0}
+                assert identity['inputs_sha256'] == digest((play / 'inputs-0.bin').read_bytes())
+                context = identity['context_sha256']
+        assert identity['context_sha256'] == context
+        g = report['graphics']
+        assert g['format'] == 'Bgra8UnormSrgb' and g['mesh_uploads'] == 2
+        if case == 'shared':
+            assert g['mesh_bytes'] == 20*64 + 96*4
+            assert (g['image_uploads'], g['image_bytes'], g['image_staging']) == (1, 4, 256)
+            assert g['upload_charges']['planned_graphics']['live'] == g['mesh_bytes'] + 8
+        else:
+            assert g['mesh_bytes'] == 624 and g['image_bytes'] == 0
+        assert all(pool['live'] == 0 for pool in g['unloaded'].values())
+        assert len(report['artifacts']) == 4
+        for n, a in enumerate(report['artifacts']):
+            f = a['frame']
+            w, h = SIZES[n//2]
+            assert f['size'] == [w, h] and f['tick'] == n%2 and f['views'] == 2
+            assert f['instances'] == (14 if case == 'omit' else 16)
+            assert f['indexed_draws'] == {'omit': 4, 'mesh': 2}.get(case, 6)
+            assert f['mesh_upload'] == (n == 0) and a['complete']
+            pixels = (play / 'check-texture' / f'frame-{n+1}.raw').read_bytes()
+            assert len(pixels) == w*h*4 and digest(pixels) == a['sha256']
+            failed = room_landmarks(pixels, w, h)
+            if case in ('base', 'scale'):
+                # Inside the extended diagonal only; keep clear of the silhouette.
+                k = 4*(round(150*h/256)*w + round(51*w/640))
+                b, green, r = pixels[k:k+3]
+                assert (b > green > r + 30) == (case == 'scale'), (case, n, b, green, r)
+            assert failed == {'base': None, 'shared': None, 'omit': 'camera', 'scale': None,
+                              'reordered': None, 'narrow': 'mesh'}.get(case, case), (case, n, failed)
+            if case in ('narrow', 'reordered', 'scale'):
+                base = root / 'base'
+                original = (base / 'check-texture' / a['path']).read_bytes()
+                if case == 'reordered':
+                    assert rom == digest((base / 'game.axrom').read_bytes()) and pixels == original
+                else:
+                    assert rom != digest((base / 'game.axrom').read_bytes())
+                    # Compare entire prop interiors, excluding the edited prop.
+                    for x in ([68, 236, 404, 572] if case == 'narrow' else [160, 236, 404, 480]):
+                        k = 4*(round((124 if x in (160, 480) else 150)*h/256)*w+round(x*w/640))
+                        assert pixels[k-16:k+16] == original[k-16:k+16]
+        print(case, rom, context, 'landmarks:', failed or 'pass')
+        if case == 'base':
+            (stage / 'inputs-1.bin').rename(play / 'inputs-1.bin')
+            subprocess.run([player, 'check-texture', 'game.axrom', '--session', 'session.json',
+                            '--ticks', '180', '--input-schema', 'schema.json', '--inputs',
+                            'inputs-0.bin', '--spectator', '--out', 'spectator'], cwd=play, check=True, timeout=60)
+            watch = json.loads((play / 'spectator/report.json').read_bytes())
+            assert watch['identity']['spectator'] and watch['identity']['context_sha256'] == context
+            assert watch['result'] == json.loads((play / 'run/report.json').read_bytes())['result']
+            assert len(watch['artifacts']) == 4
+            for n, a in enumerate(watch['artifacts']):
+                w, h = SIZES[n//2]
+                assert a['frame']['views'] == 1 and a['frame']['instances'] == 8
+                assert a['frame']['tick'] == (178, 179)[n%2] and a['frame']['size'] == [w, h]
+                pixels = (play / 'spectator' / a['path']).read_bytes()
+                # Orthographic span is five metres: the cube centre is 1.7 m right.
+                k = 4*((h//2)*w+w//2)
+                b, g, r = pixels[k:k+3]
+                assert r > g > b + 30
+                k += 4*(round(1.7*h/5) + w*round(0.46*h/5))
+                b, g, r = pixels[k:k+3]
+                assert r > b > g
+            for index, scores in enumerate(({'1': 1, '2': 0}, {'1': 0, '2': 1})):
+                out = f'orbit-{index}'
+                subprocess.run([player, 'check-texture', 'game.axrom', '--session', 'session.json',
+                                '--ticks', '180', '--input-schema', 'schema.json', '--inputs',
+                                f'inputs-{index}.bin', '--out', out], cwd=play, check=True, timeout=60)
+                moved = json.loads((play / out / 'report.json').read_bytes())
+                assert moved['result']['outcome']['values'] == scores
+                assert moved['identity']['context_sha256'] == context
+                for n, (w, h) in enumerate(SIZES):
+                    a = moved['artifacts'][2*n+1]
+                    assert a['frame']['tick'] == 179 and a['frame']['size'] == [w, h]
+                    frame = (play / out / a['path']).read_bytes()
+                    still = (play / 'check-texture' / f'frame-{2*n+2}.raw').read_bytes()
+                    # Seat two looks east at the violet wall. Seat one sees west
+                    # (blue) only when held; otherwise its entire view stays put.
+                    for seat in (0, 1):
+                        x = (1+2*seat)*w//4
+                        k = 4*(round(70*h/256)*w+x)
+                        b, g, r = frame[k:k+3]
+                        if seat:
+                            assert b > r > g, (out, w, b, g, r)
+                        elif index == 0:
+                            assert b > g > r, (out, w, b, g, r)
+                        else:
+                            assert all(frame[i:i+2*w] == still[i:i+2*w] for i in range(0, 4*w*h, 4*w))
+
+
+def main(root, gltf=False, check_room=False):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
     root.mkdir()
     suffix = '.exe' if sys.platform == 'win32' else ''
-    player = Path('target/release/ax-console' + suffix).resolve()
+    player = (Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / 'release' / ('ax-console' + suffix)).resolve()
     exporter = player.with_name('ax-devkit' + suffix)
     binary = digest(player.read_bytes())
     print('Console', binary, 'exporter', digest(exporter.read_bytes()))
+    if check_room:
+        return room(root, player, exporter, binary)
     modes = ('run', 'draw', 'check-texture')
     if not gltf:
         modes += ('check-window',)
@@ -229,6 +407,6 @@ def main(root, gltf=False):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--gltf-texture']):
-        sys.exit('usage: mesh_check.py NEW_DIRECTORY [--gltf-texture]')
-    main(Path(sys.argv[1]).resolve(), bool(sys.argv[2:]))
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--gltf-texture'], ['--room']):
+        sys.exit('usage: mesh_check.py NEW_DIRECTORY [--gltf-texture | --room]')
+    main(Path(sys.argv[1]).resolve(), '--gltf-texture' in sys.argv[2:], '--room' in sys.argv[2:])

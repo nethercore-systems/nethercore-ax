@@ -7,7 +7,7 @@ mod bitmap;
 #[cfg(test)]
 mod pose;
 use ax_bench::cartridge::{
-    StaticMesh,
+    Rom, StaticMesh,
     budget::{Pool, Reservation},
 };
 use ax_graphics::{
@@ -16,7 +16,13 @@ use ax_graphics::{
     display::Display,
     texture,
 };
-use glam::{Mat4, Vec3, camera::rh::proj::directx::orthographic};
+use glam::{
+    Mat4, Vec3,
+    camera::rh::{
+        proj::directx::{orthographic, perspective},
+        view::look_at_mat4,
+    },
+};
 use std::{
     path::Path,
     sync::{
@@ -114,16 +120,20 @@ fn formats(output: w::TextureFormat, uses: impl Fn(w::TextureFormat) -> U) -> Re
 }
 
 // The borrow keeps the ROM's existing planned graphics and resident guards live.
+struct Retained<'a> {
+    asset: StaticMesh<'a>,
+    renderer: MeshRenderer,
+    mesh: Mesh,
+    upload: Option<Reservation<'a>>,
+}
+
 pub(super) struct Scene<'a> {
     generation: Generation,
-    asset: StaticMesh<'a>,
+    assets: Vec<Retained<'a>>,
     budgets: &'a Budgets,
     device: w::Device,
     queue: w::Queue,
-    renderer: MeshRenderer,
-    mesh: Mesh,
     bitmap: Option<(Bitmap, Reservation<'a>, Reservation<'a>)>,
-    upload: Option<Reservation<'a>>,
     blit: Blit,
     format: w::TextureFormat,
     hdr_copy: bool,
@@ -136,7 +146,7 @@ pub(super) struct Scene<'a> {
 
 impl<'a> Scene<'a> {
     pub(super) fn offscreen(
-        asset: StaticMesh<'a>,
+        asset: &'a Rom<'a>,
         budgets: &'a Budgets,
         generation: Generation,
     ) -> Result<Self> {
@@ -180,7 +190,7 @@ impl<'a> Scene<'a> {
     fn open(
         instance: &w::Instance,
         surface: Option<w::Surface<'static>>,
-        asset: StaticMesh<'a>,
+        rom: &'a Rom<'a>,
         budgets: &'a Budgets,
         check: bool,
         generation: Generation,
@@ -209,29 +219,64 @@ impl<'a> Scene<'a> {
         }
 
         let begin = Instant::now();
-        let (renderer, mesh, upload, image_staging) = surface::upload(
-            &device,
-            &queue,
-            &asset,
-            budgets,
-            uses(w::TextureFormat::Rgba8Unorm),
-        )
-        .map_err(unsupported)?;
+        let mut assets: Vec<Retained<'_>> = Vec::new();
+        // Borrow admitted bytes only during installation. Equal layer numbers
+        // need not mean equal pixels, or even equal dimensions, across meshes.
+        let mut images = std::collections::HashMap::new();
+        let textured = rom.meshes().filter(|m| m.images.is_some()).count();
+        let _directory = budgets
+            .reserve(
+                Pool::Temporary,
+                textured * 2 * size_of::<([u32; 2], u32, &[u8], usize)>(),
+            )
+            .map_err(|_| unsupported("mesh_staging"))?;
+        images
+            .try_reserve(textured)
+            .map_err(|_| unsupported("mesh_staging"))?;
+        let (mut image_bytes, mut mesh_bytes, mut image_staging) = (0, 0, 0);
+        for asset in rom.meshes() {
+            let shared = asset.images.and_then(|i| {
+                let index = *images
+                    .entry((i.size, i.layers, i.pixels))
+                    .or_insert(assets.len());
+                assets.get(index).map(|a| &a.mesh)
+            });
+            let (renderer, mesh, upload, staging) = surface::upload(
+                &device,
+                &queue,
+                &asset,
+                budgets,
+                uses(w::TextureFormat::Rgba8Unorm),
+                shared,
+            )
+            .map_err(unsupported)?;
+            if shared.is_none() {
+                image_bytes += asset.images.map_or(0, |i| i.pixels.len());
+            }
+            mesh_bytes += asset.geometry().len();
+            image_staging += staging;
+            assets.push(Retained {
+                asset,
+                renderer,
+                mesh,
+                upload: Some(upload),
+            });
+        }
+        if assets.is_empty() {
+            return Err(unsupported("missing_mesh"));
+        }
         let blit = Blit::new(&device, format, true);
         let report = json!({"adapter": info.name, "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
             "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
-            "image_bytes":asset.images.map_or(0, |i| i.pixels.len()), "image_staging":image_staging,
-            "mesh_uploads":1, "mesh_bytes":asset.geometry().len(), "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
+            "image_bytes":image_bytes, "image_staging":image_staging, "image_uploads":images.len(),
+            "mesh_uploads":assets.len(), "mesh_bytes":mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
         let scene = Self {
-            asset,
+            assets,
             budgets,
             device,
             queue,
             generation,
-            renderer,
-            mesh,
             bitmap: None,
-            upload: Some(upload),
             hdr_copy: uses(HDR).contains(U::COPY_SRC),
             blit,
             format,
@@ -272,69 +317,110 @@ impl<'a> Scene<'a> {
         let clip = orthographic(-aspect, aspect, -1., 1., 0., 8.) * Mat4::from_translation(-eye);
         let mut indexed = 0;
         for (i, view) in views.iter().enumerate() {
-            let mut draws = Vec::with_capacity(view.meshes.len());
-            let extended = has_overrides(view);
-            let mut surfaces = Vec::with_capacity(if extended { view.meshes.len() } else { 0 });
-            let joints = self.asset.skin.map_or(0, |skin| skin.joint_count());
-            let mut palettes = vec![[0.; 16]; joints * view.meshes.len()];
-            for (instance, draw) in view.meshes.iter().enumerate() {
-                let offset = Vec3::from(draw.offset);
-                let mut bounds = self.asset.bounds;
-                if let Some(skin) = self.asset.skin {
-                    let pose = &mut palettes[instance * joints..][..joints];
-                    skin.sample_clip(draw.clip.into(), draw.seconds, pose)
-                        .map_err(|_| unsupported("pose_range"))?;
-                    bounds = surface::pose_bounds(bounds, pose).map_err(unsupported)?;
+            let (eye, clip) = if let Some([x, y, z, tx, ty, tz, v, near, far]) = view.camera {
+                let eye = Vec3::new(x, y, z);
+                let target = Vec3::new(tx, ty, tz);
+                if near <= 0.
+                    || far <= near
+                    || v == 0.
+                    || v >= std::f32::consts::PI
+                    || (target - eye).cross(Vec3::Y).try_normalize().is_none()
+                {
+                    return Err(unsupported("camera_range"));
                 }
-                for bound in bounds {
-                    if !clip
-                        .transform_point3(Vec3::from(bound) + offset)
-                        .is_finite()
-                    {
-                        return Err(unsupported("transform_range"));
-                    }
-                }
-                let color = Draw::rgb24(draw.rgb);
-                if extended {
-                    let s = draw.surface;
-                    if !(0.0..=1.).contains(&s.opacity)
-                        || !(0.0..=1.).contains(&s.ao)
-                        || !s.emission.is_finite()
-                        || s.emission < 0.
-                        || s.vertex_color > 1
-                        || s.maps
-                            .into_iter()
-                            .any(|id| id > self.asset.images.map_or(0, |i| i.layers))
-                    {
-                        return Err(fault("material"));
-                    }
-                    surfaces.push(s);
-                }
-                draws.push(if let Some([rough, metal, spec]) = draw.standard {
-                    let material = Material::standard(color, rough, metal, spec)
-                        .ok_or_else(|| fault("material"))?;
-                    Draw::at(offset, material)
+                let half = -v * 0.5;
+                let projection = if v > 0. {
+                    perspective(v, aspect, near, far)
                 } else {
-                    Draw::unlit(offset, color)
-                });
-            }
-            let light = Lighting {
-                clip,
-                eye,
-                toward_light: Vec3::new(3., 0., 4.),
-                lit: true,
+                    orthographic(-half * aspect, half * aspect, -half, half, near, far)
+                };
+                let clip = projection * look_at_mat4(eye, target, Vec3::Y);
+                if !clip.is_finite() {
+                    return Err(unsupported("camera_range"));
+                }
+                (eye, clip)
+            } else {
+                (eye, clip)
             };
             if let Some(set) = mesh_queries {
                 encoder.write_timestamp(set, 1 + 2 * i as u32);
             }
-            indexed += self.renderer.render_instances(
-                device,
-                encoder,
-                &target,
-                light,
-                &self.mesh,
-                (&draws, &palettes, &surfaces),
-            );
+            let mut pending = view.meshes.as_slice();
+            let mut first = true;
+            loop {
+                let id = pending.first().map_or(0, |d| d.asset);
+                let retained = self.assets.get(id).ok_or_else(|| fault("unknown_mesh"))?;
+                let asset = &retained.asset;
+                let (batch, rest) =
+                    pending.split_at(pending.iter().take_while(|d| d.asset == id).count());
+                let mut draws = Vec::with_capacity(batch.len());
+                let extended = has_overrides(view);
+                let mut surfaces = Vec::with_capacity(if extended { batch.len() } else { 0 });
+                let joints = asset.skin.map_or(0, |skin| skin.joint_count());
+                let mut palettes = vec![[0.; 16]; joints * batch.len()];
+                for (instance, draw) in batch.iter().enumerate() {
+                    let offset = Vec3::from(draw.offset);
+                    let mut bounds = asset.bounds;
+                    if let Some(skin) = asset.skin {
+                        let pose = &mut palettes[instance * joints..][..joints];
+                        skin.sample_clip(draw.clip.into(), draw.seconds, pose)
+                            .map_err(|_| unsupported("pose_range"))?;
+                        bounds = surface::pose_bounds(bounds, pose).map_err(unsupported)?;
+                    }
+                    let [lo, hi] = bounds.map(Vec3::from);
+                    let extent = glam::Mat3::from_cols_array(&draw.basis).abs()
+                        * lo.abs().max(hi.abs())
+                        + offset.abs();
+                    if !(clip.abs() * extent.extend(1.)).is_finite() {
+                        return Err(unsupported("transform_range"));
+                    }
+                    let color = Draw::rgb24(draw.rgb);
+                    if extended {
+                        let s = draw.surface;
+                        if !(0.0..=1.).contains(&s.opacity)
+                            || !(0.0..=1.).contains(&s.ao)
+                            || !s.emission.is_finite()
+                            || s.emission < 0.
+                            || s.vertex_color > 1
+                            || s.maps
+                                .into_iter()
+                                .any(|id| id > asset.images.map_or(0, |i| i.layers))
+                        {
+                            return Err(fault("material"));
+                        }
+                        surfaces.push(s);
+                    }
+                    let mut placed = if let Some([rough, metal, spec]) = draw.standard {
+                        let material = Material::standard(color, rough, metal, spec)
+                            .ok_or_else(|| fault("material"))?;
+                        Draw::at(offset, material)
+                    } else {
+                        Draw::unlit(offset, color)
+                    };
+                    placed.basis = draw.basis;
+                    draws.push(placed);
+                }
+                let light = Lighting {
+                    clip,
+                    eye,
+                    toward_light: Vec3::new(3., 0., 4.),
+                    lit: true,
+                };
+                indexed += retained.renderer.render_batch(
+                    device,
+                    encoder,
+                    &target,
+                    light,
+                    &retained.mesh,
+                    (&draws, &palettes, &surfaces),
+                    (first, rest.is_empty()),
+                );
+                if rest.is_empty() {
+                    break;
+                }
+                first = false;
+                pending = rest;
+            }
             if let Some(set) = mesh_queries {
                 encoder.write_timestamp(set, 2 + 2 * i as u32);
             }
@@ -396,7 +482,25 @@ impl<'a> Scene<'a> {
         let pixels = span as usize * height as usize;
         let instances: usize = views.iter().map(|view| view.meshes.len()).sum();
         let quads: usize = views.iter().map(|v| v.hud.len()).sum();
-        if !surface::fits_frame(pixels, self.mesh.triangles(instances), quads) {
+        let mut triangles = 0usize;
+        let mut palette_bytes = 0usize;
+        let mut batches = count;
+        for view in views {
+            batches += view
+                .meshes
+                .windows(2)
+                .filter(|d| d[0].asset != d[1].asset)
+                .count();
+            for d in &view.meshes {
+                let retained = self
+                    .assets
+                    .get(d.asset)
+                    .ok_or_else(|| fault("unknown_mesh"))?;
+                triangles = triangles.saturating_add(retained.mesh.triangles(1));
+                palette_bytes += retained.asset.skin.map_or(0, |s| s.joint_count() * 64);
+            }
+        }
+        if !surface::fits_frame(pixels, triangles, quads) {
             return Err(unsupported("frame_work"));
         }
         let _plan = self
@@ -436,7 +540,7 @@ impl<'a> Scene<'a> {
                 .features()
                 .contains(w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let (mesh_queries, query_count, query_bytes) = if timed {
-            let mesh = if self.asset.skin.is_some() || standard != 0 {
+            let mesh = if palette_bytes != 0 || standard != 0 {
                 2 * count as u32
             } else {
                 0
@@ -447,23 +551,16 @@ impl<'a> Scene<'a> {
             (0, 0, 0)
         };
         let staging = hdr_bytes + padded + query_bytes;
-        let joint_bytes = self.asset.skin.map_or(0, |s| s.joint_count() * 64);
-        if views.iter().any(|v| {
-            v.meshes.len().saturating_mul(joint_bytes)
-                > self.device.limits().max_storage_buffer_binding_size as usize
-        }) {
+        if palette_bytes > self.device.limits().max_storage_buffer_binding_size as usize {
             return Err(unsupported("palette_binding"));
         }
-        let palette_bytes = instances
-            .checked_mul(joint_bytes)
-            .ok_or_else(|| unsupported("frame_memory"))?;
         let surface_bytes: usize = views
             .iter()
             .filter(|v| has_overrides(v))
             .map(|v| v.meshes.len() * size_of::<Surface>())
             .sum();
         let scene_bytes = palette_bytes
-            .saturating_add(count * 96 + instances * size_of::<Draw>() + surface_bytes);
+            .saturating_add(batches * 96 + instances * size_of::<Draw>() + surface_bytes);
         let dynamic = scene_bytes.saturating_add(hud.bytes());
         let reserve = |bytes| {
             self.budgets
@@ -624,7 +721,10 @@ impl<'a> Scene<'a> {
             (buffer, rx)
         });
         self.drain()?;
-        let mesh_upload = self.upload.take().is_some();
+        let mesh_upload = self
+            .assets
+            .iter_mut()
+            .fold(false, |any, a| a.upload.take().is_some() || any);
         let mut metrics = json!({"tick":frame.tick, "predicted":frame.predicted, "presentation_ns":presentation_ns,
             "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_encode_ns":mesh_encode_ns,
             "size":size,"views":count,"instances":instances,"indexed_draws":indexed,"bind_groups":indexed+count+batches,
@@ -711,7 +811,7 @@ struct Proof<'a> {
 
 pub fn show(
     mode: &str,
-    asset: StaticMesh,
+    asset: &Rom<'_>,
     budgets: &Budgets,
     generation: Generation,
     frames: &mut [Recording],
@@ -775,7 +875,7 @@ pub use offline::play;
 struct Host<'a> {
     #[cfg(windows)]
     offline: Option<offline::Offline>,
-    asset: Option<(StaticMesh<'a>, Generation)>,
+    asset: Option<(&'a Rom<'a>, Generation)>,
     budgets: &'a Budgets,
     frames: &'a mut [Recording],
     #[cfg(windows)]
@@ -789,7 +889,7 @@ struct Host<'a> {
 
 impl<'a> Host<'a> {
     fn new(
-        asset: StaticMesh<'a>,
+        asset: &'a Rom<'a>,
         budgets: &'a Budgets,
         generation: Generation,
         frames: &'a mut [Recording],
@@ -1037,7 +1137,7 @@ pub struct Desktop<'a> {
 #[cfg(windows)]
 impl<'a> Desktop<'a> {
     pub fn open(
-        asset: StaticMesh<'a>,
+        asset: &'a Rom<'a>,
         budgets: &'a Budgets,
         generation: Generation,
         frames: &'a mut [Recording],
@@ -1221,7 +1321,7 @@ fn surface_admission() {
     }
     let mut probe = Probe(
         Host {
-            asset: Some((rom.mesh().unwrap(), generation)),
+            asset: Some((rom, generation)),
             budgets: &b,
             frames: &mut frames,
             local: None,
@@ -1281,8 +1381,7 @@ fn retained_installation() {
         let mut game = Game::from_rom(rom, &context, Delivery::OfflineReplay).unwrap();
         let generation = Generation::default();
         let recording = generation.record(-1, game.draw(&[Some(1), Some(2)]).unwrap());
-        let (mut scene, _) =
-            Scene::open(&instance, None, rom.mesh().unwrap(), &b, true, generation).unwrap();
+        let (mut scene, _) = Scene::open(&instance, None, rom, &b, true, generation).unwrap();
         let dir = root.join(pass);
         std::fs::create_dir(&dir).unwrap();
         let mut artifacts = vec![];
@@ -1311,7 +1410,7 @@ fn retained_installation() {
             candidate.read_rom(build.bytes(), Some(&context)).unwrap();
             assert_eq!(b.usage(PlannedGraphics).live, 216);
             let pressure = b.reserve(Temporary, (32 << 20) - 107).unwrap();
-            let replacement = candidate.installed().unwrap().mesh().unwrap();
+            let replacement = candidate.installed().unwrap();
             let attempt = Generation::default();
             let pending = Arc::downgrade(&attempt.0);
             let complete = attempt.failure_callback();
@@ -1431,7 +1530,7 @@ fn visual_deformation() {
     let b = Budgets::new(32 << 20);
     let mut slot = super::CartridgeSlot::new(&b);
     let mut game = super::pickup(&mut slot);
-    let asset = slot.installed().unwrap().mesh().unwrap();
+    let asset = slot.installed().unwrap();
     let mut scene = Scene::offscreen(asset, &b, Generation::default()).unwrap();
     let _view = super::reserve_views(&b, 1).unwrap();
     let mut frames = vec![];
@@ -1450,8 +1549,8 @@ fn visual_deformation() {
         })
     };
     assert_eq!(rays(0.375), [None, None]);
-    let geometry = scene.asset.geometry();
-    let (xyz, indices) = geometry.split_at(scene.asset.positions().len() * 12);
+    let geometry = scene.assets[0].asset.geometry();
+    let (xyz, indices) = geometry.split_at(scene.assets[0].asset.positions().len() * 12);
     let _copy = b
         .reserve(Pool::Temporary, xyz.len() + geometry.len())
         .unwrap();
@@ -1461,7 +1560,7 @@ fn visual_deformation() {
     let (_, mut other) = MeshRenderer::positions(&scene.device, &shortened, indices);
     for i in 0..3 {
         if i != 0 {
-            std::mem::swap(&mut scene.mesh, &mut other);
+            std::mem::swap(&mut scene.assets[0].mesh, &mut other);
         }
         let view = game.draw(&[None]).unwrap().remove(0);
         let markers = scene

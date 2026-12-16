@@ -77,7 +77,7 @@ pub(super) const SCRATCH: usize = size_of::<Sha256>() + 64 + 64 * 2 + size_of::<
 /// into the reserved installation and checks each native slice independently.
 pub(super) fn scan(
     block: &[u8],
-    mesh: Option<&str>,
+    mesh: &[&str],
     mut output: Option<&mut [u8]>,
     mut describe: impl FnMut(&'static str, usize, usize),
 ) -> Check<usize> {
@@ -88,7 +88,9 @@ pub(super) fn scan(
         return Err("tracker checksum mismatch");
     }
     let mut conflict = false;
-    let count = directory(&mut data, |id, _| conflict |= Some(id) == mesh)?;
+    let count = directory(&mut data, |id, _| {
+        conflict |= mesh.binary_search(&id).is_ok()
+    })?;
     if conflict {
         return Err("duplicate mesh and tracker ID");
     }

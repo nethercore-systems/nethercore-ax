@@ -1,0 +1,74 @@
+contract = 1
+entry = "main.luau"
+actions = [["move", "button"]]
+
+[modes]
+pickup-duel = [[2], [2, 1, 1]]
+
+[meshes]
+block = "block/mesh.json"
+globe = "globe/mesh.json"
+
+[scene.fields]
+base = { type = "number", min = 0, max = 16777215 }
+
+[scene.records.floor]
+kind = "region"
+mesh = "block"
+translation = [0, -0.1, 0]
+scale = [12, 0.2, 12]
+properties = { base = 0x405466 }
+
+[scene.records.north]
+kind = "region"
+mesh = "block"
+translation = [0, 2, -6]
+scale = [12, 4, 0.2]
+properties = { base = 0x207575 }
+
+[scene.records.south]
+kind = "region"
+mesh = "block"
+translation = [0, 2, 6]
+scale = [12, 4, 0.2]
+properties = { base = 0x924a31 }
+
+[scene.records.east]
+kind = "region"
+mesh = "block"
+translation = [6, 2, 0]
+scale = [0.2, 4, 12]
+properties = { base = 0x784487 }
+
+[scene.records.west]
+kind = "region"
+mesh = "block"
+translation = [-6, 2, 0]
+scale = [0.2, 4, 12]
+properties = { base = 0x355d95 }
+
+[scene.records.stand]
+kind = "marker"
+rotation = [0, 0.38268343, 0, 0.92387953]
+translation = [-1.6, 0, 0]
+
+[scene.records.plinth]
+kind = "marker"
+parent = "stand"
+mesh = "block"
+translation = [0, 0.6, 0]
+scale = [1.5, 1.2, 0.75]
+properties = { base = 0x00ccff }
+
+[scene.records.pickup]
+kind = "marker"
+mesh = "globe"
+translation = [0, 1.1, 0]
+scale = [0.8, 0.8, 0.8]
+properties = { base = 0xffbb18 }
+
+[scene.records.cube]
+kind = "marker"
+mesh = "block"
+translation = [1.7, 0.5, 0]
+properties = { base = 0xff3850 }

@@ -1,5 +1,6 @@
 //! Only a fresh stage can launch Console. CLI waits; Workshop polls.
 use crate::{examples, launch};
+pub mod suite;
 use ax_bench::cartridge::{
     self,
     export::{Build, build, build_with_limit},
@@ -97,30 +98,11 @@ impl<'a> Job<'a> {
         limit: usize,
     ) -> Result<Self, Error> {
         let candidate = build_with_limit(project, limit).map_err(Error::Build)?;
-        let session = project.join("session.json");
-        if !session
-            .symlink_metadata()
-            .is_ok_and(|m| launch::regular(&m))
-        {
-            return Err(Error::Stage(
-                "expected a regular session.json in the project".into(),
-            ));
-        }
-        let cap = limit.min(launch::JSON_LIMIT);
-        let mut bytes = Vec::new();
-        fs::File::open(session)
-            .and_then(|file| file.take(cap as u64 + 1).read_to_end(&mut bytes))
-            .map_err(|e| Error::Stage(format!("cannot read session.json: {e}")))?;
-        if bytes.len() > cap {
-            return Err(Error::Stage(
-                if cap < launch::JSON_LIMIT {
-                    "session.json: input exceeds host allowance"
-                } else {
-                    "session.json exceeds the Console limit"
-                }
-                .into(),
-            ));
-        }
+        let bytes = input(
+            &project.join("session.json"),
+            "session.json",
+            limit.min(launch::JSON_LIMIT),
+        )?;
         launch::create(dir)
             .map_err(|e| Error::Stage(format!("Cannot create folder: {e}. Choose a new name.")))?;
         examples::write(&dir.join("session.json"), &bytes).map_err(Error::Stage)?;
@@ -163,7 +145,35 @@ impl<'a> Job<'a> {
     }
 }
 
+fn input(session: &Path, name: &str, cap: usize) -> Result<Vec<u8>, Error> {
+    if !session
+        .symlink_metadata()
+        .is_ok_and(|m| launch::regular(&m))
+    {
+        return Err(Error::Stage(format!(
+            "expected a regular {name} in the project"
+        )));
+    }
+
+    let mut bytes = Vec::new();
+    fs::File::open(session)
+        .and_then(|file| file.take(cap as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| Error::Stage(format!("cannot read {name}: {e}")))?;
+    if bytes.len() > cap {
+        return Err(Error::Stage(if cap < launch::JSON_LIMIT {
+            format!("{name}: input exceeds host allowance")
+        } else {
+            format!("{name} exceeds the Console limit")
+        }));
+    }
+    Ok(bytes)
+}
+
 fn console(dir: &Path, args: &[&str]) -> Result<Console, Error> {
+    spawn(dir, args, "receipt")
+}
+
+fn executable() -> Result<PathBuf, Error> {
     // The installation directory is trusted, not the project or PATH.
     let exe = env::current_exe()
         .map_err(Error::Start)?
@@ -172,7 +182,11 @@ fn console(dir: &Path, args: &[&str]) -> Result<Console, Error> {
         return Err(Error::MissingConsole);
     }
 
-    let child = Command::new(exe)
+    Ok(exe)
+}
+
+fn spawn(dir: &Path, args: &[&str], out: &str) -> Result<Console, Error> {
+    let child = Command::new(executable()?)
         .current_dir(dir)
         .stdin(if cfg!(windows) {
             Stdio::piped()
@@ -181,12 +195,12 @@ fn console(dir: &Path, args: &[&str]) -> Result<Console, Error> {
         })
         .stdout(Stdio::null())
         .args(args)
-        .args([launch::DEVKIT_OUT, "receipt"])
+        .args([launch::DEVKIT_OUT, out])
         .spawn()
         .map_err(Error::Start)?;
     let console = Console {
         child,
-        receipt: dir.join("receipt/report.json"),
+        receipt: dir.join(out).join("report.json"),
         #[cfg(windows)]
         job: None,
     };

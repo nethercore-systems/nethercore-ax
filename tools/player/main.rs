@@ -37,7 +37,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_TICKS: u16 = 4096;
+use launch::MAX_TICKS;
 const MAX_STEPS: u32 = 8192;
 const MAX_UPDATES: usize = 8192;
 const MAX_STALLS: u64 = 32;
@@ -132,6 +132,7 @@ struct Run<'a> {
     #[serde(flatten)]
     work: Work,
     result: Option<MatchResult>,
+    first_difference: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     peer: Option<direct::Receipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -219,6 +220,16 @@ impl<'a> Run<'a> {
         if split {
             return Err(Failure::new(6, "unsupported", "split_kbm", "inputs"));
         }
+        let (rest, expectation) = match rest {
+            [input @ .., "--expect", name] if *mode == "run" => {
+                let bytes = files::bytes(name, "expect", input::JSON_LIMIT)?;
+                let expected: launch::Expect = input::parse(&bytes, "expect")?;
+                (input, Some((expected, files::hash(&bytes))))
+            }
+            _ => (rest, None),
+        };
+        let spectator = *mode == "check-texture" && rest.ends_with(&["--spectator"]);
+        let rest = &rest[..rest.len() - usize::from(spectator)];
         let explicit_pacing = rest.ends_with(&["--paced"]);
         let paced = split || explicit_pacing;
         let (schema_file, sample_file) = match &rest[..rest.len() - usize::from(explicit_pacing)] {
@@ -240,6 +251,16 @@ impl<'a> Run<'a> {
         }
         self.identity["context_sha256"] = json!(session_hash);
         let slots = context.teams.len();
+        if let Some((expected, hash)) = &expectation {
+            self.identity["expect_sha256"] = json!(hash);
+            if expected.version != 1
+                || expected.seed != context.seed
+                || expected.tick >= ticks
+                || expected.scores.len() != slots
+            {
+                return Err(Failure::input("invalid_expectation", "expect"));
+            }
+        }
         let mut slot = CartridgeSlot::new(budgets);
         let mut reader = files::Hashed(files::open(path, "rom")?, Sha256::new());
         let admission = slot.read_rom(&mut reader, Some(&context));
@@ -313,11 +334,16 @@ impl<'a> Run<'a> {
         };
         let mut game = Game::from_rom(rom, &context, delivery)?;
         self.initialized = true;
-        let seats = (1..=slots as u8).map(Some).collect::<Vec<_>>();
+        let seats = if spectator {
+            self.identity["spectator"] = json!(true);
+            vec![None]
+        } else {
+            (1..=slots as u8).map(Some).collect::<Vec<_>>()
+        };
         let check = matches!(*mode, "check-window" | "check-texture");
         let capacity = usize::from(graphics) + usize::from(check && ticks > 1);
         let recording = graphics
-            .then(|| reserve_views(budgets, capacity * slots))
+            .then(|| reserve_views(budgets, capacity * seats.len()))
             .transpose()?;
         let mut frames = Vec::with_capacity(capacity);
         let generation = graphics.then(presentation::Generation::default);
@@ -345,7 +371,6 @@ impl<'a> Run<'a> {
             if frames.iter().any(|f| f.standard_draws() != 0) {
                 self.identity["required"][1] = json!("standard_mesh");
             }
-            let mesh = rom.mesh().expect("checked before Game launch");
             let mut graphics = if split {
                 #[cfg(not(windows))]
                 unreachable!("split input rejected at admission");
@@ -353,7 +378,7 @@ impl<'a> Run<'a> {
                 {
                     let mut artifacts = Vec::new();
                     let mut desktop = presentation::Desktop::open(
-                        mesh,
+                        rom,
                         budgets,
                         generation,
                         &mut frames,
@@ -384,7 +409,7 @@ impl<'a> Run<'a> {
             } else {
                 let report = presentation::show(
                     mode,
-                    mesh,
+                    rom,
                     budgets,
                     generation,
                     &mut frames,
@@ -401,6 +426,33 @@ impl<'a> Run<'a> {
             self.graphics = Some(graphics);
         }
         self.result = game.confirmed_result().cloned();
+        if let Some((expected, _)) = expectation {
+            use ax_bench::game::{Outcome, OutcomeKind};
+            let wanted = MatchResult {
+                tick: expected.tick.into(),
+                outcome: Outcome {
+                    kind: OutcomeKind::Scores,
+                    teams: false,
+                    values: (1u8..).zip(expected.scores).collect(),
+                },
+            };
+            if self.result.as_ref() != Some(&wanted) {
+                let tick = self
+                    .result
+                    .as_ref()
+                    .map_or(wanted.tick, |r| r.tick.min(wanted.tick));
+                // Compare observations at the first different tick, not a result
+                // that will only appear later in the replay.
+                self.first_difference = Some(json!({
+                    "tick": tick,
+                    "expected": (wanted.tick == tick).then_some(&wanted),
+                    "actual": self.result.as_ref().filter(|r| r.tick == tick)
+                }));
+                return Err(Failure::new(1, "mismatch", "result_mismatch", "result")
+                    .phase("complete")
+                    .at(tick));
+            }
+        }
         Ok(())
     }
 
@@ -567,7 +619,7 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let limit = if args.first() == Some(&"peer") {
         15
     } else {
-        11
+        13
     };
     if args.len() > limit || args.contains(&"--out") {
         return Err(usage());
@@ -598,7 +650,7 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
         run.execute(args, dir, &budgets)
     };
     let mut report = json!({
-        "version": 1, "partial": result.is_err(), "artifacts": [], "first_difference": null,
+        "version": 1, "partial": result.as_ref().is_err_and(|e| e.exit != 1), "artifacts": [],
     });
     let status = match &result {
         Ok(()) => {

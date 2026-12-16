@@ -30,7 +30,14 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         for name in fields do names[#names+1] = name end
         if not records[s.selected] then s.selected = ids[1] end
     end
-    if project then refresh() end
+    local meshes, index, sources = {}, {}, {}
+    if project then
+        local catalog = assert(project.list())
+        meshes, sources = catalog.meshes or {}, catalog.assets
+        for i,id in meshes do index[id] = i end
+        s.mesh = meshes[1]
+        refresh()
+    end
 
     local function change(op, source, selectId)
         local ok, err = project[op](file, doc.revision, source)
@@ -118,13 +125,53 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         local right = narrow and width-8 or width-304
         local bottom = narrow and height-322 or height-42
         s.view = {left,52,right-left,bottom-52}
-        row('tree',hidden and 'Show hierarchy' or 'Hide hierarchy',width-176,8,168,32,hidden)
+        if not s.assets then row('tree',hidden and 'Show hierarchy' or 'Hide hierarchy',width-176,8,168,32,hidden) end
+        if not records[s.selected] then s.selected=ids[1] end
+        if not index[s.mesh] then s.mesh=meshes[1] end
 
         local controls = {}
         local visible = {}
         local stacked = {}
         local node = records[s.selected]
         local choices
+        if s.assets then
+            local i = index[s.mesh]
+            row('sceneBack','Scene',8,8,74,32)
+            if s.costs then row('ledger','Saved sizes',86,8,106,32) end
+            row('refresh',s.importing and 'Cancel' or 'Refresh',196,8,88,32)
+            if i then
+                row('previousMesh','Previous',8,52,82,28)
+                row('nextMesh','Next',94,52,60,28)
+                row('orbit','Orbit',158,52,64,28)
+                row('in','Zoom +',226,52,70,28)
+                row('out','Zoom -',300,52,70,28)
+                row(false,'Mesh  '..i..' / '..#meshes..'   '..s.mesh..'   '..sources[s.mesh],8,84,width-16,26)
+            end
+            if s.costs then
+                row(false,s.costs[s.mesh] or '',8,110,width-16,24)
+                row(false,s.costs[1],8,134,width-16,24)
+            end
+            s.view = {8,160,width-16,height-224}
+            s.draws = i and {{{1,0,0,0,1,0,0,0,1,0,0,0},false,0xbbeeff,i}} or {}
+            if event == 'paint' then
+                local n = (width-24)//8
+                row(false,s.message:sub(1,n),8,height-58,width-16,24)
+                row(false,s.message:sub(n+1,2*n),8,height-34,width-16,24)
+                paint()
+            else
+                local action = ui.update(rows,s,event,x,y)
+                if action=='sceneBack' or event=='Escape' then
+                    s.assets,s.angle,s.zoom,s.focus = nil,s.sceneAngle,s.sceneZoom,'assets'
+                elseif action=='ledger' then s.source,s.panel,s.focus=s.costs[2],'ledger','back'
+                elseif action=='refresh' then s.request=s.importing and 'cancelImport' or 'refresh'
+                elseif action=='nextMesh' then s.mesh=meshes[i%#meshes+1]
+                elseif action=='previousMesh' then s.mesh=meshes[(i-2)%#meshes+1]
+                elseif action=='orbit' then s.angle+=0.25
+                elseif action=='in' and s.zoom>0.01 then s.zoom*=0.8
+                elseif action=='out' and s.zoom<500 then s.zoom*=1.25 end
+            end
+            return rows
+        end
         if doc then row('scene','New scene',8,8,98,32) end
         row('examples','Examples',8,height-34,80,28)
         if doc then
@@ -133,9 +180,11 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             row('undo','Undo',110,8,54,32)
             row('redo','Redo',168,8,54,32)
             row('save',s.dirty and 'Save *' or 'Save',226,8,68,32)
+            row('assets','Assets',298,8,68,32)
             row('orbit','Orbit',left+4,56,58,26)
             row('in','Zoom +',left+66,56,70,26)
             row('out','Zoom -',left+140,56,70,26)
+            if right-left >= 348 then row('high',s.high and 'Side' or 'Top',left+214,56,58,26,s.high) end
             if not hidden then
                 if s.mesh and node then row('place','Place '..s.mesh,8,54,left-16,32) end
                 local line = 92
@@ -158,9 +207,14 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             local handle
             for _,id in ids do
                 local w = s.world[id]
-                local u,v = projectPoint(s.view,s.angle,s.zoom,w[10],w[11],w[12])
+                local u,v = projectPoint(s.view,s.angle,s.zoom,s.high,w[10],w[11],w[12])
                 local r = records[id]
-                if r.mesh then s.draws[#s.draws+1] = {w,id==s.selected,r.properties and colors[r.properties.material]} end
+                if event=='paint' and r.mesh then
+                    local base = fields.base
+                    local direct = base and base.min==0 and base.max==16777215 and r.properties and r.properties.base
+                    local rgb = r.properties and colors[r.properties.material] or (direct and direct%1==0 and direct or nil)
+                    s.draws[#s.draws+1] = {w,id==s.selected,rgb,index[r.mesh]}
+                end
                 if columns > 0 and heightSlots > 0 and u >= left and u < right and v >= 86 and v < bottom then
                     local col = (u-left)//66
                     if col >= columns then col = columns-1 end
@@ -336,7 +390,8 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             local mesh = action == 'mesh'
             local field = if mesh then 'mesh' else controls[action].key
             local current = if mesh then node.mesh or '' else node.properties and node.properties[field]
-            local values = if mesh then {'',s.mesh} else ids
+            local values = if mesh then {''} else ids
+            if mesh then for _,id in meshes do values[#values+1]=id end end
             if not mesh and field == 'material' and palette then
                 values = {}
                 for _,id in ids do if colors[id] then values[#values+1] = id end end
@@ -355,11 +410,16 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             else
                 picker = nil
             end
+        elseif action == 'assets' then
+            if not s.costs and not s.importing then s.request='refresh' end
+            s.assets,s.sceneAngle,s.sceneZoom,s.focus,s.message=true,s.angle,s.zoom,'sceneBack',''
+            s.angle,s.zoom=0,1.3
         elseif action == 'examples' then
             s.example,s.panel,s.focus,s.message = 1,'examples','example:'..examples[1].name,''
         elseif action == 'source' then s.request,s.message='source',''
         elseif action == 'run' then s.mode,s.request='run','run'
         elseif action == 'tree' then hidden = not hidden
+        elseif action == 'high' then s.high = not s.high
         elseif action == 'orbit' then s.angle += 0.25
         elseif action == 'in' and s.zoom > 0.5 then s.zoom *= 0.8
         elseif action == 'out' and s.zoom < 500 then s.zoom *= 1.25

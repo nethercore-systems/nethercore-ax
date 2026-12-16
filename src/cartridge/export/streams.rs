@@ -1,4 +1,4 @@
-use super::{Diagnostic, regular_file, trackers, valid_id};
+use super::{Diagnostic, read_bytes, trackers, valid_id};
 use crate::cartridge::{
     budget::RESIDENT_LIMIT,
     opus::{self, STEP, Usage},
@@ -8,7 +8,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fmt,
-    io::Read,
     ops::Range,
     path::Path,
 };
@@ -29,7 +28,7 @@ pub(super) struct Input {
 
 pub(super) fn declarations(
     item: Option<&Item>,
-    mesh: Option<&str>,
+    mesh: &[&str],
     modules: &trackers::Inputs,
 ) -> Result<Inputs, Diagnostic> {
     let mut inputs = Inputs::new();
@@ -48,7 +47,7 @@ pub(super) fn declarations(
             ));
         }
         let error = |field, why| Diagnostic::at("streams", id, field, why);
-        if mesh == Some(id) || modules.contains_key(id) {
+        if mesh.binary_search(&id).is_ok() || modules.contains_key(id) {
             return Err(error("id", "stream ID already used by a mesh or tracker"));
         }
         let row = value
@@ -302,13 +301,22 @@ pub struct RecordingCost {
 impl fmt::Display for StreamReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (mut original, mut packets, mut index) = (0, 0, 0);
+        let mut sources = BTreeMap::new();
+        let mut payloads = BTreeMap::new();
         for a in &self.assets {
+            // Per-ID sizes include shared bytes; only the first charge contributes to totals.
+            let source = sources.entry(&a.name).or_insert(a.original);
+            let compiled = a
+                .alias
+                .as_ref()
+                .map_or(a.packets + a.index, |id| payloads[id]);
+            payloads.insert(&a.id, compiled);
             original += a.original;
             packets += a.packets;
             index += a.index;
             write!(
                 f,
-                "opus {} id={} original={} packets={} index={} loop=8 stored={}",
+                "opus {} id={} source_bytes={source} compiled_bytes={compiled} original={} packets={} index={} loop=8 stored={}",
                 a.name,
                 a.id,
                 a.original,
@@ -383,12 +391,7 @@ pub(super) fn process(
         };
         if let Entry::Vacant(entry) = sources.entry(name) {
             let cap = limit.min(remaining);
-            let mut data = Vec::new();
-            regular_file(root, name)
-                .map_err(|e| error(&e.detail))?
-                .take((cap + 1) as u64)
-                .read_to_end(&mut data)
-                .map_err(|_| error("cannot read recording"))?;
+            let data = read_bytes(root, name, cap).map_err(|e| error(&e.detail))?;
             if data.len() > cap {
                 let mut e = error("recording exceeds input allowance; shorten audio");
                 e.code = "limit";

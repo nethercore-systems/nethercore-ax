@@ -251,8 +251,8 @@ impl<'a> Launcher<'a> {
         self.recent.truncate(6);
         Ok((game, schema))
     }
-    #[cfg(windows)]
-    pub fn mesh(&self) -> ax_bench::cartridge::StaticMesh<'_> {
-        self.slot.installed().unwrap().mesh().unwrap()
+    #[cfg(any(windows, test))]
+    pub fn rom(&self) -> &ax_bench::cartridge::Rom<'_> {
+        self.slot.installed().unwrap()
     }
 }

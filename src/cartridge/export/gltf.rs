@@ -1,5 +1,5 @@
 //! One bounded authoring path. Never give a document URI to the filesystem.
-use super::{Diagnostic, MAX_PACKAGED_BYTES, limited_input, mesh, regular_file};
+use super::{Diagnostic, MAX_PACKAGED_BYTES, limited_input, mesh, read_bytes as binary};
 use glam::{DAffine3, DQuat, DVec3};
 use gltf::{
     Accessor,
@@ -9,7 +9,7 @@ use gltf::{
     json::{self, Index, validation::Checked::Valid},
 };
 use serde_json::Value;
-use std::{io::Read, path::Path};
+use std::path::Path;
 
 mod material;
 mod png;
@@ -313,15 +313,6 @@ where
         .transpose()
         .map(|v| v.unwrap_or(default))
         .map_err(|_| "invalid bounds or transform")
-}
-
-fn binary(root: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Diagnostic> {
-    let mut data = Vec::new();
-    regular_file(root, name)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| Diagnostic::new("io", format!("{name}: cannot read buffer")))?;
-    Ok(data)
 }
 
 fn packed_source(bytes: &[u8]) -> Result<gltf::Glb<'_>, &'static str> {

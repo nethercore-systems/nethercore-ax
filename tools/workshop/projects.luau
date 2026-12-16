@@ -20,7 +20,7 @@ return function(ui,s,examples)
             row('restart','Restart',88,8,84,32)
             row(false,s.romName and 'Console / '..s.romName or item and item.name or 'Saved project',184,8,width-192,32)
         else
-            row('back',project and 'Scene' or 'Back',8,8,76,32)
+            row('back',s.assets and 'Assets' or project and 'Scene' or 'Back',8,8,76,32)
             if s.romName then
                 row(false,'ROM / Read only / '..s.romName,8,48,width-16,28,true)
                 top = 80
@@ -36,6 +36,8 @@ return function(ui,s,examples)
                 else
                     row(false,'Drop a complete .axrom to retry.',8,80,width-16,26)
                 end
+            elseif s.panel=='ledger' then
+                row(false,'Saved project / Bytes',88,8,width-96,32)
             elseif item then
                 row('run',item.window and 'Run' or 'Check',88,8,76,32)
                 row('copy','Duplicate',168,8,92,32)

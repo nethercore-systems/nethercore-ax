@@ -62,6 +62,116 @@ impl App {
 
 const START: &str = include_str!("../../examples/pickup/workshop.toml");
 
+#[test]
+fn editable_room() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("room");
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "room")
+        .unwrap()
+        .copy(&root)?;
+    let app = App::start(Some(&root))?;
+    app.click("node:plinth")?;
+    app.click("assets")?;
+    app.click("orbit")?;
+    app.check("s.mesh=='block' and s.angle==0.25 and s.draws[1][4]==1")?;
+    app.click("nextMesh")?;
+    app.click("orbit")?;
+    app.check("s.mesh=='globe' and s.angle==0.5 and s.draws[1][4]==2")?;
+    app.check("s.request=='refresh'")?;
+    app.state.set("request", mlua::Nil)?;
+    let budgets = Budgets::new(32 << 20);
+    let stage = |app: &App| -> Result<_> {
+        let dir = projects::Scratch::new()?;
+        let project = app.project.as_ref().unwrap();
+        import::export(
+            &root.canonicalize()?,
+            &dir.0.join("preview.axrom"),
+            fs::File::create_new(dir.0.join("ledger"))?,
+        )?;
+        app.refresh(&project.revision(), &dir.0, &budgets, |m| {
+            Ok(m.id.to_owned())
+        })
+    };
+    assert_eq!(stage(&app)?.1, ["block", "globe"]);
+    app.check("s.costs.globe:find('Compiled 426') and s.costs.block:find('Compiled 282')")?;
+    app.click("ledger")?;
+    let ledger = app.state.get::<String>("source")?;
+    assert!(
+        ledger.contains("block/mesh.json")
+            && ledger.contains("globe/mesh.json")
+            && ledger.contains("remaining=")
+    );
+    app.click("back")?;
+    app.click("sceneBack")?;
+    app.check("s.selected=='plinth' and s.angle==0")?;
+    app.click("mesh")?;
+    app.click("choose:globe")?;
+    app.check("r.plinth.mesh=='globe'")?;
+    app.click("undo")?;
+    app.enter("scale1", "2")?;
+    app.click("assets")?;
+    let globe = root.join("globe/mesh.json");
+    let saved = fs::read(&globe)?;
+    fs::remove_file(&globe)?;
+    for reason in ["restore", "reduce source size"] {
+        let error = stage(&app).err().unwrap().to_string();
+        assert!(
+            error.contains("globe/mesh.json") && error.contains(reason),
+            "{error}"
+        );
+        app.check("d.dirty and s.selected=='plinth' and s.mesh=='globe' and s.costs.globe:find('Compiled 426')")?;
+        fs::write(&globe, vec![b' '; INPUT_BYTES + 1])?;
+    }
+    fs::write(&globe, &saved)?;
+    assert!(stage(&app)?.0.is_none());
+    app.check("d.dirty and s.selected=='plinth' and s.mesh=='globe'")?;
+    app.click("sceneBack")?;
+    app.click("undo")?;
+    app.check("r.plinth.scale[1]==1.5 and r.plinth.mesh=='block'")?;
+    app.click("redo")?;
+    app.click("save")?;
+    drop(app);
+    let cold = App::start(Some(&root))?;
+    cold.check("not d.dirty and r.plinth.scale[1]==2 and r.plinth.parent=='stand'")?;
+    cold.click("node:plinth")?;
+    cold.click("assets")?;
+    cold.click("nextMesh")?;
+    let config = root.join("ax.toml");
+    let original_config = fs::read_to_string(&config)?;
+    fs::rename(root.join("globe"), root.join("ball"))?;
+    fs::write(
+        &config,
+        original_config.replace("globe/mesh.json", "ball/mesh.json"),
+    )?;
+    let renamed = stage(&cold)?.0.unwrap();
+    renamed.click("ledger")?;
+    renamed
+        .check("s.source:find('ball/mesh.json') and s.selected=='plinth' and s.mesh=='globe'")?;
+    fs::rename(root.join("ball"), root.join("globe"))?;
+    fs::write(&config, original_config)?;
+    let path = root.join("globe/mesh.json");
+    let original = fs::read(&path)?;
+    fs::write(&path, "{}")?;
+    assert!(cold.project.as_ref().unwrap().reload().is_err());
+    cold.check("r.plinth.scale[1]==2")?;
+    fs::write(&path, original)?;
+    cold.project
+        .as_ref()
+        .unwrap()
+        .reload()
+        .map_err(|e| e.detail)?;
+    assert_eq!(
+        ax_bench::cartridge::export::build(&root)?
+            .report()
+            .meshes
+            .len(),
+        2
+    );
+    Ok(())
+}
+
 fn moved_pickup(root: &Path) -> Result<(std::path::PathBuf, usize)> {
     use crate::devkit::Job;
     let src = root.join("source");
@@ -75,7 +185,7 @@ fn moved_pickup(root: &Path) -> Result<(std::path::PathBuf, usize)> {
     let job = Job::export(&src, &output)?;
     let report = job.candidate.report();
     let size = report.final_bytes;
-    let mesh = report.mesh.as_ref().unwrap();
+    let mesh = report.meshes.first().unwrap();
     assert_eq!(
         (mesh.stored, mesh.resident, mesh.planned_graphics),
         (183, 151, 108)
@@ -1794,27 +1904,31 @@ fn placed_viewport() -> Result<()> {
     let budgets = Budgets::new(32 << 20);
     let dir = materials("viewport")?;
     let app = App::start(Some(&dir))?;
-    let (renderer, mesh) = app
+    let assets = app
         .project
         .as_ref()
         .unwrap()
-        .visit_mesh(|m| placed(&device, m))
-        .map_err(|e| e.detail)?
-        .unwrap();
+        .visit_meshes(|m| placement(&device, &budgets, m))
+        .map_err(|e| e.detail)?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let blit = Blit::new(&device, format, true);
     let bitmap = Bitmap::upload(&device, &queue, format);
-    let render = |app: &App,
-                  size @ [width, height]: [u32; 2],
-                  model: Option<&rom::Model<'_>>|
+    let sample_view = |app: &App,
+                       assets: &[Placement<'_>],
+                       size @ [width, height]: [u32; 2],
+                       model: Option<&rom::Model<'_>>|
      -> Result<[[u8; 4]; 2]> {
-        if model.is_none() {
+        let room = assets.len() == 2;
+        if model.is_none() && !room {
             app.click("node:lane")?;
         }
         app.dispatch("resize", "", [0.; 2], size)?;
         let quads = app.dispatch("paint", "", [0.; 2], size)?;
         if model.is_none() {
-            assert_eq!(app.state.get::<Table>("draws")?.raw_len(), 2);
+            assert_eq!(
+                app.state.get::<Table>("draws")?.raw_len(),
+                if room { 8 } else { 2 }
+            );
         }
         let output = ax_graphics::texture(
             &device,
@@ -1830,12 +1944,7 @@ fn placed_viewport() -> Result<()> {
                 &device,
                 &mut encoder,
                 &view,
-                (
-                    &blit,
-                    model.map_or(&renderer, |m| &m.renderer),
-                    model.map_or(&mesh, |m| &m.mesh),
-                    model,
-                ),
+                (&blit, assets, model),
                 size,
                 &budgets,
             )?
@@ -1858,7 +1967,13 @@ fn placed_viewport() -> Result<()> {
         });
         let [left, top, span, h]: [u32; 4] = app.state.get("view")?;
         let center = left + span / 2;
-        let points = if model.is_some_and(|m| !m.poses.is_empty()) {
+        let points = if room {
+            // Top view: (-1,-.6) is .85 along local X, beyond .75 but inside 1.
+            [
+                (center - h / 12, top + h / 2 - h / 20),
+                (center - h / 10, top + h / 2 - h / 30),
+            ]
+        } else if model.is_some_and(|m| !m.poses.is_empty()) {
             // Half-extents (.5, 2.75, .125): centers at .5 ± 2 cos(.22)/(2 × 1.15 × 2.798).
             let rows = if dense { [20, 80] } else { [80, 20] };
             rows.map(|percent| (center, top + h * percent / 100))
@@ -1894,6 +2009,66 @@ fn placed_viewport() -> Result<()> {
         let bytes = samples.slice(..).get_mapped_range()?;
         Ok([bytes[..4].try_into()?, bytes[4..].try_into()?])
     };
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("room");
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "room")
+        .unwrap()
+        .copy(&root)?;
+    let open = || -> Result<App> {
+        let room = App::start(Some(&root))?;
+        room.click("node:plinth")?;
+        room.click("high")?;
+        Ok(room)
+    };
+    let room = open()?;
+    let props = room
+        .project
+        .as_ref()
+        .unwrap()
+        .visit_meshes(|m| placement(&device, &budgets, m))
+        .map_err(|e| e.detail)?;
+    let sample = |app: &App| sample_view(app, &props, SIZE, None);
+    let identity = |state: &str| -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let cart = ax_bench::cartridge::export::build(&root)?;
+        println!("Room {state} ROM {:x}", Sha256::digest(cart.bytes()));
+        Ok(())
+    };
+    let original = sample(&room)?;
+    identity("base")?;
+    room.click("node:stand")?;
+    room.enter("translation1", "-3.6")?;
+    let shifted = sample(&room)?;
+    assert_eq!(shifted, [original[0]; 2]);
+    room.click("save")?;
+    identity("transform")?;
+    assert_eq!(sample(&open()?)?, shifted);
+    room.click("undo")?;
+    room.click("node:plinth")?;
+    assert_eq!(sample(&room)?, original);
+    room.click("save")?;
+    identity("undo")?;
+    room.enter("scale1", "2")?;
+    let wide = sample(&room)?;
+    println!("Room top {original:?} -> {wide:?}");
+    assert_ne!(original[0], wide[0]);
+    assert_eq!(original[1], wide[1]);
+    assert!(
+        wide.iter()
+            .all(|p| p[2] > p[1] && p[1] > p[0].saturating_add(30))
+    );
+    room.click("undo")?;
+    assert_eq!(sample(&room)?, original);
+    room.click("redo")?;
+    room.click("save")?;
+    drop(room);
+    assert_eq!(sample(&open()?)?, wide);
+    identity("scale")?;
+    drop(props);
+    let render =
+        |app: &App, size, model: Option<&rom::Model<'_>>| sample_view(app, &assets, size, model);
     let sizes = [SIZE, [720, 600]];
     let before = [render(&app, sizes[0], None)?, render(&app, sizes[1], None)?];
     app.click("point:west")?;
@@ -2064,6 +2239,7 @@ fn placed_viewport() -> Result<()> {
         }
     }
     drop(viewer);
+    drop(assets);
     fs::remove_dir_all(edit)?;
     assert_eq!(budgets.usage(Pool::Resident).live, 0);
     assert_eq!(budgets.usage(Pool::Temporary).live, 0);

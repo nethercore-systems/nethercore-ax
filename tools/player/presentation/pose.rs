@@ -83,7 +83,7 @@ fn admission_and_recovery() {
     let live = || [Resident, PlannedGraphics, Temporary].map(|p| b.usage(p).live);
     let installed = [good.report().resident_bytes(), 432, 0];
     assert_eq!(live(), installed);
-    let start = good.bytes().len() - good.report().mesh.as_ref().unwrap().stored;
+    let start = good.bytes().len() - good.report().meshes[0].stored;
     let vertex = 37 + "pickup".len();
     let skin = vertex + 9 * 44 + 9 * 4;
     let binds = skin + 1 + "lift".len() + 4;
@@ -309,7 +309,7 @@ fn palette_pressure() {
     let guard = reserve_views(&b, 1).unwrap();
     let gen_id = Generation::default();
     let mut frame = gen_id.record(-1, g.draw(&[None]).unwrap());
-    let mut scene = Scene::offscreen(rom.mesh().unwrap(), &b, gen_id).unwrap();
+    let mut scene = Scene::offscreen(rom, &b, gen_id).unwrap();
     let mut proof = Proof {
         check: false,
         dir: Path::new("."),

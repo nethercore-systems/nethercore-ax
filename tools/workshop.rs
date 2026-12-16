@@ -1,4 +1,5 @@
 use crate::surface;
+pub(crate) mod import;
 mod projects;
 mod rom;
 mod source;
@@ -43,11 +44,15 @@ struct App {
     state: Table,
 }
 
-fn camera([_, _, width, height]: [f32; 4], angle: f32, zoom: f32) -> Mat4 {
+fn camera([_, _, width, height]: [f32; 4], angle: f32, zoom: f32, high: bool) -> Mat4 {
     let half = width / height * zoom;
     orthographic(-half, half, -zoom, zoom, 0., 2000.)
         * Mat4::from_translation(-Vec3::Z * 1000.)
-        * Mat4::from_rotation_x(0.22)
+        * Mat4::from_rotation_x(if high {
+            std::f32::consts::FRAC_PI_2
+        } else {
+            0.22
+        })
         * Mat4::from_rotation_y(angle)
 }
 
@@ -86,9 +91,7 @@ impl App {
                 .set_environment(lua.create_table()?)
                 .eval()?;
             let state = lua.create_table()?;
-            if let Some(p) = &project {
-                state.set("mesh", p.mesh_id())?;
-            }
+
             let p = project.clone();
             let preview = lua.create_function(move |lua, src: LuaString| {
                 let p = p
@@ -146,16 +149,27 @@ impl App {
                 charge_native(lua, 1)?;
                 Ok(Project::number(&s.to_str()?))
             })?;
-            let project_point = lua.create_function(
-                |lua, (view, angle, zoom, x, y, z): ([f32; 4], f32, f32, f32, f32, f32)| {
-                    charge_native(lua, 1)?;
-                    let p = camera(view, angle, zoom).transform_point3(Vec3::new(x, y, z));
-                    Ok((
-                        view[0] + (1. + p.x) * view[2] * 0.5,
-                        view[1] + (1. - p.y) * view[3] * 0.5,
-                    ))
-                },
-            )?;
+            let project_point =
+                lua.create_function(
+                    |lua,
+                     (view, angle, zoom, high, x, y, z): (
+                        [f32; 4],
+                        f32,
+                        f32,
+                        bool,
+                        f32,
+                        f32,
+                        f32,
+                    )| {
+                        charge_native(lua, 1)?;
+                        let p =
+                            camera(view, angle, zoom, high).transform_point3(Vec3::new(x, y, z));
+                        Ok((
+                            view[0] + (1. + p.x) * view[2] * 0.5,
+                            view[1] + (1. - p.y) * view[3] * 0.5,
+                        ))
+                    },
+                )?;
             let projects: Function = lua
                 .load(include_str!("workshop/projects.luau"))
                 .set_environment(env.clone())
@@ -245,7 +259,27 @@ impl App {
     }
 }
 
+type Placement<'a> = (MeshRenderer, Mesh, Reservation<'a>);
+
+fn placement<'a>(
+    device: &w::Device,
+    budgets: &'a Budgets,
+    mesh: ax_bench::cartridge::StaticMesh<'_>,
+) -> std::result::Result<Placement<'a>, String> {
+    let size = mesh.geometry().len();
+    let charge = budgets
+        .reserve(Pool::PlannedGraphics, size)
+        .map_err(|_| "Mesh exceeds graphics budget")?;
+    let _stage = budgets
+        .reserve(Pool::Temporary, size * 2)
+        .map_err(|_| "Mesh exceeds upload budget")?;
+    let (renderer, mesh) = placed(device, mesh);
+    surface::drain(device).map_err(|e| e.to_string())?;
+    Ok((renderer, mesh, charge))
+}
+
 struct Screen<'a> {
+    import: Option<import::Import<'a>>,
     window: Arc<Window>,
     title: String,
     deferred: bool,
@@ -254,7 +288,7 @@ struct Screen<'a> {
     _atlas: Reservation<'a>,
     pointer: [f64; 2],
     app: App,
-    asset: Option<(MeshRenderer, Mesh, Reservation<'a>)>,
+    assets: Vec<Placement<'a>>,
     model: Option<rom::Model<'a>>,
     image_usage: w::TextureUsages,
     blit: Blit,
@@ -300,6 +334,7 @@ impl<'a> Screen<'a> {
         window.request_redraw();
         let blit = Blit::new(&display.device, display.format(), true);
         let mut screen = Self {
+            import: None,
             window,
             title: "Nethercore AX DevKit".into(),
             deferred: false,
@@ -308,7 +343,7 @@ impl<'a> Screen<'a> {
             _atlas: atlas,
             pointer: [-1.; 2],
             app: App::start(None)?,
-            asset: None,
+            assets: Vec::new(),
             model: None,
             image_usage: adapter
                 .get_texture_format_features(w::TextureFormat::Rgba8Unorm)
@@ -378,26 +413,15 @@ impl<'a> Screen<'a> {
                 .project
                 .as_ref()
                 .unwrap()
-                .visit_mesh(|mesh| -> Result<_> {
-                    let size = mesh.geometry().len();
-                    let charge = budgets
-                        .reserve(Pool::PlannedGraphics, size)
-                        .map_err(|_| "Mesh exceeds graphics budget")?;
-                    let _stage = budgets
-                        .reserve(Pool::Temporary, size * 2)
-                        .map_err(|_| "Mesh exceeds upload budget")?;
-                    let (renderer, mesh) = placed(&display.device, mesh);
-                    surface::drain(&display.device)?;
-                    Ok((renderer, mesh, charge))
-                })
-                .map_err(|e| e.detail)?
-                .transpose()?;
+                .visit_meshes(|mesh| placement(&display.device, budgets, mesh))
+                .map_err(|e| e.detail)?;
             Ok((app, asset))
         };
         match open() {
             Ok((app, asset)) => {
+                self.import.take();
                 self.model = None;
-                (self.app, self.asset) = (app, asset);
+                (self.app, self.assets) = (app, asset);
                 self.title = format!("Nethercore AX DevKit — {}", path.display());
                 self.window.set_title(&self.title);
             }
@@ -497,6 +521,7 @@ impl<'a> Screen<'a> {
         {
             Ok(output) => output,
             Err(_) => {
+                self.import.take();
                 self.app.restart()?;
                 self.model = None;
                 self.deferred = true;
@@ -517,10 +542,13 @@ impl<'a> Screen<'a> {
                 self.model = None;
                 self.app.rom = None;
             }
-            match self.app.serve(Path::new(".")) {
-                Ok(Some(path)) => return self.load(&path, budgets),
-                Ok(None) => (),
-                Err(e) => self.app.state.set("message", e.to_string())?,
+            match self.app.state.get::<Option<String>>("request")?.as_deref() {
+                Some("refresh" | "cancelImport") => self.request_import(budgets)?,
+                _ => match self.app.serve(Path::new(".")) {
+                    Ok(Some(path)) => return self.load(&path, budgets),
+                    Ok(None) => (),
+                    Err(e) => self.app.state.set("message", e.to_string())?,
+                },
             }
             self.window.request_redraw();
             return Ok(());
@@ -573,17 +601,12 @@ impl<'a> Screen<'a> {
             ))],
             ..Default::default()
         }));
-        let asset = self
-            .model
-            .as_ref()
-            .map(|m| (&m.renderer, &m.mesh))
-            .or_else(|| self.asset.as_ref().map(|(r, m, _)| (r, m)));
-        let scene_charge = if let Some((renderer, mesh)) = asset {
+        let scene_charge = if self.model.is_some() || !self.assets.is_empty() {
             self.app.viewport(
                 &display.device,
                 &mut encoder,
                 &view,
-                (&self.blit, renderer, mesh, self.model.as_ref()),
+                (&self.blit, &self.assets, self.model.as_ref()),
                 size,
                 budgets,
             )?
@@ -651,7 +674,7 @@ impl App {
         device: &w::Device,
         encoder: &mut w::CommandEncoder,
         view: &w::TextureView,
-        (blit, renderer, mesh, model): (&Blit, &MeshRenderer, &Mesh, Option<&rom::Model<'_>>),
+        (blit, assets, model): (&Blit, &[Placement<'_>], Option<&rom::Model<'_>>),
         [width, height]: [u32; 2],
         budgets: &'a Budgets,
     ) -> Result<Option<Reservation<'a>>> {
@@ -659,12 +682,13 @@ impl App {
         let rect: [f32; 4] = s.get("view")?;
         let [x, y, w, h] = rect;
         if w > 0. && h > 0. && x + w <= width as f32 && y + h <= height as f32 {
-            let mut clip = camera(rect, s.get("angle")?, s.get("zoom")?);
+            let overhead = model.is_none() && s.get::<bool>("high")? && !s.get::<bool>("assets")?;
+            let mut clip = camera(rect, s.get("angle")?, s.get("zoom")?, overhead);
             let items = s.get::<Table>("draws")?;
             let count = items.raw_len();
             let mut factor = None;
             let pose = if let Some(m) = model {
-                clip = camera(rect, s.get("orbit")?, 1.15 * (h / w).max(1.))
+                clip = camera(rect, s.get("orbit")?, 1.15 * (h / w).max(1.), false)
                     * Mat4::from_scale(Vec3::splat(1. / m.radius))
                     * Mat4::from_translation(-m.center);
                 // Finite coefficients alone don't bound products before cancellation.
@@ -686,13 +710,15 @@ impl App {
                     + pose.map_or(0, |p| p.len() * 64)
                     + size_of::<ax_graphics::Surface>()
             } else {
-                count * (64 + size_of::<Draw>())
+                count * (64 + size_of::<Draw>() + size_of::<usize>())
             };
             let Ok(_staging) = budgets.reserve(Pool::Temporary, buffers) else {
                 return Ok(None);
             };
             let mut draws = Vec::with_capacity(count.max(usize::from(model.is_some())));
             let mut worlds = Vec::with_capacity(count);
+            let mut indices = Vec::with_capacity(count);
+            let mut triangles = model.map_or(0, |m| m.mesh.triangles(1));
             if model.is_some() {
                 draws.push(Draw::at(
                     Vec3::ZERO,
@@ -705,6 +731,13 @@ impl App {
                 if !(clip * world).is_finite() {
                     continue;
                 }
+                let index = item
+                    .get::<usize>(4)?
+                    .checked_sub(1)
+                    .ok_or("Invalid mesh index")?;
+                let (_, mesh, _) = assets.get(index).ok_or("Missing project mesh")?;
+                indices.push(index);
+                triangles += mesh.triangles(1);
                 worlds.push(world.to_cols_array());
                 draws.push(if let Some(rgb) = item.get::<Option<u32>>(3)? {
                     Draw::at(
@@ -722,29 +755,51 @@ impl App {
                     )
                 });
             }
+            if draws.is_empty() {
+                return Ok(None);
+            }
+            let batches = indices.chunk_by(|a, b| a == b).count();
             let Some((size, charge)) = Self::preview_target(
                 budgets,
                 [w as u32, h as u32],
-                buffers,
-                mesh.triangles(draws.len()),
+                buffers + batches.saturating_sub(1) * 96,
+                triangles,
             ) else {
                 return Ok(None);
             };
             let target = Targets::new(device, size);
-            let light = Lighting {
+            let light = || Lighting {
                 clip,
-                eye: Vec3::Z,
-                toward_light: Vec3::new(3., 0., 4.),
+                eye: if overhead { Vec3::Y } else { Vec3::Z },
+                toward_light: Vec3::new(3., if overhead { 5. } else { 0. }, 4.),
                 lit: true,
             };
-            renderer.render_instances(
-                device,
-                encoder,
-                &target,
-                light,
-                mesh,
-                (&draws, pose.unwrap_or(&worlds), factor.as_slice()),
-            );
+            if let Some(m) = model {
+                m.renderer.render_instances(
+                    device,
+                    encoder,
+                    &target,
+                    light(),
+                    &m.mesh,
+                    (&draws, pose.unwrap_or(&worlds), factor.as_slice()),
+                );
+            } else {
+                let mut start = 0;
+                for batch in indices.chunk_by(|a, b| a == b) {
+                    let (renderer, mesh, _) = &assets[batch[0]];
+                    let end = start + batch.len();
+                    renderer.render_batch(
+                        device,
+                        encoder,
+                        &target,
+                        light(),
+                        mesh,
+                        (&draws[start..end], &worlds[start..end], &[]),
+                        (start == 0, end == draws.len()),
+                    );
+                    start = end;
+                }
+            }
             let source = blit.source(device, &target.color);
             let mut color = attachment(view, w::Color::BLACK);
             color.ops.load = w::LoadOp::Load;
@@ -801,13 +856,16 @@ impl ApplicationHandler for Host<'_> {
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
         if let Some(screen) = &mut self.screen
-            && screen.app.play.is_some()
+            && (screen.app.play.is_some() || screen.import.is_some())
             && !events.exiting()
         {
-            if let Err(error) = screen.app.poll() {
+            if let Err(error) = screen
+                .poll_import(self.budgets)
+                .and_then(|_| screen.app.poll())
+            {
                 self.result = Err(error);
                 events.exit();
-            } else if screen.app.play.is_none() {
+            } else if screen.app.play.is_none() && screen.import.is_none() {
                 screen.window.request_redraw();
             }
             events.set_control_flow(ControlFlow::wait_duration(

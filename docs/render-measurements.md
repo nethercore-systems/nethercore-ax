@@ -46,7 +46,8 @@ The base is linear RGB24 (default white); the other factors are finite numbers
 in [0,1], defaulting to 0.8, 0 and 1. Unknown keys are errors. Numeric RGB24
 stays unlit, including beside a lit instance. The optional clip and seconds
 arguments are unchanged. Only values cross out of `draw`; a later table edit
-cannot affect an earlier instance. Budget 36 bytes per GPU instance, including
+cannot affect an earlier instance. Budget 72 bytes per GPU instance, including
+36 bytes for the three linear columns of the world transform and
 one scalar for specular or the private unlit tag. This workload needs no image
 or extra instance upload.
 
@@ -55,7 +56,7 @@ This selects development mesh record version 3 (`smooth-v3`), stride 24:
 the [static layout](adr/0004-cartridge-budget-and-export.md#envelope-3-one-unpacked-static-mesh-214)
 with a binary32 XYZ normal after each position. Validate squared length within
 1e-6 of one on export and admission. Charge 24V + 4I geometry bytes. No change
-to the envelope, XY winding, existing assets or glTF profile. Position-only and
+to the envelope. All orientations use the same 3D area check. Position-only and
 skinned meshes use the geometric face after posing; the interpolated normal
 also falls back to that face below squared length 1e-12. For mapped static
 meshes use the surface layout below.
@@ -170,7 +171,7 @@ and layer count then exactly the RGBA8 bytes. Validate in place and charge
 the full payload once as resident. Planned graphics is `64V + 4I + 4WHL`;
 temporary upload reserves geometry plus `align256(4W) × H × L` until drain.
 Reject unsupported device dimensions or insufficient staging before upload.
-Views using extra factors, tint or maps add 28 bytes per instance to the 36-byte
+Views using extra factors, tint or maps add 28 bytes per instance to the 72-byte
 draw and reserve CPU and upload copies. These are payloads, not physical VRAM.
 
 ### Check the Player

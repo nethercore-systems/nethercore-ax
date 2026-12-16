@@ -44,6 +44,7 @@
     "Game": [
       "assert",
       "ax",
+      "ax.camera",
       "ax.canvas",
       "ax.finish_match",
       "ax.held",
@@ -68,7 +69,7 @@
       "error"
     ]
   },
-  "membership_sha256": "e4bb30b683fa3fe8f1c4a9aa370c816a7ce730380421f96e1cc7b606fb923b70",
+  "membership_sha256": "07e3df5e9acb756e58d474f349f023f6f4463568cee33c6081f72268530fbd92",
   "packages": {
     "luau0-src": {
       "checksum": "ab2f621c6f730cd6bce953ba86144e1c3acd1e7b4f0032bfac14d31ea2c9fb34",

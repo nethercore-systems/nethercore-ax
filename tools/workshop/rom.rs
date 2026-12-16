@@ -232,7 +232,7 @@ impl<'a> Model<'a> {
         if !radius.is_normal() || !center.is_finite() || !(1. / radius).is_finite() {
             return Err("mesh scale".into());
         }
-        let (renderer, mesh, _stage, _) = surface::upload(device, queue, m, budgets, usage)?;
+        let (renderer, mesh, _stage, _) = surface::upload(device, queue, m, budgets, usage, None)?;
         queue.submit([]);
         surface::drain(device)?;
         Ok(Self {

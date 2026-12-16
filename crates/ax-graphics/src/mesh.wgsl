@@ -21,30 +21,30 @@ fn transform(p: vec3f, n: vec3f, offset_rough: vec4f, base_metal: vec4f, specula
     return Surface(frame.clip * vec4f(world, 1), world, n, base_metal, offset_rough.w, specular,
                    instance, vec2f(0), vec4f(0), vec4f(1));
 }
-@vertex fn vertex(@location(0) p: vec3f, @location(1) n: vec3f,
+struct Basis { @location(10) x: vec3f, @location(11) y: vec3f, @location(12) z: vec3f }
+fn matrix(b: Basis) -> mat3x3f { return mat3x3f(b.x,b.y,b.z); }
+@vertex fn vertex(b: Basis, @location(0) p: vec3f, @location(1) n: vec3f,
                   @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f,
                   @location(6) specular: f32, @builtin(instance_index) instance: u32) -> Surface {
-    return transform(p, n, offset_rough, base_metal, specular, instance);
+    return shaded(matrix(b)*p, matrix(b), n, vec4f(0), vec2f(0), vec4f(1), offset_rough, base_metal, specular, instance);
 }
-@vertex fn surface(@location(0) p: vec3f, @location(1) n: vec3f,
+@vertex fn surface(b: Basis, @location(0) p: vec3f, @location(1) n: vec3f,
                    @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f,
                    @location(6) specular: f32, @builtin(instance_index) instance: u32,
                    @location(7) uv: vec2f, @location(8) tangent: vec4f, @location(9) color: vec4f) -> Surface {
-    var s = transform(p, n, offset_rough, base_metal, specular, instance);
-    s.uv = uv; s.tangent = tangent; s.color = color;
-    return s;
+    return shaded(matrix(b)*p, matrix(b), n, tangent, uv, color, offset_rough, base_metal, specular, instance);
 }
 @vertex fn placed(@location(0) p: vec3f, @location(2) offset_rough: vec4f,
                   @location(3) base_metal: vec4f, @location(6) specular: f32,
                   @builtin(instance_index) instance: u32) -> Surface {
     return transform((palettes[instance] * vec4f(p, 1)).xyz, vec3f(0), offset_rough, base_metal, specular, instance);
 }
-@vertex fn position_only(@location(0) p: vec3f, @location(2) offset_rough: vec4f,
+@vertex fn position_only(b: Basis, @location(0) p: vec3f, @location(2) offset_rough: vec4f,
                          @location(3) base_metal: vec4f, @location(6) specular: f32,
                          @builtin(instance_index) instance: u32) -> Surface {
-    return transform(p, vec3f(0), offset_rough, base_metal, specular, instance);
+    return transform(matrix(b)*p, vec3f(0), offset_rough, base_metal, specular, instance);
 }
-@vertex fn skinned(@location(0) p: vec3f, @location(2) offset_rough: vec4f,
+@vertex fn skinned(b: Basis, @location(0) p: vec3f, @location(2) offset_rough: vec4f,
                    @location(3) base_metal: vec4f, @location(4) joints: vec4u,
                    @location(6) specular: f32,
                    @location(5) weights: vec4f, @builtin(instance_index) instance: u32) -> Surface {
@@ -53,9 +53,9 @@ fn transform(p: vec3f, n: vec3f, offset_rough: vec4f, base_metal: vec4f, specula
     for (var i = 0u; i < 4u; i++) {
         point += weights[i] * (palettes[base + joints[i]] * vec4f(p, 1)).xyz;
     }
-    return transform(point, vec3f(0), offset_rough, base_metal, specular, instance);
+    return transform(matrix(b)*point, vec3f(0), offset_rough, base_metal, specular, instance);
 }
-@vertex fn skinned_surface(@location(0) p: vec3f, @location(1) n: vec3f,
+@vertex fn skinned_surface(b: Basis, @location(0) p: vec3f, @location(1) n: vec3f,
                            @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f,
                            @location(4) joints: vec4u, @location(5) weights: vec4f,
                            @location(6) specular: f32, @builtin(instance_index) instance: u32,
@@ -68,6 +68,10 @@ fn transform(p: vec3f, n: vec3f, offset_rough: vec4f, base_metal: vec4f, specula
         point += weights[i] * (m * vec4f(p, 1)).xyz;
         linear += weights[i] * mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz);
     }
+    return shaded(matrix(b)*point, matrix(b)*linear, n, tangent, uv, color, offset_rough, base_metal, specular, instance);
+}
+fn shaded(point: vec3f, linear: mat3x3f, n: vec3f, tangent: vec4f, uv: vec2f, color: vec4f,
+          offset_rough: vec4f, base_metal: vec4f, specular: f32, instance: u32) -> Surface {
     // Inverse transpose up to positive scale. Bound the cross products and
     // carry reflections into both the normal and the tangent handedness.
     let peak = max(max(abs(linear[0]), abs(linear[1])), abs(linear[2]));
@@ -132,7 +136,7 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orme: vec4f, direction: vec3f) -> 
     let n = select(unit, face * inverseSqrt(max(dot(face,face), 1e-30)), length2 < 1e-12);
     // Parallel rays for the Player's axis-aligned orthographic camera.
     let parallel = all(vec3f(frame.clip[0].w, frame.clip[1].w, frame.clip[2].w) == vec3f(0));
-    let v = normalize(select(frame.eye.xyz - s.world, vec3f(0,0,1), parallel));
+    let v = normalize(select(frame.eye.xyz - s.world, -transpose(frame.clip)[2].xyz, parallel));
     let l = frame.light.xyz;
     let h = (l + v) * inverseSqrt(max(dot(l+v, l+v), 1e-10));
     let nv = max(dot(n,v), 0.0001);
