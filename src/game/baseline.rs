@@ -646,6 +646,15 @@ fn profiles(policy: &Value) -> BTreeMap<&'static str, Surface> {
             .unwrap_or_else(|error| panic!("{error}"));
         profiles.insert(name, rows);
     }
+    let name = "System";
+    let reads = access::reads(name, policy);
+    let (vm, handler) =
+        HostVm::system(&format!("return function() {reads} return checked end")).unwrap();
+    let rows = editor(&vm, Some(handler.environment().unwrap())).unwrap();
+    access::installed(name, policy, &rows);
+    let count = completed(name, vm.run(|_| handler.call(())).unwrap()).unwrap();
+    println!("{name}: {count} guest reads");
+    profiles.insert(name, rows);
     let project = project();
     for (name, access) in [
         ("Document.read", Access::Read),
@@ -724,7 +733,7 @@ fn generate() -> Vec<u8> {
     serde_json::to_vec_pretty(&json!({
         "schema":1,"build":build,"feature_off":disabled,
         "static_types":"not runtime entries; no type checker linked",
-        "System":"inactive pending #119; not tested",
+        "System":"bundled launcher; local selection requests are handler results, not globals",
         "observations":{"upstream":upstream,"variants":grants,"Editor.refused":"editor clock not granted"},
         "policy":policy
     })).unwrap()

@@ -132,11 +132,12 @@ pub(super) fn check(first: &[u8], second: &[u8]) {
         ("Document.read", "project.read", "project.edit"),
         ("Document.edit", "project.edit", "project.save"),
         ("Document.save", "project.save", "string.format"),
+        ("System", "assert", "project.read"),
     ] {
         assert!(allows(&output.1, profile, yes));
         assert!(!allows(&output.1, profile, no));
     }
-    assert!(!allows(&output.1, "System", "assert"));
+    assert!(!allows(&output.1, "Unknown", "assert"));
     matrix["policy"]["Game"]["select"]["decision"] = json!("pending qualification");
     let changed = render(&matrix);
     assert_ne!(output.0, changed.0);

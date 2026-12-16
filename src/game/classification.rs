@@ -418,7 +418,7 @@ fn insert(rows: &mut Surface, path: &str, row: Value) -> Result<(), String> {
 pub(super) const RESERVED: [&str; 5] = ["require", "loadstring", "loadfile", "dofile", "class"];
 pub(super) const MEMBERSHIP: &str =
     "e4bb30b683fa3fe8f1c4a9aa370c816a7ce730380421f96e1cc7b606fb923b70";
-pub(super) const PROFILES: [&str; 7] = [
+pub(super) const PROFILES: [&str; 8] = [
     "Game",
     "Editor.off",
     "Editor.unrequested",
@@ -426,6 +426,7 @@ pub(super) const PROFILES: [&str; 7] = [
     "Document.read",
     "Document.edit",
     "Document.save",
+    "System",
 ];
 
 pub(super) fn expand(up: &Surface) -> (Value, Surface, Value) {
