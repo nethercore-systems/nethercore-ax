@@ -670,7 +670,7 @@ fn skinned_gltf_refusal_and_recovery() {
         };
         if name == "mesh.gltf" {
             fs::remove_file(dir.join("mesh.bin")).unwrap();
-            reject("regular project file");
+            reject("mesh.bin:1: missing; restore file");
             fs::File::create(dir.join("mesh.bin"))
                 .unwrap()
                 .set_len(16_777_217)

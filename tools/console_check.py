@@ -190,8 +190,13 @@ def check_distribution(bin_dir, root, env):
         selected = run(f'test sensor --scenario {name}').stdout
         assert passed(selected, name.encode()) and selected.count(b' passed: ') == 1
         assert f'case-{i}'.encode() in selected
-    for name in labels[:2]:
-        assert b'folder name' in run(f'copy queries {name}', 1).stderr
+    for name, reason in [('aux', b'reserved'), ('aux.run', b'reserved'),
+                         ('a/b', b'ASCII'), ('x' * 129, b'128')]:
+        before = set(root.iterdir())
+        error = run(f'copy queries {name}', 1).stderr
+        assert b'folder name' in error and reason in error and set(root.iterdir()) == before
+    run(f'copy queries {labels[2]}')
+    assert b'already exists' in run(f'copy queries {labels[2]}', 1).stderr
     assert b'lanes' in run('test sensor --scenario lanes', 1).stderr
     spec.write_bytes(saved)
 
@@ -431,7 +436,35 @@ def check_devkit(bin_dir, root, env):
     shutil.copy2(bin_dir / console.name, project / console.name)
     run('export source standalone.axrom')
     rom = root / 'standalone.axrom'
-    assert json.loads(run('inspect rom standalone.axrom').stdout)['packaged'] == rom.stat().st_size
+    good = rom.read_bytes()
+    for name in ('upper.AXROM', 'mixed.aXrOm'):
+        run(f'export source {name}')
+        assert name in os.listdir(root) and (root / name).read_bytes() == good
+    other = root / 'other.bin'
+    run('export source other.bin', 1)
+    assert not other.exists()
+    other.write_bytes(b'keep')
+    run('export source other.bin', 1)
+    assert other.read_bytes() == b'keep'
+    other.write_bytes(good)
+    view = run('inspect rom standalone.axrom').stdout
+    assert run('inspect rom other.bin').stdout == view and json.loads(view)['packaged'] == len(good)
+    for path, command, label in [
+        (rom, 'inspect rom standalone.axrom', b'ROM'),
+        (project / 'main.luau', 'export source standalone.axrom', b'main.luau'),
+        (project / 'tests.json', 'test source', b'tests.json'),
+        (project / 'session.json', 'check source missing', b'session.json'),
+    ]:
+        saved = path.read_bytes()
+        path.unlink()
+        missing = run(command, 1).stderr
+        path.mkdir()
+        directory = run(command, 1).stderr
+        path.rmdir()
+        path.write_bytes(saved)
+        assert label in missing and b'os error' in missing and b'regular' not in missing
+        assert label in directory and b'regular' in directory
+        assert rom.read_bytes() == good and not (root / 'missing').exists()
     assert b'matching ax-console' in run('test source', 1).stderr
     assert b'matching ax-console' in run('check source missing', 1).stderr
     assert not (root / 'missing/receipt').exists()

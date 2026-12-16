@@ -89,20 +89,21 @@ return function(ui,s,examples,refreshAssets)
                 pos,nextLine,top = report and 1 or eol+1,nextLine+1,top+24
                 report = s.romLine and s.romLine(nextLine-1)
             end
-            if #pages>0 then row('prev','Previous',8,height-72,86,28) end
-            if report or (src and pos<=#src) then row('next','Next',98,height-72,64,28) end
-            if column>0 then row('left','Left',166,height-72,60,28) end
-            if more then row('right','Right',230,height-72,60,28) end
+            if not s.typing then
+                if #pages>0 then row('prev','Previous',8,height-72,86,28) end
+                if report or (src and pos<=#src) then row('next','Next',98,height-72,64,28) end
+                if column>0 then row('left','Left',166,height-72,60,28) end
+                if more then row('right','Right',230,height-72,60,28) end
+            end
         end
         if event == 'paint' then
-            local status = s.message
-            if status == '' and s.typing then
-                local prompt = 'New folder here: '
+            if s.typing then
+                local prompt = 'New folder ('..s.folderLimit..' bytes max): '
                 local visible = columns-#prompt
                 if visible < 1 then visible = 1 end
-                status = prompt..s.input:sub(-visible):gsub('[\128-\255]','?')..'_'
+                row(false,prompt..s.input:sub(-visible):gsub('[\128-\255]','?')..'_',8,height-68,width-16,28)
             end
-            row(false,status,8,height-34,width-16,28)
+            row(false,s.message,8,height-34,width-16,28)
             return
         end
         if event == 'Escape' then
@@ -110,12 +111,17 @@ return function(ui,s,examples,refreshAssets)
             if s.running then s.request='stop' return end
         elseif s.typing then
             if event=='text' then
-                if #s.input+#key>255 then s.overflow=true s.message='255 bytes maximum. Backspace to shorten.' return end
+                -- Keep one excess byte editable so Backspace restores a full name.
+                if s.overflow or #s.input+#key>s.folderLimit+1 then
+                    s.overflow=true
+                    s.message=s.folderLimit..' bytes maximum. Backspace to shorten.'
+                    return
+                end
                 s.input,s.message=s.input..key,''
             elseif event=='Backspace' then
                 s.input,s.message,s.overflow=s.input:gsub('[%z\1-\127\194-\244][\128-\191]*$',''),'',nil
             elseif event=='Enter' and not s.overflow then
-                s.folder,s.typing,s.request=s.input,nil,'copy'
+                s.request='copy'
             end
             return
         end

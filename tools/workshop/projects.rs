@@ -146,9 +146,10 @@ impl App {
                 if self.state.get::<bool>("dirty")? {
                     return Err("Save changes before opening a copy".into());
                 }
-                let name = self.state.get::<String>("folder")?;
+                let name = self.state.get::<String>("input")?;
                 let path = base.join(examples::leaf(&name)?);
                 example.ok_or("Select an example")?.copy(&path)?;
+                self.state.set("typing", Nil)?;
                 return Ok(Some(path));
             }
             "source" => {

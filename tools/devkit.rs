@@ -30,7 +30,7 @@ pub enum Error {
 }
 
 fn open_rom(path: &Path) -> Result<Hashed<fs::File>, Error> {
-    if !path.symlink_metadata().is_ok_and(|m| launch::regular(&m)) {
+    if !launch::regular(&path.symlink_metadata().map_err(Error::Open)?) {
         return Err(Error::InvalidFile);
     }
     Ok(Hashed(
@@ -147,15 +147,7 @@ impl<'a> Job<'a> {
 fn input(dir: &Path, name: impl AsRef<Path>, cap: usize) -> Result<Vec<u8>, Error> {
     let path = dir.join(&name);
     let name = name.as_ref().display();
-    let read_error = |e| Error::Stage(format!("cannot read {name}: {e}"));
-    if !launch::regular(&path.symlink_metadata().map_err(read_error)?) {
-        return Err(Error::Stage(format!("expected a regular file: {name}")));
-    }
-
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .and_then(|file| file.take(cap as u64 + 1).read_to_end(&mut bytes))
-        .map_err(read_error)?;
+    let bytes = cartridge::export::read_input(&path, &name, cap).map_err(Error::Stage)?;
     if bytes.len() > cap {
         return Err(Error::Stage(if cap < launch::JSON_LIMIT {
             format!("{name}: input exceeds host allowance")

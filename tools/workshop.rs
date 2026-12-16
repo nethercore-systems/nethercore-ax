@@ -91,6 +91,7 @@ impl App {
                 .set_environment(lua.create_table()?)
                 .eval()?;
             let state = lua.create_table()?;
+            state.set("folderLimit", crate::launch::IDENTIFIER_BYTES)?;
 
             let p = project.clone();
             let preview = lua.create_function(move |lua, src: LuaString| {
@@ -385,12 +386,14 @@ impl<'a> Screen<'a> {
         Ok(screen)
     }
 
-    fn load(&mut self, path: &Path, budgets: &'a Budgets) -> Result<()> {
-        if path
-            .extension()
+    fn rom_drop(path: &Path) -> bool {
+        path.extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("axrom"))
             && !path.is_dir()
-        {
+    }
+
+    fn load(&mut self, path: &Path, budgets: &'a Budgets) -> Result<()> {
+        if Self::rom_drop(path) {
             let s = self.app.state.clone();
             if self.app.play.is_some() || s.get::<bool>("typing")? {
                 s.set(

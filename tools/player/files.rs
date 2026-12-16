@@ -11,7 +11,7 @@ pub use launch::REPORT_LIMIT;
 
 pub fn open(name: &str, field: &'static str) -> Result<File> {
     let unsafe_path = Failure::input("unsafe_path", field);
-    if !leaf(name) {
+    if leaf(name).is_err() {
         return Err(unsafe_path);
     }
     let meta = fs::symlink_metadata(name).map_err(|_| Failure::host("read_failed", field))?;
@@ -37,7 +37,7 @@ pub fn bounded(file: File, field: &'static str, limit: usize) -> Result<Vec<u8>>
 }
 
 pub fn create_output(name: &str) -> Result<&Path> {
-    if !leaf(name) {
+    if leaf(name).is_err() {
         return Err(Failure::input("unsafe_path", "out"));
     }
     launch::create(Path::new(name)).map_err(|_| Failure::host("create_failed", "out"))

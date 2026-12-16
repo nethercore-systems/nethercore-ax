@@ -275,7 +275,9 @@ impl Build {
         let _graphics = budgets
             .reserve(Pool::PlannedGraphics, self.report.planned_graphics())
             .map_err(|_| "planned graphics budget exceeded; simplify the mesh")?;
-        if output.extension().is_none_or(|s| s != "axrom")
+        if output
+            .extension()
+            .is_none_or(|s| !s.eq_ignore_ascii_case("axrom"))
             || output
                 .file_name()
                 .is_none_or(|s| s.as_encoded_bytes().contains(&b':'))
@@ -315,29 +317,45 @@ fn replace(
     result
 }
 
-fn regular_file(project: &Path, name: &str) -> Result<File, Diagnostic> {
-    let path = project.join(name);
-    if !path
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file() && !reparse(&m))
-    {
-        return Err(Diagnostic::new(
-            "io",
-            format!(
-                "{name}:1: expected a regular project file, not a link; restore the file or correct its path"
-            ),
-        ));
+/// Read at most limit + 1 bytes so callers can reject oversized inputs.
+/// Use a logical label, never the host path, in Workshop and CLI diagnostics.
+pub fn read_input(path: &Path, label: impl fmt::Display, limit: usize) -> Result<Vec<u8>, String> {
+    let read_error = |error: io::Error| {
+        // Put the cause and next step first: Workshop may show only 36 characters.
+        let action = match error.kind() {
+            io::ErrorKind::NotFound => "missing; restore file or correct its path",
+            io::ErrorKind::PermissionDenied => "denied; check access",
+            #[cfg(windows)]
+            _ if error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32) =>
+            {
+                "locked; close file"
+            }
+            _ => "read failed; retry or check file access",
+        };
+        format!("{label}: {action} ({error})")
+    };
+    let meta = path.symlink_metadata().map_err(read_error)?;
+    if !meta.is_file() || reparse(&meta) {
+        let action = if meta.is_dir() {
+            "folder; check path (regular file required)"
+        } else {
+            "use a regular file, not a link"
+        };
+        return Err(format!("{label}: {action}"));
     }
+    let mut bytes = Vec::new();
     File::open(path)
-        .map_err(|_| Diagnostic::new("io", format!("{name}:1: cannot open project file")))
+        .map_err(read_error)?
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    Ok(bytes)
 }
 
 fn read_bytes(project: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Diagnostic> {
-    let mut bytes = Vec::new();
-    regular_file(project, name)?
-        .take((limit as u64).saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|_| Diagnostic::new("io", format!("{name}:1: cannot read project file")))?;
+    let bytes = read_input(&project.join(name), format_args!("{name}:1"), limit)
+        .map_err(|detail| Diagnostic::new("io", detail))?;
     document::observe(project, name, &bytes)?;
     Ok(bytes)
 }
