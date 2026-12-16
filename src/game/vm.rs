@@ -159,7 +159,8 @@ impl Vm {
                 // The loader and authority share only the guest table, never trusted globals.
                 Bindings::Game.push(l);
                 load(l, c"game", &guest, ffi::lua_gettop(l));
-                ffi::lua_call(l, 7, 3);
+                ffi::lua_call(l, 7, 4);
+                ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.cart".as_ptr());
                 for (key, name) in [
                     (c"ax.draw", "draw"),
                     (c"ax.update", "update"),
@@ -241,6 +242,44 @@ impl Vm {
         }
         self.arena.restore(&image.bytes);
         Ok(())
+    }
+
+    // Raw field and optional array index only. Even interning a key and GC
+    // are rolled back, as for draw. Never call a cart accessor or metamethod.
+    pub(super) fn observe(
+        &mut self,
+        names: &[(String, Option<u8>)],
+    ) -> Result<Vec<Option<i32>>, Fault> {
+        let image = self.save();
+        let mut row = Vec::with_capacity(names.len());
+        let result = self.run("observe", 2 + 3 * names.len() as u32, |l| unsafe {
+            ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.cart".as_ptr());
+            ffi::lua_rawgetfield(l, -1, c"sample".as_ptr());
+            for (key, index) in names {
+                ffi::lua_settop(l, 2);
+                if ffi::lua_type(l, -1) != ffi::LUA_TTABLE {
+                    row.push(None);
+                    continue;
+                }
+                ffi::lua_pushlstring(l, key.as_ptr().cast(), key.len());
+                ffi::lua_rawget(l, -2);
+                if let Some(i) = index {
+                    if ffi::lua_type(l, -1) != ffi::LUA_TTABLE {
+                        row.push(None);
+                        continue;
+                    }
+                    ffi::lua_rawgeti(l, -1, (*i).into());
+                }
+                if ffi::lua_type(l, -1) == ffi::LUA_TNUMBER {
+                    let n = ffi::lua_tonumber(l, -1);
+                    row.push((f64::from(n as i32) == n).then_some(n as i32));
+                } else {
+                    row.push(None);
+                }
+            }
+        });
+        self.restore(&image).map_err(Fault::Host)?;
+        result.map(|()| row)
     }
 
     // Called only inside Game::draw's save/restore pair. The trusted wrapper

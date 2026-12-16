@@ -13,6 +13,7 @@ mod launcher;
 #[cfg(windows)]
 mod local;
 mod presentation;
+mod replay;
 mod rows;
 mod surface;
 
@@ -133,6 +134,14 @@ struct Run<'a> {
     work: Work,
     result: Option<MatchResult>,
     first_difference: Option<Value>,
+    #[serde(skip)]
+    boundaries: Option<Vec<(Frame, Option<Frame>)>>,
+    #[serde(skip)]
+    sender: Option<replay::Sender>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inspection: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     peer: Option<direct::Receipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -197,54 +206,89 @@ impl<'a> Run<'a> {
         self.limits["updates"] = json!(MAX_UPDATES);
         self.limits["consecutive_stalls"] = json!(MAX_STALLS);
         let usage = || Failure::input("usage", "arguments");
-        let [
-            mode @ ("run" | "draw" | "window" | "check-window" | "check-texture"),
-            path,
-            "--session",
-            session,
-            "--ticks",
-            count,
-            rest @ ..,
-        ] = args
-        else {
-            return Err(usage());
+        let mut recording = None;
+        let (mode, path, session, ticks, rest) = match args {
+            ["run", path, "--replay", file, options @ ..] => {
+                let rec = replay::Recording::read(file, options)?;
+                let n = rec.ticks();
+                recording = Some(rec);
+                (&"run", path, &"", n, &[][..])
+            }
+            [
+                mode @ ("run" | "draw" | "window" | "check-window" | "check-texture"),
+                path,
+                "--session",
+                session,
+                "--ticks",
+                count,
+                rest @ ..,
+            ] => {
+                let ticks = count
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|n| (1..=MAX_TICKS).contains(n))
+                    .ok_or_else(|| Failure::input("tick_range", "ticks"))?;
+                (mode, path, session, ticks, rest)
+            }
+            _ => return Err(usage()),
         };
-        let ticks = count
-            .parse::<u16>()
-            .ok()
-            .filter(|n| (1..=MAX_TICKS).contains(n))
-            .ok_or_else(|| Failure::input("tick_range", "ticks"))?;
         self.requested = Some(ticks);
         let split = *mode == "window" && rest == ["--split-kbm"];
         #[cfg(not(windows))]
         if split {
             return Err(Failure::new(6, "unsupported", "split_kbm", "inputs"));
         }
-        let (rest, expectation) = match rest {
-            [input @ .., "--expect", name] if *mode == "run" => {
-                let bytes = files::bytes(name, "expect", input::JSON_LIMIT)?;
-                let expected: launch::Expect = input::parse(&bytes, "expect")?;
-                (input, Some((expected, files::hash(&bytes))))
-            }
+        let (rest, plan) = match rest {
+            [input @ .., "--record", name] if *mode == "run" => (input, Some(*name)),
+            _ => (rest, None),
+        };
+        let (rest, expect_file) = match rest {
+            [input @ .., "--expect", name] if *mode == "run" => (input, Some(*name)),
             _ => (rest, None),
         };
         let spectator = *mode == "check-texture" && rest.ends_with(&["--spectator"]);
         let rest = &rest[..rest.len() - usize::from(spectator)];
         let explicit_pacing = rest.ends_with(&["--paced"]);
-        let paced = split || explicit_pacing;
+        let paced =
+            split || explicit_pacing || recording.as_ref().is_some_and(replay::Recording::paced);
         let (schema_file, sample_file) = match &rest[..rest.len() - usize::from(explicit_pacing)] {
             ["--split-kbm"] if split => (None, None),
             ["--neutral"] => (None, None),
+            [] if recording.is_some() => (None, None),
             ["--input-schema", schema, "--inputs", inputs] => (Some(*schema), Some(*inputs)),
             _ => return Err(usage()),
         };
+        if let Some(plan) = plan {
+            recording = Some(replay::Recording::new(
+                ticks,
+                paced,
+                session,
+                schema_file.ok_or_else(usage)?,
+                expect_file,
+                plan,
+            )?);
+        }
+        let expected_bytes = match &recording {
+            Some(rec) => rec.expect().map(<[u8]>::to_vec),
+            None => expect_file
+                .map(|name| files::bytes(name, "expect", input::JSON_LIMIT))
+                .transpose()?,
+        };
+        let expectation = expected_bytes
+            .map(|bytes| {
+                input::parse::<launch::Expect>(&bytes, "expect").map(|e| (e, files::hash(&bytes)))
+            })
+            .transpose()?;
         self.identity = json!({
             "player_sha256": format!("{:x}", files::player_hash().map_err(|_| Failure::host("hash_failed", "player"))?),
             "runtime": "Luau 748 / O0 / debug 1", "hz": 120, "paced": paced,
             "prediction_window": WINDOW, "input_delay": 0, "roster": "local",
-            "required": ["cpu_game"], "effective": ["cpu_game"], "neutral": !split && sample_file.is_none()
+            "required": ["cpu_game"], "effective": ["cpu_game"], "neutral": !split && sample_file.is_none() && recording.is_none()
         });
-        let (context, session_hash) = input::session(session)?;
+        let (context, session_hash) = match &recording {
+            Some(rec) => input::session_bytes(rec.session())?,
+            None => input::session(session)?,
+        };
         if *mode == "draw" {
             self.identity["required"] = json!(["cpu_game", "draw_rects"]);
             self.identity["effective"] = self.identity["required"].clone();
@@ -305,9 +349,12 @@ impl<'a> Run<'a> {
         ));
         self.identity["seed"] = json!(context.seed);
         self.identity["slots"] = json!(slots);
-        let source = schema_file
-            .map(|file| input::script_schema(file, &cart))
-            .transpose()?;
+        let source = match &recording {
+            Some(rec) => Some(input::schema_bytes(rec.schema(), &cart)?),
+            None => schema_file
+                .map(|file| input::script_schema(file, &cart))
+                .transpose()?,
+        };
         let source = source.as_ref().unwrap_or(&cart);
         #[cfg(windows)]
         let local = if split {
@@ -319,7 +366,10 @@ impl<'a> Run<'a> {
         let samples = if split {
             Vec::new()
         } else {
-            let (samples, hash) = input::samples(sample_file, &cart, source, slots, ticks)?;
+            let (samples, hash) = match recording.as_ref().and_then(|r| r.inputs.as_deref()) {
+                Some(bytes) => input::decode(bytes, &cart, source, slots, ticks)?,
+                None => input::samples(sample_file, &cart, source, slots, ticks)?,
+            };
             self.identity["inputs_sha256"] = json!(hash);
             samples
         };
@@ -330,6 +380,10 @@ impl<'a> Run<'a> {
             LocalOnly,
         )
         .map_err(|_| Failure::host("session_failed", "game"))?;
+        if let Some(rec) = &recording {
+            self.sender = rec.prepare(&mut self.identity, slots, source, &mut history)?;
+            self.boundaries = Some(Vec::new());
+        }
         let delivery = if split {
             Delivery::Live
         } else {
@@ -337,6 +391,9 @@ impl<'a> Run<'a> {
         };
         let mut game = Game::from_rom(rom, &context, delivery)?;
         self.initialized = true;
+        if let Some(rec) = &recording {
+            rec.watch(&mut game)?;
+        }
         let seats = if spectator {
             self.identity["spectator"] = json!(true);
             vec![None]
@@ -345,7 +402,7 @@ impl<'a> Run<'a> {
         };
         let check = matches!(*mode, "check-window" | "check-texture");
         let capacity = usize::from(graphics) + usize::from(check && ticks > 1);
-        let recording = graphics
+        let view_charge = graphics
             .then(|| reserve_views(budgets, capacity * seats.len()))
             .transpose()?;
         let mut frames = Vec::with_capacity(capacity);
@@ -426,22 +483,17 @@ impl<'a> Run<'a> {
                 report
             };
             drop(frames);
-            drop(recording);
+            drop(view_charge);
             slot.unload();
             graphics["unloaded"] = presentation::usage(budgets);
             self.graphics = Some(graphics);
         }
         self.result = game.confirmed_result().cloned();
+        if let Some(rec) = recording {
+            rec.finish(self, &game, &samples, dir)?;
+        }
         if let Some((expected, _)) = expectation {
-            use ax_bench::game::{Outcome, OutcomeKind};
-            let wanted = MatchResult {
-                tick: expected.tick.into(),
-                outcome: Outcome {
-                    kind: OutcomeKind::Scores,
-                    teams: false,
-                    values: (1u8..).zip(expected.scores).collect(),
-                },
-            };
+            let wanted = expected.result();
             if self.result.as_ref() != Some(&wanted) {
                 let tick = self
                     .result
@@ -449,15 +501,26 @@ impl<'a> Run<'a> {
                     .map_or(wanted.tick, |r| r.tick.min(wanted.tick));
                 // Compare observations at the first different tick, not a result
                 // that will only appear later in the replay.
-                self.first_difference = Some(json!({
-                    "tick": tick,
-                    "expected": (wanted.tick == tick).then_some(&wanted),
-                    "actual": self.result.as_ref().filter(|r| r.tick == tick)
-                }));
-                return Err(Failure::new(1, "mismatch", "result_mismatch", "result")
-                    .phase("complete")
-                    .at(tick));
+                if self
+                    .first_difference
+                    .as_ref()
+                    .is_none_or(|d| d["tick"].as_i64() > Some(tick.into()))
+                {
+                    self.first_difference = Some(json!({
+                        "tick": tick,
+                        "expected": (wanted.tick == tick).then_some(&wanted),
+                        "actual": self.result.as_ref().filter(|r| r.tick == tick)
+                    }));
+                    return Err(Failure::new(1, "mismatch", "result_mismatch", "result")
+                        .phase("complete")
+                        .at(tick));
+                }
             }
+        }
+        if let Some(diff) = &self.first_difference {
+            return Err(Failure::new(1, "mismatch", "trace_mismatch", "recording")
+                .phase("complete")
+                .at(diff["tick"].as_i64().unwrap() as Frame));
         }
         Ok(())
     }
@@ -524,7 +587,9 @@ impl<'a> Run<'a> {
             let left = ticks - self.forward as u16;
             let dispatch = game.dispatch_checked(
                 due,
-                if check.is_some() && left > 1 {
+                if self.boundaries.is_some() {
+                    1
+                } else if check.is_some() && left > 1 {
                     left - 1
                 } else {
                     left
@@ -544,7 +609,7 @@ impl<'a> Run<'a> {
                         return abort("attempt_limit");
                     }
                     self.attempts += 1;
-                    let (source, row) = match &mut feed {
+                    let batch = match &mut feed {
                         Feed::Script {
                             samples,
                             slots,
@@ -552,12 +617,23 @@ impl<'a> Run<'a> {
                             ..
                         } => {
                             let i = frame as usize * *slots;
-                            (*source, &samples[i..i + *slots])
+                            match &mut self.sender {
+                                Some(sender) => sender.step(
+                                    history,
+                                    frame,
+                                    self.attempts - 1,
+                                    source,
+                                    samples,
+                                    *slots,
+                                )?,
+                                None => history.step(frame, source, &samples[i..i + *slots])?,
+                            }
                         }
                         #[cfg(windows)]
-                        Feed::Desktop(desktop, source) => (*source, desktop.seats().row(frame)?),
+                        Feed::Desktop(desktop, source) => {
+                            history.step(frame, source, desktop.seats().row(frame)?)?
+                        }
                     };
-                    let batch = history.step(frame, source, row)?;
                     updates += batch
                         .0
                         .iter()
@@ -577,6 +653,11 @@ impl<'a> Run<'a> {
                 return Err(fail(reason, self.forward));
             }
             let ran = dispatch.map_err(|e| Failure::from(e).phase("update").at(self.forward))?;
+            if let Some(rows) = &mut self.boundaries
+                && rows.len() < self.attempts as usize
+            {
+                rows.push((self.forward, self.last_confirmed));
+            }
             if ran > 0 {
                 stalled = 0;
                 if self.forward == i32::from(ticks) - 1
@@ -622,7 +703,7 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
             return Err(usage());
         }
     }
-    let limit = if args.first() == Some(&"peer") {
+    let limit = if matches!(args, ["peer", ..] | ["run", .., "--record", _]) {
         15
     } else {
         13

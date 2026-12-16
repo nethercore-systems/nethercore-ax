@@ -123,6 +123,8 @@ pub enum Delivery {
 }
 
 struct Authority {
+    watches: Vec<(String, Option<u8>)>,
+    rows: Vec<Vec<Option<i32>>>,
     slots: usize,
     frame: Frame,
     confirmed: Frame,
@@ -192,6 +194,8 @@ impl Game {
         Ok(Self {
             clock: FixedClock::default(),
             state: Authority {
+                watches: Vec::new(),
+                rows: Vec::new(),
                 slots: context.teams.len(),
                 frame: 0,
                 confirmed: -1,
@@ -202,6 +206,29 @@ impl Game {
             delivery,
             vm: Some(Vm::new(entry, context, scene, rom)?),
         })
+    }
+
+    /// Opt in before tick zero. Row zero is init, row t+1 is post-update t.
+    pub fn watch(&mut self, names: Vec<(String, Option<u8>)>) -> Result<(), Fault> {
+        if self.delivery != Delivery::OfflineReplay
+            || self.frame() != 0
+            || !self.state.rows.is_empty()
+            || !(1..=8).contains(&names.len())
+            || names
+                .iter()
+                .any(|(key, i)| !(1..=64).contains(&key.len()) || *i == Some(0))
+        {
+            return Err("invalid watches".into());
+        }
+        let vm = self.vm.as_mut().ok_or("Game instance stopped")?;
+        self.state.rows.push(vm.observe(&names)?);
+        self.state.watches = names;
+        Ok(())
+    }
+
+    pub fn confirmed_rows(&self) -> &[Vec<Option<i32>>] {
+        let end = (self.state.confirmed + 2) as usize;
+        &self.state.rows[..end.min(self.state.rows.len())]
     }
 
     /// Next logical tick. A stall or a correction-only batch does not consume it.
@@ -361,6 +388,7 @@ impl Authority {
                     self.work.restores += 1;
                     self.work.max_depth = self.work.max_depth.max(self.frame - frame);
                     self.frame = frame;
+                    self.rows.truncate(frame as usize + 1);
                     self.candidate = snapshot.candidate.clone();
                 }
                 GgrsRequest::AdvanceFrame { inputs } => {
@@ -381,6 +409,12 @@ impl Authority {
                             tick: self.frame,
                             outcome,
                         });
+                    }
+                    if !self.watches.is_empty() {
+                        if self.rows.len() > 4096 {
+                            return Err("watch history full".into());
+                        }
+                        self.rows.push(vm.observe(&self.watches)?);
                     }
                     self.work.resimulated += u64::from(self.frame < forward);
                     self.frame = next;

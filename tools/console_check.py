@@ -9,7 +9,7 @@ import tempfile
 import wave
 
 from mesh_check import SESSION, digest, pickup_trace, write_pickup_inputs
-from round_check import recording, round_result
+from round_check import recording
 
 
 WINDOWS = os.name == 'nt'
@@ -182,6 +182,62 @@ def check_distribution(bin_dir, root, env):
     suite = run('test original').stdout
     staged, = set(root.glob('ax-test-*')) - prior
     assert passed(suite, b'tie') and passed(suite, b'second')
+    assert passed(suite, b'late')
+    late = json.loads((staged / 'case-2/report.json').read_bytes())
+    assert (late['restores'], late['max_depth'], late['resimulated'], late['stalls']) == (1, 2, 2, 1)
+    assert (staged / 'inputs-2.bin').read_bytes() == recording([(179, 3), (1, 2), (1, 0), (1, 3), (1, 0)])
+    print('late', late['identity'], late['trace_sha256'])
+    assert late['identity']['player_sha256'] == hashes[console.name]
+    assert late['identity']['rom_sha256'] == digest((staged / 'game.axrom').read_bytes())
+    for tick, x in [(181, 20), (178, 79), (179, 79)]:
+        name = f'seek-{tick}'
+        p = sp.run([console, 'run', 'game.axrom', '--replay', 'case-2.axr', '--inspect',
+                    f'confirmed:{tick}', '--watch', 'x.1', '--out', name], cwd=staged,
+                   env=env, capture_output=True, timeout=45)
+        assert p.returncode == 0 and not p.stdout and not p.stderr, p
+        report = json.loads((staged / name / 'report.json').read_bytes())
+        assert report['inspection'] == dict(tick=tick, watch='x.1', value=x,
+                                             result=late['result'] if tick >= 179 else None)
+        assert report['artifacts'] == [] and report['identity'] == late['identity']
+
+    # Change a watched reset, not the score. Reproduce outside the project
+    # using only the detached ROM and recording, then restore the suite.
+    spec = root / 'edited/tests.json'
+    saved = spec.read_bytes()
+    wrong = json.loads(saved)
+    wrong['scenarios'][2]['replay']['checks'][4][1][0] = 21
+    spec.write_text(json.dumps(wrong))
+    prior = set(root.glob('ax-test-*'))
+    failure = run('test edited --scenario late', 1).stdout
+    assert b'late failed: tick 181:' in failure
+    failed, = set(root.glob('ax-test-*')) - prior
+    detached = root / 'detached'
+    detached.mkdir()
+    for name in ('game.axrom', 'case-2.axr'):
+        shutil.copyfile(failed / name, detached / name)
+    for exe, code, name in [(console, 1, 'same'), (bin_dir.parent / 'debug' / console.name, 2, 'other')]:
+        p = sp.run([exe, 'run', 'game.axrom', '--replay', 'case-2.axr', '--out', name],
+                   cwd=detached, env=env, capture_output=True, timeout=45)
+        assert p.returncode == code and not p.stdout and p.stderr, p
+        report = json.loads((detached / name / 'report.json').read_bytes())
+        if code == 1:
+            assert report['first_difference'] == dict(tick=181, watch='x.1', expected=21, actual=20)
+            assert not report['partial'] and report['last_confirmed'] == 182
+        else:
+            assert not report['initialized'] and report['reason'] == 'identity_mismatch'
+            assert report['first_difference'] is None
+    stalled = json.loads(saved)
+    stalled['scenarios'][2]['replay']['stalls'] = 32
+    spec.write_text(json.dumps(stalled))
+    failure = run('test edited --scenario late', 1).stdout
+    assert b'late failed: tick 181: stall_limit' in failure
+    spec.write_bytes(saved)
+    entry = root / 'edited/main.luau'
+    source = entry.read_bytes()
+    entry.write_bytes(source.replace(b'local function update()', b'local function update() assert(false)'))
+    assert b'late failed: tick 0: guest_error' in run('test edited --scenario late', 1).stdout
+    entry.write_bytes(source)
+    assert passed(run('test edited --scenario late').stdout, b'late')
     run('test original --scenario missing', 1)
     for project, name, other in [('sensor', 'lanes', 'two-lanes'), ('edited', 'second', 'millisecond')]:
         spec = root / project / 'tests.json'
@@ -256,13 +312,18 @@ def check_distribution(bin_dir, root, env):
         view = json.loads(run(f'inspect rom offline/{rom.name}').stdout)
         assert view['packaged'] == len(data) and view['mesh']['id'] == 'pickup'
         assert rom.read_bytes() == data
-        args = '--session session.json --ticks 180 --input-schema schema.json --inputs inputs-0.bin --out'
+        expectation = json.loads((staged / 'expect-0.json').read_bytes())
+        assert expectation == dict(version=1, seed=2, tick=179, scores=[1, 0])
+        expectation['scores'][0] = points
+        (play / 'expect.json').write_text(json.dumps(expectation))
+        args = '--session session.json --ticks 180 --input-schema schema.json --inputs inputs-0.bin --expect expect.json --out'
         p = sp.run([exe, 'run', rom.name, *args.split(), project], cwd=play, env=env,
                    stdin=sp.DEVNULL, capture_output=True, timeout=45)
         assert p.returncode == 0 and not p.stdout and not p.stderr, p
         report = json.loads((play / project / 'report.json').read_bytes())
         assert report['exit'] == 0 and not report['partial'] and report['last_confirmed'] == 179
-        assert report['result'] == round_result((points, 0)) and 'graphics' not in report
+        assert report['first_difference'] is None and 'graphics' not in report
+        assert report['identity']['expect_sha256'] == digest((play / 'expect.json').read_bytes())
         identity = report['identity']
         assert identity['required'] == identity['effective'] == ['cpu_game']
         assert identity['player_sha256'] == hashes[exe.name] and identity['rom_sha256'] == digest(data)

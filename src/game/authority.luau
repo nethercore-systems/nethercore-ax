@@ -225,5 +225,5 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
         return rects, meshes, hud, canvasWidth, canvasHeight, camera
     end
     -- Signal absent callbacks by type, never by matching guest error text.
-    return init, update and tick, draw and paint
+    return init, update and tick, draw and paint, cart
 end

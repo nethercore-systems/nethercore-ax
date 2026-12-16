@@ -1,0 +1,411 @@
+//! One Game. A socket-free GGRS input producer supplies the scheduled seat;
+//! only the receiving session owns gameplay checkpoints and confirmation.
+use super::*;
+use ggrs::SessionState;
+use serde::Deserialize;
+use std::{cell::RefCell, path::Path, rc::Rc};
+
+const LIMIT: usize = 8 << 20;
+const HEADER: usize = 1 << 20;
+
+#[derive(Default)]
+struct Link {
+    inbox: [Vec<(u8, Message)>; 2],
+    overflow: bool,
+}
+struct Port(u8, Rc<RefCell<Link>>);
+impl NonBlockingSocket<u8> for Port {
+    fn send_to(&mut self, msg: &Message, to: &u8) {
+        let mut link = self.1.borrow_mut();
+        let q = &mut link.inbox[usize::from(*to)];
+        if q.len() == 256 {
+            link.overflow = true;
+        } else {
+            q.push((self.0, msg.clone()));
+        }
+    }
+    fn receive_all_messages(&mut self) -> Vec<(u8, Message)> {
+        std::mem::take(&mut self.1.borrow_mut().inbox[usize::from(self.0)])
+    }
+}
+
+pub struct Sender {
+    session: InputSession<()>,
+    link: Rc<RefCell<Link>>,
+    seat: usize,
+    arrivals: Vec<u32>,
+}
+impl Sender {
+    pub fn step(
+        &mut self,
+        receiver: &mut InputSession<Checkpoint>,
+        frame: Frame,
+        attempt: u32,
+        source: &ActionSchema,
+        samples: &[Sample],
+        slots: usize,
+    ) -> std::result::Result<ax_bench::Step<Checkpoint>, GgrsError> {
+        let invalid = || GgrsError::InvalidRequest {
+            info: "scheduled delivery failed".into(),
+        };
+        let mut tick = self.session.tick();
+        while self.arrivals.get(tick as usize) == Some(&attempt) {
+            if tick > frame || self.link.borrow().overflow {
+                return Err(invalid());
+            }
+            let sample = samples[tick as usize * slots + self.seat];
+            let (requests, _) = self.session.step(tick, source, &[sample])?;
+            // The producer has no Game state; acknowledge its own GGRS saves.
+            for request in requests {
+                if let GgrsRequest::SaveGameState { cell, frame } = request {
+                    cell.save(frame, Some(()), None);
+                }
+            }
+            if self.session.tick() != tick + 1 {
+                return Err(invalid());
+            }
+            tick += 1;
+        }
+        let i = frame as usize * slots;
+        let mut row = samples[i..i + slots].to_vec();
+        row.remove(self.seat);
+        let batch = receiver.step(frame, source, &row)?;
+        if self.link.borrow().overflow {
+            return Err(invalid());
+        }
+        Ok(batch)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    version: u16,
+    ticks: u16,
+    paced: bool,
+    session: String,
+    schema: String,
+    expect: Option<String>,
+    plan: launch::Plan,
+    #[serde(default)]
+    identity: Value,
+    rows: Vec<Vec<i32>>,
+    boundaries: Vec<(Frame, Option<Frame>)>,
+    work: Value,
+    result: Value,
+}
+
+pub struct Recording {
+    header: Header,
+    pub inputs: Option<Vec<u8>>,
+    inspect: Option<(usize, usize)>,
+}
+
+fn invalid() -> Failure {
+    Failure::input("invalid_recording", "replay")
+}
+fn text(name: &str, field: &'static str) -> Result<String> {
+    String::from_utf8(files::bytes(name, field, input::JSON_LIMIT)?)
+        .map_err(|_| Failure::input("invalid_json", field))
+}
+
+impl Recording {
+    pub fn read(file: &str, options: &[&str]) -> Result<Self> {
+        let bytes = files::bytes(file, "replay", LIMIT)?;
+        let end = bytes
+            .iter()
+            .take(HEADER + 1)
+            .position(|&b| b == b'\n')
+            .ok_or_else(invalid)?;
+        let h: Header = input::parse(&bytes[..end], "replay")?;
+        if h.identity.is_null() {
+            return Err(Failure::input("unknown_identity", "identity"));
+        }
+        let n = usize::from(h.ticks);
+        if h.version != 1
+            || serde_json::to_vec(&h.result).unwrap().len() > 2048
+            || !h.result.is_null() && h.result["tick"].as_u64().is_none_or(|t| t >= n as u64)
+            || h.work.as_object().is_none_or(|w| w.len() != 4)
+            || ["restores", "max_depth", "resimulated", "stalls"]
+                .iter()
+                .any(|k| h.work[*k].as_u64().is_none_or(|v| v > u64::from(MAX_STEPS)))
+            || !(1..=MAX_TICKS).contains(&h.ticks)
+            || h.session.len() > input::JSON_LIMIT
+            || h.schema.len() > input::JSON_LIMIT
+            || h.expect
+                .as_ref()
+                .is_some_and(|s| s.len() > input::JSON_LIMIT)
+            || h.rows.len() != n + 1
+            || h.rows.iter().any(|r| r.len() != h.plan.watches.len())
+            || !(n..=MAX_STEPS as usize).contains(&h.boundaries.len())
+            || h.boundaries.last() != Some(&(n as Frame, Some(n as Frame - 1)))
+            || serde_json::to_vec(&h).unwrap() != bytes[..end]
+        {
+            return Err(invalid());
+        }
+        let mut prev = (0, None);
+        for &(forward, confirmed) in &h.boundaries {
+            if !(prev.0..=prev.0 + 1).contains(&forward)
+                || confirmed < prev.1
+                || confirmed.is_some_and(|t| t < 0 || t >= forward)
+            {
+                return Err(invalid());
+            }
+            prev = (forward, confirmed);
+        }
+        let inspect = match options {
+            [] => None,
+            ["--inspect", at, "--watch", name] => {
+                let row = if *at == "initial" {
+                    0
+                } else {
+                    usize::from(
+                        at.strip_prefix("confirmed:")
+                            .and_then(|t| t.parse::<u16>().ok())
+                            .filter(|&t| t < h.ticks)
+                            .ok_or_else(invalid)?,
+                    ) + 1
+                };
+                let column = h
+                    .plan
+                    .watches
+                    .iter()
+                    .position(|(key, i)| label(key, *i) == *name)
+                    .ok_or_else(|| Failure::input("unknown_watch", "watch"))?;
+                Some((row, column))
+            }
+            _ => return Err(Failure::input("usage", "arguments")),
+        };
+        Ok(Self {
+            header: h,
+            inputs: Some(bytes[end + 1..].to_vec()),
+            inspect,
+        })
+    }
+
+    pub fn new(
+        ticks: u16,
+        paced: bool,
+        session: &str,
+        schema: &str,
+        expect: Option<&str>,
+        plan: &str,
+    ) -> Result<Self> {
+        let header = Header {
+            version: 1,
+            ticks,
+            paced,
+            session: text(session, "session")?,
+            schema: text(schema, "input_schema")?,
+            expect: expect.map(|n| text(n, "expect")).transpose()?,
+            plan: input::parse(&files::bytes(plan, "schedule", 64 << 10)?, "schedule")?,
+            identity: Value::Null,
+            rows: vec![],
+            boundaries: vec![],
+            work: Value::Null,
+            result: Value::Null,
+        };
+        Ok(Self {
+            header,
+            inputs: None,
+            inspect: None,
+        })
+    }
+    pub fn ticks(&self) -> u16 {
+        self.header.ticks
+    }
+    pub fn paced(&self) -> bool {
+        self.header.paced
+    }
+    pub fn session(&self) -> &[u8] {
+        self.header.session.as_bytes()
+    }
+    pub fn schema(&self) -> &[u8] {
+        self.header.schema.as_bytes()
+    }
+    pub fn expect(&self) -> Option<&[u8]> {
+        self.header.expect.as_deref().map(str::as_bytes)
+    }
+    pub fn watch(&self, game: &mut Game) -> Result<()> {
+        game.watch(self.header.plan.watches.clone())
+            .map_err(Into::into)
+    }
+    pub fn prepare(
+        &self,
+        id: &mut Value,
+        slots: usize,
+        source: &ActionSchema,
+        receiver: &mut InputSession<Checkpoint>,
+    ) -> Result<Option<Sender>> {
+        let p = &self.header.plan;
+        let n = self.ticks();
+        let schedule = serde_json::to_vec(p).unwrap();
+        if p.version != 1
+            || schedule.len() > 64 << 10
+            || !(1..=8).contains(&p.watches.len())
+            || p.watches.iter().enumerate().any(|(j, (k, i))| {
+                !(1..=64).contains(&k.len())
+                    || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    || *i == Some(0)
+                    || p.watches[..j].contains(&p.watches[j])
+            })
+            || p.checks
+                .iter()
+                .any(|(t, row)| *t >= n || row.len() != p.watches.len())
+            || p.checks.windows(2).any(|w| w[0].0 >= w[1].0)
+            || match p.remote {
+                None => !p.arrivals.is_empty(),
+                Some(slot) => {
+                    slots < 2
+                        || !(1..=slots).contains(&usize::from(slot))
+                        || p.arrivals.len() != usize::from(n)
+                        || !p.arrivals.is_sorted()
+                        || p.arrivals
+                            .iter()
+                            .enumerate()
+                            .any(|(t, &a)| a < t as u32 || a >= MAX_STEPS)
+                }
+            }
+        {
+            return Err(Failure::input("invalid_schedule", "schedule"));
+        }
+        id["schedule_sha256"] = json!(files::hash(&schedule));
+        id["session_file_sha256"] = json!(files::hash(self.session()));
+        id["schema_file_sha256"] = json!(files::hash(self.schema()));
+        if let Some(slot) = p.remote {
+            id["roster"] = json!({"remote":slot});
+        }
+        if self.inputs.is_some() {
+            launch::compare_identity(id, &self.header.identity)
+                .map_err(|r| Failure::input(r, "identity"))?;
+        }
+        let Some(slot) = p.remote else {
+            return Ok(None);
+        };
+        let seat = usize::from(slot - 1);
+        let link = Rc::<RefCell<Link>>::default();
+        let mut roster = vec![PlayerType::Local; slots];
+        roster[seat] = PlayerType::Remote(1);
+        let failed = |_| Failure::host("session_failed", "schedule");
+        *receiver = InputSession::new(&roster, WINDOW, source.clone(), Port(0, link.clone()))
+            .map_err(failed)?;
+        roster.fill(PlayerType::Remote(0));
+        roster[seat] = PlayerType::Local;
+        let mut session = InputSession::new(&roster, WINDOW, source.clone(), Port(1, link.clone()))
+            .map_err(failed)?;
+        let start = Instant::now();
+        while (
+            receiver.poll().map_err(failed)?,
+            session.poll().map_err(failed)?,
+        ) != (SessionState::Running, SessionState::Running)
+        {
+            if start.elapsed() >= Duration::from_secs(5) || link.borrow().overflow {
+                return Err(Failure::host("sync_timeout", "schedule"));
+            }
+        }
+        Ok(Some(Sender {
+            session,
+            link,
+            seat,
+            arrivals: p.arrivals.clone(),
+        }))
+    }
+
+    pub fn finish(
+        mut self,
+        run: &mut Run<'_>,
+        game: &Game,
+        samples: &[Sample],
+        dir: &Path,
+    ) -> Result<()> {
+        let h = &mut self.header;
+        let boundaries = run.boundaries.take().ok_or_else(invalid)?;
+        let mut rows = Vec::new();
+        let mut checks = h.plan.checks.iter().peekable();
+        for (i, row) in game.confirmed_rows().iter().enumerate() {
+            let row = row
+                .iter()
+                .copied()
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    Failure::input("missing_integer_watch", "watch")
+                        .phase("observe")
+                        .at(i as Frame - 1)
+                })?;
+            let expected = checks
+                .next_if(|(t, _)| usize::from(*t) + 1 == i)
+                .map(|(_, r)| r);
+            for wanted in [h.rows.get(i), expected].into_iter().flatten() {
+                if let Some(j) = row.iter().zip(wanted).position(|(a, b)| a != b) {
+                    let (key, index) = &h.plan.watches[j];
+                    run.first_difference.get_or_insert_with(||json!({"tick":i as Frame-1,"watch":label(key,*index),"expected":wanted[j],"actual":row[j]}));
+                }
+            }
+            rows.push(row);
+        }
+        let trace = serde_json::to_vec(&rows).unwrap();
+        run.trace_sha256 = Some(files::hash(&trace));
+        if let Some((i, j)) = self.inspect {
+            let (key, index) = &h.plan.watches[j];
+            run.inspection = Some(
+                json!({"tick":i as Frame-1,"watch":label(key,*index),"value":rows[i][j],"result":run.result.as_ref().filter(|r| r.tick < i as Frame)}),
+            );
+        }
+        if self.inputs.is_some() {
+            let mut difference = |tick: Frame, expected: Value, actual: Value| {
+                if run
+                    .first_difference
+                    .as_ref()
+                    .is_none_or(|d| d["tick"].as_i64() > Some(tick.into()))
+                {
+                    run.first_difference =
+                        Some(json!({"tick":tick,"expected":expected,"actual":actual}));
+                }
+            };
+            if let Some(i) = (0..boundaries.len().max(h.boundaries.len()))
+                .find(|&i| boundaries.get(i) != h.boundaries.get(i))
+            {
+                let tick = i
+                    .checked_sub(1)
+                    .map_or(0, |j| boundaries[j].0)
+                    .min(run.forward - 1);
+                difference(
+                    tick,
+                    json!({"attempt":i,"boundary":h.boundaries.get(i)}),
+                    json!({"attempt":i,"boundary":boundaries.get(i)}),
+                );
+            }
+            if h.result != json!(run.result) {
+                let tick = h.result["tick"]
+                    .as_i64()
+                    .map_or(run.forward, |t| t as Frame)
+                    .min(run.result.as_ref().map_or(run.forward, |r| r.tick));
+                difference(tick, h.result.clone(), json!(run.result));
+            }
+            if h.work != json!(run.work) {
+                difference(run.forward - 1, h.work.clone(), json!(run.work));
+            }
+        } else {
+            h.identity = run.identity.clone();
+            h.rows = rows;
+            h.boundaries = boundaries;
+            h.work = json!(run.work);
+            h.result = json!(run.result);
+            let mut bytes = serde_json::to_vec(h).unwrap();
+            if bytes.len() > HEADER || bytes.len() + 1 + samples.len() * Sample::BYTE_LEN > LIMIT {
+                return Err(Failure::host("recording_limit", "record"));
+            }
+            bytes.push(b'\n');
+            for sample in samples {
+                bytes.extend(sample.to_le_bytes());
+            }
+            files::publish_bytes(dir, "run.axr", &bytes)
+                .map_err(|_| Failure::host("publish_failed", "record"))?;
+            run.artifacts.push(json!({"role":"recording","path":"run.axr","bytes":bytes.len(),"sha256":files::hash(&bytes),"complete":true}));
+        }
+        Ok(())
+    }
+}
+fn label(key: &str, index: Option<u8>) -> String {
+    index.map_or_else(|| key.to_owned(), |i| format!("{key}.{i}"))
+}

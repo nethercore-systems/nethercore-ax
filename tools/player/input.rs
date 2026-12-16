@@ -52,11 +52,6 @@ fn params<'de, D: de::Deserializer<'de>>(
     d.deserialize_map(Params)
 }
 
-fn json<T: de::DeserializeOwned>(file: &str, field: &'static str) -> Result<T> {
-    let bytes = files::bytes(file, field, JSON_LIMIT)?;
-    parse(&bytes, field)
-}
-
 pub fn parse<T: de::DeserializeOwned>(bytes: &[u8], field: &'static str) -> Result<T> {
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(Failure::input("invalid_json", field));
@@ -105,7 +100,11 @@ struct Schema {
 }
 
 pub fn script_schema(file: &str, cart: &ActionSchema) -> Result<ActionSchema> {
-    let input: Schema = json(file, "input_schema")?;
+    schema_bytes(&files::bytes(file, "input_schema", JSON_LIMIT)?, cart)
+}
+
+pub fn schema_bytes(bytes: &[u8], cart: &ActionSchema) -> Result<ActionSchema> {
+    let input: Schema = parse(bytes, "input_schema")?;
     if input.version != 1 || input.actions.len() > ActionSchema::MAX_ACTIONS {
         return Err(Failure::input("invalid_schema", "input_schema"));
     }
@@ -160,7 +159,20 @@ pub fn samples(
     } else {
         vec![0; length]
     };
-    let mut samples = Vec::with_capacity(length / Sample::BYTE_LEN);
+    decode(&bytes, cart, source, slots, ticks)
+}
+
+pub fn decode(
+    bytes: &[u8],
+    cart: &ActionSchema,
+    source: &ActionSchema,
+    slots: usize,
+    ticks: u16,
+) -> Result<(Vec<Sample>, String)> {
+    if bytes.len() != slots * Sample::BYTE_LEN * usize::from(ticks) {
+        return Err(Failure::input("recording_length", "inputs"));
+    }
+    let mut samples = Vec::with_capacity(bytes.len() / Sample::BYTE_LEN);
     for (tick, row) in bytes
         .as_chunks::<{ Sample::BYTE_LEN }>()
         .0
@@ -173,5 +185,5 @@ pub fn samples(
                 .detail(e.to_string())
         })?);
     }
-    Ok((samples, files::hash(&bytes)))
+    Ok((samples, files::hash(bytes)))
 }
