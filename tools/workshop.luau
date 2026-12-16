@@ -143,7 +143,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             local i = index[s.mesh]
             row('sceneBack','Scene',8,8,74,32)
             if s.costs then row('ledger',s.costs[3] and 'Last import' or 'Saved sizes',86,8,106,32) end
-            row(s.importing and 'cancelImport' or 'refresh',s.importing and 'Cancel' or 'Refresh',196,8,88,32)
+            row(s.importing and 'cancelImport' or 'refresh',s.importing and 'Cancel' or 'Refresh',196,8,88,32,false,width,height,'import')
             if i then
                 row('previousMesh','Previous',8,52,82,28)
                 row('nextMesh','Next',94,52,60,28)
@@ -289,11 +289,11 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
                         local top = origin+count*28
                         if first > 1 then
                             previousChoices = first-1
-                            row('previousChoices','Previous',l,top,span//2-2,26)
+                            row('previousChoices','Previous',l,top,span//2-2,26,false,width,height,'choices')
                         end
                         if last < #picker.values then
                             nextChoices = if last+count > #picker.values then #picker.values else last+count
-                            row('nextChoices','Next',l+span//2,top,span//2,26)
+                            row('nextChoices','Next',l+span//2,top,span//2,26,false,width,height,'choices')
                         end
                     end
                     for i = first,last do

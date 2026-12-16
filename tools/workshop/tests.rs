@@ -50,6 +50,16 @@ impl App {
         Ok(())
     }
 
+    fn highlighted(&self, id: &str, size: [u32; 2]) -> Result<()> {
+        let center = self.at(id, size)?;
+        let q = self.dispatch("paint", "", [0.; 2], size)?;
+        let mut focus = q.iter().filter(|q| q.rgba == 0x12578aff);
+        let [x, y, w, h] = focus.next().expect("missing focus").dst;
+        assert!(focus.next().is_none());
+        assert_eq!(center, [x as f64 + w as f64 / 2., y as f64 + h as f64 / 2.]);
+        Ok(())
+    }
+
     fn source(&self) -> Result<String> {
         Ok(self.vm.run(|lua| {
             lua.load("return project.read('ax.toml').source")
@@ -74,15 +84,47 @@ impl App {
 
 const START: &str = include_str!("../../examples/pickup/workshop.toml");
 
-#[test]
-fn editable_room() -> Result<()> {
-    let scratch = projects::Scratch::new()?;
-    let root = scratch.0.join("room");
+fn copy_room(root: &Path) -> Result<()> {
     crate::examples::EXAMPLES
         .iter()
         .find(|e| e.name == "room")
         .unwrap()
-        .copy(&root)?;
+        .copy(root)?;
+    Ok(())
+}
+
+#[test]
+fn import_focus() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("room");
+    copy_room(&root)?;
+    let app = App::start(Some(&root))?;
+    let size = [560, 540];
+    app.click_at("assets", size)?;
+    app.state.set("request", mlua::Nil)?;
+    for (busy, action, replacement) in [
+        (true, "refresh", "cancelImport"),
+        (false, "cancelImport", "refresh"),
+    ] {
+        app.dispatch("Down", "", [0.; 2], size)?;
+        app.highlighted(action, size)?;
+        app.dispatch("Enter", "", [0.; 2], size)?;
+        assert_eq!(app.state.get::<String>("request")?, action);
+        app.state.set("request", mlua::Nil)?;
+        app.state.set("importing", busy)?;
+        app.highlighted(replacement, size)?;
+        app.check("not s.request and not s.capture")?;
+        app.dispatch("Up", "", [0.; 2], size)?;
+        app.check("s.focus=='sceneBack'")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn editable_room() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("room");
+    copy_room(&root)?;
     let mut app = App::start(Some(&root))?;
     app.click("node:plinth")?;
     app.click("assets")?;
@@ -99,7 +141,9 @@ fn editable_room() -> Result<()> {
     app.dispatch("down", "", cancel, SIZE)?;
     app.state.set("importing", false)?;
     app.dispatch("up", "", cancel, SIZE)?;
-    app.check("not s.request")?;
+    app.check("not s.request and not s.capture and s.focus=='refresh'")?;
+    app.dispatch("Down", "", [0.; 2], SIZE)?;
+    app.check("s.focus=='previousMesh'")?;
     app.state.set("importing", true)?;
     app.click("cancelImport")?;
     app.check("s.request=='cancelImport'")?;
@@ -213,7 +257,23 @@ fn editable_room() -> Result<()> {
     let saved = fs::read(&globe)?;
     fs::remove_file(&globe)?;
     for reason in ["restore", "reduce source size"] {
+        for key in ["Tab", "Tab", "Enter"] {
+            app.dispatch(key, "", [0.; 2], small)?;
+        }
+        app.check("s.request=='refresh'")?;
+        app.state.set("request", mlua::Nil)?;
+        app.state.set("importing", true)?;
+        app.highlighted("cancelImport", small)?;
+        app.dispatch("Down", "", [0.; 2], small)?;
+        app.check("s.focus=='previousMesh'")?;
+        app.dispatch("Up", "", [0.; 2], small)?;
         let error = stage(&app).err().unwrap().to_string();
+        app.state.set("importing", false)?;
+        app.highlighted("refresh", small)?;
+        for _ in 0..2 {
+            app.dispatch("Up", "", [0.; 2], small)?;
+        }
+        app.check("s.focus=='sceneBack' and not s.request")?;
         assert!(
             error.contains("globe/mesh.json") && error.contains(reason),
             "{error}"
@@ -304,6 +364,54 @@ fn editable_room() -> Result<()> {
     large.click("back")?;
     large.click("sceneBack")?;
     large.click("node:plinth")?;
+    for (pager, held) in [
+        ("nextChoices", true),
+        ("previousChoices", true),
+        ("nextChoices", false),
+        ("previousChoices", false),
+    ] {
+        large.click_at("mesh", small)?;
+        if pager == "previousChoices" {
+            large.click_at("nextChoices", small)?;
+        }
+        let p = large.at(pager, small)?;
+        if held {
+            large.dispatch("down", "", p, small)?;
+        } else {
+            for _ in 0..5 {
+                large.dispatch("Back", "", p, small)?;
+                if large.state.get::<String>("focus")? == pager {
+                    break;
+                }
+            }
+        }
+        large.highlighted(pager, small)?;
+        large.dispatch("resize", "", p, SIZE)?;
+        assert!(large.at(pager, SIZE).is_err());
+        large.highlighted("choose:prop9", SIZE)?;
+        if held {
+            large.dispatch("up", "", p, SIZE)?;
+        }
+        large.check("not s.capture and not d.dirty and r.plinth.mesh=='block'")?;
+        large.dispatch("Up", "", p, SIZE)?;
+        large.highlighted("choose:prop8", SIZE)?;
+        large.dispatch("resize", "", p, small)?;
+        let last = if pager == "nextChoices" {
+            "choose:globe"
+        } else {
+            "choose:prop2"
+        };
+        large.highlighted(last, small)?;
+        large.dispatch("Escape", "", p, small)?;
+        large.check("s.focus=='mesh' and not d.dirty")?;
+    }
+    large.click_at("mesh", small)?;
+    assert!(large.at("choose:prop2", small).is_err());
+    large.click_at("nextChoices", small)?;
+    large.dispatch("Enter", "", [0.; 2], small)?;
+    large.check("r.plinth.mesh=='prop2' and s.focus=='mesh'")?;
+    large.click_at("undo", small)?;
+    large.check("not d.dirty and r.plinth.mesh=='block'")?;
     large.click_at("mesh", small)?;
     large.click_at("nextChoices", small)?;
     large.click_at("previousChoices", small)?;
