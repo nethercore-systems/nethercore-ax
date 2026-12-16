@@ -4,6 +4,18 @@ The CPU-only `ax-console run` command runs an exported Game with local seats and
 
 For a script-only obstacle sensor, see [Game lane queries](collision-queries.md). The example uses the same two-seat session and one-button schema as the duel below.
 
+## Comparing builds and receipts (#338)
+
+ADR 0028 permits same-executable reproduction only. Keep the source ROM and ordered samples, not a VM image. For an upgrade run the same old ROM, session, schema and samples through each Console separately. Archive both complete receipts, the [linked compiler/VM inventory](../CONTRIBUTING.md#reproduce-the-linked-luau-inventory-334) (lock checksums, target, features, flags, vector width, O0/debug 1, type info/coverage off), [qualified semantics and budgets](core-vm.md) and the #335 production trace and fault controls. Compare these observations separately from admission. No upgrade or cross-host admission follows from equal traces.
+
+| Evidence or change | Decision |
+| --- | --- |
+| Missing executable, source/rules, ROM, format/contract, ordered actions, session, samples or required settings | Unknown provenance; refuse reproduction, not a divergent tick. |
+| Exact Console, inputs, context and settings | Compare confirmed observations and work, not elapsed time. Peer setup still compares the complete local offer including build, seats and session. |
+| Rebuild with unchanged behavior | Refresh build evidence only. Even identical source or readable bytecode does not authorize mixed builds. |
+| Numeric, RNG, iteration, fault, work, source or API semantics may differ | Reject mixing unless the owner approves a new simulation/replay identity. Additive APIs need a minimum supporting revision; incompatible semantics need a new contract or refusal. |
+| Envelope, recording, sample or wire interpretation changes | Version only the affected format; reject unsupported versions. Compiled module policy remains with #217. Never transfer snapshots between instances. |
+
 ## Play and copy staged examples
 
 Open PowerShell in a private, writable Windows folder containing `ax-devkit.exe` and `ax-console.exe` from the same trusted build. Keep the installation separate from untrusted projects. Use a stable local filesystem with hard links. DevKit carries the example sources; no checkout, network, Cargo, Python or session setup is needed. Use a new, simple folder name for each output (letters, digits, hyphens or underscores; start with a letter or digit). Both applications are GUI executables; wait explicitly and check the exit code before continuing.
@@ -218,7 +230,30 @@ Use a new output name on replay. The [graphical launcher](https://github.com/net
 
 From a writable folder with the paired applications on PATH, run `ax-devkit copy pickup race`, then `ax-devkit test race` or `ax-devkit test race --scenario tie`. For Queries use `ax-devkit copy queries sensor` and `ax-devkit test sensor --scenario lanes`. `check` remains a short smoke run. `test` exports once and prints a fresh test folder, the Console replay command for each selected case and its receipt. Run that command inside the folder with a fresh output name. Only Console executes the game. A changed reward in `race/main.luau` should fail `tie`; restore it and rerun the same command.
 
-[tests.json](../examples/pickup/tests.json) version 1 lists button names in bit order and 1–32 uniquely named scenarios. Each supplies 1–4096 ticks, one held mask per seat (pressed on the first tick), and a version 1 expectation for the session seed, zero-based first result tick and ordered seat scores. Expanded inputs are limited to 8 MiB per suite. This CPU profile does not record live input or compare media; `--capture` is refused.
+[tests.json](../examples/pickup/round-tests.json) version 1 lists button names in bit order and 1–32 uniquely named scenarios. Each supplies 1–4096 ticks, one held mask per seat (pressed on the first tick), and a version 1 expectation for the session seed, zero-based first result tick and ordered seat scores. Expanded inputs are limited to 8 MiB per suite. This CPU profile does not record live input or compare media; `--capture` is refused.
+
+### Reproduce a late Pickup release
+
+From a fresh writable directory with the matching pair on PATH:
+
+    ax-devkit copy pickup race
+    ax-devkit check race smoke
+    ax-devkit test race --scenario late
+
+Inside the printed test folder, use fresh output names:
+
+    ax-console run game.axrom --session session.json --ticks 183 --input-schema schema.json --inputs inputs-2.bin --expect expect-2.json --record case-2.json --out recorded
+    ax-console run game.axrom --replay case-2.axr --inspect confirmed:179 --watch score.2 --out contact
+    ax-console run game.axrom --replay case-2.axr --inspect initial --watch x.1 --out start
+    ax-console run game.axrom --replay case-2.axr --out reproduced
+
+Seed 2, 120 Hz, two seats, no saves. Both hold through tick 178 (x = 79,81). Withhold seat one's release at 179: held prediction would award it the tie. Stall at next tick 181; deliver 179–181 before attempt 182 (zero based). Restore before 179 and repeat two updates. Seat two wins 0:1 at 179. Release both at 180, press together at 181 to reset positions to 20,140 and scores to 0:0, then release. The confirmed finish remains. Expect 183 forward, 184 attempts, one stall, one restore, depth two. The scheduled replay and straight run must match every corrected row (`trace_sha256`); the latter has no rollback or stalls.
+
+For a negative control change the first value in the tick 181 check to 21 in `race/tests.json`. Rerun `test race --scenario late`: expect exit 1, `x.1` expected 21, actual 20. Copy only `game.axrom` and `case-2.axr` from that new test folder to an empty directory and repeat the last Console command there. Restore 20 and rerun the test. For faults or timeouts rerun the printed original command with its inputs; no unfinished recording is published.
+
+To add a case to another button project, use increasing `changes` pairs `[tick, held_masks]`; DevKit derives press/release edges. Optional `replay` names a one-based remote seat, first delayed tick `from`, expected restore `depth` and `stalls`. DevKit stages a v1 plan with `arrivals[t]` the zero-based attempt before which remote sample t arrives, in tick order (local control: `remote:null`, empty arrivals). DevKit includes optional `expected_work` in the plan (`restores`, `max_depth`, `resimulated`, `stalls`). Console checks these totals at the last tick on record and replay, independently of the measured work. Use 1–8 unique `[key,index]` watches of signed 32-bit integers in the game's `sample` table, ASCII letters, digits or underscore, 1–64 bytes, index null or 1–255. Supply increasing `[tick, values]` checks in watch order. No expressions. Inspection reruns to completion and returns the corrected copy after that tick, or after init (tick −1), with the local result as of that boundary.
+
+`--record` follows scripted inputs and any `--paced` and `--expect` options. Plan limit 64 KiB. `run.axr` v1 (8 MiB maximum) contains a canonical single-line JSON header (1 MiB maximum), LF, then the actual ordered 44-byte samples. The header retains exact session, schema and optional expectation text, identity, plan, initial and corrected rows, each attempt's forward count and confirmation frontier, work and result. Replay accepts no setting overrides. It writes only a receipt, not saves or live outcomes. Exit 1 means a completed mismatch; see `first_difference`. Partial runs have no result. On a correction fault, `forward` counts completed forward updates and `failed_tick` identifies the repeated update. Unknown or different identity is exit 2 before init. This is a development format, not a peer protocol.
 
 ## Edit and replay the 3D room
 
@@ -304,4 +339,4 @@ Use the argument order above, choosing either `--neutral` or both script options
 - Exit 2 means invalid input; 3 invalid ROM, source or callbacks; 4 guest error or budget exhaustion; 5 host, I/O, timeout or stall failure; 6 unsupported compiler input size. Where writable, failures return `partial: true`, a safe reason, field, phase and relevant zero-based tick, without a winner or guest logs. Invalid output or publication failure can leave no report. Stdout is silent; stderr is bounded to 4 KiB. Use a different output name for retry.
 - In a split window, a failed update reports the tick it attempted. A failed draw reports the tick whose state it drew, or `null` before the first update. Once the window is active, a fault retains the observed capabilities, including `standard_mesh` if a recorded view used it. Neither fault publishes an input recording.
 
-[ADR 0028](adr/0028-cpu-player.md) separates run/report from proposed recording, inspection, comparison and media features. The split window writes only the input schema and canonical samples alongside the receipt, not a correction timeline or media capture.
+[ADR 0028](adr/0028-cpu-player.md) separates CPU reproduction from media capture. The split window writes only the input schema and canonical samples alongside the receipt, not a correction timeline or media capture.

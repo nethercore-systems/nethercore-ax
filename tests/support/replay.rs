@@ -1,0 +1,234 @@
+use super::*;
+
+fn receipt(c: &Case, name: &str) -> Value {
+    let data = fs::read(c.cwd.join(name).join("report.json")).unwrap();
+    assert!(data.len() <= 65536);
+    serde_json::from_slice(&data).unwrap()
+}
+
+fn replay(c: &Case, name: &str, args: &str, exit: i32) -> Value {
+    let child = Command::new(PLAYER)
+        .current_dir(&c.cwd)
+        .args(["run", "game.axrom", "--replay", "run.axr"])
+        .args(args.split_ascii_whitespace())
+        .args(["--out", name])
+        .output()
+        .unwrap();
+    let report = receipt(c, name);
+    assert_eq!(child.status.code(), Some(exit), "{name}: {report}");
+    assert!(child.stdout.is_empty() && child.stderr.len() <= 4096);
+    assert_eq!(report["exit"], exit);
+    assert_eq!(report["artifacts"], json!([]));
+    if exit == 2 {
+        assert_eq!(report["initialized"], false);
+        assert_eq!(report["first_difference"], Value::Null);
+    }
+    report
+}
+
+#[test]
+fn scheduled_pickup() {
+    let c = Case::new("scheduled");
+    let mut plan = json!({"version":1,"watches":[["x",1],["x",2],["score",1],["score",2]],
+        "checks":[[0,[-1,1,0,0]],[1,[-1,0,0,1]],[2,[-2,2,0,1]],[3,[-1,1,0,1]]],
+        "remote":1,"arrivals":[0,4,4,4]});
+    let record = |name: &str, script: &str, plan: &Value, exit| {
+        c.put("plan.json", plan.to_string());
+        c.invoke(name, "4", &format!("{script} --record plan.json"), exit);
+        receipt(&c, name)
+    };
+    let mut malformed = plan.clone();
+    malformed["expected_work"] = json!({"restores":1,"max_depth":2,"resimulated":2,"stalls":8193});
+    assert_eq!(
+        record("bad-work", WAIT, &malformed, 2)["reason"],
+        "invalid_schedule"
+    );
+    let late = record("late", WAIT, &plan, 0);
+    assert_eq!(late["result"], score(0, 1));
+    assert_eq!(late["restores"], 1);
+    assert_eq!(late["max_depth"], 2);
+    assert_eq!(late["resimulated"], 2);
+    assert_eq!(late["stalls"], 1);
+    for key in ["absent", "x"] {
+        let mut missing = plan.clone();
+        missing["checks"] = json!([]);
+        missing["watches"] = json!([[key, null]]);
+        let partial = record(key, WAIT, &missing, 2);
+        assert_eq!(partial["reason"], "missing_integer_watch");
+        assert_eq!(partial["partial"], true);
+        assert_eq!(partial["result"], Value::Null);
+        assert!(!c.cwd.join(key).join("run.axr").exists());
+    }
+    let data = fs::read(c.cwd.join("late/run.axr")).unwrap();
+    let end = data.iter().position(|&b| b == b'\n').unwrap();
+    let header: Value = serde_json::from_slice(&data[..end]).unwrap();
+    assert_eq!(&data[end + 1..], script(b"PPRHIRPP"));
+    assert_eq!(
+        header["boundaries"],
+        json!([[1, 0], [2, 0], [3, 0], [3, 0], [4, 3]])
+    );
+    assert_eq!(header["rows"][0], json!([-2, 2, 0, 0]));
+    c.put("run.axr", &data);
+    let init = replay(&c, "init", "--inspect initial --watch x.1", 0);
+    assert_eq!(
+        init["inspection"],
+        json!({"tick":-1,"watch":"x.1","value":-2,"result":null})
+    );
+    let paced = record("paced", &format!("{WAIT} --paced"), &plan, 0);
+    assert_eq!(paced["trace_sha256"], late["trace_sha256"]);
+    assert_eq!(paced["max_depth"], 2);
+    for (i, value) in [(3, -1), (2, -2), (0, -1), (1, -1)] {
+        let r = replay(
+            &c,
+            &format!("seek{i}"),
+            &format!("--inspect confirmed:{i} --watch x.1"),
+            0,
+        );
+        assert_eq!(r["inspection"]["value"], value);
+        assert_eq!(r["inspection"]["result"].is_null(), i == 0);
+        assert_eq!(r["identity"], late["identity"]);
+        assert_eq!(r["trace_sha256"], late["trace_sha256"]);
+        assert_eq!(r["max_depth"], 2);
+    }
+    c.put("one.bin", script(b"PPHHIRPP"));
+    let bad = record(
+        "changed",
+        "--input-schema move.json --inputs one.bin",
+        &plan,
+        1,
+    );
+    assert_eq!(
+        bad["first_difference"],
+        json!({"tick":1,"watch":"x.1","expected":-1,"actual":0})
+    );
+    assert_eq!(bad["last_confirmed"], 3);
+    assert_eq!(bad["partial"], false);
+    assert_eq!(bad["result"], score(1, 0));
+    c.put("run.axr", fs::read(c.cwd.join("changed/run.axr")).unwrap());
+    assert_eq!(
+        replay(&c, "again", "", 1)["first_difference"],
+        bad["first_difference"]
+    );
+    plan["remote"] = Value::Null;
+    plan["arrivals"] = json!([]);
+    let straight = record("straight", WAIT, &plan, 0);
+    assert_eq!(straight["trace_sha256"], late["trace_sha256"]);
+    assert_eq!(straight["restores"], 0);
+    plan["remote"] = json!(1);
+    plan["arrivals"] = json!([0, 50, 50, 50]);
+    let stall = record("stall", WAIT, &plan, 5);
+    assert_eq!(stall["reason"], "stall_limit");
+    assert_eq!(stall["last_confirmed"], 0);
+    assert_eq!(stall["forward"], 3);
+    assert_eq!(stall["stalls"], 32);
+    assert!(!c.cwd.join("stall/run.axr").exists());
+    for (n, arrivals) in [
+        json!([0, 1]),
+        json!([0, 4, 3, 4]),
+        json!([0, 4, 4, 8192]),
+        json!([0, 1, 2, 4294967296u64]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        plan["arrivals"] = arrivals;
+        assert_eq!(
+            record(&format!("range{n}"), WAIT, &plan, 2)["initialized"],
+            false
+        );
+    }
+    for key in [
+        "player_sha256",
+        "rules_sha256",
+        "context_sha256",
+        "actions_sha256",
+        "rom_sha256",
+        "inputs_sha256",
+        "schedule_sha256",
+    ] {
+        let mut changed = data.clone();
+        let pos = std::str::from_utf8(&data[..end])
+            .unwrap()
+            .find(key)
+            .unwrap()
+            + key.len()
+            + 3;
+        changed[pos] = b'!';
+        c.put("run.axr", changed);
+        assert_eq!(replay(&c, key, "", 2)["reason"], "identity_mismatch");
+    }
+    let mut version = data.clone();
+    let original = std::str::from_utf8(&data[..end]).unwrap();
+    for (name, before, after, reason) in [
+        ("unknown", "\"contract\":1,", "", "unknown_identity"),
+        ("noncanonical", "0.25]", "0.250]", "invalid_recording"),
+        ("bounds", "0.25]", "0.26]", "identity_mismatch"),
+        (
+            "contract",
+            "\"contract\":1",
+            "\"contract\":2",
+            "identity_mismatch",
+        ),
+        (
+            "badbound",
+            "[3,0],[3,0]",
+            "[3,0],[4,4]",
+            "invalid_recording",
+        ),
+    ] {
+        assert!(original.contains(before));
+        let mut changed = original.replacen(before, after, 1).into_bytes();
+        changed.extend_from_slice(&data[end..]);
+        c.put("run.axr", changed);
+        assert_eq!(replay(&c, name, "", 2)["reason"], reason);
+    }
+    assert!(version.starts_with(b"{\"version\":1,"));
+    version[11] = b'2';
+    c.put("run.axr", version);
+    replay(&c, "version", "", 2);
+    c.put("run.axr", &data[..data.len() - 1]);
+    replay(&c, "short", "", 2);
+    fs::File::create(c.cwd.join("run.axr"))
+        .unwrap()
+        .set_len((8 << 20) + 1)
+        .unwrap();
+    replay(&c, "oversize", "", 2);
+    c.put("run.axr", data);
+    replay(&c, "past", "--inspect confirmed:4 --watch x.1", 2);
+    replay(&c, "eval", "--inspect confirmed:0 --watch x()", 2);
+    replay(&c, "recovered", "", 0);
+    c.export(PROJECT, &ENTRY.replace("+= 1", "+= 2"));
+    replay(&c, "wrong-rom", "", 2);
+    c.export(
+        PROJECT,
+        &ENTRY.replace(
+            "reset()\n            return",
+            "while true do end\n            return",
+        ),
+    );
+    plan["arrivals"] = json!([0, 4, 4, 4]);
+    let fault = record("fault", WAIT, &plan, 4);
+    assert_eq!(fault["forward"], 2);
+    assert_eq!(fault["failed_tick"], 2);
+    assert_eq!(fault["reason"], "work_budget");
+    assert_eq!(fault["artifacts"], json!([]));
+    assert!(!c.cwd.join("fault/run.axr").exists());
+    c.export(
+        PROJECT,
+        &ENTRY.replace(
+            "update = function()",
+            "update = function() if ax.released(1, 1) then while true do end end",
+        ),
+    );
+    let repeated = record("repeated", WAIT, &plan, 4);
+    assert_eq!(repeated["reason"], "work_budget");
+    assert_eq!(repeated["forward"], 3);
+    assert_eq!(repeated["failed_tick"], 1);
+    assert_eq!(repeated["last_confirmed"], 0);
+    assert_eq!(repeated["restores"], 1);
+    assert_eq!(repeated["resimulated"], 0);
+    assert_eq!(repeated["result"], Value::Null);
+    assert!(!c.cwd.join("repeated/run.axr").exists());
+    c.export(PROJECT, ENTRY);
+    replay(&c, "after-fault", "", 0);
+}

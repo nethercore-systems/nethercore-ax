@@ -13,6 +13,8 @@ mod modules;
 mod opus;
 #[path = "support/queries.rs"]
 mod queries;
+#[path = "support/replay.rs"]
+mod replay;
 #[path = "support/rom_trace.rs"]
 mod rom_trace;
 #[path = "support/skinned.rs"]

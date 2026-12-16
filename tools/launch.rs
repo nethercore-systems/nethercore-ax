@@ -5,6 +5,59 @@ pub const JSON_LIMIT: usize = 16 << 10;
 pub const MAX_TICKS: u16 = 4096;
 pub const REPORT_LIMIT: usize = 64 << 10;
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub version: u16,
+    pub watches: Vec<(String, Option<u8>)>,
+    pub checks: Vec<(u16, Vec<i32>)>,
+    pub remote: Option<u8>,
+    pub arrivals: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_work: Option<serde_json::Value>,
+}
+
+/// Compare against independently reconstructed provenance, not a trace or a version label.
+pub fn compare_identity(
+    expected: &serde_json::Value,
+    actual: &serde_json::Value,
+) -> Result<(), &'static str> {
+    let Some(fields) = expected.as_object() else {
+        return Err("unknown_identity");
+    };
+    if fields.is_empty()
+        || fields
+            .get("format")
+            .is_some_and(|f| f["contract"].is_null() || actual["format"]["contract"].is_null())
+        || fields
+            .iter()
+            .any(|(k, v)| v.is_null() || actual[k].is_null())
+    {
+        return Err("unknown_identity");
+    }
+    if actual != expected {
+        return Err("identity_mismatch");
+    }
+    Ok(())
+}
+
+#[test]
+fn incomplete_receipts_are_not_simulation_differences() {
+    use serde_json::json;
+    let id = json!({"player_sha256":"a","rules_sha256":"b","rom_sha256":"c","format":{"contract":1},"actions_sha256":"d","context_sha256":"e","inputs_sha256":"f"});
+    assert_eq!(compare_identity(&id, &id), Ok(()));
+    for key in id.as_object().unwrap().keys() {
+        let mut changed = id.clone();
+        changed[key] = json!("other");
+        if key == "format" {
+            changed[key] = json!({"contract":2});
+        }
+        assert_eq!(compare_identity(&id, &changed), Err("identity_mismatch"));
+        changed.as_object_mut().unwrap().remove(key);
+        assert_eq!(compare_identity(&id, &changed), Err("unknown_identity"));
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expect {
@@ -12,6 +65,20 @@ pub struct Expect {
     pub seed: u16,
     pub tick: u16,
     pub scores: Vec<i32>,
+}
+
+impl Expect {
+    pub fn result(&self) -> ax_bench::game::MatchResult {
+        use ax_bench::game::{MatchResult, Outcome, OutcomeKind};
+        MatchResult {
+            tick: self.tick.into(),
+            outcome: Outcome {
+                kind: OutcomeKind::Scores,
+                teams: false,
+                values: (1u8..).zip(self.scores.iter().copied()).collect(),
+            },
+        }
+    }
 }
 
 // Private output switch, not a credential. Older Consoles require literal

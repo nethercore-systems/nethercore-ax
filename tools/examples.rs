@@ -55,7 +55,7 @@ pub const EXAMPLES: &[Example] = &[
             ("main.luau", include_bytes!("../examples/pickup/round.luau")),
             (
                 "tests.json",
-                include_bytes!("../examples/pickup/tests.json"),
+                include_bytes!("../examples/pickup/round-tests.json"),
             ),
             ("mesh.json", include_bytes!("../examples/pickup/mesh.json")),
         ],

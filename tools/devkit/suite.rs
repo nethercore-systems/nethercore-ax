@@ -23,7 +23,21 @@ struct Case {
     name: String,
     ticks: u16,
     held: Vec<u64>,
+    #[serde(default)]
+    changes: Vec<(u16, Vec<u64>)>,
+    replay: Option<Correction>,
     expect: launch::Expect,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Correction {
+    remote: u8,
+    from: u16,
+    depth: u16,
+    stalls: u16,
+    watches: Vec<(String, Option<u8>)>,
+    checks: Vec<(u16, Vec<i32>)>,
 }
 
 fn hash(data: &[u8]) -> String {
@@ -46,6 +60,14 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
             || !(1..=launch::MAX_TICKS).contains(&case.ticks)
             || !(1..=MAX_SLOTS).contains(&case.held.len())
             || case.held.len() != case.expect.scores.len()
+            || case.changes.windows(2).any(|w| w[0].0 >= w[1].0)
+            || case
+                .changes
+                .iter()
+                .any(|(t, row)| *t == 0 || *t >= case.ticks || row.len() != case.held.len())
+            || case.replay.as_ref().is_some_and(|r| {
+                r.depth == 0 || r.checks.is_empty() || r.from.saturating_add(r.depth) >= case.ticks
+            })
         {
             return Err(Error::Stage(
                 "tests.json: check scenario names, slots and tick counts".into(),
@@ -88,6 +110,11 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
     let write =
         |name: &str, bytes: &[u8]| examples::write(&dir.join(name), bytes).map_err(Error::Stage);
     write("schema.json", &schema)?;
+    let session = hash(&input(
+        &dir.join("session.json"),
+        "session.json",
+        launch::JSON_LIMIT,
+    )?);
     writeln!(out, "Test folder: {}", dir.display()).map_err(Error::Start)?;
 
     for (index, case) in suite.scenarios.iter().enumerate() {
@@ -95,24 +122,30 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
             continue;
         }
         let mut bytes = Vec::new();
+        let mut previous = vec![0; case.held.len()];
+        let mut held = &case.held;
+        let mut changes = case.changes.iter().peekable();
         for tick in 0..case.ticks {
-            for &held in &case.held {
+            if let Some((_, row)) = changes.next_if(|(at, _)| *at == tick) {
+                held = row;
+            }
+            for (&mask, last) in held.iter().zip(&mut previous) {
                 let mut sample = Sample::default();
-                sample.buttons.held = held;
-                if tick == 0 {
-                    sample.buttons.pressed = held;
-                }
+                sample.buttons.held = mask;
+                sample.buttons.pressed = mask & !*last;
+                sample.buttons.released = *last & !mask;
+                *last = mask;
                 bytes.extend(sample.to_le_bytes());
             }
         }
         let expected = serde_json::to_vec(&case.expect).unwrap();
         let inputs = format!("inputs-{index}.bin");
         let expect = format!("expect-{index}.json");
-        let receipt = format!("case-{index}");
+
         write(&inputs, &bytes)?;
         write(&expect, &expected)?;
         let ticks = case.ticks.to_string();
-        let args = [
+        let base = [
             "run",
             "game.axrom",
             "--session",
@@ -126,70 +159,177 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
             "--expect",
             &expect,
         ];
-        writeln!(
-            out,
-            "{}: ax-console {} --out rerun-{index}",
-            case.name,
-            args.join(" ")
-        )
-        .map_err(Error::Start)?;
-        let mut child = spawn(&dir, &args, &receipt)?;
-        let start = Instant::now();
-        let status = loop {
-            if let Some(status) = child.child.try_wait().map_err(Error::Start)? {
-                break status;
+        let mut first = None::<Value>;
+        let recording = format!("case-{index}.axr");
+        for pass in 0..if case.replay.is_some() { 3 } else { 1 } {
+            let stage = ["case", "replay", "straight"][pass];
+            let receipt = format!("{stage}-{index}");
+            let plan_file = format!("{receipt}.json");
+            let mut args = base.to_vec();
+            let mut schedule = None;
+            let late = pass != 2;
+            let work = match &case.replay {
+                Some(r) if late => ax_bench::game::Work {
+                    restores: 1,
+                    max_depth: r.depth.into(),
+                    resimulated: r.depth.into(),
+                    stalls: r.stalls.into(),
+                },
+                _ => Default::default(),
+            };
+            if pass == 1 {
+                args = vec!["run", "game.axrom", "--replay", &recording];
+            } else if let Some(r) = &case.replay {
+                let remote = (pass == 0).then_some(r.remote);
+                let mut arrivals = Vec::new();
+                if remote.is_some() {
+                    let resume = r.from + r.depth;
+                    for t in 0..case.ticks {
+                        arrivals.push(if t < r.from {
+                            u32::from(t)
+                        } else {
+                            u32::from(t.max(resume)) + u32::from(r.stalls)
+                        });
+                    }
+                }
+                let plan = launch::Plan {
+                    version: 1,
+                    remote,
+                    arrivals,
+                    expected_work: Some(json!(work)),
+                    watches: r.watches.clone(),
+                    checks: r.checks.clone(),
+                };
+                let data = serde_json::to_vec(&plan).unwrap();
+                write(&plan_file, &data)?;
+                schedule = Some(hash(&data));
+                args.extend(["--record", &plan_file]);
             }
-            if start.elapsed() > Duration::from_secs(75) {
-                return Err(Error::Stage(format!("{}: Console timed out", case.name)));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let data = input(&child.receipt, "report.json", launch::REPORT_LIMIT)?;
-        let report: Value = serde_json::from_slice(&data)
-            .map_err(|_| Error::Stage("invalid Console receipt".into()))?;
-        let id = &report["identity"];
-        let ok = status.success()
-            && report["version"] == 1
-            && report["exit"] == 0
-            && report["status"] == "ok"
-            && report["partial"] == false
-            && report["initialized"] == true
-            && report["requested"] == case.ticks
-            && report["forward"] == case.ticks
-            && report["last_confirmed"] == case.ticks - 1
-            && report.get("first_difference") == Some(&Value::Null)
-            && report["result"].is_object()
-            && id["rom_sha256"] == rom
-            && id["player_sha256"] == player
-            && id["inputs_sha256"] == hash(&bytes)
-            && id["expect_sha256"] == hash(&expected)
-            && id["seed"] == case.expect.seed
-            && id["required"] == json!(["cpu_game"])
-            && id["effective"] == id["required"];
-        if !ok {
-            let at = report["failed_tick"].as_i64().map_or_else(
-                || report["phase"].as_str().unwrap_or("receipt").to_owned(),
-                |tick| format!("tick {tick}"),
-            );
             writeln!(
                 out,
-                "{} failed: {}: {} {} ({})",
+                "{}: ax-console {} --out rerun-{receipt}",
                 case.name,
-                at,
-                report["reason"]
-                    .as_str()
-                    .unwrap_or("invalid Console receipt"),
-                if report["first_difference"].is_null() {
-                    &report["field"]
-                } else {
-                    &report["first_difference"]
-                },
-                child.receipt.display()
+                args.join(" ")
             )
             .map_err(Error::Start)?;
-            return Err(Error::Stage("project test failed".into()));
+            let mut child = spawn(&dir, &args, &receipt)?;
+            let start = Instant::now();
+            let status = loop {
+                if let Some(status) = child.child.try_wait().map_err(Error::Start)? {
+                    break status;
+                }
+                if start.elapsed() > Duration::from_secs(75) {
+                    return Err(Error::Stage(format!("{}: Console timed out", case.name)));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let data = input(&child.receipt, "report.json", launch::REPORT_LIMIT)?;
+            let report: Value = serde_json::from_slice(&data)
+                .map_err(|_| Error::Stage("invalid Console receipt".into()))?;
+            let id = &report["identity"];
+            let mut ok = status.success()
+                && report["version"] == 1
+                && report["exit"] == 0
+                && report["status"] == "ok"
+                && report["phase"] == "complete"
+                && report.get("failed_tick") == Some(&Value::Null)
+                && report.get("reason") == Some(&Value::Null)
+                && report.get("field") == Some(&Value::Null)
+                && report["partial"] == false
+                && report["initialized"] == true
+                && report["requested"] == case.ticks
+                && report["forward"] == case.ticks
+                && report["restores"] == work.restores
+                && report["max_depth"] == work.max_depth
+                && report["resimulated"] == work.resimulated
+                && report["stalls"] == work.stalls
+                && report["attempts"] == u64::from(case.ticks) + work.stalls
+                && report["last_confirmed"] == case.ticks - 1
+                && report.get("first_difference") == Some(&Value::Null)
+                && report["result"] == json!(case.expect.result())
+                && id["rom_sha256"] == rom
+                && id["player_sha256"] == player
+                && id["inputs_sha256"] == hash(&bytes)
+                && id["expect_sha256"] == hash(&expected)
+                && id["seed"] == case.expect.seed
+                && id["slots"] == case.held.len()
+                && id["neutral"] == false
+                && id["paced"] == false
+                && id["format"]["sample_bytes"] == Sample::BYTE_LEN
+                && id["format"]["contract"].is_u64()
+                && ["rules_sha256", "context_sha256", "actions_sha256"]
+                    .iter()
+                    .all(|key| {
+                        id[*key].as_str().is_some_and(|v| {
+                            v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                    })
+                && id["required"] == json!(["cpu_game"])
+                && id["effective"] == id["required"];
+            if let Some(r) = &case.replay {
+                ok &= report["trace_sha256"]
+                    .as_str()
+                    .is_some_and(|s| s.len() == 64)
+                    && id["session_file_sha256"] == session
+                    && id["schema_file_sha256"] == hash(&schema);
+                if let Some(original) = &first {
+                    let mut wanted = original["identity"].clone();
+                    if !late {
+                        wanted["roster"] = json!("local");
+                        wanted["schedule_sha256"] = json!(schedule);
+                    }
+                    ok &= launch::compare_identity(&wanted, id).is_ok()
+                        && original["trace_sha256"] == report["trace_sha256"];
+                } else {
+                    ok &= id["schedule_sha256"] == json!(schedule)
+                        && id["roster"] == json!({"remote":r.remote});
+                    first = Some(report.clone());
+                }
+                if pass != 1 && matches!(status.code(), Some(0 | 1)) {
+                    let data = input(&dir.join(&receipt).join("run.axr"), "run.axr", 8 << 20)?;
+                    ok &= report["artifacts"]
+                        == json!([{"role":"recording","path":"run.axr","bytes":data.len(),"sha256":hash(&data),"complete":true}]);
+                    if pass == 0 {
+                        write(&recording, &data)?;
+                        writeln!(out, "Reproduce: ax-console run game.axrom --replay {recording} --out reproduce-{index}").map_err(Error::Start)?;
+                    }
+                } else {
+                    ok &= report["artifacts"] == json!([]);
+                }
+            } else {
+                ok &= id["roster"] == "local" && report["artifacts"] == json!([]);
+            }
+            if !ok {
+                let at = report["failed_tick"].as_i64().map_or_else(
+                    || report["phase"].as_str().unwrap_or("receipt").to_owned(),
+                    |tick| format!("tick {tick}"),
+                );
+                writeln!(
+                    out,
+                    "{} failed: {}: {} {} ({})",
+                    case.name,
+                    at,
+                    report["reason"]
+                        .as_str()
+                        .unwrap_or("invalid Console receipt"),
+                    if report["first_difference"].is_null() {
+                        &report["field"]
+                    } else {
+                        &report["first_difference"]
+                    },
+                    child.receipt.display()
+                )
+                .map_err(Error::Start)?;
+                return Err(Error::Stage("project test failed".into()));
+            }
         }
-        writeln!(out, "{} passed: {}", case.name, child.receipt.display()).map_err(Error::Start)?;
+        writeln!(
+            out,
+            "{} passed: {}",
+            case.name,
+            dir.join(format!("case-{index}/report.json")).display()
+        )
+        .map_err(Error::Start)?;
     }
     Ok(())
 }

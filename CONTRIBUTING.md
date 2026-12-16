@@ -107,6 +107,8 @@ Compare seat-one commands after each confirmed tick, never during replay. Mesh f
 
 ## Replay the headless pickup duel
 
+For gameplay use the [editable Pickup walkthrough](docs/cpu-player.md#reproduce-a-late-pickup-release). After `./tools/check.sh ci`, run the distribution check above. Both required hosts run the same staged `ax-devkit test` suite, detached failure reproduction and recovery. The tests below retain separate trusted timing, redraw and cross-host coverage; they do not validate the public recording format.
+
 Run `cargo test --locked --bin trusted-tick duel::pickup_duel -- --exact`. The [Luau cart](fixtures/duel/duel.luau) puts two players on opposite sides of one pickup. Both arrive together in the first recording: slot 1 wins the tie. In the second, slot 1 waits one tick and slot 2 scores instead. The next tick returns both to spawn without clearing the point. The [recordings and expected positions and scores](fixtures/duel/replay.rs) run twice each in fresh VMs; no devices, renderer or networking are involved.
 
 Compare straight replay (`trace`), wall-clock-paced replay (`trace-paced`), and paced replay with a draw callback (`trace-paced-draw`). Use the same recording and seed for all three runs. From the repository root, capture stdout and compare each paced trace against the straight trace.
