@@ -528,11 +528,19 @@ impl<'a> Scene<'a> {
         if !surface::fits_frame(pixels, triangles, quads) {
             return Err(unsupported("frame_work"));
         }
+        let texels = views
+            .iter()
+            .flat_map(|v| &v.hud)
+            .map(|q| canvas::Frame::texel_capacity(q.image, [span, height]))
+            .sum::<usize>();
         let _plan = self
             .budgets
-            .reserve(Pool::Temporary, quads * canvas::Frame::CPU_PER_QUAD)
+            .reserve(
+                Pool::Temporary,
+                quads * canvas::Frame::CPU_PER_QUAD + texels * size_of::<u32>(),
+            )
             .map_err(|_| unsupported("frame_staging"))?;
-        let mut hud = canvas::Frame::new(quads);
+        let mut hud = canvas::Frame::with_texels(quads, texels);
         for (i, view) in views.iter().enumerate() {
             let canvas = Canvas::new([i as u32 * span, 0, span, height], view.canvas);
             hud.view_with_atlases(size, canvas, &view.hud, &self.atlases);
@@ -586,7 +594,10 @@ impl<'a> Scene<'a> {
             .sum();
         let scene_bytes = palette_bytes
             .saturating_add(batches * 96 + instances * size_of::<Draw>() + surface_bytes);
-        let dynamic = scene_bytes.saturating_add(hud.bytes());
+        if hud.texel_bytes() > self.device.limits().max_storage_buffer_binding_size as usize {
+            return Err(unsupported("bitmap_staging"));
+        }
+        let dynamic = scene_bytes.saturating_add(hud.bytes() + hud.texel_bytes());
         let reserve = |bytes| {
             self.budgets
                 .reserve(Pool::PlannedGraphics, bytes)
@@ -756,7 +767,7 @@ impl<'a> Scene<'a> {
             .fold(false, |any, a| a.upload.take().is_some() || any);
         let mut metrics = json!({"tick":frame.tick, "predicted":frame.predicted, "presentation_ns":presentation_ns,
             "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_encode_ns":mesh_encode_ns,
-            "size":size,"views":count,"instances":instances,"indexed_draws":indexed,"bind_groups":indexed+count+batches,
+            "size":size,"views":count,"instances":instances,"indexed_draws":indexed,"bind_groups":indexed+count+batches+usize::from(batches != 0),
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":dynamic,"charges":usage(self.budgets)});
         if quads != 0 {
             metrics["hud"] = json!({"batches":batches,"instance_bytes":hud.bytes(),"texture_upload":install,

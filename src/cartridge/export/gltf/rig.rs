@@ -154,9 +154,10 @@ impl Document {
                 }
             }
         }
-        // Shared sampler data may expand many times. Bound total work before copying each track.
+        // The original pair already included two channel counts per joint outside
+        // the key allowance. Charge only additional directory bytes against it.
         let mut remaining = MAX_PACKAGED_BYTES
-            .checked_sub(joints.len() * clips)
+            .checked_sub(joints.len() * clips.saturating_sub(2))
             .ok_or("expanded animation exceeds import allowance")?;
         for (clip, animation) in self.animations.iter().enumerate() {
             let mut used = vec![false; animation.samplers.len()];

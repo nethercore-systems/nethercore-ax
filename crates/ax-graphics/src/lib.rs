@@ -169,11 +169,12 @@ fn pipeline(
 fn bind(
     device: &w::Device,
     pipeline: &w::RenderPipeline,
+    group: u32,
     resource: w::BindingResource,
 ) -> w::BindGroup {
     device.create_bind_group(&w::BindGroupDescriptor {
         label: None,
-        layout: &pipeline.get_bind_group_layout(0),
+        layout: &pipeline.get_bind_group_layout(group),
         entries: &[w::BindGroupEntry {
             binding: 0,
             resource,
@@ -540,7 +541,7 @@ impl Blit {
         ))
     }
     pub fn source(&self, device: &w::Device, image: &w::TextureView) -> w::BindGroup {
-        bind(device, &self.0, w::BindingResource::TextureView(image))
+        bind(device, &self.0, 0, w::BindingResource::TextureView(image))
     }
     pub fn draw(&self, pass: &mut w::RenderPass, source: &w::BindGroup, rect: [f32; 4]) {
         let [x, y, w, h] = rect;

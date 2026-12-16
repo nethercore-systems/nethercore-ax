@@ -134,6 +134,7 @@ struct Batch {
 
 pub struct Frame {
     instances: Vec<Instance>,
+    texels: Vec<u32>,
     batches: Vec<Batch>,
     pub missing_sprite: usize,
     pub missing_font: usize,
@@ -145,8 +146,23 @@ impl Frame {
 
     /// Reserve for the total recorded count before filtering missing or clipped images.
     pub fn new(count: usize) -> Self {
+        Self::with_texels(count, 0)
+    }
+
+    /// At most one index per target column or row beyond the inline cuts.
+    pub fn texel_capacity(image: Image, [width, height]: [u32; 2]) -> usize {
+        match image {
+            Image::Sprite(_, [_, _, w, h]) => {
+                usize::from(w > 4) * width as usize + usize::from(h > 5) * height as usize
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn with_texels(count: usize, texels: usize) -> Self {
         Self {
             instances: Vec::with_capacity(count),
+            texels: Vec::with_capacity(texels),
             batches: Vec::with_capacity(count),
             missing_sprite: 0,
             missing_font: 0,
@@ -156,6 +172,10 @@ impl Frame {
 
     pub fn bytes(&self) -> usize {
         self.instances.len() * size_of::<Instance>()
+    }
+
+    pub fn texel_bytes(&self) -> usize {
+        size_of_val(self.texels.as_slice())
     }
 
     pub fn view(&mut self, [width, height]: [u32; 2], canvas: Canvas, draws: &[Quad]) {
@@ -207,40 +227,38 @@ impl Frame {
             }
             let nx = |v| 2. * v as f32 / width as f32 - 1.;
             let ny = |v| 1. - 2. * v as f32 / height as f32;
-            // The bundled regions span at most four columns or five rows. Project
-            // their internal boundaries here; f32 UVs lose small visible offsets
-            // when a very large sprite begins far outside the view.
+            // Inline short cut lists. Otherwise expand the same exact cuts into
+            // one index per visible column/row, never per destination texel.
             let [sx, sy, sw, sh] = region;
-            let cuts = |axis, start: i128, size: i128, count: u32, out: &mut [u32]| {
+            let mut cuts = |axis,
+                            start: i128,
+                            size: i128,
+                            count: u32,
+                            first: u32,
+                            last: u32,
+                            out: &mut [u32]| {
                 let n = i128::from(count);
-                for k in 1..count {
-                    out[k as usize - 1] = canvas.edge(axis, start * n + size * i128::from(k), n);
+                let edge = |k: u32| canvas.edge(axis, start * n + size * i128::from(k), n);
+                if count as usize <= out.len() + 1 {
+                    for k in 1..count {
+                        out[k as usize - 1] = edge(k);
+                    }
+                } else {
+                    let base = self.texels.len();
+                    out[..3].copy_from_slice(&[1 << 31, base as u32, first]);
+                    for k in 1..=count {
+                        let end = edge(k).clamp(first, last);
+                        self.texels.resize(base + (end - first) as usize, k - 1);
+                        if end == last {
+                            break;
+                        }
+                    }
                 }
             };
             let mut columns = [u32::MAX; 3];
             let mut rows = [u32::MAX; 4];
-            if sw <= 4 && sh <= 5 {
-                cuts(0, x, w, sw, &mut columns);
-                cuts(1, y, h, sh, &mut rows);
-            } else {
-                // Rebase at the first visible pixel before narrowing to shader floats.
-                let axis = |i: usize, first: u32, start: i128, size: i128, count: u32| {
-                    let delta = (2 * i128::from(first) + 1) * canvas.denominator / 2
-                        - canvas.origin[i]
-                        - start * canvas.step;
-                    let scale = f64::from(count) / (size * canvas.step) as f64;
-                    [
-                        first,
-                        ((delta as f64 * scale) as f32).to_bits(),
-                        ((canvas.denominator as f64 * scale) as f32).to_bits(),
-                    ]
-                };
-                columns = axis(0, x0, x, w, sw);
-                // Small-region cuts are pixel positions or u32::MAX. Mark a rebased origin explicitly.
-                columns[0] |= 1 << 31;
-                rows[..3].copy_from_slice(&axis(1, y0, y, h, sh));
-                rows[3] = (sw - 1) | ((sh - 1) << 16);
-            }
+            cuts(0, x, w, sw, x0.max(l), x1.min(r), &mut columns);
+            cuts(1, y, h, sh, y0.max(t), y1.min(b), &mut rows);
             self.instances.push(Instance {
                 edges: [nx(x0), ny(y0), nx(x1), ny(y1)],
                 columns,
@@ -307,7 +325,7 @@ impl Bitmap {
                 image.size(),
             );
             let view = image.create_view(&Default::default());
-            bind(device, &pipeline, w::BindingResource::TextureView(&view))
+            bind(device, &pipeline, 0, w::BindingResource::TextureView(&view))
         };
         let mut textures = Vec::with_capacity(3 + atlases.len());
         textures.extend([
@@ -334,7 +352,23 @@ impl Bitmap {
             device,
             "bitmap quads",
             cast_slice(&frame.instances),
-            w::BufferUsages::VERTEX,
+            w::BufferUsages::VERTEX | w::BufferUsages::STORAGE,
+        );
+        // Inline-only frames never read group 1. Bind the existing buffer rather
+        // than allocating a placeholder or a separate pipeline for them.
+        let indices = (!frame.texels.is_empty()).then(|| {
+            buffer(
+                device,
+                "bitmap texels",
+                cast_slice(&frame.texels),
+                w::BufferUsages::STORAGE,
+            )
+        });
+        let lookup = bind(
+            device,
+            &self.pipeline,
+            1,
+            indices.as_ref().unwrap_or(&instances).as_entire_binding(),
         );
         let mut color = attachment(output, w::Color::BLACK);
         color.ops.load = w::LoadOp::Load;
@@ -344,6 +378,7 @@ impl Bitmap {
             ..Default::default()
         });
         pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(1, &lookup, &[]);
         pass.set_vertex_buffer(0, instances.slice(..));
         let mut start = 0;
         for batch in &frame.batches {

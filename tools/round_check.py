@@ -1,4 +1,5 @@
 """Export the pickup round twice and check both split views. Use a fresh directory."""
+import array
 import json
 import os
 import shutil
@@ -7,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from mesh_check import SESSION, SIZES, compare, digest, display
+from mesh_check import SESSION, SIZES, compare, digest, display, pack_pickup
 
 
 def recording(segments):
@@ -85,6 +86,104 @@ def expected(w, h, positions, scores, prompt):
                 fill(73, 117, 2, 6, white)
                 fill(75, 115, 2, 10, white)
     return image
+
+
+def key_checks(root, play, exporter, run, tie):
+    # Two named clips share FLOAT time + translation data, charged twice.
+    project = shutil.copytree(root / 'flight', root / 'pair')
+    entry = project / 'main.luau'
+    entry.write_text(entry.read_text().replace('"clip-2"', '"clip-1"'))
+    kite = project / 'kite'
+    doc = json.loads((kite / 'mesh.gltf').read_bytes())
+    doc['animations'].pop()
+    doc['animations'][1]['samplers'][0]['output'] = 5
+    original = (kite / 'mesh.bin').read_bytes()
+    manifest = project / 'ax.toml'
+    text = manifest.read_text()
+    for n in (524287, 524288, 524289):
+        data = bytearray(original)
+        data.extend(b'\0' * (-len(data) % 4))
+        times = array.array('f', range(n))
+        if sys.byteorder == 'big':
+            times.byteswap()
+        for i, values in enumerate((times.tobytes(), struct.pack('<fff', 0, .125, 0)*n), 4):
+            doc['accessors'][i]['count'] = n
+            doc['bufferViews'][i].update(byteOffset=len(data), byteLength=len(values))
+            data.extend(values)
+        doc['accessors'][4]['max'] = [n-1]
+        doc['buffers'][0]['byteLength'] = len(data)
+        (kite / 'mesh.bin').write_bytes(data)
+        (kite / 'mesh.gltf').write_text(json.dumps(doc))
+        for ext in ('gltf', 'glb'):
+            if ext == 'glb':
+                pack_pickup(kite, len(data))
+            manifest.write_text(text.replace('kite/mesh.gltf', 'kite/mesh.'+ext))
+            rom = root / (ext+'.axrom')
+            proc = subprocess.run([exporter, 'export', project, rom], capture_output=True, timeout=60)
+            if n > 524288:
+                assert proc.returncode == 1 and b'expanded animation exceeds import allowance' in proc.stderr, proc
+                assert digest(rom.read_bytes()) == exact
+                rom.rename(play / rom.name)
+                report = run(ext, ext, tie, (1, 0))
+                assert report['graphics']['mesh_uploads'] == 2
+            else:
+                assert proc.returncode == 0, proc
+                if ext == 'gltf':
+                    exact = digest(rom.read_bytes())
+                assert digest(rom.read_bytes()) == exact
+            print(ext, n, proc.returncode, exact)
+
+
+def texel_checks(root, play, exporter, run, tie):
+    from test_gltf_material import png
+    # The last two clipped destinations differ by one logical unit, not a tie.
+    cases = [(n, 0, 1) for n in (4, 5, 6, 8)] + [(8, 0, w) for w in (8, 19, 41, 47, 55, 61)] + [
+        (n, x, 2_000_000_000) for n in (4, 8) for x in (-999999900, -999999901)]
+    bad = []
+    for vertical in (False, True):
+        name = 'rows' if vertical else 'columns'
+        project = shutil.copytree(root / 'riders', root / name)
+        colors = [bytes((30*k, 255-30*k, 100)) for k in range(8)]
+        rows = b''.join(b'\0'+c for c in colors) if vertical else b'\0'+b''.join(colors)
+        (project/'palette.png').write_bytes(png([], (1,8) if vertical else (8,1), rgb=True, filtered=rows))
+        with (project/'ax.toml').open('a') as f:
+            f.write('\n3 = "palette.png"\n')
+        entry = project/'main.luau'
+        # Draw after the race so vertical probes also cover the HUD rows.
+        draws = []
+        for i, (n, start, size) in enumerate(cases):
+            args = (1,n,30+i,start,1,size) if vertical else (n,1,start,30+i,size,1)
+            draws.append('    ax.sprite(3,0,0,%d,%d,%d,%d,%d,%d,0xffffffff)' % args)
+        text, end = entry.read_text().rsplit('\nend', 1)
+        entry.write_text(text+'\n'+'\n'.join(draws)+'\nend'+end)
+        rom = root / (name+'.axrom')
+        subprocess.run([exporter, 'export', project, rom], check=True, timeout=30)
+        rom.rename(play / rom.name)
+        report = run(name, name, tie, (1, 0))
+        assert all(p['live'] == 0 for p in report['graphics']['unloaded'].values())
+        for art, (w, h) in zip(report['artifacts'][1::2], SIZES, strict=True):
+            raw = (play/name/art['path']).read_bytes()
+            frame = art['frame']
+            assert art['complete'] and digest(raw) == art['sha256'] and len(raw) == w*h*4
+            assert frame['tick'] == 179 and frame['size'] == [w, h] and frame['views'] == 2
+            # Two clipped 24x32 riders per view plus the visible long axes.
+            span = 256 if vertical else 320
+            indices = 2*(24+32) + sum(min(span, 2*(x+size)) for n,x,size in cases if n > (5 if vertical else 4))
+            assert frame['frame_upload_bytes'] == frame['hud']['instance_bytes'] + 2*4*indices
+            assert frame['bind_groups'] == frame['hud']['batches'] + 3
+            for seat in range(2):
+                for i, (n, start, size) in enumerate(cases):
+                    errors = []
+                    for p in range(min(span, 2*(start+size))):
+                        k = ((2*p+1-4*start)*n)//(4*size)
+                        x,y = (60+2*i,p) if vertical else (p,60+2*i)
+                        at = 4*((h//2-128+y)*w + seat*w//2+w//4-160+x)
+                        if any(abs(a-b)>1 for a,b in zip(raw[at:at+3][::-1], colors[k], strict=True)):
+                            errors.append(p)
+                    if errors:
+                        bad.append((name,w,seat,n,start,size,len(errors),errors[0],errors[-1]))
+            print(name, report['graphics']['backend'], w, art['sha256'])
+    assert not bad, bad
 
 
 def main(root):
@@ -211,6 +310,8 @@ def main(root):
                 failed = {k for k,(x,y,rgb) in marks.items() if any(abs(i-j)>1 for i,j in zip(pixel(x,y),rgb,strict=True))}
                 assert failed == rejected, (cart,w,seat,failed,{k:pixel(*marks[k][:2]) for k in failed})
             print(cart, w, art['sha256'], 'rejected landmarks', sorted(rejected))
+    texel_checks(root, play, exporter, run, tie)
+    key_checks(root, play, exporter, run, tie)
     held = [(540, 3)]
     ready = held + [(1, 0), (30, 1)]
     reset = ready + [(1, 3)]
