@@ -1,5 +1,9 @@
 return function(ui, s, preview, replace, quote, number, projectPoint, examples, projects)
-    local panel = projects(ui,s,examples)
+    local function refreshAssets()
+        if s.costs then s.costs[3]=true end
+        s.request='refresh'
+    end
+    local panel = projects(ui,s,examples,refreshAssets)
     local file = 'ax.toml'
     local records, fields, ids, names = {}, {}, {}, {}
     local doc, edit, drag, hidden, picker, palette
@@ -163,8 +167,9 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
                 local action = ui.update(rows,s,event,x,y)
                 if action=='sceneBack' or event=='Escape' then
                     s.assets,s.angle,s.zoom,s.focus = nil,s.sceneAngle,s.sceneZoom,'assets'
-                elseif action=='ledger' then s.source,s.panel,s.focus=s.costs[2],'ledger','back'
-                elseif action=='refresh' then s.request=s.importing and 'cancelImport' or 'refresh'
+                elseif action=='ledger' then s.panel,s.focus='ledger','back'
+                elseif action=='refresh' then
+                    if s.importing then s.request='cancelImport' else refreshAssets() end
                 elseif action=='nextMesh' then s.mesh=meshes[i%#meshes+1]
                 elseif action=='previousMesh' then s.mesh=meshes[(i-2)%#meshes+1]
                 elseif action=='orbit' then s.angle+=0.25
@@ -412,7 +417,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
                 picker = nil
             end
         elseif action == 'assets' then
-            if (not s.costs or s.costs[3]) and not s.importing then s.request='refresh' end
+            if (not s.costs or s.costs[3]) and not s.importing then refreshAssets() end
             s.assets,s.sceneAngle,s.sceneZoom,s.focus,s.message=true,s.angle,s.zoom,'sceneBack',''
             s.angle,s.zoom=0,1.3
         elseif action == 'examples' then

@@ -4,6 +4,18 @@ use std::fs;
 const SIZE: [u32; 2] = [1152, 768];
 
 impl App {
+    fn labels(&self, [w, h]: [u32; 2]) -> Result<String> {
+        Ok(self
+            .vm
+            .run(|_| {
+                let rows: Table = self.handler.call(("paint", "", 0, 0, w, h))?;
+                rows.sequence_values::<Table>()
+                    .map(|r| r?.get::<String>(5))
+                    .collect::<mlua::Result<Vec<_>>>()
+            })?
+            .join("\n"))
+    }
+
     fn point(&self, id: &str) -> Result<[f64; 2]> {
         self.at(id, SIZE)
     }
@@ -71,7 +83,7 @@ fn editable_room() -> Result<()> {
         .find(|e| e.name == "room")
         .unwrap()
         .copy(&root)?;
-    let app = App::start(Some(&root))?;
+    let mut app = App::start(Some(&root))?;
     app.click("node:plinth")?;
     app.click("assets")?;
     app.click("orbit")?;
@@ -97,7 +109,7 @@ fn editable_room() -> Result<()> {
     assert_eq!(stage(&app)?.1, ["block", "globe"]);
     app.check("s.costs.globe:find('Compiled 426') and s.costs.block:find('Compiled 282')")?;
     app.click("ledger")?;
-    let ledger = app.state.get::<String>("source")?;
+    let ledger = app.labels(SIZE)?;
     assert!(
         ledger.contains("block/mesh.json")
             && ledger.contains("globe/mesh.json")
@@ -115,17 +127,65 @@ fn editable_room() -> Result<()> {
     app.click("assets")?;
     app.check("s.costs[3] and s.request=='refresh'")?;
     app.state.set("request", mlua::Nil)?;
+    app.click("ledger")?;
+    let outdated = "Last import / Outdated sizes in bytes";
+    let current = "Saved project / Bytes";
+    let old = "final=2137 remaining=16775079";
+    let new = "final=2132 remaining=16775084";
+    let check = |heading: &str, total: &str, scene: &str| -> Result<()> {
+        let text = app.labels(SIZE)?;
+        for expected in [heading, total, scene, "    1  code main.luau"] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        Ok(())
+    };
+    check(outdated, old, "scene ax.toml compiled=641")?;
     let path = root.join("globe/mesh.json");
     let original = fs::read(&path)?;
     fs::remove_file(&path)?;
     assert!(stage(&app).is_err());
     app.check("s.costs[3]")?;
     assert_eq!(app.state.get::<Table>("costs")?.get::<String>(1)?, before);
-    fs::write(&path, original)?;
+    check(outdated, old, "scene ax.toml compiled=641")?;
+    fs::write(&path, &original)?;
+    app.click("refresh")?;
+    app.check("s.request=='refresh' and not s.source")?;
+    app.state.set("request", mlua::Nil)?;
+    let small = [560, 540];
+    app.click_at("right", small)?;
+    app.at("left", small)?;
     stage(&app)?;
+    check(current, new, "scene ax.toml compiled=636")?;
+    assert!(app.at("left", small).is_err());
     app.check("not s.costs[3]")?;
     assert_ne!(app.state.get::<Table>("costs")?.get::<String>(1)?, before);
+    app.click("back")?;
+    app.check("s.assets and not s.panel and s.mesh=='globe'")?;
+    fs::copy(root.join("block/mesh.json"), &path)?;
+    app.click("refresh")?;
+    app.check("s.request=='refresh'")?;
+    app.state.set("request", mlua::Nil)?;
+    app.click("ledger")?;
+    check(
+        outdated,
+        new,
+        "globe/mesh.json id=globe encoding=static-v1 original=526",
+    )?;
+    stage(&app)?;
+    check(
+        current,
+        "final=1988 remaining=16775228",
+        "globe/mesh.json id=globe encoding=static-v1 original=285",
+    )?;
+    fs::write(&path, original)?;
+    app.click("back")?;
     app.click("sceneBack")?;
+    app.click("source")?;
+    app.serve(&scratch.0)?;
+    let source = app.labels(SIZE)?;
+    assert!(source.contains("main.luau  /  Read only") && source.contains("    1  local state ="));
+    assert!(!source.contains("final="));
+    app.click("back")?;
     app.click("undo")?;
     app.click("save")?;
     stage(&app)?;
@@ -171,8 +231,8 @@ fn editable_room() -> Result<()> {
     )?;
     let renamed = stage(&cold)?.0.unwrap();
     renamed.click("ledger")?;
-    renamed
-        .check("s.source:find('ball/mesh.json') and s.selected=='plinth' and s.mesh=='globe'")?;
+    assert!(renamed.labels(SIZE)?.contains("ball/mesh.json"));
+    renamed.check("s.selected=='plinth' and s.mesh=='globe'")?;
     fs::rename(root.join("ball"), root.join("globe"))?;
     fs::write(&config, original_config)?;
     let path = root.join("globe/mesh.json");
@@ -193,6 +253,35 @@ fn editable_room() -> Result<()> {
             .len(),
         2
     );
+    // At minimum window size the linked-code row pushes the total onto page two.
+    let mut meshes = String::from("[meshes]\n");
+    for i in 0..10 {
+        let name = format!("prop{i}");
+        fs::create_dir(root.join(&name))?;
+        fs::copy(&path, root.join(&name).join("mesh.json"))?;
+        meshes.push_str(&format!("{name} = \"{name}/mesh.json\"\n"));
+    }
+    fs::write(&config, cold.source()?.replace("[meshes]", &meshes))?;
+    let entry = root.join("main.luau");
+    let main = fs::read_to_string(&entry)?;
+    fs::write(root.join("extra.luau"), "--@module game 1\nreturn {}")?;
+    fs::write(&entry, format!("--@import extra extra\n{main}"))?;
+    let large = App::start(Some(&root))?;
+    large.click("assets")?;
+    large.state.set("request", mlua::Nil)?;
+    stage(&large)?;
+    fs::write(&entry, main)?;
+    large.click("refresh")?;
+    large.state.set("request", mlua::Nil)?;
+    large.click("ledger")?;
+    large.click_at("next", small)?;
+    assert!(large.labels(small)?.contains("   18  final="));
+    stage(&large)?;
+    let page = large.labels(small)?;
+    for label in [current, "    1  code main.luau", "   17  final="] {
+        assert!(page.contains(label), "{page}");
+    }
+    assert!(!page.contains("Previous") && !page.contains("Next"));
     Ok(())
 }
 
@@ -231,14 +320,7 @@ fn moved_rom() -> Result<()> {
     let check = |a: &mut App| -> Result<()> {
         a.inspect(&path, |m| assert_eq!(m.geometry().len(), 108))?;
         assert_eq!(a.rom.as_ref().unwrap().hash[..], Sha256::digest(&good)[..]);
-        let labels =
-            a.vm.run(|_| {
-                let rows: Table = a.handler.call(("paint", "", 0, 0, 1152, 768))?;
-                rows.sequence_values::<Table>()
-                    .map(|r| r?.get::<String>(5))
-                    .collect::<mlua::Result<Vec<_>>>()
-            })?
-            .join("\n");
+        let labels = a.labels(SIZE)?;
         for expected in [
             "Session: not checked",
             "Execution: not run",

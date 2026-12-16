@@ -1,5 +1,5 @@
 -- Only bundled examples and the host-selected Game entry. Never evaluate a file.
-return function(ui,s,examples)
+return function(ui,s,examples,refreshAssets)
     local selected, column, line, offset, pages = 1,0,1,1,{}
     local function reset()
         column,line,offset,pages = 0,1,1,{}
@@ -8,6 +8,12 @@ return function(ui,s,examples)
         if s.romName and not s.pose then
             reset()
             s.pose,s.layer,s.orbit,s.showMesh,selected = 0,0,0,false,1
+        end
+        local ledger = s.panel=='ledger' and s.costs
+        -- Each committed report starts on its first page, even if already open.
+        if ledger and not ledger[4] then
+            reset()
+            ledger[4]=true
         end
         local item = examples[s.example]
         local pos, nextLine, top = offset,line,48
@@ -36,8 +42,9 @@ return function(ui,s,examples)
                 else
                     row(false,'Drop a complete .axrom to retry.',8,80,width-16,26)
                 end
-            elseif s.panel=='ledger' then
-                row(false,s.costs[3] and 'Last import / Outdated sizes in bytes' or 'Saved project / Bytes',88,8,width-96,32)
+            elseif ledger then
+                row(false,ledger[3] and 'Last import / Outdated sizes in bytes' or 'Saved project / Bytes',88,8,width-188,32)
+                if ledger[3] and not s.importing then row('refresh','Refresh',width-96,8,88,32) end
             elseif item then
                 row('run',item.window and 'Run' or 'Check',88,8,76,32)
                 row('copy','Duplicate',168,8,92,32)
@@ -65,7 +72,7 @@ return function(ui,s,examples)
                 row(false,'main.luau  /  Read only',250,8,width-258,32)
             end
         end
-        local src = item and item.files[selected].source or s.source
+        local src = ledger and ledger[2] or item and item.files[selected].source or s.source
         if (src or s.romLine) and not s.running and not s.showMesh then
             local more = false
             local report = s.romLine and s.romLine(nextLine-1)
@@ -119,6 +126,7 @@ return function(ui,s,examples)
             s.panel,s.source,s.example = nil,nil,nil
             selected=1
             reset()
+        elseif a=='refresh' then refreshAssets()
         elseif a=='model' then s.showMesh=not s.showMesh
         elseif a=='layer' then s.layer=(s.layer+1)%(s.layers+1)
         elseif a=='pose' then s.pose=(s.pose+1)%s.poses
