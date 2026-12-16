@@ -1,36 +1,35 @@
-//! No-cartridge bootstrap.
-use crate::surface;
+//! One event loop; each handoff ends the current window's lifetime.
+use crate::{launcher::Launcher, surface};
 
-use ax_bench::{
-    cartridge::budget::{Budgets, Pool, Reservation},
-    host::{HostVm, Profile},
+use ax_bench::cartridge::budget::{Budgets, Pool, Reservation};
+use ax_graphics::{
+    attachment,
+    canvas::{self, Bitmap, Canvas, Frame},
+    display::Display,
 };
-use ax_graphics::{Blit, attachment, display::Display, texture};
-use font8x8::{BASIC_FONTS, UnicodeFonts};
-use std::{process::ExitCode, sync::Arc};
+use std::{path::PathBuf, process::ExitCode, sync::Arc};
 use wgpu as w;
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::WindowEvent,
+    event::{MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
+    keyboard::KeyCode,
+    platform::run_on_demand::EventLoopExtRunOnDemand,
     window::{Window, WindowId},
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-// One trusted, grant-free System label. No project, cart, launcher or callbacks.
-fn status() -> Result<String> {
-    HostVm::fixture(Profile::System, false)
-        .and_then(|vm| vm.run(|lua| lua.load("return 'No cartridge loaded'").eval()))
-        .map_err(|_| "system")
+fn canvas([w, h]: [u32; 2]) -> Canvas {
+    Canvas::new([0, 0, w.max(1), h.max(1)], Some([480, 270]))
 }
 
 struct Idle<'a> {
     window: Arc<Window>,
-    blit: Blit,
-    label: w::BindGroup,
-    width: u32,
+    bitmap: Bitmap,
+    pointer: [f64; 2],
+    failed: Arc<std::sync::atomic::AtomicBool>,
     native: surface::Native<'a>,
     _label_charge: Reservation<'a>,
     #[cfg(all(test, windows))]
@@ -43,16 +42,20 @@ impl<'a> Idle<'a> {
         errors: EventLoopProxy<()>,
         budgets: &'a Budgets,
     ) -> Result<Self> {
-        let text = status()?;
         let attrs = Window::default_attributes()
-            .with_title(format!("Nethercore AX Console — {text}"))
-            .with_inner_size(LogicalSize::new(800, 450))
-            .with_min_inner_size(LogicalSize::new(240, 100));
+            .with_title("Nethercore AX Console — Local cartridges")
+            .with_inner_size(LogicalSize::new(960, 540))
+            .with_min_inner_size(LogicalSize::new(480, 270));
         let window = Arc::new(events.create_window(attrs).map_err(|_| "window")?);
         let (instance, surface) = surface::create(events, window.clone(), false)?;
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let owner = Arc::downgrade(&failed);
         let (adapter, device, queue) =
             surface::device(&instance, Some(&surface), false, move || {
-                let _ = errors.send_event(());
+                if let Some(flag) = owner.upgrade() {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                    let _ = errors.send_event(());
+                }
             })?;
         let display = Display::unconfigured(
             &adapter,
@@ -63,54 +66,21 @@ impl<'a> Idle<'a> {
             false,
         )?;
         let device = &display.device;
-        // Upload the static bitmap once, using the existing display-referred UI blit.
-        let width = text.len() as u32 * 8;
-        let bytes = width as usize * 8 * 4;
         let charge = budgets
-            .reserve(Pool::PlannedGraphics, bytes)
+            .reserve(Pool::PlannedGraphics, canvas::TEXTURE_BYTES)
             .map_err(|_| "frame_memory")?;
         let _upload = budgets
-            .reserve(Pool::Temporary, bytes)
+            .reserve(Pool::Temporary, canvas::STAGING_BYTES)
             .map_err(|_| "frame_memory")?;
-        let mut pixels = vec![0; bytes];
-        for (i, ch) in text.chars().enumerate() {
-            for (y, row) in BASIC_FONTS.get(ch).ok_or("system")?.into_iter().enumerate() {
-                for x in 0..8 {
-                    let p = (y * width as usize + i * 8 + x) * 4;
-                    let color = if row & (1 << x) == 0 {
-                        [4, 7, 12, 255]
-                    } else {
-                        [200, 219, 255, 255]
-                    };
-                    pixels[p..p + 4].copy_from_slice(&color);
-                }
-            }
-        }
-        let image = texture(
-            device,
-            [width, 8],
-            w::TextureFormat::Rgba8Unorm,
-            w::TextureUsages::COPY_DST | w::TextureUsages::TEXTURE_BINDING,
-        );
-        display.queue.write_texture(
-            image.as_image_copy(),
-            &pixels,
-            w::TexelCopyBufferLayout {
-                bytes_per_row: Some(width * 4),
-                ..Default::default()
-            },
-            image.size(),
-        );
+        let bitmap = Bitmap::upload(device, &display.queue, display.format());
         display.queue.submit([]);
-        let blit = Blit::new(device, display.format(), false);
-        let label = blit.source(device, &image.create_view(&Default::default()));
         surface::drain(device)?;
         window.request_redraw();
         Ok(Self {
             window,
-            blit,
-            label,
-            width,
+            bitmap,
+            pointer: [-1.; 2],
+            failed,
             native: surface::Native::new(display),
             _label_charge: charge,
             #[cfg(all(test, windows))]
@@ -118,7 +88,7 @@ impl<'a> Idle<'a> {
         })
     }
 
-    fn redraw(&mut self, budgets: &'a Budgets) -> Result<()> {
+    fn redraw(&mut self, budgets: &'a Budgets, menu: &Launcher<'a>) -> Result<()> {
         let size @ [w, h]: [u32; 2] = self.window.inner_size().into();
         if w == 0 || h == 0 || self.window.is_minimized() == Some(true) {
             return Ok(());
@@ -129,6 +99,18 @@ impl<'a> Idle<'a> {
         let replacement = (self.native.output.as_ref().map(|c| c.0) != Some(size))
             .then(|| budgets.reserve(Pool::PlannedGraphics, w as usize * h as usize * 4))
             .transpose()
+            .map_err(|_| "frame_memory")?;
+        let (quads, _charge) = menu.paint(budgets)?;
+        let _cpu = budgets
+            .reserve(Pool::Temporary, quads.len() * Frame::CPU_PER_QUAD)
+            .map_err(|_| "frame_memory")?;
+        let mut ui = Frame::new(quads.len());
+        ui.view(size, canvas(size), &quads);
+        let _gpu = budgets
+            .reserve(Pool::PlannedGraphics, ui.bytes())
+            .map_err(|_| "frame_memory")?;
+        let _upload = budgets
+            .reserve(Pool::Temporary, ui.bytes())
             .map_err(|_| "frame_memory")?;
         let Some(frame) = self.native.acquire(&self.window, size, replacement)? else {
             return Ok(());
@@ -143,24 +125,12 @@ impl<'a> Idle<'a> {
             a: 1.,
         };
         {
-            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+            let _pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 color_attachments: &[Some(attachment(&view, clear))],
                 ..Default::default()
             });
-            let scale = (2. * self.window.scale_factor()).round() as u32;
-            let scale = scale.min(w / self.width).min(h / 8);
-            let (width, height) = ((self.width * scale).max(1), (8 * scale).max(1));
-            self.blit.draw(
-                &mut pass,
-                &self.label,
-                [
-                    ((w - width) / 2) as f32,
-                    ((h - height) / 2) as f32,
-                    width as f32,
-                    height as f32,
-                ],
-            );
         }
+        self.bitmap.draw(&display.device, &mut encoder, &view, &ui);
         display.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
         display.queue.present(frame);
@@ -174,6 +144,8 @@ impl<'a> Idle<'a> {
 }
 
 struct Desktop<'a> {
+    menu: Launcher<'a>,
+    play: bool,
     budgets: &'a Budgets,
     errors: EventLoopProxy<()>,
     idle: Option<Idle<'a>>,
@@ -194,34 +166,94 @@ impl ApplicationHandler for Desktop<'_> {
     }
 
     fn user_event(&mut self, events: &ActiveEventLoop, (): ()) {
-        if !events.exiting() {
+        if !events.exiting()
+            && self
+                .idle
+                .as_ref()
+                .is_some_and(|i| i.failed.load(std::sync::atomic::Ordering::Acquire))
+        {
             self.result = Err("device_error");
             events.exit();
         }
     }
 
-    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(idle) = &mut self.idle else { return };
-        if events.exiting() {
+        if events.exiting() || id != idle.window.id() {
             return;
         }
-        match event {
-            WindowEvent::CloseRequested | WindowEvent::Destroyed => events.exit(),
+        let action = match event {
+            WindowEvent::CloseRequested | WindowEvent::Destroyed => return events.exit(),
             WindowEvent::Resized(_) => {
                 idle.native.reconfigure = true;
-                idle.window.request_redraw();
+                "blur"
             }
             WindowEvent::Occluded(false)
             | WindowEvent::Focused(true)
-            | WindowEvent::ScaleFactorChanged { .. } => idle.window.request_redraw(),
+            | WindowEvent::ScaleFactorChanged { .. } => return idle.window.request_redraw(),
+            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+                idle.pointer = [-1.; 2];
+                "blur"
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                idle.pointer = position.into();
+                return;
+            }
+            WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state,
+                ..
+            } if idle.window.has_focus() => {
+                if state.is_pressed() {
+                    "down"
+                } else {
+                    "up"
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if idle.window.has_focus() && event.state.is_pressed() && !event.repeat => {
+                match event.physical_key {
+                    winit::keyboard::PhysicalKey::Code(code) => match code {
+                        KeyCode::Enter | KeyCode::NumpadEnter => "Enter",
+                        KeyCode::ArrowDown | KeyCode::Tab => "Down",
+                        KeyCode::ArrowUp => "Up",
+                        KeyCode::Escape => "Escape",
+                        _ => return,
+                    },
+                    _ => return,
+                }
+            }
             WindowEvent::RedrawRequested => {
-                self.result = idle.redraw(self.budgets);
+                self.result = idle.redraw(self.budgets, &self.menu);
                 if self.result.is_err() {
                     events.exit();
                 }
+                return;
             }
-            _ => {}
+            _ => return,
+        };
+        let point = canvas(idle.window.inner_size().into())
+            .pointer(idle.pointer)
+            .unwrap_or([-1.; 2]);
+        match self
+            .menu
+            .event(action, point, |session| pick(&idle.window, session))
+        {
+            Ok(true) => {
+                self.play = true;
+                events.exit();
+            }
+            Err("system") => {
+                self.result = Err("system");
+                events.exit();
+            }
+            Err(message) => self.menu.back(message),
+            Ok(false) => (),
         }
+        idle.window.request_redraw();
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
@@ -229,19 +261,95 @@ impl ApplicationHandler for Desktop<'_> {
     }
 }
 
-fn run() -> Result<()> {
+#[cfg(windows)]
+fn pick(window: &Window, session: bool) -> Result<Option<PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::{Win32::UI::Controls::Dialogs::*, w};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let error = "Cannot open the file dialog. Try again.";
+    let RawWindowHandle::Win32(handle) = window.window_handle().map_err(|_| error)?.as_raw() else {
+        return Err(error);
+    };
+    let mut path = vec![0u16; 32768];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: handle.hwnd.get() as _,
+        lpstrFilter: if session {
+            w!("Session files\0*.json\0")
+        } else {
+            w!("AX cartridges\0*.axrom\0")
+        },
+        lpstrFile: path.as_mut_ptr(),
+        nMaxFile: path.len() as u32,
+        Flags: OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_DONTADDTORECENT
+            | OFN_EXPLORER
+            | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+    // SAFETY: live owner on its event thread, double-NUL filters and writable
+    // UTF-16 buffer remain valid for the synchronous common dialog.
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        // SAFETY: read this thread's dialog status immediately after failure.
+        return if unsafe { CommDlgExtendedError() } == 0 {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    let end = path.iter().position(|c| *c == 0).ok_or(error)?;
+    Ok(Some(OsString::from_wide(&path[..end]).into()))
+}
+#[cfg(not(windows))]
+fn pick(_: &Window, _: bool) -> Result<Option<PathBuf>> {
+    Err("Offline play requires Windows.")
+}
+
+fn run(path: Option<PathBuf>) -> Result<()> {
     #[cfg(test)]
     crate::compile_tests::device_boundary();
-    let events = EventLoop::new().map_err(|_| "event_loop")?;
+    let mut events = EventLoop::new().map_err(|_| "event_loop")?;
     let budgets = Budgets::new(32 << 20);
     let mut desktop = Desktop {
+        menu: Launcher::new(&budgets)?,
+        play: false,
         budgets: &budgets,
         errors: events.create_proxy(),
         idle: None,
         result: Ok(()),
     };
-    events.run_app(&mut desktop).map_err(|_| "event_loop")?;
-    desktop.result
+    if let Some(path) = path
+        && let Err(message) = desktop.menu.select(path)
+    {
+        desktop.menu.back(message);
+    }
+    loop {
+        desktop.play = false;
+        events.set_control_flow(winit::event_loop::ControlFlow::Wait);
+        events
+            .run_app_on_demand(&mut desktop)
+            .map_err(|_| "event_loop")?;
+        desktop.result?;
+        if !desktop.play {
+            return Ok(());
+        }
+        let result = desktop.menu.play(|menu, game, schema| {
+            #[cfg(windows)]
+            {
+                super::presentation::play(&mut events, menu.mesh(), &budgets, game, schema)
+                    .map_err(|_| "Game stopped. Check cartridge and display settings.")
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (menu, game, schema);
+                Err("Offline play requires Windows.")
+            }
+        });
+        desktop.menu.back(result.err().unwrap_or(""));
+        desktop.menu.event("reset", [-1.; 2], |_| unreachable!())?;
+    }
 }
 
 fn message(reason: &str) -> &'static str {
@@ -282,9 +390,9 @@ fn report(text: &str) {
     }
 }
 
-pub(super) fn open() -> ExitCode {
+pub(super) fn open(path: Option<PathBuf>) -> ExitCode {
     // A backend panic also has no console on Windows. Never resume a failed session.
-    match std::panic::catch_unwind(run).unwrap_or(Err("presentation")) {
+    match std::panic::catch_unwind(|| run(path)).unwrap_or(Err("presentation")) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             #[cfg(windows)]
@@ -297,10 +405,11 @@ pub(super) fn open() -> ExitCode {
 }
 
 #[test]
-fn idle_status() {
-    let label = status().unwrap();
-    assert_eq!(label, "No cartridge loaded");
-    assert!(label.chars().all(|ch| BASIC_FONTS.get(ch).is_some()));
+fn launcher_status() {
+    let budgets = Budgets::new(32 << 20);
+    let menu = Launcher::new(&budgets).unwrap();
+    assert!(!menu.paint(&budgets).unwrap().0.is_empty());
+    assert_eq!(budgets.usage(Pool::Temporary).live, 0);
     assert!(message("adapter").contains("graphics driver"));
     assert!(message("surface_lost").contains("Reopen"));
 }
@@ -324,14 +433,14 @@ fn idle_surface() {
             let id = idle.window.id();
             assert_eq!(
                 idle.window.title(),
-                "Nethercore AX Console — No cartridge loaded"
+                "Nethercore AX Console — Local cartridges"
             );
             assert_eq!(b.usage(Pool::Temporary).live, 0);
             let label = b.usage(Pool::PlannedGraphics).live;
             let pressure = b
                 .reserve(Pool::PlannedGraphics, (128 << 20) - label)
                 .unwrap();
-            assert_eq!(idle.redraw(b), Err("frame_memory"));
+            assert_eq!(idle.redraw(b, &host.menu), Err("frame_memory"));
             assert_eq!(idle.native.acquisitions, 0);
             assert!(idle.native.display.surface.get_configuration().is_none());
             drop(pressure);
@@ -360,6 +469,8 @@ fn idle_surface() {
     let budgets = Budgets::new(32 << 20);
     let mut probe = Probe(
         Desktop {
+            menu: Launcher::new(&budgets).unwrap(),
+            play: false,
             budgets: &budgets,
             errors: events.create_proxy(),
             idle: None,

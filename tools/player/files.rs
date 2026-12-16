@@ -22,9 +22,12 @@ pub fn open(name: &str, field: &'static str) -> Result<File> {
 }
 
 pub fn bytes(name: &str, field: &'static str, limit: usize) -> Result<Vec<u8>> {
+    bounded(open(name, field)?, field, limit)
+}
+
+pub fn bounded(file: File, field: &'static str, limit: usize) -> Result<Vec<u8>> {
     let mut data = Vec::new();
-    open(name, field)?
-        .take(limit as u64 + 1)
+    file.take(limit as u64 + 1)
         .read_to_end(&mut data)
         .map_err(|_| Failure::host("read_failed", field))?;
     if data.len() > limit {

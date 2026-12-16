@@ -319,7 +319,9 @@ def check(bin_dir, root):
         print(name, code, r['phase'], r['reason'], r['result'])
         return r
 
-    assert b'explicit command and session' in invoke([exe, 'game.axrom'], 2)
+    # Only a lone ROM is graphical. Incomplete commands must never start System.
+    for invalid in [['game.axrom', '--session'], ['run', 'game.axrom'], ['draw'], ['unknown']]:
+        assert b'usage' in invoke([exe, *invalid], 2)
     worker = [exe, '--ax-compile-worker']
     assert b'usage' in invoke(worker, 2)
     for source, code in [(b'return {}', 0), (b'return )', 73)]:

@@ -19,10 +19,11 @@ For contributors: [run one trusted Luau tick](CONTRIBUTING.md#run-one-trusted-lu
 
 ## Open Nethercore AX Console on Windows
 
-1. In File Explorer, double-click `ax-console.exe` without a cartridge. Expect one **Nethercore AX Console** window showing **No cartridge loaded**, with no terminal, setup or sign-in. Contributors can [verify the two applications](CONTRIBUTING.md#check-the-distribution) separately from this interactive check.
-2. Drag a window edge, minimize and restore from the taskbar, then switch to another app and back. The message should stay centered. Close with **×**, then double-click the executable again for a fresh window.
+1. In File Explorer, double-click `ax-console.exe`. Under **Local cartridges**, choose **Open cartridge...** and pick a local `.axrom`. You can also drag one ROM onto the executable. Use the mouse or Up/Down and Enter. Cancel leaves the launcher open.
+2. Choose the author's session JSON, check the mode and seed, then select **Play**. Windows local play requires a mesh, two local players and one button per player. No project, account or network is needed.
+3. Focus the game with the pointer inside, release both controls and press **F8**. Player 1 uses Space; player 2 uses the physical right mouse button. **F5** starts fresh with the same ROM and session. **Esc** or closing the game returns to the launcher. Select another cartridge or reopen a recent one and choose its session again. Close the launcher to quit.
 
-With no arguments the same executable uses the [presentation surface](docs/render-measurements.md#pickup-unlit-v1-ordinary-player-215) and a grant-free [System](docs/adr/0010-application-lifecycle.md) startup. Cartridge selection and switching aren't available yet. For scripts, [wait for Console and check its exit code](docs/cpu-player.md#wait-for-console-on-windows).
+The trusted [System](docs/adr/0010-application-lifecycle.md) menu remembers up to six successfully started cartridges until Console closes. It rechecks files on selection. Neither reset nor return writes saves. For scripts, [wait for Console and check its exit code](docs/cpu-player.md#wait-for-console-on-windows). Contributors can [verify the two applications](CONTRIBUTING.md#check-the-distribution) separately.
 
 For a single-file build with the MSVC runtime linked statically, run from the repository root in Git Bash on Windows:
 

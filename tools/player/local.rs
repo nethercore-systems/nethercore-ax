@@ -57,6 +57,8 @@ pub struct Seats<Id = DeviceId> {
     mouse_down: bool,
     presses: [usize; 2],
     rows: Vec<[Sample; 2]>,
+    // Unrecorded desktop play retains only the last row for stalled retries.
+    live_frame: Option<Frame>,
 }
 
 fn down(vk: u16) -> bool {
@@ -102,6 +104,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             mouse_down: false,
             presses: [0; 2],
             rows: Vec::with_capacity(ticks.into()),
+            live_frame: (ticks == 0).then_some(-1),
         })
     }
 
@@ -238,7 +241,10 @@ impl<Id: Copy + Eq> Seats<Id> {
 
     pub fn row(&mut self, frame: Frame) -> std::result::Result<&[Sample], GgrsError> {
         let index = frame as usize;
-        if index == self.rows.len() {
+        if self
+            .live_frame
+            .map_or(index == self.rows.len(), |last| last != frame)
+        {
             let invalid = |_| GgrsError::InvalidRequest {
                 info: "local input order or binding".into(),
             };
@@ -284,10 +290,14 @@ impl<Id: Copy + Eq> Seats<Id> {
             for (count, sample) in self.presses.iter_mut().zip([a, b]) {
                 *count += sample.buttons.pressed as usize;
             }
+            if let Some(last) = &mut self.live_frame {
+                *last = frame;
+                self.rows.clear();
+            }
             self.rows.push([a, b]);
         }
         // A stalled forward attempt reuses exactly the committed row.
-        Ok(&self.rows[index])
+        Ok(&self.rows[if self.live_frame.is_some() { 0 } else { index }])
     }
 
     pub fn title(&self) -> String {
@@ -304,8 +314,13 @@ impl<Id: Copy + Eq> Seats<Id> {
         } else {
             ""
         };
+        let controls = if self.live_frame.is_some() {
+            "F5: Reset | Esc: Launcher | "
+        } else {
+            ""
+        };
         format!(
-            "Nethercore AX Console | {join}Space: 1 | Right mouse: {mouse} (F2) | 1: {} ({}) | 2: {} ({})",
+            "Nethercore AX Console | {controls}{join}Space: 1 | Right mouse: {mouse} (F2) | 1: {} ({}) | 2: {} ({})",
             state(0),
             self.presses[0],
             state(1),

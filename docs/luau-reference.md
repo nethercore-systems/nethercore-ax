@@ -59,4 +59,4 @@ The [material inspector](../README.md#run-the-material-inspector) is a separate 
 
 ## System
 
-There is no public System entry point, launcher callback or settings function in these fixtures. A script cannot select this profile or give itself Editor capabilities. [ADR 0008](adr/0008-luau-first-applications.md) describes the intended profile boundary; the first launcher is tracked separately in [#119](https://github.com/nethercore-systems/nethercore-ax/issues/119).
+Only the host starts the [bundled launcher](../tools/player/launcher.luau). Its handler returns selection requests to Console; it has no file handles, project bindings or clock. A cartridge cannot select System or call the launcher. Each launch uses ordinary Game bindings in a separate instance ([ADR 0010](adr/0010-application-lifecycle.md)).

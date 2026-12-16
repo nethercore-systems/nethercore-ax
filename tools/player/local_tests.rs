@@ -39,6 +39,32 @@ fn at(tick: u64) -> u64 {
     (tick * 1_000_000_000).div_ceil(120)
 }
 
+impl Seats<u8> {
+    pub(crate) fn queue_sprint(&mut self) {
+        assert!(self.pending.is_empty() && self.rows.is_empty());
+        assert_eq!(self.enabled, [false; 2]);
+        self.focus(0, true, || unreachable!()).unwrap();
+        self.command(0, KeyCode::F8, || [true, false]).unwrap();
+        // A held key on entry must be released before it can score.
+        for (tick, state) in [
+            Pressed, Released, Pressed, Released, Pressed, Released, Pressed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.device(at(tick as u64) + 1, 1, key(state)).unwrap();
+        }
+        self.command(at(250), KeyCode::F2, || unreachable!())
+            .unwrap();
+    }
+
+    pub(crate) fn check_live(&self) {
+        assert_eq!(self.rows.len(), 1);
+        assert_eq!(self.presses, [3, 0]);
+        assert_eq!(self.transfers.len(), 1);
+    }
+}
+
 // Read both canonical records without using the mapper as the oracle.
 fn pair(s: &mut Seats<u8>, tick: Frame) -> [char; 2] {
     let row = s.row(tick).unwrap();

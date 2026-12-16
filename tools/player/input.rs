@@ -54,14 +54,22 @@ fn params<'de, D: de::Deserializer<'de>>(
 
 fn json<T: de::DeserializeOwned>(file: &str, field: &'static str) -> Result<T> {
     let bytes = files::bytes(file, field, JSON_LIMIT)?;
+    parse(&bytes, field)
+}
+
+fn parse<T: de::DeserializeOwned>(bytes: &[u8], field: &'static str) -> Result<T> {
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(Failure::input("invalid_json", field));
     }
-    serde_json::from_slice(&bytes).map_err(|_| Failure::input("invalid_json", field))
+    serde_json::from_slice(bytes).map_err(|_| Failure::input("invalid_json", field))
 }
 
 pub fn session(file: &str) -> Result<(Context, String)> {
-    let s: Session = json(file, "session")?;
+    session_bytes(&files::bytes(file, "session", JSON_LIMIT)?)
+}
+
+pub fn session_bytes(bytes: &[u8]) -> Result<(Context, String)> {
+    let s: Session = parse(bytes, "session")?;
     let n = usize::from(s.player_count);
     if !(1..=MAX_SLOTS).contains(&n)
         || s.teams.len() != n
