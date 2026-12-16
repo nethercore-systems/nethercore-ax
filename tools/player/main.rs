@@ -761,15 +761,38 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     result
 }
 
+const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
+  No arguments or FILE.axrom    Open the launcher (offline play on Windows)
+  -h, --help                    Show this help
+  run ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] --out NEW_DIR
+  run ROM --replay FILE.axr [--inspect AT --watch NAME] --out NEW_DIR
+  draw ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
+  window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
+  check-window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
+  check-texture ROM --session FILE --ticks N INPUT [--paced] [--spectator] --out NEW_DIR
+  peer ROM --session FILE --ticks N SCRIPT --bind PORT [--late T] [--no-draw] --out NEW_DIR
+
+INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
+Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
+On Windows, window also accepts --split-kbm instead of INPUT [--paced].
+Peer requires a provisioned loopback session. Use regular files and a new
+output folder name in the current directory.";
+
 fn main() -> ExitCode {
     ax_bench::game::init_compiler();
     let args: Vec<_> = env::args_os().skip(1).take(18).collect();
     if let Some(path) = launcher::route(&args) {
         return desktop::open(path);
     }
+    let help = matches!(args.as_slice(), [flag] if flag == "-h" || flag == "--help");
     #[cfg(windows)]
-    launch::attach_cli(false);
-    match command(args.into_iter()) {
+    launch::attach_cli(help);
+    let result = if help {
+        writeln!(std::io::stdout(), "{USAGE}").map_err(|_| Failure::host("write_failed", "stdout"))
+    } else {
+        command(args.into_iter())
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = writeln!(
@@ -779,6 +802,9 @@ fn main() -> ExitCode {
                 e.reason,
                 e.field
             );
+            if e.reason == "usage" {
+                let _ = writeln!(std::io::stderr(), "Run ax-console --help for syntax.");
+            }
             ExitCode::from(e.exit)
         }
     }

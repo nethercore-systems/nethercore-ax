@@ -16,14 +16,16 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "usage: ax-devkit COMMAND
+const USAGE: &str = "usage: ax-devkit [COMMAND]
+  No arguments                  Open the editor
+  -h, --help                    Show this help
   examples                      List projects and controls
   copy NAME NEW_DIR             Copy editable sources
-  try NAME NEW_DIR              Copy, build and run an example
+  try NAME NEW_DIR              Copy, build and run (windowed examples need Windows)
   export PROJECT_DIR OUTPUT.axrom
   inspect rom FILE.axrom        Read metadata without running Game
-  play PROJECT_DIR NEW_DIR      Open a Console window
-  test PROJECT_DIR [--scenario NAME] [--capture]
+  play PROJECT_DIR NEW_DIR      Open a Console window (Windows)
+  test PROJECT_DIR [--scenario NAME]
   check PROJECT_DIR NEW_DIR     Run 14 neutral ticks without a window
 Use a new folder name in the current directory for NEW_DIR.";
 
@@ -58,6 +60,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = io::stdout().lock();
     let job = match args.as_slice() {
         [] => return workshop::run(),
+        [flag] if flag == "-h" || flag == "--help" => return Ok(writeln!(out, "{USAGE}")?),
         [cmd, project, options @ ..] if cmd == "test" => {
             if options.iter().any(|o| o == "--capture") {
                 return Err(
