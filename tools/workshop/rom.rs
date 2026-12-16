@@ -184,6 +184,7 @@ pub(super) struct Model<'a> {
     pub poses: Vec<Vec<[f32; 16]>>,
     pub center: Vec3,
     pub radius: f32,
+    pub arithmetic_extent: Vec3,
     _gpu: Reservation<'a>,
     _cpu: Reservation<'a>,
 }
@@ -196,6 +197,10 @@ impl<'a> Model<'a> {
         budgets: &'a Budgets,
         m: &StaticMesh<'_>,
     ) -> Result<Self> {
+        // Geometry alone must fit before walking it. Upload owns the full padded reservation.
+        if m.geometry().len() > budgets.remaining(Pool::Temporary) {
+            return Err("mesh_staging".into());
+        }
         let gpu = budgets
             .reserve(Pool::PlannedGraphics, m.planned_graphics())
             .map_err(|_| "graphics budget")?;
@@ -206,23 +211,22 @@ impl<'a> Model<'a> {
             .reserve(Pool::Resident, count * 64)
             .map_err(|_| "pose budget")?;
         let mut poses = Vec::new();
-        let [mut lo, mut hi] = m.bounds.map(Vec3::from);
+        let [lo, hi] = m.bounds.map(Vec3::from);
+        let mut arithmetic_extent = lo.abs().max(hi.abs());
         if let Some(skin) = m.skin {
+            arithmetic_extent = Vec3::ZERO;
             for i in 0..skin.clip_ids().len() {
                 for t in [0., skin.named.map_or(0.5, |pair| pair[i].1 * 0.5)] {
                     let mut pose = vec![[0.; 16]; skin.joint_count()];
                     skin.sample_clip(i, Some(t), &mut pose)?;
-                    // Raw vertices are only displayed without a palette. Fit the sampled poses together.
-                    let [min, max] = surface::pose_bounds(m.bounds, &pose)?.map(Vec3::from);
-                    [lo, hi] = if poses.is_empty() {
-                        [min, max]
-                    } else {
-                        [lo.min(min), hi.max(max)]
-                    };
+                    // Check every joint, including intermediates that cancel in the blend.
+                    let [_, extent] = surface::pose_bounds(m.bounds, &pose)?;
+                    arithmetic_extent = arithmetic_extent.max(extent.into());
                     poses.push(pose);
                 }
             }
         }
+        let [lo, hi] = m.displayed_bounds(&poses, budgets)?.map(Vec3::from);
         let center = lo * 0.5 + hi * 0.5;
         let radius = (hi - center).length();
         if !radius.is_normal() || !center.is_finite() || !(1. / radius).is_finite() {
@@ -237,6 +241,7 @@ impl<'a> Model<'a> {
             poses,
             center,
             radius,
+            arithmetic_extent,
             _gpu: gpu,
             _cpu: cpu,
         })

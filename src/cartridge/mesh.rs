@@ -1,6 +1,10 @@
 //! Development meshes. Packed records expand to these same immutable views.
 pub(super) mod compact;
-use super::{skin, valid_id};
+use super::{
+    budget::{Budgets, Pool},
+    skin, valid_id,
+};
+use glam::{Mat4, Vec3};
 use robust::{Coord, orient2d};
 use sha2::{Digest, Sha256};
 
@@ -56,6 +60,55 @@ impl<'a> StaticMesh<'a> {
 
     pub fn planned_graphics(&self) -> usize {
         self.data.len() + self.images.map_or(0, |i| i.pixels.len())
+    }
+
+    /// Spatial fit of the indexed draw, not a bound on intermediate arithmetic.
+    pub fn displayed_bounds(
+        &self,
+        poses: &[Vec<[f32; 16]>],
+        budgets: &Budgets,
+    ) -> Result<[[f32; 3]; 2], &'static str> {
+        let joints = self.skin.map_or(0, |s| s.joint_count());
+        if matches!(self.stride, SKINNED | SKIN_SURFACE) != (joints != 0)
+            || poses.is_empty() != (joints == 0)
+            || poses.iter().any(|p| p.len() != joints)
+        {
+            return Err("invalid display palette");
+        }
+        // Mark once: repeated triangles must not multiply skinning work.
+        let count = self.positions().len();
+        let _scratch = budgets
+            .reserve(Pool::Temporary, count)
+            .map_err(|_| "mesh fit budget")?;
+        let mut used = Vec::new();
+        used.try_reserve_exact(count)
+            .map_err(|_| "mesh fit allocation")?;
+        used.resize(count, false);
+        for i in self.indices() {
+            used[i as usize] = true;
+        }
+        let rows = self
+            .vertices()
+            .chunks_exact(self.stride)
+            .zip(used)
+            .filter_map(|(row, used)| used.then_some(row));
+        if poses.is_empty() {
+            return bounds(rows.map(point));
+        }
+        bounds(rows.flat_map(|row| {
+            let p = Vec3::from(point(row));
+            let (indices, weights) = skin::influences(row);
+            poses.iter().map(move |palette| {
+                let mut sum = Vec3::ZERO;
+                for (i, weight) in indices.into_iter().zip(weights) {
+                    let Some(matrix) = palette.get(i as usize) else {
+                        return [f32::NAN; 3];
+                    };
+                    sum += Mat4::from_cols_array(matrix).transform_point3(p) * weight;
+                }
+                sum.to_array()
+            })
+        }))
     }
 
     pub(super) fn layout(bytes: &'a [u8]) -> Result<Self, &'static str> {
@@ -447,4 +500,99 @@ fn smooth_mesh_admission() {
     }
     assert_eq!(validate(&saved), Ok(upload));
     assert!(encode("m", json(&source.replace("[0,0,1],", "")).unwrap()).is_err());
+}
+
+#[cfg(test)]
+fn fit_triangle() -> Source {
+    let mut s = json(include_str!("../../examples/pickup/pose.json")).unwrap();
+    s.positions = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+    s.triangles = vec![[0, 1, 2]];
+    let skin = s.skin.as_mut().unwrap();
+    skin.influences = vec![vec![(0, 0.25), (1, 0.75)]; 3];
+    skin.names = Some(["first".into(), "second".into()]);
+    let track = skin.joints[0].channels.remove(0);
+    skin.joints[0].second.push(track);
+    s
+}
+
+#[test]
+fn displayed_bounds_both_skin_layouts() {
+    for textured in [false, true] {
+        let mut s = fit_triangle();
+        if textured {
+            s.normals = Some(vec![[0., 0., 1.]; 3]);
+            s.surface = Some(Surface {
+                uv: vec![[0.; 2]; 3],
+                tangents: vec![[1., 0., 0., 1.]; 3],
+                colors: None,
+                images: Some(ImageSource {
+                    size: [1, 1],
+                    layers: vec![vec![[255; 4]]; 3],
+                }),
+            });
+        }
+        let (bytes, _) = prepare("fit", s).unwrap();
+        let m = StaticMesh::layout(&bytes).unwrap();
+        let skin = m.skin.unwrap();
+        let mut poses = vec![vec![[0.; 16]; 2]; 4];
+        for (i, p) in poses.iter_mut().enumerate() {
+            skin.sample_clip(i / 2, Some((i % 2) as f32), p).unwrap();
+        }
+        let b = Budgets::new(3);
+        let pressure = b.reserve(Pool::Temporary, 1).unwrap();
+        assert_eq!(m.displayed_bounds(&poses, &b), Err("mesh fit budget"));
+        drop(pressure);
+        let all = m.displayed_bounds(&poses, &b).unwrap();
+        assert_ne!(all, m.displayed_bounds(&poses[..2], &b).unwrap());
+        let translate = |x| Mat4::from_translation(Vec3::X * x).to_cols_array();
+        assert_eq!(
+            m.displayed_bounds(&[vec![translate(-6.), translate(2.)]], &b),
+            Ok(m.bounds)
+        );
+        assert!(m.displayed_bounds(&[vec![translate(0.)]], &b).is_err());
+        assert!(
+            m.displayed_bounds(&[vec![translate(f32::INFINITY); 2]], &b)
+                .is_err()
+        );
+        assert_eq!(b.usage(Pool::Temporary).live, 0);
+    }
+}
+
+#[test]
+#[ignore = "release measurement at the Workshop staging boundary"]
+fn displayed_bounds_cost() {
+    let bytes = 32 << 20;
+    for unique in [false, true] {
+        let mut s = fit_triangle();
+        if unique {
+            let faces = bytes / (3 * (SKINNED + 4));
+            s.positions = s.positions.repeat(faces);
+            s.skin
+                .as_mut()
+                .unwrap()
+                .influences
+                .resize(3 * faces, vec![(0, 0.25), (1, 0.75)]);
+            s.triangles = (0..faces as u32)
+                .map(|i| [3 * i, 3 * i + 1, 3 * i + 2])
+                .collect();
+        } else {
+            s.triangles.resize((bytes - 3 * SKINNED) / 12, [0, 1, 2]);
+        }
+        let (raw, _) = prepare("fit", s).unwrap();
+        let m = StaticMesh::layout(&raw).unwrap();
+        let b = Budgets::new(bytes);
+        let poses = vec![vec![Mat4::IDENTITY.to_cols_array(); 2]; 4];
+        let start = std::time::Instant::now();
+        assert_eq!(m.displayed_bounds(&poses, &b), Ok(m.bounds));
+        println!(
+            "{} vertices {} indices {} bytes fit {:?} scratch {:?}",
+            m.positions().len(),
+            m.indices().len(),
+            m.geometry().len(),
+            start.elapsed(),
+            b.usage(Pool::Temporary)
+        );
+        assert_eq!(b.usage(Pool::Temporary).live, 0);
+        assert_eq!(b.usage(Pool::Temporary).peak, m.positions().len());
+    }
 }

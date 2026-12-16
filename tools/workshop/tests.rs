@@ -1859,9 +1859,9 @@ fn placed_viewport() -> Result<()> {
         let [left, top, span, h]: [u32; 4] = app.state.get("view")?;
         let center = left + span / 2;
         let points = if model.is_some_and(|m| !m.poses.is_empty()) {
-            // Pickup at rest and displaced four metres up or down.
-            let percent = if dense { 85 } else { 15 };
-            [(center, top + h / 2), (center, top + h * percent / 100)]
+            // Half-extents (.5, 2.75, .125): centers at .5 ± 2 cos(.22)/(2 × 1.15 × 2.798).
+            let rows = if dense { [20, 80] } else { [80, 20] };
+            rows.map(|percent| (center, top + h * percent / 100))
         } else {
             [center - h / 6, center + h / 6].map(|x| (x, top + h / 2 - h / 10))
         };
@@ -1931,40 +1931,92 @@ fn placed_viewport() -> Result<()> {
         [0, 0, 0.25]
     ]);
     scaled["skin"]["joints"][0]["scale"] = serde_json::json!([0.001, 0.001, 1]);
+    let mut offset = lifted.clone();
+    for p in offset["positions"].as_array_mut().unwrap() {
+        p[0] = (p[0].as_f64().unwrap() + 512.).into();
+    }
+    offset["skin"]["joints"][0]["inverse_bind"][12] = (-512).into();
+    let mut blended = lifted.clone();
+    let mut child = lifted["skin"]["joints"][0].clone();
+    child["parent"] = 0.into();
+    child["channels"] = serde_json::json!([]);
+    let mut unused = child.clone();
+    unused["translation"][0] = 65536.into();
+    child["inverse_bind"][12] = (-512).into();
+    blended["skin"]["joints"][0]["inverse_bind"][12] = 512.into();
+    blended["skin"]["joints"]
+        .as_array_mut()
+        .unwrap()
+        .extend([child, unused]);
+    blended["skin"]["influences"] = serde_json::json!(vec![[(0, 0.5), (1, 0.5)]; 5]);
+    let mut overflow = blended.clone();
+    overflow["skin"]["joints"][2]["translation"][0] = f32::MAX.into();
+    let mut collapsed = lifted.clone();
+    collapsed["skin"]["joints"][0]["scale"] = serde_json::json!([0, 0, 0]);
+    collapsed["skin"]["joints"][0]["channels"][0]["values"][1][1] = 0.into();
     let mut dense = lifted.clone();
     dense["skin"]["joints"][0]["channels"][0]["values"][1][1] = (-4).into();
     dense["triangles"] =
         serde_json::json!([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]].repeat(400));
-    source["normals"] = serde_json::json!(vec![[0, 0, 1]; 5]);
-    source["surface"] = serde_json::json!({"uv":vec![[0,0];5], "tangents":vec![[1,0,0,1];5],"images":{"size":[1,1],"layers":[[[255,0,0,255]],[[0,0,255,255]]]}});
-    for (i, data) in [
-        source.to_string(),
-        include_str!("../../examples/pickup/pose.json").into(),
-        lifted.to_string(),
-        dense.to_string(),
-        scaled.to_string(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    source["positions"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!([4096, 0, 0]));
+    source["normals"] = serde_json::json!(vec![[0, 0, 1]; 6]);
+    source["surface"] = serde_json::json!({"uv":vec![[0,0];6], "tangents":vec![[1,0,0,1];6],"images":{"size":[1,1],"layers":[[[255,0,0,255]],[[0,0,255,255]]]}});
+    let mut reference = None;
+    let mut packed = offset.clone();
+    packed["packing"] = serde_json::json!({"float":true});
+    for (case, data) in [
+        ("layers", source.to_string()),
+        (
+            "rig",
+            include_str!("../../examples/pickup/pose.json").into(),
+        ),
+        ("lift", lifted.to_string()),
+        ("dense", dense.to_string()),
+        ("scaled", scaled.to_string()),
+        ("offset", offset.to_string()),
+        ("blend", blended.to_string()),
+        ("pose_range", overflow.to_string()),
+        ("mesh scale", collapsed.to_string()),
+        ("packed", packed.to_string()),
+    ] {
         fs::write(dir.join("mesh.json"), data)?;
         crate::devkit::Job::export(&dir, &path)?.publish()?;
         let mut loaded = None;
         viewer.inspect(&path, |m| {
-            loaded = Some(rom::Model::load(
-                &device,
-                &queue,
-                adapter
-                    .get_texture_format_features(w::TextureFormat::Rgba8Unorm)
-                    .allowed_usages,
-                &budgets,
-                m,
-            ))
+            let usage = adapter
+                .get_texture_format_features(w::TextureFormat::Rgba8Unorm)
+                .allowed_usages;
+            if case == "offset" {
+                let pressure = budgets
+                    .reserve(
+                        Pool::Temporary,
+                        budgets.remaining(Pool::Temporary) - m.geometry().len() + 1,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    rom::Model::load(&device, &queue, usage, &budgets, m)
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    "mesh_staging"
+                );
+                drop(pressure);
+            }
+            loaded = Some(rom::Model::load(&device, &queue, usage, &budgets, m))
         })?;
-        let m = loaded.unwrap()?;
+        let loaded = loaded.unwrap();
+        if matches!(case, "pose_range" | "mesh scale") {
+            assert_eq!(loaded.err().unwrap().to_string(), case);
+            viewer.check("s.romLine(0) and d.dirty and r.training.properties.target==25")?;
+            continue;
+        }
+        let m = loaded?;
         viewer.state.set("model", true)?;
         viewer.click("model")?;
-        if i == 0 {
+        if case == "layers" {
             viewer.click("layer")?;
             let red = render(&viewer, SIZE, Some(&m))?;
             viewer.click("layer")?;
@@ -1978,13 +2030,31 @@ fn placed_viewport() -> Result<()> {
             viewer.click("pose")?;
             assert_eq!(viewer.state.get::<usize>("pose")?, 1);
             let shifted = sample();
-            println!("Lift {i} {sizes:?}: {rest:?} -> {shifted:?}");
+            println!("{case} {sizes:?}: {rest:?} -> {shifted:?}");
+            let mut pixels = Vec::new();
             for (rest, shifted) in rest.into_iter().zip(shifted) {
                 let (rest, shifted) = (rest?, shifted?);
-                if i >= 2 {
-                    assert_eq!(m.mesh.triangles(2), if i == 3 { 3200 } else { 8 });
+                if case != "rig" {
+                    assert_eq!(m.mesh.triangles(2), if case == "dense" { 3200 } else { 8 });
                     assert!(rest[0][0] > rest[1][0].saturating_add(40));
                     assert!(shifted[1][0] > shifted[0][0].saturating_add(40));
+                    pixels.push([rest, shifted]);
+                }
+            }
+            if case == "lift" {
+                reference = Some(pixels);
+            } else if !matches!(case, "dense" | "rig") {
+                assert_eq!(Some(&pixels), reference.as_ref());
+            }
+            if case == "offset" {
+                viewer.click("orbit")?;
+                assert_eq!(viewer.state.get::<f32>("orbit")?, 0.25);
+                let raised = sample();
+                viewer.click("pose")?;
+                for (a, b) in raised.into_iter().zip(sample()) {
+                    let (a, b) = (a?, b?);
+                    assert!(a[1][0] > a[0][0].saturating_add(40));
+                    assert!(b[0][0] > b[1][0].saturating_add(40));
                 }
             }
             viewer.click("model")?;

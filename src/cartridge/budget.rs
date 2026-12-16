@@ -53,12 +53,17 @@ impl Budgets {
         self.ledger(pool).0.get()
     }
 
-    pub fn reserve(&self, pool: Pool, bytes: usize) -> Result<Reservation<'_>, Pool> {
+    pub fn remaining(&self, pool: Pool) -> usize {
         let (ledger, limit) = self.ledger(pool);
-        let mut usage = ledger.get();
-        if bytes > limit - usage.live {
+        limit - ledger.get().live
+    }
+
+    pub fn reserve(&self, pool: Pool, bytes: usize) -> Result<Reservation<'_>, Pool> {
+        if bytes > self.remaining(pool) {
             return Err(pool);
         }
+        let (ledger, _) = self.ledger(pool);
+        let mut usage = ledger.get();
         usage.live += bytes;
         usage.peak = usage.peak.max(usage.live);
         ledger.set(usage);

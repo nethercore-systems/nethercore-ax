@@ -667,7 +667,8 @@ impl App {
                 clip = camera(rect, s.get("orbit")?, 1.15 * (h / w).max(1.))
                     * Mat4::from_scale(Vec3::splat(1. / m.radius))
                     * Mat4::from_translation(-m.center);
-                if !clip.is_finite() {
+                // Finite coefficients alone don't bound products before cancellation.
+                if !clip.is_finite() || !(clip.abs() * m.arithmetic_extent.extend(1.)).is_finite() {
                     return Ok(None);
                 }
                 let layer = s.get::<u32>("layer")?;
