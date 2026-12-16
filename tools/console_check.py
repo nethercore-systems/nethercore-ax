@@ -120,14 +120,29 @@ def check_attachment(exe):
     assert attached == ['stderr'], attached
 
 
-def devkit(kit, root, env, args, code=0):
-    p = sp.run([kit, *args.split()], cwd=root, env=env, timeout=45,
+def cli(exe, root, env, args, code=0):
+    p = sp.run([exe, *args.split()], cwd=root, env=env, timeout=45,
                stdin=sp.DEVNULL, capture_output=True, start_new_session=not WINDOWS,
                creationflags=sp.CREATE_NO_WINDOW if WINDOWS else 0)
     assert p.returncode == code and bool(p.stderr) == bool(code), p
     assert not code or b'Receipt:' not in p.stdout, p
-    print('DevKit', args, code, p.stderr.decode().strip())
+    print(exe.name, args, code, p.stderr.decode().strip())
     return p
+
+
+def check_help(exe, root, env, syntax, error):
+    before = set(root.iterdir())
+    for args in ('-h', '--help'):
+        p = cli(exe, root, env, args)
+        assert p.stdout.startswith(f'usage: {exe.stem} '.encode()), p
+        assert all(part in p.stdout for part in syntax), p
+        for private in (b'--ax-compile-worker', b'--devkit-out', b'--workshop', b'--capture'):
+            assert private not in p.stdout, p
+        assert set(root.iterdir()) == before
+    for args in ('unknown', '--help extra', '-h --help'):
+        p = cli(exe, root, env, args, error)
+        assert not p.stdout and b'--help' in p.stderr, p
+        assert set(root.iterdir()) == before
 
 
 def check_distribution(bin_dir, root, env):
@@ -137,7 +152,7 @@ def check_distribution(bin_dir, root, env):
     print('Stage', sp.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), hashes)
 
     def run(args, code=0):
-        return devkit(kit, root, env, args, code)
+        return cli(kit, root, env, args, code)
 
     def smoke(name):
         folder = root / name
@@ -153,6 +168,9 @@ def check_distribution(bin_dir, root, env):
     def passed(output, name):
         return any(line.startswith(name + b' passed: ') for line in output.splitlines())
 
+    check_help(console, root, env, (b'run ', b'--session', b'--ticks', b'--out', b'--replay'), 2)
+    check_help(kit, root, env, (b'examples', b'export PROJECT_DIR', b'test PROJECT_DIR'), 1)
+    check_files(install, hashes)
     run('try queries sensor')
     assert smoke('sensor')['result']['outcome']['values'] == {'1': 126, '2': 3}
     assert passed(run('test sensor').stdout, b'lanes')
@@ -429,7 +447,7 @@ def check_devkit(bin_dir, root, env):
     isolated = dict(env, PATH=str(project))
 
     def run(args, code=0):
-        return devkit(kit, root, isolated, args, code)
+        return cli(kit, root, isolated, args, code)
 
     assert b'export PROJECT_DIR' in run('examples').stdout
     run('copy queries source')
