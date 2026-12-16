@@ -487,6 +487,75 @@ fn edited_pickup(root: &Path) -> Result<App> {
 }
 
 #[test]
+fn rider_assets_and_replacement() -> Result<()> {
+    use crate::devkit::Job;
+    use ax_bench::cartridge::budget::CartridgeSlot;
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let cart = root.join("race.axrom");
+    let mut app = App::start(None)?;
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    for (name, count) in [("riders", 0), ("flight", 2), ("riders", 0)] {
+        let path = root.join(name);
+        if !path.exists() {
+            crate::examples::EXAMPLES
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap()
+                .copy(&path)?;
+        }
+        let saved = App::start(Some(&path))?;
+        saved
+            .project
+            .as_ref()
+            .unwrap()
+            .preview_inputs()
+            .map_err(|e| e.detail)?;
+        let job = Job::export(&path, &cart)?;
+        assert_eq!(job.candidate.report().meshes.len(), count);
+        let cost = job.candidate.report().planned_graphics();
+        job.publish()?;
+        let good = fs::read(&cart)?;
+        slot.read_rom(good.as_slice(), None)?;
+        assert_eq!(budgets.usage(Pool::PlannedGraphics).live, cost);
+        assert_eq!(slot.installed().unwrap().meshes().count(), count);
+        app.inspect(&cart, |m| assert_eq!(m.id, "kite"))?;
+        assert!(app.labels(SIZE)?.contains("Atlas 17 / 16 x 8"));
+        assert_eq!(
+            app.state.get::<usize>("poses")?,
+            if count == 0 { 0 } else { 6 }
+        );
+        if count == 0 {
+            let image = path.join("riders.png");
+            let art = fs::read(&image)?;
+            fs::remove_file(&image)?;
+            assert!(Job::export(&path, &cart).is_err());
+            fs::write(&image, b"not PNG")?;
+            assert!(Job::export(&path, &cart).is_err());
+            fs::File::create(&image)?.set_len(16_777_217)?;
+            assert!(Job::export(&path, &cart).is_err());
+            assert_eq!(fs::read(&cart)?, good);
+            fs::write(image, art)?;
+            assert_eq!(Job::export(&path, &cart)?.candidate.bytes(), good);
+            let start = good.len() - 4 - 512 - 12;
+            for (offset, value) in [(0, 2u32), (4, 0), (8, u32::MAX), (4, 17)] {
+                let mut invalid = good.clone();
+                invalid[start + offset..start + offset + 4].copy_from_slice(&value.to_le_bytes());
+                assert!(slot.read_rom(invalid.as_slice(), None).is_err());
+                assert_eq!(slot.installed().unwrap().atlases().next().unwrap().id, 17);
+                assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 512);
+            }
+        }
+    }
+    slot.unload();
+    for pool in [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics] {
+        assert_eq!(budgets.usage(pool).live, 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn preview_input_limits() -> Result<()> {
     use crate::devkit::Job;
     let scratch = projects::Scratch::new()?;

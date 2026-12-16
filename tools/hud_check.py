@@ -1,6 +1,7 @@
 """Offscreen split-view HUD edge checks. Run from the checkout with a fresh directory."""
 import json
-import shutil
+import os
+
 import subprocess
 import sys
 from pathlib import Path
@@ -46,7 +47,7 @@ def main(root):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
     root.mkdir()
-    player = Path('target/release/ax-console' + ('.exe' if sys.platform == 'win32' else '')).resolve()
+    player = (Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / 'release' / ('ax-console' + ('.exe' if sys.platform == 'win32' else ''))).resolve()
     exporter = player.with_name('ax-devkit' + player.suffix)
     binary = digest(player.read_bytes())
     print('Console', binary, 'exporter', digest(exporter.read_bytes()))
@@ -56,8 +57,8 @@ def main(root):
         path = root / name
         source = path / 'source'
         source.mkdir(parents=True)
-        for file in ('ax.toml', 'mesh.json'):
-            shutil.copyfile(Path('examples/pickup') / file, source / file)
+        config = Path('examples/pickup/ax.toml').read_text().replace('mesh = "pickup"\n', '')
+        (source / 'ax.toml').write_text(config)
         (source / 'main.luau').write_text('local function noop() end\nreturn {init=noop,update=noop,draw=function()\n'
                                           + draw + '\nend}\n')
         (path / 'session.json').write_text(json.dumps(SESSION))
@@ -70,6 +71,7 @@ def main(root):
         assert report['identity']['player_sha256'] == binary
         assert report['identity']['rom_sha256'] == digest((path / 'hud.axrom').read_bytes())
         assert report['graphics']['format'] == 'Bgra8UnormSrgb'
+        assert report['graphics']['mesh_uploads'] == report['graphics']['mesh_bytes'] == 0
         assert all(pool['live'] == 0 for pool in report['graphics']['unloaded'].values())
         assert {p.name for p in frames.glob('*.raw')} == {'frame-1.raw', 'frame-2.raw'}
         for n, (a, (w, h)) in enumerate(zip(report['artifacts'], SIZES, strict=True), 1):

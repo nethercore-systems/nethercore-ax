@@ -20,7 +20,7 @@ For contributors: [run one trusted Luau tick](CONTRIBUTING.md#run-one-trusted-lu
 ## Open Nethercore AX Console on Windows
 
 1. In File Explorer, double-click `ax-console.exe`. Under **Local cartridges**, choose **Open cartridge...** and pick a local `.axrom`. You can also drag one ROM onto the executable. Use the mouse or Up/Down and Enter. Cancel leaves the launcher open.
-2. Choose the author's session JSON, check the mode and seed, then select **Play**. Windows local play requires a mesh, two local players and one button per player. No project, account or network is needed.
+2. Choose the author's session JSON, check the mode and seed, then select **Play**. Windows local play supports canvas-only and 3D games with two local players and one button per player. No project, account or network is needed.
 3. Focus the game with the pointer inside, release both controls and press **F8**. Player 1 uses Space; player 2 uses the physical right mouse button. **F5** starts fresh with the same ROM and session. **Esc** or closing the game returns to the launcher. Select another cartridge or reopen a recent one and choose its session again. Close the launcher to quit.
 
 The trusted [System](docs/adr/0010-application-lifecycle.md) menu remembers up to six successfully started cartridges until Console closes. It rechecks files on selection. Neither reset nor return writes saves. For scripts, [wait for Console and check its exit code](docs/cpu-player.md#wait-for-console-on-windows). Contributors can [verify the two applications](CONTRIBUTING.md#check-the-distribution) separately.

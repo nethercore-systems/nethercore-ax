@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::path::Path;
 
 mod material;
-mod png;
+pub(super) mod png;
 mod rig;
 
 pub(super) const NAME: &str = "mesh.gltf";

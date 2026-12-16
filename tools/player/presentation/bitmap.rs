@@ -240,13 +240,13 @@ fn admission() {
         (
             PlannedGraphics,
             128 << 20,
-            64 * 64 * 16 + 96 + 52 + 756,
+            64 * 64 * 16 + 52 + 756,
             "frame_memory",
         ),
         (
             Temporary,
             32 << 20,
-            canvas::Frame::CPU_PER_QUAD + 2 * 96 + 52 + 11 * 256,
+            canvas::Frame::CPU_PER_QUAD + 52 + 11 * 256,
             "bitmap_staging",
         ),
     ];

@@ -1,5 +1,6 @@
 """Export the pickup round twice and check both split views. Use a fresh directory."""
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -89,7 +90,7 @@ def expected(w, h, positions, scores, prompt):
 def main(root):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
-    player = Path('target/release/ax-console' + ('.exe' if sys.platform == 'win32' else '')).resolve()
+    player = (Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / 'release' / ('ax-console' + ('.exe' if sys.platform == 'win32' else ''))).resolve()
     exporter = player.with_name('ax-devkit' + player.suffix)
     binary = digest(player.read_bytes())
     print('Console', binary, 'DevKit', digest(exporter.read_bytes()))
@@ -154,6 +155,62 @@ def main(root):
 
     spawn, zero = (20, 140), (0, 0)
     tie = [(180, 3)]
+    for cart in ('riders', 'flight'):
+        subprocess.run([exporter, 'copy', cart, cart], cwd=root, check=True, timeout=30)
+        subprocess.run([exporter, 'test', cart], cwd=root, check=True, timeout=60)
+    for cart, source, edit, rejected in [
+        ('riders', 'riders', None, set()), ('flight', 'flight', None, set()),
+        ('return', 'riders', None, set()),
+        ('solo', 'flight', None, {'gold', 'chase', 'dash', 'flag'}),
+        ('swap', 'flight', ('"clip-0", a', '"clip-1", a'), {'lead'}),
+        ('region', 'riders', ('(seat-1)*8', '0'), {'gold'}),
+        ('missing', 'riders', ('sprite(17', 'sprite(18'), {'cyan', 'gold', 'edge'}),
+        ('outside', 'riders', ('(seat-1)*8', '9'), {'cyan', 'gold', 'edge'}),
+    ]:
+        project = root / source
+        if edit:
+            project = shutil.copytree(project, root / cart)
+            path = project / 'main.luau'
+            text = path.read_text()
+            assert text.count(edit[0]) == 1
+            path.write_text(text.replace(*edit))
+        rom = cart + '.axrom'
+        subprocess.run([exporter, 'export', project.name, rom], cwd=root, check=True, timeout=30)
+        (root / rom).rename(play / rom)
+        report = run(cart, cart, [(180, 1)] if cart == 'solo' else tie, (1, 0))
+        gpu = report['graphics']
+        animated = source == 'flight'
+        assert gpu['mesh_uploads'] == (2 if animated else 0)
+        assert all(p['live'] == 0 for p in gpu['unloaded'].values())
+        if not animated:
+            assert gpu['mesh_bytes'] == 0 and all(not a['frame']['mesh_upload'] for a in report['artifacts'])
+        for art, (w, h) in zip(report['artifacts'][1::2], SIZES, strict=True):
+            f = art['frame']
+            assert art['complete'] and f['tick'] == 179 and f['size'] == [w, h] and f['views'] == 2
+            assert f['instances'] == (8 if animated else 0) and bool(f['indexed_draws']) == animated
+            assert f['hud']['missing_sprite'] == (4 if cart == 'missing' else 0)
+            assert f['hud']['invalid_region'] == (4 if cart == 'outside' else 0)
+            raw = (play / cart / art['path']).read_bytes()
+            assert digest(raw) == art['sha256'] and len(raw) == w*h*4
+            for seat in range(2):
+                # Centered 160x128 canvas at 2x. Solid interiors allow one sRGB rounding step.
+                cx, cy = seat*w//2 + w//4, h//2
+                def pixel(x, y):
+                    i = 4*((cy+y)*w+cx+x)
+                    return raw[i:i+3][::-1]
+                clear = tuple(map(display, (.024, .031, .044)))
+                marks = {'cyan': (110,-108,(40,232,255)), 'gold': (110,84,(255,179,42)),
+                         'edge': (119,-108,(40,232,255)), 'clip': (120,-108,clear),
+                         'digit': (137,-107,(255,255,255)), 'bar': (-150,0,clear)}
+                if animated:
+                    # Orthographic height 2. Rise, Dive, Dash and the second rig's horizontal Rise.
+                    full, amber = display(1), display(170/255)
+                    marks.update(lead=(-h//8,-h//16,(0,full,full)), chase=(h//8,3*h//32,(full,amber,0)),
+                                 # Halfway from the flag center to its left tip, outside the solo pose.
+                                 dash=(h//16,-3*h//16,(full,0,full)), flag=(-5*h//64,3*h//16,(full,full,full)))
+                failed = {k for k,(x,y,rgb) in marks.items() if any(abs(i-j)>1 for i,j in zip(pixel(x,y),rgb,strict=True))}
+                assert failed == rejected, (cart,w,seat,failed,{k:pixel(*marks[k][:2]) for k in failed})
+            print(cart, w, art['sha256'], 'rejected landmarks', sorted(rejected))
     held = [(540, 3)]
     ready = held + [(1, 0), (30, 1)]
     reset = ready + [(1, 3)]

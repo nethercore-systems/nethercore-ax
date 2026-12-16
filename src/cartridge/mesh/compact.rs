@@ -567,9 +567,9 @@ impl<'a> Record<'a> {
         let h = bytes.get(..HEADER).ok_or("short packed header")?;
         let stride = usize::from(h[3]);
         let target = match (h[2], stride) {
-            (2 | 6, SKIN | SKINNED) => SKINNED,
+            (2 | 6 | 8, SKIN | SKINNED) => SKINNED,
             (4, MATERIAL | SURFACE) => SURFACE,
-            (7, SKIN_SURFACE) => SKIN_SURFACE,
+            (7 | 9, SKIN_SURFACE) => SKIN_SURFACE,
             _ => return Err("unsupported packed layout or stride"),
         };
         let (header, rest) = bytes

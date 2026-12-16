@@ -60,9 +60,12 @@ return function(ui,s,examples,refreshAssets)
                     row(false,item.description:sub(start,start+columns-1),8,top,width-16,20)
                     top += 20
                 end
+                local perRow = (width-16)//130
+                if perRow < 1 then perRow = 1 end
                 for i,f in item.files do
+                    if i>1 and (i-1)%perRow==0 then top += 34 end
                     local id = 'file:'..f.name
-                    row(id,f.name,8+(i-1)*130,top,126,28,i==selected)
+                    row(id,f.name,8+((i-1)%perRow)*130,top,126,28,i==selected)
                     actions[id] = i
                 end
                 top += 34

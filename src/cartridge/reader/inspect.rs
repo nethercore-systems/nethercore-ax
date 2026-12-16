@@ -35,7 +35,7 @@ pub fn inspect_mesh(
                 "id": m.id, "stored": entry.stored, "decoded": decoded,
                 "compression": if entry.packing.is_some() { "zlib" } else { "none" },
                 "packing": entry.packing, "surface": m.has_surface(), "images": images,
-                "clips": m.skin.map(|s| json!({"ids": s.clip_ids(), "named": s.named}))
+                "clips": m.skin.map(|s| json!({"ids": s.clip_ids().collect::<Vec<_>>(), "named": s.named().map(|n| n.collect::<Vec<_>>())}))
             })
         })
         .collect();
@@ -67,6 +67,13 @@ pub fn inspect_mesh(
         "original_sizes": null, "runtime_usage": null, "previews": "unsupported"
     });
     report["modes"] = modes;
+    if !rom.atlases.is_empty() {
+        report["atlases"] = Value::Array(
+            rom.atlases()
+                .map(|a| json!({"id":a.id,"size":a.size,"rgba_bytes":a.pixels.len()}))
+                .collect(),
+        );
+    }
     if meshes.len() > 1 {
         report["meshes"] = Value::Array(meshes);
     }

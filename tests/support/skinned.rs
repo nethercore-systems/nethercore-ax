@@ -241,6 +241,82 @@ fn measured(mesh: &ax_bench::cartridge::StaticMesh<'_>, clip: usize, t: Option<f
 }
 
 #[test]
+fn skinned_variable_clip_directory() {
+    for name in ["mesh.gltf", "mesh.glb"] {
+        let mut c = Case::new("variable-clips");
+        let dir = project(&c, name);
+        let cart = c.cwd.join("game.axrom");
+        let (mut doc, data) = fixture();
+        let turn = doc["animations"][0].clone();
+        let slide = doc["animations"][1].clone();
+        let budgets = Budgets::new(32 << 20);
+        let mut slot = CartridgeSlot::new(&budgets);
+        c.command = "draw";
+        for count in [1, 2, 3, 256] {
+            // Reuse a single sampler for intervening clips so the byte-index
+            // boundary is reached before the 64 KiB JSON input limit.
+            let mut animations = vec![
+                json!({"name":"Hold", "samplers":[turn["samplers"][0]],
+                "channels":[turn["channels"][1]]});
+                count
+            ];
+            if count == 1 {
+                // Keep all accessor references live in the single animation.
+                let mut combined = turn.clone();
+                for channel in slide["channels"].as_array().unwrap() {
+                    let mut channel = channel.clone();
+                    channel["sampler"] = json!(channel["sampler"].as_u64().unwrap() + 3);
+                    combined["channels"].as_array_mut().unwrap().push(channel);
+                }
+                combined["samplers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .extend(slide["samplers"].as_array().unwrap().iter().cloned());
+                animations[0] = combined;
+            } else {
+                animations[0] = turn.clone();
+                animations[count - 1] = slide.clone();
+            }
+            doc["animations"] = json!(animations);
+            source(&dir, name, doc.clone(), &data);
+            fs::write(
+                dir.join("main.luau"),
+                GAME.replace("clip-1", &format!("clip-{}", count - 1)),
+            )
+            .unwrap();
+            export(&dir, &cart);
+            slot.read_rom(&fs::read(&cart).unwrap()[..], None).unwrap();
+            let mesh = slot.installed().unwrap().mesh().unwrap();
+            let skin = mesh.skin.unwrap();
+            assert_eq!(skin.clip_count(), count);
+            assert!(
+                skin.sample_clip(count, Some(0.5), &mut [[0.; 16]; 5])
+                    .is_err()
+            );
+            if count > 1 {
+                for (index, reference) in [(0, 0), (count - 1, 1)] {
+                    for (a, e) in measured(&mesh, index, Some(0.5))
+                        .into_iter()
+                        .zip(centers(reference, 0.5))
+                    {
+                        assert!(a.distance(e) <= METRES);
+                    }
+                }
+            }
+            c.run(&format!("clips-{count}"), "2", "--neutral", 0);
+        }
+        let good = hash(&cart);
+        doc["animations"].as_array_mut().unwrap().push(turn);
+        source(&dir, name, doc, &data);
+        let rejected = export_command().arg(&dir).arg(&cart).output().unwrap();
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("byte clip index"));
+        assert_eq!(hash(&cart), good);
+        c.run("last-good", "2", "--neutral", 0);
+    }
+}
+
+#[test]
 fn skinned_gltf_moved() {
     let mut c = Case::new("skinned");
     let mut baseline = None;
@@ -315,8 +391,12 @@ fn skinned_gltf_moved() {
         let elapsed = start.elapsed();
         let mesh = slot.installed().unwrap().mesh().unwrap();
         let skin = mesh.skin.unwrap();
-        assert_eq!(skin.clip_ids(), ["clip-0", "clip-1"]);
-        assert_eq!(skin.named, Some([("Turn & snap", 2.), ("Slide", 2.5)]));
+        assert!(skin.clip_ids().eq(["clip-0", "clip-1"]));
+        assert!(
+            skin.named()
+                .unwrap()
+                .eq([("Turn & snap", 2.), ("Slide", 2.5)])
+        );
         assert_eq!(skin.joint_count(), 5);
         assert_eq!(
             mesh.bounds,
@@ -399,8 +479,10 @@ fn skinned_gltf_admission() {
                 .unwrap()
                 .skin
                 .unwrap()
-                .named
-                .unwrap()[1],
+                .named()
+                .unwrap()
+                .nth(1)
+                .unwrap(),
             ("Slide", 2.5)
         );
     }
@@ -419,8 +501,8 @@ fn skinned_gltf_admission() {
     slot.read_rom(&fs::read(&cart).unwrap()[..], None).unwrap();
     let mesh = slot.installed().unwrap().mesh().unwrap();
     assert_eq!(
-        mesh.skin.unwrap().named,
-        Some([("Slide", 2.), ("Slide", 2.5)])
+        mesh.skin.unwrap().named().unwrap().collect::<Vec<_>>(),
+        [("Slide", 2.), ("Slide", 2.5)]
     );
     assert_ne!(measured(&mesh, 0, Some(0.5)), measured(&mesh, 1, Some(0.5)));
     c.command = "draw";

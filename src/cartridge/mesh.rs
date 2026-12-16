@@ -128,10 +128,10 @@ impl<'a> StaticMesh<'a> {
             .ok_or("short mesh header")?;
         let stride = match header[..4] {
             [1, 0, 12, 0] => STATIC,
-            [2 | 6, 0, 44, 0] => SKINNED,
+            [2 | 6 | 8, 0, 44, 0] => SKINNED,
             [3, 0, 24, 0] => SMOOTH,
             [4, 0, 64, 0] => SURFACE,
-            [7, 0, 96, 0] => SKIN_SURFACE,
+            [7 | 9, 0, 96, 0] => SKIN_SURFACE,
             _ => return Err("unsupported mesh version or stride"),
         };
         let (name, data) = rest
@@ -162,7 +162,7 @@ impl<'a> StaticMesh<'a> {
             None
         };
         let skin = if matches!(stride, SKINNED | SKIN_SURFACE) {
-            Some(skin::Skin::layout(tail, header[0] != 2)?)
+            Some(skin::Skin::layout(tail, header[0])?)
         } else if tail.is_empty() {
             None
         } else {
@@ -417,11 +417,19 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
         }
         if normals.is_some() {
             if skin.names.is_none() || surface.as_ref().and_then(|s| s.images.as_ref()).is_none() {
-                return Err("use a textured glTF or GLB with two named clips for skinned normals");
+                return Err("use a textured glTF or GLB with named clips for skinned normals");
             }
-            bytes.extend([7, 0, SKIN_SURFACE as u8, 0]);
+            let version = if skin.names.as_ref().is_some_and(|n| n.len() == 2) {
+                7
+            } else {
+                9
+            };
+            bytes.extend([version, 0, SKIN_SURFACE as u8, 0]);
         } else {
-            let version = if skin.names.is_some() { 6 } else { 2 };
+            let version = skin
+                .names
+                .as_ref()
+                .map_or(2, |n| if n.len() == 2 { 6 } else { 8 });
             bytes.extend([version, 0, SKINNED as u8, 0]);
         }
     } else if surface.is_some() {
@@ -525,9 +533,9 @@ fn fit_triangle() -> Source {
     s.triangles = vec![[0, 1, 2]];
     let skin = s.skin.as_mut().unwrap();
     skin.influences = vec![vec![(0, 0.25), (1, 0.75)]; 3];
-    skin.names = Some(["first".into(), "second".into()]);
-    let track = skin.joints[0].channels.remove(0);
-    skin.joints[0].second.push(track);
+    skin.names = Some(vec!["first".into(), "second".into()]);
+    skin.joints[0].channels[0].clip = 1;
+    skin.joints[0].channels.rotate_left(1);
     s
 }
 

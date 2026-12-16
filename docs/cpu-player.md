@@ -35,7 +35,15 @@ Contributors: [verify a fresh installation](../CONTRIBUTING.md#check-the-distrib
 
 Drop a local `.axrom` onto DevKit to inspect it read-only. Back returns to the editor without replacing your project. Dropping another ROM replaces the report, even on failure. Use Previous/Next and Left/Right for longer reports. Preview shows the packaged mesh with a reference material. Cycle RGBA layers as base color and step through two poses per clip (start and midpoint for named clips, otherwise start and 0.5 s). Game-selected materials, continuous animation and audio playback are unavailable.
 
-Open in Console checks the file against the inspected bytes and opens a private copy in the matching Console. Choose a matching session there, then select Play. Windowed play requires a mesh. The report describes inspection only; closing Console does not certify a successful game. Stop closes the separate process and removes its copy.
+Open in Console checks the file against the inspected bytes and opens a private copy in the matching Console. Choose a matching session there, then select Play. The report describes inspection only; closing Console does not certify a successful game. Stop closes the separate process and removes its copy.
+
+### Race in 2D and 3D
+
+In Workshop, choose 2D race (`riders`) or 3D race (`flight`) and Run. Alternatively use `ax-devkit copy riders race`, `ax-devkit test race` and `ax-devkit play race first-run` in a writable directory. Repeat with `flight` and fresh directory names. Release both buttons, focus the window with the pointer inside, press F8 and hold Space or the right mouse button. Restart for a new race. Both riders start at zero. With the supplied session (seed 2, no saves), 180 held ticks reach the gate; seat one wins ties.
+
+Both projects use [one Game](../examples/pickup/riders.luau) and [one atlas](../examples/pickup/riders.png). In `ax.toml`, `[atlases]` maps decimal sprite IDs above 2 to local PNG filenames, for example `17 = "riders.png"`. Use non-interlaced 8-bit RGB or RGBA without ancillary chunks. Export validates the image and packs RGBA8 in envelope 8 before the counted mesh list, which may be empty. Missing sprite IDs and out-of-bounds regions skip that sprite. Bitmap font 1 is separate. Without an atlas the existing envelopes still apply.
+
+Flight selects animations by mesh and zero-based source order (`clip-0` through `clip-255` within the byte index and import budgets), not by display name. The two Rise clips move on different axes. Change the lead's `clip-0` to `clip-1`: it dives instead of rising without changing the score. After a release build run `python tools/round_check.py fresh-directory` from the checkout for moved-ROM captures and controls at tick 179 in both views.
 
 In PowerShell, put `ax-devkit.exe` and the regular file `game.axrom` in a stable local folder. No project, session or Console is needed:
 
@@ -246,7 +254,7 @@ The exporter already accepts [specific mesh and audio inputs](adr/0004-cartridge
 
 ## Record two local seats in a Windows window
 
-Return to the [four-tick duel’s](#try-the-pickup-duel) `play` directory with `pickup.axrom` and `duel.json`. This explicit split overrides the usual shared keyboard/mouse assignment. It requires one keyboard, one mouse, two slots, a mesh and exactly one declared button (`move` here). No controller is required. Use a fresh output name each run.
+Return to the [four-tick duel’s](#try-the-pickup-duel) `play` directory with `pickup.axrom` and `duel.json`. This explicit split overrides the usual shared keyboard/mouse assignment. It requires one keyboard, one mouse, two slots and exactly one declared button (`move` here). No controller is required. Use a fresh output name each run.
 
 ```sh
 "$bin/ax-console" window pickup.axrom --session duel.json --ticks 3600 --split-kbm --out keyboard
