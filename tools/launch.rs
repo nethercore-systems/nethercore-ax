@@ -13,6 +13,8 @@ pub struct Plan {
     pub checks: Vec<(u16, Vec<i32>)>,
     pub remote: Option<u8>,
     pub arrivals: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_work: Option<serde_json::Value>,
 }
 
 /// Compare against independently reconstructed provenance, not a trace or a version label.

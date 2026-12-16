@@ -167,6 +167,16 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
             let plan_file = format!("{receipt}.json");
             let mut args = base.to_vec();
             let mut schedule = None;
+            let late = pass != 2;
+            let work = match &case.replay {
+                Some(r) if late => ax_bench::game::Work {
+                    restores: 1,
+                    max_depth: r.depth.into(),
+                    resimulated: r.depth.into(),
+                    stalls: r.stalls.into(),
+                },
+                _ => Default::default(),
+            };
             if pass == 1 {
                 args = vec!["run", "game.axrom", "--replay", &recording];
             } else if let Some(r) = &case.replay {
@@ -186,6 +196,7 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
                     version: 1,
                     remote,
                     arrivals,
+                    expected_work: Some(json!(work)),
                     watches: r.watches.clone(),
                     checks: r.checks.clone(),
                 };
@@ -228,6 +239,11 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
                 && report["initialized"] == true
                 && report["requested"] == case.ticks
                 && report["forward"] == case.ticks
+                && report["restores"] == work.restores
+                && report["max_depth"] == work.max_depth
+                && report["resimulated"] == work.resimulated
+                && report["stalls"] == work.stalls
+                && report["attempts"] == u64::from(case.ticks) + work.stalls
                 && report["last_confirmed"] == case.ticks - 1
                 && report.get("first_difference") == Some(&Value::Null)
                 && report["result"] == json!(case.expect.result())
@@ -251,17 +267,9 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
                 && id["required"] == json!(["cpu_game"])
                 && id["effective"] == id["required"];
             if let Some(r) = &case.replay {
-                let late = pass != 2;
-                let depth = if late { r.depth } else { 0 };
-                let stalls = if late { r.stalls } else { 0 };
                 ok &= report["trace_sha256"]
                     .as_str()
                     .is_some_and(|s| s.len() == 64)
-                    && report["restores"] == u8::from(late)
-                    && report["max_depth"] == depth
-                    && report["resimulated"] == depth
-                    && report["stalls"] == stalls
-                    && report["attempts"] == u32::from(case.ticks) + u32::from(stalls)
                     && id["session_file_sha256"] == session
                     && id["schema_file_sha256"] == hash(&schema);
                 if let Some(original) = &first {
@@ -289,12 +297,7 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
                     ok &= report["artifacts"] == json!([]);
                 }
             } else {
-                ok &= id["roster"] == "local"
-                    && report["artifacts"] == json!([])
-                    && report["attempts"] == case.ticks
-                    && ["restores", "max_depth", "resimulated", "stalls"]
-                        .iter()
-                        .all(|k| report[*k] == 0);
+                ok &= id["roster"] == "local" && report["artifacts"] == json!([]);
             }
             if !ok {
                 let at = report["failed_tick"].as_i64().map_or_else(

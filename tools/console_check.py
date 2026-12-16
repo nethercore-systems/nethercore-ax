@@ -200,32 +200,46 @@ def check_distribution(bin_dir, root, env):
                                              result=late['result'] if tick >= 179 else None)
         assert report['artifacts'] == [] and report['identity'] == late['identity']
 
-    # Change a watched reset, not the score. Reproduce outside the project
-    # using only the detached ROM and recording, then restore the suite.
+    # A wrong watched reset and a wrong correction depth must both travel
+    # with the recording, independent of the actual rows and work totals.
     spec = root / 'edited/tests.json'
     saved = spec.read_bytes()
-    wrong = json.loads(saved)
-    wrong['scenarios'][2]['replay']['checks'][4][1][0] = 21
-    spec.write_text(json.dumps(wrong))
-    prior = set(root.glob('ax-test-*'))
-    failure = run('test edited --scenario late', 1).stdout
-    assert b'late failed: tick 181:' in failure
-    failed, = set(root.glob('ax-test-*')) - prior
-    detached = root / 'detached'
-    detached.mkdir()
-    for name in ('game.axrom', 'case-2.axr'):
-        shutil.copyfile(failed / name, detached / name)
-    for exe, code, name in [(console, 1, 'same'), (bin_dir.parent / 'debug' / console.name, 2, 'other')]:
-        p = sp.run([exe, 'run', 'game.axrom', '--replay', 'case-2.axr', '--out', name],
-                   cwd=detached, env=env, capture_output=True, timeout=45)
-        assert p.returncode == code and not p.stdout and p.stderr, p
-        report = json.loads((detached / name / 'report.json').read_bytes())
-        if code == 1:
-            assert report['first_difference'] == dict(tick=181, watch='x.1', expected=21, actual=20)
-            assert not report['partial'] and report['last_confirmed'] == 182
+    for case in ('reset', 'depth'):
+        wrong = json.loads(saved)
+        plan = wrong['scenarios'][2]['replay']
+        if case == 'reset':
+            plan['checks'][4][1][0] = 21
         else:
-            assert not report['initialized'] and report['reason'] == 'identity_mismatch'
-            assert report['first_difference'] is None
+            plan['from'] = 178  # First delayed sample matches prediction.
+        spec.write_text(json.dumps(wrong))
+        prior = set(root.glob('ax-test-*'))
+        failure = run('test edited --scenario late', 1).stdout
+        failed, = set(root.glob('ax-test-*')) - prior
+        recorded = json.loads((failed / 'case-2/report.json').read_bytes())
+        assert recorded['exit'] == 1 and not recorded['partial']
+        diff = recorded['first_difference']
+        if case == 'reset':
+            assert b'late failed: tick 181:' in failure
+            assert diff == dict(tick=181, watch='x.1', expected=21, actual=20)
+        else:
+            assert b'late failed: tick 182:' in failure
+            assert b'"max_depth":2' in failure and b'"max_depth":1' in failure
+            assert diff['expected']['max_depth'] == 2 and diff['actual']['max_depth'] == 1
+        detached = root / case
+        detached.mkdir()
+        for name in ('game.axrom', 'case-2.axr'):
+            shutil.copyfile(failed / name, detached / name)
+        for exe, code, name in [(console, 1, 'same'), (bin_dir.parent / 'debug' / console.name, 2, 'other')]:
+            p = sp.run([exe, 'run', 'game.axrom', '--replay', 'case-2.axr', '--out', name],
+                       cwd=detached, env=env, capture_output=True, timeout=45)
+            assert p.returncode == code and not p.stdout and p.stderr, p
+            report = json.loads((detached / name / 'report.json').read_bytes())
+            if code == 1:
+                assert report['first_difference'] == diff
+                assert not report['partial'] and report['last_confirmed'] == 182
+            else:
+                assert not report['initialized'] and report['reason'] == 'identity_mismatch'
+                assert report['first_difference'] is None
     stalled = json.loads(saved)
     stalled['scenarios'][2]['replay']['stalls'] = 32
     spec.write_text(json.dumps(stalled))
@@ -237,6 +251,13 @@ def check_distribution(bin_dir, root, env):
     entry.write_bytes(source.replace(b'local function update()', b'local function update() assert(false)'))
     assert b'late failed: tick 0: guest_error' in run('test edited --scenario late', 1).stdout
     entry.write_bytes(source)
+    mesh = root / 'edited/mesh.json'
+    original_mesh = mesh.read_bytes()
+    decimal = json.loads(original_mesh)
+    decimal['positions'][-1][2] = 0.231
+    mesh.write_text(json.dumps(decimal))
+    assert passed(run('test edited --scenario late').stdout, b'late')
+    mesh.write_bytes(original_mesh)
     assert passed(run('test edited --scenario late').stdout, b'late')
     run('test original --scenario missing', 1)
     for project, name, other in [('sensor', 'lanes', 'two-lanes'), ('edited', 'second', 'millisecond')]:

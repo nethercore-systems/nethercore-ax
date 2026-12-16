@@ -646,13 +646,14 @@ impl<'a> Run<'a> {
                 },
                 |_| {},
             );
-            self.forward = game.frame();
+            // A failed resimulation leaves the VM cursor behind completed forward work.
+            self.forward = self.forward.max(game.frame());
             self.last_confirmed = game.last_confirmed();
             self.work = game.work();
             if let Some(reason) = limit {
                 return Err(fail(reason, self.forward));
             }
-            let ran = dispatch.map_err(|e| Failure::from(e).phase("update").at(self.forward))?;
+            let ran = dispatch.map_err(|e| Failure::from(e).phase("update").at(game.frame()))?;
             if let Some(rows) = &mut self.boundaries
                 && rows.len() < self.attempts as usize
             {
@@ -736,8 +737,12 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     } else {
         run.execute(args, dir, &budgets)
     };
+    let partial = result.as_ref().is_err_and(|e| e.exit != 1);
+    if partial {
+        run.result = None;
+    }
     let mut report = json!({
-        "version": 1, "partial": result.as_ref().is_err_and(|e| e.exit != 1), "artifacts": [],
+        "version": 1, "partial": partial, "artifacts": [],
     });
     let status = match &result {
         Ok(()) => {

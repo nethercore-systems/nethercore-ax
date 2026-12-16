@@ -37,12 +37,28 @@ fn scheduled_pickup() {
         c.invoke(name, "4", &format!("{script} --record plan.json"), exit);
         receipt(&c, name)
     };
+    let mut malformed = plan.clone();
+    malformed["expected_work"] = json!({"restores":1,"max_depth":2,"resimulated":2,"stalls":8193});
+    assert_eq!(
+        record("bad-work", WAIT, &malformed, 2)["reason"],
+        "invalid_schedule"
+    );
     let late = record("late", WAIT, &plan, 0);
     assert_eq!(late["result"], score(0, 1));
     assert_eq!(late["restores"], 1);
     assert_eq!(late["max_depth"], 2);
     assert_eq!(late["resimulated"], 2);
     assert_eq!(late["stalls"], 1);
+    for key in ["absent", "x"] {
+        let mut missing = plan.clone();
+        missing["checks"] = json!([]);
+        missing["watches"] = json!([[key, null]]);
+        let partial = record(key, WAIT, &missing, 2);
+        assert_eq!(partial["reason"], "missing_integer_watch");
+        assert_eq!(partial["partial"], true);
+        assert_eq!(partial["result"], Value::Null);
+        assert!(!c.cwd.join(key).join("run.axr").exists());
+    }
     let data = fs::read(c.cwd.join("late/run.axr")).unwrap();
     let end = data.iter().position(|&b| b == b'\n').unwrap();
     let header: Value = serde_json::from_slice(&data[..end]).unwrap();
@@ -86,6 +102,8 @@ fn scheduled_pickup() {
         json!({"tick":1,"watch":"x.1","expected":-1,"actual":0})
     );
     assert_eq!(bad["last_confirmed"], 3);
+    assert_eq!(bad["partial"], false);
+    assert_eq!(bad["result"], score(1, 0));
     c.put("run.axr", fs::read(c.cwd.join("changed/run.axr")).unwrap());
     assert_eq!(
         replay(&c, "again", "", 1)["first_difference"],
@@ -143,6 +161,8 @@ fn scheduled_pickup() {
     let original = std::str::from_utf8(&data[..end]).unwrap();
     for (name, before, after, reason) in [
         ("unknown", "\"contract\":1,", "", "unknown_identity"),
+        ("noncanonical", "0.25]", "0.250]", "invalid_recording"),
+        ("bounds", "0.25]", "0.26]", "identity_mismatch"),
         (
             "contract",
             "\"contract\":1",
@@ -188,10 +208,27 @@ fn scheduled_pickup() {
     );
     plan["arrivals"] = json!([0, 4, 4, 4]);
     let fault = record("fault", WAIT, &plan, 4);
+    assert_eq!(fault["forward"], 2);
     assert_eq!(fault["failed_tick"], 2);
     assert_eq!(fault["reason"], "work_budget");
     assert_eq!(fault["artifacts"], json!([]));
     assert!(!c.cwd.join("fault/run.axr").exists());
+    c.export(
+        PROJECT,
+        &ENTRY.replace(
+            "update = function()",
+            "update = function() if ax.released(1, 1) then while true do end end",
+        ),
+    );
+    let repeated = record("repeated", WAIT, &plan, 4);
+    assert_eq!(repeated["reason"], "work_budget");
+    assert_eq!(repeated["forward"], 3);
+    assert_eq!(repeated["failed_tick"], 1);
+    assert_eq!(repeated["last_confirmed"], 0);
+    assert_eq!(repeated["restores"], 1);
+    assert_eq!(repeated["resimulated"], 0);
+    assert_eq!(repeated["result"], Value::Null);
+    assert!(!c.cwd.join("repeated/run.axr").exists());
     c.export(PROJECT, ENTRY);
     replay(&c, "after-fault", "", 0);
 }

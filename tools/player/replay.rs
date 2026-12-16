@@ -87,8 +87,8 @@ struct Header {
     schema: String,
     expect: Option<String>,
     plan: launch::Plan,
-    #[serde(default)]
-    identity: Value,
+    // Preserve canonical mesh decimals without changing JSON parsing for importers.
+    identity: Option<Box<serde_json::value::RawValue>>,
     rows: Vec<Vec<i32>>,
     boundaries: Vec<(Frame, Option<Frame>)>,
     work: Value,
@@ -99,6 +99,13 @@ pub struct Recording {
     header: Header,
     pub inputs: Option<Vec<u8>>,
     inspect: Option<(usize, usize)>,
+}
+
+fn valid_work(work: &Value) -> bool {
+    work.as_object().is_some_and(|w| w.len() == 4)
+        && ["restores", "max_depth", "resimulated", "stalls"]
+            .iter()
+            .all(|k| work[*k].as_u64().is_some_and(|v| v <= u64::from(MAX_STEPS)))
 }
 
 fn invalid() -> Failure {
@@ -118,17 +125,14 @@ impl Recording {
             .position(|&b| b == b'\n')
             .ok_or_else(invalid)?;
         let h: Header = input::parse(&bytes[..end], "replay")?;
-        if h.identity.is_null() {
+        if h.identity.is_none() {
             return Err(Failure::input("unknown_identity", "identity"));
         }
         let n = usize::from(h.ticks);
         if h.version != 1
             || serde_json::to_vec(&h.result).unwrap().len() > 2048
             || !h.result.is_null() && h.result["tick"].as_u64().is_none_or(|t| t >= n as u64)
-            || h.work.as_object().is_none_or(|w| w.len() != 4)
-            || ["restores", "max_depth", "resimulated", "stalls"]
-                .iter()
-                .any(|k| h.work[*k].as_u64().is_none_or(|v| v > u64::from(MAX_STEPS)))
+            || !valid_work(&h.work)
             || !(1..=MAX_TICKS).contains(&h.ticks)
             || h.session.len() > input::JSON_LIMIT
             || h.schema.len() > input::JSON_LIMIT
@@ -199,7 +203,7 @@ impl Recording {
             schema: text(schema, "input_schema")?,
             expect: expect.map(|n| text(n, "expect")).transpose()?,
             plan: input::parse(&files::bytes(plan, "schedule", 64 << 10)?, "schedule")?,
-            identity: Value::Null,
+            identity: None,
             rows: vec![],
             boundaries: vec![],
             work: Value::Null,
@@ -242,6 +246,7 @@ impl Recording {
         let schedule = serde_json::to_vec(p).unwrap();
         if p.version != 1
             || schedule.len() > 64 << 10
+            || p.expected_work.as_ref().is_some_and(|w| !valid_work(w))
             || !(1..=8).contains(&p.watches.len())
             || p.watches.iter().enumerate().any(|(j, (k, i))| {
                 !(1..=64).contains(&k.len())
@@ -275,9 +280,14 @@ impl Recording {
         if let Some(slot) = p.remote {
             id["roster"] = json!({"remote":slot});
         }
-        if self.inputs.is_some() {
-            launch::compare_identity(id, &self.header.identity)
-                .map_err(|r| Failure::input(r, "identity"))?;
+        if let Some(recorded) = &self.header.identity
+            && recorded.get() != serde_json::to_string(id).unwrap()
+        {
+            // Decode only to distinguish missing or changed provenance. Even
+            // equivalent values in a noncanonical spelling must be refused.
+            let actual = serde_json::from_str(recorded.get()).map_err(|_| invalid())?;
+            launch::compare_identity(id, &actual).map_err(|r| Failure::input(r, "identity"))?;
+            return Err(invalid());
         }
         let Some(slot) = p.remote else {
             return Ok(None);
@@ -351,17 +361,17 @@ impl Recording {
                 json!({"tick":i as Frame-1,"watch":label(key,*index),"value":rows[i][j],"result":run.result.as_ref().filter(|r| r.tick < i as Frame)}),
             );
         }
+        let mut difference = |tick: Frame, expected: Value, actual: Value| {
+            if run
+                .first_difference
+                .as_ref()
+                .is_none_or(|d| d["tick"].as_i64() > Some(tick.into()))
+            {
+                run.first_difference =
+                    Some(json!({"tick":tick,"expected":expected,"actual":actual}));
+            }
+        };
         if self.inputs.is_some() {
-            let mut difference = |tick: Frame, expected: Value, actual: Value| {
-                if run
-                    .first_difference
-                    .as_ref()
-                    .is_none_or(|d| d["tick"].as_i64() > Some(tick.into()))
-                {
-                    run.first_difference =
-                        Some(json!({"tick":tick,"expected":expected,"actual":actual}));
-                }
-            };
             if let Some(i) = (0..boundaries.len().max(h.boundaries.len()))
                 .find(|&i| boundaries.get(i) != h.boundaries.get(i))
             {
@@ -382,14 +392,24 @@ impl Recording {
                     .min(run.result.as_ref().map_or(run.forward, |r| r.tick));
                 difference(tick, h.result.clone(), json!(run.result));
             }
-            if h.work != json!(run.work) {
-                difference(run.forward - 1, h.work.clone(), json!(run.work));
+        }
+        // Keep the author's assertion separate from what actually happened.
+        let work = json!(run.work);
+        for expected in h
+            .plan
+            .expected_work
+            .iter()
+            .chain(self.inputs.is_some().then_some(&h.work))
+        {
+            if *expected != work {
+                difference(run.forward - 1, expected.clone(), work.clone());
             }
-        } else {
-            h.identity = run.identity.clone();
+        }
+        if self.inputs.is_none() {
+            h.identity = Some(serde_json::value::to_raw_value(&run.identity).unwrap());
             h.rows = rows;
             h.boundaries = boundaries;
-            h.work = json!(run.work);
+            h.work = work;
             h.result = json!(run.result);
             let mut bytes = serde_json::to_vec(h).unwrap();
             if bytes.len() > HEADER || bytes.len() + 1 + samples.len() * Sample::BYTE_LEN > LIMIT {
