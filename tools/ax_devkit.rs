@@ -60,7 +60,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(writeln!(out, "{USAGE}")?);
         }
         [cmd, kind, path] if cmd == "inspect" && kind == "rom" => {
-            let view = devkit::inspect(Path::new(path))?;
+            let (view, _) = devkit::inspect(Path::new(path), |_| {})?;
             return Ok(writeln!(out, "{view:#}")?);
         }
         [cmd, project, output] if cmd == "export" => {

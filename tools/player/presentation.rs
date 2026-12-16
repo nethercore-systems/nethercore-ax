@@ -208,59 +208,20 @@ impl<'a> Scene<'a> {
             return Err(unsupported("output_copy"));
         }
 
-        let bytes = asset.geometry();
-        let mut image_staging = 0;
-        let images = if let Some(i) = asset.images {
-            let [width, height] = i.size;
-            if width.max(height) > device.limits().max_texture_dimension_2d
-                || i.layers > device.limits().max_texture_array_layers
-                || !uses(w::TextureFormat::Rgba8Unorm).contains(U::COPY_DST | U::TEXTURE_BINDING)
-            {
-                return Err(unsupported("material_images"));
-            }
-            let pitch = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
-            image_staging = (pitch as usize)
-                .saturating_mul(height as usize)
-                .saturating_mul(i.layers as usize);
-            Some((
-                w::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: i.layers,
-                },
-                i.pixels,
-            ))
-        } else {
-            None
-        };
-        let upload = Some(
-            budgets
-                .reserve(Pool::Temporary, bytes.len().saturating_add(image_staging))
-                .map_err(|_| unsupported("mesh_staging"))?,
-        );
-        let (vertices, indices) = bytes.split_at(asset.vertices().len());
         let begin = Instant::now();
-        let (renderer, mesh) = if asset.has_surface() {
-            MeshRenderer::surface(
-                &device,
-                &queue,
-                vertices,
-                indices,
-                images,
-                asset.skin.is_some(),
-            )
-        } else if asset.skin.is_some() {
-            MeshRenderer::skinned(&device, vertices, indices)
-        } else if asset.has_normals() {
-            MeshRenderer::smooth(&device, vertices, indices)
-        } else {
-            MeshRenderer::positions(&device, vertices, indices)
-        };
+        let (renderer, mesh, upload, image_staging) = surface::upload(
+            &device,
+            &queue,
+            &asset,
+            budgets,
+            uses(w::TextureFormat::Rgba8Unorm),
+        )
+        .map_err(unsupported)?;
         let blit = Blit::new(&device, format, true);
         let report = json!({"adapter": info.name, "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
             "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
             "image_bytes":asset.images.map_or(0, |i| i.pixels.len()), "image_staging":image_staging,
-            "mesh_uploads":1, "mesh_bytes":bytes.len(), "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
+            "mesh_uploads":1, "mesh_bytes":asset.geometry().len(), "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
         let scene = Self {
             asset,
             budgets,
@@ -270,7 +231,7 @@ impl<'a> Scene<'a> {
             renderer,
             mesh,
             bitmap: None,
-            upload,
+            upload: Some(upload),
             hdr_copy: uses(HDR).contains(U::COPY_SRC),
             blit,
             format,
@@ -323,20 +284,7 @@ impl<'a> Scene<'a> {
                     let pose = &mut palettes[instance * joints..][..joints];
                     skin.sample_clip(draw.clip.into(), draw.seconds, pose)
                         .map_err(|_| unsupported("pose_range"))?;
-                    // Bound every product and partial sum, not just two opposite
-                    // corners after rotation. Allow for weight rounding as well.
-                    let [lo, hi] = bounds.map(Vec3::from);
-                    let extent = lo.abs().max(hi.abs()).extend(1.);
-                    let mut radius = Vec3::ZERO;
-                    for joint in pose {
-                        let m = Mat4::from_cols_array(joint);
-                        let limit = (m.abs() * extent).truncate() * 1.00001;
-                        if !limit.is_finite() {
-                            return Err(unsupported("pose_range"));
-                        }
-                        radius = radius.max(limit);
-                    }
-                    bounds = [(-radius).to_array(), radius.to_array()];
+                    bounds = surface::pose_bounds(bounds, pose).map_err(unsupported)?;
                 }
                 for bound in bounds {
                     if !clip
@@ -448,12 +396,7 @@ impl<'a> Scene<'a> {
         let pixels = span as usize * height as usize;
         let instances: usize = views.iter().map(|view| view.meshes.len()).sum();
         let quads: usize = views.iter().map(|v| v.hud.len()).sum();
-        // Bound even adversarial overdraw (every triangle covers its entire view).
-        let triangles = self.asset.indices().len() / 3;
-        let work = triangles
-            .saturating_mul(instances)
-            .saturating_add(2 * quads);
-        if work.saturating_mul(pixels) > 1 << 30 {
+        if !surface::fits_frame(pixels, self.mesh.triangles(instances), quads) {
             return Err(unsupported("frame_work"));
         }
         let _plan = self

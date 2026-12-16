@@ -1,9 +1,11 @@
-//! Only a published, fresh stage can launch Game. CLI waits; Workshop polls.
+//! Only a fresh stage can launch Console. CLI waits; Workshop polls.
 use crate::{examples, launch};
 use ax_bench::cartridge::{
     self,
     export::{Build, build, build_with_limit},
 };
+use ax_bench::peer::Hashed;
+use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::{self, Read},
@@ -24,11 +26,40 @@ pub enum Error {
     Child(ExitStatus, Option<PathBuf>),
 }
 
-pub fn inspect(path: &Path) -> Result<serde_json::Value, Error> {
+fn open_rom(path: &Path) -> Result<Hashed<fs::File>, Error> {
     if !path.symlink_metadata().is_ok_and(|m| launch::regular(&m)) {
         return Err(Error::InvalidFile);
     }
-    cartridge::inspect(fs::File::open(path).map_err(Error::Open)?).map_err(Error::Inspect)
+    Ok(Hashed(
+        fs::File::open(path).map_err(Error::Open)?,
+        Sha256::new(),
+    ))
+}
+
+pub fn inspect(
+    path: &Path,
+    visit: impl FnOnce(&cartridge::StaticMesh<'_>),
+) -> Result<(serde_json::Value, [u8; 32]), Error> {
+    let mut input = open_rom(path)?;
+    let report = cartridge::inspect_mesh(&mut input, visit).map_err(Error::Inspect)?;
+    Ok((report, input.1.finalize().into()))
+}
+
+pub fn open_inspected(dir: &Path, path: &Path, digest: &[u8; 32]) -> Result<Console, Error> {
+    let mut input = open_rom(path)?;
+    let mut copy = fs::File::create_new(dir.join("game.axrom")).map_err(Error::Open)?;
+    let size = io::copy(
+        &mut (&mut input).take(cartridge::MAX_PACKAGED_BYTES as u64 + 1),
+        &mut copy,
+    )
+    .map_err(Error::Open)?;
+    drop(copy);
+    if size > cartridge::MAX_PACKAGED_BYTES as u64 || input.1.finalize()[..] != digest[..] {
+        return Err(Error::Stage(
+            "ROM changed. Drop it again to inspect the new file.".into(),
+        ));
+    }
+    console(dir, &["open", "game.axrom"])
 }
 
 pub struct Job<'a> {
@@ -109,12 +140,30 @@ impl<'a> Job<'a> {
             .publish(&self.output)
             .map_err(Error::Publish)?;
         self.play
-            .map(|(dir, window)| console(dir, window))
+            .map(|(dir, window)| {
+                let (mode, ticks, input) = if window {
+                    ("window", "3600", "--split-kbm")
+                } else {
+                    ("run", "14", "--neutral")
+                };
+                console(
+                    dir,
+                    &[
+                        mode,
+                        "game.axrom",
+                        "--session",
+                        "session.json",
+                        "--ticks",
+                        ticks,
+                        input,
+                    ],
+                )
+            })
             .transpose()
     }
 }
 
-fn console(dir: &Path, window: bool) -> Result<Console, Error> {
+fn console(dir: &Path, args: &[&str]) -> Result<Console, Error> {
     // The installation directory is trusted, not the project or PATH.
     let exe = env::current_exe()
         .map_err(Error::Start)?
@@ -122,11 +171,7 @@ fn console(dir: &Path, window: bool) -> Result<Console, Error> {
     if !exe.symlink_metadata().is_ok_and(|m| launch::regular(&m)) {
         return Err(Error::MissingConsole);
     }
-    let (mode, ticks, input) = if window {
-        ("window", "3600", "--split-kbm")
-    } else {
-        ("run", "14", "--neutral")
-    };
+
     let child = Command::new(exe)
         .current_dir(dir)
         .stdin(if cfg!(windows) {
@@ -135,17 +180,8 @@ fn console(dir: &Path, window: bool) -> Result<Console, Error> {
             Stdio::null()
         })
         .stdout(Stdio::null())
-        .args([
-            mode,
-            "game.axrom",
-            "--session",
-            "session.json",
-            "--ticks",
-            ticks,
-            input,
-            launch::DEVKIT_OUT,
-            "receipt",
-        ])
+        .args(args)
+        .args([launch::DEVKIT_OUT, "receipt"])
         .spawn()
         .map_err(Error::Start)?;
     let console = Console {

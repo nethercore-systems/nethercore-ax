@@ -105,6 +105,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             s.confirm = true
             s.message = 'Unsaved changes. Save or close again to discard.'
         end
+        if s.romName and drag then s.world,drag = drag.original,nil end
         if s.panel or s.running then
             if event=='blur' or event=='resize' or event=='close' then s.capture=nil end
             s.view = {0,0,0,0}
@@ -273,7 +274,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         end
         if event == 'paint' then
             local status = s.message
-            if status == '' then status = if not doc then 'Drop a project folder or ax.toml to open' elseif edit then (edit.label or edit.key)..': '..edit.text..'_' else 'Scene  /  ax.toml' end
+            if status == '' then status = if not doc then 'Drop a project to open or an .axrom to inspect' elseif edit then (edit.label or edit.key)..': '..edit.text..'_' else 'Drop an .axrom to inspect' end
             local start = doc and 250 or 92
             row(false,status,start,height-34,width-start-8,28)
             paint(ancestor)

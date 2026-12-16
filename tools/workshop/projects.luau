@@ -5,6 +5,10 @@ return function(ui,s,examples)
         column,line,offset,pages = 0,1,1,{}
     end
     return function(row,rows,event,key,x,y,width,height)
+        if s.romName and not s.pose then
+            reset()
+            s.pose,s.layer,s.orbit,s.showMesh,selected = 0,0,0,false,1
+        end
         local item = examples[s.example]
         local pos, nextLine, top = offset,line,48
         local actions = {}
@@ -14,10 +18,25 @@ return function(ui,s,examples)
         if s.running then
             row('stop','Stop',8,8,76,32)
             row('restart','Restart',88,8,84,32)
-            row(false,item and item.name or 'Saved project',184,8,width-192,32)
+            row(false,s.romName and 'Console / '..s.romName or item and item.name or 'Saved project',184,8,width-192,32)
         else
             row('back',project and 'Scene' or 'Back',8,8,76,32)
-            if item then
+            if s.romName then
+                row(false,'ROM / Read only / '..s.romName,8,48,width-16,28,true)
+                top = 80
+                if s.romLine then
+                    row('run','Open in Console',88,8,144,32)
+                    if s.model then row('model',s.showMesh and 'Report' or 'Preview',236,8,88,32) end
+                    if s.showMesh then
+                        row('orbit','Orbit',8,80,68,28)
+                        if s.layers>0 then row('layer',s.layer==0 and 'Vertex colors' or 'Base layer '..s.layer,80,80,184,28) end
+                        if s.poses>0 then row('pose','Clip '..(s.pose//2+1)..' / Pose '..(s.pose%2+1),268,80,184,28) end
+                        s.view,s.draws = {8,112,width-16,height-154},{}
+                    end
+                else
+                    row(false,'Drop a complete .axrom to retry.',8,80,width-16,26)
+                end
+            elseif item then
                 row('run',item.window and 'Run' or 'Check',88,8,76,32)
                 row('copy','Duplicate',168,8,92,32)
                 row(false,item.name..'  /  Read only',272,8,width-280,32)
@@ -45,18 +64,21 @@ return function(ui,s,examples)
             end
         end
         local src = item and item.files[selected].source or s.source
-        if src and not s.running then
+        if (src or s.romLine) and not s.running and not s.showMesh then
             local more = false
-            while pos <= #src and top+24 <= height-76 and nextLine-line < 24 do
-                local eol = src:find('\n',pos,true) or #src+1
-                local last = if src:sub(eol-1,eol-1)=='\r' then eol-2 else eol-1
-                local text = src:sub(pos+column,if last<pos+column+columns then last else pos+column+columns-1):gsub('[\128-\255]','?')
-                row(false,string.format('%5d  ',nextLine)..text,8,top,width-16,23)
+            local report = s.romLine and s.romLine(nextLine-1)
+            while (report or (src and pos<=#src)) and top+24 <= height-76 and nextLine-line < 24 do
+                local text = report or src
+                local eol = report and #text+1 or text:find('\n',pos,true) or #text+1
+                local last = if text:sub(eol-1,eol-1)=='\r' then eol-2 else eol-1
+                local label = text:sub(pos+column,if last<pos+column+columns then last else pos+column+columns-1):gsub('[\128-\255]','?')
+                row(false,report and label or string.format('%5d  ',nextLine)..label,8,top,width-16,23)
                 if last-pos+1 > column+columns then more = true end
-                pos,nextLine,top = eol+1,nextLine+1,top+24
+                pos,nextLine,top = report and 1 or eol+1,nextLine+1,top+24
+                report = s.romLine and s.romLine(nextLine-1)
             end
             if #pages>0 then row('prev','Previous',8,height-72,86,28) end
-            if pos<=#src then row('next','Next',98,height-72,64,28) end
+            if report or (src and pos<=#src) then row('next','Next',98,height-72,64,28) end
             if column>0 then row('left','Left',166,height-72,60,28) end
             if more then row('right','Right',230,height-72,60,28) end
         end
@@ -90,12 +112,17 @@ return function(ui,s,examples)
         if not a then return end
         s.capture,s.message,s.overflow=nil,'',nil
         if a=='back' then
-            s.focus = item and 'examples' or 'source'
+            s.focus = s.romName and 'tree' or item and 'examples' or 'source'
+            s.romName,s.romLine,s.model,s.showMesh = nil,nil,nil,nil
             s.panel,s.source,s.example = nil,nil,nil
             selected=1
             reset()
+        elseif a=='model' then s.showMesh=not s.showMesh
+        elseif a=='layer' then s.layer=(s.layer+1)%(s.layers+1)
+        elseif a=='pose' then s.pose=(s.pose+1)%s.poses
+        elseif a=='orbit' then s.orbit+=0.25
         elseif a=='run' or a=='check' or a=='stop' or a=='restart' then
-            if a~='restart' then s.mode=a end
+            if a~='restart' then s.mode=if s.romName and a=='run' then 'console' else a end
             s.request=s.mode
         elseif a=='copy' then s.typing,s.input=true,''
         elseif actions[a] then
