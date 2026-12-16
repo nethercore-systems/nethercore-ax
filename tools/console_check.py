@@ -156,6 +156,66 @@ def check_distribution(bin_dir, root, env):
     run('try queries sensor')
     assert smoke('sensor')['result']['outcome']['values'] == {'1': 126, '2': 3}
     assert passed(run('test sensor').stdout, b'lanes')
+    spec = root / 'sensor/tests.json'
+    saved = spec.read_bytes()
+    suite_data = json.loads(saved)
+    case, = suite_data['scenarios']
+    expect = case['expect']
+    positional = [1, 2, 13, [126, 3]]
+    before = set(root.glob('ax-test-*'))
+    for bad in ([1, ['move'], [case]],
+                dict(suite_data, scenarios=[['lanes', 14, [0, 0], [], None, expect]]),
+                dict(suite_data, scenarios=[dict(case, expect=positional)])):
+        spec.write_text(json.dumps(bad))
+        error = run('test sensor', 1).stderr
+        assert b'tests.json' in error and b'object' in error and b'line' in error
+    for key in ('buttons', 'held', 'scores'):
+        for field in (key, 'unknown'):
+            token = f'"{key}":'
+            spec.write_text(json.dumps(suite_data).replace(token, f'"{field}": [], {token}'))
+            assert field.encode() in run('test sensor', 1).stderr
+    for name, rule in [('', b'128'), ('x' * 129, b'128'), ('a/b', b'ASCII'), ('lanes', b'duplicate')]:
+        spec.write_text(json.dumps(dict(suite_data, scenarios=[case, dict(case, name=name)])))
+        error = run('test sensor --scenario lanes', 1).stderr
+        assert b'scenarios[1]' in error and rule in error
+    assert set(root.glob('ax-test-*')) == before
+
+    labels = ['aux', 'aux.run', 'x' * 128]
+    cases = [dict(case, name=name) for name in labels]
+    spec.write_text(json.dumps(dict(suite_data, scenarios=cases), sort_keys=True))
+    whole = run('test sensor').stdout
+    stage, = set(root.glob('ax-test-*')) - before
+    for i, name in enumerate(labels):
+        assert passed(whole, name.encode())
+        selected = run(f'test sensor --scenario {name}').stdout
+        assert passed(selected, name.encode()) and selected.count(b' passed: ') == 1
+        assert f'case-{i}'.encode() in selected
+    for name in labels[:2]:
+        assert b'folder name' in run(f'copy queries {name}', 1).stderr
+    assert b'lanes' in run('test sensor --scenario lanes', 1).stderr
+    spec.write_bytes(saved)
+
+    args = 'run game.axrom --session session.json --ticks 14 --input-schema schema.json --inputs inputs-0.bin --expect direct.json --out'
+    for data, code, folder in [(positional, 2, 'array'), (expect, 0, 'named')]:
+        (stage / 'direct.json').write_text(json.dumps(data, sort_keys=True))
+        p = sp.run([console, *args.split(), folder], cwd=stage, env=env, capture_output=True, timeout=45)
+        assert p.returncode == code and not p.stdout, p
+        report = json.loads((stage / folder / 'report.json').read_bytes())
+        if code:
+            assert not report['initialized'] and (report['reason'], report['field']) == ('invalid_json', 'expect')
+        else:
+            assert report['result']['outcome']['values'] == {'1': 126, '2': 3}
+
+    before = set(root.glob('ax-test-*'))
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, 'wb') as broken:
+        p = sp.run([kit, 'test', 'sensor'], cwd=root, env=env, timeout=45,
+                   stdin=sp.DEVNULL, stdout=broken, stderr=sp.PIPE)
+    assert p.returncode == 1 and b'write test output' in p.stderr and b'ax-console' not in p.stderr, p
+    failed, = set(root.glob('ax-test-*')) - before
+    assert failed.name.encode() in p.stderr and not (failed / 'inputs-0.bin').exists()
+    assert passed(run('test sensor').stdout, b'lanes')
     run('copy room catalog')
     catalog = root / 'catalog'
     with wave.open(str(catalog / 'note.wav'), 'wb') as note:
@@ -372,6 +432,7 @@ def check_devkit(bin_dir, root, env):
     run('export source standalone.axrom')
     rom = root / 'standalone.axrom'
     assert json.loads(run('inspect rom standalone.axrom').stdout)['packaged'] == rom.stat().st_size
+    assert b'matching ax-console' in run('test source', 1).stderr
     assert b'matching ax-console' in run('check source missing', 1).stderr
     assert not (root / 'missing/receipt').exists()
     # CI builds both profiles. A real but stale sibling must fail before

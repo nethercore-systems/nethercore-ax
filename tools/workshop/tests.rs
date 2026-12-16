@@ -544,6 +544,18 @@ fn preview_work() {
 fn examples_to_source() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let root = &scratch.0;
+    for example in crate::examples::EXAMPLES {
+        let dir = root.join(example.name);
+        example.copy(&dir)?;
+        let mut sessions = example
+            .sources()
+            .filter(|(name, _)| *name == "session.json");
+        assert_eq!(
+            fs::read(dir.join("session.json"))?,
+            sessions.next().unwrap().1
+        );
+        assert!(sessions.next().is_none());
+    }
     let mut fresh = edited_pickup(root)?;
     let entry = root.join("mine/main.luau");
     let original = include_str!("../../examples/pickup/round.luau");
@@ -728,7 +740,7 @@ fn preview_input_limits() -> Result<()> {
             .unwrap()
             .to_string();
         assert!(
-            error.contains(file) && error.contains("allowance"),
+            error.contains(file) && error.contains("allowance") && !error.contains("ax-preview-"),
             "{file}: {error}"
         );
         assert!(!stage.exists());
@@ -807,6 +819,24 @@ fn paired_preview() -> Result<()> {
             .current_dir(root)
             .output()
     };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        assert!(kit(&["copy", "queries", "probe"])?.status.success());
+        let lock = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(bin("console"))?;
+        let failed = kit(&["test", "probe"])?;
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(
+            failed
+                .stderr
+                .starts_with(b"ax-devkit: cannot open ax-console.exe: ")
+        );
+        drop(lock);
+        assert!(kit(&["test", "probe"])?.status.success());
+    }
     assert!(kit(&["try", "queries", "cli"])?.status.success());
     assert!(kit(&["copy", "workshop", "edit"])?.status.success());
     let mut app = App::start(Some(&root.join("edit")))?;
@@ -820,6 +850,10 @@ fn paired_preview() -> Result<()> {
     assert_eq!(
         fs::read(first.join("run/game.axrom"))?,
         fs::read(root.join("cli/game.axrom"))?
+    );
+    assert_eq!(
+        fs::read(first.join("run/session.json"))?,
+        fs::read(root.join("cli/session.json"))?
     );
     app.dispatch("blur", "", [0.; 2], SIZE)?;
     app.click("restart")?;
@@ -884,6 +918,12 @@ fn paired_preview() -> Result<()> {
     assert_eq!(finish(&mut app)?, "Scores: 9 / 0");
     let session = root.join("edit/session.json");
     let valid = fs::read_to_string(&session)?;
+    fs::remove_file(&session)?;
+    app.click("check")?;
+    let error = app.serve(root).unwrap_err().to_string();
+    assert!(error.starts_with("cannot read session.json: ") && error.contains("os error"));
+    assert!(app.play.is_none());
+    app.check("not s.running and s.dirty and r.training.properties.target==25")?;
     fs::write(&session, valid.replace("pickup-duel", "other"))?;
     app.click("check")?;
     app.serve(root)?;
@@ -938,6 +978,10 @@ fn paired_preview() -> Result<()> {
 
     let mut pickup = edited_pickup(root)?;
     assert!(kit(&["copy", "pickup", "original"])?.status.success());
+    assert_eq!(
+        fs::read(root.join("mine/session.json"))?,
+        fs::read(root.join("original/session.json"))?
+    );
     let original = root.join("original/main.luau");
     assert_eq!(
         fs::read(&original)?,

@@ -10,6 +10,11 @@ pub struct Example {
     files: &'static [(&'static str, &'static [u8])],
 }
 
+const DUEL_SESSION: (&str, &[u8]) = (
+    "session.json",
+    include_bytes!("../examples/pickup/session.json"),
+);
+
 pub const EXAMPLES: &[Example] = &[
     Example {
         name: "workshop",
@@ -26,6 +31,7 @@ pub const EXAMPLES: &[Example] = &[
                 include_bytes!("../examples/pickup/workshop.luau"),
             ),
             ("mesh.json", include_bytes!("../examples/pickup/mesh.json")),
+            DUEL_SESSION,
         ],
     },
     Example {
@@ -43,6 +49,7 @@ pub const EXAMPLES: &[Example] = &[
                 include_bytes!("../examples/pickup/materials.luau"),
             ),
             ("mesh.json", include_bytes!("../examples/pickup/mesh.json")),
+            DUEL_SESSION,
         ],
     },
     Example {
@@ -58,6 +65,7 @@ pub const EXAMPLES: &[Example] = &[
                 include_bytes!("../examples/pickup/round-tests.json"),
             ),
             ("mesh.json", include_bytes!("../examples/pickup/mesh.json")),
+            DUEL_SESSION,
         ],
     },
     Example {
@@ -72,6 +80,7 @@ pub const EXAMPLES: &[Example] = &[
                 "tests.json",
                 include_bytes!("../examples/queries/tests.json"),
             ),
+            DUEL_SESSION,
         ],
     },
     Example {
@@ -95,6 +104,7 @@ pub const EXAMPLES: &[Example] = &[
                 "tests.json",
                 include_bytes!("../examples/pickup/tests.json"),
             ),
+            DUEL_SESSION,
         ],
     },
     Example {
@@ -116,6 +126,7 @@ pub const EXAMPLES: &[Example] = &[
                 "riders.png",
                 include_bytes!("../examples/pickup/riders.png"),
             ),
+            DUEL_SESSION,
         ],
     },
     Example {
@@ -153,6 +164,7 @@ pub const EXAMPLES: &[Example] = &[
                 "wing/mesh.bin",
                 include_bytes!("../examples/pickup/wing/mesh.bin"),
             ),
+            DUEL_SESSION,
         ],
     },
 ];
@@ -164,10 +176,10 @@ pub fn leaf(name: &str) -> Result<&Path, String> {
     Ok(Path::new(name))
 }
 
-pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    File::create_new(path)
+pub fn write(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    File::create_new(dir.join(name))
         .and_then(|mut file| file.write_all(bytes))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+        .map_err(|e| format!("cannot write {name}: {e}"))
 }
 
 impl Example {
@@ -183,15 +195,12 @@ impl Example {
                 launch::create(&dir.join(folder))
                     .map_err(|e| format!("Cannot create {folder}: {e}"))?;
             }
-            write(&dir.join(file), bytes)?;
+            write(dir, file, bytes)?;
         }
         Ok(())
     }
 
     pub fn sources(&self) -> impl Iterator<Item = (&'static str, &'static [u8])> {
-        self.files.iter().copied().chain([(
-            "session.json",
-            include_bytes!("../examples/pickup/session.json").as_slice(),
-        )])
+        self.files.iter().copied()
     }
 }
