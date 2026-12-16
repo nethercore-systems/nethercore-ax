@@ -558,6 +558,83 @@ fn preview_work() {
     assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
 }
 
+// Check the visible bitmap, not the unbounded Luau label.
+fn painted_error(app: &mut App, root: &Path, left: i32, expected: &str) -> Result<()> {
+    use font8x8::{BASIC_FONTS, UnicodeFonts};
+    let message = app.serve(root).unwrap_err().to_string();
+    assert!(app.play.is_none() && !message.contains("ax-preview-"));
+    app.state.set("message", message.as_str())?;
+    for size in [[560, 540], SIZE] {
+        let mut visible = vec![[0u8; 8]; expected.len()];
+        for q in app.dispatch("paint", "", [0.; 2], size)? {
+            let [x, y, _, _] = q.dst;
+            let col = x - left - 8;
+            let row = y - (size[1] as i32 - 24);
+            if q.clip[0] == left
+                && x < q.clip[2]
+                && (0..8).contains(&row)
+                && col >= 0
+                && let Some(bits) = visible.get_mut(col as usize / 8)
+            {
+                bits[row as usize] |= 1 << (col % 8);
+            }
+        }
+        for (bits, ch) in visible.iter().zip(expected.chars()) {
+            assert_eq!(
+                *bits,
+                BASIC_FONTS.get(ch).unwrap(),
+                "{size:?}: expected {expected}, got {message}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn project_input_status() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let dir = root.join("q");
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "queries")
+        .unwrap()
+        .copy(&dir)?;
+    let mut app = App::start(Some(&dir))?;
+    for (op, name, label) in [
+        ("source", "main.luau", "main.luau:1"),
+        ("run", "main.luau", "main.luau:1"),
+        ("run", "session.json", "session.json"),
+    ] {
+        let path = dir.join(name);
+        let data = fs::read(&path)?;
+        let mut check = |why: &str| -> Result<()> {
+            app.click_at(op, [560, 540])?;
+            painted_error(&mut app, root, 250, &format!("{label}: {why}"))
+        };
+        fs::remove_file(&path)?;
+        check("missing; restore file")?;
+        fs::create_dir(&path)?;
+        check("folder; check path")?;
+        fs::remove_dir(&path)?;
+        fs::write(&path, data)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _locked = fs::File::options().read(true).share_mode(0).open(&path)?;
+            check("locked; close file")?;
+        }
+    }
+    app.click_at("source", [560, 540])?;
+    app.serve(root)?;
+    assert_eq!(
+        app.state.get::<String>("source")?,
+        fs::read_to_string(dir.join("main.luau"))?
+    );
+    crate::devkit::Job::project(&dir, &root.join("retry"), false, INPUT_BYTES)?;
+    Ok(())
+}
+
 #[test]
 fn duplicate_folder_limit() -> Result<()> {
     let scratch = projects::Scratch::new()?;
@@ -565,14 +642,21 @@ fn duplicate_folder_limit() -> Result<()> {
     let mut app = App::start(None)?;
     app.click("examples")?;
     app.click("example:queries")?;
+    for (bad, rule) in [
+        ("", "use 1-128 bytes"),
+        ("a/b", "use ASCII letters, digits or . _ -"),
+    ] {
+        app.enter("copy", bad)?;
+        painted_error(&mut app, root, 8, &format!("Invalid folder name: {rule}"))?;
+        app.dispatch("Escape", "", [0.; 2], SIZE)?;
+    }
     app.click("copy")?;
     assert!(app.labels(SIZE)?.contains("128"));
     let name = "a".repeat(128);
     app.dispatch("text", &name, [0.; 2], SIZE)?;
     app.dispatch("text", "a", [0.; 2], SIZE)?;
     app.dispatch("Enter", "", [0.; 2], SIZE)?;
-    let error = app.serve(root).unwrap_err().to_string();
-    assert!(error.contains("128"), "{error}");
+    painted_error(&mut app, root, 8, "Invalid folder name: use 1-128 bytes")?;
     assert_eq!(fs::read_dir(root)?.count(), 0);
     app.dispatch("Backspace", "", [0.; 2], SIZE)?;
     app.dispatch("Enter", "", [0.; 2], SIZE)?;
@@ -973,7 +1057,7 @@ fn paired_preview() -> Result<()> {
     fs::remove_file(&session)?;
     app.click("check")?;
     let error = app.serve(root).unwrap_err().to_string();
-    assert!(error.starts_with("cannot read session.json: ") && error.contains("os error"));
+    assert!(error.starts_with("session.json: missing; restore file") && error.contains("os error"));
     assert!(app.play.is_none());
     app.check("not s.running and s.dirty and r.training.properties.target==25")?;
     fs::write(&session, valid.replace("pickup-duel", "other"))?;

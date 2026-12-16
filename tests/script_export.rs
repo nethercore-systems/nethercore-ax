@@ -822,7 +822,7 @@ fn gltf_static_mesh_export_and_recovery() {
     reject("exceeds");
     fs::write(&asset, text).unwrap();
     fs::remove_file(&buffer).unwrap();
-    reject("mesh.bin:1: cannot open project file:");
+    reject("mesh.bin:1: missing; restore file");
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&output, &buffer).unwrap();

@@ -128,7 +128,7 @@ pub const IDENTIFIER_BYTES: usize = 128;
 
 pub fn identifier(name: &str) -> Result<(), &'static str> {
     if !(1..=IDENTIFIER_BYTES).contains(&name.len()) {
-        return Err("use 1–128 bytes");
+        return Err("use 1-128 bytes");
     }
     if !name.as_bytes()[0].is_ascii_alphanumeric() {
         return Err("start with an ASCII letter or digit");
@@ -140,7 +140,7 @@ pub fn identifier(name: &str) -> Result<(), &'static str> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     {
-        return Err("use only ASCII letters, digits, dots, underscores and hyphens");
+        return Err("use ASCII letters, digits or . _ -");
     }
     Ok(())
 }
