@@ -322,12 +322,51 @@ impl Project {
         Ok(())
     }
 
-    /// Bind only to a fresh metered Editor VM, before any trusted Luau runs.
-    pub fn grant(&self, access: Access) -> mlua::Result<(HostVm, Grant)> {
+    /// Host-only: resolve the original root, never a path supplied by a tool.
+    pub fn root(&self) -> Result<PathBuf, Diagnostic> {
+        let b = self.0.borrow();
+        check_root(&b.root)?;
+        Ok(b.root.clone())
+    }
+
+    pub fn entry(&self) -> Result<String, Diagnostic> {
+        let b = self.0.borrow();
+        input(&b.root, "main.luau", b.limits)
+    }
+
+    /// Host-only save of the fixed Game entry, independent of the scene grant.
+    pub fn save_entry(&self, original: &str, text: &str) -> Result<(), Diagnostic> {
+        if text.len() > self.0.borrow().limits.input_bytes {
+            return Err(Diagnostic::new("limit", "main.luau exceeds host allowance"));
+        }
+        replace(&self.root()?.join("main.luau"), text.as_bytes(), || {
+            if self.entry()? != original {
+                return Err(Diagnostic::new(
+                    "external",
+                    "main.luau changed on disk. Reopen Source.",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    /// Workshop can browse bundled sources before a project is granted.
+    pub fn editor() -> mlua::Result<HostVm> {
         let vm = HostVm::fixture(Profile::Editor { allow_clock: false }, false)?;
-        let grant = Grant(Rc::new(access));
         vm.run(|lua| {
             let env = Bindings::Document.environment(lua)?;
+            #[cfg(test)]
+            lua.set_named_registry_value("ax.trusted", lua.globals())?;
+            lua.set_globals(env)
+        })?;
+        Ok(vm)
+    }
+
+    /// Bind only to a fresh metered Editor VM, before any trusted Luau runs.
+    pub fn grant(&self, access: Access) -> mlua::Result<(HostVm, Grant)> {
+        let vm = Self::editor()?;
+        let grant = Grant(Rc::new(access));
+        vm.run(|lua| {
             let api = lua.create_table()?;
             for op in ["list", "read", "edit", "undo", "redo", "save"] {
                 let project = Rc::downgrade(&self.0);
@@ -408,11 +447,7 @@ impl Project {
                 api.set(op, call)?;
             }
             api.set_readonly(true);
-            // Replace, never inherit, mlua's filesystem-backed require.
-            #[cfg(test)]
-            lua.set_named_registry_value("ax.trusted", lua.globals())?;
-            env.set("project", api)?;
-            lua.set_globals(env)
+            lua.globals().set("project", api)
         })?;
         Ok((vm, grant))
     }

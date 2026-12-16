@@ -1,4 +1,5 @@
-return function(ui, s, preview, replace, quote, number, projectPoint)
+return function(ui, s, preview, replace, quote, number, projectPoint, examples, projects)
+    local panel = projects(ui,s,examples)
     local file = 'ax.toml'
     local records, fields, ids, names = {}, {}, {}, {}
     local doc, edit, drag, hidden, picker, palette
@@ -91,19 +92,43 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
         local function row(id,label,l,t,w,h,selected,right,bottom,group)
             ui.row(rows,id,label,l-l%1,t-t%1,w-w%1,h-h%1,right or width,bottom or height,selected,group or id)
         end
+        local function paint(ancestor)
+            local focus = ui.resolve(rows,s,nil,nil,ancestor)
+            for i = 1,rows.n do
+                local r = rows[i]
+                if i == focus then r[6] = 0x12578aff elseif r.selected then r[6] = 0x075040ff end
+            end
+        end
+        if event == 'down' or event == 'Enter' or event == 'text' then s.confirm = nil end
+        if event == 'close' then
+            s.close = not (s.dirty or s.typing) or s.confirm
+            s.confirm = true
+            s.message = 'Unsaved changes. Save or close again to discard.'
+        end
+        if s.panel or s.running then
+            if event=='blur' or event=='resize' or event=='close' then s.capture=nil end
+            s.view = {0,0,0,0}
+            panel(row,rows,event,key,x,y,width,height)
+            if event=='paint' then paint() end
+            return rows
+        end
         local narrow = width < 900
         local left = hidden and 8 or (narrow and 156 or 206)
         local right = narrow and width-8 or width-304
         local bottom = narrow and height-322 or height-42
         s.view = {left,52,right-left,bottom-52}
         row('tree',hidden and 'Show hierarchy' or 'Hide hierarchy',width-176,8,168,32,hidden)
+
         local controls = {}
         local visible = {}
         local stacked = {}
         local node = records[s.selected]
         local choices
+        if doc then row('scene','New scene',8,8,98,32) end
+        row('examples','Examples',8,height-34,80,28)
         if doc then
-            row('scene','New scene',8,8,98,32)
+            row('source','Source',92,height-34,64,28)
+            row('run','Run saved',160,height-34,84,28)
             row('undo','Undo',110,8,54,32)
             row('redo','Redo',168,8,54,32)
             row('save',s.dirty and 'Save *' or 'Save',226,8,68,32)
@@ -230,12 +255,6 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
             end
         end
 
-        if event == 'down' or event == 'Enter' or event == 'text' then s.confirm = nil end
-        if event == 'close' then
-            s.close = not s.dirty or s.confirm
-            s.confirm = true
-            s.message = 'Unsaved changes. Save or close again to discard.'
-        end
         if event == 'blur' or event == 'Escape' or event == 'resize' or event == 'close' then
             if drag then s.world = drag.original end
             drag, s.capture = nil,nil
@@ -253,14 +272,11 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
             if parent then ancestor = 'node:'..parent end
         end
         if event == 'paint' then
-            local focus = ui.resolve(rows,s,nil,nil,ancestor)
             local status = s.message
             if status == '' then status = if not doc then 'Drop a project folder or ax.toml to open' elseif edit then (edit.label or edit.key)..': '..edit.text..'_' else 'Scene  /  ax.toml' end
-            row(false,status,8,height-34,width-16,28)
-            for i = 1,rows.n do
-                local r = rows[i]
-                if i == focus then r[6] = 0x12578aff elseif r.selected then r[6] = 0x075040ff end
-            end
+            local start = doc and 250 or 92
+            row(false,status,start,height-34,width-start-8,28)
+            paint(ancestor)
             return rows
         end
         if edit then
@@ -338,6 +354,10 @@ return function(ui, s, preview, replace, quote, number, projectPoint)
             else
                 picker = nil
             end
+        elseif action == 'examples' then
+            s.example,s.panel,s.focus,s.message = 1,'examples','example:'..examples[1].name,''
+        elseif action == 'source' then s.request,s.message='source',''
+        elseif action == 'run' then s.mode,s.request='run','run'
         elseif action == 'tree' then hidden = not hidden
         elseif action == 'orbit' then s.angle += 0.25
         elseif action == 'in' and s.zoom > 0.5 then s.zoom *= 0.8

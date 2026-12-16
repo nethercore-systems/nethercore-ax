@@ -67,26 +67,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Job::export(Path::new(project), Path::new(output))?
         }
         [cmd, arg, dest] if cmd == "copy" || cmd == "try" => {
-            let name = dest.to_str().ok_or(USAGE)?;
+            let dir = examples::leaf(dest.to_str().ok_or(USAGE)?)?;
             let example = EXAMPLES
                 .iter()
                 .find(|e| arg == e.name)
                 .ok_or("unknown example; run ax-devkit examples")?;
             if cmd == "copy" {
-                return Ok(example.copy(name)?);
+                return Ok(example.copy(dir)?);
             }
             writeln!(out, "{}", example.description)?;
-            Job::example(example, name)?
+            Job::example(example, dir)?
         }
         [cmd, project, dest] if cmd == "play" || cmd == "check" => Job::project(
             Path::new(project),
-            dest.to_str().ok_or(USAGE)?,
+            examples::leaf(dest.to_str().ok_or(USAGE)?)?,
             cmd == "play",
         )?,
         _ => return Err(USAGE.into()),
     };
     writeln!(out, "{}", job.candidate.report())?;
-    if let Some(receipt) = job.publish()? {
+    if let Some(receipt) = job.publish()?.map(|mut child| child.wait()).transpose()? {
         writeln!(out, "Receipt: {}", receipt.display())?;
     }
     Ok(())

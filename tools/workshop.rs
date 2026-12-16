@@ -1,11 +1,12 @@
 use crate::surface;
+mod projects;
 mod source;
 #[cfg(test)]
 mod tests;
 use ax_bench::cartridge::export::document::{Access, Grant, Limits, Project};
 use ax_bench::{
     cartridge::budget::{Budgets, Pool, Reservation},
-    host::{HostVm, Profile, charge_native},
+    host::{HostVm, charge_native},
 };
 use ax_graphics::{Blit, Draw, Lighting, Material, Mesh, MeshRenderer, Targets};
 use ax_graphics::{
@@ -32,6 +33,7 @@ use winit::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 struct App {
+    play: Option<projects::Preview>,
     handler: Function,
     vm: HostVm,
     _lease: Option<Grant>,
@@ -70,18 +72,11 @@ impl App {
             let (vm, grant) = p.grant(Access::EditAndSave)?;
             (vm, Some(grant))
         } else {
-            (
-                HostVm::fixture(Profile::Editor { allow_clock: false }, false)?,
-                None,
-            )
+            (Project::editor()?, None)
         };
 
         let (handler, state) = vm.run(|lua| {
-            let env = if project.is_some() {
-                lua.globals()
-            } else {
-                lua.create_table()?
-            };
+            let env = lua.globals();
             let widgets: Table = lua
                 .load(include_str!("../examples/menu/widgets.luau"))
                 .set_environment(lua.create_table()?)
@@ -157,6 +152,10 @@ impl App {
                     ))
                 },
             )?;
+            let projects: Function = lua
+                .load(include_str!("workshop/projects.luau"))
+                .set_environment(env.clone())
+                .eval()?;
             let factory: Function = lua
                 .load(include_str!("workshop.luau"))
                 .set_environment(env)
@@ -169,10 +168,13 @@ impl App {
                 quote,
                 number,
                 project_point,
+                projects::catalog(lua)?,
+                projects,
             ))?;
             Ok((handler, state))
         })?;
         Ok(Self {
+            play: None,
             handler,
             vm,
             _lease: lease,
@@ -311,10 +313,13 @@ impl<'a> Screen<'a> {
 
     fn load(&mut self, path: &Path, budgets: &'a Budgets) -> Result<()> {
         let open = || -> Result<_> {
-            if self.app.state.get::<bool>("dirty")? {
+            if self.app.play.is_some() {
+                return Err("Stop the preview before opening another project".into());
+            }
+            if self.app.state.get::<bool>("dirty")? || self.app.state.get::<bool>("typing")? {
                 return Err("Save changes before opening another project".into());
             }
-            let root = if path.file_name().is_some_and(|n| n == "ax.toml") {
+            let root = if path.file_name().is_some_and(|n| n == "ax.toml") && !path.is_dir() {
                 path.parent().ok_or("Invalid project folder")?
             } else {
                 path
@@ -378,7 +383,16 @@ impl<'a> Screen<'a> {
                 self.native.reconfigure = true;
                 "resize"
             }
-            WindowEvent::Focused(false) => "blur",
+            WindowEvent::Focused(false) => {
+                self.shift = false;
+                self.pointer = [-1.; 2];
+                "blur"
+            }
+            WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
+                if !self.window.has_focus() =>
+            {
+                return Ok(());
+            }
             WindowEvent::Focused(true)
             | WindowEvent::Occluded(false)
             | WindowEvent::ScaleFactorChanged { .. } => "focus",
@@ -449,6 +463,11 @@ impl<'a> Screen<'a> {
             return Ok(());
         }
         if kind != "paint" {
+            match self.app.serve(Path::new(".")) {
+                Ok(Some(path)) => return self.load(&path, budgets),
+                Ok(None) => (),
+                Err(e) => self.app.state.set("message", e.to_string())?,
+            }
             self.window.request_redraw();
             return Ok(());
         }
@@ -667,6 +686,26 @@ impl ApplicationHandler for Host<'_> {
     }
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.screen.take();
+    }
+
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        use winit::event_loop::ControlFlow;
+        if let Some(screen) = &mut self.screen
+            && screen.app.play.is_some()
+            && !events.exiting()
+        {
+            if let Err(error) = screen.app.poll() {
+                self.result = Err(error);
+                events.exit();
+            } else if screen.app.play.is_none() {
+                screen.window.request_redraw();
+            }
+            events.set_control_flow(ControlFlow::wait_duration(
+                std::time::Duration::from_millis(50),
+            ));
+        } else {
+            events.set_control_flow(ControlFlow::Wait);
+        }
     }
 }
 
