@@ -7,7 +7,8 @@ local duel = {}
 
 local function reset()
     if not duel.pickup then
-        duel.pickup = if ax.random_u16() < 32768 then 80 else 81
+        -- Shift toward the narrower token so the gold wing still fits at distance 69.
+        duel.pickup = if ax.random_u16() < 32768 then 80 else 79
     end
     duel.x = {duel.pickup - distance, duel.pickup + distance}
     duel.ticks = {0, 0}

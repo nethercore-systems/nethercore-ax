@@ -34,14 +34,23 @@ fn playable_pickup_checks_the_seeded_target_even_when_scores_match() {
         include_str!("../../examples/pickup/round.luau"),
     );
     let mut session: Value = serde_json::from_str(SESSION).unwrap();
-    session["params"]["spawn_distance"] = json!(1);
     c.put("both.bin", script(b"PPHHHHRR"));
+    // The original center still admits this distance as an integer watch.
+    session["seed"] = json!(1);
+    session["params"]["spawn_distance"] = json!(i32::MAX - 80);
+    c.put("session.json", session.to_string());
+    let edge = json!({"version":1,"remote":null,"arrivals":[],
+        "watches":[["x",2]],"checks":[[0,[2147483646]]]});
+    c.put("plan.json", edge.to_string());
+    c.invoke("edge", "4", &format!("{BOTH} --record plan.json"), 0);
+
+    session["params"]["spawn_distance"] = json!(1);
     let mut result = score(1, 0);
     result["tick"] = json!(2);
     for (name, seed, target, spawn, contact, exit) in [
         ("even", 2, 80, [79, 81], 80, 0),
-        ("wrong", 1, 80, [80, 82], 81, 1),
-        ("fixed", 1, 81, [80, 82], 81, 0),
+        ("wrong", 1, 80, [78, 80], 79, 1),
+        ("fixed", 1, 79, [78, 80], 79, 0),
     ] {
         session["seed"] = json!(seed);
         c.put("session.json", session.to_string());
@@ -67,7 +76,7 @@ fn playable_pickup_checks_the_seeded_target_even_when_scores_match() {
         if exit == 1 {
             assert_eq!(
                 run["first_difference"],
-                json!({"tick":0,"watch":"pickup","expected":80,"actual":81})
+                json!({"tick":0,"watch":"pickup","expected":80,"actual":79})
             );
         }
     }

@@ -1,6 +1,6 @@
 # Change the pickup duel’s scoring rule
 
-Two players race for one pickup. Change the reward, catch the wrong score, then replay a race where a late release changes the winner. Use a fresh writable directory and matching `ax-devkit` and `ax-console` on `PATH`. These shell commands work in Bash (including Git Bash). No checkout, window or network connection is needed.
+Two players race for one pickup. Change the reward, catch the wrong score, then replay a race where a late release changes the winner. Place the matching `ax-devkit` and `ax-console` binaries side by side in one trusted directory on `PATH`. Start in a fresh writable directory using Bash (including Git Bash). No checkout, window or network connection is needed.
 
 ## 1. Run the unedited game
 
@@ -44,7 +44,7 @@ Open `report.json` in each output directory and read `inspection.value`. Use fre
 | Directory | Value | What happened |
 | --- | ---: | --- |
 | `start` | 80 | The pickup is between the players before tick 0. |
-| `contact` | 1 | Seat one released at tick 179. After correcting the late input, the players are at 79 and 80. Seat two wins **0–1**. |
-| `reset` | 0 | Both released at 180 and pressed together at 181. Positions reset to 20 and 140 and both round scores clear. The confirmed `result` still says **0–1** at 179. |
+| `contact` | 1 | Seat one releases at tick 179. After correcting the late input, the players are at 79 and 80. Seat two wins **0–1**. |
+| `reset` | 0 | Seat two releases at 180, so both buttons are up. Both players press together at 181. Positions reset to 20 and 140 and both round scores clear. The confirmed `result` still says **0–1** at 179. |
 
 The `late` checks follow both positions, both scores and the target, in that order. To see a wrong position fail even with the right winner, try the [late replay negative control](console.md#reproduce-a-late-pickup-release) from the parent directory with a fresh project name.
