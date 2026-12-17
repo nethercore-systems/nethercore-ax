@@ -591,6 +591,38 @@ fn painted_error(app: &mut App, root: &Path, left: i32, expected: &str) -> Resul
 }
 
 #[test]
+fn test_selection() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let dir = root.join("game");
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "queries")
+        .unwrap()
+        .copy(&dir)?;
+    let mut app = App::start(Some(&dir))?;
+    assert!(!app.state.get::<bool>("request")?);
+    let path = dir.join("tests.json");
+    let data = fs::read(&path)?;
+    fs::remove_file(&path)?;
+    app.click("test")?;
+    for control in ["missing", "tests.json:"] {
+        app.serve(root)?;
+        assert!(app.labels(SIZE)?.contains(control));
+        assert!(app.point("suite").is_err());
+        fs::write(&path, b"{}")?;
+        app.click("reload")?;
+    }
+    fs::write(&path, &data)?;
+    app.serve(root)?;
+    assert!(app.labels(SIZE)?.contains("lanes"));
+    assert_eq!(fs::read_dir(root)?.count(), 1);
+    app.click("back")?;
+    app.highlighted("test", SIZE)?;
+    Ok(())
+}
+
+#[test]
 fn project_input_status() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let root = &scratch.0;
@@ -886,11 +918,12 @@ fn preview_input_limits() -> Result<()> {
 
 fn wait_for_console(app: &mut App, seconds: u64) -> Result<String> {
     let start = Instant::now();
-    while app.play.is_some() {
+    while app.busy() {
         assert!(start.elapsed().as_secs() < seconds, "Console timed out");
         std::thread::sleep(std::time::Duration::from_millis(10));
-        app.poll()?;
+        assert_eq!(app.poll()?, !app.busy(), "redraw on completion");
     }
+    assert!(!app.poll()?, "no idle redraw");
     Ok(app.state.get("message")?)
 }
 
@@ -1111,6 +1144,195 @@ fn paired_preview() -> Result<()> {
     app.serve(root)?;
     assert_eq!(finish(&mut app)?, "Run complete");
     app.check("s.dirty and r.training.properties.target==25")?;
+
+    app.highlighted("check", SIZE)?;
+    app.click("check")?;
+    app.serve(root)?;
+    app.click("stop")?;
+    app.serve(root)?;
+    app.highlighted("check", SIZE)?;
+    app.click("back")?;
+    app.click("test")?;
+    app.serve(root)?;
+    assert!(app.labels(SIZE)?.contains("Save changes"));
+    app.check("s.dirty and r.training.properties.target==25")?;
+
+    let play_tests = |dir: &Path, case: &str| -> Result<App> {
+        let mut a = App::start(Some(dir))?;
+        a.click("test")?;
+        a.serve(root)?;
+        assert!(a.labels(SIZE)?.contains(case));
+        a.highlighted("suite", SIZE)?;
+        Ok(a)
+    };
+    let command = |a: &mut App, id: &str| -> Result<()> {
+        a.click(id)?;
+        a.serve(root)?;
+        Ok(())
+    };
+    let report = |a: &mut App| -> Result<String> {
+        finish(a)?;
+        Ok(a.state.get("report")?)
+    };
+    // Wait for Console's published receipt, but leave collection to the next poll.
+    let change_before_poll =
+        |a: &mut App, op: &str, receipt: &str, path: &Path, action: &str| -> Result<()> {
+            let stage = projects::Scratch::new()?;
+            a.click(op)?;
+            a.serve(&stage.0)?;
+            let start = Instant::now();
+            while !fs::read_dir(&stage.0)?.any(|d| d.unwrap().path().join(receipt).is_file()) {
+                assert!(start.elapsed().as_secs() < 30, "missing {receipt}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let original = fs::read_to_string(path)?;
+            fs::write(path, format!("{original} "))?;
+            assert_eq!(report(a)?, format!("Results discarded: {action}"));
+            assert!(a.point("replay").is_err());
+            fs::write(path, original)?;
+            Ok(())
+        };
+    let reopen = "ax.toml changed. Reopen the project.";
+    let sensor = root.join("cli");
+    let mut q = play_tests(&sensor, "lanes")?;
+    change_before_poll(
+        &mut q,
+        "suite",
+        "case-0/report.json",
+        &sensor.join("ax.toml"),
+        reopen,
+    )?;
+    change_before_poll(
+        &mut q,
+        "case",
+        "case-0/report.json",
+        &sensor.join("main.luau"),
+        "main.luau changed. Reload tests.",
+    )?;
+    command(&mut q, "suite")?;
+    assert!(report(&mut q)?.contains("lanes passed"));
+    command(&mut q, "suite")?;
+    q.dispatch("Escape", "", [0.; 2], SIZE)?;
+    q.serve(root)?;
+    assert_eq!(report(&mut q)?, "Cancelled");
+    q.highlighted("suite", SIZE)?;
+    for file in ["tests.json", "session.json", "main.luau", "ax.toml"] {
+        let path = sensor.join(file);
+        let saved = fs::read(&path)?;
+        let mut changed = saved.clone();
+        changed.push(b' ');
+        fs::write(&path, changed)?;
+        command(&mut q, "case")?;
+        let text = report(&mut q)?;
+        let action = if file == "ax.toml" {
+            "Reopen the project"
+        } else {
+            "Reload tests"
+        };
+        assert!(
+            text.contains(&format!("{file} changed. {action}.")) && !text.contains("passed"),
+            "{text}"
+        );
+        fs::write(&path, saved)?;
+    }
+    command(&mut q, "case")?;
+    assert!(report(&mut q)?.contains("lanes passed"));
+    q.highlighted("case", SIZE)?;
+    let spec = sensor.join("tests.json");
+    let valid = fs::read_to_string(&spec)?;
+    fs::write(&spec, valid.replace("126", "127"))?;
+    command(&mut q, "reload")?;
+    command(&mut q, "suite")?;
+    assert!(report(&mut q)?.contains("lanes failed"));
+    command(&mut q, "replay")?;
+    let wrong = report(&mut q)?;
+    assert!(wrong.contains("lanes failed"));
+    let folder = wrong
+        .lines()
+        .find_map(|s| s.strip_prefix("Folder: "))
+        .unwrap();
+    fs::remove_file(root.join(folder).join("game.axrom"))?;
+    command(&mut q, "replay")?;
+    assert!(report(&mut q)?.contains("game.axrom: missing"));
+    assert!(q.point("replay").is_err());
+    fs::write(spec, valid)?;
+    let race = root.join("race");
+    assert!(kit(&["copy", "pickup", "race"])?.status.success());
+    let path = race.join("tests.json");
+    let saved = fs::read_to_string(&path)?;
+    fs::write(&path, saved.replace(r#""from":179"#, r#""from":178"#))?;
+    let mut a = play_tests(&race, "tie")?;
+    let mesh = race.join("mesh.json");
+    let original = fs::read_to_string(&mesh)?;
+    fs::write(&mesh, format!("{original} "))?;
+    command(&mut a, "case")?;
+    assert!(report(&mut a)?.contains("mesh.json changed. Reload tests."));
+    fs::write(mesh, original)?;
+    command(&mut a, "reload")?;
+    command(&mut a, "prevCase")?;
+    command(&mut a, "case")?;
+    let failure = report(&mut a)?;
+    assert!(
+        failure.contains("late failed: tick 182")
+            && failure.contains(r#""max_depth":2"#)
+            && failure.contains(r#""max_depth":1"#)
+            && !failure.contains("tie passed"),
+        "{failure}"
+    );
+    assert!(a.labels([560, 540])?.contains("tick 182"));
+    change_before_poll(
+        &mut a,
+        "replay",
+        "replay-2/report.json",
+        &race.join("ax.toml"),
+        reopen,
+    )?;
+    command(&mut a, "case")?;
+    assert!(report(&mut a)?.contains("late failed: tick 182"));
+    command(&mut a, "replay")?;
+    let again = report(&mut a)?;
+    assert!(
+        again.contains("late failed: tick 182") && again.contains("replay-2"),
+        "{again}"
+    );
+    let output = |text: &str| {
+        root.join(
+            text.lines()
+                .find_map(|s| s.strip_prefix("Folder: "))
+                .unwrap(),
+        )
+    };
+    let receipt = output(&again).join("replay-2/report.json");
+    let mut bytes = fs::read(&receipt)?;
+    bytes.push(b' ');
+    fs::write(receipt, bytes)?;
+    command(&mut a, "replay")?;
+    assert!(report(&mut a)?.contains("report.json changed. Run tests again."));
+    assert!(a.point("replay").is_err());
+    command(&mut a, "case")?;
+    let retry = report(&mut a)?;
+    fs::write(output(&retry).join("case-2.axr"), b"replacement")?;
+    command(&mut a, "replay")?;
+    assert!(report(&mut a)?.contains("case-2.axr changed"));
+    assert!(a.point("replay").is_err());
+    command(&mut a, "case")?;
+    fs::write(&path, saved)?;
+    assert!(report(&mut a)?.contains("changed"));
+    assert!(a.point("replay").is_err());
+    command(&mut a, "reload")?;
+    command(&mut a, "suite")?;
+    let text = report(&mut a)?;
+    assert!(
+        text.contains("tie passed")
+            && text.contains("second passed")
+            && text.contains("late passed"),
+        "{text}"
+    );
+    assert!(a.point("replay").is_err());
+    command(&mut a, "suite")?;
+    a.dispatch("close", "", [0.; 2], SIZE)?;
+    assert!(a.state.get::<bool>("close")?);
+    drop(a);
 
     let mut pickup = edited_pickup(root)?;
     assert!(kit(&["copy", "pickup", "original"])?.status.success());

@@ -35,6 +35,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct App {
     rom: Option<rom::Inspection>,
     play: Option<projects::Preview>,
+    tests: projects::Panel,
     handler: Function,
     vm: HostVm,
     _lease: Option<Grant>,
@@ -192,6 +193,7 @@ impl App {
         })?;
         Ok(Self {
             play: None,
+            tests: Default::default(),
             rom: None,
             handler,
             vm,
@@ -393,12 +395,13 @@ impl<'a> Screen<'a> {
     fn load(&mut self, path: &Path, budgets: &'a Budgets) -> Result<()> {
         if Self::rom_drop(path) {
             let s = self.app.state.clone();
-            if self.app.play.is_some() || s.get::<bool>("typing")? {
+            if self.app.busy() || s.get::<bool>("typing")? {
                 s.set(
                     "message",
-                    "Stop the preview or finish naming the copy first.",
+                    "Stop the current run or finish naming the copy first.",
                 )?;
             } else {
+                self.app.tests = Default::default();
                 self.model = None;
                 let d = &self.native.display;
                 let mut preview = None;
@@ -425,8 +428,8 @@ impl<'a> Screen<'a> {
             return Ok(());
         }
         let open = || -> Result<_> {
-            if self.app.play.is_some() {
-                return Err("Stop the preview before opening another project".into());
+            if self.app.busy() {
+                return Err("Stop the current run before opening another project".into());
             }
             if self.app.state.get::<bool>("dirty")? || self.app.state.get::<bool>("typing")? {
                 return Err("Save changes before opening another project".into());
@@ -903,17 +906,19 @@ impl ApplicationHandler for Host<'_> {
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
         if let Some(screen) = &mut self.screen
-            && (screen.app.play.is_some() || screen.import.is_some())
+            && (screen.app.busy() || screen.import.is_some())
             && !events.exiting()
         {
-            if let Err(error) = screen
+            match screen
                 .poll_import(self.budgets)
                 .and_then(|_| screen.app.poll())
             {
-                self.result = Err(error);
-                events.exit();
-            } else if screen.app.play.is_none() && screen.import.is_none() {
-                screen.window.request_redraw();
+                Ok(true) => screen.window.request_redraw(),
+                Ok(false) => (),
+                Err(error) => {
+                    self.result = Err(error);
+                    events.exit();
+                }
             }
             events.set_control_flow(ControlFlow::wait_duration(
                 std::time::Duration::from_millis(50),

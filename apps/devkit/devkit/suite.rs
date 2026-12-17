@@ -1,8 +1,13 @@
 //! Stage data only. The matching Console admits inputs and judges the result.
 use super::*;
+use ax_core::cartridge::export::document::Inputs;
 use ax_core::{Sample, input::MAX_SLOTS};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{
     collections::BTreeSet,
     io::Write,
@@ -69,7 +74,19 @@ fn hash(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 
-pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Result<(), Error> {
+// Keep the editor's selection bound to the exact saved inputs it describes.
+pub struct Tests {
+    suite: Suite,
+    schema: Vec<u8>,
+    spec: Vec<u8>,
+    session: Vec<u8>,
+    build: Build,
+    sources: Option<Inputs>,
+    root: PathBuf,
+    limit: usize,
+}
+
+pub fn open(project: &Path, selected: Option<&str>, limit: Option<usize>) -> Result<Tests, Error> {
     let data = input(project, "tests.json", launch::JSON_LIMIT)?;
     let Object(suite): Object<Suite> =
         serde_json::from_slice(&data).map_err(|e| Error::Stage(format!("tests.json: {e}")))?;
@@ -135,6 +152,116 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
             "tests.json: input schema exceeds the Console limit".into(),
         ));
     }
+    let (build, sources) = if let Some(limit) = limit {
+        let (build, inputs) = Inputs::compile(project, limit).map_err(Error::Build)?;
+        (build, Some(inputs))
+    } else {
+        (build(project).map_err(Error::Build)?, None)
+    };
+    Ok(Tests {
+        suite,
+        schema,
+        spec: data,
+        session: input(project, "session.json", launch::JSON_LIMIT)?,
+        build,
+        sources,
+        root: project.into(),
+        limit: limit.unwrap_or(usize::MAX),
+    })
+}
+
+impl Tests {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.suite.scenarios.iter().map(|Object(c)| c.name.as_str())
+    }
+
+    pub fn verify(&self) -> Result<(), Error> {
+        if let Some(inputs) = &self.sources {
+            inputs
+                .verify(&self.root, self.limit)
+                .map_err(|e| Error::Stage(format!("{e}. Reload tests.")))?;
+            for (name, expected) in [("tests.json", &self.spec), ("session.json", &self.session)] {
+                if input(&self.root, name, launch::JSON_LIMIT)? != *expected {
+                    return Err(Error::Stage(format!("{name} changed. Reload tests.")));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct Run {
+    pub cancel: Arc<AtomicBool>,
+    pub summary: String,
+    pub failed: Option<String>,
+    dir: PathBuf,
+    files: Vec<(PathBuf, usize, String)>,
+    recorded: Option<Value>,
+    console: String,
+}
+
+pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Result<(), Error> {
+    let tests = open(project, selected, None)?;
+    let mut run = Run::default();
+    execute(&mut run, &tests, selected, Path::new(""), None, out)?;
+    run.verify()
+}
+
+impl Run {
+    fn remember(&mut self, name: impl AsRef<Path>, data: &[u8]) {
+        self.files
+            .push((name.as_ref().to_owned(), data.len(), hash(data)));
+    }
+
+    pub fn verify(&self) -> Result<(), Error> {
+        self.verify_files(0..0)
+    }
+
+    fn verify_files(&self, skip: std::ops::Range<usize>) -> Result<(), Error> {
+        if !self.files.is_empty() && self.dir.canonicalize().ok().as_ref() != Some(&self.dir) {
+            return Err(Error::Stage("Test folder changed. Run tests again.".into()));
+        }
+        for (i, (name, len, digest)) in self.files.iter().enumerate() {
+            if skip.contains(&i) {
+                continue;
+            }
+            self.check_cancel()?;
+            let bytes = cartridge::export::read_input(&self.dir.join(name), name.display(), *len)
+                .map_err(Error::Stage)?;
+            if bytes.len() != *len || hash(&bytes) != *digest {
+                return Err(Error::Stage(format!(
+                    "{} changed. Run tests again.",
+                    name.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_cancel(&self) -> Result<(), Error> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(Error::Stage("Cancelled".into()));
+        }
+        Ok(())
+    }
+}
+
+pub fn execute(
+    run: &mut Run,
+    tests: &Tests,
+    selected: Option<&str>,
+    base_dir: &Path,
+    replay: Option<&Run>,
+    out: &mut impl Write,
+) -> Result<(), Error> {
+    if selected.is_some_and(|name| !tests.names().any(|n| n == name)) {
+        return Err(Error::Stage("Selection changed. Reload tests.".into()));
+    }
+    tests.verify()?;
+    run.check_cancel()?;
+    let suite = &tests.suite;
+    let schema = &tests.schema;
     let path = executable()?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let file =
@@ -146,15 +273,36 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
     let mut nonce = [0; 8];
     getrandom::getrandom(&mut nonce)
         .map_err(|e| Error::Stage(format!("cannot name test folder: {e}")))?;
-    let dir = PathBuf::from(format!("ax-test-{:016x}", u64::from_le_bytes(nonce)));
-    let job = Job::project(project, &dir, false, usize::MAX)?;
-    let rom = hash(job.candidate.bytes());
-    job.candidate.publish(&job.output).map_err(Error::Publish)?;
+    let folder = format!("ax-test-{:016x}", u64::from_le_bytes(nonce));
+    let dir = base_dir.join(&folder);
+    if let Some(previous) = replay {
+        if previous.console != console || previous.failed.as_deref() != selected {
+            return Err(Error::Stage(
+                "Console or selection changed. Run tests again.".into(),
+            ));
+        }
+        previous.verify()?;
+    }
+    run.check_cancel()?;
+    Job::stage_session(&dir, &tests.session)?;
+    run.dir = dir
+        .canonicalize()
+        .map_err(|e| Error::Stage(format!("Cannot locate test folder: {e}")))?;
+    run.summary = format!("Folder: {folder}\n");
+    let dir = run.dir.clone();
+    let rom = hash(tests.build.bytes());
+    tests
+        .build
+        .publish(&dir.join("game.axrom"))
+        .map_err(Error::Publish)?;
+    run.remember("game.axrom", tests.build.bytes());
+    run.remember("session.json", &tests.session);
     let write = |name: &str, bytes: &[u8]| examples::write(&dir, name, bytes).map_err(Error::Stage);
-    write("schema.json", &schema)?;
-    let session = hash(&input(&dir, "session.json", launch::JSON_LIMIT)?);
-    writeln!(out, "Test folder: {}", dir.display())
-        .map_err(|e| Error::Output(dir.display().to_string(), e))?;
+    write("schema.json", schema)?;
+    run.remember("schema.json", schema);
+    let shared = run.files.len();
+    let session = hash(&tests.session);
+    writeln!(out, "Test folder: {folder}").map_err(|e| Error::Output(folder.clone(), e))?;
 
     for (index, Object(case)) in suite.scenarios.iter().enumerate() {
         let output = |e| Error::Output(case.name.clone(), e);
@@ -162,6 +310,7 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
         if selected.is_some_and(|s| s != case.name) {
             continue;
         }
+        let start_case = run.files.len();
         let mut bytes = Vec::new();
         let mut previous = vec![0; case.held.len()];
         let mut held = &case.held;
@@ -185,6 +334,8 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
 
         write(&inputs, &bytes)?;
         write(&expect, &expected)?;
+        run.remember(&inputs, &bytes);
+        run.remember(&expect, &expected);
         let ticks = case.ticks.to_string();
         let base = [
             "run",
@@ -200,9 +351,22 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
             "--expect",
             &expect,
         ];
-        let mut first = None::<Value>;
+        let mut first = replay.and_then(|r| r.recorded.clone());
         let recording = format!("case-{index}.axr");
-        for pass in 0..if case.replay.is_some() { 3 } else { 1 } {
+        let passes = if let (Some(original), Some(previous)) = (&first, replay) {
+            let data = input(&previous.dir, &recording, 8 << 20)?;
+            if original["artifacts"][0]["sha256"] != hash(&data) {
+                return Err(Error::Stage("Recording changed. Run tests again.".into()));
+            }
+            write(&recording, &data)?;
+            run.remember(&recording, &data);
+            1..2
+        } else if case.replay.is_some() {
+            0..3
+        } else {
+            0..1
+        };
+        for pass in passes {
             let stage = ["case", "replay", "straight"][pass];
             let receipt = format!("{stage}-{index}");
             let plan_file = format!("{receipt}.json");
@@ -243,6 +407,7 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
                 };
                 let data = serde_json::to_vec(&plan).unwrap();
                 write(&plan_file, &data)?;
+                run.remember(&plan_file, &data);
                 schedule = Some(hash(&data));
                 args.extend(["--record", &plan_file]);
             }
@@ -253,9 +418,14 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
                 args.join(" ")
             )
             .map_err(output)?;
+            run.check_cancel()?;
+            // Recheck shared inputs and this case before Console opens them.
+            run.verify_files(shared..start_case)?;
+            run.check_cancel()?;
             let mut child = spawn(&dir, &args, &receipt)?;
             let start = Instant::now();
             let status = loop {
+                run.check_cancel()?;
                 if let Some(status) = child.try_wait()? {
                     break status;
                 }
@@ -265,33 +435,21 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
                 std::thread::sleep(Duration::from_millis(10));
             };
             let data = input(&dir, &child.receipt, launch::REPORT_LIMIT)?;
+            run.remember(&child.receipt, &data);
             let report: Value = serde_json::from_slice(&data).map_err(|_| {
                 Error::Stage(format!(
                     "invalid Console receipt: {}",
-                    dir.join(&child.receipt).display()
+                    Path::new(&folder).join(&child.receipt).display()
                 ))
             })?;
             let id = &report["identity"];
-            let mut ok = status.success()
-                && report["version"] == 1
-                && report["exit"] == 0
-                && report["status"] == "ok"
+            let mut complete = report["version"] == 1
                 && report["phase"] == "complete"
-                && report.get("failed_tick") == Some(&Value::Null)
-                && report.get("reason") == Some(&Value::Null)
-                && report.get("field") == Some(&Value::Null)
                 && report["partial"] == false
                 && report["initialized"] == true
                 && report["requested"] == case.ticks
                 && report["forward"] == case.ticks
-                && report["restores"] == work.restores
-                && report["max_depth"] == work.max_depth
-                && report["resimulated"] == work.resimulated
-                && report["stalls"] == work.stalls
-                && report["attempts"] == u64::from(case.ticks) + work.stalls
                 && report["last_confirmed"] == case.ticks - 1
-                && report.get("first_difference") == Some(&Value::Null)
-                && report["result"] == json!(expectation.result())
                 && id["rom_sha256"] == rom
                 && id["player_sha256"] == console
                 && id["inputs_sha256"] == hash(&bytes)
@@ -311,46 +469,63 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
                     })
                 && id["required"] == json!(["cpu_game"])
                 && id["effective"] == id["required"];
+            let passed = status.success()
+                && report["exit"] == 0
+                && report["status"] == "ok"
+                && report.get("failed_tick") == Some(&Value::Null)
+                && report.get("reason") == Some(&Value::Null)
+                && report.get("field") == Some(&Value::Null)
+                && report["restores"] == work.restores
+                && report["max_depth"] == work.max_depth
+                && report["resimulated"] == work.resimulated
+                && report["stalls"] == work.stalls
+                && report["attempts"] == u64::from(case.ticks) + work.stalls
+                && report.get("first_difference") == Some(&Value::Null)
+                && report["result"] == json!(expectation.result());
             if let Some(Object(r)) = &case.replay {
-                ok &= report["trace_sha256"]
+                complete &= report["trace_sha256"]
                     .as_str()
                     .is_some_and(|s| s.len() == 64)
                     && id["session_file_sha256"] == session
-                    && id["schema_file_sha256"] == hash(&schema);
+                    && id["schema_file_sha256"] == hash(schema);
                 if let Some(original) = &first {
                     let mut wanted = original["identity"].clone();
                     if !late {
                         wanted["roster"] = json!("local");
                         wanted["schedule_sha256"] = json!(schedule);
                     }
-                    ok &= launch::compare_identity(&wanted, id).is_ok()
+                    complete &= launch::compare_identity(&wanted, id).is_ok()
                         && original["trace_sha256"] == report["trace_sha256"];
                 } else {
-                    ok &= id["schedule_sha256"] == json!(schedule)
+                    complete &= id["schedule_sha256"] == json!(schedule)
                         && id["roster"] == json!({"remote":r.remote});
                     first = Some(report.clone());
                 }
                 if pass != 1 && matches!(status.code(), Some(0 | 1)) {
                     let data = input(&dir, format!("{receipt}/run.axr"), 8 << 20)?;
-                    ok &= report["artifacts"]
-                        == json!([{"role":"recording","path":"run.axr","bytes":data.len(),"sha256":hash(&data),"complete":true}]);
+                    run.remember(format!("{receipt}/run.axr"), &data);
+                    if report["artifacts"]
+                        != json!([{"role":"recording","path":"run.axr","bytes":data.len(),"sha256":hash(&data),"complete":true}])
+                    {
+                        return Err(Error::Stage("Invalid Console recording".into()));
+                    }
                     if pass == 0 {
                         write(&recording, &data)?;
+                        run.remember(&recording, &data);
                         writeln!(out, "Reproduce: ax-console run game.axrom --replay {recording} --out reproduce-{index}").map_err(output)?;
                     }
                 } else {
-                    ok &= report["artifacts"] == json!([]);
+                    complete &= report["artifacts"] == json!([]);
                 }
             } else {
-                ok &= id["roster"] == "local" && report["artifacts"] == json!([]);
+                complete &= id["roster"] == "local" && report["artifacts"] == json!([]);
             }
-            if !ok {
+            if !complete || !passed {
                 let at = report["failed_tick"].as_i64().map_or_else(
                     || report["phase"].as_str().unwrap_or("receipt").to_owned(),
                     |tick| format!("tick {tick}"),
                 );
-                writeln!(
-                    out,
+                let diagnostic = format!(
                     "{} failed: {}: {} {} ({})",
                     case.name,
                     at,
@@ -362,17 +537,34 @@ pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Resu
                     } else {
                         &report["first_difference"]
                     },
-                    dir.join(&child.receipt).display()
-                )
-                .map_err(output)?;
+                    Path::new(&folder).join(&child.receipt).display()
+                );
+                writeln!(out, "{diagnostic}").map_err(output)?;
+                run.summary.insert_str(0, &format!("{diagnostic}\n"));
+                if status.code() == Some(1)
+                    && report["exit"] == 1
+                    && report["status"] == "mismatch"
+                    && complete
+                    && report["failed_tick"].is_u64()
+                    && report["first_difference"]["tick"] == report["failed_tick"]
+                {
+                    run.console = console;
+                    run.failed = Some(case.name.clone());
+                    if pass != 2 {
+                        run.recorded = first;
+                    }
+                }
                 return Err(Error::Stage("project test failed".into()));
             }
         }
+        run.summary.push_str(&format!("{} passed\n", case.name));
         writeln!(
             out,
             "{} passed: {}",
             case.name,
-            dir.join(format!("case-{index}/report.json")).display()
+            Path::new(&folder)
+                .join(format!("case-{index}/report.json"))
+                .display()
         )
         .map_err(output)?;
     }

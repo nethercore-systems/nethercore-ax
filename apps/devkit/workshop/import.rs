@@ -244,7 +244,13 @@ fn import_process() -> Result<()> {
     let mut bytes = std::fs::read(&source)?;
     bytes.push(b' ');
     std::fs::write(&source, &bytes)?;
-    assert!(commit(&job).err().unwrap().to_string().contains("changed"));
+    assert!(
+        commit(&job)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("mesh.json changed. Refresh again.")
+    );
     drop(job);
     // A valid catalog can exhaust the report budget before the source budget.
     let manifest = root.join("ax.toml");
@@ -373,7 +379,10 @@ impl App {
         };
         let target = replacement.as_ref().unwrap_or(self);
         let data = target.stage_ledger(&ledger)?;
-        ledger.inputs.verify(&root, limit)?;
+        ledger
+            .inputs
+            .verify(&root, limit)
+            .map_err(|e| format!("{e}. Refresh again."))?;
         target.state.set("costs", data)?;
         Ok((replacement, assets))
     }
