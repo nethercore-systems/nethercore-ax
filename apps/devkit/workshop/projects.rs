@@ -2,7 +2,7 @@
 //! code, handles or filesystem paths are passed into the Workshop VM.
 use super::{App, Result};
 use crate::{
-    devkit::{Console, Error, Job},
+    devkit::{Console, Error, Job, suite},
     examples::{self, EXAMPLES},
     launch,
 };
@@ -11,6 +11,11 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
 };
 
 pub(super) fn catalog(lua: &Lua) -> mlua::Result<Table> {
@@ -83,8 +88,171 @@ fn outcome(path: &Path) -> Result<String> {
     })
 }
 
+#[derive(Default)]
+pub(super) struct Panel {
+    snapshot: Option<Arc<suite::Tests>>,
+    failure: Option<suite::Run>,
+    worker: Option<Worker>,
+}
+
+struct Worker {
+    cancel: Arc<AtomicBool>,
+    thread: Option<JoinHandle<(suite::Run, std::result::Result<(), Error>)>>,
+    focus: String,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.cancel.store(true, Ordering::Relaxed);
+            // The suite owns Console. Join only after its normal kill/reap path.
+            let _ = thread.join();
+        }
+    }
+}
+
 impl App {
+    pub(super) fn busy(&self) -> bool {
+        self.play.is_some() || self.tests.worker.is_some()
+    }
+
+    fn test_request(&mut self, op: &str, base: &Path) -> Result<()> {
+        let state = &self.state;
+        let project = self.project.as_ref().ok_or("Open a project first")?;
+        let previous = self.tests.failure.take();
+        if op == "replay" {
+            state.set("focus", "reload")?;
+        }
+        state.set("canReplay", false)?;
+        state.set("report", Nil)?;
+        if op == "reload" {
+            self.tests = Panel::default();
+            state.set("cases", Nil)?;
+            state.set("focus", "reload")?;
+        }
+        if state.get::<bool>("dirty")? {
+            return Err("Save changes before testing.".into());
+        }
+        if !project.saved_current() {
+            return Err("ax.toml changed. Reopen the project.".into());
+        }
+        let (root, limit) = project.preview_inputs().map_err(|e| e.detail)?;
+        if op == "reload" {
+            let tests = suite::open(&root, None, Some(limit))?;
+            let cases = self.vm.run(|lua| lua.create_sequence_from(tests.names()))?;
+            state.set("cases", cases)?;
+            state.set("index", 1)?;
+            state.set("focus", "suite")?;
+            self.tests.snapshot = Some(Arc::new(tests));
+            return Ok(());
+        }
+        let tests = self.tests.snapshot.clone().ok_or("Reload tests.")?;
+        let replay = if op == "replay" {
+            Some(previous.ok_or("Run tests again.")?)
+        } else {
+            None
+        };
+        let selected = if let Some(run) = &replay {
+            Some(run.failed.clone().ok_or("Run tests again.")?)
+        } else if op == "case" {
+            let cases = state.get::<Table>("cases")?;
+            Some(cases.get::<String>(state.get::<usize>("index")?)?)
+        } else {
+            None
+        };
+        let mut run = suite::Run::default();
+        let cancel = run.cancel.clone();
+        let base = base.to_owned();
+        let thread = std::thread::Builder::new().spawn(move || {
+            let result = suite::execute(
+                &mut run,
+                &tests,
+                selected.as_deref(),
+                &base,
+                replay.as_ref(),
+                &mut std::io::sink(),
+            );
+            (run, result)
+        })?;
+        self.tests.worker = Some(Worker {
+            cancel,
+            thread: Some(thread),
+            focus: op.into(),
+        });
+        state.set("running", true)?;
+        state.set("focus", "stop")?;
+        Ok(())
+    }
+
+    fn test_report(&self, text: &str) -> Result<()> {
+        let text = if text.len() > 8192 {
+            format!("{}... [truncated]", &text[..text.floor_char_boundary(8192)])
+        } else {
+            text.into()
+        };
+        self.state.set("report", text)?;
+        Ok(())
+    }
+
+    fn finish_test(&mut self, cancel: bool) -> Result<()> {
+        let mut worker = self.tests.worker.take().unwrap();
+        let state = &self.state;
+        state.set("capture", Nil)?;
+        state.set("running", false)?;
+        state.set(
+            "focus",
+            if worker.focus == "replay" {
+                "reload"
+            } else {
+                &worker.focus
+            },
+        )?;
+        if cancel {
+            return self.test_report("Cancelled");
+        }
+        let Ok((run, result)) = worker.thread.take().unwrap().join() else {
+            return self.test_report("Test worker stopped. Reload tests.");
+        };
+        if let Err(e) = self
+            .tests
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .verify()
+            .and_then(|_| run.verify())
+        {
+            return self.test_report(&format!("Results discarded: {e}"));
+        }
+        let status = match result {
+            Ok(()) if worker.focus == "replay" => "Replay completed without a failure".into(),
+            Ok(()) => "Last run: passed".into(),
+            Err(_) if run.failed.is_some() => {
+                if worker.focus == "replay" {
+                    "Console replay".into()
+                } else {
+                    "Last run".into()
+                }
+            }
+            Err(e) => format!("Failed: {e}"),
+        };
+        self.test_report(&format!("{status}\n{}", run.summary))?;
+        if run.failed.is_some() {
+            state.set("canReplay", true)?;
+            if worker.focus == "replay" {
+                state.set("focus", "replay")?;
+            }
+            self.tests.failure = Some(run);
+        }
+        Ok(())
+    }
+
     pub(super) fn poll(&mut self) -> Result<()> {
+        if let Some(worker) = &self.tests.worker {
+            if worker.thread.as_ref().unwrap().is_finished() {
+                self.finish_test(false)?;
+            }
+            return Ok(());
+        }
         let Some(Preview(child, _stage)) = &mut self.play else {
             return Ok(());
         };
@@ -101,7 +269,9 @@ impl App {
         self.play.take();
         self.state.set("running", false)?;
         self.state.set("capture", Nil)?;
-        self.state.set("focus", "run")?;
+        let check = self.state.get::<Option<String>>("mode")?.as_deref() == Some("check");
+        self.state
+            .set("focus", if check { "check" } else { "run" })?;
         self.state.set("message", message)?;
         Ok(())
     }
@@ -117,6 +287,13 @@ impl App {
             .and_then(|i| EXAMPLES.get(i));
         let project = self.project.clone().ok_or("Open a project first");
         match op.as_str() {
+            "reload" | "suite" | "case" | "replay" => {
+                if let Err(e) = self.test_request(&op, base) {
+                    self.test_report(&e.to_string())?;
+                }
+            }
+            "leaveTests" => self.tests = Panel::default(),
+            "stop" if self.tests.worker.is_some() => self.finish_test(true)?,
             "stop" => self.finish("Stopped")?,
             "run" | "check" | "console" => {
                 self.finish("")?;

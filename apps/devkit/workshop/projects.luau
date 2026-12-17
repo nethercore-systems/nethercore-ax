@@ -15,13 +15,36 @@ return function(ui,s,examples,refreshAssets)
             reset()
             ledger[4]=true
         end
+        local testing = s.panel=='test'
         local item = examples[s.example]
         local pos, nextLine, top = offset,line,48
         local actions = {}
         local columns = (width-80)//8
         if columns < 1 then columns = 1 end
         if columns > 160 then columns = 160 end
-        if s.running then
+        if testing then
+            if s.running then
+                row('stop','Cancel',8,8,80,32)
+                row(false,s.replaying and 'Replaying failure in Console...' or 'Testing saved project...',96,8,width-104,32)
+            else
+                row('back','Scene',8,8,76,32)
+                row('reload','Reload',88,8,76,32)
+                if s.cases then
+                    row('suite','Run suite',168,8,96,32)
+                    row('case','Run case',268,8,88,32)
+                    if s.canReplay then row('replay','Replay failure',360,8,136,32) end
+                    row('prevCase','Previous case',8,48,128,28)
+                    row('nextCase','Next case',140,48,96,28)
+                    row(false,'Saved project / Case '..s.index..' of '..#s.cases,244,48,width-252,28)
+                    local name = s.cases[s.index]
+                    top = 80
+                    for i=1,#name,columns do
+                        row(false,name:sub(i,i+columns-1),8,top,width-16,24,true)
+                        top += 24
+                    end
+                end
+            end
+        elseif s.running then
             row('stop','Stop',8,8,76,32)
             row('restart','Restart',88,8,84,32)
             row(false,s.romName and 'Console / '..s.romName or item and item.name or 'Saved project',184,8,width-192,32)
@@ -75,7 +98,7 @@ return function(ui,s,examples,refreshAssets)
                 row(false,'main.luau  /  Read only',250,8,width-258,32)
             end
         end
-        local src = ledger and ledger[2] or item and item.files[selected].source or s.source
+        local src = testing and s.report or ledger and ledger[2] or item and item.files[selected].source or s.source
         if (src or s.romLine) and not s.running and not s.showMesh then
             local more = false
             local report = s.romLine and s.romLine(nextLine-1)
@@ -84,8 +107,10 @@ return function(ui,s,examples,refreshAssets)
                 local eol = report and #text+1 or text:find('\n',pos,true) or #text+1
                 local last = if text:sub(eol-1,eol-1)=='\r' then eol-2 else eol-1
                 local label = text:sub(pos+column,if last<pos+column+columns then last else pos+column+columns-1):gsub('[\128-\255]','?')
-                row(false,report and label or string.format('%5d  ',nextLine)..label,8,top,width-16,23)
-                if last-pos+1 > column+columns then more = true end
+                row(false,(testing or report) and label or string.format('%5d  ',nextLine)..label,8,top,width-16,23)
+                if last-pos+1 > column+columns then
+                    if testing then eol=pos+columns-1 else more=true end
+                end
                 pos,nextLine,top = report and 1 or eol+1,nextLine+1,top+24
                 report = s.romLine and s.romLine(nextLine-1)
             end
@@ -129,6 +154,22 @@ return function(ui,s,examples,refreshAssets)
         if event=='Escape' then a='back' end
         if not a then return end
         s.capture,s.message,s.overflow=nil,'',nil
+        if testing then
+            if a=='back' then
+                s.panel,s.focus,s.request,s.cases,s.report=nil,'test','leaveTests',nil,nil
+                reset()
+                return
+            elseif a=='prevCase' or a=='nextCase' then
+                s.report,s.canReplay=nil,false
+                s.index=(s.index-1+(a=='nextCase' and 1 or -1))%#s.cases+1
+                reset()
+                return
+            elseif a=='reload' or a=='suite' or a=='case' or a=='replay' or a=='stop' then
+                s.request,s.report,s.replaying=a,nil,a=='replay'
+                reset()
+                return
+            end
+        end
         if a=='back' then
             s.focus = ledger and 'ledger' or s.romName and 'tree' or item and 'examples' or 'source'
             s.romName,s.romLine,s.model,s.showMesh = nil,nil,nil,nil
@@ -141,8 +182,8 @@ return function(ui,s,examples,refreshAssets)
         elseif a=='pose' then s.pose=(s.pose+1)%s.poses
         elseif a=='orbit' then s.orbit+=0.25
         elseif a=='run' or a=='check' or a=='stop' or a=='restart' then
-            if a~='restart' then s.mode=if s.romName and a=='run' then 'console' else a end
-            s.request=s.mode
+            if a~='restart' and a~='stop' then s.mode=if s.romName and a=='run' then 'console' else a end
+            s.request=if a=='stop' then a else s.mode
         elseif a=='copy' then s.typing,s.input=true,''
         elseif actions[a] then
             if a:match('^example:') then s.example,selected=actions[a],1 else selected=actions[a] end

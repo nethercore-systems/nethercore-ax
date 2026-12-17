@@ -101,10 +101,14 @@ impl<'a> Job<'a> {
     ) -> Result<Self, Error> {
         let candidate = build_with_limit(project, limit).map_err(Error::Build)?;
         let bytes = input(project, "session.json", limit.min(launch::JSON_LIMIT))?;
+        Self::stage_session(dir, &bytes)?;
+        Self::stage(dir, window, candidate)
+    }
+
+    fn stage_session(dir: &Path, bytes: &[u8]) -> Result<(), Error> {
         launch::create(dir)
             .map_err(|e| Error::Stage(format!("Cannot create folder: {e}. Choose a new name.")))?;
-        examples::write(dir, "session.json", &bytes).map_err(Error::Stage)?;
-        Self::stage(dir, window, candidate)
+        examples::write(dir, "session.json", bytes).map_err(Error::Stage)
     }
 
     fn stage(dir: &'a Path, window: bool, candidate: Build) -> Result<Self, Error> {

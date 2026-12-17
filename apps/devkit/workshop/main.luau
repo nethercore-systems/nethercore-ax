@@ -130,7 +130,10 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         local right = narrow and width-8 or width-304
         local bottom = narrow and height-322 or height-42
         s.view = {left,52,right-left,bottom-52}
-        if not s.assets then row('tree',hidden and 'Show hierarchy' or 'Hide hierarchy',width-176,8,168,32,hidden) end
+        if not s.assets then
+            local w = width < 610 and 112 or 168
+            row('tree',w==112 and 'Hierarchy' or hidden and 'Show hierarchy' or 'Hide hierarchy',width-w-8,8,w,32,hidden)
+        end
         if not records[s.selected] then s.selected=ids[1] end
         if not index[s.mesh] then s.mesh=meshes[1] end
 
@@ -187,6 +190,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             row('redo','Redo',168,8,54,32)
             row('save',s.dirty and 'Save *' or 'Save',226,8,68,32)
             row('assets','Assets',298,8,68,32)
+            row('test','Test',370,8,60,32)
             row('orbit','Orbit',left+4,56,58,26)
             row('in','Zoom +',left+66,56,70,26)
             row('out','Zoom -',left+140,56,70,26)
@@ -441,6 +445,8 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             s.angle,s.zoom=0,1.3
         elseif action == 'examples' then
             s.example,s.panel,s.focus,s.message = 1,'examples','example:'..examples[1].name,''
+        elseif action == 'test' then
+            s.panel,s.request,s.focus,s.message='test','reload','reload',''
         elseif action == 'source' then s.request,s.message='source',''
         elseif action == 'run' then s.mode,s.request='run','run'
         elseif action == 'tree' then hidden = not hidden
