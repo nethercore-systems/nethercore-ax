@@ -118,11 +118,12 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             s.message = 'Unsaved changes. Save or close again to discard.'
         end
         if s.romName and drag then s.world,drag = drag.original,nil end
+        local cancelPointer = event=='blur' or event=='resize' or event=='close' or event=='Escape'
+        if cancelPointer then s.capture=nil end
         if s.panel or s.running then
-            if event=='blur' or event=='resize' or event=='close' then s.capture=nil end
             s.view = {0,0,0,0}
-            panel(row,rows,event,key,x,y,width,height)
-            if event=='paint' then paint() end
+            local ancestor = panel(row,rows,event,key,x,y,width,height)
+            if event=='paint' then paint(ancestor) end
             return rows
         end
         local narrow = width < 900
@@ -144,6 +145,8 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         local choices, previousChoices, nextChoices
         if s.assets then
             local i = index[s.mesh]
+            -- An external edit can remove every mesh. Keep the Refresh/Cancel group intact.
+            local ancestor = if not i and s.group ~= 'import' then 'sceneBack' else nil
             row('sceneBack','Scene',8,8,74,32)
             if s.costs then row('ledger',s.costs[3] and 'Last import' or 'Saved sizes',86,8,106,32) end
             row(s.importing and 'cancelImport' or 'refresh',s.importing and 'Cancel' or 'Refresh',196,8,88,32,false,width,height,'import')
@@ -165,9 +168,10 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
                 local n = (width-24)//8
                 row(false,s.message:sub(1,n),8,height-58,width-16,24)
                 row(false,s.message:sub(n+1,2*n),8,height-34,width-16,24)
-                paint()
+                paint(ancestor)
             else
-                local action = ui.update(rows,s,event,x,y)
+                local action = ui.update(rows,s,event,x,y,ancestor)
+                if action then s.capture=nil end
                 if action=='sceneBack' or event=='Escape' then
                     s.assets,s.angle,s.zoom,s.focus = nil,s.sceneAngle,s.sceneZoom,'assets'
                 elseif action=='ledger' then s.panel,s.focus='ledger','back'
@@ -333,9 +337,9 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             end
         end
 
-        if event == 'blur' or event == 'Escape' or event == 'resize' or event == 'close' then
+        if cancelPointer then
             if drag then s.world = drag.original end
-            drag, s.capture = nil,nil
+            drag = nil
             if event == 'Escape' then
                 if picker then s.focus,s.group = picker.control,picker.group end
                 edit,s.message,s.confirm,picker = nil,'',nil,nil

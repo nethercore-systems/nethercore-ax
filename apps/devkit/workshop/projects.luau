@@ -10,6 +10,7 @@ return function(ui,s,examples,refreshAssets)
             s.pose,s.layer,s.orbit,s.showMesh,selected = 0,0,0,false,1
         end
         local ledger = s.panel=='ledger' and s.costs
+        local ancestor = if ledger then 'back' else nil
         -- Each committed report starts on its first page, even if already open.
         if ledger and not ledger[4] then
             reset()
@@ -129,7 +130,7 @@ return function(ui,s,examples,refreshAssets)
                 row(false,prompt..s.input:sub(-visible):gsub('[\128-\255]','?')..'_',8,height-68,width-16,28)
             end
             row(false,s.message,8,height-34,width-16,28)
-            return
+            return ancestor
         end
         if event == 'Escape' then
             if s.typing then s.typing,s.message=nil,'' return end
@@ -150,7 +151,7 @@ return function(ui,s,examples,refreshAssets)
             end
             return
         end
-        local a = ui.update(rows,s,event,x,y)
+        local a = ui.update(rows,s,event,x,y,ancestor)
         if event=='Escape' then a='back' end
         if not a then return end
         s.capture,s.message,s.overflow=nil,'',nil
@@ -171,7 +172,8 @@ return function(ui,s,examples,refreshAssets)
             end
         end
         if a=='back' then
-            s.focus = ledger and 'ledger' or s.romName and 'tree' or item and 'examples' or 'source'
+            s.focus = ledger and 'ledger' or s.assets and 'sceneBack' or s.romName and 'tree'
+                or item and 'examples' or 'source'
             s.romName,s.romLine,s.model,s.showMesh = nil,nil,nil,nil
             s.panel,s.source,s.example = nil,nil,nil
             selected=1

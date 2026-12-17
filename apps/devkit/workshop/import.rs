@@ -366,6 +366,8 @@ impl App {
                 "sceneZoom",
                 "high",
                 "assets",
+                "focus",
+                "group",
             ] {
                 match self.state.get::<mlua::Value>(key)? {
                     mlua::Value::String(s) => next.state.set(key, s.to_str()?.as_ref())?,
