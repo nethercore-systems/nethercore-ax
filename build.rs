@@ -9,15 +9,7 @@ fn main() {
         "src",
         "crates/ax-graphics",
         "examples",
-        "tools/player",
-        "tools/launch.rs",
-        "tools/ax_devkit.rs",
-        "tools/workshop.rs",
-        "tools/workshop.luau",
-        "tools/workshop",
-        "tools/devkit.rs",
-        "tools/devkit",
-        "tools/examples.rs",
+        "apps",
     ] {
         println!("cargo:rerun-if-changed={input}");
     }

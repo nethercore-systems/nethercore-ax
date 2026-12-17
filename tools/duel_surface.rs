@@ -29,11 +29,11 @@ pub fn load(
     env.set("random_u16", random)?;
     env.set(
         "fixture_ray_box",
-        ax_bench::collision::headless_ray_box(lua)?,
+        ax_core::collision::headless_ray_box(lua)?,
     )?;
     env.set(
         "fixture_ray_boxes",
-        ax_bench::collision::headless_ray_boxes(lua)?,
+        ax_core::collision::headless_ray_boxes(lua)?,
     )?;
     install(&env)?;
 

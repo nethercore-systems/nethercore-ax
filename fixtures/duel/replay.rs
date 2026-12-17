@@ -1,8 +1,8 @@
 use super::*;
-use ax_bench::input::{Action, ActionKind, ActionSample, ActionSchema};
+use ax_core::input::{Action, ActionKind, ActionSample, ActionSchema};
 #[cfg(test)]
-use ax_bench::input::{ActionSampler, Button, DigitalEvent, Source, TimedDigitalEvent};
-use ax_bench::scheduler::FixedClock;
+use ax_core::input::{ActionSampler, Button, DigitalEvent, Source, TimedDigitalEvent};
+use ax_core::scheduler::FixedClock;
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 

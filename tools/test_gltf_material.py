@@ -1,4 +1,4 @@
-"""Portable pickup import. CPU qualification in CI; explicit Player capture only."""
+"""Portable pickup import. CPU qualification in CI; explicit Console capture only."""
 import json
 import math
 import os
@@ -262,8 +262,8 @@ class MaterialImport(unittest.TestCase):
             play.mkdir()
             out.rename(play/'game.axrom')
             write_pickup_inputs(play)
-            player = exe.with_name('ax-console'+SUFFIX)
-            binary = digest(player.read_bytes())
+            console = exe.with_name('ax-console'+SUFFIX)
+            binary = digest(console.read_bytes())
             # Recompute both checksums: admission must check each region itself.
             manifest, stored = struct.unpack_from('<II',rom,8)
             at = 20+manifest+stored
@@ -274,16 +274,16 @@ class MaterialImport(unittest.TestCase):
                 struct.pack_into(fmt,bad,pos,value)
                 record = rom[at:at+47]+zlib.compress(bad)
                 (play/'bad.axrom').write_bytes(rom[:at]+record+bytes.fromhex(digest(record)))
-                error = run_pickup(player, play, mode='run', out=f'bad-{pos}', cart='bad', code=3)
+                error = run_pickup(console, play, mode='run', out=f'bad-{pos}', cart='bad', code=3)
                 self.assertEqual(error['reason'],'admission')
                 self.assertFalse(error['initialized'])
             script = source/'main.luau'
             script.write_bytes(script.read_bytes().replace(b'clip-1',b'Turn'))
             export(exe, source, play/'bad.axrom', animated=True)
-            error = run_pickup(player,play,mode='draw',out='bad-clip',cart='bad',code=4)
+            error = run_pickup(console,play,mode='draw',out='bad-clip',cart='bad',code=4)
             self.assertEqual(error['phase'],'draw')
             for mode in ('run','draw'):
-                result = run_pickup(player,play,mode=mode,out=mode)
+                result = run_pickup(console,play,mode=mode,out=mode)
                 trace = pickup_trace(result,binary,digest(rom),mode=mode)
                 if mode == 'run':
                     baseline = trace
@@ -387,9 +387,9 @@ class MaterialImport(unittest.TestCase):
                 play.mkdir()
                 out.rename(play/'game.axrom')
                 write_pickup_inputs(play)
-                player = exe.with_name('ax-console'+SUFFIX)
-                report = run_pickup(player, play, mode='draw', out='draw')
-                pickup_trace(report, digest(player.read_bytes()), ROM, mode='draw')
+                console = exe.with_name('ax-console'+SUFFIX)
+                report = run_pickup(console, play, mode='draw', out='draw')
+                pickup_trace(report, digest(console.read_bytes()), ROM, mode='draw')
 
     def refusals(self, exe, source, out, rom):
         def reject(reason):
@@ -552,9 +552,9 @@ def capture(root, animated=False):
     if not __debug__:
         raise RuntimeError('enable assertions')
     root.mkdir()
-    player, exporter = release_pair()
-    binary = digest(player.read_bytes())
-    print('player',binary,'exporter',digest(exporter.read_bytes()),'oracle',digest(Path(__file__).read_bytes()))
+    console, exporter = release_pair()
+    binary = digest(console.read_bytes())
+    print('console',binary,'exporter',digest(exporter.read_bytes()),'oracle',digest(Path(__file__).read_bytes()))
     cases = {}
     for edited in (False,True):
         folder = root/('edit' if edited else 'original')
@@ -581,7 +581,7 @@ def capture(root, animated=False):
             out.rename(play/'game.axrom')
             write_pickup_inputs(play)
             for mode in ('run','draw','check-texture'):
-                result = run_pickup(player,play,mode=mode,out=mode,backend='Vulkan')
+                result = run_pickup(console,play,mode=mode,out=mode,backend='Vulkan')
                 trace = pickup_trace(result,binary,rom,mode=mode)
                 if mode == 'run':
                     baseline = trace

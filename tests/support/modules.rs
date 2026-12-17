@@ -1,5 +1,5 @@
 use super::*;
-use ax_bench::{
+use ax_core::{
     cartridge::budget::{Budgets, CartridgeSlot, Pool},
     game::{Context, Delivery, Game},
 };
@@ -36,11 +36,11 @@ local points = if (counter.value :: number) == 4 then 3_0e-1 else 0
         ENTRY.replace("score[slot] += 1", "score[slot] += points")
     );
     let c = Case::with_project("idiomatic", PROJECT, &entry);
-    let player = hash(PLAYER);
+    let console = hash(CONSOLE);
     assert_eq!(c.run("typed", "4", BOTH, 0)["result"], score(3, 0));
     c.export(PROJECT, &entry.replace("3_0e-1", "5_0e-1"));
     assert_eq!(c.run("edited", "4", BOTH, 0)["result"], score(5, 0));
-    assert_eq!(hash(PLAYER), player);
+    assert_eq!(hash(CONSOLE), console);
 }
 
 #[test]
@@ -310,7 +310,7 @@ fn linked_game_modules() {
     c.put("both.bin", script(b"PPHHRRPP"));
     let r = c.run("linked", "4", BOTH, 0);
     assert_eq!(r["result"], score(4, 0));
-    println!("Player {}", r["identity"]["player_sha256"]);
+    println!("Console {}", r["identity"]["player_sha256"]);
     let ctx = Context {
         version: 1,
         mode: "pickup-duel".into(),

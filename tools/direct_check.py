@@ -162,7 +162,7 @@ def main(root):
     root.mkdir()
     mesh = sphere()
     cases = [case for size in SIZES for case in oracle(mesh,*size,root)]
-    player, exporter = release_pair()
+    console, exporter = release_pair()
     play, source = root/'play', root/'source'
     play.mkdir()
     shutil.copytree('examples/pickup',source)
@@ -189,17 +189,17 @@ return cart
         (root/'build.axrom').rename(play/f'{name}.axrom')
     shutil.rmtree(source)
     write_pickup_inputs(play)
-    invalid = run_pickup(player, play, mode='check-texture', out='invalid', cart='invalid', code=4)
+    invalid = run_pickup(console, play, mode='check-texture', out='invalid', cart='invalid', code=4)
     assert invalid['phase'] == 'draw' and invalid['artifacts'] == [] and 'graphics' not in invalid
-    # GL is not compiled into the Vulkan/DX12 Player. Never fall back silently.
-    missing = run_pickup(player, play, mode='check-texture', out='unavailable', backend='gl', code=6)
+    # GL is not compiled into the Vulkan/DX12 Console. Never fall back silently.
+    missing = run_pickup(console, play, mode='check-texture', out='unavailable', backend='gl', code=6)
     assert missing['reason'] == 'adapter' and missing['artifacts'] == []
-    binary, rom = digest(player.read_bytes()), digest((play/'game.axrom').read_bytes())
+    binary, rom = digest(console.read_bytes()), digest((play/'game.axrom').read_bytes())
     print('Console',binary,'ROM',rom)
     pixels = frames = 0
     for name, mode, backend in [('run','run',''),('draw','draw','')] + [
             (b+'-'+m,m,b) for b in ('Vulkan','Dx12') for m in ('check-texture','check-window')]:
-        report = run_pickup(player, play, mode=mode, out=name, backend=backend)
+        report = run_pickup(console, play, mode=mode, out=name, backend=backend)
         trace = pickup_trace(report, binary, rom, mode=mode)
         if mode == 'run':
             baseline = trace

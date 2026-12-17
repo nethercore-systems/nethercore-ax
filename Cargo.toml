@@ -3,7 +3,7 @@ resolver = "3"
 members = [".", "crates/ax-graphics", "fixtures/material-inspector"]
 
 [package]
-name = "ax-bench"
+name = "ax-core"
 version = "0.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -19,11 +19,11 @@ path = "tools/trusted_tick.rs"
 
 [[bin]]
 name = "ax-devkit"
-path = "tools/ax_devkit.rs"
+path = "apps/devkit/main.rs"
 
 [[bin]]
 name = "ax-console"
-path = "tools/player/main.rs"
+path = "apps/console/main.rs"
 
 [[example]]
 name = "rollback"

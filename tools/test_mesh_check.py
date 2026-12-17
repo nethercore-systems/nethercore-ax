@@ -28,7 +28,7 @@ class PickupReceipts(unittest.TestCase):
                             self.assertNotIn(alias.name, runners)
 
     def test_cpu_modes_are_not_interchangeable(self):
-        identity = dict(player_sha256='player', rom_sha256='rom', inputs_sha256=digest(BOTH),
+        identity = dict(player_sha256='console', rom_sha256='rom', inputs_sha256=digest(BOTH),
                         context_sha256='context', rules_sha256='rules', mesh={},
                         required=['cpu_game'], effective=['cpu_game'])
         run = dict(exit=0, partial=False, last_confirmed=1, forward=2, identity=identity,
@@ -38,7 +38,7 @@ class PickupReceipts(unittest.TestCase):
         draw = dict(run, identity=dict(identity, required=caps, effective=caps), views=[first, second])
 
         def trace(report, mode):
-            return pickup_trace(report, 'player', 'rom', mode=mode)
+            return pickup_trace(report, 'console', 'rom', mode=mode)
 
         self.assertEqual(trace(run, 'run'), trace(draw, 'draw'))
         for views in ([first, first], [second, first], [None, None], [dict(first, slot=True), second],

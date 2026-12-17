@@ -99,7 +99,7 @@ def main(root):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
     root.mkdir()
-    player, exporter = release_pair()
+    console, exporter = release_pair()
     workloads = []
     for four in (False, True):
         play = root / ('four' if four else 'two')
@@ -140,14 +140,14 @@ def main(root):
     for play, four, cases in workloads:
         for name in ('run', 'draw', 'Vulkan', 'Dx12'):
             mode = name if name in ('run', 'draw') else 'check-texture'
-            subprocess.run([player, mode, 'game.axrom', '--session', 'session.json', '--ticks', '2',
+            subprocess.run([console, mode, 'game.axrom', '--session', 'session.json', '--ticks', '2',
                             '--input-schema', 'move.json', '--inputs', 'both.bin', '--out', name],
                            cwd=play, timeout=45, check=True, env=dict(os.environ, WGPU_BACKEND=name.lower()))
             report = json.loads((play / name / 'report.json').read_bytes())
             assert report['exit'] == 0 and not report['partial'] and report['last_confirmed'] == 1
             identity = report['identity']
             assert identity['rom_sha256'] == digest((play / 'game.axrom').read_bytes())
-            assert identity['player_sha256'] == digest(player.read_bytes())
+            assert identity['player_sha256'] == digest(console.read_bytes())
             assert identity['mesh']['vertices'] == 9 and report['result']['outcome']['values'] == {'1':1,'2':0}
             trace = (report['result'], *(identity[k] for k in ('inputs_sha256','context_sha256','rules_sha256')))
             if name == 'run':

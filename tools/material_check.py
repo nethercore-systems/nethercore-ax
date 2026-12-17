@@ -105,8 +105,8 @@ def main(root):
     if not __debug__:
         raise RuntimeError('enable assertions')
     root.mkdir()
-    player, exporter = release_pair()
-    binary = digest(player.read_bytes())
+    console, exporter = release_pair()
+    binary = digest(console.read_bytes())
     print('Console',binary,'oracle',digest(Path(__file__).read_bytes()))
     cases = {}
     for name in ('constant','mapped'):
@@ -155,12 +155,12 @@ return cart
         write_pickup_inputs(play)
         if mapped:
             for cart,code,phase in [('invalid',4,'draw'),('pressure',6,'presentation')]:
-                r = run_pickup(player, play, mode='check-texture', out=cart, backend='Vulkan', cart=cart, code=code)
+                r = run_pickup(console, play, mode='check-texture', out=cart, backend='Vulkan', cart=cart, code=code)
                 assert r['phase'] == phase and r['artifacts'] == [] and 'graphics' not in r
                 assert cart != 'pressure' or r['reason'] == 'mesh_staging'
         for mode,backend in [('run',''),('draw','')] + [(m,b) for b in ('Vulkan','Dx12') for m in ('check-texture','check-window')]:
             out = backend+mode
-            r = run_pickup(player, play, mode=mode, out=out, backend=backend)
+            r = run_pickup(console, play, mode=mode, out=out, backend=backend)
             trace = pickup_trace(r, binary, rom, mode=mode)
             if mode == 'run':
                 baseline = trace

@@ -1,4 +1,4 @@
-//! Two production Players. Each receives only its own action stream. The parent
+//! Two production Consoles. Each receives only its own action stream. The parent
 //! distributes ephemeral tickets, never gameplay traffic or a predicted result.
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
@@ -21,12 +21,12 @@ mod rollback_presentation;
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const WAIT: Duration = Duration::from_secs(30);
 
-struct Player {
+struct Console {
     child: Child,
     dir: PathBuf,
     start: Instant,
 }
-impl Drop for Player {
+impl Drop for Console {
     fn drop(&mut self) {
         if !matches!(self.child.try_wait(), Ok(Some(_))) {
             let _ = self.child.kill();
@@ -34,7 +34,7 @@ impl Drop for Player {
         }
     }
 }
-impl Player {
+impl Console {
     fn launch(root: &Path, name: &str, port: u16, session: &str, input: &str, late: bool) -> Self {
         Self::with_options(
             root,
@@ -103,7 +103,7 @@ impl Player {
         }
     }
     fn pause(&self) {
-        assert!(self.start.elapsed() < WAIT, "Player deadline");
+        assert!(self.start.elapsed() < WAIT, "Console deadline");
         thread::sleep(Duration::from_millis(5));
     }
     fn provision(&mut self, id: u8, slot: u8, port: u16, ticket: &[u8; 40]) {
@@ -202,7 +202,7 @@ fn same_timestamp_preserves_receipts() {
 
 fn prepare() -> PathBuf {
     let root = prepare_inputs();
-    let cart = ax_bench::cartridge::export::build(Path::new("examples/pickup")).unwrap();
+    let cart = ax_core::cartridge::export::build(Path::new("examples/pickup")).unwrap();
     cart.publish(&root.join("pickup.axrom")).unwrap();
     root
 }
@@ -243,7 +243,7 @@ fn pair(
     } else {
         [first, "move"]
     };
-    let a = Player::launch(
+    let a = Console::launch(
         root,
         &format!("{name}-a"),
         ports[0],
@@ -251,7 +251,7 @@ fn pair(
         inputs[0],
         late,
     );
-    let b = Player::launch(
+    let b = Console::launch(
         root,
         &format!("{name}-b"),
         ports[1],
@@ -264,8 +264,8 @@ fn pair(
 }
 
 fn finish_pair(
-    mut a: Player,
-    mut b: Player,
+    mut a: Console,
+    mut b: Console,
     ports: &mut [u16; 2],
     swap: bool,
     exit: i32,
@@ -310,7 +310,7 @@ fn peer_limits_before_admission() {
             cmd.args(["peer", "missing", "--session", "missing", "--ticks", ticks])
                 .args(["--input-schema", "missing", "--inputs", "missing"])
                 .args(["--bind", "0", flag]);
-            let r = Player::spawn(&root, &format!("{sink}-{ticks}"), &mut cmd).finish(exit);
+            let r = Console::spawn(&root, &format!("{sink}-{ticks}"), &mut cmd).finish(exit);
             assert_eq!(r["reason"], reason);
             peer_limits(&r, sink, 8);
             assert!(r["identity"].get("rom_sha256").is_none());
@@ -326,7 +326,7 @@ fn peer_limits_before_admission() {
 }
 
 #[test]
-fn agreed_start_matches_local_player() {
+fn agreed_start_matches_local_console() {
     let root = prepare_inputs();
     let project = root.join("source");
     fs::create_dir(&project).unwrap();
@@ -350,7 +350,7 @@ fn agreed_start_matches_local_player() {
         ("limit", limit, 0),
     ] {
         fs::write(project.join("main.luau"), &entry).unwrap();
-        let cart = ax_bench::cartridge::export::build(&project).unwrap();
+        let cart = ax_core::cartridge::export::build(&project).unwrap();
         assert_eq!(cart.report().source_bytes, entry.len());
         cart.publish(&root.join("pickup.axrom")).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-console"));
@@ -363,7 +363,7 @@ fn agreed_start_matches_local_player() {
             "4",
             "--neutral",
         ]);
-        let local = Player::spawn(&root, name, &mut cmd).finish(exit);
+        let local = Console::spawn(&root, name, &mut cmd).finish(exit);
         let rom = fs::read(root.join("pickup.axrom")).unwrap();
         assert_eq!(
             local["identity"]["rom_sha256"],
@@ -376,7 +376,7 @@ fn agreed_start_matches_local_player() {
         assert!(local["limits"].get("sync_timeout_seconds").is_none());
         let launch = |id, port| {
             let out = format!("{name}-{id}");
-            Player::launch(&root, &out, port, "duel.json", "idle", false)
+            Console::launch(&root, &out, port, "duel.json", "idle", false)
         };
         let (a, b) = (launch('a', ports[0]), launch('b', ports[1]));
         for r in finish_pair(a, b, &mut ports, false, exit) {
@@ -448,14 +448,14 @@ fn check_failed_update(publish: bool) {
         ),
     );
     fs::write(dir.join("main.luau"), entry).unwrap();
-    ax_bench::cartridge::export::build(&dir)
+    ax_core::cartridge::export::build(&dir)
         .unwrap()
         .publish(&dir.join("pickup.axrom"))
         .unwrap();
     for late in [false, true] {
         let launch = |id| {
             let name = format!("late-{late}-{id}");
-            Player::launch(&dir, &name, 0, "duel.json", "release", late)
+            Console::launch(&dir, &name, 0, "duel.json", "release", late)
         };
         let (mut a, mut b) = (launch('a'), launch('b'));
         assert_ne!(a.child.id(), b.child.id());
@@ -591,10 +591,10 @@ fn refusal(root: &Path, ports: [u16; 2], fault: &str, reason: &str) {
     socket
         .set_write_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    let mut player = Player::launch(root, fault, ports[0], "duel.json", "move", true);
-    assert_eq!(player.port(), ports[0]);
+    let mut console = Console::launch(root, fault, ports[0], "duel.json", "move", true);
+    assert_eq!(console.port(), ports[0]);
     let key = ticket();
-    player.provision(0, 2, ports[1], &key);
+    console.provision(0, 2, ports[1], &key);
     let mut agreement = [0; 32];
     let mut previous = Vec::new();
     for (round, phase) in [1, 2, 3, 3].into_iter().enumerate() {
@@ -656,7 +656,7 @@ fn refusal(root: &Path, ports: [u16; 2], fault: &str, reason: &str) {
         }
     }
     let start = Instant::now();
-    let report = player.finish(if reason == "peer_timeout" { 5 } else { 2 });
+    let report = console.finish(if reason == "peer_timeout" { 5 } else { 2 });
     assert!(start.elapsed() < Duration::from_secs(8));
     assert_eq!(report["reason"], reason);
     assert_eq!(report["peer"]["publications"], 0);
@@ -709,7 +709,7 @@ fn contexts(root: &Path, ports: &mut [u16; 2]) {
     );
     assert!(entry.contains("assert(c.version"));
     fs::write(source.join("main.luau"), &entry).unwrap();
-    ax_bench::cartridge::export::build(&source)
+    ax_core::cartridge::export::build(&source)
         .unwrap()
         .publish(&root.join("pickup.axrom"))
         .unwrap();
@@ -749,7 +749,7 @@ fn contexts(root: &Path, ports: &mut [u16; 2]) {
         }
     }
     // Only the owner of slot 1 sees its release before the delayed send.
-    // Stop that Game in update; the real second Player must not finalize
+    // Stop that Game in update; the real second Console must not finalize
     // its predicted pickup just because the first process disappeared.
     let loss = root.join("loss");
     fs::create_dir(&loss).unwrap();
@@ -771,12 +771,12 @@ fn contexts(root: &Path, ports: &mut [u16; 2]) {
         ),
     )
     .unwrap();
-    ax_bench::cartridge::export::build(&loss)
+    ax_core::cartridge::export::build(&loss)
         .unwrap()
         .publish(&loss.join("pickup.axrom"))
         .unwrap();
-    let mut a = Player::launch(&loss, "exit", ports[0], "duel.json", "wait", true);
-    let mut b = Player::launch(&loss, "disconnect", ports[1], "duel.json", "move", true);
+    let mut a = Console::launch(&loss, "exit", ports[0], "duel.json", "wait", true);
+    let mut b = Console::launch(&loss, "disconnect", ports[1], "duel.json", "move", true);
     assert_eq!([a.port(), b.port()], *ports);
     let key = ticket();
     a.provision(0, 1, ports[1], &key);

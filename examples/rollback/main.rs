@@ -7,7 +7,7 @@ mod correction;
 mod link;
 mod matrix;
 use arena::{Arena, allocator};
-use ax_bench::input::{Action, ActionKind, ActionSchema};
+use ax_core::input::{Action, ActionKind, ActionSchema};
 use mlua::{chunk::Compiler, ffi};
 use std::{
     ffi::CStr,
@@ -206,7 +206,7 @@ fn replay() -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
-    ax_bench::game::init_compiler();
+    ax_core::game::init_compiler();
 
     if std::env::args().nth(1).as_deref() == Some("bursts") {
         return bursts::run();
@@ -240,7 +240,7 @@ fn main() -> Result<()> {
 }
 #[test]
 fn ax_compile_worker() {
-    ax_bench::game::init_test_compiler(|_, _| {});
+    ax_core::game::init_test_compiler(|_, _| {});
 }
 #[test]
 fn confirmed_duel() -> Result<()> {

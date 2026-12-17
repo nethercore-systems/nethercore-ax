@@ -214,7 +214,7 @@ pub(super) fn game(policy: &Value) -> Game {
             );
         }
     }
-    let (before, after) = include_str!("../../tests/support/access.luau")
+    let (before, after) = include_str!("../../tests/fixtures/access.luau")
         .split_once("ticks += 1")
         .unwrap();
     // Preserve the ordinary fixture's score checks and return one receipt per update.

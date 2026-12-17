@@ -1,6 +1,6 @@
 #[path = "support/input.rs"]
 mod input;
-use ax_bench::{
+use ax_core::{
     InputSession, Sample,
     input::{ActionSchema, DigitalSample},
 };
@@ -248,7 +248,7 @@ fn bounded_input_history() {
 
 #[test]
 fn local_and_replay_admit_the_same_schema_and_vectors() {
-    use ax_bench::input::{Action, ActionError, ActionKind, ActionSchema};
+    use ax_core::input::{Action, ActionError, ActionKind, ActionSchema};
     use ggrs::GgrsError;
 
     let schema = ActionSchema::new(&[Action {

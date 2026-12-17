@@ -71,16 +71,16 @@ jobs:
         if: steps.path.outputs.skip_full != '1'
         run: |
           mkdir -p target/report
-          cargo build --locked --release -p ax-bench --bin ax-console --bin ax-devkit -v 2> target/query-build.log
+          cargo build --locked --release -p ax-core --bin ax-console --bin ax-devkit -v 2> target/query-build.log
           suffix=''
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
           sha256sum "target/release/ax-console$suffix" "target/release/ax-devkit$suffix" > target/report/apps.sha256
-          cargo test --locked --release -p ax-bench --test cpu_player -v queries:: -- --nocapture --test-threads=1 2>> target/query-build.log | tee target/query-run.log
+          cargo test --locked --release -p ax-core --test console -v queries:: -- --nocapture --test-threads=1 2>> target/query-build.log | tee target/query-run.log
           python tools/query_profile.py target/query-build.log target/query-run.log target/report/query-profile.json axis-box.trace
       - name: Qualify the clean Console and DevKit distribution
         if: steps.path.outputs.skip_full != '1'
         run: |
-          AX_ROM_TRACE=production-rom.trace cargo test --locked --release -p ax-bench --bin ax-console --bin ax-devkit --test cpu_player --test direct_peer --test script_export -- --skip queries:: --test-threads=1
+          AX_ROM_TRACE=production-rom.trace cargo test --locked --release -p ax-core --bin ax-console --bin ax-devkit --test console --test direct_peer --test script_export -- --skip queries:: --test-threads=1
           python tools/rom_trace.py production-rom.trace
           sha256sum -c target/report/apps.sha256
           set -o pipefail

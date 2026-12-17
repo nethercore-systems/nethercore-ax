@@ -1,9 +1,9 @@
 use super::*;
 
-const FLAC: &[u8] = include_bytes!("../opus/left.flac");
-const MP3: &[u8] = include_bytes!("../opus/left.mp3");
-const VORBIS: &[u8] = include_bytes!("../opus/left.ogg");
-const CHANGE: &[u8] = include_bytes!("../opus/change.mp3");
+const FLAC: &[u8] = include_bytes!("../fixtures/opus/left.flac");
+const MP3: &[u8] = include_bytes!("../fixtures/opus/left.mp3");
+const VORBIS: &[u8] = include_bytes!("../fixtures/opus/left.ogg");
+const CHANGE: &[u8] = include_bytes!("../fixtures/opus/change.mp3");
 const ROWS: &str = "flac={source='one.flac',usage='music',loop=[12345,51234]}\n\
     mp3={source='two.mp3',usage='dialogue',loop=[12345,51234]}\n\
     ogg={source='three.ogg',usage='ambience',loop=[12345,51234]}\n\
@@ -27,10 +27,10 @@ fn content_not_suffix() {
         (MP3, 2, 60000),
         (VORBIS, 2, 60000),
         (CHANGE, 2, 60000),
-        (include_bytes!("../opus/mono.flac"), 1, 12000),
-        (include_bytes!("../opus/mono.mp3"), 1, 12000),
-        (include_bytes!("../opus/vorbis.ogg"), 1, 4800),
-        (include_bytes!("../opus/silence.flac"), 2, 48000),
+        (include_bytes!("../fixtures/opus/mono.flac"), 1, 12000),
+        (include_bytes!("../fixtures/opus/mono.mp3"), 1, 12000),
+        (include_bytes!("../fixtures/opus/vorbis.ogg"), 1, 4800),
+        (include_bytes!("../fixtures/opus/silence.flac"), 2, 48000),
     ] {
         fs::write(c.root.join("tone.opus"), data).unwrap();
         let cart = build(&c.root).unwrap();
@@ -68,8 +68,8 @@ fn vorbis_48khz() {
         input_bytes: 65536,
         history_bytes: 32768,
     };
-    let mono = include_bytes!("../opus/mono48.ogg").as_slice();
-    let stereo = include_bytes!("../opus/stereo48.ogg").as_slice();
+    let mono = include_bytes!("../fixtures/opus/mono48.ogg").as_slice();
+    let stereo = include_bytes!("../fixtures/opus/stereo48.ogg").as_slice();
     let b = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&b);
     for (source, channels) in [(mono, 1), (stereo, 2)] {

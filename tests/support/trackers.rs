@@ -1,7 +1,7 @@
 //! Original AX fixtures (MIT OR Apache-2.0). One note, one forward looping
 //! 32-frame square wave, no borrowed recordings, tools or tracker engines.
 use super::*;
-use ax_bench::cartridge::{
+use ax_core::cartridge::{
     MAX_PACKAGED_BYTES,
     budget::{Budgets, CartridgeSlot, Pool},
     export::{

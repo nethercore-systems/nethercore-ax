@@ -18,7 +18,7 @@ outside the project, change into it and run:
   ax-console check-texture game.axrom --session session.json --ticks 2 --neutral --out still
   ax-console check-texture game.axrom --session session.json --ticks 180 --input-schema schema.json --inputs inputs-1.bin --out moving
 
-Use new output names to repeat. Compare report.json identities (player,
+Use new output names to repeat. Compare report.json identities (Console,
 ROM, context, seed and inputs) and frame files. Open still/frame-1.raw
 as 640 x 256 BGRA8, top left origin. At tick 0 check gold at (160,124)
 and (184,124), cyan at (68,150), pink at (236,155) and (404,155), teal

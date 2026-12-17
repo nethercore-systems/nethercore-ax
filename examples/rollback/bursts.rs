@@ -1,6 +1,6 @@
 //! Measure one receiver, from arrival through restore, repeated saves/updates, and present.
 use super::*;
-use ax_bench::{InputSession, Sample};
+use ax_core::{InputSession, Sample};
 use ggrs::{GgrsRequest, InputStatus, PlayerType, SessionState};
 use std::{cell::RefCell, time::Duration};
 

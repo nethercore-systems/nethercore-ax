@@ -26,10 +26,10 @@ def check_bins(data):
     actual = sorted((p['name'], t['name'], Path(t['src_path']).relative_to(root).as_posix())
                     for p in data['packages'] for t in p['targets'] if 'bin' in t['kind'])
     if actual != [
-        ('ax-bench', 'ax-console', 'tools/player/main.rs'),
-        ('ax-bench', 'ax-devkit', 'tools/ax_devkit.rs'),
-        ('ax-bench', 'copy-floor', 'tools/copy_floor.rs'),
-        ('ax-bench', 'trusted-tick', 'tools/trusted_tick.rs'),
+        ('ax-core', 'ax-console', 'apps/console/main.rs'),
+        ('ax-core', 'ax-devkit', 'apps/devkit/main.rs'),
+        ('ax-core', 'copy-floor', 'tools/copy_floor.rs'),
+        ('ax-core', 'trusted-tick', 'tools/trusted_tick.rs'),
         ('material-inspector', 'material-inspector', 'fixtures/material-inspector/src/main.rs'),
     ]:
         raise ValueError(f'unreviewed workspace bins: {actual}')

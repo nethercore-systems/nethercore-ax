@@ -7,7 +7,7 @@ fn receipt(c: &Case, name: &str) -> Value {
 }
 
 fn replay(c: &Case, name: &str, args: &str, exit: i32) -> Value {
-    let child = Command::new(PLAYER)
+    let child = Command::new(CONSOLE)
         .current_dir(&c.cwd)
         .args(["run", "game.axrom", "--replay", "run.axr"])
         .args(args.split_ascii_whitespace())

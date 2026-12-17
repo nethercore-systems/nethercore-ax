@@ -1,8 +1,8 @@
 #[path = "compact_fixture.rs"]
 mod compact_fixture;
 use super::*;
-use ax_bench::cartridge::budget::{Budgets, CartridgeSlot, Pool::*};
-use ax_bench::cartridge::{StaticMesh, export::build};
+use ax_core::cartridge::budget::{Budgets, CartridgeSlot, Pool::*};
+use ax_core::cartridge::{StaticMesh, export::build};
 use compact_fixture::fixture;
 use glam::DVec3;
 use miniz_oxide::{deflate::compress_to_vec_zlib, inflate::decompress_to_vec_zlib};

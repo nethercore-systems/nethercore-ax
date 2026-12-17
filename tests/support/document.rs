@@ -1,6 +1,6 @@
 //! Headless authoring through the same Luau operations in separate trusted VMs.
 use super::{Case, MESH, export_command, glb, hash, score};
-use ax_bench::{
+use ax_core::{
     cartridge::export::document::{Access, Limits, Project},
     host::{HostVm, Profile},
 };
@@ -46,7 +46,7 @@ const READ: &str = r#"
 
 #[test]
 fn gltf_input_limits_match_catalog_and_export() {
-    use ax_bench::cartridge::export::build_with_limit;
+    use ax_core::cartridge::export::build_with_limit;
     let c = Case::new("gltf-limits");
     let dir = c.root.join("source");
     fs::create_dir(&dir).unwrap();
@@ -142,11 +142,11 @@ fn gltf_input_limits_match_catalog_and_export() {
 }
 
 #[test]
-fn gltf_catalog_and_cold_player_share_the_declared_source() {
-    assert_eq!(catalog_player("mesh.gltf"), catalog_player("mesh.glb"));
+fn gltf_catalog_and_cold_console_share_the_declared_source() {
+    assert_eq!(catalog_console("mesh.gltf"), catalog_console("mesh.glb"));
 }
 
-fn catalog_player(source: &str) -> String {
+fn catalog_console(source: &str) -> String {
     let c = Case::new(source);
     let dir = c.root.join("source");
     fs::create_dir(&dir).unwrap();

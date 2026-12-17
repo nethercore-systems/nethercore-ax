@@ -9,7 +9,7 @@ fn fixture() -> PathBuf {
         fs::copy(Path::new("examples/pickup").join(name), project.join(name)).unwrap();
     }
     // Keep the ordinary movement, pickup and reset. Delay the result to encode
-    // all four post-update rows, independent of draw and the Player's observer.
+    // all four post-update rows, independent of draw and the Console's observer.
     let pickup = include_str!("../../examples/pickup/main.luau")
         .replace("ax.finish_match({scores = score})", "")
         .replace(
@@ -45,7 +45,7 @@ return cart
     fs::write(project.join("main.luau"), entry).unwrap();
     let play = root.join("play");
     fs::create_dir(&play).unwrap();
-    ax_bench::cartridge::export::build(&project)
+    ax_core::cartridge::export::build(&project)
         .unwrap()
         .publish(&play.join("pickup.axrom"))
         .unwrap();
@@ -61,7 +61,7 @@ fn exercise(root: &Path, option: &str, late: bool, swap: bool) {
             "seat-{seat}-{}-{late}-{swap}",
             option.trim_start_matches('-')
         );
-        Player::with_options(
+        Console::with_options(
             root,
             &name,
             0,
@@ -76,8 +76,8 @@ fn exercise(root: &Path, option: &str, late: bool, swap: bool) {
     let key = ticket();
     a.provision(u8::from(swap), 1, ports[1], &key);
     b.provision(u8::from(!swap), 2, ports[0], &key);
-    for (player, corrected) in [(&mut a, false), (&mut b, late)] {
-        let r = player.finish(0);
+    for (console, corrected) in [(&mut a, false), (&mut b, late)] {
+        let r = console.finish(0);
         match option {
             "--no-draw" => peer_limits(&r, "disabled", 4096),
             "--check-slow" => peer_limits(&r, "slow", 8),
@@ -111,7 +111,7 @@ fn exercise(root: &Path, option: &str, late: bool, swap: bool) {
         // The peer receipt still owns its reserved rectangle prefix.
         assert_eq!(
             unloaded["temporary"]["live"],
-            11 * ax_bench::game::View::RECORDING_BYTES
+            11 * ax_core::game::View::RECORDING_BYTES
         );
         let expected: &[i32] = match (option, late) {
             ("--check-slow", false) => &[1, 3],
@@ -143,7 +143,7 @@ fn exercise(root: &Path, option: &str, late: bool, swap: bool) {
             } else {
                 assert!(f.get("hud").is_none());
             }
-            let bytes = fs::read(player.dir.join(format!("frame-{}.raw", i + 1))).unwrap();
+            let bytes = fs::read(console.dir.join(format!("frame-{}.raw", i + 1))).unwrap();
             assert_eq!(artifact["sha256"], format!("{:x}", Sha256::digest(&bytes)));
             if wrong {
                 // The discarded frame must fail the corrected oracle.

@@ -8,13 +8,13 @@ Check [availability by profile](luau-profiles.md) before using a builtin. The [n
 
 ## Game
 
-**[Run the pickup duel in the CPU Player](cpu-player.md#try-the-pickup-duel).** The [project](../examples/pickup/ax.toml) declares `actions = [["move", "button"]]` before `[modes]` (manifest schema 2). Its [Luau entry](../examples/pickup/main.luau) returns a table with three required functions. None takes a frame delta or returns a score to the host.
+**[Run the pickup duel in the Console](console.md#try-the-pickup-duel).** The [project](../examples/pickup/ax.toml) declares `actions = [["move", "button"]]` before `[modes]` (manifest schema 2). Its [Luau entry](../examples/pickup/main.luau) returns a table with three required functions. None takes a frame delta or returns a score to the host.
 
 | Contract | When it runs | What it does |
 | --- | --- | --- |
 | `init()` | Once for a fresh session, after context is available | Set up game-owned data. Restoring the initial checkpoint does not call it again. |
 | `update()` | Once per simulation tick, including ticks replayed after a correction | Read the tick’s ordered input and update game state. Do not read wall time or tell an external service about a predicted outcome. |
-| `draw()` | At presentation cadence; zero calls are valid | Present the read-only `ax.view().sample` without changing authoritative state. `ax-console run` skips drawing; [draw](cpu-player.md#check-the-final-draw-without-a-display) records the final views. |
+| `draw()` | At presentation cadence; zero calls are valid | Present the read-only `ax.view().sample` without changing authoritative state. `ax-console run` skips drawing; [draw](console.md#check-the-final-draw-without-a-display) records the final views. |
 
 Read the agreed, immutable context with `ax.session()`. Game seeds one random stream from the session before loading the entry. `ax.random_u16()` returns an integer from 0 through 65535. Pickup calls it once in `init()` to choose the pickup position. Keep simulation calls in the same order to reproduce a run. Random calls during `draw()` do not advance the simulation stream.
 
@@ -43,7 +43,7 @@ For vectors, scalars and deltas, `i` is 1 or 2. With look and wheel declared as 
 
 ### Compatibility and fixtures
 
-Older Game entries can still read `s.held`, `s.pressed` and `s.released` (low eight bits only), `s.axis` (first vector X) and `s.motion` (first delta pair only). Holding just the ninth button gives `s.buttons.held[1] == 256` but `s.held == 0`. The global `random_u16()` is an alias, not a second stream. The [schema-1 duel](../examples/duel) uses `axis` and omits actions. It tests export; the Player rejects it with `missing_schema`.
+Older Game entries can still read `s.held`, `s.pressed` and `s.released` (low eight bits only), `s.axis` (first vector X) and `s.motion` (first delta pair only). Holding just the ninth button gives `s.buttons.held[1] == 256` but `s.held == 0`. The global `random_u16()` is an alias, not a second stream. The [schema-1 duel](../examples/duel) uses `axis` and omits actions. It tests export; the Console rejects it with `missing_schema`.
 
 **DevKit editor preview (planned):** The [playtest design](adr/0013-playtest-isolation.md) calls for a separate Nethercore AX Console process. Editor events and tools are not Game inputs.
 
@@ -59,4 +59,4 @@ The [material inspector](../README.md#run-the-material-inspector) is a separate 
 
 ## System
 
-Only the host starts the [bundled launcher](../tools/player/launcher.luau). Its handler returns selection requests to Console; it has no file handles, project bindings or clock. A cartridge cannot select System or call the launcher. Each launch uses ordinary Game bindings in a separate instance ([ADR 0010](adr/0010-application-lifecycle.md)).
+Only the host starts the [bundled launcher](../apps/console/launcher.luau). Its handler returns selection requests to Console; it has no file handles, project bindings or clock. A cartridge cannot select System or call the launcher. Each launch uses ordinary Game bindings in a separate instance ([ADR 0010](adr/0010-application-lifecycle.md)).

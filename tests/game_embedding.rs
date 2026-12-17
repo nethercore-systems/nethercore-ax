@@ -1,6 +1,6 @@
 //! Ordinary main, not libtest: a second application startup is observable even
 //! when the caller expects compilation to fail.
-use ax_bench::{
+use ax_core::{
     cartridge::{
         Layout, Manifest, Mode,
         budget::{Budgets, CartridgeSlot},

@@ -1,6 +1,6 @@
 use super::trackers::{CONFIG, export, fixtures};
 use super::*;
-use ax_bench::cartridge::{
+use ax_core::cartridge::{
     MAX_PACKAGED_BYTES,
     budget::{Budgets, CartridgeSlot, Pool},
     export::{
@@ -16,9 +16,9 @@ use ogg::{
 };
 use std::io::Cursor;
 
-const PAIR: &[u8] = include_bytes!("../opus/pair.opus");
-const TONE: &[u8] = include_bytes!("../opus/tone.opus");
-const EDIT: &[u8] = include_bytes!("../opus/edit.opus");
+const PAIR: &[u8] = include_bytes!("../fixtures/opus/pair.opus");
+const TONE: &[u8] = include_bytes!("../fixtures/opus/tone.opus");
+const EDIT: &[u8] = include_bytes!("../fixtures/opus/edit.opus");
 const MUSIC: &str = "pair={source='pair.ogg',usage='music',loop=[12345,81234]}\n";
 const VOICE: &str = "voice={source='tone.opus',usage='dialogue'}\n";
 

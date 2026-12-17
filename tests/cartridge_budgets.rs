@@ -1,5 +1,5 @@
 //! Host reservation fixtures, not ROM parsing or measurements of physical memory.
-use ax_bench::cartridge::{
+use ax_core::cartridge::{
     budget::{Budgets, CartridgeSlot, Pool, Pool::*, Usage},
     check_packaged_size,
 };

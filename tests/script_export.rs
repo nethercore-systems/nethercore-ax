@@ -1,4 +1,4 @@
-use ax_bench::cartridge::{
+use ax_core::cartridge::{
     budget::{Budgets, CartridgeSlot, Pool::*},
     export::build,
 };
@@ -500,7 +500,7 @@ fn check_pickup<'a>(
     format: &str,
     export: Duration,
     report: &str,
-) -> CartridgeSlot<'a, ax_bench::cartridge::Rom<'a>> {
+) -> CartridgeSlot<'a, ax_core::cartridge::Rom<'a>> {
     assert_eq!(good, build(Path::new("examples/pickup")).unwrap().bytes());
     // Parent × child maps (x,y,z) to (.5-x/4, .75-3y/8, z/4) metres.
     let mut slot = CartridgeSlot::new(budgets);
@@ -519,7 +519,7 @@ fn check_pickup<'a>(
     slot
 }
 
-fn assert_pickup_geometry(view: &ax_bench::cartridge::StaticMesh<'_>) {
+fn assert_pickup_geometry(view: &ax_core::cartridge::StaticMesh<'_>) {
     assert_eq!(view.id, "pickup");
     assert_eq!(
         view.positions().collect::<Vec<_>>(),
@@ -911,7 +911,7 @@ fn room_directory_identity_and_recovery() {
     let budgets = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&budgets);
     let live = || [Resident, Temporary, PlannedGraphics].map(|p| budgets.usage(p).live);
-    let geometry = |slot: &CartridgeSlot<'_, ax_bench::cartridge::Rom<'_>>| {
+    let geometry = |slot: &CartridgeSlot<'_, ax_core::cartridge::Rom<'_>>| {
         slot.installed()
             .unwrap()
             .meshes()
@@ -1152,7 +1152,7 @@ fn surface_mesh_charges_and_recovers() {
     fs::write(&asset, source.replace("8,16,32,64", "9,16,32,64")).unwrap();
     cli(&dir, &output, true);
     let changed = fs::read(&output).unwrap();
-    let first_texel = |slot: &CartridgeSlot<'_, ax_bench::cartridge::Rom<'_>>| {
+    let first_texel = |slot: &CartridgeSlot<'_, ax_core::cartridge::Rom<'_>>| {
         let mesh = slot.installed().unwrap().mesh().unwrap();
         mesh.images.unwrap().pixels[0]
     };

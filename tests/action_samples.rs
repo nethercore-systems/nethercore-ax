@@ -1,4 +1,4 @@
-use ax_bench::{input::*, scheduler::FixedClock};
+use ax_core::{input::*, scheduler::FixedClock};
 use std::time::Duration;
 
 const ACTIONS: [Action<'static>; 6] = [

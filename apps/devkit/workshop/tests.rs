@@ -1,0 +1,2776 @@
+use super::*;
+use std::fs;
+
+const SIZE: [u32; 2] = [1152, 768];
+
+impl App {
+    fn labels(&self, [w, h]: [u32; 2]) -> Result<String> {
+        Ok(self
+            .vm
+            .run(|_| {
+                let rows: Table = self.handler.call(("paint", "", 0, 0, w, h))?;
+                rows.sequence_values::<Table>()
+                    .map(|r| r?.get::<String>(5))
+                    .collect::<mlua::Result<Vec<_>>>()
+            })?
+            .join("\n"))
+    }
+
+    fn point(&self, id: &str) -> Result<[f64; 2]> {
+        self.at(id, SIZE)
+    }
+
+    fn at(&self, id: &str, size: [u32; 2]) -> Result<[f64; 2]> {
+        self.vm
+            .run(|_| {
+                let rows: Table = self.handler.call(("paint", "", 0, 0, size[0], size[1]))?;
+                for row in rows.sequence_values::<Table>() {
+                    let r = row?;
+                    if matches!(r.get::<mlua::Value>("id")?, mlua::Value::String(s) if s == id) {
+                        return Ok([
+                            r.get::<f64>(1)? + r.get::<f64>(3)? / 2.,
+                            r.get::<f64>(2)? + r.get::<f64>(4)? / 2.,
+                        ]);
+                    }
+                }
+                Err(mlua::Error::runtime(format!("missing {id}")))
+            })
+            .map_err(Into::into)
+    }
+
+    fn click(&self, id: &str) -> Result<()> {
+        self.click_at(id, SIZE)
+    }
+
+    fn click_at(&self, id: &str, size: [u32; 2]) -> Result<()> {
+        let p = self.at(id, size)?;
+        for event in ["down", "up"] {
+            self.dispatch(event, "", p, size)?;
+        }
+        Ok(())
+    }
+
+    fn highlighted(&self, id: &str, size: [u32; 2]) -> Result<()> {
+        let center = self.at(id, size)?;
+        let q = self.dispatch("paint", "", [0.; 2], size)?;
+        let mut focus = q.iter().filter(|q| q.rgba == 0x12578aff);
+        let [x, y, w, h] = focus.next().expect("missing focus").dst;
+        assert!(focus.next().is_none());
+        assert_eq!(center, [x as f64 + w as f64 / 2., y as f64 + h as f64 / 2.]);
+        Ok(())
+    }
+
+    fn source(&self) -> Result<String> {
+        Ok(self.vm.run(|lua| {
+            lua.load("return project.read('ax.toml').source")
+                .eval::<String>()
+        })?)
+    }
+
+    fn enter(&self, id: &str, value: &str) -> Result<()> {
+        self.click(id)?;
+        self.dispatch("text", value, [0.; 2], SIZE)?;
+        self.dispatch("Enter", "", [0.; 2], SIZE)?;
+        Ok(())
+    }
+
+    fn check(&self, expression: &str) -> Result<()> {
+        self.vm.run(|lua| {
+            lua.load(format!("local s = ...; local d = assert(project.read('ax.toml')); local r = d.scene.records; assert({expression}, s.message)"))
+                .call::<()>(self.state.clone())
+        }).map_err(|e| format!("{expression}: {e}").into())
+    }
+}
+
+const START: &str = include_str!("../../../examples/pickup/workshop.toml");
+
+fn copy_room(root: &Path) -> Result<()> {
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "room")
+        .unwrap()
+        .copy(root)?;
+    Ok(())
+}
+
+#[test]
+fn import_focus() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("room");
+    copy_room(&root)?;
+    let app = App::start(Some(&root))?;
+    let size = [560, 540];
+    app.click_at("assets", size)?;
+    app.state.set("request", mlua::Nil)?;
+    for (busy, action, replacement) in [
+        (true, "refresh", "cancelImport"),
+        (false, "cancelImport", "refresh"),
+    ] {
+        app.dispatch("Down", "", [0.; 2], size)?;
+        app.highlighted(action, size)?;
+        app.dispatch("Enter", "", [0.; 2], size)?;
+        assert_eq!(app.state.get::<String>("request")?, action);
+        app.state.set("request", mlua::Nil)?;
+        app.state.set("importing", busy)?;
+        app.highlighted(replacement, size)?;
+        app.check("not s.request and not s.capture")?;
+        app.dispatch("Up", "", [0.; 2], size)?;
+        app.check("s.focus=='sceneBack'")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn editable_room() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("room");
+    copy_room(&root)?;
+    let mut app = App::start(Some(&root))?;
+    app.click("node:plinth")?;
+    app.click("assets")?;
+    app.click("orbit")?;
+    app.check("s.mesh=='block' and s.angle==0.25 and s.draws[1][4]==1")?;
+    app.click("nextMesh")?;
+    app.click("orbit")?;
+    app.check("s.mesh=='globe' and s.angle==0.5 and s.draws[1][4]==2")?;
+    app.check("s.request=='refresh'")?;
+    app.state.set("request", mlua::Nil)?;
+    // A completion between press and release must not start another export.
+    let cancel = app.point("refresh")?;
+    app.state.set("importing", true)?;
+    app.dispatch("down", "", cancel, SIZE)?;
+    app.state.set("importing", false)?;
+    app.dispatch("up", "", cancel, SIZE)?;
+    app.check("not s.request and not s.capture and s.focus=='refresh'")?;
+    app.dispatch("Down", "", [0.; 2], SIZE)?;
+    app.check("s.focus=='previousMesh'")?;
+    app.state.set("importing", true)?;
+    app.click("cancelImport")?;
+    app.check("s.request=='cancelImport'")?;
+    app.state.set("importing", false)?;
+    app.state.set("request", mlua::Nil)?;
+    let budgets = Budgets::new(32 << 20);
+    let stage = |app: &App| -> Result<_> {
+        let dir = projects::Scratch::new()?;
+        let project = app.project.as_ref().unwrap();
+        import::export(
+            &root.canonicalize()?,
+            &dir.0.join("preview.axrom"),
+            fs::File::create_new(dir.0.join("ledger"))?,
+        )?;
+        app.refresh(&project.revision(), &dir.0, &budgets, |m| {
+            Ok(m.id.to_owned())
+        })
+    };
+    assert_eq!(stage(&app)?.1, ["block", "globe"]);
+    app.check("s.costs.globe:find('Compiled 426') and s.costs.block:find('Compiled 282')")?;
+    app.click("ledger")?;
+    let ledger = app.labels(SIZE)?;
+    assert!(
+        ledger.contains("block/mesh.json")
+            && ledger.contains("globe/mesh.json")
+            && ledger.contains("remaining=")
+    );
+    app.click("back")?;
+    app.check("s.focus=='ledger'")?;
+    app.click("sceneBack")?;
+    app.check("s.selected=='plinth' and s.angle==0")?;
+    app.click("node:pickup")?;
+    app.click("mesh")?;
+    app.click("choose:")?;
+    let before = app.state.get::<Table>("costs")?.get::<String>(1)?;
+    app.check("d.dirty and not s.costs[3]")?;
+    app.click("save")?;
+    app.click("assets")?;
+    app.check("s.costs[3] and s.request=='refresh'")?;
+    app.state.set("request", mlua::Nil)?;
+    app.click("ledger")?;
+    let outdated = "Last import / Outdated sizes in bytes";
+    let current = "Saved project / Bytes";
+    let old = "final=2137 remaining=16775079";
+    let new = "final=2132 remaining=16775084";
+    let check = |heading: &str, total: &str, scene: &str| -> Result<()> {
+        let text = app.labels(SIZE)?;
+        for expected in [heading, total, scene, "    1  code main.luau"] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        Ok(())
+    };
+    check(outdated, old, "scene ax.toml compiled=641")?;
+    let path = root.join("globe/mesh.json");
+    let original = fs::read(&path)?;
+    fs::remove_file(&path)?;
+    assert!(stage(&app).is_err());
+    app.check("s.costs[3]")?;
+    assert_eq!(app.state.get::<Table>("costs")?.get::<String>(1)?, before);
+    check(outdated, old, "scene ax.toml compiled=641")?;
+    fs::write(&path, &original)?;
+    app.click("refresh")?;
+    app.check("s.request=='refresh' and not s.source")?;
+    app.state.set("request", mlua::Nil)?;
+    let small = [560, 540];
+    app.click_at("right", small)?;
+    app.at("left", small)?;
+    stage(&app)?;
+    check(current, new, "scene ax.toml compiled=636")?;
+    assert!(app.at("left", small).is_err());
+    app.check("not s.costs[3]")?;
+    assert_ne!(app.state.get::<Table>("costs")?.get::<String>(1)?, before);
+    app.click("back")?;
+    app.check("s.assets and not s.panel and s.mesh=='globe'")?;
+    fs::copy(root.join("block/mesh.json"), &path)?;
+    app.click("refresh")?;
+    app.check("s.request=='refresh'")?;
+    app.state.set("request", mlua::Nil)?;
+    app.click("ledger")?;
+    check(
+        outdated,
+        new,
+        "globe/mesh.json id=globe encoding=static-v1 original=526",
+    )?;
+    stage(&app)?;
+    check(
+        current,
+        "final=1988 remaining=16775228",
+        "globe/mesh.json id=globe encoding=static-v1 original=285",
+    )?;
+    fs::write(&path, original)?;
+    app.click("back")?;
+    app.click("sceneBack")?;
+    app.click("source")?;
+    app.serve(&scratch.0)?;
+    let source = app.labels(SIZE)?;
+    assert!(source.contains("main.luau  /  Read only") && source.contains("    1  local state ="));
+    assert!(!source.contains("final="));
+    app.click("back")?;
+    app.click("undo")?;
+    app.click("save")?;
+    stage(&app)?;
+    app.click("node:plinth")?;
+    app.click("mesh")?;
+    app.click("choose:globe")?;
+    app.check("r.plinth.mesh=='globe'")?;
+    app.click("undo")?;
+    app.enter("scale1", "2")?;
+    app.click("assets")?;
+    let globe = root.join("globe/mesh.json");
+    let saved = fs::read(&globe)?;
+    fs::remove_file(&globe)?;
+    for reason in ["restore", "reduce source size"] {
+        for key in ["Tab", "Tab", "Enter"] {
+            app.dispatch(key, "", [0.; 2], small)?;
+        }
+        app.check("s.request=='refresh'")?;
+        app.state.set("request", mlua::Nil)?;
+        app.state.set("importing", true)?;
+        app.highlighted("cancelImport", small)?;
+        app.dispatch("Down", "", [0.; 2], small)?;
+        app.check("s.focus=='previousMesh'")?;
+        app.dispatch("Up", "", [0.; 2], small)?;
+        let error = stage(&app).err().unwrap().to_string();
+        app.state.set("importing", false)?;
+        app.highlighted("refresh", small)?;
+        for _ in 0..2 {
+            app.dispatch("Up", "", [0.; 2], small)?;
+        }
+        app.check("s.focus=='sceneBack' and not s.request")?;
+        assert!(
+            error.contains("globe/mesh.json") && error.contains(reason),
+            "{error}"
+        );
+        app.check("d.dirty and s.selected=='plinth' and s.mesh=='globe' and s.costs.globe:find('Compiled 426')")?;
+        fs::write(&globe, vec![b' '; INPUT_BYTES + 1])?;
+    }
+    fs::write(&globe, &saved)?;
+    assert!(stage(&app)?.0.is_none());
+    app.check("d.dirty and s.selected=='plinth' and s.mesh=='globe'")?;
+    app.click("sceneBack")?;
+    app.click("undo")?;
+    app.check("r.plinth.scale[1]==1.5 and r.plinth.mesh=='block'")?;
+    app.click("redo")?;
+    app.click("save")?;
+    drop(app);
+    let cold = App::start(Some(&root))?;
+    cold.check("not d.dirty and r.plinth.scale[1]==2 and r.plinth.parent=='stand'")?;
+    cold.click("node:plinth")?;
+    cold.click("assets")?;
+    cold.click("nextMesh")?;
+    stage(&cold)?;
+    cold.click("ledger")?;
+    let config = root.join("ax.toml");
+    let original_config = fs::read_to_string(&config)?;
+    fs::rename(root.join("globe"), root.join("ball"))?;
+    fs::write(
+        &config,
+        original_config.replace("globe/mesh.json", "ball/mesh.json"),
+    )?;
+    let error = stage(&cold).err().unwrap().to_string();
+    assert!(error.contains("Return to Assets"), "{error}");
+    assert!(cold.labels(SIZE)?.contains("globe/mesh.json"));
+    cold.click("back")?;
+    let renamed = stage(&cold)?.0.unwrap();
+    renamed.click("ledger")?;
+    assert!(renamed.labels(SIZE)?.contains("ball/mesh.json"));
+    renamed.check("s.selected=='plinth' and s.mesh=='globe'")?;
+    fs::rename(root.join("ball"), root.join("globe"))?;
+    fs::write(&config, original_config)?;
+    let path = root.join("globe/mesh.json");
+    let original = fs::read(&path)?;
+    fs::write(&path, "{}")?;
+    assert!(cold.project.as_ref().unwrap().reload().is_err());
+    cold.check("r.plinth.scale[1]==2")?;
+    fs::write(&path, original)?;
+    cold.project
+        .as_ref()
+        .unwrap()
+        .reload()
+        .map_err(|e| e.detail)?;
+    assert_eq!(
+        ax_core::cartridge::export::build(&root)?
+            .report()
+            .meshes
+            .len(),
+        2
+    );
+    // At minimum window size the linked-code row pushes the total onto page two.
+    let mut meshes = String::from("[meshes]\n");
+    for i in 0..10 {
+        let name = format!("prop{i}");
+        fs::create_dir(root.join(&name))?;
+        fs::copy(&path, root.join(&name).join("mesh.json"))?;
+        meshes.push_str(&format!("{name} = \"{name}/mesh.json\"\n"));
+    }
+    fs::write(&config, cold.source()?.replace("[meshes]", &meshes))?;
+    let entry = root.join("main.luau");
+    let main = fs::read_to_string(&entry)?;
+    fs::write(root.join("extra.luau"), "--@module game 1\nreturn {}")?;
+    fs::write(&entry, format!("--@import extra extra\n{main}"))?;
+    let large = App::start(Some(&root))?;
+    large.click("assets")?;
+    large.state.set("request", mlua::Nil)?;
+    stage(&large)?;
+    fs::write(&entry, main)?;
+    large.click("refresh")?;
+    large.state.set("request", mlua::Nil)?;
+    large.click("ledger")?;
+    large.click_at("next", small)?;
+    assert!(large.labels(small)?.contains("   18  final="));
+    stage(&large)?;
+    let page = large.labels(small)?;
+    for label in [current, "    1  code main.luau", "   17  final="] {
+        assert!(page.contains(label), "{page}");
+    }
+    assert!(!page.contains("Previous") && !page.contains("Next"));
+    large.click("back")?;
+    large.click("sceneBack")?;
+    large.click("node:plinth")?;
+    for (pager, held) in [
+        ("nextChoices", true),
+        ("previousChoices", true),
+        ("nextChoices", false),
+        ("previousChoices", false),
+    ] {
+        large.click_at("mesh", small)?;
+        if pager == "previousChoices" {
+            large.click_at("nextChoices", small)?;
+        }
+        let p = large.at(pager, small)?;
+        if held {
+            large.dispatch("down", "", p, small)?;
+        } else {
+            for _ in 0..5 {
+                large.dispatch("Back", "", p, small)?;
+                if large.state.get::<String>("focus")? == pager {
+                    break;
+                }
+            }
+        }
+        large.highlighted(pager, small)?;
+        large.dispatch("resize", "", p, SIZE)?;
+        assert!(large.at(pager, SIZE).is_err());
+        large.highlighted("choose:prop9", SIZE)?;
+        if held {
+            large.dispatch("up", "", p, SIZE)?;
+        }
+        large.check("not s.capture and not d.dirty and r.plinth.mesh=='block'")?;
+        large.dispatch("Up", "", p, SIZE)?;
+        large.highlighted("choose:prop8", SIZE)?;
+        large.dispatch("resize", "", p, small)?;
+        let last = if pager == "nextChoices" {
+            "choose:globe"
+        } else {
+            "choose:prop2"
+        };
+        large.highlighted(last, small)?;
+        large.dispatch("Escape", "", p, small)?;
+        large.check("s.focus=='mesh' and not d.dirty")?;
+    }
+    large.click_at("mesh", small)?;
+    assert!(large.at("choose:prop2", small).is_err());
+    large.click_at("nextChoices", small)?;
+    large.dispatch("Enter", "", [0.; 2], small)?;
+    large.check("r.plinth.mesh=='prop2' and s.focus=='mesh'")?;
+    large.click_at("undo", small)?;
+    large.check("not d.dirty and r.plinth.mesh=='block'")?;
+    large.click_at("mesh", small)?;
+    large.click_at("nextChoices", small)?;
+    large.click_at("previousChoices", small)?;
+    large.click_at("choose:globe", small)?;
+    large.check("r.plinth.mesh=='globe' and s.focus=='mesh'")?;
+    Ok(())
+}
+
+fn moved_pickup(root: &Path) -> Result<(std::path::PathBuf, usize)> {
+    use crate::devkit::Job;
+    let src = root.join("source");
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "pickup")
+        .unwrap()
+        .copy(&src)?;
+    let path = root.join("Moved game.AXROM");
+    let output = root.join("export.axrom");
+    let job = Job::export(&src, &output)?;
+    let report = job.candidate.report();
+    let size = report.final_bytes;
+    let mesh = report.meshes.first().unwrap();
+    assert_eq!(
+        (mesh.stored, mesh.resident, mesh.planned_graphics),
+        (183, 151, 108)
+    );
+    assert!(job.publish()?.is_none());
+    fs::rename(output, &path)?;
+    fs::remove_dir_all(src)?;
+    Ok((path, size))
+}
+
+#[test]
+fn moved_rom() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let (path, size) = moved_pickup(root)?;
+    let good = fs::read(&path)?;
+    let mut app = App::start(None)?;
+    let check = |a: &mut App| -> Result<()> {
+        a.inspect(&path, |m| assert_eq!(m.geometry().len(), 108))?;
+        assert_eq!(a.rom.as_ref().unwrap().hash[..], Sha256::digest(&good)[..]);
+        let labels = a.labels(SIZE)?;
+        for expected in [
+            "Session: not checked",
+            "Execution: not run",
+            "pickup-duel",
+            "Seats 2   Teams [1,1]",
+            "move / button",
+            "stored 183   decoded 151",
+            "planned GPU 108",
+            &format!("Packaged {size}"),
+        ] {
+            assert!(labels.contains(expected), "{labels}");
+        }
+        assert!(!labels.contains("local reward"));
+        assert!(a.project.is_none() && a.play.is_none() && a.serve(root)?.is_none());
+        assert_eq!(fs::read_dir(root)?.count(), 1);
+        assert_eq!(fs::read(&path)?, good);
+        Ok(())
+    };
+    check(&mut app)?;
+    assert!(Screen::rom_drop(&path));
+    for name in ["lower.axrom", "mixed.aXrOm"] {
+        let copy = root.join(name);
+        fs::copy(&path, &copy)?;
+        assert!(Screen::rom_drop(&copy));
+        app.inspect(&copy, |_| {})?;
+        assert_eq!(app.rom.as_ref().unwrap().path, copy);
+        fs::remove_file(&copy)?;
+    }
+    assert!(!Screen::rom_drop(&root.join("other.bin")));
+    let missing = root.join("missing.axrom");
+    let error = app.inspect(&missing, |_| {}).unwrap_err().to_string();
+    assert!(error.starts_with("cannot open ROM:") && error.contains("os error"));
+    assert!(app.rom.is_none() && app.point("run").is_err());
+    fs::create_dir(&missing)?;
+    assert!(!Screen::rom_drop(&missing));
+    fs::remove_dir(&missing)?;
+    check(&mut app)?;
+    println!("Moved {size} bytes SHA-256 {:x}", Sha256::digest(&good));
+    for len in [12, 16_777_215, 16_777_216, 16_777_217] {
+        let p = app.point("run")?;
+        app.dispatch("down", "", p, SIZE)?;
+        fs::File::options().write(true).open(&path)?.set_len(len)?;
+        let error = app
+            .inspect(&path, |_| panic!("invalid mesh preview"))
+            .unwrap_err()
+            .to_string();
+        println!("{len}: {error}");
+        assert_eq!(error.contains("exceeds 16777216"), len > 16_777_216);
+        app.dispatch("up", "", p, SIZE)?;
+        assert!(app.rom.is_none() && app.point("run").is_err() && app.serve(root)?.is_none());
+        fs::write(&path, &good)?;
+        check(&mut app)?;
+    }
+    app.click("run")?;
+    assert_eq!(app.state.get::<String>("request")?, "console");
+    fs::write(&path, b"changed")?;
+    assert!(
+        app.serve(root)
+            .unwrap_err()
+            .to_string()
+            .contains("ROM changed")
+    );
+    assert!(app.play.is_none());
+    fs::write(&path, &good)?;
+    let project = root.join("edit");
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "workshop")
+        .unwrap()
+        .copy(&project)?;
+    let mut editor = App::start(Some(&project))?;
+    editor.enter("field:target", "25")?;
+    editor.dispatch("close", "", [0.; 2], SIZE)?;
+    editor.inspect(&path, |_| {})?;
+    editor.dispatch("close", "", [0.; 2], SIZE)?;
+    editor.check("not s.close and s.dirty")?;
+    editor.click("back")?;
+    editor.check("s.dirty and r.training.properties.target==25 and not s.romLine")?;
+    Ok(())
+}
+
+#[test]
+fn preview_work() {
+    let budgets = Budgets::new(32 << 20);
+    assert!(surface::fits_frame(1024 * 1024, 1022, 1));
+    assert!(!surface::fits_frame(1024 * 1024, 1023, 1));
+    assert!(App::preview_target(&budgets, SIZE, 0, usize::MAX).is_none());
+    for (size, triangles, expected) in [
+        ([1024, 1024], 1023, [1024, 1024]),
+        ([1024, 1024], 1024, [1024, 1024]),
+        ([1024, 1024], 1025, [512, 512]),
+        ([1136, 614], 1600, [568, 307]),
+        ([704, 446], 1600, [704, 446]),
+    ] {
+        assert_eq!(
+            App::preview_target(&budgets, size, 0, triangles).unwrap().0,
+            expected
+        );
+    }
+    assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
+}
+
+// Check the visible bitmap, not the unbounded Luau label.
+fn painted_error(app: &mut App, root: &Path, left: i32, expected: &str) -> Result<()> {
+    use font8x8::{BASIC_FONTS, UnicodeFonts};
+    let message = app.serve(root).unwrap_err().to_string();
+    assert!(app.play.is_none() && !message.contains("ax-preview-"));
+    app.state.set("message", message.as_str())?;
+    for size in [[560, 540], SIZE] {
+        let mut visible = vec![[0u8; 8]; expected.len()];
+        for q in app.dispatch("paint", "", [0.; 2], size)? {
+            let [x, y, _, _] = q.dst;
+            let col = x - left - 8;
+            let row = y - (size[1] as i32 - 24);
+            if q.clip[0] == left
+                && x < q.clip[2]
+                && (0..8).contains(&row)
+                && col >= 0
+                && let Some(bits) = visible.get_mut(col as usize / 8)
+            {
+                bits[row as usize] |= 1 << (col % 8);
+            }
+        }
+        for (bits, ch) in visible.iter().zip(expected.chars()) {
+            assert_eq!(
+                *bits,
+                BASIC_FONTS.get(ch).unwrap(),
+                "{size:?}: expected {expected}, got {message}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn project_input_status() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let dir = root.join("q");
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "queries")
+        .unwrap()
+        .copy(&dir)?;
+    let mut app = App::start(Some(&dir))?;
+    for (op, name, label) in [
+        ("source", "main.luau", "main.luau:1"),
+        ("run", "main.luau", "main.luau:1"),
+        ("run", "session.json", "session.json"),
+    ] {
+        let path = dir.join(name);
+        let data = fs::read(&path)?;
+        let mut check = |why: &str| -> Result<()> {
+            app.click_at(op, [560, 540])?;
+            painted_error(&mut app, root, 250, &format!("{label}: {why}"))
+        };
+        fs::remove_file(&path)?;
+        check("missing; restore file")?;
+        fs::create_dir(&path)?;
+        check("folder; check path")?;
+        fs::remove_dir(&path)?;
+        fs::write(&path, data)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _locked = fs::File::options().read(true).share_mode(0).open(&path)?;
+            check("locked; close file")?;
+        }
+    }
+    app.click_at("source", [560, 540])?;
+    app.serve(root)?;
+    assert_eq!(
+        app.state.get::<String>("source")?,
+        fs::read_to_string(dir.join("main.luau"))?
+    );
+    crate::devkit::Job::project(&dir, &root.join("retry"), false, INPUT_BYTES)?;
+    Ok(())
+}
+
+#[test]
+fn duplicate_folder_limit() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let mut app = App::start(None)?;
+    app.click("examples")?;
+    app.click("example:queries")?;
+    for (bad, rule) in [
+        ("", "use 1-128 bytes"),
+        ("a/b", "use ASCII letters, digits or . _ -"),
+    ] {
+        app.enter("copy", bad)?;
+        painted_error(&mut app, root, 8, &format!("Invalid folder name: {rule}"))?;
+        app.dispatch("Escape", "", [0.; 2], SIZE)?;
+    }
+    app.click("copy")?;
+    assert!(app.labels(SIZE)?.contains("128"));
+    let name = "a".repeat(128);
+    app.dispatch("text", &name, [0.; 2], SIZE)?;
+    app.dispatch("text", "a", [0.; 2], SIZE)?;
+    app.dispatch("Enter", "", [0.; 2], SIZE)?;
+    painted_error(&mut app, root, 8, "Invalid folder name: use 1-128 bytes")?;
+    assert_eq!(fs::read_dir(root)?.count(), 0);
+    app.dispatch("Backspace", "", [0.; 2], SIZE)?;
+    app.dispatch("Enter", "", [0.; 2], SIZE)?;
+    assert_eq!(app.serve(root)?.unwrap(), root.join(&name));
+    assert!(root.join(name).join("tests.json").is_file());
+    Ok(())
+}
+
+#[test]
+fn examples_to_source() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    for example in crate::examples::EXAMPLES {
+        let dir = root.join(example.name);
+        example.copy(&dir)?;
+        let mut sessions = example
+            .sources()
+            .filter(|(name, _)| *name == "session.json");
+        assert_eq!(
+            fs::read(dir.join("session.json"))?,
+            sessions.next().unwrap().1
+        );
+        assert!(sessions.next().is_none());
+    }
+    let mut fresh = edited_pickup(root)?;
+    let entry = root.join("mine/main.luau");
+    let original = include_str!("../../../examples/pickup/round.luau");
+    assert!(fresh.point("line:2").is_err());
+    fs::write(
+        &entry,
+        original.replace("local reward = 1", "local reward = )"),
+    )?;
+    fresh.click("run")?;
+    assert!(
+        fresh
+            .serve(root)
+            .unwrap_err()
+            .to_string()
+            .contains("main.luau:2:")
+    );
+    assert!(fresh.play.is_none());
+    Ok(())
+}
+
+fn edited_pickup(root: &Path) -> Result<App> {
+    let mut app = App::start(None)?;
+    for key in ["Tab", "Enter", "Down", "Down", "Enter"] {
+        app.dispatch(key, "", [0.; 2], SIZE)?;
+    }
+    assert_eq!(app.state.get::<String>("focus")?, "example:pickup");
+    for (name, word) in [
+        ("session.json", "spawn_distance"),
+        ("ax.toml", "pickup-duel"),
+        ("mesh.json", "positions"),
+        ("main.luau", "local reward = 1"),
+    ] {
+        app.click_at(&format!("file:{name}"), [560, 540])?;
+        assert!(!app.dispatch("paint", "", [0.; 2], [560, 540])?.is_empty());
+        app.vm.run(|_| {
+            let rows: Table = app.handler.call(("paint", "", 0, 0, 560, 540))?;
+            assert!(
+                rows.sequence_values::<Table>().any(|r| r
+                    .unwrap()
+                    .get::<String>(5)
+                    .unwrap()
+                    .contains(word)),
+                "{word}"
+            );
+            Ok(())
+        })?;
+        assert!(app.play.is_none() && app.serve(root)?.is_none());
+    }
+    app.click("next")?;
+    app.click("prev")?;
+    for (bad, reason) in [
+        ("../escape", "start"),
+        ("CON", "reserved"),
+        ("a/b", "ASCII"),
+    ] {
+        app.enter("copy", bad)?;
+        let error = app.serve(root).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+        assert!(app.state.get::<bool>("typing")?);
+        app.dispatch("Escape", "", [0.; 2], SIZE)?;
+    }
+    app.enter("copy", "mine")?;
+    let dir = app.serve(root)?.unwrap();
+    let entry = dir.join("main.luau");
+    let original = include_str!("../../../examples/pickup/round.luau");
+    assert_eq!(fs::read_to_string(&entry)?, original);
+    fs::write(dir.join("tool.luau"), "error('not authorized')")?;
+    let mut copy = App::start(Some(&dir))?;
+    copy.click("source")?;
+    copy.serve(root)?;
+    assert_eq!(copy.state.get::<String>("source")?, original);
+    let changed = original.replace("local reward = 1", "local reward = 2");
+    fs::write(&entry, &changed)?; // External editor, not a Workshop grant.
+    app.enter("copy", "mine")?;
+    let error = app.serve(root).unwrap_err().to_string();
+    assert!(error.contains("already exists"), "{error}");
+    app.dispatch("text", "2", [0.; 2], SIZE)?;
+    app.dispatch("Enter", "", [0.; 2], SIZE)?;
+    assert_eq!(app.serve(root)?.unwrap(), root.join("mine2"));
+    assert_eq!(fs::read_to_string(&entry)?, changed);
+    drop(copy);
+    let mut fresh = App::start(Some(&dir))?;
+    fresh.click("source")?;
+    fresh.serve(root)?;
+    assert_eq!(fresh.state.get::<String>("source")?, changed);
+    Ok(fresh)
+}
+
+#[test]
+fn rider_assets_and_replacement() -> Result<()> {
+    use crate::devkit::Job;
+    use ax_core::cartridge::budget::CartridgeSlot;
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let cart = root.join("race.axrom");
+    let mut app = App::start(None)?;
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    for (name, count) in [("riders", 0), ("flight", 2), ("riders", 0)] {
+        let path = root.join(name);
+        if !path.exists() {
+            crate::examples::EXAMPLES
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap()
+                .copy(&path)?;
+        }
+        let saved = App::start(Some(&path))?;
+        saved
+            .project
+            .as_ref()
+            .unwrap()
+            .preview_inputs()
+            .map_err(|e| e.detail)?;
+        let job = Job::export(&path, &cart)?;
+        assert_eq!(job.candidate.report().meshes.len(), count);
+        let cost = job.candidate.report().planned_graphics();
+        job.publish()?;
+        let good = fs::read(&cart)?;
+        slot.read_rom(good.as_slice(), None)?;
+        assert_eq!(budgets.usage(Pool::PlannedGraphics).live, cost);
+        assert_eq!(slot.installed().unwrap().meshes().count(), count);
+        app.inspect(&cart, |m| assert_eq!(m.id, "kite"))?;
+        assert!(app.labels(SIZE)?.contains("Atlas 17 / 16 x 8"));
+        assert_eq!(
+            app.state.get::<usize>("poses")?,
+            if count == 0 { 0 } else { 6 }
+        );
+        if count == 0 {
+            let image = path.join("riders.png");
+            let art = fs::read(&image)?;
+            fs::remove_file(&image)?;
+            assert!(Job::export(&path, &cart).is_err());
+            fs::write(&image, b"not PNG")?;
+            assert!(Job::export(&path, &cart).is_err());
+            fs::File::create(&image)?.set_len(16_777_217)?;
+            assert!(Job::export(&path, &cart).is_err());
+            assert_eq!(fs::read(&cart)?, good);
+            fs::write(image, art)?;
+            assert_eq!(Job::export(&path, &cart)?.candidate.bytes(), good);
+            let start = good.len() - 4 - 512 - 12;
+            for (offset, value) in [(0, 2u32), (4, 0), (8, u32::MAX), (4, 17)] {
+                let mut invalid = good.clone();
+                invalid[start + offset..start + offset + 4].copy_from_slice(&value.to_le_bytes());
+                assert!(slot.read_rom(invalid.as_slice(), None).is_err());
+                assert_eq!(slot.installed().unwrap().atlases().next().unwrap().id, 17);
+                assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 512);
+            }
+        }
+    }
+    slot.unload();
+    for pool in [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics] {
+        assert_eq!(budgets.usage(pool).live, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn preview_input_limits() -> Result<()> {
+    use crate::devkit::Job;
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let pickup = crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "pickup")
+        .unwrap();
+    let dir = root.join("copy");
+    let limit = 1024;
+    let error = Job::example(pickup, &dir, limit).err().unwrap();
+    assert_eq!(error.to_string(), "main.luau: input exceeds host allowance");
+    let stage = root.join("stage");
+    let config = include_str!("../../../examples/pickup/ax.toml");
+    for (file, extra) in [
+        ("dep.luau", ""),
+        ("song.mod", "[trackers]\ntheme='song.mod'"),
+        (
+            "tone.opus",
+            "[streams]\nvoice={source='tone.opus',usage='dialogue'}",
+        ),
+        ("session.json", ""),
+        ("mesh.json", ""),
+    ] {
+        fs::write(dir.join("ax.toml"), format!("{config}\n{extra}"))?;
+        let imports = if file == "dep.luau" {
+            "--@import value dep\n"
+        } else {
+            ""
+        };
+        fs::write(dir.join("main.luau"), format!("{imports}return {{}}"))?;
+        fs::write(dir.join(file), vec![b' '; limit + 1])?;
+        let error = Job::project(&dir, &stage, false, limit)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains(file) && error.contains("allowance") && !error.contains("ax-preview-"),
+            "{file}: {error}"
+        );
+        assert!(!stage.exists());
+    }
+    Ok(())
+}
+
+fn wait_for_console(app: &mut App, seconds: u64) -> Result<String> {
+    let start = Instant::now();
+    while app.play.is_some() {
+        assert!(start.elapsed().as_secs() < seconds, "Console timed out");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        app.poll()?;
+    }
+    Ok(app.state.get("message")?)
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "interactive Windows desktop: stage beside matching release Console; close within 5 minutes"]
+fn paired_rom() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let (path, _) = moved_pickup(root)?;
+    let original = fs::read(&path)?;
+    let mut app = App::start(None)?;
+    app.inspect(&path, |_| {})?;
+    assert!(app.serve(root)?.is_none());
+    assert!(app.project.is_none() && app.play.is_none());
+    assert_eq!(fs::read_dir(root)?.count(), 1);
+    assert_eq!(fs::read(&path)?, original);
+    let session = include_str!("../../../examples/pickup/session.json");
+    fs::write(
+        root.join("wrong.json"),
+        session.replace("pickup-duel", "wrong"),
+    )?;
+    fs::write(root.join("session.json"), session)?;
+    app.click("run")?;
+    assert_eq!(app.state.get::<String>("request")?, "console");
+    app.serve(root)?;
+    let projects::Preview(_, folder) = app.play.as_ref().unwrap();
+    let stage = folder.0.clone();
+    assert_eq!(fs::read(stage.join("game.axrom"))?, original);
+    println!(
+        "Source absent; no child before Open in Console. Staged SHA-256 {:x} at {}",
+        Sha256::digest(&original),
+        stage.display()
+    );
+    println!(
+        "Try wrong.json + Play, reopen {}, then session.json + Play. Sessions: {}. Close Console within 5 minutes.",
+        stage.join("game.axrom").display(),
+        root.display()
+    );
+    let message = wait_for_console(&mut app, 300)?;
+    assert!(!stage.try_exists()? && !app.state.get::<bool>("running")?);
+    assert_eq!(fs::read(path)?, original);
+    assert_eq!(message, "Console closed");
+    println!(
+        "Console closed; child reaped, stage removed, ROM unchanged. Admission and play require operator observation."
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "stage this test executable beside the matching Console and DevKit"]
+fn paired_preview() -> Result<()> {
+    use std::process::Command;
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let exe = std::env::current_exe()?;
+    let bin = |name: &str| exe.with_file_name(format!("ax-{name}{}", std::env::consts::EXE_SUFFIX));
+    let kit = |args: &[&str]| {
+        Command::new(bin("devkit"))
+            .args(args)
+            .current_dir(root)
+            .output()
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        assert!(kit(&["copy", "queries", "probe"])?.status.success());
+        let lock = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(bin("console"))?;
+        let failed = kit(&["test", "probe"])?;
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(
+            failed
+                .stderr
+                .starts_with(b"ax-devkit: cannot open ax-console.exe: ")
+        );
+        drop(lock);
+        assert!(kit(&["test", "probe"])?.status.success());
+    }
+    assert!(kit(&["try", "queries", "cli"])?.status.success());
+    assert!(kit(&["copy", "workshop", "edit"])?.status.success());
+    let mut app = App::start(Some(&root.join("edit")))?;
+    app.enter("field:target", "25")?;
+    app.click("examples")?;
+    app.click("example:queries")?;
+    app.click("run")?;
+    app.serve(root)?;
+    let stage = |a: &App| a.play.as_ref().unwrap().1.0.clone();
+    let first = stage(&app);
+    assert_eq!(
+        fs::read(first.join("run/game.axrom"))?,
+        fs::read(root.join("cli/game.axrom"))?
+    );
+    assert_eq!(
+        fs::read(first.join("run/session.json"))?,
+        fs::read(root.join("cli/session.json"))?
+    );
+    app.dispatch("blur", "", [0.; 2], SIZE)?;
+    app.click("restart")?;
+    app.serve(root)?;
+    assert!(!first.exists());
+    let second = stage(&app);
+    app.click("stop")?;
+    app.serve(root)?;
+    assert!(!second.exists());
+    app.check("s.dirty and s.focus=='run' and not s.capture and r.training.properties.target==25")?;
+    let finish = |a: &mut App| wait_for_console(a, 30);
+    app.dispatch("Enter", "", [0.; 2], SIZE)?;
+    app.serve(root)?;
+    assert_eq!(finish(&mut app)?, "Scores: 126 / 3");
+    app.click("back")?;
+    app.click("source")?;
+    app.serve(root)?;
+    let entry = root.join("edit/main.luau");
+    for (outcome, expected) in [
+        ("scores={7,0}", "Scores: 7 / 0"),
+        ("winners={2}", "Run complete"),
+        ("ranks={2,1}", "Run complete"),
+        ("draw=true", "Run complete"),
+        ("scores={[2]=0,[1]=9}", "Scores: 9 / 0"),
+    ] {
+        fs::write(
+            &entry,
+            format!(
+                "return {{init=function() assert(not project and not editor_clock) end,update=function() ax.finish_match({{{outcome}}}) end,draw=function() end}}"
+            ),
+        )?;
+        app.click("check")?;
+        app.serve(root)?;
+        assert_eq!(finish(&mut app)?, expected, "{outcome}");
+        app.check("s.dirty and r.training.properties.target==25")?;
+    }
+    let manifest = root.join("edit/ax.toml");
+    let saved = fs::read(&manifest)?;
+    let mut padded = saved.clone();
+    padded.extend(b"\n#");
+    padded.resize(256 << 10, b'x');
+    fs::write(&manifest, &padded)?;
+    app.click("check")?;
+    app.serve(root)?;
+    assert_eq!(finish(&mut app)?, "Scores: 9 / 0");
+    app.click("check")?;
+    app.serve(root)?;
+    let previous = stage(&app);
+    padded.push(b'x');
+    fs::write(&manifest, padded)?;
+    app.click("restart")?;
+    assert_eq!(
+        app.serve(root).unwrap_err().to_string(),
+        "ax.toml: input exceeds host allowance"
+    );
+    assert!(app.play.is_none() && !previous.exists());
+    app.check("not s.running and s.dirty and r.training.properties.target==25")?;
+    assert!(kit(&["check", "edit", "larger"])?.status.success());
+    fs::write(manifest, saved)?;
+    app.click("check")?;
+    app.serve(root)?;
+    assert_eq!(finish(&mut app)?, "Scores: 9 / 0");
+    let session = root.join("edit/session.json");
+    let valid = fs::read_to_string(&session)?;
+    fs::remove_file(&session)?;
+    app.click("check")?;
+    let error = app.serve(root).unwrap_err().to_string();
+    assert!(error.starts_with("session.json: missing; restore file") && error.contains("os error"));
+    assert!(app.play.is_none());
+    app.check("not s.running and s.dirty and r.training.properties.target==25")?;
+    fs::write(&session, valid.replace("pickup-duel", "other"))?;
+    app.click("check")?;
+    app.serve(root)?;
+    let dir = stage(&app).join("run");
+    let status = Command::new(bin("console"))
+        .current_dir(&dir)
+        .args([
+            "run",
+            "game.axrom",
+            "--session",
+            "session.json",
+            "--ticks",
+            "14",
+            "--neutral",
+            "--out",
+            "control",
+        ])
+        .output()?
+        .status;
+    assert_eq!(status.code(), Some(2));
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("control/report.json"))?)?;
+    assert_eq!(report["reason"], "context_mismatch");
+    assert_eq!(finish(&mut app)?, "Console: session / context_mismatch");
+    assert!(!dir.exists());
+    fs::write(session, valid)?;
+    app.click("check")?;
+    app.serve(root)?;
+    assert_eq!(finish(&mut app)?, "Scores: 9 / 0");
+    app.check("s.dirty and r.training.properties.target==25")?;
+    app.click("check")?;
+    app.serve(root)?;
+    let old = stage(&app);
+    fs::write(&entry, "-- external edit\nlocal reward = )")?;
+    app.click("restart")?;
+    assert!(
+        app.serve(root)
+            .unwrap_err()
+            .to_string()
+            .contains("main.luau:2:")
+    );
+    assert!(!old.exists() && app.play.is_none());
+    app.check("not s.running and s.dirty and r.training.properties.target==25")?;
+    fs::write(
+        &entry,
+        include_bytes!("../../../examples/pickup/workshop.luau"),
+    )?;
+    app.click("check")?;
+    app.serve(root)?;
+    assert_eq!(finish(&mut app)?, "Run complete");
+    app.check("s.dirty and r.training.properties.target==25")?;
+
+    let mut pickup = edited_pickup(root)?;
+    assert!(kit(&["copy", "pickup", "original"])?.status.success());
+    assert_eq!(
+        fs::read(root.join("mine/session.json"))?,
+        fs::read(root.join("original/session.json"))?
+    );
+    let original = root.join("original/main.luau");
+    assert_eq!(
+        fs::read(&original)?,
+        include_bytes!("../../../examples/pickup/round.luau")
+    );
+    pickup.click("check")?;
+    pickup.serve(root)?;
+    let rom = fs::read(stage(&pickup).join("run/game.axrom"))?;
+    assert_eq!(finish(&mut pickup)?, "Run complete");
+    assert!(kit(&["check", "mine", "same"])?.status.success());
+    assert_eq!(rom, fs::read(root.join("same/game.axrom"))?);
+    assert!(kit(&["check", "original", "baseline"])?.status.success());
+    assert_ne!(rom, fs::read(root.join("baseline/game.axrom"))?);
+    Ok(())
+}
+
+fn variant(name: &str, source: &str) -> Result<std::path::PathBuf> {
+    let dir = materials(name)?;
+    fs::write(dir.join("ax.toml"), source)?;
+    fs::copy("examples/pickup/workshop.luau", dir.join("main.luau"))?;
+    Ok(dir)
+}
+
+#[test]
+fn property_paths() -> Result<()> {
+    for (i, form) in [
+        "properties.mesh = 'pickup'",
+        "properties = { mesh = 'pickup' }",
+        "[scene.records.training.properties]\nmesh = 'pickup'",
+        "[scene.records.training.properties]",
+        "properties = {}",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let src = START
+            .replace("[scene.fields]", "[scene.fields]\nmesh = 'string'")
+            .replace("properties = { target = 5 }", &format!("{form} # keep"));
+        let dir = variant(&format!("paths{i}"), &src)?;
+        let app = App::start(Some(&dir))?;
+        app.enter("field:amount", "25")?;
+        app.check("d.dirty and r.training.properties.amount == 25")?;
+        app.click("undo")?;
+        app.check("not d.dirty")?;
+        app.click("redo")?;
+        app.click("save")?;
+        drop(app);
+        let reopened = App::start(Some(&dir))?;
+        reopened
+            .check("not d.dirty and not r.training.mesh and r.training.properties.amount == 25")?;
+        if i < 3 {
+            reopened.check("r.training.properties.mesh == 'pickup'")?;
+        }
+        assert!(fs::read_to_string(dir.join("ax.toml"))?.contains("# keep"));
+        fs::write(
+            dir.join("main.luau"),
+            "local t=ax.record('training') return {init=function() assert(t.properties.amount==25) end,update=function() ax.finish_match({scores={if t.mesh then 1 else 0,if t.properties.mesh=='pickup' then 1 else 0}}) end,draw=function() end}",
+        )?;
+        if std::env::var_os("AX_WORKSHOP_TRACE").is_some() {
+            println!("Project {}", dir.display());
+        } else {
+            fs::remove_dir_all(dir)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mesh_paths() -> Result<()> {
+    let (header, _) = START.split_once("[scene.records.training]").unwrap();
+    for (i,record) in [
+        "[scene.records]\ntraining.kind='marker'\ntraining.mesh='pickup' # keep\ntraining.properties.mesh='metadata'",
+        "[scene.records]\ntraining={mesh='pickup',kind='marker',properties.mesh='metadata'} # keep",
+        "[scene.records]\ntraining={kind='marker',properties.mesh='metadata',mesh='pickup'} # keep",
+        "[scene]\nrecords={training.kind='marker', training.mesh='pickup', training.properties.mesh='metadata'} # keep",
+        "[scene.records.training]\nkind='marker'\nmesh='pickup' # keep\ntranslation=[1, # X\n2, 3]",
+    ].iter().enumerate() {
+        let src=format!("{header}mesh='string'\n{record}\n").replace('\n',"\r\n");
+        let dir=variant(&format!("detach{i}"),&src)?;
+        let app=App::start(Some(&dir))?;
+        app.click("mesh")?;
+        app.click("choose:")?;
+        app.check("d.dirty and not r.training.mesh")?;
+        app.click("mesh")?;
+        app.click("choose:pickup")?;
+        app.enter("field:mesh","changed")?;
+        app.enter("translation1","-1.25")?;
+        app.click("save")?;
+        App::start(Some(&dir))?.check("r.training.mesh=='pickup' and r.training.properties.mesh=='changed' and r.training.translation[1]==-1.25")?;
+        let saved=fs::read_to_string(dir.join("ax.toml"))?;
+        assert!(saved.contains("# keep\r\n"));
+        if i==4 {assert!(saved.contains("[-1.25, # X\r\n2, 3]"));}
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn first_line_mesh() -> Result<()> {
+    let (header, _) = START.split_once("[scene.records.training]").unwrap();
+    let rest = format!(
+        " # café\nscene.records.training.kind='marker'\nscene.records.training.properties.mesh='metadata'\n{header}mesh='string'"
+    );
+    let mut plain = None;
+    for mark in ["", "\u{feff}"] {
+        let src = format!("{mark}scene.records.training.mesh='pickup'{rest}");
+        let dir = variant(&format!("first-line-{}", mark.len()), &src)?;
+        let a = App::start(Some(&dir))?;
+        a.click("mesh")?;
+        a.click("choose:")?;
+        assert_eq!(a.source()?, format!("{mark}{rest}"));
+        a.click("undo")?;
+        assert_eq!(a.source()?, src);
+        a.click("redo")?;
+        a.click("mesh")?;
+        a.click("choose:pickup")?;
+        a.enter("field:amount", "25")?;
+        a.enter("translation1", "1")?;
+        a.enter("translation1", "2")?;
+        a.click("save")?;
+        drop(a);
+        let reopened = App::start(Some(&dir))?;
+        reopened.check("not d.dirty and r.training.mesh=='pickup' and r.training.properties.mesh=='metadata' and r.training.properties.amount==25 and r.training.translation[1]==2")?;
+        let saved = reopened.source()?;
+        assert_eq!(
+            saved.strip_prefix(mark),
+            Some(plain.get_or_insert_with(|| saved.clone()).as_str())
+        );
+        if std::env::var_os("AX_WORKSHOP_TRACE").is_some() {
+            fs::write(
+                dir.join("main.luau"),
+                "local t=ax.record('training') return {init=function() assert(t.mesh=='pickup' and t.properties.mesh=='metadata') end,update=function() ax.finish_match({scores={t.properties.amount,t.world[10]}}) end,draw=function() end}",
+            )?;
+            println!("Project {}", dir.display());
+        } else {
+            fs::remove_dir_all(dir)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn numeric_tokens() -> Result<()> {
+    let dir = variant("tokens", START)?;
+    let app = App::start(Some(&dir))?;
+    app.vm.run(|lua| {
+        lua.load("local s=...; s.before=project.read('ax.toml').revision")
+            .call::<()>(app.state.clone())
+    })?;
+    for field in ["field:target", "translation1", "rotation1", "scale1"] {
+        for token in [
+            "9007199254740993",
+            "-9007199254740993",
+            "1 # comment",
+            "1\nmesh='pickup'",
+            "nan",
+        ] {
+            app.enter(field, token)?;
+            app.check("d.revision==s.before and not d.dirty and s.message ~= '' and r.training.properties.target == 5")?;
+            app.dispatch("Escape", "", [0.; 2], SIZE)?;
+        }
+    }
+    app.enter("field:target", "9007199254740992")?;
+    app.check("r.training.properties.target == 9007199254740992")?;
+    app.click("undo")?;
+    app.check("not d.dirty")?;
+    assert_eq!(fs::read_to_string(dir.join("ax.toml"))?, START);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn text_overflow() -> Result<()> {
+    let dir = variant("text", START)?;
+    let app = App::start(Some(&dir))?;
+    app.enter("field:target", "9")?;
+    app.click("undo")?;
+    for tail in ["x", "é"] {
+        app.click("field:pickup type")?;
+        for _ in 0..255 {
+            app.dispatch("text", "x", [0.; 2], SIZE)?;
+        }
+        app.dispatch("text", tail, [0.; 2], SIZE)?;
+        for _ in 0..2 {
+            app.dispatch("Enter", "", [0.; 2], SIZE)?;
+            app.check("not d.dirty and s.message:find('255') and not r.training.properties['pickup type']")?;
+        }
+        app.dispatch("Escape", "", [0.; 2], SIZE)?;
+    }
+    app.click("redo")?;
+    app.check("r.training.properties.target==9")?;
+    app.click("undo")?;
+    assert_eq!(fs::read_to_string(dir.join("ax.toml"))?, START);
+    app.enter("field:pickup type", &format!("{}é", "x".repeat(253)))?;
+    app.check("#r.training.properties['pickup type']==255")?;
+    app.click("undo")?;
+    app.check("not d.dirty")?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+fn children(count: usize) -> Result<std::path::PathBuf> {
+    let mut src = START.to_owned();
+    for i in 0..count {
+        src +=
+            &format!("\n[scene.records.obj{i}]\nkind='marker'\nparent='training'\nmesh='pickup'\n");
+    }
+    variant(&format!("children{count}"), &src)
+}
+
+#[test]
+fn dirty_resize() -> Result<()> {
+    for count in [240, 254] {
+        let dir = children(count)?;
+        let app = App::start(Some(&dir))?;
+        app.click("node:training")?;
+        app.enter("field:target", "9")?;
+        app.check("d.dirty and r.training.properties.target==9")?;
+        let budgets = Budgets::new(32 << 20);
+        for size in [[1920, 1080], [3840, 2160], [5120, 2880], [720, 540]] {
+            app.dispatch("resize", "", [0.; 2], size)?;
+            let (quads, _charge) = app.deliver("paint", "", [0.; 2], size, &budgets)?;
+            assert!(budgets.usage(Pool::Temporary).live >= quads.capacity() * size_of::<Quad>());
+            let _output = budgets
+                .reserve(
+                    Pool::PlannedGraphics,
+                    size[0] as usize * size[1] as usize * 4,
+                )
+                .unwrap();
+            let [_, _, w, h]: [u32; 4] = app.state.get("view")?;
+            let (target, _scene) =
+                App::preview_target(&budgets, [w, h], count * (64 + size_of::<Draw>()), 0).unwrap();
+            assert_eq!(target == [w, h], size[0] != 5120);
+            println!(
+                "{count} children {size:?} target {target:?} temporary {:?} graphics {:?}",
+                budgets.usage(Pool::Temporary),
+                budgets.usage(Pool::PlannedGraphics)
+            );
+        }
+        assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+        assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
+        let size = [1920, 1080];
+        let point = app.at("save", size)?;
+        for event in ["down", "up"] {
+            app.dispatch(event, "", point, size)?;
+        }
+        App::start(Some(&dir))?.check("not d.dirty and r.training.properties.target==9")?;
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn recover_dirty_editor() -> Result<()> {
+    let dir = variant("recover", START)?;
+    let mut app = App::start(Some(&dir))?;
+    app.enter("field:target", "9")?;
+    let small = Budgets::new(1);
+    assert!(app.deliver("paint", "", [0.; 2], SIZE, &small).is_err());
+    assert_eq!(small.usage(Pool::Temporary).peak, 0);
+    let full = small.reserve(Pool::PlannedGraphics, 128 << 20).unwrap();
+    assert!(App::preview_target(&small, SIZE, 0, 0).is_none());
+    drop(full);
+    assert!(app.vm.run(|lua| charge_native(lua, u32::MAX)).is_err());
+    assert!(app.dispatch("paint", "", [0.; 2], SIZE).is_err());
+    app.restart()?;
+    app.check("d.dirty and r.training.properties.target==9 and not s.capture")?;
+    app.click("undo")?;
+    app.check("not d.dirty and r.training.properties.target==5")?;
+    app.click("redo")?;
+    app.click("save")?;
+    App::start(Some(&dir))?.check("not d.dirty and r.training.properties.target==9")?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn clipped_groups() -> Result<()> {
+    let mut source = START.replace("[scene.fields]", "[scene.fields]\nlink='record'");
+    for i in 0..10 {
+        source += &format!("\n[scene.records.s{i}]\nkind='region'\n");
+    }
+    let dir = variant("fix2-focus", &source)?;
+    let small = [720, 540];
+    for picker in [false, true] {
+        for (steps, size) in [(10, SIZE), (2, small), (10, small)] {
+            let app = App::start(Some(&dir))?;
+            let prefix = if picker { "choose:" } else { "node:" };
+            if picker {
+                app.click("node:training")?;
+                app.click("field:link")?;
+            } else {
+                app.click("place")?;
+                app.dispatch("Escape", "", [0.; 2], SIZE)?;
+                app.dispatch("Down", "", [0.; 2], SIZE)?;
+            }
+            for _ in 0..steps {
+                app.dispatch("Down", "", [0.; 2], SIZE)?;
+            }
+            let old = app.state.get::<String>("focus")?;
+            assert!(old.starts_with(prefix));
+            let visible = app.at(&old, size).is_ok();
+            assert_eq!(visible, steps == 2 || size == SIZE);
+            app.dispatch("resize", "", [0.; 2], size)?;
+            let new = app.state.get::<String>("focus")?;
+            app.dispatch("Enter", "", [0.; 2], size)?;
+            println!("{size:?} {old} -> {new}");
+            assert!(new.starts_with(prefix), "{old} -> {new}");
+            app.at("place", size)?;
+            if visible {
+                assert_eq!(old, new);
+            }
+            let id = &new[prefix.len()..];
+            if picker {
+                app.check(&format!(
+                    "r.training.properties.link=='{id}' and s.focus=='field:link'"
+                ))?;
+            } else {
+                app.check(&format!("s.selected=='{id}' and not d.dirty"))?;
+            }
+        }
+    }
+    let app = App::start(Some(&dir))?;
+    app.click("node:training")?;
+    let link = app.point("field:link")?;
+    app.dispatch("down", "", link, SIZE)?;
+    app.dispatch("Tab", "", link, SIZE)?;
+    app.dispatch("up", "", link, SIZE)?;
+    app.check("s.group=='choices' and not s.capture")?;
+    app.dispatch("Escape", "", link, SIZE)?;
+    app.check("s.focus=='field:link' and s.group=='fields'")?;
+    for event in ["down", "Enter", "up"] {
+        app.dispatch(event, "", link, SIZE)?;
+    }
+    app.check("s.group=='choices' and not s.capture and not d.dirty")?;
+    app.dispatch("Enter", "", link, SIZE)?;
+    app.check("s.focus=='field:link' and s.group=='fields' and d.dirty")?;
+    app.click("undo")?;
+    app.click("field:link")?;
+    let short = [1152, 240];
+    app.dispatch("resize", "", [0.; 2], short)?;
+    app.dispatch("Enter", "", [0.; 2], short)?;
+    app.dispatch("resize", "", [0.; 2], SIZE)?;
+    app.check("s.focus=='field:link' and not d.dirty and not s.capture")?;
+    app.point("node:training")?;
+    app.dispatch("Enter", "", [0.; 2], SIZE)?;
+    app.check("s.focus:match('^choose:')")?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn keyboard_before_release() -> Result<()> {
+    let dir = variant("held", START)?;
+    let a = App::start(Some(&dir))?;
+    let tree = a.point("tree")?;
+    for cancel in ["resize", "Escape", "blur"] {
+        for event in ["down", "Tab", cancel, "up"] {
+            a.dispatch(event, "", tree, SIZE)?;
+        }
+        a.check("not s.capture and s.activations==0")?;
+    }
+    for event in ["down", "Enter", "up"] {
+        a.dispatch(event, "", tree, SIZE)?;
+    }
+    assert_eq!(a.state.get::<u32>("activations")?, 1);
+    assert!(a.point("node:training").is_err());
+    a.dispatch("Enter", "", tree, SIZE)?;
+    a.point("node:training")?;
+    for early in [true, false] {
+        let p = a.point("translation1")?;
+        for event in ["down", "Tab", "Enter"] {
+            a.dispatch(event, "", p, SIZE)?;
+        }
+        a.check("s.focus=='translation2' and not s.capture")?;
+        let n = a.state.get::<u32>("activations")?;
+        if early {
+            a.dispatch("up", "", p, SIZE)?;
+        }
+        a.dispatch("text", "7", p, SIZE)?;
+        a.dispatch("Enter", "", p, SIZE)?;
+        if !early {
+            a.dispatch("up", "", p, SIZE)?;
+        }
+        assert_eq!(a.state.get::<u32>("activations")?, n);
+        a.check("r.training.translation[1]==-4 and r.training.translation[2]==7")?;
+        a.click("undo")?;
+        assert_eq!(a.source()?, START);
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn active_edit() -> Result<()> {
+    let header = START.split_once("[scene.fields]").unwrap().0;
+    let compact = [1152, 562];
+    for (kind, value, token) in [("number", "37", "37"), ("string", "gem", "\"gem\"")] {
+        let fields: String = (0..14).map(|i| format!("v{i}='{kind}'\n")).collect();
+        let src = format!(
+            "{header}[scene.fields]\n{fields}[scene.records.training]\nkind='region'\nproperties={{}} # keep"
+        );
+        let dir = variant(&format!("draft-{kind}"), &src)?;
+        let a = App::start(Some(&dir))?;
+        let send = |event, size| a.dispatch(event, "", [0.; 2], size);
+        // Back from the first toolbar item selects the last field in actual layout order.
+        send("Back", SIZE)?;
+        let target = a.state.get::<String>("focus")?;
+        send("Back", SIZE)?;
+        let prev = a.state.get::<String>("focus")?;
+        send("Tab", SIZE)?;
+        send("resize", compact)?;
+        let sibling = a.state.get::<String>("focus")?;
+        assert_ne!(target, sibling);
+        let key = target.strip_prefix("field:").unwrap();
+        let other = sibling.strip_prefix("field:").unwrap();
+        let path = dir.join("ax.toml");
+        let trace = |case: &str, source: &str, other: &str| -> Result<()> {
+            if std::env::var_os("AX_WORKSHOP_TRACE").is_some() {
+                let copy = variant(&format!("draft-{kind}-{case}"), source)?;
+                fs::write(
+                    copy.join("main.luau"),
+                    format!(
+                        "local p=ax.record('training').properties return {{init=function() assert(not project and not editor_clock) end,update=function() ax.finish_match({{scores={{p.{key}=={token} and 37 or 0,p.{other}=={token} and 37 or 0}}}}) end,draw=function() end}}"
+                    ),
+                )?;
+                println!("Project {}: {key} vs {other}", copy.display());
+            }
+            Ok(())
+        };
+        for (size, paints, open, before, id) in [
+            (compact, 1, "Up", false, &target),
+            (compact, 1, "Tab", false, &prev),
+            (SIZE, 1, "Up", true, &target),
+            ([560, 540], 8, "Back", true, &target),
+            ([720, 540], 0, "Tab", false, &prev),
+            ([560, 540], 8, "Tab", true, &prev),
+            (SIZE, 1, "Tab", false, &target),
+            (compact, 1, "Enter", false, &target),
+            ([560, 540], 8, "click", true, &target),
+            ([720, 540], 0, "Enter", true, &target),
+            (compact, 1, "click", false, &sibling),
+            (SIZE, 1, "Enter", true, &target),
+            ([720, 540], 1, "click", false, &target),
+        ] {
+            let field = &id[6..];
+            let start = if id == &sibling { compact } else { SIZE };
+            a.vm.run(|lua| {
+                lua.load("local s=...; s.rev=project.read('ax.toml').revision")
+                    .call::<()>(a.state.clone())
+            })?;
+            let begin = || -> Result<()> {
+                send("resize", start)?;
+                if open == "click" {
+                    a.click_at(id, start)?;
+                } else if open == "Enter" {
+                    a.click_at("scene", start)?;
+                    send("Escape", start)?;
+                    send("Back", start)?;
+                    send("Back", start)?;
+                    a.check(&format!("s.focus=='{id}'"))?;
+                    send("Enter", start)?;
+                } else {
+                    let p = a.at(id, start)?;
+                    let n = a.state.get::<u32>("activations")?;
+                    a.dispatch("down", "", p, start)?;
+                    a.dispatch(open, "", p, start)?;
+                    a.check(&format!("s.capture=='{id}' and s.focus~='{id}'"))?;
+                    a.dispatch("up", "", p, start)?;
+                    a.check(&format!("not s.capture and s.focus=='{id}' and s.group=='fields' and s.activations=={}", n + 1))?;
+                }
+                if before {
+                    a.dispatch("text", value, [0.; 2], start)?;
+                }
+                send("resize", size)?;
+                if !before {
+                    a.dispatch("text", value, [0.; 2], size)?;
+                }
+                Ok(())
+            };
+            begin()?;
+            // Read labels in a cancelled pass, without adding paints to the measured sequence.
+            let rect = a.vm.run(|_| {
+                let rows: Table = a.handler.call(("paint", "", 0, 0, size[0], size[1]))?;
+                let status: Table = rows.get(rows.get::<usize>("n")?)?;
+                assert_eq!(status.get::<String>(5)?, format!("{field}: {value}_"));
+                for row in rows.sequence_values::<Table>() {
+                    let r = row?;
+                    if r.get::<u32>(6)? == 0x12578aff {
+                        assert_eq!(r.get::<String>("id")?, *id);
+                        assert_eq!(r.get::<String>(5)?, format!("{field}   -"));
+                        assert_eq!(r.get::<i32>(4)?, 26);
+                        return Ok([r.get::<i32>(1)?, r.get(2)?, r.get(3)?, 26]);
+                    }
+                }
+                Err(mlua::Error::runtime("missing draft highlight"))
+            })?;
+            send("Escape", size)?;
+            assert_eq!(a.source()?, src);
+            if size == compact && open == "Up" {
+                trace("escape", &a.source()?, &prev[6..])?;
+            }
+            if size == compact && id == &target && open == "Enter" {
+                trace("cancel", &fs::read_to_string(&path)?, other)?;
+            }
+            begin()?;
+            for _ in 0..paints {
+                let q = send("paint", size)?;
+                let mut lit = q.iter().filter(|q| q.rgba == 0x12578aff);
+                assert_eq!(lit.next().unwrap().dst, rect);
+                assert!(lit.next().is_none());
+            }
+            a.check("d.revision==s.rev and not d.dirty")?;
+            send("Enter", size)?;
+            a.check("d.revision~=s.rev and d.dirty")?;
+            let edited = src.replace(
+                "properties={}",
+                &format!("properties={{\"{field}\" = {token}}}"),
+            );
+            assert_eq!(a.source()?, edited);
+            println!("{kind} {open} {size:?} {paints} paints: {id} {rect:?} -> {token}");
+            a.click_at("undo", size)?;
+            assert_eq!(a.source()?, src);
+            a.click_at("redo", size)?;
+            assert_eq!(a.source()?, edited);
+            if size == compact {
+                a.click_at("save", size)?;
+                let cold = App::start(Some(&dir))?.source()?;
+                assert_eq!(cold, edited);
+                if open == "Tab" || open == "Up" {
+                    trace(open, &cold, &prev[6..])?;
+                } else {
+                    trace(field, &cold, other)?;
+                }
+            }
+            a.click_at("undo", size)?;
+            if size == compact {
+                a.click_at("save", size)?;
+            }
+        }
+        a.click(&target)?;
+        if kind == "number" {
+            a.dispatch("text", "x", [0.; 2], SIZE)?;
+            send("Enter", compact)?;
+            a.check("not d.dirty and s.message:find('finite number')")?;
+            send("Backspace", compact)?;
+        }
+        a.dispatch("text", value, [0.; 2], compact)?;
+        for short in [[1152, 240], [1152, 281]] {
+            send("resize", short)?;
+            assert!(!send("paint", short)?.iter().any(|q| q.rgba == 0x12578aff));
+            send("Enter", short)?;
+            assert_eq!(a.source()?, src);
+        }
+        send("resize", SIZE)?;
+        a.check(&format!("s.focus=='{target}' and not d.dirty"))?;
+        let center = a.point(&target)?;
+        let quads = send("paint", SIZE)?;
+        let [x, y, w, h] = quads.iter().find(|q| q.rgba == 0x12578aff).unwrap().dst;
+        assert_eq!(center, [x as f64 + w as f64 / 2., y as f64 + h as f64 / 2.]);
+        send("Enter", SIZE)?;
+        assert_eq!(fs::read_to_string(&path)?, src);
+        a.click("save")?;
+        drop(a);
+        let reopened = App::start(Some(&dir))?;
+        reopened.check(&format!("not d.dirty and r.training.properties.{key}=={token} and not r.training.properties.{other}"))?;
+        trace("back", &reopened.source()?, other)?;
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn picker_current() -> Result<()> {
+    for (node, field) in [("training", "link"), ("west", "material")] {
+        let mut src = if field == "link" {
+            START.replace("[scene.fields]", "[scene.fields]\nlink='record'")
+        } else {
+            include_str!("../../../examples/pickup/materials.toml").to_string()
+        };
+        for i in 0..8 {
+            src += &format!("\n[scene.records.tint{i}]\nkind='marker'\n");
+            if field == "material" {
+                src += &format!("properties.base={}\n", (i + 1) * 10000);
+            }
+        }
+        let dir = variant(field, &src)?;
+        let control = format!("field:{field}");
+        let select = format!("node:{node}");
+        let a = App::start(Some(&dir))?;
+        a.click(&select)?;
+        a.click(&control)?;
+        // Choices end the tab order. Use the actual last ID, not table iteration order.
+        for _ in 0..100 {
+            a.dispatch("Tab", "", [0.; 2], SIZE)?;
+            if a.state.get::<String>("focus")? == "tree" {
+                break;
+            }
+        }
+        a.dispatch("Back", "", [0.; 2], SIZE)?;
+        let target = a.state.get::<String>("focus")?;
+        let id = target.strip_prefix("choose:").unwrap();
+        a.click(&target)?;
+        a.click("save")?;
+        drop(a);
+        let before = fs::read_to_string(dir.join("ax.toml"))?;
+        let a = App::start(Some(&dir))?;
+        a.click(&select)?;
+        a.enter("translation1", "8")?;
+        a.click("undo")?;
+        a.vm.run(|lua| {
+            lua.load("local s=...; s.rev=project.read('ax.toml').revision")
+                .call::<()>(a.state.clone())
+        })?;
+        for (size, paints, pointer, resize_after) in [
+            (SIZE, 1, false, false),
+            ([720, 540], 8, false, false),
+            ([560, 540], 0, true, false),
+            ([720, 540], 1, true, true),
+        ] {
+            let start = if resize_after { SIZE } else { size };
+            a.dispatch("resize", "", [0.; 2], start)?;
+            if pointer {
+                a.click_at(&control, start)?;
+            } else {
+                for _ in 0..100 {
+                    if a.state.get::<String>("focus")? == control {
+                        break;
+                    }
+                    a.dispatch("Tab", "", [0.; 2], start)?;
+                }
+                assert_eq!(a.state.get::<String>("focus")?, control);
+                a.dispatch("Enter", "", [0.; 2], start)?;
+            }
+            if resize_after {
+                a.dispatch("resize", "", [0.; 2], size)?;
+            }
+            // Locate the row on a cancelled opening; don't add paints to the measured sequence.
+            let center = a.at(&target, size)?;
+            a.dispatch("Escape", "", [0.; 2], size)?;
+            a.check(&format!(
+                "s.focus=='{control}' and d.revision==s.rev and not d.dirty"
+            ))?;
+            if pointer {
+                a.click_at(&control, start)?;
+            } else {
+                a.dispatch("Enter", "", [0.; 2], start)?;
+            }
+            if resize_after {
+                a.dispatch("resize", "", [0.; 2], size)?;
+            }
+            for _ in 0..paints {
+                let q = a.dispatch("paint", "", [0.; 2], size)?;
+                let mut focus = q.iter().filter(|q| q.rgba == 0x12578aff);
+                let [x, y, w, h] = focus.next().expect("missing choice highlight").dst;
+                assert!(focus.next().is_none());
+                assert_eq!(center, [x as f64 + w as f64 / 2., y as f64 + h as f64 / 2.]);
+            }
+            assert_eq!(a.state.get::<String>("focus")?, target);
+            a.dispatch("Enter", "", [0.; 2], size)?;
+            a.check(&format!("s.focus=='{control}' and d.revision==s.rev and not d.dirty and r.{node}.properties.{field}=='{id}'"))?;
+            assert_eq!(a.source()?, before);
+            println!("{field} {size:?} {paints} paints: retained {target}");
+        }
+        a.click("redo")?;
+        a.check(&format!("r.{node}.translation[1]==8"))?;
+        a.click("undo")?;
+        a.click_at(&control, [720, 540])?;
+        a.dispatch("Up", "", [0.; 2], [720, 540])?;
+        let other = a.state.get::<String>("focus")?;
+        assert_ne!(other, target);
+        let next = other.strip_prefix("choose:").unwrap();
+        a.dispatch("Enter", "", [0.; 2], [720, 540])?;
+        a.check(&format!(
+            "d.dirty and r.{node}.properties.{field}=='{next}'"
+        ))?;
+        a.click("undo")?;
+        assert_eq!(a.source()?, before);
+        a.click("save")?;
+        drop(a);
+        App::start(Some(&dir))?.check(&format!("r.{node}.properties.{field}=='{id}'"))?;
+        if std::env::var_os("AX_WORKSHOP_TRACE").is_some() {
+            if field == "material" {
+                fs::copy("examples/pickup/materials.luau", dir.join("main.luau"))?;
+            } else {
+                fs::write(
+                    dir.join("main.luau"),
+                    format!(
+                        "local id=ax.record('training').properties.link return {{init=function() assert(ax.record(id).id=='{id}') end,update=function() ax.finish_match({{scores={{1,0}}}}) end,draw=function() end}}"
+                    ),
+                )?;
+            }
+            println!("Project {}", dir.display());
+        } else {
+            fs::remove_dir_all(dir)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn filtered_material() -> Result<()> {
+    let dir = materials("filtered")?;
+    let path = dir.join("ax.toml");
+    let src = fs::read_to_string(&path)?.replacen("material = \"blue\"", "material = \"lane\"", 1);
+    fs::write(&path, &src)?;
+    let a = App::start(Some(&dir))?;
+    a.click("node:west")?;
+    a.click("field:material")?;
+    assert!(a.point("choose:lane").is_err());
+    a.check("s.focus=='cancel'")?;
+    a.point("cancel")?;
+    a.dispatch("Enter", "", [0.; 2], SIZE)?;
+    assert_eq!(a.source()?, src);
+    a.dispatch("Escape", "", [0.; 2], SIZE)?;
+    a.click("field:material")?;
+    a.click("choose:red")?;
+    a.check("r.west.properties.material=='red' and r.east.properties.material=='blue'")?;
+    a.click("undo")?;
+    assert_eq!(a.source()?, src);
+    drop(a);
+    let empty = src
+        .replace("properties = { base = 0xff0000 }", "")
+        .replace("properties = { base = 0x0000ff }", "");
+    fs::write(&path, &empty)?;
+    let a = App::start(Some(&dir))?;
+    a.click("node:west")?;
+    a.click("field:material")?;
+    a.dispatch("Enter", "", [0.; 2], SIZE)?;
+    a.check("not d.dirty and s.focus=='field:material' and s.message:find('No records')")?;
+    assert_eq!(a.source()?, empty);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn collection_creation() -> Result<()> {
+    let (header, _) = START.split_once("[scene.fields]").unwrap();
+    let (top, modes) = header.split_once("[modes]").unwrap();
+    let fields = "amount='number',target='number'";
+    let body = "kind='region',properties={target=5}";
+    let mut expected = None;
+    let forms = [
+        format!(
+            "[scene]\nfields={{{fields}}}\n[scene.records.training]\nkind='region'\nproperties.target=5"
+        ),
+        format!(
+            "[scene]\nfields={{{fields}}}\n[scene.records]\ntraining.kind='region'\ntraining.properties.target=5"
+        ),
+        format!("[scene]\nfields={{{fields}}}\n[scene.records]\ntraining={{{body}}}"),
+        format!(
+            "[scene]\nfields={{{fields}}}\nrecords={{training.kind='region',training.properties.target=5}}"
+        ),
+        format!("[scene]\nfields={{{fields}}}\nrecords={{training={{{body}}}}}"),
+        format!("scene={{fields={{{fields}}},records={{training={{{body}}}}}}}"),
+        format!("scene={{fields={{{fields}}},records.training={{{body}}}}}"),
+        format!("scene.fields={{{fields}}}\nscene.records.training={{{body}}}"),
+        "[scene.fields]\namount='number'\ntarget='number'\n[scene.records.'training']\nkind='region'\nproperties.target=5".to_string(),
+        format!(
+            "[scene.records.training]\nkind='region'\nproperties.target=5\n[scene]\nfields={{{fields}}}"
+        ),
+    ];
+    let mut plain = String::new();
+    for (i, form, mark) in forms
+        .iter()
+        .enumerate()
+        .flat_map(|(i, f)| [(i, f, ""), (i, f, "\u{feff}")])
+    {
+        let src = format!("{mark}{top}{form} # keep\n[modes]{modes}# end").replace('\n', "\r\n");
+        let dir = variant(&format!("collection{i}-{}", mark.len()), &src)?;
+        let path = dir.join("ax.toml");
+        for (op, id) in [("scene", "arena"), ("place", "west")] {
+            let app = App::start(Some(&dir))?;
+            app.enter(op, id)?;
+            app.check(&format!(
+                "d.dirty and r.{id} and r.training.properties.target==5"
+            ))?;
+            // A single insertion must leave every other byte intact.
+            let edited = app.source()?;
+            let prefix = src
+                .bytes()
+                .zip(edited.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            assert!(edited.ends_with(&src[prefix..]));
+            app.click("undo")?;
+            app.check("not d.dirty")?;
+            assert_eq!(app.source()?, src);
+            app.enter(op, "training")?;
+            app.check("not d.dirty and s.message:find('already exists')")?;
+            app.dispatch("Escape", "", [0.; 2], SIZE)?;
+            app.vm.run(|lua| lua.load("local d=project.read('ax.toml'); local ok,e=project.edit('ax.toml','stale',d.source); assert(not ok and e.code=='stale' and d.revision==project.read('ax.toml').revision)").exec())?;
+            app.enter("field:target", "invalid")?;
+            app.check("not d.dirty and s.message:find('finite number')")?;
+            app.dispatch("Escape", "", [0.; 2], SIZE)?;
+            app.click("redo")?;
+            assert_eq!(app.source()?, edited);
+            app.check(&format!("d.dirty and r.{id}"))?;
+            assert_eq!(fs::read_to_string(&path)?, src);
+        }
+        let a = App::start(Some(&dir))?;
+        a.enter("scene", "training")?;
+        a.check("not d.dirty and s.message:find('already exists')")?;
+        a.dispatch("Escape", "", [0.; 2], SIZE)?;
+        a.enter("scene", "arena")?;
+        a.enter("field:target", "50")?;
+        for (id, n) in [("west", "40"), ("east", "10")] {
+            a.enter("place", id)?;
+            a.enter("field:amount", n)?;
+        }
+        a.click("save")?;
+        drop(a);
+        let saved = fs::read_to_string(path)?;
+        if mark.is_empty() {
+            plain.clone_from(&saved);
+        } else {
+            assert_eq!(saved.strip_prefix(mark), Some(plain.as_str()));
+        }
+        assert!(saved.contains(&format!("# keep\n[modes]{modes}# end").replace('\n', "\r\n")));
+        App::start(Some(&dir))?.check("not d.dirty and r.training.properties.target==5 and r.arena.properties.target==50 and r.west.parent=='arena' and r.east.parent=='arena' and r.west.properties.amount==40 and r.east.properties.amount==10")?;
+        let rom = ax_core::cartridge::export::build(&dir)?;
+        assert_eq!(
+            expected
+                .get_or_insert_with(|| rom.bytes().to_vec())
+                .as_slice(),
+            rom.bytes()
+        );
+        if std::env::var_os("AX_WORKSHOP_TRACE").is_some() {
+            println!("Project {}", dir.display());
+        } else {
+            fs::remove_dir_all(dir)?;
+        }
+    }
+    // Absent scene is supported. An explicitly empty records table is not.
+    for mark in ["", "\u{feff}"] {
+        let dir = variant("empty", &format!("{mark}{header}"))?;
+        let app = App::start(Some(&dir))?;
+        app.enter("scene", "arena")?;
+        app.click("undo")?;
+        assert!(!app.state.get::<bool>("dirty")?);
+        app.click("redo")?;
+        app.enter("place", "west")?;
+        app.click("save")?;
+        App::start(Some(&dir))?
+            .check("not d.dirty and r.west.parent=='arena' and r.west.mesh=='pickup'")?;
+        let saved = fs::read_to_string(dir.join("ax.toml"))?;
+        if mark.is_empty() {
+            plain = saved;
+        } else {
+            assert_eq!(saved.strip_prefix(mark), Some(plain.as_str()));
+        }
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn tree_focus() -> Result<()> {
+    let dir = children(10)?;
+    let app = App::start(Some(&dir))?;
+    let small = [720, 540];
+    let id = (0..10)
+        .map(|i| format!("node:obj{i}"))
+        .find(|id| app.at(id, small).is_err())
+        .unwrap();
+    app.click(&id)?;
+    app.dispatch("down", "", app.point(&id)?, SIZE)?;
+    app.check("s.capture==s.focus")?;
+    app.dispatch("resize", "", [0.; 2], small)?;
+    app.check("not s.capture and s.focus=='node:training'")?;
+    app.dispatch("Enter", "", [0.; 2], small)?;
+    app.check("s.focus=='node:training' and s.selected=='training' and not s.capture")?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn dense_labels_cycle() -> Result<()> {
+    let dir = children(9)?;
+    let app = App::start(Some(&dir))?;
+    let mut selected = std::collections::BTreeSet::new();
+    let size = [720, 540];
+    app.dispatch("resize", "", [0.; 2], size)?;
+    for id in (0..9)
+        .map(|i| format!("obj{i}"))
+        .chain(["training".to_owned()])
+    {
+        if let Ok(p) = app.at(&format!("point:{id}"), size) {
+            for _ in 0..10 {
+                for event in ["down", "up"] {
+                    app.dispatch(event, "", p, size)?;
+                }
+                selected.insert(app.state.get::<String>("selected")?);
+            }
+        }
+    }
+    assert_eq!(selected.len(), 10);
+    app.check("not d.dirty")?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn coincident_labels() -> Result<()> {
+    let dir = variant("coincident", START)?;
+    let app = App::start(Some(&dir))?;
+    app.enter("scene", "arena")?;
+    app.enter("scene", "extra")?;
+    app.enter("place", "child")?;
+    app.enter("translation1", "0")?;
+    app.click("save")?;
+    let saved = fs::read(dir.join("ax.toml"))?;
+    for size in [SIZE, [720, 540], SIZE] {
+        app.dispatch("resize", "", [0.; 2], size)?;
+        for id in ["arena", "extra", "child"] {
+            let p = app.at(&format!("point:{id}"), size)?;
+            for event in ["down", "up"] {
+                app.dispatch(event, "", p, size)?;
+            }
+            app.check(&format!(
+                "s.selected=='{id}' and s.world['{id}'][10]==0 and not d.dirty"
+            ))?;
+        }
+    }
+    assert_eq!(saved, fs::read(dir.join("ax.toml"))?);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn author_scene() -> Result<()> {
+    use ax_core::cartridge::export::build;
+
+    for typed in [false, true] {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("scene-{}-{typed}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("ax.toml");
+        let mut src = include_str!("../../../examples/pickup/workshop.toml").to_owned();
+        if !typed {
+            src = src.replace("\"pickup type\" = \"string\"", "");
+        }
+        fs::write(&path, &src)?;
+        for name in ["mesh.json", "session.json"] {
+            fs::copy(Path::new("examples/pickup").join(name), dir.join(name))?;
+        }
+        fs::copy("examples/pickup/workshop.luau", dir.join("main.luau"))?;
+        fs::write(
+            dir.join("tool.luau"),
+            "--@module editor 1\nerror('unapproved')",
+        )?;
+        let app = App::start(Some(&dir))?;
+        app.enter("scene", "arena")?;
+        app.check("s.selected == 'arena' and r.arena.kind == 'region'")?;
+        app.enter("scene", "arena")?;
+        app.check("s.message:find('already exists')")?;
+        app.dispatch("Escape", "", [0.; 2], SIZE)?;
+        app.enter("field:target", "50")?;
+        app.enter("translation2", "1")?;
+        app.enter("scale2", "2")?;
+        for (id, amount) in [("west", "25"), ("east", "10")] {
+            app.enter("place", id)?;
+            app.check(&format!(
+                "s.selected == '{id}' and r.{id}.parent == 'arena'"
+            ))?;
+            app.enter("field:amount", amount)?;
+            if typed {
+                app.enter("field:pickup type", "healthpack")?;
+            }
+        }
+        app.check("r.west.properties.amount == 25 and r.east.properties.amount == 10")?;
+        app.click("save")?;
+        let before = fs::read(&path)?;
+        let rom = dir.join("saved.axrom");
+        let baseline = build(&dir)?;
+        baseline.publish(&rom)?;
+        drop(app);
+        let app = App::start(Some(&dir))?;
+        for target in [
+            "node:arena",
+            "node:east",
+            "node:west",
+            "point:arena",
+            "point:east",
+            "point:west",
+        ] {
+            app.click(target)?;
+            app.check(&format!(
+                "s.selected == '{}'",
+                target.split_once(':').unwrap().1
+            ))?;
+        }
+        app.click("orbit")?;
+        app.dispatch("resize", "", [0.; 2], [720, 600])?;
+        app.click("node:arena")?;
+        for key in ["Down", "Enter"] {
+            app.dispatch(key, "", [0.; 2], [720, 600])?;
+        }
+        app.check("s.focus == 'node:'..s.selected and r[s.selected].parent == 'arena'")?;
+        app.click("node:west")?;
+        assert!(!app.dispatch("paint", "", [0.; 2], [720, 600])?.is_empty());
+        app.check("s.selected == 'west' and not d.dirty")?;
+        app.dispatch("close", "", [0.; 2], SIZE)?;
+        drop(app);
+        assert_eq!(fs::read(&path)?, before);
+        let app = App::start(Some(&dir))?;
+        app.click("point:west")?;
+        let [x, y] = app.point("drag")?;
+        for finish in ["blur", "up"] {
+            app.dispatch("down", "", [x, y], SIZE)?;
+            for event in ["Tab", "Enter"] {
+                app.dispatch(event, "", [x, y], SIZE)?;
+                app.check("s.focus=='drag' and s.capture=='drag'")?;
+            }
+            for offset in [10., 20., 40.] {
+                app.dispatch("move", "", [x - offset, y], SIZE)?;
+            }
+            app.check("s.world.west[10] == -2 and s.world.west[11] == 1 and r.west.translation[1] == -1 and not d.dirty")?;
+            app.dispatch(finish, "", [x - 40., y], SIZE)?;
+            if finish == "blur" {
+                app.check("s.world.west[10] == -1 and not d.dirty and not s.capture")?;
+                app.click("undo")?;
+                app.check("not d.dirty and s.message ~= ''")?;
+            }
+        }
+        app.check("r.west.translation[1] == -2")?;
+        app.click("undo")?;
+        app.check("not d.dirty and r.west.translation[1] == -1")?;
+        app.click("redo")?;
+        app.enter("rotation3", "1")?;
+        app.enter("scale1", "0")?;
+        app.check("s.message ~= '' and not r.west.scale")?;
+        app.dispatch("Escape", "", [0.; 2], SIZE)?;
+        app.enter("scale1", "2")?;
+        app.check("s.world.west[2] == 4 and s.world.west[4] == -1 and s.world.east[5] == 2")?;
+        for bad in ["oops", "41"] {
+            app.enter("field:amount", bad)?;
+            app.check("s.message ~= '' and r.west.properties.amount == 25")?;
+            app.dispatch("Escape", "", [0.; 2], SIZE)?;
+        }
+        app.enter("field:amount", "40")?;
+        app.click("undo")?;
+        app.check("r.west.properties.amount == 25")?;
+        app.click("redo")?;
+        app.vm.run(|lua| {
+            lua.load(
+                r#"
+            local d = project.read('ax.toml')
+            local ok,e = project.edit('ax.toml','stale',d.source)
+            assert(not ok and e.code == 'stale')
+            local broken,count = d.source:gsub('("west" = {.-mesh = )"pickup"','%1"broken"',1)
+            assert(count == 1)
+            ok,e = project.edit('ax.toml',d.revision,broken)
+            assert(not ok and e.record == 'west' and e.field == 'mesh')
+            assert(project.read('ax.toml').revision == d.revision)
+        "#,
+            )
+            .exec()
+        })?;
+        app.click("undo")?;
+        app.check("r.west.properties.amount == 25")?;
+        app.click("redo")?;
+        fs::write(&path, &src)?;
+        app.click("save")?;
+        app.check("d.dirty and s.message ~= ''")?;
+        assert_eq!(fs::read_to_string(&path)?, src);
+        assert_eq!(fs::read(&rom)?, baseline.bytes());
+        fs::write(&path, before)?;
+        let stage = path.with_added_extension("partial");
+        fs::write(&stage, "occupied")?;
+        app.click("save")?;
+        app.check("d.dirty and s.message ~= ''")?;
+        assert_eq!(build(&dir)?.bytes(), baseline.bytes());
+        fs::remove_file(stage)?;
+        app.click("save")?;
+        app.check("not d.dirty")?;
+        build(&dir)?.publish(&rom)?;
+        assert_ne!(fs::read(&rom)?, baseline.bytes());
+        app.dispatch("close", "", [0.; 2], SIZE)?;
+        app.check("s.close")?;
+        drop(app);
+        let reopened = App::start(Some(&dir))?;
+        reopened.check("s.world.west[2] == 4 and s.world.west[4] == -1 and s.world.west[11] == 1 and s.world.east[5] == 2 and s.world.east[11] == 1")?;
+        reopened.check("r.arena.properties.target == 50 and r.training.properties.target == 5 and r.west.properties.amount == 40 and r.east.properties.amount == 10 and r.west.mesh == 'pickup' and r.west.mesh == r.east.mesh and s.world.west[10] == -2 and s.world.east[10] == 1 and r.west.rotation[3] == 1 and r.west.scale[1] == 2")?;
+        if typed {
+            reopened.check("r.west.properties['pickup type'] == 'healthpack' and r.east.properties['pickup type'] == 'healthpack'")?;
+        }
+        assert_eq!(
+            fs::read(dir.join("mesh.json"))?,
+            include_bytes!("../../../examples/pickup/mesh.json")
+        );
+        drop(reopened);
+        if std::env::var_os("AX_WORKSHOP_TRACE").is_some() {
+            let kind = if typed { "'healthpack'" } else { "nil" };
+            let rules = fs::read_to_string(dir.join("main.luau"))?;
+            fs::write(
+                dir.join("main.luau"),
+                format!(
+                    r#"
+                local a, b = ax.record('west'), ax.record('east')
+                assert(a.id == 'west' and b.id == 'east' and a.mesh == 'pickup' and a.mesh == b.mesh)
+                assert(a.world[10] == -2 and a.world[11] == 1 and a.world[2] == 4 and a.world[4] == -1)
+                assert(b.world[10] == 1 and b.world[11] == 1 and b.world[1] == 1 and b.world[5] == 2)
+                assert(a.properties.amount == 40 and b.properties.amount == 10)
+                assert(a.properties['pickup type'] == {kind} and b.properties['pickup type'] == {kind})
+                assert(ax.record('arena').properties.target == 50 and ax.record('training').properties.target == 5)
+                {rules}"#
+                ),
+            )?;
+            println!("Project {}", dir.display());
+        } else {
+            fs::remove_dir_all(dir)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn widget_identity_and_clip() -> Result<()> {
+    let app = App::start(None)?;
+    app.vm.run(|lua| {
+        let widgets: Table = lua.load(include_str!("../../shared/widgets.luau")).eval()?;
+        lua.load(
+            r#"
+            local ui = ...
+            local rows, s = {n=0}, {focus='a'}
+            ui.row(rows,'a','A',0,0,80,30,40,20)
+            ui.row(rows,'b','B',0,30,80,30,40,60)
+            ui.update(rows,s,'down',41,10)
+            assert(not s.capture and not ui.update(rows,s,'up',41,10))
+            ui.update(rows,s,'down',10,10)
+            rows[1],rows[2] = rows[2],rows[1]
+            assert(ui.update(rows,s,'Enter',0,0) == 'a' and s.capture == 'a')
+            rows.n = 1
+            ui.update(rows,s,'resize',0,0)
+            assert(s.focus == 'b' and not s.capture)
+            local list = {n=0}
+            ui.row(list,'toolbar','Save',0,0,40,20,40,80,false,'toolbar')
+            ui.row(list,'field','Link',0,30,40,20,40,80,false,'fields')
+            ui.row(list,'other','Amount',0,60,40,20,40,80,false,'fields')
+            ui.update(list,s,'down',10,70)
+            list.n = 2
+            assert(ui.update(list,s,'Enter',0,0)=='field' and not s.capture)
+            list.n = 1
+            assert(not ui.update(list,s,'Enter',0,0))
+            list.n = 3
+            list[2],list[3] = list[3],list[2]
+            assert(ui.update(list,s,'Enter',0,0)=='field')
+            ui.update(list,s,'down',10,40)
+            ui.update(list,s,'Tab',0,0)
+            list[2],list[3] = list[3],list[2]
+            assert(ui.update(list,s,'up',10,40)=='field' and s.focus=='field' and not s.capture)
+            for _,point in {{10,40},{40,10},{10,20},{-1,0}} do
+                ui.update(list,s,'down',10,10)
+                ui.update(list,s,'Tab',0,0)
+                assert(not ui.update(list,s,'up',point[1],point[2]) and not s.capture)
+                assert(not ui.update(list,s,'up',10,10))
+            end
+            for _,x in {39,40} do
+                ui.update(list,s,'down',10,10)
+                ui.update(list,s,'Down',0,0)
+                assert(s.group=='fields' and s.capture=='toolbar')
+                list.n = 1 -- No keyboard candidate remains, but the press survived.
+                local action = ui.update(list,s,'up',x,19)
+                assert(not s.capture)
+                if x==39 then assert(action=='toolbar' and s.focus==action and s.group=='toolbar')
+                else assert(not action) end
+                list.n = 3
+            end
+            ui.update(list,s,'down',10,10)
+            list.n = 0
+            assert(not ui.update(list,s,'up',10,10) and not s.capture)
+        "#,
+        )
+        .call::<()>(widgets)
+    })?;
+    Ok(())
+}
+
+fn materials(name: &str) -> Result<std::path::PathBuf> {
+    let dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("{name}-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    for (src, dest) in [
+        ("materials.toml", "ax.toml"),
+        ("materials.luau", "main.luau"),
+        ("mesh.json", "mesh.json"),
+        ("session.json", "session.json"),
+    ] {
+        fs::copy(Path::new("examples/pickup").join(src), dir.join(dest))?;
+    }
+    Ok(dir)
+}
+
+#[test]
+fn instance_references() -> Result<()> {
+    let dir = materials("materials")?;
+    let path = dir.join("ax.toml");
+    let before = fs::read_to_string(&path)?;
+    let app = App::start(Some(&dir))?;
+    app.click("point:west")?;
+    app.click("mesh")?;
+    app.click("choose:")?;
+    app.check("not r.west.mesh and r.east.mesh == 'pickup'")?;
+    app.click("mesh")?;
+    app.click("choose:pickup")?;
+    app.check("r.west.mesh == 'pickup' and r.east.mesh == 'pickup'")?;
+    app.click("undo")?;
+    app.click("undo")?;
+    app.check("not d.dirty")?;
+    app.click("node:blue")?;
+    for bad in ["0.5", "16777216"] {
+        app.enter("field:base", bad)?;
+        app.check("not d.dirty and r.blue.properties.base == 255 and s.message ~= ''")?;
+        app.dispatch("Escape", "", [0.; 2], SIZE)?;
+    }
+    app.click("node:west")?;
+    app.click("field:material")?;
+    assert!(app.point("choose:lane").is_err());
+    app.dispatch("Escape", "", [0.; 2], SIZE)?;
+    app.check("not d.dirty and s.focus == 'field:material'")?;
+    app.click("field:material")?;
+    app.click("choose:red")?;
+    app.check("r.west.properties.material == 'red' and r.east.properties.material == 'blue'")?;
+    app.vm.run(|lua| {
+        lua.load(
+            r#"
+        local d = project.read('ax.toml')
+        local bad = d.source:gsub('material = "red"','material = "missing"',1)
+        local ok,err = project.edit('ax.toml',d.revision,bad)
+        assert(not ok and err.record == 'west' and err.field == 'material')
+        assert(project.read('ax.toml').revision == d.revision)
+    "#,
+        )
+        .exec()
+    })?;
+    app.click("undo")?;
+    app.check("not d.dirty and r.west.properties.material == 'blue'")?;
+    app.click("redo")?;
+    app.click("save")?;
+    drop(app);
+    assert_eq!(
+        fs::read_to_string(&path)?,
+        before.replacen("material = \"blue\"", "material = \"red\"", 1)
+    );
+    let reopened = App::start(Some(&dir))?;
+    reopened.check("r.west.properties.material == 'red' and r.east.properties.material == 'blue' and r.red.properties.base == 16711680 and r.blue.properties.base == 255 and r.west.mesh == r.east.mesh")?;
+    assert_eq!(
+        fs::read(dir.join("mesh.json"))?,
+        include_bytes!("../../../examples/pickup/mesh.json")
+    );
+    if std::env::var_os("AX_WORKSHOP_TRACE").is_some() {
+        println!("Project {}", dir.display());
+    } else {
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an offscreen GPU adapter"]
+fn placed_viewport() -> Result<()> {
+    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (adapter, device, queue) = surface::device(&instance, None, false, move || {
+        let _ = tx.send(());
+    })?;
+    let budgets = Budgets::new(32 << 20);
+    let dir = materials("viewport")?;
+    let app = App::start(Some(&dir))?;
+    let assets = app
+        .project
+        .as_ref()
+        .unwrap()
+        .visit_meshes(|m| placement(&device, &budgets, m))
+        .map_err(|e| e.detail)?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let blit = Blit::new(&device, format, true);
+    let bitmap = Bitmap::upload(&device, &queue, format);
+    let sample_view = |app: &App,
+                       assets: &[Placement<'_>],
+                       size @ [width, height]: [u32; 2],
+                       model: Option<&rom::Model<'_>>|
+     -> Result<[[u8; 4]; 2]> {
+        let room = assets.len() == 2;
+        if model.is_none() && !room {
+            app.click("node:lane")?;
+        }
+        app.dispatch("resize", "", [0.; 2], size)?;
+        let quads = app.dispatch("paint", "", [0.; 2], size)?;
+        if model.is_none() {
+            assert_eq!(
+                app.state.get::<Table>("draws")?.raw_len(),
+                if app.state.get::<bool>("assets")? {
+                    1
+                } else if room {
+                    8
+                } else {
+                    2
+                }
+            );
+        }
+        let output = ax_graphics::texture(
+            &device,
+            size,
+            format,
+            w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        );
+        let view = output.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let prior = budgets.usage(Pool::PlannedGraphics).live;
+        let _charge = app
+            .viewport(
+                &device,
+                &mut encoder,
+                &view,
+                (&blit, assets, model),
+                size,
+                &budgets,
+            )?
+            .unwrap();
+        let dense = model.is_some_and(|m| m.mesh.triangles(1) == 1600);
+        if dense {
+            let bytes = budgets.usage(Pool::PlannedGraphics).live - prior;
+            let pixels = if size == SIZE { 568 * 307 } else { 704 * 446 };
+            assert!((pixels * 12..pixels * 12 + 1024).contains(&bytes));
+        }
+        let mut ui = Frame::new(quads.len());
+        ui.view(size, Canvas::new([0, 0, width, height], None), &quads);
+        assert!(bitmap.draw(&device, &mut encoder, &view, &ui) > 0);
+        // Sample above each label, inside the upper half of each diamond.
+        let samples = device.create_buffer(&w::BufferDescriptor {
+            label: None,
+            size: 8,
+            usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let [left, top, span, h]: [u32; 4] = app.state.get("view")?;
+        let center = left + span / 2;
+        let points = if app.state.get::<bool>("assets")? {
+            [center - h / 10, center + h / 10].map(|x| (x, top + h / 2))
+        } else if room {
+            // Top view: (-1,-.6) is .85 along local X, beyond .75 but inside 1.
+            [
+                (center - h / 12, top + h / 2 - h / 20),
+                (center - h / 10, top + h / 2 - h / 30),
+            ]
+        } else if model.is_some_and(|m| !m.poses.is_empty()) {
+            // Half-extents (.5, 2.75, .125): centers at .5 ± 2 cos(.22)/(2 × 1.15 × 2.798).
+            let rows = if dense { [20, 80] } else { [80, 20] };
+            rows.map(|percent| (center, top + h * percent / 100))
+        } else {
+            [center - h / 6, center + h / 6].map(|x| (x, top + h / 2 - h / 10))
+        };
+        for (i, (x, y)) in points.into_iter().enumerate() {
+            let mut src = output.as_image_copy();
+            src.origin = w::Origin3d { x, y, z: 0 };
+            encoder.copy_texture_to_buffer(
+                src,
+                w::TexelCopyBufferInfo {
+                    buffer: &samples,
+                    layout: w::TexelCopyBufferLayout {
+                        offset: 4 * i as u64,
+                        ..Default::default()
+                    },
+                },
+                w::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        queue.submit([encoder.finish()]);
+        let (sent, received) = std::sync::mpsc::channel();
+        samples.slice(..).map_async(w::MapMode::Read, move |r| {
+            let _ = sent.send(r);
+        });
+        surface::drain(&device)?;
+        received.recv()??;
+        let bytes = samples.slice(..).get_mapped_range()?;
+        Ok([bytes[..4].try_into()?, bytes[4..].try_into()?])
+    };
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("room");
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "room")
+        .unwrap()
+        .copy(&root)?;
+    let open = || -> Result<App> {
+        let room = App::start(Some(&root))?;
+        room.click("node:plinth")?;
+        room.click("high")?;
+        Ok(room)
+    };
+    let room = open()?;
+    let props = room
+        .project
+        .as_ref()
+        .unwrap()
+        .visit_meshes(|m| placement(&device, &budgets, m))
+        .map_err(|e| e.detail)?;
+    let sample = |app: &App| sample_view(app, &props, SIZE, None);
+    let identity = |state: &str| -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let cart = ax_core::cartridge::export::build(&root)?;
+        println!("Room {state} ROM {:x}", Sha256::digest(cart.bytes()));
+        Ok(())
+    };
+    let original = sample(&room)?;
+    identity("base")?;
+    room.click("node:stand")?;
+    room.enter("translation1", "-3.6")?;
+    let shifted = sample(&room)?;
+    assert_eq!(shifted, [original[0]; 2]);
+    room.click("save")?;
+    identity("transform")?;
+    assert_eq!(sample(&open()?)?, shifted);
+    room.click("undo")?;
+    room.click("node:plinth")?;
+    assert_eq!(sample(&room)?, original);
+    room.click("save")?;
+    identity("undo")?;
+    room.enter("scale1", "2")?;
+    let wide = sample(&room)?;
+    println!("Room top {original:?} -> {wide:?}");
+    assert_ne!(original[0], wide[0]);
+    assert_eq!(original[1], wide[1]);
+    assert!(
+        wide.iter()
+            .all(|p| p[2] > p[1] && p[1] > p[0].saturating_add(30))
+    );
+    room.click("undo")?;
+    assert_eq!(sample(&room)?, original);
+    room.click("redo")?;
+    room.click("save")?;
+    drop(room);
+    assert_eq!(sample(&open()?)?, wide);
+    identity("scale")?;
+    drop(props);
+    let globe = root.join("globe/mesh.json");
+    let source = fs::read(&globe)?;
+    for (scale, offset) in [(1., 1000.), (1e-12, 0.)] {
+        let mut data: serde_json::Value = serde_json::from_slice(&source)?;
+        for p in data["positions"].as_array_mut().unwrap() {
+            for i in 0..3 {
+                p[i] = (p[i].as_f64().unwrap() * scale + if i == 1 { offset } else { 0. }).into();
+            }
+        }
+        fs::write(&globe, data.to_string())?;
+        let app = open()?;
+        let fitted = app
+            .project
+            .as_ref()
+            .unwrap()
+            .visit_meshes(|m| placement(&device, &budgets, m))
+            .map_err(|e| e.detail)?;
+        app.click("assets")?;
+        app.click("nextMesh")?;
+        app.click("orbit")?;
+        let colors = sample_view(&app, &fitted, SIZE, None)?;
+        assert!(
+            colors.iter().all(|p| p[2] > 100 && p[2] > p[0]),
+            "{colors:?}"
+        );
+        app.click("previousMesh")?;
+        assert!(sample_view(&app, &fitted, SIZE, None)?[0][2] > 100);
+        app.click("sceneBack")?;
+        assert_eq!(sample_view(&app, &fitted, SIZE, None)?, wide);
+    }
+    let render =
+        |app: &App, size, model: Option<&rom::Model<'_>>| sample_view(app, &assets, size, model);
+    let sizes = [SIZE, [720, 600]];
+    let before = [render(&app, sizes[0], None)?, render(&app, sizes[1], None)?];
+    app.click("point:west")?;
+    app.click("field:material")?;
+    app.click("choose:red")?;
+    app.click("save")?;
+    drop(app);
+    let reopened = App::start(Some(&dir))?;
+    for (size, old) in sizes.into_iter().zip(before) {
+        let current = render(&reopened, size, None)?;
+        println!("{size:?} west/east RGBA {old:?} -> {current:?}");
+        assert!(old.iter().all(|p| p[2] > p[0].max(p[1]).saturating_add(40)));
+        assert!(current[0][0] > current[0][2].saturating_add(40));
+        assert_eq!(current[1], old[1]);
+    }
+    let edit = variant("viewport-dirty", START)?;
+    let mut viewer = App::start(Some(&edit))?;
+    viewer.enter("field:target", "25")?;
+    let scratch = projects::Scratch::new()?;
+    let path = scratch.0.join("model.axrom");
+    let mut source: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/pickup/mesh.json"))?;
+    let mut lifted = source.clone();
+    lifted["skin"] = serde_json::json!({"clip":"lift", "influences":vec![[[0,1]];5],
+        "joints":[{"translation":[0,0,0],"rotation":[0,0,0,1],"scale":[1,1,1],
+        "inverse_bind":[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1],
+        "channels":[{"path":"translation","interpolation":"LINEAR","times":[0,0.5],"values":[[0,0,0],[0,4,0]]}]}]});
+    // Same displayed lift, with local XY units compensated by the root.
+    let mut scaled = lifted.clone();
+    scaled["positions"] = serde_json::json!([
+        [0, 750, 0],
+        [-500, 0, 0],
+        [0, -750, 0],
+        [500, 0, 0],
+        [0, 0, 0.25]
+    ]);
+    scaled["skin"]["joints"][0]["scale"] = serde_json::json!([0.001, 0.001, 1]);
+    let mut offset = lifted.clone();
+    for p in offset["positions"].as_array_mut().unwrap() {
+        p[0] = (p[0].as_f64().unwrap() + 512.).into();
+    }
+    offset["skin"]["joints"][0]["inverse_bind"][12] = (-512).into();
+    let mut blended = lifted.clone();
+    let mut child = lifted["skin"]["joints"][0].clone();
+    child["parent"] = 0.into();
+    child["channels"] = serde_json::json!([]);
+    let mut unused = child.clone();
+    unused["translation"][0] = 65536.into();
+    child["inverse_bind"][12] = (-512).into();
+    blended["skin"]["joints"][0]["inverse_bind"][12] = 512.into();
+    blended["skin"]["joints"]
+        .as_array_mut()
+        .unwrap()
+        .extend([child, unused]);
+    blended["skin"]["influences"] = serde_json::json!(vec![[(0, 0.5), (1, 0.5)]; 5]);
+    let mut overflow = blended.clone();
+    overflow["skin"]["joints"][2]["translation"][0] = f32::MAX.into();
+    let mut collapsed = lifted.clone();
+    collapsed["skin"]["joints"][0]["scale"] = serde_json::json!([0, 0, 0]);
+    collapsed["skin"]["joints"][0]["channels"][0]["values"][1][1] = 0.into();
+    let mut dense = lifted.clone();
+    dense["skin"]["joints"][0]["channels"][0]["values"][1][1] = (-4).into();
+    dense["triangles"] =
+        serde_json::json!([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]].repeat(400));
+    source["positions"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!([4096, 0, 0]));
+    source["normals"] = serde_json::json!(vec![[0, 0, 1]; 6]);
+    source["surface"] = serde_json::json!({"uv":vec![[0,0];6], "tangents":vec![[1,0,0,1];6],"images":{"size":[1,1],"layers":[[[255,0,0,255]],[[0,0,255,255]]]}});
+    let mut reference = None;
+    let mut packed = offset.clone();
+    packed["packing"] = serde_json::json!({"float":true});
+    for (case, data) in [
+        ("layers", source.to_string()),
+        (
+            "rig",
+            include_str!("../../../examples/pickup/pose.json").into(),
+        ),
+        ("lift", lifted.to_string()),
+        ("dense", dense.to_string()),
+        ("scaled", scaled.to_string()),
+        ("offset", offset.to_string()),
+        ("blend", blended.to_string()),
+        ("pose_range", overflow.to_string()),
+        ("mesh scale", collapsed.to_string()),
+        ("packed", packed.to_string()),
+    ] {
+        fs::write(dir.join("mesh.json"), data)?;
+        crate::devkit::Job::export(&dir, &path)?.publish()?;
+        let mut loaded = None;
+        viewer.inspect(&path, |m| {
+            let usage = adapter
+                .get_texture_format_features(w::TextureFormat::Rgba8Unorm)
+                .allowed_usages;
+            if case == "offset" {
+                let pressure = budgets
+                    .reserve(
+                        Pool::Temporary,
+                        budgets.remaining(Pool::Temporary) - m.geometry().len() + 1,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    rom::Model::load(&device, &queue, usage, &budgets, m)
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    "mesh_staging"
+                );
+                drop(pressure);
+            }
+            loaded = Some(rom::Model::load(&device, &queue, usage, &budgets, m))
+        })?;
+        let loaded = loaded.unwrap();
+        if matches!(case, "pose_range" | "mesh scale") {
+            assert_eq!(loaded.err().unwrap().to_string(), case);
+            viewer.check("s.romLine(0) and d.dirty and r.training.properties.target==25")?;
+            continue;
+        }
+        let m = loaded?;
+        viewer.state.set("model", true)?;
+        viewer.click("model")?;
+        if case == "layers" {
+            viewer.click("layer")?;
+            let red = render(&viewer, SIZE, Some(&m))?;
+            viewer.click("layer")?;
+            let blue = render(&viewer, SIZE, Some(&m))?;
+            println!("ROM layers {red:?} -> {blue:?}");
+            assert!(red.iter().all(|p| p[0] > p[2]) && blue.iter().all(|p| p[2] > p[0]));
+        } else {
+            assert_ne!(m.poses[0], m.poses[1]);
+            let sample = || sizes.map(|size| render(&viewer, size, Some(&m)));
+            let rest = sample();
+            viewer.click("pose")?;
+            assert_eq!(viewer.state.get::<usize>("pose")?, 1);
+            let shifted = sample();
+            println!("{case} {sizes:?}: {rest:?} -> {shifted:?}");
+            let mut pixels = Vec::new();
+            for (rest, shifted) in rest.into_iter().zip(shifted) {
+                let (rest, shifted) = (rest?, shifted?);
+                if case != "rig" {
+                    assert_eq!(m.mesh.triangles(2), if case == "dense" { 3200 } else { 8 });
+                    assert!(rest[0][0] > rest[1][0].saturating_add(40));
+                    assert!(shifted[1][0] > shifted[0][0].saturating_add(40));
+                    pixels.push([rest, shifted]);
+                }
+            }
+            if case == "lift" {
+                reference = Some(pixels);
+            } else if !matches!(case, "dense" | "rig") {
+                assert_eq!(Some(&pixels), reference.as_ref());
+            }
+            if case == "offset" {
+                viewer.click("orbit")?;
+                assert_eq!(viewer.state.get::<f32>("orbit")?, 0.25);
+                let raised = sample();
+                viewer.click("pose")?;
+                for (a, b) in raised.into_iter().zip(sample()) {
+                    let (a, b) = (a?, b?);
+                    assert!(a[1][0] > a[0][0].saturating_add(40));
+                    assert!(b[0][0] > b[1][0].saturating_add(40));
+                }
+            }
+            viewer.click("model")?;
+            viewer.check(
+                "s.romLine(0) and not s.showMesh and d.dirty and r.training.properties.target==25",
+            )?;
+        }
+    }
+    drop(viewer);
+    drop(assets);
+    fs::remove_dir_all(edit)?;
+    assert_eq!(budgets.usage(Pool::Resident).live, 0);
+    assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+    assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
+    assert!(rx.try_recv().is_err());
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
