@@ -74,7 +74,7 @@ impl<S: 'static> InputSession<S> {
         }
         let mut builder = SessionBuilder::new()
             .with_num_players(roster.len())?
-            .with_fps(120)?
+            .with_fps(usize::from(scheduler::TICK_HZ))?
             .with_input_delay(0)
             .with_max_prediction_window(window);
         for (slot, &player) in roster.iter().enumerate() {

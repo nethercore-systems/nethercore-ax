@@ -82,6 +82,21 @@ fn pair(s: &mut Seats<u8>, tick: Frame) -> [char; 2] {
 }
 
 #[test]
+fn local_edges_and_transfer_share_tick_boundaries() {
+    let mut s = armed(false);
+    s.device(8_333_333, 1, key(Pressed)).unwrap();
+    s.device(8_333_334, 1, key(Released)).unwrap();
+    s.command(24_999_999, KeyCode::F2, || unreachable!())
+        .unwrap();
+    assert_eq!(pair(&mut s, 0), ['P', 'I']);
+    assert_eq!(pair(&mut s, 1), ['R', 'I']);
+    assert_eq!(pair(&mut s, 2), ['I', 'I']);
+    assert_eq!(s.pending[0].ns, 25_000_000);
+    s.device(25_000_000, 2, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 3), ['P', 'I']);
+}
+
+#[test]
 fn acquisition_uses_message_state_before_queued_transitions() {
     for (swapped, right, left) in [
         (false, VK_RBUTTON, VK_LBUTTON),

@@ -26,6 +26,7 @@ use ax_bench::{
     game::{Checkpoint, Delivery, Fault, Game, MatchResult, View, Work},
     host::Stop,
     input::ActionSchema,
+    scheduler::{TICK_HZ, tick_deadline_ns},
 };
 use ggrs::{Frame, GgrsError, GgrsRequest, Message, NonBlockingSocket, PlayerType};
 use serde::Serialize;
@@ -281,7 +282,7 @@ impl<'a> Run<'a> {
             .transpose()?;
         self.identity = json!({
             "player_sha256": format!("{:x}", files::player_hash().map_err(|_| Failure::host("hash_failed", "player"))?),
-            "runtime": "Luau 748 / O0 / debug 1", "hz": 120, "paced": paced,
+            "runtime": "Luau 748 / O0 / debug 1", "hz": TICK_HZ, "paced": paced,
             "prediction_window": WINDOW, "input_delay": 0, "roster": "local",
             "required": ["cpu_game"], "effective": ["cpu_game"], "neutral": !split && sample_file.is_none() && recording.is_none()
         });
@@ -671,8 +672,13 @@ impl<'a> Run<'a> {
             if stalled >= MAX_STALLS {
                 return Err(fail("stall_limit", self.forward));
             }
-            if ran == 0 && paced {
-                std::thread::yield_now();
+            // Desktop already waits in the event pump, which must stay responsive
+            // to input and pipe closure. Stalls and overdue frames need no timer.
+            if ran == 0 && matches!(feed, Feed::Script { paced: true, .. }) {
+                let wait = tick_wait(self.forward, origin.elapsed());
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
             }
         }
         if self.last_confirmed != Some(i32::from(ticks) - 1) {
@@ -683,6 +689,23 @@ impl<'a> Run<'a> {
         }
         Ok(())
     }
+}
+
+fn tick_wait(frame: Frame, elapsed: Duration) -> Duration {
+    Duration::from_nanos(tick_deadline_ns(frame as u32))
+        .min(TIMEOUT)
+        .saturating_sub(elapsed)
+}
+
+#[test]
+fn wait_only_for_future_work() {
+    let ns = Duration::from_nanos;
+    assert_eq!(tick_wait(0, ns(8_333_333)), ns(1));
+    assert_eq!(tick_wait(0, ns(8_333_334)), Duration::ZERO);
+    let late = Duration::from_millis(25);
+    assert_eq!(tick_wait(1, late), Duration::ZERO);
+    assert_eq!(tick_wait(2, late), Duration::ZERO);
+    assert_eq!(tick_wait(3, late), ns(8_333_334));
 }
 
 fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
