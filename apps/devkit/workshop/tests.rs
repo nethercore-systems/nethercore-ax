@@ -16,7 +16,7 @@ impl App {
             .join("\n"))
     }
 
-    fn point(&self, id: &str) -> Result<[f64; 2]> {
+    pub(super) fn point(&self, id: &str) -> Result<[f64; 2]> {
         self.at(id, SIZE)
     }
 
@@ -50,7 +50,7 @@ impl App {
         Ok(())
     }
 
-    fn highlighted(&self, id: &str, size: [u32; 2]) -> Result<()> {
+    pub(super) fn highlighted(&self, id: &str, size: [u32; 2]) -> Result<()> {
         let center = self.at(id, size)?;
         let q = self.dispatch("paint", "", [0.; 2], size)?;
         let mut focus = q.iter().filter(|q| q.rgba == 0x12578aff);
@@ -268,7 +268,8 @@ repeat_song='song.mod'",
     assert_eq!(app.state.get::<String>("mesh")?, mesh);
 
     // A valid compiler report alone cannot authorize a replacement Editor VM.
-    let mut many = fs::read_to_string(&config)?;
+    let saved = fs::read_to_string(&config)?;
+    let mut many = saved.clone();
     for i in 0..40 {
         fs::write(root.join(format!("song{i}.mod")), song)?;
         many.push_str(&format!("\nsong{i}='song{i}.mod'"));
@@ -289,6 +290,40 @@ repeat_song='song.mod'",
     }
     app.click_at("streams", small)?;
     assert!(app.labels(small)?.contains(&format!("alias={owner}")));
+    // The armed close warning outranks totals and asynchronous status.
+    fs::write(&config, saved)?;
+    app.click("back")?;
+    app.click("sceneBack")?;
+    app.click("node:plinth")?;
+    app.enter("scale1", "2")?;
+    app.click("assets")?;
+    app.click("ledger")?;
+    for size in [small, SIZE] {
+        for section in ["streams", "trackers", "summary"] {
+            app.click_at(section, size)?;
+            app.dispatch("close", "", [0.; 2], size)?;
+            app.check("s.dirty and s.confirm and not s.close")?;
+            for status in ["Assets refreshed.", "Refresh cancelled."] {
+                app.state.set("message", status)?;
+                painted_text(
+                    &app,
+                    size,
+                    8,
+                    size[1] as i32 - 24,
+                    "Unsaved. Close again to discard.",
+                )?;
+            }
+            app.dispatch("Escape", "", [0.; 2], size)?;
+            app.check("not s.confirm and not s.panel")?;
+            app.click_at("ledger", size)?;
+        }
+    }
+    app.dispatch("close", "", [0.; 2], small)?;
+    fs::remove_file(&audio)?;
+    failed()?;
+    painted_text(&app, small, 8, 516, "Unsaved. Close again to discard.")?;
+    app.dispatch("close", "", [0.; 2], small)?;
+    app.check("s.close and s.dirty")?;
     Ok(())
 }
 

@@ -63,13 +63,13 @@ pub(super) fn export(root: &Path, output: &Path, mut out: impl Write) -> Result<
         // The worker appends the bounded publication diagnostic and exits 1.
         report.write_summary(&mut project)?;
         project.push('\n');
-        report.write_project(&mut project)?;
+        build.write_project(&mut project)?;
         write!(reply, "{project}{}{}", report.trackers, report.streams).map_err(|_| TOO_LARGE)?;
         let len = reply.position() as usize;
         out.write_all(&bytes[..len])?;
         return Err(error.into());
     }
-    report.write_project(&mut project)?;
+    build.write_project(&mut project)?;
     report.write_summary(&mut project)?;
     let mut sizes = BTreeMap::new();
     for m in &report.meshes {
@@ -387,12 +387,20 @@ fn import_process() -> Result<()> {
     );
     discard(retry)?;
 
-    // Both event orders, with a real completed reply still in staging.
+    // Release Cancel on either side of publication. Service each request immediately.
     let mut app = app;
     let mut slot = None;
     let mut assets = Vec::new();
     let geometry = |m: ax_core::cartridge::StaticMesh<'_>| Ok(m.geometry().len());
     app.click("assets")?;
+    app.click("nextMesh")?;
+    let size = [1152, 768];
+    let release = |app: &App, point: [f64; 2]| -> Result<()> {
+        app.dispatch("up", "", point, size)?;
+        assert!(!app.state.get::<bool>("capture")?);
+        assert_eq!(app.state.get::<String>("mesh")?, "globe");
+        Ok(())
+    };
     for cancel_first in [true, false] {
         app.click("refresh")?;
         app.request_import(&mut slot, &jobs, &kit)?;
@@ -401,8 +409,12 @@ fn import_process() -> Result<()> {
         while !job.ready()? {
             std::thread::sleep(Duration::from_millis(5));
         }
-        app.click("cancelImport")?;
+        let cancel = app.point("cancelImport")?;
+        app.dispatch("down", "", cancel, size)?;
+        assert_eq!(app.state.get::<String>("capture")?, "cancelImport");
         if cancel_first {
+            release(&app, cancel)?;
+            assert_eq!(app.state.get::<String>("request")?, "cancelImport");
             app.request_import(&mut slot, &jobs, &kit)?;
             assert!(!app.poll_import(&mut slot, &mut assets, &budgets, geometry)?);
             assert_eq!(app.state.get::<String>("message")?, "Refresh cancelled.");
@@ -410,17 +422,23 @@ fn import_process() -> Result<()> {
             assert!(assets.is_empty());
         } else {
             assert!(app.poll_import(&mut slot, &mut assets, &budgets, geometry)?);
-            app.request_import(&mut slot, &jobs, &kit)?;
+            release(&app, cancel)?;
+            assert!(!app.state.get::<bool>("request")?);
             assert_eq!(app.state.get::<String>("message")?, "Already committed.");
             assert_ne!(current, app.state.get::<mlua::Table>("costs")?);
             assert_eq!(assets, [240, 384]);
         }
+        app.highlighted("refresh", size)?;
         assert!(slot.is_none() && !app.state.get::<bool>("importing")?);
         released(&path)?;
     }
+    // Slot-level guard: a late cancellation cannot undo a committed import.
+    app.state.set("request", "cancelImport")?;
+    app.request_import(&mut slot, &jobs, &kit)?;
+    assert_eq!(app.state.get::<String>("message")?, "Already committed.");
+    assert_eq!(assets, [240, 384]);
     // A failed worker must not displace either the report or live placements.
     let good = app.state.get::<mlua::Table>("costs")?;
-    app.click("nextMesh")?;
     let moved = root.join("ball");
     std::fs::rename(root.join("globe"), &moved)?;
     for corrected in [false, true] {
@@ -433,19 +451,29 @@ fn import_process() -> Result<()> {
         app.click("refresh")?;
         app.request_import(&mut slot, &jobs, &kit)?;
         let path = slot.as_ref().unwrap().scratch.0.clone();
+        let cancel = app.point("cancelImport")?;
+        app.dispatch("down", "", cancel, size)?;
         while !app.poll_import(&mut slot, &mut assets, &budgets, geometry)? {
             std::thread::sleep(Duration::from_millis(5));
         }
+        release(&app, cancel)?;
+        assert!(!app.state.get::<bool>("request")?);
+        app.highlighted("refresh", size)?;
         released(&path)?;
         assert_eq!(assets, [240, 384]);
-        assert_eq!(app.state.get::<String>("mesh")?, "globe");
         let costs = app.state.get::<mlua::Table>("costs")?;
         if corrected {
+            assert_eq!(app.state.get::<String>("message")?, "Already committed.");
             assert!(costs.get::<String>(2)?.contains("ball/mesh.json"));
             assert!(!app.state.get::<bool>("importError")?);
         } else {
             assert_eq!(costs, good);
             let error = app.state.get::<String>("importError")?;
+            assert!(
+                app.state
+                    .get::<String>("message")?
+                    .starts_with("Refresh failed")
+            );
             assert!(
                 error.contains("globe/mesh.json") && error.contains("restore"),
                 "{error}"
@@ -633,11 +661,20 @@ impl App {
         self.state.set("importing", false)?;
         match ready.and_then(|_| self.refresh(&job.revision, &job.scratch.0, budgets, place)) {
             Ok((replacement, assets)) => {
+                // A replacement VM drops the pointer capture. Check the pressed
+                // control before swapping, without turning release into Refresh.
+                let message = if self.state.get::<Option<String>>("capture")?.as_deref()
+                    == Some("cancelImport")
+                {
+                    "Already committed."
+                } else {
+                    "Assets refreshed."
+                };
                 if let Some(app) = replacement {
                     *self = app;
                 }
                 *current = assets;
-                self.state.set("message", "Assets refreshed.")?;
+                self.state.set("message", message)?;
             }
             Err(e) => self.import_failed(&e)?,
         }

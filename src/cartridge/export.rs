@@ -143,16 +143,18 @@ impl Report {
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.write_project(f)?;
-        self.trackers.fmt(f)?;
-        self.streams.fmt(f)?;
-        self.write_summary(f)
+        self.write_full(f, &[])
     }
 }
 
 impl Report {
-    /// Code, metadata and graphics. Audio categories have their own formatters.
-    pub fn write_project(&self, f: &mut impl fmt::Write) -> fmt::Result {
+    fn write_full(&self, f: &mut fmt::Formatter<'_>, atlases: &[AtlasCost]) -> fmt::Result {
+        self.write_project(f, atlases)?;
+        write!(f, "{}{}", self.trackers, self.streams)?;
+        self.write_summary(f)
+    }
+
+    fn write_project(&self, f: &mut impl fmt::Write, atlases: &[AtlasCost]) -> fmt::Result {
         writeln!(
             f,
             "code main.luau original={} compiled={} stored={}",
@@ -179,6 +181,13 @@ impl Report {
                 "atlases rgba8 stored={} resident={} planned_gpu={}",
                 self.atlas_bytes, self.atlas_bytes, self.atlas_pixels
             )?;
+            for a in atlases {
+                writeln!(
+                    f,
+                    "atlas {} id={} original={} compiled={} stored={}",
+                    a.name, a.id, a.original, a.compiled, a.stored
+                )?;
+            }
         }
         for m in &self.meshes {
             let payload = m.resident;
@@ -214,14 +223,21 @@ impl Report {
         } else {
             write!(f, "final={size} over={}", size - MAX_PACKAGED_BYTES)?;
         }
-        if size > MAX_PACKAGED_BYTES
-            && self.streams.stored
-                >= self
-                    .trackers
-                    .stored
-                    .max(self.scene_bytes)
-                    .max(self.compressed_bytes)
-                    .max(mesh_bytes)
+        let largest = self
+            .streams
+            .stored
+            .max(self.trackers.stored)
+            .max(self.scene_bytes)
+            .max(self.compressed_bytes)
+            .max(mesh_bytes)
+            .max(self.atlas_bytes);
+        if size > MAX_PACKAGED_BYTES && self.atlas_bytes == largest {
+            write!(
+                f,
+                "\nax.toml [atlases]: reduce atlas dimensions or remove unused sheets"
+            )?;
+        } else if size > MAX_PACKAGED_BYTES
+            && self.streams.stored == largest
             && let Some(a) = self
                 .streams
                 .assets
@@ -234,7 +250,7 @@ impl Report {
                 a.name
             )?;
         } else if size > MAX_PACKAGED_BYTES
-            && self.trackers.stored >= self.scene_bytes.max(self.compressed_bytes).max(mesh_bytes)
+            && self.trackers.stored == largest
             && let Some(m) = self.trackers.assets.iter().max_by_key(|m| m.stored)
         {
             write!(f, "\n{}: trim unused module samples", m.name)?;
@@ -261,13 +277,33 @@ impl Report {
     }
 }
 
+struct AtlasCost {
+    id: u32,
+    name: String,
+    original: usize,
+    compiled: usize,
+    stored: usize,
+}
+
 /// An unpublished candidate may exceed the file or resident budget.
 pub struct Build {
     bytes: Vec<u8>,
     report: Report,
+    atlases: Vec<AtlasCost>,
+}
+
+impl fmt::Display for Build {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.report.write_full(f, &self.atlases)
+    }
 }
 
 impl Build {
+    /// Code, metadata and graphics. Audio categories have their own formatters.
+    pub fn write_project(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        self.report.write_project(f, &self.atlases)
+    }
+
     pub fn report(&self) -> &Report {
         &self.report
     }
@@ -411,7 +447,7 @@ fn pack_atlases(
     project: &Path,
     inputs: &[(u32, String)],
     remaining: &mut usize,
-    mut output: Option<&mut Vec<u8>>,
+    mut output: Option<(&mut Vec<u8>, &mut Vec<AtlasCost>)>,
 ) -> Result<usize, Diagnostic> {
     let mut total = 0;
     for (id, name) in inputs {
@@ -426,14 +462,23 @@ fn pack_atlases(
         let mut grid = None;
         let pixels = gltf::png::decode(&bytes, &mut grid, 0).map_err(|e| format!("{name}: {e}"))?;
         let [w, h] = grid.unwrap();
-        total += 12 + pixels.len() * 4;
+        let compiled = pixels.as_flattened().len();
+        let stored = 12 + compiled;
+        total += stored;
         if total > MAX_PACKAGED_BYTES || w.max(h) > u16::MAX.into() {
             return Err(Diagnostic::new(
                 "limit",
                 format!("{name}: reduce atlas dimensions"),
             ));
         }
-        if let Some(out) = output.as_deref_mut() {
+        if let Some((out, costs)) = &mut output {
+            costs.push(AtlasCost {
+                id: *id,
+                name: name.clone(),
+                original: bytes.len(),
+                compiled,
+                stored,
+            });
             out.extend([*id, w, h].into_iter().flat_map(u32::to_le_bytes));
             out.extend_from_slice(pixels.as_flattened());
         }
@@ -506,11 +551,17 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
     let mut meshes = Vec::new();
     let mut remaining = limit.min(super::budget::RESIDENT_LIMIT);
     let mut atlas_bytes = 0;
+    let mut costs = Vec::new();
     if envelope == 8 {
         let at = bytes.len();
         bytes.extend([0; 4]);
-        atlas_bytes = pack_atlases(project, &atlases, &mut remaining, Some(&mut bytes))
-            .map_err(|e| e.detail)?;
+        atlas_bytes = pack_atlases(
+            project,
+            &atlases,
+            &mut remaining,
+            Some((&mut bytes, &mut costs)),
+        )
+        .map_err(|e| e.detail)?;
         bytes[at..at + 4].copy_from_slice(&word(atlas_bytes)?);
     }
     if envelope >= 7 {
@@ -540,7 +591,11 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
         meshes,
         final_bytes: bytes.len(),
     };
-    Ok(Build { bytes, report })
+    Ok(Build {
+        bytes,
+        report,
+        atlases: costs,
+    })
 }
 
 #[derive(PartialEq)]

@@ -9,6 +9,7 @@ import tempfile
 import wave
 
 from pickup_support import SESSION, digest, pickup_trace, recording, write_pickup_inputs
+from render_support import png
 
 
 WINDOWS = os.name == 'nt'
@@ -250,15 +251,45 @@ def check_distribution(bin_dir, root, env):
             manifest.write(name + "={source='note.wav',usage='music'}\n")
     ledger = json.loads(run('export catalog staged.axrom --workshop').stdout)
     assert ledger['total'] == (root / 'staged.axrom').stat().st_size
-    assert 'alias=a' in ledger['report'] and 'streams original=96044 ' in ledger['report']
+    streams = ledger['streams']
+    assert 'alias=a' in streams and 'streams original=96044 ' in streams
     owner, alias = [dict(field.split('=') for field in line.split()[2:])
-                    for line in ledger['report'].splitlines() if line.startswith('opus note.wav ')]
+                    for line in streams.splitlines() if line.startswith('opus note.wav ')]
     assert owner['source_bytes'] == alias['source_bytes'] == '96044'
     assert owner['compiled_bytes'] == alias['compiled_bytes'] == str(int(owner['packets']) + int(owner['index']))
     assert alias['original'] == alias['packets'] == alias['index'] == '0'
     assert ledger['sizes']['globe'].startswith(f"Source {(catalog / 'globe/mesh.json').stat().st_size}   Compiled 426")
     run('export catalog ordinary.axrom')
     assert (root / 'ordinary.axrom').read_bytes() == (root / 'staged.axrom').read_bytes()
+    # Uncompressed RGBA8 dominates this mixed cart. One row decides admission.
+    run('copy room atlas')
+    atlas = root / 'atlas'
+    with (atlas / 'ax.toml').open('a') as manifest:
+        manifest.write('\n[atlases]\n')
+        for i in range(3, 7):
+            (atlas / f'sheet{i}.png').write_bytes(png(None, (1024, 960), filtered=bytes(4097 * 960)))
+            manifest.write(f'{i}="sheet{i}.png"\n')
+    run('export atlas kept.axrom')
+    kept = (root / 'kept.axrom').read_bytes()
+    with (atlas / 'ax.toml').open('a') as manifest:
+        manifest.write('7="last.png"\n')
+    for height, code in [(256, 1), (255, 0)]:
+        (atlas / 'last.png').write_bytes(png(None, (1023, height), filtered=bytes(4093 * height)))
+        report = run('export atlas kept.axrom', code).stdout
+        staged = run('export atlas staged.axrom --workshop', code).stdout
+        project = staged if code else json.loads(staged)['report'].encode()
+        for i in range(3, 8):
+            name = f'sheet{i}.png' if i < 7 else 'last.png'
+            original = (atlas / name).stat().st_size
+            compiled = 1024 * 960 * 4 if i < 7 else 1023 * height * 4
+            row = f'atlas {name} id={i} original={original} compiled={compiled} stored={compiled + 12}'.encode()
+            assert row in report.splitlines() and row in project.splitlines(), (row, report, project)
+        if code:
+            assert b'over=1177' in project and b'reduce atlas dimensions' in project
+            assert b'over=1177' in report and b'reduce atlas dimensions' in report, report
+            assert (root / 'kept.axrom').read_bytes() == kept
+        else:
+            assert b'remaining=' in report and (root / 'kept.axrom').read_bytes() != kept
     run('copy pickup original')
     run('copy pickup edited')
     prior = set(root.glob('ax-test-*'))

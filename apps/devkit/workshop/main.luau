@@ -111,11 +111,10 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
                 if i == focus then r[6] = 0x12578aff elseif r.selected then r[6] = 0x075040ff end
             end
         end
-        if event == 'down' or event == 'Enter' or event == 'text' then s.confirm = nil end
+        if event == 'down' or event == 'Enter' or event == 'text' or event == 'Escape' or event == 'Backspace' then s.confirm = nil end
         if event == 'close' then
-            s.close = not (s.dirty or s.typing) or s.confirm
-            s.confirm = true
-            s.message = 'Unsaved changes. Save or close again to discard.'
+            s.close = not (s.dirty or s.typing) or s.confirm ~= nil
+            if not s.close then s.confirm = 'Unsaved. Close again to discard.' end
         end
         if s.romName and drag then s.world,drag = drag.original,nil end
         local cancelPointer = event=='blur' or event=='resize' or event=='close' or event=='Escape'
@@ -175,8 +174,9 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             s.draws = i and {{nil,false,0xbbeeff,i}} or {}
             if event == 'paint' then
                 local n = (width-24)//8
-                row(false,s.message:sub(1,n),8,height-58,width-16,24)
-                row(false,s.message:sub(n+1,2*n),8,height-34,width-16,24)
+                local status = s.confirm or s.message
+                row(false,status:sub(1,n),8,height-58,width-16,24)
+                row(false,status:sub(n+1,2*n),8,height-34,width-16,24)
                 paint(ancestor)
             else
                 local action = ui.update(rows,s,event,x,y,ancestor)
@@ -363,7 +363,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             if parent then ancestor = 'node:'..parent end
         end
         if event == 'paint' then
-            local status = s.message
+            local status = s.confirm or s.message
             if status == '' then status = if not doc then 'Drop a project to open or an .axrom to inspect' elseif edit then (edit.label or edit.key)..': '..edit.text..'_' else 'Drop an .axrom to inspect' end
             local start = doc and 250 or 92
             row(false,status,start,height-34,width-start-8,28)
