@@ -505,9 +505,7 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
     }
     for input in mesh {
         let (section, report) = input.export(project, remaining).map_err(|e| e.detail)?;
-        remaining = remaining
-            .checked_sub(report.original)
-            .ok_or("mesh sources exceed import allowance")?;
+        input.charge(&mut remaining, report.original)?;
         if envelope >= 7 {
             bytes.extend(word(section.len())?);
         }
@@ -593,11 +591,16 @@ impl MeshInput {
         }
     }
 
+    fn charge(&self, remaining: &mut usize, original: usize) -> Result<(), String> {
+        *remaining = remaining.checked_sub(original).ok_or_else(|| {
+            format!("{}: combined mesh sources require {original} bytes; {remaining} bytes remain in the import allowance; reduce source size", self.name())
+        })?;
+        Ok(())
+    }
+
     fn prepare(&self, root: &Path, remaining: &mut usize) -> Result<Vec<u8>, Diagnostic> {
         let (geometry, original) = self.load(root, *remaining)?;
-        *remaining = remaining
-            .checked_sub(original)
-            .ok_or("mesh sources exceed import allowance")?;
+        self.charge(remaining, original)?;
         let (bytes, _) =
             mesh::prepare(&self.id, geometry).map_err(|why| format!("{}: {why}", self.name()))?;
         Ok(bytes)

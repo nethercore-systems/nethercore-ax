@@ -69,9 +69,9 @@ fn gltf_input_limits_match_catalog_and_export() {
             },
         )
     };
-    let reject = |cap, expected: &str| {
+    let reject = |cap, code: &str, expected: &str| {
         let err = open(cap).err().unwrap();
-        assert_eq!(err.code, "limit");
+        assert_eq!(err.code, code);
         assert_eq!(err.detail, format!("mesh.gltf: {expected}"));
         assert_eq!(build_with_limit(&dir, cap).err().unwrap(), err.detail);
     };
@@ -80,17 +80,22 @@ fn gltf_input_limits_match_catalog_and_export() {
     fs::write(&asset, &padded).unwrap();
     let total = 65536 + data.len();
     open(total).unwrap();
-    assert!(open(total - 1).is_err());
-    assert!(build_with_limit(&dir, total - 1).is_err());
+    reject(
+        total - 1,
+        "invalid",
+        "combined mesh sources require 65620 bytes; 65619 bytes remain in the import allowance; reduce source size",
+    );
     build_with_limit(&dir, total).unwrap();
     reject(
         8192,
+        "limit",
         "input exceeds JSON allowance of 8192 bytes (at least 8193 bytes); reduce source size",
     );
     padded.push(b' ');
     fs::write(&asset, padded).unwrap();
     reject(
         total,
+        "limit",
         "input exceeds JSON allowance of 65536 bytes (at least 65537 bytes); reduce source size",
     );
     fs::write(
@@ -100,7 +105,39 @@ fn gltf_input_limits_match_catalog_and_export() {
     .unwrap();
     reject(
         total,
+        "limit",
         "buffers[0].byteLength is zero; provide a nonempty buffer and set its matching byte length",
+    );
+    let bin = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("mesh.bin"))
+        .unwrap();
+    fs::write(&asset, text).unwrap();
+    bin.set_len(16_777_217).unwrap();
+    reject(
+        total,
+        "invalid",
+        "mesh.bin oversized (at least 85 bytes); restore the matching file: buffers[0].byteLength requires exactly 84 bytes",
+    );
+    fs::write(
+        &asset,
+        text.replace(r#""byteLength": 84"#, r#""byteLength": 16777216"#),
+    )
+    .unwrap();
+    let cap = 32 << 20;
+    reject(
+        cap,
+        "invalid",
+        "mesh.bin oversized (at least 16777217 bytes); restore the matching file: buffers[0].byteLength requires exactly 16777216 bytes",
+    );
+    bin.set_len(16_777_216).unwrap();
+    open(cap).unwrap();
+    build_with_limit(&dir, cap).unwrap();
+    bin.set_len(16_777_215).unwrap();
+    reject(
+        cap,
+        "invalid",
+        "mesh.bin truncated (16777215 bytes); restore the matching file: buffers[0].byteLength requires exactly 16777216 bytes",
     );
 }
 

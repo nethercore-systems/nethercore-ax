@@ -409,10 +409,16 @@ pub(super) fn load(
             ));
         }
         sidecar = binary(root, BUFFER, length)?;
-        if sidecar.len() != length {
-            return Err(invalid(
-                "mesh.bin truncated or oversized; match buffer byteLength exactly",
-            ));
+        let observed = sidecar.len();
+        if observed != length {
+            let why = if observed < length {
+                format!("truncated ({observed} bytes)")
+            } else {
+                format!("oversized (at least {observed} bytes)")
+            };
+            return Err(invalid(&format!(
+                "{BUFFER} {why}; restore the matching file: buffers[0].byteLength requires exactly {length} bytes"
+            )));
         }
         (sidecar.as_slice(), text.len() + length)
     };
