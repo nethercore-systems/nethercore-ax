@@ -360,9 +360,31 @@ fn read_bytes(project: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Diagn
     Ok(bytes)
 }
 
+fn mesh_file(project: &Path, name: &str, kind: &str, cap: usize) -> Result<Vec<u8>, Diagnostic> {
+    let bytes = read_bytes(project, name, cap)?;
+    if bytes.len() > cap {
+        return Err(Diagnostic::new(
+            "limit",
+            format!(
+                "{name}: input exceeds {kind} allowance of {cap} bytes (at least {} bytes); reduce source size",
+                bytes.len()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn utf8(name: &str, bytes: Vec<u8>) -> Result<String, Diagnostic> {
+    String::from_utf8(bytes)
+        .map_err(|_| Diagnostic::new("io", format!("{name}:1: expected readable UTF-8 text")))
+}
+
+fn mesh_json(project: &Path, name: &str, cap: usize) -> Result<String, Diagnostic> {
+    utf8(name, mesh_file(project, name, "JSON", cap)?)
+}
+
 fn limited_input(project: &Path, name: &str, limit: usize) -> Result<String, Diagnostic> {
-    let text = String::from_utf8(read_bytes(project, name, limit)?)
-        .map_err(|_| Diagnostic::new("io", format!("{name}:1: expected readable UTF-8 text")))?;
+    let text = utf8(name, read_bytes(project, name, limit)?)?;
     if text.len() > limit {
         return Err(Diagnostic::new(
             "limit",
@@ -483,9 +505,7 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
     }
     for input in mesh {
         let (section, report) = input.export(project, remaining).map_err(|e| e.detail)?;
-        remaining = remaining
-            .checked_sub(report.original)
-            .ok_or("mesh sources exceed import allowance")?;
+        input.charge(&mut remaining, report.original)?;
         if envelope >= 7 {
             bytes.extend(word(section.len())?);
         }
@@ -555,10 +575,6 @@ impl MeshInput {
             root
         };
         self.read(root, limit).map_err(|mut e| {
-            if e.code == "limit" {
-                e.detail
-                    .push_str(&format!("; reduce source size ({limit} bytes available)"));
-            }
             if let Some(folder) = &self.folder {
                 e.detail = format!("{folder}/{}", e.detail);
             }
@@ -570,16 +586,21 @@ impl MeshInput {
         if matches!(self.source, gltf::NAME | gltf::GLB) {
             gltf::load(root, self.source, limit)
         } else {
-            let text = limited_input(root, self.source, limit)?;
+            let text = mesh_json(root, self.source, limit)?;
             Ok((mesh::json(&text)?, text.len()))
         }
     }
 
+    fn charge(&self, remaining: &mut usize, original: usize) -> Result<(), String> {
+        *remaining = remaining.checked_sub(original).ok_or_else(|| {
+            format!("{}: combined mesh sources require {original} bytes; {remaining} bytes remain in the import allowance; reduce source size", self.name())
+        })?;
+        Ok(())
+    }
+
     fn prepare(&self, root: &Path, remaining: &mut usize) -> Result<Vec<u8>, Diagnostic> {
         let (geometry, original) = self.load(root, *remaining)?;
-        *remaining = remaining
-            .checked_sub(original)
-            .ok_or("mesh sources exceed import allowance")?;
+        self.charge(remaining, original)?;
         let (bytes, _) =
             mesh::prepare(&self.id, geometry).map_err(|why| format!("{}: {why}", self.name()))?;
         Ok(bytes)

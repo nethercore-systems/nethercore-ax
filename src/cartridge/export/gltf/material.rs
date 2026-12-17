@@ -1,5 +1,5 @@
 //! One primitive, three ordinary surface layers, no runtime glTF state.
-use super::{DVec3, Diagnostic, Document, MAX_PACKAGED_BYTES, Path, binary, mesh, numbers, png};
+use super::{DVec3, Diagnostic, Document, MAX_PACKAGED_BYTES, Path, mesh, mesh_file, numbers, png};
 use gltf::{
     Semantic::*,
     accessor::{DataType::F32, Dimensions::*},
@@ -142,13 +142,7 @@ impl Document {
                         );
                     }
                     let cap = limit.min(MAX_PACKAGED_BYTES - data.len() - external);
-                    file = binary(root, &name, cap)?;
-                    if file.len() > cap {
-                        return Err(Diagnostic::new(
-                            "limit",
-                            format!("{name}: exceeds binary allowance"),
-                        ));
-                    }
+                    file = mesh_file(root, &name, "binary", cap)?;
                     external += file.len();
                     file.as_slice()
                 }

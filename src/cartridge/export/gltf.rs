@@ -1,5 +1,5 @@
 //! One bounded authoring path. Never give a document URI to the filesystem.
-use super::{Diagnostic, MAX_PACKAGED_BYTES, limited_input, mesh, read_bytes as binary};
+use super::{Diagnostic, MAX_PACKAGED_BYTES, mesh, mesh_file, mesh_json, read_bytes as binary};
 use glam::{DAffine3, DQuat, DVec3};
 use gltf::{
     Accessor,
@@ -315,11 +315,11 @@ where
         .map_err(|_| "invalid bounds or transform")
 }
 
-fn packed_source(bytes: &[u8]) -> Result<gltf::Glb<'_>, &'static str> {
+fn packed_source(bytes: &[u8]) -> Result<gltf::Glb<'_>, String> {
     // 1.4 subtracts the header size before validating the declared length.
     let header = bytes.first_chunk::<12>().ok_or("truncated GLB header")?;
     if header[8..] != (bytes.len() as u32).to_le_bytes() {
-        return Err("GLB length does not match file");
+        return Err("GLB length does not match file".into());
     }
     let glb = gltf::Glb::from_slice(bytes).map_err(|e| match e {
         gltf::Error::Binary(gltf::binary::Error::ChunkLength { .. }) => "truncated chunk data",
@@ -327,13 +327,20 @@ fn packed_source(bytes: &[u8]) -> Result<gltf::Glb<'_>, &'static str> {
     })?;
     let bin = glb.bin.as_ref().ok_or("missing BIN chunk")?;
     if !glb.json.len().is_multiple_of(4) || !bin.len().is_multiple_of(4) {
-        return Err("expected 4-byte aligned chunk length");
+        return Err("expected 4-byte aligned chunk length".into());
     }
     if 28 + glb.json.len() + bin.len() != bytes.len() {
-        return Err("unsupported trailing chunks or bytes after BIN");
+        return Err("unsupported trailing chunks or bytes after BIN".into());
     }
-    if glb.json.len() > MAX_JSON || bin.len() > MAX_PACKAGED_BYTES {
-        return Err("JSON or BIN chunk exceeds import allowance");
+    for (kind, size, max) in [
+        ("JSON", glb.json.len(), MAX_JSON),
+        ("BIN", bin.len(), MAX_PACKAGED_BYTES),
+    ] {
+        if size > max {
+            return Err(format!(
+                "{kind} chunk exceeds {max} bytes ({size} bytes); reduce chunk size including padding"
+            ));
+        }
     }
     Ok(glb)
 }
@@ -349,34 +356,40 @@ pub(super) fn load(
     let external;
     let (text, embedded) = if name == GLB {
         let cap = limit.min(28 + MAX_JSON + MAX_PACKAGED_BYTES);
-        packed = binary(root, GLB, cap)?;
-        if packed.len() > cap {
-            return Err(Diagnostic::new(
-                "limit",
-                "mesh.glb: input exceeds host allowance",
-            ));
-        }
-        glb = packed_source(&packed).map_err(invalid)?;
+        packed = mesh_file(root, GLB, "GLB", cap)?;
+        glb = packed_source(&packed).map_err(|why| invalid(&why))?;
         let text = std::str::from_utf8(&glb.json).map_err(|_| invalid("expected UTF-8 JSON"))?;
         if !text.trim_end_matches(' ').ends_with('}') {
             return Err(invalid("expected a JSON object with space padding"));
         }
         (text, glb.bin.as_deref())
     } else {
-        external = limited_input(root, NAME, limit.min(MAX_JSON))?;
+        external = mesh_json(root, NAME, limit.min(MAX_JSON))?;
         (external.as_str(), None)
     };
     let doc = parse(text).map_err(|why| invalid(&why))?;
     let [buffer] = doc.buffers.as_slice() else {
         return Err(invalid("use exactly one buffer"));
     };
-    let length = buffer.byte_length.0 as usize;
-    if length == 0 || length > limit.min(MAX_PACKAGED_BYTES) {
+    let length = buffer.byte_length.0;
+    if length == 0 {
         return Err(Diagnostic::new(
             "limit",
-            format!("{name}: buffer byteLength is zero or exceeds host allowance"),
+            format!(
+                "{name}: buffers[0].byteLength is zero; provide a nonempty buffer and set its matching byte length"
+            ),
         ));
     }
+    let cap = limit.min(MAX_PACKAGED_BYTES);
+    if length > cap as u64 {
+        return Err(Diagnostic::new(
+            "limit",
+            format!(
+                "{name}: buffers[0].byteLength {length} exceeds {cap} bytes; reduce the buffer and update byteLength"
+            ),
+        ));
+    }
+    let length = length as usize;
     let sidecar;
     let (data, mut original) = if let Some(bin) = embedded {
         if buffer.uri.is_some() {
@@ -396,10 +409,16 @@ pub(super) fn load(
             ));
         }
         sidecar = binary(root, BUFFER, length)?;
-        if sidecar.len() != length {
-            return Err(invalid(
-                "mesh.bin truncated or oversized; match buffer byteLength exactly",
-            ));
+        let observed = sidecar.len();
+        if observed != length {
+            let why = if observed < length {
+                format!("truncated ({observed} bytes)")
+            } else {
+                format!("oversized (at least {observed} bytes)")
+            };
+            return Err(invalid(&format!(
+                "{BUFFER} {why}; restore the matching file: buffers[0].byteLength requires exactly {length} bytes"
+            )));
         }
         (sidecar.as_slice(), text.len() + length)
     };
