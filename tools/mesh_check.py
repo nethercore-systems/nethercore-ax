@@ -1,65 +1,13 @@
 """Opt-in pickup-unlit-v1. Run from the checkout with a fresh evidence directory."""
-import hashlib
 import json
-import os
 import shutil
 import struct
 import subprocess
 import sys
 from pathlib import Path
 
-SIZES = [(640, 256), (768, 320)]
-SESSION = dict(version=1, mode='pickup-duel', player_count=2, slots=[1, 2], teams=[1, 2],
-               seed=2, params={'spawn_distance': 2}, starting_saves=[None, None])
-BOTH = b''.join(struct.pack('<QQQ20x', 1, p == 'P', 0) for p in 'PPHH')
-
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-def write_pickup_inputs(play):
-    (play / 'session.json').write_text(json.dumps(SESSION))
-    (play / 'move.json').write_text('{"version":1,"actions":[{"name":"move","kind":"button"}]}')
-    (play / 'both.bin').write_bytes(BOTH)
-
-
-def run_pickup(player, play, *, mode, out, backend='', cart='game', code=0):
-    result = subprocess.run([player, mode, cart + '.axrom', '--session', 'session.json', '--ticks', '2',
-                             '--input-schema', 'move.json', '--inputs', 'both.bin', '--out', out],
-                            cwd=play, timeout=45, env=dict(os.environ, WGPU_BACKEND=backend.lower()) if backend else None)
-    report = json.loads((play / out / 'report.json').read_bytes())
-    assert report['exit'] == result.returncode == code, (out, report.get('reason'))
-    return report
-
-
-def pickup_trace(report, binary, rom, *, mode):
-    assert report['exit'] == 0 and not report['partial'] and report['last_confirmed'] == 1 and report['forward'] == 2
-    identity = report['identity']
-    if mode in ('run', 'draw'):
-        expected = ['cpu_game', 'draw_rects'] if mode == 'draw' else ['cpu_game']
-        assert identity['required'] == identity['effective'] == expected, (mode, 'capabilities')
-        if mode == 'draw':
-            views = report.get('views')
-            assert isinstance(views, list) and len(views) == SESSION['player_count'], (mode, 'views')
-            for view in views:
-                assert isinstance(view, dict) and type(view.get('slot')) is int, (mode, 'slot')
-                assert isinstance(view.get('rects'), list), (mode, 'rects')
-            assert [view['slot'] for view in views] == SESSION['slots'], (mode, 'slots')
-        else:
-            assert 'views' not in report, (mode, 'views')
-    assert identity['player_sha256'] == binary, 'player_sha256'
-    assert identity['rom_sha256'] == rom, 'rom_sha256'
-    assert identity['inputs_sha256'] == digest(BOTH), 'inputs_sha256'
-    result = report['result']
-    assert result['tick'] == 1 and result['outcome']['values'] == {'1': 1, '2': 0}
-    return result, identity['context_sha256'], identity['rules_sha256'], identity['mesh']
-
-
-def display(linear):
-    half = struct.unpack('<e', struct.pack('<e', linear))[0]
-    value = half / (1 + half)
-    return round(255 * (12.92 * value if value <= .0031308 else 1.055 * value ** (1 / 2.4) - .055))
+from pickup_support import digest, pack_pickup, pickup_trace, release_pair, write_pickup_inputs
+from render_support import SIZES, compare, display
 
 
 def reference(width, height, tick, variant):
@@ -85,17 +33,6 @@ def reference(width, height, tick, variant):
             else:
                 result.extend(red if b else clear)
     return bytes(result), coverage
-
-
-def compare(actual, expected, width):
-    assert len(actual) == len(expected)
-    # One display code for sRGB conversion/half rounding, exact alpha. No mask.
-    errors = bytes(abs(a-b) for a, b in zip(actual, expected))
-    worst = max(errors)
-    i = errors.index(worst)
-    bad = sum(e > (0 if j % 4 == 3 else 1) for j, e in enumerate(errors))
-    return dict(bad_channels=bad, maximum=worst, xy_channel=[i//4 % width, i//4//width, i%4],
-                observed=actual[i], expected=expected[i])
 
 
 def verify(play, variant, binary, modes):
@@ -149,22 +86,6 @@ def verify(play, variant, binary, modes):
         if 'check-window' in modes:
             assert not compare(*images, width)['bad_channels']
     return cpu['identity']
-
-
-def pack_pickup(source, expected_size=84):
-    path = source / 'mesh.gltf'
-    doc = json.loads(path.read_bytes())
-    uri = doc['buffers'][0].pop('uri')
-    assert uri == 'mesh.bin'
-    text = json.dumps(doc, separators=(',', ':')).encode()
-    text += b' ' * (-len(text) % 4)
-    data = (source / 'mesh.bin').read_bytes()
-    assert len(data) == doc['buffers'][0]['byteLength'] == expected_size
-    data += b'\0' * (-len(data) % 4)
-    header = struct.pack('<4s3I4s', b'glTF', 2, 28 + len(text) + len(data), len(text), b'JSON')
-    (source / 'mesh.glb').write_bytes(header + text + struct.pack('<I4s', len(data), b'BIN\0') + data)
-    path.unlink()
-    (source / 'mesh.bin').unlink()
 
 
 def room_landmarks(pixels, width, height, turned=False):
@@ -472,9 +393,7 @@ def main(root, gltf=False, check_room=False):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
     root.mkdir()
-    suffix = '.exe' if sys.platform == 'win32' else ''
-    player = (Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / 'release' / ('ax-console' + suffix)).resolve()
-    exporter = player.with_name('ax-devkit' + suffix)
+    player, exporter = release_pair()
     binary = digest(player.read_bytes())
     print('Console', binary, 'exporter', digest(exporter.read_bytes()))
     if check_room:

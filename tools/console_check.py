@@ -8,8 +8,7 @@ import sys
 import tempfile
 import wave
 
-from mesh_check import SESSION, digest, pickup_trace, write_pickup_inputs
-from round_check import recording
+from pickup_support import SESSION, digest, pickup_trace, recording, write_pickup_inputs
 
 
 WINDOWS = os.name == 'nt'

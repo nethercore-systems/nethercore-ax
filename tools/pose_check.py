@@ -4,11 +4,12 @@ import math
 import os
 from pathlib import Path
 import shutil
-import struct
 import subprocess
 import sys
 
-from mesh_check import SESSION, SIZES, digest, display
+from pickup_support import digest, release_pair, write_pickup_inputs
+from render_support import SIZES, display
+
 
 # Centred marker triangles, independently specified in metres. The camera looks
 # along -Z with vertical extent 2, one sample, two equal side-by-side views.
@@ -98,8 +99,7 @@ def main(root):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
     root.mkdir()
-    player = (Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / 'release' / ('ax-console.exe' if sys.platform == 'win32' else 'ax-console')).resolve()
-    exporter = player.with_name('ax-devkit' + player.suffix)
+    player, exporter = release_pair()
     workloads = []
     for four in (False, True):
         play = root / ('four' if four else 'two')
@@ -119,9 +119,7 @@ def main(root):
         subprocess.run([exporter, 'export', 'source', 'build.axrom'], cwd=root, timeout=30, check=True)
         (root / 'build.axrom').rename(play / 'game.axrom')
         shutil.rmtree(source)
-        (play / 'session.json').write_text(json.dumps(SESSION))
-        (play / 'move.json').write_text('{"version":1,"actions":[{"name":"move","kind":"button"}]}')
-        (play / 'both.bin').write_bytes(b''.join(struct.pack('<QQQ20x', 1, p == 'P', 0) for p in 'PPHH'))
+        write_pickup_inputs(play)
         cases = []
         for w, h in SIZES:
             for tick in (0, 1):

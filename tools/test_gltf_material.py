@@ -10,9 +10,8 @@ import tempfile
 import unittest
 import zlib
 
-from direct_check import brdf, close
-from material_check import BASE, CLEAR, NORMAL, display_frame, linear, mesh, verify
-from mesh_check import SIZES, digest, pack_pickup, pickup_trace, run_pickup, write_pickup_inputs
+from pickup_support import digest, pack_pickup, pickup_trace, release_pair, run_pickup, write_pickup_inputs
+from render_support import BASE, CLEAR, NORMAL, SIZES, brdf, close, display_frame, linear, mesh, verify
 
 PICKUP = Path('examples/pickup')
 SUFFIX = '.exe' if sys.platform == 'win32' else ''
@@ -565,8 +564,7 @@ def capture(root, animated=False):
     if not __debug__:
         raise RuntimeError('enable assertions')
     root.mkdir()
-    player = TARGET / 'release' / ('ax-console' + SUFFIX)
-    exporter = player.with_name('ax-devkit'+SUFFIX)
+    player, exporter = release_pair()
     binary = digest(player.read_bytes())
     print('player',binary,'exporter',digest(exporter.read_bytes()),'oracle',digest(Path(__file__).read_bytes()))
     cases = {}
