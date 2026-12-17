@@ -41,11 +41,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use launch::MAX_TICKS;
+use launch::{MAX_TICKS, WINDOW};
 const MAX_STEPS: u32 = 8192;
 const MAX_UPDATES: usize = 8192;
 const MAX_STALLS: u64 = 32;
-const WINDOW: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -292,8 +291,8 @@ impl<'a> Run<'a> {
             .transpose()?;
         self.identity = json!({
             "player_sha256": format!("{:x}", files::console_hash().map_err(|_| Failure::host("hash_failed", "console"))?),
-            "runtime": "Luau 748 / O0 / debug 1", "hz": TICK_HZ, "paced": paced,
-            "prediction_window": WINDOW, "input_delay": 0, "roster": "local",
+            "runtime": launch::RUNTIME, "hz": TICK_HZ, "paced": paced,
+            "prediction_window": WINDOW, "input_delay": launch::INPUT_DELAY, "roster": "local",
             "required": ["cpu_game"], "effective": ["cpu_game"], "neutral": !split && sample_file.is_none() && recording.is_none()
         });
         let (context, session_hash) = match &recording {
@@ -344,7 +343,7 @@ impl<'a> Run<'a> {
             .map_err(|_| Failure::host("read_failed", "actions"))?
             .ok_or_else(|| Failure::rom("missing_schema", "actions"))?;
         check_compiler_input(rom.source())?;
-        self.identity["format"] = json!({"envelope": rom.envelope_version(), "manifest": 2, "contract": rom.contract_version(), "sample_bytes": Sample::BYTE_LEN});
+        self.identity["format"] = json!({"envelope": rom.envelope_version(), "manifest": launch::MANIFEST_VERSION, "contract": rom.contract_version(), "sample_bytes": Sample::BYTE_LEN});
         let graphics = !matches!(*mode, "run" | "draw");
         let renderer = if rom.mesh().is_some() {
             "unlit_mesh"

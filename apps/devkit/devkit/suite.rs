@@ -177,9 +177,9 @@ impl Tests {
             && report["phase"] == "complete"
             && report["partial"] == false
             && report["identity"]["hz"] == ax_core::scheduler::TICK_HZ
-            && report["identity"]["runtime"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty())
+            && report["identity"]["runtime"] == launch::RUNTIME
+            && report["identity"]["prediction_window"] == launch::WINDOW
+            && report["identity"]["input_delay"] == launch::INPUT_DELAY
             && report["identity"]["session_file_sha256"] == hash(&self.session)
             && report["identity"]["schema_file_sha256"] == hash(&self.schema)
     }
@@ -572,7 +572,8 @@ pub fn execute(
                 && id["neutral"] == false
                 && id["paced"] == false
                 && id["format"]["sample_bytes"] == Sample::BYTE_LEN
-                && id["format"]["contract"].is_u64()
+                && id["format"]["manifest"] == launch::MANIFEST_VERSION
+                && id["format"]["contract"] == cartridge::MATCH_CONTRACT_VERSION
                 && ["rules_sha256", "context_sha256", "actions_sha256"]
                     .iter()
                     .all(|key| {

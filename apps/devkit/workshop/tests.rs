@@ -1278,6 +1278,18 @@ fn paired_frames() -> Result<()> {
     assert!(!folder.join("case-0/run.axr").exists());
     let saved = crate::devkit::suite::open(&dir, None, true, None)?;
     assert!(saved.matches_envelope(&result));
+    for (key, wrong) in [
+        ("runtime", "different compiler settings".into()),
+        ("hz", 60.into()),
+        ("prediction_window", 4.into()),
+        ("input_delay", 1.into()),
+    ] {
+        let mut stale = result.clone();
+        stale["identity"][key] = wrong;
+        assert!(!saved.matches_envelope(&stale));
+        stale["identity"].as_object_mut().unwrap().remove(key);
+        assert!(!saved.matches_envelope(&stale));
+    }
     let mut partial = result.clone();
     partial["partial"] = true.into();
     assert!(!saved.matches_envelope(&partial));
