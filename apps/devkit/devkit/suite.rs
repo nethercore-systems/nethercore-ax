@@ -14,30 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Derived structs also accept positional sequences. Ask Serde for a map
-// without collecting it into a Value, which would discard duplicate keys.
-struct Object<T>(T);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Named<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Named<T> {
-            type Value = Object<T>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a JSON object with named fields")
-            }
-
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                map: M,
-            ) -> Result<Self::Value, M::Error> {
-                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
-            }
-        }
-        d.deserialize_map(Named(std::marker::PhantomData))
-    }
-}
+use launch::Object;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -355,7 +332,12 @@ pub fn execute(
         let recording = format!("case-{index}.axr");
         let passes = if let (Some(original), Some(previous)) = (&first, replay) {
             let data = input(&previous.dir, &recording, 8 << 20)?;
-            if original["artifacts"][0]["sha256"] != hash(&data) {
+            let Some([item]) = original["artifacts"].as_array().map(Vec::as_slice) else {
+                return Err(Error::Stage(
+                    "Missing or ambiguous recording. Run tests again.".into(),
+                ));
+            };
+            if item["role"] != "recording" || item["sha256"] != hash(&data) {
                 return Err(Error::Stage("Recording changed. Run tests again.".into()));
             }
             write(&recording, &data)?;
@@ -446,6 +428,8 @@ pub fn execute(
             let mut complete = report["version"] == 1
                 && report["phase"] == "complete"
                 && report["partial"] == false
+                && report.get("capture").is_none()
+                && report.get("graphics").is_none()
                 && report["initialized"] == true
                 && report["requested"] == case.ticks
                 && report["forward"] == case.ticks

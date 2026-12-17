@@ -113,11 +113,25 @@ pub fn device(
     check: bool,
     failed: impl Fn() + Clone + Send + Sync + 'static,
 ) -> Result<(w::Adapter, w::Device, w::Queue)> {
+    select_device(instance, surface, check, false, failed)
+}
+
+pub fn select_device(
+    instance: &w::Instance,
+    surface: Option<&w::Surface<'_>>,
+    check: bool,
+    software: bool,
+    failed: impl Fn() + Clone + Send + Sync + 'static,
+) -> Result<(w::Adapter, w::Device, w::Queue)> {
     let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+        force_fallback_adapter: software,
         compatible_surface: surface,
         ..Default::default()
     }))
     .map_err(|_| "adapter")?;
+    if software && adapter.get_info().device_type != w::DeviceType::Cpu {
+        return Err("software_adapter");
+    }
     let timestamps = w::Features::TIMESTAMP_QUERY | w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
     let mut request = w::DeviceDescriptor::default();
     if check && adapter.features().contains(timestamps) {

@@ -1,5 +1,33 @@
 //! Shared by DevKit and the standalone Console.
+use serde::Deserialize;
 use std::{fs, io, path::Path};
+
+// Derived structs also accept positional sequences. Ask Serde for a map
+// without collecting it into a Value, which would discard duplicate keys.
+#[derive(serde::Serialize)]
+#[serde(transparent)]
+pub struct Object<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Named<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Named<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object with named fields")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        d.deserialize_map(Named(std::marker::PhantomData))
+    }
+}
 
 pub const JSON_LIMIT: usize = 16 << 10;
 pub const MAX_TICKS: u16 = 4096;

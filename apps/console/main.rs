@@ -1,4 +1,4 @@
-//! No arguments or one ROM open System. `run` and `draw` remain device-free.
+//! No arguments or one ROM open System. `run` without --frames and `draw` remain device-free.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(test)]
@@ -154,6 +154,10 @@ struct Run<'a> {
     view_charge: Option<Reservation<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     graphics: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture: Option<Value>,
+    #[serde(skip)]
+    pictures: Option<presentation::Capture>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     artifacts: Vec<Value>,
 }
@@ -241,6 +245,10 @@ impl<'a> Run<'a> {
         if split {
             return Err(Failure::new(6, "unsupported", "split_kbm", "inputs"));
         }
+        let (rest, frames_file) = match rest {
+            [input @ .., "--frames", name] if *mode == "run" => (input, Some(*name)),
+            _ => (rest, None),
+        };
         let (rest, plan) = match rest {
             [input @ .., "--record", name] if *mode == "run" => (input, Some(*name)),
             _ => (rest, None),
@@ -392,10 +400,33 @@ impl<'a> Run<'a> {
         } else {
             Delivery::OfflineReplay
         };
+        // VM images are independent of cartridge and GPU pools. Reserve the
+        // pending copies and the transient restore separately alongside history.
+        let memory = Budgets::new((Game::MAX_PICTURES + 1) * Game::HEAP_BYTES);
+        let images = if let Some(file) = frames_file {
+            let capture = presentation::Capture::read(file, ticks, slots, rom, self)?;
+            let reserve = |n| {
+                memory
+                    .reserve(Pool::Temporary, n)
+                    .map_err(|_| Failure::input("capture_memory", "frames"))
+            };
+            let images = (
+                reserve(capture.pending_bytes())?,
+                reserve(Game::HEAP_BYTES)?,
+            );
+            self.view_charge = Some(reserve_views(budgets, capture.len())?);
+            self.pictures = Some(capture);
+            Some(images)
+        } else {
+            None
+        };
         let mut game = Game::from_rom(rom, &context, delivery)?;
         self.initialized = true;
         if let Some(rec) = &recording {
             rec.watch(&mut game)?;
+        }
+        if let Some(capture) = &mut self.pictures {
+            capture.start(&mut game)?;
         }
         let seats = if spectator {
             self.identity["spectator"] = json!(true);
@@ -427,7 +458,13 @@ impl<'a> Run<'a> {
                     .map(|g| (seats.as_slice(), g, &mut frames)),
             )?;
         }
-        if *mode == "draw" {
+        if let Some(capture) = self.pictures.take() {
+            drop(images);
+            capture.show(rom, budgets, dir, self)?;
+            self.view_charge = None;
+            slot.unload();
+            self.graphics.as_mut().unwrap()["unloaded"] = presentation::usage(budgets);
+        } else if *mode == "draw" {
             self.draw_receipt(budgets, &mut game, &seats)?;
         } else if let Some(generation) = generation {
             frames.push(generation.record(self.forward - 1, game.draw(&seats)?));
@@ -521,7 +558,12 @@ impl<'a> Run<'a> {
             }
         }
         if let Some(diff) = &self.first_difference {
-            return Err(Failure::new(1, "mismatch", "trace_mismatch", "recording")
+            let (reason, field) = if diff.get("view").is_some() {
+                ("pixel_mismatch", "frames")
+            } else {
+                ("trace_mismatch", "recording")
+            };
+            return Err(Failure::new(1, "mismatch", reason, field)
                 .phase("complete")
                 .at(diff["tick"].as_i64().unwrap() as Frame));
         }
@@ -590,7 +632,7 @@ impl<'a> Run<'a> {
             let left = ticks - self.forward as u16;
             let dispatch = game.dispatch_checked(
                 due,
-                if self.boundaries.is_some() {
+                if self.boundaries.is_some() || self.pictures.is_some() {
                     1
                 } else if check.is_some() && left > 1 {
                     left - 1
@@ -657,6 +699,9 @@ impl<'a> Run<'a> {
                 return Err(fail(reason, self.forward));
             }
             let ran = dispatch.map_err(|e| Failure::from(e).phase("update").at(game.frame()))?;
+            if let Some(capture) = &mut self.pictures {
+                capture.drain(game)?;
+            }
             if let Some(rows) = &mut self.boundaries
                 && rows.len() < self.attempts as usize
             {
@@ -712,7 +757,7 @@ fn wait_only_for_future_work() {
 
 fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let usage = || Failure::input("usage", "arguments");
-    let args: Vec<_> = args.take(18).collect();
+    let args: Vec<_> = args.take(20).collect();
 
     let args = args
         .iter()
@@ -729,7 +774,9 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
             return Err(usage());
         }
     }
-    let limit = if matches!(args, ["peer", ..] | ["run", .., "--record", _]) {
+    let limit = if matches!(args, ["run", .., "--frames", _]) {
+        17
+    } else if matches!(args, ["peer", ..] | ["run", .., "--record", _]) {
         15
     } else {
         13
@@ -789,7 +836,7 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
 const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
   No arguments or FILE.axrom    Open the launcher (offline play on Windows)
   -h, --help                    Show this help
-  run ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] --out NEW_DIR
+  run ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] [--frames FILE] --out NEW_DIR
   run ROM --replay FILE.axr [--inspect AT --watch NAME] --out NEW_DIR
   draw ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
   window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
@@ -799,13 +846,14 @@ const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
 
 INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
 Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
+--frames selects offscreen Vulkan frames; see docs/console.md for JSON and limits.
 On Windows, window also accepts --split-kbm instead of INPUT [--paced].
 Peer requires a provisioned loopback session. Use regular files and a new
 output folder name in the current directory.";
 
 fn main() -> ExitCode {
     ax_core::game::init_compiler();
-    let args: Vec<_> = env::args_os().skip(1).take(18).collect();
+    let args: Vec<_> = env::args_os().skip(1).take(20).collect();
     if let Some(path) = launcher::route(&args) {
         return desktop::open(path);
     }

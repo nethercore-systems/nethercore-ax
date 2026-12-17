@@ -167,7 +167,7 @@ def check_distribution(bin_dir, root, env):
     def passed(output, name):
         return any(line.startswith(name + b' passed: ') for line in output.splitlines())
 
-    check_help(console, root, env, (b'run ', b'--session', b'--ticks', b'--out', b'--replay'), 2)
+    check_help(console, root, env, (b'run ', b'--session', b'--ticks', b'--out', b'--replay', b'--frames'), 2)
     check_help(kit, root, env, (b'examples', b'export PROJECT_DIR', b'test PROJECT_DIR'), 1)
     check_files(install, hashes)
     run('try queries sensor')

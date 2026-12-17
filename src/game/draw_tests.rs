@@ -731,6 +731,41 @@ fn local_views_across_a_real_late_correction() {
 }
 
 #[test]
+fn selected_draws_restore_current_even_after_an_error() {
+    let entry = PICKUP.replace(
+        "local s = view.sample",
+        "local s = view.sample; if s.x[2] == 0 then error('contact') end",
+    );
+    let mut game = start(&entry, Delivery::OfflineReplay);
+    let schema = schema();
+    let mut history =
+        InputSession::new(&[Local; 2], 3, schema.clone(), Port(0, Default::default())).unwrap();
+    assert!(game.request_pictures(&[0, 0]).is_err());
+    game.request_pictures(&[0, 1, 2]).unwrap();
+    assert!(game.confirmed_picture(None).unwrap().is_none());
+    game.dispatch(
+        Duration::MAX,
+        4,
+        |f| history.step(f, &schema, &wait(f)),
+        |_| panic!("offline publication"),
+    )
+    .unwrap();
+    assert_eq!(take_calls(&mut game), ["update"; 4]);
+    let current = game.draw(BOTH).unwrap();
+    let (tick, first) = game.confirmed_picture(Some(2)).unwrap().unwrap();
+    assert_eq!((tick, first.slot, first.meshes[0].rgb), (0, Some(2), 65280));
+    assert!(matches!(
+        game.confirmed_picture(None),
+        Err(Fault::Guest("draw", _))
+    ));
+    assert_eq!(game.draw(BOTH).unwrap(), current);
+    let (tick, reset) = game.confirmed_picture(None).unwrap().unwrap();
+    assert_eq!((tick, reset.slot, reset.meshes[0].rgb), (2, None, 65535));
+    assert!(game.confirmed_picture(None).unwrap().is_none());
+    assert_eq!(game.draw(BOTH).unwrap(), current);
+}
+
+#[test]
 fn pickup_cadence() {
     use std::io::Write;
     let schema = schema();

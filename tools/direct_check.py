@@ -212,5 +212,219 @@ return cart
     print('pickup-direct-v1 PASS',frames,'frames',pixels,'pixels per comparison')
 
 
+def capture(root, console, exporter, profile='software-vulkan'):
+    """Exercise the shipping pair, not the window-only direct-light qualification."""
+    import os
+    from PIL import Image
+    from pickup_support import recording
+    from render_support import CLEAR, display
+
+    if not __debug__:
+        raise RuntimeError('enable Python assertions')
+    root.mkdir()
+    source, play = root/'source', root/'play'
+    play.mkdir()
+    shutil.copytree('examples/pickup', source)
+    path = source/'main.luau'
+    pickup = path.read_text()
+    # #213 control: the leading seat determines the far token at contact.
+    path.write_text(pickup.replace('ax.mesh(0.25, 0, 0, 16711680)',
+                                   'ax.mesh(0.25, 0, 0, if s.score[2] > 0 then 255 else 16711680)'))
+    subprocess.run([exporter, 'export', 'source', 'build.axrom'], cwd=root, timeout=30, check=True)
+    (root/'build.axrom').rename(play/'tokens.axrom')
+    shutil.rmtree(source)
+    # Export the checked-in editable project unchanged, then mutate a second copy.
+    project = Path('examples/frames')
+    shutil.copytree(project, source)
+    mesh = sphere()
+    assert json.loads((source/'mesh.json').read_bytes()) == json.loads(json.dumps(mesh))
+    subprocess.run([exporter, 'export', 'source', 'build.axrom'], cwd=root, timeout=30, check=True)
+    (root/'build.axrom').rename(play/'game.axrom')
+    entry = path.read_text()
+    marker = 'ax.mesh(0.5, y, 0, tint)'
+    assert entry.count(marker) == 1
+    path.write_text(entry.replace(marker, ''))
+    subprocess.run([exporter, 'export', 'source', 'build.axrom'], cwd=root, timeout=30, check=True)
+    (root/'build.axrom').rename(play/'omit.axrom')
+    write_pickup_inputs(play)
+    shutil.copyfile(source/'session.json', play/'session.json')
+    shutil.rmtree(source)
+    (play/'wait.bin').write_bytes(recording([(1, 3), (1, 2), (1, 0), (1, 3)]))
+    (play/'both.bin').write_bytes(recording([(2, 3), (1, 0), (1, 3)]))
+    plan = dict(version=1, watches=[['x', 1], ['x', 2], ['score', 1], ['score', 2]],
+                checks=[[0, [-1, 1, 0, 0]], [1, [-1, 0, 0, 1]], [2, [-2, 2, 0, 1]], [3, [-1, 1, 0, 1]]])
+    for name, remote, arrivals in [('late', 1, [0, 4, 4, 4]), ('straight', None, [])]:
+        (play/name).write_text(json.dumps(dict(plan, remote=remote, arrivals=arrivals)))
+    # Freeze every pixel before opening a device. The projected centres are even,
+    # so the same derivative quads and top-left rule apply as in pickup-direct.
+    w, h = 324, 256
+    tile = samples(mesh, h)
+    green, blue = (0, 1, 0), (0, 0, 1)
+    frames, expected = [], []
+    for tick, (cy, color) in enumerate([(128, green), (64, green), (192, blue), (128, blue), (64, blue)], -1):
+        hdr = bytearray(struct.pack('<4e', *CLEAR) * (w*h))
+        for (i, j), (n, var) in tile.items():
+            lit = brdf(n, var, ((.8, .4, .2), .5, 0, 1))
+            for x, y, rgb in [(98, 128, lit), (226, cy, color)]:
+                struct.pack_into('<4e', hdr, ((y+j)*w+x+i)*8, *rgb, 1)
+        rgba = bytes(c for r,g,b,a in struct.iter_unpack('<4e', hdr) for c in (display(r), display(g), display(b), 255))
+        expected.append((hdr, rgba))
+        (root/f'expected-{tick}.rgba').write_bytes(rgba)
+        frames.append(dict(at='initial' if tick < 0 else f'confirmed:{tick}',
+                           pixels=[[226, cy, [*map(display, color), 255], 1]]))
+    request = dict(version=1, profile=profile, view='slot:2', size=[w,h], frames=frames,
+                   texture='scene', buffer=['indices', 4, 8])
+    assert json.loads((project/'frames.json').read_bytes()) == dict(request, profile='software-vulkan')
+    env = {k:v for k,v in os.environ.items() if k not in ('DISPLAY', 'WAYLAND_DISPLAY')}
+    print('DevKit', digest(exporter.read_bytes()), 'Console', digest(console.read_bytes()),
+          'ROM', digest((play/'game.axrom').read_bytes()), flush=True)
+
+    def run(out, code=0, *, spec=request, cart='game', schedule='late', inputs='wait', **variables):
+        args = [console, 'run', cart+'.axrom', '--session', 'session.json', '--ticks', '4',
+                '--input-schema', 'move.json', '--inputs', inputs+'.bin']
+        if schedule:
+            args += ['--record', schedule]
+        if spec:
+            (play/(out+'.json')).write_text(json.dumps(spec))
+            args += ['--frames', out+'.json']
+        folder = play/out
+        result = subprocess.run([*args, '--out', out], cwd=play, timeout=90, env=dict(env, **variables))
+        r = json.loads((folder/'report.json').read_bytes())
+        print(out, result.returncode, r.get('reason'), r.get('first_difference'), flush=True)
+        assert r['exit'] == result.returncode == code and r['partial'] == (code > 1)
+        assert not list(folder.glob('*.partial'))
+        assert {p.name for p in folder.iterdir()} == {'report.json', *(a['path'] for a in r['artifacts'])}
+        if code > 1:
+            assert not r['artifacts'] and r['result'] is None
+            return r
+        assert r['forward'] == 4 and r['last_confirmed'] == 3
+        for a in r['artifacts']:
+            data = (folder/a['path']).read_bytes()
+            assert a['complete'] and digest(data) == a['sha256'] and len(data) == a['bytes']
+        return r
+
+    cpu = run('cpu', spec=None)
+    assert [cpu[k] for k in ('attempts','restores','max_depth','resimulated','stalls')] == [5,1,2,2,1]
+    assert 'graphics' not in cpu and 'capture' not in cpu
+    assert [a['role'] for a in cpu['artifacts']] == ['recording']
+    missing = run('missing', 6, VK_DRIVER_FILES='absent-icd.json', VK_ICD_FILENAMES='absent-icd.json')
+    assert missing['failed_tick'] == -1 and missing['phase'] == 'presentation'
+    assert 'indices' in missing['detail'] and missing['capture']['completed'] == 0
+    assert missing['capture']['effective'] == [] and missing['reason'] == 'adapter'
+
+    for i, invalid in enumerate([dict(texture='unknown'), dict(buffer=['vertices',4,8]),
+                                 dict(buffer=['indices',4,3]), dict(buffer=['indices',65536,4]),
+                                 dict(buffer=['indices',0,65540]), dict(view='slot:3'), dict(size=[4096,4096]),
+                                 dict(frames=[dict(at='confirmed:4')]), dict(frames=frames*2),
+                                 dict(buffer=['indices', 2**64 - 4, 8]), dict(size=[0,256]),
+                                 dict(frames=frames[::-1]), dict(frames=[frames[0]]*2),
+                                 dict(frames=[dict(at='initial', pixels=[[w,0,[0,0,0,0],0]])]),
+                                 dict(frames=[dict(at='confirmed:00')]), dict(profile='other'),
+                                 dict(size=[1024,768]), dict(frames=[]), dict(frames=[['initial',[]]]),
+                                 dict(frames=[dict(at='initial',pixels=[[1,1,[0,0,0,0],0]]*33)]),
+                                 dict(frames=[dict(at='initial'+' '*4096)])]):
+        assert not run(f'invalid-{i}', 2, spec=dict(request, **invalid))['initialized']
+    # The default camera spans two metres vertically. At x=±.25 the centres
+    # project to x=137.5 and 182.5. CPU rectangle commands are not visible.
+    def pixel(x, rgb):
+        return [x, 90, [*map(display, rgb), 255], 1]
+    tokens = dict(version=1, profile=profile, view='slot:2', size=[320,180], frames=[
+        dict(at='confirmed:0', pixels=[pixel(137, green)]),
+        dict(at='confirmed:1', pixels=[pixel(137, CLEAR[:3]), pixel(182, blue)]),
+        dict(at='confirmed:3', pixels=[pixel(137, green), pixel(182, blue)])])
+    for name, status, changes, opts in [
+            ('tokens', 0, {}, {}), ('on-time', 0, {}, dict(schedule='straight')),
+            ('wrong-seat', 1, dict(view='slot:1'), {}),
+            ('wrong-winner', 1, {}, dict(schedule=None, inputs='both'))]:
+        r = run(name, status, cart='tokens', spec=dict(tokens, **changes), **opts)
+        if status:
+            assert r['failed_tick'] == (0 if name == 'wrong-seat' else 1)
+        else:
+            assert r['trace_sha256'] == cpu['trace_sha256']
+            assert [a['tick'] for a in r['artifacts'] if a['role']=='frame'] == [0,1,3]
+    # No recording required. Use exactly the last four bytes of the first index buffer.
+    last = len(mesh['triangles'])*12 - 4
+    solo = dict(request, view='spectator', frames=[dict(at='confirmed:1')], buffer=['indices',last,4])
+    del solo['texture']
+    r = run('solo', spec=solo, schedule=None)
+    index, frame = r['artifacts']
+    assert index['role'] == 'indices' and index['offset'] == last and index['length'] == 4
+    assert (play/'solo'/index['path']).read_bytes() == struct.pack('<I', mesh['triangles'][-1][-1])
+    assert frame['view'] == 'spectator' and frame['tick'] == 1 and frame['role'] == 'frame'
+    assert r['result'] == cpu['result']
+    # A second launch cannot replace a completed receipt, even with the same inputs.
+    before = (play/'solo/report.json').read_bytes()
+    collision = subprocess.run([console, 'run', 'game.axrom', '--session', 'session.json', '--ticks', '4',
+                                '--neutral', '--frames', 'solo.json', '--out', 'solo'], cwd=play, env=env, timeout=30)
+    assert collision.returncode == 5 and (play/'solo/report.json').read_bytes() == before
+    # Earlier watches and earlier pixel assertions each win over a later difference.
+    wrong = json.loads((play/'late').read_bytes())
+    wrong['checks'][0][1][0] = 123
+    (play/'bad-plan').write_text(json.dumps(wrong))
+    for name, selected, tick in [('watch-first', frames[2:], 0), ('picture-first', frames, -1)]:
+        r = run(name, 1, cart='omit', schedule='bad-plan', spec=dict(request, frames=selected))
+        assert r['failed_tick'] == tick and r['first_difference']['tick'] == tick
+        assert r['reason'] == ('trace_mismatch' if tick == 0 else 'pixel_mismatch')
+    failures = []
+    for name in ('corrected', 'repeat', 'control', 'omit'):
+        r = run(name, int(name == 'omit'), schedule='straight' if name == 'control' else 'late',
+                cart='omit' if name == 'omit' else 'game')
+        assert r['trace_sha256'] == cpu['trace_sha256'] and r['result'] == cpu['result']
+        receipt = r['capture']
+        assert receipt['sha256'] == digest((play/(name+'.json')).read_bytes())
+        assert receipt['completed'] == len(frames) and receipt['required'] == receipt['effective']
+        assert receipt['required'] == [profile,'rgba8-srgb','scene','indices','standard_mesh']
+        assert len(r['artifacts']) == 3*len(frames)+1
+        if name in ('corrected', 'repeat'):
+            assert (play/name/'run.axr').read_bytes() == (play/'cpu/run.axr').read_bytes()
+        g = r['graphics']
+        assert g['backend'] == 'Vulkan' and g['samples'] == 1
+        assert all(pool['live'] == 0 for pool in g['unloaded'].values())
+        assert (g['format'], g['hdr'], g['depth']) == ('Bgra8UnormSrgb','Rgba16Float','Depth24Plus')
+        if profile == 'software-vulkan':
+            assert g['device_type'] == 'Cpu'
+        print(name, g['adapter'], g['driver'], g['driver_info'])
+        folder = play/name
+        if name == 'omit':
+            assert r['failed_tick'] == -1 and r['first_difference']['view'] == 'slot:2'
+        for tick, (hdr, rgba) in enumerate(expected, -1):
+            def artifact(role):
+                item, = [a for a in r['artifacts'] if a['role'] == role and a['tick'] == tick]
+                return item, folder/item['path']
+            buf, indices = artifact('indices')
+            assert (buf['format'],buf['offset'],buf['length']) == ('u32le',4,8)
+            assert indices.read_bytes() == struct.pack('<II', 1, 2)
+            tex, linear = artifact('scene')
+            assert tex['stride'] == 2816 and tex['size'] == [w,h] and tex['format'] == 'Rgba16Float'
+            data = linear.read_bytes()
+            assert len(data) == h*tex['stride']
+            actual = b''.join(data[y*2816:y*2816+w*8] for y in range(h))
+            bad = sum(a[3] != 1 or not close(a,b) for a,b in zip(struct.iter_unpack('<4e',actual),
+                                                               struct.iter_unpack('<4e',hdr), strict=True))
+            frame, png = artifact('frame')
+            assert frame['view'] == 'slot:2' and frame['stride'] == 1536
+            assert frame['camera'] == [0,0,4,0,0,0,-2,0,8] and frame['coverage'] == [0,0,w,h]
+            assert frame['canvas'] == dict(logical=None, origin=[0,0], step=2, denominator=2)
+            assert frame['at'] == frames[tick+1]['at'] and frame['format'] == 'rgba8-srgb'
+            with Image.open(png) as im:
+                assert im.format == 'PNG' and im.mode == 'RGBA' and im.size == (w,h)
+                raw = im.tobytes()
+            error = compare(raw, rgba, w)
+            print(name, tick, frame['sha256'], bad, error)
+            if bad or error['bad_channels']:
+                (root/f'{name}-delta-{tick}.rgba').write_bytes(bytes(abs(a-b) for a,b in zip(raw, rgba)))
+            if not (bool(bad) == bool(error['bad_channels']) == (name == 'omit')):
+                failures.append((name, tick, bad, error['bad_channels']))
+    for name, opts in [('other', dict(spec=dict(request, view='slot:1'))),
+                       ('both', dict(inputs='both', schedule=None))]:
+        r = run(name, 1, **opts)
+        assert r['failed_tick'] == (-1 if name == 'other' else 1)
+    assert not failures, failures
+    print('pickup-frames PASS')
+
+
 if __name__ == '__main__':
-    main(Path(sys.argv[1]).resolve())
+    if sys.argv[1] == '--frames':
+        capture(Path(sys.argv[2]).resolve(), *release_pair())
+    else:
+        main(Path(sys.argv[1]).resolve())

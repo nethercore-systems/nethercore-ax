@@ -49,10 +49,20 @@ impl Mesh {
         (self.count as usize / 3).saturating_mul(instances)
     }
 
+    /// Diagnostic source for bounded copies of the uploaded index stream.
+    pub fn index_buffer(&self) -> &w::Buffer {
+        &self.indices
+    }
+
     fn buffers(device: &w::Device, vertices: &[u8], indices: &[u8]) -> Self {
         Self {
             vertices: buffer(device, "mesh vertices", vertices, w::BufferUsages::VERTEX),
-            indices: buffer(device, "mesh indices", indices, w::BufferUsages::INDEX),
+            indices: buffer(
+                device,
+                "mesh indices",
+                indices,
+                w::BufferUsages::INDEX | w::BufferUsages::COPY_SRC,
+            ),
             count: u32::try_from(indices.len() / 4).unwrap(),
             images: None,
         }

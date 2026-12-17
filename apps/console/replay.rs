@@ -108,6 +108,17 @@ fn valid_work(work: &Value) -> bool {
             .all(|k| work[*k].as_u64().is_some_and(|v| v <= u64::from(MAX_STEPS)))
 }
 
+pub(super) fn boundary(at: &str, ticks: u16) -> Option<Frame> {
+    if at == "initial" {
+        return Some(-1);
+    }
+    at.strip_prefix("confirmed:")?
+        .parse::<u16>()
+        .ok()
+        .filter(|&n| n < ticks)
+        .map(Frame::from)
+}
+
 fn invalid() -> Failure {
     Failure::input("invalid_recording", "replay")
 }
@@ -160,16 +171,7 @@ impl Recording {
         let inspect = match options {
             [] => None,
             ["--inspect", at, "--watch", name] => {
-                let row = if *at == "initial" {
-                    0
-                } else {
-                    usize::from(
-                        at.strip_prefix("confirmed:")
-                            .and_then(|t| t.parse::<u16>().ok())
-                            .filter(|&t| t < h.ticks)
-                            .ok_or_else(invalid)?,
-                    ) + 1
-                };
+                let row = (boundary(at, h.ticks).ok_or_else(invalid)? + 1) as usize;
                 let column = h
                     .plan
                     .watches
@@ -346,9 +348,16 @@ impl Recording {
                 .next_if(|(t, _)| usize::from(*t) + 1 == i)
                 .map(|(_, r)| r);
             for wanted in [h.rows.get(i), expected].into_iter().flatten() {
-                if let Some(j) = row.iter().zip(wanted).position(|(a, b)| a != b) {
+                if let Some(j) = row.iter().zip(wanted).position(|(a, b)| a != b)
+                    && run
+                        .first_difference
+                        .as_ref()
+                        .is_none_or(|d| d["tick"].as_i64() > Some(i as i64 - 1))
+                {
                     let (key, index) = &h.plan.watches[j];
-                    run.first_difference.get_or_insert_with(||json!({"tick":i as Frame-1,"watch":label(key,*index),"expected":wanted[j],"actual":row[j]}));
+                    run.first_difference = Some(
+                        json!({"tick":i as Frame-1,"watch":label(key,*index),"expected":wanted[j],"actual":row[j]}),
+                    );
                 }
             }
             rows.push(row);

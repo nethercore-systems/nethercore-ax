@@ -1,7 +1,9 @@
 //! The Console's mesh and bitmap sink. The VM has already returned value-only recordings;
 //! neither the window nor a readback owns a tick, a callback or a guest handle.
+mod capture;
 use super::surface::{self, Native};
 use super::{Budgets, Failure, Result, Value, View, files, json};
+pub(crate) use capture::Capture;
 #[cfg(test)]
 mod bitmap;
 #[cfg(test)]
@@ -85,6 +87,7 @@ impl Generation {
         }
     }
 }
+const DEFAULT_CAMERA: [f32; 9] = [0., 0., 4., 0., 0., 0., -2., 0., 8.];
 const SIZES: [[u32; 2]; 2] = [[640, 256], [768, 320]];
 
 fn has_overrides(view: &View) -> bool {
@@ -104,6 +107,22 @@ pub fn usage(b: &Budgets) -> Value {
         json!({"live":u.live,"peak":u.peak})
     };
     json!({"resident":pool(Pool::Resident), "temporary":pool(Pool::Temporary), "planned_graphics":pool(Pool::PlannedGraphics)})
+}
+
+// One completion per buffer. Polling is bounded by surface::drain; never
+// block again on a canceled, lost or undelivered callback.
+type Completion = std::sync::mpsc::Receiver<std::result::Result<(), w::BufferAsyncError>>;
+fn map_readback(buffer: &w::Buffer) -> Completion {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    buffer.slice(..).map_async(w::MapMode::Read, move |s| {
+        let _ = tx.send(s);
+    });
+    rx
+}
+fn map_ready(rx: Completion) -> Result<()> {
+    rx.try_recv()
+        .map_err(|_| fault("map_pending"))?
+        .map_err(|_| fault("map_failed"))
 }
 
 fn formats(output: w::TextureFormat, uses: impl Fn(w::TextureFormat) -> U) -> Result<()> {
@@ -144,6 +163,7 @@ pub(super) struct Scene<'a> {
     blit: Blit,
     format: w::TextureFormat,
     hdr_copy: bool,
+    capture: Option<capture::Request>,
     report: Value,
     submissions: u64,
     #[cfg(test)]
@@ -202,10 +222,23 @@ impl<'a> Scene<'a> {
         check: bool,
         generation: Generation,
     ) -> Result<(Self, Option<Display>)> {
-        let (adapter, device, queue) = surface::device(
+        Self::open_target(instance, surface, rom, budgets, check, generation, None)
+    }
+
+    fn open_target(
+        instance: &w::Instance,
+        surface: Option<w::Surface<'static>>,
+        rom: &'a Rom<'a>,
+        budgets: &'a Budgets,
+        check: bool,
+        generation: Generation,
+        capture: Option<capture::Request>,
+    ) -> Result<(Self, Option<Display>)> {
+        let (adapter, device, queue) = surface::select_device(
             instance,
             surface.as_ref(),
             check,
+            capture.as_ref().is_some_and(capture::Request::software),
             generation.failure_callback(),
         )
         .map_err(unsupported)?;
@@ -288,7 +321,7 @@ impl<'a> Scene<'a> {
             atlases.push(atlas);
         }
         let blit = Blit::new(&device, format, true);
-        let report = json!({"adapter": info.name, "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
+        let report = json!({"adapter": info.name,"device_type":format!("{:?}",info.device_type), "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
             "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
             "image_bytes":image_bytes, "image_staging":image_staging, "image_uploads":images.len(),
             "mesh_uploads":assets.len(), "mesh_bytes":mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
@@ -302,6 +335,7 @@ impl<'a> Scene<'a> {
             queue,
             generation,
             bitmap: None,
+            capture,
             hdr_copy: uses(HDR).contains(U::COPY_SRC),
             blit,
             format,
@@ -338,8 +372,11 @@ impl<'a> Scene<'a> {
         let target = Targets::with_readback(device, [span, height], hdr.is_some());
         let source = self.blit.source(device, &target.color);
         let aspect = span as f32 / height as f32;
-        let eye = Vec3::Z * 4.;
-        let clip = orthographic(-aspect, aspect, -1., 1., 0., 8.) * Mat4::from_translation(-eye);
+        let [x, y, z, _, _, _, v, near, far] = DEFAULT_CAMERA;
+        let eye = Vec3::new(x, y, z);
+        let half = -v * 0.5;
+        let clip = orthographic(-half * aspect, half * aspect, -half, half, near, far)
+            * Mat4::from_translation(-eye);
         let mut indexed = 0;
         for (i, view) in views.iter().enumerate() {
             let (eye, clip) = if let Some([x, y, z, tx, ty, tz, v, near, far]) = view.camera {
@@ -553,12 +590,22 @@ impl<'a> Scene<'a> {
             }
             let stride = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
             let padded = stride as usize * height as usize;
-            let packing = if padded != output { output } else { 0 };
+            let packing = if let Some(request) = &self.capture {
+                output + capture::png_limit(request.size)
+            } else if padded != output {
+                output
+            } else {
+                0
+            };
             (frame.standard_draws(), stride, padded, packing)
         } else {
             (0, 0, 0, 0)
         };
-        let (hdr_stride, hdr_bytes) = if standard != 0 {
+        let (hdr_stride, hdr_bytes) = if self
+            .capture
+            .as_ref()
+            .map_or(standard != 0, |r| r.texture.is_some())
+        {
             if !self.hdr_copy {
                 return Err(unsupported("hdr_copy"));
             }
@@ -567,7 +614,8 @@ impl<'a> Scene<'a> {
         } else {
             (0, 0)
         };
-        let timed = proof.check
+        let timed = self.capture.is_none()
+            && proof.check
             && self
                 .device
                 .features()
@@ -583,7 +631,9 @@ impl<'a> Scene<'a> {
         } else {
             (0, 0, 0)
         };
-        let staging = hdr_bytes + padded + query_bytes;
+        let indices = self.capture.as_ref().and_then(|r| r.buffer.as_ref());
+        let staging =
+            hdr_bytes + padded + query_bytes + indices.map_or(0, |(_, _, len)| *len as usize);
         if palette_bytes > self.device.limits().max_storage_buffer_binding_size as usize {
             return Err(unsupported("palette_binding"));
         }
@@ -739,6 +789,16 @@ impl<'a> Scene<'a> {
                     query_bytes as u64,
                 );
             }
+            if let Some((_, offset, len)) = indices {
+                let mesh = self.assets.first().ok_or_else(|| fault("indices"))?;
+                encoder.copy_buffer_to_buffer(
+                    mesh.mesh.index_buffer(),
+                    *offset,
+                    buffer,
+                    (hdr_bytes + padded) as u64,
+                    *len,
+                );
+            }
             encoder.copy_texture_to_buffer(
                 image.as_image_copy(),
                 w::TexelCopyBufferInfo {
@@ -763,14 +823,11 @@ impl<'a> Scene<'a> {
             self.queue.present(frame);
         }
         let pending = readback.map(|buffer| {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
             #[cfg(test)]
             {
                 self.capture_work[1] += 1;
             }
-            buffer.slice(..).map_async(w::MapMode::Read, move |s| {
-                let _ = tx.send(s);
-            });
+            let rx = map_readback(&buffer);
             (buffer, rx)
         });
         self.drain()?;
@@ -789,15 +846,26 @@ impl<'a> Scene<'a> {
                 "encode_ns":encode_ns,"gpu_ns":null});
         }
         if let Some((buffer, rx)) = pending {
-            rx.try_recv()
-                .map_err(|_| fault("map_pending"))?
-                .map_err(|_| fault("map_failed"))?;
+            map_ready(rx)?;
             let data = buffer
                 .slice(..)
                 .get_mapped_range()
                 .map_err(|_| fault("mapped_range"))?;
             let (hdr, display) = data.split_at(hdr_bytes);
             let (pixels, times) = display.split_at(padded);
+            if let Some(request) = &self.capture {
+                request.publish(
+                    proof,
+                    (frame, self.submissions),
+                    (hdr, pixels, times),
+                    [stride, hdr_stride],
+                    &mut self.report,
+                )?;
+                drop(data);
+                buffer.unmap();
+                self.report["last_frame"] = metrics;
+                return Ok(());
+            }
             if !hdr.is_empty() {
                 let name = format!("frame-{}.rgba16f", self.submissions);
                 files::publish_bytes(proof.dir, &name, hdr).map_err(|_| fault("frame_write"))?;
@@ -1575,9 +1643,34 @@ fn retained_installation() {
         }
         retired = Some((recording, Box::new(scene.generation.failure_callback())));
         if pass == "again" {
-            // Positive control: an error from the current device does trip it.
+            let request: capture::Request =
+                serde_json::from_str(include_str!("../../examples/frames/frames.json")).unwrap();
+            let verify = |err: Failure, reason| {
+                let e = capture::failure(err, 1, &request.resources());
+                assert_eq!(
+                    (e.exit, e.phase, e.reason, e.failed_tick),
+                    (5, "presentation", reason, Some(1))
+                );
+                assert_eq!(e.detail.as_deref(), Some("slot:2: display, scene, indices"));
+            };
+            // Cancel a real pending read rather than substituting mapped bytes.
+            let staging = scene.device.create_buffer(&w::BufferDescriptor {
+                label: None,
+                size: 8,
+                usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let pending = map_readback(&staging);
+            staging.unmap();
+            scene.drain().unwrap();
+            verify(map_ready(pending).unwrap_err(), "map_failed");
+            let retry = map_readback(&staging);
+            scene.drain().unwrap();
+            map_ready(retry).unwrap();
+            staging.unmap();
+            // An error from the active generation, unlike a retired one, is fatal.
             scene.generation.failure_callback()();
-            assert_eq!(scene.drain().unwrap_err().reason, "device_error");
+            verify(scene.drain().unwrap_err(), "device_error");
         }
         hashes.extend(artifacts.into_iter().map(|a| a["sha256"].clone()));
         drop(scene);
