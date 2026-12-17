@@ -27,6 +27,62 @@ fn replay(c: &Case, name: &str, args: &str, exit: i32) -> Value {
 }
 
 #[test]
+fn playable_pickup_checks_the_seeded_target_even_when_scores_match() {
+    let c = Case::with_project(
+        "target",
+        PROJECT,
+        include_str!("../../examples/pickup/round.luau"),
+    );
+    let mut session: Value = serde_json::from_str(SESSION).unwrap();
+    c.put("both.bin", script(b"PPHHHHRR"));
+    // The original center still admits this distance as an integer watch.
+    session["seed"] = json!(1);
+    session["params"]["spawn_distance"] = json!(i32::MAX - 80);
+    c.put("session.json", session.to_string());
+    let edge = json!({"version":1,"remote":null,"arrivals":[],
+        "watches":[["x",2]],"checks":[[0,[2147483646]]]});
+    c.put("plan.json", edge.to_string());
+    c.invoke("edge", "4", &format!("{BOTH} --record plan.json"), 0);
+
+    session["params"]["spawn_distance"] = json!(1);
+    let mut result = score(1, 0);
+    result["tick"] = json!(2);
+    for (name, seed, target, spawn, contact, exit) in [
+        ("even", 2, 80, [79, 81], 80, 0),
+        ("wrong", 1, 80, [78, 80], 79, 1),
+        ("fixed", 1, 79, [78, 80], 79, 0),
+    ] {
+        session["seed"] = json!(seed);
+        c.put("session.json", session.to_string());
+        let [left, right] = spawn;
+        let plan = json!({"version":1,"remote":null,"arrivals":[],
+            "watches":[["x",1],["x",2],["score",1],["score",2],["pickup",null]],
+            "checks":[[0,[left,right,0,0,target]],[1,[left,right,0,0,contact]],
+                      [2,[contact,contact,1,0,contact]],[3,[contact,contact,1,0,contact]]]});
+        c.put("plan.json", plan.to_string());
+        c.invoke(name, "4", &format!("{BOTH} --record plan.json"), exit);
+        let run = receipt(&c, name);
+        assert_eq!(run["result"], result);
+        fs::copy(c.cwd.join(name).join("run.axr"), c.cwd.join("run.axr")).unwrap();
+        let again = replay(
+            &c,
+            &format!("{name}-replay"),
+            "--inspect initial --watch pickup",
+            exit,
+        );
+        assert_eq!(again["inspection"]["value"], contact);
+        assert_eq!(again["result"], result);
+        assert_eq!(again["first_difference"], run["first_difference"]);
+        if exit == 1 {
+            assert_eq!(
+                run["first_difference"],
+                json!({"tick":0,"watch":"pickup","expected":80,"actual":79})
+            );
+        }
+    }
+}
+
+#[test]
 fn scheduled_pickup() {
     let c = Case::new("scheduled");
     let mut plan = json!({"version":1,"watches":[["x",1],["x",2],["score",1],["score",2]],
