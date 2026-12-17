@@ -164,7 +164,23 @@ def check_front(pixels, w, h):
         assert area < 0  # screen Y points down
 
 
-def room(root, console, exporter, binary):
+def room(root, console, exporter, binary, require_allocations=False):
+    unknown = set()
+
+    def check_allocations(graphics, case, meshes, images):
+        if 'mesh_allocations' not in graphics:
+            unknown.add(graphics['backend'])
+            return
+        samples = graphics['mesh_allocations']
+        assert graphics['backend'] == 'Vulkan' and samples, (case, graphics['backend'], samples)
+        empty = dict(vertices=[0, 0], indices=[0, 0], images=[0, 0])
+        assert samples['before'] == samples['after'] == empty, (case, samples)
+        live = samples['pending']
+        assert live == samples['first'] == samples['last'], (case, samples)
+        for label, count in [('vertices', meshes), ('indices', meshes), ('images', images)]:
+            number, size = live[label]
+            assert number == count and (size > 0 if count else size == 0), (case, label, live)
+
     mapped = ('main.luau', 'emission = 0.28', 'emission = 0.28, base_map = 1')
     for case, edit in {
         'base': None,
@@ -271,6 +287,9 @@ scale = [6, 4, 1]
                 context = identity['context_sha256']
         assert identity['context_sha256'] == context
         g = report['graphics']
+        meshes = 1 if front else 2 + animated
+        expected_images = 2 if case == 'split' else int(edit == mapped)
+        check_allocations(g, case, meshes, expected_images)
         if front:
             assert len(report['artifacts']) == 4 and g['format'] == 'Bgra8UnormSrgb'
             for n, artifact in enumerate(report['artifacts']):
@@ -338,6 +357,7 @@ scale = [6, 4, 1]
                             '--ticks', '180', '--input-schema', 'schema.json', '--inputs',
                             'inputs-0.bin', '--spectator', '--out', 'spectator'], cwd=play, check=True, timeout=60)
             watch = json.loads((play / 'spectator/report.json').read_bytes())
+            check_allocations(watch['graphics'], case, meshes, expected_images)
             assert watch['identity']['spectator'] and watch['identity']['context_sha256'] == context
             assert watch['result'] == json.loads((play / 'run/report.json').read_bytes())['result']
             assert len(watch['artifacts']) == 4
@@ -377,6 +397,7 @@ scale = [6, 4, 1]
                                 '--ticks', '180', '--input-schema', 'schema.json', '--inputs',
                                 f'inputs-{index}.bin', '--out', out], cwd=play, check=True, timeout=60)
                 moved = json.loads((play / out / 'report.json').read_bytes())
+                check_allocations(moved['graphics'], case, meshes, expected_images)
                 assert moved['result']['outcome']['values'] == scores
                 assert moved['identity']['context_sha256'] == context
                 for n, (w, h) in enumerate(SIZES):
@@ -397,8 +418,17 @@ scale = [6, 4, 1]
                         else:
                             assert all(frame[i:i+2*w] == still[i:i+2*w] for i in range(0, 4*w*h, 4*w))
 
+    if unknown:
+        sys.stdout.flush()
+        message = 'Retained allocations UNKNOWN (not qualified): ' + ', '.join(sorted(unknown))
+        if require_allocations:
+            sys.exit(message)
+        print(message, file=sys.stderr)
+    else:
+        print('Vulkan retained allocations PASS')
 
-def main(root, gltf=False, check_room=False):
+
+def main(root, gltf=False, check_room=False, require_allocations=False):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
     root.mkdir()
@@ -406,7 +436,7 @@ def main(root, gltf=False, check_room=False):
     binary = digest(console.read_bytes())
     print('Console', binary, 'exporter', digest(exporter.read_bytes()))
     if check_room:
-        return room(root, console, exporter, binary)
+        return room(root, console, exporter, binary, require_allocations)
     modes = ('run', 'draw', 'check-texture')
     if not gltf:
         modes += ('check-window',)
@@ -460,6 +490,9 @@ def main(root, gltf=False, check_room=False):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--gltf-texture'], ['--room']):
-        sys.exit('usage: mesh_check.py NEW_DIRECTORY [--gltf-texture | --room]')
-    main(Path(sys.argv[1]).resolve(), '--gltf-texture' in sys.argv[2:], '--room' in sys.argv[2:])
+    flags = sys.argv[2:]
+    if (len(sys.argv) < 2 or sys.argv[1].startswith('--') or
+            flags not in ([], ['--gltf-texture'], ['--room'], ['--room', '--require-allocations'])):
+        sys.exit('usage: mesh_check.py NEW_DIRECTORY [--gltf-texture | --room [--require-allocations]]')
+    main(Path(sys.argv[1]).resolve(), gltf='--gltf-texture' in flags, check_room='--room' in flags,
+         require_allocations='--require-allocations' in flags)

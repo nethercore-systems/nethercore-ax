@@ -150,6 +150,12 @@ struct Retained<'a> {
     upload: Option<Reservation<'a>>,
 }
 
+enum Target {
+    Standard,
+    CheckTexture,
+    Capture(capture::Request),
+}
+
 pub(super) struct Scene<'a> {
     generation: Generation,
     assets: Vec<Retained<'a>>,
@@ -177,12 +183,22 @@ impl<'a> Scene<'a> {
         budgets: &'a Budgets,
         generation: Generation,
     ) -> Result<Self> {
+        Self::offscreen_target(asset, budgets, generation, Target::Standard)
+    }
+
+    fn offscreen_target(
+        asset: &'a Rom<'a>,
+        budgets: &'a Budgets,
+        generation: Generation,
+        target: Target,
+    ) -> Result<Self> {
         #[cfg(test)]
         crate::compile_tests::device_boundary();
         let mut desc = w::InstanceDescriptor::new_without_display_handle();
         desc.backends = desc.backends.with_env();
         let instance = w::Instance::new(desc);
-        Self::open(&instance, None, asset, budgets, true, generation).map(|(scene, _)| scene)
+        Self::open_target(&instance, None, asset, budgets, true, generation, target)
+            .map(|(scene, _)| scene)
     }
 
     // Consume the sample synchronously. Only the diagnostic rectangle projection
@@ -222,7 +238,15 @@ impl<'a> Scene<'a> {
         check: bool,
         generation: Generation,
     ) -> Result<(Self, Option<Display>)> {
-        Self::open_target(instance, surface, rom, budgets, check, generation, None)
+        Self::open_target(
+            instance,
+            surface,
+            rom,
+            budgets,
+            check,
+            generation,
+            Target::Standard,
+        )
     }
 
     fn open_target(
@@ -232,8 +256,13 @@ impl<'a> Scene<'a> {
         budgets: &'a Budgets,
         check: bool,
         generation: Generation,
-        capture: Option<capture::Request>,
+        target: Target,
     ) -> Result<(Self, Option<Display>)> {
+        let observe = matches!(target, Target::CheckTexture);
+        let capture = match target {
+            Target::Capture(request) => Some(request),
+            _ => None,
+        };
         let (adapter, device, queue) = surface::select_device(
             instance,
             surface.as_ref(),
@@ -258,6 +287,11 @@ impl<'a> Scene<'a> {
             return Err(unsupported("output_copy"));
         }
 
+        let before = if observe && info.backend == w::Backend::Vulkan && rom.mesh().is_some() {
+            mesh_allocations(&device, 0, 0)
+        } else {
+            None
+        };
         let begin = Instant::now();
         let mut assets: Vec<Retained<'_>> = Vec::new();
         // Borrow admitted bytes only during installation. Equal layer numbers
@@ -321,10 +355,15 @@ impl<'a> Scene<'a> {
             atlases.push(atlas);
         }
         let blit = Blit::new(&device, format, true);
-        let report = json!({"adapter": info.name,"device_type":format!("{:?}",info.device_type), "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
+        let mut report = json!({"adapter": info.name,"device_type":format!("{:?}",info.device_type), "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
             "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
             "image_bytes":image_bytes, "image_staging":image_staging, "image_uploads":images.len(),
             "mesh_uploads":assets.len(), "mesh_bytes":mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
+        if let Some(before) = before
+            && let Some(pending) = mesh_allocations(&device, assets.len(), images.len())
+        {
+            report["mesh_allocations"] = json!({"before":before, "pending":pending});
+        }
         let scene = Self {
             atlases,
             _atlas_directory: directory,
@@ -930,6 +969,32 @@ struct Proof<'a> {
     artifacts: &'a mut Vec<Value>,
 }
 
+// Only count the retained labels from ax_graphics::Mesh, not staging or frame targets.
+fn mesh_allocations(device: &w::Device, meshes: usize, textures: usize) -> Option<Value> {
+    let report = device.generate_allocator_report()?;
+    let mut vertices = (0usize, 0u64);
+    let mut indices = (0usize, 0u64);
+    let mut images = (0usize, 0u64);
+    for allocation in report.allocations {
+        let totals = match allocation.name.as_str() {
+            "mesh vertices" => &mut vertices,
+            "mesh indices" => &mut indices,
+            "mesh images" => &mut images,
+            _ => continue,
+        };
+        if allocation.size == 0 {
+            return None;
+        }
+        totals.0 += 1;
+        totals.1 += allocation.size;
+    }
+    // A backend that strips labels cannot establish release. Keep excess counts visible.
+    if vertices.0 < meshes || indices.0 < meshes || images.0 < textures {
+        return None;
+    }
+    Some(json!({"vertices": vertices, "indices": indices, "images": images}))
+}
+
 pub fn show(
     mode: &str,
     asset: &Rom<'_>,
@@ -945,11 +1010,26 @@ pub fn show(
         artifacts,
     };
     if mode == "check-texture" {
-        let mut scene = Scene::offscreen(asset, budgets, generation)?;
+        let mut scene = Scene::offscreen_target(asset, budgets, generation, Target::CheckTexture)?;
+        let sample = |scene: &Scene<'_>| {
+            let images = scene.report["image_uploads"].as_u64()? as usize;
+            mesh_allocations(&scene.device, scene.assets.len(), images)
+        };
+        let observe = scene.report.get("mesh_allocations").is_some();
         for size in SIZES {
             for frame in frames.iter() {
                 scene.frame(frame, size, None, &mut proof)?;
+                if observe && scene.submissions == 1 {
+                    scene.report["mesh_allocations"]["first"] = json!(sample(&scene));
+                }
             }
+        }
+        if observe {
+            scene.report["mesh_allocations"]["last"] = json!(sample(&scene));
+            scene.assets.clear();
+            scene.drain()?;
+            scene.report["mesh_allocations"]["after"] =
+                json!(mesh_allocations(&scene.device, 0, 0));
         }
         return Ok(scene.report);
     }

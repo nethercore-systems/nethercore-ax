@@ -136,7 +136,7 @@ impl Capture {
             budgets,
             true,
             self.generation,
-            Some(self.request),
+            Target::Capture(self.request),
         )
         .map_err(|e| failure(e, self.ticks[0], &resources))?;
         run.graphics = Some(scene.report.clone());
