@@ -53,15 +53,20 @@ fn round_trip() {
         );
     }
     assert!(!menu.event("Enter", point, |_| Ok(None)).unwrap());
-    let rejected = menu
-        .event("Enter", point, |_| Ok(Some(bad.clone())))
-        .unwrap_err();
+    assert!(!menu.event("Enter", point, |_| Err("system")).unwrap());
+    assert_eq!(menu.message, "system");
+    assert!(
+        !menu
+            .event("Enter", point, |_| Ok(Some(bad.clone())))
+            .unwrap()
+    );
+    let rejected = menu.message;
     assert!(rejected.contains("Invalid"));
     assert_eq!(
         menu.select(route(&[bad.into()]).unwrap().unwrap()),
         Err(rejected)
     );
-    menu.back(rejected);
+
     assert!(!menu.paint(&budgets).unwrap().0.is_empty());
     assert!(menu.recent.is_empty() && menu.start().is_err());
     assert!(
@@ -82,8 +87,18 @@ fn round_trip() {
             .unwrap()
     );
     assert!(menu.message.contains("Invalid session") && menu.start().is_err());
-    let wrong =
-        include_str!("../../../examples/pickup/session.json").replace("pickup-duel", "wrong");
+    let session = include_str!("../../../examples/pickup/session.json");
+    fs::write(&invalid, session.replace("[null, null]", "[null]")).unwrap();
+    assert!(
+        !menu
+            .event("Enter", point, |_| Ok(Some(invalid.clone())))
+            .unwrap()
+    );
+    assert_eq!(
+        menu.message,
+        "Invalid session. Choose a matching session file."
+    );
+    let wrong = session.replace("pickup-duel", "wrong");
     fs::write(&invalid, wrong).unwrap();
     assert!(!menu.event("Enter", point, |_| Ok(Some(invalid))).unwrap());
     assert!(key(&mut menu, "Enter"));
@@ -107,13 +122,34 @@ fn round_trip() {
     assert_eq!(menu.recent, std::slice::from_ref(&cart));
     key(&mut menu, "Down");
     fs::write(&cart, b"replaced").unwrap();
-    assert_eq!(
-        menu.event("Enter", point, |_| unreachable!()),
-        Err(rejected)
-    );
+    assert!(!key(&mut menu, "Enter"));
+    assert_eq!(menu.message, rejected);
     assert!(menu.recent.is_empty());
     for pool in [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics] {
         assert_eq!(budgets.usage(pool).live, 0);
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+impl Launcher<'_> {
+    pub(crate) fn system_handler(&mut self, body: &str) {
+        (self.vm, self.handler) = HostVm::system(&format!("return function() {body} end")).unwrap();
+    }
+}
+
+#[test]
+fn system_failure_is_fatal() {
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    for body in [
+        "error('Choose a regular local file.')",
+        "return 'unknown'",
+        "return 0",
+    ] {
+        menu.system_handler(body);
+        assert!(matches!(
+            menu.event("Enter", [-1.; 2], |_| unreachable!()),
+            Err(SystemFailure)
+        ));
+    }
 }

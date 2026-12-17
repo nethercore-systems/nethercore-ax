@@ -598,18 +598,28 @@ impl<'a> Scene<'a> {
             return Err(unsupported("bitmap_staging"));
         }
         let dynamic = scene_bytes.saturating_add(hud.bytes() + hud.texel_bytes());
-        let reserve = |bytes| {
-            self.budgets
-                .reserve(Pool::PlannedGraphics, bytes)
-                .map_err(|_| unsupported("frame_memory"))
+        let reserve = |bytes| self.budgets.reserve(Pool::PlannedGraphics, bytes);
+        let mut refused = || {
+            // Only a later interactive frame can wait for the next size event.
+            if native.is_some() && !proof.check && self.submissions != 0 {
+                self.report["refused_resize"] = json!(size);
+                Ok(())
+            } else {
+                Err(unsupported("frame_memory"))
+            }
         };
-        let _graphics = reserve(dynamic.saturating_add(pixels * 12 + query_bytes))?;
+        let Ok(_graphics) = reserve(dynamic.saturating_add(pixels * 12 + query_bytes)) else {
+            return refused();
+        };
         // Keep the old output charged until configure replaces it. Reusing the
         // same size (including an outdated surface) needs no second charge.
         let current = native.as_ref().and_then(|(_, n)| n.output.as_ref());
-        let replacement = (current.map(|c| c.0) != Some(size))
+        let Ok(replacement) = (current.map(|c| c.0) != Some(size))
             .then(|| reserve(output))
-            .transpose()?;
+            .transpose()
+        else {
+            return refused();
+        };
         let _temp = self
             .budgets
             // Scene CPU data, all dynamic uploads and readback. HUD CPU capacity
@@ -623,7 +633,10 @@ impl<'a> Scene<'a> {
                 .budgets
                 .reserve(Pool::Resident, canvas::TEXTURE_BYTES)
                 .map_err(|_| unsupported("bitmap_resident"))?;
-            Some((resident, reserve(canvas::TEXTURE_BYTES)?))
+            let Ok(texture) = reserve(canvas::TEXTURE_BYTES) else {
+                return refused();
+            };
+            Some((resident, texture))
         } else {
             None
         };
@@ -1049,20 +1062,12 @@ impl<'a> Host<'a> {
                 {
                     return Ok(());
                 }
-                if let Err(e) = scene.frame(
+                scene.frame(
                     &self.frames[n % len],
                     size,
                     Some((window, native)),
                     &mut self.proof,
-                ) {
-                    // An interactive resize can recover on the next size event.
-                    // Never skip a required check frame or an initial failure.
-                    if !self.proof.check && n != 0 && e.reason == "frame_memory" {
-                        scene.report["refused_resize"] = json!(size);
-                        return Ok(());
-                    }
-                    return Err(e);
-                }
+                )?;
                 if self.proof.check && scene.submissions != n as u64 {
                     if n + 1 == 2 * len {
                         events.exit();
@@ -1275,11 +1280,13 @@ fn surface_admission() {
             events.exit();
             let host = &mut self.0;
             let b = host.budgets;
+            // Two 96-byte view batches, each with two 18-float draws (including basis).
+            const DRAWS: usize = 2 * (96 + 2 * 18 * 4);
             // Leave one byte less than scratch + output + dynamic draws.
             let pressure = b
                 .reserve(
                     PlannedGraphics,
-                    (128 << 20) - 108 - 640 * 256 * 10 - 336 + 1,
+                    (128 << 20) - 108 - 640 * 256 * 10 - DRAWS + 1,
                 )
                 .unwrap();
             host.start(events).unwrap();
@@ -1315,7 +1322,7 @@ fn surface_admission() {
             let frame = &host.active.as_ref().unwrap().2.report["last_frame"];
             assert_eq!(
                 frame["charges"]["planned_graphics"]["live"],
-                108 + 640 * 256 * 10 + 336
+                108 + 640 * 256 * 10 + DRAWS
             );
             assert_eq!(b.usage(PlannedGraphics).live, 108 + 640 * 256 * 4);
             let window = host.active.as_ref().unwrap().0.clone();
@@ -1324,7 +1331,7 @@ fn surface_admission() {
             assert_eq!(window.inner_size(), size);
             // Resize, then force a same-size reconfiguration. Neither may
             // touch the surface under pressure; both must recover in place.
-            for (i, extra) in [768 * 320 * 10 + 336, 768 * 320 * 6 + 336]
+            for (i, extra) in [768 * 320 * 10 + DRAWS, 768 * 320 * 6 + DRAWS]
                 .into_iter()
                 .enumerate()
             {
@@ -1332,8 +1339,38 @@ fn surface_admission() {
                 let pressure = b
                     .reserve(PlannedGraphics, (128 << 20) - live - extra)
                     .unwrap();
-                let one = b.reserve(PlannedGraphics, 1).unwrap();
                 host.event(events, WindowEvent::Resized(size)).unwrap();
+                if i == 0 {
+                    let one = b.reserve(PlannedGraphics, 1).unwrap();
+                    assert_eq!(host.active.as_ref().unwrap().2.capture_work, [0, 0]);
+                    host.proof.check = true;
+                    let err = host
+                        .event(events, WindowEvent::RedrawRequested)
+                        .unwrap_err();
+                    assert_eq!((err.exit, err.reason), (6, "frame_memory"));
+                    host.proof.check = false;
+                    // Only the check planned readback; refusal created no channel.
+                    assert_eq!(host.active.as_ref().unwrap().2.capture_work, [1, 0]);
+                    let temp = b
+                        .reserve(Pool::Temporary, b.remaining(Pool::Temporary))
+                        .unwrap();
+                    drop(one);
+                    let err = host
+                        .event(events, WindowEvent::RedrawRequested)
+                        .unwrap_err();
+                    assert_eq!((err.exit, err.reason), (6, "frame_staging"));
+                    drop(temp);
+                    assert!(
+                        host.active
+                            .as_ref()
+                            .unwrap()
+                            .2
+                            .report
+                            .get("refused_resize")
+                            .is_none()
+                    );
+                }
+                let one = b.reserve(PlannedGraphics, 1).unwrap();
                 host.event(events, WindowEvent::RedrawRequested).unwrap();
                 let (_, native, scene) = host.active.as_ref().unwrap();
                 assert_eq!(configured(host), Some(SIZES[i]));
@@ -1386,7 +1423,7 @@ fn surface_admission() {
         .unwrap();
     assert!(probe.1, "surface admission probe did not complete");
     let scene = &probe.0.active.as_ref().unwrap().2;
-    assert_eq!(scene.capture_work, [0, 0]);
+    assert_eq!(scene.capture_work, [1, 0]);
     drop(probe);
     assert_eq!(b.usage(PlannedGraphics).live, 108);
     slot.unload();

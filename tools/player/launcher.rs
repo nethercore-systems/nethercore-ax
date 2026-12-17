@@ -13,7 +13,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-type Result<T> = std::result::Result<T, &'static str>;
+type Result<T, E = &'static str> = std::result::Result<T, E>;
+
+#[derive(Debug)]
+pub struct SystemFailure;
+
 #[cfg(all(test, windows))]
 mod tests;
 const SOURCE: &str = concat!(
@@ -152,7 +156,11 @@ impl<'a> Launcher<'a> {
         self.message = "";
         Ok(())
     }
-    fn dispatch(&self, event: &str, [x, y]: [f64; 2]) -> Result<(Value, Option<Table>)> {
+    fn dispatch(
+        &self,
+        event: &str,
+        [x, y]: [f64; 2],
+    ) -> Result<(Value, Option<Table>), SystemFailure> {
         self.vm
             .run(|_| {
                 self.handler.call((
@@ -166,10 +174,10 @@ impl<'a> Launcher<'a> {
                     cfg!(windows),
                 ))
             })
-            .map_err(|_| "system")
+            .map_err(|_| SystemFailure)
     }
     pub fn paint(&self, budgets: &'a Budgets) -> Result<(Vec<Quad>, Reservation<'a>)> {
-        let (_, rows) = self.dispatch("paint", [-1.; 2])?;
+        let (_, rows) = self.dispatch("paint", [-1.; 2]).map_err(|_| "system")?;
         self.vm
             .run(|_| rows::paint(rows.unwrap(), budgets))
             .map_err(|_| "frame_memory")
@@ -179,38 +187,41 @@ impl<'a> Launcher<'a> {
         event: &str,
         point: [f64; 2],
         pick: impl FnOnce(bool) -> Result<Option<PathBuf>>,
-    ) -> Result<bool> {
+    ) -> Result<bool, SystemFailure> {
         let (request, _) = self.dispatch(event, point)?;
-        match request {
+        let selection = match request {
             Value::Nil => return Ok(false),
             Value::Integer(i) => {
-                let path = self.recent.get(i as usize - 1).ok_or("system")?.clone();
-                if let Err(error) = self.select(path) {
-                    self.recent.remove(i as usize - 1);
-                    return Err(error);
-                }
+                let index = (i as usize).checked_sub(1).ok_or(SystemFailure)?;
+                let path = self.recent.get(index).ok_or(SystemFailure)?.clone();
+                self.select(path).inspect_err(|_| {
+                    self.recent.remove(index);
+                })
             }
             Value::String(s) => match s.as_bytes().as_ref() {
-                b"open" => {
-                    if let Some(path) = pick(false)? {
-                        self.select(path)?;
-                    }
-                }
-                b"session" => {
-                    if let Some(path) = pick(true)?
+                b"open" => pick(false).and_then(|path| path.map_or(Ok(()), |p| self.select(p))),
+                b"session" => pick(true).map(|path| {
+                    if let Some(path) = path
                         && let Err(message) = self.session(&path)
                     {
                         self.setup = None;
                         self.message = message;
                     }
+                }),
+                b"back" => {
+                    self.back("");
+                    Ok(())
                 }
-                b"back" => self.back(""),
                 b"play" if self.selected.is_some() && self.setup.is_some() => return Ok(true),
-                _ => return Err("system"),
+                _ => return Err(SystemFailure),
             },
-            _ => return Err("system"),
+            _ => return Err(SystemFailure),
+        };
+        if let Err(message) = selection {
+            self.back(message);
+        } else {
+            self.dispatch("reset", [-1.; 2])?;
         }
-        self.dispatch("reset", [-1.; 2])?;
         Ok(false)
     }
     // Only the admitted ROM and explicit setup survive a host reset. The
