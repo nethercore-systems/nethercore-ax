@@ -853,9 +853,10 @@ fn pickup_cadence() {
 
     // Cumulative two-step Pickup, not the editable round's restart rule.
     let no_draw = PICKUP.replace("draw = function()", "draw = function() do return end");
-    for (contest, release, contact) in [
-        (*b"HH", *b"RR", [0, 0, 0, 1, 0]),
-        (*b"RH", *b"IR", [0, -1, 0, 0, 1]),
+    // Only the first contact can go to slot 2; subsequent ties go to slot 1.
+    for (contest, release, contact, final_row) in [
+        (*b"HH", *b"RR", [0, 0, 0, 1, 0], [0, -1, 1, 180, 0]),
+        (*b"RH", *b"IR", [0, -1, 0, 0, 1], [0, -1, 1, 179, 1]),
     ] {
         let run = |source: &str| {
             let mut game = start(source, Delivery::OfflineReplay);
@@ -897,6 +898,7 @@ fn pickup_cadence() {
         assert_eq!(rows[1], [0, -1, 1, 0, 0].map(Some));
         assert_eq!(rows[2], contact.map(Some));
         assert_eq!(rows[3], [0, -2, 2, contact[3], contact[4]].map(Some));
+        assert_eq!(rows[720], final_row.map(Some));
         for (source, visible) in [(PICKUP, true), (no_draw.as_str(), false)] {
             let (mut game, mut supply) = run(source);
             let (mut frames, mut dispatches, mut catch_up, mut burst) = (0, 0, 0, Duration::ZERO);
