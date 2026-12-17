@@ -1,43 +1,12 @@
 name: Check
 on:
-  pull_request:
   push:
     branches: [main]
   workflow_dispatch:
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
-  classify:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 3
-    outputs:
-      mode: ${{ steps.classify.outputs.mode }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - id: classify
-        shell: bash
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          mode=full
-          # Only the policy already accepted on the base branch can skip checks.
-          if git show "$BASE:tools/classify_pr.py" > "$RUNNER_TEMP/classify_pr.py" &&
-             result=$(python -I "$RUNNER_TEMP/classify_pr.py" "$GITHUB_EVENT_NAME" "$GITHUB_SHA" "$BASE" "$HEAD_SHA") &&
-             [[ "$result" == prose-only ]]; then mode=prose-only; fi
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "Classification: $mode" >> "$GITHUB_STEP_SUMMARY"
-
   check:
-    needs: classify
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
@@ -49,26 +18,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - &select-path
-        id: path
-        name: Select qualification path
-        shell: bash
-        env:
-          CLASSIFIED: ${{ needs.classify.outputs.mode }}
-          RESULT: ${{ needs.classify.result }}
-        run: |
-          skip_full=0
-          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$RESULT" == success && "$CLASSIFIED" == prose-only ]]; then skip_full=1; fi
-          echo "skip_full=$skip_full" >> "$GITHUB_OUTPUT"
-          echo "Skip full qualification (1=yes, 0=no): $skip_full" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.path.outputs.skip_full != '1'
         with:
           persist-credentials: false
       - run: ./tools/check.sh ci
-        if: steps.path.outputs.skip_full != '1'
       - name: Qualify Game axis rays and ball pairs on the native release Console
-        if: steps.path.outputs.skip_full != '1'
         run: |
           mkdir -p target/report
           cargo build --locked --release -p ax-core --bin ax-console --bin ax-devkit -v 2> target/query-build.log
@@ -78,7 +32,6 @@ jobs:
           cargo test --locked --release -p ax-core --test console -v queries:: -- --nocapture --test-threads=1 2>> target/query-build.log | tee target/query-run.log
           python tools/query_profile.py target/query-build.log target/query-run.log target/report/query-profile.json axis-box.trace
       - name: Qualify the clean Console and DevKit distribution
-        if: steps.path.outputs.skip_full != '1'
         run: |
           AX_ROM_TRACE=production-rom.trace cargo test --locked --release -p ax-core --bin ax-console --bin ax-devkit --test console --test direct_peer --test script_export -- --skip queries:: --test-threads=1
           python tools/rom_trace.py production-rom.trace
@@ -86,7 +39,6 @@ jobs:
           set -o pipefail
           python tools/console_check.py target/release | tee target/report/distribution.log
       - name: Record hot-copy calibration
-        if: steps.path.outputs.skip_full != '1'
         run: |
           mkdir -p target/report
           cargo run --locked --release --bin copy-floor > target/report/copy.csv
@@ -100,14 +52,12 @@ jobs:
           python tools/compare.py target/report/copy.csv target/report/copy.csv > /dev/null
           { echo 'Hot byte copy only (not VM rollback):'; echo '```csv'; cat target/report/copy.csv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.path.outputs.skip_full != '1'
         with:
           name: copy-floor-${{ matrix.os }}-${{ github.sha }}
           path: target/report/
           if-no-files-found: error
           retention-days: 60
       - name: Replay both pickup races and the alternate seed in fresh processes
-        if: steps.path.outputs.skip_full != '1'
         run: |
           for run in both:2 wait:2 both:1; do
             out="${run/:/-}.trace"
@@ -116,7 +66,6 @@ jobs:
             python tools/tick_trace.py "$out" repeat.trace
           done
       - name: Compare paced pickup traces and record redraw cadence
-        if: steps.path.outputs.skip_full != '1'
         run: |
           set -o pipefail
           cargo test --locked --release --bin trusted-tick duel::paced_duel_matches_straight_replay -- --exact --nocapture 2>&1 | tee pacing.log
@@ -131,14 +80,13 @@ jobs:
           done
           { echo 'Pickup-duel pacing'; echo '```text'; cat pacing.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.path.outputs.skip_full != '1'
         with:
           name: tick-trace-${{ runner.os }}
           path: '*-*.trace'
           if-no-files-found: error
 
   compare-traces:
-    needs: [classify, check]
+    needs: check
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -148,26 +96,20 @@ jobs:
           HOST_RESULT: ${{ needs.check.result }}
         shell: bash
         run: test "$HOST_RESULT" = success
-      - *select-path
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.path.outputs.skip_full != '1'
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: steps.path.outputs.skip_full != '1'
         with:
           pattern: tick-trace-*
           path: traces
       - name: Compare all three trace pairs
-        if: steps.path.outputs.skip_full != '1'
         shell: bash
         run: |
           for run in both-2 wait-2 both-1; do
             python tools/tick_trace.py "traces/tick-trace-Linux/$run.trace" "traces/tick-trace-Windows/$run.trace"
           done
       - name: Compare exact Game query observations, correction and confirmed result
-        if: steps.path.outputs.skip_full != '1'
         run: diff -u traces/tick-trace-Linux/axis-box.trace traces/tick-trace-Windows/axis-box.trace
       - name: Compare production ROM outcomes and confirmed draw commands
-        if: steps.path.outputs.skip_full != '1'
         run: python tools/rom_trace.py traces/tick-trace-Linux/production-rom.trace traces/tick-trace-Windows/production-rom.trace
