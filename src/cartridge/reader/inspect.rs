@@ -45,9 +45,9 @@ pub fn inspect_mesh(
         scene.visit(|r| records[r.id] = json!({"kind":r.kind,"mesh":r.mesh}));
     }
     let compatibility = if actions.is_some() {
-        "reader supported; Player not tested"
+        "reader supported; Console not tested"
     } else {
-        "inspection only; Player requires an action schema"
+        "inspection only; Console requires an action schema"
     };
     let mut report = json!({
         "structure": "valid", "session": "not checked", "execution": "not run",

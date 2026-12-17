@@ -1,6 +1,6 @@
 //! Straight control through production Game. See game::draw_tests::correction for late inputs.
 use super::{Result, input_schema, link::Port};
-use ax_bench::{
+use ax_core::{
     InputSession, Sample,
     cartridge::{Layout, Manifest, Mode},
     game::{Context, Delivery, Game, MatchResult, Outcome, OutcomeKind},

@@ -1,6 +1,6 @@
 #[path = "support/link.rs"]
 mod link;
-use ax_bench::{
+use ax_core::{
     cartridge::{
         budget::{Budgets, Pool},
         export,
@@ -77,7 +77,7 @@ fn pair<'a>(b: &'a Budgets, ctx: &'a Context, seats: &'a [(u8, u8)]) -> (Peers<'
 
 #[test]
 fn ax_compile_worker() {
-    ax_bench::game::init_test_compiler(|_, _| {});
+    ax_core::game::init_test_compiler(|_, _| {});
 }
 
 #[test]

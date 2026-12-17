@@ -1,4 +1,4 @@
-use ax_bench::input::{Action, ActionKind::*, ActionSchema};
+use ax_core::input::{Action, ActionKind::*, ActionSchema};
 
 pub fn schema() -> ActionSchema {
     ActionSchema::new(&[

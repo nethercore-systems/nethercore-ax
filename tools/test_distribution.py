@@ -11,7 +11,7 @@ class Distribution(unittest.TestCase):
     def test_workspace(self):
         metadata = stage.metadata()
         stage.check_bins(metadata)
-        package = next(p for p in metadata['packages'] if p['name'] == 'ax-bench')
+        package = next(p for p in metadata['packages'] if p['name'] == 'ax-core')
         console = next(t for t in package['targets'] if t['name'] == 'ax-console')
         package['targets'].append(dict(console, name='ax-core'))
         with self.assertRaisesRegex(ValueError, 'workspace bins'):

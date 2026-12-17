@@ -1,7 +1,7 @@
 //! Two square markers, one at a rigid end effector and one with four weights.
 use super::*;
-use ax_bench::cartridge::budget::{Budgets, CartridgeSlot, Pool::*};
-use ax_bench::cartridge::export::document::{Limits, Project};
+use ax_core::cartridge::budget::{Budgets, CartridgeSlot, Pool::*};
+use ax_core::cartridge::export::document::{Limits, Project};
 use glam::{DVec2, Mat4, Vec3};
 use miniz_oxide::{deflate::compress_to_vec_zlib, inflate::decompress_to_vec_zlib};
 use std::io::Write;
@@ -219,7 +219,7 @@ fn centers(clip: usize, time: f64) -> [DVec2; 2] {
     ]
 }
 
-fn measured(mesh: &ax_bench::cartridge::StaticMesh<'_>, clip: usize, t: Option<f32>) -> [DVec2; 2] {
+fn measured(mesh: &ax_core::cartridge::StaticMesh<'_>, clip: usize, t: Option<f32>) -> [DVec2; 2] {
     let mut palette = [[0.; 16]; 5];
     mesh.skin
         .unwrap()

@@ -1,6 +1,6 @@
 //! Production Game observations, not checkpoint bytes or a cartridge API.
 use super::*;
-use ax_bench::{
+use ax_core::{
     Sample, Step,
     cartridge::budget::{Budgets, CartridgeSlot},
     game::{Checkpoint, Context, Delivery, Fault, Game, MatchResult, View},
@@ -68,7 +68,7 @@ fn checked<T>(
     result.map_err(|e| format!("{at} {operation}: {e:?}; {identity}"))
 }
 
-fn advance(pair: [Sample; 2], status: InputStatus) -> ggrs::GgrsRequest<ax_bench::Ax<Checkpoint>> {
+fn advance(pair: [Sample; 2], status: InputStatus) -> ggrs::GgrsRequest<ax_core::Ax<Checkpoint>> {
     AdvanceFrame {
         inputs: pair.into_iter().map(|s| (s, status)).collect(),
     }
@@ -89,7 +89,7 @@ fn pickup_round_buttons() {
     ] {
         c.put("race.bin", [script(b"PPHHHHHH"), script(finish)].concat());
         let r = c.run(name, "8", "--input-schema move.json --inputs race.bin", 0);
-        assert_eq!(r["identity"]["player_sha256"], hash(PLAYER));
+        assert_eq!(r["identity"]["player_sha256"], hash(CONSOLE));
         assert_eq!(r["identity"]["inputs_sha256"], hash(c.cwd.join("race.bin")));
         want["tick"] = json!(5);
         assert_eq!(r["result"], want);
@@ -100,10 +100,10 @@ fn pickup_round_buttons() {
 #[test]
 fn production_rom() {
     ax_compile_worker();
-    let source = include_str!("trace.luau");
+    let source = include_str!("../fixtures/trace.luau");
     let mut c = Case::with_project("rom-trace", PROJECT, source);
     c.put("session.json", SESSION.replace("\"seed\":2", "\"seed\":7"));
-    let mut trace = json!({"build":{"console":hash(PLAYER),"devkit":hash(DEVKIT),
+    let mut trace = json!({"build":{"console":hash(CONSOLE),"devkit":hash(DEVKIT),
         "test":hash(std::env::current_exe().unwrap()),"os":std::env::consts::OS},
         "rom":hash(c.cwd.join("game.axrom")),"seed":7,"inputs":hash(c.cwd.join("wait.bin")),
         "session":hash(c.cwd.join("session.json"))});

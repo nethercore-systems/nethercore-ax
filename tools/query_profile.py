@@ -52,12 +52,12 @@ def profile(log):
     host, = re.findall(r"^host: (.+)$", compiler, re.M)
     check(host in {"x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"}, "unqualified host")
     manifest = json.loads(output("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"))
-    package, = (p for p in manifest["packages"] if p["name"] == "ax-bench")
+    package, = (p for p in manifest["packages"] if p["name"] == "ax-core")
     pins = [d for d in package["dependencies"] if d["name"] in PAIR]
     check(len(pins) == 2 and {d["name"] for d in pins} == PAIR and all(
         d["req"] == "=0.31.1" and "enhanced-determinism" in d["features"] and d["kind"] is None for d in pins
     ), "expected matching exact Parry pins")
-    tree = output("cargo", "tree", "--locked", "--target", host, "-p", "ax-bench", "-e", "normal,build", "--prefix", "none", "--format", "{p} {f}")
+    tree = output("cargo", "tree", "--locked", "--target", host, "-p", "ax-core", "-e", "normal,build", "--prefix", "none", "--format", "{p} {f}")
     resolved = {}
     for line in tree.splitlines():
         name = line.partition(" ")[0]

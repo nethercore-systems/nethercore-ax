@@ -164,7 +164,7 @@ def check_front(pixels, w, h):
         assert area < 0  # screen Y points down
 
 
-def room(root, player, exporter, binary):
+def room(root, console, exporter, binary):
     mapped = ('main.luau', 'emission = 0.28', 'emission = 0.28, base_map = 1')
     for case, edit in {
         'base': None,
@@ -258,7 +258,7 @@ scale = [6, 4, 1]
         rom = digest((play / 'game.axrom').read_bytes())
         for mode, args in [('run', ['--ticks', '180', '--input-schema', 'schema.json', '--inputs', 'inputs-0.bin', '--expect', 'expect-0.json']),
                            ('check-texture', ['--ticks', '2', '--neutral'])]:
-            subprocess.run([player, mode, 'game.axrom', '--session', 'session.json', *args, '--out', mode], cwd=play, check=True, timeout=60)
+            subprocess.run([console, mode, 'game.axrom', '--session', 'session.json', *args, '--out', mode], cwd=play, check=True, timeout=60)
             report = json.loads((play / mode / 'report.json').read_bytes())
             identity = report['identity']
             assert identity['rom_sha256'] == rom and identity['player_sha256'] == binary
@@ -325,7 +325,7 @@ scale = [6, 4, 1]
                         assert pixels[k-16:k+16] == original[k-16:k+16]
         print(case, rom, context, 'landmarks:', failed or 'pass')
         if case == 'base' or case.startswith('top'):
-            subprocess.run([player, 'check-texture', 'game.axrom', '--session', 'session.json',
+            subprocess.run([console, 'check-texture', 'game.axrom', '--session', 'session.json',
                             '--ticks', '180', '--input-schema', 'schema.json', '--inputs',
                             'inputs-0.bin', '--spectator', '--out', 'spectator'], cwd=play, check=True, timeout=60)
             watch = json.loads((play / 'spectator/report.json').read_bytes())
@@ -364,7 +364,7 @@ scale = [6, 4, 1]
             (stage / 'inputs-1.bin').rename(play / 'inputs-1.bin')
             for index, scores in enumerate(({'1': 1, '2': 0}, {'1': 0, '2': 1})):
                 out = f'orbit-{index}'
-                subprocess.run([player, 'check-texture', 'game.axrom', '--session', 'session.json',
+                subprocess.run([console, 'check-texture', 'game.axrom', '--session', 'session.json',
                                 '--ticks', '180', '--input-schema', 'schema.json', '--inputs',
                                 f'inputs-{index}.bin', '--out', out], cwd=play, check=True, timeout=60)
                 moved = json.loads((play / out / 'report.json').read_bytes())
@@ -393,11 +393,11 @@ def main(root, gltf=False, check_room=False):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
     root.mkdir()
-    player, exporter = release_pair()
-    binary = digest(player.read_bytes())
+    console, exporter = release_pair()
+    binary = digest(console.read_bytes())
     print('Console', binary, 'exporter', digest(exporter.read_bytes()))
     if check_room:
-        return room(root, player, exporter, binary)
+        return room(root, console, exporter, binary)
     modes = ('run', 'draw', 'check-texture')
     if not gltf:
         modes += ('check-window',)
@@ -429,7 +429,7 @@ def main(root, gltf=False, check_room=False):
         shutil.rmtree(source)
         write_pickup_inputs(play)
         for mode in modes:
-            subprocess.run([player, mode, 'game.axrom', '--session', 'session.json', '--ticks', '2',
+            subprocess.run([console, mode, 'game.axrom', '--session', 'session.json', '--ticks', '2',
                             '--input-schema', 'move.json', '--inputs', 'both.bin', '--out', mode],
                            cwd=play, timeout=45, check=True)
         identity = verify(play, variant, binary, modes)

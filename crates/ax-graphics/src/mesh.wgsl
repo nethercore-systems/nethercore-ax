@@ -134,7 +134,7 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orme: vec4f, direction: vec3f) -> 
     if frame.light.w == 0 || s.specular < 0 { return vec4f(s.base_metal.rgb, 1); }
     if albedo.a == 0 { discard; }
     let n = select(unit, face * inverseSqrt(max(dot(face,face), 1e-30)), length2 < 1e-12);
-    // Parallel rays for the Player's axis-aligned orthographic camera.
+    // Parallel rays for the Console's axis-aligned orthographic camera.
     let parallel = all(vec3f(frame.clip[0].w, frame.clip[1].w, frame.clip[2].w) == vec3f(0));
     let v = normalize(select(frame.eye.xyz - s.world, -transpose(frame.clip)[2].xyz, parallel));
     let l = frame.light.xyz;

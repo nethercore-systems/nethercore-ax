@@ -141,7 +141,7 @@ pub struct Game {
 }
 
 impl Game {
-    // Current development profile, also reported by the Player.
+    // Current development profile, also reported by the Console.
     pub const COMPILER_INPUT: usize = 64 << 10;
     pub const COMPILER_BYTES: usize = 128 << 20;
     pub const COMPILER_REPLY: usize = 4 << 20;

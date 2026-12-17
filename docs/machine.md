@@ -43,7 +43,7 @@ These constraints come from the product brief. [ADR 0001](adr/0001-rollback-boun
 - **The AX DevKit editor is a Luau application under the Editor profile.** AX rendering and shared Luau UI support the planned hierarchy, viewport, gizmos, inspector and asset browser. Use the same validated glTF import, baking and compilation services from tools without a GUI. Preview a separately admitted Game instance; diagnostics never grant mutable gameplay access. Bake authoring hierarchy/transforms and typed properties to immutable queryable records. Minimal built-in node/shape types only; no mandatory runtime scene graph, ECS, entity framework, visual scripting or material graph. External IDEs edit ordinary Luau source.
 - **Trust neither cartridge nor peer.** Reject invalid versions, lengths, offsets and references before allocation or decode; bound decompression, VM work, host calls, queues and GPU submissions. Deny ambient host capabilities. Do not feed arbitrary third-party bytecode to Luau; the [upstream sandbox guidance](https://luau.org/sandbox/) assumes compiler-produced bytecode. Authenticate the compiler output or compile bounded source locally. A wall-clock watchdog protects the machine; it must not decide gameplay outcomes.
 
-[ADR 0010](adr/0010-application-lifecycle.md) defines who starts an app, which services it receives and how Editor events and teardown are ordered. [ADR 0013](adr/0013-playtest-isolation.md) runs playtests in a separate player process, in its own window first. A later editor panel may display that same Game instance; there is no in-process fallback.
+[ADR 0010](adr/0010-application-lifecycle.md) defines who starts an app, which services it receives and how Editor events and teardown are ordered. [ADR 0013](adr/0013-playtest-isolation.md) runs playtests in a separate Console process, in its own window first. A later editor panel may display that same Game instance; there is no in-process fallback.
 
 [ADR 0021](adr/0021-workshop-layout.md) shows the planned DevKit editor layout under its former name, Workshop: a persistent inspector, asset document tabs and a separate Game playtest. [Workshop (#58)](https://github.com/nethercore-systems/nethercore-ax/issues/58) remains the name of the validation cart.
 
@@ -63,7 +63,7 @@ Cartridges implement exactly `init()`, `update()` and `draw()`. The host schedul
 
 [ADR 0023](adr/0023-player-save-slots.md) maps cart-scoped saves to session slots before initialization; only the local owner writes confirmed changes.
 
-[ADR 0028](adr/0028-cpu-player.md) selects one CPU-only command on Nethercore AX Console and a bounded, versioned receipt for same-build reproduction. See [current commands](cpu-player.md) for the implemented subset. Recording, replay inspection and media capture are not implied.
+[ADR 0028](adr/0028-cpu-player.md) selects one CPU-only command on Nethercore AX Console and a bounded, versioned receipt for same-build reproduction. See [current commands](console.md) for the implemented subset. Recording, replay inspection and media capture are not implied.
 
 ### Deterministic Luau: trusted pickup-duel profile
 

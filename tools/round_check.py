@@ -176,8 +176,8 @@ def texel_checks(root, play, exporter, run, tie):
 def main(root):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
-    player, exporter = release_pair()
-    binary = digest(player.read_bytes())
+    console, exporter = release_pair()
+    binary = digest(console.read_bytes())
     print('Console', binary, 'DevKit', digest(exporter.read_bytes()))
     root.mkdir()
     play = root / 'play'
@@ -206,7 +206,7 @@ def main(root):
         (play / session).write_text(json.dumps(dict(SESSION, params={'spawn_distance': distance})))
         for mode in ('run', 'check-texture'):
             out = f'{mode}-{distance}'
-            proc = subprocess.run([player, mode, 'one.axrom', '--session', session, '--ticks', '2',
+            proc = subprocess.run([console, mode, 'one.axrom', '--session', session, '--ticks', '2',
                                    '--neutral', '--out', out], cwd=play, timeout=45)
             report = json.loads((play / out / 'report.json').read_bytes())
             assert proc.returncode == report['exit'] == (4 if distance <= 0 else 0), out
@@ -220,7 +220,7 @@ def main(root):
         ticks = len(data)//88
         path = name + '.bin'
         (play / path).write_bytes(data)
-        args = [player, mode, cart+'.axrom', '--session', 'session.json', '--ticks', str(ticks),
+        args = [console, mode, cart+'.axrom', '--session', 'session.json', '--ticks', str(ticks),
                 '--input-schema', 'move.json', '--inputs', path]
         if mode == 'run':
             args.append('--paced')
@@ -341,7 +341,7 @@ def main(root):
                     diff = compare(data, wrong, w)['bad_channels']
                     assert diff > 0
                     print('wrong winner rejected:', diff, 'channels')
-    assert digest(player.read_bytes()) == binary
+    assert digest(console.read_bytes()) == binary
     assert (original / 'main.luau').read_bytes() == entry
     for file in ('ax.toml', 'mesh.json', 'session.json'):
         assert (original / file).read_bytes() == (Path('examples/pickup') / file).read_bytes()

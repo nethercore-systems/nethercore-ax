@@ -9,9 +9,9 @@ AX specifies the machine, not how you build your game. Your Luau code owns movem
 
 A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB** is the aim for ordinary arcade games. Source projects have no AX size cap. The [development exporter](docs/adr/0004-cartridge-budget-and-export.md#export-a-script-project) packages a Luau entry, its declarations and assets.
 
-**Playing?** Get the trusted `.axrom`, matching **Nethercore AX Console**, session settings and controls from the author. Use the [Windows pickup round command](docs/cpu-player.md#give-the-round-to-a-player). Opening a ROM by filename alone isn't supported yet.
+**Playing?** Get the trusted `.axrom`, matching **Nethercore AX Console**, session settings and controls from the author. Use the [Windows pickup round command](docs/console.md#give-the-round-to-a-player). Opening a ROM by filename alone isn't supported yet.
 
-**Making a game?** With DevKit and the matching Console, [list examples, play the Windows pickup round and change its score](docs/cpu-player.md#play-and-copy-staged-examples). No checkout or build tools needed. The [visual editor](docs/cpu-player.md#planned-devkit-workflow) is planned; there’s no public bundle yet. Contributors can also [replay four ticks from source](docs/cpu-player.md#try-the-pickup-duel).
+**Making a game?** With DevKit and the matching Console, [list examples, play the Windows pickup round and change its score](docs/console.md#play-and-copy-staged-examples). No checkout or build tools needed. The [visual editor](docs/console.md#planned-devkit-workflow) is planned; there’s no public bundle yet. Contributors can also [replay four ticks from source](docs/console.md#try-the-pickup-duel).
 
 [Luau author reference](docs/luau-reference.md) · [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Local contributor preflight](CONTRIBUTING.md#fresh-checkout) · [Security](SECURITY.md)
 
@@ -23,7 +23,7 @@ For contributors: [run one trusted Luau tick](CONTRIBUTING.md#run-one-trusted-lu
 2. Choose the author's session JSON, check the mode and seed, then select **Play**. Windows local play supports canvas-only and 3D games with two local players and one button per player. No project, account or network is needed.
 3. Focus the game with the pointer inside, release both controls and press **F8**. Player 1 uses Space; player 2 uses the physical right mouse button. **F5** starts fresh with the same ROM and session. **Esc** or closing the game returns to the launcher. Select another cartridge or reopen a recent one and choose its session again. Close the launcher to quit.
 
-The trusted [System](docs/adr/0010-application-lifecycle.md) menu remembers up to six successfully started cartridges until Console closes. It rechecks files on selection. Neither reset nor return writes saves. For scripts, [wait for Console and check its exit code](docs/cpu-player.md#wait-for-console-on-windows). Contributors can [verify the two applications](CONTRIBUTING.md#check-the-distribution) separately.
+The trusted [System](docs/adr/0010-application-lifecycle.md) menu remembers up to six successfully started cartridges until Console closes. It rechecks files on selection. Neither reset nor return writes saves. For scripts, [wait for Console and check its exit code](docs/console.md#wait-for-console-on-windows). Contributors can [verify the two applications](CONTRIBUTING.md#check-the-distribution) separately.
 
 For a single-file build with the MSVC runtime linked statically, run from the repository root in Git Bash on Windows:
 

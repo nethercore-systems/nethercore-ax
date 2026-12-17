@@ -1,6 +1,6 @@
 #[path = "support/input.rs"]
 mod input;
-use ax_bench::{
+use ax_core::{
     Sample, Step,
     cartridge::{Layout, Manifest, Mode},
     game::{Checkpoint, Context, Delivery, Game, OutcomeKind},
@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 #[test]
 fn ax_compile_worker() {
-    ax_bench::game::init_test_compiler(|_, _| {});
+    ax_core::game::init_test_compiler(|_, _| {});
 }
 
 const MANIFEST: Manifest = Manifest {
@@ -53,7 +53,7 @@ return {
     end
 }
 "#;
-fn advance(v: i8) -> GgrsRequest<ax_bench::Ax<Checkpoint>> {
+fn advance(v: i8) -> GgrsRequest<ax_core::Ax<Checkpoint>> {
     GgrsRequest::AdvanceFrame {
         inputs: vec![
             (
@@ -159,7 +159,7 @@ fn corrected_game_restores_vm_and_candidate_through_next_forward_tick() -> Resul
 
 #[test]
 fn records_survive_failed_alias_writes_and_input_correction() -> Result<(), String> {
-    use ax_bench::cartridge::{
+    use ax_core::cartridge::{
         budget::{Budgets, CartridgeSlot},
         export,
     };
@@ -305,7 +305,7 @@ fn ordered_actions_reach_update_and_corrected_replay() {
             run(&mut game, (vec![actual], 0), &mut emitted)?;
         }
         assert!(emitted.is_empty());
-        let predicted = <ax_bench::Ax<Checkpoint> as ggrs::InputPredictor<Sample>>::predict(local);
+        let predicted = <ax_core::Ax<Checkpoint> as ggrs::InputPredictor<Sample>>::predict(local);
         let next = tick(predicted, remote(7, 11), InputStatus::Confirmed);
         assert_eq!(run(&mut game, (vec![next], 1), &mut emitted)?, 1);
         assert_eq!(emitted, [(1, OutcomeKind::Scores)]);
@@ -325,11 +325,11 @@ fn callbacks(update: &str) -> String {
 
 #[test]
 fn rom_launch_rechecks_version_before_reporting_a_missing_mode() {
-    use ax_bench::cartridge::{
+    use ax_core::cartridge::{
         budget::{Budgets, CartridgeSlot},
         export,
     };
-    use ax_bench::game::Fault;
+    use ax_core::game::Fault;
 
     let build = export::build(std::path::Path::new("examples/duel")).unwrap();
     let budgets = Budgets::new(32 << 20);
@@ -475,7 +475,7 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
 
 #[test]
 fn paused_clock_drains_real_input_session_without_skipping_a_tick() -> Result<(), String> {
-    use ax_bench::InputSession;
+    use ax_core::InputSession;
     use ggrs::{GgrsError, PlayerType};
     let schema = input::schema();
     let mut session = InputSession::new(
@@ -637,7 +637,7 @@ fn first_outcome_is_copied_at_call_and_can_use_team_ids() -> Result<(), String> 
 
 #[test]
 fn real_session_releases_wrong_prediction_at_the_window() -> Result<(), String> {
-    use ax_bench::InputSession;
+    use ax_core::InputSession;
     use ggrs::{
         PlayerType::{Local, Remote},
         SessionState,

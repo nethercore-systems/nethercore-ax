@@ -8,5 +8,5 @@ pub fn diff(profile: &str, path: &str, expected: Value, actual: Value) -> Value 
     };
     let test = super::ACCESS_TEST;
     json!({"profile":profile,"path":path,"expected":expected,"actual":actual,
-        "reproduce":format!("cargo test --locked{release} -p ax-bench {test} -- --nocapture")})
+        "reproduce":format!("cargo test --locked{release} -p ax-core {test} -- --nocapture")})
 }

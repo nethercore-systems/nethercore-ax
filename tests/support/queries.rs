@@ -1,6 +1,6 @@
 use super::document::run;
 use super::*;
-use ax_bench::{
+use ax_core::{
     InputSession, Sample,
     cartridge::budget::{Budgets, CartridgeSlot},
     cartridge::export::document::{Access, Project},
@@ -59,11 +59,15 @@ fn difference(rows: &[[i32; 5]], moved: bool, balls: bool) -> Option<(usize, &'s
 
 #[test]
 fn admission_and_recovery() {
-    let mut c = Case::with_project("query-errors", CART, include_str!("invalid_queries.luau"));
+    let mut c = Case::with_project(
+        "query-errors",
+        CART,
+        include_str!("../fixtures/invalid_queries.luau"),
+    );
     c.command = "draw";
     let r = c.run("validation", "10", "--neutral", 0);
     assert_eq!(r["result"]["tick"], 9);
-    c.export(CART, include_str!("ball_queries.luau"));
+    c.export(CART, include_str!("../fixtures/ball_queries.luau"));
     let balls = c.run("balls", "16", "--neutral", 0);
     assert_eq!(balls["result"]["tick"], 15);
     c.command = "run";
@@ -155,13 +159,13 @@ fn replay(profile: &str, source: &str, balls: bool) {
         cpu["identity"]["inputs_sha256"],
         hash(c.cwd.join("press.bin"))
     );
-    assert_eq!(cpu["identity"]["player_sha256"], hash(PLAYER));
-    println!("Player SHA-256: {}", cpu["identity"]["player_sha256"]);
+    assert_eq!(cpu["identity"]["player_sha256"], hash(CONSOLE));
+    println!("Console SHA-256: {}", cpu["identity"]["player_sha256"]);
     assert!(cpu["identity"].get("mesh").is_none());
     let mut want = score(48, if balls { 10 } else { 11 });
     want["tick"] = json!(13);
     assert_eq!(cpu["result"], want);
-    // Keep the author's working copy outside the Player's directory.
+    // Keep the author's working copy outside the Console's directory.
     fs::write(c.root.join("ax.toml"), CART).unwrap();
     let project = Project::open(&c.root, document::LIMITS).unwrap();
     let (editor, lease) = project.grant(Access::Edit).unwrap();

@@ -48,7 +48,7 @@ fn flags(root: &Path) -> Surface {
             }
         }
     }
-    // Independent test and Player PDB publics and Linux nm: sorted FFlag/DFFlag/FInt/DFInt
+    // Independent test and Console PDB publics and Linux nm: sorted FFlag/DFFlag/FInt/DFInt
     // names, LF-separated without a trailing newline. Counts alone missed a swap.
     let names = flags.keys().cloned().collect::<Vec<_>>();
     assert_eq!(

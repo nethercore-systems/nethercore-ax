@@ -1,0 +1,230 @@
+//! Ship ordinary source files with DevKit, never prebuilt carts or project tools.
+use super::launch;
+use std::{fs::File, io::Write, path::Path};
+
+pub struct Example {
+    pub name: &'static str,
+    pub capability: &'static str,
+    pub description: &'static str,
+    pub window: bool,
+    files: &'static [(&'static str, &'static [u8])],
+}
+
+const DUEL_SESSION: (&str, &[u8]) = (
+    "session.json",
+    include_bytes!("../../examples/pickup/session.json"),
+);
+
+pub const EXAMPLES: &[Example] = &[
+    Example {
+        name: "workshop",
+        capability: "Scenes",
+        description: "Place west and east under arena. Check reports their amounts as scores once they meet the target.",
+        window: false,
+        files: &[
+            (
+                "ax.toml",
+                include_bytes!("../../examples/pickup/workshop.toml"),
+            ),
+            (
+                "main.luau",
+                include_bytes!("../../examples/pickup/workshop.luau"),
+            ),
+            (
+                "mesh.json",
+                include_bytes!("../../examples/pickup/mesh.json"),
+            ),
+            DUEL_SESSION,
+        ],
+    },
+    Example {
+        name: "materials",
+        capability: "Materials",
+        description: "Shared mesh: select west, change material from blue to red, then save.",
+        window: false,
+        files: &[
+            (
+                "ax.toml",
+                include_bytes!("../../examples/pickup/materials.toml"),
+            ),
+            (
+                "main.luau",
+                include_bytes!("../../examples/pickup/materials.luau"),
+            ),
+            (
+                "mesh.json",
+                include_bytes!("../../examples/pickup/mesh.json"),
+            ),
+            DUEL_SESSION,
+        ],
+    },
+    Example {
+        name: "pickup",
+        capability: "Local play",
+        description: "Playable (Windows GPU): focus with pointer inside, release both controls, press F8. Hold Space (1) or right mouse (2) to race. A pickup scores one point. Release both, press together, release to restart.",
+        window: true,
+        files: &[
+            ("ax.toml", include_bytes!("../../examples/pickup/ax.toml")),
+            (
+                "main.luau",
+                include_bytes!("../../examples/pickup/round.luau"),
+            ),
+            (
+                "tests.json",
+                include_bytes!("../../examples/pickup/round-tests.json"),
+            ),
+            (
+                "mesh.json",
+                include_bytes!("../../examples/pickup/mesh.json"),
+            ),
+            DUEL_SESSION,
+        ],
+    },
+    Example {
+        name: "queries",
+        capability: "2D/3D queries",
+        description: "Nonvisual: 2D/3D lane queries, 14 neutral ticks, no controls. Expected scores: 126 and 3.",
+        window: false,
+        files: &[
+            ("ax.toml", include_bytes!("../../examples/queries/ax.toml")),
+            (
+                "main.luau",
+                include_bytes!("../../examples/queries/main.luau"),
+            ),
+            (
+                "tests.json",
+                include_bytes!("../../examples/queries/tests.json"),
+            ),
+            DUEL_SESSION,
+        ],
+    },
+    Example {
+        name: "room",
+        capability: "3D room",
+        description: "Press F8 with both controls released. Hold Space or right mouse to orbit each view. First to reach the target wins.",
+        window: true,
+        files: &[
+            ("ax.toml", include_bytes!("../../examples/pickup/room.toml")),
+            (
+                "main.luau",
+                include_bytes!("../../examples/pickup/room.luau"),
+            ),
+            ("ROOM.txt", include_bytes!("../../examples/pickup/ROOM.txt")),
+            (
+                "block/mesh.json",
+                include_bytes!("../../examples/pickup/block/mesh.json"),
+            ),
+            (
+                "globe/mesh.json",
+                include_bytes!("../../examples/pickup/globe/mesh.json"),
+            ),
+            (
+                "tests.json",
+                include_bytes!("../../examples/pickup/tests.json"),
+            ),
+            DUEL_SESSION,
+        ],
+    },
+    Example {
+        name: "riders",
+        capability: "2D race",
+        description: "Release both controls and press F8. Hold Space or right mouse to race to the gate. Restart for another race.",
+        window: true,
+        files: &[
+            (
+                "ax.toml",
+                include_bytes!("../../examples/pickup/riders.toml"),
+            ),
+            (
+                "main.luau",
+                include_bytes!("../../examples/pickup/riders.luau"),
+            ),
+            (
+                "tests.json",
+                include_bytes!("../../examples/pickup/tests.json"),
+            ),
+            (
+                "riders.png",
+                include_bytes!("../../examples/pickup/riders.png"),
+            ),
+            DUEL_SESSION,
+        ],
+    },
+    Example {
+        name: "flight",
+        capability: "3D race",
+        description: "Release both controls and press F8. Hold Space or right mouse to move the kites and race. Restart to reset.",
+        window: true,
+        files: &[
+            (
+                "ax.toml",
+                include_bytes!("../../examples/pickup/flight.toml"),
+            ),
+            (
+                "main.luau",
+                include_bytes!("../../examples/pickup/riders.luau"),
+            ),
+            (
+                "tests.json",
+                include_bytes!("../../examples/pickup/tests.json"),
+            ),
+            (
+                "riders.png",
+                include_bytes!("../../examples/pickup/riders.png"),
+            ),
+            (
+                "kite/mesh.gltf",
+                include_bytes!("../../examples/pickup/kite/mesh.gltf"),
+            ),
+            (
+                "kite/mesh.bin",
+                include_bytes!("../../examples/pickup/kite/mesh.bin"),
+            ),
+            (
+                "wing/mesh.gltf",
+                include_bytes!("../../examples/pickup/wing/mesh.gltf"),
+            ),
+            (
+                "wing/mesh.bin",
+                include_bytes!("../../examples/pickup/wing/mesh.bin"),
+            ),
+            DUEL_SESSION,
+        ],
+    },
+];
+
+pub fn leaf(name: &str) -> Result<&Path, String> {
+    launch::leaf(name).map_err(|rule| format!("Invalid folder name: {rule}"))?;
+    Ok(Path::new(name))
+}
+
+pub fn write(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    File::create_new(dir.join(name))
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|e| format!("cannot write {name}: {e}"))
+}
+
+impl Example {
+    pub fn copy(&self, dir: &Path) -> Result<(), String> {
+        launch::create(dir).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => "Folder already exists. Choose a new name.".into(),
+            _ => format!("Cannot create folder: {e}. Choose a new name."),
+        })?;
+
+        let mut folders = std::collections::BTreeSet::new();
+        for (file, bytes) in self.sources() {
+            if let Some((folder, _)) = file.split_once('/')
+                && folders.insert(folder)
+            {
+                launch::create(&dir.join(folder))
+                    .map_err(|e| format!("Cannot create {folder}: {e}"))?;
+            }
+            write(dir, file, bytes)?;
+        }
+        Ok(())
+    }
+
+    pub fn sources(&self) -> impl Iterator<Item = (&'static str, &'static [u8])> {
+        self.files.iter().copied()
+    }
+}

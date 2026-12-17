@@ -29,8 +29,8 @@ def write_pickup_inputs(play):
     (play / 'both.bin').write_bytes(BOTH)
 
 
-def run_pickup(player, play, *, mode, out, backend='', cart='game', code=0):
-    result = subprocess.run([player, mode, cart + '.axrom', '--session', 'session.json', '--ticks', '2',
+def run_pickup(console, play, *, mode, out, backend='', cart='game', code=0):
+    result = subprocess.run([console, mode, cart + '.axrom', '--session', 'session.json', '--ticks', '2',
                              '--input-schema', 'move.json', '--inputs', 'both.bin', '--out', out],
                             cwd=play, timeout=45, env=dict(os.environ, WGPU_BACKEND=backend.lower()) if backend else None)
     report = json.loads((play / out / 'report.json').read_bytes())

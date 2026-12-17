@@ -1,7 +1,7 @@
 //! Socket-free, deterministic delivery slots around the real GGRS input session.
 #[path = "support/input.rs"]
 mod input;
-use ax_bench::{InputSession, Sample};
+use ax_core::{InputSession, Sample};
 use ggrs::{Frame, GgrsRequest, InputStatus, Message, NonBlockingSocket, PlayerType, SessionState};
 use std::{
     cell::RefCell,

@@ -8,7 +8,7 @@ fn round(distance: usize, entry: &str) -> PathBuf {
         fs::copy(Path::new("examples/pickup").join(name), project.join(name)).unwrap();
     }
     fs::write(project.join("main.luau"), entry).unwrap();
-    ax_bench::cartridge::export::build(&project)
+    ax_core::cartridge::export::build(&project)
         .unwrap()
         .publish(&root.join("pickup.axrom"))
         .unwrap();
@@ -43,7 +43,7 @@ fn play(
             "{}-{release}-{late}-{swap}-{id}",
             options.first().unwrap_or(&"cpu").trim_start_matches('-')
         );
-        Player::with_options(
+        Console::with_options(
             root,
             &name,
             0,

@@ -10,7 +10,7 @@
 
 ## Proposed CPU examples
 
-The [#227 examples](https://github.com/nethercore-systems/nethercore-ax/issues/175#issuecomment-7639466723) illustrate expected behavior, not a frozen API or machine limits. See [the runnable commands](../cpu-player.md) for the implemented subset and [editable pickup game](../../examples/pickup). Expectation, recording and inspection commands below remain proposals.
+The [#227 examples](https://github.com/nethercore-systems/nethercore-ax/issues/175#issuecomment-7639466723) illustrate expected behavior, not a frozen API or machine limits. See [the runnable commands](../console.md) for the implemented subset and [editable pickup game](../../examples/pickup). Expectation, recording and inspection commands below remain proposals.
 
 ```sh
 ax-console run pickup.axrom --session duel.json --ticks 4 --neutral --out neutral
@@ -84,6 +84,6 @@ Use regular files under caller-selected roots and a fresh private output directo
 
 At `ac9fe2c` on Windows, [export and readback](../../tests/script_export.rs) checked a 243-byte [duel](../../examples/duel/main.luau). It adds signed [first-vector X](../../src/game/vm.rs) via `axis` and calls `finish_match` for the first slot at zero. It has no seeded pickup, score counter or reset. Separately, [trusted traces](../../fixtures/duel/replay.rs) matched paced and unpaced for Both and Wait at seed 2. [Game tests](../../tests/game_host.rs) exercise stall and recovery, not the proposed receipt.
 
-The [Player](../../tools/player/main.rs) passes the [admitted ROM](../../src/cartridge/reader.rs) and context to `Game::from_rom`, sharing startup with `Game::start`. [Decoded samples](../../src/input/actions.rs) go through [InputSession::step](../../src/lib.rs) and the [Game dispatcher](../../src/game/mod.rs). The [binary regression](../../tests/cpu_player.rs) checks the confirmed boundary and the cart's independent schema against the script author's. This decision selects no permanent encoding.
+The [Player](../../apps/console/main.rs) passes the [admitted ROM](../../src/cartridge/reader.rs) and context to `Game::from_rom`, sharing startup with `Game::start`. [Decoded samples](../../src/input/actions.rs) go through [InputSession::step](../../src/lib.rs) and the [Game dispatcher](../../src/game/mod.rs). The [binary regression](../../tests/console.rs) checks the confirmed boundary and the cart's independent schema against the script author's. This decision selects no permanent encoding.
 
 Run that regression on Windows and clean Linux. Verify the late schedule and straight control separately under #49. No hardware qualification or human playtest is implied.

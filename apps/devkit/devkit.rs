@@ -1,0 +1,300 @@
+//! Only a fresh stage can launch Console. CLI waits; Workshop polls.
+use crate::{examples, launch};
+pub mod suite;
+use ax_core::cartridge::{
+    self,
+    export::{Build, build, build_with_limit},
+};
+use ax_core::peer::Hashed;
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+};
+
+#[derive(Debug)]
+pub enum Error {
+    Build(String),
+    Publish(String),
+    Stage(String),
+    Open(io::Error),
+    InvalidFile,
+    Inspect(cartridge::RomError),
+    MissingConsole,
+    Output(String, io::Error),
+    Start(PathBuf, io::Error),
+    Wait(PathBuf, io::Error),
+    Child(ExitStatus, Option<PathBuf>),
+}
+
+fn open_rom(path: &Path) -> Result<Hashed<fs::File>, Error> {
+    if !launch::regular(&path.symlink_metadata().map_err(Error::Open)?) {
+        return Err(Error::InvalidFile);
+    }
+    Ok(Hashed(
+        fs::File::open(path).map_err(Error::Open)?,
+        Sha256::new(),
+    ))
+}
+
+pub fn inspect(
+    path: &Path,
+    visit: impl FnOnce(&cartridge::StaticMesh<'_>),
+) -> Result<(serde_json::Value, [u8; 32]), Error> {
+    let mut input = open_rom(path)?;
+    let report = cartridge::inspect_mesh(&mut input, visit).map_err(Error::Inspect)?;
+    Ok((report, input.1.finalize().into()))
+}
+
+pub fn open_inspected(dir: &Path, path: &Path, digest: &[u8; 32]) -> Result<Console, Error> {
+    let mut input = open_rom(path)?;
+    let mut copy = fs::File::create_new(dir.join("game.axrom")).map_err(Error::Open)?;
+    let size = io::copy(
+        &mut (&mut input).take(cartridge::MAX_PACKAGED_BYTES as u64 + 1),
+        &mut copy,
+    )
+    .map_err(Error::Open)?;
+    drop(copy);
+    if size > cartridge::MAX_PACKAGED_BYTES as u64 || input.1.finalize()[..] != digest[..] {
+        return Err(Error::Stage(
+            "ROM changed. Drop it again to inspect the new file.".into(),
+        ));
+    }
+    console(dir, &["open", "game.axrom"])
+}
+
+pub struct Job<'a> {
+    pub candidate: Build,
+    output: PathBuf,
+    play: Option<(&'a Path, bool)>,
+}
+
+impl<'a> Job<'a> {
+    pub fn export(project: &Path, output: &Path) -> Result<Self, Error> {
+        Ok(Self {
+            candidate: build(project).map_err(Error::Build)?,
+            output: output.to_owned(),
+            play: None,
+        })
+    }
+
+    pub fn example(
+        example: &examples::Example,
+        dir: &'a Path,
+        limit: usize,
+    ) -> Result<Self, Error> {
+        example.copy(dir).map_err(Error::Stage)?;
+        Self::stage(
+            dir,
+            example.window,
+            build_with_limit(dir, limit).map_err(Error::Build)?,
+        )
+    }
+
+    pub fn project(
+        project: &Path,
+        dir: &'a Path,
+        window: bool,
+        limit: usize,
+    ) -> Result<Self, Error> {
+        let candidate = build_with_limit(project, limit).map_err(Error::Build)?;
+        let bytes = input(project, "session.json", limit.min(launch::JSON_LIMIT))?;
+        launch::create(dir)
+            .map_err(|e| Error::Stage(format!("Cannot create folder: {e}. Choose a new name.")))?;
+        examples::write(dir, "session.json", &bytes).map_err(Error::Stage)?;
+        Self::stage(dir, window, candidate)
+    }
+
+    fn stage(dir: &'a Path, window: bool, candidate: Build) -> Result<Self, Error> {
+        Ok(Self {
+            candidate,
+            output: dir.join("game.axrom"),
+            play: Some((dir, window)),
+        })
+    }
+
+    pub fn publish(self) -> Result<Option<Console>, Error> {
+        self.candidate
+            .publish(&self.output)
+            .map_err(Error::Publish)?;
+        self.play
+            .map(|(dir, window)| {
+                let (mode, ticks, input) = if window {
+                    ("window", "3600", "--split-kbm")
+                } else {
+                    ("run", "14", "--neutral")
+                };
+                console(
+                    dir,
+                    &[
+                        mode,
+                        "game.axrom",
+                        "--session",
+                        "session.json",
+                        "--ticks",
+                        ticks,
+                        input,
+                    ],
+                )
+            })
+            .transpose()
+    }
+}
+
+// Only the logical name may reach Workshop, never the host directory.
+fn input(dir: &Path, name: impl AsRef<Path>, cap: usize) -> Result<Vec<u8>, Error> {
+    let path = dir.join(&name);
+    let name = name.as_ref().display();
+    let bytes = cartridge::export::read_input(&path, &name, cap).map_err(Error::Stage)?;
+    if bytes.len() > cap {
+        return Err(Error::Stage(if cap < launch::JSON_LIMIT {
+            format!("{name}: input exceeds host allowance")
+        } else {
+            format!("{name} exceeds the Console limit")
+        }));
+    }
+    Ok(bytes)
+}
+
+fn console(dir: &Path, args: &[&str]) -> Result<Console, Error> {
+    spawn(dir, args, "receipt")
+}
+
+fn executable() -> Result<PathBuf, Error> {
+    // The installation directory is trusted, not the project or PATH.
+    let name = format!("ax-console{}", env::consts::EXE_SUFFIX);
+    let exe = env::current_exe()
+        .map_err(|e| Error::Stage(format!("cannot locate ax-devkit: {e}")))?
+        .with_file_name(&name);
+    match exe.symlink_metadata() {
+        Ok(m) if launch::regular(&m) => Ok(exe),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(Error::Stage(format!("cannot inspect {name}: {e}")))
+        }
+        _ => Err(Error::MissingConsole),
+    }
+}
+
+fn spawn(dir: &Path, args: &[&str], out: &str) -> Result<Console, Error> {
+    let receipt = Path::new(out).join("report.json");
+    let child = Command::new(executable()?)
+        .current_dir(dir)
+        .stdin(if cfg!(windows) {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .args(args)
+        .args([launch::DEVKIT_OUT, out])
+        .spawn()
+        .map_err(|e| Error::Start(receipt.clone(), e))?;
+    let console = Console {
+        child,
+        dir: dir.to_owned(),
+        receipt,
+        #[cfg(windows)]
+        job: None,
+    };
+    #[cfg(windows)]
+    let console = console
+        .admit()
+        .map_err(|e| Error::Stage(format!("cannot admit ax-console ({out}): {e}")))?;
+    Ok(console)
+}
+
+pub struct Console {
+    child: Child,
+    dir: PathBuf,
+    receipt: PathBuf,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl Console {
+    #[cfg(windows)]
+    fn admit(mut self) -> io::Result<Self> {
+        use std::{
+            io::Write,
+            os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            ptr,
+        };
+        use windows_sys::Win32::System::JobObjects::*;
+        let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: one unnamed non-inheritable job per session. Console waits
+        // for the byte below before it can start its own compiler process.
+        unsafe {
+            let job = CreateJobObjectW(ptr::null(), ptr::null());
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            self.job = Some(OwnedHandle::from_raw_handle(job));
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                ptr::from_ref(&limits).cast(),
+                size_of_val(&limits) as u32,
+            ) == 0
+                || AssignProcessToJobObject(job, self.child.as_raw_handle()) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        self.child.stdin.as_mut().unwrap().write_all(&[1])?;
+        Ok(self)
+    }
+
+    pub fn wait(&mut self) -> Result<PathBuf, Error> {
+        let _keep_open = self.child.stdin.take();
+        let status = self
+            .child
+            .wait()
+            .map_err(|e| Error::Wait(self.receipt.clone(), e))?;
+        self.result(status)
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ExitStatus>, Error> {
+        self.child
+            .try_wait()
+            .map_err(|e| Error::Wait(self.receipt.clone(), e))
+    }
+
+    pub fn poll(&mut self) -> Result<Option<PathBuf>, Error> {
+        self.try_wait()?.map(|s| self.result(s)).transpose()
+    }
+
+    fn result(&self, status: ExitStatus) -> Result<PathBuf, Error> {
+        let receipt = self.dir.join(&self.receipt);
+        let present = receipt
+            .symlink_metadata()
+            .is_ok_and(|m| launch::regular(&m));
+        if !status.success() || !present {
+            return Err(Error::Child(status, present.then_some(receipt)));
+        }
+        Ok(receipt)
+    }
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.child.stdin.take().is_some() {
+            let start = std::time::Instant::now();
+            while matches!(self.child.try_wait(), Ok(None)) && start.elapsed().as_millis() < 500 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}

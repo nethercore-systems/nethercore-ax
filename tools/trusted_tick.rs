@@ -1,4 +1,4 @@
-use ax_bench::host::{Editor, Event, HostVm, Profile};
+use ax_core::host::{Editor, Event, HostVm, Profile};
 use mlua::{Error, ErrorContext, Function, IntoLua, Result, Table, Value};
 mod duel_surface;
 
@@ -38,7 +38,7 @@ fn start_game(
     install: impl FnOnce(&mlua::Lua, &Table) -> Result<()>,
 ) -> Result<Game> {
     // Trusted duel fixture limits only, not production save quotas.
-    ax_bench::save_slot::check_starting_save_agreement(2, proposed, peer, 1, 16, 24)
+    ax_core::save_slot::check_starting_save_agreement(2, proposed, peer, 1, 16, 24)
         .map_err(|e| Error::runtime(format!("starting saves: {e:?}")))?;
     let vm = HostVm::fixture(Profile::Game, false)?;
     let (init, update, fixture) = vm.run(|lua| {
@@ -259,7 +259,7 @@ mod tests {
         };
         assert_eq!(tick(&repeat("2"), 0)?, 2);
         let error = tick(&repeat(cast), 0).unwrap_err();
-        assert_eq!(error.downcast_ref(), Some(&ax_bench::host::Stop::Work));
+        assert_eq!(error.downcast_ref(), Some(&ax_core::host::Stop::Work));
         assert_eq!(tick(&valid, 0)?, 2);
         Ok(())
     }
@@ -282,7 +282,7 @@ mod tests {
         };
         assert_eq!(tick(&source(0, 1), 0)?, 0);
         let error = tick(&source(0, 79), 0).unwrap_err();
-        assert_eq!(error.downcast_ref(), Some(&ax_bench::host::Stop::Work));
+        assert_eq!(error.downcast_ref(), Some(&ax_core::host::Stop::Work));
         assert_eq!(tick(&source(1, 1), 0)?, 2);
         Ok(())
     }
@@ -298,7 +298,7 @@ mod tests {
             let error = tick(&source, 5).unwrap_err();
             assert_eq!(
                 error.downcast_ref(),
-                Some(&ax_bench::host::Stop::Work),
+                Some(&ax_core::host::Stop::Work),
                 "{error}"
             );
             assert_eq!(tick(CART, 5).unwrap(), 7);
@@ -318,7 +318,7 @@ mod tests {
                 let error = failed.tick(0).unwrap_err();
                 assert_eq!(
                     error.downcast_ref(),
-                    Some(&ax_bench::host::Stop::Memory),
+                    Some(&ax_core::host::Stop::Memory),
                     "{error}"
                 );
             }

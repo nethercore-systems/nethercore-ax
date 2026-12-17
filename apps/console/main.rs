@@ -1,0 +1,973 @@
+//! No arguments or one ROM open System. `run` and `draw` remain device-free.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
+#[cfg(test)]
+mod compile_tests;
+mod desktop;
+mod direct;
+mod files;
+mod input;
+#[path = "../shared/launch.rs"]
+mod launch;
+mod launcher;
+#[cfg(windows)]
+mod local;
+mod presentation;
+mod replay;
+#[path = "../shared/rows.rs"]
+mod rows;
+#[path = "../shared/surface.rs"]
+mod surface;
+
+use ax_core::{
+    InputSession, Sample,
+    cartridge::{
+        MAX_PACKAGED_BYTES,
+        budget::{Budgets, CartridgeSlot, Pool, Reservation},
+    },
+    game::{Checkpoint, Delivery, Fault, Game, MatchResult, View, Work},
+    host::Stop,
+    input::ActionSchema,
+    scheduler::{TICK_HZ, tick_deadline_ns},
+};
+use ggrs::{Frame, GgrsError, GgrsRequest, Message, NonBlockingSocket, PlayerType};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    env,
+    io::Write,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+
+use launch::MAX_TICKS;
+const MAX_STEPS: u32 = 8192;
+const MAX_UPDATES: usize = 8192;
+const MAX_STALLS: u64 = 32;
+const WINDOW: usize = 3;
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+type Result<T> = std::result::Result<T, Failure>;
+type Check<'a> = (
+    &'a [Option<u8>],
+    &'a presentation::Generation,
+    &'a mut Vec<presentation::Recording>,
+);
+
+#[derive(Serialize, Debug)]
+struct Failure {
+    exit: u8,
+    status: &'static str,
+    reason: &'static str,
+    field: String,
+    phase: &'static str,
+    failed_tick: Option<Frame>,
+    detail: Option<String>,
+}
+
+impl Failure {
+    fn new(exit: u8, status: &'static str, reason: &'static str, field: &'static str) -> Self {
+        Self {
+            exit,
+            status,
+            reason,
+            field: field.into(),
+            phase: "admission",
+            failed_tick: None,
+            detail: None,
+        }
+    }
+    fn input(reason: &'static str, field: &'static str) -> Self {
+        Self::new(2, "invalid_input", reason, field)
+    }
+    fn rom(reason: &'static str, field: &'static str) -> Self {
+        Self::new(3, "invalid_rom", reason, field)
+    }
+    fn host(reason: &'static str, field: &'static str) -> Self {
+        Self::new(5, "host_fault", reason, field)
+    }
+    fn at(mut self, tick: Frame) -> Self {
+        self.failed_tick = Some(tick);
+        self
+    }
+    fn detail(mut self, message: String) -> Self {
+        self.detail = Some(message);
+        self
+    }
+    fn phase(mut self, phase: &'static str) -> Self {
+        self.phase = phase;
+        self
+    }
+}
+
+impl From<Fault> for Failure {
+    fn from(error: Fault) -> Self {
+        match error {
+            Fault::Compiler => Self::host("compiler_stopped", "entry").phase("compile"),
+            Fault::Callback(name) => Self::rom("missing_callback", name).phase("load"),
+            Fault::Invalid(_) => Self::rom("invalid_source", "entry").phase("compile"),
+            Fault::Host(_) => Self::host("session_failed", "game"),
+            Fault::Guest(phase, stop) => {
+                let reason = match stop {
+                    Some(Stop::HostTimeout) => return Self::host("watchdog", "game").phase(phase),
+                    Some(Stop::Work) => "work_budget",
+                    Some(Stop::Memory) => "memory_budget",
+                    None => "guest_error",
+                };
+                Self::new(4, "guest_fault", reason, "entry").phase(phase)
+            }
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Run<'a> {
+    #[cfg(windows)]
+    #[serde(skip)]
+    paired: bool,
+    identity: Value,
+    limits: Value,
+    requested: Option<u16>,
+    initialized: bool,
+    forward: Frame,
+    last_confirmed: Option<Frame>,
+    attempts: u32,
+    #[serde(flatten)]
+    work: Work,
+    result: Option<MatchResult>,
+    first_difference: Option<Value>,
+    #[serde(skip)]
+    boundaries: Option<Vec<(Frame, Option<Frame>)>>,
+    #[serde(skip)]
+    sender: Option<replay::Sender>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inspection: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peer: Option<direct::Receipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    views: Option<Vec<View>>,
+    // The receipt owns the vectors until after serialization. Drop them first.
+    #[serde(skip)]
+    view_charge: Option<Reservation<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graphics: Option<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    artifacts: Vec<Value>,
+}
+
+// GGRS requires a transport even for an entirely local roster.
+struct LocalOnly;
+enum Feed<'a, 'b> {
+    Script {
+        samples: &'a [Sample],
+        source: &'b ActionSchema,
+        slots: usize,
+        paced: bool,
+    },
+    #[cfg(windows)]
+    Desktop(&'a mut presentation::Desktop<'b>, &'a ActionSchema),
+}
+impl NonBlockingSocket<u8> for LocalOnly {
+    fn send_to(&mut self, _: &Message, _: &u8) {}
+    fn receive_all_messages(&mut self) -> Vec<(u8, Message)> {
+        Vec::new()
+    }
+}
+
+fn check_compiler_input(source: &str) -> Result<()> {
+    if source.len() > Game::COMPILER_INPUT {
+        return Err(Failure::new(
+            6,
+            "unsupported",
+            "compiler_input_limit",
+            "entry",
+        ));
+    }
+    Ok(())
+}
+
+fn reserve_views(budgets: &Budgets, count: usize) -> Result<Reservation<'_>> {
+    budgets
+        .reserve(Pool::Temporary, count * View::RECORDING_BYTES)
+        .map_err(|_| Failure::host("recording_memory", "graphics"))
+}
+
+impl<'a> Run<'a> {
+    fn execute(
+        &mut self,
+        args: &[&str],
+        dir: &std::path::Path,
+        budgets: &'a Budgets,
+    ) -> Result<()> {
+        if args.first() == Some(&"peer") {
+            return direct::execute(self, args, dir, budgets);
+        }
+        self.limits["attempts"] = json!(MAX_STEPS);
+        self.limits["updates"] = json!(MAX_UPDATES);
+        self.limits["consecutive_stalls"] = json!(MAX_STALLS);
+        let usage = || Failure::input("usage", "arguments");
+        let mut recording = None;
+        let (mode, path, session, ticks, rest) = match args {
+            ["run", path, "--replay", file, options @ ..] => {
+                let rec = replay::Recording::read(file, options)?;
+                let n = rec.ticks();
+                recording = Some(rec);
+                (&"run", path, &"", n, &[][..])
+            }
+            [
+                mode @ ("run" | "draw" | "window" | "check-window" | "check-texture"),
+                path,
+                "--session",
+                session,
+                "--ticks",
+                count,
+                rest @ ..,
+            ] => {
+                let ticks = count
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|n| (1..=MAX_TICKS).contains(n))
+                    .ok_or_else(|| Failure::input("tick_range", "ticks"))?;
+                (mode, path, session, ticks, rest)
+            }
+            _ => return Err(usage()),
+        };
+        self.requested = Some(ticks);
+        let split = *mode == "window" && rest == ["--split-kbm"];
+        #[cfg(not(windows))]
+        if split {
+            return Err(Failure::new(6, "unsupported", "split_kbm", "inputs"));
+        }
+        let (rest, plan) = match rest {
+            [input @ .., "--record", name] if *mode == "run" => (input, Some(*name)),
+            _ => (rest, None),
+        };
+        let (rest, expect_file) = match rest {
+            [input @ .., "--expect", name] if *mode == "run" => (input, Some(*name)),
+            _ => (rest, None),
+        };
+        let spectator = *mode == "check-texture" && rest.ends_with(&["--spectator"]);
+        let rest = &rest[..rest.len() - usize::from(spectator)];
+        let explicit_pacing = rest.ends_with(&["--paced"]);
+        let paced =
+            split || explicit_pacing || recording.as_ref().is_some_and(replay::Recording::paced);
+        let (schema_file, sample_file) = match &rest[..rest.len() - usize::from(explicit_pacing)] {
+            ["--split-kbm"] if split => (None, None),
+            ["--neutral"] => (None, None),
+            [] if recording.is_some() => (None, None),
+            ["--input-schema", schema, "--inputs", inputs] => (Some(*schema), Some(*inputs)),
+            _ => return Err(usage()),
+        };
+        if let Some(plan) = plan {
+            recording = Some(replay::Recording::new(
+                ticks,
+                paced,
+                session,
+                schema_file.ok_or_else(usage)?,
+                expect_file,
+                plan,
+            )?);
+        }
+        let expected_bytes = match &recording {
+            Some(rec) => rec.expect().map(<[u8]>::to_vec),
+            None => expect_file
+                .map(|name| files::bytes(name, "expect", input::JSON_LIMIT))
+                .transpose()?,
+        };
+        let expectation = expected_bytes
+            .map(|bytes| {
+                input::parse::<launch::Expect>(&bytes, "expect").map(|e| (e, files::hash(&bytes)))
+            })
+            .transpose()?;
+        self.identity = json!({
+            "player_sha256": format!("{:x}", files::console_hash().map_err(|_| Failure::host("hash_failed", "console"))?),
+            "runtime": "Luau 748 / O0 / debug 1", "hz": TICK_HZ, "paced": paced,
+            "prediction_window": WINDOW, "input_delay": 0, "roster": "local",
+            "required": ["cpu_game"], "effective": ["cpu_game"], "neutral": !split && sample_file.is_none() && recording.is_none()
+        });
+        let (context, session_hash) = match &recording {
+            Some(rec) => input::session_bytes(rec.session())?,
+            None => input::session(session)?,
+        };
+        if *mode == "draw" {
+            self.identity["required"] = json!(["cpu_game", "draw_rects"]);
+            self.identity["effective"] = self.identity["required"].clone();
+        }
+        self.identity["context_sha256"] = json!(session_hash);
+        let slots = context.teams.len();
+        if let Some((expected, hash)) = &expectation {
+            self.identity["expect_sha256"] = json!(hash);
+            if expected.version != 1
+                || expected.seed != context.seed
+                || expected.tick >= ticks
+                || expected.scores.len() != slots
+            {
+                return Err(Failure::input("invalid_expectation", "expect"));
+            }
+        }
+        let mut slot = CartridgeSlot::new(budgets);
+        let mut reader = files::Hashed(files::open(path, "rom")?, Sha256::new());
+        let admission = slot.read_rom(&mut reader, Some(&context));
+        if admission.is_ok() || admission.as_ref().is_err_and(|e| e.is_session_error()) {
+            self.identity["rom_sha256"] = json!(format!("{:x}", reader.1.finalize()));
+        }
+        admission.map_err(|e| {
+            let error = if e.is_session_error() {
+                Failure::input("context_mismatch", "session")
+            } else if e.is_host_error() {
+                Failure::host("read_failed", "rom")
+            } else {
+                Failure::rom("admission", "rom")
+            };
+            error.detail(e.to_string())
+        })?;
+        let rom = slot.installed().unwrap();
+        let cart = rom
+            .actions()
+            .map_err(|_| Failure::host("read_failed", "actions"))?
+            .ok_or_else(|| Failure::rom("missing_schema", "actions"))?;
+        check_compiler_input(rom.source())?;
+        self.identity["format"] = json!({"envelope": rom.envelope_version(), "manifest": 2, "contract": rom.contract_version(), "sample_bytes": Sample::BYTE_LEN});
+        let graphics = !matches!(*mode, "run" | "draw");
+        let renderer = if rom.mesh().is_some() {
+            "unlit_mesh"
+        } else {
+            "canvas"
+        };
+        if graphics {
+            self.identity["required"] = json!(["cpu_game", renderer, mode]);
+        }
+        if let Some(mesh) = rom.mesh() {
+            self.identity["mesh"] = json!({
+                "id": mesh.id, "vertices": mesh.positions().len(), "indices": mesh.indices().len(),
+                "bounds": mesh.bounds, "geometry_sha256": files::hash(mesh.geometry())
+            });
+        }
+        self.identity["rules_sha256"] = json!(files::hash(rom.source().as_bytes()));
+        self.identity["actions_sha256"] = json!(files::hash(
+            &serde_json::to_vec(cart.declarations()).unwrap()
+        ));
+        self.identity["seed"] = json!(context.seed);
+        self.identity["slots"] = json!(slots);
+        let source = match &recording {
+            Some(rec) => Some(input::schema_bytes(rec.schema(), &cart)?),
+            None => schema_file
+                .map(|file| input::script_schema(file, &cart))
+                .transpose()?,
+        };
+        let source = source.as_ref().unwrap_or(&cart);
+        #[cfg(windows)]
+        let local = if split {
+            self.identity["required"] = json!(["cpu_game", renderer, "window", "split_kbm"]);
+            Some(local::Seats::new(&cart, slots, ticks)?)
+        } else {
+            None
+        };
+        let samples = if split {
+            Vec::new()
+        } else {
+            let (samples, hash) = match recording.as_ref().and_then(|r| r.inputs.as_deref()) {
+                Some(bytes) => input::decode(bytes, &cart, source, slots, ticks)?,
+                None => input::samples(sample_file, &cart, source, slots, ticks)?,
+            };
+            self.identity["inputs_sha256"] = json!(hash);
+            samples
+        };
+        let mut history = InputSession::new(
+            &vec![PlayerType::Local; slots],
+            WINDOW,
+            cart.clone(),
+            LocalOnly,
+        )
+        .map_err(|_| Failure::host("session_failed", "game"))?;
+        if let Some(rec) = &recording {
+            self.sender = rec.prepare(&mut self.identity, slots, source, &mut history)?;
+            self.boundaries = Some(Vec::new());
+        }
+        let delivery = if split {
+            Delivery::Live
+        } else {
+            Delivery::OfflineReplay
+        };
+        let mut game = Game::from_rom(rom, &context, delivery)?;
+        self.initialized = true;
+        if let Some(rec) = &recording {
+            rec.watch(&mut game)?;
+        }
+        let seats = if spectator {
+            self.identity["spectator"] = json!(true);
+            vec![None]
+        } else {
+            (1..=slots as u8).map(Some).collect::<Vec<_>>()
+        };
+        let check = matches!(*mode, "check-window" | "check-texture");
+        let capacity = usize::from(graphics) + usize::from(check && ticks > 1);
+        let view_charge = graphics
+            .then(|| reserve_views(budgets, capacity * seats.len()))
+            .transpose()?;
+        let mut frames = Vec::with_capacity(capacity);
+        let generation = graphics.then(presentation::Generation::default);
+        if !split {
+            self.drive(
+                &mut game,
+                ticks,
+                &mut history,
+                Feed::Script {
+                    samples: &samples,
+                    source,
+                    slots,
+                    paced,
+                },
+                generation
+                    .as_ref()
+                    .filter(|_| check)
+                    .map(|g| (seats.as_slice(), g, &mut frames)),
+            )?;
+        }
+        if *mode == "draw" {
+            self.draw_receipt(budgets, &mut game, &seats)?;
+        } else if let Some(generation) = generation {
+            frames.push(generation.record(self.forward - 1, game.draw(&seats)?));
+            if rom.mesh().is_none() && frames.iter().any(presentation::Recording::draws_mesh) {
+                return Err(Failure::rom("missing_mesh", "mesh").phase("presentation"));
+            }
+            if frames.iter().any(|f| f.standard_draws() != 0) {
+                self.identity["required"][1] = json!("standard_mesh");
+            }
+            let mut graphics = if split {
+                #[cfg(not(windows))]
+                unreachable!("split input rejected at admission");
+                #[cfg(windows)]
+                {
+                    let mut artifacts = Vec::new();
+                    let mut desktop = presentation::Desktop::open(
+                        rom,
+                        budgets,
+                        generation,
+                        &mut frames,
+                        dir,
+                        &mut artifacts,
+                        local.unwrap(),
+                    )?;
+                    let driven = self.drive(
+                        &mut game,
+                        ticks,
+                        &mut history,
+                        Feed::Desktop(&mut desktop, source),
+                        None,
+                    );
+                    // Keep observed capabilities even if a later update or draw failed.
+                    if desktop.used_standard {
+                        self.identity["required"][1] = json!("standard_mesh");
+                    }
+                    if desktop.is_active() {
+                        self.identity["effective"] = self.identity["required"].clone();
+                    }
+                    driven?;
+                    let (report, seats) = desktop.finish()?;
+                    seats.publish(dir, &mut artifacts, &mut self.identity)?;
+                    self.artifacts = artifacts;
+                    report
+                }
+            } else {
+                let report = presentation::show(
+                    mode,
+                    rom,
+                    budgets,
+                    generation,
+                    &mut frames,
+                    dir,
+                    &mut self.artifacts,
+                )?;
+                self.identity["effective"] = self.identity["required"].clone();
+                report
+            };
+            drop(frames);
+            drop(view_charge);
+            slot.unload();
+            graphics["unloaded"] = presentation::usage(budgets);
+            self.graphics = Some(graphics);
+        }
+        self.result = game.confirmed_result().cloned();
+        if let Some(rec) = recording {
+            rec.finish(self, &game, &samples, dir)?;
+        }
+        if let Some((expected, _)) = expectation {
+            let wanted = expected.result();
+            if self.result.as_ref() != Some(&wanted) {
+                let tick = self
+                    .result
+                    .as_ref()
+                    .map_or(wanted.tick, |r| r.tick.min(wanted.tick));
+                // Compare observations at the first different tick, not a result
+                // that will only appear later in the replay.
+                if self
+                    .first_difference
+                    .as_ref()
+                    .is_none_or(|d| d["tick"].as_i64() > Some(tick.into()))
+                {
+                    self.first_difference = Some(json!({
+                        "tick": tick,
+                        "expected": (wanted.tick == tick).then_some(&wanted),
+                        "actual": self.result.as_ref().filter(|r| r.tick == tick)
+                    }));
+                    return Err(Failure::new(1, "mismatch", "result_mismatch", "result")
+                        .phase("complete")
+                        .at(tick));
+                }
+            }
+        }
+        if let Some(diff) = &self.first_difference {
+            return Err(Failure::new(1, "mismatch", "trace_mismatch", "recording")
+                .phase("complete")
+                .at(diff["tick"].as_i64().unwrap() as Frame));
+        }
+        Ok(())
+    }
+
+    fn draw_receipt(
+        &mut self,
+        budgets: &'a Budgets,
+        game: &mut Game,
+        seats: &[Option<u8>],
+    ) -> Result<()> {
+        let charge = reserve_views(budgets, seats.len())?;
+        self.views = Some(game.draw(seats)?);
+        self.view_charge = Some(charge);
+        Ok(())
+    }
+
+    fn drive(
+        &mut self,
+        game: &mut Game,
+        ticks: u16,
+        history: &mut InputSession<Checkpoint>,
+        mut feed: Feed<'_, '_>,
+        mut check: Option<Check<'_>>,
+    ) -> Result<()> {
+        let paced = !matches!(feed, Feed::Script { paced: false, .. });
+        let origin = Instant::now();
+        let mut updates = 0;
+        let mut stalled = 0;
+        let fail = |reason, frame| Failure::host(reason, "game").phase("update").at(frame);
+        while self.forward < i32::from(ticks) {
+            #[cfg(windows)]
+            if let Feed::Desktop(desktop, _) = &mut feed {
+                if self.paired {
+                    use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+                    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+                    // SAFETY: only probe our private launch pipe. No input data
+                    // enters Game. Closing the writer is equivalent to closing the window.
+                    let pipe = std::io::stdin();
+                    if unsafe {
+                        PeekNamedPipe(
+                            pipe.as_raw_handle(),
+                            null_mut(),
+                            0,
+                            null_mut(),
+                            null_mut(),
+                            null_mut(),
+                        )
+                    } == 0
+                    {
+                        return Err(Failure::host("window_closed", "window"));
+                    }
+                }
+                desktop.pump(game, origin)?;
+            }
+            let elapsed = origin.elapsed();
+            if elapsed >= TIMEOUT {
+                return Err(fail("watchdog", self.forward));
+            }
+            // Make the entire unpaced budget due, independently of the watchdog.
+            let due = if paced { elapsed } else { Duration::MAX };
+            let before = self.work.stalls;
+            let mut limit = None;
+            // Split only the last two updates for the bounded graphics regression.
+            let left = ticks - self.forward as u16;
+            let dispatch = game.dispatch_checked(
+                due,
+                if self.boundaries.is_some() {
+                    1
+                } else if check.is_some() && left > 1 {
+                    left - 1
+                } else {
+                    left
+                }
+                .min(8),
+                |frame| {
+                    let mut abort = |reason: &'static str| {
+                        limit = Some(reason);
+                        Err(GgrsError::InvalidRequest {
+                            info: reason.into(),
+                        })
+                    };
+                    if origin.elapsed() >= TIMEOUT {
+                        return abort("watchdog");
+                    }
+                    if self.attempts == MAX_STEPS {
+                        return abort("attempt_limit");
+                    }
+                    self.attempts += 1;
+                    let batch = match &mut feed {
+                        Feed::Script {
+                            samples,
+                            slots,
+                            source,
+                            ..
+                        } => {
+                            let i = frame as usize * *slots;
+                            match &mut self.sender {
+                                Some(sender) => sender.step(
+                                    history,
+                                    frame,
+                                    self.attempts - 1,
+                                    source,
+                                    samples,
+                                    *slots,
+                                )?,
+                                None => history.step(frame, source, &samples[i..i + *slots])?,
+                            }
+                        }
+                        #[cfg(windows)]
+                        Feed::Desktop(desktop, source) => {
+                            history.step(frame, source, desktop.seats().row(frame)?)?
+                        }
+                    };
+                    updates += batch
+                        .0
+                        .iter()
+                        .filter(|r| matches!(r, GgrsRequest::AdvanceFrame { .. }))
+                        .count();
+                    if updates > MAX_UPDATES {
+                        return abort("update_limit");
+                    }
+                    Ok(batch)
+                },
+                |_| {},
+            );
+            // A failed resimulation leaves the VM cursor behind completed forward work.
+            self.forward = self.forward.max(game.frame());
+            self.last_confirmed = game.last_confirmed();
+            self.work = game.work();
+            if let Some(reason) = limit {
+                return Err(fail(reason, self.forward));
+            }
+            let ran = dispatch.map_err(|e| Failure::from(e).phase("update").at(game.frame()))?;
+            if let Some(rows) = &mut self.boundaries
+                && rows.len() < self.attempts as usize
+            {
+                rows.push((self.forward, self.last_confirmed));
+            }
+            if ran > 0 {
+                stalled = 0;
+                if self.forward == i32::from(ticks) - 1
+                    && let Some((seats, generation, frames)) = check.take()
+                {
+                    frames.push(generation.record(self.forward - 1, game.draw(seats)?));
+                }
+            }
+            stalled += self.work.stalls - before;
+            if stalled >= MAX_STALLS {
+                return Err(fail("stall_limit", self.forward));
+            }
+            // Desktop already waits in the event pump, which must stay responsive
+            // to input and pipe closure. Stalls and overdue frames need no timer.
+            if ran == 0 && matches!(feed, Feed::Script { paced: true, .. }) {
+                let wait = tick_wait(self.forward, origin.elapsed());
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+            }
+        }
+        if self.last_confirmed != Some(i32::from(ticks) - 1) {
+            return Err(fail(
+                "unconfirmed",
+                self.last_confirmed.map_or(0, |t| t + 1),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn tick_wait(frame: Frame, elapsed: Duration) -> Duration {
+    Duration::from_nanos(tick_deadline_ns(frame as u32))
+        .min(TIMEOUT)
+        .saturating_sub(elapsed)
+}
+
+#[test]
+fn wait_only_for_future_work() {
+    let ns = Duration::from_nanos;
+    assert_eq!(tick_wait(0, ns(8_333_333)), ns(1));
+    assert_eq!(tick_wait(0, ns(8_333_334)), Duration::ZERO);
+    let late = Duration::from_millis(25);
+    assert_eq!(tick_wait(1, late), Duration::ZERO);
+    assert_eq!(tick_wait(2, late), Duration::ZERO);
+    assert_eq!(tick_wait(3, late), ns(8_333_334));
+}
+
+fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    let usage = || Failure::input("usage", "arguments");
+    let args: Vec<_> = args.take(18).collect();
+
+    let args = args
+        .iter()
+        .map(|a| a.to_str().filter(|s| s.len() <= 128).ok_or_else(usage))
+        .collect::<Result<Vec<_>>>()?;
+    let [args @ .., _output @ ("--out" | launch::DEVKIT_OUT), name] = args.as_slice() else {
+        return Err(usage());
+    };
+    #[cfg(windows)]
+    if *_output == launch::DEVKIT_OUT {
+        use std::io::Read;
+        let mut ready = [0];
+        if std::io::stdin().read_exact(&mut ready).is_err() || ready != [1] {
+            return Err(usage());
+        }
+    }
+    let limit = if matches!(args, ["peer", ..] | ["run", .., "--record", _]) {
+        15
+    } else {
+        13
+    };
+    if args.len() > limit || args.contains(&"--out") {
+        return Err(usage());
+    }
+    let dir = files::create_output(name)?;
+    let budgets = Budgets::new(32 << 20);
+    let mut run = Run {
+        #[cfg(windows)]
+        paired: *_output == launch::DEVKIT_OUT,
+        limits: json!({"ticks": MAX_TICKS,
+            "vm_heap_bytes": Game::HEAP_BYTES, "work_per_call": Game::WORK_PER_CALL,
+            "call_timeout_seconds": Game::WATCHDOG.as_secs(),
+            "rom_bytes": MAX_PACKAGED_BYTES, "compiler_input_bytes": Game::COMPILER_INPUT,
+            "compiler_process_bytes": Game::COMPILER_BYTES, "compiler_cpu_seconds": Game::COMPILER_SECONDS,
+            "compiler_timeout_seconds": Game::COMPILER_TIMEOUT.as_secs(), "compiler_reply_bytes": Game::COMPILER_REPLY,
+            "json_bytes_each": input::JSON_LIMIT, "report_bytes": files::REPORT_LIMIT, "timeout_seconds": TIMEOUT.as_secs()}),
+        ..Default::default()
+    };
+    let result = if *_output == launch::DEVKIT_OUT && args == ["open", "game.axrom"] {
+        // Only System selects a session and starts Game. Closing it is not a game result.
+        run.identity = json!({"application":"Console"});
+        if desktop::open(Some("game.axrom".into())) == ExitCode::SUCCESS {
+            Ok(())
+        } else {
+            Err(Failure::host("desktop_failed", "Console"))
+        }
+    } else {
+        run.execute(args, dir, &budgets)
+    };
+    let partial = result.as_ref().is_err_and(|e| e.exit != 1);
+    if partial {
+        run.result = None;
+    }
+    let mut report = json!({
+        "version": 1, "partial": partial, "artifacts": [],
+    });
+    let status = match &result {
+        Ok(()) => {
+            json!({"exit": 0, "status": "ok", "phase": "complete", "reason": null, "field": null, "failed_tick": null})
+        }
+        Err(failure) => json!(failure),
+    };
+    for fields in [json!(run), status] {
+        report
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+    }
+    files::publish(dir, &serde_json::to_vec(&report).unwrap())
+        .map_err(|_| Failure::host("publish_failed", "out"))?;
+    result
+}
+
+const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
+  No arguments or FILE.axrom    Open the launcher (offline play on Windows)
+  -h, --help                    Show this help
+  run ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] --out NEW_DIR
+  run ROM --replay FILE.axr [--inspect AT --watch NAME] --out NEW_DIR
+  draw ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
+  window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
+  check-window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
+  check-texture ROM --session FILE --ticks N INPUT [--paced] [--spectator] --out NEW_DIR
+  peer ROM --session FILE --ticks N SCRIPT --bind PORT [--late T] [--no-draw] --out NEW_DIR
+
+INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
+Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
+On Windows, window also accepts --split-kbm instead of INPUT [--paced].
+Peer requires a provisioned loopback session. Use regular files and a new
+output folder name in the current directory.";
+
+fn main() -> ExitCode {
+    ax_core::game::init_compiler();
+    let args: Vec<_> = env::args_os().skip(1).take(18).collect();
+    if let Some(path) = launcher::route(&args) {
+        return desktop::open(path);
+    }
+    let help = matches!(args.as_slice(), [flag] if flag == "-h" || flag == "--help");
+    #[cfg(windows)]
+    launch::attach_cli(help);
+    let result = if help {
+        writeln!(std::io::stdout(), "{USAGE}").map_err(|_| Failure::host("write_failed", "stdout"))
+    } else {
+        command(args.into_iter())
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Nethercore AX Console: {}: {} ({})",
+                e.status,
+                e.reason,
+                e.field
+            );
+            if e.reason == "usage" {
+                let _ = writeln!(std::io::stderr(), "Run ax-console --help for syntax.");
+            }
+            ExitCode::from(e.exit)
+        }
+    }
+}
+
+#[test]
+fn ax_compile_worker() {
+    ax_core::game::init_test_compiler(compile_tests::probe);
+}
+
+#[cfg(test)]
+fn pickup<'a>(slot: &mut CartridgeSlot<'a, ax_core::cartridge::Rom<'a>>) -> Game {
+    ax_compile_worker();
+    let build = ax_core::cartridge::export::build(std::path::Path::new("examples/pickup")).unwrap();
+    let context = ax_core::game::Context {
+        version: 1,
+        mode: "pickup-duel".into(),
+        teams: vec![Some(1), Some(2)],
+        seed: 2,
+        params: [("spawn_distance".into(), 2)].into(),
+    };
+    slot.read_rom(build.bytes(), Some(&context)).unwrap();
+    Game::from_rom(slot.installed().unwrap(), &context, Delivery::OfflineReplay).unwrap()
+}
+
+#[test]
+fn draw_receipt_reserves_both_vectors() {
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    let mut game = pickup(&mut slot);
+    let seats = [Some(1), Some(2)];
+    let bytes = 2 * View::RECORDING_BYTES;
+    let pressure = budgets
+        .reserve(Pool::Temporary, (32 << 20) - bytes)
+        .unwrap();
+    let one = budgets.reserve(Pool::Temporary, 1).unwrap();
+    let mut run = Run::default();
+    let result = run.draw_receipt(&budgets, &mut game, &seats);
+    println!("need={bytes}, available={}, result={result:?}", bytes - 1);
+    assert_eq!(result.unwrap_err().reason, "recording_memory");
+    // An invalid seat would fail inside Game::draw if called before admission.
+    let invalid = [Some(1), Some(3)];
+    assert_eq!(
+        run.draw_receipt(&budgets, &mut game, &invalid)
+            .unwrap_err()
+            .reason,
+        "recording_memory"
+    );
+    assert!(run.views.is_none());
+    drop(one);
+    assert_eq!(
+        run.draw_receipt(&budgets, &mut game, &invalid)
+            .unwrap_err()
+            .reason,
+        "session_failed"
+    );
+    run.draw_receipt(&budgets, &mut game, &seats).unwrap();
+    drop(pressure);
+    let views = run.views.as_ref().unwrap();
+    let payload = views.capacity() * size_of::<View>()
+        + views
+            .iter()
+            .map(|v| {
+                v.rects.capacity() * size_of::<[i32; 5]>()
+                    + v.meshes.capacity() * size_of::<ax_core::game::MeshDraw>()
+                    + v.hud.capacity() * size_of::<ax_graphics::canvas::Quad>()
+            })
+            .sum::<usize>();
+    assert_eq!(payload, bytes);
+    let receipt = json!(run);
+    assert_eq!(receipt["views"].as_array().unwrap().len(), 2);
+    assert!(receipt["views"][0].get("meshes").is_none());
+    assert!(receipt["views"][0].get("hud").is_none());
+    assert_eq!(budgets.usage(Pool::Temporary).live, bytes);
+    drop(run);
+    assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+    println!("receipt held {bytes} bytes through serialization, released to zero");
+}
+
+#[test]
+fn unsynchronized_session_stops_without_advancing() {
+    ax_compile_worker();
+    use ax_core::{
+        cartridge::{Layout, Manifest, Mode},
+        game::Context,
+        input::ActionSchema,
+    };
+    let manifest = Manifest {
+        contract_version: 1,
+        modes: &[Mode {
+            id: "test",
+            layouts: &[Layout {
+                players: 2,
+                team_sizes: &[],
+            }],
+        }],
+        expected_match_duration: None,
+    };
+    let context = Context {
+        version: 1,
+        mode: "test".into(),
+        teams: vec![None; 2],
+        seed: 0,
+        params: Default::default(),
+    };
+    let entry =
+        "local function f() end; return {init=f,update=function() error('advanced') end,draw=f}";
+    let mut game = Game::start(&manifest, context, entry, Delivery::OfflineReplay).unwrap();
+    let schema = ActionSchema::new(&[]).unwrap();
+    let mut history = InputSession::new(
+        &[PlayerType::Local, PlayerType::Remote(1)],
+        WINDOW,
+        schema.clone(),
+        LocalOnly,
+    )
+    .unwrap();
+    let mut run = Run::default();
+    let error = run
+        .drive(
+            &mut game,
+            1,
+            &mut history,
+            Feed::Script {
+                samples: &[Sample::default()],
+                source: &schema,
+                slots: 1,
+                paced: false,
+            },
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        (error.exit, error.reason, error.failed_tick),
+        (5, "stall_limit", Some(0))
+    );
+    assert_eq!((run.attempts, run.work.stalls), (32, 32));
+    assert_eq!(
+        (run.forward, run.last_confirmed, run.result),
+        (0, None, None)
+    );
+}

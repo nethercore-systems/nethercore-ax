@@ -340,8 +340,8 @@ impl Vorbis {
 #[cfg(test)]
 #[test]
 fn compressed_work() {
-    let silence = include_bytes!("../../../../tests/opus/silence.flac");
-    let vorbis = include_bytes!("../../../../tests/opus/left.ogg");
+    let silence = include_bytes!("../../../../tests/fixtures/opus/silence.flac");
+    let vorbis = include_bytes!("../../../../tests/fixtures/opus/left.ogg");
     let mut budget = 192000;
     assert_eq!(read(silence, &mut (budget - 1)).err(), Some(LIMIT));
     read(silence, &mut budget).unwrap();

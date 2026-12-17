@@ -46,8 +46,8 @@ def main(root):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
     root.mkdir()
-    player, exporter = release_pair()
-    binary = digest(player.read_bytes())
+    console, exporter = release_pair()
+    binary = digest(console.read_bytes())
     print('Console', binary, 'exporter', digest(exporter.read_bytes()))
     failures = []
 
@@ -61,7 +61,7 @@ def main(root):
                                           + draw + '\nend}\n')
         (path / 'session.json').write_text(json.dumps(SESSION))
         subprocess.run([exporter, 'export', 'source', 'hud.axrom'], cwd=path, check=True, timeout=30)
-        subprocess.run([player, 'check-texture', 'hud.axrom', '--session', 'session.json', '--ticks', '1',
+        subprocess.run([console, 'check-texture', 'hud.axrom', '--session', 'session.json', '--ticks', '1',
                         '--neutral', '--out', 'frames'], cwd=path, check=True, timeout=45)
         frames = path / 'frames'
         report = json.loads((frames / 'report.json').read_bytes())

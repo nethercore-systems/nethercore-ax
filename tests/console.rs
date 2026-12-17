@@ -1,0 +1,1276 @@
+//! No in-process Console, exporter or sample encoder as the oracle.
+#[path = "support/compact.rs"]
+mod compact;
+#[path = "support/document.rs"]
+mod document;
+#[path = "support/glb.rs"]
+mod glb;
+#[path = "support/link.rs"]
+mod link;
+#[path = "support/modules.rs"]
+mod modules;
+#[path = "support/opus.rs"]
+mod opus;
+#[path = "support/queries.rs"]
+mod queries;
+#[path = "support/replay.rs"]
+mod replay;
+#[path = "support/rom_trace.rs"]
+mod rom_trace;
+#[path = "support/skinned.rs"]
+mod skinned;
+#[path = "support/trackers.rs"]
+mod trackers;
+
+#[test]
+fn ax_compile_worker() {
+    ax_core::game::init_test_compiler(|_, _| {});
+}
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+
+const CONSOLE: &str = env!("CARGO_BIN_EXE_ax-console");
+const DEVKIT: &str = env!("CARGO_BIN_EXE_ax-devkit");
+
+fn export_command() -> Command {
+    let mut command = Command::new(DEVKIT);
+    command.arg("export");
+    command
+}
+const PROJECT: &str = include_str!("../examples/pickup/ax.toml");
+const ENTRY: &str = include_str!("../examples/pickup/main.luau");
+const MESH: &str = include_str!("../examples/pickup/mesh.json");
+const SESSION: &str = r#"{"version":1,"mode":"pickup-duel","player_count":2,"slots":[1,2],"teams":[1,2],"seed":2,"params":{"spawn_distance":2},"starting_saves":[null,null]}"#;
+const SCHEMA: &str = r#"{"version":1,"actions":[{"name":"move","kind":"button"}]}"#;
+const BOTH: &str = "--input-schema move.json --inputs both.bin";
+const WAIT: &str = "--input-schema move.json --inputs wait.bin";
+
+fn hash(path: impl AsRef<Path>) -> String {
+    format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+}
+
+fn script(pairs: &[u8; 8]) -> Vec<u8> {
+    let mut data = vec![0; 352];
+    for (sample, pair) in data.chunks_exact_mut(44).zip(pairs) {
+        sample[0] = u8::from(matches!(pair, b'P' | b'H'));
+        sample[8] = u8::from(*pair == b'P');
+        sample[16] = u8::from(*pair == b'R');
+    }
+    data
+}
+
+struct Case {
+    root: PathBuf,
+    cwd: PathBuf,
+    command: &'static str,
+}
+
+impl Case {
+    fn empty(name: &str) -> Self {
+        let root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("ax-console-{name}-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let cwd = root.join("private-workspace");
+        Self {
+            root,
+            cwd,
+            command: "run",
+        }
+    }
+
+    fn new(name: &str) -> Self {
+        Self::with_project(name, PROJECT, ENTRY)
+    }
+
+    fn with_project(name: &str, manifest: &str, entry: &str) -> Self {
+        let case = Self::empty(name);
+        fs::create_dir(&case.cwd).unwrap();
+        case.export(manifest, entry);
+        assert_eq!(case.cwd.read_dir().unwrap().count(), 1);
+        case.put("session.json", SESSION);
+        case.put("move.json", SCHEMA);
+        case.put("both.bin", script(b"PPHHRRPP"));
+        case.put("wait.bin", script(b"PPRHIRPP"));
+        case
+    }
+
+    fn put(&self, name: &str, bytes: impl AsRef<[u8]>) {
+        fs::write(self.cwd.join(name), bytes).unwrap();
+    }
+
+    fn export(&self, manifest: &str, entry: &str) {
+        self.export_mesh(manifest, entry, MESH);
+    }
+
+    fn export_mesh(&self, manifest: &str, entry: &str, mesh: &str) {
+        let project = self.root.join("source");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("ax.toml"), manifest).unwrap();
+        fs::write(project.join("main.luau"), entry).unwrap();
+        fs::write(project.join("mesh.json"), mesh).unwrap();
+        let cart = project.join("game.axrom");
+        let out = export_command().arg(&project).arg(&cart).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        fs::rename(cart, self.cwd.join("game.axrom")).unwrap();
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    fn inspect(&self) -> Value {
+        let out = Command::new(DEVKIT)
+            .current_dir(&self.cwd)
+            .args(["inspect", "rom", "game.axrom"])
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn invoke(&self, out: &str, ticks: &str, args: &str, exit: i32) -> Duration {
+        let start = Instant::now();
+        let child = Command::new(CONSOLE)
+            .current_dir(&self.cwd)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .args([
+                self.command,
+                "game.axrom",
+                "--session",
+                "session.json",
+                "--ticks",
+                ticks,
+            ])
+            .args(args.split_ascii_whitespace())
+            .args(["--out", out])
+            .output()
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(child.status.code(), Some(exit), "{out} {child:?}");
+        assert!(child.stdout.is_empty() && child.stderr.len() <= 4096);
+        assert_eq!(child.stderr.is_empty(), exit == 0);
+        assert!(!String::from_utf8_lossy(&child.stderr).contains("private"));
+        elapsed
+    }
+
+    fn run(&self, out: &str, ticks: &str, args: &str, exit: i32) -> Value {
+        let elapsed = self.invoke(out, ticks, args, exit);
+        let dir = self.cwd.join(out);
+        assert_eq!(dir.read_dir().unwrap().count(), 1);
+        let bytes = fs::read_to_string(dir.join("report.json")).unwrap();
+        assert!(bytes.len() <= 65536 && !bytes.contains("private"));
+        let r: Value = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(r["version"], 1);
+        assert_eq!(r["exit"], exit);
+        assert_eq!(r["partial"], exit != 0);
+        assert_eq!(r["artifacts"], json!([]));
+        if exit == 0 {
+            let n: i32 = ticks.parse().unwrap();
+            assert_eq!(r["status"], "ok");
+            assert_eq!(r["initialized"], true);
+            assert_eq!(r["requested"], n);
+            assert_eq!(r["forward"], n);
+            assert_eq!(r["attempts"], n);
+            assert_eq!(r["last_confirmed"], n - 1);
+            for key in ["restores", "max_depth", "resimulated", "stalls"] {
+                assert_eq!(r[key], 0);
+            }
+            assert_eq!(
+                r["identity"]["rom_sha256"],
+                hash(self.cwd.join("game.axrom"))
+            );
+            if args.ends_with("--paced") {
+                assert!(elapsed.as_nanos() * 120 >= n as u128 * 1_000_000_000);
+            }
+        } else {
+            assert!(r["result"].is_null());
+            if exit != 4 || r["phase"] != "update" {
+                assert_eq!(r["initialized"], false);
+                assert_eq!(r["forward"], 0);
+                assert_eq!(r["attempts"], 0);
+                assert_eq!(r.get("last_confirmed"), Some(&Value::Null));
+            }
+        }
+        if matches!(
+            out,
+            "both" | "wait" | "edited" | "neutral" | "work" | "renamed" | "long"
+        ) {
+            println!("{out}: {elapsed:?}, {} bytes, {}", bytes.len(), r);
+        }
+        r
+    }
+}
+
+impl Drop for Case {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+
+fn score(one: i32, two: i32) -> Value {
+    json!({"tick":1,"outcome":{"kind":"scores","teams":false,"values":{"1":one,"2":two}}})
+}
+
+#[test]
+fn inspect_moved_round_without_a_session() {
+    let c = Case::empty("inspect");
+    fs::create_dir(&c.cwd).unwrap();
+    c.export(PROJECT, include_str!("../examples/pickup/round.luau"));
+    let path = c.cwd.join("game.axrom");
+    let good = fs::read(&path).unwrap();
+    let view = c.inspect();
+    assert_eq!(view["packaged"], good.len());
+    assert_eq!(view["envelope"], 3);
+    assert_eq!(view["manifest"], 2);
+    assert_eq!(view["contract"], 1);
+    assert_eq!(view["duration_seconds"], Value::Null);
+    assert_eq!(view["actions"], json!([["move", "button"]]));
+    assert_eq!(
+        view["modes"]["pickup-duel"],
+        json!([{ "seats":2,"teams":[] },{ "seats":2,"teams":[1,1] }])
+    );
+    assert_eq!(view["mesh"]["id"], "pickup");
+    assert_eq!(view["mesh"]["stored"], 183);
+    assert_eq!(view["mesh"]["decoded"], 151);
+    assert_eq!(view["planned_gpu"], 108);
+    assert_eq!(
+        view["resident"],
+        35 + include_bytes!("../examples/pickup/round.luau").len() + 151
+    );
+    assert_eq!(fs::read(&path).unwrap(), good);
+    assert_eq!(c.cwd.read_dir().unwrap().count(), 1);
+    for len in [12, 16_777_217] {
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        let out = Command::new(DEVKIT)
+            .current_dir(&c.cwd)
+            .args(["inspect", "rom", "game.axrom"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .contains(if len == 12 {
+                    "truncated header"
+                } else {
+                    "exceeds 16777216"
+                })
+        );
+    }
+    c.put("game.axrom", &good);
+    assert_eq!(c.inspect(), view);
+    c.put("session.json", SESSION.replace("pickup-duel", "other"));
+    assert_eq!(
+        c.run("mismatch", "4", "--neutral", 2)["reason"],
+        "context_mismatch"
+    );
+    c.put(
+        "session.json",
+        SESSION.replace("distance\":2", "distance\":1"),
+    );
+    c.put("move.json", SCHEMA);
+    c.put("both.bin", script(b"PPHHHHRR"));
+    assert_eq!(
+        c.run("round", "4", BOTH, 0)["result"],
+        json!({"tick":2,"outcome":{"kind":"scores","teams":false,"values":{"1":1,"2":0}}})
+    );
+    assert_eq!(fs::read(path).unwrap(), good);
+}
+
+#[test]
+fn menu_widgets_match_shared_source() {
+    assert_eq!(
+        include_str!("../examples/menu/widgets.luau"),
+        include_str!("../apps/shared/widgets.luau"),
+        "refresh examples/menu/widgets.luau from apps/shared/widgets.luau"
+    );
+}
+
+#[test]
+#[ignore = "requires an offscreen GPU adapter"]
+fn menu_pixels() {
+    let mut c = Case::empty("menu");
+    fs::create_dir(&c.cwd).unwrap();
+    assert!(
+        export_command()
+            .arg("examples/menu")
+            .arg(c.cwd.join("game.axrom"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    c.put(
+        "session.json",
+        include_bytes!("../examples/menu/session.json"),
+    );
+    c.put("move.json", SCHEMA);
+    c.put("both.bin", script(b"IIPIRIIP"));
+    c.command = "check-texture";
+    for (out, input) in [("first", "--neutral"), ("second", BOTH)] {
+        c.invoke(out, "4", input, 0);
+        // The texture check replays the first and last tick at each size.
+        for (name, w, h) in [("frame-2.raw", 640, 256), ("frame-4.raw", 768, 320)] {
+            let bytes = fs::read(c.cwd.join(out).join(name)).unwrap();
+            assert_eq!(bytes.len(), w * h * 4);
+            for seat in [0, w / 2] {
+                for (row, top) in [("first", 24), ("second", 64)] {
+                    let mut gold = false;
+                    let edge = |y| (h - w * 128 / 320) / 2 + y * w / 320;
+                    for y in edge(top + 2)..edge(top + 30) {
+                        for x in 0..w / 2 {
+                            let i = (y * w + seat + x) * 4;
+                            let [b, g, r, _] = bytes[i..i + 4] else {
+                                unreachable!()
+                            };
+                            if x == w / 4 && y == edge(top + 16) {
+                                assert_eq!(b > 150 && g > 120, row == out);
+                            }
+                            gold |= r > 240 && g > 200 && b < 150;
+                        }
+                    }
+                    assert_eq!(gold, row == out, "{out} {name} seat {seat} row {row}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn staged_examples_use_portable_projects_and_fresh_outputs() {
+    let c = Case::empty("examples");
+    let cli = |args: &str, success: bool| {
+        let out = Command::new(DEVKIT)
+            .current_dir(&c.root)
+            .args(args.split_ascii_whitespace())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), success, "{args}: {out:?}");
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    };
+    let list = cli("examples", true);
+    assert!(list.contains("export PROJECT_DIR OUTPUT.axrom"));
+    for label in [
+        "pickup: Playable",
+        "F8",
+        "Space",
+        "right mouse",
+        "queries: Nonvisual",
+    ] {
+        assert!(list.contains(label));
+    }
+    for invalid in ["../escape", "NUL.txt", "a:b", "a/b", "a."] {
+        cli(&format!("copy pickup {invalid}"), false);
+    }
+    cli("try queries sensor", true);
+    let report = |dir: &str| -> Value {
+        serde_json::from_slice(&fs::read(c.root.join(dir).join("receipt/report.json")).unwrap())
+            .unwrap()
+    };
+    assert_eq!(
+        report("sensor")["result"]["outcome"]["values"],
+        json!({"1":126,"2":3})
+    );
+    cli("copy pickup source", true);
+    for args in [
+        "source bad.axrom",
+        "unknown source bad.axrom",
+        "export source",
+        "export source bad.axrom extra",
+        "inspect source bad.axrom",
+        "try pickup",
+        "copy pickup bad extra",
+    ] {
+        assert!(cli(args, false).contains("usage:"));
+        assert!(!c.root.join("bad.axrom").exists() && !c.root.join("bad").exists());
+    }
+    fs::rename(c.root.join("source"), &c.cwd).unwrap();
+    let entry = c.cwd.join("main.luau");
+    let round = include_str!("../examples/pickup/round.luau");
+    assert_eq!(fs::read_to_string(&entry).unwrap(), round);
+    assert_eq!(fs::read_to_string(c.cwd.join("mesh.json")).unwrap(), MESH);
+    c.put("edit.luau", "error('not a Game input')");
+    cli("check private-workspace one", true);
+    let first = hash(c.root.join("one/game.axrom"));
+    c.put("main.luau", round.replace("reward = 1", "reward = )"));
+    let bad = hash(&entry);
+    cli("copy pickup private-workspace", false);
+    assert_eq!(hash(&entry), bad);
+    assert!(cli("play private-workspace two", false).contains("main.luau:2:"));
+    assert!(!c.root.join("two").exists());
+    c.put("main.luau", round.replace("reward = 1", "reward = 2"));
+    cli("check private-workspace one", false);
+    cli("check private-workspace two", true);
+    assert_eq!(hash(c.root.join("one/game.axrom")), first);
+    assert_ne!(report("two")["identity"]["rom_sha256"], first);
+    assert_eq!(report("two")["identity"]["player_sha256"], hash(CONSOLE));
+    assert_eq!(
+        fs::read_to_string(c.cwd.join("edit.luau")).unwrap(),
+        "error('not a Game input')"
+    );
+}
+
+#[test]
+fn split_input_requires_an_explicit_window_and_supported_schema() {
+    let mut c = Case::new("split-mode");
+    for mode in ["run", "draw", "check-window", "check-texture"] {
+        c.command = mode;
+        assert_eq!(c.run(mode, "4", "--split-kbm", 2)["reason"], "usage");
+    }
+    c.command = "window";
+    c.run("mixed", "4", "--split-kbm --neutral", 2);
+    c.export(&PROJECT.replace("button", "vector"), ENTRY);
+    #[cfg(windows)]
+    assert_eq!(
+        c.run("wrong", "4", "--split-kbm", 2)["reason"],
+        "expected_one_button"
+    );
+    #[cfg(not(windows))]
+    assert_eq!(
+        c.run("unsupported", "4", "--split-kbm", 6)["reason"],
+        "split_kbm"
+    );
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires a Windows desktop and GPU; do not enable input"]
+fn unarmed_window_records_and_replays_without_devices() {
+    let mut c = Case::new("split-window");
+    c.command = "window";
+    c.invoke("live", "120", "--split-kbm", 0);
+    let dir = c.cwd.join("live");
+    let live: Value = serde_json::from_slice(&fs::read(dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(live["graphics"]["last_frame"]["presented"], true);
+    let frame = &live["graphics"]["last_frame"];
+    assert!(
+        frame["tick"].as_i64().unwrap() >= 0,
+        "only the initial draw was shown"
+    );
+    assert_eq!(frame["views"], 2);
+    assert_eq!(frame["predicted"], false);
+    assert_eq!(frame["mesh_upload"], false);
+    for pool in ["resident", "temporary", "planned_graphics"] {
+        assert_eq!(live["graphics"]["unloaded"][pool]["live"], 0);
+    }
+    assert_eq!(live["identity"]["neutral"], false);
+    assert_eq!(live["identity"]["paced"], true);
+    assert_eq!(live["artifacts"].as_array().unwrap().len(), 2);
+    for (i, name) in ["schema.json", "inputs.bin"].into_iter().enumerate() {
+        let path = dir.join(name);
+        assert_eq!(live["artifacts"][i]["sha256"], hash(&path));
+        fs::copy(path, c.cwd.join(name)).unwrap();
+    }
+    let recorded = fs::read(c.cwd.join("inputs.bin")).unwrap();
+    assert_eq!(recorded, vec![0; 120 * 2 * 44]);
+    c.command = "run";
+    let script = "--input-schema schema.json --inputs inputs.bin";
+    c.put("inputs.bin", &recorded[1..]);
+    assert_eq!(c.run("bad", "120", script, 2)["reason"], "truncated");
+    c.put("inputs.bin", recorded);
+    let replay = c.run("replay", "120", script, 0);
+    for key in ["forward", "last_confirmed", "result"] {
+        assert_eq!(live[key], replay[key]);
+    }
+    for key in [
+        "inputs_sha256",
+        "actions_sha256",
+        "context_sha256",
+        "rom_sha256",
+        "player_sha256",
+    ] {
+        assert_eq!(live["identity"][key], replay["identity"][key]);
+    }
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires a Windows desktop and GPU; do not enable input"]
+fn unarmed_window_retains_split_capability_when_lighting_changes() {
+    let mut c = Case::new("split-lit");
+    c.command = "window";
+    let entry = ENTRY
+        .replace(
+            "local pickup, x, score",
+            "duel.lit = true; local pickup, x, score",
+        )
+        .replace(
+            "ax.mesh(0.25, 0, 0, 16711680)",
+            "if s.lit then ax.mesh(0.25, 0, 0, {}) else ax.mesh(0.25, 0, 0, 16711680) end",
+        );
+    c.export(PROJECT, &entry);
+    c.invoke("lit", "120", "--split-kbm", 0);
+    let r: Value =
+        serde_json::from_slice(&fs::read(c.cwd.join("lit/report.json")).unwrap()).unwrap();
+    assert!(r["graphics"]["last_frame"]["tick"].as_i64().unwrap() >= 0);
+    let expected = json!(["cpu_game", "standard_mesh", "window", "split_kbm"]);
+    assert_eq!(r["identity"]["required"], expected);
+    assert_eq!(r["identity"]["effective"], expected);
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires a Windows desktop and GPU; do not enable input"]
+fn unarmed_window_fault_keeps_observed_capabilities_and_boundary() {
+    let mut c = Case::new("split-fault");
+    c.command = "window";
+    let entry = ENTRY
+        .replace("local duel = {}", "local duel = {n = 0}")
+        .replace(
+            "local pickup, x, score",
+            "duel.n += 1; local pickup, x, score",
+        )
+        .replace("16711680)", "if s.n > 0 then {} else 16711680)");
+    let expected = json!(["cpu_game", "standard_mesh", "window", "split_kbm"]);
+    for (phase, anchor, counter) in [
+        ("draw", "local s = view.sample", "s.n"),
+        ("update", "duel.n += 1", "duel.n"),
+    ] {
+        // A paced dispatch may cross several ticks before the next draw.
+        let fault = format!("{anchor}; if {counter} >= 48 then error('private') end");
+        c.export(PROJECT, &entry.replace(anchor, &fault));
+        for (name, ticks, exit) in [("before", "32", 0), ("fault", "120", 4), ("after", "32", 0)] {
+            let out = format!("{phase}-{name}");
+            c.invoke(&out, ticks, "--split-kbm", exit);
+            let dir = c.cwd.join(out);
+            let bytes = fs::read_to_string(dir.join("report.json")).unwrap();
+            assert!(!bytes.contains("private"));
+            let r: Value = serde_json::from_str(&bytes).unwrap();
+            assert_eq!(r["identity"]["required"], expected);
+            assert_eq!(r["identity"]["effective"], expected);
+            if exit == 0 {
+                assert_eq!(r["forward"], 32);
+                assert_eq!(r["artifacts"].as_array().unwrap().len(), 2);
+                continue;
+            }
+            assert_eq!(r["phase"], phase);
+            assert_eq!(r["partial"], true);
+            assert!(r["result"].is_null());
+            assert_eq!(r["artifacts"], json!([]));
+            assert_eq!(dir.read_dir().unwrap().count(), 1);
+            let forward = r["forward"].as_i64().unwrap();
+            assert_eq!(r["last_confirmed"], forward - 1);
+            if phase == "draw" {
+                assert!(forward >= 48);
+                assert_eq!(r["failed_tick"], forward - 1);
+            } else {
+                assert_eq!(forward, 47);
+                assert_eq!(r["failed_tick"], 47);
+            }
+        }
+    }
+}
+
+#[test]
+fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
+    let c = Case::new("records");
+    let project = include_str!("../examples/pickup/records.toml");
+    let entry = include_str!("../examples/pickup/records.luau");
+    let edited = project
+        .replace("amount = 25", "amount = 40")
+        .replace("[2, 1, 3]", "[1, 1, 3]");
+    let entry = &entry.replace(
+        "local x, score",
+        r#"
+        local function check(record, expected)
+            for i = 1, 12 do assert(record.world[i] == expected[i]) end
+        end
+        check(lane, {-2,0,0, 0,1,0, 0,0,-1, 5,2,-1})
+        check(east, {1,0,0, 0,1,0, 0,0,1, 6,3,-4})
+        check(west, {-2,0,0, 0,1,0, 0,0,-1, if west.properties.amount == 25 then 1 else 3,3,-4})
+        assert(lane.properties.start == "west" and west.parent == nil)
+        local x, score"#,
+    );
+    c.export(project, entry);
+    let first = c.run("first", "4", "--neutral", 0);
+    c.export(&edited, entry);
+    let moved = c.run("moved", "4", "--neutral", 0);
+    // Parent T(5,2,-1) Ry(pi) S(2,1,1): world X goes from 1 to 3.
+    for (receipt, tick, amount) in [(&first, 0, 25), (&moved, 2, 40)] {
+        assert_eq!(receipt["identity"]["format"]["envelope"], 4);
+        assert_eq!(receipt["identity"]["mesh"]["id"], "pickup");
+        let mut expected = score(amount, 10);
+        expected["tick"] = json!(tick);
+        println!("expected {expected}, confirmed {}", receipt["result"]);
+        assert_eq!(receipt["result"], expected);
+    }
+    for key in ["player_sha256", "rules_sha256", "inputs_sha256", "mesh"] {
+        assert_eq!(first["identity"][key], moved["identity"][key]);
+    }
+    assert_ne!(
+        first["identity"]["rom_sha256"],
+        moved["identity"]["rom_sha256"]
+    );
+
+    let mut bad = fs::read(c.cwd.join("game.axrom")).unwrap();
+    let id = bad.windows(5).position(|w| w == b"\x04west").unwrap();
+    bad[id + 1] = b'W';
+    c.put("game.axrom", bad);
+    assert_eq!(c.run("invalid", "4", "--neutral", 3)["reason"], "admission");
+    c.export(&project.replacen("healthpack", "key", 1), entry);
+    assert!(c.run("key", "4", "--neutral", 0)["result"].is_null());
+
+    for (i, write) in [
+        "west.id = 'east'",
+        "west.world[10] = 9",
+        "local p = west.properties; p.amount = 0",
+    ]
+    .iter()
+    .enumerate()
+    {
+        c.export(project, &entry.replace("collect(1, west, 1)", write));
+        let r = c.run(&format!("write-{i}"), "1", "--neutral", 4);
+        assert_eq!(r["phase"], "update");
+        assert_eq!(r["forward"], 0);
+    }
+    // Ordinary ROM size and valid data, but copying it alone would exceed load work.
+    let mut heavy = format!("{PROJECT}\n[scene.fields]\n");
+    let name = "x".repeat(255);
+    let mut values = String::new();
+    for i in 0..240 {
+        heavy.push_str(&format!("f{i}='string'\n"));
+        values.push_str(&format!("f{i}='{name}'\n"));
+    }
+    for id in ["a", "b", "c"] {
+        heavy.push_str(&format!(
+            "[scene.records.{id}]\nkind='marker'\n[scene.records.{id}.properties]\n{values}"
+        ));
+    }
+    c.export(&heavy, "error('guest executed')");
+    let r = c.run("heavy", "1", "--neutral", 4);
+    assert_eq!(r["phase"], "load");
+    assert_eq!(r["reason"], "work_budget");
+    c.export(project, entry);
+    assert_eq!(first, c.run("retry", "4", "--neutral", 0));
+}
+
+#[test]
+fn moved_mesh_changes_geometry_not_the_rules() {
+    let c = Case::new("mesh");
+    let first = c.run("pickup", "4", BOTH, 0);
+    assert_eq!(first["identity"]["format"]["envelope"], 3);
+    let mut bad = fs::read(c.cwd.join("game.axrom")).unwrap();
+    bad.pop();
+    c.put("game.axrom", bad);
+    assert_eq!(c.run("truncated", "4", BOTH, 3)["reason"], "admission");
+    c.export_mesh(PROJECT, ENTRY, &MESH.replace("0.25", "0.5"));
+    let edited = c.run("raised", "4", BOTH, 0);
+    for (r, height) in [(&first, 0.25f32), (&edited, 0.5)] {
+        let mut geometry = Sha256::new();
+        for component in [
+            0., 0.75, 0., -0.5, 0., 0., 0., -0.75, 0., 0.5, 0., 0., 0., 0., height,
+        ] {
+            geometry.update(component.to_le_bytes());
+        }
+        for index in [0u32, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4] {
+            geometry.update(index.to_le_bytes());
+        }
+        assert_eq!(
+            r["identity"]["mesh"],
+            json!({
+                "id":"pickup", "vertices":5, "indices":12,
+                "bounds":[[-0.5,-0.75,0.0],[0.5,0.75,height]],
+                "geometry_sha256":format!("{:x}",geometry.finalize())
+            })
+        );
+        assert_eq!(r["result"], score(1, 0));
+    }
+    for key in ["player_sha256", "rules_sha256", "inputs_sha256"] {
+        assert_eq!(first["identity"][key], edited["identity"][key]);
+    }
+    assert_ne!(
+        first["identity"]["rom_sha256"],
+        edited["identity"]["rom_sha256"]
+    );
+}
+
+#[test]
+fn mesh_draw_without_an_asset_is_rejected_before_opening_devices() {
+    let mut c = Case::new("mesh-required");
+    c.export(&PROJECT.replace("mesh = \"pickup\"\n", ""), ENTRY);
+    for mode in ["window", "check-window", "check-texture"] {
+        c.command = mode;
+        c.invoke(mode, "4", BOTH, 3);
+        let report: Value =
+            serde_json::from_slice(&fs::read(c.cwd.join(mode).join("report.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["reason"], "missing_mesh");
+        assert_eq!(report["phase"], "presentation");
+        assert_eq!(report["forward"], 4);
+        assert!(report.get("graphics").is_none() && report["artifacts"] == json!([]));
+    }
+    c.command = "run";
+    assert_eq!(c.run("cpu", "4", BOTH, 0)["result"], score(1, 0));
+}
+
+#[test]
+fn moved_rom_draws_both_local_huds_only_on_request() {
+    let mut c = Case::new("views");
+    let binary = hash(CONSOLE);
+    for (name, points) in [("original", 1), ("double", 2)] {
+        if points == 2 {
+            c.export(
+                PROJECT,
+                &ENTRY.replace("score[slot] += 1", "score[slot] += 2"),
+            );
+        }
+        c.command = "run";
+        let cpu = c.run(name, "4", WAIT, 0);
+        assert!(cpu.get("views").is_none());
+        c.command = "draw";
+        let draw = c.run(&format!("draw-{name}"), "4", WAIT, 0);
+        assert_eq!(draw["identity"]["player_sha256"], binary);
+        assert_eq!(
+            draw["identity"]["effective"],
+            json!(["cpu_game", "draw_rects"])
+        );
+        assert_eq!(
+            draw["identity"]["inputs_sha256"],
+            cpu["identity"]["inputs_sha256"]
+        );
+        assert_eq!(draw["result"], score(0, points));
+        assert_eq!(cpu["result"], draw["result"]);
+        // Seed 2, wait: reset then move to -1/+1. Only slot two scored.
+        let [p, a, b] = [
+            [80, 40, 4, 4, 16777215],
+            [68, 32, 6, 6, 65535],
+            [92, 48, 6, 6, 16776960],
+        ];
+        assert_eq!(
+            draw["views"],
+            json!([
+                {"slot":1,"rects":[p,a,b,[8,8,1,4,65535],[8,16,1+points*8,2,16776960]]},
+                {"slot":2,"rects":[p,a,b,[8,8,1,2,65535],[8,16,1+points*8,4,16776960]]}
+            ])
+        );
+    }
+    // A second-view write must not leak the first view or a partial result.
+    let bad = ENTRY.replace(
+        "local s = view.sample",
+        "local s = view.sample; if view.slot == 2 then s.score[1] = 9 end",
+    );
+    c.export(PROJECT, &bad);
+    c.invoke("refused", "4", WAIT, 4);
+    let r: Value =
+        serde_json::from_slice(&fs::read(c.cwd.join("refused/report.json")).unwrap()).unwrap();
+    assert_eq!(r["phase"], "draw");
+    assert_eq!(r["forward"], 4);
+    assert_eq!(r["partial"], true);
+    assert!(r.get("views").is_none() && r["result"].is_null());
+    c.command = "run";
+    assert_eq!(c.run("still-headless", "4", WAIT, 0)["result"], score(0, 1));
+}
+
+#[test]
+fn ordinary_edit_changes_confirmed_play_not_the_console() {
+    let binary = hash(CONSOLE);
+    let c = Case::new("rules");
+    let script_only = PROJECT.replace("mesh = \"pickup\"\n", "");
+    c.export(&script_only, ENTRY);
+    let rom = fs::read(c.cwd.join("game.axrom")).unwrap();
+    assert_eq!(&rom[4..12], b"\x02\0\x02\0\x23\0\0\0");
+    assert_eq!(&rom[44..51], b"\x01\x04move\0");
+    for (name, args, want, inputs) in [
+        ("neutral", "--neutral", Value::Null, vec![0; 352]),
+        ("both", BOTH, score(1, 0), script(b"PPHHRRPP")),
+        ("wait", WAIT, score(0, 1), script(b"PPRHIRPP")),
+    ] {
+        let mut straight = c.run(name, "4", args, 0);
+        assert_eq!(straight["result"], want);
+        let id = &straight["identity"];
+        assert_eq!(id["format"]["envelope"], 2);
+        assert!(id.get("mesh").is_none());
+        assert_eq!(id["player_sha256"], binary);
+        assert_eq!(id["seed"], 2);
+        assert_eq!(id["inputs_sha256"], format!("{:x}", Sha256::digest(inputs)));
+        assert_eq!(id["hz"], 120);
+        assert_eq!(id["paced"], false);
+        straight["identity"]["paced"] = json!(true);
+        assert_eq!(
+            straight,
+            c.run(&format!("{name}-paced"), "4", &format!("{args} --paced"), 0)
+        );
+    }
+    let edited = ENTRY.replace("score[slot] += 1", "score[slot] += 2");
+    c.export(&script_only, &edited);
+    let changed = c.run("edited", "4", BOTH, 0);
+    assert_eq!(changed["result"], score(2, 0));
+    assert_eq!(changed["identity"]["player_sha256"], binary);
+    assert_eq!(hash(CONSOLE), binary);
+    c.run("long", "4096", "--neutral", 0);
+}
+
+#[test]
+fn compiler_limits_are_separate_from_entry_size_and_gameplay() {
+    let c = Case::new("compile");
+    let mut entry = String::new();
+    for name in ["comment", "literals"] {
+        if name == "literals" {
+            entry = format!("local data = {{{}}}\n", "1234,".repeat(12_000));
+        }
+        entry.push_str(ENTRY);
+        entry.push_str("\n--");
+        entry.push_str(&"x".repeat(65536 - entry.len()));
+        c.export(PROJECT, &entry);
+        let r = c.run(name, "4", BOTH, 0);
+        assert_eq!(r["result"], score(1, 0));
+        assert_eq!(r["limits"]["compiler_process_bytes"], 128 << 20);
+        assert_eq!(r["limits"]["compiler_cpu_seconds"], 1);
+    }
+    entry.push('x');
+    c.export(PROJECT, &entry);
+    assert_eq!(
+        c.run("over", "4", BOTH, 6)["reason"],
+        "compiler_input_limit"
+    );
+}
+
+#[test]
+fn canonical_actions_and_compatibility_aliases_reach_the_console() {
+    let c = Case::new("canonical");
+    let mut actions: Vec<_> = (0..33).map(|i| (format!("b{i}"), "button")).collect();
+    actions.extend([("look".into(), "delta"), ("wheel".into(), "delta")]);
+    let project = PROJECT.replace(r#"[["move", "button"]]"#, &json!(actions).to_string());
+    let entry = r#"
+        local first = ax.random_u16()
+        local second
+        return {
+            init = function() second = random_u16() end,
+            update = function()
+                local s = ax.input(1)
+                assert(s.buttons.held[1] == 256 and s.buttons.held[2] == 1 and s.held == 0)
+                assert(s.buttons.pressed[1] == 256 and s.pressed == 0)
+                assert(ax.held(1,9) and ax.pressed(1,9) and ax.held(1,33))
+                assert(not ax.pressed(1,33) and ax.held(1,64)==false)
+                assert(not ax.held(2,1) and ax.pressed(2,1)==true and ax.released(2,1)==true)
+                assert(s.deltas[1][1] == -18 and s.deltas[1][2] == 19)
+                assert(s.deltas[2][1] == 32767 and s.deltas[2][2] == -21)
+                assert(s.motion[1] == -18 and s.motion[2] == 19)
+                ax.finish_match({scores = {first, second}})
+            end,
+            draw = function() end,
+        }
+    "#;
+    c.export(&project, entry);
+    let schema: Vec<_> = actions
+        .iter()
+        .map(|(name, kind)| json!({"name":name,"kind":kind}))
+        .collect();
+    c.put(
+        "actions.json",
+        json!({"version":1,"actions":schema}).to_string(),
+    );
+    // Slot 1 holds bits 8 and 32, newly pressing bit 8. Slot 2 taps within the tick.
+    let mut tick = [0; 88];
+    tick[44 + 8] = 1;
+    tick[44 + 16] = 1;
+    tick[1] = 1;
+    tick[4] = 1;
+    tick[9] = 1;
+    tick[36..44].copy_from_slice(&[0xee, 0xff, 19, 0, 0xff, 0x7f, 0xeb, 0xff]);
+    c.put("tick.bin", tick);
+    let r = c.run(
+        "mixed",
+        "1",
+        "--input-schema actions.json --inputs tick.bin",
+        0,
+    );
+    // First two pinned Luau draws for seed 2, not two separately seeded streams.
+    assert_eq!(r["result"]["tick"], 0);
+    assert_eq!(
+        r["result"]["outcome"]["values"],
+        json!({"1":16692,"2":18192})
+    );
+}
+
+#[test]
+fn declarations_are_independent_and_ordered() {
+    let c = Case::new("actions");
+    let declaration = r#"actions = [["move", "button"]]"#;
+    c.export(&PROJECT.replace(declaration, ""), ENTRY);
+    assert_eq!(c.run("absent", "4", BOTH, 3)["reason"], "missing_schema");
+    c.export(&PROJECT.replace(declaration, "actions = []"), ENTRY);
+    c.run("empty", "4", "--neutral", 0);
+    c.run("not-empty", "4", BOTH, 2);
+
+    let two = PROJECT.replace(
+        declaration,
+        "actions = [['move','button'],['aim','vector']]",
+    );
+    c.export(&two, ENTRY);
+    let ordered = r#"{"version":1,"actions":[{"name":"move","kind":"button"},{"name":"aim","kind":"vector"}]}"#;
+    c.put("move.json", ordered);
+    assert_eq!(c.run("ordered", "4", BOTH, 0)["result"], score(1, 0));
+    c.put("move.json", ordered.replace("vector", "delta"));
+    assert_eq!(c.run("kind", "4", BOTH, 2)["field"], "actions[1].kind");
+    c.put("move.json", ordered);
+    c.export(
+        &two.replace(
+            "['move','button'],['aim','vector']",
+            "['aim','vector'],['move','button']",
+        ),
+        ENTRY,
+    );
+    assert_eq!(c.run("order", "4", BOTH, 2)["field"], "actions[0].name");
+    let mut bad = fs::read(c.cwd.join("game.axrom")).unwrap();
+    bad[44] = 1;
+    c.put("game.axrom", bad);
+    c.run("trailing", "4", BOTH, 3);
+}
+
+#[test]
+fn session_roster() {
+    let c = Case::with_project(
+        "query-roster",
+        include_str!("../examples/queries/ax.toml"),
+        include_str!("../examples/queries/main.luau"),
+    );
+    let session = include_str!("../examples/pickup/session.json");
+    c.put("session.json", session);
+    let good = c.run("control", "14", "--neutral", 0);
+    assert_eq!(good["result"]["outcome"]["values"], json!({"1":126,"2":3}));
+    for (name, field, value) in [
+        ("zero", "player_count", json!(0)),
+        ("over", "player_count", json!(17)),
+        ("teams", "teams", json!([1])),
+        ("saves", "starting_saves", json!([null])),
+        ("slots", "slots", json!([2, 1])),
+        ("multiple", "teams", json!([])),
+    ] {
+        let mut bad: Value = serde_json::from_str(session).unwrap();
+        bad[field] = value;
+        if name == "multiple" {
+            bad["starting_saves"] = json!([]);
+            bad["slots"] = json!([]);
+        }
+        c.put("session.json", bad.to_string());
+        let r = c.run(name, "14", "--neutral", 2);
+        assert_eq!(r["reason"], "invalid_roster");
+        assert_eq!(r["field"], format!("session.{field}"));
+    }
+    c.put("session.json", session);
+    assert_eq!(c.run("recovered", "14", "--neutral", 0), good);
+}
+
+#[test]
+fn admission_and_output_fail_closed() {
+    let c = Case::new("admission");
+    c.export(&PROJECT.replace("mesh = \"pickup\"\n", ""), ENTRY);
+    let good = fs::read(c.cwd.join("game.axrom")).unwrap();
+    for (name, at, byte) in [
+        ("magic", 0, 0),
+        ("version", 4, 3),
+        ("schema", 6, 3),
+        ("count", 44, 71),
+        ("name", 45, 255),
+        ("kind", 50, 4),
+    ] {
+        let mut bad = good.clone();
+        bad[at] = byte;
+        c.put("game.axrom", bad);
+        c.run(name, "4", BOTH, 3);
+    }
+    let inject = |code: &[u8]| {
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(code, 1);
+        let mut bad = good[..51].to_vec();
+        bad[12..16].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+        bad.extend((code.len() as u32).to_le_bytes());
+        bad.extend(compressed);
+        c.put("game.axrom", bad);
+    };
+    inject(b"return require('private')");
+    assert_eq!(c.run("import", "4", BOTH, 3)["phase"], "compile");
+    for (name, prefix) in [
+        ("optimize", "--!optimize 2"),
+        ("native", "--!native"),
+        ("attribute", "@native local function f() end"),
+        ("iteration", "for k in {} do end"),
+        ("length", "local n=#{}"),
+        ("identity", "local s=`{ {1} }`"),
+        ("type-plain", "type A = typeof(`text`)"),
+        ("type-interp", "type A = typeof(`id {1}`)"),
+        ("type-pack", "type F = () -> (number, typeof(#{}))"),
+        ("numeric", "local n=2^3"),
+        ("cr", "-- comment\rhidden"),
+    ] {
+        inject(format!("{prefix}\n{ENTRY}").as_bytes());
+        let report = c.run(name, "4", BOTH, 3);
+        assert_eq!(report["reason"], "invalid_source");
+        assert_eq!(report["phase"], "compile");
+    }
+    inject(b"return { private = ");
+    assert_eq!(c.run("syntax", "4", BOTH, 3)["reason"], "invalid_source");
+    inject(&mlua::chunk::Compiler::new().compile(ENTRY).unwrap());
+    assert!(
+        c.run("bytecode", "4", BOTH, 3)["detail"]
+            .as_str()
+            .unwrap()
+            .contains("bytecode")
+    );
+    let mut oversize = good.clone();
+    oversize.resize(16_777_217, 0);
+    c.put("game.axrom", oversize);
+    assert!(
+        c.run("oversize", "4", BOTH, 3)["detail"]
+            .as_str()
+            .unwrap()
+            .contains("exceeds")
+    );
+    c.put("game.axrom", good);
+    for n in ["0", "4097"] {
+        c.run(n, n, "--neutral", 2);
+    }
+    for (name, from, to) in [
+        ("slots", "[1,2]", "[2,1]"),
+        ("teams", "\"teams\":[1,2]", "\"teams\":[1,1]"),
+        ("seed", "\"seed\":2,", ""),
+        ("save", "null,null", "null,1"),
+        ("dup", "\"spawn_distance\":2", "\"a\":1,\"a\":2"),
+    ] {
+        c.put("session.json", SESSION.replace(from, to));
+        c.run(name, "4", BOTH, 2);
+    }
+    c.put("session.json", SESSION);
+    c.put("move.json", SCHEMA.replace("move", "fire"));
+    let r = c.run("renamed", "4", BOTH, 2);
+    assert_eq!(r["reason"], "schema_mismatch");
+    assert_eq!(r["field"], "actions[0].name");
+    assert!(r["failed_tick"].is_null());
+    c.put(
+        "move.json",
+        r#"{"version":1,"actions":[["move","button"]]}"#,
+    );
+    c.run("unnamed", "4", BOTH, 2);
+    c.put(
+        "move.json",
+        SCHEMA.replace(r#""button""#, r#"{"button":null}"#),
+    );
+    c.run("wrong-type", "4", BOTH, 2);
+    c.put("move.json", format!("{SCHEMA}{}", " ".repeat(16384)));
+    c.run("oversize-json", "4", BOTH, 2);
+    c.put("move.json", SCHEMA);
+    let mut data = script(b"PPHHRRPP");
+    c.put("both.bin", &data[..351]);
+    assert_eq!(c.run("short", "4", BOTH, 2)["failed_tick"], 3);
+    data[44 * 5] = 2;
+    c.put("both.bin", &data);
+    assert_eq!(c.run("undeclared", "4", BOTH, 2)["failed_tick"], 2);
+    data.push(0);
+    c.put("both.bin", data);
+    c.run("extra", "4", BOTH, 2);
+    c.run("missing", "4", "--inputs both.bin", 2);
+    c.run("device", "4", "--input-schema NUL --inputs both.bin", 2);
+    c.run(
+        "absent",
+        "4",
+        "--input-schema absent.json --inputs both.bin",
+        5,
+    );
+    let before = hash(c.cwd.join("short/report.json"));
+    c.invoke("short", "4", WAIT, 5);
+    assert_eq!(hash(c.cwd.join("short/report.json")), before);
+    c.invoke("../escape", "4", WAIT, 2);
+    assert!(!c.root.join("escape").exists());
+    c.invoke(c.root.to_str().unwrap(), "4", WAIT, 2);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("wait.bin", c.cwd.join("link")).unwrap();
+        c.run("symlink", "4", "--input-schema move.json --inputs link", 2);
+        std::os::unix::fs::symlink("..", c.cwd.join("dirlink")).unwrap();
+        c.invoke("dirlink", "4", WAIT, 5);
+        assert!(!c.root.join("report.json").exists());
+    }
+    assert_eq!(c.run("retry", "4", WAIT, 0)["result"], score(0, 1));
+}
+
+#[test]
+fn collected_updates_or_terminal_fault() {
+    // Each call creates a different 1 MiB string plus its predecessors.
+    // Six successful calls cannot fit without reclaiming the dead strings.
+    let entry = r#"
+        local n=0
+        return {init=function() end, draw=function() end, update=function()
+            n+=1
+            if n==2 then ax.finish_match({scores={n,7}}) end
+            local x=n..''
+            for i=1,20 do x=x..x end
+        end}
+    "#;
+    let c = Case::with_project("collection", PROJECT, entry);
+    let ok = c.run("at", "6", "--neutral", 0);
+    assert_eq!(ok["result"], score(2, 7));
+    for (reason, body) in [
+        ("memory_budget", "x=x..x"),
+        ("work_budget", "for i=1,10000 do end"),
+    ] {
+        c.export(
+            PROJECT,
+            &entry.replace(
+                "do x=x..x end",
+                &format!("do x=x..x end; if n==2 then {body} end"),
+            ),
+        );
+        let r = c.run(reason, "6", "--neutral", 4);
+        assert_eq!(r["reason"], reason);
+        assert_eq!(r["phase"], "update");
+        assert_eq!(r["failed_tick"], 1);
+        assert_eq!(r["forward"], 1);
+        assert_eq!(r["last_confirmed"], 0);
+        assert_eq!(r, c.run(&format!("repeat-{reason}"), "6", "--neutral", 4));
+    }
+    c.export(PROJECT, entry);
+    assert_eq!(ok, c.run("fresh", "6", "--neutral", 0));
+}
+
+#[path = "support/access_diff.rs"]
+mod access_diff;
+const ACCESS_TEST: &str = "--test console profile_access";
+
+fn access_report(c: &Case, name: &str, exit: i32) -> Value {
+    // Keep the shared exit, privacy and report assertions intact. A failed
+    // invocation has no trustworthy report to include in the diagnostic.
+    std::panic::catch_unwind(|| c.run(name, "4", BOTH, exit)).unwrap_or_else(|_| {
+        panic!(
+            "{}",
+            access_diff::diff(
+                "Game",
+                name,
+                json!({"exit":exit,"report":"valid"}),
+                json!({"fault":"Console invocation or report failed"})
+            )
+        )
+    })
+}
+
+fn access_value(path: &str, expected: Value, actual: &Value) {
+    if actual != &expected {
+        panic!(
+            "{}",
+            access_diff::diff("Game", path, expected, actual.clone())
+        );
+    }
+}
+
+#[test]
+fn profile_access() {
+    let entry = include_str!("fixtures/access.luau");
+    let mut c = Case::with_project("access", PROJECT, entry);
+    c.command = "draw";
+    let report = access_report(&c, "access", 0);
+    access_value("finish_match.result", score(2, 3), &report["result"]);
+    access_value(
+        "draw.rect",
+        json!([[1, 2, 3, 4, 5]]),
+        &report["views"][0]["rects"],
+    );
+    println!("access: {} {}", report["identity"], report["result"]);
+    c.command = "run";
+    for (name, statement) in [
+        ("phase", "ax.input(1)"),
+        ("held", "ax.held(1,1)"),
+        ("pressed", "ax.pressed(1,1)"),
+        ("released", "ax.released(1,1)"),
+        ("readonly", "ax.session = error"),
+        ("method", "local suffix = ('abc'):sub(2)"),
+        ("identity", "local s = ('%s'):format({})"),
+        ("clock", "local t = os.clock()"),
+        ("debug", "local d = debug; local trace = d.traceback()"),
+        (
+            "output",
+            "local log = {write = print}; log.write('private')",
+        ),
+        ("builtin", "local n = math.abs(-1)"),
+    ] {
+        c.export(
+            PROJECT,
+            &entry.replace(
+                "init = function()",
+                &format!("init = function() {statement}"),
+            ),
+        );
+        let fault = access_report(&c, name, 4);
+        access_value(&format!("{name}.phase"), json!("init"), &fault["phase"]);
+        access_value(
+            &format!("{name}.reason"),
+            json!("guest_error"),
+            &fault["reason"],
+        );
+    }
+}
+
+#[test]
+fn callbacks_and_failed_tick_are_not_guest_diagnostics() {
+    let c = Case::new("faults");
+    for name in ["init", "update", "draw"] {
+        let source = format!(
+            "local function f() error('private') end; local c={{init=f,update=f,draw=f}}; c.{name}=false; return c"
+        );
+        c.export(PROJECT, &source);
+        assert_eq!(c.run(name, "4", BOTH, 3)["field"], name);
+    }
+    c.export(PROJECT, "error('private')");
+    assert_eq!(c.inspect()["execution"], "not run");
+    c.put("move.json", SCHEMA.replace("move", "fire"));
+    assert_eq!(
+        c.run("before-load", "4", BOTH, 2)["reason"],
+        "schema_mismatch"
+    );
+    c.put("move.json", SCHEMA);
+    assert_eq!(c.run("load", "4", BOTH, 4)["phase"], "load");
+    c.export(
+        PROJECT,
+        "local function f() end; return {init=function() error('private') end,update=f,draw=f}",
+    );
+    assert_eq!(c.run("bad-init", "4", BOTH, 4)["phase"], "init");
+    let source = r#"
+        local n
+        return {init=function() assert(n==nil); n=0 end,
+            draw=function() error('private draw') end,
+            update=function()
+                assert(fixture==nil and fixture_session==nil and os==nil and io==nil and print==nil)
+                assert(ax.session().teams[2]==2 and ax.session().params.spawn_distance==2)
+                n+=1
+                if n==1 then ax.finish_match({scores={ax.session().seed}}) end
+                if n==3 then while true do end end
+                assert(n<=4)
+            end}
+    "#;
+    c.export(PROJECT, source);
+    let work = c.run("work", "4", WAIT, 4);
+    assert_eq!(work["failed_tick"], 2);
+    assert_eq!(work["forward"], 2);
+    assert_eq!(work["last_confirmed"], 1);
+    assert_eq!(work["reason"], "work_budget");
+    assert_eq!(work, c.run("repeat", "4", WAIT, 4));
+    c.export(
+        PROJECT,
+        &source.replace(
+            "while true do end",
+            "error('private VM work budget exhausted',0)",
+        ),
+    );
+    assert_eq!(c.run("guest", "4", WAIT, 4)["reason"], "guest_error");
+    c.export(
+        PROJECT,
+        &source.replace("while true do end", "local x='x'; for i=1,24 do x=x..x end"),
+    );
+    assert_eq!(c.run("heap", "4", WAIT, 4)["reason"], "memory_budget");
+    c.export(PROJECT, &format!("{ENTRY}--{}", "x".repeat(65536)));
+    c.run("compiler", "4", WAIT, 6);
+    c.export(PROJECT, &source.replace("while true do end", ""));
+    c.put("session.json", SESSION.replace("\"seed\":2", "\"seed\":73"));
+    let r = c.run("retry", "4", WAIT, 0);
+    assert_eq!(r["result"]["tick"], 0);
+    assert_eq!(r["result"]["outcome"]["values"], json!({"1":73}));
+}
