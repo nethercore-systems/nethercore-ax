@@ -75,19 +75,20 @@ impl Inputs {
             }
             let file = root.join(relative);
             let parent = file.parent().ok_or("Invalid source folder")?;
+            let name = relative
+                .to_str()
+                .ok_or("Invalid source name")?
+                .replace(std::path::MAIN_SEPARATOR, "/");
             if (parent != root && parent.parent() != Some(root))
                 || parent.canonicalize().ok().as_deref() != Some(parent)
             {
-                return Err("Project folder changed".into());
+                return Err(format!(
+                    "{name}: project folder changed; restore the folder"
+                ));
             }
-            let name = file
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or("Invalid source name")?;
-            let bytes =
-                super::read_bytes(parent, name, limit.min(remaining)).map_err(|e| e.detail)?;
+            let bytes = super::read_input(&file, format_args!("{name}:1"), limit.min(remaining))?;
             if bytes.len() > limit.min(remaining) || Sha256::digest(&bytes)[..] != expected[..] {
-                return Err(format!("{} changed", relative.display()));
+                return Err(format!("{name} changed"));
             }
             remaining -= bytes.len();
         }

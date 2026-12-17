@@ -1,6 +1,6 @@
 //! One cancellable DevKit export per open Workshop. No importer runs on a
 //! background VM thread. The event loop alone commits the validated result.
-use super::{App, Budgets, INPUT_BYTES, Pool, Reservation, Result, Screen, projects::Scratch};
+use super::{App, Budgets, INPUT_BYTES, Pool, Reservation, Result, projects::Scratch};
 use ax_core::cartridge::{MAX_PACKAGED_BYTES, budget::CartridgeSlot, export::document::Inputs};
 use ax_core::game::{Game, limit_worker};
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,8 @@ use std::{
 const LEDGER: usize = 2 * INPUT_BYTES;
 const DIAGNOSTIC: usize = 2048;
 const TIMEOUT: Duration = Duration::from_secs(60);
-const STAGING: usize = MAX_PACKAGED_BYTES + LEDGER + DIAGNOSTIC;
+const REPLY: usize = LEDGER + DIAGNOSTIC;
+const STAGING: usize = MAX_PACKAGED_BYTES + REPLY;
 pub(super) const JOB: usize = STAGING + Game::COMPILER_BYTES;
 const TOO_LARGE: &str =
     "Import report exceeds the staging budget. Reduce the asset list and refresh.";
@@ -25,11 +26,14 @@ const TOO_LARGE: &str =
 struct Ledger {
     inputs: Inputs,
     report: String,
+    streams: String,
+    trackers: String,
     total: usize,
     sizes: BTreeMap<String, String>,
 }
 
-// The private reply is either a complete ledger or a bounded diagnostic.
+// A failure keeps its diagnostic allowance. A refused ROM can also use the
+// ledger allowance for compiler rows, never a candidate for publication.
 // Never redirect arbitrary runtime stderr (including panics) into staging.
 pub(crate) fn worker(root: &Path, output: &Path, mut out: impl Write) -> Result<()> {
     let limits = limit_worker(TIMEOUT.as_secs());
@@ -51,6 +55,22 @@ pub(super) fn export(root: &Path, output: &Path, mut out: impl Write) -> Result<
     let (build, inputs) = Inputs::compile(root, INPUT_BYTES)?;
     let report = build.report();
 
+    let mut bytes = vec![0; LEDGER];
+    let mut reply = std::io::Cursor::new(bytes.as_mut_slice());
+    let mut project = String::new();
+    if let Err(error) = ax_core::cartridge::check_packaged_size(build.bytes()) {
+        // Put the cause and remedy ahead of potentially many pages of assets.
+        // The worker appends the bounded publication diagnostic and exits 1.
+        report.write_summary(&mut project)?;
+        project.push('\n');
+        report.write_project(&mut project)?;
+        write!(reply, "{project}{}{}", report.trackers, report.streams).map_err(|_| TOO_LARGE)?;
+        let len = reply.position() as usize;
+        out.write_all(&bytes[..len])?;
+        return Err(error.into());
+    }
+    report.write_project(&mut project)?;
+    report.write_summary(&mut project)?;
     let mut sizes = BTreeMap::new();
     for m in &report.meshes {
         sizes.insert(
@@ -61,26 +81,20 @@ pub(super) fn export(root: &Path, output: &Path, mut out: impl Write) -> Result<
             ),
         );
     }
-    let mut bytes = vec![0; LEDGER];
-    let mut reply = std::io::Cursor::new(bytes.as_mut_slice());
     serde_json::to_writer(
         &mut reply,
         &Ledger {
             inputs,
-            report: report.to_string(),
+            report: project,
+            streams: report.streams.to_string(),
+            trackers: report.trackers.to_string(),
             total: report.final_bytes,
             sizes,
         },
     )
     .map_err(|_| TOO_LARGE)?;
     let len = reply.position() as usize;
-    if let Err(error) = build.publish(output) {
-        return Err(format!(
-            "{}: {error}",
-            report.to_string().lines().last().unwrap_or_default()
-        )
-        .into());
-    }
+    build.publish(output)?;
     out.write_all(&bytes[..len])?;
     Ok(())
 }
@@ -139,17 +153,15 @@ impl<'a> Import<'a> {
             self.worker.take(); // Staging stays charged until scratch is removed.
             if !status.success() {
                 let mut text = String::new();
-                File::open(self.scratch.0.join("ledger"))?
-                    .take(DIAGNOSTIC as u64)
-                    .read_to_string(&mut text)?;
+                let reply = File::open(self.scratch.0.join("ledger"))?;
+                if reply.metadata()?.len() > REPLY as u64 {
+                    return Err(TOO_LARGE.into());
+                }
+                reply.take(REPLY as u64).read_to_string(&mut text)?;
                 if text.is_empty() {
                     return Err("Import stopped. Reduce source size and retry.".into());
                 }
-                return Err(format!(
-                    "{} Check the source and refresh.",
-                    text.trim().trim_start_matches("ax-devkit: ")
-                )
-                .into());
+                return Err(text.into());
             }
             return Ok(true);
         }
@@ -321,7 +333,7 @@ fn import_process() -> Result<()> {
     std::fs::write(&manifest, original.replace("[meshes]", &rows))?;
     assert!(run().err().unwrap().to_string().contains(TOO_LARGE));
     assert_eq!(prior, app.state.get::<mlua::Table>("costs")?);
-    std::fs::write(&manifest, original)?;
+    std::fs::write(&manifest, &original)?;
     let allowance = INPUT_BYTES - std::fs::metadata(root.join("block/mesh.json"))?.len() as usize;
     bytes.resize(allowance + 1, b' ');
     std::fs::write(&source, &bytes)?;
@@ -373,10 +385,98 @@ fn import_process() -> Result<()> {
             .get::<String>("globe")?
             .starts_with(&format!("Source {allowance} "))
     );
-    discard(retry)
+    discard(retry)?;
+
+    // Both event orders, with a real completed reply still in staging.
+    let mut app = app;
+    let mut slot = None;
+    let mut assets = Vec::new();
+    let geometry = |m: ax_core::cartridge::StaticMesh<'_>| Ok(m.geometry().len());
+    app.click("assets")?;
+    for cancel_first in [true, false] {
+        app.click("refresh")?;
+        app.request_import(&mut slot, &jobs, &kit)?;
+        let job = slot.as_mut().unwrap();
+        let path = job.scratch.0.clone();
+        while !job.ready()? {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.click("cancelImport")?;
+        if cancel_first {
+            app.request_import(&mut slot, &jobs, &kit)?;
+            assert!(!app.poll_import(&mut slot, &mut assets, &budgets, geometry)?);
+            assert_eq!(app.state.get::<String>("message")?, "Refresh cancelled.");
+            assert_eq!(current, app.state.get::<mlua::Table>("costs")?);
+            assert!(assets.is_empty());
+        } else {
+            assert!(app.poll_import(&mut slot, &mut assets, &budgets, geometry)?);
+            app.request_import(&mut slot, &jobs, &kit)?;
+            assert_eq!(app.state.get::<String>("message")?, "Already committed.");
+            assert_ne!(current, app.state.get::<mlua::Table>("costs")?);
+            assert_eq!(assets, [240, 384]);
+        }
+        assert!(slot.is_none() && !app.state.get::<bool>("importing")?);
+        released(&path)?;
+    }
+    // A failed worker must not displace either the report or live placements.
+    let good = app.state.get::<mlua::Table>("costs")?;
+    app.click("nextMesh")?;
+    let moved = root.join("ball");
+    std::fs::rename(root.join("globe"), &moved)?;
+    for corrected in [false, true] {
+        if corrected {
+            std::fs::write(
+                &manifest,
+                original.replace("globe/mesh.json", "ball/mesh.json"),
+            )?;
+        }
+        app.click("refresh")?;
+        app.request_import(&mut slot, &jobs, &kit)?;
+        let path = slot.as_ref().unwrap().scratch.0.clone();
+        while !app.poll_import(&mut slot, &mut assets, &budgets, geometry)? {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        released(&path)?;
+        assert_eq!(assets, [240, 384]);
+        assert_eq!(app.state.get::<String>("mesh")?, "globe");
+        let costs = app.state.get::<mlua::Table>("costs")?;
+        if corrected {
+            assert!(costs.get::<String>(2)?.contains("ball/mesh.json"));
+            assert!(!app.state.get::<bool>("importError")?);
+        } else {
+            assert_eq!(costs, good);
+            let error = app.state.get::<String>("importError")?;
+            assert!(
+                error.contains("globe/mesh.json") && error.contains("restore"),
+                "{error}"
+            );
+        }
+    }
+    eprintln!(
+        "Import peaks: staging plus compiler {}, temporary {}, resident {}, graphics {}",
+        jobs.usage(Pool::Temporary).peak,
+        budgets.usage(Pool::Temporary).peak,
+        budgets.usage(Pool::Resident).peak,
+        budgets.usage(Pool::PlannedGraphics).peak
+    );
+    Ok(())
 }
 
 impl App {
+    pub(super) fn import_failed(&self, error: &dyn std::fmt::Display) -> Result<()> {
+        let text = error.to_string();
+        self.state.set("section", mlua::Nil)?;
+        self.state
+            .set("importError", &text[..text.floor_char_boundary(REPLY)])?;
+        let message = if self.state.get::<Option<String>>("panel")?.as_deref() == Some("ledger") {
+            ""
+        } else {
+            "Refresh failed. See Assets / Import error."
+        };
+        self.state.set("message", message)?;
+        Ok(())
+    }
+
     fn stage_ledger(&self, ledger: &Ledger) -> Result<mlua::Table> {
         Ok(self.vm.run(|lua| {
             let table = lua.create_table()?;
@@ -392,6 +492,12 @@ impl App {
                 ),
             )?;
             table.set(2, ledger.report.as_str())?;
+            // String keys belong to mesh IDs, including "streams" and "trackers".
+            for (slot, text) in [(4, &ledger.streams), (5, &ledger.trackers)] {
+                if !text.is_empty() {
+                    table.set(slot, text.as_str())?;
+                }
+            }
             Ok(table)
         })?)
     }
@@ -475,63 +581,66 @@ impl App {
             .verify(&root, limit)
             .map_err(|e| format!("{e}. Refresh again."))?;
         target.state.set("costs", data)?;
+        target.state.set("importError", mlua::Nil)?;
+        target.state.set("section", mlua::Nil)?;
         Ok((replacement, assets))
     }
-}
 
-impl<'a> Screen<'a> {
-    pub(super) fn request_import(&mut self, budgets: &'a Budgets) -> Result<()> {
-        let state = &self.app.state;
+    pub(super) fn request_import<'a>(
+        &self,
+        slot: &mut Option<Import<'a>>,
+        budgets: &'a Budgets,
+        executable: &Path,
+    ) -> Result<()> {
+        let state = &self.state;
         let cancel = state.get::<String>("request")? == "cancelImport";
         state.set("request", mlua::Nil)?;
         let message = if cancel {
-            if self.import.take().is_some() {
+            if slot.take().is_some() {
                 "Refresh cancelled."
             } else {
                 "Already committed."
             }
             .to_owned()
         } else {
-            match Import::start(&self.app, budgets, &std::env::current_exe()?) {
+            match Import::start(self, budgets, executable) {
                 Ok(job) => {
-                    self.import = Some(job);
+                    *slot = Some(job);
                     "Refreshing saved assets...".to_owned()
                 }
-                Err(e) => e.to_string(),
+                Err(e) => return self.import_failed(&e),
             }
         };
-        state.set("importing", self.import.is_some())?;
+        state.set("importing", slot.is_some())?;
         state.set("message", message)?;
         Ok(())
     }
-    pub(super) fn poll_import(&mut self, budgets: &'a Budgets) -> Result<()> {
-        let Some(job) = &mut self.import else {
-            return Ok(());
-        };
+    // Take the same slot as Cancel, on the event loop. A finished worker is
+    // still cancellable until this point; no window or device owns its result.
+    pub(super) fn poll_import<T>(
+        &mut self,
+        slot: &mut Option<Import<'_>>,
+        current: &mut Vec<T>,
+        budgets: &Budgets,
+        place: impl FnMut(ax_core::cartridge::StaticMesh<'_>) -> std::result::Result<T, String>,
+    ) -> Result<bool> {
+        let Some(job) = slot else { return Ok(false) };
         let ready = job.ready();
         if matches!(ready, Ok(false)) {
-            return Ok(());
+            return Ok(false);
         }
-        let job = self.import.take().unwrap();
-        let revision = job.revision.clone();
-        let scratch = &job.scratch.0;
-        self.app.state.set("importing", false)?;
-        let result = ready.and_then(|_| {
-            self.app.refresh(&revision, scratch, budgets, |mesh| {
-                super::placement(&self.native.display.device, budgets, mesh)
-            })
-        });
-        match result {
+        let job = slot.take().unwrap();
+        self.state.set("importing", false)?;
+        match ready.and_then(|_| self.refresh(&job.revision, &job.scratch.0, budgets, place)) {
             Ok((replacement, assets)) => {
                 if let Some(app) = replacement {
-                    self.app = app;
+                    *self = app;
                 }
-                self.assets = assets;
-                self.app.state.set("message", "Assets refreshed.")?;
+                *current = assets;
+                self.state.set("message", "Assets refreshed.")?;
             }
-            Err(e) => self.app.state.set("message", e.to_string())?,
+            Err(e) => self.import_failed(&e)?,
         }
-        self.window.request_redraw();
-        Ok(())
+        Ok(true)
     }
 }

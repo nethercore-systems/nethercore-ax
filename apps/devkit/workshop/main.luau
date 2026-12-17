@@ -148,21 +148,30 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             -- An external edit can remove every mesh. Keep the Refresh/Cancel group intact.
             local ancestor = if not i and s.group ~= 'import' then 'sceneBack' else nil
             row('sceneBack','Scene',8,8,74,32)
-            if s.costs then row('ledger',s.costs[3] and 'Last import' or 'Saved sizes',86,8,106,32) end
+            if s.importError or s.costs then
+                row('ledger',s.importError and 'Import error' or s.costs[3] and 'Last import' or 'Saved sizes',86,8,106,32)
+            end
             row(s.importing and 'cancelImport' or 'refresh',s.importing and 'Cancel' or 'Refresh',196,8,88,32,false,width,height,'import')
+            local costsTop = 110
             if i then
                 row('previousMesh','Previous',8,52,82,28)
                 row('nextMesh','Next',94,52,60,28)
                 row('orbit','Orbit',158,52,64,28)
                 row('in','Zoom +',226,52,70,28)
                 row('out','Zoom -',300,52,70,28)
-                row(false,'Mesh  '..i..' / '..#meshes..'   '..s.mesh..'   '..sources[s.mesh],8,84,width-16,26)
+                local title = 'Mesh  '..i..' / '..#meshes..'   '..s.mesh
+                local path = sources[s.mesh]
+                if (#title+3+#path)*8 > width-24 then
+                    row(false,title,8,84,width-16,26)
+                    row(false,path,8,costsTop,width-16,24)
+                    costsTop += 24
+                else row(false,title..'   '..path,8,84,width-16,26) end
             end
             if s.costs then
-                row(false,s.costs[s.mesh] or '',8,110,width-16,24)
-                row(false,(s.costs[3] and 'Outdated: ' or '')..s.costs[1],8,134,width-16,24)
+                row(false,s.costs[s.mesh] or '',8,costsTop,width-16,24)
+                row(false,(s.costs[3] and 'Outdated: ' or '')..s.costs[1],8,costsTop+24,width-16,24)
             end
-            s.view = {8,160,width-16,height-224}
+            s.view = {8,costsTop+50,width-16,height-costsTop-114}
             s.draws = i and {{nil,false,0xbbeeff,i}} or {}
             if event == 'paint' then
                 local n = (width-24)//8
@@ -174,7 +183,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
                 if action then s.capture=nil end
                 if action=='sceneBack' or event=='Escape' then
                     s.assets,s.angle,s.zoom,s.focus = nil,s.sceneAngle,s.sceneZoom,'assets'
-                elseif action=='ledger' then s.panel,s.focus='ledger','back'
+                elseif action=='ledger' then s.panel,s.focus,s.message='ledger','back',''
                 elseif action=='cancelImport' then s.request=action
                 elseif action=='refresh' then refreshAssets()
                 elseif action=='nextMesh' then s.mesh=meshes[i%#meshes+1]

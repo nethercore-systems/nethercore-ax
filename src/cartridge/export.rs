@@ -143,6 +143,16 @@ impl Report {
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_project(f)?;
+        self.trackers.fmt(f)?;
+        self.streams.fmt(f)?;
+        self.write_summary(f)
+    }
+}
+
+impl Report {
+    /// Code, metadata and graphics. Audio categories have their own formatters.
+    pub fn write_project(&self, f: &mut impl fmt::Write) -> fmt::Result {
         writeln!(
             f,
             "code main.luau original={} compiled={} stored={}",
@@ -170,7 +180,6 @@ impl fmt::Display for Report {
                 self.atlas_bytes, self.atlas_bytes, self.atlas_pixels
             )?;
         }
-        let mesh_bytes = self.meshes.iter().map(|m| m.stored).sum::<usize>();
         for m in &self.meshes {
             let payload = m.resident;
             writeln!(
@@ -179,8 +188,12 @@ impl fmt::Display for Report {
                 m.source, m.id, m.encoding, m.original, m.stored, m.planned_graphics
             )?;
         }
-        self.trackers.fmt(f)?;
-        self.streams.fmt(f)?;
+        Ok(())
+    }
+
+    /// Keep the final size and compiler advice together on refusal.
+    pub fn write_summary(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        let mesh_bytes = self.meshes.iter().map(|m| m.stored).sum::<usize>();
         writeln!(
             f,
             "container={} resident={} upload={}",

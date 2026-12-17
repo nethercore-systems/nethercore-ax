@@ -17,7 +17,7 @@ use ax_graphics::{
     display::Display,
 };
 use glam::{Affine3A, Mat4, Vec3, camera::rh::proj::directx::orthographic};
-use mlua::{Function, LuaString, Table};
+use mlua::{ErrorContext, Function, LuaString, Table};
 use std::{path::Path, rc::Rc};
 use std::{sync::Arc, time::Instant};
 use wgpu as w;
@@ -83,7 +83,7 @@ impl App {
             (Project::editor()?, None)
         };
 
-        let (handler, state) = vm.run(|lua| {
+        let binding = vm.run(|lua| {
             let env = lua.globals();
             let widgets: Table = lua
                 .load(include_str!("../../shared/widgets.luau"))
@@ -190,6 +190,13 @@ impl App {
                 projects,
             ))?;
             Ok((handler, state))
+        });
+        let (handler, state) = binding.map_err(|error| {
+            if error.downcast_ref::<ax_core::host::Stop>() == Some(&ax_core::host::Stop::Work) {
+                error.context("ax.toml: reduce the asset list or scene complexity and retry")
+            } else {
+                error
+            }
         })?;
         Ok(Self {
             play: None,
@@ -568,7 +575,10 @@ impl<'a> Screen<'a> {
             }
             match self.app.state.get::<Option<String>>("request")?.as_deref() {
                 Some("romMesh") => self.preview(None, budgets)?,
-                Some("refresh" | "cancelImport") => self.request_import(imports)?,
+                Some("refresh" | "cancelImport") => {
+                    self.app
+                        .request_import(&mut self.import, imports, &std::env::current_exe()?)?
+                }
                 _ => match self.app.serve(Path::new(".")) {
                     Ok(Some(path)) => return self.load(&path, budgets),
                     Ok(None) => (),
@@ -950,9 +960,19 @@ impl ApplicationHandler for Host<'_> {
             && !events.exiting()
         {
             match screen
-                .poll_import(self.budgets)
-                .and_then(|_| screen.app.poll())
-            {
+                .app
+                .poll_import(
+                    &mut screen.import,
+                    &mut screen.assets,
+                    self.budgets,
+                    |mesh| placement(&screen.native.display.device, self.budgets, mesh),
+                )
+                .and_then(|changed| {
+                    if changed {
+                        screen.window.request_redraw();
+                    }
+                    screen.app.poll()
+                }) {
                 Ok(true) => {
                     screen.compare = None;
                     screen.window.request_redraw();

@@ -38,7 +38,7 @@ impl App {
             .map_err(Into::into)
     }
 
-    fn click(&self, id: &str) -> Result<()> {
+    pub(super) fn click(&self, id: &str) -> Result<()> {
         self.click_at(id, SIZE)
     }
 
@@ -132,6 +132,166 @@ fn import_focus() -> Result<()> {
     Ok(())
 }
 
+fn stage_assets(app: &App, root: &Path) -> Result<(Option<App>, Vec<String>)> {
+    let budgets = Budgets::new(32 << 20);
+    let dir = projects::Scratch::new()?;
+    let project = app.project.as_ref().unwrap();
+    import::export(
+        &root.canonicalize()?,
+        &dir.0.join("preview.axrom"),
+        fs::File::create_new(dir.0.join("ledger"))?,
+    )?;
+    app.refresh(&project.revision(), &dir.0, &budgets, |m| {
+        Ok(m.id.to_owned())
+    })
+}
+
+#[test]
+fn audio_ledger() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("room");
+    copy_room(&root)?;
+    let config = root.join("ax.toml");
+    let name = "soundscape_mountain_pass_evening.wav";
+    let owner = "ambience_mountain_pass_evening_1";
+    let audio = root.join(name);
+    let mesh = "sphere_mountain_pass_evening_123";
+    fs::rename(root.join("globe"), root.join(mesh))?;
+    // 100 ms mono PCM16 at 48 kHz. Same file, two distinct encodings.
+    let mut wave = b"RIFF\xa4%\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0w\x01\0\x02\0\x10\0data\x80%\0\0".to_vec();
+    for i in 0..4800 {
+        wave.extend(((i % 100 * 200 - 10000) as i16).to_le_bytes());
+    }
+    fs::write(&audio, &wave)?;
+    let mut song = [0; 2140];
+    song[43] = 16;
+    song[45] = 64;
+    song[49] = 16;
+    song[950] = 1;
+    song[1080..1084].copy_from_slice(b"M.K.");
+    fs::write(root.join("song.mod"), song)?;
+    fs::write(
+        &config,
+        format!(
+            "{}
+[streams]
+{owner}={{source='{name}',usage='music'}}
+reprise={{source='{name}',usage='ambience'}}
+solo={{source='{name}',usage='music',bitrate=32}}
+[trackers]
+intro='song.mod'
+repeat_song='song.mod'",
+            fs::read_to_string(&config)?.replace("globe", mesh)
+        ),
+    )?;
+    let app = App::start(Some(&root))?;
+    app.click("assets")?;
+    let small = [560, 540];
+    let stage = || stage_assets(&app, &root);
+    let failed = || -> Result<()> {
+        app.import_failed(&stage().err().expect("expected refresh refusal"))?;
+        Ok(())
+    };
+    // A first failure has no prior costs or mesh report to open.
+    fs::remove_file(&audio)?;
+    failed()?;
+    app.click_at("ledger", small)?;
+    let missing = format!("{name}:1: missing; restore file or correct its path");
+    assert!(app.labels(small)?.replace('\n', "").contains(&missing));
+    app.click_at("refresh", small)?;
+    fs::write(&audio, &wave)?;
+    stage()?;
+    app.highlighted("back", small)?;
+    app.click_at("back", small)?;
+    let build = ax_core::cartridge::export::build(&root)?;
+    let report = build.report();
+    for size in [small, SIZE] {
+        app.click_at("ledger", size)?;
+        app.dispatch("Down", "", [0.; 2], size)?;
+        app.highlighted("streams", size)?;
+        app.dispatch("Enter", "", [0.; 2], size)?;
+        let text = app.labels(size)?.replace('\n', "");
+        assert!(
+            text.contains(&report.streams.to_string().replace('\n', "")),
+            "{text}"
+        );
+        assert_eq!(text.matches("alias=").count(), 1);
+        assert!(app.labels(size)?.contains(&format!("alias={owner}")));
+        assert!(text.contains(&format!(
+            "ROM {}   Remaining {} bytes",
+            build.bytes().len(),
+            ax_core::cartridge::MAX_PACKAGED_BYTES - build.bytes().len()
+        )));
+        app.click_at("trackers", size)?;
+        let text = app.labels(size)?.replace('\n', "");
+        assert!(
+            text.contains(
+                "source_bytes=2140 compiled_bytes=2140 original=0 compiled=0 stored=0 alias=intro"
+            ),
+            "{text}"
+        );
+        app.dispatch("Escape", "", [0.; 2], size)?;
+        app.highlighted("ledger", size)?;
+    }
+    let prior = app.state.get::<Table>("costs")?;
+    app.click("nextMesh")?;
+    painted_text(&app, small, 8, 93, &format!("Mesh  2 / 2   {mesh}"))?;
+    painted_text(&app, small, 8, 118, &format!("{mesh}/mesh.json"))?;
+    app.click("refresh")?;
+    app.click("ledger")?;
+    app.click_at("right", small)?;
+    fs::remove_file(&audio)?;
+    failed()?;
+    for size in [small, SIZE] {
+        app.click_at("streams", size)?;
+        let text = app.labels(size)?.replace('\n', "");
+        assert!(text.contains("Outdated") && text.contains(&format!("alias={owner}")));
+        app.click_at("failure", size)?;
+        assert!(app.labels(size)?.replace('\n', "").contains(&missing));
+    }
+    app.click("refresh")?;
+    fs::write(&audio, vec![0; INPUT_BYTES + 1])?;
+    failed()?;
+    let text = app.labels(small)?.replace('\n', "");
+    assert!(
+        text.contains(name) && text.contains("recording exceeds input allowance; shorten audio")
+    );
+    assert_eq!(app.state.get::<Table>("costs")?, prior);
+    app.click("refresh")?;
+    fs::write(&audio, wave)?;
+    stage()?;
+    app.highlighted("back", small)?;
+    assert!(app.at("failure", small).is_err());
+    assert_ne!(app.state.get::<Table>("costs")?, prior);
+    app.click("back")?;
+    app.check("not s.importError and not s.costs[3]")?;
+    assert_eq!(app.state.get::<String>("mesh")?, mesh);
+
+    // A valid compiler report alone cannot authorize a replacement Editor VM.
+    let mut many = fs::read_to_string(&config)?;
+    for i in 0..40 {
+        fs::write(root.join(format!("song{i}.mod")), song)?;
+        many.push_str(&format!("\nsong{i}='song{i}.mod'"));
+    }
+    fs::write(&config, many)?;
+    app.click("refresh")?;
+    failed()?;
+    app.click_at("ledger", small)?;
+    for size in [small, SIZE] {
+        painted_text(
+            &app,
+            size,
+            8,
+            87,
+            "ax.toml: reduce the asset list or scene complexity and retry",
+        )?;
+        painted_text(&app, size, 8, 111, "VM work budget exhausted")?;
+    }
+    app.click_at("streams", small)?;
+    assert!(app.labels(small)?.contains(&format!("alias={owner}")));
+    Ok(())
+}
+
 #[test]
 fn editable_room() -> Result<()> {
     let scratch = projects::Scratch::new()?;
@@ -161,19 +321,7 @@ fn editable_room() -> Result<()> {
     app.check("s.request=='cancelImport'")?;
     app.state.set("importing", false)?;
     app.state.set("request", mlua::Nil)?;
-    let budgets = Budgets::new(32 << 20);
-    let stage = |app: &App| -> Result<_> {
-        let dir = projects::Scratch::new()?;
-        let project = app.project.as_ref().unwrap();
-        import::export(
-            &root.canonicalize()?,
-            &dir.0.join("preview.axrom"),
-            fs::File::create_new(dir.0.join("ledger"))?,
-        )?;
-        app.refresh(&project.revision(), &dir.0, &budgets, |m| {
-            Ok(m.id.to_owned())
-        })
-    };
+    let stage = |app: &App| stage_assets(app, &root);
     // Enter consumes a held Refresh even if publication beats pointer release.
     let p = app.point("refresh")?;
     for event in ["down", "Enter"] {
@@ -730,33 +878,39 @@ fn preview_work() {
 }
 
 // Check the visible bitmap, not the unbounded Luau label.
-fn painted_error(app: &mut App, root: &Path, left: i32, expected: &str) -> Result<()> {
+fn painted_text(app: &App, size: [u32; 2], left: i32, top: i32, expected: &str) -> Result<()> {
     use font8x8::{BASIC_FONTS, UnicodeFonts};
+    let mut visible = vec![[0u8; 8]; expected.len()];
+    for q in app.dispatch("paint", "", [0.; 2], size)? {
+        let [x, y, _, _] = q.dst;
+        let col = x - left - 8;
+        let row = y - top;
+        if q.clip[0] == left
+            && x < q.clip[2]
+            && (0..8).contains(&row)
+            && col >= 0
+            && let Some(bits) = visible.get_mut(col as usize / 8)
+        {
+            bits[row as usize] |= 1 << (col % 8);
+        }
+    }
+    for (bits, ch) in visible.iter().zip(expected.chars()) {
+        assert_eq!(
+            *bits,
+            BASIC_FONTS.get(ch).unwrap(),
+            "{size:?}: expected {expected}, got {:?}",
+            app.labels(size)?
+        );
+    }
+    Ok(())
+}
+
+fn painted_error(app: &mut App, root: &Path, left: i32, expected: &str) -> Result<()> {
     let message = app.serve(root).unwrap_err().to_string();
     assert!(app.play.is_none() && !message.contains("ax-preview-"));
     app.state.set("message", message.as_str())?;
     for size in [[560, 540], SIZE] {
-        let mut visible = vec![[0u8; 8]; expected.len()];
-        for q in app.dispatch("paint", "", [0.; 2], size)? {
-            let [x, y, _, _] = q.dst;
-            let col = x - left - 8;
-            let row = y - (size[1] as i32 - 24);
-            if q.clip[0] == left
-                && x < q.clip[2]
-                && (0..8).contains(&row)
-                && col >= 0
-                && let Some(bits) = visible.get_mut(col as usize / 8)
-            {
-                bits[row as usize] |= 1 << (col % 8);
-            }
-        }
-        for (bits, ch) in visible.iter().zip(expected.chars()) {
-            assert_eq!(
-                *bits,
-                BASIC_FONTS.get(ch).unwrap(),
-                "{size:?}: expected {expected}, got {message}"
-            );
-        }
+        painted_text(app, size, left, size[1] as i32 - 24, expected)?;
     }
     Ok(())
 }
@@ -1059,6 +1213,20 @@ fn rider_assets_and_replacement() -> Result<()> {
                 assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 512);
             }
         } else {
+            // Both glTF files use mesh.bin. A missing staged dependency must
+            // identify which source to restore, just as the compiler does.
+            let tests = crate::devkit::suite::open(&path, None, false, None)?;
+            let run = crate::devkit::suite::Run::default();
+            let sidecar = path.join("wing/mesh.bin");
+            let bytes = fs::read(&sidecar)?;
+            fs::remove_file(&sidecar)?;
+            let error = run.verify_inputs(&tests).unwrap_err().to_string();
+            assert!(
+                error.contains("wing/mesh.bin:1: missing; restore file"),
+                "{error}"
+            );
+            fs::write(sidecar, bytes)?;
+            run.verify_inputs(&tests)?;
             assert_eq!(selected.as_deref(), Some("kite"));
             assert_eq!(app.state.get::<usize>("poses")?, 6);
             app.click("model")?;
@@ -3109,7 +3277,14 @@ fn placed_viewport() -> Result<()> {
 
         let [left, top, span, h]: [u32; 4] = app.state.get("view")?;
         let center = left + span / 2;
-        let points = if app.state.get::<bool>("assets")? {
+        let points = if app.state.get::<bool>("assets")? && app.state.get::<f32>("angle")? != 0.25 {
+            // At zoom 1.3 the cube covers the corner but the globe cannot
+            // reach it. Only the rotated cube reaches the second point.
+            [
+                (center + h / 5, top + h / 2 - h * 16 / 100),
+                (center + h * 28 / 100, top + h / 2),
+            ]
+        } else if app.state.get::<bool>("assets")? {
             [center - h / 10, center + h / 10].map(|x| (x, top + h / 2))
         } else if assets.is_empty() && model.is_some() {
             // The center stays covered; the narrowed globe no longer reaches the shoulder.
@@ -3207,6 +3382,29 @@ fn placed_viewport() -> Result<()> {
     };
     let original = sample(&room)?;
     identity("base")?;
+    let before = ax_core::cartridge::export::build(&root)?;
+    for size in [[560, 540], SIZE] {
+        room.click_at("assets", size)?;
+        let block = sample_view(&room, &props, size, None)?;
+        room.click_at("nextMesh", size)?;
+        let globe = sample_view(&room, &props, size, None)?;
+        assert_eq!(
+            ax_core::cartridge::export::build(&root)?.bytes(),
+            before.bytes()
+        );
+        room.click_at("previousMesh", size)?;
+        assert_eq!(sample_view(&room, &props, size, None)?, block);
+        for _ in 0..3 {
+            room.click_at("orbit", size)?;
+        }
+        let turned = sample_view(&room, &props, size, None)?;
+        println!("Assets {size:?} block {block:?}, globe {globe:?}, orbit {turned:?}");
+        assert!(block[0][2] > 100 && globe[0][2] < 60);
+        assert!(block[1][2] < 60 && turned[1][2] > 100);
+        room.click_at("sceneBack", size)?;
+        room.check("s.selected=='plinth' and s.angle==0 and not d.dirty and not s.running")?;
+        assert_eq!(sample(&room)?, original);
+    }
     room.click("node:stand")?;
     room.enter("translation1", "-3.6")?;
     let shifted = sample(&room)?;

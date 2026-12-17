@@ -9,13 +9,15 @@ return function(ui,s,examples,refreshAssets)
             reset()
             s.pose,s.layer,s.orbit,s.showMesh,selected = 0,0,0,false,1
         end
-        local ledger = s.panel=='ledger' and s.costs
-        local ancestor = if ledger then 'back' else nil
-        -- Each committed report starts on its first page, even if already open.
-        if ledger and not ledger[4] then
+        local inspecting = s.panel=='ledger'
+        local ledger = inspecting and s.costs
+        local ancestor = if inspecting then 'back' else nil
+        -- A new report or diagnostic starts on its first page.
+        if inspecting and not s.section then
             reset()
-            ledger[4]=true
+            s.section = s.importError and 'failure' or 'summary'
         end
+        local streams, trackers = ledger and ledger[4], ledger and ledger[5]
         local testing = s.panel=='test'
         local item = examples[s.example]
         local pos, nextLine, top = offset,line,48
@@ -75,9 +77,18 @@ return function(ui,s,examples,refreshAssets)
                 else
                     row(false,'Drop a complete .axrom to retry.',8,80,width-16,26)
                 end
-            elseif ledger then
-                row(false,ledger[3] and 'Last import / Outdated sizes in bytes' or 'Saved project / Bytes',88,8,width-188,32)
-                if ledger[3] and not s.importing then row('refresh','Refresh',width-96,8,88,32) end
+            elseif inspecting then
+                local failed = s.section=='failure'
+                local heading = failed and 'Refresh failed' or ledger[3] and 'Last import / Outdated sizes in bytes' or 'Saved project / Bytes'
+                row(false,heading,88,8,width-188,32)
+                if (not ledger or ledger[3]) and not s.importing then row('refresh','Refresh',width-96,8,88,32) end
+                if ledger and (streams or trackers or s.importError) then
+                    if streams then row('streams','Streams',8,48,84,28,s.section=='streams') end
+                    if trackers then row('trackers','Trackers',96,48,88,28,s.section=='trackers') end
+                    row('summary','Project',188,48,88,28,s.section=='summary')
+                    if s.importError then row('failure','Import error',280,48,120,28,failed) end
+                    top = 80
+                end
             elseif item then
                 row('run',item.window and 'Run' or 'Check',88,8,76,32)
                 row('copy','Duplicate',168,8,92,32)
@@ -122,6 +133,12 @@ return function(ui,s,examples,refreshAssets)
             end
         end
         local src = testing and not s.comparing and s.report or ledger and ledger[2] or item and item.files[selected].source or s.source
+        local wrap = testing or (inspecting and s.section~='summary')
+        if inspecting then
+            if s.section=='failure' then src=s.importError
+            elseif s.section=='streams' then src=streams
+            elseif s.section=='trackers' then src=trackers end
+        end
         if (src or s.romLine) and not s.running and not s.showMesh then
             local more = false
             local report = s.romLine and s.romLine(nextLine-1)
@@ -130,10 +147,14 @@ return function(ui,s,examples,refreshAssets)
                 local eol = report and #text+1 or text:find('\n',pos,true) or #text+1
                 local last = if text:sub(eol-1,eol-1)=='\r' then eol-2 else eol-1
                 local label = text:sub(pos+column,if last<pos+column+columns then last else pos+column+columns-1):gsub('[\128-\255]','?')
-                row(false,(testing or report) and label or string.format('%5d  ',nextLine)..label,8,top,width-16,23)
                 if last-pos+1 > column+columns then
-                    if testing then eol=pos+columns-1 else more=true end
+                    if wrap then
+                        -- Keep ledger fields together when they fit on a fresh line.
+                        if inspecting then label=label:match('^.* ') or label end
+                        eol=pos+#label-1
+                    else more=true end
                 end
+                row(false,(wrap or report) and label or string.format('%5d  ',nextLine)..label,8,top,width-16,23)
                 pos,nextLine,top = report and 1 or eol+1,nextLine+1,top+24
                 report = s.romLine and s.romLine(nextLine-1)
             end
@@ -151,7 +172,8 @@ return function(ui,s,examples,refreshAssets)
                 if visible < 1 then visible = 1 end
                 row(false,prompt..s.input:sub(-visible):gsub('[\128-\255]','?')..'_',8,height-68,width-16,28)
             end
-            row(false,s.message,8,height-34,width-16,28)
+            local audio = inspecting and (s.section=='streams' or s.section=='trackers')
+            row(false,audio and ledger[1] or s.message,8,height-34,width-16,28)
             return ancestor
         end
         if event == 'Escape' then
@@ -205,13 +227,17 @@ return function(ui,s,examples,refreshAssets)
             end
         end
         if a=='back' then
-            s.focus = ledger and 'ledger' or s.assets and 'sceneBack' or s.romName and 'tree'
+            s.section=nil
+            s.focus = inspecting and 'ledger' or s.assets and 'sceneBack' or s.romName and 'tree'
                 or item and 'examples' or 'source'
             s.romName,s.romLine,s.model,s.showMesh = nil,nil,nil,nil
             s.romIndex,s.romCount,s.romMesh = nil,nil,nil
             s.pose,s.poses,s.layer,s.layers,s.orbit = nil,nil,nil,nil,nil
             s.panel,s.source,s.example = nil,nil,nil
             selected=1
+            reset()
+        elseif a=='streams' or a=='trackers' or a=='summary' or a=='failure' then
+            s.section=a
             reset()
         elseif a=='refresh' then refreshAssets()
         elseif a=='previousMesh' or a=='nextMesh' then
