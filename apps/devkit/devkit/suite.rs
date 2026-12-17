@@ -14,7 +14,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use launch::Object;
+use launch::{
+    Object,
+    frames::{REQUEST_LIMIT, Request, png_limit},
+};
+mod media;
+pub use media::Comparison;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +38,9 @@ struct Case {
     #[serde(default)]
     changes: Vec<(u16, Vec<u64>)>,
     replay: Option<Object<Correction>>,
+    frames: Option<String>,
+    #[serde(skip)]
+    pictures: Option<Result<media::Pictures, Error>>,
     expect: Object<launch::Expect>,
 }
 
@@ -63,13 +71,18 @@ pub struct Tests {
     limit: usize,
 }
 
-pub fn open(project: &Path, selected: Option<&str>, limit: Option<usize>) -> Result<Tests, Error> {
+pub fn open(
+    project: &Path,
+    selected: Option<&str>,
+    capture: bool,
+    limit: Option<usize>,
+) -> Result<Tests, Error> {
     let data = input(project, "tests.json", launch::JSON_LIMIT)?;
-    let Object(suite): Object<Suite> =
+    let Object(mut suite): Object<Suite> =
         serde_json::from_slice(&data).map_err(|e| Error::Stage(format!("tests.json: {e}")))?;
     let mut names = BTreeSet::new();
     let mut total = 0;
-    for (index, Object(case)) in suite.scenarios.iter().enumerate() {
+    for (index, Object(case)) in suite.scenarios.iter_mut().enumerate() {
         let invalid = |rule: &str| Error::Stage(format!("tests.json: scenarios[{index}]: {rule}"));
         launch::identifier(&case.name).map_err(|rule| invalid(&format!("name: {rule}")))?;
         if !names.insert(case.name.as_str()) {
@@ -101,6 +114,12 @@ pub fn open(project: &Path, selected: Option<&str>, limit: Option<usize>) -> Res
             return Err(invalid(
                 "replay needs checks, positive depth and from + depth below ticks",
             ));
+        }
+        if let Some(file) = &case.frames {
+            launch::leaf(file).map_err(invalid)?;
+            if limit.is_some() || capture && selected.is_none_or(|name| name == case.name) {
+                case.pictures = Some(media::Pictures::read(project, file, case));
+            }
         }
         total += usize::from(case.ticks) * case.held.len() * Sample::BYTE_LEN;
     }
@@ -148,11 +167,19 @@ pub fn open(project: &Path, selected: Option<&str>, limit: Option<usize>) -> Res
 }
 
 impl Tests {
+    pub fn matches_envelope(&self, report: &Value) -> bool {
+        report["version"] == 1
+            && report["phase"] == "complete"
+            && report["partial"] == false
+            && report["identity"]["session_file_sha256"] == hash(&self.session)
+            && report["identity"]["schema_file_sha256"] == hash(&self.schema)
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.suite.scenarios.iter().map(|Object(c)| c.name.as_str())
     }
 
-    pub fn verify(&self) -> Result<(), Error> {
+    fn verify(&self) -> Result<(), Error> {
         if let Some(inputs) = &self.sources {
             inputs
                 .verify(&self.root, self.limit)
@@ -169,6 +196,10 @@ impl Tests {
 
 #[derive(Default)]
 pub struct Run {
+    pub capture: bool,
+    pub comparison: Option<Comparison>,
+    selection: Option<String>,
+    verified: Option<std::time::SystemTime>,
     pub cancel: Arc<AtomicBool>,
     pub summary: String,
     pub failed: Option<String>,
@@ -178,32 +209,88 @@ pub struct Run {
     console: String,
 }
 
-pub fn run(project: &Path, selected: Option<&str>, out: &mut impl Write) -> Result<(), Error> {
-    let tests = open(project, selected, None)?;
-    let mut run = Run::default();
+pub fn run(
+    project: &Path,
+    selected: Option<&str>,
+    capture: bool,
+    out: &mut impl Write,
+) -> Result<(), Error> {
+    let tests = open(project, selected, capture, None)?;
+    let mut run = Run {
+        capture,
+        ..Default::default()
+    };
     execute(&mut run, &tests, selected, Path::new(""), None, out)?;
+    run.verify_inputs(&tests)?;
     run.verify()
 }
 
 impl Run {
+    pub fn verify_inputs(&self, tests: &Tests) -> Result<(), Error> {
+        tests.verify()?;
+        if self.capture {
+            for Object(case) in &tests.suite.scenarios {
+                if self.selection.as_ref().is_none_or(|n| *n == case.name) {
+                    case.pictures()?.verify(&tests.root)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn remember(&mut self, name: impl AsRef<Path>, data: &[u8]) {
         self.files
             .push((name.as_ref().to_owned(), data.len(), hash(data)));
     }
 
-    pub fn verify(&self) -> Result<(), Error> {
+    // A worker can finish between redraws. Check for later edits before displaying
+    // its snapshot. Both completion and replay still hash every file in full.
+    pub fn unchanged(&self) -> Result<(), Error> {
+        let Some(start) = self.verified else {
+            return Ok(());
+        };
+        for (name, len, _) in &self.files {
+            self.check_folder(name)?;
+            if !self.dir.join(name).symlink_metadata().is_ok_and(|meta| {
+                launch::regular(&meta)
+                    && meta.len() == *len as u64
+                    && meta.modified().is_ok_and(|m| m <= start)
+            }) {
+                return Err(Error::Stage(format!(
+                    "{} changed. Run tests again.",
+                    name.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> Result<(), Error> {
+        let start = std::time::SystemTime::now();
+        self.verify()?;
+        self.verified = Some(start);
+        Ok(())
+    }
+
+    fn verify(&self) -> Result<(), Error> {
         self.verify_files(0..0)
     }
 
-    fn verify_files(&self, skip: std::ops::Range<usize>) -> Result<(), Error> {
-        if !self.files.is_empty() && self.dir.canonicalize().ok().as_ref() != Some(&self.dir) {
+    fn check_folder(&self, name: &Path) -> Result<(), Error> {
+        let parent = self.dir.join(name.parent().unwrap_or(Path::new("")));
+        if parent.canonicalize().ok().as_ref() != Some(&parent) {
             return Err(Error::Stage("Test folder changed. Run tests again.".into()));
         }
+        Ok(())
+    }
+
+    fn verify_files(&self, skip: std::ops::Range<usize>) -> Result<(), Error> {
         for (i, (name, len, digest)) in self.files.iter().enumerate() {
             if skip.contains(&i) {
                 continue;
             }
             self.check_cancel()?;
+            self.check_folder(name)?;
             let bytes = cartridge::export::read_input(&self.dir.join(name), name.display(), *len)
                 .map_err(Error::Stage)?;
             if bytes.len() != *len || hash(&bytes) != *digest {
@@ -235,7 +322,8 @@ pub fn execute(
     if selected.is_some_and(|name| !tests.names().any(|n| n == name)) {
         return Err(Error::Stage("Selection changed. Reload tests.".into()));
     }
-    tests.verify()?;
+    run.selection = selected.map(str::to_owned);
+    run.verify_inputs(tests)?;
     run.check_cancel()?;
     let suite = &tests.suite;
     let schema = &tests.schema;
@@ -253,7 +341,10 @@ pub fn execute(
     let folder = format!("ax-test-{:016x}", u64::from_le_bytes(nonce));
     let dir = base_dir.join(&folder);
     if let Some(previous) = replay {
-        if previous.console != console || previous.failed.as_deref() != selected {
+        if previous.capture != run.capture
+            || previous.console != console
+            || previous.failed.as_deref() != selected
+        {
             return Err(Error::Stage(
                 "Console or selection changed. Run tests again.".into(),
             ));
@@ -278,7 +369,7 @@ pub fn execute(
     write("schema.json", schema)?;
     run.remember("schema.json", schema);
     let shared = run.files.len();
-    let session = hash(&tests.session);
+
     writeln!(out, "Test folder: {folder}").map_err(|e| Error::Output(folder.clone(), e))?;
 
     for (index, Object(case)) in suite.scenarios.iter().enumerate() {
@@ -313,6 +404,12 @@ pub fn execute(
         write(&expect, &expected)?;
         run.remember(&inputs, &bytes);
         run.remember(&expect, &expected);
+        let frames = format!("frames-{index}.json");
+        let pictures = run.capture.then(|| case.pictures()).transpose()?;
+        if let Some(p) = pictures {
+            write(&frames, &p.bytes)?;
+            run.remember(&frames, &p.bytes);
+        }
         let ticks = case.ticks.to_string();
         let base = [
             "run",
@@ -393,6 +490,11 @@ pub fn execute(
                 schedule = Some(hash(&data));
                 args.extend(["--record", &plan_file]);
             }
+            // .axr remains CPU-only. Regenerate captures from the exact staged plan.
+            let media = pictures.filter(|_| pass != 1);
+            if media.is_some() {
+                args.extend(["--frames", &frames]);
+            }
             writeln!(
                 out,
                 "{}: ax-console {} --out rerun-{receipt}",
@@ -416,20 +518,30 @@ pub fn execute(
                 }
                 std::thread::sleep(Duration::from_millis(10));
             };
+            run.check_folder(&child.receipt)?;
             let data = input(&dir, &child.receipt, launch::REPORT_LIMIT)?;
             run.remember(&child.receipt, &data);
-            let report: Value = serde_json::from_slice(&data).map_err(|_| {
+            let invalid = || {
                 Error::Stage(format!(
                     "invalid Console receipt: {}",
                     Path::new(&folder).join(&child.receipt).display()
                 ))
-            })?;
+            };
+            let report: Value = serde_json::from_slice(&data).map_err(|_| invalid())?;
             let id = &report["identity"];
-            let mut complete = report["version"] == 1
-                && report["phase"] == "complete"
-                && report["partial"] == false
-                && report.get("capture").is_none()
-                && report.get("graphics").is_none()
+            let mut artifacts = report["artifacts"]
+                .as_array()
+                .cloned()
+                .ok_or_else(invalid)?;
+            let completed = matches!(status.code(), Some(0 | 1));
+            if let Some(p) = media
+                && completed
+            {
+                p.check(run, &receipt, &report, &mut artifacts, first.as_ref())?;
+            }
+            let mut complete = tests.matches_envelope(&report)
+                && (media.is_some()
+                    || report.get("capture").is_none() && report.get("graphics").is_none())
                 && report["initialized"] == true
                 && report["requested"] == case.ticks
                 && report["forward"] == case.ticks
@@ -469,9 +581,7 @@ pub fn execute(
             if let Some(Object(r)) = &case.replay {
                 complete &= report["trace_sha256"]
                     .as_str()
-                    .is_some_and(|s| s.len() == 64)
-                    && id["session_file_sha256"] == session
-                    && id["schema_file_sha256"] == hash(schema);
+                    .is_some_and(|s| s.len() == 64);
                 if let Some(original) = &first {
                     let mut wanted = original["identity"].clone();
                     if !late {
@@ -485,10 +595,10 @@ pub fn execute(
                         && id["roster"] == json!({"remote":r.remote});
                     first = Some(report.clone());
                 }
-                if pass != 1 && matches!(status.code(), Some(0 | 1)) {
+                if pass != 1 && completed {
                     let data = input(&dir, format!("{receipt}/run.axr"), 8 << 20)?;
                     run.remember(format!("{receipt}/run.axr"), &data);
-                    if report["artifacts"]
+                    if Value::Array(artifacts)
                         != json!([{"role":"recording","path":"run.axr","bytes":data.len(),"sha256":hash(&data),"complete":true}])
                     {
                         return Err(Error::Stage("Invalid Console recording".into()));
@@ -496,18 +606,29 @@ pub fn execute(
                     if pass == 0 {
                         write(&recording, &data)?;
                         run.remember(&recording, &data);
-                        writeln!(out, "Reproduce: ax-console run game.axrom --replay {recording} --out reproduce-{index}").map_err(output)?;
+                        if !run.capture {
+                            writeln!(out, "Reproduce: ax-console run game.axrom --replay {recording} --out reproduce-{index}").map_err(output)?;
+                        }
                     }
                 } else {
-                    complete &= report["artifacts"] == json!([]);
+                    complete &= artifacts.is_empty();
                 }
             } else {
-                complete &= id["roster"] == "local" && report["artifacts"] == json!([]);
+                complete &= id["roster"] == "local" && artifacts.is_empty();
             }
-            if !complete || !passed {
+            if completed && (!complete || status.success() && !passed) {
+                return Err(invalid());
+            }
+            if !passed {
                 let at = report["failed_tick"].as_i64().map_or_else(
                     || report["phase"].as_str().unwrap_or("receipt").to_owned(),
-                    |tick| format!("tick {tick}"),
+                    |tick| {
+                        if tick == -1 {
+                            "initial".into()
+                        } else {
+                            format!("tick {tick}")
+                        }
+                    },
                 );
                 let diagnostic = format!(
                     "{} failed: {}: {} {} ({})",
@@ -528,13 +649,12 @@ pub fn execute(
                 if status.code() == Some(1)
                     && report["exit"] == 1
                     && report["status"] == "mismatch"
-                    && complete
-                    && report["failed_tick"].is_u64()
+                    && report["failed_tick"].is_i64()
                     && report["first_difference"]["tick"] == report["failed_tick"]
                 {
                     run.console = console;
                     run.failed = Some(case.name.clone());
-                    if pass != 2 {
+                    if pass != 2 && !run.capture {
                         run.recorded = first;
                     }
                 }

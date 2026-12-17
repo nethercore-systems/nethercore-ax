@@ -1,29 +1,9 @@
 //! Optional `run` sink. Keep the recording identity CPU-only: the same .axr
 //! replays without a GPU, and a picture request cannot change the input plan.
 use super::*;
-use crate::{Game, Run, input, launch::Object, replay};
-use serde::{Deserialize, Serialize};
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Picture {
-    at: String,
-    #[serde(default)]
-    pixels: Vec<(u32, u32, [u8; 4], u8)>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Request {
-    version: u8,
-    profile: String,
-    view: String,
-    pub(super) size: [u32; 2],
-    frames: Vec<Object<Picture>>,
-    pub(super) texture: Option<String>,
-    pub(super) buffer: Option<(String, u64, u64)>,
-}
-
+use crate::launch::frames::REQUEST_LIMIT;
+pub(super) use crate::launch::frames::{Request, png_limit};
+use crate::{Game, Run, input, launch::Object};
 pub(crate) struct Capture {
     request: Request,
     ticks: Vec<i32>,
@@ -44,56 +24,15 @@ impl Capture {
         rom: &Rom<'_>,
         run: &mut Run<'_>,
     ) -> Result<Self> {
-        let bytes = files::bytes(file, "frames", 4096)?;
+        let bytes = files::bytes(file, "frames", REQUEST_LIMIT)?;
         let request: Request = input::parse(&bytes, "frames")?;
-        let [w, h] = request.size;
         let n = request.frames.len();
-        let slot = match request.view.as_str() {
-            "spectator" => None,
-            s => Some(
-                s.strip_prefix("slot:")
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .filter(|&i| (1..=slots).contains(&usize::from(i)) && s == format!("slot:{i}"))
-                    .ok_or_else(invalid)?,
-            ),
-        };
-        if request.version != 1
-            || !matches!(request.profile.as_str(), "software-vulkan" | "vulkan")
-            || !(1..=Game::MAX_PICTURES).contains(&n)
-            || w.min(h) == 0
-            || w.max(h) > 4096
-            || request.texture.as_deref().is_some_and(|s| s != "scene")
+        let (slot, selected) = request.selection(ticks, slots).ok_or_else(invalid)?;
+        let staging = request.padded_bytes();
+        if let Some((_, offset, len)) = &request.buffer
+            && *offset + *len > rom.mesh().ok_or_else(invalid)?.indices().len() as u64 * 4
         {
             return Err(invalid());
-        }
-        let mut selected = Vec::with_capacity(n);
-        for Object(picture) in &request.frames {
-            let tick = replay::boundary(&picture.at, ticks).ok_or_else(invalid)?;
-            if tick >= 0 && picture.at != format!("confirmed:{tick}")
-                || selected.last().is_some_and(|&t| t >= tick)
-                || picture.pixels.len() > 32
-                || picture.pixels.iter().any(|&(x, y, _, _)| x >= w || y >= h)
-            {
-                return Err(invalid());
-            }
-            selected.push(tick);
-        }
-        // Dimensions <= 4096 and <= 6 pictures: arithmetic below fits even on 32-bit hosts.
-        let mut staging = (w * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT) * h;
-        if request.texture.is_some() {
-            staging += (w * 8).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT) * h;
-        }
-        if let Some((name, offset, len)) = &request.buffer {
-            let limit = rom.mesh().ok_or_else(invalid)?.indices().len() as u64 * 4;
-            if name != "indices"
-                || !(1..=65536).contains(len)
-                || offset % 4 != 0
-                || len % 4 != 0
-                || offset.checked_add(*len).is_none_or(|end| end > limit)
-            {
-                return Err(invalid());
-            }
-            staging += *len as u32;
         }
         // Separate VM image budget (not cartridge pools): rollback history stays
         // live alongside selected images, one draw/observe scratch and the VM.
@@ -101,27 +40,17 @@ impl Capture {
         let scratch = Game::HEAP_BYTES;
         let png = png_limit(request.size);
         let output = n * (staging as usize + png);
-        if staging as usize + png + (4 * w * h) as usize > 24 << 20 || output > 48 << 20 {
-            return Err(invalid());
-        }
         // Six bounded triples of host-generated names, camera, canvas, hashes
         // and sizes. Leave 32 KiB for CPU identity, result and graphics metrics.
         let receipt_bound = (32 << 10) + bytes.len() + n * 3072;
         if receipt_bound > files::REPORT_LIMIT {
             return Err(invalid());
         }
-        run.limits["frames"] = json!({"pictures":Game::MAX_PICTURES,"request_bytes":4096,
+        run.limits["frames"] = json!({"pictures":Game::MAX_PICTURES,"request_bytes":REQUEST_LIMIT,
             "report_bound":receipt_bound,"pending_bytes":pending*scratch,
             "restore_bytes":scratch,"padded_bytes_each":staging,"png_bytes_each":png,"output_bound":output});
-        let mut required = vec![request.profile.as_str(), "rgba8-srgb"];
-        if request.texture.is_some() {
-            required.push("scene");
-        }
-        if request.buffer.is_some() {
-            required.push("indices");
-        }
         run.capture = Some(json!({"request":request,"sha256":files::hash(&bytes),
-            "required":required,"effective":[],"completed":0}));
+            "required":request.required(),"effective":[],"completed":0}));
         Ok(Self {
             request,
             ticks: selected,
@@ -241,10 +170,6 @@ pub(super) fn failure(mut error: Failure, tick: i32, resources: &str) -> Failure
     error.at(tick)
 }
 
-pub(super) fn png_limit([w, h]: [u32; 2]) -> usize {
-    (w * 4 + 1) as usize * h as usize + 65536
-}
-
 fn encode(size: [u32; 2], pixels: &[u8]) -> Result<Vec<u8>> {
     use oxiarc_png::{ColorType, Compression, Encoder, SrgbRenderingIntent};
     let mut bytes = vec![0; png_limit(size)];
@@ -344,16 +269,10 @@ impl Request {
             "camera":view.camera.unwrap_or(DEFAULT_CAMERA),"coverage":[0,0,w,h],
             "canvas":{"logical":view.canvas,"origin":origin,"step":step,"denominator":denominator}}),
         )?;
-        for &(x, y, expected, tolerance) in &picture.pixels {
-            let i = ((y * w + x) * 4) as usize;
-            let actual = &rgba[i..i + 4];
-            let delta = std::array::from_fn::<_, 4, _>(|i| actual[i].abs_diff(expected[i]));
-            if (delta[3] != 0 || delta[..3].iter().any(|&d| d > tolerance))
-                && report.get("first_difference").is_none()
-            {
-                report["first_difference"] = json!({"tick":frame.tick,"at":picture.at,"view":self.view,
-                    "xy":[x,y],"expected":expected,"actual":actual,"delta":delta,"tolerance":tolerance});
-            }
+        if report.get("first_difference").is_none()
+            && let Some(diff) = self.difference(number as usize - 1, frame.tick, &rgba)
+        {
+            report["first_difference"] = diff;
         }
         Ok(())
     }

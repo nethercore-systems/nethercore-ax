@@ -298,7 +298,13 @@ impl<'a> Run<'a> {
         });
         let (context, session_hash) = match &recording {
             Some(rec) => input::session_bytes(rec.session())?,
-            None => input::session(session)?,
+            None => {
+                let bytes = files::bytes(session, "session", input::JSON_LIMIT)?;
+                if *mode == "run" {
+                    self.identity["session_file_sha256"] = json!(files::hash(&bytes));
+                }
+                input::session_bytes(&bytes)?
+            }
         };
         if *mode == "draw" {
             self.identity["required"] = json!(["cpu_game", "draw_rects"]);
@@ -363,7 +369,13 @@ impl<'a> Run<'a> {
         let source = match &recording {
             Some(rec) => Some(input::schema_bytes(rec.schema(), &cart)?),
             None => schema_file
-                .map(|file| input::script_schema(file, &cart))
+                .map(|file| {
+                    let bytes = files::bytes(file, "input_schema", input::JSON_LIMIT)?;
+                    if *mode == "run" {
+                        self.identity["schema_file_sha256"] = json!(files::hash(&bytes));
+                    }
+                    input::schema_bytes(&bytes, &cart)
+                })
                 .transpose()?,
         };
         let source = source.as_ref().unwrap_or(&cart);

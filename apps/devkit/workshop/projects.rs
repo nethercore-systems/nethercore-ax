@@ -88,10 +88,53 @@ fn outcome(path: &Path) -> Result<String> {
     })
 }
 
+use ax_graphics::canvas;
+
+impl suite::Comparison {
+    pub(super) fn sprite(&self) -> canvas::Image {
+        canvas::Image::Sprite(3, [0, 0, self.size[0], self.size[1]])
+    }
+    pub(super) fn atlases(&self) -> [canvas::Atlas<'_>; 2] {
+        [
+            canvas::Atlas {
+                id: 3,
+                size: self.size,
+                pixels: &self.pixels,
+            },
+            canvas::Atlas {
+                id: 4,
+                size: [2, 1],
+                pixels: self.samples.as_flattened(),
+            },
+        ]
+    }
+    pub(super) fn draw(&self, ui: &mut canvas::Frame, size @ [w, h]: [u32; 2], rect: [i32; 4]) {
+        let quad = |image, dst| canvas::Quad {
+            image,
+            dst,
+            rgba: u32::MAX,
+            clip: [0, 0, w as i32, h as i32],
+        };
+        let sample = |i, x| {
+            quad(
+                canvas::Image::Sprite(4, [i, 0, 1, 1]),
+                [x, rect[1] - 38, 264, 32],
+            )
+        };
+        ui.view_with_atlases(
+            size,
+            canvas::Canvas::new([0, 0, w, h], None),
+            &[quad(self.sprite(), rect), sample(0, 8), sample(1, 280)],
+            &self.atlases(),
+        );
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     snapshot: Option<Arc<suite::Tests>>,
     failure: Option<suite::Run>,
+    pub(super) comparison: Option<suite::Comparison>,
     worker: Option<Worker>,
 }
 
@@ -129,6 +172,9 @@ impl App {
 
     fn test_request(&mut self, op: &str, base: &Path) -> Result<()> {
         let state = &self.state;
+        self.tests.comparison = None;
+        state.set("sample", Nil)?;
+        state.set("comparing", false)?;
         let previous = self.tests.failure.take();
         if op == "replay" {
             state.set("focus", "reload")?;
@@ -148,7 +194,7 @@ impl App {
             .preview_inputs()
             .map_err(|e| e.detail)?;
         if op == "reload" {
-            let tests = suite::open(&root, None, Some(limit))?;
+            let tests = suite::open(&root, None, false, Some(limit))?;
             let cases = self.vm.run(|lua| lua.create_sequence_from(tests.names()))?;
             state.set("cases", cases)?;
             state.set("index", 1)?;
@@ -171,6 +217,10 @@ impl App {
             None
         };
         let mut run = suite::Run::default();
+        run.capture = state.get::<bool>("frames")?;
+        if let Some(previous) = &replay {
+            run.cancel = previous.cancel.clone();
+        }
         let cancel = run.cancel.clone();
         let base = base.to_owned();
         let thread = std::thread::Builder::new().spawn(move || {
@@ -182,6 +232,14 @@ impl App {
                 replay.as_ref(),
                 &mut std::io::sink(),
             );
+            // Hash all staged files on the cancellable worker, not the window thread.
+            let result = match run.finish() {
+                Ok(()) => result,
+                Err(e) => {
+                    run.failed = None;
+                    Err(e)
+                }
+            };
             (run, result)
         })?;
         self.tests.worker = Some(Worker {
@@ -220,18 +278,37 @@ impl App {
         if cancel {
             return self.test_report("Cancelled");
         }
-        let Ok((run, result)) = worker.thread.take().unwrap().join() else {
+        let Ok((mut run, result)) = worker.thread.take().unwrap().join() else {
             return self.test_report("Test worker stopped. Reload tests.");
         };
         if let Err(e) = self
             .test_project()
-            .and_then(|_| self.tests.snapshot.as_ref().unwrap().verify())
-            .and_then(|_| run.verify())
+            .and_then(|_| run.verify_inputs(self.tests.snapshot.as_ref().unwrap()))
+            .and_then(|_| run.unchanged())
         {
             return self.test_report(&format!("Results discarded: {e}"));
         }
+        if (result.is_ok() || run.failed.is_some())
+            && let Some(image) = run.comparison.take()
+        {
+            let [expected, actual] = image.samples;
+            let [width, height] = image.size;
+            state.set(
+                "sample",
+                self.vm.run(|lua| {
+                    let sample = lua.create_table()?;
+                    sample.set("label", image.label.as_str())?;
+                    sample.set("expected", format!("Expected {expected:?}"))?;
+                    sample.set("actual", format!("Actual {actual:?}"))?;
+                    sample.set("width", width)?;
+                    sample.set("height", height)?;
+                    Ok(sample)
+                })?,
+            )?;
+            self.tests.comparison = Some(image);
+        }
         let status = match result {
-            Ok(()) if worker.focus == "replay" => "Replay completed without a failure".into(),
+            Ok(()) if worker.focus == "replay" => "Failure not reproduced".into(),
             Ok(()) => "Last run: passed".into(),
             Err(_) if run.failed.is_some() => {
                 if worker.focus == "replay" {

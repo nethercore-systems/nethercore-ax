@@ -135,7 +135,8 @@ def check_help(exe, root, env, syntax, error):
         p = cli(exe, root, env, args)
         assert p.stdout.startswith(f'usage: {exe.stem} '.encode()), p
         assert all(part in p.stdout for part in syntax), p
-        for private in (b'--ax-compile-worker', b'--devkit-out', b'--workshop', b'--capture'):
+        assert (b'--capture' in p.stdout) == (b'--capture' in syntax), p
+        for private in (b'--ax-compile-worker', b'--devkit-out', b'--workshop'):
             assert private not in p.stdout, p
         assert set(root.iterdir()) == before
     for args in ('unknown', '--help extra', '-h --help'):
@@ -168,7 +169,7 @@ def check_distribution(bin_dir, root, env):
         return any(line.startswith(name + b' passed: ') for line in output.splitlines())
 
     check_help(console, root, env, (b'run ', b'--session', b'--ticks', b'--out', b'--replay', b'--frames'), 2)
-    check_help(kit, root, env, (b'examples', b'export PROJECT_DIR', b'test PROJECT_DIR'), 1)
+    check_help(kit, root, env, (b'examples', b'export PROJECT_DIR', b'test PROJECT_DIR', b'--capture'), 1)
     check_files(install, hashes)
     run('try queries sensor')
     assert smoke('sensor')['result']['outcome']['values'] == {'1': 126, '2': 3}

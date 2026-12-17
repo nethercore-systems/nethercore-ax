@@ -1,4 +1,6 @@
 //! Shared by DevKit and the standalone Console.
+#[path = "frames.rs"]
+pub mod frames;
 use serde::Deserialize;
 use std::{fs, io, path::Path};
 

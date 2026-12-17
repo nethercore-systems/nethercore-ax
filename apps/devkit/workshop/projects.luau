@@ -23,6 +23,7 @@ return function(ui,s,examples,refreshAssets)
         local columns = (width-80)//8
         if columns < 1 then columns = 1 end
         if columns > 160 then columns = 160 end
+        if event=='paint' then s.frameBox=nil end
         if testing then
             if s.running then
                 row('stop','Cancel',8,8,80,32)
@@ -36,7 +37,9 @@ return function(ui,s,examples,refreshAssets)
                     if s.canReplay then row('replay','Replay failure',360,8,136,32) end
                     row('prevCase','Previous case',8,48,128,28)
                     row('nextCase','Next case',140,48,96,28)
-                    row(false,'Saved project / Case '..s.index..' of '..#s.cases,244,48,width-252,28)
+                    row('frames',s.frames and 'Frames: on' or 'Frames: off',240,48,112,28,s.frames)
+                    if s.sample then row('compare',s.comparing and 'Report' or 'Compare',356,48,96,28,s.comparing) end
+                    row(false,s.index..' / '..#s.cases,456,48,width-464,28)
                     local name = s.cases[s.index]
                     top = 80
                     for i=1,#name,columns do
@@ -99,7 +102,20 @@ return function(ui,s,examples,refreshAssets)
                 row(false,'main.luau  /  Read only',250,8,width-258,32)
             end
         end
-        local src = testing and s.report or ledger and ledger[2] or item and item.files[selected].source or s.source
+        if testing and s.sample and s.comparing then
+            local sample=s.sample
+            row(false,sample.label,8,top,width-16,24)
+            row(false,sample.expected,8,top+28,264,24)
+            row(false,sample.actual,280,top+28,width-288,24)
+            local y=top+94
+            local w,h=sample.width,sample.height
+            if w>width-16 then w,h=width-16,(width-16)*h//w end
+            if h>height-40-y then w,h=(height-40-y)*w//h,height-40-y end
+            if event=='paint' and width>16 and height>40+y then
+                s.frameBox={8,y,if w<1 then 1 else w,if h<1 then 1 else h}
+            end
+        end
+        local src = testing and not s.comparing and s.report or ledger and ledger[2] or item and item.files[selected].source or s.source
         if (src or s.romLine) and not s.running and not s.showMesh then
             local more = false
             local report = s.romLine and s.romLine(nextLine-1)
@@ -156,7 +172,18 @@ return function(ui,s,examples,refreshAssets)
         if not a then return end
         s.capture,s.message,s.overflow=nil,'',nil
         if testing then
-            if a=='back' then
+            if a=='compare' then
+                s.comparing=not s.comparing
+                reset()
+                return
+            end
+            if a~='next' and a~='prev' then s.comparing,s.sample=false,nil end
+            if a=='frames' then
+                s.frames,s.report,s.canReplay=not s.frames,nil,false
+                reset()
+                return
+            elseif a=='back' then
+                s.frames=false
                 s.panel,s.focus,s.request,s.cases,s.report=nil,'test','leaveTests',nil,nil
                 reset()
                 return

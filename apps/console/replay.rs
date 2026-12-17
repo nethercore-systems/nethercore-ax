@@ -108,16 +108,7 @@ fn valid_work(work: &Value) -> bool {
             .all(|k| work[*k].as_u64().is_some_and(|v| v <= u64::from(MAX_STEPS)))
 }
 
-pub(super) fn boundary(at: &str, ticks: u16) -> Option<Frame> {
-    if at == "initial" {
-        return Some(-1);
-    }
-    at.strip_prefix("confirmed:")?
-        .parse::<u16>()
-        .ok()
-        .filter(|&n| n < ticks)
-        .map(Frame::from)
-}
+use crate::launch::frames::boundary;
 
 fn invalid() -> Failure {
     Failure::input("invalid_recording", "replay")
