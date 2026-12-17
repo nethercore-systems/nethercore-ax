@@ -695,6 +695,25 @@ fn test_selection() -> Result<()> {
         app.click("reload")?;
     }
     fs::write(&path, &data)?;
+    // The CLI has no editor grant. It must still reject changed saved inputs.
+    let saved = crate::devkit::suite::open(&dir, None, false, None)?;
+    let run = crate::devkit::suite::Run::default();
+    run.verify_inputs(&saved)?;
+    for file in ["main.luau", "session.json", "tests.json"] {
+        let input = dir.join(file);
+        let bytes = fs::read(&input)?;
+        let mut edited = bytes.clone();
+        edited.push(b' ');
+        fs::write(&input, edited)?;
+        assert!(
+            run.verify_inputs(&saved)
+                .unwrap_err()
+                .to_string()
+                .contains(file)
+        );
+        fs::write(input, bytes)?;
+        run.verify_inputs(&saved)?;
+    }
     app.serve(root)?;
     assert!(app.labels(SIZE)?.contains("lanes"));
     app.click("frames")?;

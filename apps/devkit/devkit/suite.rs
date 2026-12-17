@@ -59,14 +59,14 @@ fn hash(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 
-// Keep the editor's selection bound to the exact saved inputs it describes.
+// Bind each run to the saved inputs that produced its cartridge.
 pub struct Tests {
     suite: Suite,
     schema: Vec<u8>,
     spec: Vec<u8>,
     session: Vec<u8>,
     build: Build,
-    sources: Option<Inputs>,
+    sources: Inputs,
     root: PathBuf,
     limit: usize,
 }
@@ -77,6 +77,15 @@ pub fn open(
     capture: bool,
     limit: Option<usize>,
 ) -> Result<Tests, Error> {
+    // Workshop supplies its canonical grant; CLI also accepts relative folders.
+    let root = if limit.is_some() {
+        project.to_owned()
+    } else {
+        project
+            .canonicalize()
+            .map_err(|e| Error::Stage(format!("Cannot open project: {e}")))?
+    };
+    let project = root.as_path();
     let data = input(project, "tests.json", launch::JSON_LIMIT)?;
     let Object(mut suite): Object<Suite> =
         serde_json::from_slice(&data).map_err(|e| Error::Stage(format!("tests.json: {e}")))?;
@@ -148,12 +157,8 @@ pub fn open(
             "tests.json: input schema exceeds the Console limit".into(),
         ));
     }
-    let (build, sources) = if let Some(limit) = limit {
-        let (build, inputs) = Inputs::compile(project, limit).map_err(Error::Build)?;
-        (build, Some(inputs))
-    } else {
-        (build(project).map_err(Error::Build)?, None)
-    };
+    let limit = limit.unwrap_or(usize::MAX);
+    let (build, sources) = Inputs::compile(project, limit).map_err(Error::Build)?;
     Ok(Tests {
         suite,
         schema,
@@ -161,8 +166,8 @@ pub fn open(
         session: input(project, "session.json", launch::JSON_LIMIT)?,
         build,
         sources,
-        root: project.into(),
-        limit: limit.unwrap_or(usize::MAX),
+        root,
+        limit,
     })
 }
 
@@ -171,6 +176,10 @@ impl Tests {
         report["version"] == 1
             && report["phase"] == "complete"
             && report["partial"] == false
+            && report["identity"]["hz"] == ax_core::scheduler::TICK_HZ
+            && report["identity"]["runtime"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
             && report["identity"]["session_file_sha256"] == hash(&self.session)
             && report["identity"]["schema_file_sha256"] == hash(&self.schema)
     }
@@ -180,14 +189,12 @@ impl Tests {
     }
 
     fn verify(&self) -> Result<(), Error> {
-        if let Some(inputs) = &self.sources {
-            inputs
-                .verify(&self.root, self.limit)
-                .map_err(|e| Error::Stage(format!("{e}. Reload tests.")))?;
-            for (name, expected) in [("tests.json", &self.spec), ("session.json", &self.session)] {
-                if input(&self.root, name, launch::JSON_LIMIT)? != *expected {
-                    return Err(Error::Stage(format!("{name} changed. Reload tests.")));
-                }
+        self.sources
+            .verify(&self.root, self.limit)
+            .map_err(|e| Error::Stage(format!("{e}. Reload tests.")))?;
+        for (name, expected) in [("tests.json", &self.spec), ("session.json", &self.session)] {
+            if input(&self.root, name, launch::JSON_LIMIT)? != *expected {
+                return Err(Error::Stage(format!("{name} changed. Reload tests.")));
             }
         }
         Ok(())
@@ -221,8 +228,18 @@ pub fn run(
         ..Default::default()
     };
     execute(&mut run, &tests, selected, Path::new(""), None, out)?;
+    run.verify()?;
     run.verify_inputs(&tests)?;
-    run.verify()
+    // Do not print a pass before the project and all staged outputs are verified.
+    for (index, name) in tests.names().enumerate() {
+        if selected.is_none_or(|s| s == name) {
+            let receipt =
+                Path::new(run.dir.file_name().unwrap()).join(format!("case-{index}/report.json"));
+            writeln!(out, "{name} passed: {}", receipt.display())
+                .map_err(|e| Error::Output(name.into(), e))?;
+        }
+    }
+    Ok(())
 }
 
 impl Run {
@@ -662,15 +679,6 @@ pub fn execute(
             }
         }
         run.summary.push_str(&format!("{} passed\n", case.name));
-        writeln!(
-            out,
-            "{} passed: {}",
-            case.name,
-            Path::new(&folder)
-                .join(format!("case-{index}/report.json"))
-                .display()
-        )
-        .map_err(output)?;
     }
     Ok(())
 }

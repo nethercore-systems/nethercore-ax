@@ -156,14 +156,10 @@ impl Pictures {
                 || frame["size"] != json!(request.size)
                 || frame["coverage"] != json!([0, 0, w, h])
                 || frame["format"] != "rgba8-srgb"
-                || !frame["canvas"].is_object()
+                || !valid_canvas(&frame["canvas"], request.size)
                 || !frame["camera"]
                     .as_array()
                     .is_some_and(|a| a.len() == 9 && a.iter().all(Value::is_number))
-                || frame["canvas"]["step"].as_u64().is_none_or(|n| n == 0)
-                || frame["canvas"]["denominator"]
-                    .as_u64()
-                    .is_none_or(|n| n == 0)
             {
                 return Err(invalid());
             }
@@ -216,9 +212,35 @@ impl Pictures {
     }
 }
 
+fn valid_canvas(value: &Value, [w, h]: [u32; 2]) -> bool {
+    let Some(size) = value.get("logical") else {
+        return false;
+    };
+    let Ok(logical) = Option::<[u32; 2]>::deserialize(size) else {
+        return false;
+    };
+    // ax.canvas admits positive signed 32-bit dimensions.
+    if logical.is_some_and(|pair| pair.iter().any(|&v| v == 0 || v > i32::MAX as u32)) {
+        return false;
+    }
+    let (origin, step, denominator) =
+        ax_graphics::canvas::Canvas::new([0, 0, w, h], logical).transform();
+    value["origin"] == json!(origin)
+        && value["step"] == json!(step)
+        && value["denominator"] == json!(denominator)
+}
+
 fn decode(bytes: &[u8], size: [u32; 2]) -> Option<Vec<u8>> {
     let [w, h] = size;
-    let mut reader = Decoder::new(bytes).read_info().ok()?;
+    // finish() stops at IEND even if the decoder buffered more bytes.
+    let mut chunks = oxiarc_png::chunk::ChunkIter::new(bytes);
+    chunks.by_ref().last()?.ok()?;
+    if chunks.position() != bytes.len() {
+        return None;
+    }
+    let mut decoder = Decoder::new(bytes);
+    decoder.ignore_checksums(false);
+    let mut reader = decoder.read_info().ok()?;
     let info = reader.info();
     if [info.width, info.height] != size
         || info.bit_depth != BitDepth::Eight
@@ -233,4 +255,45 @@ fn decode(bytes: &[u8], size: [u32; 2]) -> Option<Vec<u8>> {
     reader.next_frame(&mut pixels).ok()?;
     reader.finish().ok()?;
     Some(pixels)
+}
+#[test]
+fn frame_evidence() {
+    use oxiarc_png::{
+        Encoder,
+        chunk::{self, ChunkIter},
+    };
+    let mut png = Vec::new();
+    let mut encoder = Encoder::new(&mut png, 1, 1);
+    encoder.set_color(ColorType::Rgba);
+    encoder.set_source_srgb(SrgbRenderingIntent::Perceptual);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&[1, 2, 3, 255]).unwrap();
+    writer.finish().unwrap();
+    assert_eq!(decode(&png, [1, 1]).unwrap(), [1, 2, 3, 255]);
+    // Damage only the zlib checksum, with a correct PNG chunk CRC.
+    let mut broken = png[..8].to_vec();
+    for chunk in ChunkIter::new(&png) {
+        let (kind, bytes) = chunk.unwrap();
+        let mut data = bytes.to_vec();
+        if kind == chunk::IDAT {
+            *data.last_mut().unwrap() ^= 1;
+        }
+        chunk::write_chunk(&mut broken, kind, &data).unwrap();
+    }
+    assert!(decode(&broken, [1, 1]).is_none());
+    png.push(0);
+    assert!(decode(&png, [1, 1]).is_none());
+
+    let mut canvas = json!({"origin":[0,0],"step":2,"denominator":2});
+    assert!(!valid_canvas(&canvas, [324, 256]));
+    canvas["logical"] = Value::Null;
+    assert!(valid_canvas(&canvas, [324, 256]));
+    for invalid in [json!([0, 0]), json!([1]), json!("bad"), json!([320, 180])] {
+        canvas["logical"] = invalid;
+        assert!(!valid_canvas(&canvas, [324, 256]));
+    }
+    canvas["origin"] = json!([4, 76]);
+    assert!(valid_canvas(&canvas, [324, 256]));
+    canvas["step"] = json!(987);
+    assert!(!valid_canvas(&canvas, [324, 256]));
 }
