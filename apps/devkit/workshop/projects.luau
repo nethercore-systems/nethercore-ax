@@ -172,7 +172,8 @@ return function(ui,s,examples,refreshAssets)
             end
         end
         if a=='back' then
-            s.focus = ledger and 'ledger' or s.romName and 'tree' or item and 'examples' or 'source'
+            s.focus = ledger and 'ledger' or s.assets and 'sceneBack' or s.romName and 'tree'
+                or item and 'examples' or 'source'
             s.romName,s.romLine,s.model,s.showMesh = nil,nil,nil,nil
             s.panel,s.source,s.example = nil,nil,nil
             selected=1

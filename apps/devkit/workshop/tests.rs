@@ -198,6 +198,7 @@ fn editable_room() -> Result<()> {
     );
     app.click("back")?;
     app.check("s.focus=='ledger'")?;
+    app.highlighted("ledger", SIZE)?;
     app.click("sceneBack")?;
     app.check("s.selected=='plinth' and s.angle==0")?;
     app.click("node:pickup")?;
@@ -589,7 +590,31 @@ fn moved_rom() -> Result<()> {
     editor.dispatch("close", "", [0.; 2], SIZE)?;
     editor.check("not s.close and s.dirty")?;
     editor.click("back")?;
+    editor.highlighted("tree", SIZE)?;
     editor.check("s.dirty and r.training.properties.target==25 and not s.romLine")?;
+
+    let room = root.join("room");
+    copy_room(&room)?;
+    let mut editor = App::start(Some(&room))?;
+    editor.click("node:plinth")?;
+    editor.click("assets")?;
+    editor.click("nextMesh")?;
+    editor.inspect(&path, |_| {})?;
+    editor.click("back")?;
+    editor.highlighted("sceneBack", SIZE)?;
+    editor.check("not s.request and not s.romLine")?;
+    editor.inspect(&path, |_| {})?;
+    assert!(editor.inspect(&missing, |_| {}).is_err());
+    assert!(editor.point("run").is_err());
+    editor.dispatch("Escape", "", [0.; 2], SIZE)?;
+    editor.highlighted("sceneBack", SIZE)?;
+    editor.dispatch("Down", "", [0.; 2], SIZE)?;
+    editor.highlighted("refresh", SIZE)?;
+    editor.dispatch("Up", "", [0.; 2], SIZE)?;
+    editor.dispatch("Enter", "", [0.; 2], SIZE)?;
+    editor.highlighted("assets", SIZE)?;
+    editor.check("s.selected=='plinth' and s.mesh=='globe' and not s.request")?;
+    assert!(editor.play.is_none());
     Ok(())
 }
 
