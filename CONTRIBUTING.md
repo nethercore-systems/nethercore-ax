@@ -142,9 +142,9 @@ Each trace begins with the seed, packed inputs and `saves` in slot order. Each s
 
 The four post-update rows encode the pickup position, both player positions and both scores as little-endian `i32`s. Substitute `wait 2` in all three runs for the other winner or `both 1` for the shifted pickup. CI compares both paced modes with the straight trace on each host, then compares the Linux and Windows straight traces.
 
-The paced modes report tick count, scheduler dispatches, actual draw frames, catch-up dispatches and maximum elapsed update burst to stderr. Keep stderr separate so the comparator receives only the trace. For the fake-clock pause and slow-redraw metrics, run `cargo test --locked --release --bin trusted-tick duel::paced_duel_matches_straight_replay -- --exact --nocapture`. CI records those metrics and the uncapped CLI metrics in the check summary.
+The paced modes report tick count, scheduler dispatches, actual draw frames, catch-up dispatches and maximum elapsed update burst to stderr. Keep stderr separate so the comparator receives only the trace. For production Game’s fake-clock pause and slow-redraw metrics, run `cargo test --locked --release -p ax-core --lib game::draw_tests::pickup_cadence -- --exact --nocapture`. CI records those metrics and the uncapped CLI metrics in the check summary.
 
-This trusted fixture runs `draw()` in a separate VM with the agreed context and a read-only sample of the pickup, both positions and both scores. It records seat-specific presentation output and compares the five gameplay fields after each update, including after restoring and replaying a late input. Its timing covers the bundled duel on the measured host.
+This trusted fixture runs `draw()` in a separate VM with the agreed context and a read-only sample of the pickup, both positions and both scores. It records seat-specific presentation output. The Game cadence test compares all five fields after every update against a straight run of cumulative Pickup. `cargo test --locked --release -p ax-core --lib game::draw_tests::local_views_across_a_real_late_correction -- --exact` checks the stalled retry, unchanged clock after correction and next tick deadline. Neither test measures the editable round’s real-time performance.
 
 ## Check match confirmation and correction
 
