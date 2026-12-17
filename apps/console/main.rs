@@ -41,11 +41,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use launch::MAX_TICKS;
+use launch::{MAX_TICKS, WINDOW};
 const MAX_STEPS: u32 = 8192;
 const MAX_UPDATES: usize = 8192;
 const MAX_STALLS: u64 = 32;
-const WINDOW: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -292,13 +291,19 @@ impl<'a> Run<'a> {
             .transpose()?;
         self.identity = json!({
             "player_sha256": format!("{:x}", files::console_hash().map_err(|_| Failure::host("hash_failed", "console"))?),
-            "runtime": "Luau 748 / O0 / debug 1", "hz": TICK_HZ, "paced": paced,
-            "prediction_window": WINDOW, "input_delay": 0, "roster": "local",
+            "runtime": launch::RUNTIME, "hz": TICK_HZ, "paced": paced,
+            "prediction_window": WINDOW, "input_delay": launch::INPUT_DELAY, "roster": "local",
             "required": ["cpu_game"], "effective": ["cpu_game"], "neutral": !split && sample_file.is_none() && recording.is_none()
         });
         let (context, session_hash) = match &recording {
             Some(rec) => input::session_bytes(rec.session())?,
-            None => input::session(session)?,
+            None => {
+                let bytes = files::bytes(session, "session", input::JSON_LIMIT)?;
+                if *mode == "run" {
+                    self.identity["session_file_sha256"] = json!(files::hash(&bytes));
+                }
+                input::session_bytes(&bytes)?
+            }
         };
         if *mode == "draw" {
             self.identity["required"] = json!(["cpu_game", "draw_rects"]);
@@ -338,7 +343,7 @@ impl<'a> Run<'a> {
             .map_err(|_| Failure::host("read_failed", "actions"))?
             .ok_or_else(|| Failure::rom("missing_schema", "actions"))?;
         check_compiler_input(rom.source())?;
-        self.identity["format"] = json!({"envelope": rom.envelope_version(), "manifest": 2, "contract": rom.contract_version(), "sample_bytes": Sample::BYTE_LEN});
+        self.identity["format"] = json!({"envelope": rom.envelope_version(), "manifest": launch::MANIFEST_VERSION, "contract": rom.contract_version(), "sample_bytes": Sample::BYTE_LEN});
         let graphics = !matches!(*mode, "run" | "draw");
         let renderer = if rom.mesh().is_some() {
             "unlit_mesh"
@@ -363,7 +368,13 @@ impl<'a> Run<'a> {
         let source = match &recording {
             Some(rec) => Some(input::schema_bytes(rec.schema(), &cart)?),
             None => schema_file
-                .map(|file| input::script_schema(file, &cart))
+                .map(|file| {
+                    let bytes = files::bytes(file, "input_schema", input::JSON_LIMIT)?;
+                    if *mode == "run" {
+                        self.identity["schema_file_sha256"] = json!(files::hash(&bytes));
+                    }
+                    input::schema_bytes(&bytes, &cart)
+                })
                 .transpose()?,
         };
         let source = source.as_ref().unwrap_or(&cart);

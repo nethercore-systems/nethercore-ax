@@ -314,6 +314,7 @@ struct Screen<'a> {
     deferred: bool,
     native: surface::Native<'a>,
     bitmap: Bitmap,
+    compare: Option<(Bitmap, Reservation<'a>)>,
     _atlas: Reservation<'a>,
     pointer: [f64; 2],
     app: App,
@@ -369,6 +370,7 @@ impl<'a> Screen<'a> {
             deferred: false,
             native: surface::Native::new(display),
             bitmap,
+            compare: None,
             _atlas: atlas,
             pointer: [-1.; 2],
             app: App::start(None)?,
@@ -605,13 +607,58 @@ impl<'a> Screen<'a> {
             defer();
             return Ok(());
         };
-        let Ok(_cpu) = budgets.reserve(Pool::Temporary, quads.len() * Frame::CPU_PER_QUAD) else {
+        let picture = self
+            .app
+            .tests
+            .comparison
+            .as_ref()
+            .zip(self.app.state.get::<Option<[i32; 4]>>("frameBox")?);
+        let extra = if picture.is_some() { 3 } else { 0 };
+        let texels = picture.map_or(0, |(image, _)| Frame::texel_capacity(image.sprite(), size));
+        let count = quads.len() + extra;
+        let Ok(_cpu) = budgets.reserve(
+            Pool::Temporary,
+            count * Frame::CPU_PER_QUAD + texels * size_of::<u32>(),
+        ) else {
             defer();
             return Ok(());
         };
-        let mut ui = Frame::new(quads.len());
+        let mut ui = Frame::with_texels(count, texels);
         ui.view(size, Canvas::new([0, 0, width, height], None), &quads);
-        let Ok(_gpu) = budgets.reserve(Pool::PlannedGraphics, ui.bytes()) else {
+        let mut _upload = None;
+        if let Some((image, rect)) = picture {
+            let atlases = image.atlases();
+            if self.compare.is_none() {
+                let display = &self.native.display;
+                let bytes = image.pixels.len() + 8;
+                let (Ok(memory), Ok(staging)) = (
+                    budgets.reserve(Pool::PlannedGraphics, bytes + canvas::TEXTURE_BYTES),
+                    budgets.reserve(Pool::Temporary, bytes + canvas::STAGING_BYTES),
+                ) else {
+                    self.app.state.set("comparing", false)?;
+                    self.app.state.set(
+                        "message",
+                        "Frame too large to display. See the test folder.",
+                    )?;
+                    self.window.request_redraw();
+                    return Ok(());
+                };
+                _upload = Some(staging);
+                self.compare = Some((
+                    Bitmap::upload_with_atlases(
+                        &display.device,
+                        &display.queue,
+                        display.format(),
+                        &atlases,
+                    ),
+                    memory,
+                ));
+            }
+            image.draw(&mut ui, size, rect);
+        } else {
+            self.compare = None;
+        }
+        let Ok(_gpu) = budgets.reserve(Pool::PlannedGraphics, ui.bytes() + ui.texel_bytes()) else {
             defer();
             return Ok(());
         };
@@ -658,7 +705,10 @@ impl<'a> Screen<'a> {
             )?;
             self.window.request_redraw();
         }
-        self.bitmap.draw(&display.device, &mut encoder, &view, &ui);
+        self.compare
+            .as_ref()
+            .map_or(&self.bitmap, |pair| &pair.0)
+            .draw(&display.device, &mut encoder, &view, &ui);
         display.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
         display.queue.present(frame);
@@ -913,7 +963,10 @@ impl ApplicationHandler for Host<'_> {
                 .poll_import(self.budgets)
                 .and_then(|_| screen.app.poll())
             {
-                Ok(true) => screen.window.request_redraw(),
+                Ok(true) => {
+                    screen.compare = None;
+                    screen.window.request_redraw();
+                }
                 Ok(false) => (),
                 Err(error) => {
                     self.result = Err(error);

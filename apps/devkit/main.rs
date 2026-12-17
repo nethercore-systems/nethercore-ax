@@ -28,7 +28,7 @@ const USAGE: &str = "usage: ax-devkit [COMMAND]
   export PROJECT_DIR OUTPUT.axrom
   inspect rom FILE.axrom        Read metadata without running Game
   play PROJECT_DIR NEW_DIR      Open a Console window (Windows)
-  test PROJECT_DIR [--scenario NAME]
+  test PROJECT_DIR [--scenario NAME] [--capture]
   check PROJECT_DIR NEW_DIR     Run 14 neutral ticks without a window
 Use a new folder name in the current directory for NEW_DIR.";
 
@@ -65,17 +65,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [] => return workshop::run(),
         [flag] if flag == "-h" || flag == "--help" => return Ok(writeln!(out, "{USAGE}")?),
         [cmd, project, options @ ..] if cmd == "test" => {
-            if options.iter().any(|o| o == "--capture") {
-                return Err(
-                    "unsupported: Console media capture is not available for project tests".into(),
-                );
+            let mut selected = None;
+            let mut capture = false;
+            let mut args = options.iter();
+            while let Some(arg) = args.next() {
+                match arg.to_str() {
+                    Some("--scenario") if selected.is_none() => {
+                        selected = Some(args.next().and_then(|s| s.to_str()).ok_or(USAGE)?)
+                    }
+                    Some("--capture") if !capture => capture = true,
+                    _ => return Err(USAGE.into()),
+                }
             }
-            let selected = match options {
-                [] => None,
-                [flag, name] if flag == "--scenario" => Some(name.to_str().ok_or(USAGE)?),
-                _ => return Err(USAGE.into()),
-            };
-            return Ok(devkit::suite::run(Path::new(project), selected, &mut out)?);
+            return Ok(devkit::suite::run(
+                Path::new(project),
+                selected,
+                capture,
+                &mut out,
+            )?);
         }
         [cmd] if cmd == "examples" => {
             for example in EXAMPLES {

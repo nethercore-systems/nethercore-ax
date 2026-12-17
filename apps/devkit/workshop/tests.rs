@@ -695,8 +695,33 @@ fn test_selection() -> Result<()> {
         app.click("reload")?;
     }
     fs::write(&path, &data)?;
+    // The CLI has no editor grant. It must still reject changed saved inputs.
+    let saved = crate::devkit::suite::open(&dir, None, false, None)?;
+    let run = crate::devkit::suite::Run::default();
+    run.verify_inputs(&saved)?;
+    for file in ["main.luau", "session.json", "tests.json"] {
+        let input = dir.join(file);
+        let bytes = fs::read(&input)?;
+        let mut edited = bytes.clone();
+        edited.push(b' ');
+        fs::write(&input, edited)?;
+        assert!(
+            run.verify_inputs(&saved)
+                .unwrap_err()
+                .to_string()
+                .contains(file)
+        );
+        fs::write(input, bytes)?;
+        run.verify_inputs(&saved)?;
+    }
     app.serve(root)?;
     assert!(app.labels(SIZE)?.contains("lanes"));
+    app.click("frames")?;
+    assert!(app.labels(SIZE)?.contains("Frames: on"));
+    app.click("case")?;
+    app.serve(root)?;
+    wait_for_console(&mut app, 5)?;
+    assert!(app.labels(SIZE)?.contains("unsupported"));
     assert_eq!(fs::read_dir(root)?.count(), 1);
     app.click("back")?;
     app.highlighted("test", SIZE)?;
@@ -1052,6 +1077,231 @@ fn paired_rom() -> Result<()> {
     println!(
         "Console closed; child reaped, stage removed, ROM unchanged. Admission and play require operator observation."
     );
+    Ok(())
+}
+
+fn read_pair(
+    device: &w::Device,
+    queue: &w::Queue,
+    output: &w::Texture,
+    mut encoder: w::CommandEncoder,
+    points: [(u32, u32); 2],
+) -> Result<[[u8; 4]; 2]> {
+    let samples = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: 8,
+        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    for (i, (x, y)) in points.into_iter().enumerate() {
+        let mut src = output.as_image_copy();
+        src.origin = w::Origin3d { x, y, z: 0 };
+        encoder.copy_texture_to_buffer(
+            src,
+            w::TexelCopyBufferInfo {
+                buffer: &samples,
+                layout: w::TexelCopyBufferLayout {
+                    offset: 4 * i as u64,
+                    ..Default::default()
+                },
+            },
+            w::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    queue.submit([encoder.finish()]);
+    let (sent, received) = std::sync::mpsc::channel();
+    samples.slice(..).map_async(w::MapMode::Read, move |r| {
+        let _ = sent.send(r);
+    });
+    surface::drain(device)?;
+    received.recv()??;
+    let bytes = samples.slice(..).get_mapped_range()?;
+    Ok([bytes[..4].try_into()?, bytes[4..].try_into()?])
+}
+
+#[test]
+#[ignore = "stage beside the matching Console; needs Vulkan"]
+fn paired_frames() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let dir = root.join("game");
+    fs::create_dir(&dir)?;
+    for entry in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/frames"))? {
+        let entry = entry?;
+        fs::copy(entry.path(), dir.join(entry.file_name()))?;
+    }
+    let frames = dir.join("frames.json");
+    let valid = fs::read_to_string(&frames)?.replace("software-vulkan", "vulkan");
+    fs::write(&frames, &valid)?;
+    let mut app = App::start(Some(&dir))?;
+    let command = |a: &mut App, id: &str| -> Result<()> {
+        a.click(id)?;
+        a.serve(root)?;
+        Ok(())
+    };
+    let report = |a: &mut App| -> Result<String> {
+        wait_for_console(a, 90)?;
+        Ok(a.state.get("report")?)
+    };
+    command(&mut app, "test")?;
+    command(&mut app, "frames")?;
+    assert_eq!(fs::read_dir(root)?.count(), 1);
+    command(&mut app, "suite")?;
+    command(&mut app, "stop")?;
+    assert_eq!(report(&mut app)?, "Cancelled");
+    fs::write(
+        &frames,
+        // An earlier passing assertion at the same coordinate must not mask this failure in Compare.
+        valid.replacen(
+            "[226, 128, [0, 188, 0, 255], 1]",
+            "[226, 128, [0, 188, 0, 255], 1], [226, 128, [0, 188, 188, 255], 1]",
+            1,
+        ),
+    )?;
+    command(&mut app, "case")?;
+    assert!(report(&mut app)?.contains("frames.json changed"));
+    command(&mut app, "reload")?;
+    for op in ["case", "replay"] {
+        command(&mut app, op)?;
+        let failure = report(&mut app)?;
+        assert!(failure.contains("initial: pixel_mismatch"), "{failure}");
+        command(&mut app, "compare")?;
+        let labels = app.labels([560, 540])?;
+        assert!(
+            labels.contains("Expected [0, 188, 188, 255]")
+                && labels.contains("Actual [0, 188, 0, 255]"),
+            "{labels}"
+        );
+        let image = app.tests.comparison.as_ref().unwrap();
+        if op == "case" {
+            let size = [560, 540];
+            let quads = app.dispatch("paint", "", [0.; 2], size)?;
+            let [x, y, w, h]: [u32; 4] = app.state.get("frameBox")?;
+            assert_eq!([w, h], image.size);
+            let mut ui = Frame::new(quads.len() + 3);
+            ui.view(size, Canvas::new([0, 0, size[0], size[1]], None), &quads);
+            image.draw(&mut ui, size, app.state.get("frameBox")?);
+            let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
+            let (adapter, device, queue) = surface::device(&instance, None, false, || {})?;
+            println!("Workshop bitmap: {}", adapter.get_info().name);
+            let format = w::TextureFormat::Rgba8UnormSrgb;
+            let output = ax_graphics::texture(
+                &device,
+                size,
+                format,
+                w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+            );
+            let bitmap = Bitmap::upload_with_atlases(&device, &queue, format, &image.atlases());
+            for (points, expected) in [
+                ([(16, y - 16), (288, y - 16)], image.samples),
+                ([(x + 226, y + 128), (288, y - 16)], [image.samples[1]; 2]),
+            ] {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                assert!(
+                    bitmap.draw(
+                        &device,
+                        &mut encoder,
+                        &output.create_view(&Default::default()),
+                        &ui
+                    ) > 0
+                );
+                assert_eq!(
+                    read_pair(&device, &queue, &output, encoder, points)?,
+                    expected
+                );
+            }
+        }
+        if op == "replay" {
+            let folder = failure
+                .lines()
+                .find_map(|s| s.strip_prefix("Folder: "))
+                .unwrap();
+            fs::write(root.join(folder).join("case-0/frame-1.png"), b"broken")?;
+        }
+    }
+    command(&mut app, "replay")?;
+    assert!(report(&mut app)?.contains("frame-1.png changed"));
+    assert!(app.point("compare").is_err() && app.point("replay").is_err());
+    fs::write(&frames, valid)?;
+    command(&mut app, "reload")?;
+    command(&mut app, "suite")?;
+    assert!(report(&mut app)?.contains("late passed"));
+    command(&mut app, "compare")?;
+    assert!(app.labels(SIZE)?.contains("Expected [0, 188, 0, 255]"));
+    command(&mut app, "nextCase")?;
+    assert!(app.point("compare").is_err());
+    // A truncated receipt must not become a result even if collection is delayed.
+    let pending = projects::Scratch::new()?;
+    app.click("case")?;
+    app.serve(&pending.0)?;
+    let start = Instant::now();
+    let path = loop {
+        assert!(start.elapsed().as_secs() < 90);
+        if let Some(dir) = fs::read_dir(&pending.0)?.next() {
+            let path = dir?.path().join("case-0/report.json");
+            if path.exists() {
+                break path;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    fs::write(path, b"{")?;
+    let failed = report(&mut app)?;
+    assert!(
+        failed.contains("receipt") || failed.contains("report.json changed"),
+        "{failed}"
+    );
+    assert!(app.point("compare").is_err() && app.point("replay").is_err());
+    // No replay plan: the raw session and schema still belong to this run.
+    let path = dir.join("tests.json");
+    let mut suite: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    suite["scenarios"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("replay");
+    fs::write(&path, serde_json::to_vec(&suite)?)?;
+    command(&mut app, "reload")?;
+    command(&mut app, "case")?;
+    let text = report(&mut app)?;
+    assert!(text.contains("late passed"), "{text}");
+    let folder = root.join(
+        text.lines()
+            .find_map(|s| s.strip_prefix("Folder: "))
+            .unwrap(),
+    );
+    let result: serde_json::Value =
+        serde_json::from_slice(&fs::read(folder.join("case-0/report.json"))?)?;
+    assert!(!folder.join("case-0/run.axr").exists());
+    let saved = crate::devkit::suite::open(&dir, None, true, None)?;
+    assert!(saved.matches_envelope(&result));
+    for (key, wrong) in [
+        ("runtime", "different compiler settings".into()),
+        ("hz", 60.into()),
+        ("prediction_window", 4.into()),
+        ("input_delay", 1.into()),
+    ] {
+        let mut stale = result.clone();
+        stale["identity"][key] = wrong;
+        assert!(!saved.matches_envelope(&stale));
+        stale["identity"].as_object_mut().unwrap().remove(key);
+        assert!(!saved.matches_envelope(&stale));
+    }
+    let mut partial = result.clone();
+    partial["partial"] = true.into();
+    assert!(!saved.matches_envelope(&partial));
+    for file in ["session", "schema"] {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(fs::read(folder.join(format!("{file}.json")))?);
+        let key = format!("{file}_file_sha256");
+        assert_eq!(result["identity"][&key], format!("{digest:x}"));
+        let mut stale = result.clone();
+        stale["identity"][&key] = result["identity"]["rom_sha256"].clone();
+        assert!(!saved.matches_envelope(&stale));
+    }
     Ok(())
 }
 
@@ -2756,12 +3006,7 @@ fn placed_viewport() -> Result<()> {
         ui.view(size, Canvas::new([0, 0, width, height], None), &quads);
         assert!(bitmap.draw(&device, &mut encoder, &view, &ui) > 0);
         // Sample above each label, inside the upper half of each diamond.
-        let samples = device.create_buffer(&w::BufferDescriptor {
-            label: None,
-            size: 8,
-            usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+
         let [left, top, span, h]: [u32; 4] = app.state.get("view")?;
         let center = left + span / 2;
         let points = if app.state.get::<bool>("assets")? {
@@ -2779,34 +3024,7 @@ fn placed_viewport() -> Result<()> {
         } else {
             [center - h / 6, center + h / 6].map(|x| (x, top + h / 2 - h / 10))
         };
-        for (i, (x, y)) in points.into_iter().enumerate() {
-            let mut src = output.as_image_copy();
-            src.origin = w::Origin3d { x, y, z: 0 };
-            encoder.copy_texture_to_buffer(
-                src,
-                w::TexelCopyBufferInfo {
-                    buffer: &samples,
-                    layout: w::TexelCopyBufferLayout {
-                        offset: 4 * i as u64,
-                        ..Default::default()
-                    },
-                },
-                w::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
-        queue.submit([encoder.finish()]);
-        let (sent, received) = std::sync::mpsc::channel();
-        samples.slice(..).map_async(w::MapMode::Read, move |r| {
-            let _ = sent.send(r);
-        });
-        surface::drain(&device)?;
-        received.recv()??;
-        let bytes = samples.slice(..).get_mapped_range()?;
-        Ok([bytes[..4].try_into()?, bytes[4..].try_into()?])
+        read_pair(&device, &queue, &output, encoder, points)
     };
     let scratch = projects::Scratch::new()?;
     let root = scratch.0.join("room");

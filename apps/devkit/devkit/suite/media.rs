@@ -1,0 +1,299 @@
+//! A project names Console's own request. Never follow paths supplied by a receipt.
+use super::*;
+use oxiarc_png::{BitDepth, ColorType, Decoder, SrgbRenderingIntent};
+
+// One snapshot for Workshop: the first failed landmark, otherwise the first checked one.
+pub struct Comparison {
+    pub label: String,
+    pub size: [u32; 2],
+    pub pixels: Vec<u8>,
+    pub samples: [[u8; 4]; 2],
+}
+
+pub(super) struct Pictures {
+    file: String,
+    pub(super) bytes: Vec<u8>,
+    request: Request,
+    ticks: Vec<i32>,
+}
+
+impl Case {
+    pub(super) fn pictures(&self) -> Result<&Pictures, Error> {
+        match &self.pictures {
+            Some(Ok(p)) => Ok(p),
+            Some(Err(e)) => Err(Error::Stage(format!("{}: {e}", self.name))),
+            None => Err(Error::Stage(format!(
+                "{}: capture unsupported without a frames request in tests.json",
+                self.name
+            ))),
+        }
+    }
+}
+
+impl Pictures {
+    pub(super) fn read(root: &Path, file: &str, case: &Case) -> Result<Self, Error> {
+        let bytes = input(root, file, REQUEST_LIMIT)?;
+        let Object(request): Object<Request> =
+            serde_json::from_slice(&bytes).map_err(|e| Error::Stage(format!("{file}: {e}")))?;
+        let (_, ticks) = request
+            .selection(case.ticks, case.held.len())
+            .ok_or_else(|| Error::Stage(format!("{file}: invalid frame request")))?;
+        if request.frames.iter().any(|p| p.0.pixels.is_empty()) {
+            return Err(Error::Stage(format!(
+                "{file}: declare reference pixels for every frame"
+            )));
+        }
+        Ok(Self {
+            file: file.into(),
+            bytes,
+            request,
+            ticks,
+        })
+    }
+
+    pub(super) fn verify(&self, root: &Path) -> Result<(), Error> {
+        if input(root, &self.file, REQUEST_LIMIT)? != self.bytes {
+            return Err(Error::Stage(format!(
+                "{} changed. Reload tests.",
+                self.file
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check(
+        &self,
+        run: &mut Run,
+        receipt: &str,
+        report: &Value,
+        items: &mut Vec<Value>,
+        late: Option<&Value>,
+    ) -> Result<(), Error> {
+        let request = &self.request;
+        let capture = &report["capture"];
+        let graphics = &report["graphics"];
+        let invalid = || Error::Stage(format!("{receipt}: invalid Console frame receipt"));
+        let mut required = request.required();
+        let renderer = capture["required"]
+            .as_array()
+            .and_then(|a| a.last())
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?;
+        required.push(renderer);
+        if !matches!(renderer, "canvas" | "unlit_mesh" | "standard_mesh")
+            || capture["sha256"] != hash(&self.bytes)
+            || capture["request"] != json!(request)
+            || capture["required"] != json!(required)
+            || capture["effective"] != capture["required"]
+            || capture["completed"] != self.ticks.len()
+            || graphics["backend"] != "Vulkan"
+            || graphics["depth"] != "Depth24Plus"
+            || graphics["last_frame"]["submission"] != self.ticks.len()
+            || graphics["last_frame"]["tick"] != self.ticks[self.ticks.len() - 1]
+            || graphics["samples"] != 1
+            || graphics["format"] != "Bgra8UnormSrgb"
+            || graphics["hdr"] != "Rgba16Float"
+            || !["adapter", "driver", "driver_info", "device_type"]
+                .iter()
+                .all(|k| graphics[*k].is_string())
+            || request.profile == "software-vulkan" && graphics["device_type"] != "Cpu"
+        {
+            return Err(invalid());
+        }
+        let [w, h] = request.size;
+        let stride = request.stride(4);
+        let scene_stride = request.stride(8);
+        let mut difference = None;
+        for (i, &tick) in self.ticks.iter().enumerate() {
+            let at = &request.frames[i].0.at;
+            let mut take = |role: &str, extension: &str, limit: usize| -> Result<_, Error> {
+                run.check_cancel()?;
+                let index = items
+                    .iter()
+                    .position(|a| a["role"] == role && a["tick"] == tick)
+                    .ok_or_else(invalid)?;
+                let item = items.swap_remove(index);
+                let name = format!("frame-{}.{extension}", i + 1);
+                if item["at"] != *at
+                    || item["view"] != request.view
+                    || item["complete"] != true
+                    || item["path"] != name
+                {
+                    return Err(invalid());
+                }
+                let path = Path::new(receipt).join(name);
+                run.check_folder(&path)?;
+                let bytes = input(&run.dir, &path, limit)?;
+                if item["bytes"] != bytes.len()
+                    || item["sha256"] != hash(&bytes)
+                    || role != "frame" && bytes.len() != limit
+                {
+                    return Err(invalid());
+                }
+                run.remember(path, &bytes);
+                Ok((item, bytes))
+            };
+            if request.texture.is_some() {
+                let (scene, _) = take("scene", "rgba16f", (scene_stride * h) as usize)?;
+                if scene["stride"] != scene_stride
+                    || scene["format"] != "Rgba16Float"
+                    || scene["size"] != json!(request.size)
+                {
+                    return Err(invalid());
+                }
+            }
+            if let Some((_, offset, len)) = request.buffer {
+                let (indices, _) = take("indices", "indices", len as usize)?;
+                if indices["format"] != "u32le"
+                    || indices["offset"] != offset
+                    || indices["length"] != len
+                {
+                    return Err(invalid());
+                }
+            }
+            let (frame, png) = take("frame", "png", png_limit(request.size))?;
+            if frame["stride"] != stride
+                || frame["size"] != json!(request.size)
+                || frame["coverage"] != json!([0, 0, w, h])
+                || frame["format"] != "rgba8-srgb"
+                || !valid_canvas(&frame["canvas"], request.size)
+                || !frame["camera"]
+                    .as_array()
+                    .is_some_and(|a| a.len() == 9 && a.iter().all(Value::is_number))
+            {
+                return Err(invalid());
+            }
+            let rgba = decode(&png, request.size).ok_or_else(invalid)?;
+            if difference.is_none() {
+                difference = request.difference(i, tick, &rgba);
+                if run.comparison.is_none() || difference.is_some() {
+                    let pixels = &request.frames[i].0.pixels;
+                    let &(x, y, expected, _) = pixels
+                        .iter()
+                        .find(|(x, y, expected, _)| {
+                            difference.as_ref().is_some_and(|d| {
+                                d["xy"] == json!([x, y]) && d["expected"] == json!(expected)
+                            })
+                        })
+                        .unwrap_or(&pixels[0]);
+                    let offset = ((y * w + x) * 4) as usize;
+                    let actual = rgba[offset..offset + 4].try_into().unwrap();
+                    run.comparison = Some(Comparison {
+                        label: format!("{receipt} / {at} / {} / ({x}, {y})", request.view),
+                        size: request.size,
+                        pixels: rgba,
+                        samples: [expected, actual],
+                    });
+                }
+            }
+            if let Some(original) = late
+                && !original["artifacts"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&frame))
+            {
+                return Err(Error::Stage(format!(
+                    "{at} {}: straight frame differs from corrected frame",
+                    request.view
+                )));
+            }
+        }
+        let first = &report["first_difference"];
+        if first.get("view").is_some() && difference.as_ref() != Some(first)
+            || difference.is_some_and(|d| {
+                first["tick"]
+                    .as_i64()
+                    .is_none_or(|t| Some(t) >= d["tick"].as_i64())
+                    && *first != d
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+fn valid_canvas(value: &Value, [w, h]: [u32; 2]) -> bool {
+    let Some(size) = value.get("logical") else {
+        return false;
+    };
+    let Ok(logical) = Option::<[u32; 2]>::deserialize(size) else {
+        return false;
+    };
+    // ax.canvas admits positive signed 32-bit dimensions.
+    if logical.is_some_and(|pair| pair.iter().any(|&v| v == 0 || v > i32::MAX as u32)) {
+        return false;
+    }
+    let (origin, step, denominator) =
+        ax_graphics::canvas::Canvas::new([0, 0, w, h], logical).transform();
+    value["origin"] == json!(origin)
+        && value["step"] == json!(step)
+        && value["denominator"] == json!(denominator)
+}
+
+fn decode(bytes: &[u8], size: [u32; 2]) -> Option<Vec<u8>> {
+    let [w, h] = size;
+    // finish() stops at IEND even if the decoder buffered more bytes.
+    let mut chunks = oxiarc_png::chunk::ChunkIter::new(bytes);
+    chunks.by_ref().last()?.ok()?;
+    if chunks.position() != bytes.len() {
+        return None;
+    }
+    let mut decoder = Decoder::new(bytes);
+    decoder.ignore_checksums(false);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if [info.width, info.height] != size
+        || info.bit_depth != BitDepth::Eight
+        || info.color_type != ColorType::Rgba
+        || info.srgb != Some(SrgbRenderingIntent::Perceptual)
+        || info.interlaced
+        || info.animation_control.is_some()
+    {
+        return None;
+    }
+    let mut pixels = vec![0; (w * h * 4) as usize];
+    reader.next_frame(&mut pixels).ok()?;
+    reader.finish().ok()?;
+    Some(pixels)
+}
+#[test]
+fn frame_evidence() {
+    use oxiarc_png::{
+        Encoder,
+        chunk::{self, ChunkIter},
+    };
+    let mut png = Vec::new();
+    let mut encoder = Encoder::new(&mut png, 1, 1);
+    encoder.set_color(ColorType::Rgba);
+    encoder.set_source_srgb(SrgbRenderingIntent::Perceptual);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&[1, 2, 3, 255]).unwrap();
+    writer.finish().unwrap();
+    assert_eq!(decode(&png, [1, 1]).unwrap(), [1, 2, 3, 255]);
+    // Damage only the zlib checksum, with a correct PNG chunk CRC.
+    let mut broken = png[..8].to_vec();
+    for chunk in ChunkIter::new(&png) {
+        let (kind, bytes) = chunk.unwrap();
+        let mut data = bytes.to_vec();
+        if kind == chunk::IDAT {
+            *data.last_mut().unwrap() ^= 1;
+        }
+        chunk::write_chunk(&mut broken, kind, &data).unwrap();
+    }
+    assert!(decode(&broken, [1, 1]).is_none());
+    png.push(0);
+    assert!(decode(&png, [1, 1]).is_none());
+
+    let mut canvas = json!({"origin":[0,0],"step":2,"denominator":2});
+    assert!(!valid_canvas(&canvas, [324, 256]));
+    canvas["logical"] = Value::Null;
+    assert!(valid_canvas(&canvas, [324, 256]));
+    for invalid in [json!([0, 0]), json!([1]), json!("bad"), json!([320, 180])] {
+        canvas["logical"] = invalid;
+        assert!(!valid_canvas(&canvas, [324, 256]));
+    }
+    canvas["origin"] = json!([4, 76]);
+    assert!(valid_canvas(&canvas, [324, 256]));
+    canvas["step"] = json!(987);
+    assert!(!valid_canvas(&canvas, [324, 256]));
+}

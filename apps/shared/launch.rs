@@ -1,4 +1,6 @@
 //! Shared by DevKit and the standalone Console.
+#[path = "frames.rs"]
+pub mod frames;
 use serde::Deserialize;
 use std::{fs, io, path::Path};
 
@@ -32,6 +34,12 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 pub const JSON_LIMIT: usize = 16 << 10;
 pub const MAX_TICKS: u16 = 4096;
 pub const REPORT_LIMIT: usize = 64 << 10;
+
+// Fixed for Console runs, even without a recording to compare against.
+pub const RUNTIME: &str = "Luau 748 / O0 / debug 1";
+pub const WINDOW: usize = 3;
+pub const INPUT_DELAY: usize = 0;
+pub const MANIFEST_VERSION: u16 = 2;
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
