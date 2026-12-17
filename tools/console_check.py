@@ -355,6 +355,13 @@ def check_distribution(bin_dir, root, env):
         spec.write_bytes(saved)
         assert passed(run(f'test {project} --scenario {name}').stdout, name.encode())
     assert b'unsupported' in run('test original --capture', 1).stderr
+    frames = root / 'edited/frames.json'
+    request = frames.read_bytes()
+    assert request == Path('examples/pickup/frames.json').read_bytes()
+    frames.write_bytes(b'{}')
+    assert b'frames.json:' in run('test edited --capture --scenario late', 1).stderr
+    assert passed(run('test edited --scenario late').stdout, b'late')
+    frames.write_bytes(request)
     entry = root / 'edited/main.luau'
     original = entry.read_bytes()
     assert original == Path('examples/pickup/round.luau').read_bytes()
