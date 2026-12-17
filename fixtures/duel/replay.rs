@@ -12,6 +12,7 @@ const BOTH_ARRIVE: [[i8; 2]; 4] = [[1, -1], [1, -1], [0, 0], [1, -1]];
 #[cfg(test)]
 const FIRST_WAITS: [[i8; 2]; 4] = [[1, -1], [0, -1], [0, 0], [1, -1]];
 
+#[cfg(test)]
 pub const SEED: u16 = 2;
 const CART: &str = include_str!("duel.luau");
 type Observation = [i32; 5]; // pickup, x1, x2, score1, score2
