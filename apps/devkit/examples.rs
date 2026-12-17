@@ -74,6 +74,10 @@ pub const EXAMPLES: &[Example] = &[
                 include_bytes!("../../examples/pickup/round-tests.json"),
             ),
             (
+                "frames.json",
+                include_bytes!("../../examples/pickup/frames.json"),
+            ),
+            (
                 "mesh.json",
                 include_bytes!("../../examples/pickup/mesh.json"),
             ),

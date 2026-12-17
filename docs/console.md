@@ -254,6 +254,10 @@ From a fresh writable directory with the matching pair on PATH:
     ax-devkit check race smoke
     ax-devkit test race --scenario late
 
+To check the prompts too, use `ax-devkit test race --capture --scenario late`. Keep `software-vulkan` in [race/frames.json](../examples/pickup/frames.json) for a software adapter or change it to `vulkan` to allow hardware. Only `late` declares frames. In slot 2 at 160×128, expect the white pickup at (80,64) initially and through the last approach sample (178). At 179 it disappears: the winner border (101,7), local underline (101,31) and release arrow (54,90) are white. At 180 the plus (80,107) replaces the arrow. At 181 the pickup and arrow return without the border; at 182 only the pickup remains among those four changing cues. The checks use exact white and flat background pixels away from blended edges.
+
+In `race/main.luau` change `box(75, 106, 10, 2, white)` to use `black`. The CPU test still passes; capture should fail at 180. Restore the bar and repeat.
+
 Inside the printed test folder, use fresh output names:
 
     ax-console run game.axrom --session session.json --ticks 183 --input-schema schema.json --inputs inputs-2.bin --expect expect-2.json --record case-2.json --out recorded
