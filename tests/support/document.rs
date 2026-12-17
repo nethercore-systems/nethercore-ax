@@ -45,6 +45,66 @@ const READ: &str = r#"
 "#;
 
 #[test]
+fn gltf_input_limits_match_catalog_and_export() {
+    use ax_bench::cartridge::export::build_with_limit;
+    let c = Case::new("gltf-limits");
+    let dir = c.root.join("source");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("main.luau"), RULES).unwrap();
+    fs::write(
+        dir.join("ax.toml"),
+        format!("mesh_source='mesh.gltf'\n{RECORDS}"),
+    )
+    .unwrap();
+    let asset = dir.join("mesh.gltf");
+    let text = include_str!("../../examples/pickup/mesh.gltf");
+    let data = include_bytes!("../../examples/pickup/mesh.bin");
+    fs::write(dir.join("mesh.bin"), data).unwrap();
+    let open = |input_bytes| {
+        Project::open(
+            &dir,
+            Limits {
+                input_bytes,
+                ..LIMITS
+            },
+        )
+    };
+    let reject = |cap, expected: &str| {
+        let err = open(cap).err().unwrap();
+        assert_eq!(err.code, "limit");
+        assert_eq!(err.detail, format!("mesh.gltf: {expected}"));
+        assert_eq!(build_with_limit(&dir, cap).err().unwrap(), err.detail);
+    };
+    let mut padded = text.as_bytes().to_vec();
+    padded.resize(65536, b' ');
+    fs::write(&asset, &padded).unwrap();
+    let total = 65536 + data.len();
+    open(total).unwrap();
+    assert!(open(total - 1).is_err());
+    assert!(build_with_limit(&dir, total - 1).is_err());
+    build_with_limit(&dir, total).unwrap();
+    reject(
+        8192,
+        "input exceeds JSON allowance of 8192 bytes (at least 8193 bytes); reduce source size",
+    );
+    padded.push(b' ');
+    fs::write(&asset, padded).unwrap();
+    reject(
+        total,
+        "input exceeds JSON allowance of 65536 bytes (at least 65537 bytes); reduce source size",
+    );
+    fs::write(
+        &asset,
+        text.replace(r#""byteLength": 84"#, r#""byteLength": 0"#),
+    )
+    .unwrap();
+    reject(
+        total,
+        "buffers[0].byteLength is zero; provide a nonempty buffer and set its matching byte length",
+    );
+}
+
+#[test]
 fn gltf_catalog_and_cold_player_share_the_declared_source() {
     assert_eq!(catalog_player("mesh.gltf"), catalog_player("mesh.glb"));
 }
