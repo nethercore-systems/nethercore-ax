@@ -1,3 +1,4 @@
+import ast
 from pathlib import Path
 import subprocess
 import sys
@@ -10,11 +11,21 @@ class PickupReceipts(unittest.TestCase):
     def test_checks_import_independently(self):
         tools = Path(__file__).resolve().parent
         checks = {p.stem for p in tools.glob('*_check.py') if not p.name.startswith('test_')}
-        for check in sorted(checks):
+        checks.add('test_gltf_material')
+        runners = checks | {p.stem for p in tools.glob('test_*.py')}
+        for check in sorted(checks | {p.stem for p in tools.glob('*_support.py')}):
             with self.subTest(check=check):
                 script = f'import sys, {check}; print(*sys.modules)'
                 modules = subprocess.check_output([sys.executable, '-B', '-c', script], cwd=tools, text=True)
-                self.assertEqual(checks.intersection(modules.split()), {check})
+                self.assertFalse((runners - {check}).intersection(modules.split()))
+                # Startup misses imports deferred until a scenario runs.
+                tree = ast.parse((tools / f'{check}.py').read_bytes())
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ImportFrom):
+                        self.assertNotIn(node.module, runners)
+                    elif isinstance(node, ast.Import):
+                        for alias in node.names:
+                            self.assertNotIn(alias.name, runners)
 
     def test_cpu_modes_are_not_interchangeable(self):
         identity = dict(player_sha256='player', rom_sha256='rom', inputs_sha256=digest(BOTH),

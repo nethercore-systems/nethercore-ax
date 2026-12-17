@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from pickup_support import MOVE_SCHEMA, SESSION, digest, pack_pickup, recording, release_pair
-from render_support import SIZES, compare, display
+from render_support import SIZES, compare, display, png
 
 
 def round_result(scores):
@@ -123,7 +123,6 @@ def key_checks(root, play, exporter, run, tie):
 
 
 def texel_checks(root, play, exporter, run, tie):
-    from test_gltf_material import png
     # The last two clipped destinations differ by one logical unit, not a tie.
     cases = [(n, 0, 1) for n in (4, 5, 6, 8)] + [(8, 0, w) for w in (8, 19, 41, 47, 55, 61)] + [
         (n, x, 2_000_000_000) for n in (4, 8) for x in (-999999900, -999999901)]

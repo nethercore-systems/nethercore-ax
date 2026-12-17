@@ -11,7 +11,7 @@ import unittest
 import zlib
 
 from pickup_support import digest, pack_pickup, pickup_trace, release_pair, run_pickup, write_pickup_inputs
-from render_support import BASE, CLEAR, NORMAL, SIZES, brdf, close, display_frame, linear, mesh, verify
+from render_support import BASE, CLEAR, NORMAL, SIZES, brdf, chunk, close, display_frame, linear, mesh, png, verify
 
 PICKUP = Path('examples/pickup')
 SUFFIX = '.exe' if sys.platform == 'win32' else ''
@@ -35,18 +35,6 @@ ANIMATED_DRAW = '''    draw = function()
     end,
 }
 '''
-
-
-def chunk(tag, data):
-    return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag+data))
-
-
-def png(pixels, size=(2, 2), *, rgb=False, filtered=None):
-    header = struct.pack('>2I5B', *size, 8, 2 if rgb else 6, 0, 0, 0)
-    rows = filtered or b''.join(b'\0'+bytes(pixels[i]+pixels[i+1]) for i in (0, 2))
-    stream = zlib.compress(rows)
-    chunks = chunk(b'IDAT', stream) if not rgb else b''.join(chunk(b'IDAT', bytes([x])) for x in stream)
-    return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR', header)+chunks+chunk(b'IEND', b'')
 
 
 def rig(doc, view):

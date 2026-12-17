@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 from pickup_support import digest, pickup_trace, release_pair, run_pickup, write_pickup_inputs
-from render_support import SIZES, brdf, close, compare, display
+from render_support import SIZES, brdf, close, compare, display_frame
 
 
 # Only the camera-facing hemisphere is visible. Snap source XY so every projected
@@ -109,14 +109,7 @@ def oracle(mesh, width, h, root):
                     px, py = int(width/4-.875*h/2)+i, h//4+j
                     struct.pack_into('<4e', view, 8*(py*(width//2)+px), .024,.031,.044,1)
         hdr = b''.join(views)
-        display_bytes = bytearray(width*h*4)
-        for index, (r,g,b,a) in enumerate(struct.iter_unpack('<4e', hdr)):
-            y, x = divmod(index, width//2)
-            seat, y = divmod(y,h)
-            struct.pack_into('4B',display_bytes, 4*(y*width+seat*(width//2)+x), display(b),display(g),display(r),255)
-        prefix = root / f'expected-{width}-{tick}'
-        prefix.with_suffix('.rgba16f').write_bytes(hdr)
-        prefix.with_suffix('.bgra').write_bytes(display_bytes)
+        display_bytes = display_frame(root, width, h, tick, hdr)
         yield width,h,tick,hdr,display_bytes,witnesses
 
 
