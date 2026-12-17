@@ -1,6 +1,14 @@
 //! Fixed-tick pacing for the 120 Hz development profile.
 use std::time::Duration;
 
+pub const TICK_HZ: u16 = 120;
+
+/// First elapsed nanosecond at which a zero-based Game frame is due.
+/// Round the full interval up, not each period. Even u32::MAX fits in u64 here.
+pub fn tick_deadline_ns(frame: u32) -> u64 {
+    ((u64::from(frame) + 1) * 1_000_000_000).div_ceil(u64::from(TICK_HZ))
+}
+
 #[derive(Default)]
 pub struct FixedClock {
     next: u64,
@@ -33,7 +41,7 @@ impl FixedClock {
         budget: u16,
         mut step: impl FnMut(u64) -> Result<bool, E>,
     ) -> Result<u16, E> {
-        let due = elapsed.as_nanos() * 120 / 1_000_000_000;
+        let due = elapsed.as_nanos() * u128::from(TICK_HZ) / 1_000_000_000;
         self.due = self.due.max(u64::try_from(due).unwrap_or(u64::MAX));
         let mut ran = 0;
         while ran < budget && self.next < self.due && step(self.next)? {
@@ -69,6 +77,22 @@ mod tests {
         assert_eq!(attempted, [0, 1, 2]);
         assert_eq!(clock.next, 2);
         Ok(())
+    }
+
+    #[test]
+    fn late_wake_retains_overdue_deadlines_until_caught_up() {
+        let mut clock = FixedClock::default();
+        let deadline = |clock: &FixedClock| tick_deadline_ns(clock.next as u32);
+        assert_eq!(deadline(&clock), 8_333_334);
+        let late = Duration::from_millis(25);
+        assert_eq!(clock.run_due(late, 1, |_| true), 1);
+        assert_eq!(deadline(&clock), 16_666_667);
+        assert_eq!(clock.run_due(late, 8, |_| false), 0);
+        assert_eq!(deadline(&clock), 16_666_667);
+        assert_eq!(clock.run_due(late, 1, |_| true), 1);
+        assert_eq!(deadline(&clock), 25_000_000);
+        assert_eq!(clock.run_due(late, 8, |_| true), 1);
+        assert_eq!(deadline(&clock), 33_333_334);
     }
 
     #[test]

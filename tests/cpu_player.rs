@@ -785,6 +785,7 @@ fn ordinary_edit_changes_confirmed_play_not_the_player() {
         assert_eq!(id["player_sha256"], binary);
         assert_eq!(id["seed"], 2);
         assert_eq!(id["inputs_sha256"], format!("{:x}", Sha256::digest(inputs)));
+        assert_eq!(id["hz"], 120);
         assert_eq!(id["paced"], false);
         straight["identity"]["paced"] = json!(true);
         assert_eq!(

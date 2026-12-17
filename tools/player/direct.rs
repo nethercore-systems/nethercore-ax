@@ -281,7 +281,7 @@ pub(super) fn execute<'a>(
             .collect::<String>()
     );
     run.identity["inputs_sha256"] = json!(inputs);
-    run.identity["hz"] = json!(120);
+    run.identity["hz"] = json!(TICK_HZ);
     run.identity["owners"] = json!(seats);
     run.identity["local_peer"] = json!(wire.local.peer);
     run.identity["late"] = json!(late);

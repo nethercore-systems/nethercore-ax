@@ -3,6 +3,7 @@ use super::{ActionSchema, Failure, Frame, GgrsError, Result, Sample, Value, file
 use ax_bench::input::{
     ActionKind, ActionSampler, Button, DigitalEvent as Event, Source, TimedDigitalEvent, tick_at,
 };
+use ax_bench::scheduler::{TICK_HZ, tick_deadline_ns};
 use std::{collections::VecDeque, path::Path};
 use windows_sys::Win32::UI::{
     Input::KeyboardAndMouse::{
@@ -16,7 +17,6 @@ use winit::{
     keyboard::KeyCode,
 };
 
-const HZ: u16 = 120;
 const SPACE: Button = Button {
     device: 0,
     control: 0,
@@ -87,8 +87,13 @@ impl<Id: Copy + Eq> Seats<Id> {
             return Err(Failure::input("expected_two_slots", "session.slots"));
         }
         let sampler = |button| {
-            ActionSampler::new(HZ, cart.clone(), None, &[(name, Source::Button(button))])
-                .map_err(|_| Failure::host("binding_failed", "inputs"))
+            ActionSampler::new(
+                TICK_HZ,
+                cart.clone(),
+                None,
+                &[(name, Source::Button(button))],
+            )
+            .map_err(|_| Failure::host("binding_failed", "inputs"))
         };
         Ok(Self {
             name: name.clone(),
@@ -153,7 +158,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             self.acquire(ns, state(), self.enabled.map(|on| !on))?;
         } else if self.focused && key == KeyCode::F2 && self.enabled[1] {
             self.room()?;
-            self.transfers.push_back(tick_at(ns, HZ));
+            self.transfers.push_back(tick_at(ns, TICK_HZ));
         }
         Ok(())
     }
@@ -282,7 +287,7 @@ impl<Id: Copy + Eq> Seats<Id> {
                 self.pending.insert(
                     0,
                     TimedDigitalEvent {
-                        ns: ((index as u64 + 1) * 1_000_000_000).div_ceil(u64::from(HZ)),
+                        ns: tick_deadline_ns(frame as u32),
                         event: Event::ButtonState(RIGHT, self.mouse_down),
                     },
                 );

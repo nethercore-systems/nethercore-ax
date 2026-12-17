@@ -490,6 +490,7 @@ fn direct_peer() {
             let name = format!("swap-{swap}-late-{late}");
             for r in pair(&root, &mut ports, &name, swap, late, "wait", "duel.json") {
                 let peer = &r["peer"];
+                assert_eq!(r["identity"]["hz"], 120);
                 let correction = late && peer["slot"] == 2;
                 assert_eq!(peer["agreed"], true);
                 assert_eq!(peer["sent_bytes"], 779);
