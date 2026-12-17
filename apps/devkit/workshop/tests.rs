@@ -117,6 +117,18 @@ fn import_focus() -> Result<()> {
         app.dispatch("Up", "", [0.; 2], size)?;
         app.check("s.focus=='sceneBack'")?;
     }
+    let orbit = app.at("orbit", size)?;
+    for event in ["down", "Enter", "up"] {
+        app.dispatch(event, "", orbit, size)?;
+    }
+    app.check("s.angle==0.25")?;
+    let p = app.at("refresh", size)?;
+    for cancel in ["blur", "resize"] {
+        for event in ["down", cancel, "up"] {
+            app.dispatch(event, "", p, size)?;
+        }
+        app.check("not s.request and not s.capture")?;
+    }
     Ok(())
 }
 
@@ -162,7 +174,20 @@ fn editable_room() -> Result<()> {
             Ok(m.id.to_owned())
         })
     };
+    // Enter consumes a held Refresh even if publication beats pointer release.
+    let p = app.point("refresh")?;
+    for event in ["down", "Enter"] {
+        app.dispatch(event, "", p, SIZE)?;
+    }
+    app.check("s.request=='refresh'")?;
+    app.state.set("request", mlua::Nil)?;
+    app.state.set("importing", true)?;
+    app.highlighted("cancelImport", SIZE)?;
+    app.state.set("importing", false)?;
     assert_eq!(stage(&app)?.1, ["block", "globe"]);
+    app.dispatch("up", "", p, SIZE)?;
+    assert_eq!(app.state.get::<Option<String>>("request")?, None);
+    app.check("not s.capture")?;
     app.check("s.costs.globe:find('Compiled 426') and s.costs.block:find('Compiled 282')")?;
     app.click("ledger")?;
     let ledger = app.labels(SIZE)?;
@@ -208,9 +233,12 @@ fn editable_room() -> Result<()> {
     app.click("refresh")?;
     app.check("s.request=='refresh' and not s.source")?;
     app.state.set("request", mlua::Nil)?;
+    app.state.set("importing", true)?;
+    app.highlighted("back", SIZE)?;
     let small = [560, 540];
     app.click_at("right", small)?;
     app.at("left", small)?;
+    app.state.set("importing", false)?;
     stage(&app)?;
     check(current, new, "scene ax.toml compiled=636")?;
     assert!(app.at("left", small).is_err());
@@ -361,6 +389,9 @@ fn editable_room() -> Result<()> {
         assert!(page.contains(label), "{page}");
     }
     assert!(!page.contains("Previous") && !page.contains("Next"));
+    large.highlighted("back", small)?;
+    large.dispatch("Down", "", [0.; 2], small)?;
+    large.highlighted("right", small)?;
     large.click("back")?;
     large.click("sceneBack")?;
     large.click("node:plinth")?;
@@ -417,6 +448,31 @@ fn editable_room() -> Result<()> {
     large.click_at("previousChoices", small)?;
     large.click_at("choose:globe", small)?;
     large.check("r.plinth.mesh=='globe' and s.focus=='mesh'")?;
+    large.click("undo")?;
+    large.click("assets")?;
+    large.click("nextMesh")?;
+    large.click("refresh")?;
+    large.state.set("importing", true)?;
+    let p = large.at("cancelImport", small)?;
+    large.dispatch("down", "", p, small)?;
+    fs::write(&config, cold.source()?)?;
+    let shorter = stage(&large)?.0.unwrap();
+    shorter.highlighted("refresh", small)?;
+    shorter.dispatch("up", "", p, small)?;
+    shorter.dispatch("Down", "", [0.; 2], small)?;
+    shorter.highlighted("previousMesh", small)?;
+    shorter.check("s.selected=='plinth' and s.mesh=='globe' and not s.request")?;
+    let empty = cold
+        .source()?
+        .lines()
+        .filter(|l| !l.starts_with("mesh =") && !l.contains("mesh.json") && *l != "[meshes]")
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&config, empty)?;
+    let empty = stage(&shorter)?.0.unwrap();
+    empty.highlighted("sceneBack", small)?;
+    empty.dispatch("Enter", "", [0.; 2], small)?;
+    empty.check("not s.assets and s.selected=='plinth'")?;
     Ok(())
 }
 
