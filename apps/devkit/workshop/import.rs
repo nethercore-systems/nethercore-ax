@@ -197,55 +197,54 @@ fn import_process() -> Result<()> {
         drop(job);
         released(&path)
     };
-    // A fast successful export can win either side of try_wait. It isn't a stop witness.
+    #[cfg(not(windows))]
+    {
+        let cancelled = start()?;
+        assert_eq!(jobs.usage(Pool::Temporary).live, JOB);
+        discard(cancelled)?;
+        assert!(!app.state.get::<bool>("costs")?);
+    }
+    #[cfg(windows)]
     for attempt in 1..=3 {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0,
+            System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+        };
         let mut cancelled = start()?;
         let path = cancelled.scratch.0.clone();
-        #[cfg(windows)]
-        let (process, reply) = {
-            use std::os::windows::io::AsHandle;
-            (
-                cancelled.child.as_handle().try_clone_to_owned()?,
-                File::open(path.join("ledger"))?,
-            )
-        };
+        let process = cancelled.child.as_handle().try_clone_to_owned()?;
+        let reply = File::open(path.join("ledger"))?;
         assert_eq!(jobs.usage(Pool::Temporary).live, JOB);
         let running = cancelled.child.try_wait()?.is_none();
         let before = Instant::now();
         drop(cancelled);
         let elapsed = before.elapsed();
-        #[cfg(windows)]
-        let running = {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::{
-                Foundation::WAIT_OBJECT_0,
-                System::Threading::{GetExitCodeProcess, WaitForSingleObject},
-            };
-            let handle = process.as_raw_handle();
-            let mut code = 0;
-            // SAFETY: the owned duplicate keeps this exact process handle open for
-            // both calls; code is writable. A zero wait cannot finish Drop's job.
-            unsafe {
-                assert_eq!(WaitForSingleObject(handle, 0), WAIT_OBJECT_0);
-                assert_ne!(GetExitCodeProcess(handle, &mut code), 0);
-            }
-            // Rust's Windows kill uses 1. Ordinary worker errors also exit 1,
-            // but write a diagnostic to the private reply first.
-            if code != 0 {
-                assert_eq!(code, 1);
-                assert_eq!(reply.metadata()?.len(), 0);
-            }
-            running && code != 0
-        };
+        let handle = process.as_raw_handle();
+        let mut code = 0;
+        // SAFETY: the owned duplicate keeps this exact process handle open for
+        // both calls; code is writable. A zero wait cannot finish Drop's job.
+        unsafe {
+            assert_eq!(WaitForSingleObject(handle, 0), WAIT_OBJECT_0);
+            assert_ne!(GetExitCodeProcess(handle, &mut code), 0);
+        }
         released(&path)?;
         assert!(!app.state.get::<bool>("costs")?);
-        if running {
+        // Windows kill and ordinary worker errors both exit 1. A complete
+        // ledger can precede either normal exit or a late kill; neither counts.
+        assert!(matches!(code, 0 | 1), "unexpected worker exit: {code}");
+        let len = reply.metadata()?.len();
+        if len == 0 {
+            assert_eq!(code, 1);
+            assert!(running, "worker stopped before cancellation");
             eprintln!("live import drop: {elapsed:?}");
             break;
         }
+        assert!(len <= LEDGER as u64);
+        let _: Ledger = serde_json::from_reader(std::io::BufReader::new(reply.take(len)))?;
         assert!(
             attempt < 3,
-            "inconclusive: worker finished before cancellation"
+            "inconclusive: worker completed its ledger before cancellation"
         );
     }
     let run = || -> Result<_> {
@@ -345,21 +344,25 @@ fn import_process() -> Result<()> {
     key("Enter", "")?;
     key("text", "annex")?;
     key("Enter", "")?;
-    assert!(app.state.get::<bool>("dirty")?);
-    assert_ne!(job.revision, project.revision());
-    assert_eq!(
-        commit(&job).err().unwrap().to_string(),
-        "Document changed. Refresh again."
-    );
-    assert_eq!(prior, app.state.get::<mlua::Table>("costs")?);
-    assert_eq!(prior.get::<String>(2)?, report);
-    discard(job)?;
+    let reject_stale = |dirty| -> Result<()> {
+        assert_eq!(app.state.get::<bool>("dirty")?, dirty);
+        assert_ne!(job.revision, project.revision());
+        assert_eq!(
+            commit(&job).err().unwrap().to_string(),
+            "Document changed. Refresh again."
+        );
+        assert_eq!(prior, app.state.get::<mlua::Table>("costs")?);
+        assert_eq!(prior.get::<String>(2)?, report);
+        Ok(())
+    };
+    reject_stale(true)?;
     for _ in 0..4 {
         key("Tab", "")?;
     }
     assert_eq!(app.state.get::<String>("focus")?, "undo");
     key("Enter", "")?;
-    assert!(!app.state.get::<bool>("dirty")?);
+    reject_stale(false)?;
+    discard(job)?;
 
     let retry = run()?;
     assert_eq!(commit(&retry)?.1, [240, 384]);
