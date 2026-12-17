@@ -66,11 +66,16 @@ pub fn session(file: &str) -> Result<(Context, String)> {
 pub fn session_bytes(bytes: &[u8]) -> Result<(Context, String)> {
     let s: Session = parse(bytes, "session")?;
     let n = usize::from(s.player_count);
-    if !(1..=MAX_SLOTS).contains(&n)
-        || s.teams.len() != n
-        || s.starting_saves.len() != n
-        || s.slots.iter().copied().ne(1..=s.player_count)
-    {
+    if !(1..=MAX_SLOTS).contains(&n) {
+        return Err(Failure::input("invalid_roster", "session.player_count"));
+    }
+    if s.teams.len() != n {
+        return Err(Failure::input("invalid_roster", "session.teams"));
+    }
+    if s.starting_saves.len() != n {
+        return Err(Failure::input("invalid_roster", "session.starting_saves"));
+    }
+    if s.slots.iter().copied().ne(1..=s.player_count) {
         return Err(Failure::input("invalid_roster", "session.slots"));
     }
     let hash = files::hash(&serde_json::to_vec(&s).unwrap());

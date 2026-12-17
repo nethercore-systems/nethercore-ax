@@ -58,6 +58,36 @@ fn difference(rows: &[[i32; 5]], moved: bool, balls: bool) -> Option<(usize, &'s
 }
 
 #[test]
+fn session_roster() {
+    let c = Case::with_project("query-roster", CART, SOURCE);
+    let session = include_str!("../../examples/pickup/session.json");
+    c.put("session.json", session);
+    let good = c.run("control", "14", "--neutral", 0);
+    assert_eq!(good["result"]["outcome"]["values"], json!({"1":126,"2":3}));
+    for (name, field, value) in [
+        ("zero", "player_count", json!(0)),
+        ("over", "player_count", json!(17)),
+        ("teams", "teams", json!([1])),
+        ("saves", "starting_saves", json!([null])),
+        ("slots", "slots", json!([2, 1])),
+        ("multiple", "teams", json!([])),
+    ] {
+        let mut bad: Value = serde_json::from_str(session).unwrap();
+        bad[field] = value;
+        if name == "multiple" {
+            bad["starting_saves"] = json!([]);
+            bad["slots"] = json!([]);
+        }
+        c.put("session.json", bad.to_string());
+        let r = c.run(name, "14", "--neutral", 2);
+        assert_eq!(r["reason"], "invalid_roster");
+        assert_eq!(r["field"], format!("session.{field}"));
+    }
+    c.put("session.json", session);
+    assert_eq!(c.run("recovered", "14", "--neutral", 0), good);
+}
+
+#[test]
 fn admission_and_recovery() {
     let mut c = Case::with_project("query-errors", CART, include_str!("invalid_queries.luau"));
     c.command = "draw";

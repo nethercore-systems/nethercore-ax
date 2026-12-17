@@ -246,11 +246,10 @@ impl ApplicationHandler for Desktop<'_> {
                 self.play = true;
                 events.exit();
             }
-            Err("system") => {
+            Err(_) => {
                 self.result = Err("system");
                 events.exit();
             }
-            Err(message) => self.menu.back(message),
             Ok(false) => (),
         }
         idle.window.request_redraw();
@@ -348,7 +347,10 @@ fn run(path: Option<PathBuf>) -> Result<()> {
             }
         });
         desktop.menu.back(result.err().unwrap_or(""));
-        desktop.menu.event("reset", [-1.; 2], |_| unreachable!())?;
+        desktop
+            .menu
+            .event("reset", [-1.; 2], |_| unreachable!())
+            .map_err(|_| "system")?;
     }
 }
 
@@ -431,6 +433,13 @@ fn idle_surface() {
             let idle = host.idle.as_mut().unwrap();
             let window = Arc::downgrade(&idle.window);
             let id = idle.window.id();
+            if self.1 {
+                host.menu
+                    .system_handler("error('Choose a regular local file.')");
+                host.window_event(events, id, WindowEvent::Focused(false));
+                assert!(events.exiting());
+                return;
+            }
             assert_eq!(
                 idle.window.title(),
                 "Nethercore AX Console — Local cartridges"
@@ -465,7 +474,7 @@ fn idle_surface() {
             self.1 = true;
         }
     }
-    let events = EventLoop::builder().with_any_thread(true).build().unwrap();
+    let mut events = EventLoop::builder().with_any_thread(true).build().unwrap();
     let budgets = Budgets::new(32 << 20);
     let mut probe = Probe(
         Desktop {
@@ -478,6 +487,9 @@ fn idle_surface() {
         },
         false,
     );
-    events.run_app(&mut probe).unwrap();
+    events.run_app_on_demand(&mut probe).unwrap();
     assert!(probe.1);
+    events.run_app_on_demand(&mut probe).unwrap();
+    assert_eq!(probe.0.result, Err("system"));
+    assert!(!probe.0.play);
 }
