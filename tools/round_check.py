@@ -1,26 +1,14 @@
 """Export the pickup round twice and check both split views. Use a fresh directory."""
 import array
 import json
-import os
 import shutil
 import struct
 import subprocess
 import sys
 from pathlib import Path
 
-from mesh_check import SESSION, SIZES, compare, digest, display, pack_pickup
-
-
-def recording(segments):
-    data = bytearray()
-    previous = 0
-    for ticks, seats in segments:
-        for _ in range(ticks):
-            for seat in (1, 2):
-                down, was = bool(seats & seat), bool(previous & seat)
-                data.extend(struct.pack('<QQQ20x', down, down and not was, was and not down))
-            previous = seats
-    return data
+from pickup_support import MOVE_SCHEMA, SESSION, digest, pack_pickup, recording, release_pair
+from render_support import SIZES, compare, display, png
 
 
 def round_result(scores):
@@ -135,7 +123,6 @@ def key_checks(root, play, exporter, run, tie):
 
 
 def texel_checks(root, play, exporter, run, tie):
-    from test_gltf_material import png
     # The last two clipped destinations differ by one logical unit, not a tie.
     cases = [(n, 0, 1) for n in (4, 5, 6, 8)] + [(8, 0, w) for w in (8, 19, 41, 47, 55, 61)] + [
         (n, x, 2_000_000_000) for n in (4, 8) for x in (-999999900, -999999901)]
@@ -189,14 +176,13 @@ def texel_checks(root, play, exporter, run, tie):
 def main(root):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
-    player = (Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / 'release' / ('ax-console' + ('.exe' if sys.platform == 'win32' else ''))).resolve()
-    exporter = player.with_name('ax-devkit' + player.suffix)
+    player, exporter = release_pair()
     binary = digest(player.read_bytes())
     print('Console', binary, 'DevKit', digest(exporter.read_bytes()))
     root.mkdir()
     play = root / 'play'
     play.mkdir()
-    (play / 'move.json').write_text('{"version":1,"actions":[{"name":"move","kind":"button"}]}')
+    (play / 'move.json').write_text(MOVE_SCHEMA)
     for name in ('one', 'copy'):
         subprocess.run([exporter, 'copy', 'pickup', name], cwd=root, check=True, timeout=30)
     (root / 'copy').rename(root / 'two')

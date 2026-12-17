@@ -7,7 +7,8 @@ import struct
 import subprocess
 import sys
 
-from mesh_check import SIZES, compare, digest, display, pickup_trace, run_pickup, write_pickup_inputs
+from pickup_support import digest, pickup_trace, release_pair, run_pickup, write_pickup_inputs
+from render_support import SIZES, brdf, close, compare, display_frame
 
 
 # Only the camera-facing hemisphere is visible. Snap source XY so every projected
@@ -71,33 +72,6 @@ def samples(mesh, h):
     return result
 
 
-def brdf(n, variance, material, fault=None):
-    x, _, z = n
-    base, rough, metal, spec = material
-    nl, nv = max(0, .6*x+.8*z), max(z, .0001)
-    if nl == 0:
-        return (0.,)*3
-    nh = max(0, min(1, (x+3*z)/math.sqrt(10)))
-    if fault == 'fixed-specular':
-        spec = 1
-    if fault == 'no-filter':
-        variance = 0
-    floor = .04 if fault == 'wrong-floor' else .08
-    a2 = min(1, max(floor**4, rough**(2 if fault == 'wrong-alpha' else 4) + min(.18, variance)))
-    d = a2 / (math.pi*(1+(a2-1)*nh**2)**2)
-    # Correlated masking-shadowing via Smith lambdas rather than shader visibility.
-    def lam(c):
-        return (math.sqrt(1+a2*(1/c**2-1))-1)/2
-    g = 1/(1+lam(nl)+lam(nv))
-    if fault == 'separable':
-        g = 1/((1+lam(nl))*(1+lam(nv)))
-    def channel(c):
-        f0 = (1-metal)*.04*spec + metal*c
-        f = f0 + (1-f0)*(1-3/math.sqrt(10))**5
-        return 3.5*(nl*c*(1-f)*(1-metal)/math.pi + f*d*g/(4*nv))
-    return tuple(map(channel, base))
-
-
 def oracle(mesh, width, h, root):
     tile = samples(mesh, h)
     warm, cool = (.8,.4,.2), (.2,.4,.8)
@@ -135,19 +109,8 @@ def oracle(mesh, width, h, root):
                     px, py = int(width/4-.875*h/2)+i, h//4+j
                     struct.pack_into('<4e', view, 8*(py*(width//2)+px), .024,.031,.044,1)
         hdr = b''.join(views)
-        display_bytes = bytearray(width*h*4)
-        for index, (r,g,b,a) in enumerate(struct.iter_unpack('<4e', hdr)):
-            y, x = divmod(index, width//2)
-            seat, y = divmod(y,h)
-            struct.pack_into('4B',display_bytes, 4*(y*width+seat*(width//2)+x), display(b),display(g),display(r),255)
-        prefix = root / f'expected-{width}-{tick}'
-        prefix.with_suffix('.rgba16f').write_bytes(hdr)
-        prefix.with_suffix('.bgra').write_bytes(display_bytes)
+        display_bytes = display_frame(root, width, h, tick, hdr)
         yield width,h,tick,hdr,display_bytes,witnesses
-
-
-def close(actual, expected):
-    return all(math.isfinite(a) and abs(a-e) <= .00015+.005*abs(e) for a,e in zip(actual,expected))
 
 
 def check(folder, receipt, cases, backend, window, mesh_bytes):
@@ -199,8 +162,7 @@ def main(root):
     root.mkdir()
     mesh = sphere()
     cases = [case for size in SIZES for case in oracle(mesh,*size,root)]
-    player = Path('target/release/ax-console' + ('.exe' if sys.platform == 'win32' else '')).resolve()
-    exporter = player.with_name('ax-devkit'+player.suffix)
+    player, exporter = release_pair()
     play, source = root/'play', root/'source'
     play.mkdir()
     shutil.copytree('examples/pickup',source)

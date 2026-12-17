@@ -1,12 +1,11 @@
 """Offscreen split-view HUD edge checks. Run from the checkout with a fresh directory."""
 import json
-import os
-
 import subprocess
 import sys
 from pathlib import Path
 
-from mesh_check import SESSION, SIZES, compare, digest, display
+from pickup_support import SESSION, digest, release_pair
+from render_support import SIZES, compare, display
 
 
 # Invert pixel centers with a common denominator of twice the view width.
@@ -47,8 +46,7 @@ def main(root):
     if not __debug__:
         raise RuntimeError('enable Python assertions')
     root.mkdir()
-    player = (Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / 'release' / ('ax-console' + ('.exe' if sys.platform == 'win32' else ''))).resolve()
-    exporter = player.with_name('ax-devkit' + player.suffix)
+    player, exporter = release_pair()
     binary = digest(player.read_bytes())
     print('Console', binary, 'exporter', digest(exporter.read_bytes()))
     failures = []
