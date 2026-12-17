@@ -406,7 +406,7 @@ fn pickup() -> Game {
         + r#"
         local cart = entry()
         local update, n = cart.update, 0
-        local wait = {{-1,1,0,0}, {-1,0,0,1}, {-2,2,0,1}, {-1,1,0,1}}
+        local wait = {{-1,1,0,0}, {-1,0,0,1}, {-2,2,0,1}, {-1,1,0,1}, {0,0,1,1}}
         local predicted = {[2]={0,0,1,0}, [3]={-2,2,1,0}}
         local draw = cart.draw
         cart.draw = function()
@@ -648,6 +648,11 @@ fn local_views_across_a_real_late_correction() {
                 }
                 (sender, other)
             });
+            assert_eq!(
+                game.dispatch(Duration::ZERO, 2, |_| unreachable!(), |_| unreachable!())
+                    .unwrap(),
+                0
+            );
             present(&mut game, slots, false);
             for attempt in 0..if late { 5 } else { 4 } {
                 if let Some((sender, other)) = &mut peer {
@@ -666,9 +671,12 @@ fn local_views_across_a_real_late_correction() {
                         );
                     }
                 }
+                // Three ticks at 25 ms. Both the stall and the corrected retry
+                // of frame 3 happen at the first nanosecond it is due.
+                let ns = if attempt < 3 { 25_000_000 } else { 33_333_334 };
                 let ran = game
                     .dispatch(
-                        Duration::MAX,
+                        Duration::from_nanos(ns),
                         1,
                         |f| {
                             attempts.push(f);
@@ -725,6 +733,29 @@ fn local_views_across_a_real_late_correction() {
             );
             assert_eq!((game.frame(), game.last_confirmed()), (4, Some(3)));
             assert_eq!(game.confirmed_result(), Some(&winner()));
+            // Reject stale direct input; only the session can replace history.
+            assert!(
+                history
+                    .step(1, &schema, &wait(1)[usize::from(late)..])
+                    .is_err()
+            );
+            // Replaying frames 1 and 2 must neither rewind nor consume clock time.
+            for (ns, expected) in [(33_333_334, 0), (41_666_666, 0), (41_666_667, 1)] {
+                let ran = game
+                    .dispatch(
+                        Duration::from_nanos(ns),
+                        2,
+                        |f| {
+                            assert_eq!((expected, f), (1, 4));
+                            history.step(f, &schema, &buttons(*b"HH")[usize::from(late)..])
+                        },
+                        |r| published.push(r.clone()),
+                    )
+                    .unwrap();
+                assert_eq!(ran, expected);
+                assert_eq!(take_calls(&mut game), vec!["update"; ran.into()]);
+            }
+            assert_eq!(game.frame(), 5);
             assert_eq!(published, [winner()]);
         }
     }
@@ -818,5 +849,102 @@ fn pickup_cadence() {
         assert_eq!(published, [winner()]);
         // Visible in ordinary workspace CI, separate from the straight trace.
         writeln!(std::io::stderr(), "Game {mode}: ticks={} frames={frames} dispatches={dispatches} catch_up={catch_up} max_update_burst={burst:?} max_frame_check={longest_draw:?}", game.frame()).unwrap();
+    }
+
+    // Cumulative two-step Pickup, not the editable round's restart rule.
+    let no_draw = PICKUP.replace("draw = function()", "draw = function() do return end");
+    for (contest, release, contact) in [
+        (*b"HH", *b"RR", [0, 0, 0, 1, 0]),
+        (*b"RH", *b"IR", [0, -1, 0, 0, 1]),
+    ] {
+        let run = |source: &str| {
+            let mut game = start(source, Delivery::OfflineReplay);
+            game.watch(vec![
+                ("pickup".into(), None),
+                ("x".into(), Some(1)),
+                ("x".into(), Some(2)),
+                ("score".into(), Some(1)),
+                ("score".into(), Some(2)),
+            ])
+            .unwrap();
+            assert_eq!(take_calls(&mut game), ["observe"]);
+            let mut history =
+                InputSession::new(&[Local; 2], 3, schema.clone(), Port(0, Default::default()))
+                    .unwrap();
+            // Keep supplying beyond tick 719 so an extra update cannot hide at EOF.
+            let schema = &schema;
+            let supply = move |f: Frame| {
+                let pair = match f % 4 {
+                    0 if f != 0 => *b"HH",
+                    1 => contest,
+                    2 => release,
+                    _ => *b"PP",
+                };
+                history.step(f, schema, &buttons(pair))
+            };
+            (game, supply)
+        };
+        let (mut straight, supply) = run(PICKUP);
+        assert_eq!(
+            straight
+                .dispatch(Duration::MAX, 720, supply, |_| unreachable!())
+                .unwrap(),
+            720
+        );
+        let rows = straight.confirmed_rows();
+        assert_eq!(rows.len(), 721);
+        assert_eq!(rows[0], [0, -2, 2, 0, 0].map(Some));
+        assert_eq!(rows[1], [0, -1, 1, 0, 0].map(Some));
+        assert_eq!(rows[2], contact.map(Some));
+        assert_eq!(rows[3], [0, -2, 2, contact[3], contact[4]].map(Some));
+        for (source, visible) in [(PICKUP, true), (no_draw.as_str(), false)] {
+            let (mut game, mut supply) = run(source);
+            let (mut frames, mut dispatches, mut catch_up, mut burst) = (0, 0, 0, Duration::ZERO);
+            let schedule = [(9, 1, false), (10, 0, true), (11, 0, true)]
+                .into_iter()
+                .chain(std::iter::repeat_n((6000, 2, false), 359))
+                .chain([(6000, 1, true), (6001, 0, true), (6002, 0, true)]);
+            for (ms, expected, redraw) in schedule {
+                let begin = Instant::now();
+                let ran = game
+                    .dispatch(
+                        Duration::from_millis(ms),
+                        2,
+                        &mut supply,
+                        |_| unreachable!(),
+                    )
+                    .unwrap();
+                if ran > 0 {
+                    burst = burst.max(begin.elapsed());
+                }
+                assert_eq!(ran, expected);
+                assert_eq!(
+                    take_calls(&mut game),
+                    ["update", "observe"].repeat(ran.into())
+                );
+                dispatches += 1;
+                catch_up += usize::from(ran > 1);
+                if redraw {
+                    let views = game.draw(&[Some(1)]).unwrap();
+                    assert_eq!(take_calls(&mut game), ["draw"]);
+                    frames += views.len();
+                    if visible {
+                        let x = rows[game.frame() as usize][1].unwrap();
+                        assert_eq!(views[0].rects[1][0], 80 + 12 * x);
+                    } else {
+                        assert!(views[0].rects.is_empty());
+                    }
+                }
+            }
+            assert_eq!(game.confirmed_rows(), rows);
+            assert_eq!(
+                (game.frame(), dispatches, frames, catch_up),
+                (720, 365, 5, 359)
+            );
+            eprintln!(
+                "fake clock: {} ticks, {dispatches} dispatches, {frames} frames, catch-up dispatches={catch_up}, max update burst {burst:?}",
+                game.frame()
+            );
+        }
     }
 }

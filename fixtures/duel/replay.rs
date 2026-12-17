@@ -114,8 +114,7 @@ impl PacedDuel {
 
     fn advance(&mut self, elapsed: Duration, inputs: &[[i8; 2]]) -> Result<u16> {
         self.clock.try_run_due(elapsed, 2, |tick| {
-            // The trace starts with the initial state. After replay replaces
-            // its corrected suffix, this still checks the next forward index.
+            // The trace starts with the initial state.
             assert_eq!(tick, self.trace.len() as u64 - 1, "scheduled tick index");
             let Some(&moves) = inputs.get(tick as usize) else {
                 return Ok(false);
@@ -144,30 +143,6 @@ impl PacedDuel {
             draw(sample, slot)?;
         }
         Ok((ran, burst))
-    }
-
-    // The duel uses RNG only at init; these five fields are its mutable game state.
-    #[cfg(test)]
-    fn correct(&mut self, tick: usize, inputs: &[[i8; 2]]) -> Result<Vec<usize>> {
-        let frontier = self.trace.len() - 1;
-        if tick >= frontier || frontier > inputs.len() {
-            return Err(Error::runtime("invalid late input correction"));
-        }
-        let [pickup, x1, x2, score1, score2] = self.trace[tick];
-        self.game.vm.run(|lua| {
-            self.state.raw_set("pickup", pickup)?;
-            self.state
-                .raw_set("x", lua.create_sequence_from([x1, x2])?)?;
-            self.state
-                .raw_set("score", lua.create_sequence_from([score1, score2])?)
-        })?;
-        self.trace.truncate(tick + 1);
-        let mut replayed = Vec::new();
-        for &moves in &inputs[tick..frontier] {
-            replayed.push(self.trace.len() - 1);
-            record_tick(&self.game, &self.state, &mut self.trace, moves)?;
-        }
-        Ok(replayed)
     }
 
     fn sample(&self) -> Observation {
@@ -335,75 +310,6 @@ pub fn trace(mode: &str, recording: &str, seed: u16) -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn paced_duel_matches_straight_replay() -> Result<()> {
-    const MARKER: &str = "fixture.marker = sample.x[sample.slot]";
-    assert_eq!(CART.matches(MARKER).count(), 1);
-    let no_op = CART.replace(MARKER, "");
-
-    for inputs in [BOTH_ARRIVE, FIRST_WAITS] {
-        // A six-second pause at 120 Hz owes 720 ticks. Leave input for the next
-        // four ticks too, so exhausting the recording cannot hide an extra tick.
-        let inputs = inputs.repeat(181);
-        let expected = replay(CART, SEED, &inputs[..720])?;
-        for (source, outputs) in [
-            (
-                CART,
-                [
-                    Some(expected[1][1]),
-                    Some(expected[1][1]),
-                    Some(expected[720][1]),
-                    Some(expected[720][1]),
-                    Some(expected[720][1]),
-                ],
-            ),
-            (no_op.as_str(), [None; 5]),
-        ] {
-            let mut duel = PacedDuel::new(start(source, SEED)?)?;
-            let view = DuelView::new(source, SEED, &[None; 2])?;
-            let mut draws = Vec::new();
-            let mut max_burst = Duration::ZERO;
-            let mut catch_up = 0;
-            // One tick ran at 9 ms: drain all 719 overdue ticks at one timestamp.
-            let schedule = [(9, 1, false), (10, 0, true), (11, 0, true)]
-                .into_iter()
-                .chain(std::iter::repeat_n((6000, 2, false), 359))
-                .chain([(6000, 1, true), (6001, 0, true), (6002, 0, true)]);
-            let mut dispatches = 0;
-            for (ms, expected_ticks, redraw) in schedule {
-                dispatches += 1;
-                view.fixture.raw_set("marker", Value::Nil)?;
-                let slots: &[usize] = if redraw { &[1] } else { &[] };
-                let (ran, burst) =
-                    duel.dispatch(Duration::from_millis(ms), &inputs, slots, |sample, slot| {
-                        view.frame(sample, slot)
-                    })?;
-                assert_eq!(ran, expected_ticks);
-                catch_up += usize::from(ran > 1);
-                max_burst = max_burst.max(burst);
-                let marker = view.fixture.raw_get::<Option<i32>>("marker")?;
-                if redraw {
-                    draws.push(marker);
-                } else {
-                    assert_eq!(marker, None);
-                }
-            }
-            assert_eq!(duel.trace, expected);
-            assert_eq!(draws, outputs);
-            assert_eq!(view.draws.get(), outputs.len());
-            assert_eq!(catch_up, 359);
-            eprintln!(
-                "fake clock: {} ticks, {dispatches} dispatches, {} frames, catch-up dispatches={catch_up}, max update burst {max_burst:?}",
-                duel.trace.len() - 1,
-                draws.len()
-            );
-        }
-        assert_ne!(expected[1][1], expected[0][1]);
-        assert_ne!(expected[3][1], expected[2][1]);
-    }
-    Ok(())
-}
-
 fn replay_paced(
     seed: u16,
     inputs: &[[i8; 2]],
@@ -454,44 +360,6 @@ fn uncapped_pacing_smoke() -> Result<()> {
             assert_eq!(replay_paced(SEED, &inputs, &[None; 2], redraw)?, expected);
         }
     }
-    Ok(())
-}
-
-#[test]
-fn paced_duel_corrects_late_input_without_rewinding_clock() -> Result<()> {
-    paced_duel_correction(CART, &[], |_, _| unreachable!("headless draw"))
-}
-
-#[cfg(test)]
-fn paced_duel_correction(
-    source: &str,
-    slots: &[usize],
-    mut draw: impl FnMut(Observation, usize) -> Result<()>,
-) -> Result<()> {
-    let expected = replay(CART, SEED, &FIRST_WAITS)?;
-    let mut duel = PacedDuel::new(start(source, SEED)?)?;
-    let before = Duration::from_millis(25);
-    assert_eq!(
-        duel.dispatch(Duration::ZERO, &BOTH_ARRIVE, slots, &mut draw)?
-            .0,
-        0
-    );
-    assert_eq!(duel.dispatch(before, &BOTH_ARRIVE, slots, &mut draw)?.0, 2);
-    assert_eq!(duel.advance(before, &BOTH_ARRIVE)?, 1);
-    assert_ne!(duel.trace[2], expected[2]);
-
-    assert!(duel.correct(3, &FIRST_WAITS).is_err());
-    assert_eq!(duel.correct(1, &FIRST_WAITS)?, [1, 2]);
-    assert_eq!(duel.trace, expected[..4]);
-    assert!(duel.game.fixture.raw_get::<Value>("view")?.is_nil());
-    assert_eq!(duel.dispatch(before, &FIRST_WAITS, slots, &mut draw)?.0, 0);
-    // With three post-update samples, advance must dispatch index 3.
-    assert_eq!(
-        duel.dispatch(Duration::from_millis(34), &FIRST_WAITS, slots, &mut draw)?
-            .0,
-        1
-    );
-    assert_eq!(duel.trace, expected);
     Ok(())
 }
 
@@ -586,11 +454,16 @@ fn isolated_duel_draw_records_local_views_without_changing_ticks() -> Result<()>
             game.tick(moves)?;
             assert_eq!(observe(&state)?, *after);
         }
-        paced_duel_correction(&source, slots, draw)?;
-        let predicted = replay(CART, SEED, &BOTH_ARRIVE)?;
+        // Keep the same view alive across the winner change. Game owns rollback.
+        let predicted = replay(&source, SEED, &BOTH_ARRIVE)?;
+        for sample in [expected[0], predicted[2], expected[3], expected[4]] {
+            for &slot in slots {
+                draw(sample, slot)?;
+            }
+        }
         assert_eq!(
             draws[4 * slots.len()..],
-            [expected[0], predicted[2], expected[3], expected[4]]
+            [expected[0], [0, 0, 0, 1, 0], expected[3], expected[4]]
                 .into_iter()
                 .flat_map(|sample| slots.iter().map(move |&slot| (sample, slot)))
                 .collect::<Vec<_>>()
