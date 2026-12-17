@@ -47,7 +47,9 @@ Older Game entries can still read `s.held`, `s.pressed` and `s.released` (low ei
 
 **DevKit editor preview (planned):** The [playtest design](adr/0013-playtest-isolation.md) calls for a separate Nethercore AX Console process. Editor events and tools are not Game inputs.
 
-**Trusted fixture only:** The [duel walkthrough](first-duel.md) runs bundled source in a [fixture environment](../tools/duel_surface.rs) without `ax`. It reads `fixture_session` and `fixture.input`, calls the global `random_u16()` and writes observations to `fixture`. These observations are not match results. For the one-tick fixture, `cargo run --locked --quiet --bin trusted-tick` prints `7` (two players plus input five). See the [trusted subset and limits](machine.md#deterministic-luau-trusted-pickup-duel-profile).
+**Try it:** [Edit Pickup and replay its ROM](first-duel.md). The playable round calls `ax.random_u16()` once to choose the target and keeps it across restarts.
+
+**Trusted fixture only:** The [legacy duel](../fixtures/duel/duel.luau) runs bundled source in a [fixture environment](../tools/duel_surface.rs) without `ax`. It reads `fixture_session` and `fixture.input`, calls the global `random_u16()` and writes observations to `fixture`. These observations are not match results. For the one-tick fixture, `cargo run --locked --quiet --bin trusted-tick` prints `7` (two players plus input five). See the [trusted subset and limits](machine.md#deterministic-luau-trusted-pickup-duel-profile).
 
 ## Editor and authoring
 

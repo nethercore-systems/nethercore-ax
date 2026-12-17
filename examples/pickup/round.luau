@@ -6,7 +6,10 @@ assert(distance and distance > 0, "spawn_distance must be positive")
 local duel = {}
 
 local function reset()
-    duel.x = {80 - distance, 80 + distance}
+    if not duel.pickup then
+        duel.pickup = if ax.random_u16() < 32768 then 80 else 81
+    end
+    duel.x = {duel.pickup - distance, duel.pickup + distance}
     duel.ticks = {0, 0}
     duel.score = {0, 0}
     duel.winner = nil
@@ -38,7 +41,7 @@ local function update()
         end
     end
     for slot = 1, 2 do
-        if duel.x[slot] == 80 then
+        if duel.x[slot] == duel.pickup then
             duel.winner = slot
             duel.score[slot] = reward
             duel.release = true
@@ -77,13 +80,13 @@ local function draw()
         token(slot, left+9, 17)
         ax.text(1, digits[s.score[slot]+1], left+32, 12, if won then black else white)
         if slot == view.slot then box(left-4, 31, 52, 2, white) end
-        box(if slot == 1 then 80-distance else 80, y-1, distance, 2, 808993791)
+        box(if slot == 1 then s.pickup-distance else s.pickup, y-1, distance, 2, 808993791)
         token(slot, s.x[slot], y)
     end
     if not s.winner then
-        box(78, 57, 4, 14, white)
-        box(75, 59, 10, 10, white)
-        box(73, 62, 14, 4, white)
+        box(s.pickup-2, 57, 4, 14, white)
+        box(s.pickup-5, 59, 10, 10, white)
+        box(s.pickup-7, 62, 14, 4, white)
     end
     if s.release or s.winner then
         -- Up arrows: release both. Plus: press together to replay.

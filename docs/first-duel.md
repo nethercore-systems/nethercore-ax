@@ -1,45 +1,50 @@
 # Change the pickup duel’s scoring rule
 
-Two players race to one pickup. You’ll play the same four steps twice: first the winner gets one point, then you change one line of Luau to award two. The game runs in your terminal with recorded input. There’s no window, network connection between players or packaged cartridge.
+Two players race for one pickup. Change the reward, catch the wrong score, then replay a race where a late release changes the winner. Use a fresh writable directory and matching `ax-devkit` and `ax-console` on `PATH`. These shell commands work in Bash (including Git Bash). No checkout, window or network connection is needed.
 
-**Quick path:** [Game source](../fixtures/duel/duel.luau) · [input recordings and expected positions](../fixtures/duel/replay.rs). From the repository root, run:
-
-```sh
-cargo run --locked --quiet --bin trusted-tick -- trace both 2
-```
-
-## 1. Find the winning tick
-
-Start from a clean checkout with the tools in [Fresh checkout](../CONTRIBUTING.md#fresh-checkout). Run the command above. `both` picks the recording in which both players reach the pickup together; `2` is the starting random seed. A **tick** is one call to `update()` with both players’ moves. The first line identifies the seed and recorded input. Each numbered line shows the state *after* that tick, starting at `0`.
-
-Look for the line beginning with `1`, the second tick:
-
-```text
-1 0000000000000000000000000100000000000000
-```
-
-Read the hex string in five groups of eight digits: pickup position, player 1 position, player 2 position, player 1 score, player 2 score. At this tick all three positions are zero: both players are on the pickup. The final two groups are `01000000` and `00000000`. That’s **1–0**. The low byte comes first, so `01000000` means one, not sixteen million. The scoring loop checks player 1 first and stops when it finds a winner. The next tick resets the positions, not the scores.
-
-## 2. Change the reward, not the race
-
-In [duel.luau](../fixtures/duel/duel.luau), find `duel.score[slot] += 1`. Change only the `1` to `2` and save. Before rerunning: should anyone arrive sooner? Should the other player win?
-
-Run the same command. On tick `1` the first three groups are unchanged, but the last two now read `02000000 00000000`: **2–0**. Only the value of the pickup changed. To see why the distinction matters, run:
+## 1. Run the unedited game
 
 ```sh
-cargo run --locked --quiet --bin trusted-tick -- trace wait 2
+ax-devkit copy pickup race
+ax-devkit test race
 ```
 
-Player 1 waits for one tick, so player 2 reaches the pickup first. The same two-point rule now gives **0–2**. With the original rule that recording gives **0–1**.
+Keep the `Test folder: ax-test-…` name from this run. All three cases in [race/tests.json](../examples/pickup/round-tests.json) should pass: `tie`, `second` and `late`. DevKit exports the game and asks Console to play the recorded button inputs.
 
-## 3. Put the game back
+Open [race/main.luau](../examples/pickup/round.luau). The round uses one seeded random draw to place the pickup. With seed 2 and no saves, it starts at x = 80 and the players start at 20 and 140. Each moves one pixel per three held ticks. In `tie` both hold for 180 ticks. They arrive together on tick **179** (counting from zero). The game moves both players before checking for contact in seat order, so seat one wins **1–0**.
 
-Change `+= 2` back to `+= 1`, save, and rerun the `both` command. You should see **1–0** again. Check the original recordings against their expected results:
+## 2. Make the test fail, then recover
+
+Change `local reward = 1` to `local reward = 2` in `race/main.luau`, save it and run:
 
 ```sh
-cargo test --locked --bin trusted-tick duel::pickup_duel -- --exact
+ax-devkit test race --scenario tie
 ```
 
-If the test reports a score of two where it expected one, check the line you edited; don’t change the expected result. This lesson was exercised on Windows 11, Rust 1.94.1, against `924a254`.
+Expect exit 1: `result_mismatch` at tick 179, expected **1–0**, actual **2–0**. The race took exactly as long. Restore `local reward = 1`, save and repeat the command. It should pass. Leave the expected scores alone.
 
-**Next:** [Replay the headless pickup duel](../CONTRIBUTING.md#replay-the-headless-pickup-duel) · [Game callbacks and the trusted fixture surface](machine.md#deterministic-luau-trusted-pickup-duel-profile) · [Run the material inspector](../README.md#run-the-material-inspector).
+## 3. Move the ROM and replay the late release
+
+Export the restored game. Replace `ax-test-REPLACE_ME` with the **first** test folder from step 1, not either tie-only run. Replay requires the same ROM and Console build. If your editor changed other bytes such as line endings, run `ax-devkit test race` again and use that new folder instead.
+
+```sh
+suite=ax-test-REPLACE_ME
+ax-devkit export race race.axrom
+mkdir replay
+mv race.axrom replay/
+cp "$suite/case-2.axr" replay/
+cd replay
+ax-console run race.axrom --replay case-2.axr --inspect initial --watch pickup --out start
+ax-console run race.axrom --replay case-2.axr --inspect confirmed:179 --watch score.2 --out contact
+ax-console run race.axrom --replay case-2.axr --inspect confirmed:181 --watch score.2 --out reset
+```
+
+Open `report.json` in each output directory and read `inspection.value`. Use fresh output names if you repeat a command.
+
+| Directory | Value | What happened |
+| --- | ---: | --- |
+| `start` | 80 | The pickup is between the players before tick 0. |
+| `contact` | 1 | Seat one released at tick 179. After correcting the late input, the players are at 79 and 80. Seat two wins **0–1**. |
+| `reset` | 0 | Both released at 180 and pressed together at 181. Positions reset to 20 and 140 and both round scores clear. The confirmed `result` still says **0–1** at 179. |
+
+The `late` checks follow both positions, both scores and the target, in that order. To see a wrong position fail even with the right winner, try the [late replay negative control](console.md#reproduce-a-late-pickup-release) from the parent directory with a fresh project name.
