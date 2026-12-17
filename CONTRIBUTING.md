@@ -54,14 +54,14 @@ Use a system temporary directory outside the checkout. The check creates and rem
 Reviewed internal Cargo binaries, never distribution contents:
 
 - `copy-floor` and `tools/compare.py` measure raw byte copies independently of gameplay.
-- `trusted-tick` feeds cross-host traces, pacing, `tools/test_tick_trace.py`, duel and Editor clock checks. Move overlapping work to ordinary projects, #335 and scoped validators only with comparable restore, fault, timing and cross-OS evidence.
+- `trusted-tick` feeds cross-host traces, pacing, `tools/test_tick_trace.py` and duel checks. Move overlapping work to ordinary projects, #335 and scoped validators only with comparable restore, fault, timing and cross-OS evidence.
 - `fixtures/material-inspector` retains the sphere reference, roughness test and #171/#176 checks until an ordinary material project (#206/#27) reproduces those observations. It isn't a shipped editor.
 
 When coverage transfers, remove redundant fixture targets, scripts, selectors and instructions together. Keep independent oracles. These migrations do not block distribution checks.
 
 ## Run one trusted Luau tick
 
-`cargo run --locked --bin trusted-tick` prints `7`: a fresh VM initializes the score from the agreed player count (`2`), then adds the host's tick input (`5`). `cargo test --locked --bin trusted-tick` also checks a changed input, rejected fixtures and a fresh run after each error.
+For an editable game, [change Pickup’s reward and replay the exported ROM in Console](docs/first-duel.md). The internal test `cargo test --locked --bin trusted-tick tests::trusted_tick_and_error_recovery -- --exact` checks fresh VMs, changed input, callback errors and recovery.
 
 The fixture returns a table of functions. Rust resolves `init`, `update` and `draw` before calling `init()` and `update()` once each, with no arguments. `draw()` is required but never called headlessly. The read-only `fixture_session` table, `fixture.input` and the observed `fixture.score` are test conventions, not a public cartridge format. See the [fixture feature matrix](docs/machine.md#deterministic-luau-trusted-pickup-duel-profile) and [gameplay contract](docs/adr/0006-gameplay-lifecycle-and-multiplayer.md).
 
@@ -69,7 +69,7 @@ The fixture returns a table of functions. Rust resolves `init`, `update` and `dr
 
 The fixture uses 10,000 interrupt points per call, a 2 MiB aggregate VM heap and a separate five-second fatal watchdog. The heap includes the initialized VM, not Rust/compiler storage or process RSS. No new guest APIs are exposed. To reproduce the deadline-to-return measurement, run `cargo test --locked --release -p ax-core --lib host::tests::stop_latency -- --exact --nocapture`. It reports the maximum of 16 runs each for a guest loop and a test-only 8 ms native call across a 2 ms deadline; this is observed latency, not a hard upper bound.
 
-Run `cargo run --locked --bin trusted-tick -- editor` for the headless Editor fixture. The launcher grants its requested elapsed-time clock before loading the bundled app, then delivers press, focus loss and redraw in order. Game and System cannot request that clock. The Editor owns its VM, callback, input state and clock; cancelling between callbacks or returning an error drops the instance. No project files, GUI, cartridge manifest parser or public event API are involved.
+Run `cargo test --locked -p ax-core --lib host::tests::editor_grants_events_and_teardown -- --exact` for clock grants and denials, event order, cancellation and teardown after a callback error.
 
 ## Reproduce the linked Luau inventory (#334)
 

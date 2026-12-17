@@ -1,4 +1,4 @@
-use ax_core::host::{Editor, Event, HostVm, Profile};
+use ax_core::host::{HostVm, Profile};
 use mlua::{Error, ErrorContext, Function, IntoLua, Result, Table, Value};
 mod duel_surface;
 
@@ -17,6 +17,7 @@ impl Game {
     }
 }
 
+#[cfg(test)]
 fn start(source: &str, seed: u16) -> Result<Game> {
     start_with_saves(source, seed, &[None; 2], &[None; 2])
 }
@@ -71,12 +72,14 @@ fn observed_i32(value: Value) -> Result<i32> {
         .ok_or_else(|| Error::runtime("expected an i32 observation"))
 }
 
+#[cfg(test)]
 fn tick(source: &str, input: i32) -> Result<i32> {
     let game = start(source, duel::SEED)?;
     game.tick(input)?;
     observed_i32(game.fixture.raw_get("score")?).context("fixture.score")
 }
 
+#[cfg(test)]
 const CART: &str = r#"return {
     init = function(...)
         assert(select('#', ...) == 0 and fixture.score == nil and fixture.input == nil)
@@ -91,23 +94,14 @@ const CART: &str = r#"return {
 
 fn main() -> Result<()> {
     match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => println!("{}", tick(CART, 5)?),
         [cmd, recording, seed]
             if matches!(cmd.as_str(), "trace" | "trace-paced" | "trace-paced-draw") =>
         {
             duel::trace(cmd, recording, seed.parse().map_err(Error::external)?)?
         }
-        [cmd] if cmd == "editor" => {
-            let mut app = Editor::start(include_str!("../fixtures/editor-clock.luau"), true, true)?;
-            for event in [Event::Press, Event::FocusLost, Event::Redraw] {
-                app.dispatch(event)?;
-            }
-            app.cancel();
-            println!("editor: press, blur, redraw, stopped");
-        }
         _ => {
             return Err(Error::runtime(
-                "usage: trusted-tick [editor | (trace|trace-paced|trace-paced-draw) (both|wait|loadout|loadout-swapped) SEED]",
+                "usage: trusted-tick (trace|trace-paced|trace-paced-draw) (both|wait|loadout|loadout-swapped) SEED",
             ));
         }
     }
