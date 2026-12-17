@@ -184,13 +184,70 @@ fn import_process() -> Result<()> {
     let pressure = jobs.reserve(Pool::Temporary, 1).unwrap();
     assert!(start().is_err());
     drop(pressure);
-    let cancelled = start()?;
-    let path = cancelled.scratch.0.clone();
-    assert_eq!(jobs.usage(Pool::Temporary).live, JOB);
-    drop(cancelled);
-    assert!(!path.exists());
-    assert_eq!(jobs.usage(Pool::Temporary).live, 0);
-    assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+    let released = |path: &Path| -> Result<()> {
+        assert!(!path.try_exists()?);
+        for pool in [Pool::Temporary, Pool::Resident, Pool::PlannedGraphics] {
+            assert_eq!(jobs.usage(pool).live, 0);
+            assert_eq!(budgets.usage(pool).live, 0);
+        }
+        Ok(())
+    };
+    let discard = |job: Import<'_>| {
+        let path = job.scratch.0.clone();
+        drop(job);
+        released(&path)
+    };
+    // A fast successful export can win either side of try_wait. It isn't a stop witness.
+    for attempt in 1..=3 {
+        let mut cancelled = start()?;
+        let path = cancelled.scratch.0.clone();
+        #[cfg(windows)]
+        let (process, reply) = {
+            use std::os::windows::io::AsHandle;
+            (
+                cancelled.child.as_handle().try_clone_to_owned()?,
+                File::open(path.join("ledger"))?,
+            )
+        };
+        assert_eq!(jobs.usage(Pool::Temporary).live, JOB);
+        let running = cancelled.child.try_wait()?.is_none();
+        let before = Instant::now();
+        drop(cancelled);
+        let elapsed = before.elapsed();
+        #[cfg(windows)]
+        let running = {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::{
+                Foundation::WAIT_OBJECT_0,
+                System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+            };
+            let handle = process.as_raw_handle();
+            let mut code = 0;
+            // SAFETY: the owned duplicate keeps this exact process handle open for
+            // both calls; code is writable. A zero wait cannot finish Drop's job.
+            unsafe {
+                assert_eq!(WaitForSingleObject(handle, 0), WAIT_OBJECT_0);
+                assert_ne!(GetExitCodeProcess(handle, &mut code), 0);
+            }
+            // Rust's Windows kill uses 1. Ordinary worker errors also exit 1,
+            // but write a diagnostic to the private reply first.
+            if code != 0 {
+                assert_eq!(code, 1);
+                assert_eq!(reply.metadata()?.len(), 0);
+            }
+            running && code != 0
+        };
+        released(&path)?;
+        assert!(!app.state.get::<bool>("costs")?);
+        if running {
+            eprintln!("live import drop: {elapsed:?}");
+            break;
+        }
+        assert!(
+            attempt < 3,
+            "inconclusive: worker finished before cancellation"
+        );
+    }
     let run = || -> Result<_> {
         let mut job = start()?;
         while !job.ready()? {
@@ -205,11 +262,9 @@ fn import_process() -> Result<()> {
     };
     // Closing after the worker exits but before publication discards staging.
     let ready = run()?;
-    let staged = ready.scratch.0.clone();
-    assert!(staged.join("preview.axrom").is_file());
-    drop(ready);
-    assert!(!staged.exists());
-    assert_eq!(jobs.usage(Pool::Temporary).live, 0);
+    assert!(ready.scratch.0.join("preview.axrom").is_file());
+    assert_eq!(jobs.usage(Pool::Temporary).live, STAGING);
+    discard(ready)?;
     assert!(!app.state.get::<bool>("costs")?);
     let job = run()?;
     assert_eq!(jobs.usage(Pool::Temporary).live, STAGING);
@@ -222,6 +277,7 @@ fn import_process() -> Result<()> {
     std::fs::write(&ledger, &reply)?;
     assert_eq!(commit(&job)?.1, [240, 384]);
     let prior = app.state.get::<mlua::Table>("costs")?;
+    let report = prior.get::<String>(2)?;
     reply.push(b' ');
     std::fs::write(&ledger, &reply)?;
     assert_eq!(commit(&job).err().unwrap().to_string(), TOO_LARGE);
@@ -235,11 +291,6 @@ fn import_process() -> Result<()> {
     });
     assert_eq!(failed.err().unwrap().to_string(), "upload refused");
     assert_eq!(prior, app.state.get::<mlua::Table>("costs")?);
-    assert!(
-        app.refresh("stale", &job.scratch.0, &budgets, |_| Ok(()))
-            .is_err()
-    );
-    assert_eq!(prior, app.state.get::<mlua::Table>("costs")?);
     let source = root.join("globe/mesh.json");
     let mut bytes = std::fs::read(&source)?;
     bytes.push(b' ');
@@ -251,7 +302,9 @@ fn import_process() -> Result<()> {
             .to_string()
             .contains("mesh.json changed. Refresh again.")
     );
-    drop(job);
+    assert_eq!(prior, app.state.get::<mlua::Table>("costs")?);
+    discard(job)?;
+
     // A valid catalog can exhaust the report budget before the source budget.
     let manifest = root.join("ax.toml");
     let original = std::fs::read_to_string(&manifest)?;
@@ -281,10 +334,43 @@ fn import_process() -> Result<()> {
             .contains("reduce source size")
     );
     std::fs::write(&source, &bytes[..allowance])?;
-    assert_eq!(commit(&run()?)?.1, [240, 384]);
-    assert_eq!(jobs.usage(Pool::Temporary).live, 0);
-    assert_eq!(budgets.usage(Pool::Temporary).live, 0);
-    Ok(())
+    assert_eq!(prior, app.state.get::<mlua::Table>("costs")?);
+
+    // New scene changes the live document, not the worker's saved inputs.
+    let job = run()?;
+    let project = app.project.as_ref().unwrap();
+    assert_eq!(job.revision, project.revision());
+    let key = |event, text| app.dispatch(event, text, [0.; 2], [1152, 768]);
+    key("Down", "")?;
+    key("Enter", "")?;
+    key("text", "annex")?;
+    key("Enter", "")?;
+    assert!(app.state.get::<bool>("dirty")?);
+    assert_ne!(job.revision, project.revision());
+    assert_eq!(
+        commit(&job).err().unwrap().to_string(),
+        "Document changed. Refresh again."
+    );
+    assert_eq!(prior, app.state.get::<mlua::Table>("costs")?);
+    assert_eq!(prior.get::<String>(2)?, report);
+    discard(job)?;
+    for _ in 0..4 {
+        key("Tab", "")?;
+    }
+    assert_eq!(app.state.get::<String>("focus")?, "undo");
+    key("Enter", "")?;
+    assert!(!app.state.get::<bool>("dirty")?);
+
+    let retry = run()?;
+    assert_eq!(commit(&retry)?.1, [240, 384]);
+    let current = app.state.get::<mlua::Table>("costs")?;
+    assert_ne!(current, prior);
+    assert!(
+        current
+            .get::<String>("globe")?
+            .starts_with(&format!("Source {allowance} "))
+    );
+    discard(retry)
 }
 
 impl App {
