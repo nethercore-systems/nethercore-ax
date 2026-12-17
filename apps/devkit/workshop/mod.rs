@@ -394,6 +394,15 @@ impl<'a> Screen<'a> {
             && !path.is_dir()
     }
 
+    fn preview(&mut self, path: Option<&Path>, budgets: &'a Budgets) -> Result<()> {
+        self.model = None;
+        let d = &self.native.display;
+        self.model = self.app.preview(path, |m| {
+            rom::Model::load(&d.device, &d.queue, self.image_usage, budgets, m)
+        })?;
+        Ok(())
+    }
+
     fn load(&mut self, path: &Path, budgets: &'a Budgets) -> Result<()> {
         if Self::rom_drop(path) {
             let s = self.app.state.clone();
@@ -404,27 +413,7 @@ impl<'a> Screen<'a> {
                 )?;
             } else {
                 self.app.tests = Default::default();
-                self.model = None;
-                let d = &self.native.display;
-                let mut preview = None;
-                let result = self.app.inspect(path, |m| {
-                    preview = Some(rom::Model::load(
-                        &d.device,
-                        &d.queue,
-                        self.image_usage,
-                        budgets,
-                        m,
-                    ));
-                });
-                match (result, preview) {
-                    (Err(e), _) => s.set("message", e.to_string())?,
-                    (_, Some(Ok(model))) => {
-                        s.set("model", true)?;
-                        self.model = Some(model);
-                    }
-                    (_, Some(Err(e))) => s.set("message", format!("Preview unavailable: {e}"))?,
-                    _ => (),
-                }
+                self.preview(Some(path), budgets)?;
             }
             self.window.request_redraw();
             return Ok(());
@@ -578,6 +567,7 @@ impl<'a> Screen<'a> {
                 self.app.rom = None;
             }
             match self.app.state.get::<Option<String>>("request")?.as_deref() {
+                Some("romMesh") => self.preview(None, budgets)?,
                 Some("refresh" | "cancelImport") => self.request_import(imports)?,
                 _ => match self.app.serve(Path::new(".")) {
                     Ok(Some(path)) => return self.load(&path, budgets),

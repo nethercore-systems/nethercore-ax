@@ -501,6 +501,96 @@ fn moved_pickup(root: &Path) -> Result<(std::path::PathBuf, usize)> {
     Ok((path, size))
 }
 
+fn room_roms(root: &Path) -> Result<[std::path::PathBuf; 2]> {
+    let src = root.join("source");
+    copy_room(&src)?;
+    let export = |name: &str| -> Result<_> {
+        let path = root.join(name);
+        let output = src.join("export.axrom");
+        crate::devkit::Job::export(&src, &output)?.publish()?;
+        fs::rename(output, &path)?;
+        use sha2::{Digest, Sha256};
+        println!("{name} {:x}", Sha256::digest(fs::read(&path)?));
+        Ok(path)
+    };
+    let room = export("room.axrom")?;
+    // Narrow only the globe and subdivide its first face around its centroid.
+    let globe = src.join("globe/mesh.json");
+    let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&globe)?)?;
+    let positions = data["positions"].as_array_mut().unwrap();
+    for p in &mut *positions {
+        p[0] = (p[0].as_f64().unwrap() * 0.5).into();
+    }
+    positions.push(serde_json::json!([-0.229397, 0.458794, 0.458794]));
+    let triangles = data["triangles"].as_array_mut().unwrap();
+    assert_eq!(triangles[0], serde_json::json!([0, 11, 5]));
+    triangles.splice(
+        0..1,
+        [[0, 11, 12], [11, 5, 12], [5, 0, 12]].map(serde_json::Value::from),
+    );
+    fs::write(globe, data.to_string())?;
+    let narrow = export("narrow.axrom")?;
+    fs::remove_dir_all(src)?;
+    Ok([room, narrow])
+}
+
+#[test]
+fn moved_room() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let [path, narrow] = room_roms(root)?;
+    let mut app = App::start(None)?;
+    let geometry = |m: &ax_core::cartridge::StaticMesh<'_>| Ok(m.geometry().to_vec());
+    let block = app.preview(Some(&path), geometry)?.unwrap();
+    let labels = app.labels(SIZE)?;
+    assert_eq!(
+        labels
+            .matches("mesh block / none   stored 314   decoded 282")
+            .count(),
+        1
+    );
+    assert!(
+        labels.contains("mesh globe / none   stored 458   decoded 426"),
+        "{labels}"
+    );
+    let small = [560, 540];
+    app.click_at("next", small)?;
+    let page = app.labels(small)?;
+    assert!(page.contains("Scene preview unavailable"), "{page}");
+    app.click_at("model", small)?;
+    app.dispatch("Down", "", [0.; 2], small)?;
+    app.highlighted("previousMesh", small)?;
+    app.dispatch("Enter", "", [0.; 2], small)?;
+    assert_eq!(app.state.get::<String>("request")?, "romMesh");
+    let globe = app.preview(None, geometry)?.unwrap();
+    assert_eq!((block.len(), globe.len()), (240, 384));
+    assert!(app.labels(small)?.contains("Mesh 2 / 2   globe"));
+    app.click_at("orbit", small)?;
+    app.click_at("nextMesh", small)?;
+    assert_eq!(app.preview(None, geometry)?.unwrap(), block);
+    assert_eq!(app.state.get::<f32>("orbit")?, 0.);
+    app.click_at("model", small)?;
+    assert_eq!(app.labels(small)?, page);
+    app.click("nextMesh")?;
+    fs::copy(&narrow, &path)?;
+    app.preview::<()>(None, |_| panic!("replaced ROM preview"))?;
+    assert!(app.labels(SIZE)?.contains("ROM changed"));
+    assert!(app.point("run").is_err() && app.point("model").is_err());
+    assert_eq!(app.preview(Some(&path), geometry)?.unwrap(), block);
+    assert!(
+        app.labels(SIZE)?
+            .contains("mesh globe / none   stored 494   decoded 462")
+    );
+    app.click("model")?;
+    app.click("nextMesh")?;
+    assert_eq!(app.preview(None, geometry)?.unwrap().len(), 420);
+    app.click("previousMesh")?;
+    assert_eq!(app.preview(None, geometry)?.unwrap(), block);
+    assert!(app.project.is_none() && app.play.is_none() && app.serve(root)?.is_none());
+    assert_eq!(fs::read(&path)?, fs::read(narrow)?);
+    Ok(())
+}
+
 #[test]
 fn moved_rom() -> Result<()> {
     use sha2::{Digest, Sha256};
@@ -941,13 +1031,14 @@ fn rider_assets_and_replacement() -> Result<()> {
         slot.read_rom(good.as_slice(), None)?;
         assert_eq!(budgets.usage(Pool::PlannedGraphics).live, cost);
         assert_eq!(slot.installed().unwrap().meshes().count(), count);
-        app.inspect(&cart, |m| assert_eq!(m.id, "kite"))?;
+        let id = |m: &ax_core::cartridge::StaticMesh<'_>| Ok(m.id.to_owned());
+        let selected = app.preview(Some(&cart), id)?;
         assert!(app.labels(SIZE)?.contains("Atlas 17 / 16 x 8"));
-        assert_eq!(
-            app.state.get::<usize>("poses")?,
-            if count == 0 { 0 } else { 6 }
-        );
         if count == 0 {
+            assert!(
+                selected.is_none() && app.point("model").is_err() && app.point("nextMesh").is_err()
+            );
+            assert_eq!(app.state.get::<usize>("poses")?, 0);
             let image = path.join("riders.png");
             let art = fs::read(&image)?;
             fs::remove_file(&image)?;
@@ -967,6 +1058,15 @@ fn rider_assets_and_replacement() -> Result<()> {
                 assert_eq!(slot.installed().unwrap().atlases().next().unwrap().id, 17);
                 assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 512);
             }
+        } else {
+            assert_eq!(selected.as_deref(), Some("kite"));
+            assert_eq!(app.state.get::<usize>("poses")?, 6);
+            app.click("model")?;
+            app.click("pose")?;
+            app.click("nextMesh")?;
+            assert_eq!(app.preview(None, id)?.as_deref(), Some("wing"));
+            assert_eq!(app.state.get::<usize>("poses")?, 2);
+            assert_eq!(app.state.get::<usize>("pose")?, 0);
         }
     }
     slot.unload();
@@ -3011,6 +3111,12 @@ fn placed_viewport() -> Result<()> {
         let center = left + span / 2;
         let points = if app.state.get::<bool>("assets")? {
             [center - h / 10, center + h / 10].map(|x| (x, top + h / 2))
+        } else if assets.is_empty() && model.is_some() {
+            // The center stays covered; the narrowed globe no longer reaches the shoulder.
+            [
+                (center, top + h / 2),
+                (center + h / 6, top + h / 2 - h / 10),
+            ]
         } else if room {
             // Top view: (-1,-.6) is .85 along local X, beyond .75 but inside 1.
             [
@@ -3027,6 +3133,52 @@ fn placed_viewport() -> Result<()> {
         read_pair(&device, &queue, &output, encoder, points)
     };
     let scratch = projects::Scratch::new()?;
+    let detached = projects::Scratch::new()?;
+    let mut inspector = App::start(None)?;
+    let usage = adapter
+        .get_texture_format_features(w::TextureFormat::Rgba8Unorm)
+        .allowed_usages;
+    let load = |m: &ax_core::cartridge::StaticMesh<'_>| {
+        rom::Model::load(&device, &queue, usage, &budgets, m)
+    };
+    let mut samples = Vec::new();
+    for path in room_roms(&detached.0)? {
+        let model = inspector.preview(Some(&path), load)?.unwrap();
+        inspector.click("model")?;
+        let block = sample_view(&inspector, &[], SIZE, Some(&model))?;
+        drop(model);
+        inspector.click("nextMesh")?;
+        let model = inspector.preview(None, load)?.unwrap();
+        let globe = sample_view(&inspector, &[], SIZE, Some(&model))?;
+        drop(model);
+        inspector.click("previousMesh")?;
+        let model = inspector.preview(None, load)?.unwrap();
+        assert_eq!(sample_view(&inspector, &[], SIZE, Some(&model))?, block);
+        drop(model);
+        inspector.click("nextMesh")?;
+        // The globe needs more staging space than the block. A failed preview
+        // must leave the selector usable without showing the previous model.
+        let pressure = budgets
+            .reserve(Pool::Temporary, budgets.remaining(Pool::Temporary) - 240)
+            .unwrap();
+        assert!(inspector.preview(None, load)?.is_none());
+        assert!(
+            inspector
+                .labels(SIZE)?
+                .contains("Preview unavailable: mesh_staging")
+        );
+        assert!(inspector.point("model").is_err());
+        drop(pressure);
+        inspector.click("previousMesh")?;
+        let model = inspector.preview(None, load)?.unwrap();
+        inspector.click("model")?;
+        assert_eq!(sample_view(&inspector, &[], SIZE, Some(&model))?, block);
+        samples.push((block, globe));
+    }
+    println!("ROM block / globe {samples:?}");
+    assert_eq!(samples[0].0, samples[1].0);
+    let [center, shoulder] = samples[1].1;
+    assert!(center[0] > 100 && shoulder[0] < 60 && samples[0].1[1][0] > 100);
     let root = scratch.0.join("room");
     crate::examples::EXAMPLES
         .iter()
@@ -3206,11 +3358,7 @@ fn placed_viewport() -> Result<()> {
     ] {
         fs::write(dir.join("mesh.json"), data)?;
         crate::devkit::Job::export(&dir, &path)?.publish()?;
-        let mut loaded = None;
-        viewer.inspect(&path, |m| {
-            let usage = adapter
-                .get_texture_format_features(w::TextureFormat::Rgba8Unorm)
-                .allowed_usages;
+        let loaded = viewer.preview(Some(&path), |m| {
             if case == "offset" {
                 let pressure = budgets
                     .reserve(
@@ -3227,16 +3375,18 @@ fn placed_viewport() -> Result<()> {
                 );
                 drop(pressure);
             }
-            loaded = Some(rom::Model::load(&device, &queue, usage, &budgets, m))
+            load(m)
         })?;
-        let loaded = loaded.unwrap();
         if matches!(case, "pose_range" | "mesh scale") {
-            assert_eq!(loaded.err().unwrap().to_string(), case);
+            assert!(loaded.is_none());
+            assert_eq!(
+                viewer.state.get::<String>("message")?,
+                format!("Preview unavailable: {case}")
+            );
             viewer.check("s.romLine(0) and d.dirty and r.training.properties.target==25")?;
             continue;
         }
-        let m = loaded?;
-        viewer.state.set("model", true)?;
+        let m = loaded.unwrap();
         viewer.click("model")?;
         if case == "layers" {
             viewer.click("layer")?;

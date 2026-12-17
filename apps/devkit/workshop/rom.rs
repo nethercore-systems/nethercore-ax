@@ -16,6 +16,15 @@ pub(super) struct Inspection {
     _rows: Rc<Vec<String>>,
 }
 
+fn meshes(v: &Value) -> &[Value] {
+    // Multi-mesh reports also carry the first entry under the legacy key.
+    match v["meshes"].as_array() {
+        Some(all) => all,
+        None if v["mesh"].is_null() => &[],
+        None => std::slice::from_ref(&v["mesh"]),
+    }
+}
+
 fn lines(v: &Value) -> Vec<String> {
     let mut rows = vec![
         format!(
@@ -75,8 +84,11 @@ fn lines(v: &Value) -> Vec<String> {
             ));
         }
     }
-    for name in ["entry", "mesh", "scene", "trackers", "streams"] {
-        let block = &v[name];
+    let blocks = [("entry", &v["entry"])]
+        .into_iter()
+        .chain(meshes(v).iter().map(|mesh| ("mesh", mesh)))
+        .chain(["scene", "trackers", "streams"].map(|name| (name, &v[name])));
+    for (name, block) in blocks {
         if block.is_null() || block["stored"] == 0 {
             continue;
         }
@@ -123,6 +135,54 @@ fn lines(v: &Value) -> Vec<String> {
 }
 
 impl App {
+    // A drop starts a new report. A selection replaces just the preview, not the pager.
+    pub(super) fn preview<T>(
+        &mut self,
+        drop_path: Option<&Path>,
+        load: impl FnOnce(&StaticMesh<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let s = self.state.clone();
+        let mut preview = None;
+        let visit = |m: &StaticMesh<'_>| {
+            let layers = m.images.as_ref().map_or(0, |i| i.layers);
+            let poses = m.skin.map_or(0, |skin| skin.clip_count() * 2);
+            preview = Some((m.id.to_owned(), layers, poses, load(m)));
+        };
+        let result = if let Some(path) = drop_path {
+            self.inspect(path, visit)
+        } else {
+            s.set("request", Nil)?;
+            let rom = self.rom.as_ref().ok_or("Drop a ROM first")?;
+            let index = s.get::<usize>("romIndex")?;
+            crate::devkit::preview_mesh(&rom.path, &rom.hash, index - 1, visit).map_err(Into::into)
+        };
+        if let Err(e) = result {
+            self.rom = None;
+            s.set("showMesh", false)?;
+            s.set("romLine", Nil)?;
+            s.set("focus", "back")?;
+            s.set("message", e.to_string())?;
+            return Ok(None);
+        }
+        let Some((id, layers, poses, model)) = preview else {
+            return Ok(None);
+        };
+        s.set("romMesh", id)?;
+        match model {
+            Ok(model) => {
+                s.set("layers", layers)?;
+                s.set("poses", poses)?;
+                s.set("model", true)?;
+                Ok(Some(model))
+            }
+            Err(e) => {
+                s.set("showMesh", false)?;
+                s.set("message", format!("Preview unavailable: {e}"))?;
+                Ok(None)
+            }
+        }
+    }
+
     pub(super) fn inspect(
         &mut self,
         path: &Path,
@@ -132,10 +192,12 @@ impl App {
         let s = &self.state;
         for key in [
             "capture", "confirm", "request", "example", "source", "romLine", "model", "pose",
-            "layer",
+            "layer", "romMesh", "romCount", "romIndex", "showMesh",
         ] {
             s.set(key, Nil)?;
         }
+        s.set("layers", 0)?;
+        s.set("poses", 0)?;
         s.set("panel", "rom")?;
         s.set("focus", "back")?;
         s.set("message", "")?;
@@ -149,16 +211,8 @@ impl App {
                 .collect::<String>(),
         )?;
         let (report, hash) = crate::devkit::inspect(path, visit)?;
-        s.set(
-            "layers",
-            report["mesh"]["images"]["layers"].as_u64().unwrap_or(0),
-        )?;
-        s.set(
-            "poses",
-            report["mesh"]["clips"]["ids"]
-                .as_array()
-                .map_or(0, |ids| ids.len() * 2),
-        )?;
+        s.set("romCount", meshes(&report).len())?;
+        s.set("romIndex", 1)?;
         // A legal manifest can have 256 x 64 layouts. Copy only visible rows to the metered VM.
         let rows = Rc::new(lines(&report));
         let weak = Rc::downgrade(&rows);
