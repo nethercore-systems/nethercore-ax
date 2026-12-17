@@ -1,0 +1,11 @@
+{
+  "version": 1, "profile": "software-vulkan", "view": "slot:2", "size": [324, 256],
+  "frames": [
+    {"at": "initial",     "pixels": [[226, 128, [0, 188, 0, 255], 1]]},
+    {"at": "confirmed:0", "pixels": [[226, 64,  [0, 188, 0, 255], 1]]},
+    {"at": "confirmed:1", "pixels": [[226, 192, [0, 0, 188, 255], 1]]},
+    {"at": "confirmed:2", "pixels": [[226, 128, [0, 0, 188, 255], 1]]},
+    {"at": "confirmed:3", "pixels": [[226, 64,  [0, 0, 188, 255], 1]]}
+  ],
+  "texture": "scene", "buffer": ["indices", 4, 8]
+}

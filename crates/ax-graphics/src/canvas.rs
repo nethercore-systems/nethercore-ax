@@ -47,6 +47,11 @@ impl Canvas {
         }
     }
 
+    /// Exact target transform: (origin + logical * step) / denominator.
+    pub fn transform(&self) -> ([i128; 2], i128, i128) {
+        (self.origin, self.step, self.denominator)
+    }
+
     pub fn pointer(&self, pixel: [f64; 2]) -> Option<[f64; 2]> {
         let mut local = [0.; 2];
         let d = self.denominator as f64;

@@ -1,6 +1,6 @@
 # Console: run a cartridge without devices
 
-The CPU-only `ax-console run` command runs an exported Game with local seats and no editor, graphics, audio, controllers or service. It requires `init`, `update` and `draw`, calls `init` once and never draws. It returns the first confirmed `ax.finish_match` outcome, if any, and continues to the requested tick count.
+Without `--frames`, the CPU-only `ax-console run` command runs an exported Game with local seats and no editor, graphics, audio, controllers or service. It requires `init`, `update` and `draw`, calls `init` once and never draws. It returns the first confirmed `ax.finish_match` outcome, if any, and continues to the requested tick count.
 
 For a script-only obstacle sensor, see [Game lane queries](collision-queries.md). The example uses the same two-seat session and one-button schema as the duel below.
 
@@ -329,6 +329,50 @@ Call `ax_core::game::init_compiler();` as the first statement of `main`, before 
 
 Use `Game::start` for admitted source or `Game::from_rom` for a validated ROM. Without the bootstrap, both refuse compilation before spawning a process or starting a VM. A library that doesn't control `main` must leave setup to the executable, not register during a Game launch. Run `cargo test --locked -p ax-core --test game_embedding` for the [standalone host and unconfigured control](../tests/game_embedding.rs).
 
+## Capture confirmed frames without a window
+
+`run --frames` renders an ordinary ROM with the Console's mesh, tone mapping and bitmap passes. It does not invoke a window, read live input or give the game readback access. The editable [sphere project](../examples/frames/main.luau) uses the Pickup rules. Change its draw and export again to experiment; keep the original inputs and binary for comparisons.
+
+From the checkout in Bash, build the pair with `cargo build --locked --bin ax-devkit --bin ax-console`. Use an absolute `CARGO_TARGET_DIR` if set. This example needs Python 3 for the script bytes and an available CPU Vulkan adapter. Use a private local filesystem with hard links. For a provisioned Lavapipe host point `VK_DRIVER_FILES` at its ICD manifest before running. On Windows use native backslashes in that variable. The second run deliberately points both loader variables at a nonexistent file.
+
+```sh
+set -eu
+unset DISPLAY WAYLAND_DISPLAY
+bin="${CARGO_TARGET_DIR:-$PWD/target}/debug"
+work=$(python -c 'import tempfile; from pathlib import Path; print(Path(tempfile.mkdtemp()).as_posix())')
+cp -R examples/frames "$work/source"
+mkdir "$work/play"
+cp examples/frames/{session,frames}.json "$work/play/"
+python -B -c 'import sys; sys.path.insert(0,"tools"); from pathlib import Path; from pickup_support import MOVE_SCHEMA, recording; p=Path(sys.argv[1]); (p/"move.json").write_text(MOVE_SCHEMA); (p/"wait.bin").write_bytes(recording([(1,3),(1,2),(1,0),(1,3)]))' "$work/play"
+cd "$work"
+"$bin/ax-devkit" export source game.axrom
+mv game.axrom play/
+cd play
+capture() {
+    "$bin/ax-console" run game.axrom --session session.json --ticks 4 \
+        --input-schema move.json --inputs wait.bin --frames frames.json --out "$1"
+}
+capture pictures
+python -m json.tool pictures/report.json
+if VK_DRIVER_FILES=absent.json VK_ICD_FILENAMES=absent.json capture missing; then
+    exit 1
+else
+    test "$?" = 6
+fi
+python -m json.tool missing/report.json
+```
+
+The [request](../examples/frames/frames.json) draws slot 2 at 324×256. `pictures/frame-1.png` shows initial green at (226,128). Frames 2–5 show confirmed ticks 0–3: green at y=64, then blue at 192, 128 and 64. The lit sphere stays centered at (98,128). The project uses the default orthographic camera and no logical canvas. `missing/report.json` should show exit 6, presentation failure at −1, zero completed frames and no artifacts. Never accept a prior output directory or a missing receipt.
+
+- Put `--frames FILE` after any `--record PLAN`, before `--out`. No replay overrides. Without `--frames`, `run` stays CPU-only. Request v1 is a JSON object up to 4096 bytes. `software-vulkan` requires a CPU adapter; `vulkan` allows any Vulkan adapter. Select `slot:N` (one-based) or `spectator`, and a positive `[width,height]` up to 4096 per axis. One view fills the target; no split-screen crop.
+- Select 1–6 distinct frames in order. `initial` means after init, before update 0. `confirmed:T` means immediately after update T, using an unpadded decimal tick in the run. Restores invalidate pending images at and after the restored tick. Draw only after confirmation, once per selection, even when several ticks confirm together. A stall or redo adds no picture. Each frame may assert up to 32 `[x,y,[r,g,b,a],tolerance]` samples in top-left target coordinates, byte channels, absolute RGB tolerance in codes and exact alpha.
+- The host budgets one 4 MiB VM image per selected update plus a separate restore image alongside normal rollback. Per frame, padded copies, packed pixels and bounded PNG storage together must fit 24 MiB; conservative frame output across the request must fit 48 MiB. Normal rendering work, upload and device limits still apply. GPU polling waits up to five seconds per drain; no second blocking map wait. If interrupted, discard any directory without a complete receipt and retry with a new name.
+- Look up artifacts by role and tick, not array position. `frame` is a complete top-down RGBA8 sRGB PNG, single sample. `stride` describes the GPU copy, not PNG scanlines. Camera values are eye XYZ, target XYZ, signed vertical extent (negative orthographic height or positive perspective radians), near and far. `coverage` is target x,y,width,height. Bitmap coordinates map to `(origin + logical_coordinate × step) / denominator` per axis; `logical:null` means view pixels. `ax.rect` commands are not rendered pixels.
+- Optional `texture:"scene"` writes the pre-tone-map linear scene before bitmap overlay as `frame-N.rgba16f` (little-endian half RGBA, skip padding after width × 8 bytes in each row). Optional `buffer:["indices",offset,length]` writes `frame-N.indices` from the first uploaded mesh, little-endian u32, aligned byte range, positive length up to 65536. Here the strides are 2816 scene and 1536 display; bytes 4–11 encode 1 and 2. No arbitrary resource names or guest handles.
+- `capture` records the request and hash, required/effective capabilities and completed count, separate from the CPU recording identity. `graphics` identifies the actual adapter, driver, formats and sample count. Files publish individually without replacement, then `report.json` last. Exit 1 means completed mismatch; `first_difference` identifies the earliest failed check, including view, pixel, expected, actual and absolute delta for image assertions. Exit 5 includes host, map and device failures; 6 includes unavailable capabilities. A partial run may list already published files but never counts as a pass.
+
+**Regression:** after a release build of both binaries, run `python tools/direct_check.py --frames fresh-directory` with Pillow and the intended software Vulkan driver. It checks a moved export, the original late Pickup correction, repeated and straight captures, CPU-only parity, refused requests and wrong draws. It retains expected RGBA and absolute differences alongside the run folders. All pixels including edges count: linear RGB uses `0.00015 + 0.005 × abs(reference)` and finite samples, display RGB allows one code for half/sRGB rounding, alpha is exact. This is a standalone check for later Linux enrollment, not Linux qualification. Windows SwiftShader with four subpixel bits failed the frozen sphere comparison (131 linear pixels and 11 display channels per frame, maximum three codes). The projected vertices need finer precision; the check does not adjust the reference or skip that driver.
+
 ## Inputs and receipt v1
 
 Use the argument order above, choosing either `--neutral` or both script options. Only `window` on Windows also accepts `--split-kbm` instead; it is already paced. Use regular files in the working directory and a new output directory name. Names start with an ASCII letter or digit, then ASCII letters, digits, dots, underscores or hyphens (128 bytes total; no final dot or device names). No symlinks, reparse points, path components or concurrent changes to the directory. Windows inherits its permissions. Linux needs `/proc/self/exe` to identify the running binary.
@@ -340,7 +384,7 @@ Use the argument order above, choosing either `--neutral` or both script options
 - `compiler_stopped` (exit 5, phase `compile`) means the host could not set up or complete bounded compilation, not a guest fault or proof of a particular quota hit. Check that the host permits child processes and OS limits, then retry with a fresh output. If only one entry fails, simplify large expressions or generate literal tables procedurally. Syntax errors remain `invalid_source` (exit 3). The Game VM starts only after compilation succeeds; its 4 MiB heap, 10,000 work units per protected call and five-second call watchdog are separate.
 - Request 1–4096 ticks. The host stops at 8192 attempts or updates including repeats, 32 consecutive stalls or a 60-second drive watchdog. Only forward updates count toward completion. `restores`, `max_depth`, `resimulated` and `stalls` measure separate work. Local seats don't simulate late delivery.
 - Require exit 0 and a complete `report.json` (UTF-8, at most 64 KiB, published only after writing). `identity` includes hashes of the executable, ROM, source rules, canonical session, ordered actions and sample bytes plus runtime, rate, prediction and capability settings. Keep the original inputs and binary for reproduction; the receipt is not a recording. No cross-build promise.
-- Exit 2 means invalid input; 3 invalid ROM, source or callbacks; 4 guest error or budget exhaustion; 5 host, I/O, timeout or stall failure; 6 unsupported compiler input size. Where writable, failures return `partial: true`, a safe reason, field, phase and relevant zero-based tick, without a winner or guest logs. Invalid output or publication failure can leave no report. Stdout is silent; stderr is bounded to 4 KiB. Use a different output name for retry.
+- Exit 2 means invalid input; 3 invalid ROM, source or callbacks; 4 guest error or budget exhaustion; 5 host, I/O, timeout or stall failure; 6 unsupported compiler input size or required capability. Where writable, failures return `partial: true`, a safe reason, field, phase and relevant zero-based tick, without a winner or guest logs. Invalid output or publication failure can leave no report. Stdout is silent; stderr is bounded to 4 KiB. Use a different output name for retry.
 - In a split window, a failed update reports the tick it attempted. A failed draw reports the tick whose state it drew, or `null` before the first update. Once the window is active, a fault retains the observed capabilities, including `standard_mesh` if a recorded view used it. Neither fault publishes an input recording.
 
 [ADR 0028](adr/0028-cpu-player.md) separates CPU reproduction from media capture. The split window writes only the input schema and canonical samples alongside the receipt, not a correction timeline or media capture.
