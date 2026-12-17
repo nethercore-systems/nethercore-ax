@@ -48,6 +48,34 @@ pub fn inspect(
     Ok((report, input.1.finalize().into()))
 }
 
+fn changed_rom() -> Error {
+    Error::Stage("ROM changed. Drop it again to inspect the new file.".into())
+}
+
+/// Reopen only on selection. Check the exact stream admitted, before any upload.
+pub fn preview_mesh(
+    path: &Path,
+    digest: &[u8; 32],
+    index: usize,
+    visit: impl FnOnce(&cartridge::StaticMesh<'_>),
+) -> Result<(), Error> {
+    let mut input = open_rom(path)?;
+    let budgets = cartridge::budget::Budgets::new(32 << 20);
+    let mut slot = cartridge::budget::CartridgeSlot::new(&budgets);
+    slot.read_rom(&mut input, None).map_err(Error::Inspect)?;
+    if input.1.finalize()[..] != digest[..] {
+        return Err(changed_rom());
+    }
+    let mesh = slot
+        .installed()
+        .unwrap()
+        .meshes()
+        .nth(index)
+        .ok_or_else(changed_rom)?;
+    visit(&mesh);
+    Ok(())
+}
+
 pub fn open_inspected(dir: &Path, path: &Path, digest: &[u8; 32]) -> Result<Console, Error> {
     let mut input = open_rom(path)?;
     let mut copy = fs::File::create_new(dir.join("game.axrom")).map_err(Error::Open)?;
@@ -58,9 +86,7 @@ pub fn open_inspected(dir: &Path, path: &Path, digest: &[u8; 32]) -> Result<Cons
     .map_err(Error::Open)?;
     drop(copy);
     if size > cartridge::MAX_PACKAGED_BYTES as u64 || input.1.finalize()[..] != digest[..] {
-        return Err(Error::Stage(
-            "ROM changed. Drop it again to inspect the new file.".into(),
-        ));
+        return Err(changed_rom());
     }
     console(dir, &["open", "game.axrom"])
 }

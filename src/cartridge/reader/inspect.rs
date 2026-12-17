@@ -3,7 +3,7 @@ use super::{Budgets, CartridgeSlot, Pool, Read, Rom, RomError, opus, tracker};
 use serde_json::{Value, json};
 
 /// Inspect one complete stream in a fresh admission domain. No session or Game.
-/// Lend validated geometry to the editor before releasing the reader's reservations.
+/// Lend the initial mesh before releasing reservations. The report covers all entries.
 pub fn inspect_mesh(
     input: impl Read,
     visit: impl FnOnce(&super::mesh::StaticMesh<'_>),
@@ -21,13 +21,10 @@ pub fn inspect_mesh(
             .map(|layout| json!({"seats":layout.players, "teams":layout.team_sizes}))
             .collect();
     })?;
-    let mut preview = Some(visit);
+
     let meshes: Vec<_> = rom
         .entries()
         .map(|(m, entry, decoded)| {
-            if let Some(visit) = preview.take() {
-                visit(&m);
-            }
             let images = m.images.as_ref().map(
                 |i| json!({"size": i.size, "layers": i.layers, "rgba8_bytes": i.pixels.len()}),
             );
@@ -79,6 +76,9 @@ pub fn inspect_mesh(
     }
     report["trackers"] = trackers(rom);
     report["streams"] = streams(rom);
+    if let Some(first) = rom.mesh() {
+        visit(&first);
+    }
     Ok(report)
 }
 

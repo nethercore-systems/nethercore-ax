@@ -45,7 +45,7 @@ Contributors: [verify a fresh installation](../CONTRIBUTING.md#check-the-distrib
 
 ## Inspect a moved ROM
 
-Drop a local `.axrom` onto DevKit to inspect it read-only. Back returns to the editor without replacing your project. Dropping another ROM replaces the report, even on failure. Use Previous/Next and Left/Right for longer reports. Preview shows the packaged mesh with a reference material. Cycle RGBA layers as base color and step through two poses per clip (start and midpoint for named clips, otherwise start and 0.5 s). Game-selected materials, continuous animation and audio playback are unavailable.
+Drop a local `.axrom` onto DevKit to inspect it read-only. Back returns to the editor without replacing your project. Dropping another ROM replaces the report, even on failure. Use Previous/Next and Left/Right for longer reports. Preview shows the selected mesh with a reference material. For multiple meshes, use Previous mesh or Next mesh. Switching checks the ROM against the inspected bytes before loading the selected mesh. Cycle RGBA layers as base color and step through two poses per clip (start and midpoint for named clips, otherwise start and 0.5 s). Game-selected materials, continuous animation and audio playback are unavailable.
 
 Open in Console checks the file against the inspected bytes and opens a private copy in the matching Console. Choose a matching session there, then select Play. The report describes inspection only; closing Console does not certify a successful game. Stop closes the separate process and removes its copy.
 

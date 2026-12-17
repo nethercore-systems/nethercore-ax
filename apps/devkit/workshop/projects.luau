@@ -60,11 +60,17 @@ return function(ui,s,examples,refreshAssets)
                 if s.romLine then
                     row('run','Open in Console',88,8,144,32)
                     if s.model then row('model',s.showMesh and 'Report' or 'Preview',236,8,88,32) end
+                    if s.romCount>1 then
+                        row('previousMesh','Previous mesh',328,8,120,32)
+                        row('nextMesh','Next mesh',452,8,96,32)
+                        row(false,'Mesh '..s.romIndex..' / '..s.romCount..'   '..s.romMesh,8,top,width-16,28)
+                        top += 32
+                    end
                     if s.showMesh then
-                        row('orbit','Orbit',8,80,68,28)
-                        if s.layers>0 then row('layer',s.layer==0 and 'Vertex colors' or 'Base layer '..s.layer,80,80,184,28) end
-                        if s.poses>0 then row('pose','Clip '..(s.pose//2+1)..' / Pose '..(s.pose%2+1),268,80,184,28) end
-                        s.view,s.draws = {8,112,width-16,height-154},{}
+                        row('orbit','Orbit',8,top,68,28)
+                        if s.layers>0 then row('layer',s.layer==0 and 'Vertex colors' or 'Base layer '..s.layer,80,top,184,28) end
+                        if s.poses>0 then row('pose','Clip '..(s.pose//2+1)..' / Pose '..(s.pose%2+1),268,top,184,28) end
+                        s.view,s.draws = {8,top+32,width-16,height-top-74},{}
                     end
                 else
                     row(false,'Drop a complete .axrom to retry.',8,80,width-16,26)
@@ -202,10 +208,16 @@ return function(ui,s,examples,refreshAssets)
             s.focus = ledger and 'ledger' or s.assets and 'sceneBack' or s.romName and 'tree'
                 or item and 'examples' or 'source'
             s.romName,s.romLine,s.model,s.showMesh = nil,nil,nil,nil
+            s.romIndex,s.romCount,s.romMesh = nil,nil,nil
+            s.pose,s.poses,s.layer,s.layers,s.orbit = nil,nil,nil,nil,nil
             s.panel,s.source,s.example = nil,nil,nil
             selected=1
             reset()
         elseif a=='refresh' then refreshAssets()
+        elseif a=='previousMesh' or a=='nextMesh' then
+            s.romIndex=(s.romIndex+(a=='nextMesh' and 0 or -2))%s.romCount+1
+            s.model,s.romMesh,s.layers,s.poses=nil,nil,nil,nil
+            s.pose,s.layer,s.orbit,s.request=0,0,0,'romMesh'
         elseif a=='model' then s.showMesh=not s.showMesh
         elseif a=='layer' then s.layer=(s.layer+1)%(s.layers+1)
         elseif a=='pose' then s.pose=(s.pose+1)%s.poses
