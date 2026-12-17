@@ -30,7 +30,15 @@ Use `check` while iterating on formatting and Clippy, or `test` while iterating 
 cargo run --locked --release --bin copy-floor
 ```
 
-Only PRs proven to change the regular file `benchmarks/correction-reuse-v1/win11-12900k/README.md` alone may skip the expensive steps. All three required jobs still report their decision. This historical report is linked by ADR 0026 but is not consumed by builds, tests, fixtures, packaging or workflow inputs. Remove it from the allowlist if a machine reader is added. Other Markdown, adjacent CSVs, classifier or workflow changes, uncertain classifications, main pushes and manual runs take the full path. The full path runs on Windows and Linux. Both host checks and the cross-host trace comparison must pass before merge. Only newer revisions of the same PR cancel older work. Keep optional extended benchmarks or additional hosts manual; do not move the two-host determinism check out of PR CI. Both test the same little-endian calibration fixture against fixed golden bytes. This catches wire-order mistakes in the harness; it is **not** a test of Luau gameplay determinism. Cross-host trace comparison is separate from the one-tick check below. Do not bless a new golden just to make CI pass.
+### Publication and main CI
+
+Before pushing, complete preflight and independent review on the pinned local head and base. Repeat both after repairs or drift. Publish one final PR per coherent batch with the reviewed base, head, tree, evidence and issue references. Only the coordinator records the required `AX local qualification` commit status on that exact head after verifying the remote head and unchanged base, passing fmt and ci logs and independent acceptance. Link the evidence and verify the status, issuer and SHA. It attests local qualification, not hosted success.
+
+Require a PR, squash-only merging, strict up-to-date checks, resolved threads and applicable human approvals. Keep deletion and force-push protection with no bypasses. Recheck the base and head immediately before merge; requalify on drift. Verify the landed tree and parent.
+
+Every push to `main` and manual dispatch runs full Windows and Ubuntu checks, including distribution and cross-host trace comparison. PRs do not trigger them. Track each landed SHA and start the next local batch while checks run. Block the next ordinary merge until both hosts and `compare-traces` pass on the prior main SHA. Missing, cancelled or failed checks are not green. Prioritize regressions; only a locally qualified repair may land against a known regression. Preserve unrelated work. Require green exact-revision checks for milestones, releases and any criterion requiring hosted proof.
+
+Both hosts test the same little-endian calibration fixture against fixed golden bytes. This catches wire-order mistakes in the harness; it is **not** a test of Luau gameplay determinism. Cross-host trace comparison is separate from the one-tick check below. Do not bless a new golden just to make CI pass.
 
 ## Check the distribution
 
