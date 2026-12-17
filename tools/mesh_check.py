@@ -179,6 +179,7 @@ def room(root, console, exporter, binary):
         'scale': ('ax.toml', '[1.5, 1.2, 0.75]', '[2, 1.2, 0.75]'),
         'shared': mapped,
         'black': mapped,
+        'split': mapped,
         'omit': ('main.luau', '"plinth", "pickup", "cube"', '"plinth", "pickup"'),
         'mesh': ('ax.toml', 'mesh = "globe"', 'mesh = "block"'),
         'material': ('ax.toml', '0xffbb18', '0x0011ff'),
@@ -234,8 +235,8 @@ scale = [6, 4, 1]
                 vertex[0] *= 0.5
             path.write_text(json.dumps(mesh))
         if edit == mapped:
-            level = 0 if case == 'black' else 224
             for folder in ('block', 'globe'):
+                level = 0 if case == 'black' or (case == 'split' and folder == 'globe') else 224
                 path = src / folder / 'mesh.json'
                 mesh = json.loads(path.read_bytes())
                 count = len(mesh['positions'])
@@ -282,7 +283,8 @@ scale = [6, 4, 1]
         assert g['format'] == 'Bgra8UnormSrgb' and g['mesh_uploads'] == 2 + animated
         if edit == mapped:
             assert g['mesh_bytes'] == 20*64 + 96*4
-            assert (g['image_uploads'], g['image_bytes'], g['image_staging']) == (1, 4, 256)
+            images = g['image_uploads'], g['image_bytes'], g['image_staging']
+            assert images == ((2, 8, 512) if case == 'split' else (1, 4, 256)), (case, images)
             assert g['upload_charges']['planned_graphics']['live'] == g['mesh_bytes'] + 8
         else:
             assert g['mesh_bytes'] == 624 + animated*(4*44 + 6*4) and g['image_bytes'] == 0
@@ -305,11 +307,18 @@ scale = [6, 4, 1]
                 assert (b > green > r + 30) == (case == 'scale'), (case, n, b, green, r)
             if edit == mapped:
                 assert f['draws_by_map_count'] == [0, 16, 0, 0]
-                # Both IDs sample the same image. Allow dark specular reflections.
-                for x, y in ((160, 124), (68, 150), (236, 155)):
-                    k = 4*(round(y*h/256)*w + round(x*w/640))
-                    assert (max(pixels[k:k+3]) > 100) == (case == 'shared'), (case, x, y, pixels[k:k+3])
-            expected = {'omit': 'camera', 'narrow': 'mesh', 'black': 'material', 'mesh': 'mesh',
+                # In both views split must match shared on both blocks and black on the globe.
+                for control, points in [('shared', [(68, 150), (236, 155), (404, 155), (572, 150)]),
+                                        ('black', [(160, 124), (480, 124)])]:
+                    if case == 'split':
+                        original = (root / control / 'check-texture' / a['path']).read_bytes()
+                    for x, y in points:
+                        k = 4*(round(y*h/256)*w + round(x*w/640))
+                        if case == 'split':
+                            assert pixels[k-16:k+16] == original[k-16:k+16], (case, n, x, y)
+                        else:  # Allow dark specular reflections.
+                            assert (max(pixels[k:k+3]) > 100) == (case == 'shared'), (case, x, y, pixels[k:k+3])
+            expected = {'omit': 'camera', 'narrow': 'mesh', 'black': 'material', 'split': 'material', 'mesh': 'mesh',
                         'material': 'material', 'transform': 'transform', 'camera': 'camera'}
             assert failed == expected.get(case), (case, n, failed)
             if case in ('narrow', 'reordered', 'scale'):
