@@ -1174,8 +1174,41 @@ fn paired_preview() -> Result<()> {
         finish(a)?;
         Ok(a.state.get("report")?)
     };
+    // Wait for Console's published receipt, but leave collection to the next poll.
+    let change_before_poll =
+        |a: &mut App, op: &str, receipt: &str, path: &Path, action: &str| -> Result<()> {
+            let stage = projects::Scratch::new()?;
+            a.click(op)?;
+            a.serve(&stage.0)?;
+            let start = Instant::now();
+            while !fs::read_dir(&stage.0)?.any(|d| d.unwrap().path().join(receipt).is_file()) {
+                assert!(start.elapsed().as_secs() < 30, "missing {receipt}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let original = fs::read_to_string(path)?;
+            fs::write(path, format!("{original} "))?;
+            assert_eq!(report(a)?, format!("Results discarded: {action}"));
+            assert!(a.point("replay").is_err());
+            fs::write(path, original)?;
+            Ok(())
+        };
+    let reopen = "ax.toml changed. Reopen the project.";
     let sensor = root.join("cli");
     let mut q = play_tests(&sensor, "lanes")?;
+    change_before_poll(
+        &mut q,
+        "suite",
+        "case-0/report.json",
+        &sensor.join("ax.toml"),
+        reopen,
+    )?;
+    change_before_poll(
+        &mut q,
+        "case",
+        "case-0/report.json",
+        &sensor.join("main.luau"),
+        "main.luau changed. Reload tests.",
+    )?;
     command(&mut q, "suite")?;
     assert!(report(&mut q)?.contains("lanes passed"));
     command(&mut q, "suite")?;
@@ -1247,6 +1280,15 @@ fn paired_preview() -> Result<()> {
         "{failure}"
     );
     assert!(a.labels([560, 540])?.contains("tick 182"));
+    change_before_poll(
+        &mut a,
+        "replay",
+        "replay-2/report.json",
+        &race.join("ax.toml"),
+        reopen,
+    )?;
+    command(&mut a, "case")?;
+    assert!(report(&mut a)?.contains("late failed: tick 182"));
     command(&mut a, "replay")?;
     let again = report(&mut a)?;
     assert!(

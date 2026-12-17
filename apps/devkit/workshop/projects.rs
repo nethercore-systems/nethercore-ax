@@ -1,6 +1,6 @@
 //! The trusted shell consumes one request after protected delivery. No project
 //! code, handles or filesystem paths are passed into the Workshop VM.
-use super::{App, Result};
+use super::{App, Project, Result};
 use crate::{
     devkit::{Console, Error, Job, suite},
     examples::{self, EXAMPLES},
@@ -116,9 +116,19 @@ impl App {
         self.play.is_some() || self.tests.worker.is_some()
     }
 
+    fn test_project(&self) -> std::result::Result<&Project, Error> {
+        let project = self
+            .project
+            .as_deref()
+            .ok_or_else(|| Error::Stage("Open a project first".into()))?;
+        if !project.saved_current() {
+            return Err(Error::Stage("ax.toml changed. Reopen the project.".into()));
+        }
+        Ok(project)
+    }
+
     fn test_request(&mut self, op: &str, base: &Path) -> Result<()> {
         let state = &self.state;
-        let project = self.project.as_ref().ok_or("Open a project first")?;
         let previous = self.tests.failure.take();
         if op == "replay" {
             state.set("focus", "reload")?;
@@ -133,10 +143,10 @@ impl App {
         if state.get::<bool>("dirty")? {
             return Err("Save changes before testing.".into());
         }
-        if !project.saved_current() {
-            return Err("ax.toml changed. Reopen the project.".into());
-        }
-        let (root, limit) = project.preview_inputs().map_err(|e| e.detail)?;
+        let (root, limit) = self
+            .test_project()?
+            .preview_inputs()
+            .map_err(|e| e.detail)?;
         if op == "reload" {
             let tests = suite::open(&root, None, Some(limit))?;
             let cases = self.vm.run(|lua| lua.create_sequence_from(tests.names()))?;
@@ -214,11 +224,8 @@ impl App {
             return self.test_report("Test worker stopped. Reload tests.");
         };
         if let Err(e) = self
-            .tests
-            .snapshot
-            .as_ref()
-            .unwrap()
-            .verify()
+            .test_project()
+            .and_then(|_| self.tests.snapshot.as_ref().unwrap().verify())
             .and_then(|_| run.verify())
         {
             return self.test_report(&format!("Results discarded: {e}"));
