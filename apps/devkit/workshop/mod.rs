@@ -909,14 +909,16 @@ impl ApplicationHandler for Host<'_> {
             && (screen.app.busy() || screen.import.is_some())
             && !events.exiting()
         {
-            if let Err(error) = screen
+            match screen
                 .poll_import(self.budgets)
                 .and_then(|_| screen.app.poll())
             {
-                self.result = Err(error);
-                events.exit();
-            } else if !screen.app.busy() && screen.import.is_none() {
-                screen.window.request_redraw();
+                Ok(true) => screen.window.request_redraw(),
+                Ok(false) => (),
+                Err(error) => {
+                    self.result = Err(error);
+                    events.exit();
+                }
             }
             events.set_control_flow(ControlFlow::wait_duration(
                 std::time::Duration::from_millis(50),

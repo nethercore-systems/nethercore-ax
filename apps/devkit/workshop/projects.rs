@@ -246,23 +246,26 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn poll(&mut self) -> Result<()> {
+    // Signal a redraw only on completion, independently of asset imports.
+    pub(super) fn poll(&mut self) -> Result<bool> {
         if let Some(worker) = &self.tests.worker {
-            if worker.thread.as_ref().unwrap().is_finished() {
+            let finished = worker.thread.as_ref().unwrap().is_finished();
+            if finished {
                 self.finish_test(false)?;
             }
-            return Ok(());
+            return Ok(finished);
         }
         let Some(Preview(child, _stage)) = &mut self.play else {
-            return Ok(());
+            return Ok(false);
         };
         let result = match child.poll() {
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(false),
             Ok(Some(path)) | Err(Error::Child(_, Some(path))) => outcome(&path),
             Err(Error::Child(_, None)) => Err(Error::MissingConsole.into()),
             Err(e) => Err(e.into()),
         };
-        self.finish(&result.unwrap_or_else(|e| e.to_string()))
+        self.finish(&result.unwrap_or_else(|e| e.to_string()))?;
+        Ok(true)
     }
 
     fn finish(&mut self, message: &str) -> Result<()> {

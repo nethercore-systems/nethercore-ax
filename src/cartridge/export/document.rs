@@ -13,7 +13,7 @@ use toml_edit::{Document, Item};
 
 const NAME: &str = "ax.toml";
 
-// Only the isolated export worker records dependencies. Observe the actual
+// Test and Assets record dependencies. Observe the actual
 // bounded reads, including glTF sidecars and linked modules, not a directory scan.
 use sha2::{Digest, Sha256};
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -41,7 +41,7 @@ pub(super) fn observe(root: &Path, name: &str, bytes: &[u8]) -> Result<(), Diagn
                 .join(name);
             let hash = Sha256::digest(bytes).into();
             if job.inputs.0.insert(path, hash).is_some_and(|h| h != hash) {
-                return Err(format!("{name} changed during import; refresh again").into());
+                return Err(format!("{name} changed during export; retry").into());
             }
         }
         Ok(())
@@ -78,7 +78,7 @@ impl Inputs {
             if (parent != root && parent.parent() != Some(root))
                 || parent.canonicalize().ok().as_deref() != Some(parent)
             {
-                return Err("Project folder changed. Refresh again.".into());
+                return Err("Project folder changed".into());
             }
             let name = file
                 .file_name()
@@ -87,7 +87,7 @@ impl Inputs {
             let bytes =
                 super::read_bytes(parent, name, limit.min(remaining)).map_err(|e| e.detail)?;
             if bytes.len() > limit.min(remaining) || Sha256::digest(&bytes)[..] != expected[..] {
-                return Err(format!("{} changed. Refresh again.", relative.display()));
+                return Err(format!("{} changed", relative.display()));
             }
             remaining -= bytes.len();
         }

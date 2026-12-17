@@ -179,7 +179,7 @@ impl Tests {
         if let Some(inputs) = &self.sources {
             inputs
                 .verify(&self.root, self.limit)
-                .map_err(Error::Stage)?;
+                .map_err(|e| Error::Stage(format!("{e}. Reload tests.")))?;
             for (name, expected) in [("tests.json", &self.spec), ("session.json", &self.session)] {
                 if input(&self.root, name, launch::JSON_LIMIT)? != *expected {
                     return Err(Error::Stage(format!("{name} changed. Reload tests.")));
@@ -227,7 +227,9 @@ impl Run {
                 continue;
             }
             self.check_cancel()?;
-            if hash(&input(&self.dir, name, *len)?) != *digest {
+            let bytes = cartridge::export::read_input(&self.dir.join(name), name.display(), *len)
+                .map_err(Error::Stage)?;
+            if bytes.len() != *len || hash(&bytes) != *digest {
                 return Err(Error::Stage(format!(
                     "{} changed. Run tests again.",
                     name.display()

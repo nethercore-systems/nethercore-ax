@@ -921,8 +921,9 @@ fn wait_for_console(app: &mut App, seconds: u64) -> Result<String> {
     while app.busy() {
         assert!(start.elapsed().as_secs() < seconds, "Console timed out");
         std::thread::sleep(std::time::Duration::from_millis(10));
-        app.poll()?;
+        assert_eq!(app.poll()?, !app.busy(), "redraw on completion");
     }
+    assert!(!app.poll()?, "no idle redraw");
     Ok(app.state.get("message")?)
 }
 
@@ -1190,8 +1191,13 @@ fn paired_preview() -> Result<()> {
         fs::write(&path, changed)?;
         command(&mut q, "case")?;
         let text = report(&mut q)?;
+        let action = if file == "ax.toml" {
+            "Reopen the project"
+        } else {
+            "Reload tests"
+        };
         assert!(
-            text.contains("changed") && !text.contains("passed"),
+            text.contains(&format!("{file} changed. {action}.")) && !text.contains("passed"),
             "{text}"
         );
         fs::write(&path, saved)?;
@@ -1223,6 +1229,13 @@ fn paired_preview() -> Result<()> {
     let saved = fs::read_to_string(&path)?;
     fs::write(&path, saved.replace(r#""from":179"#, r#""from":178"#))?;
     let mut a = play_tests(&race, "tie")?;
+    let mesh = race.join("mesh.json");
+    let original = fs::read_to_string(&mesh)?;
+    fs::write(&mesh, format!("{original} "))?;
+    command(&mut a, "case")?;
+    assert!(report(&mut a)?.contains("mesh.json changed. Reload tests."));
+    fs::write(mesh, original)?;
+    command(&mut a, "reload")?;
     command(&mut a, "prevCase")?;
     command(&mut a, "case")?;
     let failure = report(&mut a)?;
@@ -1240,13 +1253,23 @@ fn paired_preview() -> Result<()> {
         again.contains("late failed: tick 182") && again.contains("replay-2"),
         "{again}"
     );
-    let output = root.join(
-        again
-            .lines()
-            .find_map(|s| s.strip_prefix("Folder: "))
-            .unwrap(),
-    );
-    fs::write(output.join("case-2.axr"), b"replacement")?;
+    let output = |text: &str| {
+        root.join(
+            text.lines()
+                .find_map(|s| s.strip_prefix("Folder: "))
+                .unwrap(),
+        )
+    };
+    let receipt = output(&again).join("replay-2/report.json");
+    let mut bytes = fs::read(&receipt)?;
+    bytes.push(b' ');
+    fs::write(receipt, bytes)?;
+    command(&mut a, "replay")?;
+    assert!(report(&mut a)?.contains("report.json changed. Run tests again."));
+    assert!(a.point("replay").is_err());
+    command(&mut a, "case")?;
+    let retry = report(&mut a)?;
+    fs::write(output(&retry).join("case-2.axr"), b"replacement")?;
     command(&mut a, "replay")?;
     assert!(report(&mut a)?.contains("case-2.axr changed"));
     assert!(a.point("replay").is_err());
