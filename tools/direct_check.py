@@ -237,7 +237,13 @@ def capture(root, console, exporter, profile='software-vulkan'):
     project = Path('examples/frames')
     shutil.copytree(project, source)
     mesh = sphere()
-    assert json.loads((source/'mesh.json').read_bytes()) == json.loads(json.dumps(mesh))
+    source_mesh = json.loads((source/'mesh.json').read_bytes())
+    assert source_mesh.keys() == mesh.keys()
+    # Compare the exporter's triples, not platform-specific binary64 trig results.
+    for field, fmt in [('positions', '<3f'), ('normals', '<3f'), ('triangles', '<3I')]:
+        assert len(source_mesh[field]) == len(mesh[field]), field
+        for i, (actual, expected) in enumerate(zip(source_mesh[field], mesh[field])):
+            assert struct.pack(fmt, *actual) == struct.pack(fmt, *expected), (field, i)
     subprocess.run([exporter, 'export', 'source', 'build.axrom'], cwd=root, timeout=30, check=True)
     (root/'build.axrom').rename(play/'game.axrom')
     entry = path.read_text()
