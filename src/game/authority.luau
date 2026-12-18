@@ -257,7 +257,9 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
                 local t = options.toward
                 assert(type(t) == "table", "supply toward = {x,y,z} pointing at the light")
                 x,y,z = t[1],t[2],t[3]
-                assert(position(x) and position(y) and position(z), "expected a finite light direction")
+                assert(type(x) == "number" and type(y) == "number" and type(z) == "number"
+                    and math.isfinite(x) and math.isfinite(y) and math.isfinite(z),
+                    "expected a finite light direction")
                 -- Scale before the binary32 conversion, including very small directions.
                 local scale = math.max(math.abs(x),math.abs(y),math.abs(z))
                 assert(scale > 0, "expected a nonzero light direction")

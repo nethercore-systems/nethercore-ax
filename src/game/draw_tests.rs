@@ -219,6 +219,7 @@ fn local_membership_is_frozen_and_only_visible_in_draw() {
         "ax.light('ambient',{intensity=1/0})",
         "ax.light('ambient',{color=0.5})",
         "ax.light('directional',{toward={0,0,0}})",
+        "ax.light('directional',{toward={0,0/0,1}})",
         "for i=1,5 do ax.light('directional',{toward={1,0,0}}) end",
         "ax.rect(1,1,1,1,0); ax.view('shared')",
         "ax.view('shared'); ax.view('split')",
@@ -255,7 +256,7 @@ fn standard_material_copies_and_rejects_overrides() {
             ax.mesh(0,0,0,m)
             m.specular = 1
             if ax.view().slot == 1 then
-                local t = {3,0,4}
+                local t = {3e150,0,4e150}
                 ax.light("directional",{toward=t, intensity=3.5})
                 t[1] = 0
             end

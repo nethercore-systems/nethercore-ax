@@ -316,7 +316,7 @@ fn palette_pressure() {
         artifacts: &mut vec![],
     };
     let live = || [Resident, PlannedGraphics, Temporary].map(|p| b.usage(p).live);
-    let dynamic = 96 + 2 * (size_of::<Draw>() + 2 * 64);
+    let dynamic = MeshPass::VIEW_BYTES + 2 * (size_of::<Draw>() + 2 * 64);
     let costs = [
         (
             PlannedGraphics,
