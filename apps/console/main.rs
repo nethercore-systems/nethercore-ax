@@ -1,6 +1,7 @@
 //! No arguments or one ROM open System. `run` without --frames and `draw` remain device-free.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod audio;
 #[cfg(test)]
 mod compile_tests;
 mod desktop;
@@ -162,10 +163,39 @@ struct Run<'a> {
     graphics: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capture: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio: Option<Value>,
     #[serde(skip)]
     pictures: Option<presentation::Capture>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     artifacts: Vec<Value>,
+}
+
+// Audio, pixels and replay checks finish in different phases. Keep the first
+// failed tick, retaining the existing diagnostic when two checks tie.
+fn note_difference(first: &mut Option<Value>, tick: Frame, detail: impl FnOnce() -> Value) -> bool {
+    if first
+        .as_ref()
+        .is_some_and(|d| d["tick"].as_i64().unwrap() <= i64::from(tick))
+    {
+        return false;
+    }
+    let mut value = detail();
+    value["tick"] = tick.into();
+    *first = Some(value);
+    true
+}
+
+#[test]
+fn combined_failures_follow_the_timeline_in_either_order() {
+    for pixel in [-1, 0, 2] {
+        let mut first = None;
+        note_difference(&mut first, 1, || json!({"audio":"cue","frame":400}));
+        note_difference(&mut first, pixel, || json!({"view":"slot:1"}));
+        let first = first.unwrap();
+        assert_eq!(first["tick"], pixel.min(1));
+        assert_eq!(first.get("audio").is_some(), pixel > 1);
+    }
 }
 
 // GGRS requires a transport even for an entirely local roster.
@@ -225,6 +255,7 @@ impl<'a> Run<'a> {
         self.limits["updates"] = json!(MAX_UPDATES);
         self.limits["consecutive_stalls"] = json!(MAX_STALLS);
         let usage = || Failure::input("usage", "arguments");
+        let (args, audio_arg, route) = audio_options(args);
         let mut recording = None;
         let (mode, path, session, ticks, rest) = match args {
             ["run", path, "--replay", file, options @ ..] => {
@@ -291,6 +322,9 @@ impl<'a> Run<'a> {
         let explicit_pacing = rest.ends_with(&["--paced"]);
         let paced =
             split || explicit_pacing || recording.as_ref().is_some_and(replay::Recording::paced);
+        if route == Some(audio::Route::Live) && !paced {
+            return Err(Failure::input("listen_requires_pacing", "audio"));
+        }
         let (schema_file, sample_file) = match &rest[..rest.len() - usize::from(explicit_pacing)] {
             ["--split-kbm"] if split => (None, None),
             ["--neutral"] => (None, None),
@@ -527,7 +561,21 @@ impl<'a> Run<'a> {
             .transpose()?;
         let mut frames = Vec::with_capacity(capacity);
         let generation = graphics.then(presentation::Generation::default);
+        let listener = seats.first().copied().flatten();
         if !split {
+            let plan = audio_arg
+                .map(|arg| audio::Plan::read(arg, ticks, slots, self))
+                .transpose()?;
+            let mut sound = audio::Output::new(
+                rom,
+                budgets,
+                listener,
+                match route {
+                    Some(audio::Route::Live) if self.sender.is_some() => audio::Route::Network,
+                    _ => route.unwrap_or(audio::Route::Silent),
+                },
+                plan,
+            )?;
             self.drive(
                 &mut game,
                 ticks,
@@ -536,13 +584,19 @@ impl<'a> Run<'a> {
                     samples: &samples,
                     source,
                     slots,
-                    paced,
+                    // Capture skips the waits while preserving the recording identity.
+                    paced: paced && audio_arg.is_none(),
                 },
                 generation
                     .as_ref()
                     .filter(|_| check)
                     .map(|g| (seats.as_slice(), screens, g, &mut frames)),
+                sound.as_mut(),
             )?;
+            if let Some(output) = sound {
+                output.drain();
+                output.finish(dir, self)?;
+            }
         }
         if let Some(capture) = self.pictures.take() {
             drop(images);
@@ -576,13 +630,25 @@ impl<'a> Run<'a> {
                         &mut artifacts,
                         local.unwrap(),
                     )?;
+                    let mut sound = audio::Output::new(
+                        rom,
+                        budgets,
+                        listener,
+                        route.unwrap_or(audio::Route::Live),
+                        None,
+                    )?;
+                    desktop.set_audio(sound.as_ref());
                     let driven = self.drive(
                         &mut game,
                         ticks,
                         &mut history,
                         Feed::Desktop(&mut desktop, source, &seats),
                         None,
+                        sound.as_mut(),
                     );
+                    if let Some(output) = sound {
+                        output.finish(dir, self)?;
+                    }
                     // Keep observed capabilities even if a later update or draw failed.
                     if desktop.used_standard() {
                         self.identity["required"][1] = json!("standard_mesh");
@@ -647,18 +713,12 @@ impl<'a> Run<'a> {
                     .map(|r| r.tick)
                     .min()
                     .expect("different results include at least one finish");
-                // Compare observations at the first different tick, not a result
-                // that will only appear later in the replay.
-                if self
-                    .first_difference
-                    .as_ref()
-                    .is_none_or(|d| d["tick"].as_i64() > Some(tick.into()))
-                {
-                    self.first_difference = Some(json!({
-                        "tick": tick,
+                if note_difference(&mut self.first_difference, tick, || {
+                    json!({
                         "expected": wanted.as_ref().filter(|r| r.tick == tick),
                         "actual": self.result.as_ref().filter(|r| r.tick == tick)
-                    }));
+                    })
+                }) {
                     return Err(Failure::new(1, "mismatch", "result_mismatch", "result")
                         .phase("complete")
                         .at(tick));
@@ -666,7 +726,9 @@ impl<'a> Run<'a> {
             }
         }
         if let Some(diff) = &self.first_difference {
-            let (reason, field) = if diff.get("view").is_some() {
+            let (reason, field) = if diff.get("audio").is_some() {
+                ("audio_mismatch", "audio")
+            } else if diff.get("view").is_some() {
                 ("pixel_mismatch", "frames")
             } else {
                 ("trace_mismatch", "recording")
@@ -698,6 +760,7 @@ impl<'a> Run<'a> {
         history: &mut InputSession<Checkpoint>,
         mut feed: Feed<'_, '_>,
         mut check: Option<Check<'_>>,
+        mut sound: Option<&mut audio::Output<'_>>,
     ) -> Result<()> {
         let paced = !matches!(feed, Feed::Script { paced: false, .. });
         let origin = Instant::now();
@@ -722,7 +785,7 @@ impl<'a> Run<'a> {
             let mut limit = None;
             // Split only the last two updates for the bounded graphics regression.
             let left = ticks - self.forward as u16;
-            let dispatch = game.dispatch_checked(
+            let dispatch = game.dispatch_audio(
                 due,
                 if self.boundaries.is_some() || self.pictures.is_some() {
                     1
@@ -782,6 +845,11 @@ impl<'a> Run<'a> {
                     Ok(batch)
                 },
                 |_| {},
+                |tick| {
+                    if let Some(output) = sound.as_mut() {
+                        output.tick(tick)
+                    }
+                },
             );
             // A failed resimulation leaves the VM cursor behind completed forward work.
             self.forward = self.forward.max(game.frame());
@@ -853,6 +921,21 @@ fn wait_only_for_future_work() {
     assert_eq!(tick_wait(3, late), ns(8_333_334));
 }
 
+fn audio_options<'a>(
+    args: &'a [&'a str],
+) -> (&'a [&'a str], Option<&'a str>, Option<audio::Route>) {
+    match args {
+        [rest @ .., "--audio", arg] if args.first() == Some(&"run") => (rest, Some(*arg), None),
+        [rest @ .., "--listen"] if args.first() == Some(&"run") => {
+            (rest, None, Some(audio::Route::Live))
+        }
+        [rest @ .., "--mute"] if matches!(args.first(), Some(&"run" | &"window")) => {
+            (rest, None, Some(audio::Route::Muted))
+        }
+        _ => (args, None, None),
+    }
+}
+
 fn command(args: &[std::ffi::OsString]) -> Result<()> {
     let usage = || Failure::input("usage", "arguments");
     let args = args
@@ -872,13 +955,14 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
     }
     // Bound each command before creating its output. The common scripted
     // prefix through --paced takes 11 arguments, excluding --out and its path.
-    let limit = match args {
+    let (core_args, _, _) = audio_options(args);
+    let limit = match core_args {
         ["run", .., "--frames", _] => 17,
         ["draw" | "check-texture", ..] => 16, // --local-slots LIST --size WxH --fit
         ["peer", ..] | ["run", .., "--record", _] => 15,
         _ => 13,
     };
-    if args.len() > limit || args.contains(&"--out") {
+    if core_args.len() > limit || args.contains(&"--out") {
         return Err(usage());
     }
     let dir = files::create_output(name)?;
@@ -946,8 +1030,8 @@ const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
   No arguments or FILE.axrom    Open the launcher (offline play on Windows)
   -h, --help                    Show this help
   --version                     Show runtime and executable SHA-256
-  run ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] [--frames FILE] --out NEW_DIR
-  run ROM --replay FILE.axr [--inspect AT --watch NAME] --out NEW_DIR
+  run ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] [--frames FILE] [AUDIO] --out NEW_DIR
+  run ROM --replay FILE.axr [--inspect AT --watch NAME] [AUDIO] --out NEW_DIR
   draw ROM --session FILE --ticks N INPUT [--paced] [--spectator | --local-slots LIST] [--size WxH] [--fit] --out NEW_DIR
   window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
   check-window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
@@ -955,7 +1039,10 @@ const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
   peer ROM --session FILE --ticks N SCRIPT --bind PORT [--late T] [--no-draw] --out NEW_DIR
 
 INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
-On Windows, window also accepts --split-kbm for live input.
+On Windows, window also accepts --split-kbm [--mute] for live input.
+AUDIO is --audio START..END or --audio PLAN.toml for mix.wav and cues.tsv,
+--mute to mix silently or --listen for paced playback on the default device.
+Try --audio 0..15 for the first 15 ticks. Audio capture never opens a device.
 Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
 --frames selects offscreen Vulkan frames using a JSON request.
 --local-slots 1,3 previews this screen with slots 1 and 3 local. Supply every player's inputs.
@@ -985,7 +1072,7 @@ fn pipe_bytes(pipe: &impl std::os::windows::io::AsRawHandle) -> Option<u32> {
 fn main() -> ExitCode {
     ax_core::game::init_compiler();
     // Keep one argument past the longest command so trailing input fails.
-    let args: Vec<_> = env::args_os().skip(1).take(20).collect();
+    let args: Vec<_> = env::args_os().skip(1).take(22).collect();
     if let Some(path) = launcher::route(&args) {
         return desktop::open(path);
     }
@@ -1177,6 +1264,7 @@ fn unsynchronized_session_stops_without_advancing() {
                 slots: 1,
                 paced: false,
             },
+            None,
             None,
         )
         .unwrap_err();

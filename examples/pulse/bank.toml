@@ -1,0 +1,21 @@
+# ax-console run game.axrom --replay case-2.axr --audio bank.toml --out heard
+version = 1
+start = 0
+end = 15
+slot = 1
+cues = [[1,101,"fire",false], [1,201,"bank",false], [1,301,"hit",false]]
+
+# Tick zero is the pause before the bank shot.
+[[peaks]]
+start = 0
+end = 400
+left = [0.0, 0.0]
+right = [0.0, 0.0]
+
+# Each tick of the attack should reach both ears.
+[[peaks]]
+start = 400
+end = 1600
+every = 400
+left = [0.02, 0.9]
+right = [0.02, 0.9]

@@ -1461,7 +1461,9 @@ impl PeerDisplay {
 struct Host<'a> {
     preview: Option<(&'a mut super::Game, &'a [Option<u8>])>,
     #[cfg(windows)]
-    offline: Option<offline::Offline>,
+    offline: Option<offline::Offline<'a>>,
+    #[cfg(windows)]
+    mute: Option<crate::audio::Mute>,
     #[cfg(windows)]
     peer: Option<Peer<'a>>,
     #[cfg(windows)]
@@ -1496,6 +1498,8 @@ impl<'a> Host<'a> {
             local: None,
             #[cfg(windows)]
             offline: None,
+            #[cfg(windows)]
+            mute: None,
             #[cfg(windows)]
             peer: None,
             #[cfg(windows)]
@@ -1650,6 +1654,13 @@ impl<'a> Host<'a> {
             && !event.repeat
         {
             use winit::keyboard::KeyCode;
+            #[cfg(windows)]
+            if event.physical_key == KeyCode::F9
+                && let Some(mute) = &self.mute
+            {
+                mute.toggle();
+                return Ok(());
+            }
             if event.physical_key == KeyCode::F11 {
                 window.set_fullscreen(
                     window
@@ -1910,6 +1921,10 @@ impl<'a> Desktop<'a> {
         );
         host.local = Some((Instant::now(), seats));
         Ok(Self { host, events })
+    }
+
+    pub fn set_audio(&mut self, sound: Option<&crate::audio::Output<'_>>) {
+        self.host.mute = sound.and_then(crate::audio::Output::mute);
     }
 
     pub fn seats(&mut self) -> &mut super::local::Seats {

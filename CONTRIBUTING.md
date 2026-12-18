@@ -6,7 +6,7 @@ Report bugs with the revision, platform, minimal reproduction and expected versu
 
 ## Fresh checkout
 
-Install Git, rustup, Python 3, CMake 3.16+ and C/C++ build tools (MSVC Build Tools on Windows or GCC and Make on Linux). Use Bash from the repository root. Rust, rustfmt and Clippy are pinned. Cargo builds Luau and libopus from locked sources; Opus uses Ninja if available.
+Install Git, rustup, Python 3, CMake 3.16+ and C/C++ build tools (MSVC Build Tools on Windows or GCC and Make on Linux). Linux builds also need pkg-config and [ALSA development headers](https://docs.rs/crate/cpal/0.18.2) (`libasound2-dev` on Ubuntu). Offline tests need no sound device. Use Bash from the repository root. Rust, rustfmt and Clippy are pinned. Cargo builds Luau and libopus from locked sources; Opus uses Ninja if available.
 
 For local checkpoints, compile affected code, run focused regression and failure checks, inspect staged changes and respect hooks. Use `./tools/check.sh check` for formatting and Clippy or `./tools/check.sh test` for Rust and Python. Before pushing the exact candidate:
 

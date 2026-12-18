@@ -51,6 +51,8 @@
       "ax.input",
       "ax.is_local",
       "ax.light",
+      "ax.listener",
+      "ax.loop",
       "ax.mesh",
       "ax.model",
       "ax.nodes",
@@ -61,6 +63,7 @@
       "ax.rect",
       "ax.released",
       "ax.session",
+      "ax.sound",
       "ax.sprite",
       "ax.text",
       "ax.view",
@@ -125,7 +128,7 @@
       "error"
     ]
   },
-  "membership_sha256": "09b9051fe63cf45db19cdf1aac544dd854563028867c0a984eed9be4c4bf5935",
+  "membership_sha256": "483e21e3bb9d197a7d081827e1cffe59cf874c5349d4c99f25e3f73d6d29861f",
   "packages": {
     "libm": {
       "checksum": "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981",

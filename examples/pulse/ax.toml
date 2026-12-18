@@ -4,3 +4,9 @@ actions = [["drive", "vector"], ["fire", "button"], ["aim", "vector"], ["guard",
 
 [modes]
 pulse = [[2, 1, 1]]
+
+[samples]
+drive = {source="drive.wav", loop=[0,4800]}
+fire = "fire.wav"
+bank = "bank.wav"
+hit = "hit.wav"

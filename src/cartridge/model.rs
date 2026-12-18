@@ -36,7 +36,7 @@ impl Trs {
 
 pub(crate) struct Table {
     pub(super) bytes: Vec<u8>,
-    pub(super) _resident: super::budget::Resident,
+    pub(super) _resident: super::budget::OwnedReservation,
 }
 
 pub(super) struct Source {

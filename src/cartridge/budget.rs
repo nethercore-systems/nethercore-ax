@@ -23,7 +23,7 @@ pub struct Usage {
 /// One set per host admission domain, including overlapping installations.
 pub struct Budgets {
     resident: Rc<Cell<Usage>>,
-    temporary: Cell<Usage>,
+    temporary: Rc<Cell<Usage>>,
     planned_graphics: Cell<Usage>,
     temporary_limit: usize,
 }
@@ -33,7 +33,7 @@ impl Budgets {
     pub fn new(temporary_limit: usize) -> Self {
         Self {
             resident: Rc::default(),
-            temporary: Cell::default(),
+            temporary: Rc::default(),
             planned_graphics: Cell::default(),
             temporary_limit,
         }
@@ -78,8 +78,17 @@ impl Budgets {
         })
     }
 
+    // Pending output can outlive presentation, including recording finalization.
+    pub(crate) fn hold_temporary(&self, bytes: usize) -> Result<OwnedReservation, Pool> {
+        self.charge(Pool::Temporary, bytes)?;
+        Ok(Charge {
+            ledger: self.temporary.clone(),
+            bytes,
+        })
+    }
+
     // The Game can retain immutable model bytes after its cartridge is unloaded.
-    pub(super) fn hold_resident(&self, bytes: usize) -> Result<Resident, Pool> {
+    pub(super) fn hold_resident(&self, bytes: usize) -> Result<OwnedReservation, Pool> {
         self.charge(Pool::Resident, bytes)?;
         Ok(Charge {
             ledger: self.resident.clone(),
@@ -95,7 +104,7 @@ pub struct Charge<L: Deref<Target = Cell<Usage>>> {
 }
 
 pub type Reservation<'a> = Charge<&'a Cell<Usage>>;
-pub(super) type Resident = Charge<Rc<Cell<Usage>>>;
+pub(crate) type OwnedReservation = Charge<Rc<Cell<Usage>>>;
 
 impl<L: Deref<Target = Cell<Usage>>> Drop for Charge<L> {
     fn drop(&mut self) {

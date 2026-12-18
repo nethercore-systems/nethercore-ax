@@ -118,7 +118,7 @@ pub struct Rom<'a> {
     modes_end: usize,
     source: String,
     duration: Option<Duration>,
-    budgets: &'a Budgets,
+    pub(crate) budgets: &'a Budgets,
     _resident: Reservation<'a>,
     _graphics: Option<[Reservation<'a>; 2]>,
 }
@@ -137,6 +137,10 @@ fn raw_part<'a>(
 impl Rom<'_> {
     pub fn sample(&self, id: &str) -> Option<samples::Sample<'_>> {
         self.bank.index(id).map(|i| self.bank.get(i))
+    }
+    /// Ordinal from the immutable Game sample catalog.
+    pub fn sample_at(&self, index: usize) -> Option<samples::Sample<'_>> {
+        (index < self.bank.samples().len()).then(|| self.bank.get(index))
     }
     pub fn samples(&self) -> impl ExactSizeIterator<Item = samples::Sample<'_>> {
         self.bank.samples()

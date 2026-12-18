@@ -512,6 +512,14 @@ fn play<'a>(
         let local = window.as_ref().map(|_| wire.slot);
         #[cfg(not(windows))]
         let local: Option<u8> = None;
+        let route = if local.is_some() {
+            crate::audio::Route::Network
+        } else {
+            crate::audio::Route::Silent
+        };
+        let mut sound = crate::audio::Output::new(rom, budgets, Some(wire.slot), route, None)?;
+        #[cfg(windows)]
+        let mute = sound.as_ref().and_then(crate::audio::Output::mute);
         // The history owns the corrected boundary. Keep only its cell until
         // the pending frames have been submitted, so resize needs no input.
         #[cfg(windows)]
@@ -553,7 +561,7 @@ fn play<'a>(
             let start = Instant::now();
             let mut boundary = None;
             run.attempts += 1;
-            let dispatch = game.dispatch_checked(
+            let dispatch = game.dispatch_audio(
                 Duration::MAX,
                 1,
                 |f| {
@@ -568,6 +576,11 @@ fn play<'a>(
                     Ok(step)
                 },
                 |_| receipt.publications += 1,
+                |tick| {
+                    if let Some(output) = sound.as_mut() {
+                        output.tick(tick)
+                    }
+                },
             );
             // A restore can succeed before a replayed update faults. Its
             // cursor identifies that update, not completed forward progress.
@@ -648,12 +661,16 @@ fn play<'a>(
                     step: Box::new(&mut step),
                     schema: &source,
                 },
+                mute,
             )?;
         }
         if local.is_none() {
             for sample in &samples {
                 step(PeerFrame::Tick(sample), probe)?;
             }
+        }
+        if let Some(output) = sound {
+            output.finish(dir, run)?;
         }
         let hud_trace = trace.map(|trace| {
             receipt.trace_sha256 = Some(format!("{:x}", trace.rects.finalize()));
