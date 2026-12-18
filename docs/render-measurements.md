@@ -178,8 +178,12 @@ and layer count then exactly the RGBA8 bytes. Validate in place and charge
 the full payload once as resident. Planned graphics is `64V + 4I + 4WHL`;
 temporary upload reserves geometry plus `align256(4W) × H × L` until drain.
 Reject unsupported device dimensions or insufficient staging before upload.
-Views using extra factors, tint or maps add 28 bytes per instance to the 72-byte
-draw and reserve CPU and upload copies. These are payloads, not physical VRAM.
+Batches using extra factors, tint or maps add 28 bytes per instance to the 72-byte
+draw and reserve CPU and upload copies. The vertex stage forwards factors and
+map IDs as flat attributes. On Mesa 21.2.6 Lavapipe, reading the normal map ID
+from fragment storage produced a false variance spike along triangle edges
+even with a constant normal map. The static and animated glTF checks below
+include those pixels.
 
 ### Check the Console
 

@@ -487,6 +487,7 @@ impl<'a> MeshPipelines<'a> {
                 2=>Float32x4, 3=>Float32x4, 6=>Float32,
                 10=>Float32x3, 11=>Float32x3, 12=>Float32x3
             ];
+            let factors = w::vertex_attr_array![13=>Float32x3, 14=>Uint32x4];
             MeshRenderer(pipeline(
                 device,
                 shader,
@@ -509,6 +510,11 @@ impl<'a> MeshPipelines<'a> {
                         array_stride: size_of::<Draw>() as u64,
                         step_mode: w::VertexStepMode::Instance,
                         attributes: &instance,
+                    },
+                    w::VertexBufferLayout {
+                        array_stride: size_of::<Surface>() as u64,
+                        step_mode: w::VertexStepMode::Instance,
+                        attributes: &factors,
                     },
                 ]
                 .map(Some),
@@ -637,37 +643,28 @@ impl<'a> MeshPass<'a> {
                 device,
                 "view and light",
                 bytemuck::bytes_of(&self.frame),
-                w::BufferUsages::UNIFORM | w::BufferUsages::STORAGE,
+                w::BufferUsages::UNIFORM,
             )
         });
-        // With default factors the shader never reads binding 2. Reuse the
-        // read-only view buffer rather than uploading dummy values per draw.
         let extra = (!surfaces.is_empty()).then(|| {
             buffer(
                 device,
                 "surface factors",
                 cast_slice(surfaces),
-                w::BufferUsages::STORAGE,
+                w::BufferUsages::VERTEX,
             )
         });
         let entry = |binding, resource| w::BindGroupEntry { binding, resource };
-        let mut entries = [
-            entry(0, uniform.as_entire_binding()),
-            entry(2, extra.as_ref().unwrap_or(uniform).as_entire_binding()),
-            entry(0, uniform.as_entire_binding()),
-            entry(0, uniform.as_entire_binding()),
-            entry(0, uniform.as_entire_binding()),
-            entry(0, uniform.as_entire_binding()),
-        ];
-        let mut count = 2;
+        let mut entries: [_; 5] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
+        let mut count = 1;
         let poses;
         if let Some(images) = &mesh.images {
-            entries[count] = entry(3, w::BindingResource::TextureView(images));
+            entries[count] = entry(2, w::BindingResource::TextureView(images));
             count += 1;
         }
         if let Some((color, sampler)) = &mesh.filtered {
-            entries[count] = entry(4, w::BindingResource::TextureView(color));
-            entries[count + 1] = entry(5, w::BindingResource::Sampler(sampler));
+            entries[count] = entry(3, w::BindingResource::TextureView(color));
+            entries[count + 1] = entry(4, w::BindingResource::Sampler(sampler));
             count += 2;
         }
         if !palettes.is_empty() {
@@ -700,6 +697,10 @@ impl<'a> MeshPass<'a> {
         pass.set_bind_group(0, &group, &[]);
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_vertex_buffer(1, instances.slice(..));
+        // The default mode ignores these attributes. Reuse the larger draw
+        // stream to satisfy the vertex layout without uploading defaults.
+        const { assert!(size_of::<Draw>() >= size_of::<Surface>()) };
+        pass.set_vertex_buffer(2, extra.as_ref().unwrap_or(&instances).slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), w::IndexFormat::Uint32);
         pass.draw_indexed(0..mesh.count, 0, 0..draws.len().try_into().unwrap());
         self.draws += 1;
