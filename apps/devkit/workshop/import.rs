@@ -56,7 +56,7 @@ pub(crate) fn worker(root: &Path, output: &Path, mut out: impl Write) -> Result<
 }
 
 pub(super) fn export(root: &Path, output: &Path, mut out: impl Write) -> Result<()> {
-    let (build, inputs) = Inputs::compile(root, INPUT_BYTES)?;
+    let (build, inputs) = Inputs::compile(root, super::SOURCES)?;
     let job = crate::devkit::Job::compiled(build, output);
     let build = &job.candidate;
     let report = build.report();
@@ -381,7 +381,8 @@ fn import_process() -> Result<()> {
     assert!(run().err().unwrap().to_string().contains(TOO_LARGE));
     assert_eq!(prior, app.state.get::<mlua::Table>("costs")?);
     std::fs::write(&manifest, &original)?;
-    let allowance = INPUT_BYTES - std::fs::metadata(root.join("block/mesh.json"))?.len() as usize;
+    let allowance = super::SOURCES.media_bytes()
+        - std::fs::metadata(root.join("block/mesh.json"))?.len() as usize;
     bytes.resize(allowance + 1, b' ');
     std::fs::write(&source, &bytes)?;
     assert!(
@@ -698,9 +699,10 @@ impl App {
         if project.revision() != revision || self._lease.is_none() {
             return Err("Document changed. Refresh again.".into());
         }
-        let (root, limit) = project.preview_inputs().map_err(|e| e.detail)?;
+        let (root, limits) = project.preview_sources().map_err(|e| e.detail)?;
+        // Recheck sources as streams, without staging an entire asset in memory.
         let _read = budgets
-            .reserve(Pool::Temporary, LEDGER + limit + 1)
+            .reserve(Pool::Temporary, LEDGER + INPUT_BYTES + 1)
             .map_err(|_| "Not enough space to verify import. Close the preview and retry.")?;
         let mut bytes = Vec::with_capacity(LEDGER + 1);
         File::open(dir.join("ledger"))?
@@ -780,7 +782,7 @@ impl App {
         let verify = || {
             ledger
                 .inputs
-                .verify(&root, limit)
+                .verify(&root, limits.media_bytes())
                 .map_err(|e| format!("{e}. Refresh again."))
         };
         if let Some(dest) = output {

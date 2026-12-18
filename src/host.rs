@@ -101,11 +101,16 @@ impl Meter {
 
 /// Charge host callbacks against the active protected dispatch, never a guest binding.
 pub fn charge_native(lua: &Lua, units: u32) -> Result<()> {
+    charge_and_remaining(lua, units).map(drop)
+}
+
+pub(crate) fn charge_and_remaining(lua: &Lua, units: u32) -> Result<u32> {
     let meter = lua
         .app_data_ref::<Rc<Meter>>()
         .filter(|meter| meter.deadline.get().is_some())
         .ok_or_else(|| Error::runtime("native query outside host dispatch"))?;
-    meter.charge(units).map_err(Error::external)
+    meter.charge(units).map_err(Error::external)?;
+    Ok(meter.remaining())
 }
 
 /// Chosen by the trusted launcher, never by guest source or its request.

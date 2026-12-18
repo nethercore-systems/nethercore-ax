@@ -77,7 +77,21 @@ In Workshop, choose 2D race (`riders`) or 3D race (`flight`) and Run. Alternativ
 
 Riders and Flight request one shared screen. Room keeps separate cameras. See [local views](#local-views).
 
-Both projects use [one Game](../examples/pickup/riders.luau) and [one atlas](../examples/pickup/riders.png). In `ax.toml`, `[atlases]` maps decimal sprite IDs above 2 to local PNG filenames, for example `17 = "riders.png"`. Use non-interlaced 8-bit RGB or RGBA. AX reads atlas colors as sRGB and [accepts common PNG metadata](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318). Export validates the image and packs RGBA8 in envelope 8 before the counted mesh list, which may be empty. Missing sprite IDs and out-of-bounds regions skip that sprite. Bitmap fonts 1 and 2 are separate from sprite IDs. Without an atlas the existing envelopes still apply.
+Both projects use [one Game](../examples/pickup/riders.luau) and [one atlas](../examples/pickup/riders.png). In `ax.toml`, `[atlases]` maps decimal sprite IDs above 2 to PNG paths such as `17 = "riders.png"` or `17 = "ui/riders.png"`. Use non-interlaced 8-bit RGB or RGBA. AX reads atlas colors as sRGB and [accepts common PNG metadata](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318). Export validates the image and packs RGBA8 in envelope 8 before the counted mesh list, which may be empty. Missing sprite IDs and out-of-bounds regions skip that sprite. Bitmap fonts 1 and 2 are separate from sprite IDs. Without an atlas the existing envelopes still apply.
+
+For example, move `riders.png` into `ui` and change the path in the existing `[atlases]` section. A project with a 16-second stereo PCM16 master at 48 kHz could use these sections together in `ax.toml`.
+
+```toml
+[atlases]
+17 = "ui/riders.png"
+
+[streams]
+harbour = { source = "audio/port/harbour.wav", usage = "ambience", loop = [0, 768000] }
+```
+
+Atlas and stream paths start at the project folder. Separate components with `/`. Use 1–32 characters per folder and file stem, starting with a lowercase ASCII letter, then lowercase letters, digits, `_` or `-`. Use lowercase file extensions. No links, device names, empty segments, `.` or `..`. Keep each `[meshes]` source and its sidecars in a distinct direct subfolder. Luau modules and tracker files still belong at the root. Moving only an atlas or stream and updating its path keeps the ROM identical. After export, `ax-devkit inspect rom FILE` shows each stream ID, usage and loop in audible 48 kHz frames. A null loop means play once. Audio playback remains separate.
+
+Workshop keeps its 256 KiB document and code allowance. Mesh and atlas sources have 8 MiB combined, shared with the bytes above 256 KiB of each distinct stream source. Large projects can still encounter the editor's per-operation work limit. Each glTF or GLB JSON section may use up to 1 MiB. See [import limits](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221) for separate binary and cartridge checks.
 
 Flight selects animations by mesh and zero-based source order (`clip-0` through `clip-255` within the byte index and import budgets), not by display name. The two Rise clips move on different axes. Change the lead's `clip-0` to `clip-1`: it dives instead of rising without changing the score. After a release build run `python tools/round_check.py fresh-directory` from the checkout for moved-ROM captures and controls at tick 179 in both shared and split layouts.
 

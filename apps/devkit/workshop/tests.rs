@@ -183,7 +183,8 @@ fn audio_ledger() -> Result<()> {
     let root = scratch.0.join("room");
     copy_room(&root)?;
     let config = root.join("ax.toml");
-    let name = "soundscape_mountain_pass_evening.wav";
+    fs::create_dir_all(root.join("audio/bay"))?;
+    let name = "audio/bay/mountain_pass_evening.wav";
     let owner = "ambience_mountain_pass_evening_1";
     let audio = root.join(name);
     let mesh = "sphere_mountain_pass_evening_123";
@@ -281,7 +282,7 @@ repeat_song='song.mod'",
         assert!(app.labels(size)?.replace('\n', "").contains(&missing));
     }
     app.click("refresh")?;
-    fs::write(&audio, vec![0; INPUT_BYTES + 1])?;
+    fs::write(&audio, vec![0; SOURCES.media_bytes() + 1])?;
     failed()?;
     let text = app.labels(small)?.replace('\n', "");
     assert!(
@@ -536,7 +537,7 @@ fn editable_room() -> Result<()> {
             "{error}"
         );
         app.check("d.dirty and s.selected=='plinth' and s.mesh=='globe' and s.costs.globe:find('Compiled 426')")?;
-        fs::write(&globe, vec![b' '; INPUT_BYTES + 1])?;
+        fs::write(&globe, vec![b' '; SOURCES.media_bytes() + 1])?;
     }
     fs::write(&globe, &saved)?;
     assert!(stage(&app)?.0.is_none());

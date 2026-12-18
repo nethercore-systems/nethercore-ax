@@ -185,7 +185,7 @@ pub fn open(
     project: &Path,
     selected: Option<&str>,
     capture: bool,
-    limit: Option<usize>,
+    limit: Option<SourceLimits>,
 ) -> Result<Tests, Error> {
     // Workshop supplies its canonical grant; CLI also accepts relative folders.
     let root = if limit.is_some() {
@@ -272,7 +272,7 @@ pub fn open(
             )));
         }
     }
-    let limit = limit.unwrap_or(usize::MAX);
+    let limit = limit.unwrap_or_else(|| usize::MAX.into());
     let (build, sources) = Inputs::compile(project, limit).map_err(Error::Build)?;
     let declared = build
         .actions()
@@ -310,7 +310,7 @@ pub fn open(
         build,
         sources,
         root,
-        limit,
+        limit: limit.media_bytes(),
     })
 }
 

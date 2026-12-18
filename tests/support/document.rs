@@ -85,18 +85,33 @@ fn gltf_input_limits_match_catalog_and_export() {
         "invalid",
         "combined mesh sources require 65620 bytes; 65619 bytes remain in the import allowance; reduce source size",
     );
-    build_with_limit(&dir, total).unwrap();
+    let original = build_with_limit(&dir, total).unwrap();
     reject(
         8192,
         "limit",
         "input exceeds JSON allowance of 8192 bytes (at least 8193 bytes); reduce source size",
     );
     padded.push(b' ');
-    fs::write(&asset, padded).unwrap();
+    fs::write(&asset, &padded).unwrap();
     reject(
         total,
+        "invalid",
+        "combined mesh sources require 65621 bytes; 65620 bytes remain in the import allowance; reduce source size",
+    );
+    let cap = (1 << 20) + data.len();
+    padded.resize(1 << 20, b' ');
+    fs::write(&asset, &padded).unwrap();
+    open(cap).unwrap();
+    assert_eq!(
+        build_with_limit(&dir, cap).unwrap().bytes(),
+        original.bytes()
+    );
+    padded.push(b' ');
+    fs::write(&asset, padded).unwrap();
+    reject(
+        cap,
         "limit",
-        "input exceeds JSON allowance of 65536 bytes (at least 65537 bytes); reduce source size",
+        "input exceeds JSON allowance of 1048576 bytes (at least 1048577 bytes); reduce source size",
     );
     fs::write(
         &asset,

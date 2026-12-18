@@ -1,4 +1,4 @@
-use super::{Diagnostic, read_bytes, valid_id};
+use super::{Diagnostic, read_bytes};
 use crate::cartridge::{
     budget::{Budgets, Pool, RESIDENT_LIMIT},
     tracker,
@@ -7,17 +7,6 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt, path::Path};
 
 pub(super) type Inputs = BTreeMap<String, String>;
-
-pub(super) fn filename(name: &str, extensions: &[&str]) -> bool {
-    let Some((stem, suffix)) = name.split_once('.') else {
-        return false;
-    };
-    extensions.contains(&suffix) && self::stem(stem)
-}
-
-pub(super) fn stem(stem: &str) -> bool {
-    valid_id(stem) && !crate::cartridge::device_name(stem)
-}
 
 pub(super) fn load(
     root: &Path,
