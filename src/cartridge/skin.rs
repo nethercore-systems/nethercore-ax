@@ -420,6 +420,16 @@ impl<'a> Skin<'a> {
         })
     }
 
+    /// Inverse of the generated positional IDs. Legacy explicit IDs are
+    /// compared literally by the draw wrapper, even when spelled "clip-N".
+    pub(crate) fn position(id: &[u8]) -> Option<u8> {
+        let digits = id.strip_prefix(b"clip-")?;
+        if digits.len() > 3 || !matches!(digits, [b'0'] | [b'1'..=b'9', ..]) {
+            return None;
+        }
+        std::str::from_utf8(digits).ok()?.parse().ok()
+    }
+
     pub fn named(self) -> Option<impl Iterator<Item = (&'a str, f32)>> {
         let mut data = self.names;
         (!data.is_empty()).then(|| {

@@ -73,30 +73,6 @@ unsafe extern "C-unwind" fn interrupt(l: State, gc: i32) {
     }
 }
 
-// Decode only canonical positional IDs. This keeps the old spelling without
-// building a second guest dictionary of "clip-N" aliases for each mesh.
-unsafe extern "C-unwind" fn clip_position(l: State) -> i32 {
-    unsafe {
-        if ffi::lua_type(l, 1) != ffi::LUA_TSTRING {
-            return 0;
-        }
-        let mut len = 0;
-        let p = ffi::lua_tolstring(l, 1, &mut len);
-        if (6..=8).contains(&len)
-            && let Some(digits) =
-                std::slice::from_raw_parts(p.cast::<u8>(), len).strip_prefix(b"clip-")
-            && digits[0].is_ascii_digit()
-            && (digits.len() == 1 || digits[0] != b'0')
-            && let Ok(text) = std::str::from_utf8(digits)
-            && let Ok(index) = text.parse::<u8>()
-        {
-            ffi::lua_pushinteger(l, i64::from(index) + 1);
-            return 1;
-        }
-        0
-    }
-}
-
 // Only the trusted paint wrapper holds this callback. Charge each row
 // before it enters the private list, while the original caller is live.
 unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
@@ -120,6 +96,17 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
         if meter.charge(cost).is_err() {
             ffi::lua_pushnil(l);
             ffi::lua_error(l);
+        }
+        // A mesh row can also carry a positional ID. Resolve its canonical
+        // zero-based byte here without another guest call or a per-rig map.
+        if ffi::lua_type(l, 3) == ffi::LUA_TSTRING {
+            let mut len = 0;
+            let p = ffi::lua_tolstring(l, 3, &mut len);
+            let id = std::slice::from_raw_parts(p.cast::<u8>(), len);
+            if let Some(index) = crate::cartridge::Skin::position(id) {
+                ffi::lua_pushinteger(l, i64::from(index) + 1);
+                return 1;
+            }
         }
     }
     0
@@ -254,25 +241,25 @@ impl Vm {
                     if let Some(skin) = mesh.skin {
                         if skin.named().is_none() {
                             ffi::lua_pushlstring(l, skin.clip.as_ptr().cast(), skin.clip.len());
+                            ffi::lua_rawseti(l, -2, 4);
                         } else {
                             ffi::lua_createtable(l, skin.clip_count() as _, 0);
                             for (i, id) in keys.by_ref().take(skin.clip_count()).enumerate() {
                                 ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
                                 ffi::lua_rawseti(l, -2, (i + 1) as _);
                             }
+                            ffi::lua_rawseti(l, -2, 3);
                         }
-                        ffi::lua_rawseti(l, -2, 3);
                     }
                     ffi::lua_rawset(l, -3);
                     count += 1;
                 }
                 ffi::lua_pushinteger(l, count);
-                ffi::lua_pushcfunction(l, clip_position);
                 ffi::lua_pushcfunction(l, crate::collision::game::query);
                 // The loader and authority share only the guest table, never trusted globals.
                 Bindings::Game.push(l);
                 load(l, c"game", &guest, ffi::lua_gettop(l));
-                guest_call(l, 8, 4);
+                guest_call(l, 7, 4);
                 ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.cart".as_ptr());
                 for (key, name) in [
                     (c"ax.draw", "draw"),

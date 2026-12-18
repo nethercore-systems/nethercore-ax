@@ -131,17 +131,10 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, assets, assetCount, clipPosition, query, env, guestChunk)
+return function(ctx, records, assets, assetCount, query, env, guestChunk)
     local defaultID, default = next(assets)
     default = default or {0, 0}
-    local function clip_index(mesh, clips, clip)
-        assert(clips, "this mesh has no clips")
-        if type(clips) == "string" then
-            assert(clip == clips, "Expected clip " .. clips)
-            return 0
-        end
-        local row = clipPosition(clip) or table.find(clips, clip)
-        if row and row <= #clips then return row - 1 end
+    local function unknown_clip(mesh, clips)
         local choices = {}
         for i = 1, math.min(3, #clips) do
             choices[i] = "clip-" .. (i - 1) .. " " .. clips[i]
@@ -253,9 +246,12 @@ return function(ctx, records, assets, assetCount, clipPosition, query, env, gues
         end,
         mesh = function(x, y, z, rgb, clip, seconds)
             assert(meshes, "mesh requires draw")
-            record("mesh", #meshes + 1)
+            local named = type(x) == "string"
+            -- The named form takes the clip in argument four. The row charge
+            -- returns a positional slot when the caller used a clip-N ID.
+            local row = record("mesh", #meshes + 1, if named then rgb else clip)
             local id, asset, world = defaultID, default, nil
-            if type(x) == "string" then
+            if named then
                 id, asset, world = x, assets[x], y
                 assert(asset and type(world) == "table" and #world == 12, "expected mesh ID and affine world")
                 -- Validate the basis here. Both forms check translation below.
@@ -292,7 +288,13 @@ return function(ctx, records, assets, assetCount, clipPosition, query, env, gues
             assert(position(x) and position(y) and position(z) and (rgb == nil or integer(rgb, 0, 16777215)))
             local index = 0
             if clip ~= nil or seconds ~= nil then
-                index = clip_index(id, clips, clip)
+                if clips then
+                    row = row or table.find(clips, clip)
+                    if not row or row > #clips then unknown_clip(id, clips) end
+                    index = row - 1
+                elseif not asset[4] or clip ~= asset[4] then
+                    error(if asset[4] then "Expected clip " .. asset[4] else "this mesh has no clips")
+                end
                 assert(position(seconds), "expected finite clip seconds")
             end
             meshes[#meshes + 1] = {x, y, z, rgb, seconds, roughness, metallic, specular,
