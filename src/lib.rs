@@ -15,7 +15,7 @@ pub use input::ActionSample as Sample;
 use input::{ActionSchema, MAX_SLOTS};
 use std::marker::PhantomData;
 
-const MAX_PREDICTION: usize = 18;
+pub const MAX_PREDICTION: usize = 18;
 
 pub struct Ax<S>(PhantomData<S>);
 impl<S: 'static> Config for Ax<S> {
@@ -70,7 +70,9 @@ impl<S: 'static> InputSession<S> {
             ));
         }
         if !(1..=MAX_PREDICTION).contains(&window) {
-            return Err(invalid("fixture prediction window must be 1–18 ticks"));
+            return Err(invalid(&format!(
+                "prediction window must be 1–{MAX_PREDICTION} ticks"
+            )));
         }
         let mut builder = SessionBuilder::new()
             .with_num_players(roster.len())?

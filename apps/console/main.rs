@@ -316,10 +316,14 @@ impl<'a> Run<'a> {
                 input::parse::<launch::Expect>(&bytes, "expect").map(|e| (e, files::hash(&bytes)))
             })
             .transpose()?;
+        let window = match &recording {
+            Some(rec) => rec.window()?,
+            None => WINDOW,
+        };
         self.identity = json!({
             "player_sha256": format!("{:x}", launch::current_hash().map_err(|_| Failure::host("hash_failed", "console"))?),
             "runtime": launch::RUNTIME, "hz": TICK_HZ, "paced": paced,
-            "prediction_window": WINDOW, "input_delay": launch::INPUT_DELAY, "roster": "local",
+            "prediction_window": window, "input_delay": launch::INPUT_DELAY, "roster": "local",
             "required": ["cpu_game"], "effective": ["cpu_game"], "neutral": !split && sample_file.is_none() && recording.is_none()
         });
         let (context, session_hash) = match &recording {
@@ -422,17 +426,24 @@ impl<'a> Run<'a> {
             self.identity["inputs_sha256"] = json!(hash);
             samples
         };
-        let mut history = InputSession::new(
-            &vec![PlayerType::Local; slots],
-            WINDOW,
-            cart.clone(),
-            LocalOnly,
-        )
-        .map_err(|_| Failure::host("session_failed", "game"))?;
-        if let Some(rec) = &recording {
-            self.sender = rec.prepare(&mut self.identity, slots, source, &mut history)?;
+        let scheduled = if let Some(rec) = &recording {
             self.boundaries = Some(Vec::new());
-        }
+            rec.prepare(&mut self.identity, slots, source, window)?
+        } else {
+            None
+        };
+        let mut history = if let Some((receiver, sender)) = scheduled {
+            self.sender = Some(sender);
+            receiver
+        } else {
+            InputSession::new(
+                &vec![PlayerType::Local; slots],
+                window,
+                cart.clone(),
+                LocalOnly,
+            )
+            .map_err(|_| Failure::host("session_failed", "game"))?
+        };
         let seats = if spectator {
             self.identity["spectator"] = json!(true);
             vec![None]
