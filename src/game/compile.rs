@@ -14,6 +14,7 @@ use std::{
 // Only the executable's bootstrap can opt this process into self-launch.
 static WORKER_ARGS: OnceLock<&[&str]> = OnceLock::new();
 const MARKER: &str = "AX_COMPILER_CHILD";
+const EXPORT: &str = "export";
 const SYNTAX: i32 = 73;
 const STOPPED: i32 = 5;
 const DIAGNOSTIC_CHARS: usize = 200;
@@ -134,7 +135,9 @@ fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compil
         Err(Fault::Invalid(message)) => {
             // A diagnostic is never a successful reply. Only the authoring
             // host exposes it, with the corresponding local source location.
-            if io::stderr().write_all(message.as_bytes()).is_err() {
+            if env::var_os(MARKER).is_some_and(|mode| mode == EXPORT)
+                && io::stderr().write_all(message.as_bytes()).is_err()
+            {
                 process::exit(STOPPED);
             }
             process::exit(SYNTAX);
@@ -203,7 +206,7 @@ fn chunks(source: &str, probe: fn(&str, &mlua::chunk::Compiler)) -> Result<Chunk
 /// that never opted into host re-entry also compile in their calling process.
 pub(crate) fn validate_entry(source: &str) -> Result<usize, String> {
     let result = if WORKER_ARGS.get().is_some() {
-        worker(source)
+        worker(source, EXPORT)
     } else {
         chunks(source, |_, _| {})
     };
@@ -217,13 +220,10 @@ pub(crate) fn validate_entry(source: &str) -> Result<usize, String> {
 }
 
 pub(super) fn compile(source: &str) -> Result<Chunks, Fault> {
-    worker(source).map_err(|e| match e {
-        Fault::Invalid(_) => Fault::Invalid("invalid Game source".into()),
-        _ => e,
-    })
+    worker(source, "1")
 }
 
-fn worker(source: &str) -> Result<Chunks, Fault> {
+fn worker(source: &str, mode: &str) -> Result<Chunks, Fault> {
     let args = WORKER_ARGS
         .get()
         .ok_or("call game::init_compiler first in main")?;
@@ -239,7 +239,7 @@ fn worker(source: &str) -> Result<Chunks, Fault> {
     let image = env::current_exe().map_err(|_| Fault::Compiler)?;
     let mut child = Command::new(image)
         .args(*args)
-        .env(MARKER, "1")
+        .env(MARKER, mode)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -281,9 +281,12 @@ fn worker(source: &str) -> Result<Chunks, Fault> {
         }
         let status = child.wait().map_err(|_| Fault::Compiler)?;
         match (status.code(), reply) {
-            (Some(SYNTAX), Some(r)) if r.len() <= 4 * DIAGNOSTIC_CHARS => Err(Fault::Invalid(
-                String::from_utf8(r).map_err(|_| Fault::Compiler)?,
-            )),
+            (Some(SYNTAX), Some(r)) if mode != EXPORT && r.is_empty() => {
+                Err(Fault::Invalid("invalid Game source".into()))
+            }
+            (Some(SYNTAX), Some(r)) if mode == EXPORT && r.len() <= 4 * DIAGNOSTIC_CHARS => Err(
+                Fault::Invalid(String::from_utf8(r).map_err(|_| Fault::Compiler)?),
+            ),
             (Some(0), Some(r)) => Ok(r),
             _ => Err(Fault::Compiler),
         }
