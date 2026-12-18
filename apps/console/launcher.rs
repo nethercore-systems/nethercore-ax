@@ -189,12 +189,6 @@ impl<'a> Launcher<'a> {
                 "Invalid or unsupported ROM. Choose another cartridge."
             }
         })?;
-        let rom = self.slot.installed().unwrap();
-
-        if super::check_compiler_input(rom.source()).is_err() {
-            self.slot.unload();
-            return Err("Game source exceeds the compiler limit.");
-        }
         Ok(stream.1.finalize().into())
     }
     fn session(&mut self, path: &Path) -> Result<()> {

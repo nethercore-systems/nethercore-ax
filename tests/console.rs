@@ -1018,10 +1018,29 @@ fn compiler_limits_are_separate_from_entry_size_and_gameplay() {
     }
     entry.push('x');
     c.export(PROJECT, &entry);
-    assert_eq!(
-        c.run("over", "4", BOTH, 6)["reason"],
-        "compiler_input_limit"
+    assert_eq!(c.run("over", "4", BOTH, 0)["result"], score(1, 0));
+
+    // A small compressed ROM can still exceed the private bytecode pipe.
+    // Refuse before replacing the playable file, regardless of input length.
+    let cart = c.cwd.join("game.axrom");
+    let previous = hash(&cart);
+    c.put("ax.toml", PROJECT);
+    c.put("mesh.json", MESH);
+    c.put(
+        "main.luau",
+        format!(
+            "local text = [[{}]]\nassert(text ~= '')\n{ENTRY}",
+            "x".repeat(ax_core::game::Game::COMPILER_REPLY)
+        ),
     );
+    let out = export_command().arg(&c.cwd).arg(&cart).output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Game compiler stopped"),
+        "{out:?}"
+    );
+    assert_eq!(hash(&cart), previous);
+    assert_eq!(c.run("preserved", "4", BOTH, 0)["result"], score(1, 0));
 }
 
 #[test]
@@ -1461,8 +1480,9 @@ fn callbacks_and_failed_tick_are_not_guest_diagnostics() {
         &source.replace("while true do end", "local x='x'; for i=1,24 do x=x..x end"),
     );
     assert_eq!(c.run("heap", "4", WAIT, 4)["reason"], "memory_budget");
+    // A fresh installation and its compiler still work after a failed Game.
     c.export(PROJECT, &format!("{ENTRY}--{}", "x".repeat(65536)));
-    c.run("compiler", "4", WAIT, 6);
+    assert_eq!(c.run("compiler", "4", WAIT, 0)["result"], score(0, 1));
     c.export(PROJECT, &source.replace("while true do end", ""));
     c.put("session.json", SESSION.replace("\"seed\":2", "\"seed\":73"));
     let r = c.run("retry", "4", WAIT, 0);

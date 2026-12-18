@@ -6,38 +6,6 @@ use std::fmt::Write;
 use std::ops::Range;
 use std::path::Path;
 
-fn validate(name: &str, source: &str, status: i32) -> Result<usize, String> {
-    if status == i32::MIN {
-        return Err(format!("{name}:1: Game parser stopped"));
-    }
-    if status > 0 {
-        return Err(format!(
-            "{name}:{status}: unsupported Game syntax or runtime import"
-        ));
-    }
-    let size = game::compiler()
-        .compile(source)
-        .map(|code| code.len())
-        .map_err(|error| match error {
-            mlua::Error::SyntaxError { message, .. } => format!(
-                "{name}:{}",
-                message
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(200)
-                    .collect::<String>()
-            ),
-            _ => format!("{name}:1: compilation failed"),
-        })?;
-    if status < 0 {
-        return Err(format!(
-            "{name}:{}: invalid Game syntax",
-            status.unsigned_abs()
-        ));
-    }
-    Ok(size)
-}
-
 type Import<'a> = (&'a str, &'a str, usize);
 
 fn imports<'a>(
@@ -45,17 +13,26 @@ fn imports<'a>(
     source: &'a str,
     header: &str,
     root: bool,
-) -> Result<(Vec<Import<'a>>, usize), String> {
+) -> Result<Vec<Import<'a>>, String> {
     // Admit text first, then diagnose declarations before any uses in the body.
     check_text(source.as_bytes(), 0)
         .map_err(|_| format!("{name}:1: expected nonempty text, not bytecode"))?;
+    // A plain entry needs no declaration scan. The compiler worker applies
+    // the same whole-chunk source policy before emitting any bytecode.
+    let last = match source.rfind("--@") {
+        Some(i) => i + 3,
+        None if root => return Ok(Vec::new()),
+        None => 0,
+    };
     let mut names = BTreeSet::new();
     let mut ids = BTreeSet::new();
     let mut edges = Vec::new();
-    let mut comments = vec![0; source.lines().count()];
+    // Most files declare imports at the top. A large data table below
+    // them needs no comment slots. The parser still sees the entire chunk.
+    let mut comments = vec![0; source[..last].lines().count().max(1)];
     let status = game::source::parse(source, &mut comments);
-    for (index, line) in source.lines().enumerate() {
-        let standalone = comments[index] as usize == line.len() - line.trim_ascii_start().len() + 1;
+    for (index, (line, column)) in source.lines().zip(comments).enumerate() {
+        let standalone = column as usize == line.len() - line.trim_ascii_start().len() + 1;
         let line = line.trim_ascii();
         let mut parts = line.split_ascii_whitespace();
         let directive = parts.next().filter(|_| standalone);
@@ -94,7 +71,24 @@ fn imports<'a>(
         }
         edges.push((alias, id, at));
     }
-    Ok((edges, validate(name, source, status)?))
+    // Each factory body must be a complete chunk on its own. Compile the
+    // actual joined program once, including its generated parameters.
+    if status == i32::MIN {
+        return Err(format!("{name}:1: Game parser stopped"));
+    }
+    if status > 0 {
+        return Err(format!(
+            "{name}:{status}: unsupported Game syntax or runtime import"
+        ));
+    }
+    if status < 0 {
+        // Ask the bounded compiler for its detailed syntax diagnostic.
+        let reason = game::validate_entry(source)
+            .err()
+            .unwrap_or_else(|| format!("{}: invalid Game syntax", status.unsigned_abs()));
+        return Err(format!("{name}:{reason}"));
+    }
+    Ok(edges)
 }
 
 /// Authored lines only. Generated factory headers and calls have no source
@@ -193,7 +187,7 @@ impl Linker {
                 )
                 .map_err(|e| e.detail)?;
                 self.original += text.len();
-                let (edges, _) = imports(&name, &text, header, false)?;
+                let edges = imports(&name, &text, header, false)?;
                 let slot = self.visit(project, dep, &text, edges, header)?;
                 self.chain.pop();
                 slot
@@ -232,22 +226,19 @@ pub(super) fn link(
     limit: usize,
 ) -> Result<(String, usize, usize, SourceMap), String> {
     let name = format!("{root}.luau");
+    let limit = limit.min(Game::COMPILER_INPUT);
     let source = limited_input(project, &name, limit).map_err(|e| e.detail)?;
-    let (edges, compiled) =
-        imports(&name, &source, header, true).map_err(|e| format!("{root}: {e}"))?;
+    let edges = imports(&name, &source, header, true).map_err(|e| format!("{root}: {e}"))?;
     let original = source.len();
     if edges.is_empty() {
+        let compiled = game::validate_entry(&source).map_err(|e| format!("{root}: {name}:{e}"))?;
         let map = SourceMap(vec![(1..1 + source.split('\n').count(), name)]);
         return Ok((source, original, compiled, map));
-    }
-    if original > Game::COMPILER_INPUT {
-        return Err(format!(
-            "{name}: reduce linked source to the Console compiler allowance"
-        ));
     }
     let mut linker = Linker {
         limit,
         chain: vec![root.to_owned()],
+        factories: "local f={\n".into(),
         original,
         ..Default::default()
     };
@@ -256,21 +247,21 @@ pub(super) fn link(
         .map_err(|e| format!("{} -> {e}", linker.chain.join(" -> ")))?;
     // Neither local is in scope inside the factories. Only explicit arguments
     // cross module boundaries. Values and closure cells live in this Game heap.
-    let linked = format!(
-        "local f={{\n{}}}\nlocal v={{}}\n{}return v[{entry}]\n",
-        linker.factories, linker.calls
-    );
-    if linked.len() > Game::COMPILER_INPUT {
-        return Err(format!(
-            "{name}: reduce linked source to the Console compiler allowance"
-        ));
+    let footer = format!("return v[{entry}]\n");
+    let locals = "}\nlocal v={}\n";
+    let length = linker.factories.len() + locals.len() + linker.calls.len() + footer.len();
+    if length > Game::COMPILER_INPUT {
+        return Err(format!("{name}: linked code exceeds the resident budget"));
     }
-    let compiled = validate(
-        "linked entry",
-        &linked,
-        game::source::parse(&linked, &mut []),
-    )
-    .map_err(|error| linker.diagnostic(&error).unwrap_or(error))?;
+    let mut linked = std::mem::take(&mut linker.factories);
+    linked.reserve_exact(length - linked.len());
+    linked.push_str(locals);
+    linked.push_str(&linker.calls);
+    linked.push_str(&footer);
+    let compiled = game::validate_entry(&linked).map_err(|message| {
+        let error = format!("linked entry:{message}");
+        linker.diagnostic(&error).unwrap_or(error)
+    })?;
     let map = SourceMap(
         linker
             .origins

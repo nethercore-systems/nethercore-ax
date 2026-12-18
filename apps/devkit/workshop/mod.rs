@@ -7,7 +7,7 @@ mod source;
 mod tests;
 use ax_core::cartridge::export::{
     SourceLimits,
-    document::{Access, Grant, Limits, Project},
+    document::{Access, Grant, Project},
 };
 use ax_core::{
     cartridge::budget::{Budgets, Pool, Reservation},
@@ -63,6 +63,7 @@ const INPUT_BYTES: usize = 256 << 10;
 // The Editor also reserves document and dispatch work within its 10,000 units.
 const SOURCES: SourceLimits = SourceLimits {
     input_bytes: INPUT_BYTES,
+    code_bytes: ax_core::game::Game::COMPILER_INPUT,
     extra_media: (8 << 20) - INPUT_BYTES,
 };
 
@@ -70,16 +71,9 @@ impl App {
     fn start(root: Option<&Path>) -> Result<Self> {
         let project = root
             .map(|p| {
-                Project::open_with_media(
-                    p,
-                    Limits {
-                        input_bytes: INPUT_BYTES,
-                        history_bytes: 2 << 20,
-                    },
-                    SOURCES.extra_media,
-                )
-                .map(Rc::new)
-                .map_err(|e| e.detail)
+                Project::open_with_sources(p, SOURCES, 2 << 20)
+                    .map(Rc::new)
+                    .map_err(|e| e.detail)
             })
             .transpose()?;
         Self::bind(project)

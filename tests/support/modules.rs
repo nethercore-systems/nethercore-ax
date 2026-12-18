@@ -286,17 +286,17 @@ fn linked_game_modules() {
                 );
                 assert_eq!(hash(&cart), hash(&moved));
             }
-            let padding = Game::COMPILER_INPUT
+            // Fill the former 64 KiB allowance with authored source alone.
+            // Generated factories must still run in the moved cartridge.
+            let padding = 65536
                 - fs::metadata(file("main")).unwrap().len() as usize
                 - 2 * SIDE.len()
                 - COUNTER.len();
             fs::write(file("counter"), format!("{COUNTER}{}", "x".repeat(padding))).unwrap();
             let over = export();
-            assert!(
-                !over.status.success()
-                    && String::from_utf8_lossy(&over.stderr).contains("compiler allowance")
-            );
-            assert_eq!(hash(&cart), hash(&moved));
+            assert!(over.status.success(), "{over:?}");
+            assert_ne!(hash(&cart), hash(&moved));
+            fs::copy(&cart, &moved).unwrap();
             fs::write(file("counter"), "--@module game 1\nerror('only at launch')").unwrap();
             assert!(export().status.success());
             assert_ne!(hash(&cart), hash(&moved));
@@ -323,6 +323,7 @@ fn linked_game_modules() {
     slot.read_rom(fs::File::open(&moved).unwrap(), Some(&ctx))
         .unwrap();
     let rom = slot.installed().unwrap();
+    assert!(rom.source().len() > 65536);
     assert_eq!(rom.source().matches(COUNTER).count(), 1);
     assert!(!rom.source().contains("tool-only"));
     // Manifest plus the pickup mesh and the complete expanded entry.

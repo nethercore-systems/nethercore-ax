@@ -340,14 +340,15 @@ fn agreed_start_matches_local_console() {
         "init = function()",
         "init = function() error('GuestMarker283')",
     );
-    let mut limit = format!("{pickup}\n--");
-    limit.push_str(&"x".repeat(65_536 - limit.len()));
+    let mut padded = format!("{pickup}\n--");
+    padded.push_str(&"x".repeat(65_536 - padded.len()));
     let mut ports = [0, 0];
+    let mut confirmed = None;
     for (name, entry, exit) in [
         ("draw", missing, 3),
         ("init", fault, 4),
-        ("over", format!("{limit}x"), 6),
-        ("limit", limit, 0),
+        ("over", format!("{padded}x"), 0),
+        ("limit", padded, 0),
     ] {
         fs::write(project.join("main.luau"), &entry).unwrap();
         let cart = ax_core::cartridge::export::build(&project).unwrap();
@@ -393,6 +394,10 @@ fn agreed_start_matches_local_console() {
             assert_eq!(r.get("result"), Some(&Value::Null));
             if exit == 0 {
                 assert_eq!(r["last_confirmed"], 3);
+                // Both peers see exactly the same confirmed draws across
+                // the former source cutoff, even though the ROM hashes differ.
+                let trace = r["peer"]["trace_sha256"].as_str().unwrap();
+                assert_eq!(confirmed.get_or_insert_with(|| trace.to_owned()), trace);
             } else {
                 for field in ["last_confirmed", "failed_tick", "detail"] {
                     assert_eq!(r.get(field), Some(&Value::Null));

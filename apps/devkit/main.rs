@@ -129,6 +129,21 @@ impl fmt::Display for Error {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    // Workshop already runs imports in its own bounded disposable host.
+    // Keep a single worker reservation and a single cancellation target.
+    if let [cmd, project, output, flag] = args.as_slice()
+        && cmd == "export"
+        && flag == "--workshop"
+    {
+        #[cfg(windows)]
+        launch::attach_cli(true);
+        return workshop::import::worker(
+            Path::new(project),
+            Path::new(output),
+            io::stdout().lock(),
+        );
+    }
+    ax_core::game::init_compiler();
     if let Some(info) = launch::cli_info(&args, USAGE) {
         return Ok(info?);
     }
@@ -166,9 +181,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [cmd, kind, path] if cmd == "inspect" && kind == "rom" => {
             let (view, _) = devkit::inspect(Path::new(path), |_| {})?;
             return Ok(writeln!(out, "{view:#}")?);
-        }
-        [cmd, project, output, flag] if cmd == "export" && flag == "--workshop" => {
-            return workshop::import::worker(Path::new(project), Path::new(output), &mut out);
         }
         [cmd, project, output] if cmd == "export" => {
             Job::export(Path::new(project), Path::new(output))?

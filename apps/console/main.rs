@@ -205,18 +205,6 @@ fn local_history(
     .map_err(|_| Failure::host("session_failed", "game"))
 }
 
-fn check_compiler_input(source: &str) -> Result<()> {
-    if source.len() > Game::COMPILER_INPUT {
-        return Err(Failure::new(
-            6,
-            "unsupported",
-            "compiler_input_limit",
-            "entry",
-        ));
-    }
-    Ok(())
-}
-
 fn reserve_views(budgets: &Budgets, count: usize) -> Result<Reservation<'_>> {
     budgets
         .reserve(Pool::Temporary, count * View::RECORDING_BYTES)
@@ -393,7 +381,6 @@ impl<'a> Run<'a> {
             .actions()
             .map_err(|_| Failure::host("read_failed", "actions"))?
             .ok_or_else(|| Failure::rom("missing_schema", "actions"))?;
-        check_compiler_input(rom.source())?;
         self.identity["format"] = json!({"envelope": rom.envelope_version(), "manifest": launch::MANIFEST_VERSION, "contract": rom.contract_version(), "sample_bytes": Sample::BYTE_LEN});
         let graphics = !matches!(*mode, "run" | "draw");
         let renderer = if rom.mesh().is_some() {

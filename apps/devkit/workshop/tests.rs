@@ -1433,6 +1433,23 @@ fn preview_input_limits() -> Result<()> {
     let limit = 1024;
     let error = Job::example(pickup, &dir, limit).err().unwrap();
     assert_eq!(error.to_string(), "main.luau: input exceeds host allowance");
+
+    // Saved preview and export agree even when the viewer cannot fit the entry.
+    let main = dir.join("main.luau");
+    let mut source = fs::read(&main)?;
+    source.extend(std::iter::repeat_n(b' ', INPUT_BYTES));
+    fs::write(main, source)?;
+    let mut app = App::start(Some(&dir))?;
+    app.state.set("request", "source")?;
+    assert!(app.serve(root).unwrap_err().to_string().contains("viewer"));
+    let project = app.project.as_ref().unwrap();
+    project.reload().map_err(|e| e.detail)?;
+    let (path, grant) = project.preview_sources().map_err(|e| e.detail)?;
+    let preview = root.join("preview");
+    let checked = Job::project(&path, &preview, false, grant)?;
+    let exported = Job::export(&path, &root.join("saved.axrom"))?;
+    assert_eq!(checked.candidate.bytes(), exported.candidate.bytes());
+
     let stage = root.join("stage");
     let config = include_str!("../../../examples/pickup/ax.toml");
     for (file, extra) in [

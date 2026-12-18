@@ -423,7 +423,13 @@ impl App {
                 return Ok(Some(path));
             }
             "source" => {
-                let text = project?.entry().map_err(|e| e.detail)?;
+                let text = project?.entry().map_err(|e| {
+                    if e.code == "limit" {
+                        "Too large for the source viewer. Open main.luau in your editor. Run uses the saved file.".to_owned()
+                    } else {
+                        e.detail
+                    }
+                })?;
                 self.state.set("source", text)?;
                 self.state.set("panel", op)?;
                 self.state.set("focus", "back")?;

@@ -178,7 +178,7 @@ pub struct Tests {
     build: Build,
     sources: Inputs,
     root: PathBuf,
-    limit: usize,
+    limit: SourceLimits,
 }
 
 pub fn open(
@@ -306,7 +306,7 @@ pub fn open(
         build,
         sources,
         root,
-        limit: limit.media_bytes(),
+        limit,
     })
 }
 
