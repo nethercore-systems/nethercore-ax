@@ -1,4 +1,4 @@
-//! Opt-in Windows split: one keyboard and one mouse, one declared button.
+//! Opt-in Windows input. Space for one seat, plus right mouse for a second.
 use super::{ActionSchema, Failure, Frame, GgrsError, Result, Sample, Value, files, json};
 use ax_core::input::{
     ActionKind, ActionSampler, Button, DigitalEvent as Event, Source, TimedDigitalEvent, tick_at,
@@ -45,8 +45,7 @@ mod tests;
 
 pub struct Seats<Id = DeviceId> {
     name: Box<str>,
-    samplers: [ActionSampler; 2],
-    keyboard_only: bool,
+    samplers: Box<[ActionSampler]>,
     focused: bool,
     inside: bool,
     enabled: [bool; 2],
@@ -57,7 +56,7 @@ pub struct Seats<Id = DeviceId> {
     shared: bool,
     mouse_down: bool,
     presses: [usize; 2],
-    rows: Vec<[Sample; 2]>,
+    samples: Vec<Sample>,
     // Unrecorded desktop play retains only the last row for stalled retries.
     live_frame: Option<Frame>,
 }
@@ -84,8 +83,8 @@ impl<Id: Copy + Eq> Seats<Id> {
         let [(name, ActionKind::Button)] = cart.declarations() else {
             return Err(Failure::input("expected_one_button", "actions"));
         };
-        if slots != 2 {
-            return Err(Failure::input("expected_two_slots", "session.slots"));
+        if !(1..=CONTROLS.len()).contains(&slots) {
+            return Err(Failure::input("expected_one_or_two_slots", "session.slots"));
         }
         let sampler = |button| {
             ActionSampler::new(
@@ -98,8 +97,11 @@ impl<Id: Copy + Eq> Seats<Id> {
         };
         Ok(Self {
             name: name.clone(),
-            samplers: [sampler(SPACE)?, sampler(RIGHT)?],
-            keyboard_only: false,
+            samplers: CONTROLS[..slots]
+                .iter()
+                .copied()
+                .map(sampler)
+                .collect::<Result<_>>()?,
             focused: false,
             inside: false,
             enabled: [false; 2],
@@ -110,15 +112,9 @@ impl<Id: Copy + Eq> Seats<Id> {
             shared: false,
             mouse_down: false,
             presses: [0; 2],
-            rows: Vec::with_capacity(ticks.into()),
+            samples: Vec::with_capacity(usize::from(ticks.max(1)) * slots),
             live_frame: (ticks == 0).then_some(-1),
         })
-    }
-
-    pub fn peer(cart: &ActionSchema) -> Result<Self> {
-        let mut seats = Self::new(cart, 2, 0)?;
-        seats.keyboard_only = true;
-        Ok(seats)
     }
 
     fn room(&self) -> Result<()> {
@@ -135,7 +131,7 @@ impl<Id: Copy + Eq> Seats<Id> {
     }
 
     fn acquire(&mut self, ns: u64, down: [bool; 2], selected: [bool; 2]) -> Result<()> {
-        for (i, button) in CONTROLS.into_iter().enumerate() {
+        for (i, button) in CONTROLS.into_iter().take(self.samplers.len()).enumerate() {
             if selected[i] {
                 self.enabled[i] = true;
                 self.push(ns, Event::ButtonState(button, down[i]))?;
@@ -163,11 +159,7 @@ impl<Id: Copy + Eq> Seats<Id> {
     fn command(&mut self, ns: u64, key: KeyCode, state: impl FnOnce() -> [bool; 2]) -> Result<()> {
         if self.focused && key == KeyCode::F8 {
             // Rejoin only missing devices. Do not reset the other seat's held contribution.
-            self.acquire(
-                ns,
-                state(),
-                [!self.enabled[0], !self.enabled[1] && !self.keyboard_only],
-            )?;
+            self.acquire(ns, state(), self.enabled.map(|enabled| !enabled))?;
         } else if self.focused && key == KeyCode::F2 && self.enabled[1] {
             self.room()?;
             self.transfers.push_back(tick_at(ns, TICK_HZ));
@@ -257,20 +249,34 @@ impl<Id: Copy + Eq> Seats<Id> {
     }
 
     pub fn row(&mut self, frame: Frame) -> std::result::Result<&[Sample], GgrsError> {
-        let index = frame as usize;
+        let width = self.samplers.len();
+        let start = if self.live_frame.is_some() {
+            0
+        } else {
+            frame as usize * width
+        };
         if self
             .live_frame
-            .map_or(index == self.rows.len(), |last| last != frame)
+            .map_or(start == self.samples.len(), |last| last != frame)
         {
             let invalid = |_| GgrsError::InvalidRequest {
                 info: "local input order or binding".into(),
             };
-            let mut events = self.pending.as_slice();
-            let a = self.samplers[0].sample(&mut events).map_err(invalid)?;
-            let mut events = self.pending.as_slice();
-            let b = self.samplers[1].sample(&mut events).map_err(invalid)?;
+            if let Some(last) = &mut self.live_frame {
+                *last = frame;
+                self.samples.clear();
+            }
+            // All samplers advance across the same tick boundary.
+            let mut consumed = 0;
+            for (sampler, count) in self.samplers.iter_mut().zip(&mut self.presses) {
+                let mut events = self.pending.as_slice();
+                let sample = sampler.sample(&mut events).map_err(invalid)?;
+                *count += sample.buttons.pressed as usize;
+                self.samples.push(sample);
+                consumed = self.pending.len() - events.len();
+            }
             // Track physical state at this boundary, not at the end of a catch-up batch.
-            for e in self.pending.drain(..self.pending.len() - events.len()) {
+            for e in self.pending.drain(..consumed) {
                 match e.event {
                     Event::Button(RIGHT, down) | Event::ButtonState(RIGHT, down) => {
                         self.mouse_down = down
@@ -281,7 +287,7 @@ impl<Id: Copy + Eq> Seats<Id> {
                 }
             }
             let mut transfer = false;
-            while self.transfers.front() == Some(&(index as u64)) {
+            while self.transfers.front() == Some(&(frame as u64)) {
                 self.transfers.pop_front();
                 transfer = !transfer;
             }
@@ -304,29 +310,22 @@ impl<Id: Copy + Eq> Seats<Id> {
                     },
                 );
             }
-            for (count, sample) in self.presses.iter_mut().zip([a, b]) {
-                *count += sample.buttons.pressed as usize;
-            }
-            if let Some(last) = &mut self.live_frame {
-                *last = frame;
-                self.rows.clear();
-            }
-            self.rows.push([a, b]);
         }
         // A stalled forward attempt reuses exactly the committed row.
-        Ok(&self.rows[if self.live_frame.is_some() { 0 } else { index }])
+        Ok(&self.samples[start..start + width])
     }
 
     pub fn title(&self) -> String {
+        let width = self.samplers.len();
+        let last = self.samples.rchunks_exact(width).next();
         let state = |i: usize| {
-            if self.rows.last().is_some_and(|row| row[i].buttons.held != 0) {
+            if last.is_some_and(|row| row[i].buttons.held != 0) {
                 "down"
             } else {
                 "up"
             }
         };
-        let mouse = if self.shared { 1 } else { 2 };
-        let join = if self.enabled.contains(&false) {
+        let join = if self.enabled[..width].contains(&false) {
             "F8: enable input | "
         } else {
             ""
@@ -336,6 +335,14 @@ impl<Id: Copy + Eq> Seats<Id> {
         } else {
             ""
         };
+        if width == 1 {
+            return format!(
+                "Nethercore AX Console | {controls}{join}Space: 1 | 1: {} ({})",
+                state(0),
+                self.presses[0]
+            );
+        }
+        let mouse = if self.shared { 1 } else { 2 };
         format!(
             "Nethercore AX Console | {controls}{join}Space: 1 | Right mouse: {mouse} (F2) | 1: {} ({}) | 2: {} ({})",
             state(0),
@@ -356,9 +363,8 @@ impl<Id: Copy + Eq> Seats<Id> {
         )
         .unwrap();
         let bytes: Vec<_> = self
-            .rows
+            .samples
             .into_iter()
-            .flatten()
             .flat_map(Sample::to_le_bytes)
             .collect();
         for (role, path, data) in [

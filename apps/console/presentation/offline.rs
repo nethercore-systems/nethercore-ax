@@ -3,8 +3,8 @@ use super::{
     Budgets, EventLoop, Failure, Generation, Host, Instant, Path, Proof, Result, Rom, Screen,
 };
 use crate::{
-    ActionSchema, Checkpoint, Game, InputSession, LocalOnly, MAX_STALLS, PlayerType, WINDOW,
-    direct::PeerFrame, local::Seats, reserve_views,
+    ActionSchema, Checkpoint, Game, InputSession, MAX_STALLS, WINDOW, direct::PeerFrame,
+    local::Seats, local_history, reserve_views,
 };
 use std::time::Duration;
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
@@ -21,9 +21,8 @@ pub(super) struct Offline {
 }
 
 impl Offline {
-    fn new(game: Game, schema: ActionSchema) -> Result<Self> {
-        let history = InputSession::new(&[PlayerType::Local; 2], WINDOW, schema.clone(), LocalOnly)
-            .map_err(|_| Failure::host("session_failed", "game"))?;
+    fn new(game: Game, schema: ActionSchema, slots: usize) -> Result<Self> {
+        let history = local_history(&schema, slots, WINDOW)?;
         Ok(Self {
             reset: false,
             game,
@@ -56,9 +55,10 @@ pub fn play(
     budgets: &Budgets,
     game: Game,
     schema: ActionSchema,
+    slots: usize,
 ) -> Result<bool> {
-    let seats = Seats::new(&schema, 2, 0)?;
-    let offline = Offline::new(game, schema)?;
+    let seats = Seats::new(&schema, slots, 0)?;
+    let offline = Offline::new(game, schema, slots)?;
     let _charge = reserve_views(budgets, offline.locals.len())?;
     install(events, asset, budgets, seats, Some(offline), None)
 }
@@ -133,7 +133,7 @@ pub(crate) fn peer(
     budgets: &Budgets,
     peer: Peer<'_>,
 ) -> Result<()> {
-    let seats = Seats::peer(peer.schema)?;
+    let seats = Seats::new(peer.schema, 1, 0)?;
     install(events, asset, budgets, seats, None, Some(peer)).map(|_| ())
 }
 

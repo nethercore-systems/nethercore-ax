@@ -1,6 +1,6 @@
 //! Generated winit events only. No OS input, focus changes or device manipulation.
 use super::*;
-use crate::{Budgets, CartridgeSlot, InputSession, LocalOnly, PlayerType, WINDOW, pickup};
+use crate::{Budgets, CartridgeSlot, WINDOW, local_history, pickup};
 use std::time::Duration;
 use winit::event::ElementState::{Pressed, Released};
 
@@ -30,22 +30,35 @@ fn focused() -> Seats<u8> {
 }
 
 #[test]
-fn peer_owns_only_space() {
+fn one_local_seat_owns_only_space() {
     let schema = ActionSchema::new(&[ax_core::input::Action {
         name: "move",
         kind: ActionKind::Button,
     }])
     .unwrap();
-    let mut s = Seats::<u8>::peer(&schema).unwrap();
+    assert!(Seats::<u8>::new(&schema, 3, 0).is_err());
+    let mut s = Seats::<u8>::new(&schema, 1, 0).unwrap();
     s.focus(0, true, || unreachable!()).unwrap();
     s.inside = true;
+    assert!(s.title().contains("F8") && !s.title().contains("mouse"));
     s.command(0, KeyCode::F8, || [false; 2]).unwrap();
+    assert!(!s.title().contains("F8"));
     s.command(0, KeyCode::F2, || unreachable!()).unwrap();
     s.device(0, 1, mouse(Pressed)).unwrap();
     s.device(0, 2, key(Pressed)).unwrap();
-    assert_eq!(pair(&mut s, 0), ['P', 'I']);
+    let first = s.row(0).unwrap().to_vec();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].buttons.pressed, 1);
+    assert_eq!(s.row(0).unwrap(), first);
     s.focus(at(1), false, || unreachable!()).unwrap();
-    assert_eq!(pair(&mut s, 1), ['R', 'I']);
+    assert_eq!(s.row(1).unwrap()[0].buttons.released, 1);
+    s.focus(at(2), true, || [true, false]).unwrap();
+    s.device(at(2), 2, key(Pressed)).unwrap();
+    assert_eq!(s.row(2).unwrap(), &[Sample::default()]);
+    s.device(at(3), 2, key(Released)).unwrap();
+    s.device(at(3), 2, key(Pressed)).unwrap();
+    assert_eq!(s.row(3).unwrap(), first);
+    assert_eq!(s.presses, [2, 0]);
     assert!(s.transfers.is_empty() && !s.shared);
 }
 
@@ -61,7 +74,7 @@ fn at(tick: u64) -> u64 {
 
 impl Seats<u8> {
     pub(crate) fn queue_sprint(&mut self) {
-        assert!(self.pending.is_empty() && self.rows.is_empty());
+        assert!(self.pending.is_empty() && self.samples.is_empty());
         assert_eq!(self.enabled, [false; 2]);
         self.focus(0, true, || unreachable!()).unwrap();
         self.command(0, KeyCode::F8, || [true, false]).unwrap();
@@ -79,9 +92,9 @@ impl Seats<u8> {
     }
 
     pub(crate) fn check_live(&self) {
-        assert_eq!(self.rows.len(), 1);
+        assert_eq!(self.samples.len(), self.samplers.len());
         assert_eq!(self.presses, [3, 0]);
-        assert_eq!(self.transfers.len(), 1);
+        assert_eq!(self.transfers.len(), usize::from(self.samplers.len() == 2));
     }
 }
 
@@ -302,8 +315,7 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
         let mut slot = CartridgeSlot::new(&budgets);
         let mut game = pickup(&mut slot);
         let schema = slot.installed().unwrap().actions().unwrap().unwrap();
-        let mut history =
-            InputSession::new(&[PlayerType::Local; 2], WINDOW, schema.clone(), LocalOnly).unwrap();
+        let mut history = local_history(&schema, 2, WINDOW).unwrap();
         let mut s = Seats::new(&schema, 2, 13).unwrap();
         let up = || [false; 2];
         let no_query = || panic!("unexpected physical snapshot");
@@ -412,8 +424,7 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
         assert_eq!(result.tick, 1);
         assert_eq!(result.outcome.values, [(1, 0), (2, 1)].into());
         let mut replay = pickup(&mut slot);
-        let mut history =
-            InputSession::new(&[PlayerType::Local; 2], WINDOW, schema.clone(), LocalOnly).unwrap();
+        let mut history = local_history(&schema, 2, WINDOW).unwrap();
         replay
             .dispatch(
                 Duration::MAX,
