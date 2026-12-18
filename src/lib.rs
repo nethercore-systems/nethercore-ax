@@ -94,6 +94,10 @@ impl<S: 'static> InputSession<S> {
     pub fn tick(&self) -> Frame {
         self.session.current_frame()
     }
+    /// One-based Game slots in the same order as the local input row.
+    pub fn local_slots(&self) -> impl ExactSizeIterator<Item = u8> + '_ {
+        self.local.iter().map(|&handle| (handle + 1) as u8)
+    }
     pub fn poll(&mut self) -> Result<SessionState, GgrsError> {
         self.session.poll_remote_clients();
         self.check_connection()?;

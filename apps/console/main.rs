@@ -176,7 +176,11 @@ enum Feed<'a, 'b> {
         paced: bool,
     },
     #[cfg(windows)]
-    Desktop(&'a mut presentation::Desktop<'b>, &'a ActionSchema),
+    Desktop(
+        &'a mut presentation::Desktop<'b>,
+        &'a ActionSchema,
+        &'a [Option<u8>],
+    ),
 }
 impl NonBlockingSocket<u8> for LocalOnly {
     fn send_to(&mut self, _: &Message, _: &u8) {}
@@ -263,6 +267,14 @@ impl<'a> Run<'a> {
         };
         let spectator = *mode == "check-texture" && rest.ends_with(&["--spectator"]);
         let rest = &rest[..rest.len() - usize::from(spectator)];
+        let (rest, preview) = match rest {
+            [input @ .., "--local-slots", list]
+                if !spectator && matches!(*mode, "draw" | "check-texture") =>
+            {
+                (input, Some(*list))
+            }
+            _ => (rest, None),
+        };
         let explicit_pacing = rest.ends_with(&["--paced"]);
         let paced =
             split || explicit_pacing || recording.as_ref().is_some_and(replay::Recording::paced);
@@ -411,6 +423,31 @@ impl<'a> Run<'a> {
             self.sender = rec.prepare(&mut self.identity, slots, source, &mut history)?;
             self.boundaries = Some(Vec::new());
         }
+        let seats = if spectator {
+            self.identity["spectator"] = json!(true);
+            vec![None]
+        } else if let Some(list) = preview {
+            // Preview one Console's layout with the whole recorded input row.
+            // Do not change who supplies inputs or the replay identity.
+            let mut seats = Vec::new();
+            for word in list.split(',') {
+                let id = word
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&id| {
+                        (1..=slots as u8).contains(&id)
+                            && !word.starts_with(['+', '0'])
+                            && !seats.contains(&Some(id))
+                    })
+                    .ok_or_else(|| Failure::input("local_slots", "views"))?;
+                seats.push(Some(id));
+            }
+            seats.sort_unstable();
+            self.identity["local_slots"] = json!(seats);
+            seats
+        } else {
+            history.local_slots().map(Some).collect()
+        };
         let delivery = if split {
             Delivery::Live
         } else {
@@ -449,12 +486,6 @@ impl<'a> Run<'a> {
         if let Some(capture) = &mut self.pictures {
             capture.start(&mut game)?;
         }
-        let seats = if spectator {
-            self.identity["spectator"] = json!(true);
-            vec![None]
-        } else {
-            (1..=slots as u8).map(Some).collect::<Vec<_>>()
-        };
         let check = matches!(*mode, "check-window" | "check-texture");
         let capacity = usize::from(graphics) + usize::from(check && ticks > 1);
         let view_charge = graphics
@@ -514,7 +545,7 @@ impl<'a> Run<'a> {
                         &mut game,
                         ticks,
                         &mut history,
-                        Feed::Desktop(&mut desktop, source),
+                        Feed::Desktop(&mut desktop, source, &seats),
                         None,
                     );
                     // Keep observed capabilities even if a later update or draw failed.
@@ -618,11 +649,11 @@ impl<'a> Run<'a> {
         let fail = |reason, frame| Failure::host(reason, "game").phase("update").at(frame);
         while self.forward < i32::from(ticks) {
             #[cfg(windows)]
-            if let Feed::Desktop(desktop, _) = &mut feed {
+            if let Feed::Desktop(desktop, _, slots) = &mut feed {
                 if self.paired && pipe_bytes(&std::io::stdin()).is_none() {
                     return Err(Failure::host("window_closed", "window"));
                 }
-                desktop.pump(game, origin)?;
+                desktop.pump(game, origin, slots)?;
             }
             let elapsed = origin.elapsed();
             if elapsed >= TIMEOUT {
@@ -679,7 +710,7 @@ impl<'a> Run<'a> {
                             }
                         }
                         #[cfg(windows)]
-                        Feed::Desktop(desktop, source) => {
+                        Feed::Desktop(desktop, source, _) => {
                             history.step(frame, source, desktop.seats().row(frame)?)?
                         }
                     };
@@ -855,15 +886,16 @@ const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
   --version                     Show runtime and executable SHA-256
   run ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] [--frames FILE] --out NEW_DIR
   run ROM --replay FILE.axr [--inspect AT --watch NAME] --out NEW_DIR
-  draw ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
+  draw ROM --session FILE --ticks N INPUT [--paced] [--local-slots LIST] --out NEW_DIR
   window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
   check-window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
-  check-texture ROM --session FILE --ticks N INPUT [--paced] [--spectator] --out NEW_DIR
+  check-texture ROM --session FILE --ticks N INPUT [--paced] [--spectator | --local-slots LIST] --out NEW_DIR
   peer ROM --session FILE --ticks N SCRIPT --bind PORT [--late T] [--no-draw] --out NEW_DIR
 
 INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
 Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
 --frames selects offscreen Vulkan frames using a JSON request.
+--local-slots 1,3 previews this screen with slots 1 and 3 local. Supply every player's inputs.
 Peer requires a provisioned loopback session.";
 
 #[cfg(windows)]

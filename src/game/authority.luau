@@ -148,7 +148,7 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
         end
     end
 
-    local inputs, first, view, rects, meshes, rectLimit, record
+    local inputs, first, view, layout, rects, meshes, rectLimit, record
     local hud, canvasWidth, canvasHeight
     local function coordinate(n) return integer(n, -2147483648, 2147483647) end
     local function style(id, x, y, rgba, clip)
@@ -177,7 +177,27 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
         session = function() return ctx end,
         query = function(...) return query(inputs ~= nil, ...) end,
         record = function(id) return if records then records[id] else nil end,
-        view = function() return view end,
+        view = function(mode)
+            if mode == nil then return view end
+            assert(view and (mode == "shared" or mode == "split"), "expected shared or split during draw")
+            assert(not layout or layout == mode, "choose one screen layout per draw")
+            layout = mode
+            if mode == "shared" and view.slot then
+                assert(view.slot == view.local_slots[1] and not camera and not canvasWidth
+                    and #rects == 0 and #hud == 0 and #meshes == 0,
+                    "choose a shared screen before drawing the first local view")
+                -- The sample and slot list were frozen at entry. Keep a
+                -- spectator distinct from a screen shared by local players.
+                local screen = table.clone(view)
+                screen.slot, screen.shared = nil, true
+                view = table.freeze(screen)
+            end
+            return view
+        end,
+        is_local = function(slot)
+            assert(view and integer(slot, 1, players), "is_local requires draw and a valid slot")
+            return table.find(view.local_slots, slot) ~= nil
+        end,
         canvas = function(w, h)
             assert(hud and #hud == 0 and not canvasWidth)
             assert(integer(w, 1, 2147483647) and integer(h, 1, 2147483647))
@@ -219,7 +239,8 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
             if type(x) == "string" then
                 asset, world = assets[x], y
                 assert(asset and type(world) == "table" and #world == 12, "expected mesh ID and affine world")
-                for i = 1, 12 do assert(position(world[i])) end
+                -- Validate the basis here. Both forms check translation below.
+                for i = 1, 9 do assert(position(world[i])) end
                 x,y,z,rgb,clip,seconds = world[10],world[11],world[12],z,rgb,clip
             else
                 assert(assetCount <= 1, "specify a mesh ID")
@@ -304,12 +325,12 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
         return result
     end
     -- The host rolls back this whole call, including the freeze and closure cells.
-    local function paint(slot, capacity, charge)
-        view = {slot = slot, sample = cart.sample}
+    local function paint(slot, locals, capacity, charge)
+        view = {slot = slot, sample = cart.sample, local_slots = locals, local_count = #locals, shared = false}
         freeze_tree(view)
         rects, meshes, hud, rectLimit, record = {}, {}, {}, capacity, charge
         draw()
-        return rects, meshes, hud, canvasWidth, canvasHeight, camera
+        return rects, meshes, hud, canvasWidth, canvasHeight, camera, view.shared
     end
     -- Signal absent callbacks by type, never by matching guest error text.
     return init, update and tick, draw and paint, cart

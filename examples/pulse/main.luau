@@ -38,7 +38,7 @@ local function box(x, y, w, h, color)
 end
 
 local function draw()
-    local state = ax.view().sample
+    local state = ax.view("shared").sample
     ax.canvas(160,128)
     box(0,0,160,128,0x071021ff)
     box(3,11,154,114,0x162844ff)

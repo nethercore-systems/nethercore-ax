@@ -21,7 +21,7 @@ return {
         end
     end,
     draw = function()
-        local s = ax.view().sample
+        local s = ax.view("shared").sample
         ax.canvas(160, 128)
         ax.sprite(1, 1, 1, 1, 1, 0, 0, 160, 128, 0x270f35ff)
         ax.text(1, '3', 130, 20, 0xffffffff)

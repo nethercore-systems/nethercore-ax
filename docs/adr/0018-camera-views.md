@@ -1,8 +1,12 @@
-# ADR 0018: Slot-bound camera views and shaped splits
+# ADR 0018: Game-selected local views and shaped splits
 
 **Accepted:** [slot-bound views](https://github.com/nethercore-systems/nethercore-ax/issues/85#issuecomment-7395789414), [revised shape and input contract](https://github.com/nethercore-systems/nethercore-ax/issues/85#issuecomment-7396490506), [owner approval](https://github.com/nethercore-systems/nethercore-ax/issues/85#issuecomment-7396634120). This is a rendering decision, not qualification of a renderer.
 
-One simulation serves all views. During `draw` the cart receives the same read-only match sample and the logical slot for this view, or no slot for a spectator. An online client normally draws one local view, not one for every remote player. Couch players each get their own camera and HUD. A spectator camera is a cart choice; do not silently select player one. Local view selection never changes input ownership, snapshots or the three gameplay callbacks. An editor camera does not own or pause the separate Game player.
+**[Owner clarification, 18 December 2026](https://github.com/nethercore-systems/nethercore-ax/issues/571).** One simulation serves all screens. Each Console supplies its local slots to `draw`. The game chooses one shared camera and HUD for this screen or a separate view per local player. Remote slots never force extra viewports. A shared screen has local players. A spectator has none and the game chooses what to show.
+
+A fighter can show one arena for four players on a couch. In a shooter with slots {1,2}, {3}, {4} on three Consoles, the first can split while each other screen shows one camera. A card game can reveal only the viewing player's hand. Everyone looking at the same physical display can see its contents.
+
+All views start from the same read-only match sample. Screen layout and local identity are presentation-only. Keep them out of `init`, `update`, session agreement and authoritative snapshots. They never reassign devices or require another gameplay callback. An editor camera does not own or pause the separate Game player.
 
 Use frame-local cameras rather than persistent handles. Default to the full view. Use vertical field of view for perspective or vertical extent for orthographic projection and derive aspect from the projection rectangle. Rectangles use top-left target pixels and exclude their right and bottom edges. Project to view-local pixels; derive screen rays with that camera’s inverse projection, not a GPU depth read. Return no result for an out-of-frustum point or a pointer outside the view. Render depth is 0–1.
 

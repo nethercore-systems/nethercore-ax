@@ -54,6 +54,14 @@ pub struct Recording {
     owner: Weak<AtomicBool>,
 }
 
+// Integer boundaries partition every column, including odd window widths.
+// The last strip is always widest, so a full scratch image fits at each left edge.
+fn view_rect([width, height]: [u32; 2], count: usize, i: usize) -> [u32; 4] {
+    let edge = |j: usize| (j * width as usize / count) as u32;
+    let left = edge(i);
+    [left, 0, edge(i + 1) - left, height]
+}
+
 impl Recording {
     pub(super) fn draws_mesh(&self) -> bool {
         self.views.iter().any(|view| !view.meshes.is_empty())
@@ -403,11 +411,12 @@ impl<'a> Scene<'a> {
         encoder: &mut w::CommandEncoder,
         output: &w::TextureView,
         views: &[View],
-        [span, height]: [u32; 2],
+        size @ [width, height]: [u32; 2],
         mesh_queries: Option<&w::QuerySet>,
         hdr: Option<(&w::Buffer, u32)>,
     ) -> Result<usize> {
         let device = &self.device;
+        let span = width.div_ceil(views.len() as u32);
         let target = Targets::with_readback(device, [span, height], hdr.is_some());
         let source = self.blit.source(device, &target.color);
         let aspect = span as f32 / height as f32;
@@ -549,10 +558,14 @@ impl<'a> Scene<'a> {
                 color_attachments: &[Some(color)],
                 ..Default::default()
             });
+            // Crop a spare column in narrower strips. Never rescale a camera
+            // or let its image enter the next player's HUD.
+            let [left, _, visible, _] = view_rect(size, views.len(), i);
+            pass.set_scissor_rect(left, 0, visible, height);
             self.blit.draw(
                 &mut pass,
                 &source,
-                [(i as u32 * span) as f32, 0., span as f32, height as f32],
+                [left as f32, 0., span as f32, height as f32],
             );
         }
         Ok(indexed)
@@ -579,7 +592,7 @@ impl<'a> Scene<'a> {
         {
             return Err(unsupported("target_size"));
         }
-        let span = width / count as u32;
+        let span = width.div_ceil(count as u32);
         let pixels = span as usize * height as usize;
         let instances: usize = views.iter().map(|view| view.meshes.len()).sum();
         let quads: usize = views.iter().map(|v| v.hud.len()).sum();
@@ -604,8 +617,7 @@ impl<'a> Scene<'a> {
         if !surface::fits_frame(pixels, triangles, quads) {
             return Err(unsupported("frame_work"));
         }
-        let canvas =
-            |i: usize, view: &View| Canvas::new([i as u32 * span, 0, span, height], view.canvas);
+        let canvas = |i: usize, view: &View| Canvas::new(view_rect(size, count, i), view.canvas);
         let texels = views
             .iter()
             .enumerate()
@@ -786,7 +798,7 @@ impl<'a> Scene<'a> {
             &mut encoder,
             &output_view,
             views,
-            [span, height],
+            size,
             queries.as_ref().filter(|_| mesh_queries != 0),
             readback
                 .as_ref()
@@ -1459,7 +1471,14 @@ impl ApplicationHandler for Host<'_> {
             && let Some((window, _, scene)) = &self.active
         {
             match offline.advance(origin.elapsed(), seats).and_then(|()| {
-                refresh(&mut self.frames[0], &mut offline.game, scene, window, seats)
+                refresh(
+                    &mut self.frames[0],
+                    &mut offline.game,
+                    scene,
+                    window,
+                    seats,
+                    &offline.locals,
+                )
             }) {
                 Ok(_) => events.set_control_flow(ControlFlow::WaitUntil(
                     Instant::now() + Duration::from_millis(1),
@@ -1488,6 +1507,7 @@ fn refresh(
     scene: &Scene<'_>,
     window: &Window,
     seats: &super::local::Seats,
+    slots: &[Option<u8>],
 ) -> Result<bool> {
     let tick = game.frame() - 1;
     if current.tick == tick {
@@ -1495,9 +1515,7 @@ fn refresh(
     }
     // Release the previous recording before filling the one reserved slot.
     drop(std::mem::take(&mut current.views));
-    let views = game
-        .draw(&[Some(1), Some(2)])
-        .map_err(|e| Failure::from(e).at(tick))?;
+    let views = game.draw(slots).map_err(|e| Failure::from(e).at(tick))?;
     *current = scene.generation.record(tick, views);
     window.set_title(&seats.title());
     window.request_redraw();
@@ -1554,13 +1572,19 @@ impl<'a> Desktop<'a> {
         self.host.active.is_some()
     }
 
-    pub fn pump(&mut self, game: &mut super::Game, origin: Instant) -> Result<()> {
+    pub fn pump(
+        &mut self,
+        game: &mut super::Game,
+        origin: Instant,
+        slots: &[Option<u8>],
+    ) -> Result<()> {
         use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
         let host = &mut self.host;
         let local = host.local.as_mut().unwrap();
         local.0 = origin;
         if let Some((window, _, scene)) = &host.active {
-            self.used_standard |= refresh(&mut host.frames[0], game, scene, window, &local.1)?;
+            self.used_standard |=
+                refresh(&mut host.frames[0], game, scene, window, &local.1, slots)?;
         }
         if let PumpStatus::Exit(_) = self
             .events

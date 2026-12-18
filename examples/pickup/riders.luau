@@ -11,7 +11,7 @@ local function update()
 end
 
 local function draw()
-    local s = ax.view().sample
+    local s = ax.view("shared").sample
     local a, b = s.steps[1] / finish, s.steps[2] / finish
     local lead = ax.record("lead")
     if lead then

@@ -86,10 +86,20 @@ fn room_switch() {
                 .unwrap();
             scene.drain().unwrap();
             let flat = path == &riders;
+            assert_eq!(
+                frame.views.len(),
+                if flat || path == &flight { 1 } else { 2 }
+            );
             assert_eq!(scene.report["mesh_uploads"], if flat { 0 } else { 2 });
             assert_eq!(
                 artifacts[0]["frame"]["indexed_draws"],
-                if flat { 0 } else { 6 }
+                if flat {
+                    0
+                } else if path == &flight {
+                    3
+                } else {
+                    6
+                }
             );
             if flat || path == &flight {
                 assert_eq!(artifacts[0]["frame"]["hud"]["texture_upload"], true);

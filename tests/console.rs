@@ -324,24 +324,26 @@ fn menu_pixels() {
         for (name, w, h) in [("frame-2.raw", 640, 256), ("frame-4.raw", 768, 320)] {
             let bytes = fs::read(c.cwd.join(out).join(name)).unwrap();
             assert_eq!(bytes.len(), w * h * 4);
-            for seat in [0, w / 2] {
-                for (row, top) in [("first", 24), ("second", 64)] {
-                    let mut gold = false;
-                    let edge = |y| (h - w * 128 / 320) / 2 + y * w / 320;
-                    for y in edge(top + 2)..edge(top + 30) {
-                        for x in 0..w / 2 {
-                            let i = (y * w + seat + x) * 4;
-                            let [b, g, r, _] = bytes[i..i + 4] else {
-                                unreachable!()
-                            };
-                            if x == w / 4 && y == edge(top + 16) {
-                                assert_eq!(b > 150 && g > 120, row == out);
-                            }
-                            gold |= r > 240 && g > 200 && b < 150;
+            // One centered menu at 2x, with neither previous seat copy.
+            let edge = |y: usize| (h - 256) / 2 + y * 2;
+            for (row, top) in [("first", 24), ("second", 64)] {
+                let mut gold = false;
+                for y in edge(top + 2)..edge(top + 30) {
+                    for x in 0..w {
+                        let i = (y * w + x) * 4;
+                        let [b, g, r, _] = bytes[i..i + 4] else {
+                            unreachable!()
+                        };
+                        if y == edge(top + 16) && [w / 4, w / 2, 3 * w / 4].contains(&x) {
+                            assert_eq!(b > 150 && g > 120, x == w / 2 && row == out);
+                        }
+                        if r > 240 && g > 200 && b < 150 {
+                            assert!(x.abs_diff(w / 2) < 96);
+                            gold = true;
                         }
                     }
-                    assert_eq!(gold, row == out, "{out} {name} seat {seat} row {row}");
                 }
+                assert_eq!(gold, row == out, "{out} {name} row {row}");
             }
         }
     }
@@ -754,6 +756,30 @@ fn moved_rom_draws_both_local_huds_only_on_request() {
                 {"slot":2,"rects":[p,a,b,[8,8,1,2,65535],[8,16,1+points*8,4,16776960]]}
             ])
         );
+        let solo = c.run(
+            &format!("solo-{name}"),
+            "4",
+            &format!("{WAIT} --local-slots 2"),
+            0,
+        );
+        assert_eq!(solo["result"], cpu["result"]);
+        assert_eq!(solo["identity"]["local_slots"], json!([2]));
+        assert_eq!(solo["views"], json!([draw["views"][1]]));
+    }
+    for (n, slots) in ["0", "3", "1,1", "1,", "2,,1", "+1", "02"]
+        .iter()
+        .enumerate()
+    {
+        let bad = c.run(
+            &format!("bad-roster-{n}"),
+            "4",
+            &format!("{WAIT} --local-slots {slots}"),
+            2,
+        );
+        assert_eq!(bad["reason"], "local_slots");
+        assert_eq!(bad["initialized"], false);
+        assert_eq!(bad["forward"], 0);
+        assert!(bad.get("views").is_none());
     }
     // A second-view write must not leak the first view or a partial result.
     let bad = ENTRY.replace(

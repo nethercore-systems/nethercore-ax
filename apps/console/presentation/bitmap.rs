@@ -4,6 +4,25 @@ use crate::{CartridgeSlot, Delivery, Game, ax_compile_worker, reserve_views};
 use ax_core::{cartridge::export, game::Context};
 use std::fs;
 
+#[test]
+fn split_views_cover_each_column_once() {
+    for count in 1..=ax_core::input::MAX_SLOTS {
+        let n = count as u32;
+        for width in [n, n + 1, 639, 640, 641, 768] {
+            let span = width.div_ceil(n);
+            let mut edge = 0;
+            for i in 0..count {
+                let [x, _, w, _] = view_rect([width, 256], count, i);
+                assert_eq!(x, edge);
+                assert!((width / n..=span).contains(&w));
+                assert!(x + span <= width);
+                edge += w;
+            }
+            assert_eq!(edge, width);
+        }
+    }
+}
+
 const ENTRY: &str = r#"
 local function noop() end
 return {init=noop, update=noop, draw=function()

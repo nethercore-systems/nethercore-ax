@@ -13,6 +13,7 @@ mod tests;
 pub(super) struct Offline {
     pub(super) reset: bool,
     pub(super) game: Game,
+    pub(super) locals: Vec<Option<u8>>,
     history: InputSession<Checkpoint>,
     schema: ActionSchema,
 }
@@ -24,6 +25,7 @@ impl Offline {
         Ok(Self {
             reset: false,
             game,
+            locals: history.local_slots().map(Some).collect(),
             history,
             schema,
         })
@@ -50,13 +52,14 @@ pub fn play(
     events: &mut EventLoop<()>,
     asset: &Rom<'_>,
     budgets: &Budgets,
-    mut game: Game,
+    game: Game,
     schema: ActionSchema,
 ) -> Result<bool> {
     let seats = Seats::new(&schema, 2, 0)?;
-    let _charge = reserve_views(budgets, 2)?;
+    let mut offline = Offline::new(game, schema)?;
+    let _charge = reserve_views(budgets, offline.locals.len())?;
     let generation = Generation::default();
-    let mut frames = [generation.record(-1, game.draw(&[Some(1), Some(2)])?)];
+    let mut frames = [generation.record(-1, offline.game.draw(&offline.locals)?)];
     install(
         events,
         asset,
@@ -64,7 +67,7 @@ pub fn play(
         generation,
         &mut frames,
         seats,
-        (Some(Offline::new(game, schema)?), None),
+        (Some(offline), None),
     )
 }
 

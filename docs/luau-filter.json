@@ -49,6 +49,7 @@
       "ax.finish_match",
       "ax.held",
       "ax.input",
+      "ax.is_local",
       "ax.mesh",
       "ax.pressed",
       "ax.query",
@@ -114,7 +115,7 @@
       "error"
     ]
   },
-  "membership_sha256": "07e3df5e9acb756e58d474f349f023f6f4463568cee33c6081f72268530fbd92",
+  "membership_sha256": "2904d6861db8e85e496b9e2a1c5f93c295d663cfe3a50c92cbe0c08f0a23b78d",
   "packages": {
     "luau0-src": {
       "checksum": "ab2f621c6f730cd6bce953ba86144e1c3acd1e7b4f0032bfac14d31ea2c9fb34",
