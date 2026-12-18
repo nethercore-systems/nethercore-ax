@@ -7,14 +7,14 @@ mod arena;
 mod baseline;
 mod diagnostic;
 
-use super::{Context, Fault, Game, Outcome, OutcomeKind, View};
+use super::{Context, Fault, Game, Outcome, OutcomeKind, Screen, View};
 use crate::{
     Sample,
     cartridge::scene::{Property, Scene},
     host::{Bindings, Meter, Stop},
 };
 use arena::{Arena, allocator};
-use ax_graphics::canvas::{Image as HudImage, Quad};
+use ax_graphics::canvas::{Canvas, Image as HudImage, Quad, Scale};
 pub use diagnostic::Diagnostics;
 use diagnostic::guest_call;
 use mlua::ffi;
@@ -98,6 +98,25 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
         }
     }
     0
+}
+
+// The trusted draw wrapper validates the logical dimensions and holds the
+// current view. Share the exact centered fit with the renderer and pointer.
+unsafe extern "C-unwind" fn canvas_transform(l: State) -> i32 {
+    unsafe {
+        let dim = |i| ffi::lua_tonumber(l, i) as u32;
+        let mode = if ffi::lua_toboolean(l, 5) != 0 {
+            Scale::Fit
+        } else {
+            Scale::Integer
+        };
+        let canvas = Canvas::scaled([0, 0, dim(1), dim(2)], Some([dim(3), dim(4)]), mode);
+        let ([x, y], step, denominator) = canvas.transform();
+        for v in [x, y, step] {
+            ffi::lua_pushnumber(l, v as f64 / denominator as f64);
+        }
+    }
+    3
 }
 
 // All counts originate in the wrapper. Check the combined payload again
@@ -344,10 +363,20 @@ impl Vm {
 
     // Called only inside Game::draw's save/restore pair. The trusted wrapper
     // bounds and validates the private dense list; no guest references escape.
-    pub(super) fn draw(&mut self, slot: Option<u8>, locals: &[u8]) -> Result<View, Fault> {
+    pub(super) fn draw(
+        &mut self,
+        slot: Option<u8>,
+        locals: &[u8],
+        screen: Screen,
+        index: usize,
+    ) -> Result<View, Fault> {
         const RESULTS: usize = 7;
-        // Results, local slots and up to nine camera fields. List work is metered by
-        // record_draw against the same budget as the interpreter.
+        // Four screen inputs and at most one canvas transform (three results).
+        // List work shares the interpreter budget through record_draw.
+        let [_, _, width, height] = screen.rect(locals.len().max(1), index);
+        if screen.size.contains(&0) {
+            return Err("empty draw target".into());
+        }
         let mut available = View::RECORDING_BYTES - size_of::<View>();
         let mut camera = None;
         let mut rects = Vec::new();
@@ -355,7 +384,8 @@ impl Vm {
         let mut hud = Vec::new();
         let mut canvas = None;
         let mut shared = false;
-        self.run("draw", (RESULTS + 9 + locals.len()) as u32, |l| unsafe {
+        let fixed = (RESULTS + 9 + 4 + 3 + locals.len()) as u32;
+        self.run("draw", fixed, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.draw".as_ptr());
             match slot {
                 Some(s) => ffi::lua_pushinteger(l, s.into()),
@@ -368,7 +398,12 @@ impl Vm {
             }
             ffi::lua_pushinteger(l, View::RECT_LIMIT as _);
             ffi::lua_pushcfunction(l, record_draw);
-            guest_call(l, 4, RESULTS as _);
+            for value in [width, height, screen.size[0]] {
+                ffi::lua_pushnumber(l, value.into());
+            }
+            ffi::lua_pushboolean(l, i32::from(screen.scale == Scale::Fit));
+            ffi::lua_pushcfunction(l, canvas_transform);
+            guest_call(l, 9, RESULTS as _);
             shared = ffi::lua_toboolean(l, -1) != 0;
             ffi::lua_pop(l, 1);
             if ffi::lua_isnil(l, -1) == 0 {
@@ -714,19 +749,19 @@ return {
         let mut ordinary = Vm::new(source, &context, None, None, None)?;
         let initial = local.save();
         for vm in [&mut local, &mut ordinary] {
-            vm.draw(None, &[])?;
+            vm.draw(None, &[], Screen::HEADLESS, 0)?;
             vm.update(&[Sample::default()])?;
         }
         assert_eq!(local.requested_bytes(), ordinary.requested_bytes());
         assert!(diagnostics.take().is_none());
         for _ in 0..2 {
             assert!(matches!(
-                local.draw(None, &[]),
+                local.draw(None, &[], Screen::HEADLESS, 0),
                 Err(Fault::Guest("draw", None))
             ));
             assert_eq!(diagnostics.take(), Some((Some(6), "bad pose".into())));
             local.restore(&initial)?;
-            local.draw(None, &[])?;
+            local.draw(None, &[], Screen::HEADLESS, 0)?;
             assert!(diagnostics.take().is_none());
             local.update(&[Sample::default()])?;
         }

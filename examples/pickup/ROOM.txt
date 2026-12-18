@@ -31,6 +31,39 @@ but changes the right camera. Both views show the new progress and winner.
 For live play use ax-devkit play source play1,
 release controls, focus the window, press F8, then Space and right mouse.
 
+Framing a view
+
+Read the pixels in draw after choosing the layout. Room uses the default
+split. Try ax.view("shared") in place of ax.view() for a single camera.
+A shared screen or a spectator gets the full size. For each split camera,
+view.width and view.height already describe its own strip. The two widths
+at 1001 x 607 are 500 and 501. Drag the window or press F11 to try a new
+aspect. The game doesn't need to count players or track resize events.
+
+Room opens its perspective lens as the strip narrows. For an orthographic
+camera pointed at one target, keep at least 28 world units across
+and 32 high. For example, with targets near (-19, 1.17, 11.75) and
+(-6.85, 1.17, 5), try this in draw before submitting the meshes.
+
+  local v = ax.view("split")
+  local span = math.max(32, 28 / v.aspect)
+  ax.camera("orthographic", {-6.85,39,28}, {-6.85,1,5}, span, 0.1, 180)
+
+For a pixel HUD, use v.width and v.height directly. To give ten digits
+a four-pixel right margin, draw ax.text(1, "0123456789", v.width-84, 4,
+0xffffffff) without a canvas. For larger text see race(view). It picks a
+logical width w and height h, anchors the panels to those edges and stacks
+them below 160 logical units. Below 112 x 64 the HUD can shrink.
+
+Call local c = ax.canvas(w, h) once before sprites or text. Logical (u, v)
+lands at (c.x + u*c.scale, c.y + v*c.scale) in pixels from this view's
+top left. c.width and c.height are the fitted pixel extents. F10 toggles
+fractional fit (view.fit). The default uses integer steps where possible.
+To compare odd widths without opening a window, repeat in the moved folder.
+
+  ax-console check-texture game.axrom --session session.json --ticks 2 --neutral --size 1001x607 --out odd
+  ax-console check-texture game.axrom --session session.json --ticks 2 --neutral --size 1001x607 --fit --out fit
+
 Drop source into DevKit. At 1152 x 768 select plinth, Top. The stand turns
 the cyan block 45 degrees. Set Scale X from 1.5 to 2: the long diagonal
 extends over the floor. Undo, redo, save, close and reopen. Test again and

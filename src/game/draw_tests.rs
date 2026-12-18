@@ -128,9 +128,9 @@ fn draw_reserves_fixed_results_then_charges_all_three_lists() {
         "#,
         Delivery::Live,
     );
-    // Seven paint results and nine camera fields must fit before entry. The
-    // three full lists still require 1,568 more units plus Luau interrupts.
-    for (available, expected_calls) in [(16, 1), (15, 0), (1_584, 1), (1_583, 1)] {
+    // Seven paint results, nine camera fields, four display inputs and three
+    // fit values precede the 1,568 row units and Luau interrupts.
+    for (available, expected_calls) in [(23, 1), (22, 0), (1_591, 1), (1_590, 1)] {
         game.vm.as_mut().unwrap().spent = Game::WORK_PER_CALL - available;
         assert!(matches!(
             game.draw(&[None]),
@@ -210,6 +210,8 @@ fn the_game_can_share_a_screen_without_changing_local_input_or_state() {
 fn local_membership_is_frozen_and_only_visible_in_draw() {
     for bad in [
         "ax.view().local_slots[1] = 2",
+        "ax.view().width = 2",
+        "ax.canvas(160, 128).scale = 0",
         "ax.is_local(3)",
         "ax.view('other')",
         "ax.rect(1,1,1,1,0); ax.view('shared')",
@@ -905,7 +907,11 @@ fn selected_draws_restore_current_even_after_an_error() {
         InputSession::new(&[Local; 2], 3, schema.clone(), Port(0, Default::default())).unwrap();
     assert!(game.request_pictures(&[0, 0]).is_err());
     game.request_pictures(&[0, 1, 2]).unwrap();
-    assert!(game.confirmed_picture(None).unwrap().is_none());
+    assert!(
+        game.confirmed_picture(None, Screen::HEADLESS)
+            .unwrap()
+            .is_none()
+    );
     game.dispatch(
         Duration::MAX,
         4,
@@ -915,16 +921,26 @@ fn selected_draws_restore_current_even_after_an_error() {
     .unwrap();
     assert_eq!(take_calls(&mut game), ["update"; 4]);
     let current = game.draw(BOTH).unwrap();
-    let (tick, first) = game.confirmed_picture(Some(2)).unwrap().unwrap();
+    let (tick, first) = game
+        .confirmed_picture(Some(2), Screen::HEADLESS)
+        .unwrap()
+        .unwrap();
     assert_eq!((tick, first.slot, first.meshes[0].rgb), (0, Some(2), 65280));
     assert!(matches!(
-        game.confirmed_picture(None),
+        game.confirmed_picture(None, Screen::HEADLESS),
         Err(Fault::Guest("draw", _))
     ));
     assert_eq!(game.draw(BOTH).unwrap(), current);
-    let (tick, reset) = game.confirmed_picture(None).unwrap().unwrap();
+    let (tick, reset) = game
+        .confirmed_picture(None, Screen::HEADLESS)
+        .unwrap()
+        .unwrap();
     assert_eq!((tick, reset.slot, reset.meshes[0].rgb), (2, None, 65535));
-    assert!(game.confirmed_picture(None).unwrap().is_none());
+    assert!(
+        game.confirmed_picture(None, Screen::HEADLESS)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(game.draw(BOTH).unwrap(), current);
 }
 

@@ -52,7 +52,14 @@ In update(), beam.luau casts a ray and reflects it off a box. See also
 A ray accepts up to 64 boxes, excluded IDs and hits. For ball queries
 each limit is 16. Ask for 1 hit when only the nearest matters. Check
 the second return value for target_limit, exclusion_limit, hit_limit
-or budget (shared query scratch exhausted this tick).";
+or budget (shared query scratch exhausted this tick).
+
+Frame the world and HUD in draw()
+  ax-devkit copy room study
+  ax-devkit test study --scenario finish --capture
+Read ax.view().width, height and aspect after choosing shared or split.
+ax.canvas(w,h) returns the fitted x, y, width, height and scale in that
+view. See ROOM.txt for narrow views, resizing and fractional fit.";
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

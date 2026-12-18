@@ -12,7 +12,7 @@ fn split_views_cover_each_column_once() {
             let span = width.div_ceil(n);
             let mut edge = 0;
             for i in 0..count {
-                let [x, _, w, _] = view_rect([width, 256], count, i);
+                let [x, _, w, _] = Screen::new([width, 256]).rect(count, i);
                 assert_eq!(x, edge);
                 assert!((width / n..=span).contains(&w));
                 assert!(x + span <= width);

@@ -149,7 +149,7 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
     end
 
     local inputs, first, view, layout, rects, meshes, rectLimit, record
-    local hud, canvasWidth, canvasHeight
+    local hud, canvasWidth, canvasHeight, screenWidth, canvasTransform
     local function coordinate(n) return integer(n, -2147483648, 2147483647) end
     local function style(id, x, y, rgba, clip)
         assert(hud, "HUD requires draw")
@@ -190,6 +190,7 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
                 -- spectator distinct from a screen shared by local players.
                 local screen = table.clone(view)
                 screen.slot, screen.shared = nil, true
+                screen.width, screen.aspect = screenWidth, screenWidth / screen.height
                 view = table.freeze(screen)
             end
             return view
@@ -202,6 +203,8 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
             assert(hud and #hud == 0 and not canvasWidth)
             assert(integer(w, 1, 2147483647) and integer(h, 1, 2147483647))
             canvasWidth, canvasHeight = w, h
+            local x, y, scale = canvasTransform(view.width, view.height, w, h, view.fit)
+            return table.freeze({x=x, y=y, scale=scale, width=w*scale, height=h*scale})
         end,
         sprite = function(id, sx, sy, sw, sh, x, y, w, h, rgba, clip)
             assert(integer(sx, 0, 2147483647) and integer(sy, 0, 2147483647))
@@ -325,8 +328,12 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
         return result
     end
     -- The host rolls back this whole call, including the freeze and closure cells.
-    local function paint(slot, locals, capacity, charge)
-        view = {slot = slot, sample = cart.sample, local_slots = locals, local_count = #locals, shared = false}
+    local function paint(slot, locals, capacity, charge, width, height, fullWidth, fit, transform)
+        screenWidth, canvasTransform = fullWidth, transform
+        view = {
+            slot = slot, sample = cart.sample, local_slots = locals, local_count = #locals, shared = false,
+            width = width, height = height, aspect = width / height, fit = fit,
+        }
         freeze_tree(view)
         rects, meshes, hud, rectLimit, record = {}, {}, {}, capacity, charge
         draw()

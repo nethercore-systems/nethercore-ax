@@ -165,17 +165,17 @@ def check_front(pixels, w, h):
 
 
 def room_winner(frame, w, h, seat, winner):
-    # Both split sizes fit 160x128 at exactly 2x with centered bars.
-    left = seat*(w//2) + (w//2-320)//2
-    top = (h-256)//2
+    # Both sizes use 2x text. Gauges anchor to the edges and the winning
+    # digit starts 80 pixels left of center, 30 above the bottom.
+    left = seat*(w//2)
     def white(x, y):
-        i = 4*((top+y)*w + left+x)
+        i = 4*(y*w + left+x)
         return frame[i:i+4] == bytes([255]*4)
-    assert white(8, 8) == (seat == 0) and white(168, 8) == (seat == 1)
+    assert white(8, 8) == (seat == 0) and white(w//2-152, 8) == (seat == 1)
     # The digit in the second cell of the winning name, including every
     # blank pixel. Wrong ink must fail even with an identical match result.
     mask = ((12, 14, 12, 12, 12, 12, 63, 0), (30, 51, 48, 28, 6, 51, 63, 0))[winner]
-    return all(white(80+x, 226+y) == bool(mask[y//2] & (1 << (x//2)))
+    return all(white(w//4-80+x, h-30+y) == bool(mask[y//2] & (1 << (x//2)))
                for y in range(16) for x in range(16))
 
 
@@ -449,15 +449,17 @@ scale = [6, 4, 1]
                         else:
                             # The fixed camera sees three changes. Compare
                             # every other pixel, including the other lights.
-                            dx, dy = w//4 - 160, h//2 - 128
                             masked = bytearray(frame)
+                            gauge = (w//2 - 136, 30, 112, 4)
                             for x, y, width, height in [
-                                (dx + 184, dy + 30, 112, 4),     # seat two progress
+                                gauge,
                                 (w//4 - h*7//32, h*7//32, h*7//16, h//64+1),  # lamps
-                                (dx + 64, dy + 226, 192, 16),    # winner
+                                (w//4 - 96, h - 30, 192, 16),    # winner
                             ]:
                                 for row in range(y, y+height):
                                     i = (row*w+x)*4
+                                    if (x, y) == gauge[:2]:
+                                        assert frame[i:i+4*width] != still[i:i+4*width]
                                     masked[i:i+4*width] = still[i:i+4*width]
                             assert all(masked[i:i+2*w] == still[i:i+2*w]
                                        for i in range(0, 4*w*h, 4*w))

@@ -1,8 +1,10 @@
 //! One desktop installation per play. Return to the same System event loop.
-use super::{Budgets, EventLoop, Failure, Generation, Host, Instant, Path, Proof, Result, Rom};
+use super::{
+    Budgets, EventLoop, Failure, Generation, Host, Instant, Path, Proof, Result, Rom, Screen,
+};
 use crate::{
     ActionSchema, Checkpoint, Game, InputSession, LocalOnly, MAX_STALLS, PlayerType, WINDOW,
-    local::Seats, reserve_views,
+    direct::PeerFrame, local::Seats, reserve_views,
 };
 use std::time::Duration;
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
@@ -56,23 +58,13 @@ pub fn play(
     schema: ActionSchema,
 ) -> Result<bool> {
     let seats = Seats::new(&schema, 2, 0)?;
-    let mut offline = Offline::new(game, schema)?;
+    let offline = Offline::new(game, schema)?;
     let _charge = reserve_views(budgets, offline.locals.len())?;
-    let generation = Generation::default();
-    let mut frames = [generation.record(-1, offline.game.draw(&offline.locals)?)];
-    install(
-        events,
-        asset,
-        budgets,
-        generation,
-        &mut frames,
-        seats,
-        (Some(offline), None),
-    )
+    install(events, asset, budgets, seats, Some(offline), None)
 }
 
 pub(super) type Views = (Option<crate::View>, Option<crate::View>, bool);
-type Step<'a> = dyn FnMut(&crate::Sample) -> Result<Views> + 'a;
+type Step<'a> = dyn FnMut(PeerFrame<'_>, Screen) -> Result<Views> + 'a;
 
 pub(crate) struct Peer<'a> {
     pub slot: u8,
@@ -110,6 +102,7 @@ impl Peer<'_> {
         first: i32,
         elapsed: Duration,
         seats: &mut Seats<Id>,
+        screen: Screen,
     ) -> Result<(i32, Views, Paint)> {
         let start = Instant::now();
         let mut tick = first;
@@ -119,7 +112,7 @@ impl Peer<'_> {
             } else {
                 &self.samples[tick as usize]
             };
-            let step = (self.step)(sample)?;
+            let step = (self.step)(PeerFrame::Tick(sample), screen)?;
             let last = tick + 1 == i32::from(self.ticks);
             if let Some(draw) = redraw(
                 tick,
@@ -138,39 +131,28 @@ pub(crate) fn peer(
     events: &mut EventLoop<()>,
     asset: &Rom<'_>,
     budgets: &Budgets,
-    initial: Vec<crate::View>,
     peer: Peer<'_>,
 ) -> Result<()> {
     let seats = Seats::peer(peer.schema)?;
-    let generation = Generation::default();
-    let mut frames = [generation.record(-1, initial)];
-    install(
-        events,
-        asset,
-        budgets,
-        generation,
-        &mut frames,
-        seats,
-        (None, Some(peer)),
-    )
-    .map(|_| ())
+    install(events, asset, budgets, seats, None, Some(peer)).map(|_| ())
 }
 
 fn install<'a>(
     events: &mut EventLoop<()>,
     asset: &'a Rom<'a>,
     budgets: &'a Budgets,
-    generation: Generation,
-    frames: &mut [super::Recording],
     seats: Seats,
-    (offline, peer): (Option<Offline>, Option<Peer<'_>>),
+    offline: Option<Offline>,
+    peer: Option<Peer<'_>>,
 ) -> Result<bool> {
     let mut artifacts = Vec::new();
+    let generation = Generation::default();
+    let mut frames = [generation.pending()];
     let mut host = Host::new(
         asset,
         budgets,
         generation,
-        frames,
+        &mut frames,
         Proof {
             check: false,
             dir: Path::new(""),

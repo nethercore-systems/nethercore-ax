@@ -192,6 +192,8 @@ fn bind(
     })
 }
 pub struct Targets {
+    /// Active extent at the top left of the shared color and depth attachments.
+    pub viewport: [u32; 2],
     pub color: w::TextureView,
     depth: w::TextureView,
 }
@@ -219,6 +221,7 @@ impl Targets {
             usage |= U::COPY_SRC;
         }
         Self {
+            viewport: size,
             color: texture(device, size, HDR, usage).create_view(&Default::default()),
             depth: texture(device, size, DEPTH, U::RENDER_ATTACHMENT)
                 .create_view(&Default::default()),
@@ -472,6 +475,8 @@ impl MeshRenderer {
         if draws.is_empty() {
             return 0;
         }
+        let [w, h] = target.viewport;
+        pass.set_viewport(0., 0., w as f32, h as f32, 0., 1.);
         // With default factors the shader never reads binding 2. Reuse the
         // read-only view buffer rather than uploading dummy values per draw.
         let extra = (!surfaces.is_empty()).then(|| {

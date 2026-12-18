@@ -69,7 +69,11 @@ fn room_switch() {
         assert!(menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap());
         menu.play(|launcher, mut game, _| {
             let generation = Generation::default();
-            let frame = generation.record(-1, game.draw(&[Some(1), Some(2)]).unwrap());
+            let frame = generation.record(
+                -1,
+                game.draw_at(&[Some(1), Some(2)], Screen::new([640, 256]))
+                    .unwrap(),
+            );
             let mut scene = Scene::offscreen(launcher.rom(), &budgets, generation).unwrap();
             let mut artifacts = vec![];
             scene
@@ -254,9 +258,10 @@ fn peer_progress() {
     fs::create_dir(&dir).unwrap();
     let mut artifacts = vec![];
     let mut ticks = vec![];
-    let mut current = scene
-        .generation
-        .record(-1, live.game.draw(&[Some(1)]).unwrap());
+    let mut screen = Screen::new([640, 256]);
+    let mut current = scene.generation.pending();
+    current.refresh(&mut live.game, &[Some(1)], screen).unwrap();
+    live.game.request_pictures(&[12, 16]).unwrap();
     let mut display = super::super::PeerDisplay {
         required: true,
         ..Default::default()
@@ -271,7 +276,7 @@ fn peer_progress() {
         }
         scene.frame(
             frame,
-            [640, 256],
+            frame.screen.size,
             None,
             &mut Proof {
                 check: true,
@@ -290,10 +295,20 @@ fn peer_progress() {
         schema: &schema,
         ticks: 18,
         samples: &[],
-        step: Box::new(|sample| {
+        step: Box::new(|request, screen| {
+            let PeerFrame::Tick(sample) = request else {
+                assert!(matches!(request, PeerFrame::Redraw { correction: true }));
+                let (tick, saved) = live.game.confirmed_picture(Some(1), screen)?.unwrap();
+                assert_eq!(tick, live.game.frame() - 2);
+                return Ok((
+                    Some(saved),
+                    live.game.draw_at(&[Some(1)], screen)?.pop(),
+                    false,
+                ));
+            };
             let tick = live.game.frame();
             let previous = if matches!(tick, 13 | 17) {
-                live.game.draw(&[Some(1)])?.pop()
+                live.game.draw_at(&[Some(1)], screen)?.pop()
             } else {
                 None
             };
@@ -308,7 +323,7 @@ fn peer_progress() {
             )?;
             Ok((
                 previous,
-                live.game.draw(&[Some(1)])?.pop(),
+                live.game.draw_at(&[Some(1)], screen)?.pop(),
                 matches!(tick, 12 | 16),
             ))
         }),
@@ -316,9 +331,11 @@ fn peer_progress() {
     let mut elapsed = Duration::ZERO;
     while !display.finished(&current, peer.ticks) {
         if !display.required {
-            let batch = peer.advance(current.tick + 1, elapsed, &mut seats).unwrap();
+            let batch = peer
+                .advance(current.tick + 1, elapsed, &mut seats, screen)
+                .unwrap();
             if display
-                .record(&scene.generation, &mut current, batch)
+                .record(&scene.generation, &mut current, screen, batch)
                 .unwrap()
             {
                 submit(&mut scene, &current).unwrap();
@@ -332,6 +349,14 @@ fn peer_progress() {
             {
                 let held = display.correction.as_ref().unwrap_or(&current);
                 retries.push((held.tick, held.predicted));
+                if display.correction.is_some() {
+                    // Resize during a refused correction. Both pictures must be
+                    // repainted at the same ticks before the retry deadline.
+                    screen.size[0] += 1;
+                    display.refresh(&mut current, &mut peer, screen).unwrap();
+                    assert_eq!(current.screen, screen);
+                    assert_eq!(display.correction.as_ref().unwrap().screen, screen);
+                }
                 assert!(!display.redraw_allowed([640, 256], Some(false)));
                 assert!(!display.finished(&current, peer.ticks));
                 assert_eq!(
@@ -445,7 +470,10 @@ fn every_redraw() {
             schema: &schema,
             ticks: count,
             samples: &samples,
-            step: Box::new(|sample| {
+            step: Box::new(|request, _| {
+                let PeerFrame::Tick(sample) = request else {
+                    panic!("unexpected redraw")
+                };
                 if !recorded && calls < 7 {
                     let bytes = sample.to_le_bytes();
                     assert_eq!(
@@ -466,7 +494,9 @@ fn every_redraw() {
             let start = tick;
             elapsed =
                 elapsed.max(offset + Duration::from_nanos(crate::tick_deadline_ns(tick as u32)));
-            let (frame, step, draw) = peer.advance(tick, elapsed - offset, &mut seats).unwrap();
+            let (frame, step, draw) = peer
+                .advance(tick, elapsed - offset, &mut seats, Screen::HEADLESS)
+                .unwrap();
             let pause = step.2 && !peer.samples.is_empty();
             assert_eq!(step.2, Some(frame) == late);
             if late.is_some_and(|t| start <= t) {
