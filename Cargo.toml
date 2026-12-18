@@ -2,6 +2,11 @@
 resolver = "3"
 members = [".", "crates/ax-graphics", "fixtures/material-inspector"]
 
+# The sandboxed compiler has the same CPU deadline in development and release.
+# Optimize the pinned Luau dependency while keeping its debug assertions.
+[profile.dev.package.mlua-sys]
+opt-level = 2
+
 [package]
 name = "ax-core"
 version = "0.0.0"
