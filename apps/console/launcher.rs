@@ -110,7 +110,7 @@ pub struct Launcher<'a> {
     recent: Vec<PathBuf>,
     selected: Option<PathBuf>,
     digest: [u8; 32],
-    setup: Option<(Context, String)>,
+    setup: Option<(Context, Table)>,
     pub message: &'static str,
     invited: bool,
     pub waiting: bool,
@@ -202,11 +202,23 @@ impl<'a> Launcher<'a> {
         let bytes = super::files::bounded(file(path, "json")?, "session", input::JSON_LIMIT)
             .map_err(|_| error)?;
         let (ctx, _) = input::session_bytes(&bytes).map_err(|_| error)?;
-        if !(1..=2).contains(&ctx.teams.len()) {
-            return Err("Choose a session for one or two players.");
-        }
-        let name = format!("{}  Seed {}", ctx.mode, ctx.seed);
-        self.setup = Some((ctx, name));
+        #[cfg(windows)]
+        let layout = super::local::Layout::new(&self.schema()?, ctx.teams.len());
+        let setup = self
+            .vm
+            .run(|lua| {
+                let info = lua.create_table()?;
+                info.set("name", format!("{}  Seed {}", ctx.mode, ctx.seed))?;
+                #[cfg(windows)]
+                {
+                    info.set("single", layout.single)?;
+                    info.set("desktop", layout.desktop_seats())?;
+                    info.set("actions", layout.legend())?;
+                }
+                Ok(info)
+            })
+            .map_err(|_| "Cannot show session controls.")?;
+        self.setup = Some((ctx, setup));
         self.message = "";
         Ok(())
     }
@@ -226,7 +238,7 @@ impl<'a> Launcher<'a> {
                     y,
                     self.recent.iter().map(|p| label(p)).collect::<Vec<_>>(),
                     self.selected.as_deref().map(label),
-                    self.setup.as_ref().map(|s| s.1.as_str()),
+                    self.setup.as_ref().map(|s| &s.1),
                     self.slots(),
                     self.message,
                     cfg!(windows),
@@ -468,7 +480,7 @@ impl<'a> Launcher<'a> {
             }
         }
     }
-    fn start(&mut self) -> Result<(Game, super::ActionSchema)> {
+    fn schema(&mut self) -> Result<super::ActionSchema> {
         // Peer admission replaces the inspection slot, even on cancellation.
         if self.slot.installed().is_none() {
             let path = self.selected.clone().ok_or("Choose a cartridge.")?;
@@ -477,18 +489,17 @@ impl<'a> Launcher<'a> {
                 return Err("Cartridge changed. Open it again.");
             }
         }
-        let (context, _) = self.setup.as_ref().ok_or("Choose a session file.")?;
-        let rom = self.slot.installed().ok_or("Choose a cartridge.")?;
-        let schema = rom
+        self.slot
+            .installed()
+            .ok_or("Choose a cartridge.")?
             .actions()
             .map_err(|_| "Cannot load controls.")?
-            .ok_or("Missing control layout.")?;
-        if !matches!(
-            schema.declarations(),
-            [(_, ax_core::input::ActionKind::Button)]
-        ) {
-            return Err("Local play requires one button per player.");
-        }
+            .ok_or("Missing control layout.")
+    }
+    fn start(&mut self) -> Result<(Game, super::ActionSchema)> {
+        let schema = self.schema()?;
+        let (context, _) = self.setup.as_ref().ok_or("Choose a session file.")?;
+        let rom = self.slot.installed().ok_or("Choose a cartridge.")?;
         let game = Game::from_rom(rom, context, Delivery::Live).map_err(|e| match e {
             ax_core::game::Fault::Invalid(_) => "Check the session, mode and cartridge source.",
             _ => "Game failed to start. Check cartridge and session.",

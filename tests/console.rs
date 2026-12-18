@@ -578,7 +578,7 @@ fn pickup_draws_in_the_requested_view_without_changing_the_match() {
 }
 
 #[test]
-fn split_input_requires_an_explicit_window_and_supported_schema() {
+fn live_input_requires_an_explicit_window_and_exclusive_source() {
     let mut c = Case::new("split-mode");
     for mode in ["run", "draw", "check-window", "check-texture"] {
         c.command = mode;
@@ -587,10 +587,14 @@ fn split_input_requires_an_explicit_window_and_supported_schema() {
     c.command = "window";
     c.run("mixed", "4", "--split-kbm --neutral", 2);
     c.export(&PROJECT.replace("button", "vector"), ENTRY);
-    #[cfg(windows)]
     assert_eq!(
-        c.run("wrong", "4", "--split-kbm", 2)["reason"],
-        "expected_one_button"
+        c.run(
+            "wrong",
+            "4",
+            "--split-kbm --inputs inputs.bin --input-schema schema.json",
+            2
+        )["reason"],
+        "usage"
     );
     #[cfg(not(windows))]
     assert_eq!(

@@ -36,6 +36,7 @@ impl Offline {
         elapsed: Duration,
         seats: &mut Seats<Id>,
     ) -> Result<()> {
+        seats.poll_pads(elapsed.as_nanos() as u64)?;
         self.game.dispatch_checked(
             elapsed,
             8,

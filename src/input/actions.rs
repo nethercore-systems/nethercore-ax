@@ -133,6 +133,17 @@ impl ActionSchema {
         &self.declarations
     }
 
+    /// The ordered v1 companion to recorded tick bytes, for both live and authored runs.
+    pub fn recording_json(&self) -> Vec<u8> {
+        use serde_json::json;
+        let actions: Vec<_> = self
+            .declarations
+            .iter()
+            .map(|(name, kind)| json!({"kind":kind,"name":name}))
+            .collect();
+        serde_json::to_vec(&json!({"version":1,"actions":actions})).unwrap()
+    }
+
     /// Development limits: 64 buttons, 2 scalars, 2 vectors, 2 deltas;
     /// unique nonblank names of at most 64 UTF-8 bytes, matched exactly.
     pub fn new(declarations: &[Action<'_>]) -> Result<Self, ActionError> {

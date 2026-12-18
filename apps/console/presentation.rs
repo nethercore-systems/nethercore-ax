@@ -1956,7 +1956,7 @@ impl<'a> Desktop<'a> {
                 .take()
                 .unwrap_or_else(|| fault("window_closed")));
         }
-        Ok(())
+        self.seats().poll_pads(origin.elapsed().as_nanos() as u64)
     }
 
     pub fn finish(mut self) -> Result<(Value, super::local::Seats)> {

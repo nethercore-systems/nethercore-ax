@@ -98,14 +98,17 @@ Use regular files. Names start with an ASCII letter or digit and may include
 dots, underscores and hyphens (1-{IDENTIFIER_BYTES} bytes, no trailing dot or device name).
 
 Console --ticks accepts 1-{MAX_TICKS} at {TICK_HZ} Hz. DevKit play stops after {PLAY_TICKS} ticks
-({} seconds of game time). Windows live play supports one or two seats
-with one button action. For a timed window on Windows, run this from stage
+({} seconds of game time). Windows live play uses the declared actions
+and local seats. For a timed window on Windows, run this from stage
   ax-console window game.axrom --session session.json --ticks {PLAY_TICKS} --split-kbm --out live
 
 For longer Windows play, run ax-console game.axrom from stage. In the launcher
 choose session.json and Play. Focus the window with the pointer inside.
-Release the controls and press F8. Use Space for player 1. In a two-player
-session, player 2 uses the physical right mouse button.
+Release controls and press F8 to join. For 1-5 buttons alone use Space,
+E, Q, F, R (P1) and right, left, middle, side mouse buttons (P2). Otherwise
+P1 shares keyboard/mouse. WASD and arrows drive the first two vectors.
+Standard gamepads fill remaining seats first. Scalars need a pad per seat.
+See the launcher for bindings.
 F11 toggles fullscreen. F10 alternates integer and fractional scaling
 for games that use a logical canvas. The 3D scene uses native pixels.
 

@@ -1,8 +1,20 @@
-//! Generated winit events only. No OS input, focus changes or device manipulation.
+//! Generated winit events and gamepad readings only. No OS input, focus changes or device manipulation.
 use super::*;
 use crate::{Budgets, CartridgeSlot, WINDOW, local_history, pickup};
 use std::time::Duration;
-use winit::event::ElementState::{Pressed, Released};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LBUTTON, VK_RBUTTON, VK_SPACE};
+use winit::event::{
+    ElementState::{Pressed, Released},
+    RawKeyEvent,
+};
+
+fn state(space: bool, right: bool) -> impl FnOnce(&Layout) -> Snapshot + Copy {
+    move |layout| {
+        layout.snapshot(false, |vk| {
+            (vk == VK_SPACE && space) || (vk == VK_RBUTTON && right)
+        })
+    }
+}
 
 fn key(state: winit::event::ElementState) -> DeviceEvent {
     physical(KeyCode::Space, state)
@@ -24,7 +36,7 @@ fn focused() -> Seats<u8> {
     }])
     .unwrap();
     let mut s = Seats::new(&schema, 2, 8).unwrap();
-    s.focus(0, true, || unreachable!()).unwrap();
+    s.focus(0, true, |_| unreachable!()).unwrap();
     s.inside = true;
     s
 }
@@ -36,35 +48,37 @@ fn one_local_seat_owns_only_space() {
         kind: ActionKind::Button,
     }])
     .unwrap();
-    assert!(Seats::<u8>::new(&schema, 3, 0).is_err());
+    for count in [0, ax_core::input::MAX_SLOTS + 1] {
+        assert!(Seats::<u8>::new(&schema, count, 0).is_err());
+    }
     let mut s = Seats::<u8>::new(&schema, 1, 0).unwrap();
-    s.focus(0, true, || unreachable!()).unwrap();
+    s.focus(0, true, |_| unreachable!()).unwrap();
     s.inside = true;
     assert!(s.title().contains("F8") && !s.title().contains("mouse"));
-    s.command(0, KeyCode::F8, || [false; 2]).unwrap();
+    s.command(0, KeyCode::F8, state(false, false)).unwrap();
     assert!(!s.title().contains("F8"));
-    s.command(0, KeyCode::F2, || unreachable!()).unwrap();
+    s.command(0, KeyCode::F2, |_| unreachable!()).unwrap();
     s.device(0, 1, mouse(Pressed)).unwrap();
     s.device(0, 2, key(Pressed)).unwrap();
     let first = s.row(0).unwrap().to_vec();
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].buttons.pressed, 1);
     assert_eq!(s.row(0).unwrap(), first);
-    s.focus(at(1), false, || unreachable!()).unwrap();
+    s.focus(at(1), false, |_| unreachable!()).unwrap();
     assert_eq!(s.row(1).unwrap()[0].buttons.released, 1);
-    s.focus(at(2), true, || [true, false]).unwrap();
+    s.focus(at(2), true, state(true, false)).unwrap();
     s.device(at(2), 2, key(Pressed)).unwrap();
     assert_eq!(s.row(2).unwrap(), &[Sample::default()]);
     s.device(at(3), 2, key(Released)).unwrap();
     s.device(at(3), 2, key(Pressed)).unwrap();
     assert_eq!(s.row(3).unwrap(), first);
-    assert_eq!(s.presses, [2, 0]);
+    assert_eq!(s.presses, [2]);
     assert!(s.transfers.is_empty() && !s.shared);
 }
 
 fn armed(right: bool) -> Seats<u8> {
     let mut s = focused();
-    s.command(0, KeyCode::F8, || [false, right]).unwrap();
+    s.command(0, KeyCode::F8, state(false, right)).unwrap();
     s
 }
 
@@ -76,8 +90,8 @@ impl Seats<u8> {
     pub(crate) fn queue_sprint(&mut self) {
         assert!(self.pending.is_empty() && self.samples.is_empty());
         assert_eq!(self.enabled, [false; 2]);
-        self.focus(0, true, || unreachable!()).unwrap();
-        self.command(0, KeyCode::F8, || [true, false]).unwrap();
+        self.focus(0, true, |_| unreachable!()).unwrap();
+        self.command(0, KeyCode::F8, state(true, false)).unwrap();
         // A held key on entry must be released before it can score.
         for (tick, state) in [
             Pressed, Released, Pressed, Released, Pressed, Released, Pressed,
@@ -87,13 +101,14 @@ impl Seats<u8> {
         {
             self.device(at(tick as u64) + 1, 1, key(state)).unwrap();
         }
-        self.command(at(250), KeyCode::F2, || unreachable!())
+        self.command(at(250), KeyCode::F2, |_| unreachable!())
             .unwrap();
     }
 
     pub(crate) fn check_live(&self) {
         assert_eq!(self.samples.len(), self.samplers.len());
-        assert_eq!(self.presses, [3, 0]);
+        assert_eq!(self.presses[0], 3);
+        assert!(self.presses[1..].iter().all(|&n| n == 0));
         assert_eq!(self.transfers.len(), usize::from(self.samplers.len() == 2));
     }
 }
@@ -119,7 +134,7 @@ fn local_edges_and_transfer_share_tick_boundaries() {
     let mut s = armed(false);
     s.device(8_333_333, 1, key(Pressed)).unwrap();
     s.device(8_333_334, 1, key(Released)).unwrap();
-    s.command(24_999_999, KeyCode::F2, || unreachable!())
+    s.command(24_999_999, KeyCode::F2, |_| unreachable!())
         .unwrap();
     assert_eq!(pair(&mut s, 0), ['P', 'I']);
     assert_eq!(pair(&mut s, 1), ['R', 'I']);
@@ -137,17 +152,21 @@ fn acquisition_uses_message_state_before_queued_transitions() {
     ] {
         let mut s = focused();
         // Only physical left was down at F8. Both makes follow it in the queue.
-        s.command(0, KeyCode::F8, || button_state(swapped, |vk| vk == left))
-            .unwrap();
+        s.command(0, KeyCode::F8, |layout| {
+            layout.snapshot(swapped, |vk| vk == left)
+        })
+        .unwrap();
         s.device(1, 1, key(Pressed)).unwrap();
         s.device(2, 2, mouse(Pressed)).unwrap();
         assert_eq!(pair(&mut s, 0), ['P', 'P']);
-        s.focus(at(1), false, || unreachable!()).unwrap();
+        s.focus(at(1), false, |_| unreachable!()).unwrap();
         assert_eq!(pair(&mut s, 1), ['R', 'R']);
 
         // A held Space repeat and break are not a tap. Right is fresh.
-        s.focus(at(2), true, || button_state(swapped, |vk| vk == VK_SPACE))
-            .unwrap();
+        s.focus(at(2), true, |layout| {
+            layout.snapshot(swapped, |vk| vk == VK_SPACE)
+        })
+        .unwrap();
         s.device(at(2), 1, key(Pressed)).unwrap();
         s.device(at(2), 1, key(Released)).unwrap();
         s.device(at(2), 2, mouse(Pressed)).unwrap();
@@ -155,8 +174,8 @@ fn acquisition_uses_message_state_before_queued_transitions() {
         s.device(at(3), 2, DeviceEvent::Removed).unwrap();
         s.device(at(3), 3, DeviceEvent::Added).unwrap();
         assert_eq!(pair(&mut s, 3), ['I', 'R']);
-        s.command(at(4), KeyCode::F8, || {
-            button_state(swapped, |vk| vk == right)
+        s.command(at(4), KeyCode::F8, |layout| {
+            layout.snapshot(swapped, |vk| vk == right)
         })
         .unwrap();
         s.device(at(4), 1, key(Pressed)).unwrap();
@@ -174,10 +193,10 @@ fn join_before_arrival_cannot_authorize_a_held_replacement() {
     s.device(1, 1, key(Pressed)).unwrap();
     s.device(2, 2, mouse(Pressed)).unwrap();
     s.device(at(1), 2, DeviceEvent::Removed).unwrap();
-    s.command(at(2), KeyCode::F8, || [true, false]).unwrap();
+    s.command(at(2), KeyCode::F8, state(true, false)).unwrap();
     s.device(at(3), 3, DeviceEvent::Added).unwrap();
     s.device(at(3), 3, mouse(Pressed)).unwrap();
-    s.command(at(4), KeyCode::F8, || [true, true]).unwrap();
+    s.command(at(4), KeyCode::F8, state(true, true)).unwrap();
     s.device(at(5), 3, mouse(Released)).unwrap();
     s.device(at(6), 3, mouse(Pressed)).unwrap();
     assert_eq!(
@@ -202,7 +221,7 @@ fn removal_before_first_mouse_transition_rearms_on_neutral_join() {
     s.device(at(1), 2, DeviceEvent::Removed).unwrap();
     assert_eq!(pair(&mut s, 1), ['H', 'I']);
     s.device(at(2), 3, DeviceEvent::Added).unwrap();
-    s.command(at(2), KeyCode::F8, || [true, false]).unwrap();
+    s.command(at(2), KeyCode::F8, state(true, false)).unwrap();
     s.device(at(2), 3, mouse(Pressed)).unwrap();
     assert_eq!(pair(&mut s, 2), ['H', 'P']);
 }
@@ -215,10 +234,10 @@ fn held_rejoin_removed_again_before_first_transition() {
     s.device(at(1), 2, DeviceEvent::Removed).unwrap();
     s.device(at(2), 3, DeviceEvent::Added).unwrap();
     s.device(at(2), 3, mouse(Pressed)).unwrap();
-    s.command(at(2), KeyCode::F8, || [true, true]).unwrap();
+    s.command(at(2), KeyCode::F8, state(true, true)).unwrap();
     s.device(at(3), 3, DeviceEvent::Removed).unwrap();
     s.device(at(3), 4, DeviceEvent::Added).unwrap();
-    s.command(at(3), KeyCode::F8, || [true, false]).unwrap();
+    s.command(at(3), KeyCode::F8, state(true, false)).unwrap();
     s.device(at(3), 4, mouse(Pressed)).unwrap();
     assert_eq!(
         (0..4).map(|i| pair(&mut s, i)).collect::<Vec<_>>(),
@@ -235,7 +254,7 @@ fn unclaimed_replacement_needs_join_then_release() {
     s.device(at(1), 3, DeviceEvent::Added).unwrap();
     s.device(at(1), 3, mouse(Pressed)).unwrap();
     let before = pair(&mut s, 1);
-    s.command(at(2), KeyCode::F8, || [true, true]).unwrap();
+    s.command(at(2), KeyCode::F8, state(true, true)).unwrap();
     s.device(at(2), 3, mouse(Pressed)).unwrap();
     assert_eq!([before, pair(&mut s, 2)], [['H', 'I']; 2]);
     s.device(at(3), 3, mouse(Released)).unwrap();
@@ -283,8 +302,8 @@ fn shortcut_space_never_becomes_a_press_on_repeat() {
 fn shortcut_state_does_not_survive_focus_or_keyboard_loss() {
     let mut s = armed(false);
     s.device(1, 1, physical(KeyCode::AltLeft, Pressed)).unwrap();
-    s.focus(2, false, || unreachable!()).unwrap();
-    s.focus(3, true, || [false; 2]).unwrap();
+    s.focus(2, false, |_| unreachable!()).unwrap();
+    s.focus(3, true, state(false, false)).unwrap();
     s.device(4, 1, key(Pressed)).unwrap();
     s.device(5, 2, mouse(Pressed)).unwrap();
     assert_eq!(pair(&mut s, 0), ['P', 'P']);
@@ -292,7 +311,7 @@ fn shortcut_state_does_not_survive_focus_or_keyboard_loss() {
         .unwrap();
     s.device(at(1), 1, DeviceEvent::Removed).unwrap();
     assert_eq!(pair(&mut s, 1), ['R', 'H']);
-    s.command(at(2), KeyCode::F8, || [false, true]).unwrap();
+    s.command(at(2), KeyCode::F8, state(false, true)).unwrap();
     s.device(at(2), 3, key(Pressed)).unwrap();
     assert_eq!(pair(&mut s, 2), ['P', 'H']);
 }
@@ -317,8 +336,8 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
         let schema = slot.installed().unwrap().actions().unwrap().unwrap();
         let mut history = local_history(&schema, 2, WINDOW).unwrap();
         let mut s = Seats::new(&schema, 2, 13).unwrap();
-        let up = || [false; 2];
-        let no_query = || panic!("unexpected physical snapshot");
+        let up = state(false, false);
+        let no_query = |_: &Layout| -> Snapshot { panic!("unexpected physical snapshot") };
         s.focus(0, true, no_query).unwrap();
         s.device(0, 9, key(Pressed)).unwrap(); // no consent
         s.command(0, KeyCode::F8, up).unwrap();
@@ -350,7 +369,7 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
                     send(&mut s, 4, mouse(Pressed));
                 }
                 3 => {
-                    s.command(ns, KeyCode::F8, || [false, true]).unwrap();
+                    s.command(ns, KeyCode::F8, state(false, true)).unwrap();
                     send(&mut s, 4, mouse(Pressed));
                     send(&mut s, 1, key(Pressed));
                 }
@@ -380,7 +399,7 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
                     s.command(ns, KeyCode::F2, no_query).unwrap();
                 }
                 10 => {
-                    s.focus(ns, true, || [true, false]).unwrap();
+                    s.focus(ns, true, state(true, false)).unwrap();
                     send(&mut s, 1, key(Pressed));
                     send(&mut s, 5, mouse(Pressed));
                 }
@@ -444,4 +463,161 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
         );
         println!("batch={batch}, confirmed=12, {identity}, result={result:?}");
     }
+}
+
+// Use the same dual-stick cart the author can copy. P1's entire tap is inside
+// tick 0. P2 blocks it, drops guard and shoots back on tick 1.
+#[test]
+fn pulse_in_the_offline_launcher() {
+    use crate::launcher::{Choice, Launcher};
+    use ax_core::cartridge::export::build;
+    use windows::Gaming::Input::{GamepadButtons as PadKey, GamepadReading};
+    crate::ax_compile_worker();
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    let cart = std::env::temp_dir().join(format!("ax-pulse-{}.axrom", std::process::id()));
+    build(Path::new("examples/pulse"))
+        .unwrap()
+        .publish(&cart)
+        .unwrap();
+    menu.select(cart.clone()).unwrap();
+    std::fs::remove_file(cart).unwrap();
+    menu.event("Enter", [-1.; 2], |which| {
+        assert_eq!(which, Choice::Session);
+        Ok(Some("examples/pulse/session.json".into()))
+    })
+    .unwrap();
+    assert!(!menu.paint(&budgets).unwrap().0.is_empty());
+    assert!(menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap());
+    menu.play(|menu, mut game, schema| {
+        let mut s = Seats::<u8>::new(&schema, menu.slots(), 2).unwrap();
+        s.focus(0, true, |_| unreachable!()).unwrap();
+        s.command(0, KeyCode::F8, state(false, false)).unwrap();
+        s.pad_report(0, 1, Some(GamepadReading::default())).unwrap();
+        for key in [KeyCode::KeyD, KeyCode::ArrowRight, KeyCode::Space] {
+            s.device(1, 1, physical(key, Pressed)).unwrap();
+        }
+        s.device(2, 1, key(Released)).unwrap();
+        let mut pad = GamepadReading {
+            LeftThumbstickX: -1.,
+            RightThumbstickX: -1.,
+            Buttons: PadKey::B,
+            ..Default::default()
+        };
+        s.pad_report(3, 1, Some(pad)).unwrap();
+        pad.Buttons = PadKey::A;
+        s.pad_report(at(1), 1, Some(pad)).unwrap();
+        let mut history = local_history(&schema, 2, WINDOW).unwrap();
+        game.dispatch(
+            Duration::MAX,
+            2,
+            |frame| history.step(frame, &schema, s.row(frame)?),
+            |_| {},
+        )
+        .unwrap();
+        let row = s.row(0).unwrap();
+        assert_eq!(row[0].vectors, [[32767, 0]; 2]);
+        assert_eq!(row[1].vectors, [[-32767, 0]; 2]);
+        let tap = row[0].buttons;
+        assert_eq!((tap.held, tap.pressed, tap.released), (0, 1, 1));
+        assert_eq!(row[1].buttons.held, 2);
+        let result = game.confirmed_result().unwrap();
+        assert_eq!(result.tick, 1);
+        assert_eq!(result.outcome.values, [(1, 0), (2, 1)].into());
+        Ok(false)
+    })
+    .unwrap();
+}
+
+#[test]
+fn four_players_lose_and_regain_only_their_own_controls() {
+    use ActionKind::*;
+    use ax_core::input::Action;
+    use windows::Gaming::Input::{GamepadButtons as PadKey, GamepadReading};
+    let schema = ActionSchema::new(
+        &[
+            ("drive", Vector),
+            ("aim", Vector),
+            ("fire", Button),
+            ("mine", Button),
+            ("throttle", Scalar),
+            ("look", Delta),
+            ("zoom", Delta),
+        ]
+        .map(|(name, kind)| Action { name, kind }),
+    )
+    .unwrap();
+    let mut s = Seats::<u8>::new(&schema, 4, 0).unwrap();
+    let up = state(false, false);
+    s.focus(0, true, |_| unreachable!()).unwrap();
+    s.command(0, KeyCode::F8, up).unwrap();
+    s.inside = true;
+    let neutral = Some(GamepadReading::default());
+    for seat in 1..4 {
+        s.pad_report(0, seat, neutral).unwrap();
+    }
+    let fire = Some(GamepadReading {
+        Buttons: PadKey::A,
+        RightThumbstickY: 1.,
+        LeftTrigger: 1.,
+        ..Default::default()
+    });
+    s.device(1, 1, physical(KeyCode::KeyW, Pressed)).unwrap();
+    s.device(2, 2, DeviceEvent::MouseMotion { delta: (23., -51.) })
+        .unwrap();
+    s.device(
+        3,
+        2,
+        DeviceEvent::MouseWheel {
+            delta: MouseScrollDelta::LineDelta(-1., 2.),
+        },
+    )
+    .unwrap();
+    s.device(4, 2, mouse(Pressed)).unwrap();
+    s.pad_report(5, 1, fire).unwrap();
+    s.pad_report(
+        6,
+        2,
+        Some(GamepadReading {
+            Buttons: PadKey::B,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    s.pad_report(
+        7,
+        3,
+        Some(GamepadReading {
+            LeftThumbstickX: -1.,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let row = s.row(0).unwrap();
+    assert_eq!(row[0].vectors, [[0, 32767], [0, 0]]);
+    assert_eq!(row[0].deltas, [[23, 51], [-120, 240]]);
+    assert_eq!(row[1].vectors, [[0, 0], [0, 32767]]);
+    assert_eq!(row[1].scalars, [65535, 0]);
+    assert_eq!(row[3].vectors, [[-32767, 0], [0, 0]]);
+    assert_eq!(
+        row.iter().map(|v| v.buttons.held).collect::<Vec<_>>(),
+        [2, 1, 2, 0]
+    );
+    s.pad_report(at(1), 1, None).unwrap();
+    let row = s.row(1).unwrap();
+    assert_eq!(row[0].deltas, [[0; 2]; 2]);
+    assert_eq!(row[1].buttons.released, 1);
+    assert_eq!(row[1].vectors, [[0; 2]; 2]);
+    assert_eq!(row[2].buttons.held, 2);
+    assert_eq!(row[3].vectors[0][0], -32767);
+    s.pad_report(at(2), 1, fire).unwrap();
+    assert_eq!(s.row(2).unwrap()[1], Sample::default());
+    s.pad_report(at(3), 1, neutral).unwrap();
+    s.pad_report(at(3) + 1, 1, fire).unwrap();
+    assert_eq!(s.row(3).unwrap()[1].buttons.pressed, 1);
+    s.focus(at(4), false, |_| unreachable!()).unwrap();
+    assert_eq!(s.row(4).unwrap()[1].buttons.released, 1);
+    s.focus(at(5), true, up).unwrap();
+    s.pad_report(at(5), 1, fire).unwrap();
+    assert_eq!(s.row(5).unwrap(), &[Sample::default(); 4]);
 }

@@ -20,7 +20,7 @@ ADR 0028 permits same-executable reproduction only. Keep the source ROM and orde
 
 Run `ax-devkit --help` or `ax-console --help` for an offline walkthrough. Each tool’s `--version` prints its own executable SHA-256, Luau runtime and tick rate. The Console hash matches `identity.player_sha256` in a run receipt.
 
-For a longer Windows playtest, open `ax-console game.axrom`, choose the matching session and select **Play**. The launcher has no CLI tick limit. DevKit `play` lasts 3,600 ticks (30 seconds at 120 Hz), and Console `--ticks` accepts 1 through 4,096. Windows live play supports one or two seats with one button action. Neutral or recorded runs can use other layouts.
+For a longer Windows playtest, open `ax-console game.axrom`, choose the matching session and select **Play**. The launcher has no CLI tick limit. DevKit `play` lasts 3,600 ticks (30 seconds at 120 Hz), and Console `--ticks` accepts 1 through 4,096. Windows live play uses the cartridge’s [declared actions and local seats](#local-controls-on-windows).
 
 Open PowerShell in a private, writable Windows folder containing `ax-devkit.exe` and `ax-console.exe` from the same trusted build. Keep the installation separate from untrusted projects. Use a stable local filesystem with hard links. DevKit carries the example sources; no checkout, network, Cargo, Python or session setup is needed. For `copy` and Workshop **Duplicate**, choose a new folder in the current directory: 1–128 ASCII letters, digits, dots, hyphens or underscores. Start with a letter or digit, avoid reserved device names and don’t end with a dot. In Workshop, use Backspace to correct a refused name, Enter to retry or Escape to cancel. Both applications are GUI executables; wait explicitly and check the exit code before continuing.
 
@@ -445,9 +445,28 @@ $replay = Start-Process ..\ax-console.exe -ArgumentList 'run game.axrom --sessio
 if ($replay.ExitCode -ne 0) { throw 'Playback failed. Check replay/report.json.' }
 ```
 
+## Local controls on Windows
+
+Open a cartridge and its session in Console to see the assignments. Select **More controls** to page through longer lists. Focus the game, move the pointer inside and press **F8** with controls released. For a timed recording, the existing `--split-kbm` flag uses the same assignments. The game chooses its own views.
+
+Try **Inputs** in Workshop or run `ax-devkit copy pulse arena` and `ax-devkit play arena staged`. In Pulse, player one steers with WASD, aims with the arrows, fires with Space or left mouse and guards with E or right mouse. Player two uses the left and right sticks, South and East. Guard to block a shot, release and fire back.
+
+| Actions in declaration order within each kind | Keyboard and mouse | Standard gamepad |
+|---|---|---|
+| Vector | Physical WASD cluster, arrows | Left stick, right stick |
+| Button | Space, E, Q, F, R, C, Z, X, T, G, 1 through 6. Mouse adds left, right, middle and two side buttons | South, East, West, North, LB, RB, stick clicks, D-pad up/down/left/right, Menu, View, LT, RT |
+| Scalar | Requires a pad | LT, RT |
+| Delta | Relative motion with Y up, wheel in units of 120 per notch | No default |
+
+Keyboard and mouse normally share player one. In a solo one-button game use Space. For two or more players with only one to five buttons, the keyboard stays on player one and the mouse belongs to player two, starting with **right**, then left, middle and the side buttons. In a one-button game F2 transfers the mouse between the first two players.
+
+F8 assigns connected standard gamepads in Windows list order to seats without desktop controls first, then to the remaining players in order. For four-player twin-stick play with one keyboard, connect three pads. Games with scalar actions need a pad per player, starting with player one. The title shows current Windows pad numbers. If a pad disconnects, the others keep their seats. Press F8 to fill vacant seats again. On focus return or rejoin, release held controls and center the sticks before pressing again. Keyboard and mouse taps can report both edges in a single tick. Windows pad polling can miss changes between reads.
+
+The development session supports 1–16 slots. Hardware availability determines how many players can control a given game. Buttons above 16 have no live default. Mouse deltas belong to player one. The stick dead zone is 4096/32767 per axis, the trigger dead zone is 2048/65535. After calibration, a trigger button presses at 32768 and releases at 24575. Remapping, hardware qualification and Linux live play remain open. Private loopback still requires two seats with one button each.
+
 ## Record two local seats in a Windows window
 
-Return to the [four-tick duel’s](#try-the-pickup-duel) `play` directory with `pickup.axrom` and `duel.json`. This explicit split overrides the usual shared keyboard/mouse assignment. It requires one keyboard, one mouse, two slots and exactly one declared button (`move` here). No controller is required. Use a fresh output name each run.
+Return to the [four-tick duel’s](#try-the-pickup-duel) `play` directory with `pickup.axrom` and `duel.json`. This duel uses a keyboard, a mouse, two slots and one declared button (`move`). No controller is required. Use a fresh output name each run.
 
 ```sh
 "$bin/ax-console" window pickup.axrom --session duel.json --ticks 3600 --split-kbm --out keyboard
@@ -473,7 +492,7 @@ done
 
 Compare each `report.json` with its own replay: same Console, ROM, context, actions and input hashes, `forward: 3600`, `last_confirmed: 3599` and identical `result` including tick. Keep the original ROM, session and binary.
 
-Windows raw events are timestamped on delivery against the drive's monotonic origin, not the hardware clock. Equal times retain delivery order. More than 4096 pending transitions and transfer requests aborts instead of dropping edges. The first bound event per class selects its device until removal. An arrival or unidentified removal requires F8 again for any still-unclaimed class, not for an established owner. F8 and focus recovery read the window thread's message state, not later queued changes. Windows aggregates acquisition state by class. Alt, Windows or Ctrl held at Space-down reserves that press through Space-up. Multiple keyboards or mice, other layouts, gamepads and other OS backends are outside this check.
+Windows raw events are timestamped on delivery against the drive's monotonic origin, not the hardware clock. Equal times retain delivery order. More than 4096 pending transitions and transfer requests aborts instead of dropping edges. The first bound event per class selects its device until removal. An arrival or unidentified removal requires F8 again for any still-unclaimed class, not for an established owner. F8 and focus recovery read the window thread's message state, not later queued changes. Windows aggregates acquisition state by class. Holding Alt, Windows or Ctrl when a gameplay key goes down reserves that press through key-up. This specific check covers one keyboard and one mouse.
 
 Windows 11 (build 26200): `cargo test --locked --release --bin ax-console local:: -- --nocapture` exercises generated events across dispatch cadences. `cargo test --locked --release --test console unarmed_window -- --ignored` exercises a real unarmed window, recording, rejection and CPU replay. Neither demonstrates physical presses, focus recovery or unplug. Those checks remain pending; this is not hardware qualification.
 

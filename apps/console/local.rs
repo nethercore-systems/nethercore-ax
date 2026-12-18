@@ -1,31 +1,26 @@
-//! Opt-in Windows input. Space for one seat, plus right mouse for a second.
+//! Route desktop controls to the same per-seat sampler used by recorded Game input.
+mod layout;
+mod pads;
 use super::{ActionSchema, Failure, Frame, GgrsError, Result, Sample, Value, files, json};
 use ax_core::input::{
     ActionKind, ActionSampler, Button, DigitalEvent as Event, Source, TimedDigitalEvent, tick_at,
 };
 use ax_core::scheduler::{TICK_HZ, tick_deadline_ns};
+pub(crate) use layout::Layout;
+use layout::{RIGHT, Snapshot};
+use pads::{Apartment, Pad};
 use std::{collections::VecDeque, path::Path};
 use windows_sys::Win32::UI::{
     Input::KeyboardAndMouse::{
-        GetKeyState, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_RBUTTON, VK_RCONTROL, VK_RMENU,
-        VK_RWIN, VK_SPACE,
+        GetKeyState, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RWIN,
     },
     WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON},
 };
 use winit::{
-    event::{DeviceEvent, DeviceId, RawKeyEvent, WindowEvent},
-    keyboard::KeyCode,
+    event::{DeviceEvent, DeviceId, MouseScrollDelta, WindowEvent},
+    keyboard::{KeyCode, PhysicalKey},
 };
 
-const SPACE: Button = Button {
-    device: 0,
-    control: 0,
-};
-const RIGHT: Button = Button {
-    device: 1,
-    control: 0,
-};
-const CONTROLS: [Button; 2] = [SPACE, RIGHT];
 // The Windows menu, layout switcher and IME use modified Space. Track each
 // side separately so releasing one modifier can't clear another.
 const SHORTCUTS: [(KeyCode, u16); 6] = [
@@ -44,7 +39,11 @@ const MAX_PENDING: usize = 4096;
 mod tests;
 
 pub struct Seats<Id = DeviceId> {
-    name: Box<str>,
+    layout: Layout,
+    pads: Vec<Pad>,
+    apartment: Option<Apartment>,
+    join_pads: bool,
+    pads_unavailable: bool,
     samplers: Box<[ActionSampler]>,
     focused: bool,
     inside: bool,
@@ -55,7 +54,7 @@ pub struct Seats<Id = DeviceId> {
     transfers: VecDeque<u64>,
     shared: bool,
     mouse_down: bool,
-    presses: [usize; 2],
+    presses: Vec<usize>,
     samples: Vec<Sample>,
     // Unrecorded desktop play retains only the last row for stalled retries.
     live_frame: Option<Frame>,
@@ -67,41 +66,41 @@ fn down(vk: u16) -> bool {
     unsafe { GetKeyState(i32::from(vk)) < 0 }
 }
 
-fn snapshot() -> [bool; 2] {
-    // SAFETY: read-only integer metric. Match raw button 1 (physical right)
-    // even when Windows delivers it as the logical left button.
-    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 };
-    button_state(swapped, down)
-}
-
-fn button_state(swapped: bool, at_message: impl Fn(u16) -> bool) -> [bool; 2] {
-    [VK_SPACE, if swapped { VK_LBUTTON } else { VK_RBUTTON }].map(at_message)
+fn snapshot(layout: &Layout) -> Snapshot {
+    // SAFETY: match the physical button reported by raw input even when the
+    // user has swapped the logical buttons.
+    layout.snapshot(unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }, down)
 }
 
 impl<Id: Copy + Eq> Seats<Id> {
     pub fn new(cart: &ActionSchema, slots: usize, ticks: u16) -> Result<Self> {
-        let [(name, ActionKind::Button)] = cart.declarations() else {
-            return Err(Failure::input("expected_one_button", "actions"));
-        };
-        if !(1..=CONTROLS.len()).contains(&slots) {
-            return Err(Failure::input("expected_one_or_two_slots", "session.slots"));
+        if !(1..=ax_core::input::MAX_SLOTS).contains(&slots) {
+            return Err(Failure::input("invalid_slots", "session.slots"));
         }
-        let sampler = |button| {
-            ActionSampler::new(
-                TICK_HZ,
-                cart.clone(),
-                None,
-                &[(name, Source::Button(button))],
-            )
-            .map_err(|_| Failure::host("binding_failed", "inputs"))
-        };
+        // A successful timed take must fit the same reader used for replay,
+        // even when action names expand to JSON escape sequences.
+        if ticks != 0 && cart.recording_json().len() > super::input::JSON_LIMIT {
+            return Err(Failure::input("too_large", "input_schema"));
+        }
+        let layout = Layout::new(cart, slots);
+        let samplers = (0..slots)
+            .map(|seat| {
+                ActionSampler::new(
+                    TICK_HZ,
+                    cart.clone(),
+                    Some(pads::device(seat)),
+                    &layout.bindings(seat, false),
+                )
+                .map_err(|_| Failure::host("binding_failed", "inputs"))
+            })
+            .collect::<Result<_>>()?;
         Ok(Self {
-            name: name.clone(),
-            samplers: CONTROLS[..slots]
-                .iter()
-                .copied()
-                .map(sampler)
-                .collect::<Result<_>>()?,
+            layout,
+            samplers,
+            pads: (0..slots).map(|_| Pad::default()).collect(),
+            apartment: None,
+            join_pads: false,
+            pads_unavailable: false,
             focused: false,
             inside: false,
             enabled: [false; 2],
@@ -111,7 +110,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             transfers: VecDeque::new(),
             shared: false,
             mouse_down: false,
-            presses: [0; 2],
+            presses: vec![0; slots],
             samples: Vec::with_capacity(usize::from(ticks.max(1)) * slots),
             live_frame: (ticks == 0).then_some(-1),
         })
@@ -130,37 +129,57 @@ impl<Id: Copy + Eq> Seats<Id> {
         Ok(())
     }
 
-    fn acquire(&mut self, ns: u64, down: [bool; 2], selected: [bool; 2]) -> Result<()> {
-        for (i, button) in CONTROLS.into_iter().take(self.samplers.len()).enumerate() {
-            if selected[i] {
+    fn acquire(&mut self, ns: u64, state: Snapshot, selected: [bool; 2]) -> Result<()> {
+        for (i, controls) in [state.keys, state.mouse].into_iter().enumerate() {
+            if selected[i] && (i == 0 || self.layout.mouse_enabled()) {
                 self.enabled[i] = true;
-                self.push(ns, Event::ButtonState(button, down[i]))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn focus(&mut self, ns: u64, focused: bool, state: impl FnOnce() -> [bool; 2]) -> Result<()> {
-        if self.focused != focused {
-            self.focused = focused;
-            if !focused {
-                self.modifiers.fill(false);
-                self.push(ns, Event::FocusLost)?;
-            } else {
-                self.push(ns, Event::FocusGained)?;
-                if self.enabled.contains(&true) {
-                    self.acquire(ns, state(), self.enabled)?;
+                for (button, down) in controls {
+                    self.push(ns, Event::ButtonState(button, down))?;
                 }
             }
         }
         Ok(())
     }
 
-    fn command(&mut self, ns: u64, key: KeyCode, state: impl FnOnce() -> [bool; 2]) -> Result<()> {
+    fn focus(
+        &mut self,
+        ns: u64,
+        focused: bool,
+        state: impl FnOnce(&Layout) -> Snapshot,
+    ) -> Result<()> {
+        if self.focused != focused {
+            self.focused = focused;
+            if !focused {
+                self.modifiers.fill(false);
+                for pad in &mut self.pads {
+                    pad.forget();
+                }
+                self.join_pads = false;
+                self.push(ns, Event::FocusLost)?;
+            } else {
+                self.push(ns, Event::FocusGained)?;
+                if self.enabled.contains(&true) {
+                    self.acquire(ns, state(&self.layout), self.enabled)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn command(
+        &mut self,
+        ns: u64,
+        key: KeyCode,
+        state: impl FnOnce(&Layout) -> Snapshot,
+    ) -> Result<()> {
         if self.focused && key == KeyCode::F8 {
             // Rejoin only missing devices. Do not reset the other seat's held contribution.
-            self.acquire(ns, state(), self.enabled.map(|enabled| !enabled))?;
-        } else if self.focused && key == KeyCode::F2 && self.enabled[1] {
+            self.acquire(
+                ns,
+                state(&self.layout),
+                self.enabled.map(|enabled| !enabled),
+            )?;
+        } else if self.focused && key == KeyCode::F2 && self.enabled[1] && self.layout.single {
             self.room()?;
             self.transfers.push_back(tick_at(ns, TICK_HZ));
         }
@@ -182,9 +201,12 @@ impl<Id: Copy + Eq> Seats<Id> {
                 is_synthetic: false,
                 ..
             } if event.state.is_pressed() && !event.repeat => {
-                if let winit::keyboard::PhysicalKey::Code(code) = event.physical_key {
-                    if self.focused && code == KeyCode::F8 && !self.enabled[0] {
-                        self.modifiers = SHORTCUTS.map(|(_, vk)| down(vk));
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if self.focused && code == KeyCode::F8 {
+                        if !self.enabled[0] {
+                            self.modifiers = SHORTCUTS.map(|(_, vk)| down(vk));
+                        }
+                        self.join_pads = true;
                     }
                     self.command(ns, code, snapshot)?;
                 }
@@ -195,55 +217,86 @@ impl<Id: Copy + Eq> Seats<Id> {
     }
 
     pub fn device(&mut self, ns: u64, id: Id, event: DeviceEvent) -> Result<()> {
-        let (index, state) = match event {
+        let (button, state) = match event {
             DeviceEvent::Added | DeviceEvent::Removed => {
                 // Hotplug carries no class. An unclaimed F8 snapshot cannot
                 // authorize a later arrival. Only removal can evict an owner.
                 let lost = (matches!(event, DeviceEvent::Removed)
                     && self.owners.contains(&Some(id)))
                 .then_some(id);
-                for (i, button) in CONTROLS.into_iter().enumerate() {
+                for i in 0..2 {
                     if self.enabled[i] && self.owners[i] == lost {
-                        if button == SPACE {
+                        if i == 0 {
                             self.modifiers.fill(false);
                         }
                         self.owners[i] = None;
                         self.enabled[i] = false;
-                        self.push(ns, Event::DeviceLost(button.device))?;
+                        self.push(ns, Event::DeviceLost(i as u16))?;
                     }
                 }
                 return Ok(());
             }
-            DeviceEvent::Key(RawKeyEvent {
-                physical_key,
-                state,
-            }) if physical_key == KeyCode::Space => (0, state),
-            DeviceEvent::Key(key)
-                if self.focused
-                    && self.enabled[0]
-                    && self.owners[0].is_none_or(|owner| owner == id) =>
-            {
-                if let Some(i) = SHORTCUTS
-                    .iter()
-                    .position(|&(code, _)| key.physical_key == code)
-                {
-                    self.modifiers[i] = key.state.is_pressed();
+            DeviceEvent::Key(key) => {
+                let PhysicalKey::Code(code) = key.physical_key else {
+                    return Ok(());
+                };
+                if let Some(i) = SHORTCUTS.iter().position(|&(k, _)| code == k) {
+                    if self.accepts(0, id) {
+                        self.modifiers[i] = key.state.is_pressed();
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                let Some(button) = self.layout.keyboard(code) else {
+                    return Ok(());
+                };
+                (button, key.state)
             }
-            // winit's Windows raw mouse button indices start at zero.
-            DeviceEvent::Button { button: 1, state } if self.inside || !state.is_pressed() => {
-                (1, state)
+            DeviceEvent::Button { button, state } if self.inside || !state.is_pressed() => {
+                let Some(button) = self.layout.mouse(button) else {
+                    return Ok(());
+                };
+                (button, state)
+            }
+            DeviceEvent::MouseMotion { delta: (x, y) } => {
+                return self.relative(ns, id, [x as i32, -y as i32], [0; 2]);
+            }
+            DeviceEvent::MouseWheel { delta } => {
+                let wheel = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => [x, y].map(|v| (v * 120.).round() as i32),
+                    MouseScrollDelta::PixelDelta(d) => [d.x.round() as i32, d.y.round() as i32],
+                };
+                return self.relative(ns, id, [0; 2], wheel);
             }
             _ => return Ok(()),
         };
-        if self.focused && self.enabled[index] && *self.owners[index].get_or_insert(id) == id {
+        let index = usize::from(button.device);
+        if self.accepts(index, id) {
+            self.owners[index] = Some(id);
             if index == 0 && state.is_pressed() && self.modifiers.contains(&true) {
-                // Gate repeats until Space-up, even if Alt comes up first. A
+                // Gate repeats until key-up, even if Alt comes up first. A
                 // snapshot never cancels a legitimate already-held binding.
-                return self.push(ns, Event::ButtonState(SPACE, true));
+                return self.push(ns, Event::ButtonState(button, true));
             }
-            self.push(ns, Event::Button(CONTROLS[index], state.is_pressed()))?;
+            self.push(ns, Event::Button(button, state.is_pressed()))?;
+        }
+        Ok(())
+    }
+
+    fn accepts(&self, index: usize, id: Id) -> bool {
+        self.focused && self.enabled[index] && self.owners[index].is_none_or(|owner| owner == id)
+    }
+
+    fn relative(&mut self, ns: u64, id: Id, motion: [i32; 2], wheel: [i32; 2]) -> Result<()> {
+        if self.inside && self.layout.deltas && self.accepts(1, id) {
+            self.owners[1] = Some(id);
+            self.push(
+                ns,
+                Event::Relative {
+                    device: 1,
+                    motion,
+                    wheel,
+                },
+            )?;
         }
         Ok(())
     }
@@ -271,7 +324,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             for (sampler, count) in self.samplers.iter_mut().zip(&mut self.presses) {
                 let mut events = self.pending.as_slice();
                 let sample = sampler.sample(&mut events).map_err(invalid)?;
-                *count += sample.buttons.pressed as usize;
+                *count += sample.buttons.pressed.count_ones() as usize;
                 self.samples.push(sample);
                 consumed = self.pending.len() - events.len();
             }
@@ -293,15 +346,14 @@ impl<Id: Copy + Eq> Seats<Id> {
             }
             if transfer {
                 self.shared = !self.shared;
-                let mouse = (self.name.as_ref(), Source::Button(RIGHT));
-                let routes = [(self.name.as_ref(), Source::Button(SPACE)), mouse];
-                let split = 1 + usize::from(self.shared);
-                self.samplers[0]
-                    .rebind(None, &routes[..split])
-                    .map_err(invalid)?;
-                self.samplers[1]
-                    .rebind(None, &routes[split..])
-                    .map_err(invalid)?;
+                for seat in 0..2 {
+                    self.samplers[seat]
+                        .rebind(
+                            Some(pads::device(seat)),
+                            &self.layout.bindings(seat, self.shared),
+                        )
+                        .map_err(invalid)?;
+                }
                 self.pending.insert(
                     0,
                     TimedDigitalEvent {
@@ -325,7 +377,7 @@ impl<Id: Copy + Eq> Seats<Id> {
                 "up"
             }
         };
-        let join = if self.enabled[..width].contains(&false) {
+        let join = if !self.enabled[0] || (self.layout.mouse_enabled() && !self.enabled[1]) {
             "F8: enable input | "
         } else {
             ""
@@ -335,6 +387,25 @@ impl<Id: Copy + Eq> Seats<Id> {
         } else {
             ""
         };
+        if !self.layout.single
+            || width > 2
+            || self.pads.iter().any(Pad::joined)
+            || self.pads_unavailable
+        {
+            let mut title = format!("Nethercore AX Console | {controls}{join}");
+            title.push_str(&self.layout.summary(self.shared));
+            for (i, pad) in self.pads.iter().enumerate() {
+                if pad.joined() {
+                    title.push_str(&format!(" | P{} pad {}", i + 1, pad.number));
+                } else if i >= self.layout.desktop_seats() {
+                    title.push_str(&format!(" | P{} needs pad (F8)", i + 1));
+                }
+            }
+            if self.pads_unavailable {
+                title.push_str(" | Controller service unavailable");
+            }
+            return title;
+        }
         if width == 1 {
             return format!(
                 "Nethercore AX Console | {controls}{join}Space: 1 | 1: {} ({})",
@@ -358,10 +429,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         artifacts: &mut Vec<Value>,
         identity: &mut Value,
     ) -> Result<()> {
-        let schema = serde_json::to_vec(
-            &json!({"version":1,"actions":[{"name":self.name,"kind":"button"}]}),
-        )
-        .unwrap();
+        let schema = self.layout.schema.recording_json();
         let bytes: Vec<_> = self
             .samples
             .into_iter()

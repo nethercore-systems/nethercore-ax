@@ -22,19 +22,33 @@ return function(event, x, y, names, selected, setup, slots, message, windows, in
     elseif selected then
         line(nil, selected, 4)
         if setup then
-            local controls = if slots == 1 then 'Space' else 'Space / right mouse'
-            line(nil, 'Local: '..controls..'    F8 Enable    F5 Reset', 26)
-            line('play', 'Play: '..setup, 48)
+            local devices = if setup.desktop == 2 then 'P1 keys  P2 mouse' else 'P1 keys/mouse'
+            if setup.single then devices = if slots == 1 then 'P1 Space' else 'P1 Space  P2 right mouse' end
+            if slots > setup.desktop then
+                local first = setup.desktop + 1
+                devices ..= '  P'..first..(if slots > first then '-'..slots else '')..' pad'
+            end
+            line(nil, devices..'  F8 Join  F5 Reset', 26)
+            line('play', 'Play: '..setup.name, 48)
         else
             line(nil, 'Select the session JSON supplied with this game.', 48)
         end
         line('session', 'Choose session file...', 70)
-        if slots == 2 then
+        if slots == 2 and setup.single then
             line(nil, 'Loopback    F8 Enable Space    Esc Disconnect', 94)
             line(if invited then 'join' else 'host', if invited then 'Join' else 'Host - open second Console', 116)
             if not invited then line('seat', 'Host seat: '..seat, 138) end
             line('input', if input then 'Clear: '..input else 'Choose seat recording...', 160)
             line('late', 'Delay tick: '..(late or 'Off')..'    Enter digits / Backspace', 182)
+        elseif setup then
+            local first = state.first or 1
+            for i = first, first + 3 do
+                if not setup.actions[i] then break end
+                line(nil, setup.actions[i], 94 + (i-first)*22)
+            end
+            if #setup.actions > 4 then
+                line('more', 'More controls    '..first..' of '..#setup.actions, 182)
+            end
         end
         line('back', 'Back to cartridges', 204)
     else
@@ -59,6 +73,11 @@ return function(event, x, y, names, selected, setup, slots, message, windows, in
     end
     local action = widgets.update(rows, state, event, x, y)
     if action then state.capture = nil end
+    if action == 'more' then
+        local next = (state.first or 1) + 4
+        state.first = if next > #setup.actions then 1 else next
+        return nil
+    end
     if action == 'late' then return nil end
     return action
 end
