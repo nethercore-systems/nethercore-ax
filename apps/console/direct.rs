@@ -415,7 +415,7 @@ fn play<'a>(
         late,
         samples,
     } = round;
-    let build = files::console_hash().map_err(|_| Failure::host("hash_failed", "console"))?;
+    let build = launch::current_hash().map_err(|_| Failure::host("hash_failed", "console"))?;
     let seats = wire.seats();
     let setup = installation
         .bind(&seats, wire.local, build.into())

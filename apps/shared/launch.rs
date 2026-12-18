@@ -1,8 +1,10 @@
 //! Shared by DevKit and the standalone Console.
 #[path = "frames.rs"]
 pub mod frames;
+use ax_core::scheduler::TICK_HZ;
 use serde::Deserialize;
-use std::{fs, io, path::Path};
+use sha2::{Digest, Sha256};
+use std::{ffi::OsString, fs, io, io::Write, path::Path};
 
 // Derived structs also accept positional sequences. Ask Serde for a map
 // without collecting it into a Value, which would discard duplicate keys.
@@ -33,6 +35,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 
 pub const JSON_LIMIT: usize = 16 << 10;
 pub const MAX_TICKS: u16 = 4096;
+pub const PLAY_TICKS: u16 = 3600;
 pub const REPORT_LIMIT: usize = 64 << 10;
 
 // Fixed for Console runs, even without a recording to compare against.
@@ -40,6 +43,70 @@ pub const RUNTIME: &str = "Luau 748 / O0 / debug 1";
 pub const WINDOW: usize = 3;
 pub const INPUT_DELAY: usize = 0;
 pub const MANIFEST_VERSION: u16 = 2;
+
+pub fn executable_hash(file: fs::File) -> io::Result<sha2::digest::Output<Sha256>> {
+    let mut reader = ax_core::peer::Hashed(file, Sha256::new());
+    io::copy(&mut reader, &mut io::sink())?;
+    Ok(reader.1.finalize())
+}
+
+pub fn current_hash() -> io::Result<sha2::digest::Output<Sha256>> {
+    #[cfg(target_os = "linux")]
+    let exe = fs::File::open("/proc/self/exe")?;
+    #[cfg(not(target_os = "linux"))]
+    let exe = fs::File::open(std::env::current_exe()?)?;
+    executable_hash(exe)
+}
+
+/// Both standalone tools describe the same handoff, even without a checkout.
+pub fn cli_info(args: &[OsString], usage: &str) -> Option<io::Result<()>> {
+    let [flag] = args else { return None };
+    let version = match flag.to_str()? {
+        "--version" => true,
+        "-h" | "--help" => false,
+        _ => return None,
+    };
+    #[cfg(windows)]
+    attach_cli(true);
+    let mut out = io::stdout().lock();
+    if version {
+        return Some(current_hash().and_then(|hash| {
+            writeln!(
+                out,
+                "{} {RUNTIME}, {TICK_HZ} Hz, SHA-256 {hash:x}",
+                env!("CARGO_BIN_NAME")
+            )
+        }));
+    }
+    Some(writeln!(
+        out,
+        "{usage}
+
+Quick start with both tools on PATH in a writable folder
+In PowerShell append | Out-Host to each AX command to wait for it to finish.
+  ax-devkit copy pickup p
+  ax-devkit check p stage
+  cd stage
+  ax-console run game.axrom --session session.json --ticks 1 --neutral --out first
+
+Console runs use bare file names in the current folder. Use session.json
+without ./ or subfolders. Give --out a new folder name for every run.
+Use regular files. Names start with an ASCII letter or digit and may include
+dots, underscores and hyphens (1-{IDENTIFIER_BYTES} bytes, no trailing dot or device name).
+
+Console --ticks accepts 1-{MAX_TICKS} at {TICK_HZ} Hz. DevKit play stops after {PLAY_TICKS} ticks
+({} seconds of game time). Live input is Windows only and requires two seats
+with one button action. For a timed window on Windows, run this from stage
+  ax-console window game.axrom --session session.json --ticks {PLAY_TICKS} --split-kbm --out live
+
+For longer Windows play, run ax-console game.axrom from stage. In the launcher
+choose session.json and Play. Focus the window with the pointer inside, release
+both controls, press F8, then use Space and the right mouse button.
+
+Offline help is available via ax-console --help and ax-devkit --help.",
+        PLAY_TICKS / TICK_HZ
+    ))
+}
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]

@@ -22,6 +22,7 @@ use std::{
 const USAGE: &str = "usage: ax-devkit [COMMAND]
   No arguments                  Open the editor
   -h, --help                    Show this help
+  --version                     Show runtime and executable SHA-256
   examples                      List projects and controls
   copy NAME NEW_DIR             Copy editable sources
   try NAME NEW_DIR              Copy, build and run (windowed examples need Windows)
@@ -60,10 +61,14 @@ impl fmt::Display for Error {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let Some(info) = launch::cli_info(&args, USAGE) {
+        return Ok(info?);
+    }
+    #[cfg(windows)]
+    launch::attach_cli(!args.is_empty());
     let mut out = io::stdout().lock();
     let job = match args.as_slice() {
         [] => return workshop::run(),
-        [flag] if flag == "-h" || flag == "--help" => return Ok(writeln!(out, "{USAGE}")?),
         [cmd, project, options @ ..] if cmd == "test" => {
             let mut selected = None;
             let mut capture = false;
@@ -130,8 +135,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 impl std::error::Error for Error {}
 
 fn main() -> ExitCode {
-    #[cfg(windows)]
-    launch::attach_cli(env::args_os().len() > 1);
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

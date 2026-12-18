@@ -290,7 +290,7 @@ impl<'a> Run<'a> {
             })
             .transpose()?;
         self.identity = json!({
-            "player_sha256": format!("{:x}", files::console_hash().map_err(|_| Failure::host("hash_failed", "console"))?),
+            "player_sha256": format!("{:x}", launch::current_hash().map_err(|_| Failure::host("hash_failed", "console"))?),
             "runtime": launch::RUNTIME, "hz": TICK_HZ, "paced": paced,
             "prediction_window": WINDOW, "input_delay": launch::INPUT_DELAY, "roster": "local",
             "required": ["cpu_game"], "effective": ["cpu_game"], "neutral": !split && sample_file.is_none() && recording.is_none()
@@ -830,6 +830,7 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
 const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
   No arguments or FILE.axrom    Open the launcher (offline play on Windows)
   -h, --help                    Show this help
+  --version                     Show runtime and executable SHA-256
   run ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] [--frames FILE] --out NEW_DIR
   run ROM --replay FILE.axr [--inspect AT --watch NAME] --out NEW_DIR
   draw ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
@@ -840,10 +841,8 @@ const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
 
 INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
 Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
---frames selects offscreen Vulkan frames; see docs/console.md for JSON and limits.
-On Windows, window also accepts --split-kbm instead of INPUT [--paced].
-Peer requires a provisioned loopback session. Use regular files and a new
-output folder name in the current directory.";
+--frames selects offscreen Vulkan frames using a JSON request.
+Peer requires a provisioned loopback session.";
 
 #[cfg(windows)]
 fn pipe_bytes(pipe: &impl std::os::windows::io::AsRawHandle) -> Option<u32> {
@@ -870,26 +869,51 @@ fn main() -> ExitCode {
     if let Some(path) = launcher::route(&args) {
         return desktop::open(path);
     }
-    let help = matches!(args.as_slice(), [flag] if flag == "-h" || flag == "--help");
-    #[cfg(windows)]
-    launch::attach_cli(help);
-    let result = if help {
-        writeln!(std::io::stdout(), "{USAGE}").map_err(|_| Failure::host("write_failed", "stdout"))
+    let result = if let Some(info) = launch::cli_info(&args, USAGE) {
+        info.map_err(|_| {
+            if args[0] == "--version" {
+                Failure::host("info_failed", "console")
+            } else {
+                Failure::host("write_failed", "stdout")
+            }
+        })
     } else {
+        #[cfg(windows)]
+        launch::attach_cli(false);
         command(args.into_iter())
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            let mut err = std::io::stderr().lock();
             let _ = writeln!(
-                std::io::stderr(),
+                err,
                 "Nethercore AX Console: {}: {} ({})",
-                e.status,
-                e.reason,
-                e.field
+                e.status, e.reason, e.field
             );
-            if e.reason == "usage" {
-                let _ = writeln!(std::io::stderr(), "Run ax-console --help for syntax.");
+            match e.reason {
+                "usage" => {
+                    let _ = writeln!(err, "Run ax-console --help for syntax.");
+                }
+                "unsafe_path" if e.field == "out" => {
+                    let _ = writeln!(
+                        err,
+                        "Give --out a new bare folder name in the current directory."
+                    );
+                }
+                "unsafe_path" => {
+                    let _ = writeln!(
+                        err,
+                        "Use a regular file with a bare file name in the current directory. Omit ./ and subfolders."
+                    );
+                }
+                "tick_range" => {
+                    let _ = writeln!(
+                        err,
+                        "Use --ticks 1-{MAX_TICKS} at {TICK_HZ} Hz. For longer Windows play, open the ROM in the launcher."
+                    );
+                }
+                _ => {}
             }
             ExitCode::from(e.exit)
         }

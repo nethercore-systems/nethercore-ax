@@ -70,13 +70,3 @@ pub fn hash(bytes: &[u8]) -> String {
 }
 
 pub use ax_core::peer::Hashed;
-
-pub fn console_hash() -> io::Result<sha2::digest::Output<Sha256>> {
-    #[cfg(target_os = "linux")]
-    let exe = File::open("/proc/self/exe")?;
-    #[cfg(not(target_os = "linux"))]
-    let exe = File::open(std::env::current_exe()?)?;
-    let mut reader = Hashed(exe, Sha256::new());
-    io::copy(&mut reader, &mut io::sink())?;
-    Ok(reader.1.finalize())
-}

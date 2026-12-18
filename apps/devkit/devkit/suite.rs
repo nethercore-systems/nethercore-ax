@@ -348,10 +348,9 @@ pub fn execute(
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let file =
         fs::File::open(&path).map_err(|e| Error::Stage(format!("cannot open {name}: {e}")))?;
-    let mut exe = Hashed(file, Sha256::new());
-    io::copy(&mut exe, &mut io::sink())
+    let digest = launch::executable_hash(file)
         .map_err(|e| Error::Stage(format!("cannot hash {name}: {e}")))?;
-    let console = format!("{:x}", exe.1.finalize());
+    let console = format!("{digest:x}");
     let mut nonce = [0; 8];
     getrandom::getrandom(&mut nonce)
         .map_err(|e| Error::Stage(format!("cannot name test folder: {e}")))?;

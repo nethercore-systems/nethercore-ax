@@ -18,6 +18,10 @@ ADR 0028 permits same-executable reproduction only. Keep the source ROM and orde
 
 ## Play and copy staged examples
 
+Run `ax-devkit --help` or `ax-console --help` for an offline walkthrough. Each tool’s `--version` prints its own executable SHA-256, Luau runtime and tick rate. The Console hash matches `identity.player_sha256` in a run receipt.
+
+For a longer Windows playtest, open `ax-console game.axrom`, choose the matching session and select **Play**. The launcher has no CLI tick limit. DevKit `play` lasts 3,600 ticks (30 seconds at 120 Hz), and Console `--ticks` accepts 1 through 4,096. Live controls currently require two seats and one button action. Neutral or recorded runs can use other layouts.
+
 Open PowerShell in a private, writable Windows folder containing `ax-devkit.exe` and `ax-console.exe` from the same trusted build. Keep the installation separate from untrusted projects. Use a stable local filesystem with hard links. DevKit carries the example sources; no checkout, network, Cargo, Python or session setup is needed. For `copy` and Workshop **Duplicate**, choose a new folder in the current directory: 1–128 ASCII letters, digits, dots, hyphens or underscores. Start with a letter or digit, avoid reserved device names and don’t end with a dot. In Workshop, use Backspace to correct a refused name, Enter to retry or Escape to cancel. Both applications are GUI executables; wait explicitly and check the exit code before continuing.
 
 ```powershell
