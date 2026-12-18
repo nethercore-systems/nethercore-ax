@@ -3,6 +3,7 @@
 use super::{scene, valid_id};
 use glam::{DQuat, DVec4, Mat4, Quat};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 type Result<T> = std::result::Result<T, &'static str>;
 const ROOT: u32 = u32::MAX;
@@ -425,6 +426,49 @@ impl<'a> Skin<'a> {
             (0..self.clips)
                 .map(move |_| Self::metadata(&mut data).expect("validated clip directory"))
         })
+    }
+
+    /// Bind a motion to its authored channels, independent of animation order and label.
+    /// Legacy single-clip records already carry an explicit ID.
+    pub fn bindings(self) -> impl Iterator<Item = String> {
+        let mut hashes = vec![Sha256::new(); if self.names.is_empty() { 0 } else { self.clips }];
+        let mut data = self.joints;
+        if !hashes.is_empty() {
+            for joint in 0..self.joint_count() {
+                let row = take(&mut data, 44 + self.clips).expect("validated joint");
+                for (&count, hash) in row[44..].iter().zip(&mut hashes) {
+                    if count == 0 {
+                        continue;
+                    }
+                    // A validated joint has at most one track per path. Sort the
+                    // borrowed records by TRS without copying any keys or samples.
+                    let mut paths = [&[][..]; 3];
+                    for _ in 0..count {
+                        let start = data;
+                        let track = Track::read(&mut data).expect("validated channel");
+                        paths[track.path as usize] = &start[..start.len() - data.len()];
+                    }
+                    hash.update((joint as u32).to_le_bytes());
+                    hash.update([count]);
+                    for channel in paths {
+                        hash.update(channel);
+                    }
+                }
+            }
+        }
+        hashes.into_iter().map(|hash| {
+            let key = u128::from_be_bytes(hash.finalize()[..16].try_into().unwrap());
+            format!("@{key:032x}")
+        })
+    }
+
+    /// Each extra alias and each started 4 KiB of channel data cost one load unit.
+    pub(crate) fn binding_work(self) -> usize {
+        if self.names.is_empty() {
+            0
+        } else {
+            self.clips + self.joints.len().div_ceil(4096)
+        }
     }
 
     /// Model-space palette for a single instance. None selects the unanimated TRS.

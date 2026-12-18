@@ -89,6 +89,19 @@ Choose the call for your mesh inside `draw`. An RGB24 number or material table r
 
 Keep **Normals** enabled. A solid color needs no images. For paint, connect a Base Color image and export UVs. Enable **Tangents** when using a normal map. Use the same image size, first UV set, Repeat and either Closest or Linear throughout a material. AX uses a single texture level. Enable **Backface Culling** for a front-only sheet or leave it off to light both faces. Run `ax-devkit inspect rom game.axrom` to check factors, side visibility, filtering, map order and clip IDs. The three `maps` entries are base, ORME and normal. Zero means absent. [Import limits and color rules](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318) apply.
 
+### Bind a motion
+
+Export the project, then run `ax-devkit inspect rom game.axrom`. Find the mesh ID. Under `clips`, match the display label and duration in `named` to the same row in `bindings`. Copy that key into a Luau constant. Flight's cyan kite uses this one.
+
+```luau
+local rise = "@f0ab3e5df792f9ab91f5e07bbed848dc"
+ax.mesh("kite", world, nil, rise, seconds)
+```
+
+A binding follows the same channels through a rename, reorder or new animation. Duplicate labels are fine. Identical motions on the same rig share a key. Changing targets, interpolation, times or values can change the key. Inspect the new export and update the constant after checking the pose. An absent key fails in draw. Use DevKit Play or a test with `--capture` to see the line and available choices.
+
+For deliberate source-order selection, `ids` lists `clip-0`, `clip-1` and so on. Display labels such as `Rise` can repeat and cannot select a motion. Older single-clip assets with no `named` rows keep their explicit ID.
+
 ### Compatibility and fixtures
 
 Older Game entries can still read `s.held`, `s.pressed` and `s.released` (low eight bits only), `s.axis` (first vector X) and `s.motion` (first delta pair only). Holding just the ninth button gives `s.buttons.held[1] == 256` but `s.held == 0`. The global `random_u16()` is an alias, not a second stream. The [schema-1 duel](../examples/duel) uses `axis` and omits actions. It tests export; the Console rejects it with `missing_schema`.

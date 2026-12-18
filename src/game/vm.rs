@@ -150,7 +150,11 @@ impl Vm {
     ) -> Result<Self, Fault> {
         let assets = || rom.into_iter().flat_map(|r| r.meshes());
         let catalog_work: u32 = assets()
-            .map(|m| 3 + m.skin.map_or(0, |s| s.clip_count() as u32))
+            .map(|m| {
+                3 + m
+                    .skin
+                    .map_or(0, |s| (s.clip_count() + s.binding_work()) as u32)
+            })
             .sum();
         let (wrapper, guest) = super::compile::compile(source)?;
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
@@ -218,7 +222,11 @@ impl Vm {
                     ffi::lua_rawseti(l, -2, 2);
                     ffi::lua_createtable(l, 0, 0);
                     if let Some(skin) = mesh.skin {
-                        for (i, id) in skin.clip_ids().enumerate() {
+                        for (i, id) in skin
+                            .clip_ids()
+                            .enumerate()
+                            .chain(skin.bindings().enumerate())
+                        {
                             ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
                             ffi::lua_pushnumber(l, i as f64);
                             ffi::lua_rawset(l, -3);

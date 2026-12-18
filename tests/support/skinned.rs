@@ -253,8 +253,7 @@ fn skinned_variable_clip_directory() {
         let mut slot = CartridgeSlot::new(&budgets);
         c.command = "draw";
         for count in [1, 2, 3, 256] {
-            // Reuse a single sampler for intervening clips so the byte-index
-            // boundary is reached before the 64 KiB JSON input limit.
+            // Reuse a single sampler for the identical intervening holds.
             let mut animations = vec![
                 json!({"name":"Hold", "samplers":[turn["samplers"][0]],
                 "channels":[turn["channels"][1]]});
@@ -289,6 +288,11 @@ fn skinned_variable_clip_directory() {
             let mesh = slot.installed().unwrap().mesh().unwrap();
             let skin = mesh.skin.unwrap();
             assert_eq!(skin.clip_count(), count);
+            let keys: Vec<_> = skin.bindings().collect();
+            assert_eq!(keys.len(), count);
+            if count == 256 {
+                assert!(keys[1..255].iter().all(|id| id == &keys[1]));
+            }
             assert!(
                 skin.sample_clip(count, Some(0.5), &mut [[0.; 16]; 5])
                     .is_err()
@@ -495,8 +499,14 @@ fn skinned_gltf_admission() {
         assert_eq!(live(), charges);
     }
     let (mut doc, data) = fixture();
+    let before = c.inspect()["mesh"]["clips"]["bindings"].clone();
+    assert_ne!(before[0], before[1]);
     doc["animations"][0]["name"] = json!("Slide");
-    source(&dir, "mesh.glb", doc, &data);
+    doc["animations"][0]["channels"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    source(&dir, "mesh.glb", doc.clone(), &data);
     export(&dir, &cart);
     slot.read_rom(&fs::read(&cart).unwrap()[..], None).unwrap();
     let mesh = slot.installed().unwrap().mesh().unwrap();
@@ -507,6 +517,19 @@ fn skinned_gltf_admission() {
     assert_ne!(measured(&mesh, 0, Some(0.5)), measured(&mesh, 1, Some(0.5)));
     c.command = "draw";
     c.run("duplicate-label", "2", "--neutral", 0);
+    assert_eq!(c.inspect()["mesh"]["clips"]["bindings"], before);
+    doc["animations"].as_array_mut().unwrap().reverse();
+    source(&dir, "mesh.glb", doc, &data);
+    let bound = GAME
+        .replace("clip-0", before[0].as_str().unwrap())
+        .replace("clip-1", before[1].as_str().unwrap());
+    fs::write(dir.join("main.luau"), &bound).unwrap();
+    export(&dir, &cart);
+    assert_eq!(
+        c.inspect()["mesh"]["clips"]["bindings"],
+        json!([before[1], before[0]])
+    );
+    c.run("reordered", "2", "--neutral", 0);
     fs::write(dir.join("main.luau"), GAME.replace("clip-1", "Slide")).unwrap();
     export(&dir, &cart);
     c.invoke("label-not-id", "2", "--neutral", 4);

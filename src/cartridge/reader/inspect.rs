@@ -32,7 +32,11 @@ pub fn inspect_mesh(
                 "id": m.id, "stored": entry.stored, "decoded": decoded,
                 "compression": if entry.packing.is_some() { "zlib" } else { "none" },
                 "packing": entry.packing, "surface": m.has_surface(), "images": images,
-                "clips": m.skin.map(|s| json!({"ids": s.clip_ids().collect::<Vec<_>>(), "named": s.named().map(|n| n.collect::<Vec<_>>())}))
+                "clips": m.skin.map(|s| json!({
+                    "ids": s.clip_ids().collect::<Vec<_>>(),
+                    "named": s.named().map(|n| n.collect::<Vec<_>>()),
+                    "bindings": s.bindings().collect::<Vec<_>>()
+                }))
             });
             if let Some(material) = m.material {
                 item["material"] = json!(material);

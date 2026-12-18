@@ -104,7 +104,7 @@ fn lines(v: &Value) -> Vec<String> {
             block["stored"],
             block[size]
         ));
-        for key in ["packing", "images", "clips"] {
+        for key in ["packing", "images"] {
             if !block[key].is_null() {
                 rows.push(format!("  {key}: {}", block[key]));
             }
@@ -134,7 +134,20 @@ fn lines(v: &Value) -> Vec<String> {
         } else if block["surface"] == true {
             rows.push("  Surface: vertex colors / Game material settings unavailable".into());
         }
-        if !block["clips"].is_null() {
+        let clips = &block["clips"];
+        if let Some(ids) = clips["ids"].as_array() {
+            for (i, id) in ids.iter().enumerate() {
+                let id = id.as_str().unwrap();
+                if let Some(binding) = clips["bindings"][i].as_str() {
+                    let named = &clips["named"][i];
+                    rows.push(format!(
+                        "  {id}   {binding}   {} s   {}",
+                        named[1], named[0]
+                    ));
+                } else {
+                    rows.push(format!("  Clip {id}"));
+                }
+            }
             rows.push("  Two poses per clip. Continuous playback unavailable.".into());
         }
         if let Some(records) = block["records"].as_object() {

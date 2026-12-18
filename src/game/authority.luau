@@ -131,8 +131,25 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
+local function unknown_clip(mesh, clips)
+    -- Only on failure. Keep source order and never echo guest text.
+    local choices = {}
+    for id, i in next, clips do
+        if i < 3 then
+            local position = "clip-" .. i
+            if id ~= position and clips[position] then
+                choices[i+1] = position .. " " .. id
+            else
+                choices[i+1] = choices[i+1] or id
+            end
+        end
+    end
+    if not choices[1] then error("this mesh has no clips") end
+    error("Unknown clip on " .. mesh .. ". See clips.bindings in ax-devkit inspect rom. Try " .. table.concat(choices, ", "))
+end
+
 return function(ctx, records, assets, assetCount, query, env, guestChunk)
-    local _, default = next(assets)
+    local defaultID, default = next(assets)
     default = default or {0, 0, {}}
     local camera
     local function position(v)
@@ -240,9 +257,9 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
         mesh = function(x, y, z, rgb, clip, seconds)
             assert(meshes, "mesh requires draw")
             record("mesh", #meshes + 1)
-            local asset, world = default, nil
+            local id, asset, world = defaultID, default, nil
             if type(x) == "string" then
-                asset, world = assets[x], y
+                id, asset, world = x, assets[x], y
                 assert(asset and type(world) == "table" and #world == 12, "expected mesh ID and affine world")
                 -- Validate the basis here. Both forms check translation below.
                 for i = 1, 9 do assert(position(world[i])) end
@@ -279,7 +296,8 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
             local index = 0
             if clip ~= nil or seconds ~= nil then
                 index = clips[clip]
-                assert(index and position(seconds), "expected clip ID and finite seconds")
+                if index == nil then unknown_clip(id, clips) end
+                assert(position(seconds), "expected finite clip seconds")
             end
             meshes[#meshes + 1] = {x, y, z, rgb, seconds, roughness, metallic, specular,
                 opacity, ao, emission, tint, baseMap, orme, normal, index, asset[1],
