@@ -1,10 +1,12 @@
 //! Raw access inside the protected Game call, not mlua handles
-//! that would outlive a restored arena. No guest callbacks or heap scratch.
+//! that would outlive a restored arena. No guest callbacks or retained host state.
 mod balls;
+mod solids;
 use super::{parry_boxes::BoxRay, valid};
 use crate::host::Meter;
 use balls::{Ball, Op};
 use mlua::ffi;
+use solids::Body;
 use std::ffi::CStr;
 
 type State = *mut ffi::lua_State;
@@ -30,6 +32,16 @@ struct Hit {
 }
 
 impl Hit {
+    fn contact<const D: usize>(&mut self, vectors: [[f32; D]; 3]) {
+        if vectors[0] != [0.0; D] {
+            self.geometry = Geometry::Contact(vectors.map(|v| {
+                let mut xyz = [0.0; 3];
+                xyz[..D].copy_from_slice(&v);
+                xyz.map(|x| x + 0.0)
+            }));
+        }
+    }
+
     fn vectors(&self) -> &[[f32; 3]] {
         match &self.geometry {
             Geometry::None => &[],
@@ -45,58 +57,136 @@ enum Query {
         limit: f32,
         normal: bool,
     },
-    Ball {
+    Volume {
         op: Op,
-        source: Ball,
+        source: Body,
         motion: [f32; 3],
     },
 }
 
+enum Target {
+    Bounds([f32; 3], [f32; 3]),
+    Body(Body),
+}
+
 impl Query {
-    // Read even masked and excluded candidates. No invalid tail can escape
-    // validation just because the first record already yielded a hit.
-    unsafe fn hit(&self, l: State, dim: usize, id: u32, selected: bool) -> Result<Option<Hit>> {
+    // Validate the whole record, even for a masked or excluded target.
+    unsafe fn target(&self, l: State, dim: usize, fields: usize) -> Result<Target> {
         unsafe {
-            match self {
-                Self::Ray { ray, limit, normal } => {
-                    tag(l, 1, |name| (name == b"box").then_some(()))?;
-                    let lo = vector(l, 4, dim)?;
-                    let hi = vector(l, 5, dim)?;
-                    if (0..dim).any(|k| lo[k] >= hi[k]) {
-                        return Err(INVALID);
-                    }
-                    if !selected {
-                        return Ok(None);
-                    }
-                    let Some((distance, face)) = ray.cast(lo, hi, *limit) else {
-                        return Ok(None);
-                    };
-                    if !(0.0..=*limit).contains(&distance) {
-                        return Err(INVALID);
-                    }
-                    let geometry = if *normal && face != [0.0; 3] {
-                        Geometry::Normal(face.map(|x| x + 0.0))
-                    } else {
-                        Geometry::None
-                    };
-                    Ok(Some(Hit {
-                        metric: distance + 0.0,
-                        id,
-                        geometry,
-                    }))
+            let ray = matches!(self, Self::Ray { .. });
+            let is_box = tag(l, 1, |name| match name {
+                b"box" => Some(true),
+                b"ball" if !ray => Some(false),
+                _ => None,
+            })?;
+            let p = vector(l, 4, dim)?;
+            if !is_box {
+                if fields != 5 {
+                    return Err(INVALID);
                 }
-                Self::Ball { op, source, motion } => {
-                    tag(l, 1, |name| (name == b"ball").then_some(()))?;
-                    let other = Ball {
-                        center: vector(l, 4, dim)?,
-                        radius: radius(l, 5)?,
-                    };
-                    if !selected {
-                        return Ok(None);
-                    }
-                    balls::hit(dim, *op, *source, *motion, other, id)
+                return Ok(Target::Body(Body::Ball(Ball {
+                    center: p,
+                    radius: radius(l, 5)?,
+                })));
+            }
+            if fields == 6 {
+                return Ok(Target::Body(posed(l, p, 5, dim)?));
+            }
+            // Preserve the unsupported radius-shaped target with a box tag.
+            if !ray {
+                let kind = ffi::lua_rawgeti(l, -1, 5);
+                ffi::lua_pop(l, 1);
+                if kind == ffi::LUA_TNUMBER {
+                    return Err(UNSUPPORTED);
                 }
             }
+            let hi = vector(l, 5, dim)?;
+            if (0..dim).any(|k| p[k] >= hi[k]) {
+                return Err(INVALID);
+            }
+            if ray {
+                // Keep exact min/max on the existing slab path.
+                Ok(Target::Bounds(p, hi))
+            } else {
+                Ok(Target::Body(Body::bounds(dim, p, hi)?))
+            }
+        }
+    }
+
+    fn hit(
+        &self,
+        dim: usize,
+        target: Target,
+        id: u32,
+        scratch: &mut solids::Scratch,
+    ) -> Result<Option<Hit>> {
+        let mut hit = Hit {
+            id,
+            ..Hit::default()
+        };
+        match self {
+            Self::Ray { ray, limit, normal } => {
+                let entry = match target {
+                    Target::Bounds(lo, hi) => ray.cast(lo, hi, *limit),
+                    Target::Body(shape) => shape.ray(ray, *limit)?,
+                };
+                let Some((distance, face)) = entry else {
+                    return Ok(None);
+                };
+                if !(0.0..=*limit).contains(&distance) {
+                    return Err(INVALID);
+                }
+                hit.metric = distance + 0.0;
+                if *normal && face != [0.0; 3] {
+                    hit.geometry = Geometry::Normal(face.map(|x| x + 0.0));
+                }
+                Ok(Some(hit))
+            }
+            Self::Volume { op, source, motion } => {
+                let Target::Body(other) = target else {
+                    return Err(INVALID);
+                };
+                if let (Body::Ball(a), Body::Ball(b)) = (*source, other) {
+                    balls::hit(dim, *op, a, *motion, b, hit)
+                } else {
+                    solids::hit(*op, *source, *motion, other, hit, scratch)
+                }
+            }
+        }
+    }
+}
+
+unsafe fn posed(l: State, center: [f32; 3], start: usize, dim: usize) -> Result<Body> {
+    unsafe {
+        let half = vector(l, start, dim)?;
+        if half[..dim].iter().any(|&x| x <= 0.0) {
+            return Err(INVALID);
+        }
+        if dim == 2 {
+            Ok(Body::rect(center, half, component(number(l, start + 1)?)?))
+        } else {
+            Body::cuboid(center, half, components(l, start + 1, 4)?)
+        }
+    }
+}
+
+unsafe fn source(l: State, dim: usize, center: [f32; 3]) -> Result<Body> {
+    unsafe {
+        let kind = ffi::lua_rawgeti(l, -1, 4);
+        if kind == ffi::LUA_TTABLE {
+            if sequence(l, 3, INVALID)? != 3 {
+                return Err(INVALID);
+            }
+            tag(l, 1, |name| (name == b"box").then_some(()))?;
+            let shape = posed(l, center, 2, dim)?;
+            ffi::lua_pop(l, 1);
+            Ok(shape)
+        } else {
+            ffi::lua_pop(l, 1);
+            Ok(Body::Ball(Ball {
+                center,
+                radius: radius(l, 4)?,
+            }))
         }
     }
 }
@@ -194,9 +284,14 @@ fn component(n: f64) -> Result<f32> {
 }
 
 unsafe fn vector(l: State, index: usize, dim: usize) -> Result<[f32; 3]> {
+    unsafe { components(l, index, dim) }
+}
+
+unsafe fn components<const N: usize>(l: State, index: usize, dim: usize) -> Result<[f32; N]> {
     unsafe {
         ffi::lua_rawgeti(l, -1, index as _);
-        let mut v = [0.0; 3];
+        debug_assert!(dim <= N);
+        let mut v = [0.0; N];
         let count = entries(l, dim, INVALID, |i| {
             if ffi::lua_type(l, -1) != ffi::LUA_TNUMBER {
                 return Err(INVALID);
@@ -258,12 +353,9 @@ unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
             if op != Op::Sweep && motion != [0.0; 3] {
                 return Err(INVALID);
             }
-            Query::Ball {
+            Query::Volume {
                 op,
-                source: Ball {
-                    center: origin,
-                    radius: radius(l, 4)?,
-                },
+                source: source(l, dim, origin)?,
                 motion,
             }
         } else {
@@ -279,7 +371,13 @@ unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
             let ray = BoxRay::new(dim, origin, direction).ok_or(INVALID)?;
             Query::Ray { ray, limit, normal }
         };
-        let max = if op.is_some() { SMALL } else { ARENA };
+        let max = match query {
+            Query::Volume {
+                source: Body::Ball(_),
+                ..
+            } => SMALL,
+            _ => ARENA,
+        };
         if cap > max {
             return Err(c"hit_limit");
         }
@@ -290,22 +388,35 @@ unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
         let exclusions = sequence(l, max, c"exclusion_limit")?;
         let slots = n.max(exclusions);
         let capacity = if slots <= SMALL { SMALL } else { ARENA };
-        let (bytes, work) = match &query {
-            Query::Ball { .. } => (1280 + 448 * n, 192 * n),
-            // Existing distance/ID calls reserve one pair per candidate.
-            // A cart can observe the exact dispatch that returns "budget".
+        // Validate and cast every candidate. Only a sorted prefix needs
+        // to retain a possible hit for each one.
+        let results = cap.min(n);
+        let (reserved, retained) = if cap == 1 {
+            (slots.max(SMALL), results)
+        } else {
+            (capacity, n)
+        };
+        let (bytes, work) = match query {
+            // Preserve observable admission for the original requests.
             Query::Ray { normal: false, .. } if slots <= SMALL => (1024 + 128 * n, 96 * n),
+            Query::Volume {
+                source: Body::Ball(_),
+                ..
+            } => (1280 + 448 * n, 192 * n),
             Query::Ray { normal, .. } => {
-                let results = cap.min(n);
-                let output = results * if *normal { 256 } else { 128 };
-                // Validate and cast every candidate. Only a sorted prefix
-                // needs to retain a possible hit for each one.
-                let (reserved, retained) = if cap == 1 {
-                    (slots.max(SMALL), results)
-                } else {
-                    (capacity, n)
-                };
+                let output = results * if normal { 256 } else { 128 };
                 (64 * reserved + output, 64 * n + 32 * retained)
+            }
+            Query::Volume { op, .. } => {
+                let contact = if dim == 3 && op != Op::Overlap {
+                    solids::SCRATCH_BYTES
+                } else {
+                    0
+                };
+                (
+                    64 * reserved + contact + 448 * results,
+                    128 * n + 32 * retained,
+                )
             }
         };
         if !meter.reserve_query(bytes) {
@@ -349,7 +460,7 @@ impl Batch {
         }
         let deepest = matches!(
             self.query,
-            Query::Ball {
+            Query::Volume {
                 op: Op::Contact,
                 ..
             }
@@ -372,9 +483,11 @@ impl Batch {
             let mut ids = [0; N];
             let mut hits = [Hit::default(); K];
             let mut count = 0;
+            let mut scratch = solids::Scratch::new();
             for i in 0..self.n {
                 ffi::lua_rawgeti(l, -1, (i + 1) as _);
-                if sequence(l, 5, INVALID)? != 5 {
+                let fields = sequence(l, 6, INVALID)?;
+                if fields < 5 {
                     return Err(INVALID);
                 }
                 let id = uint(l, 2)?;
@@ -383,7 +496,8 @@ impl Batch {
                 }
                 ids[i] = id;
                 let selected = uint(l, 3)? & self.mask != 0 && !excluded.contains(&id);
-                if let Some(hit) = self.query.hit(l, self.dim, id, selected)? {
+                let target = self.query.target(l, self.dim, fields)?;
+                if selected && let Some(hit) = self.query.hit(self.dim, target, id, &mut scratch)? {
                     if std::iter::once(&hit.metric)
                         .chain(hit.vectors().iter().flatten())
                         .any(|x| !x.is_finite() || x.is_subnormal())
@@ -402,6 +516,7 @@ impl Batch {
             if K > 1 {
                 hits[..count].sort_unstable_by(order);
             }
+            drop(scratch);
             let result = &hits[..count.min(self.cap)];
             ffi::lua_createtable(l, result.len() as _, 0);
             for (i, h) in result.iter().enumerate() {

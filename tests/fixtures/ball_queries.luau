@@ -1,8 +1,8 @@
 -- Each batch gets a fresh update. Exercise Z in 3D, not just a padded XY plane.
 local tick = 0
 local function update()
-    local dim = if tick < 8 then 2 else 3
-    local batch = if dim == 2 then tick else tick-8
+    local dim = if tick < 13 then 2 else 3
+    local batch = if dim == 2 then tick else tick-13
     local function v(x,y) return if dim == 2 then {x,y} else {0,y,x} end
     local function ball(id,x,y) return {"ball",id,1,v(x,y),1} end
     local zero = v(-0,0)
@@ -115,7 +115,7 @@ local function update()
         q[6],q[9] = {b,a},1
         assert(check("sweep")[2] == 3)
         q[8] = {3}; assert(check("sweep")[2] == 9)
-    else
+    elseif batch == 7 then
         local u = 1/1152921504606846976
         q[3],q[4],q[5],a[4],a[5] = v(-4,-2),5*u,v(8,6),v(4,4),5
         local h = check("sweep")
@@ -127,8 +127,70 @@ local function update()
         h = check("contact"); assert(h[1] == 0 and h[4][axis] == -0.03125)
         q[3],q[4],q[5],a[4],a[5] = zero,2,v(42,56),v(23-1/524288,39),3
         h = check("sweep"); assert(h[1] == 10785353/16777216)
+    elseif batch == 8 then
+        -- Exercise the old headless sphere/box cases through the actual Game API.
+        local half = if dim == 2 then {1,1} else {1,1,1}
+        q[6] = {{"box",9,1,if dim == 2 then {-1,-1} else {-1,-1,-1},half}}
+        assert(check("overlap")[2] == 9)
+        q[3] = v(2,1); assert(check("contact")[1] == 0)
+        q[3] = v(2,1+1/4096); assert(check("overlap")) -- rounds to touch in f32
+        q[3] = v(2,2); assert(not check("overlap"))
+        q[3],q[4] = zero,"1"; reject("invalid")
+        q[3],q[4] = v("0",0),1; reject("invalid")
+        q[3] = v(0/0,0); reject("invalid")
+        q[3] = zero; assert(check("contact")[3] == nil)
+    else
+        local half = if dim == 2 then {1,1} else {1,1,1}
+        local identity = if dim == 2 then 0 else {0,0,0,1}
+        local crate = {"box",half,identity}
+        local block = {"box",7,1,v(2,0),half,identity}
+        q[4],q[6] = crate,{block}
+        if batch == 9 then
+            assert(check("contact")[1] == 0)
+            q[5] = v(-1,0); assert(check("sweep")[1] == 0)
+            block[4] = v(4,0)
+            q[5] = zero; assert(not check("sweep"))
+            q[5] = v(1.99,0); assert(not check("sweep"))
+            q[5] = v(2,0); assert(check("sweep")[1] == 1)
+        elseif batch == 10 then
+            -- Both orders of the mixed pair. Check the world axis, motion and witnesses.
+            for i=1,2 do
+                if i == 1 then q[6] = {a} else q[4],q[6] = 1,{block} end
+                q[3],q[5] = v(0.25,0),zero
+                local c = check("contact")
+                assert(c[1] == 0.25 and c[3][axis] == 1 and c[4][axis] == 1.25 and c[5][axis] == 1)
+                q[3],q[5] = v(-2,0),v(4,0)
+                local h = check("sweep")
+                assert(math.abs(h[1]-0.5) < 0.001 and h[3][axis] > 0.999)
+                for j=4,5 do assert(math.abs(h[j][axis]-1) < 0.001) end
+            end
+        elseif batch == 11 then
+            local bad = if dim == 2 then 1/0 else {0,0,0,0}
+            crate[3] = bad; reject("invalid")
+            crate[3] = identity; crate[2] = zero; reject("invalid")
+            crate[2] = half; crate[4] = 1; reject("invalid")
+            crate[4] = nil; crate[1] = "mesh"; reject("unsupported")
+            crate[1] = "box"; q[6] = {a,block}
+            block[3],block[6] = 0,bad; reject("invalid")
+            block[3],block[6] = 1,identity
+            assert(check("overlap")[2] == 7)
+            q[8] = {7}; assert(check("overlap")[2] == 9)
+        else
+            local angle = if dim == 2 then 0.7853981634 else {0,0,0.38268343,0.92387953}
+            block[4],block[6] = zero,angle
+            q = {"ray",dim,if dim == 2 then {-3,0} else {-3,0,0},
+                if dim == 2 then {1,0} else {1,0,0},4,{block},1,{},1,"normal"}
+            local hit = check("ray")
+            assert(math.abs(hit[1]-(3-math.sqrt(2))) < 0.00001 and hit[3][1] < -0.7)
+            if dim == 3 then
+                block[6] = {0,0,-0.38268343,-0.92387953}
+                local other = check("ray")
+                assert(hit[1] == other[1])
+                for j=1,3 do assert(hit[3][j] == other[3][j]) end
+            end
+        end
     end
     tick += 1
-    if tick == 16 then ax.finish_match({draw=true}) end
+    if tick == 26 then ax.finish_match({draw=true}) end
 end
 return {init=function() end,update=update,draw=function() end}

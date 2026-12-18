@@ -19,10 +19,10 @@ const SOURCE: &str = include_str!("../../examples/queries/main.luau");
 // mask/exclusion winners, then invalid/unsupported/budget status digits.
 // The ray grazes y=0. Gate 9 at 1.5 m moves to 5.5 m on press;
 // 3 and 7 both enter at 3 m. No backend or captured output as oracle.
-fn expected(tick: usize, moved: bool, balls: bool) -> [[i32; 5]; 2] {
+fn expected(tick: usize, moved: bool, volumes: bool) -> [[i32; 5]; 2] {
     let dim = 2 + (tick % 2) as i32;
-    if balls {
-        // Unit radii: travel = target centre minus two. Witness is one metre further.
+    if volumes {
+        // Unit half-widths: travel = target centre minus two. Witness is one metre further.
         let sign = if dim == 2 { 1 } else { -1 };
         return if moved && tick >= 1 {
             [[4, 3, 4, 7, dim], [8, 9, 1, 3, 1000 + 155 * sign]]
@@ -37,17 +37,24 @@ fn expected(tick: usize, moved: bool, balls: bool) -> [[i32; 5]; 2] {
     }
 }
 
-fn difference(rows: &[[i32; 5]], moved: bool, balls: bool) -> Option<(usize, &'static str)> {
+fn difference(rows: &[[i32; 5]], moved: bool, volumes: bool) -> Option<(usize, &'static str)> {
     for (tick, row) in rows.chunks_exact(2).enumerate() {
-        let expected = expected(tick, moved, balls);
+        let expected = expected(tick, moved, volumes);
         for (range, name) in [
             (0..2, "nearest"),
             (2..4, "second"),
             (4..5, "dimension"),
             (5..7, "third"),
-            (7..8, if balls { "overlap/contact" } else { "mask" }),
+            (7..8, if volumes { "overlap/contact" } else { "mask" }),
             (8..9, "exclude"),
-            (9..10, if balls { "normal/witnesses" } else { "errors" }),
+            (
+                9..10,
+                if volumes {
+                    "normal/witnesses"
+                } else {
+                    "errors"
+                },
+            ),
         ] {
             if row.as_flattened()[range.clone()] != expected.as_flattened()[range] {
                 return Some((tick, name));
@@ -68,8 +75,8 @@ fn admission_and_recovery() {
     let r = c.run("validation", "14", "--neutral", 0);
     assert_eq!(r["result"]["tick"], 13);
     c.export(CART, include_str!("../fixtures/ball_queries.luau"));
-    let balls = c.run("balls", "16", "--neutral", 0);
-    assert_eq!(balls["result"]["tick"], 15);
+    let volumes = c.run("volumes", "26", "--neutral", 0);
+    assert_eq!(volumes["result"]["tick"], 25);
     c.command = "run";
     let full = r#"
         local t = {}
@@ -106,6 +113,21 @@ fn admission_and_recovery() {
         ray[6] = {boxes[1]}
         assert(ax.query(ray)[1][2] == 25)
     "#;
+    // Two drivers, 25 colliders each. All hit at half travel. One
+    // excluded, with the rest in reverse ID order. Retry after refusal.
+    let driving = r#"
+        local t = {}
+        for i=1,25 do t[i] = {"box",26-i,1,{4,1,0},{1,1,1},{0,0,0,1}} end
+        local q = {"sweep",3,{0,1,0},{"box",{1,1,1},{0,0,0,1}},{4,0,0},t,1,{1},1}
+        for driver=1,2 do
+            q[9] = 17
+            local hits,why = ax.query(q)
+            assert(hits == nil and why == "budget")
+            q[9] = 1
+            local h = ax.query(q)[1]
+            assert(h[1] == 0.5 and h[2] == 2 and h[3][1] == 1)
+        end
+    "#;
     let ball_batch = r#"
         local t = {}
         for i=1,16 do t[i] = {"ball",i,1,{1,0},1} end
@@ -115,6 +137,12 @@ fn admission_and_recovery() {
         ("control", "for i=1,4000 do end", 0),
         ("wrong-type", "for i=1,80 do ax.query(false) end", 4),
         ("ball-control", ball_batch, 0),
+        ("driving", driving, 0),
+        (
+            "driving-over",
+            &driving.replace("driver=1,2", "driver=1,3"),
+            4,
+        ),
         ("salvos-retry", &format!("{salvos} {retry}"), 0),
         ("salvos-at", &format!("for i=1,2494 do end; {salvos}"), 0),
         ("salvos-over", &format!("for i=1,2495 do end; {salvos}"), 4),
@@ -156,17 +184,20 @@ fn admission_and_recovery() {
 fn moved_rom_and_deep_correction() {
     ax_compile_worker();
     replay("box-ray-v2", SOURCE, false);
-    replay(
-        "ball-v1",
-        include_str!("../../examples/queries/balls.luau"),
-        true,
-    );
+    let lane = include_str!("../../examples/queries/balls.luau");
+    replay("ball-v1", lane, true);
+    replay("box-sweep-v1", lane, true);
 }
 
-fn replay(profile: &str, source: &str, balls: bool) {
+fn replay(profile: &str, source: &str, volumes: bool) {
     println!("query profile {profile}");
     let mut c = Case::with_project(profile, CART, source);
-    let difference = |rows: &[[i32; 5]], moved| difference(rows, moved, balls);
+    let mut session: Value = serde_json::from_str(SESSION).unwrap();
+    if profile == "box-sweep-v1" {
+        session["params"]["crates"] = json!(1);
+        c.put("session.json", session.to_string());
+    }
+    let difference = |rows: &[[i32; 5]], moved| difference(rows, moved, volumes);
     let mut samples = [[Sample::default(); 2]; 14];
     samples[1][0].buttons.held = 1;
     samples[1][0].buttons.pressed = 1;
@@ -188,7 +219,7 @@ fn replay(profile: &str, source: &str, balls: bool) {
     assert_eq!(cpu["identity"]["player_sha256"], hash(CONSOLE));
     println!("Console SHA-256: {}", cpu["identity"]["player_sha256"]);
     assert!(cpu["identity"].get("mesh").is_none());
-    let mut want = score(48, if balls { 10 } else { 11 });
+    let mut want = score(48, if volumes { 10 } else { 11 });
     want["tick"] = json!(13);
     assert_eq!(cpu["result"], want);
     // Keep the author's working copy outside the Console's directory.
@@ -231,7 +262,7 @@ fn replay(profile: &str, source: &str, balls: bool) {
         mode: "pickup-duel".into(),
         teams: vec![Some(1), Some(2)],
         seed: 2,
-        params: [("spawn_distance".into(), 2)].into(),
+        params: serde_json::from_value(session["params"].clone()).unwrap(),
     };
     let budgets = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&budgets);
