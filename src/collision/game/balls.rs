@@ -1,5 +1,5 @@
 //! Matching circles/spheres. Both Parry crates use B relative to A.
-use super::{Geometry, Hit, INVALID, Result};
+use super::{Hit, INVALID, Result};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Op {
@@ -20,12 +20,8 @@ pub(super) fn hit(
     a: Ball,
     motion: [f32; 3],
     b: Ball,
-    id: u32,
+    mut hit: Hit,
 ) -> Result<Option<Hit>> {
-    let mut hit = Hit {
-        id,
-        ..Hit::default()
-    };
     macro_rules! pair {
         ($backend:ident, $($i:literal),+) => {{
             use $backend::{math::{Pose, Vector}, query::{details, ShapeCastOptions}, shape::Ball};
@@ -63,13 +59,7 @@ pub(super) fn hit(
                 }
                 (c.normal1, origin + v * hit.metric + c.witness1, target + c.witness2)
             };
-            if normal != Vector::ZERO {
-                hit.geometry = Geometry::Contact([normal, wa, wb].map(|v| {
-                    let mut xyz = [0.0; 3];
-                    xyz[..dim].copy_from_slice(&v.to_array());
-                    xyz.map(|x| x + 0.0)
-                }));
-            }
+            hit.contact([normal, wa, wb].map(|v| v.to_array()));
         }};
     }
     if dim == 2 {

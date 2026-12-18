@@ -28,6 +28,8 @@ Use `bit32` for 32-bit masks, shifts, rotations, field operations, bit counts an
 
 Read the agreed, immutable context with `ax.session()`. Game seeds one random stream from the session before loading the entry. `ax.random_u16()` returns an integer from 0 through 65535. Pickup calls it once in `init()` to choose the pickup position. Keep simulation calls in the same order to reproduce a run. Random calls during `draw()` do not advance the simulation stream.
 
+During `update`, use [`ax.query`](collision-queries.md) for a ray against boxes or for a moving ball or box against either shape. Use [a body sweep](collision-queries.md#move-a-body) to move a vehicle and [a named slope](collision-queries.md#use-a-named-slope) to share the same surface between wheels and shots. Game chooses the response.
+
 During `draw`, request `ax.view("shared")` for one screen or `ax.view("split")` for each local player's camera and HUD. `ax.view()` reads the current view. Use `v.slot` to identify the viewer, `ax.is_local(slot)` for membership and `v.local_slots[1]` through `v.local_slots[v.local_count]` for the roster. See [local views and preview commands](console.md#local-views).
 
 Use the returned `v.width` and `v.height` in physical pixels. `v.aspect` is their ratio. To keep 28 world units visible across a narrow view, set an orthographic camera's vertical span to `math.max(32, 28 / v.aspect)`. Shared and spectator views cover the full drawable area. Split widths can differ by a pixel. Read these values on each draw, even at the same tick.
