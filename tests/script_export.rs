@@ -608,6 +608,22 @@ fn reverse_faces(dir: &Path, write: impl Fn(&[u8])) {
 fn check_attribute_recovery(dir: &Path, text: &str, write: impl Fn(&str)) {
     let output = dir.join("game.axrom");
     let good = fs::read(&output).unwrap();
+    let tagged = text.replace(
+        r#""mesh": 0"#,
+        r#""mesh": 0, "extras":{"scene_id":"bank_n","camera":null,"weights":[[4294967296]]}"#,
+    );
+    assert_ne!(tagged, text);
+    write(&tagged);
+    assert_eq!(build(dir).unwrap().bytes(), good);
+    for field in [
+        r#""camera":0"#,
+        r#""name":null"#,
+        r#""extra":{}"#,
+        r#""extras":{}"#,
+    ] {
+        write(&tagged.replace(r#""mesh": 0"#, &format!(r#""mesh": 0,{field}"#)));
+        assert!(build(dir).is_err(), "{field}");
+    }
     let changed = text.replace("0.75", "0.375");
     for bindings in [
         r#""POSITION":0,"POSITION":1"#,
