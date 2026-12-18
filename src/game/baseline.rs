@@ -149,7 +149,13 @@ fn raw(source: &str) -> Surface {
 // Compare values, not C entry points (distinct closures can share a function).
 unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CStr> {
     unsafe {
-        for name in [c"assert", c"error"].into_iter().chain(extra) {
+        let base = [c"type", c"typeof", c"rawget", c"rawset", c"rawequal"];
+        let game = extra == Some(c"select");
+        for name in [c"assert", c"error"]
+            .into_iter()
+            .chain(extra)
+            .chain(base.into_iter().filter(|_| game))
+        {
             lua_rawgetfield(l, -2, name.as_ptr());
             lua_rawgetfield(l, -2, name.as_ptr());
             let same = lua_iscfunction(l, -1) != 0 && lua_rawequal(l, -1, -2) != 0;
@@ -158,23 +164,37 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
                 return Some(name);
             }
         }
-        if extra == Some(c"next") {
-            // The protected copy retains each upstream closure. Its primitive
-            // lookup route must alias the guest table, not the trusted one.
-            lua_rawgetfield(l, -2, c"string".as_ptr());
-            lua_rawgetfield(l, -2, c"string".as_ptr());
-            if lua_type(l, -1) != LUA_TTABLE {
-                lua_pop(l, 2);
-                return Some(c"string");
-            }
-            let mut same = true;
-            lua_pushnil(l);
-            while lua_next(l, -2) != 0 {
+        let library = if game {
+            c"math"
+        } else if extra == Some(c"next") {
+            c"string"
+        } else {
+            return None;
+        };
+        lua_rawgetfield(l, -2, library.as_ptr());
+        lua_rawgetfield(l, -2, library.as_ptr());
+        if lua_type(l, -1) != LUA_TTABLE || lua_type(l, -2) != LUA_TTABLE {
+            lua_pop(l, 2);
+            return Some(library);
+        }
+        let mut same = true;
+        lua_pushnil(l);
+        while lua_next(l, -2) != 0 {
+            // Numbers are pinned by value in access.rs. Only random has an
+            // integer conversion guard in the Game math table.
+            let guarded = game
+                && lua_type(l, -2) == LUA_TSTRING
+                && CStr::from_ptr(lua_tostring(l, -2)) == c"random";
+            if !(guarded || game && lua_type(l, -1) == LUA_TNUMBER) {
                 lua_pushvalue(l, -2);
                 lua_rawget(l, -5);
                 same &= lua_iscfunction(l, -1) != 0 && lua_rawequal(l, -1, -2) != 0;
-                lua_pop(l, 2);
+                lua_pop(l, 1);
             }
+            lua_pop(l, 1);
+        }
+        if !game {
+            // Document string methods must alias the guest table.
             lua_pushliteral(l, c"");
             if lua_getmetatable(l, -1) != 0 {
                 lua_rawgetfield(l, -1, c"__index".as_ptr());
@@ -187,12 +207,10 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
             } else {
                 same = false;
             }
-            lua_pop(l, 3);
-            if !same {
-                return Some(c"string");
-            }
+            lua_pop(l, 1);
         }
-        None
+        lua_pop(l, 2);
+        (!same).then_some(library)
     }
 }
 
@@ -265,12 +283,12 @@ fn method_only_drift() {
 fn restore_replays_game_rng_not_document_state() {
     let mut game = draw_tests::start(
         r#"
-        assert(not editor_clock and not project and not string and not math)
+        assert(not editor_clock and not project and not string and not math.randomseed)
         assert(random_u16 == ax.random_u16)
         return {init=function() end, draw=function() end, update=function()
             local x='x'
             for i=1,19 do x=x..x end
-            ax.finish_match({scores={random_u16(), ax.random_u16()}})
+            ax.finish_match({scores={random_u16(), math.random(0,65535)}})
         end}
     "#,
         Delivery::OfflineReplay,
@@ -723,6 +741,60 @@ fn aliases_and_cycles() {
     assert_eq!(rows["math.huge"]["value"], "inf");
     assert_eq!(rows["math.nan"]["value"], "nan");
     assert_eq!(number(f64::NEG_INFINITY), "-inf");
+}
+
+#[test]
+fn numeric_operations_match_the_linked_interpreter() {
+    // Run the same operations in an unmodified, freshly seeded upstream state
+    // and at Game entry. Never derive expected results from the AX environment.
+    let cases = r#"
+        local n = math.random()
+        local a = math.random(37)
+        local b = math.random(-100, 100)
+        local t = {}
+        assert(rawequal(rawset(t, 'self', t), t) and rawget(t, 'self') == t)
+        assert(type(t) == 'table' and typeof(math.abs) == 'function')
+        assert(math.isfinite(n) and math.isinf(math.huge) and math.isnan(math.nan))
+        assert(math.sign(math.nan) == 0 and math.isnan(math.sqrt(-1)))
+        assert(1 / math.sqrt(-0.0) == -math.huge and 1 / math.abs(-0.0) == math.huge)
+        assert(1 / math.min(-0.0, 0) < 0 and 1 / math.max(0, -0.0) > 0)
+        assert(math.min(3, -2, -4, 4) == -4 and math.max(-1, 4, 6, 5) == 6)
+        assert(math.floor(-0.5) == -1 and math.ceil(-0.5) == 0)
+        assert(math.round(-1.5) == -2 and math.round(1.5) == 2)
+        assert(math.clamp(math.sqrt(3*3+4*4), 0, 4) == 4)
+        assert(math.rad(180) == math.pi and math.deg(math.pi) == 180)
+        local whole, part = math.modf(-3.25)
+        assert(whole == -3 and part == -0.25)
+        local tiny = 2.2250738585072014e-308 / 2
+        assert(tiny > 0 and math.sqrt(tiny) > tiny and math.ceil(tiny) == 1)
+        assert(math.floor(9007199254740992 + 1) == 9007199254740992)
+        assert(bit32.band() == 0xffffffff and bit32.bor() == 0 and bit32.bxor() == 0)
+        assert(bit32.btest() and not bit32.btest(7,2,4))
+        assert(bit32.band(-1, 15.75, 21) == 5 and bit32.bnot(0) == 0xffffffff)
+        assert(bit32.bor(1,2,4,8) == 15 and bit32.bxor(15,7,2) == 10)
+        assert(bit32.countrz(0) == 32 and bit32.countlz(1) == 31)
+        assert(bit32.byteswap(0x10203040) == 0x40302010)
+        assert(bit32.lshift(1,32) == 0 and bit32.rshift(-1,32) == 0)
+        assert(bit32.arshift(0x80000000,32) == 0xffffffff)
+        assert(bit32.lrotate(1,-1) == 0x80000000 and bit32.rrotate(1,32) == 1)
+        assert(bit32.extract(0x80000000,31) == 1 and bit32.extract(-1,0,32) == 0xffffffff)
+        assert(bit32.replace(0,15,28,4) == 0xf0000000)
+        local bits = bit32.replace(bit32.lrotate(-2.9, 33), 0, 4, 9)
+    "#;
+    let native = raw(&format!(
+        "math.randomseed(2)\n{cases}\nreturn {{probe={{n=n,a=a,b=b,bits=bits,next=math.random(0,65535)}}}}"
+    ));
+    let value = |k: &str| native[&format!("probe.{k}")]["value"].as_str().unwrap();
+    let source = format!(
+        "{cases}\nassert(n == {} and a == {} and b == {} and bits == {})\n\
+         return {{init=function() assert(ax.random_u16() == {}) end, update=function() end, draw=function() end}}",
+        value("n"),
+        value("a"),
+        value("b"),
+        value("bits"),
+        value("next"),
+    );
+    draw_tests::start(&source, Delivery::OfflineReplay);
 }
 
 fn generate() -> Vec<u8> {

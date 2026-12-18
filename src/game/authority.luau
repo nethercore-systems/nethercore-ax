@@ -12,6 +12,79 @@ local function integer(v, lo, hi)
     return type(v) == "number" and v >= lo and v <= hi and v == math.floor(v)
 end
 
+-- Luau 748 converts words through a signed 64-bit cast and positions through
+-- a signed int. Check the cast domain before calling the original functions.
+-- In particular, an INT_MIN displacement can be negated by the shift helpers.
+local function word(v)
+    assert(type(v) == "number" and v >= -0x8000000000000000 and v < 0x8000000000000000)
+    return v
+end
+
+local function unary(op)
+    return function(v) return op(word(v)) end
+end
+
+local function shift(op)
+    return function(v, n)
+        assert(type(n) == "number" and n > -2147483648 and n < 2147483648)
+        return op(word(v), n)
+    end
+end
+
+local function reduce(op)
+    return function(...)
+        local n = select("#", ...)
+        if n == 2 then
+            local a, b = ...
+            return op(word(a), word(b))
+        end
+        local args = {...}
+        for i = 1, n do word(args[i]) end
+        return op(...)
+    end
+end
+
+local function field(start, width)
+    -- Prevent signed overflow in fieldargs' start + width. Upstream still
+    -- checks the truncated field, width, and their sum against the word size.
+    assert(type(start) == "number" and start > -1 and start < 32)
+    assert(width == nil or (type(width) == "number" and width >= 1 and width < 33))
+end
+
+local bits = table.freeze({
+    band = reduce(bit32.band), bor = reduce(bit32.bor), bxor = reduce(bit32.bxor), btest = reduce(bit32.btest),
+    bnot = unary(bit32.bnot), byteswap = unary(bit32.byteswap),
+    countlz = unary(bit32.countlz), countrz = unary(bit32.countrz),
+    lrotate = shift(bit32.lrotate), rrotate = shift(bit32.rrotate),
+    lshift = shift(bit32.lshift), rshift = shift(bit32.rshift), arshift = shift(bit32.arshift),
+    extract = function(v, start, width)
+        field(start, width)
+        return bit32.extract(word(v), start, width)
+    end,
+    replace = function(v, value, start, width)
+        field(start, width)
+        return bit32.replace(word(v), word(value), start, width)
+    end,
+})
+
+local numbers = table.freeze({
+    pi = math.pi, huge = math.huge, nan = math.nan, e = math.e,
+    phi = math.phi, sqrt2 = math.sqrt2, tau = math.tau,
+    abs = math.abs, ceil = math.ceil, floor = math.floor, round = math.round,
+    min = math.min, max = math.max, clamp = math.clamp, sign = math.sign,
+    sqrt = math.sqrt, deg = math.deg, rad = math.rad, modf = math.modf,
+    isfinite = math.isfinite, isinf = math.isinf, isnan = math.isnan,
+    random = function(...)
+        local n = select("#", ...)
+        assert(n <= 2)
+        for i = 1, n do
+            local v = select(i, ...)
+            assert(type(v) == "number" and v > -2147483649 and v < 2147483648)
+        end
+        return math.random(...)
+    end,
+})
+
 local function copy_outcome(payload, players, team_ids, team_count)
     assert(type(payload) == "table", "outcome must be a table")
     local kind, body, teams = nil, nil, false
@@ -196,6 +269,9 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
         random_u16 = random_u16,
     })
     env.ax, env.random_u16 = ax, random_u16
+    env.type, env.typeof = type, typeof
+    env.rawget, env.rawset, env.rawequal = rawget, rawset, rawequal
+    env.math, env.bit32 = numbers, bits
     table.freeze(env)
     math.randomseed(ctx.seed)
     local cart = guestChunk()

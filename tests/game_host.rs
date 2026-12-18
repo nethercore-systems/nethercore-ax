@@ -412,6 +412,25 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
         "ax.session().slots[1]=2",
         "ax.input(1).buttons.held[2]=1",
         "ax.input(2).deltas[2][1]=1",
+        "rawset(ax.input(1).buttons.held,1,3)",
+        "rawset(ax.session().params,'length',5)",
+        "rawset(math,'randomseed',error)",
+        "bit32.band=error",
+        "rawset(ax,'session',error)",
+        "math.clamp(1,2,0)",
+        "math.random(0/0)",
+        "math.random(1,2147483648)",
+        "math.random(3,2)",
+        "math.random(-2147483648,2147483647)",
+        "bit32.band(1,0/0)",
+        "bit32.bor(1,2,nil)",
+        "bit32.bxor('1',2)",
+        "bit32.bnot(0x8000000000000000)",
+        "bit32.lshift(1,-2147483648)",
+        "bit32.rrotate(1,1/0)",
+        "bit32.extract(1,31,2)",
+        "bit32.extract(1,2147483647,2)",
+        "bit32.replace(1,2,0,0)",
         "ax.held(0,1)",
         "ax.pressed(3,1)",
         "ax.released(1.5,1)",
@@ -465,7 +484,7 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
         );
     }
     // The baseline now checks the reserved names on the guest environment.
-    let body = "assert(os==nil and io==nil and getfenv==nil and debug==nil and math==nil and ax.session().viewer==nil); ax.finish_match({draw=true})";
+    let body = "assert(os==nil and io==nil and getfenv==nil and debug==nil and math.randomseed==nil and ax.session().viewer==nil); ax.finish_match({draw=true})";
     let mut game = Game::start(&MANIFEST, context(7), &callbacks(body), Delivery::Live)?;
     let mut emitted = vec![];
     run(&mut game, (vec![advance(1)], 0), &mut emitted)?;

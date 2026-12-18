@@ -1190,7 +1190,10 @@ fn profile_access() {
             "output",
             "local log = {write = print}; log.write('private')",
         ),
-        ("builtin", "local n = math.abs(-1)"),
+        ("builtin", "local n = math.sin(-1)"),
+        ("reseed", "math.randomseed(1)"),
+        ("frozen-math", "local m = math; m.abs = error"),
+        ("frozen-bits", "rawset(bit32, 'band', error)"),
     ] {
         c.export(
             PROJECT,

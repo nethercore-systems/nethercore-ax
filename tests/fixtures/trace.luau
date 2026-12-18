@@ -36,14 +36,17 @@ return {
     end,
     update = function()
         assert(initialized and alias == state and carry == state.total)
+        assert(rawequal(alias, state) and type(rawget(state, "turn")) == "number")
         state.turn += 1
         local a, b = ax.input(1).buttons.held[1], ax.input(2).buttons.held[1]
         if state.turn == 2 and b == 0 then
             local params = session.params
             params.spawn_distance = 9
         end
-        add(a + 2*b)
-        random += ax.random_u16()
+        local mask = bit32.bor(a, bit32.lshift(b, 1))
+        assert(mask == a + 2*b and math.isfinite(mask))
+        add(math.clamp(mask, 0, 3))
+        random += if state.turn == 2 then math.random(0,65535) else ax.random_u16()
         if state.turn == 2 and a == 1 then
             local scratch = {}
             for i = 1,64 do scratch[i] = {carry, i} end
@@ -63,6 +66,7 @@ return {
         ax.canvas(320, 180)
         ax.sprite(1, 1, 1, 1, 1, s.turn, 8, 16, 16, 4294967295)
         ax.text(1, 'A\000\195\169', 8, 8, 255)
+        assert(math.random() >= 0 and math.random(7) <= 7)
         -- Both this shared upvalue write and the random draw must be discarded.
         carry += 1
     end,

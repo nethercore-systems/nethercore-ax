@@ -21,7 +21,7 @@ pub(super) use access_diff::diff;
 
 pub(super) fn completed(profile: &str, actual: Option<i32>) -> Result<i32, Value> {
     let expected = match profile {
-        "Game" => 60,
+        "Game" => 119,
         p if p.starts_with("Editor.") || p == "System" => 48,
         _ => 88,
     };
@@ -70,6 +70,19 @@ fn expected(profile: &str, rules: &Value) -> Result<Surface, Value> {
                 json!({"kind":"table","readonly":!(doc && matches!(path.as_str(), "$" | "@meta.string"))})
             }
             Some("function") => json!({"kind":"function","signature":"unknown"}),
+            Some("number") => {
+                let value = match path.as_str() {
+                    "math.pi" => std::f64::consts::PI,
+                    "math.tau" => std::f64::consts::TAU,
+                    "math.sqrt2" => std::f64::consts::SQRT_2,
+                    "math.e" => std::f64::consts::E,
+                    "math.phi" => 1.618_033_988_749_895,
+                    "math.huge" => f64::INFINITY,
+                    "math.nan" => f64::NAN,
+                    _ => return Err(diff(profile, path, json!("known constant"), rule.clone())),
+                };
+                json!({"kind":"number","value":super::number(value)})
+            }
             _ => return Err(diff(profile, path, json!("known grant kind"), rule.clone())),
         };
         rows.insert(path.clone(), row);
@@ -169,9 +182,14 @@ pub(super) fn reads(profile: &str, policy: &Value) -> String {
             continue;
         }
         let op = if want.contains_key(path) { "~=" } else { "==" };
+        let eq = if path == "math.nan" && want.contains_key(path) {
+            "~="
+        } else {
+            "=="
+        };
         writeln!(
             source,
-            "do local f = {path}; local t = {{ref = f}}; assert(f {op} nil and t.ref == {path}, '{path}'); checked += 1 end"
+            "do local f = {path}; local t = {{ref = f}}; assert(f {op} nil and t.ref {eq} {path}, '{path}'); checked += 1 end"
         )
         .unwrap();
         if let Some(method) = path.strip_prefix("string.") {
