@@ -120,8 +120,15 @@ pub(super) fn hit(
                     let m: &mut query::ContactManifold<(), ()> = $manifold;
                     m.points.clear();
                     details::contact_manifold_cuboid_cuboid(&relative, x, y, 0.0, m);
-                    let c = m.find_deepest_contact().ok_or(INVALID)?;
-                    (c.dist, a.rotation * m.local_n1, a * c.local_p1, b * c.local_p2)
+                    if let Some(c) = m.find_deepest_contact() {
+                        (c.dist, a.rotation * m.local_n1, a * c.local_p1, b * c.local_p2)
+                    } else {
+                        // Tiny faces can clip to an empty set. Keep the proven
+                        // intersection even if Parry has no single witness either.
+                        let Some(c) = details::contact_cuboid_cuboid(&relative, x, y, 0.0)
+                            else { return Ok(Some(hit)) };
+                        (c.dist, a.rotation * c.normal1, a * c.point1, b * c.point2)
+                    }
                 } else {
                     let c = query::contact(&a, first, &b, second, 1.0)
                         .map_err(|_| UNSUPPORTED)?.ok_or(INVALID)?;

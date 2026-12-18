@@ -1,8 +1,8 @@
 -- Each batch gets a fresh update. Exercise Z in 3D, not just a padded XY plane.
 local tick = 0
 local function update()
-    local dim = if tick < 13 then 2 else 3
-    local batch = if dim == 2 then tick else tick-13
+    local dim = if tick < 14 then 2 else 3
+    local batch = if dim == 2 then tick else tick-14
     local function v(x,y) return if dim == 2 then {x,y} else {0,y,x} end
     local function ball(id,x,y) return {"ball",id,1,v(x,y),1} end
     local zero = v(-0,0)
@@ -175,6 +175,26 @@ local function update()
             block[3],block[6] = 1,identity
             assert(check("overlap")[2] == 7)
             q[8] = {7}; assert(check("overlap")[2] == 9)
+        elseif batch == 12 then
+            -- 3D face clipping can yield no points despite an intersection.
+            local r = 1/8192
+            for j=1,dim do half[j] = r end
+            block[4] = v(r,0)
+            assert(check("overlap")[2] == 7)
+            local contact = check("contact")
+            assert(contact[2] == 7 and contact[1] == (if dim == 3 then 0 else r))
+            local hit = check("sweep")
+            assert(hit[1] == 0 and hit[2] == 7 and hit[3][axis] == 1)
+            q[5] = v(-1,0); assert(check("sweep")[1] == 0)
+            q[5],block[4] = zero,v(3*r,0)
+            if dim == 3 then
+                -- The rotated pair yields neither clipped nor single points.
+                q[6][2] = {"box",8,1,zero,half,{0,0.04997917,0,0.99875027}}
+                local h = check("contact")
+                assert(h[1] == 0 and h[2] == 8 and h[3] == nil)
+            else
+                assert(not check("sweep"))
+            end
         else
             local angle = if dim == 2 then 0.7853981634 else {0,0,0.38268343,0.92387953}
             block[4],block[6] = zero,angle
@@ -191,6 +211,6 @@ local function update()
         end
     end
     tick += 1
-    if tick == 26 then ax.finish_match({draw=true}) end
+    if tick == 28 then ax.finish_match({draw=true}) end
 end
 return {init=function() end,update=update,draw=function() end}
