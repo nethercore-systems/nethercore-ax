@@ -131,26 +131,23 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-local function unknown_clip(mesh, clips)
-    -- Only on failure. Keep source order and never echo guest text.
-    local choices = {}
-    for id, i in next, clips do
-        if i < 3 then
-            local position = "clip-" .. i
-            if id ~= position and clips[position] then
-                choices[i+1] = position .. " " .. id
-            else
-                choices[i+1] = choices[i+1] or id
-            end
-        end
-    end
-    if not choices[1] then error("this mesh has no clips") end
-    error("Unknown clip on " .. mesh .. ". See clips.bindings in ax-devkit inspect rom. Try " .. table.concat(choices, ", "))
-end
-
-return function(ctx, records, assets, assetCount, query, env, guestChunk)
+return function(ctx, records, assets, assetCount, clipPosition, query, env, guestChunk)
     local defaultID, default = next(assets)
-    default = default or {0, 0, {}}
+    default = default or {0, 0}
+    local function clip_index(mesh, clips, clip)
+        assert(clips, "this mesh has no clips")
+        if type(clips) == "string" then
+            assert(clip == clips, "Expected clip " .. clips)
+            return 0
+        end
+        local row = clipPosition(clip) or table.find(clips, clip)
+        if row and row <= #clips then return row - 1 end
+        local choices = {}
+        for i = 1, math.min(3, #clips) do
+            choices[i] = "clip-" .. (i - 1) .. " " .. clips[i]
+        end
+        error("Unknown clip on " .. mesh .. ". See clips.bindings in ax-devkit inspect rom. Try " .. table.concat(choices, ", "))
+    end
     local camera
     local function position(v)
         return type(v) == "number" and math.abs(v) <= 3.4028234663852886e38
@@ -295,8 +292,7 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
             assert(position(x) and position(y) and position(z) and (rgb == nil or integer(rgb, 0, 16777215)))
             local index = 0
             if clip ~= nil or seconds ~= nil then
-                index = clips[clip]
-                if index == nil then unknown_clip(id, clips) end
+                index = clip_index(id, clips, clip)
                 assert(position(seconds), "expected finite clip seconds")
             end
             meshes[#meshes + 1] = {x, y, z, rgb, seconds, roughness, metallic, specular,

@@ -57,7 +57,7 @@ After the indices, before the record SHA-256, store the following little-endian 
 
 Charge the whole payload excluding the digest as resident, `44V + 4I` as planned geometry, and [per-draw palettes](../render-measurements.md#pickup-pose-v2-one-clip-20) separately. The geometry hash covers the vertex and index buffers; the ROM hash also covers the animation.
 
-Named glTF clips also expose [motion bindings](../luau-reference.md#bind-a-motion) without changing the ROM. For each clip hash the animated joints in palette order with SHA-256. Each contributes its little-endian `u32` index, `u8` channel count and the channel records above in path order. Prefix the first 16 digest bytes in lowercase hex with `@`. Game load charges one extra unit per binding and per started 4 KiB of named joint data. Sampling still uses the byte index.
+Named glTF clips also expose [motion bindings](../luau-reference.md#bind-a-motion) without changing the ROM. For each clip hash the animated joints in palette order with SHA-256. Each contributes its little-endian `u32` index, `u8` channel count and the channel records above in path order. Prefix the first 16 digest bytes in lowercase hex with `@`. Prepare these keys once from the admitted immutable channels before Game load. The existing catalog work allowance bounds the key count. Each clip fills one slot in the Game heap. Positional IDs resolve directly to slots. Sampling still uses the byte index.
 
 ### Compressed presentation meshes (#42)
 

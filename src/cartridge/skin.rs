@@ -462,15 +462,6 @@ impl<'a> Skin<'a> {
         })
     }
 
-    /// Each extra alias and each started 4 KiB of channel data cost one load unit.
-    pub(crate) fn binding_work(self) -> usize {
-        if self.names.is_empty() {
-            0
-        } else {
-            self.clips + self.joints.len().div_ceil(4096)
-        }
-    }
-
     /// Model-space palette for a single instance. None selects the unanimated TRS.
     pub fn sample(self, seconds: Option<f32>, palette: &mut [[f32; 16]]) -> Result<()> {
         self.sample_clip(0, seconds, palette)
