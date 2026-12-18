@@ -77,7 +77,7 @@ For vectors, scalars and deltas, `i` is 1 or 2. With look and wheel declared as 
 
 ### Use a Blender material
 
-Export one selected mesh with one material and indexed triangles. In `ax.toml`, add `[meshes]` with `sign = "sign/mesh.gltf"` or `sign = "sign/mesh.glb"`. Use a separate folder for each ID. For glTF Separate, keep `mesh.bin` and the PNG files alongside `mesh.gltf`. GLB embeds them. Use **Assets → Refresh** after a re-export. Use **Orbit** to check each side.
+Export indexed triangles. For several objects or moving parts, see [intact models](#draw-an-intact-blender-model). In `ax.toml`, add `[meshes]` with `sign = "sign/mesh.gltf"` or `sign = "sign/mesh.glb"`. Use a separate folder for each ID. For glTF Separate, keep `mesh.bin` and the PNG files alongside `mesh.gltf`. GLB embeds them. Use **Assets → Refresh** after a re-export. Use **Orbit** to check each side.
 
 ```luau
 local world = {1,0,0, 0,1,0, 0,0,1, 0,0,0}
@@ -88,6 +88,40 @@ ax.mesh("vane", world, nil, "clip-0", seconds) -- same for a skinned mesh
 Choose the call for your mesh inside `draw`. An RGB24 number or material table replaces the imported settings for that draw. The single-mesh form also accepts `ax.mesh(x, y, z)`. Without an imported material the default is white with roughness 0.8 and metallic 0. The original three-layer format defaults to base, ORME and normal in that order.
 
 Keep **Normals** enabled. A solid color needs no images. For paint, connect a Base Color image and export UVs. Enable **Tangents** when using a normal map. Use the same image size, first UV set, Repeat and either Closest or Linear throughout a material. AX uses a single texture level. Enable **Backface Culling** for a front-only sheet or leave it off to light both faces. Run `ax-devkit inspect rom game.axrom` to check factors, side visibility, filtering, map order and clip IDs. The three `maps` entries are base, ORME and normal. Zero means absent. [Import limits and color rules](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318) apply.
+
+### Draw an intact Blender model
+
+Use `ax-devkit copy winch dock`, then `ax-devkit test dock --capture`. [Winch](../examples/winch/main.luau) runs two cranes from the same GLB on one screen. Each player drops a crate by pressing once as the marker crosses the line. Press Space for the left crane or right mouse for the right crane. The supplied replay corrects a late first drop. At tick 198 only the left crate and its band disappear. Both lamps stay attached.
+
+In Blender, give the moving objects, attachments and NLA tracks distinct names. Export one scene with indexed triangles, local translation, rotation and positive scale. Keep empty attachment nodes. Select **NLA Tracks** for independently timed motions. A linked mesh can appear on several nodes. Materials can differ between primitives.
+
+```toml
+[models]
+crane = "crane/mesh.glb"
+```
+
+Use `[models]` to keep the pivot and hierarchy even for one object. A rigid glTF or GLB under `[meshes]` with several meshes, primitives, branches or node animations also becomes a model. A simple static chain under `[meshes]` keeps its baked transform. Both tables use the same ID space. Skinned assets still use the [single skinned mesh path](#bind-a-motion) with one primitive. This version cannot combine an armature and rigid parts in one file.
+
+```luau
+-- Inside draw, with the four binding constants from Winch.
+local crane = ax.record("left")
+local nodes = ax.nodes(crane.mesh)
+local hook = nodes[nodes.index.Lower]
+local pose = ax.model(crane.mesh, crane.world, {
+    clips = {[swing]=0.4, [reach]=0.15, [lower]=0.5, [reel]=0.25},
+    nodes = {
+        Freight = {visible=false},
+        Cab = {rotation={0,0,0,1}},
+    },
+})
+local lamp = pose.Lamp
+```
+
+* `ax.nodes(id)` is read-only. Iterate from 1 to `nodes.count` in parent-first order. A node has `name`, a one-based `parent` or nil for a root, `primitives` and rest-local `translation`, `rotation`, `scale`. An unnamed static node has an empty name and no name lookup. An empty socket has zero primitives. Resolve names again after reimport.
+* `ax.model(id, world)` uses the rest pose. Supply a column-major 3×3 basis followed by XYZ translation, as in `ax.mesh`. The optional third argument applies clip times in seconds, clamped per channel. Two active clips targeting the same property of one node cause a draw error. Controls in `nodes` replace the sampled local properties before parent composition. Supply XYZ translation in metres, a unit XYZW quaternion or positive XYZ scale. Set `visible=false` to hide the subtree. Controls last one call.
+* The returned read-only table contains world transforms by index and by node name, including hidden nodes. Use these for attachments during draw. Keep clocks and collision decisions in the simulation. `ax.mesh(id, world)` can also draw the whole model at rest. Omit the material to retain each part’s imported settings. An explicit color or material replaces them across the model. Image layer numbers are local to individual primitives.
+* Run `ax-devkit inspect rom game.axrom`. Under `models.assets.crane.clips`, match `named` to `bindings` by row. Copy the binding string as the key in `clips`. A unique track name **and** its target node names and properties identify a motion through reorder and resampling. A rename or retarget can invalidate a key. Blank or repeated track labels use exact motion data, so re-exporting those may require rebinding. An unknown key or node fails in draw.
+* The [shared presentation budget](render-measurements.md) applies per view. Each model call charges 15 units per node, one per clip, two per channel visited when supplying clocks and 27 per visible primitive, plus Luau work. Linked instances share geometry. Reusing a mapped material in the model shares its layers. Check the exported sizes and actual frame counts with `inspect rom` and `check-texture`.
 
 ### Bind a motion
 
@@ -106,7 +140,7 @@ For deliberate source-order selection, `ids` lists `clip-0`, `clip-1` and so on.
 
 Older Game entries can still read `s.held`, `s.pressed` and `s.released` (low eight bits only), `s.axis` (first vector X) and `s.motion` (first delta pair only). Holding just the ninth button gives `s.buttons.held[1] == 256` but `s.held == 0`. The global `random_u16()` is an alias, not a second stream. The [schema-1 duel](../examples/duel) uses `axis` and omits actions. It tests export; the Console rejects it with `missing_schema`.
 
-**DevKit editor preview (planned):** The [playtest design](adr/0013-playtest-isolation.md) calls for a separate Nethercore AX Console process. Editor events and tools are not Game inputs.
+**DevKit editor preview** uses a [separate Console process](adr/0013-playtest-isolation.md). Editor events and tools are not Game inputs.
 
 **Try it:** [Edit Pickup and replay its ROM](first-duel.md). The playable round calls `ax.random_u16()` once to choose the target and keeps it across restarts.
 

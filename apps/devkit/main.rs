@@ -39,7 +39,7 @@ a-z, then use a-z, 0-9, _ or -. For example, use bank_n.
 
 Blender materials
   [meshes] in ax.toml can map sign to sign/mesh.gltf or sign/mesh.glb.
-  Export one mesh and material with normals. Include UVs for maps and
+  Export indexed triangles with normals. Include UVs for maps and
   tangents for a normal map. Keep mesh.bin and PNGs beside mesh.gltf.
   Assets > Refresh reloads the material. In draw, ax.mesh(id, world)
   uses its colors, maps and culling. For animation add nil, binding and seconds.
@@ -47,6 +47,16 @@ Blender materials
   Reordering changes clip-0, clip-1 etc. Display names are labels only.
   ax-devkit copy flight race
   ax-devkit test race --scenario tie --capture
+
+Intact Blender models
+  ax-devkit copy winch dock
+  ax-devkit test dock --capture
+  [models] in ax.toml keeps the hierarchy, even for a single mesh.
+  In draw use ax.model(id, world) or pass {clips = {[key] = seconds},
+  nodes = {Freight = {visible = false}}} as argument 3. Return values
+  include pose.Lamp for attachments. ax.nodes(id) gives the rest pose.
+  Use models.assets.crane.clips.bindings in inspect rom for Winch.
+  Name each moving node. Keep skinned meshes under [meshes].
 
 Test two sticks and two buttons with rollback
   ax-devkit copy pulse duel

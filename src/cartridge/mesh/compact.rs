@@ -11,6 +11,8 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[derive(serde::Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Packing {
+    #[serde(skip)]
+    pub(crate) shared_grid: Option<[u32; 2]>,
     independent: bool,
     pub(super) float: bool,
     partitions: Vec<u32>,
@@ -159,7 +161,14 @@ fn cell(x: f32, size: u32) -> (f32, u32) {
     (tile, (((x - tile) * size as f32) as u32).min(size - 1))
 }
 
-fn candidate(header: &[u8], body: &[u8], mesh: &StaticMesh<'_>, motion: f64) -> Option<Vec<u8>> {
+fn candidate(
+    header: &[u8],
+    body: &[u8],
+    mesh: &StaticMesh<'_>,
+    motion: f64,
+    shared: Option<[u32; 2]>,
+) -> Option<Vec<u8>> {
+    let grid = mesh.images.map(|i| i.size).or(shared);
     let mut ranges = [Range::default(); 5];
     for (i, r) in ranges[..3].iter_mut().enumerate() {
         *r = Range(mesh.bounds[0][i], mesh.bounds[1][i]);
@@ -174,8 +183,8 @@ fn candidate(header: &[u8], body: &[u8], mesh: &StaticMesh<'_>, motion: f64) -> 
                 values.fold(f32::NEG_INFINITY, f32::max),
             );
         }
-        if let Some(images) = mesh.images {
-            texels = texels.max(images.size[0]).max(images.size[1]);
+        if let Some(size) = grid {
+            texels = texels.max(size[0]).max(size[1]);
         }
         MATERIAL
     } else {
@@ -190,8 +199,8 @@ fn candidate(header: &[u8], body: &[u8], mesh: &StaticMesh<'_>, motion: f64) -> 
         if !qualifies(row, &decoded, motion, f64::from(texels)) {
             return None;
         }
-        if let Some(images) = mesh.images {
-            for (offset, size) in [24, 28].into_iter().zip(images.size) {
+        if let Some(size) = grid {
+            for (offset, size) in [24, 28].into_iter().zip(size) {
                 if cell(scalar(&row[offset..]), size) != cell(scalar(&decoded[offset..]), size) {
                     return None;
                 }
@@ -235,13 +244,13 @@ fn candidate(header: &[u8], body: &[u8], mesh: &StaticMesh<'_>, motion: f64) -> 
             return None;
         }
     }
-    if let Some(images) = mesh.images {
+    if let Some(size) = grid {
         // Each interpolated texel boundary is a segment ending on triangle
         // edges. At any decoded crossing the original UV differs by at most
         // the larger endpoint error. Divide by the original edge span to
         // bound the shift of *every* crossing, regardless of repeat count.
         for face in mesh.geometry()[mesh.vertex_bytes..].chunks_exact(12) {
-            for (offset, size) in [24, 28].into_iter().zip(images.size) {
+            for (offset, size) in [24, 28].into_iter().zip(size) {
                 if size == 1 {
                     continue;
                 }
@@ -274,7 +283,7 @@ pub(super) fn prepare(raw: &[u8], options: &Packing) -> Result<(Vec<u8>, usize)>
     Ok((bytes, upload))
 }
 
-pub(super) fn encode(bytes: &[u8], motion: Option<f64>) -> Result<Vec<u8>> {
+pub(super) fn encode(bytes: &[u8], motion: Option<f64>, grid: Option<[u32; 2]>) -> Result<Vec<u8>> {
     let mesh = StaticMesh::layout(bytes)?;
     let (header, body) = bytes.split_at(HEADER + mesh.id.len());
     let mut selected = compress(header, mesh.stride, body, &[])?;
@@ -282,7 +291,7 @@ pub(super) fn encode(bytes: &[u8], motion: Option<f64>) -> Result<Vec<u8>> {
     // Neither lossy layout encodes both a tangent frame and influences.
     if matches!(mesh.stride, SKINNED | SURFACE)
         && let Some(bound) = motion
-        && let Some(compact) = candidate(header, body, &mesh, bound)
+        && let Some(compact) = candidate(header, body, &mesh, bound, grid)
         && compact.len() < selected.len()
     {
         selected = compact;
@@ -364,11 +373,11 @@ fn compact_mesh_index_width_and_size_gate() {
     raw.truncate(raw.len() - super::CHECKSUM);
     let mesh = StaticMesh::layout(&raw).unwrap();
     let (header, body) = raw.split_at(HEADER + 1);
-    let packed = candidate(header, body, &mesh, 0.).unwrap();
+    let packed = candidate(header, body, &mesh, 0., None).unwrap();
     let float = compress(header, SURFACE, body, &[]).unwrap();
     assert!(packed.len() >= float.len());
     let (prepared, _) = prepare(&raw, &Packing::default()).unwrap();
-    assert_eq!(encode(&prepared, Some(0.)).unwrap(), float);
+    assert_eq!(encode(&prepared, Some(0.), None).unwrap(), float);
     println!(
         "tiny surface: packed={} float={} retained float",
         packed.len(),
@@ -384,7 +393,7 @@ fn compact_mesh_index_width_and_size_gate() {
         body.extend(indices.into_iter().flat_map(u32::to_le_bytes));
         let raw = [h.as_slice(), &body].concat();
         let view = StaticMesh::layout(&raw).unwrap();
-        let bytes = candidate(&h, &body, &view, 0.).unwrap();
+        let bytes = candidate(&h, &body, &view, 0., None).unwrap();
         let record = Record::parse(&bytes[..bytes.len() - super::CHECKSUM]).unwrap();
         assert_eq!(record.expanded, n as usize * MATERIAL + 3 * width);
         let mut decoded = vec![0; record.resident];

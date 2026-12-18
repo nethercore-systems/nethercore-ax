@@ -2,7 +2,7 @@
 use super::{
     Layout, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES, Mode,
     budget::{Budgets, CartridgeSlot, Pool, Reservation},
-    check_packaged_size, mesh, opus, scene, tracker, valid_counts, valid_id, valid_sizes,
+    check_packaged_size, mesh, model, opus, scene, tracker, valid_counts, valid_id, valid_sizes,
 };
 use crate::{
     game::Context,
@@ -104,6 +104,8 @@ pub struct Rom<'a> {
     module_info: Vec<(&'static str, usize, usize)>,
     manifest: Vec<u8>,
     mesh: Vec<u8>,
+    pub(crate) models: Option<std::rc::Rc<model::Table>>,
+    model_stored: usize,
     scene: Vec<u8>,
     trackers: Vec<u8>,
     streams: Vec<u8>,
@@ -114,7 +116,18 @@ pub struct Rom<'a> {
     duration: Option<Duration>,
     budgets: &'a Budgets,
     _resident: Reservation<'a>,
-    _graphics: [Reservation<'a>; 2],
+    _graphics: Option<[Reservation<'a>; 2]>,
+}
+
+fn raw_part<'a>(
+    bytes: &'a [u8],
+    first: mesh::Entry,
+    rest: &[mesh::Entry],
+    index: usize,
+) -> mesh::StaticMesh<'a> {
+    let end = |i: usize| if i == 0 { first.end } else { rest[i - 1].end };
+    let start = index.checked_sub(1).map_or(0, end);
+    mesh::StaticMesh::layout(&bytes[start..end(index)]).expect("validated immutable mesh")
 }
 
 impl Rom<'_> {
@@ -140,19 +153,50 @@ impl Rom<'_> {
     pub fn meshes(&self) -> impl Iterator<Item = mesh::StaticMesh<'_>> {
         self.entries().map(|(m, _, _)| m)
     }
+    pub(crate) fn models(&self) -> impl Iterator<Item = model::Model<'_>> {
+        let mut data = self.models.as_ref().map_or(&[][..], |m| m.bytes.as_slice());
+        std::iter::from_fn(move || {
+            (!data.is_empty())
+                .then(|| model::Model::read(&mut data).expect("validated model directory"))
+        })
+    }
+    /// One logical asset per declaration, with the rest-pose placements of its shared meshes.
+    pub fn assets(&self) -> impl Iterator<Item = super::MeshAsset<'_>> {
+        let mut models = self.models().peekable();
+        let mut meshes = self.meshes().enumerate();
+        std::iter::from_fn(move || {
+            let (i, head) = meshes.next()?;
+            let model = models.next_if(|m| m.first == i);
+            let parts = std::iter::once(head)
+                .chain(
+                    meshes
+                        .by_ref()
+                        .take(model.map_or(0, |m| m.parts - 1))
+                        .map(|(_, m)| m),
+                )
+                .collect();
+            Some(super::MeshAsset::new(parts, model))
+        })
+    }
     fn entries(&self) -> impl Iterator<Item = (mesh::StaticMesh<'_>, mesh::Entry, usize)> {
         let mut start = 0;
         std::iter::once(self.first)
             .chain(self.rest.iter().copied())
             .filter(|e| e.end != 0)
-            .map(move |e| {
-                let bytes = &self.mesh[start..e.end];
+            .enumerate()
+            .map(move |(index, e)| {
+                let mut part = raw_part(&self.mesh, self.first, &self.rest, index);
+                if let Some(owner) = (e.paint as usize).checked_sub(1) {
+                    part = part
+                        .with_paint(
+                            raw_part(&self.mesh, self.first, &self.rest, owner),
+                            index - owner,
+                        )
+                        .expect("validated shared material");
+                }
+                let len = e.end - start;
                 start = e.end;
-                (
-                    mesh::StaticMesh::layout(bytes).expect("validated immutable mesh"),
-                    e,
-                    bytes.len(),
-                )
+                (part, e, len)
             })
     }
     pub(crate) fn scene(&self) -> Result<Option<scene::Scene<'_>>, RomError> {
@@ -204,6 +248,17 @@ impl Rom<'_> {
 }
 
 impl<'a> CartridgeSlot<'a, Rom<'a>> {
+    /// Consume an inspected installation for editor upload. Each retained
+    /// preview charges its own buffers, replacing the reader's estimate.
+    pub fn into_preview<T>(
+        self,
+        visit: impl FnMut(super::MeshAsset<'_>) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
+        let mut rom = self.take().ok_or("missing preview ROM")?;
+        rom._graphics.take();
+        rom.assets().map(visit).collect()
+    }
+
     /// Read from the beginning of a complete stream. Omit the session for inspection.
     pub fn read_rom(
         &mut self,
@@ -352,7 +407,10 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 if Sha256::digest(payload)[..] != *digest {
                     return Err(invalid(at, "mesh checksum mismatch"));
                 }
-                if ids.last().is_some_and(|&prev| prev >= id) {
+                if ids
+                    .last()
+                    .is_some_and(|&prev| prev > id || prev == id && envelope < 9)
+                {
                     return Err(invalid(at, "duplicate or unordered mesh ID"));
                 }
                 ids.push(id);
@@ -362,9 +420,28 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     .ok_or(invalid(at, "mesh length overflow"))?;
                 parts.push((payload, packed, at));
             }
-            if !tail.is_empty() {
-                return Err(invalid(mesh_at, "trailing mesh data"));
-            }
+            let model_at = bytes.len() - tail.len();
+            let (model_stream, model_len) = if envelope == 9 {
+                let (payload, digest) = tail
+                    .split_last_chunk::<32>()
+                    .ok_or(invalid(model_at, "missing model table"))?;
+                if Sha256::digest(payload)[..] != *digest {
+                    return Err(invalid(model_at, "model checksum mismatch"));
+                }
+                let (size, body) = payload
+                    .split_first_chunk::<4>()
+                    .ok_or(invalid(model_at, "truncated model table"))?;
+                let len = u32::from_le_bytes(*size) as usize;
+                if len == 0 {
+                    return Err(invalid(model_at, "empty model table"));
+                }
+                (body, len)
+            } else {
+                if !tail.is_empty() {
+                    return Err(invalid(mesh_at, "trailing mesh data"));
+                }
+                (tail, 0)
+            };
             let mesh_id = ids.as_slice();
             let tracker_len = if !trackers.is_empty() {
                 let _work = budgets
@@ -391,7 +468,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     .map_err(temporary)?;
                 scene::scan(scene, Some(mesh_id), |_| {}).map_err(|cause| {
                     invalid(
-                        mesh_at - atlases.len() - 4 * usize::from(envelope == 8) - scene.len(),
+                        mesh_at - atlases.len() - 4 * usize::from(envelope >= 8) - scene.len(),
                         cause,
                     )
                 })?
@@ -409,6 +486,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 .len()
                 .checked_add(len)
                 .and_then(|n| n.checked_add(mesh_len))
+                .and_then(|n| n.checked_add(model_len))
                 .and_then(|n| n.checked_add(atlases.len()))
                 .and_then(|n| n.checked_add(mesh::directory_bytes(count)))
                 .and_then(|n| n.checked_add(scene.len()))
@@ -437,14 +515,56 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             // Raw costs are known before allocation. Packed costs require validated output.
             let raw = graphics(upload)?;
             let mut packed_upload = 0usize;
-            let resident = budgets.reserve(Pool::Resident, total).map_err(|_| {
+            let resident_error = |_| {
                 RomError(
                     HEADER,
                     "resident budget exceeded",
                     "free assets and retry",
                     Cause::Rom,
                 )
-            })?;
+            };
+            let resident = budgets
+                .reserve(Pool::Resident, total - model_len)
+                .map_err(resident_error)?;
+            let models = if model_len != 0 {
+                let charge = budgets.hold_resident(model_len).map_err(resident_error)?;
+                let mut directory = Vec::new();
+                directory
+                    .try_reserve_exact(model_len)
+                    .map_err(|_| ALLOCATION)?;
+                directory.resize(model_len, 0);
+                inflate(model_stream, &mut directory).map_err(|e| invalid(model_at, e))?;
+                let mut data = directory.as_slice();
+                let mut next = 0;
+                while !data.is_empty() {
+                    let m = model::Model::read(&mut data).map_err(|e| invalid(model_at, e))?;
+                    let end = m
+                        .first
+                        .checked_add(m.parts)
+                        .filter(|&n| n <= ids.len())
+                        .ok_or(invalid(model_at, "model outside mesh table"))?;
+                    if m.first < next
+                        || ids[m.first..end].iter().any(|id| *id != ids[m.first])
+                        || (next..=m.first).any(|i| i > 0 && ids[i - 1] == ids[i])
+                    {
+                        return Err(invalid(model_at, "invalid model mesh group"));
+                    }
+                    let _scratch = budgets
+                        .reserve(Pool::Temporary, m.scratch())
+                        .map_err(temporary)?;
+                    m.validate().map_err(|e| invalid(model_at, e))?;
+                    next = end;
+                }
+                if (next..ids.len()).any(|i| i > 0 && ids[i - 1] == ids[i]) {
+                    return Err(invalid(model_at, "duplicate mesh outside model"));
+                }
+                Some(std::rc::Rc::new(model::Table {
+                    bytes: directory,
+                    _resident: charge,
+                }))
+            } else {
+                None
+            };
             let mut first = mesh::Entry::default();
             let mut rest = Vec::new();
             rest.try_reserve_exact(count.saturating_sub(1))
@@ -472,13 +592,31 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 };
                 let entry = mesh::Entry {
                     end: mesh.len(),
-                    stored: payload.len() + mesh::CHECKSUM,
+                    stored: (payload.len() + mesh::CHECKSUM) as u32,
+                    paint: 0,
                     packing,
                 };
                 if first.end == 0 {
                     first = entry;
                 } else {
                     rest.push(entry);
+                }
+            }
+            let mut table = models.as_ref().map_or(&[][..], |m| m.bytes.as_slice());
+            while !table.is_empty() {
+                let m = model::Model::read(&mut table).expect("validated model");
+                for i in 0..m.parts {
+                    let index = m.first + i;
+                    let part = raw_part(&mesh, first, &rest, index);
+                    if part.skin.is_some() {
+                        return Err(invalid(model_at, "skinned part in rigid model"));
+                    }
+                    if let Some(owner) = m.paint(i) {
+                        let owner = m.first + owner;
+                        part.with_paint(raw_part(&mesh, first, &rest, owner), index - owner)
+                            .map_err(|e| invalid(model_at, e))?;
+                        rest[index - 1].paint = (owner + 1) as u32;
+                    }
                 }
             }
             let graphics = [raw, graphics(packed_upload)?];
@@ -536,6 +674,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 declarations.capacity()
                     + text.capacity()
                     + mesh.capacity()
+                    + models.as_ref().map_or(0, |m| m.bytes.capacity())
                     + atlases.capacity()
                     + rest.capacity() * size_of::<mesh::Entry>()
                     + scene.capacity()
@@ -552,6 +691,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 tracker_stored: trackers.len(),
                 stream_stored,
                 module_info,
+                models,
+                model_stored: tail.len(),
                 mesh,
                 atlases,
                 scene,
@@ -565,7 +706,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 duration,
                 budgets,
                 _resident: resident,
-                _graphics: graphics,
+                _graphics: Some(graphics),
             })
         })
     }
@@ -652,7 +793,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let envelope = u16::from_le_bytes(header[4..6].try_into().unwrap());
     let compressed = match envelope {
         1 => false,
-        2..=8 => true,
+        2..=9 => true,
         _ => return Err(invalid(4, "unsupported envelope")),
     };
     let actions = match &header[6..8] {
@@ -733,14 +874,14 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
                 .filter(|_| len != 0 || envelope >= 5)
                 .ok_or(invalid(at, "invalid scene length"))?;
             scene = data;
-            let tail = if envelope == 8 {
+            let tail = if envelope >= 8 {
                 let at = bytes.len() - tail.len();
                 let (len, rest) = tail
                     .split_first_chunk::<4>()
                     .ok_or(invalid(at, "missing atlas length"))?;
                 let (block, tail) = rest
                     .split_at_checked(u32::from_le_bytes(*len) as usize)
-                    .filter(|(block, _)| !block.is_empty())
+                    .filter(|(block, _)| !block.is_empty() || envelope >= 9)
                     .ok_or(invalid(at, "invalid atlas length"))?;
                 atlases = block;
                 tail

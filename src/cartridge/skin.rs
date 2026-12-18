@@ -165,35 +165,44 @@ impl Source {
             for c in j.channels {
                 let n = &mut out[start + c.clip];
                 *n = n.checked_add(1).ok_or("too many joint channels")?;
-                let path = match c.path.as_str() {
-                    "translation" => 0,
-                    "rotation" => ROTATION,
-                    "scale" => 2,
-                    "weights" => return Err("unsupported morph-weight channel"),
-                    _ => {
-                        return Err(
-                            "unsupported skeletal channel; use translation, rotation or scale",
-                        );
-                    }
-                };
-                let (mode, factor) = interpolation(&c.interpolation)?;
-                if c.values.len() != c.times.len().saturating_mul(factor)
-                    || c.values.iter().any(|v| v.len() != width(path))
-                {
-                    return Err(
-                        "channel value count or width mismatch; cubic requires in/value/out per key",
-                    );
-                }
-                out.extend([path, mode]);
-                out.extend(count(c.times.len())?);
-                out.extend(
-                    c.times
-                        .into_iter()
-                        .chain(c.values.into_iter().flatten())
-                        .flat_map(f32::to_le_bytes),
-                );
+                c.encode(out)?;
             }
         }
+        Ok(())
+    }
+}
+
+impl Channel {
+    pub(super) fn encode(self, out: &mut Vec<u8>) -> Result<()> {
+        let path = match self.path.as_str() {
+            "translation" => 0,
+            "rotation" => ROTATION,
+            "scale" => 2,
+            "weights" => return Err("unsupported morph-weight channel"),
+            _ => {
+                return Err("unsupported skeletal channel; use translation, rotation or scale");
+            }
+        };
+        let (mode, factor) = interpolation(&self.interpolation)?;
+        if self.values.len() != self.times.len().saturating_mul(factor)
+            || self.values.iter().any(|v| v.len() != width(path))
+        {
+            return Err(
+                "channel value count or width mismatch; cubic requires in/value/out per key",
+            );
+        }
+        out.extend([path, mode]);
+        out.extend(
+            u32::try_from(self.times.len())
+                .map_err(|_| "key count exceeds u32")?
+                .to_le_bytes(),
+        );
+        out.extend(
+            self.times
+                .into_iter()
+                .chain(self.values.into_iter().flatten())
+                .flat_map(f32::to_le_bytes),
+        );
         Ok(())
     }
 }
@@ -236,14 +245,14 @@ fn valid_value(v: DVec4, path: u8) -> Result<()> {
     Ok(())
 }
 
-struct Track<'a> {
-    path: u8,
+pub(super) struct Track<'a> {
+    pub(super) path: u8,
     mode: u8,
     times: &'a [u8],
     values: &'a [u8],
 }
 impl<'a> Track<'a> {
-    fn read(data: &mut &'a [u8]) -> Result<Self> {
+    pub(super) fn read(data: &mut &'a [u8]) -> Result<Self> {
         let h = take(data, 6)?;
         let (path, mode, n) = (h[0], h[1], word(&h[2..]) as usize);
         if path > 2 || !matches!(mode, STEP | LINEAR | CUBIC) {
@@ -266,7 +275,7 @@ impl<'a> Track<'a> {
     fn time(&self, i: usize) -> f64 {
         f32::from_bits(word(&self.times[i * 4..])).into()
     }
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         let mut prev = -1.;
         for i in 0..self.times.len() / 4 {
             let t = self.time(i);
@@ -285,7 +294,11 @@ impl<'a> Track<'a> {
         }
         Ok(())
     }
-    fn sample(&self, t: f64) -> DVec4 {
+    pub(super) fn duration(&self) -> f32 {
+        self.time(self.times.len() / 4 - 1) as f32
+    }
+
+    pub(super) fn sample(&self, t: f64) -> DVec4 {
         let n = self.times.len() / 4;
         let mut lo = 0;
         let mut hi = n;
@@ -319,6 +332,11 @@ impl<'a> Track<'a> {
             a.lerp(b, u)
         }
     }
+}
+
+pub(super) fn binding(hash: Sha256) -> String {
+    let key = u128::from_be_bytes(hash.finalize()[..16].try_into().unwrap());
+    format!("@{key:032x}")
 }
 
 #[derive(Clone, Copy)]
@@ -466,10 +484,7 @@ impl<'a> Skin<'a> {
                 }
             }
         }
-        hashes.into_iter().map(|hash| {
-            let key = u128::from_be_bytes(hash.finalize()[..16].try_into().unwrap());
-            format!("@{key:032x}")
-        })
+        hashes.into_iter().map(binding)
     }
 
     /// Model-space palette for a single instance. None selects the unanimated TRS.

@@ -1,5 +1,7 @@
 //! One bounded authoring path. Never give a document URI to the filesystem.
-use super::{Diagnostic, MAX_PACKAGED_BYTES, mesh, mesh_file, mesh_json, read_bytes as binary};
+use super::{
+    Diagnostic, Imported, MAX_PACKAGED_BYTES, mesh, mesh_file, mesh_json, read_bytes as binary,
+};
 use glam::{DAffine3, DQuat, DVec3};
 use gltf::{
     Accessor,
@@ -11,6 +13,7 @@ use gltf::{
 use serde_json::Value;
 use std::path::Path;
 
+mod hierarchy;
 mod material;
 pub(super) mod png;
 mod rig;
@@ -162,60 +165,14 @@ impl Document {
         Iter::new(a, |_| Some(data)).ok_or("invalid accessor data")
     }
 
-    fn geometry(&self, data: &[u8]) -> Result<mesh::Source, &'static str> {
+    fn validate_buffers(&self, data: &[u8]) -> Result<(), &'static str> {
         if self.asset.version != "2.0" || self.scene.is_some_and(|s| s.value() != 0) {
             return Err("expected glTF 2.0 and scene 0");
         }
-        let [mesh] = self.meshes.as_slice() else {
-            return Err("export exactly one mesh");
-        };
-        let [primitive] = mesh.primitives.as_slice() else {
-            return Err("export exactly one primitive");
-        };
-        let attr = &primitive.attributes;
-
-        let skinned = !self.skins.is_empty()
-            || !self.animations.is_empty()
-            || self.nodes.iter().any(|n| n.skin.is_some())
-            || attr
-                .keys()
-                .any(|k| matches!(k, Valid(Joints(_) | Weights(_))));
-        let shaded = primitive.material.is_some()
-            || !self.materials.is_empty()
-            || !self.textures.is_empty()
-            || !self.images.is_empty()
-            || !self.samplers.is_empty()
-            || attr
-                .keys()
-                .any(|k| matches!(k, Valid(Normals | Tangents | TexCoords(_))));
-        if shaded && (primitive.material.map(|m| m.value()) != Some(0) || self.materials.len() != 1)
-        {
-            return Err(
-                "use a NORMAL attribute and reference a single material 0 from the primitive",
-            );
+        for p in self.meshes.iter().flat_map(|m| &m.primitives) {
+            let idx = self.accessor(p.indices.ok_or("missing indices")?)?;
+            self.check(&idx, Some(ElementArrayBuffer))?;
         }
-        if !shaded && !skinned && (self.accessors.len() != 2 || self.buffer_views.len() != 2) {
-            return Err("use two accessors and two bufferViews for a static mesh");
-        }
-        let pos = self.accessor(*attr.get(&Valid(Positions)).ok_or("missing POSITION")?)?;
-        let idx = self.accessor(primitive.indices.ok_or("missing indices")?)?;
-        if primitive.mode != Valid(gltf::mesh::Mode::Triangles)
-            || pos.dimensions() != Vec3
-            || pos.data_type() != F32
-            || pos.count() < 3
-            || idx.dimensions() != Scalar
-            || !idx.count().is_multiple_of(3)
-            || self.accessors[pos.index()].buffer_view == self.accessors[idx.index()].buffer_view
-        {
-            return Err("use indexed TRIANGLES and FLOAT VEC3 POSITION in separate views");
-        }
-        let restart = match idx.data_type() {
-            U8 => 255,
-            U16 => 65535,
-            U32 => u32::MAX,
-            _ => return Err("use unsigned byte, short or int indices"),
-        };
-        self.check(&idx, Some(ElementArrayBuffer))?;
         // View::new resolves its parent immediately, even for unused views.
         if self
             .buffer_views
@@ -237,13 +194,162 @@ impl Document {
                 .filter(|&n| n <= data.len())
                 .ok_or("bufferView exceeds buffer")?;
         }
-        if shaded && skinned {
+        Ok(())
+    }
+
+    fn prepare(
+        &self,
+        text: &str,
+        data: &[u8],
+        root: &Path,
+        limit: usize,
+        retain: bool,
+    ) -> Result<(Imported, usize), Diagnostic> {
+        self.validate_buffers(data)?;
+        let skin = !self.skins.is_empty()
+            || self.nodes.iter().any(|n| n.skin.is_some())
+            || self.meshes.iter().flat_map(|m| &m.primitives).any(|p| {
+                p.attributes
+                    .keys()
+                    .any(|k| matches!(k, Valid(Joints(_) | Weights(_))))
+            });
+        if skin && (self.meshes.len() != 1 || self.meshes[0].primitives.len() != 1 || retain) {
+            return Err(
+                "skinned assets currently need one mesh with one primitive in [meshes]".into(),
+            );
+        }
+        let multi = !skin
+            && (retain
+                || self.meshes.len() != 1
+                || self.meshes[0].primitives.len() != 1
+                || !self.animations.is_empty()
+                || self.scenes.iter().any(|s| s.nodes.len() != 1)
+                || self.nodes.iter().filter(|n| n.mesh.is_some()).count() != 1
+                || self.nodes.iter().any(|n| {
+                    n.children
+                        .as_ref()
+                        .is_some_and(|c| c.len() > 1 || n.mesh.is_some())
+                }));
+        let mut model = multi.then(|| self.hierarchy(data)).transpose()?;
+        let basis = if skin || multi {
+            DAffine3::IDENTITY
+        } else {
+            self.transform()?
+        };
+        let painted = !self.materials.is_empty()
+            || !self.textures.is_empty()
+            || !self.images.is_empty()
+            || !self.samplers.is_empty();
+        if multi || skin && painted {
             for i in 0..self.accessors.len() {
                 let a = self.accessor(Index::new(i as u32))?;
                 Self::extent(&a, self.view(&a)?, false)?;
             }
         }
+        let (paints, external) = if painted {
+            self.paints(text, data, root, limit)?
+        } else {
+            (Vec::new(), 0)
+        };
+        let mut referenced = vec![None; paints.len()];
+        let mut remaining = crate::cartridge::budget::RESIDENT_LIMIT;
+        let mut parts = Vec::new();
+        for (mesh, raw) in self.inner.meshes().zip(&self.meshes) {
+            for (index, (primitive, p)) in mesh.primitives().zip(&raw.primitives).enumerate() {
+                let shaded = p.material.is_some()
+                    || p.attributes
+                        .keys()
+                        .any(|k| matches!(k, Valid(Normals | Tangents | TexCoords(_))));
+                if !multi
+                    && !skin
+                    && !shaded
+                    && (self.accessors.len() != 2 || self.buffer_views.len() != 2)
+                {
+                    return Err("use two accessors and two bufferViews for a static mesh".into());
+                }
+                let mut source = self.geometry(data, p, primitive, skin, basis, &mut remaining)?;
+                if shaded {
+                    let mut shared = false;
+                    let default = material::Paint::default();
+                    let paint = if let Some(m) = p.material {
+                        let owner = referenced
+                            .get_mut(m.value())
+                            .ok_or("invalid primitive material")?;
+                        let paint = &paints[m.value()];
+                        let first = *owner.get_or_insert(parts.len());
+                        if let Some(group) = &mut model
+                            && first != parts.len()
+                            && paint.images.is_some()
+                        {
+                            group.paints[parts.len()] = (first + 1) as u32;
+                            shared = true;
+                        }
+                        paint
+                    } else {
+                        &default
+                    };
+                    let images = if shared { 0 } else { paint.image_bytes() };
+                    // geometry charged positions and indices. Include the normals
+                    // and any UV, tangent and color lanes before expanding them.
+                    let attributes = if paint.images.is_some() || skin {
+                        52
+                    } else {
+                        12
+                    };
+                    remaining = remaining
+                        .checked_sub(images + source.positions.len() * attributes)
+                        .ok_or("model surfaces exceed resident budget")?;
+                    self.surface(p, basis.matrix3, data, &mut source, paint, shared)
+                        .map_err(|why| format!("mesh {} primitive {index}: {why}", mesh.index()))?;
+                    if !multi && !skin && self.accessors.len() != p.attributes.len() + 1 {
+                        return Err(
+                            "use separate views for POSITION, NORMAL, each other accessor and embedded image".into()
+                        );
+                    }
+                }
+                parts.push(source);
+            }
+        }
+        if referenced.contains(&None) {
+            return Err("remove unreferenced materials".into());
+        }
+        Ok((Imported { parts, model }, external))
+    }
 
+    fn geometry(
+        &self,
+        data: &[u8],
+        primitive: &json::mesh::Primitive,
+        source: gltf::Primitive<'_>,
+        skinned: bool,
+        basis: DAffine3,
+        remaining: &mut usize,
+    ) -> Result<mesh::Source, &'static str> {
+        let attr = &primitive.attributes;
+        let pos = self.accessor(*attr.get(&Valid(Positions)).ok_or("missing POSITION")?)?;
+        let idx = self.accessor(primitive.indices.ok_or("missing indices")?)?;
+        if primitive.mode != Valid(gltf::mesh::Mode::Triangles)
+            || pos.dimensions() != Vec3
+            || pos.data_type() != F32
+            || pos.count() < 3
+            || idx.dimensions() != Scalar
+            || !idx.count().is_multiple_of(3)
+            || self.accessors[pos.index()].buffer_view == self.accessors[idx.index()].buffer_view
+        {
+            return Err("use indexed TRIANGLES and FLOAT VEC3 POSITION in separate views");
+        }
+        let restart = match idx.data_type() {
+            U8 => 255,
+            U16 => 65535,
+            U32 => u32::MAX,
+            _ => return Err("use unsigned byte, short or int indices"),
+        };
+        self.check(&pos, Some(ArrayBuffer))?;
+        // Shared accessors can expand many times even from a tiny document.
+        let bytes = pos.count() * 12 + idx.count() * 4;
+        *remaining = remaining
+            .checked_sub(bytes)
+            .ok_or("model exceeds resident budget")?;
         let mut positions: Vec<[f32; 3]> =
             self.rows(pos.clone(), data, Some(ArrayBuffer))?.collect();
         for (declared, actual) in [pos.min(), pos.max()]
@@ -254,21 +360,12 @@ impl Document {
                 return Err("POSITION min/max must match local bounds");
             }
         }
-        let primitive = self
-            .inner
-            .meshes()
-            .next()
-            .unwrap()
-            .primitives()
-            .next()
-            .unwrap();
-        let reader = primitive.reader(|_| Some(data));
+        let reader = source.reader(|_| Some(data));
         let skin = if skinned {
-            Some(self.rig(&primitive, data, pos.count())?)
+            Some(self.rig(&source, data, pos.count())?)
         } else {
-            let world = self.transform()?;
             for p in &mut positions {
-                *p = world
+                *p = basis
                     .transform_point3(DVec3::from(p.map(f64::from)))
                     .as_vec3()
                     .to_array();
@@ -351,7 +448,8 @@ pub(super) fn load(
     root: &Path,
     name: &str,
     limit: usize,
-) -> Result<(mesh::Source, usize), Diagnostic> {
+    retain: bool,
+) -> Result<(Imported, usize), Diagnostic> {
     let invalid = |why: &str| Diagnostic::new("invalid", format!("{name}: {why}"));
     let packed;
     let glb;
@@ -424,12 +522,10 @@ pub(super) fn load(
         }
         (sidecar.as_slice(), text.len() + length)
     };
-    let mut source = doc.geometry(data).map_err(invalid)?;
-    if let [material] = doc.materials.as_slice() {
-        original += doc
-            .convert(material, text, data, root, limit, &mut source)
-            .map_err(|e| Diagnostic::new(e.code, format!("{name}: material 0: {}", e.detail)))?;
-    }
+    let (source, external) = doc
+        .prepare(text, data, root, limit, retain)
+        .map_err(|e| Diagnostic::new(e.code, format!("{name}: {}", e.detail)))?;
+    original += external;
     Ok((source, original))
 }
 

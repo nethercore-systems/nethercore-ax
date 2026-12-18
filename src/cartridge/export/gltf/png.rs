@@ -11,10 +11,27 @@ fn word(b: &[u8]) -> u32 {
     u32::from_be_bytes(b[..4].try_into().unwrap())
 }
 
+pub(super) fn validate_grid(
+    size @ [w, hgt]: [u32; 2],
+    grid: &mut Option<[u32; 2]>,
+    count: usize,
+) -> Result<usize, &'static str> {
+    if grid.get_or_insert(size) != &size {
+        return Err("incompatible image grids");
+    }
+    // Include every resident input, output layers and one filtered scratch image.
+    let pixels = u64::from(w) * u64::from(hgt);
+    if pixels == 0 || pixels > (MAX_PACKAGED_BYTES / (4 * (count + 3) + 5)) as u64 {
+        return Err("empty or oversized PNG decode; reduce image dimensions");
+    }
+    Ok(pixels as usize)
+}
+
 pub(in crate::cartridge::export) fn decode(
     bytes: &[u8],
     grid: &mut Option<[u32; 2]>,
     count: usize,
+    remaining: usize,
 ) -> Result<Vec<[u8; 4]>, &'static str> {
     if !oxiarc_png::is_png(bytes) {
         return Err("expected PNG signature");
@@ -36,13 +53,9 @@ pub(in crate::cartridge::export) fn decode(
         return Err("use noninterlaced 8-bit RGB or RGBA PNG");
     }
     let size @ [w, hgt] = [word(h), word(&h[4..])];
-    if grid.get_or_insert(size) != &size {
-        return Err("incompatible image grids");
-    }
-    // Include every resident input, output layers and one filtered scratch image.
-    let pixels = u64::from(w) * u64::from(hgt);
-    if pixels == 0 || pixels > (MAX_PACKAGED_BYTES / (4 * (count + 3) + 5)) as u64 {
-        return Err("empty or oversized PNG decode; reduce image dimensions");
+    let pixels = validate_grid(size, grid, count)?;
+    if pixels > remaining / 4 {
+        return Err("decoded images exceed import budget");
     }
     let bpp = if h[9] == 6 {
         BytesPerPixel::Four
@@ -74,7 +87,7 @@ pub(in crate::cartridge::export) fn decode(
     let mut raw = vec![0; stride * hgt as usize];
     inflate(&stream, &mut raw)?;
     drop(stream);
-    let mut result = Vec::with_capacity(pixels as usize);
+    let mut result = Vec::with_capacity(pixels);
     let mut previous: &[u8] = &[];
     for row in raw.chunks_exact_mut(stride) {
         let filter = RowFilter::from_u8(row[0]).map_err(|_| "invalid PNG row filter")?;

@@ -3,10 +3,10 @@ use super::{Budgets, CartridgeSlot, Pool, Read, Rom, RomError, opus, tracker};
 use serde_json::{Value, json};
 
 /// Inspect one complete stream in a fresh admission domain. No session or Game.
-/// Lend the initial mesh before releasing reservations. The report covers all entries.
+/// Lend the initial logical asset before releasing reservations. The report covers all entries.
 pub fn inspect_mesh(
     input: impl Read,
-    visit: impl FnOnce(&super::mesh::StaticMesh<'_>),
+    visit: impl FnOnce(&crate::cartridge::MeshAsset<'_>),
 ) -> Result<Value, RomError> {
     let budgets = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&budgets);
@@ -38,12 +38,36 @@ pub fn inspect_mesh(
                     "bindings": s.bindings().collect::<Vec<_>>()
                 }))
             });
+            if entry.paint != 0 {
+                item["material_source"] = json!(entry.paint);
+            }
             if let Some(material) = m.material {
                 item["material"] = json!(material);
             }
             item
         })
         .collect();
+    let mut report_models = None;
+    if let Some(table) = &rom.models {
+        let mut models = json!({});
+        for m in rom.models() {
+            let id = meshes[m.first]["id"].as_str().unwrap();
+            let nodes: Vec<_> = m
+                .nodes()
+                .map(|n| {
+                    json!({
+                        "name":n.name, "parent":n.parent.map(|i|i+1), "local":n.local,
+                        "first":n.first+1, "count":n.count
+                    })
+                })
+                .collect();
+            models[id] = json!({"nodes":nodes, "first":m.first+1,"count":m.parts,
+                "clips":{"named":m.clips().collect::<Vec<_>>(),"bindings":m.bindings().collect::<Vec<_>>()}});
+        }
+        report_models = Some(
+            json!({"stored":rom.model_stored,"decoded":table.bytes.len(),"compression":"zlib","assets":models}),
+        );
+    }
     let mesh = meshes.first();
     let mut records = json!({});
     if let Some(scene) = rom.scene()? {
@@ -72,6 +96,9 @@ pub fn inspect_mesh(
         "original_sizes": null, "runtime_usage": null, "previews": "unsupported"
     });
     report["modes"] = modes;
+    if let Some(models) = report_models {
+        report["models"] = models;
+    }
     if !rom.atlases.is_empty() {
         report["atlases"] = Value::Array(
             rom.atlases()
@@ -84,7 +111,7 @@ pub fn inspect_mesh(
     }
     report["trackers"] = trackers(rom);
     report["streams"] = streams(rom);
-    if let Some(first) = rom.mesh() {
+    if let Some(first) = rom.assets().next() {
         visit(&first);
     }
     Ok(report)

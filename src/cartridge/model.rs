@@ -1,0 +1,436 @@
+//! Parent-first rigid parts. Geometry stays in the ordinary mesh directory.
+//! Repeated node ranges share one upload. Keys use the skin sampler verbatim.
+use super::{
+    scene,
+    skin::{self, Channel, Track},
+};
+use glam::{Affine3A, Quat, Vec3};
+use sha2::{Digest, Sha256};
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Clone, Copy, serde::Serialize)]
+pub(crate) struct Trs {
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+impl Trs {
+    pub(crate) fn matrix(self) -> Result<Affine3A> {
+        let rotation = Quat::from_array(self.rotation);
+        if (rotation.length() - 1.).abs() > 1e-5 || self.scale.iter().any(|&x| x <= 0.) {
+            return Err("use a unit XYZW rotation and positive scale");
+        }
+        let local = Affine3A::from_scale_rotation_translation(
+            Vec3::from_array(self.scale),
+            rotation.normalize(),
+            Vec3::from_array(self.translation),
+        );
+        if !local.is_finite() {
+            return Err("non-finite node transform");
+        }
+        Ok(local)
+    }
+}
+
+pub(crate) struct Table {
+    pub(super) bytes: Vec<u8>,
+    pub(super) _resident: super::budget::Resident,
+}
+
+pub(super) struct Source {
+    pub nodes: Vec<Part>,
+    pub clips: Vec<String>,
+    // A zero owns its paint. Positive indices reference an earlier primitive.
+    pub paints: Vec<u32>,
+}
+
+pub(super) struct Part {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub first: usize,
+    pub count: usize,
+    pub local: Trs,
+    pub channels: Vec<Channel>,
+}
+
+fn word(n: usize) -> Result<[u8; 4]> {
+    Ok(u32::try_from(n)
+        .map_err(|_| "model size exceeds u32")?
+        .to_le_bytes())
+}
+
+impl Source {
+    pub fn encode(self, first: usize, parts: usize, out: &mut Vec<u8>) -> Result<()> {
+        let start = out.len();
+        for n in [0, first, parts, self.nodes.len(), self.clips.len()] {
+            out.extend(word(n)?);
+        }
+        debug_assert_eq!(self.paints.len(), parts);
+        out.extend(self.paints.into_iter().flat_map(u32::to_le_bytes));
+        let mut durations = vec![0f32; self.clips.len()];
+        for channel in self.nodes.iter().flat_map(|n| &n.channels) {
+            let time = *channel.times.last().ok_or("empty animation channel")?;
+            durations[channel.clip] = durations[channel.clip].max(time);
+        }
+        for (name, duration) in self.clips.into_iter().zip(durations) {
+            out.extend(word(name.len())?);
+            out.extend(name.as_bytes());
+            out.extend(duration.to_le_bytes());
+        }
+        for mut node in self.nodes {
+            out.extend(word(node.name.len())?);
+            out.extend(node.name.as_bytes());
+            out.extend(word(node.parent.map_or(0, |i| i + 1))?);
+            out.extend(word(node.first)?);
+            out.extend(word(node.count)?);
+            out.extend(
+                node.local
+                    .translation
+                    .into_iter()
+                    .chain(node.local.rotation)
+                    .chain(node.local.scale)
+                    .flat_map(f32::to_le_bytes),
+            );
+            let tracks = out.len();
+            out.extend([0; 4]);
+            node.channels
+                .sort_unstable_by(|a, b| (a.clip, &a.path).cmp(&(b.clip, &b.path)));
+            for channel in node.channels {
+                out.extend(word(channel.clip)?);
+                channel.encode(out)?;
+            }
+            let bytes = word(out.len() - tracks - 4)?;
+            out[tracks..tracks + 4].copy_from_slice(&bytes);
+        }
+        let bytes = word(out.len() - start - 4)?;
+        out[start..start + 4].copy_from_slice(&bytes);
+        Model::read(&mut &out[start..])?.validate()
+    }
+}
+
+fn take<'a>(bytes: &mut &'a [u8], size: usize) -> Result<&'a [u8]> {
+    let (a, b) = bytes
+        .split_at_checked(size)
+        .ok_or("truncated model record")?;
+    *bytes = b;
+    Ok(a)
+}
+
+fn number(bytes: &mut &[u8]) -> Result<usize> {
+    Ok(u32::from_le_bytes(take(bytes, 4)?.try_into().unwrap()) as usize)
+}
+
+fn block<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let len = number(bytes)?;
+    take(bytes, len)
+}
+
+fn name<'a>(bytes: &mut &'a [u8]) -> Result<&'a str> {
+    std::str::from_utf8(block(bytes)?).map_err(|_| "invalid UTF-8 in model")
+}
+
+fn clip<'a>(bytes: &mut &'a [u8]) -> Result<(&'a str, f32)> {
+    Ok((name(bytes)?, skin::floats::<1>(take(bytes, 4)?)[0]))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Model<'a> {
+    pub first: usize,
+    pub parts: usize,
+    pub node_count: usize,
+    pub clip_count: usize,
+    paints: &'a [u8],
+    names: &'a [u8],
+    nodes: &'a [u8],
+    pub bytes: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Node<'a> {
+    pub name: &'a str,
+    pub parent: Option<usize>,
+    pub first: usize,
+    pub count: usize,
+    pub local: Trs,
+    tracks: &'a [u8],
+}
+
+impl<'a> Node<'a> {
+    fn read(data: &mut &'a [u8]) -> Result<Self> {
+        Ok(Self {
+            name: name(data)?,
+            parent: number(data)?.checked_sub(1),
+            first: number(data)?,
+            count: number(data)?,
+            local: Trs {
+                translation: skin::floats(take(data, 12)?),
+                rotation: skin::floats(take(data, 16)?),
+                scale: skin::floats(take(data, 12)?),
+            },
+            tracks: block(data)?,
+        })
+    }
+
+    pub fn sample(self, mut clock: impl FnMut(usize) -> Result<Option<f64>>) -> Result<Trs> {
+        let mut local = self.local;
+        let mut active = 0;
+        let mut data = self.tracks;
+        while !data.is_empty() {
+            let id = number(&mut data)?;
+            let track = Track::read(&mut data)?;
+            if let Some(t) = clock(id)? {
+                let bit = 1 << track.path;
+                if active & bit != 0 {
+                    return Err("two clips target the same node channel");
+                }
+                active |= bit;
+                let v = track.sample(t);
+                match track.path {
+                    0 => local.translation = v.truncate().as_vec3().to_array(),
+                    1 => local.rotation = v.normalize().as_vec4().to_array(),
+                    _ => local.scale = v.truncate().as_vec3().to_array(),
+                }
+            }
+        }
+        Ok(local)
+    }
+}
+
+impl<'a> Model<'a> {
+    pub(crate) fn read(data: &mut &'a [u8]) -> Result<Self> {
+        let record = *data;
+        let mut body = block(data)?;
+        let first = number(&mut body)?;
+        let parts = number(&mut body)?;
+        let node_count = number(&mut body)?;
+        let clip_count = number(&mut body)?;
+        let paints = take(&mut body, parts.checked_mul(4).ok_or("invalid model size")?)?;
+        let names = body;
+        for _ in 0..clip_count {
+            clip(&mut body)?;
+        }
+        // Each node has at least 60 bytes. Each clip needs at least one channel.
+        if parts == 0
+            || node_count == 0
+            || node_count > body.len() / 60
+            || clip_count > body.len() / 26
+        {
+            return Err("invalid model counts");
+        }
+        Ok(Self {
+            first,
+            parts,
+            node_count,
+            clip_count,
+            paints,
+            names,
+            nodes: body,
+            bytes: &record[..record.len() - data.len()],
+        })
+    }
+
+    pub(super) fn paint(self, index: usize) -> Option<usize> {
+        let start = index * 4;
+        (u32::from_le_bytes(self.paints[start..start + 4].try_into().unwrap()) as usize)
+            .checked_sub(1)
+    }
+
+    pub fn nodes(self) -> impl ExactSizeIterator<Item = Node<'a>> {
+        let mut bytes = self.nodes;
+        (0..self.node_count).map(move |_| Node::read(&mut bytes).expect("validated model node"))
+    }
+
+    pub fn clips(self) -> impl ExactSizeIterator<Item = (&'a str, f32)> {
+        let mut bytes = self.names;
+        (0..self.clip_count).map(move |_| clip(&mut bytes).expect("validated model clip"))
+    }
+
+    pub(super) fn scratch(self) -> usize {
+        self.node_count * (size_of::<Affine3A>() + size_of::<&str>())
+            + self.parts * size_of::<usize>()
+            + self.clip_count * size_of::<f32>()
+    }
+
+    pub(super) fn validate(self) -> Result<()> {
+        for i in 0..self.parts {
+            if self
+                .paint(i)
+                .is_some_and(|owner| owner >= i || self.paint(owner).is_some())
+            {
+                return Err("expected an earlier direct model material");
+            }
+        }
+        let mut bytes = self.nodes;
+        let mut worlds = Vec::with_capacity(self.node_count);
+        let mut names = Vec::with_capacity(self.node_count);
+        let mut durations = vec![-1f32; self.clip_count];
+        let mut ranges = vec![0usize; self.parts];
+        for index in 0..self.node_count {
+            let node = Node::read(&mut bytes)?;
+            if !node.name.is_empty() {
+                names.push(node.name);
+            }
+            if node.parent.is_some_and(|i| i >= index) {
+                return Err("expected a parent before its child");
+            }
+            let local = node.local.matrix()?;
+            let world = node.parent.map_or(local, |i| worlds[i] * local);
+            if !scene::valid_world(&world.to_cols_array()) {
+                return Err("invalid or singular node transform");
+            }
+            worlds.push(world);
+            if node.first > self.parts
+                || node.count > self.parts - node.first
+                || node.count == 0 && node.first != 0
+            {
+                return Err("invalid model primitive range");
+            }
+            if node.count > 0 {
+                let old = std::mem::replace(&mut ranges[node.first], node.count);
+                if old != 0 && old != node.count {
+                    return Err("inconsistent shared mesh range");
+                }
+            }
+            let mut channels = node.tracks;
+            let mut last = None;
+            while !channels.is_empty() {
+                let slot = number(&mut channels)?;
+                let t = Track::read(&mut channels)?;
+                let duration = durations.get_mut(slot).ok_or("invalid model clip index")?;
+                if node.name.is_empty() {
+                    return Err("name every animated node for stable bindings");
+                }
+                // Bindings hash the serialized order. Match the exporter's
+                // property names, not the numeric order of skin path tags.
+                let key = (slot, ["translation", "rotation", "scale"][t.path as usize]);
+                if last == Some(key) {
+                    return Err("duplicate model channel");
+                }
+                if last.is_some_and(|prev| prev > key) {
+                    return Err("unordered model tracks");
+                }
+                last = Some(key);
+                t.validate()?;
+                *duration = duration.max(t.duration());
+            }
+        }
+        if !bytes.is_empty() {
+            return Err("trailing model bytes");
+        }
+        let mut next = 0;
+        for (start, count) in ranges.into_iter().enumerate().filter(|&(_, c)| c != 0) {
+            if start != next {
+                return Err("overlapping or missing model primitives");
+            }
+            next += count;
+        }
+        if next != self.parts {
+            return Err("unused model mesh");
+        }
+        names.sort_unstable();
+        if names.windows(2).any(|w| w[0] == w[1]) {
+            return Err("give model nodes distinct names so controls survive reimport");
+        }
+        for ((_, t), actual) in self.clips().zip(durations) {
+            if actual < 0. || t != actual {
+                return Err("empty animation or incorrect clip duration");
+            }
+        }
+        Ok(())
+    }
+
+    /// A unique authored track plus its named targets survives reordering and
+    /// Blender resampling. With ambiguous labels, pin the exact motion instead.
+    pub fn bindings(self) -> impl Iterator<Item = String> {
+        let mut labels = std::collections::BTreeMap::new();
+        for (name, _) in self.clips() {
+            *labels.entry(name).or_insert(0usize) += 1;
+        }
+        let mut hashes: Vec<_> = self
+            .clips()
+            .map(|(name, _)| {
+                let named = !name.trim().is_empty() && labels[name] == 1;
+                let mut hash = Sha256::new();
+                hash.update([u8::from(named)]);
+                if named {
+                    hash.update(Sha256::digest(name));
+                }
+                (hash, named)
+            })
+            .collect();
+        if self.clip_count != 0 {
+            let mut animated: Vec<_> = self.nodes().filter(|n| !n.tracks.is_empty()).collect();
+            animated.sort_unstable_by_key(|n| n.name);
+            for node in animated {
+                let target = Sha256::digest(node.name.as_bytes());
+                let mut data = node.tracks;
+                while !data.is_empty() {
+                    let id = number(&mut data).expect("validated clip");
+                    let start = data;
+                    let track = Track::read(&mut data).expect("validated track");
+                    let (hash, named) = &mut hashes[id];
+                    hash.update(target);
+                    if *named {
+                        hash.update([track.path]);
+                    } else {
+                        hash.update(&start[..start.len() - data.len()]);
+                    }
+                }
+            }
+        }
+        hashes.into_iter().map(|(h, _)| skin::binding(h))
+    }
+}
+
+/// Editor view of one declaration. The retained draw groups refer to the
+/// primitive buffers here, including when many nodes use the same mesh.
+pub struct MeshAsset<'a> {
+    pub is_model: bool,
+    pub id: &'a str,
+    pub parts: Vec<super::StaticMesh<'a>>,
+    pub groups: Vec<Placement>,
+}
+
+#[derive(Clone)]
+pub struct Placement {
+    pub parts: std::ops::Range<usize>,
+    pub world: [f32; 12],
+}
+
+impl<'a> MeshAsset<'a> {
+    pub(super) fn new(parts: Vec<super::StaticMesh<'a>>, model: Option<Model<'_>>) -> Self {
+        let id = parts[0].id;
+        let Some(m) = model else {
+            return Self {
+                is_model: false,
+                id,
+                parts,
+                groups: vec![Placement {
+                    parts: 0..1,
+                    world: Affine3A::IDENTITY.to_cols_array(),
+                }],
+            };
+        };
+        let mut worlds = Vec::with_capacity(m.node_count);
+        let mut groups = Vec::new();
+        for node in m.nodes() {
+            let local = node.local.matrix().expect("validated transform");
+            let world = node.parent.map_or(local, |i| worlds[i] * local);
+            worlds.push(world);
+            if node.count > 0 {
+                groups.push(Placement {
+                    parts: node.first..node.first + node.count,
+                    world: world.to_cols_array(),
+                });
+            }
+        }
+        Self {
+            id,
+            parts,
+            groups,
+            is_model: true,
+        }
+    }
+}

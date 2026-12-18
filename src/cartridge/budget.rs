@@ -2,7 +2,7 @@
 //! Keep the guard with the allocation; share that owner, not a second charge per ID.
 //! Stored bytes, VM memory and rollback history never enter these counters.
 
-use std::cell::Cell;
+use std::{cell::Cell, ops::Deref, rc::Rc};
 
 pub(super) const RESIDENT_LIMIT: usize = 128 << 20;
 
@@ -22,7 +22,7 @@ pub struct Usage {
 
 /// One set per host admission domain, including overlapping installations.
 pub struct Budgets {
-    resident: Cell<Usage>,
+    resident: Rc<Cell<Usage>>,
     temporary: Cell<Usage>,
     planned_graphics: Cell<Usage>,
     temporary_limit: usize,
@@ -32,7 +32,7 @@ impl Budgets {
     /// The host supplies a temporary byte bound; AX has no fixed target for it.
     pub fn new(temporary_limit: usize) -> Self {
         Self {
-            resident: Cell::default(),
+            resident: Rc::default(),
             temporary: Cell::default(),
             planned_graphics: Cell::default(),
             temporary_limit,
@@ -58,7 +58,7 @@ impl Budgets {
         limit - ledger.get().live
     }
 
-    pub fn reserve(&self, pool: Pool, bytes: usize) -> Result<Reservation<'_>, Pool> {
+    fn charge(&self, pool: Pool, bytes: usize) -> Result<(), Pool> {
         if bytes > self.remaining(pool) {
             return Err(pool);
         }
@@ -67,17 +67,37 @@ impl Budgets {
         usage.live += bytes;
         usage.peak = usage.peak.max(usage.live);
         ledger.set(usage);
-        Ok(Reservation { ledger, bytes })
+        Ok(())
+    }
+
+    pub fn reserve(&self, pool: Pool, bytes: usize) -> Result<Reservation<'_>, Pool> {
+        self.charge(pool, bytes)?;
+        Ok(Charge {
+            ledger: self.ledger(pool).0,
+            bytes,
+        })
+    }
+
+    // The Game can retain immutable model bytes after its cartridge is unloaded.
+    pub(super) fn hold_resident(&self, bytes: usize) -> Result<Resident, Pool> {
+        self.charge(Pool::Resident, bytes)?;
+        Ok(Charge {
+            ledger: self.resident.clone(),
+            bytes,
+        })
     }
 }
 
 #[must_use = "dropping the reservation releases its bytes"]
-pub struct Reservation<'a> {
-    ledger: &'a Cell<Usage>,
+pub struct Charge<L: Deref<Target = Cell<Usage>>> {
+    ledger: L,
     bytes: usize,
 }
 
-impl Drop for Reservation<'_> {
+pub type Reservation<'a> = Charge<&'a Cell<Usage>>;
+pub(super) type Resident = Charge<Rc<Cell<Usage>>>;
+
+impl<L: Deref<Target = Cell<Usage>>> Drop for Charge<L> {
     fn drop(&mut self) {
         let mut usage = self.ledger.get();
         usage.live -= self.bytes;
@@ -107,6 +127,10 @@ impl<'a, T> CartridgeSlot<'a, T> {
     pub fn replace<E>(&mut self, build: impl FnOnce(&'a Budgets) -> Result<T, E>) -> Result<(), E> {
         self.installed = Some(build(self.budgets)?);
         Ok(())
+    }
+
+    pub(super) fn take(self) -> Option<T> {
+        self.installed
     }
 
     pub fn unload(&mut self) {

@@ -449,7 +449,10 @@ impl<'a> Scene<'a> {
         // Borrow admitted bytes only during installation. Equal layer numbers
         // need not mean equal pixels, or even equal dimensions, across meshes.
         let mut images = std::collections::HashMap::new();
-        let textured = rom.meshes().filter(|m| m.images.is_some()).count();
+        let textured = rom
+            .meshes()
+            .filter(|m| m.images.is_some() && m.material_back == 0)
+            .count();
         let _directory = budgets
             .reserve(
                 Pool::Temporary,
@@ -461,12 +464,16 @@ impl<'a> Scene<'a> {
             .map_err(|_| unsupported("mesh_staging"))?;
         let (mut image_bytes, mut mesh_bytes, mut image_staging) = (0, 0, 0);
         for asset in rom.meshes() {
-            let shared = asset.images.and_then(|i| {
-                let index = *images
-                    .entry((i.size, i.layers, i.pixels))
-                    .or_insert(assets.len());
-                assets.get(index).map(|a| &a.mesh)
-            });
+            let shared = if asset.material_back != 0 {
+                Some(&assets[assets.len() - asset.material_back].mesh)
+            } else {
+                asset.images.and_then(|i| {
+                    let index = *images
+                        .entry((i.size, i.layers, i.pixels))
+                        .or_insert(assets.len());
+                    assets.get(index).map(|a| &a.mesh)
+                })
+            };
             let (renderer, mesh, upload, staging) = surface::upload(
                 &device,
                 &queue,

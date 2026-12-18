@@ -769,7 +769,7 @@ fn moved_room() -> Result<()> {
     let root = &scratch.0;
     let [path, narrow] = room_roms(root)?;
     let mut app = App::start(None)?;
-    let geometry = |m: &ax_core::cartridge::StaticMesh<'_>| Ok(m.geometry().to_vec());
+    let geometry = |m: &ax_core::cartridge::MeshAsset<'_>| Ok(m.parts[0].geometry().to_vec());
     let block = app.preview(Some(&path), geometry)?.unwrap();
     let labels = app.labels(SIZE)?;
     assert_eq!(
@@ -829,7 +829,7 @@ fn moved_rom() -> Result<()> {
     let good = fs::read(&path)?;
     let mut app = App::start(None)?;
     let check = |a: &mut App| -> Result<()> {
-        a.inspect(&path, |m| assert_eq!(m.geometry().len(), 108))?;
+        a.inspect(&path, |m| assert_eq!(m.parts[0].geometry().len(), 108))?;
         assert_eq!(a.rom.as_ref().unwrap().hash[..], Sha256::digest(&good)[..]);
         let labels = a.labels(SIZE)?;
         for expected in [
@@ -1207,8 +1207,9 @@ fn mixed_input_example() -> Result<()> {
         app.dispatch(key, "", [0.; 2], size)?;
     }
     app.click_at("example:pulse", size)?;
-    painted_text(&app, size, 416, 59, "2D/3D queries")?;
-    painted_text(&app, size, 416, 93, "Inputs")?;
+    painted_text(&app, size, 268, 59, "2D/3D queries")?;
+    painted_text(&app, size, 84, 93, "Inputs")?;
+    painted_text(&app, size, 152, 93, "Articulated models")?;
     for (name, text) in [
         ("main.luau", "--@import hit beam"),
         ("beam.luau", "--@module game 1"),
@@ -1216,6 +1217,9 @@ fn mixed_input_example() -> Result<()> {
         app.click_at(&format!("file:{name}"), size)?;
         assert!(app.labels(size)?.contains(text));
     }
+    app.click_at("example:winch", size)?;
+    app.click_at("file:main.luau", size)?;
+    assert!(app.labels(size)?.contains("Winch. Drop your crate"));
     Ok(())
 }
 
@@ -1357,7 +1361,7 @@ fn rider_assets_and_replacement() -> Result<()> {
         slot.read_rom(good.as_slice(), None)?;
         assert_eq!(budgets.usage(Pool::PlannedGraphics).live, cost);
         assert_eq!(slot.installed().unwrap().meshes().count(), count);
-        let id = |m: &ax_core::cartridge::StaticMesh<'_>| Ok(m.id.to_owned());
+        let id = |m: &ax_core::cartridge::MeshAsset<'_>| Ok(m.id.to_owned());
         let selected = app.preview(Some(&cart), id)?;
         assert!(app.labels(SIZE)?.contains("Atlas 17 / 16 x 8"));
         if count == 0 {
@@ -3721,7 +3725,16 @@ fn placed_viewport() -> Result<()> {
         .project
         .as_ref()
         .unwrap()
-        .visit_meshes(|m| placement(&device, &queue, usage, &budgets, m))
+        .visit_meshes(|m| {
+            placement(
+                &device,
+                &queue,
+                usage,
+                &budgets,
+                &m,
+                ax_graphics::Skinning::BindPose,
+            )
+        })
         .map_err(|e| e.detail)?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let blit = Blit::new(&device, format, true);
@@ -3768,7 +3781,7 @@ fn placed_viewport() -> Result<()> {
                 &budgets,
             )?
             .unwrap();
-        let dense = model.is_some_and(|m| m.mesh.triangles(1) == 1600);
+        let dense = model.is_some_and(|m| m.placement.parts[0].1.triangles(1) == 1600);
         if dense {
             let bytes = budgets.usage(Pool::PlannedGraphics).live - prior;
             let pixels = if size == SIZE { 568 * 307 } else { 704 * 446 };
@@ -3790,6 +3803,12 @@ fn placed_viewport() -> Result<()> {
             ]
         } else if app.state.get::<bool>("assets")? {
             [center - h / 10, center + h / 10].map(|x| (x, top + h / 2))
+        } else if model.is_some_and(|m| m.placement.parts.len() > 1) {
+            // Winch's hanging crate and crane base are separate child meshes.
+            [
+                (center - h / 10, top + h * 46 / 100),
+                (center + h / 15, top + h * 3 / 4),
+            ]
         } else if assets.is_empty() && model.is_some() {
             // The center stays covered; the narrowed globe no longer reaches the shoulder.
             [
@@ -3814,9 +3833,23 @@ fn placed_viewport() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let detached = projects::Scratch::new()?;
     let mut inspector = App::start(None)?;
-    let load = |m: &ax_core::cartridge::StaticMesh<'_>| {
+    let load = |m: &ax_core::cartridge::MeshAsset<'_>| {
         rom::Model::load(&device, &queue, usage, &budgets, m)
     };
+    {
+        let winch = scratch.0.join("winch");
+        crate::examples::EXAMPLES
+            .iter()
+            .find(|e| e.name == "winch")
+            .unwrap()
+            .copy(&winch)?;
+        let path = winch.join("winch.axrom");
+        crate::devkit::Job::export(&winch, &path)?.publish()?;
+        let model = inspector.preview(Some(&path), load)?.unwrap();
+        inspector.click("model")?;
+        let [cargo, base] = sample_view(&inspector, &[], SIZE, Some(&model))?;
+        assert!(cargo[0] > cargo[2].saturating_add(60) && base[2] > base[0].saturating_add(50));
+    }
     let mut samples = Vec::new();
     for path in room_roms(&detached.0)? {
         let model = inspector.preview(Some(&path), load)?.unwrap();
@@ -3872,7 +3905,16 @@ fn placed_viewport() -> Result<()> {
         .project
         .as_ref()
         .unwrap()
-        .visit_meshes(|m| placement(&device, &queue, usage, &budgets, m))
+        .visit_meshes(|m| {
+            placement(
+                &device,
+                &queue,
+                usage,
+                &budgets,
+                &m,
+                ax_graphics::Skinning::BindPose,
+            )
+        })
         .map_err(|e| e.detail)?;
     let sample = |app: &App| sample_view(app, &props, SIZE, None);
     let identity = |state: &str| -> Result<()> {
@@ -3950,7 +3992,16 @@ fn placed_viewport() -> Result<()> {
             .project
             .as_ref()
             .unwrap()
-            .visit_meshes(|m| placement(&device, &queue, usage, &budgets, m))
+            .visit_meshes(|m| {
+                placement(
+                    &device,
+                    &queue,
+                    usage,
+                    &budgets,
+                    &m,
+                    ax_graphics::Skinning::BindPose,
+                )
+            })
             .map_err(|e| e.detail)?;
         app.click("assets")?;
         app.click("nextMesh")?;
@@ -4062,7 +4113,7 @@ fn placed_viewport() -> Result<()> {
                 let pressure = budgets
                     .reserve(
                         Pool::Temporary,
-                        budgets.remaining(Pool::Temporary) - m.geometry().len() + 1,
+                        budgets.remaining(Pool::Temporary) - m.parts[0].geometry().len() + 1,
                     )
                     .unwrap();
                 assert_eq!(
@@ -4106,7 +4157,10 @@ fn placed_viewport() -> Result<()> {
             for (rest, shifted) in rest.into_iter().zip(shifted) {
                 let (rest, shifted) = (rest?, shifted?);
                 if case != "rig" {
-                    assert_eq!(m.mesh.triangles(2), if case == "dense" { 3200 } else { 8 });
+                    assert_eq!(
+                        m.placement.parts[0].1.triangles(2),
+                        if case == "dense" { 3200 } else { 8 }
+                    );
                     assert!(rest[0][0] > rest[1][0].saturating_add(40));
                     assert!(shifted[1][0] > shifted[0][0].saturating_add(40));
                     pixels.push([rest, shifted]);

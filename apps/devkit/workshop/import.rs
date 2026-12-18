@@ -315,7 +315,7 @@ fn import_process() -> Result<()> {
     };
     let commit = |job: &Import<'_>| {
         app.refresh(None, &job.revision, &job.scratch.0, &budgets, |m| {
-            Ok(m.geometry().len())
+            Ok(m.parts.iter().map(|p| p.geometry().len()).sum::<usize>())
         })
     };
     // Closing after the worker exits but before publication discards staging.
@@ -439,7 +439,9 @@ fn import_process() -> Result<()> {
     let mut app = app;
     let mut slot = None;
     let mut assets = Vec::new();
-    let geometry = |m: ax_core::cartridge::StaticMesh<'_>| Ok(m.geometry().len());
+    let geometry = |m: ax_core::cartridge::MeshAsset<'_>| {
+        Ok(m.parts.iter().map(|p| p.geometry().len()).sum::<usize>())
+    };
     app.click("assets")?;
     app.click("nextMesh")?;
     let size = [1152, 768];
@@ -693,7 +695,7 @@ impl App {
         revision: &str,
         dir: &Path,
         budgets: &Budgets,
-        mut place: impl FnMut(ax_core::cartridge::StaticMesh<'_>) -> std::result::Result<T, String>,
+        mut place: impl FnMut(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String>,
     ) -> Result<(Option<App>, Vec<T>)> {
         let project = self.project.as_ref().ok_or("Project closed")?;
         if project.revision() != revision || self._lease.is_none() {
@@ -729,13 +731,12 @@ impl App {
         } else {
             slot.read_rom(file, None)?;
         }
-        let mut assets = Vec::new();
-        for mesh in slot.installed().unwrap().meshes() {
+        let assets = slot.into_preview(|mesh| {
             if !ledger.sizes.contains_key(mesh.id) {
                 return Err("Mesh report changed. Refresh again.".into());
             }
-            assets.push(place(mesh)?);
-        }
+            place(mesh)
+        })?;
         if assets.len() != ledger.sizes.len() {
             return Err("Incomplete mesh report".into());
         }
@@ -894,7 +895,7 @@ impl App {
         slot: &mut Option<Import<'_>>,
         current: &mut Vec<T>,
         budgets: &Budgets,
-        place: impl FnMut(ax_core::cartridge::StaticMesh<'_>) -> std::result::Result<T, String>,
+        place: impl FnMut(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String>,
     ) -> Result<bool> {
         let Some(job) = slot else { return Ok(false) };
         let ready = job.ready();

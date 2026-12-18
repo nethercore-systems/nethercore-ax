@@ -2,7 +2,7 @@
 use super::{
     IdError, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES,
     budget::{Budgets, Pool},
-    check_id, check_packaged_size, mesh,
+    check_id, check_packaged_size, mesh, model,
     reader::check_text,
     scene, valid_counts, valid_id, valid_sizes,
 };
@@ -153,6 +153,9 @@ pub struct Report {
     pub compiled_bytes: usize,
     pub compressed_bytes: usize,
     pub meshes: Vec<MeshReport>,
+    pub primitive_count: usize,
+    pub model_bytes: usize,
+    pub model_stored: usize,
     pub atlas_bytes: usize,
     pub atlas_pixels: usize,
     pub scene_bytes: usize,
@@ -181,7 +184,8 @@ impl Report {
             + self.trackers.resident
             + self.streams.resident
             + self.meshes.iter().map(|m| m.resident).sum::<usize>()
-            + mesh::directory_bytes(self.meshes.len())
+            + self.model_bytes
+            + mesh::directory_bytes(self.primitive_count)
     }
 
     pub fn planned_graphics(&self) -> usize {
@@ -238,6 +242,13 @@ impl Report {
                 writeln!(f, "{atlas}")?;
             }
         }
+        if self.model_bytes != 0 {
+            writeln!(
+                f,
+                "models zlib stored={} resident={}",
+                self.model_stored, self.model_bytes
+            )?;
+        }
         for m in &self.meshes {
             let payload = m.resident;
             writeln!(
@@ -262,6 +273,7 @@ impl Report {
                 - self.compressed_bytes
                 - self.scene_bytes
                 - self.atlas_bytes
+                - self.model_stored
                 - mesh_bytes,
             self.resident_bytes(),
             self.planned_graphics()
@@ -277,10 +289,16 @@ impl Report {
             .stored
             .max(self.trackers.stored)
             .max(self.scene_bytes)
+            .max(self.model_stored)
             .max(self.compressed_bytes)
             .max(mesh_bytes)
             .max(self.atlas_bytes);
-        if size > MAX_PACKAGED_BYTES && self.atlas_bytes == largest {
+        if size > MAX_PACKAGED_BYTES && self.model_stored == largest {
+            write!(
+                f,
+                "\nmodels: remove unused tracks or simplify animation keys"
+            )?;
+        } else if size > MAX_PACKAGED_BYTES && self.atlas_bytes == largest {
             write!(
                 f,
                 "\nax.toml [atlases]: reduce atlas dimensions or remove unused sheets"
@@ -540,7 +558,8 @@ fn pack_atlases(
         }
         *remaining -= bytes.len();
         let mut grid = None;
-        let pixels = gltf::png::decode(&bytes, &mut grid, 0).map_err(|e| format!("{name}: {e}"))?;
+        let pixels = gltf::png::decode(&bytes, &mut grid, 0, MAX_PACKAGED_BYTES)
+            .map_err(|e| format!("{name}: {e}"))?;
         let [w, h] = grid.unwrap();
         let compiled = pixels.as_flattened().len();
         let cost = AtlasCost {
@@ -622,18 +641,46 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     };
     let expanded = word(source.len())?;
     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(source.as_bytes(), 1);
+    let mut audio = Vec::new();
+    let mut modules = Vec::new();
+    let streams =
+        streams::process(project, &streams, &mut limits, Some(&mut audio)).map_err(|e| e.detail)?;
+    let trackers = trackers::pack(project, trackers, limit, &mut modules)?;
+    let mut remaining = limits.media_bytes().min(super::budget::RESIDENT_LIMIT);
+    let mut sheets = Vec::new();
+    let mut costs = Vec::new();
+    let atlas_bytes = pack_atlases(
+        project,
+        &atlases,
+        &mut remaining,
+        Some((&mut sheets, &mut costs)),
+    )
+    .map_err(|e| e.detail)?;
+
+    let mut meshes = Vec::new();
+    let mut primitives = Vec::new();
+    let mut directory = Vec::new();
+    for input in mesh {
+        let report = input
+            .export(project, &mut remaining, &mut primitives, &mut directory)
+            .map_err(|e| e.detail)?;
+        meshes.push(report);
+    }
+
     let mut bytes = b"AXCR".to_vec();
-    let envelope: u16 = if !atlases.is_empty() {
+    let envelope: u16 = if !directory.is_empty() {
+        9
+    } else if !atlases.is_empty() {
         8
-    } else if mesh.len() > 1 {
+    } else if meshes.len() > 1 {
         7
-    } else if !streams.is_empty() {
+    } else if !audio.is_empty() {
         6
-    } else if !trackers.is_empty() {
+    } else if !modules.is_empty() {
         5
     } else if !scene.is_empty() {
         4
-    } else if !mesh.is_empty() {
+    } else if !meshes.is_empty() {
         3
     } else {
         2
@@ -646,49 +693,46 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     bytes.extend_from_slice(&manifest);
     bytes.extend(expanded);
     bytes.extend_from_slice(&compressed);
-    if envelope >= 7 && streams.is_empty() {
+
+    if envelope >= 7 && audio.is_empty() {
         bytes.extend([0; 4]);
     }
-    let streams =
-        streams::process(project, &streams, &mut limits, Some(&mut bytes)).map_err(|e| e.detail)?;
-    if envelope >= 6 && trackers.is_empty() {
+    bytes.extend(audio);
+    if envelope >= 6 && modules.is_empty() {
         bytes.extend([0; 4]);
     }
-    let trackers = trackers::pack(project, trackers, limit, &mut bytes)?;
+    bytes.extend(modules);
     if envelope >= 4 {
         bytes.extend(word(scene.len())?);
         bytes.extend_from_slice(&scene);
     }
-    let mut meshes = Vec::new();
-    let mut remaining = limits.media_bytes().min(super::budget::RESIDENT_LIMIT);
-    let mut atlas_bytes = 0;
-    let mut costs = Vec::new();
-    if envelope == 8 {
-        let at = bytes.len();
-        bytes.extend([0; 4]);
-        atlas_bytes = pack_atlases(
-            project,
-            &atlases,
-            &mut remaining,
-            Some((&mut bytes, &mut costs)),
-        )
-        .map_err(|e| e.detail)?;
-        bytes[at..at + 4].copy_from_slice(&word(atlas_bytes)?);
+    if envelope >= 8 {
+        bytes.extend(word(atlas_bytes)?);
+        bytes.extend(sheets);
     }
+    let primitive_count = primitives.len();
     if envelope >= 7 {
-        bytes.extend(word(mesh.len())?);
+        bytes.extend(word(primitive_count)?);
     }
-    for input in mesh {
-        let (section, report) = input.export(project, remaining).map_err(|e| e.detail)?;
-        input.charge(&mut remaining, report.original)?;
+    for section in primitives {
         if envelope >= 7 {
             bytes.extend(word(section.len())?);
         }
         bytes.extend(section);
-        meshes.push(report);
     }
+    let model_bytes = directory.len();
+    let at = bytes.len();
+    if envelope == 9 {
+        bytes.extend(word(model_bytes)?);
+        bytes.extend(miniz_oxide::deflate::compress_to_vec_zlib(&directory, 1));
+        bytes.extend(Sha256::digest(&bytes[at..]));
+    }
+    let model_stored = bytes.len() - at;
     let report = Report {
         atlas_bytes,
+        primitive_count,
+        model_bytes,
+        model_stored,
         atlas_pixels: atlas_bytes - 12 * atlases.len(),
         project_bytes: config.len(),
         manifest_bytes: manifest.len(),
@@ -711,8 +755,14 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     })
 }
 
+struct Imported {
+    parts: Vec<mesh::Source>,
+    model: Option<model::Source>,
+}
+
 #[derive(PartialEq)]
 struct MeshInput {
+    retain: bool,
     id: String,
     folder: Option<String>,
     source: &'static str,
@@ -737,7 +787,7 @@ impl MeshInput {
             None => self.source.to_owned(),
         }
     }
-    fn load(&self, root: &Path, limit: usize) -> Result<(mesh::Source, usize), Diagnostic> {
+    fn load(&self, root: &Path, limit: usize) -> Result<(Imported, usize), Diagnostic> {
         let dir;
         let root = if let Some(folder) = &self.folder {
             dir = source_folder(root, Path::new(folder))
@@ -754,12 +804,18 @@ impl MeshInput {
         })
     }
 
-    fn read(&self, root: &Path, limit: usize) -> Result<(mesh::Source, usize), Diagnostic> {
+    fn read(&self, root: &Path, limit: usize) -> Result<(Imported, usize), Diagnostic> {
         if matches!(self.source, gltf::NAME | gltf::GLB) {
-            gltf::load(root, self.source, limit)
+            gltf::load(root, self.source, limit, self.retain)
         } else {
             let text = mesh_json(root, self.source, limit)?;
-            Ok((mesh::json(&text)?, text.len()))
+            Ok((
+                Imported {
+                    parts: vec![mesh::json(&text)?],
+                    model: None,
+                },
+                text.len(),
+            ))
         }
     }
 
@@ -770,41 +826,77 @@ impl MeshInput {
         Ok(())
     }
 
-    fn prepare(&self, root: &Path, remaining: &mut usize) -> Result<Vec<u8>, Diagnostic> {
-        let (geometry, original) = self.load(root, *remaining)?;
+    fn prepare(&self, root: &Path, remaining: &mut usize) -> Result<Prepared, Diagnostic> {
+        let (input, original) = self.load(root, *remaining)?;
         self.charge(remaining, original)?;
-        let (bytes, _) =
-            mesh::prepare(&self.id, geometry).map_err(|why| format!("{}: {why}", self.name()))?;
-        Ok(bytes)
+        let error = |why| format!("{}: {why}", self.name());
+        let mut directory = Vec::new();
+        if let Some(model) = input.model {
+            model
+                .encode(0, input.parts.len(), &mut directory)
+                .map_err(error)?;
+        }
+        let mut parts = Vec::new();
+        for geometry in input.parts {
+            parts.push(mesh::prepare(&self.id, geometry).map_err(error)?.0);
+        }
+        Ok(Prepared { parts, directory })
     }
 
-    fn export(&self, root: &Path, limit: usize) -> Result<(Vec<u8>, MeshReport), Diagnostic> {
-        let (geometry, original) = self.load(root, limit)?;
+    fn export(
+        &self,
+        root: &Path,
+        remaining: &mut usize,
+        sections: &mut Vec<Vec<u8>>,
+        directory: &mut Vec<u8>,
+    ) -> Result<MeshReport, Diagnostic> {
+        let (input, original) = self.load(root, *remaining)?;
+        self.charge(remaining, original)?;
         let error = |why| format!("{}: {why}", self.name());
-        let (bytes, planned_graphics) = mesh::encode(&self.id, geometry).map_err(error)?;
-        let payload = bytes.len() - mesh::CHECKSUM;
-        let (encoding, resident) = match bytes[0] {
-            1 => ("static-v1", payload),
-            2 => ("skin-v2", payload),
-            3 => ("smooth-v3", payload),
-            4 => ("surface-v4", payload),
-            5 => {
-                let record = mesh::compact::Record::parse(&bytes[..payload]).map_err(error)?;
-                (record.encoding(), record.resident)
-            }
-            _ => return Err(error("unsupported mesh version").into()),
-        };
-        let report = MeshReport {
-            encoding,
+        let grouped = input.model.is_some();
+        if let Some(model) = input.model {
+            model
+                .encode(sections.len(), input.parts.len(), directory)
+                .map_err(error)?;
+        }
+        let mut report = MeshReport {
+            encoding: "model",
             id: self.id.clone(),
             source: self.name(),
             original,
-            stored: bytes.len(),
-            resident,
-            planned_graphics,
+            stored: 0,
+            resident: 0,
+            planned_graphics: 0,
         };
-        Ok((bytes, report))
+        for geometry in input.parts {
+            let (bytes, planned_graphics) = mesh::encode(&self.id, geometry).map_err(error)?;
+            let payload = bytes.len() - mesh::CHECKSUM;
+            let (encoding, resident) = match bytes[0] {
+                1 => ("static-v1", payload),
+                2 => ("skin-v2", payload),
+                3 => ("smooth-v3", payload),
+                4 => ("surface-v4", payload),
+                5 => {
+                    let record = mesh::compact::Record::parse(&bytes[..payload]).map_err(error)?;
+                    (record.encoding(), record.resident)
+                }
+                _ => return Err(error("unsupported mesh version").into()),
+            };
+            if !grouped {
+                report.encoding = encoding;
+            }
+            report.stored += bytes.len();
+            report.resident += resident;
+            report.planned_graphics += planned_graphics;
+            sections.push(bytes);
+        }
+        Ok(report)
     }
+}
+
+struct Prepared {
+    parts: Vec<Vec<u8>>,
+    directory: Vec<u8>,
 }
 
 struct Declarations {
@@ -848,6 +940,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 | "actions"
                 | "mesh"
                 | "meshes"
+                | "models"
                 | "atlases"
                 | "mesh_source"
                 | "trackers"
@@ -895,15 +988,26 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             id,
             source,
             folder: None,
+            retain: false,
         })
         .into_iter()
         .collect();
-    if let Some(item) = root.get("meshes") {
+    let legacy = !mesh.is_empty();
+    let mut folders = BTreeSet::new();
+    for key in ["meshes", "models"] {
+        let Some(item) = root.get(key) else {
+            continue;
+        };
+        let retain = key == "models";
         let table = item
             .as_table()
-            .filter(|t| !t.is_empty() && mesh.is_empty())
-            .ok_or_else(|| field("meshes", "use either mesh or a nonempty [meshes] table"))?;
-        let mut folders = BTreeSet::new();
+            .filter(|t| !t.is_empty() && !legacy)
+            .ok_or_else(|| {
+                field(
+                    key,
+                    "use either mesh or nonempty [meshes] and [models] tables",
+                )
+            })?;
         for (id, value) in table {
             let (folder, file) = value
                 .as_str()
@@ -911,23 +1015,28 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 .filter(|(dir, _)| valid_id(id) && file_stem(dir) && folders.insert(*dir))
                 .ok_or_else(|| {
                     field(
-                        "meshes",
-                        "use distinct IDs and project folders: id = 'folder/mesh.json'",
+                        key,
+                        "use distinct IDs and project folders, e.g. id = 'folder/mesh.glb'",
                     )
                 })?;
             let source = match file {
-                "mesh.json" => "mesh.json",
+                "mesh.json" if !retain => "mesh.json",
                 gltf::NAME => gltf::NAME,
                 gltf::GLB => gltf::GLB,
+                _ if retain => return Err(field(key, "use a glTF or GLB model")),
                 _ => return Err(field("meshes", "use mesh.json, mesh.gltf or mesh.glb")),
             };
             mesh.push(MeshInput {
                 id: id.into(),
                 folder: Some(folder.into()),
+                retain,
                 source,
             });
         }
-        mesh.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    }
+    mesh.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    if mesh.windows(2).any(|p| p[0].id == p[1].id) {
+        return Err(field("models", "mesh and model IDs must be distinct"));
     }
     let mut atlases = Vec::new();
     if let Some(item) = root.get("atlases") {

@@ -1,11 +1,10 @@
-//! One primitive, up to three ordinary surface layers, no runtime glTF state.
+//! Up to three ordinary surface layers per material, no runtime glTF state.
 use super::{DVec3, Diagnostic, Document, MAX_PACKAGED_BYTES, Path, mesh, mesh_file, numbers, png};
 use gltf::{
     Semantic::*,
     accessor::{DataType::F32, Dimensions::*},
     buffer::Target::ArrayBuffer,
     json::{
-        Material,
         material::AlphaMode,
         texture::{MagFilter, MinFilter, WrappingMode},
         validation::Checked::Valid,
@@ -72,18 +71,162 @@ fn linear_filter(s: &gltf::json::texture::Sampler) -> Result<bool, String> {
     ))
 }
 
+pub(super) struct Paint {
+    pub defaults: mesh::ImportedMaterial,
+    pub images: Option<mesh::ImageSource>,
+    pub textured: bool,
+    pub tangents: bool,
+}
+
+impl Paint {
+    pub(super) fn image_bytes(&self) -> usize {
+        self.images
+            .as_ref()
+            .map_or(0, |i| i.layers.iter().map(|l| l.len() * 4).sum())
+    }
+}
+
+impl Default for Paint {
+    fn default() -> Self {
+        Self {
+            defaults: mesh::ImportedMaterial {
+                maps: [0; 3],
+                ..mesh::ImportedMaterial::THREE_MAPS
+            },
+            images: None,
+            textured: false,
+            tangents: false,
+        }
+    }
+}
+
+struct Maps<'a> {
+    root: &'a Path,
+    data: &'a [u8],
+    limit: usize,
+    remaining: usize,
+    external: usize,
+    textures: Vec<bool>,
+    samplers: Vec<bool>,
+    decoded: Vec<Vec<[u8; 4]>>,
+    sizes: Vec<Option<[u32; 2]>>,
+    factors: Vec<Emission>,
+}
+
 impl Document {
-    pub(super) fn convert(
+    pub(super) fn paints(
         &self,
-        material: &Material,
         text: &str,
         data: &[u8],
         root: &Path,
         limit: usize,
-        source: &mut mesh::Source,
-    ) -> Result<usize, Diagnostic> {
+    ) -> Result<(Vec<Paint>, usize), Diagnostic> {
+        let images = &self.images;
+        let mut views: Vec<_> = self
+            .accessors
+            .iter()
+            .filter_map(|a| a.buffer_view.map(|i| i.value()))
+            .collect();
+        views.extend(
+            images
+                .iter()
+                .filter_map(|i| i.buffer_view.map(|v| v.value())),
+        );
+        views.sort_unstable();
+        if views.into_iter().ne(0..self.buffer_views.len()) {
+            return Err("use separate views for each accessor and embedded image".into());
+        }
+        #[derive(serde::Deserialize)]
+        struct Factors {
+            #[serde(default)]
+            materials: Vec<Emission>,
+        }
+        let factors: Factors = serde_json::from_str(text).map_err(|_| "invalid emissiveFactor")?;
+        let mut maps = Maps {
+            root,
+            data,
+            limit,
+            remaining: crate::cartridge::budget::RESIDENT_LIMIT,
+            external: 0,
+            textures: vec![false; self.textures.len()],
+            samplers: vec![false; self.samplers.len()],
+            sizes: vec![None; images.len()],
+            decoded: vec![Vec::new(); images.len()],
+            factors: factors.materials,
+        };
+        let mut paints = Vec::new();
+        for i in 0..self.materials.len() {
+            let paint = self
+                .convert(i, &mut maps)
+                .map_err(|e| Diagnostic::new(e.code, format!("material {i}: {}", e.detail)))?;
+            paints.push(paint);
+        }
+        if maps.textures.contains(&false)
+            || maps.samplers.contains(&false)
+            || maps.sizes.contains(&None)
+        {
+            return Err("remove unused textures, samplers and images".into());
+        }
+        Ok((paints, maps.external))
+    }
+
+    // Resolve images from the consuming material. A shared image decodes once
+    // but participates in the grid and workspace checks of every material.
+    fn image(
+        &self,
+        maps: &mut Maps<'_>,
+        i: usize,
+        grid: &mut Option<[u32; 2]>,
+        count: usize,
+    ) -> Result<(), Diagnostic> {
+        if let Some(size) = maps.sizes[i] {
+            png::validate_grid(size, grid, count).map_err(|why| format!("image {i}: {why}"))?;
+            return Ok(());
+        }
+        let image = &self.images[i];
+        let data = maps.data;
+        let file;
+        let bytes = match (
+            self.buffers[0].uri.is_none(),
+            image.buffer_view,
+            image.uri.as_deref(),
+            image.mime_type.as_ref().map(|m| m.0.as_str()),
+        ) {
+            (true, Some(index), None, Some("image/png")) => {
+                // geometry() checked every nonempty, disjoint range against logical BIN.
+                let v = &self.buffer_views[index.value()];
+                if v.byte_stride.is_some() || v.target.is_some() {
+                    return Err("remove image bufferView stride and target".into());
+                }
+                &data[v.byte_offset.unwrap_or_default().0 as usize..][..v.byte_length.0 as usize]
+            }
+            (false, None, Some(uri), None | Some("image/png")) => {
+                let name = image_name(uri)?;
+                let cap = maps
+                    .limit
+                    .min(MAX_PACKAGED_BYTES - data.len() - maps.external);
+                file = mesh_file(maps.root, &name, "binary", cap)?;
+                maps.external += file.len();
+                file.as_slice()
+            }
+            _ => {
+                return Err(
+                    "use external PNGs for glTF or embedded image/png views for GLB".into(),
+                );
+            }
+        };
+        let decoded = png::decode(bytes, grid, count, maps.remaining)
+            .map_err(|why| format!("image {i}: {why}"))?;
+        maps.remaining -= decoded.len() * 4;
+        maps.decoded[i] = decoded;
+        maps.sizes[i] = *grid;
+        Ok(())
+    }
+
+    fn convert(&self, index: usize, maps: &mut Maps<'_>) -> Result<Paint, Diagnostic> {
+        let material = &self.materials[index];
         let p = &material.pbr_metallic_roughness;
-        let authored = &self.raw["materials"][0];
+        let authored = &self.raw["materials"][index];
         if let Some(cutoff) = authored.get("alphaCutoff") {
             return Err(format!(
                 "alphaCutoff {cutoff} is unsupported; use OPAQUE or BLEND without a cutoff"
@@ -125,10 +268,7 @@ impl Document {
                 .into());
             }
         };
-        let (textures, images, samplers) = (&self.textures, &self.images, &self.samplers);
-        let mut used = vec![false; textures.len()];
-        let mut sampled = vec![false; samplers.len()];
-        let mut referenced = vec![false; images.len()];
+        let (textures, samplers) = (&self.textures, &self.samplers);
         let mut linear = None;
         let mut resolve = |index: usize, uv: u32| -> Result<usize, String> {
             if uv != 0 {
@@ -139,7 +279,7 @@ impl Document {
                 let s = samplers
                     .get(id.value())
                     .ok_or("invalid sampler reference")?;
-                sampled[id.value()] = true;
+                maps.samplers[id.value()] = true;
                 linear_filter(s)?
             } else {
                 true
@@ -149,11 +289,12 @@ impl Document {
                     "incompatible sampler for texture {index}; use one filter across the material"
                 ));
             }
-            used[index] = true;
-            *referenced
-                .get_mut(t.source.value())
-                .ok_or("invalid image reference")? = true;
-            Ok(t.source.value())
+            maps.textures[index] = true;
+            let image = t.source.value();
+            if image >= self.images.len() {
+                return Err("invalid image reference".into());
+            }
+            Ok(image)
         };
         let base = p
             .base_color_texture
@@ -180,84 +321,17 @@ impl Document {
             .as_ref()
             .map(|m| resolve(m.index.value(), m.tex_coord))
             .transpose()?;
-        if used.contains(&false) || sampled.contains(&false) || referenced.contains(&false) {
-            return Err("remove unused textures, samplers and images".into());
-        }
-        let attrs = &self.meshes[0].primitives[0].attributes;
-        if !attrs.contains_key(&Valid(Normals)) {
-            return Err("missing NORMAL; export mesh normals".into());
-        }
-        if !images.is_empty() && !attrs.contains_key(&Valid(TexCoords(0))) {
-            return Err("missing TEXCOORD_0; export the first UV map".into());
-        }
-        if normal.is_some() && !attrs.contains_key(&Valid(Tangents)) {
-            return Err(
-                "missing TANGENT for normalTexture; enable Tangents in Blender's glTF mesh export"
-                    .into(),
-            );
-        }
-        let packed = self.buffers[0].uri.is_none();
-        let mut views: Vec<_> = self
-            .accessors
-            .iter()
-            .filter_map(|a| a.buffer_view.map(|i| i.value()))
+        let images: std::collections::BTreeSet<_> = [base, mr, normal, ao, emission]
+            .into_iter()
+            .flatten()
             .collect();
-        views.extend(
-            images
-                .iter()
-                .filter_map(|i| i.buffer_view.map(|v| v.value())),
-        );
-        views.sort_unstable();
-        if (source.skin.is_none() && self.accessors.len() != attrs.len() + 1)
-            || views.into_iter().ne(0..self.buffer_views.len())
-        {
-            return Err("use separate views for each accessor and embedded image".into());
-        }
         let mut grid = None;
-        let mut decoded = Vec::new();
-        let mut external = 0;
-        for (i, image) in images.iter().enumerate() {
-            let file;
-            let bytes = match (
-                packed,
-                image.buffer_view,
-                image.uri.as_deref(),
-                image.mime_type.as_ref().map(|m| m.0.as_str()),
-            ) {
-                (true, Some(index), None, Some("image/png")) => {
-                    // geometry() checked every nonempty, disjoint range against logical BIN.
-                    let v = &self.buffer_views[index.value()];
-                    if v.byte_stride.is_some() || v.target.is_some() {
-                        return Err("remove image bufferView stride and target".into());
-                    }
-                    &data[v.byte_offset.unwrap_or_default().0 as usize..]
-                        [..v.byte_length.0 as usize]
-                }
-                (false, None, Some(uri), None | Some("image/png")) => {
-                    let name = image_name(uri)?;
-                    let cap = limit.min(MAX_PACKAGED_BYTES - data.len() - external);
-                    file = mesh_file(root, &name, "binary", cap)?;
-                    external += file.len();
-                    file.as_slice()
-                }
-                _ => {
-                    return Err(
-                        "use external PNGs for glTF or embedded image/png views for GLB".into(),
-                    );
-                }
-            };
-            decoded.push(
-                png::decode(bytes, &mut grid, images.len())
-                    .map_err(|why| format!("image {i}: {why}"))?,
-            );
+        for &i in &images {
+            self.image(maps, i, &mut grid, images.len())?;
         }
         let mut factor = [0.; 3];
-        #[derive(serde::Deserialize)]
-        struct Factors {
-            materials: [Emission; 1],
-        }
-        let factors: Factors = serde_json::from_str(text).map_err(|_| "invalid emissiveFactor")?;
-        if let Some(tokens) = &factors.materials[0].factor {
+        let decoded = &maps.decoded;
+        if let Some(tokens) = &maps.factors[index].factor {
             for (value, token) in factor.iter_mut().zip(tokens) {
                 let raw = token.get();
                 *value = serde_json::from_str::<f64>(raw)
@@ -274,7 +348,15 @@ impl Document {
                 }
             }
         }
-        let mut layers = Vec::new();
+        let orme = mr.is_some() || ao.is_some() || factor != [0.; 3];
+        let count = usize::from(base.is_some()) + usize::from(orme) + usize::from(normal.is_some());
+        if let Some([w, h]) = grid {
+            maps.remaining = maps
+                .remaining
+                .checked_sub(count * w as usize * h as usize * 4)
+                .ok_or("material layers exceed import budget")?;
+        }
+        let mut layers = Vec::with_capacity(count);
         let mut maps = [0; 3];
         if let Some(i) = base {
             let mut color = decoded[i].clone();
@@ -288,7 +370,7 @@ impl Document {
         }
         // ORME is needed only for an actual material channel. No dummy
         // normal, albedo or metal image is required for uniform factors.
-        if mr.is_some() || ao.is_some() || factor != [0.; 3] {
+        if orme {
             let Some([w, h]) = grid else {
                 return Err(
                     "nonzero emissiveFactor without a texture grid; use the Game emission factor"
@@ -317,7 +399,7 @@ impl Document {
             maps[1] = layers.len() as u32;
         }
         if let Some(i) = normal {
-            layers.push(std::mem::take(&mut decoded[i]));
+            layers.push(decoded[i].clone());
             maps[2] = layers.len() as u32;
         }
         let mut base = base_factor.map(|v| v as f32);
@@ -332,14 +414,14 @@ impl Document {
             double_sided: material.double_sided,
             linear: linear.unwrap_or(false) && !layers.is_empty(),
         };
-        if defaults != mesh::ImportedMaterial::THREE_MAPS {
-            source.material = Some(defaults);
-        }
-        let images = grid
-            .filter(|_| !layers.is_empty())
-            .map(|size| mesh::ImageSource { size, layers });
-        self.surface(data, source, images)?;
-        Ok(external)
+        Ok(Paint {
+            defaults,
+            images: grid
+                .filter(|_| !layers.is_empty())
+                .map(|size| mesh::ImageSource { size, layers }),
+            textured: grid.is_some(),
+            tangents: normal.is_some(),
+        })
     }
 }
 
@@ -408,14 +490,32 @@ fn mask(base: [u8; 4], base_factor: [f64; 4], emission: [u8; 4], factor: [f64; 3
 }
 
 impl Document {
-    fn surface(
+    pub(super) fn surface(
         &self,
+        primitive: &gltf::json::mesh::Primitive,
+        basis: glam::DMat3,
         data: &[u8],
         source: &mut mesh::Source,
-        images: Option<mesh::ImageSource>,
+        paint: &Paint,
+        shared: bool,
     ) -> Result<(), &'static str> {
-        let primitive = &self.meshes[0].primitives[0];
-        let a = &primitive.attributes;
+        let attrs = &primitive.attributes;
+        if !attrs.contains_key(&Valid(Normals)) {
+            return Err("missing NORMAL; export mesh normals");
+        }
+        if paint.textured && !attrs.contains_key(&Valid(TexCoords(0))) {
+            return Err("missing TEXCOORD_0; export the first UV map");
+        }
+        if paint.tangents && !attrs.contains_key(&Valid(Tangents)) {
+            return Err(
+                "missing TANGENT for normalTexture; enable Tangents in Blender's glTF mesh export",
+            );
+        }
+        if !shared && paint.defaults != mesh::ImportedMaterial::THREE_MAPS {
+            source.material = Some(paint.defaults);
+        }
+        let images = if shared { None } else { paint.images.clone() };
+        let a = attrs;
         let n = a[&Valid(Normals)];
         let t = a.get(&Valid(Tangents)).copied();
         let uv = a.get(&Valid(TexCoords(0))).copied();
@@ -427,7 +527,9 @@ impl Document {
             || a.iter()
                 .any(|(k, id)| matches!(k, Valid(Joints(_) | Weights(_))) && ids.contains(id))
         {
-            return Err("use distinct surface, skin and index accessors");
+            return Err(
+                "use distinct accessors for POSITION, NORMAL, TANGENT, TEXCOORD_0, skin and indices",
+            );
         }
         let attribute = |id, kind| {
             let accessor = self.accessor(id)?;
@@ -450,13 +552,7 @@ impl Document {
         let coords = uv
             .map(|id| self.rows::<[f32; 2]>(attribute(id, Vec2)?, data, Some(ArrayBuffer)))
             .transpose()?;
-        let surface = images.is_some() || source.skin.is_some();
-        // rig() requires an identity mesh node. Joint transforms apply at draw time.
-        let basis = if source.skin.is_some() {
-            glam::DMat3::IDENTITY
-        } else {
-            self.transform()?.matrix3
-        };
+        let surface = paint.images.is_some() || source.skin.is_some();
         let inverse_transpose = basis.inverse().transpose();
         let mut ns = Vec::new();
         let mut ts = Vec::new();
@@ -505,7 +601,11 @@ impl Document {
         } else if coords.is_some_and(|mut uv| uv.any(|xy| !xy.into_iter().all(f32::is_finite))) {
             return Err("use finite TEXCOORD_0");
         }
-        source.packing = Some(Default::default());
+        let mut packing = mesh::compact::Packing::default();
+        if shared {
+            packing.shared_grid = paint.images.as_ref().map(|i| i.size);
+        }
+        source.packing = Some(packing);
         Ok(())
     }
 }
