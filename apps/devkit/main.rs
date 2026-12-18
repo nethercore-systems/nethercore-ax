@@ -120,7 +120,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         )?,
         _ => return Err(USAGE.into()),
     };
-    writeln!(out, "{}", job.candidate.report())?;
+    writeln!(out, "{}", job.candidate)?;
     if let Some(receipt) = job.publish()?.map(|mut child| child.wait()).transpose()? {
         writeln!(out, "Receipt: {}", receipt.display())?;
     }
