@@ -328,7 +328,11 @@ impl<'a> Run<'a> {
         };
         let expectation = expected_bytes
             .map(|bytes| {
-                input::parse::<launch::Expect>(&bytes, "expect").map(|e| (e, files::hash(&bytes)))
+                // No --expect leaves the result unchecked. A file containing
+                // null asserts no finish through the last confirmed tick.
+                serde_json::from_slice::<Option<launch::Object<launch::Expect>>>(&bytes)
+                    .map(|e| (e.map(|launch::Object(e)| e), files::hash(&bytes)))
+                    .map_err(|_| Failure::input("invalid_json", "expect"))
             })
             .transpose()?;
         let window = match &recording {
@@ -359,10 +363,11 @@ impl<'a> Run<'a> {
         let slots = context.teams.len();
         if let Some((expected, hash)) = &expectation {
             self.identity["expect_sha256"] = json!(hash);
-            if expected.version != 1
-                || expected.seed != context.seed
-                || expected.tick >= ticks
-                || expected.scores.len() != slots
+            if let Some(expected) = expected
+                && (expected.version != 1
+                    || expected.seed != context.seed
+                    || expected.tick >= ticks
+                    || expected.scores.len() != slots)
             {
                 return Err(Failure::input("invalid_expectation", "expect"));
             }
@@ -642,12 +647,15 @@ impl<'a> Run<'a> {
             rec.finish(self, &game, &samples, dir)?;
         }
         if let Some((expected, _)) = expectation {
-            let wanted = expected.result();
-            if self.result.as_ref() != Some(&wanted) {
+            let wanted = expected.map(|e| e.result());
+            if self.result != wanted {
                 let tick = self
                     .result
-                    .as_ref()
-                    .map_or(wanted.tick, |r| r.tick.min(wanted.tick));
+                    .iter()
+                    .chain(&wanted)
+                    .map(|r| r.tick)
+                    .min()
+                    .expect("different results include at least one finish");
                 // Compare observations at the first different tick, not a result
                 // that will only appear later in the replay.
                 if self
@@ -657,7 +665,7 @@ impl<'a> Run<'a> {
                 {
                     self.first_difference = Some(json!({
                         "tick": tick,
-                        "expected": (wanted.tick == tick).then_some(&wanted),
+                        "expected": wanted.as_ref().filter(|r| r.tick == tick),
                         "actual": self.result.as_ref().filter(|r| r.tick == tick)
                     }));
                     return Err(Failure::new(1, "mismatch", "result_mismatch", "result")
