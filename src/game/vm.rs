@@ -7,6 +7,7 @@ mod arena;
 #[path = "baseline.rs"]
 mod baseline;
 mod diagnostic;
+mod models;
 
 use super::{Context, Fault, Game, Outcome, OutcomeKind, Screen, View};
 use crate::{
@@ -47,6 +48,7 @@ pub(super) struct Vm {
     l: State,
     arena: Rc<Arena>,
     meter: Box<Meter>,
+    _models: Option<Rc<crate::cartridge::model::Table>>,
     diagnostics: Option<Diagnostics>,
     #[cfg(test)]
     pub(super) calls: Vec<&'static str>,
@@ -160,9 +162,14 @@ impl Vm {
         diagnostics: Option<Diagnostics>,
     ) -> Result<Self, Fault> {
         let assets = || rom.into_iter().flat_map(|r| r.meshes());
-        let catalog_work: u32 = assets()
-            .map(|m| 3 + m.skin.map_or(0, |s| s.clip_count() as u32))
-            .sum();
+        let groups = || rom.into_iter().flat_map(|r| r.models());
+        let model_work = groups()
+            .map(|m| (15 * m.node_count + m.clip_count) as u32)
+            .sum::<u32>();
+        let catalog_work = model_work
+            + assets()
+                .map(|m| 3 + m.skin.map_or(0, |s| s.clip_count() as u32))
+                .sum::<u32>();
         let (wrapper, guest) = super::compile::compile(source)?;
         // Prepare immutable presentation metadata outside the guest. The
         // existing catalog grant bounds total keys before allocation. Each
@@ -174,6 +181,7 @@ impl Vm {
             .filter_map(|m| m.skin)
             .flat_map(|skin| skin.bindings())
             .collect();
+        let bindings: Vec<Vec<_>> = groups().map(|m| m.bindings().collect()).collect();
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
         if l.is_null() {
@@ -183,6 +191,7 @@ impl Vm {
             l,
             arena,
             meter: Box::default(),
+            _models: rom.and_then(|r| r.models.clone()),
             diagnostics,
             #[cfg(test)]
             calls: Vec::new(),
@@ -231,14 +240,23 @@ impl Vm {
                 ffi::lua_createtable(l, 0, 0);
                 let mut count = 0;
                 let mut keys = motions.iter();
+                let mut models = groups().zip(&bindings).peekable();
+                let mut skip = 0;
                 for (index, mesh) in assets().enumerate() {
+                    if index < skip {
+                        continue;
+                    }
                     ffi::lua_pushlstring(l, mesh.id.as_ptr().cast(), mesh.id.len());
                     ffi::lua_createtable(l, 3, 0);
                     ffi::lua_pushnumber(l, index as f64);
                     ffi::lua_rawseti(l, -2, 1);
                     ffi::lua_pushnumber(l, f64::from(mesh.images.map_or(0, |i| i.layers)));
                     ffi::lua_rawseti(l, -2, 2);
-                    if let Some(skin) = mesh.skin {
+                    if let Some((model, keys)) = models.next_if(|(m, _)| m.first == index) {
+                        skip = index + model.parts;
+                        models::push(l, model, keys);
+                        ffi::lua_rawseti(l, -2, 5);
+                    } else if let Some(skin) = mesh.skin {
                         if skin.named().is_none() {
                             ffi::lua_pushlstring(l, skin.clip.as_ptr().cast(), skin.clip.len());
                             ffi::lua_rawseti(l, -2, 4);

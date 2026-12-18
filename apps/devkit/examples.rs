@@ -236,6 +236,36 @@ pub const EXAMPLES: &[Example] = &[
             ),
         ],
     },
+    Example {
+        name: "winch",
+        capability: "Articulated models",
+        description: "Release both controls and press F8. Press Space or right mouse as your marker crosses white. Closest drop wins.",
+        window: true,
+        files: &[
+            ("ax.toml", include_bytes!("../../examples/winch/ax.toml")),
+            (
+                "main.luau",
+                include_bytes!("../../examples/winch/main.luau"),
+            ),
+            (
+                "tests.json",
+                include_bytes!("../../examples/winch/tests.json"),
+            ),
+            (
+                "frames.json",
+                include_bytes!("../../examples/winch/frames.json"),
+            ),
+            (
+                "crane/mesh.glb",
+                include_bytes!("../../examples/winch/crane/mesh.glb"),
+            ),
+            (
+                "lamp/mesh.json",
+                include_bytes!("../../examples/pickup/globe/mesh.json"),
+            ),
+            DUEL_SESSION,
+        ],
+    },
 ];
 
 pub fn leaf(name: &str) -> Result<&Path, String> {

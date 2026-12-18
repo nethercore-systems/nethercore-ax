@@ -305,31 +305,70 @@ impl Fit {
     }
 }
 
-type Placement<'a> = (MeshRenderer, Mesh, Reservation<'a>, Fit);
+struct Placement<'a> {
+    parts: Vec<(MeshRenderer, Mesh, Reservation<'a>)>,
+    groups: Vec<ax_core::cartridge::Placement>,
+    count: usize,
+    fit: Fit,
+}
 
 fn placement<'a>(
     device: &w::Device,
     queue: &w::Queue,
     usage: w::TextureUsages,
     budgets: &'a Budgets,
-    mesh: ax_core::cartridge::StaticMesh<'_>,
+    asset: &ax_core::cartridge::MeshAsset<'_>,
+    skin: ax_graphics::Skinning,
 ) -> std::result::Result<Placement<'a>, String> {
-    let charge = budgets
-        .reserve(Pool::PlannedGraphics, mesh.planned_graphics())
-        .map_err(|_| "Mesh exceeds graphics budget")?;
-    let fit = Fit::new(mesh.bounds);
-    let (renderer, mesh, _stage, _) = surface::upload(
-        device,
-        queue,
-        &mesh,
-        budgets,
-        usage,
-        None,
-        ax_graphics::Skinning::BindPose,
-    )?;
-    queue.submit([]);
-    surface::drain(device).map_err(|e| e.to_string())?;
-    Ok((renderer, mesh, charge, fit))
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    let mut count = 0;
+    // Cache each referenced mesh's bounds once even if many nodes share it.
+    let mut bounds = vec![None; asset.parts.len()];
+    for group in &asset.groups {
+        let (a, b) = *bounds[group.parts.start].get_or_insert_with(|| {
+            asset.parts[group.parts.clone()].iter().fold(
+                (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                |(min, max), part| {
+                    (
+                        min.min(Vec3::from(part.bounds[0])),
+                        max.max(Vec3::from(part.bounds[1])),
+                    )
+                },
+            )
+        });
+        let world = Affine3A::from_cols_array(&group.world);
+        for x in [a.x, b.x] {
+            for y in [a.y, b.y] {
+                for z in [a.z, b.z] {
+                    let p = world.transform_point3(Vec3::new(x, y, z));
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
+            }
+        }
+        count += group.parts.len();
+    }
+    let fit = Fit::new([lo.to_array(), hi.to_array()]);
+    let mut parts: Vec<(MeshRenderer, Mesh, Reservation<'a>)> =
+        Vec::with_capacity(asset.parts.len());
+    for mesh in &asset.parts {
+        let shared = (mesh.material_back != 0).then(|| &parts[parts.len() - mesh.material_back].1);
+        let charge = budgets
+            .reserve(Pool::PlannedGraphics, mesh.planned_graphics())
+            .map_err(|_| "Mesh exceeds graphics budget")?;
+        let (renderer, mesh, _stage, _) =
+            surface::upload(device, queue, mesh, budgets, usage, shared, skin)?;
+        queue.submit([]);
+        surface::drain(device).map_err(|e| e.to_string())?;
+        parts.push((renderer, mesh, charge));
+    }
+    Ok(Placement {
+        parts,
+        groups: asset.groups.clone(),
+        fit,
+        count,
+    })
 }
 
 struct Screen<'a> {
@@ -467,7 +506,8 @@ impl<'a> Screen<'a> {
                         &display.queue,
                         self.image_usage,
                         budgets,
-                        mesh,
+                        &mesh,
+                        ax_graphics::Skinning::BindPose,
                     )
                 })
                 .map_err(|e| e.detail)?;
@@ -805,9 +845,22 @@ impl App {
             };
             let mut clip = camera(rect, angle, scale, overhead);
             let items = s.get::<Table>("draws")?;
-            let count = items.raw_len();
+            let lookup = |item: &Table| -> Result<usize> {
+                let i = item
+                    .get::<usize>(4)?
+                    .checked_sub(1)
+                    .ok_or("Invalid mesh index")?;
+                if i >= assets.len() {
+                    return Err("Missing project mesh".into());
+                }
+                Ok(i)
+            };
+            let mut count = model.map_or(0, |m| m.placement.count);
+            for item in items.clone().sequence_values::<Table>() {
+                count = count.saturating_add(assets[lookup(&item?)?].count);
+            }
             let pose = if let Some(m) = model {
-                let Some(fitted) = m.fit.transform(clip) else {
+                let Some(fitted) = m.placement.fit.transform(clip) else {
                     return Ok(None);
                 };
                 clip = fitted;
@@ -818,80 +871,97 @@ impl App {
             } else {
                 &[][..]
             };
-            let capacity = count + usize::from(model.is_some());
-            let buffers = capacity * (size_of::<Draw>() + size_of::<Surface>())
-                + size_of_val(pose)
-                + count * size_of::<usize>();
+            let buffers = count
+                .saturating_mul(size_of::<Draw>() + size_of::<Surface>())
+                .saturating_add(size_of_val(pose))
+                .saturating_add(count.saturating_mul(size_of::<(usize, usize)>()));
             let Ok(_staging) = budgets.reserve(Pool::Temporary, buffers) else {
                 return Ok(None);
             };
-            let mut draws = Vec::with_capacity(capacity);
-            let mut factors = Vec::with_capacity(capacity);
-            if let Some(m) = model {
-                let layer = s.get::<u32>("layer")?;
-                let (material, surface) = if layer == 0 {
-                    let (material, mut surface) = m.mesh.material();
-                    if m.mesh.imported.is_none() {
-                        surface.flags = Surface::VERTEX_COLOR;
-                    }
-                    (material, surface)
-                } else {
-                    (
-                        Material::new([1.; 3], 0.8, 0.).unwrap(),
-                        Surface {
-                            maps: [layer, 0, 0],
-                            ..Default::default()
-                        },
-                    )
-                };
-                draws.push(Draw::at(Vec3::ZERO, material));
-                factors.push(surface);
-            }
+            let mut draws = Vec::with_capacity(count);
+            let mut factors = Vec::with_capacity(count);
             let mut indices = Vec::with_capacity(count);
-            let mut triangles = model.map_or(0, |m| m.mesh.triangles(1));
-            for item in items.sequence_values::<Table>() {
-                let item = item?;
-                let index = item
-                    .get::<usize>(4)?
-                    .checked_sub(1)
-                    .ok_or("Invalid mesh index")?;
-                let (_, mesh, _, fit) = assets.get(index).ok_or("Missing project mesh")?;
-                // Normalize before lighting: face normals use world-space derivatives.
-                let world = if asset {
-                    let Some(world) = fit.transform(Mat4::IDENTITY) else {
-                        return Ok(None);
-                    };
-                    world
-                } else {
-                    Mat4::from(Affine3A::from_cols_array(&item.get(1)?))
-                };
-                if !(clip * world).is_finite() {
-                    continue;
+            let mut triangles = 0;
+            let assets = if let Some(model) = model {
+                std::slice::from_ref(&model.placement)
+            } else {
+                assets
+            };
+            let layer = if model.is_some() {
+                s.get::<u32>("layer")?
+            } else {
+                0
+            };
+            let mut emit = |index: usize, base: Mat4, rgb: Option<u32>, selected: bool| {
+                let placement = &assets[index];
+                for group in &placement.groups {
+                    let world = base * Mat4::from(Affine3A::from_cols_array(&group.world));
+                    if !(clip * world).is_finite() {
+                        continue;
+                    }
+                    for part in group.parts.clone() {
+                        let (_, mesh, _) = &placement.parts[part];
+                        indices.push((index, part));
+                        triangles += mesh.triangles(1);
+                        let origin = world.w_axis.truncate();
+                        let (mut draw, surface) = if layer != 0 {
+                            (
+                                Draw::at(origin, Material::new([1.; 3], 0.8, 0.).unwrap()),
+                                Surface {
+                                    maps: [layer, 0, 0],
+                                    ..Default::default()
+                                },
+                            )
+                        } else if model.is_some() {
+                            let (material, mut factors) = mesh.material();
+                            if mesh.imported.is_none() {
+                                factors.flags = Surface::VERTEX_COLOR;
+                            }
+                            (Draw::at(origin, material), factors)
+                        } else if let Some((mat, factors)) =
+                            mesh.imported.filter(|_| asset || rgb.is_none())
+                        {
+                            (Draw::at(origin, mat), factors)
+                        } else if let Some(rgb) = rgb {
+                            (
+                                Draw::at(origin, Material::new(Draw::rgb24(rgb), 0.8, 0.).unwrap()),
+                                Surface::default(),
+                            )
+                        } else {
+                            let color = if selected {
+                                [1., 0.55, 0.08]
+                            } else {
+                                [0.15, 0.65, 0.9]
+                            };
+                            (Draw::unlit(origin, color), Surface::default())
+                        };
+                        draw.basis = Mat3::from_mat4(world).to_cols_array();
+                        draws.push(draw);
+                        factors.push(surface);
+                    }
                 }
-                indices.push(index);
-                triangles += mesh.triangles(1);
-                let origin = world.w_axis.truncate();
-                let rgb = item.get::<Option<u32>>(3)?;
-                let (mut draw, surface) = if let Some((mat, factors)) =
-                    mesh.imported.filter(|_| asset || rgb.is_none())
-                {
-                    (Draw::at(origin, mat), factors)
-                } else if let Some(rgb) = rgb {
-                    (
-                        Draw::at(origin, Material::new(Draw::rgb24(rgb), 0.8, 0.).unwrap()),
-                        Surface::default(),
-                    )
-                } else {
-                    let color = if item.get(2)? {
-                        [1., 0.55, 0.08]
+            };
+            if model.is_some() {
+                emit(0, Mat4::IDENTITY, None, false);
+            } else {
+                for item in items.sequence_values::<Table>() {
+                    let item = item?;
+                    let index = lookup(&item)?;
+                    let base = if asset {
+                        let Some(world) = assets[index].fit.transform(Mat4::IDENTITY) else {
+                            return Ok(None);
+                        };
+                        world
                     } else {
-                        [0.15, 0.65, 0.9]
+                        Mat4::from(Affine3A::from_cols_array(&item.get(1)?))
                     };
-                    (Draw::unlit(origin, color), Surface::default())
-                };
-                draw.basis = Mat3::from_mat4(world).to_cols_array();
-                draws.push(draw);
-                factors.push(surface);
+                    emit(
+                        index,
+                        base,
+                        item.get(3)?,
+                        item.get::<Option<bool>>(2)?.unwrap_or_default(),
+                    );
+                }
             }
             if draws.is_empty() {
                 return Ok(None);
@@ -917,31 +987,21 @@ impl App {
                 },
                 lit: true,
             };
-            if let Some(m) = model {
-                m.renderer.render_instances(
+            let mut start = 0;
+            for batch in indices.chunk_by(|a, b| a == b) {
+                let (id, part) = batch[0];
+                let (renderer, mesh, ..) = &assets[id].parts[part];
+                let end = start + batch.len();
+                renderer.render_batch(
                     device,
                     encoder,
                     &target,
                     light(),
-                    &m.mesh,
-                    (&draws, pose, &factors),
+                    mesh,
+                    (&draws[start..end], pose, &factors[start..end]),
+                    (start == 0, end == draws.len()),
                 );
-            } else {
-                let mut start = 0;
-                for batch in indices.chunk_by(|a, b| a == b) {
-                    let (renderer, mesh, ..) = &assets[batch[0]];
-                    let end = start + batch.len();
-                    renderer.render_batch(
-                        device,
-                        encoder,
-                        &target,
-                        light(),
-                        mesh,
-                        (&draws[start..end], &[], &factors[start..end]),
-                        (start == 0, end == draws.len()),
-                    );
-                    start = end;
-                }
+                start = end;
             }
             let source = blit.source(device, &target.color);
             let mut color = attachment(view, w::Color::BLACK);
@@ -1011,7 +1071,14 @@ impl ApplicationHandler for Host<'_> {
                     self.budgets,
                     |mesh| {
                         let d = &screen.native.display;
-                        placement(&d.device, &d.queue, screen.image_usage, self.budgets, mesh)
+                        placement(
+                            &d.device,
+                            &d.queue,
+                            screen.image_usage,
+                            self.budgets,
+                            &mesh,
+                            ax_graphics::Skinning::BindPose,
+                        )
                     },
                 )
                 .and_then(|changed| {

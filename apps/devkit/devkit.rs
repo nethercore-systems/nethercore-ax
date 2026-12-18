@@ -77,7 +77,7 @@ fn open_rom(path: &Path) -> Result<Hashed<fs::File>, Error> {
 
 pub fn inspect(
     path: &Path,
-    visit: impl FnOnce(&cartridge::StaticMesh<'_>),
+    visit: impl FnOnce(&cartridge::MeshAsset<'_>),
 ) -> Result<(serde_json::Value, [u8; 32]), Error> {
     let mut input = open_rom(path)?;
     let report = cartridge::inspect_mesh(&mut input, visit).map_err(Error::Inspect)?;
@@ -93,7 +93,7 @@ pub fn preview_mesh(
     path: &Path,
     digest: &[u8; 32],
     index: usize,
-    visit: impl FnOnce(&cartridge::StaticMesh<'_>),
+    visit: impl FnOnce(&cartridge::MeshAsset<'_>),
 ) -> Result<(), Error> {
     let mut input = open_rom(path)?;
     let budgets = cartridge::budget::Budgets::new(32 << 20);
@@ -105,7 +105,7 @@ pub fn preview_mesh(
     let mesh = slot
         .installed()
         .unwrap()
-        .meshes()
+        .assets()
         .nth(index)
         .ok_or_else(changed_rom)?;
     visit(&mesh);

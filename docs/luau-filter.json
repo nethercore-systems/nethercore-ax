@@ -51,6 +51,8 @@
       "ax.input",
       "ax.is_local",
       "ax.mesh",
+      "ax.model",
+      "ax.nodes",
       "ax.pressed",
       "ax.query",
       "ax.random_u16",
@@ -122,7 +124,7 @@
       "error"
     ]
   },
-  "membership_sha256": "2904d6861db8e85e496b9e2a1c5f93c295d663cfe3a50c92cbe0c08f0a23b78d",
+  "membership_sha256": "5534fb1be207a39560da9f64944dd76842cbd86daf1a89e5d2ab146cac0433de",
   "packages": {
     "libm": {
       "checksum": "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981",

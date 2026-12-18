@@ -1,0 +1,22 @@
+contract = 1
+entry = "main.luau"
+actions = [["drop", "button"]]
+
+[modes]
+pickup-duel = [[2], [2, 1, 1]]
+
+[models]
+crane = "crane/mesh.glb"
+
+[meshes]
+lamp = "lamp/mesh.json"
+
+[scene.records.left]
+kind = "region"
+mesh = "crane"
+translation = [-2, 0, -0.8]
+
+[scene.records.right]
+kind = "region"
+mesh = "crane"
+translation = [2, 0, -0.8]

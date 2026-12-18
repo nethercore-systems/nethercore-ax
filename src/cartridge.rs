@@ -3,6 +3,7 @@
 pub mod budget;
 pub mod export;
 mod mesh;
+pub(crate) mod model;
 pub mod opus;
 mod reader;
 pub(crate) use reader::check_text;
@@ -10,6 +11,7 @@ pub(crate) mod scene;
 mod skin;
 mod tracker;
 pub use mesh::{ImportedMaterial, StaticMesh};
+pub use model::{MeshAsset, Placement};
 pub use reader::{Rom, RomError, inspect_mesh};
 pub use skin::Skin;
 #[cfg(test)]

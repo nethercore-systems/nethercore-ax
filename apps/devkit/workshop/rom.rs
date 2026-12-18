@@ -1,8 +1,8 @@
 //! Only display data crosses into Workshop. Keep the path and content pin in the host.
 use super::{
-    App, Budgets, Mesh, MeshRenderer, Pool, Reservation, Result, Vec3, charge_native, surface, w,
+    App, Budgets, Placement, Pool, Reservation, Result, Vec3, charge_native, placement, surface, w,
 };
-use ax_core::cartridge::StaticMesh;
+use ax_core::cartridge::MeshAsset;
 use mlua::Nil;
 use serde_json::Value;
 use std::{
@@ -87,7 +87,7 @@ fn lines(v: &Value) -> Vec<String> {
     let blocks = [("entry", &v["entry"])]
         .into_iter()
         .chain(meshes(v).iter().map(|mesh| ("mesh", mesh)))
-        .chain(["scene", "trackers", "streams"].map(|name| (name, &v[name])));
+        .chain(["models", "scene", "trackers", "streams"].map(|name| (name, &v[name])));
     for (name, block) in blocks {
         if block.is_null() || block["stored"] == 0 {
             continue;
@@ -174,13 +174,14 @@ impl App {
     pub(super) fn preview<T>(
         &mut self,
         drop_path: Option<&Path>,
-        load: impl FnOnce(&StaticMesh<'_>) -> Result<T>,
+        load: impl FnOnce(&MeshAsset<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
         let s = self.state.clone();
         let mut preview = None;
-        let visit = |m: &StaticMesh<'_>| {
-            let layers = m.images.as_ref().map_or(0, |i| i.layers);
-            let poses = m.skin.map_or(0, |skin| skin.clip_count() * 2);
+        let visit = |m: &MeshAsset<'_>| {
+            let first = &m.parts[0];
+            let layers = first.images.filter(|_| !m.is_model).map_or(0, |i| i.layers);
+            let poses = first.skin.map_or(0, |skin| skin.clip_count() * 2);
             preview = Some((m.id.to_owned(), layers, poses, load(m)));
         };
         let result = if let Some(path) = drop_path {
@@ -221,7 +222,7 @@ impl App {
     pub(super) fn inspect(
         &mut self,
         path: &Path,
-        visit: impl FnOnce(&StaticMesh<'_>),
+        visit: impl FnOnce(&MeshAsset<'_>),
     ) -> Result<()> {
         self.rom = None;
         let s = &self.state;
@@ -246,7 +247,8 @@ impl App {
                 .collect::<String>(),
         )?;
         let (report, hash) = crate::devkit::inspect(path, visit)?;
-        s.set("romCount", meshes(&report).len())?;
+        let count = meshes(&report).chunk_by(|a, b| a["id"] == b["id"]).count();
+        s.set("romCount", count)?;
         s.set("romIndex", 1)?;
         // A legal manifest can have 256 x 64 layouts. Copy only visible rows to the metered VM.
         let rows = Rc::new(lines(&report));
@@ -273,11 +275,8 @@ impl App {
 }
 
 pub(super) struct Model<'a> {
-    pub renderer: MeshRenderer,
-    pub mesh: Mesh,
+    pub placement: Placement<'a>,
     pub poses: Vec<Vec<[f32; 16]>>,
-    pub fit: super::Fit,
-    _gpu: Reservation<'a>,
     _cpu: Reservation<'a>,
 }
 
@@ -287,15 +286,13 @@ impl<'a> Model<'a> {
         queue: &w::Queue,
         usage: w::TextureUsages,
         budgets: &'a Budgets,
-        m: &StaticMesh<'_>,
+        asset: &MeshAsset<'_>,
     ) -> Result<Self> {
+        let m = &asset.parts[0];
         // Geometry alone must fit before walking it. Upload owns the full padded reservation.
         if m.geometry().len() > budgets.remaining(Pool::Temporary) {
             return Err("mesh_staging".into());
         }
-        let gpu = budgets
-            .reserve(Pool::PlannedGraphics, m.planned_graphics())
-            .map_err(|_| "graphics budget")?;
         let count = m.skin.map_or(0, |s| s.joint_count() * s.clip_count() * 2);
         let cpu = budgets
             .reserve(Pool::Resident, count * 64)
@@ -320,28 +317,31 @@ impl<'a> Model<'a> {
                 }
             }
         }
-        let mut fit = super::Fit::new(m.displayed_bounds(&poses, budgets)?);
-        fit.extent = arithmetic_extent;
+        let fit = if asset.is_model {
+            None
+        } else {
+            let mut fit = super::Fit::new(m.displayed_bounds(&poses, budgets)?);
+            fit.extent = arithmetic_extent;
+            Some(fit)
+        };
+        let mut placement = placement(
+            device,
+            queue,
+            usage,
+            budgets,
+            asset,
+            ax_graphics::Skinning::Animated,
+        )?;
+        if let Some(fit) = fit {
+            placement.fit = fit;
+        }
+        let fit = &placement.fit;
         if !fit.radius.is_normal() || !fit.center.is_finite() || !(1. / fit.radius).is_finite() {
             return Err("mesh scale".into());
         }
-        let (renderer, mesh, _stage, _) = surface::upload(
-            device,
-            queue,
-            m,
-            budgets,
-            usage,
-            None,
-            ax_graphics::Skinning::Animated,
-        )?;
-        queue.submit([]);
-        surface::drain(device)?;
         Ok(Self {
-            renderer,
-            mesh,
+            placement,
             poses,
-            fit,
-            _gpu: gpu,
             _cpu: cpu,
         })
     }

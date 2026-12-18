@@ -207,7 +207,7 @@ sizes. These are not hardware counters, helper lanes or cache traffic.
 ## pickup-import-v1: static glTF and GLB (#318)
 
 Select `mesh.gltf` or `mesh.glb` as in [ADR 0004](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221).
-Use material 0 on the sole indexed primitive. Export dense FLOAT `NORMAL` VEC3,
+Assign materials per indexed primitive. [Intact models](luau-reference.md#draw-an-intact-blender-model) can reference several meshes and materials. Export dense FLOAT `NORMAL` VEC3,
 plus `TEXCOORD_0` VEC2 for any map and `TANGENT` VEC4 for a normal map.
 Give each its own view without bounds. Supply unit orthogonal directions and
 split mirrored seams. AX uses inverse transpose for N, transforms and reprojects
@@ -228,7 +228,7 @@ components at strength 1 within 1e−12 relative error, exact zero. With linear
 filtering keep either the effective base color or the emission mask constant.
 If both vary, use Closest to avoid tinting the glow between texels.
 
-All maps share dimensions, UVs and one repeat sampler. Use nearest or linear
+Within a material, all maps share dimensions, UVs and one repeat sampler. Use nearest or linear
 for both minification and magnification. With one level AX uses the
 [glTF fallback](https://github.com/KhronosGroup/glTF/blob/main/specification/2.0/Specification.adoc#samplers)
 for mip filters. 9984 and 9986 use nearest, 9985 and 9987 use linear.

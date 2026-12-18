@@ -387,7 +387,7 @@ impl Project {
     /// Borrow the same validated geometry used for export without loading Game source.
     pub fn visit_meshes<T>(
         &self,
-        mut visit: impl FnMut(crate::cartridge::StaticMesh<'_>) -> Result<T, String>,
+        mut visit: impl FnMut(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
     ) -> Result<Vec<T>, Diagnostic> {
         let b = self.0.borrow();
         let mut remaining = b.sources.media_bytes();
@@ -396,8 +396,22 @@ impl Project {
             .iter()
             .map(|mesh| {
                 check_root(&b.root)?;
-                let bytes = mesh.prepare(&b.root, &mut remaining)?;
-                visit(crate::cartridge::StaticMesh::layout(&bytes)?).map_err(Diagnostic::from)
+                let prepared = mesh.prepare(&b.root, &mut remaining)?;
+                let model = (!prepared.directory.is_empty())
+                    .then(|| super::model::Model::read(&mut prepared.directory.as_slice()))
+                    .transpose()?;
+                let mut parts = Vec::with_capacity(prepared.parts.len());
+                for (i, bytes) in prepared.parts.iter().enumerate() {
+                    let mut part = crate::cartridge::StaticMesh::layout(bytes)?;
+                    if let Some(owner) = model.and_then(|m| m.paint(i)) {
+                        part = part.with_paint(
+                            crate::cartridge::StaticMesh::layout(&prepared.parts[owner])?,
+                            i - owner,
+                        )?;
+                    }
+                    parts.push(part);
+                }
+                visit(crate::cartridge::MeshAsset::new(parts, model)).map_err(Diagnostic::from)
             })
             .collect()
     }

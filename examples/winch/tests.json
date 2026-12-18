@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "buttons": ["drop"],
+  "scenarios": [{
+    "name": "crates", "ticks": 440, "held": [0,0],
+    "changes": [[198,[1,0]], [199,[0,0]], [259,[0,1]], [260,[0,0]]],
+    "expect": {"version":1, "seed":2, "tick":439, "scores":[99,100]},
+    "frames": "frames.json",
+    "replay": {
+      "remote": 1, "from": 198, "depth": 2, "stalls": 1,
+      "watches": [["drops",1], ["drops",2], ["score",1], ["score",2]],
+      "checks": [[197,[0,0,0,0]], [198,[199,0,99,0]], [259,[199,260,99,100]], [439,[199,260,99,100]]]
+    }
+  }]
+}

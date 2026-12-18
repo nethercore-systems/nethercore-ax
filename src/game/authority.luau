@@ -244,6 +244,57 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
             assert(eye[1] ~= target[1] or eye[3] ~= target[3], "camera direction must not be parallel to Y")
             camera = {eye[1],eye[2],eye[3],target[1],target[2],target[3],if mode == "perspective" then vertical else -vertical,near,far}
         end,
+        nodes = function(id)
+            local asset = assets[id]
+            assert(asset and asset[5], "expected a model ID, see [models] in ax.toml")
+            return asset[5].nodes
+        end,
+        model = function(id, world, options)
+            assert(meshes, "model requires draw")
+            local data = assets[id] and assets[id][5]
+            assert(data, "expected a model ID, see [models] in ax.toml")
+            assert(type(world) == "table" and #world == 12, "expected affine model world")
+            for i = 1, 12 do assert(position(world[i]), "expected finite model world") end
+            local clocks, overrides
+            if options ~= nil then
+                assert(type(options) == "table", "expected model options")
+                for kind, values in next, options do
+                    assert(type(values) == "table", "expected clips or nodes table")
+                    if kind == "clips" then
+                        clocks = {}
+                        for key, seconds in next, values do
+                            local slot = data.clips[key]
+                            if not slot then error("Unknown clip on " .. id .. ". Use models.assets." .. id .. ".clips.bindings from ax-devkit inspect rom") end
+                            assert(position(seconds), "expected finite model clip seconds")
+                            clocks[slot] = seconds
+                        end
+                    elseif kind == "nodes" then
+                        overrides = {}
+                        for name, part in next, values do
+                            local index = data.nodes.index[name]
+                            assert(type(name) == "string", "address model nodes by name")
+                            if not index then error("Unknown node " .. name .. " on " .. id) end
+                            assert(type(part) == "table", "expected local node controls")
+                            for field, v in next, part do
+                                if field == "visible" then
+                                    assert(type(v) == "boolean", "expected boolean visibility")
+                                else
+                                    assert(field == "rotation" or field == "translation" or field == "scale", "unknown model node control")
+                                    local n = if field == "rotation" then 4 else 3
+                                    assert(type(v) == "table" and #v == n, "expected XYZ or XYZW")
+                                    for i = 1, n do assert(position(v[i]), "expected finite local control") end
+                                end
+                            end
+                            overrides[index] = {part.translation, part.rotation, part.scale, part.visible == false}
+                        end
+                    else
+                        error("expected clips or nodes in model options")
+                    end
+                end
+            end
+            -- Use the same row as ax.mesh with an omitted material.
+            return data.submit(meshes, world, clocks, overrides, {[9] = 1, [10] = 1})
+        end,
         mesh = function(x, y, z, rgb, clip, seconds)
             assert(meshes, "mesh requires draw")
             local named = type(x) == "string"
@@ -268,6 +319,7 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
                 local material = rgb
                 for key, value in next, material do
                     if key == "base_map" or key == "orme" or key == "normal" then
+                        assert(not asset[5], "model parts own their image layers")
                         assert(integer(value, 1, imageCount), "unknown mesh image")
                     elseif key == "vertex_color" then
                         assert(type(value) == "boolean")
@@ -297,10 +349,15 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
                 end
                 assert(position(seconds), "expected finite clip seconds")
             end
-            meshes[#meshes + 1] = {x, y, z, rgb, seconds, roughness, metallic, specular,
+            local entry = {x, y, z, rgb, seconds, roughness, metallic, specular,
                 opacity, ao, emission, tint, baseMap, orme, normal, index, asset[1],
                 1,0,0,0,1,0,0,0,1}
-            if world then table.move(world, 1, 9, 18, meshes[#meshes]) end
+            if world then table.move(world, 1, 9, 18, entry) end
+            if asset[5] then
+                asset[5].submit(meshes, world or {1,0,0,0,1,0,0,0,1,x,y,z}, nil, nil, entry)
+            else
+                meshes[#meshes + 1] = entry
+            end
         end,
         rect = function(x, y, w, h, rgb)
             assert(rects, "rect requires draw")

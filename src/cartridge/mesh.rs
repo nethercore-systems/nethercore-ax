@@ -19,7 +19,8 @@ pub(super) const CHECKSUM: usize = 32;
 #[derive(Clone, Copy, Default)]
 pub(super) struct Entry {
     pub end: usize,
-    pub stored: usize,
+    pub stored: u32,
+    pub paint: u32,
     pub packing: Option<&'static str>,
 }
 
@@ -33,6 +34,8 @@ pub struct StaticMesh<'a> {
     pub skin: Option<skin::Skin<'a>>,
     pub images: Option<Images<'a>>,
     pub material: Option<ImportedMaterial>,
+    /// Distance to the earlier primitive owning these layers, zero if unshared.
+    pub material_back: usize,
     data: &'a [u8],
     vertex_bytes: usize,
     stride: usize,
@@ -70,8 +73,29 @@ impl<'a> StaticMesh<'a> {
         self.data
     }
 
+    pub(super) fn with_paint(mut self, owner: Self, back: usize) -> Result<Self, &'static str> {
+        if self.id != owner.id
+            || !self.has_surface()
+            || self.skin.is_some()
+            || self.images.is_some()
+            || self.material.is_some()
+            || owner.images.is_none()
+            || owner.material.is_none()
+        {
+            return Err("invalid shared model material");
+        }
+        self.material = owner.material;
+        self.images = owner.images;
+        self.material_back = back;
+        Ok(self)
+    }
+
     pub fn planned_graphics(&self) -> usize {
-        self.data.len() + self.images.map_or(0, |i| i.pixels.len())
+        self.data.len()
+            + self
+                .images
+                .filter(|_| self.material_back == 0)
+                .map_or(0, |i| i.pixels.len())
     }
 
     /// Spatial fit of the indexed draw, not a bound on intermediate arithmetic.
@@ -193,6 +217,7 @@ impl<'a> StaticMesh<'a> {
             skin,
             images,
             material,
+            material_back: 0,
             bounds: [point(&header[12..]), point(&header[24..])],
             data,
             vertex_bytes: v * stride,
@@ -455,7 +480,7 @@ pub(super) struct Surface {
     pub images: Option<ImageSource>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ImageSource {
     pub size: [u32; 2],
@@ -595,6 +620,7 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
 
 pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'static str> {
     let packed = source.packing.is_some();
+    let grid = source.packing.as_ref().and_then(|p| p.shared_grid);
     let motion = match &source.packing {
         Some(options) if !options.float => source
             .skin
@@ -604,7 +630,7 @@ pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'sta
     };
     let (mut bytes, upload) = prepare(id, source)?;
     if packed {
-        bytes = compact::encode(&bytes, motion)?;
+        bytes = compact::encode(&bytes, motion, grid)?;
     } else {
         bytes.extend(Sha256::digest(&bytes));
     }

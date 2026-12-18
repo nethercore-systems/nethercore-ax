@@ -219,6 +219,55 @@ fn score(one: i32, two: i32) -> Value {
 }
 
 #[test]
+fn winch_keeps_model_bytes_charged_through_arena_restore() {
+    use ax_core::{
+        cartridge::budget::{Budgets, CartridgeSlot, Pool},
+        game::{Context, Delivery, Game},
+    };
+    ax_compile_worker();
+    let c = Case::empty("winch");
+    fs::create_dir(&c.cwd).unwrap();
+    for args in [["copy", "winch", "dock"], ["export", "dock", "game.axrom"]] {
+        let out = Command::new(DEVKIT)
+            .current_dir(&c.cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let report = c.inspect();
+    let context = Context {
+        version: 1,
+        mode: "pickup-duel".into(),
+        teams: vec![Some(1), Some(2)],
+        seed: 2,
+        params: Default::default(),
+    };
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(
+        fs::File::open(c.cwd.join("game.axrom")).unwrap(),
+        Some(&context),
+    )
+    .unwrap();
+    let rom = slot.installed().unwrap();
+    assert_eq!(rom.assets().count(), 2);
+    let mut game = Game::from_rom(rom, &context, Delivery::OfflineReplay).unwrap();
+    let view = game.draw(&[Some(1), Some(2)]).unwrap();
+    assert_eq!(view.len(), 1);
+    assert_eq!(view[0].meshes.len(), 34);
+    slot.unload();
+    assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
+    assert_eq!(
+        report["models"]["decoded"],
+        budgets.usage(Pool::Resident).live
+    );
+    assert_eq!(game.draw(&[Some(1), Some(2)]).unwrap(), view);
+    drop(game);
+    assert_eq!(budgets.usage(Pool::Resident).live, 0);
+}
+
+#[test]
 fn inspect_moved_round_without_a_session() {
     let c = Case::empty("inspect");
     fs::create_dir(&c.cwd).unwrap();

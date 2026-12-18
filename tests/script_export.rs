@@ -859,7 +859,39 @@ fn gltf_static_mesh_export_and_recovery() {
     let primitive = doc["meshes"][0]["primitives"][0].clone();
     doc["meshes"][0]["primitives"] = serde_json::json!([primitive, primitive]);
     fs::write(&asset, doc.to_string()).unwrap();
-    reject("one primitive");
+    // Both primitives can share the accessors. A malformed second primitive
+    // must still fail before it can replace the last good single-mesh cart.
+    let pair = build(&dir).unwrap();
+    slot.read_rom(pair.bytes(), None).unwrap();
+    let rom = slot.installed().unwrap();
+    assert_eq!(rom.envelope_version(), 9);
+    let mut groups = rom.assets();
+    let pickup = groups.next().unwrap();
+    assert_eq!(pickup.parts.len(), 2);
+    assert_eq!(pickup.groups[0].parts, 0..2);
+    assert!(groups.next().is_none());
+    drop(groups);
+    // Reseal the directory so the ownership checks run past the checksum.
+    let at = pair.bytes().len() - pair.report().model_stored;
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(
+        &pair.bytes()[at + 4..pair.bytes().len() - 32],
+    )
+    .unwrap();
+    let live = || [Resident, Temporary, PlannedGraphics].map(|p| budgets.usage(p).live);
+    let before = live();
+    for (offset, word) in [(4, 1u32), (8, 0), (20, 1), (24, 1), (24, 3)] {
+        let mut dir = raw.clone();
+        dir[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        let mut cart = pair.bytes()[..at + 4].to_vec();
+        cart.extend(miniz_oxide::deflate::compress_to_vec_zlib(&dir, 1));
+        cart.extend(Sha256::digest(&cart[at..]));
+        assert!(slot.read_rom(cart.as_slice(), None).is_err());
+        assert_eq!(before, live());
+        assert_eq!(slot.installed().unwrap().meshes().count(), 2);
+    }
+    doc["meshes"][0]["primitives"][1]["indices"] = serde_json::json!(999);
+    fs::write(&asset, doc.to_string()).unwrap();
+    reject("accessor index");
     for uri in [
         "../mesh.bin",
         "..%2fmesh.bin",

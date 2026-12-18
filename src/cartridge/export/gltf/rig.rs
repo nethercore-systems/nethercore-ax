@@ -180,42 +180,53 @@ impl Document {
         let mut remaining = MAX_PACKAGED_BYTES
             .checked_sub(joints.len() * clips.saturating_sub(2))
             .ok_or("expanded animation exceeds import allowance")?;
-        for (clip, animation) in self.animations.iter().enumerate() {
-            let mut used = vec![false; animation.samplers.len()];
-            for binding in &animation.channels {
-                let slot = slots
-                    .get(binding.target.node.value())
-                    .copied()
-                    .flatten()
-                    .ok_or("animation must target a joint")?;
-                let joint = &mut joints[order[slot].unwrap() as usize];
-                let sampler = animation
-                    .samplers
-                    .get(binding.sampler.value())
-                    .ok_or("invalid animation sampler index")?;
-                used[binding.sampler.value()] = true;
-                let mut track = self.track(&binding.target.path, sampler, data, &mut remaining)?;
-                track.clip = clip;
-                joint.channels.push(track);
-            }
-            if used.contains(&false) {
-                return Err("remove unreferenced animation samplers");
-            }
-        }
+        let names = self.channels(data, &mut remaining, |node, track| {
+            let slot = slots
+                .get(node)
+                .copied()
+                .flatten()
+                .ok_or("animation must target a joint")?;
+            joints[order[slot].unwrap() as usize].channels.push(track);
+            Ok(())
+        })?;
         Ok(skin::Source {
             clip: String::new(),
-            names: Some(
-                self.animations
-                    .iter()
-                    .map(|a| a.name.clone().unwrap_or_default())
-                    .collect(),
-            ),
+            names: Some(names),
             joints,
             influences,
         })
     }
 
-    fn track(
+    pub(super) fn channels(
+        &self,
+        data: &[u8],
+        remaining: &mut usize,
+        mut accept: impl FnMut(usize, Channel) -> Result<()>,
+    ) -> Result<Vec<String>> {
+        for (clip, animation) in self.animations.iter().enumerate() {
+            let mut used = vec![false; animation.samplers.len()];
+            for binding in &animation.channels {
+                let sampler = animation
+                    .samplers
+                    .get(binding.sampler.value())
+                    .ok_or("invalid animation sampler index")?;
+                used[binding.sampler.value()] = true;
+                let mut track = self.track(&binding.target.path, sampler, data, remaining)?;
+                track.clip = clip;
+                accept(binding.target.node.value(), track)?;
+            }
+            if used.contains(&false) {
+                return Err("remove unreferenced animation samplers");
+            }
+        }
+        Ok(self
+            .animations
+            .iter()
+            .map(|a| a.name.clone().unwrap_or_default())
+            .collect())
+    }
+
+    pub(super) fn track(
         &self,
         path: &Checked<Property>,
         sampler: &Sampler,
