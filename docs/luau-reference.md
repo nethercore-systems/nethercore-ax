@@ -6,6 +6,16 @@ AX has three host-selected profiles. Start with the profile that runs your code.
 
 Check [availability by profile](luau-profiles.md) before using a builtin. The [name filter](luau-filter.json) lists qualified suggestions, not signatures or permission to call an operation in every phase.
 
+### Game numbers and tables
+
+Use `type`, `typeof`, `rawequal`, `rawget` and `rawset` for ordinary values. Raw writes still respect frozen inputs, views, session data and libraries. Game does not grant metatable access or object formatting.
+
+The read-only `math` table includes `abs`, `ceil`, `floor`, `round`, `min`, `max`, `clamp`, `sign`, `sqrt`, `modf`, `deg`, `rad`, `isfinite`, `isinf`, `isnan`, `pi`, `tau`, `sqrt2`, `e`, `phi`, `huge` and `nan`. Use numeric arguments. [Room](../examples/pickup/room.luau) uses `abs` and `clamp` for a square camera path. Trigonometry, powers and noise remain unavailable.
+
+`math.random()`, `math.random(upper)` and `math.random(lower, upper)` draw from the same session-seeded stream as `ax.random_u16()`. The first form draws a real. The others draw integers in inclusive ranges starting at 1 or the specified lower bound. Use numeric bounds that truncate to signed 32-bit integers. An empty interval or the entire signed range fails. Only the host can seed the stream. Calls made while drawing are discarded.
+
+Use `bit32` for 32-bit masks, shifts, rotations, field operations, bit counts and byte swaps. For example, `bit32.btest(ax.input(slot).buttons.held[1], 0x05)` in `update()` checks whether button 1 or 3 is down. Pass numbers, including signed values. Word arguments must lie in [−2⁶³, 2⁶³), shifts and rotations strictly between −2³¹ and 2³¹. Fractions truncate toward zero. A field starts at bit 0–31 with positive width and must fit in the word. Invalid arguments stop the call. [Numeric checks and build scope](core-vm.md#game-numeric-libraries) apply to this development build.
+
 ## Game
 
 **[Run the pickup duel in the Console](console.md#try-the-pickup-duel).** The [project](../examples/pickup/ax.toml) declares `actions = [["move", "button"]]` before `[modes]` (manifest schema 2). Its [Luau entry](../examples/pickup/main.luau) returns a table with three required functions. None takes a frame delta or returns a score to the host.

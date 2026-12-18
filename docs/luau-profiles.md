@@ -83,22 +83,22 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `ax.sprite` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.text` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.view` | AX | Yes 14 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
-`bit32` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`bit32.arshift` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`bit32.band` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`bit32.bnot` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`bit32.bor` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`bit32.btest` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`bit32.bxor` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`bit32.byteswap` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`bit32.countlz` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`bit32.countrz` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`bit32.extract` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`bit32.lrotate` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`bit32.lshift` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`bit32.replace` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`bit32.rrotate` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`bit32.rshift` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32.arshift` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32.band` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32.bnot` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32.bor` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32.btest` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32.bxor` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32.byteswap` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32.countlz` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32.countrz` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32.extract` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32.lrotate` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32.lshift` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32.replace` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32.rrotate` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`bit32.rshift` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `buffer` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `buffer.copy` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `buffer.create` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
@@ -126,7 +126,7 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `buffer.writeu16` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `buffer.writeu32` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `buffer.writeu8` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`collectgarbage` | CLI/embedding only | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`collectgarbage` | CLI/embedding only | No 16 | No 16 | No 16 | No 16 | No 16 | No 16 | No 16 | No 16
 `coroutine` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `coroutine.close` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `coroutine.create` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
@@ -136,90 +136,90 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `coroutine.status` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `coroutine.wrap` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `coroutine.yield` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`debug` | upstream | No 16 | No 16 | No 16 | No 16 | No 16 | No 16 | No 16 | No 16
-`debug.info` | upstream | No 16 | No 16 | No 16 | No 16 | No 16 | No 16 | No 16 | No 16
-`debug.traceback` | upstream | No 16 | No 16 | No 16 | No 16 | No 16 | No 16 | No 16 | No 16
-`dofile` | CLI/embedding only | Syntax 17 | No 18 | No 18 | No 18 | No 18 | No 18 | No 18 | No 18
-`editor_clock` | AX | No 19 | No 19 | No 19 | Yes 20 | No 19 | No 19 | No 19 | No 19
+`debug` | upstream | No 17 | No 17 | No 17 | No 17 | No 17 | No 17 | No 17 | No 17
+`debug.info` | upstream | No 17 | No 17 | No 17 | No 17 | No 17 | No 17 | No 17 | No 17
+`debug.traceback` | upstream | No 17 | No 17 | No 17 | No 17 | No 17 | No 17 | No 17 | No 17
+`dofile` | CLI/embedding only | Syntax 18 | No 19 | No 19 | No 19 | No 19 | No 19 | No 19 | No 19
+`editor_clock` | AX | No 20 | No 20 | No 20 | Yes 21 | No 20 | No 20 | No 20 | No 20
 `error` | upstream | Yes 8 | Yes 8 | Yes 8 | Yes 8 | Yes 8 | Yes 8 | Yes 8 | Yes 8
-`gcinfo` | upstream | No 21 | No 21 | No 21 | No 21 | No 21 | No 21 | No 21 | No 21
+`gcinfo` | upstream | No 22 | No 22 | No 22 | No 22 | No 22 | No 22 | No 22 | No 22
 `getfenv` | upstream | No 7 | No 7 | No 7 | No 7 | No 7 | No 7 | No 7 | No 7
 `getmetatable` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`io` | CLI/embedding only | No 18 | No 18 | No 18 | No 18 | No 18 | No 18 | No 18 | No 18
+`io` | CLI/embedding only | No 19 | No 19 | No 19 | No 19 | No 19 | No 19 | No 19 | No 19
 `ipairs` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`load` | CLI/embedding only | No 22 | No 22 | No 22 | No 22 | No 22 | No 22 | No 22 | No 22
-`loadfile` | CLI/embedding only | Syntax 17 | No 18 | No 18 | No 18 | No 18 | No 18 | No 18 | No 18
-`loadstring` | CLI/embedding only | Syntax 23 | No 22 | No 22 | No 22 | No 22 | No 22 | No 22 | No 22
-`math` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.abs` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`load` | CLI/embedding only | No 23 | No 23 | No 23 | No 23 | No 23 | No 23 | No 23 | No 23
+`loadfile` | CLI/embedding only | Syntax 18 | No 19 | No 19 | No 19 | No 19 | No 19 | No 19 | No 19
+`loadstring` | CLI/embedding only | Syntax 24 | No 23 | No 23 | No 23 | No 23 | No 23 | No 23 | No 23
+`math` | upstream | Mod 25 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.abs` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.acos` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.asin` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.atan` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.atan2` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.ceil` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.clamp` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.ceil` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.clamp` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.cos` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.cosh` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.deg` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.e` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.deg` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.e` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.exp` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.floor` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.floor` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.fmod` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.frexp` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.huge` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.isfinite` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.isinf` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.isnan` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.huge` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.isfinite` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.isinf` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.isnan` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.ldexp` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.lerp` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.log` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.log10` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.map` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.max` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.min` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.modf` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.nan` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.max` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.min` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.modf` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.nan` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.noise` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.phi` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.pi` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.phi` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.pi` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.pow` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.rad` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.random` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.randomseed` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.round` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.sign` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.rad` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.random` | upstream | Mod 27 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.randomseed` | upstream | No 28 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.round` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.sign` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.sin` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.sinh` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.sqrt` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.sqrt2` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.sqrt` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`math.sqrt2` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.tan` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `math.tanh` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`math.tau` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`newproxy` | upstream | Pending 24 | Pending 24 | Pending 24 | Pending 24 | Pending 24 | Pending 24 | Pending 24 | Pending 24
+`math.tau` | upstream | Yes 26 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`newproxy` | upstream | Pending 29 | Pending 29 | Pending 29 | Pending 29 | Pending 29 | Pending 29 | Pending 29 | Pending 29
 `next` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Observed 4 | Observed 4 | Observed 4 | Pending 3
-`os` | upstream | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25
-`os.clock` | upstream | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25
-`os.date` | upstream | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25
-`os.difftime` | upstream | Pending 26 | Pending 26 | Pending 26 | Pending 26 | Pending 26 | Pending 26 | Pending 26 | Pending 26
-`os.time` | upstream | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25
-`package` | CLI/embedding only | No 18 | No 18 | No 18 | No 18 | No 18 | No 18 | No 18 | No 18
+`os` | upstream | No 30 | No 30 | No 30 | No 30 | No 30 | No 30 | No 30 | No 30
+`os.clock` | upstream | No 30 | No 30 | No 30 | No 30 | No 30 | No 30 | No 30 | No 30
+`os.date` | upstream | No 30 | No 30 | No 30 | No 30 | No 30 | No 30 | No 30 | No 30
+`os.difftime` | upstream | Pending 31 | Pending 31 | Pending 31 | Pending 31 | Pending 31 | Pending 31 | Pending 31 | Pending 31
+`os.time` | upstream | No 30 | No 30 | No 30 | No 30 | No 30 | No 30 | No 30 | No 30
+`package` | CLI/embedding only | No 19 | No 19 | No 19 | No 19 | No 19 | No 19 | No 19 | No 19
 `pairs` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `pcall` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`print` | upstream | No 27 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27
-`project` | AX | No 10 | No 10 | No 10 | No 10 | Yes 28 | Yes 28 | Yes 28 | No 10
-`project.edit` | AX | No 10 | No 10 | No 10 | No 10 | Bound 29 | Yes 28 | Yes 28 | No 10
-`project.list` | AX | No 10 | No 10 | No 10 | No 10 | Yes 28 | Yes 28 | Yes 28 | No 10
-`project.read` | AX | No 10 | No 10 | No 10 | No 10 | Yes 28 | Yes 28 | Yes 28 | No 10
-`project.redo` | AX | No 10 | No 10 | No 10 | No 10 | Bound 29 | Yes 28 | Yes 28 | No 10
-`project.save` | AX | No 10 | No 10 | No 10 | No 10 | Bound 30 | Bound 30 | Yes 28 | No 10
-`project.undo` | AX | No 10 | No 10 | No 10 | No 10 | Bound 29 | Yes 28 | Yes 28 | No 10
+`print` | upstream | No 32 | No 32 | No 32 | No 32 | No 32 | No 32 | No 32 | No 32
+`project` | AX | No 10 | No 10 | No 10 | No 10 | Yes 33 | Yes 33 | Yes 33 | No 10
+`project.edit` | AX | No 10 | No 10 | No 10 | No 10 | Bound 34 | Yes 33 | Yes 33 | No 10
+`project.list` | AX | No 10 | No 10 | No 10 | No 10 | Yes 33 | Yes 33 | Yes 33 | No 10
+`project.read` | AX | No 10 | No 10 | No 10 | No 10 | Yes 33 | Yes 33 | Yes 33 | No 10
+`project.redo` | AX | No 10 | No 10 | No 10 | No 10 | Bound 34 | Yes 33 | Yes 33 | No 10
+`project.save` | AX | No 10 | No 10 | No 10 | No 10 | Bound 35 | Bound 35 | Yes 33 | No 10
+`project.undo` | AX | No 10 | No 10 | No 10 | No 10 | Bound 34 | Yes 33 | Yes 33 | No 10
 `random_u16` | AX | Mod 13 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
-`rawequal` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`rawget` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`rawequal` | upstream | Yes 36 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`rawget` | upstream | Yes 36 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `rawlen` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`rawset` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`require` | CLI/embedding only | Syntax 17 | No 18 | No 18 | No 18 | No 18 | No 18 | No 18 | No 18
-`select` | upstream | Yes 31 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`rawset` | upstream | Yes 36 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`require` | CLI/embedding only | Syntax 18 | No 19 | No 19 | No 19 | No 19 | No 19 | No 19 | No 19
+`select` | upstream | Yes 37 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `setfenv` | upstream | No 7 | No 7 | No 7 | No 7 | No 7 | No 7 | No 7 | No 7
 `setmetatable` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `string` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Observed 4 | Observed 4 | Observed 4 | Pending 3
@@ -260,8 +260,8 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `table.unpack` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `tonumber` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `tostring` | upstream | Pending 5 | Pending 5 | Pending 5 | Pending 5 | Pending 5 | Pending 5 | Pending 5 | Pending 5
-`type` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
-`typeof` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`type` | upstream | Yes 36 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
+`typeof` | upstream | Yes 36 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `unpack` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `utf8` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
 `utf8.char` | upstream | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3
@@ -305,23 +305,29 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 12. Yes: update only (src/game/authority.luau)
 13. Mod: host-seeded integer draw only (src/game/authority.luau)
 14. Yes: nil outside draw (src/game/authority.luau)
-15. No: collection belongs to the host (#350)
-16. No: no guest stack inspection (#350)
-17. Syntax: no filesystem loader; #217 fixed imports link offline (ADR 0014)
-18. No: no filesystem loader; #217 fixed imports link offline (ADR 0014)
-19. No: no requested and authorized clock (ADR 0010)
-20. Yes: requested elapsed-time grant (src/host.rs)
-21. No: host heap usage is not guest input (#350)
-22. No: no guest compiler grant (docs/machine.md)
-23. Syntax: no guest compiler grant (docs/machine.md)
-24. Pending: userdata identity and lifetime unqualified (#350)
-25. No: no ambient time or calendar; Editor clock is a separate grant (ADR 0008; src/host.rs)
-26. Pending: pure difference; no clock read, not yet qualified (#350)
-27. No: no host log grant (#350)
-28. Yes: scoped document lease (ADR 0011; document.rs: Project::grant)
-29. Bound: read-only lease (document.rs: Project::grant)
-30. Bound: save not granted (document.rs: Project::grant)
-31. Yes: Game argument selection (src/host.rs)
+15. Mod: checked numeric operands before native integer conversion (docs/core-vm.md #345)
+16. No: collection belongs to the host (#350)
+17. No: no guest stack inspection (#350)
+18. Syntax: no filesystem loader; #217 fixed imports link offline (ADR 0014)
+19. No: no filesystem loader; #217 fixed imports link offline (ADR 0014)
+20. No: no requested and authorized clock (ADR 0010)
+21. Yes: requested elapsed-time grant (src/host.rs)
+22. No: host heap usage is not guest input (#350)
+23. No: no guest compiler grant (docs/machine.md)
+24. Syntax: no guest compiler grant (docs/machine.md)
+25. Mod: read-only subset of the pinned library (docs/core-vm.md #342)
+26. Yes: native scalar operations and constants (docs/core-vm.md #342)
+27. Mod: checked numeric bounds on the session stream (docs/core-vm.md #342)
+28. No: only the host seeds Game (src/game/authority.luau)
+29. Pending: userdata identity and lifetime unqualified (#350)
+30. No: no ambient time or calendar; Editor clock is a separate grant (ADR 0008; src/host.rs)
+31. Pending: pure difference; no clock read, not yet qualified (#350)
+32. No: no host log grant (#350)
+33. Yes: scoped document lease (ADR 0011; document.rs: Project::grant)
+34. Bound: read-only lease (document.rs: Project::grant)
+35. Bound: save not granted (document.rs: Project::grant)
+36. Yes: value inspection and raw access preserve read-only tables (docs/core-vm.md #341)
+37. Yes: Game argument selection (src/host.rs)
 
 ## Disabled in this build
 

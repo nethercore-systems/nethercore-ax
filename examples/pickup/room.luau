@@ -14,12 +14,16 @@ local function update()
         end
     end
 end
+-- The two camera axes follow the same square path a quarter lap apart.
+local function side(p)
+    if p < 0 then p += 800 end
+    return math.clamp(math.abs(p - 400) - 200, -100, 100)
+end
 local function draw()
     local view = ax.view()
     if view.slot then
         local p = view.sample.path[view.slot]
-        local x = if p < 100 then p elseif p < 300 then 100 elseif p < 500 then 400-p elseif p < 700 then -100 else p-800
-        local z = if p < 100 then 100 elseif p < 300 then 200-p elseif p < 500 then -100 elseif p < 700 then p-600 else 100
+        local x, z = side(p - 200), side(p)
         ax.camera("perspective", {x * 0.048, 2.3, z * 0.048}, {0, 1, 0}, 1.12, 0.1, 30)
     else
         ax.camera("orthographic", {0, 3, 5}, {0, 1, 0}, 5, 0.1, 30)

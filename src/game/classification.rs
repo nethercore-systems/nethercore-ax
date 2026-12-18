@@ -270,6 +270,55 @@ fn decision(profile: &str, path: &str) -> Value {
             "Game argument selection",
             "src/host.rs",
         ),
+        "type" | "typeof" | "rawequal" | "rawget" | "rawset" if game => (
+            "supported",
+            "base",
+            "value inspection and raw access preserve read-only tables",
+            "docs/core-vm.md #341",
+        ),
+        "math" if game => (
+            "modified",
+            "math",
+            "read-only subset of the pinned library",
+            "docs/core-vm.md #342",
+        ),
+        "math.abs" | "math.ceil" | "math.floor" | "math.round" | "math.clamp" | "math.min"
+        | "math.max" | "math.sign" | "math.sqrt" | "math.modf" | "math.deg" | "math.rad"
+        | "math.isfinite" | "math.isinf" | "math.isnan" | "math.huge" | "math.nan" | "math.e"
+        | "math.phi" | "math.sqrt2" | "math.tau" | "math.pi"
+            if game =>
+        {
+            (
+                "supported",
+                "math",
+                "native scalar operations and constants",
+                "docs/core-vm.md #342",
+            )
+        }
+        "math.random" if game => (
+            "modified",
+            "random",
+            "checked numeric bounds on the session stream",
+            "docs/core-vm.md #342",
+        ),
+        "math.randomseed" if game => (
+            "intentionally denied",
+            "random",
+            "only the host seeds Game",
+            "src/game/authority.luau",
+        ),
+        "bit32" | "bit32.arshift" | "bit32.band" | "bit32.bnot" | "bit32.bor" | "bit32.btest"
+        | "bit32.bxor" | "bit32.byteswap" | "bit32.countlz" | "bit32.countrz" | "bit32.extract"
+        | "bit32.lrotate" | "bit32.lshift" | "bit32.replace" | "bit32.rrotate" | "bit32.rshift"
+            if game =>
+        {
+            (
+                "modified",
+                "bit32",
+                "checked numeric operands before native integer conversion",
+                "docs/core-vm.md #345",
+            )
+        }
         "editor_clock" if profile == "Editor.on" => (
             "supported",
             "clock",
