@@ -489,20 +489,14 @@ impl<'a> Scene<'a> {
             None
         };
         let begin = Instant::now();
-        let counts = rom.meshes().fold((0, 0), |(all, textured), m| {
-            (
-                all + 1,
-                textured + usize::from(m.images.is_some() && m.material_back == 0),
-            )
-        });
-        let mut assets: Vec<Retained<'_>> = Vec::with_capacity(counts.0);
+        let mut assets: Vec<Retained<'_>> = Vec::new();
         let mut uploads = surface::MeshUploads::new(
             &device,
             &queue,
             budgets,
             uses(w::TextureFormat::Rgba8Unorm),
             ax_graphics::Skinning::Animated,
-            counts,
+            || rom.meshes(),
         )
         .map_err(unsupported)?;
         for asset in rom.meshes() {
@@ -537,12 +531,12 @@ impl<'a> Scene<'a> {
         let blit = Blit::new(&device, format, true);
         let mut report = json!({"adapter": info.name,"device_type":format!("{:?}",info.device_type), "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
             "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
-            "image_bytes":uploads.image_bytes, "image_staging":uploads.image_staging, "image_uploads":uploads.images.len(),
+            "image_bytes":uploads.image_bytes, "image_staging":uploads.image_staging, "image_uploads":uploads.image_uploads,
             "mesh_assets":assets.len(), "mesh_pipelines":uploads.pipelines.variant_count(),
-            "mesh_uploads":uploads.geometry.len(), "mesh_bytes":uploads.mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
+            "mesh_uploads":uploads.mesh_uploads, "mesh_bytes":uploads.mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
         if let Some(before) = before
             && let Some(pending) =
-                mesh_allocations(&device, uploads.geometry.len(), uploads.images.len())
+                mesh_allocations(&device, uploads.mesh_uploads, uploads.image_uploads)
         {
             report["mesh_allocations"] = json!({"before":before, "pending":pending});
         }

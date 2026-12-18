@@ -352,19 +352,8 @@ fn placement<'a>(
     let fit = Fit::new([lo.to_array(), hi.to_array()]);
     let mut parts: Vec<(MeshRenderer, Mesh, Reservation<'a>)> =
         Vec::with_capacity(asset.parts.len());
-    let textured = asset
-        .parts
-        .iter()
-        .filter(|m| m.images.is_some() && m.material_back == 0)
-        .count();
-    let mut uploads = surface::MeshUploads::new(
-        device,
-        queue,
-        budgets,
-        usage,
-        skin,
-        (asset.parts.len(), textured),
-    )?;
+    let mut uploads =
+        surface::MeshUploads::new(device, queue, budgets, usage, skin, || asset.parts.iter())?;
     for mesh in &asset.parts {
         let charge = budgets
             .reserve(Pool::PlannedGraphics, mesh.planned_graphics())

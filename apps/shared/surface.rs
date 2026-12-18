@@ -8,7 +8,7 @@ use ax_graphics::{
     display::Display,
 };
 use glam::{Mat4, Vec3};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{borrow::Borrow, sync::Arc, time::Duration};
 use wgpu as w;
 use winit::{event_loop::ActiveEventLoop, window::Window};
 
@@ -24,11 +24,78 @@ pub fn fits_frame(pixels: usize, triangles: usize, quads: usize) -> bool {
         <= MAX_TRIANGLE_PIXELS
 }
 
-type GeometryKey<'a> = (&'a [u8], usize);
-type ImageKey<'a> = ([u32; 2], u32, &'a [u8]);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stream<'a> {
+    Geometry(usize, &'a [u8]),
+    Layers([u32; 2], u32, &'a [u8]),
+}
 
-/// Match immutable streams independently of materials. The lookup tables
-/// borrow the admitted bytes and expire as soon as installation finishes.
+/// Sort by stream, then by declaration index. The first exact match already
+/// owns the buffers when we upload in declaration order. No hash or scratch
+/// allocation is needed for sorting or comparing two streams.
+struct Directory<'b, 'a> {
+    entries: Vec<(Stream<'a>, usize)>,
+    _charge: Reservation<'b>,
+}
+
+impl<'b, 'a> Directory<'b, 'a> {
+    fn new<I>(budgets: &'b Budgets, streams: impl Fn() -> I) -> Result<Self>
+    where
+        I: Iterator<Item = (Stream<'a>, usize)>,
+    {
+        let count = streams().count();
+        let bytes = count
+            .checked_mul(size_of::<(Stream<'_>, usize)>())
+            .ok_or("mesh_staging")?;
+        let charge = budgets
+            .reserve(Pool::Temporary, bytes)
+            .map_err(|_| "mesh_staging")?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(count)
+            .map_err(|_| "mesh_staging")?;
+        entries.extend(streams());
+        entries.sort_unstable();
+        entries.dedup_by_key(|e| e.0);
+        Ok(Self {
+            entries,
+            _charge: charge,
+        })
+    }
+
+    fn owner(&self, key: Stream<'_>) -> usize {
+        let i = self
+            .entries
+            .binary_search_by_key(&key, |e| e.0)
+            .expect("indexed stream");
+        self.entries[i].1
+    }
+}
+
+#[test]
+fn upload_directory_pressure() {
+    use Pool::Temporary;
+    let geometry = Stream::Geometry(12, &[0; 24]);
+    let paint = Stream::Layers([1, 1], 1, &[255; 4]);
+    let entries = || [(geometry, 0), (paint, 0), (geometry, 1), (paint, 1)].into_iter();
+    let bytes = 4 * size_of::<(Stream<'_>, usize)>();
+    let budgets = Budgets::new(bytes);
+    let one = budgets.reserve(Temporary, 1).unwrap();
+    assert_eq!(
+        Directory::new(&budgets, entries).err(),
+        Some("mesh_staging")
+    );
+    assert_eq!(budgets.usage(Temporary).live, 1);
+    drop(one);
+    let directory = Directory::new(&budgets, entries).unwrap();
+    assert_eq!(budgets.usage(Temporary).live, bytes);
+    assert_eq!(directory.entries.capacity(), 4);
+    assert_eq!((directory.owner(geometry), directory.owner(paint)), (0, 0));
+    drop(directory);
+    assert_eq!(budgets.usage(Temporary).live, 0);
+}
+
+/// The directory borrows admitted streams only during installation.
 pub struct MeshUploads<'device, 'data, 'budget> {
     device: &'device w::Device,
     queue: &'device w::Queue,
@@ -36,33 +103,38 @@ pub struct MeshUploads<'device, 'data, 'budget> {
     usage: w::TextureUsages,
     skin: Skinning,
     pub pipelines: MeshPipelines<'device>,
-    pub geometry: HashMap<GeometryKey<'data>, usize>,
-    pub images: HashMap<ImageKey<'data>, usize>,
+    directory: Directory<'budget, 'data>,
+    pub mesh_uploads: usize,
+    pub image_uploads: usize,
     pub mesh_bytes: usize,
     pub image_bytes: usize,
     pub image_staging: usize,
-    _directory: Reservation<'budget>,
 }
 
 impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
-    pub fn new(
+    pub fn new<I>(
         device: &'d w::Device,
         queue: &'d w::Queue,
         budgets: &'b Budgets,
         usage: w::TextureUsages,
         skin: Skinning,
-        counts: (usize, usize),
-    ) -> Result<Self> {
-        let (meshes, textured) = counts;
-        let bytes = meshes * size_of::<(GeometryKey<'_>, usize)>()
-            + textured * size_of::<(ImageKey<'_>, usize)>();
-        let directory = budgets
-            .reserve(Pool::Temporary, 2 * bytes)
-            .map_err(|_| "mesh_staging")?;
-        let mut geometry = HashMap::new();
-        let mut images = HashMap::new();
-        geometry.try_reserve(meshes).map_err(|_| "mesh_staging")?;
-        images.try_reserve(textured).map_err(|_| "mesh_staging")?;
+        assets: impl Fn() -> I,
+    ) -> Result<Self>
+    where
+        I: Iterator,
+        I::Item: Borrow<StaticMesh<'data>>,
+    {
+        let directory = Directory::new(budgets, || {
+            assets().enumerate().flat_map(|(index, asset)| {
+                let mesh = asset.borrow();
+                let geometry = Stream::Geometry(mesh.vertices().len(), mesh.geometry());
+                let layers = mesh
+                    .images
+                    .filter(|_| mesh.material_back == 0)
+                    .map(|i| (Stream::Layers(i.size, i.layers, i.pixels), index));
+                std::iter::once((geometry, index)).chain(layers)
+            })
+        })?;
         Ok(Self {
             device,
             queue,
@@ -70,12 +142,12 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
             usage,
             skin,
             pipelines: MeshPipelines::new(device),
-            geometry,
-            images,
+            directory,
+            mesh_uploads: 0,
+            image_uploads: 0,
             mesh_bytes: 0,
             image_bytes: 0,
             image_staging: 0,
-            _directory: directory,
         })
     }
 
@@ -92,9 +164,10 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         };
         let bytes = asset.geometry();
         let split = asset.vertices().len();
-        let first = *self.geometry.entry((bytes, split)).or_insert(index);
+        let first = self.directory.owner(Stream::Geometry(split, bytes));
         let (geometry, upload_bytes) = if first == index {
             let (vertices, indices) = bytes.split_at(split);
+            self.mesh_uploads += 1;
             self.mesh_bytes += bytes.len();
             (Geometry::Upload(vertices, indices), bytes.len())
         } else {
@@ -104,10 +177,9 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         let images = if asset.material_back != 0 {
             Some(Layers::Shared(previous(index - asset.material_back)))
         } else if let Some(i) = asset.images {
-            let first = *self
-                .images
-                .entry((i.size, i.layers, i.pixels))
-                .or_insert(index);
+            let first = self
+                .directory
+                .owner(Stream::Layers(i.size, i.layers, i.pixels));
             if first != index {
                 Some(Layers::Shared(previous(first)))
             } else {
@@ -125,6 +197,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                 staging = (pitch as usize)
                     .saturating_mul(height as usize)
                     .saturating_mul(i.layers as usize);
+                self.image_uploads += 1;
                 self.image_bytes += i.pixels.len();
                 self.image_staging += staging;
                 Some(Layers::Upload(
