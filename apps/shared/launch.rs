@@ -38,9 +38,12 @@ pub const MAX_TICKS: u16 = 4096;
 pub const PLAY_TICKS: u16 = 3600;
 pub const REPORT_LIMIT: usize = 64 << 10;
 
-// Fixed for Console runs, even without a recording to compare against.
 pub const RUNTIME: &str = "Luau 748 / O0 / debug 1";
+// Default for live play and existing version 1 recordings.
 pub const WINDOW: usize = 3;
+// The scheduled input producer must advance before its peer supplies this
+// tick. With a window of one, GGRS stalls even on consecutive on-time rows.
+pub const REPLAY_WINDOWS: std::ops::RangeInclusive<usize> = 2..=ax_core::MAX_PREDICTION;
 pub const INPUT_DELAY: usize = 0;
 pub const MANIFEST_VERSION: u16 = 2;
 
@@ -123,6 +126,8 @@ pub struct Plan {
     pub checks: Vec<(u16, Vec<i32>)>,
     pub remote: Option<u8>,
     pub arrivals: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prediction_window: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_work: Option<serde_json::Value>,
 }

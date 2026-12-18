@@ -501,6 +501,30 @@ def check_distribution(bin_dir, root, env):
     # with the recording, independent of the actual rows and work totals.
     spec = root / 'edited/tests.json'
     saved = spec.read_bytes()
+    # Same game, release and reset. Delay 100 and 150 ms at 120 Hz.
+    long = json.loads(saved)
+    scenario = long['scenarios'][2]
+    scenario['ticks'] = 199
+    trace = None
+    for depth, stalls in [(12, 0), (17, 1)]:
+        scenario['replay'].update(depth=depth, stalls=stalls)
+        spec.write_text(json.dumps(long))
+        prior = set(root.glob('ax-test-*'))
+        assert passed(run('test edited --scenario late').stdout, b'late')
+        stage, = set(root.glob('ax-test-*')) - prior
+        for kind in ('case', 'replay', 'straight'):
+            result = json.loads((stage / f'{kind}-2/report.json').read_bytes())
+            assert result['identity']['prediction_window'] == depth + 1
+            assert (result['max_depth'], result['stalls']) == (
+                (0, 0) if kind == 'straight' else (depth, stalls))
+            trace = trace or result['trace_sha256']
+            assert trace == result['trace_sha256'] and result['result'] == late['result']
+    scenario['replay']['depth'] = 18
+    spec.write_text(json.dumps(long))
+    prior = set(root.glob('ax-test-*'))
+    assert b'19-tick prediction window, maximum 18' in run('test edited --scenario late', 1).stderr
+    assert set(root.glob('ax-test-*')) == prior
+
     for case in ('reset', 'depth'):
         wrong = json.loads(saved)
         plan = wrong['scenarios'][2]['replay']

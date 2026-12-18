@@ -2022,7 +2022,7 @@ fn paired_frames() -> Result<()> {
         serde_json::from_slice(&fs::read(folder.join("case-0/report.json"))?)?;
     assert!(!folder.join("case-0/run.axr").exists());
     let saved = crate::devkit::suite::open(&dir, None, true, None)?;
-    assert!(saved.matches_envelope(&result));
+    assert!(saved.matches_envelope(&result, crate::launch::WINDOW));
     for (key, wrong) in [
         ("runtime", "different compiler settings".into()),
         ("hz", 60.into()),
@@ -2031,13 +2031,13 @@ fn paired_frames() -> Result<()> {
     ] {
         let mut stale = result.clone();
         stale["identity"][key] = wrong;
-        assert!(!saved.matches_envelope(&stale));
+        assert!(!saved.matches_envelope(&stale, crate::launch::WINDOW));
         stale["identity"].as_object_mut().unwrap().remove(key);
-        assert!(!saved.matches_envelope(&stale));
+        assert!(!saved.matches_envelope(&stale, crate::launch::WINDOW));
     }
     let mut partial = result.clone();
     partial["partial"] = true.into();
-    assert!(!saved.matches_envelope(&partial));
+    assert!(!saved.matches_envelope(&partial, crate::launch::WINDOW));
     for file in ["session", "schema"] {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(fs::read(folder.join(format!("{file}.json")))?);
@@ -2045,7 +2045,7 @@ fn paired_frames() -> Result<()> {
         assert_eq!(result["identity"][&key], format!("{digest:x}"));
         let mut stale = result.clone();
         stale["identity"][&key] = result["identity"]["rom_sha256"].clone();
-        assert!(!saved.matches_envelope(&stale));
+        assert!(!saved.matches_envelope(&stale, crate::launch::WINDOW));
     }
     Ok(())
 }

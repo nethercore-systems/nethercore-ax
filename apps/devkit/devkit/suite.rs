@@ -62,6 +62,20 @@ enum ValueAtTick {
 }
 
 impl Case {
+    fn window(&self) -> usize {
+        let Some(Object(r)) = &self.replay else {
+            return launch::WINDOW;
+        };
+        // GGRS counts from the last confirmed frame, or zero before the first
+        // confirmation. At the window boundary it stalls instead of advancing.
+        let needed = usize::from(r.depth) + usize::from(r.from != 0);
+        if r.stalls == 0 {
+            needed.max(launch::WINDOW)
+        } else {
+            needed
+        }
+    }
+
     fn expand(&self, schema: &ActionSchema) -> Result<Vec<u8>, Error> {
         let invalid = |reason: String| Error::Stage(format!("tests.json: {}: {reason}", self.name));
         let mut rows = vec![Sample::default(); self.held.len()];
@@ -220,6 +234,16 @@ pub fn open(
                 "replay needs checks, positive depth and from + depth below ticks",
             ));
         }
+        let window = case.window();
+        if window < *launch::REPLAY_WINDOWS.start() {
+            return Err(invalid("replay from tick 0 at depth 1 needs stalls = 0"));
+        }
+        if window > *launch::REPLAY_WINDOWS.end() {
+            return Err(invalid(&format!(
+                "replay depth needs a {window}-tick prediction window, maximum {}. Reduce depth.",
+                launch::REPLAY_WINDOWS.end()
+            )));
+        }
         if let Some(file) = &case.frames {
             launch::leaf(file).map_err(invalid)?;
             if limit.is_some() || capture && selected.is_none_or(|name| name == case.name) {
@@ -285,13 +309,13 @@ pub fn open(
 }
 
 impl Tests {
-    pub fn matches_envelope(&self, report: &Value) -> bool {
+    pub fn matches_envelope(&self, report: &Value, window: usize) -> bool {
         report["version"] == 1
             && report["phase"] == "complete"
             && report["partial"] == false
             && report["identity"]["hz"] == ax_core::scheduler::TICK_HZ
             && report["identity"]["runtime"] == launch::RUNTIME
-            && report["identity"]["prediction_window"] == launch::WINDOW
+            && report["identity"]["prediction_window"] == window
             && report["identity"]["input_delay"] == launch::INPUT_DELAY
             && report["identity"]["session_file_sha256"] == hash(&self.session)
             && report["identity"]["schema_file_sha256"] == hash(&self.schema)
@@ -508,6 +532,7 @@ pub fn execute(
             continue;
         }
         let start_case = run.files.len();
+        let window = case.window();
         let bytes = &case.inputs;
         let expected = serde_json::to_vec(expectation).unwrap();
         let inputs = format!("inputs-{index}.bin");
@@ -593,6 +618,7 @@ pub fn execute(
                     version: 1,
                     remote,
                     arrivals,
+                    prediction_window: (window != launch::WINDOW).then_some(window),
                     expected_work: Some(json!(work)),
                     watches: r.watches.clone(),
                     checks: r.checks.clone(),
@@ -656,7 +682,7 @@ pub fn execute(
             {
                 p.check(run, &receipt, &report, &mut artifacts, first.as_ref())?;
             }
-            let mut complete = tests.matches_envelope(&report)
+            let mut complete = tests.matches_envelope(&report, window)
                 && (media.is_some()
                     || report.get("capture").is_none() && report.get("graphics").is_none())
                 && report["initialized"] == true

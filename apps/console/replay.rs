@@ -227,13 +227,20 @@ impl Recording {
         game.watch(self.header.plan.watches.clone())
             .map_err(Into::into)
     }
+    pub fn window(&self) -> Result<usize> {
+        let window = self.header.plan.prediction_window.unwrap_or(WINDOW);
+        if !launch::REPLAY_WINDOWS.contains(&window) {
+            return Err(Failure::input("invalid_schedule", "prediction_window"));
+        }
+        Ok(window)
+    }
     pub fn prepare(
         &self,
         id: &mut Value,
         slots: usize,
         source: &ActionSchema,
-        receiver: &mut InputSession<Checkpoint>,
-    ) -> Result<Option<Sender>> {
+        window: usize,
+    ) -> Result<Option<(InputSession<Checkpoint>, Sender)>> {
         let p = &self.header.plan;
         let n = self.ticks();
         let schedule = serde_json::to_vec(p).unwrap();
@@ -290,11 +297,12 @@ impl Recording {
         let mut roster = vec![PlayerType::Local; slots];
         roster[seat] = PlayerType::Remote(1);
         let failed = |_| Failure::host("session_failed", "schedule");
-        *receiver = InputSession::new(&roster, WINDOW, source.clone(), Port(0, link.clone()))
-            .map_err(failed)?;
+        let mut receiver =
+            InputSession::new(&roster, window, source.clone(), Port(0, link.clone()))
+                .map_err(failed)?;
         roster.fill(PlayerType::Remote(0));
         roster[seat] = PlayerType::Local;
-        let mut session = InputSession::new(&roster, WINDOW, source.clone(), Port(1, link.clone()))
+        let mut session = InputSession::new(&roster, window, source.clone(), Port(1, link.clone()))
             .map_err(failed)?;
         let start = Instant::now();
         while (
@@ -306,12 +314,13 @@ impl Recording {
                 return Err(Failure::host("sync_timeout", "schedule"));
             }
         }
-        Ok(Some(Sender {
+        let sender = Sender {
             session,
             link,
             seat,
             arrivals: p.arrivals.clone(),
-        }))
+        };
+        Ok(Some((receiver, sender)))
     }
 
     pub fn finish(

@@ -99,6 +99,14 @@ fn scheduled_pickup() {
         record("bad-work", WAIT, &malformed, 2)["reason"],
         "invalid_schedule"
     );
+    for window in [0, 1, 19] {
+        let mut bad = plan.clone();
+        bad["prediction_window"] = json!(window);
+        let result = record(&format!("window-{window}"), WAIT, &bad, 2);
+        assert_eq!(result["reason"], "invalid_schedule");
+        assert_eq!(result["field"], "prediction_window");
+        assert_eq!(result["initialized"], false);
+    }
     let late = record("late", WAIT, &plan, 0);
     assert_eq!(late["result"], score(0, 1));
     assert_eq!(late["restores"], 1);
@@ -217,6 +225,12 @@ fn scheduled_pickup() {
     let original = std::str::from_utf8(&data[..end]).unwrap();
     for (name, before, after, reason) in [
         ("unknown", "\"contract\":1,", "", "unknown_identity"),
+        (
+            "window",
+            "\"prediction_window\":3",
+            "\"prediction_window\":4",
+            "identity_mismatch",
+        ),
         ("noncanonical", "0.25]", "0.250]", "invalid_recording"),
         ("bounds", "0.25]", "0.26]", "identity_mismatch"),
         (
