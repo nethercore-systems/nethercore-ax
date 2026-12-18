@@ -347,6 +347,17 @@ fn menu_pixels() {
             }
         }
     }
+    // The first row begins at logical y=24. At 1080p the integer grid is
+    // 8x with a 28-pixel top bar. Fit puts the top edge exactly at 202.5.
+    for (name, option, top) in [("integer", "", 220), ("fit", " --fit", 202)] {
+        c.invoke(name, "1", &format!("--neutral --size 1920x1080{option}"), 0);
+        let image = fs::read(c.cwd.join(name).join("frame-1.raw")).unwrap();
+        assert_eq!(image.len(), 1920 * 1080 * 4);
+        for y in [top - 1, top] {
+            let i = (y * 1920 + 960) * 4;
+            assert_eq!(image[i] > 150 && image[i + 1] > 120, y == top);
+        }
+    }
 }
 
 #[test]
@@ -421,6 +432,22 @@ fn staged_examples_use_portable_projects_and_fresh_outputs() {
         fs::read_to_string(c.cwd.join("edit.luau")).unwrap(),
         "error('not a Game input')"
     );
+}
+
+#[test]
+fn display_checks_require_a_valid_texture_size() {
+    let mut c = Case::new("display-flags");
+    c.command = "check-texture";
+    for size in ["0x720", "1280x0", "16:9", "1920x1080x2", "99999999999x1"] {
+        let args = format!("--neutral --size {size}");
+        assert_eq!(
+            c.run(size.replace(':', "-").as_str(), "1", &args, 2)["reason"],
+            "usage"
+        );
+    }
+    c.command = "run";
+    c.run("fit", "1", "--neutral --fit", 2);
+    c.run("size", "1", "--neutral --size 1920x1080", 2);
 }
 
 #[test]

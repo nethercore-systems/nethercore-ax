@@ -52,10 +52,20 @@ pub fn publish(dir: &Path, report: &[u8]) -> io::Result<()> {
 
 // Only host-generated leaf names, under the freshly created output directory.
 pub fn publish_bytes(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    publish_parts(dir, name, [bytes])
+}
+
+pub fn publish_parts<'a>(
+    dir: &Path,
+    name: &str,
+    parts: impl IntoIterator<Item = &'a [u8]>,
+) -> io::Result<()> {
     let stage = dir.join(format!("{name}.partial"));
     let mut file = File::create_new(&stage)?;
     let result = (|| {
-        file.write_all(bytes)?;
+        for part in parts {
+            file.write_all(part)?;
+        }
         file.sync_all()?;
         drop(file);
         // Publish the complete bytes without replacing even a concurrent collision.

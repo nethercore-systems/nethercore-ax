@@ -222,6 +222,27 @@ Each view gets 10,000 work units for Luau and recording together. Allow 16 for f
 
 `Game::draw` saves one temporary 4 MiB image and restores it after each view, including errors. Draw-local changes, including captured values and RNG progress, do not persist even to the next view. Run `cargo test --locked --release -p ax-core --lib game::draw_tests -- --nocapture --test-threads=1` for rollback, effect isolation and cadence. A frame here covers both seats; maximum update burst excludes drawing.
 
+## Window size and scaling
+
+Play starts in a resizable 16:9 window. On a 1920×1080 desktop the initial client area is 1600×900. On a larger desktop it can open at 1920×1080. Drag the edges to any aspect ratio or press **F11** for borderless fullscreen on the current monitor. Press F11 again to return.
+
+3D cameras and HUDs without a logical canvas use the drawable pixels. If the game calls `ax.canvas(w,h)`, **F10** switches between integer scaling and fractional fit for those sprites and labels. Both center the canvas, preserve aspect and shrink it to fit smaller windows. For example, a 320×180 canvas at 1440×810 starts at 4× with bars. Fit uses 4.5×. Neither mode changes the scene resolution, player inputs or game clock.
+
+To check native detail in an exported Room, use a fresh directory with the SDK pair on PATH.
+
+```sh
+ax-devkit copy room studio
+ax-devkit test studio --scenario finish --capture
+ax-devkit export studio room.axrom
+cp studio/session.json .
+ax-console check-texture room.axrom --session session.json --ticks 1 --neutral --size 3840x2160 --out uhd
+ax-console check-texture room.axrom --session session.json --ticks 1 --neutral --local-slots 1 --size 1920x1080 --fit --out solo
+```
+
+With `--size WIDTHxHEIGHT`, Console writes the final display pixels at that size. Each `frame-N.raw` contains four bytes per pixel, top down, with channel order in `graphics.format` in `report.json`. Check `artifacts[].frame.size`, `views`, `canvas_scale` and `charges`. Without `--size`, the two smaller regression sizes also exercise HDR readback on standard materials. The separate PNG requests in `run --frames` retain their own memory limits. Available display sizes depend on the adapter, game and [frame budgets](render-measurements.md).
+
+If a larger window exceeds the frame work or planned graphics budget, Console keeps the previous image. Shrink the window or leave fullscreen to resume rendering. The report records the rejected size in `graphics.refused_resize` and the cause in `graphics.resize_reason`. At 3840×2160 a single 3D view needs about 126.6 MiB of the 128 MiB graphics budget for output, color and depth alone. Large textures can put a scene over budget even on a capable display.
+
 ## Local views
 
 The Console supplies the ordered player slots on this machine. In `draw`, choose the layout before recording the scene. A fighter can request one full screen with `ax.view("shared")`. A shooter can use `ax.view("split")` for a camera and HUD per local player. Existing `ax.view()` calls read the current view, initially slot-bound. A single player gets the full screen either way.

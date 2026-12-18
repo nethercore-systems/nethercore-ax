@@ -102,6 +102,8 @@ with one button action. For a timed window on Windows, run this from stage
 For longer Windows play, run ax-console game.axrom from stage. In the launcher
 choose session.json and Play. Focus the window with the pointer inside, release
 both controls, press F8, then use Space and the right mouse button.
+F11 toggles fullscreen. F10 alternates integer and fractional scaling
+for games that use a logical canvas. The 3D scene uses native pixels.
 
 Offline help is available via ax-console --help and ax-devkit --help.",
         PLAY_TICKS / TICK_HZ

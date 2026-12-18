@@ -265,6 +265,16 @@ impl<'a> Run<'a> {
             [input @ .., "--expect", name] if *mode == "run" => (input, Some(*name)),
             _ => (rest, None),
         };
+        let fit = *mode == "check-texture" && rest.ends_with(&["--fit"]);
+        let rest = &rest[..rest.len() - usize::from(fit)];
+        let (rest, size) = match rest {
+            [input @ .., "--size", wh] if *mode == "check-texture" => {
+                let (w, h) = wh.split_once('x').ok_or_else(usage)?;
+                let dim = |s: &str| s.parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(usage);
+                (input, Some([dim(w)?, dim(h)?]))
+            }
+            _ => (rest, None),
+        };
         let spectator = *mode == "check-texture" && rest.ends_with(&["--spectator"]);
         let rest = &rest[..rest.len() - usize::from(spectator)];
         let (rest, preview) = match rest {
@@ -562,8 +572,19 @@ impl<'a> Run<'a> {
                     report
                 }
             } else {
+                use ax_graphics::canvas::Scale;
+                use presentation::Output;
+                let output = match *mode {
+                    "check-texture" => Output::Texture {
+                        size,
+                        scale: if fit { Scale::Fit } else { Scale::Integer },
+                    },
+                    "check-window" => Output::CheckWindow,
+                    "window" => Output::Window,
+                    _ => unreachable!(),
+                };
                 let report = presentation::show(
-                    mode,
+                    output,
                     rom,
                     budgets,
                     generation,
@@ -889,13 +910,14 @@ const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
   draw ROM --session FILE --ticks N INPUT [--paced] [--local-slots LIST] --out NEW_DIR
   window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
   check-window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
-  check-texture ROM --session FILE --ticks N INPUT [--paced] [--spectator | --local-slots LIST] --out NEW_DIR
+  check-texture ROM --session FILE --ticks N INPUT [--paced] [--spectator | --local-slots LIST] [--size WxH] [--fit] --out NEW_DIR
   peer ROM --session FILE --ticks N SCRIPT --bind PORT [--late T] [--no-draw] --out NEW_DIR
 
 INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
 Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
 --frames selects offscreen Vulkan frames using a JSON request.
 --local-slots 1,3 previews this screen with slots 1 and 3 local. Supply every player's inputs.
+--size 1920x1080 checks final display pixels at that size. --fit allows fractional canvas scaling.
 Peer requires a provisioned loopback session.";
 
 #[cfg(windows)]

@@ -11,12 +11,14 @@ use winit::{event_loop::ActiveEventLoop, window::Window};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-// Bound adversarial overdraw assuming full view coverage by every triangle.
+pub const MAX_TRIANGLE_PIXELS: usize = 1 << 30;
+
+// Quick upper bound assuming full view coverage by every triangle.
 pub fn fits_frame(pixels: usize, triangles: usize, quads: usize) -> bool {
     triangles
         .saturating_add(quads.saturating_mul(2))
         .saturating_mul(pixels)
-        <= 1 << 30
+        <= MAX_TRIANGLE_PIXELS
 }
 
 pub fn upload<'a>(
