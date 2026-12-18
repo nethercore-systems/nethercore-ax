@@ -491,6 +491,21 @@ def main(root, gltf=False, check_room=False, require_allocations=False):
         play.mkdir()
         source = root / 'source'
         shutil.copytree('examples/pickup', source)
+        # The upper probe still hits the explicit proxy when the mesh shrinks.
+        entry = source / 'main.luau'
+        update = 'update = function()'
+        game = entry.read_text()
+        assert game.count(update) == 1
+        entry.write_text(game.replace(update, update + '''
+        local function probe(y, top)
+            local box = {"box",5,1,{-0.75,-0.75,1},{0.25,top,1.25}}
+            return assert(ax.query({"ray",3,{-0.25,y,4},{0,0,-1},8,{box},1,{},1}))[1]
+        end
+        local hit = probe(0.5625,0.75)
+        assert(hit[1] == 2.75 and hit[2] == 5)
+        assert(not probe(0.875,0.75) and not probe(0.5625,0.375))
+        assert(not probe(0.875,0.375))
+        '''))
         if gltf:
             (source / 'mesh.json').unlink()
             path = source / 'ax.toml'
@@ -530,6 +545,14 @@ def main(root, gltf=False, check_room=False, require_allocations=False):
         else:
             assert (identity['mesh'] != original['mesh']) == (variant in ('short', 'flat'))
             assert (identity['rules_sha256'] != original['rules_sha256']) == (variant == 'behind')
+    # Return to the original export after the shorter mesh. Check exact pixels.
+    play = root / 'base'
+    subprocess.run([console, 'check-texture', 'game.axrom', '--session', 'session.json',
+                    '--ticks', '2', '--input-schema', 'move.json', '--inputs', 'both.bin',
+                    '--out', 'restored'], cwd=play, timeout=45, check=True)
+    for n in range(1, 5):
+        frame = f'frame-{n}.raw'
+        assert (play / 'restored' / frame).read_bytes() == (play / 'check-texture' / frame).read_bytes()
     print('pickup-gltf-texture PASS' if gltf else 'pickup-unlit-v1 PASS')
 
 

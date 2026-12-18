@@ -27,14 +27,6 @@ pub fn load(
         .load("local next = math.random; return function() return next(0, 65535) end")
         .eval()?;
     env.set("random_u16", random)?;
-    env.set(
-        "fixture_ray_box",
-        ax_core::collision::headless_ray_box(lua)?,
-    )?;
-    env.set(
-        "fixture_ray_boxes",
-        ax_core::collision::headless_ray_boxes(lua)?,
-    )?;
     install(&env)?;
 
     let slots = lua.create_sequence_from([1, 2])?;

@@ -1,12 +1,9 @@
 //! Raw access inside the protected Game call, not mlua handles
 //! that would outlive a restored arena. No guest callbacks or heap scratch.
 mod balls;
-use super::{
-    parry_boxes::{BoxRay, TARGET_WORK, target},
-    valid,
-};
+use super::{parry_boxes::BoxRay, valid};
 use crate::host::Meter;
-use balls::{Ball, Hit, Op};
+use balls::{Ball, Op};
 use mlua::ffi;
 use std::ffi::CStr;
 
@@ -14,38 +11,139 @@ type State = *mut ffi::lua_State;
 type Result<T> = std::result::Result<T, &'static CStr>;
 const INVALID: &CStr = c"invalid";
 const UNSUPPORTED: &CStr = c"unsupported";
-const MAX: usize = 16;
+const SMALL: usize = 16;
+const ARENA: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+enum Geometry {
+    #[default]
+    None,
+    Normal([f32; 3]),
+    Contact([[f32; 3]; 3]),
+}
+
+#[derive(Clone, Copy, Default)]
+struct Hit {
+    metric: f32,
+    id: u32,
+    geometry: Geometry,
+}
+
+impl Hit {
+    fn vectors(&self) -> &[[f32; 3]] {
+        match &self.geometry {
+            Geometry::None => &[],
+            Geometry::Normal(n) => std::slice::from_ref(n),
+            Geometry::Contact(v) => v,
+        }
+    }
+}
+
+enum Query {
+    Ray {
+        ray: BoxRay,
+        limit: f32,
+        normal: bool,
+    },
+    Ball {
+        op: Op,
+        source: Ball,
+        motion: [f32; 3],
+    },
+}
+
+impl Query {
+    // Read even masked and excluded candidates. No invalid tail can escape
+    // validation just because the first record already yielded a hit.
+    unsafe fn hit(&self, l: State, dim: usize, id: u32, selected: bool) -> Result<Option<Hit>> {
+        unsafe {
+            match self {
+                Self::Ray { ray, limit, normal } => {
+                    tag(l, 1, |name| (name == b"box").then_some(()))?;
+                    let lo = vector(l, 4, dim)?;
+                    let hi = vector(l, 5, dim)?;
+                    if (0..dim).any(|k| lo[k] >= hi[k]) {
+                        return Err(INVALID);
+                    }
+                    if !selected {
+                        return Ok(None);
+                    }
+                    let Some((distance, face)) = ray.cast(lo, hi, *limit) else {
+                        return Ok(None);
+                    };
+                    if !(0.0..=*limit).contains(&distance) {
+                        return Err(INVALID);
+                    }
+                    let geometry = if *normal && face != [0.0; 3] {
+                        Geometry::Normal(face.map(|x| x + 0.0))
+                    } else {
+                        Geometry::None
+                    };
+                    Ok(Some(Hit {
+                        metric: distance + 0.0,
+                        id,
+                        geometry,
+                    }))
+                }
+                Self::Ball { op, source, motion } => {
+                    tag(l, 1, |name| (name == b"ball").then_some(()))?;
+                    let other = Ball {
+                        center: vector(l, 4, dim)?,
+                        radius: radius(l, 5)?,
+                    };
+                    if !selected {
+                        return Ok(None);
+                    }
+                    balls::hit(dim, *op, *source, *motion, other, id)
+                }
+            }
+        }
+    }
+}
 
 // All helpers use the table at the top, restore the stack on success and
 // abandon it on rejection. Only raw reads; never coerce strings to numbers.
 unsafe fn dense(l: State, max: usize) -> Result<usize> {
+    unsafe { sequence(l, max, INVALID) }
+}
+
+unsafe fn sequence(l: State, max: usize, overflow: &'static CStr) -> Result<usize> {
     unsafe {
         if ffi::lua_type(l, -1) != ffi::LUA_TTABLE {
             return Err(INVALID);
         }
         let mut count = 0;
         let mut highest = 0;
+        let mut valid_keys = true;
         ffi::lua_pushnil(l);
         while ffi::lua_next(l, -2) != 0 {
-            if count == max || ffi::lua_type(l, -2) != ffi::LUA_TNUMBER {
-                return Err(INVALID);
+            if count == max {
+                return Err(overflow);
             }
-            let k = ffi::lua_tonumber(l, -2);
-            if !(1.0..=max as f64).contains(&k) || k.fract() != 0.0 {
-                return Err(INVALID);
+            if ffi::lua_type(l, -2) == ffi::LUA_TNUMBER {
+                let k = ffi::lua_tonumber(l, -2);
+                valid_keys &= (1.0..=max as f64).contains(&k) && k.fract() == 0.0;
+                highest = highest.max(k as usize);
+            } else {
+                valid_keys = false;
             }
             count += 1;
-            highest = highest.max(k as usize);
             ffi::lua_pop(l, 1);
         }
         // Distinct positive integer keys with max == count are exactly 1..n.
-        (highest == count).then_some(count).ok_or(INVALID)
+        (valid_keys && highest == count)
+            .then_some(count)
+            .ok_or(INVALID)
     }
 }
 
-unsafe fn tag<T>(l: State, parse: impl FnOnce(&[u8]) -> Option<T>) -> Result<T> {
+unsafe fn tag<T>(
+    l: State,
+    index: ffi::lua_Integer,
+    parse: impl FnOnce(&[u8]) -> Option<T>,
+) -> Result<T> {
     unsafe {
-        ffi::lua_rawgeti(l, -1, 1);
+        ffi::lua_rawgeti(l, -1, index);
         if ffi::lua_type(l, -1) != ffi::LUA_TSTRING {
             return Err(INVALID);
         }
@@ -104,27 +202,16 @@ unsafe fn radius(l: State, index: usize) -> Result<f32> {
     (r > 0.0).then_some(r).ok_or(INVALID)
 }
 
-unsafe fn candidate(l: State, i: usize, shape: &[u8]) -> Result<(u32, u32)> {
-    unsafe {
-        ffi::lua_rawgeti(l, -1, (i + 1) as _);
-        if dense(l, 5)? != 5 {
-            return Err(INVALID);
-        }
-        tag(l, |name| (name == shape).then_some(()))?;
-        let id = uint(l, 2)?;
-        if id == 0 {
-            return Err(INVALID);
-        }
-        Ok((id, uint(l, 3)?))
-    }
-}
-
 unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
     unsafe {
-        if ffi::lua_gettop(l) != 2 || ffi::lua_toboolean(l, 1) == 0 || dense(l, 9)? != 9 {
+        if ffi::lua_gettop(l) != 2 || ffi::lua_toboolean(l, 1) == 0 {
             return Err(INVALID);
         }
-        let op = tag(l, |name| match name {
+        let fields = dense(l, 10)?;
+        if fields < 9 {
+            return Err(INVALID);
+        }
+        let op = tag(l, 1, |name| match name {
             b"ray" => Some(None),
             b"overlap" => Some(Some(Op::Overlap)),
             b"contact" => Some(Some(Op::Contact)),
@@ -148,132 +235,165 @@ unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
         let origin = vector(l, 3, dim)?;
         let mask = uint(l, 7)?;
         let cap = uint(l, 9)? as usize;
-        if cap > MAX {
-            return Err(INVALID);
-        }
-        let (direction, limit) = if let Some(op) = op {
+        let query = if let Some(op) = op {
+            if fields != 9 {
+                return Err(INVALID);
+            }
             let motion = vector(l, 5, dim)?;
             if op != Op::Sweep && motion != [0.0; 3] {
                 return Err(INVALID);
             }
-            (motion, radius(l, 4)?)
+            Query::Ball {
+                op,
+                source: Ball {
+                    center: origin,
+                    radius: radius(l, 4)?,
+                },
+                motion,
+            }
         } else {
+            let normal = fields == 10;
+            if normal {
+                tag(l, 10, |name| (name == b"normal").then_some(()))?;
+            }
             let direction = vector(l, 4, dim)?;
             let limit = component(l, 5)?;
-            if limit < 0.0 || direction == [0.0; 3] {
+            if limit < 0.0 {
                 return Err(INVALID);
             }
-            if !super::axis_aligned(direction) {
-                return Err(UNSUPPORTED);
-            }
-            (direction, limit)
+            let ray = BoxRay::new(dim, origin, direction).ok_or(INVALID)?;
+            Query::Ray { ray, limit, normal }
         };
+        let max = if op.is_some() { SMALL } else { ARENA };
+        if cap > max {
+            return Err(c"hit_limit");
+        }
         ffi::lua_rawgeti(l, -1, 6);
-        let n = dense(l, MAX)?;
+        let n = sequence(l, max, c"target_limit")?;
         ffi::lua_pop(l, 1);
-        // Fixed arrays plus worst-case result payload, even for excluded
-        // candidates and zero caps. Nothing has been cast or published yet.
-        let (bytes, work) = if op.is_some() {
-            (1280 + 448 * n, 192)
-        } else {
-            (1024 + 128 * n, TARGET_WORK)
+        ffi::lua_rawgeti(l, -1, 8);
+        let exclusions = sequence(l, max, c"exclusion_limit")?;
+        let large = n.max(exclusions) > SMALL;
+        let (bytes, work) = match &query {
+            Query::Ball { .. } => (1280 + 448 * n, 192),
+            // Existing distance/ID calls reserve one pair per candidate.
+            // A cart can observe the exact dispatch that returns "budget".
+            Query::Ray { normal: false, .. } if !large => (1024 + 128 * n, 96),
+            Query::Ray { normal, .. } => {
+                // All candidates fit the fixed arrays below. Only the capped
+                // prefix needs output tables, one more per requested normal.
+                let slots = if large { ARENA } else { SMALL };
+                let output = if *normal { 256 } else { 128 };
+                (64 * slots + output * cap.min(n), 96)
+            }
         };
         if !meter.reserve_query(bytes) {
             return Err(c"budget");
         }
         charge(l, meter, work * n as u32);
-        ffi::lua_rawgeti(l, -1, 8);
-        let mut excluded = [0; MAX];
-        let excluded = &mut excluded[..dense(l, MAX)?];
-        for (i, id) in excluded.iter_mut().enumerate() {
-            *id = uint(l, i + 1)?;
-            if *id == 0 {
-                return Err(INVALID);
-            }
+        let batch = Batch {
+            query,
+            dim,
+            mask,
+            cap,
+            n,
+            exclusions,
+        };
+        if large {
+            batch.scan::<ARENA>(l)
+        } else {
+            batch.scan::<SMALL>(l)
         }
-        ffi::lua_pop(l, 1);
-        ffi::lua_rawgeti(l, -1, 6);
-        if let Some(op) = op {
-            let source = Ball {
-                center: origin,
-                radius: limit,
-            };
-            let mut ids = [0; MAX];
-            let mut hits = [Hit::default(); MAX];
-            let mut count = 0;
-            for i in 0..n {
-                let (id, category) = candidate(l, i, b"ball")?;
-                if ids[..i].contains(&id) {
-                    return Err(INVALID);
-                }
-                ids[i] = id;
-                let other = Ball {
-                    center: vector(l, 4, dim)?,
-                    radius: radius(l, 5)?,
-                };
-                ffi::lua_pop(l, 1);
-                if category & mask != 0
-                    && !excluded.contains(&id)
-                    && let Some(hit) = balls::hit(dim, op, source, direction, other, id)?
-                {
-                    hits[count] = hit;
-                    count += 1;
-                }
-            }
-            hits[..count].sort_unstable_by(|a, b| {
-                let order = a.metric.total_cmp(&b.metric);
-                (if op == Op::Contact {
-                    order.reverse()
-                } else {
-                    order
-                })
-                .then(a.id.cmp(&b.id))
-            });
-            ffi::lua_createtable(l, count.min(cap) as _, 0);
-            for (i, h) in hits[..count.min(cap)].iter().enumerate() {
-                push_hit(l, h.metric, h.id, h.geometry.as_ref(), dim);
-                ffi::lua_rawseti(l, -2, (i + 1) as _);
-            }
-            return Ok(());
-        }
-        let ray = BoxRay::new(dim, origin, direction, limit).map_err(|_| INVALID)?;
-        let mut boxes = [(0, 0, [0.0; 3], [0.0; 3]); MAX];
-        for i in 0..n {
-            let (id, category) = candidate(l, i, b"box")?;
-            let lo = vector(l, 4, dim)?;
-            let hi = vector(l, 5, dim)?;
-            boxes[i] = target(dim, &boxes[..i], (id, category, lo, hi)).map_err(|_| INVALID)?;
-            ffi::lua_pop(l, 1);
-        }
-        let mut storage = [(0.0, 0); MAX];
-        let hits = ray
-            .hits(limit, &boxes[..n], mask, excluded, cap, &mut storage)
-            .map_err(|_| INVALID)?;
-        ffi::lua_createtable(l, hits.len() as _, 0);
-        for (i, &(distance, id)) in hits.iter().enumerate() {
-            push_hit(l, distance, id, None, dim);
-            ffi::lua_rawseti(l, -2, (i + 1) as _);
-        }
-        Ok(())
     }
 }
 
-unsafe fn push_hit(l: State, metric: f32, id: u32, geometry: Option<&[[f32; 3]; 3]>, dim: usize) {
-    unsafe {
-        ffi::lua_createtable(l, if geometry.is_some() { 5 } else { 2 }, 0);
-        ffi::lua_pushnumber(l, metric.into());
-        ffi::lua_rawseti(l, -2, 1);
-        ffi::lua_pushnumber(l, id.into());
-        ffi::lua_rawseti(l, -2, 2);
-        if let Some(vectors) = geometry {
-            for (i, v) in vectors.iter().enumerate() {
-                ffi::lua_createtable(l, dim as _, 0);
-                for (j, x) in v[..dim].iter().enumerate() {
-                    ffi::lua_pushnumber(l, (*x).into());
-                    ffi::lua_rawseti(l, -2, (j + 1) as _);
+struct Batch {
+    query: Query,
+    dim: usize,
+    mask: u32,
+    cap: usize,
+    n: usize,
+    exclusions: usize,
+}
+
+impl Batch {
+    unsafe fn scan<const N: usize>(&self, l: State) -> Result<()> {
+        // Hit and both ID arrays together fit the reserved 64 bytes per slot.
+        const { assert!(size_of::<Hit>() + 2 * size_of::<u32>() <= 64) }
+        unsafe {
+            let mut excluded = [0; N];
+            let excluded = &mut excluded[..self.exclusions];
+            for (i, id) in excluded.iter_mut().enumerate() {
+                *id = uint(l, i + 1)?;
+                if *id == 0 {
+                    return Err(INVALID);
                 }
-                ffi::lua_rawseti(l, -2, (i + 3) as _);
             }
+            ffi::lua_pop(l, 1);
+            ffi::lua_rawgeti(l, -1, 6);
+            let mut ids = [0; N];
+            let mut hits = [Hit::default(); N];
+            let mut count = 0;
+            for i in 0..self.n {
+                ffi::lua_rawgeti(l, -1, (i + 1) as _);
+                if dense(l, 5)? != 5 {
+                    return Err(INVALID);
+                }
+                let id = uint(l, 2)?;
+                if id == 0 || ids[..i].contains(&id) {
+                    return Err(INVALID);
+                }
+                ids[i] = id;
+                let selected = uint(l, 3)? & self.mask != 0 && !excluded.contains(&id);
+                if let Some(hit) = self.query.hit(l, self.dim, id, selected)? {
+                    if std::iter::once(&hit.metric)
+                        .chain(hit.vectors().iter().flatten())
+                        .any(|x| !x.is_finite() || x.is_subnormal())
+                    {
+                        return Err(INVALID);
+                    }
+                    hits[count] = hit;
+                    count += 1;
+                }
+                ffi::lua_pop(l, 1);
+            }
+            let deepest = matches!(
+                self.query,
+                Query::Ball {
+                    op: Op::Contact,
+                    ..
+                }
+            );
+            hits[..count].sort_unstable_by(|a, b| {
+                let order = a.metric.total_cmp(&b.metric);
+                (if deepest { order.reverse() } else { order }).then(a.id.cmp(&b.id))
+            });
+            let result = &hits[..count.min(self.cap)];
+            ffi::lua_createtable(l, result.len() as _, 0);
+            for (i, h) in result.iter().enumerate() {
+                push_hit(l, h, self.dim);
+                ffi::lua_rawseti(l, -2, (i + 1) as _);
+            }
+            Ok(())
+        }
+    }
+}
+
+unsafe fn push_hit(l: State, hit: &Hit, dim: usize) {
+    unsafe {
+        let vectors = hit.vectors();
+        ffi::lua_createtable(l, (2 + vectors.len()) as _, 0);
+        ffi::lua_pushnumber(l, hit.metric.into());
+        ffi::lua_rawseti(l, -2, 1);
+        ffi::lua_pushnumber(l, hit.id.into());
+        ffi::lua_rawseti(l, -2, 2);
+        for (i, v) in vectors.iter().enumerate() {
+            ffi::lua_createtable(l, dim as _, 0);
+            for (j, x) in v[..dim].iter().enumerate() {
+                ffi::lua_pushnumber(l, (*x).into());
+                ffi::lua_rawseti(l, -2, (j + 1) as _);
+            }
+            ffi::lua_rawseti(l, -2, (i + 3) as _);
         }
     }
 }

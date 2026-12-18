@@ -202,7 +202,7 @@ pub const EXAMPLES: &[Example] = &[
     Example {
         name: "pulse",
         capability: "Inputs",
-        description: "Pulse: steer and aim independently. Duplicate and test dodge to see a late turn reverse a hit. main.luau imports the shot rule from beam.luau.",
+        description: "Pulse: steer and aim independently. Test dodge for a late turn or bank for a reflected shot. main.luau imports the shot rule from beam.luau.",
         window: false,
         files: &[
             ("ax.toml", include_bytes!("../../examples/pulse/ax.toml")),
@@ -221,6 +221,10 @@ pub const EXAMPLES: &[Example] = &[
             (
                 "tests.json",
                 include_bytes!("../../examples/pulse/tests.json"),
+            ),
+            (
+                "frames.json",
+                include_bytes!("../../examples/pulse/frames.json"),
             ),
         ],
     },

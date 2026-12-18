@@ -96,7 +96,8 @@ Run on a graphics host without a window:
 
 ```sh
 cargo test --locked --release -p ax-core --test direct_peer rollback_presentation -- --include-ignored --nocapture --test-threads=1
-cargo test --locked --release -p ax-core --bin ax-console -- --ignored --exact presentation::retained_installation presentation::visual_deformation --nocapture --test-threads=1
+cargo test --locked --release -p ax-core --bin ax-console -- --ignored --exact presentation::retained_installation --nocapture --test-threads=1
+python tools/mesh_check.py NEW_DIRECTORY --gltf-texture
 ```
 
-[`pickup-rollback-v1`](../tests/support/rollback_presentation.rs) exports the pickup variant and retains source, ROM, inputs, reports and frames. For each seat the confirmed result packs four base-100 digits, `10 × (position + 2) + score`, with pickup fixed at zero. Check these independently of draw. Compare all 640×256 BGRA pixels (RGB ±1 code, alpha exact): the wrong cyan left diamond and flash must fail the corrected yellow right reference; the next tick has no flash. The deformation control halves the top vertex height on a host copy, restores it and checks both images and a fixed hit/miss ray pair against an explicit box. Moving the box top too must lose the hit. This is not shader displacement qualification (#65) or a visible display test.
+[`pickup-rollback-v1`](../tests/support/rollback_presentation.rs) exports the pickup variant and retains source, ROM, inputs, reports and frames. For each seat the confirmed result packs four base-100 digits, `10 × (position + 2) + score`, with pickup fixed at zero. Check these independently of draw. Compare all 640×256 BGRA pixels (RGB ±1 code, alpha exact): the wrong cyan left diamond and flash must fail the corrected yellow right reference; the next tick has no flash. The mesh check exports Pickup again with a shorter visual mesh. In each variant the game casts rays through the original explicit box at two heights. Shortening the box must lose the upper hit. Returning to the first ROM must restore all four original frames byte for byte. Shader displacement (#65) and visible play still need separate evidence.

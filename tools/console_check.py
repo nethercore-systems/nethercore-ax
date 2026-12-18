@@ -155,6 +155,10 @@ def check_help(exe, root, env, syntax, error):
         assert set(root.iterdir()) == before
 
 
+def passed(output, name):
+    return any(line.startswith(name + b' passed: ') for line in output.splitlines())
+
+
 def check_mixed(run, root):
     run('copy pulse duel')
     project = root / 'duel'
@@ -162,7 +166,7 @@ def check_mixed(run, root):
     saved = spec.read_bytes()
     before = set(root.glob('ax-test-*'))
     output = run('test duel').stdout
-    assert b'guard passed:' in output and b'dodge passed:' in output
+    assert all(passed(output, name) for name in (b'guard', b'dodge', b'bank', b'crossfire'))
     stage, = set(root.glob('ax-test-*')) - before
     schema = json.loads((stage / 'schema.json').read_bytes())
     assert [(a['name'], a['kind']) for a in schema['actions']] == [
@@ -305,9 +309,6 @@ def check_distribution(bin_dir, root, env):
         assert report['identity']['effective'] == ['cpu_game']
         print(name, 'Console', report['exit'], rom, report['result'])
         return report
-
-    def passed(output, name):
-        return any(line.startswith(name + b' passed: ') for line in output.splitlines())
 
     check_help(console, root, env, (b'run ', b'--session', b'--ticks', b'--out', b'--replay', b'--frames'), 2)
     check_help(kit, root, env, (b'examples', b'export PROJECT_DIR', b'test PROJECT_DIR', b'--capture',

@@ -1,5 +1,5 @@
 //! Matching circles/spheres. Both Parry crates use B relative to A.
-use super::{INVALID, Result};
+use super::{Geometry, Hit, INVALID, Result};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Op {
@@ -12,13 +12,6 @@ pub(super) enum Op {
 pub(super) struct Ball {
     pub center: [f32; 3],
     pub radius: f32,
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct Hit {
-    pub metric: f32,
-    pub id: u32,
-    pub geometry: Option<[[f32; 3]; 3]>,
 }
 
 pub(super) fn hit(
@@ -71,7 +64,7 @@ pub(super) fn hit(
                 (c.normal1, origin + v * hit.metric + c.witness1, target + c.witness2)
             };
             if normal != Vector::ZERO {
-                hit.geometry = Some([normal, wa, wb].map(|v| {
+                hit.geometry = Geometry::Contact([normal, wa, wb].map(|v| {
                     let mut xyz = [0.0; 3];
                     xyz[..dim].copy_from_slice(&v.to_array());
                     xyz.map(|x| x + 0.0)
@@ -83,12 +76,6 @@ pub(super) fn hit(
         pair!(parry2d, 0, 1);
     } else {
         pair!(parry3d, 0, 1, 2);
-    }
-    if std::iter::once(&hit.metric)
-        .chain(hit.geometry.iter().flatten().flatten())
-        .any(|x| !x.is_finite() || x.is_subnormal())
-    {
-        return Err(INVALID);
     }
     Ok(Some(hit))
 }

@@ -23,8 +23,10 @@ local batches = {
         bad(0,1); bad("scale",1); bad(4,nil); bad(2,"2"); bad(1,false)
         bad(3,{0,0,0}); bad(4,{0,0}); bad(4,{1,0,x=1}); bad(4,{1,[3]=2})
         bad(4,{1/0,0}); bad(5,0/0); bad(5,-1); bad(5,1048577); bad(5,"2")
-        bad(7,4294967296); bad(7,-1); bad(9,17); bad(9,0.5)
-        local q = request(); q[4] = {1,1}; reject("unsupported",q)
+        bad(7,4294967296); bad(7,-1); bad(9,0.5)
+        local q = request(); q[9] = 65; reject("hit_limit",q)
+        q = request(); q[10] = "bogus"; reject("unsupported",q)
+        q = request(); q[4] = {1048576,2e-38}; reject("invalid",q)
         q[2] = 4; reject("unsupported",q)
         q = request(); q[4] = {0,0}; q[6] = {}; reject("invalid",q)
     end,
@@ -62,15 +64,14 @@ local batches = {
         q[6] = many; q[9] = 16
         local hits = ax.query(q)
         for i=1,16 do assert(hits[i][1] == 2 and hits[i][2] == i) end
-        q[9] = 0; many[17] = {"box",17,1,a[4],a[5]}; reject("invalid",q)
-        many[17] = nil; q[8] = {16}
+        q[9] = 0; q[8] = {16}
         many[1][5] = a[4]; reject("invalid",q)
         many[1][5] = a[5]; q[9] = 1
         hits = ax.query(q)
         assert(hits[1][1] == 2 and hits[1][2] == 1 and hits[2] == nil)
         q[6] = {}; q[8] = {}
-        for i=1,17 do q[8][i] = i end
-        reject("invalid",q)
+        for i=1,65 do q[8][i] = i end
+        reject("exclusion_limit",q)
     end,
     function()
         local q = request()
@@ -128,7 +129,7 @@ local batches = {
         end
         box[5][2] = 0.375; miss()
         box[5][2] = 0.75; q[3][2] = 0.875; miss()
-        q[3][2] = 0.5625; q[4] = {1,12,0}; reject("unsupported",q)
+        q[3][2] = 0.5625; q[4] = {1,12,0}; miss()
         q[4] = {0,0,-1}
         local h = ax.query(q)
         assert(h[1][1] == 2.75 and h[1][2] == 5)
@@ -149,6 +150,57 @@ local batches = {
             end
         end
     end,
+    function()
+        -- The same 5-12-13 shot at different input scales. The distance
+        -- is inclusive, and shortening it by one f32 step misses.
+        local q = {"ray",3,{0,0,0},{5,12,0},13,{{"box",1,1,{5,0,-1},{6,13,1}}},1,{},1,"normal"}
+        for i=1,2 do
+            local h = ax.query(q)[1]
+            assert(h[1] == 13 and h[3][1] == -1 and h[3][2] == 0 and h[3][3] == 0)
+            q[5] = 13-1/1048576
+            assert(ax.query(q)[1] == nil)
+            q[4], q[5] = {455,1092,0}, 13
+        end
+        q[4],q[5] = {1,12,0},20
+        q[6] = {{"box",1,1,{1,0,-1},{2,12,1}}}
+        assert(ax.query(q)[1][1] == 12.041594505310059) -- binary32 sqrt(145)
+    end,
+    function()
+        local q = {"ray",2,{0,0},{1,1},4,{{"box",5,1,{2,2},{3,3}}},1,{},1,"normal"}
+        local h = ax.query(q)[1]
+        assert(h[3][1] == h[3][2] and math.abs(h[3][1]+math.sqrt(0.5)) < 0.000001)
+        q[3],q[5] = {2.5,2.5},0
+        h = ax.query(q)[1]
+        assert(h[1] == 0 and h[3] == nil)
+        q[3],q[4] = {2,2.5},{-1,0}
+        assert(ax.query(q)[1][3] == nil)
+        q[4] = {1,0}
+        h = ax.query(q)[1]
+        assert(h[1] == 0 and h[3][1] == -1 and 1/h[3][2] > 0)
+        q[10] = nil
+        assert(ax.query(q)[1][3] == nil)
+    end,
+    function()
+        local q = request()
+        for i=1,65 do q[6][i] = {"box",66-i,1,a[4],a[5]} end
+        q[9] = 0; reject("target_limit",q)
+        q[6][65] = nil
+        q[9],q[10] = 64,"normal"
+        reject("budget",q)
+        q[9],q[8] = 1,{2}
+        local hits = ax.query(q)
+        assert(hits[1][2] == 3 and hits[1][3][1] == -1 and hits[2] == nil)
+    end,
+    function()
+        local q = request()
+        for i=1,64 do q[6][i] = {"box",65-i,1,a[4],a[5]} end
+        q[9] = 64
+        local hits = ax.query(q)
+        for i=1,64 do
+            assert(hits[i][1] == 2 and hits[i][2] == i)
+        end
+        assert(hits[65] == nil)
+    end,
 }
 local tick = 0
 return {
@@ -157,8 +209,11 @@ return {
     update=function()
         tick += 1
         batches[tick]()
-        if tick == 10 then
+        if tick == 14 then
             ax.finish_match({draw=true})
+        elseif tick == 10 then
+            -- The ten axial faces leave less than one more ray reservation.
+            reject("budget",request())
         else
             local hits, err = ax.query(request())
             assert(err == nil and hits[1][1] == 2 and hits[1][2] == 1 and hits[2] == nil)
