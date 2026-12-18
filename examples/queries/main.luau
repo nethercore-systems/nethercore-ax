@@ -31,9 +31,17 @@ local function update()
     assert(slope[2] == nil and first[1] == hits[1][1]*1.25 and first[2] == hits[1][2])
     local normal = point(-1,0)
     for i=1,dim do assert(first[3][i] == normal[i]) end
-    local filtered = ray(targets,2,{},1,3)
-    local excluded = ray(targets,3,{9},1,3)
+    -- Both sensors use the same targets and choose their own filters.
+    local sensors, why = ax.query({
+        {"ray",dim,point(0,0),point(4,0),3,targets,2,{},1,"normal"},
+        {"ray",dim,point(0,0),point(4,0),3,targets,3,{9},1,"normal"},
+    })
+    assert(sensors, why)
+    local filtered, excluded = sensors[1], sensors[2]
     assert(filtered[1][1] == 3 and excluded[1][1] == 3)
+    for i=1,dim do
+        assert(filtered[1][3][i] == normal[i] and excluded[1][3][i] == normal[i])
+    end
     local miss, ok = ray(targets,3,{},1,1)
     assert(ok == nil and miss[1] == nil)
     local bad, invalid = ax.query(false)

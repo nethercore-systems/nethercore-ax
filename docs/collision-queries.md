@@ -50,6 +50,29 @@ local x = -3 + (if hit then hit[1] else 1)
 
 Try `body[3] = {0,0.38268343,0,0.92387953}` for 45° of yaw. Against `{"box",4,1,{-0.1,0,-0.6},{0.1,2,0.6}}` a 1.65 m move now hits the wall end at about 0.69 of the step. Straight ahead it clears. Check `hit` and `hit[3]` before using a normal. A volume moving right into the wall gets roughly +X. A body coming down onto a horizontal deck gets −Y. Move the source opposite this normal to separate. Ray normals point out of the target.
 
+## Share a target list
+
+When several vehicles move together, compute their proposed moves against one snapshot of the level. Pass a list of ordinary nearest requests to `ax.query`. Use the **same table** in slot 6 of every row. Here each vehicle ignores only itself. Both drivers see the original centres.
+
+```luau
+local half, q = {1.07,0.825,1.42}, {0,0,0,1}
+local body = {"box",half,q}
+local west = {"box",22,1,{-3,0.875,0},half,q}
+local east = {"box",23,1,{3,0.875,0},half,q}
+local targets = {west,east,{"box",7,1,{-0.5,0,-1},{0.5,2,1}}}
+local hits, why = ax.query({
+    {"sweep",3,west[4],body,{2,0,0},targets,1,{22},1},
+    {"sweep",3,east[4],body,{-2,0,0},targets,1,{23},1},
+})
+assert(hits, why)
+local left, right = hits[1][1], hits[2][1]
+-- Both hit wall 7 at about 0.715 of their step.
+```
+
+Apply the results in Game, then use the updated table for the next call. This does not solve one moving vehicle against another's planned motion. For bank shots, submit all active rays together, then submit the reflected segments together. See the [two sensors](../examples/queries/main.luau).
+
+Use 1–16 rows in one dimension. Either send rays (each may ask for a normal) or linear box sweeps (the targets may include balls). Every hit limit must be 1. Each row has its own origin, motion, category mask and exclusions. Each reply is the same hit list as a single request, in request order. Check `hits[i][1]` for a hit. A miss leaves `hits[i]` empty. AX reads each target record once, validates even the excluded ones and keeps no cache. One refusal rejects the whole call.
+
 ## Use a named slope
 
 In a copy of Queries, append this region to `ax.toml`. It locates the centre of a 0.25 m thick, 4 m wide slab. Its top rises from (−5, 0.003) to (−1.25, 1.5) in XY. The game supplies the query ID, half length and world tilt explicitly. A mesh is optional.
@@ -97,6 +120,8 @@ Success returns a fresh list and nil. No hit is an empty list. Results are order
 - `invalid` for the wrong phase or malformed values
 - `unsupported` for other operations, shapes, dimensions or output tags
 - `target_limit`, `exclusion_limit` or `hit_limit` for an oversized list or requested prefix
+- `batch_limit` for more than 16 requests or `target_set` for distinct target lists
+- `unsupported` for mixed dimensions or operations, other group shapes or a group hit limit other than 1
 - `budget` for insufficient query scratch this update
 
 Ray/ball, distance, closest points, other shapes and cooked assets remain unavailable. Fatal Game work, memory and watchdog stops discard the tick.
@@ -130,7 +155,21 @@ Two nearest sweeps of a 3D box against 25 targets each use a total of 5,824 byte
 
 For two simultaneous bank shots, ask for one hit with a normal on each segment. With 25 boxes and one excluded ID, each call reserves 1,856 bytes and 1,760 work units including the base charge. Four calls use 7,424 bytes and 7,040 units. Input, script execution and any other queries share the remaining work. With 64 boxes, one normal costs 4,352 bytes and asking for all 64 normals exceeds scratch.
 
-Reserve scratch and charge work before reading candidate records. Fixed arrays hold IDs, exclusions and hits. Work covers validation, filtering, casting, sorting and copying. Returned tables also occupy the metered VM heap. Scratch refusal spends base work only. The next update, including a replayed one, starts fresh. These development reservations do not measure stack frames or establish permanent limits.
+For single requests, reserve scratch and charge work before reading candidate records. Fixed arrays hold IDs, exclusions and hits. Work covers validation, filtering, casting, sorting and copying. Returned tables also occupy the metered VM heap. Scratch refusal spends only the request headers. The next update, including a replayed one, starts fresh. These development reservations do not measure stack frames or establish permanent limits.
+
+### Shared targets
+
+A dense group pays 128 per request before reading the rows, including the first 128 for the call. After scratch admission add 32 per request. For each target pay 24 units to read a five-field record or 40 for a posed box, plus 2 per request to apply its filters. Charge each selected pair before casting.
+
+| Selected pair | Work units |
+|---|---|
+| Ray against bounds / posed box | 4 / 8 |
+| Box sweep against any admitted target | 32 |
+| Additional contact geometry for a sweep starting in intersection | 64 |
+
+Scratch reserves 256 bytes for IDs plus 448 per request slot (4, 8 or 16 slots, whichever fits first). Add one 864-byte contact buffer for a 3D sweep group. Add 128 per plain ray, 256 per normal ray or 448 per sweep, even on a miss. For example, two sweeps and two pairs of normal rays against 25 min/max boxes, each request excluding one ID and selecting the other 24 with no initial intersections, use 8,928 bytes and 4,980 work units across the three calls. Using separate calls for all six exceeds both budgets.
+
+A `work_budget` report names the request and target counts when known. “Needs at least” includes the first charge that failed. If a later instruction exhausted the update it instead reports the last query's debit and remaining work. DevKit can also locate that fault in the project. These are host measurements. No timing value or remaining allowance is exposed to Game.
 
 ## Reproduce
 
@@ -142,8 +181,8 @@ The observer reads the whole Luau history without drawing during replay. Per tic
 
 The same test exports [balls.luau](../examples/queries/balls.luau) as `main.luau` with the queries manifest through DevKit, then runs the moved ROM in fresh Console processes. Gate 9 moves from 4 to 10 m, losing its 1 m penetration and changing the winning fraction from 1/4 to 1/2. Expect 48/10. Rows encode fractions × 8 instead of doubled distances, depth + 1 instead of mask and `1000 + 100*normal + 10*A + B` along the winning axis instead of error digits. Luau checks every sweep vector. The separate 3–4–5 impact control allows 0.000001 absolute error per analytic component, never for ranking or peer comparison.
 
-Repeat the same lane with session parameter `crates = 1` for `box-sweep-v1`. Unit boxes take the place of the balls and use the same score and ordering checks. The [Game controls](../tests/fixtures/ball_queries.luau) exercise mixed targets, touch, receding motion, sign-equivalent rotations, error recovery and the f32 sphere/box edge case.
+Repeat the same lane with session parameter `crates = 1` for `box-sweep-v1`. Unit boxes take the place of the balls and use the same score and ordering checks. Add `group = 1` for `box-group-v1` to compare both nearest results and every witness component against the exhaustive list, including when gate 9 is excluded. The [Game controls](../tests/fixtures/ball_queries.luau) exercise mixed targets, touch, receding motion, sign-equivalent rotations, error recovery and the f32 sphere/box edge case.
 
-For native build evidence run the [Check workflow's Game step](../.github/workflows/check.yml) with a fresh release target directory. It checks exact locked Parry 0.31.1, target-specific normal/build features (including enhanced determinism and scalar math), and actual release compiler arguments. `--check-cfg` lists possible names, not enabled features. Inspect `query-profile.json` in each copy-floor artifact for rustc, native target defaults and path-redacted arguments, and `axis-box.trace` in each tick-trace artifact for all three profiles' ROM/input identities and observations. Both host oracles and byte comparison must pass on the same candidate. Never upload raw verbose logs.
+For native build evidence run the [Check workflow's Game step](../.github/workflows/check.yml) with a fresh release target directory. It checks exact locked Parry 0.31.1, target-specific normal/build features (including enhanced determinism and scalar math), and actual release compiler arguments. `--check-cfg` lists possible names, not enabled features. Inspect `query-profile.json` in each copy-floor artifact for rustc, native target defaults and path-redacted arguments, and `axis-box.trace` in each tick-trace artifact for all four profiles' ROM/input identities and observations. Both host oracles and byte comparison must pass on the same candidate. Never upload raw verbose logs.
 
 Only the baseline x86-64 Windows MSVC and Linux GNU builds are candidates. Requalify changed flags, versions or numerics; [ADR 0007](adr/0007-deterministic-collision.md) governs. This does not qualify #17's wider matrix, #55's packaged range, a hardware floor or an owner compatibility freeze.

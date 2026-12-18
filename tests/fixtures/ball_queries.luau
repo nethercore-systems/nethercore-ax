@@ -164,6 +164,18 @@ local function update()
                 assert(math.abs(h[1]-0.5) < 0.001 and h[3][axis] > 0.999)
                 for j=4,5 do assert(math.abs(h[j][axis]-1) < 0.001) end
             end
+            if dim == 3 then
+                -- Swept AABBs are disjoint. The pinned f32 cast still hits at zero.
+                block[4],a[3],a[4] = {0,2+1/4194304,0},2,{4,0,0}
+                local targets = {block,a}
+                local pair = ax.query({
+                    {"sweep",3,zero,crate,{1,0,0},targets,3,{},1},
+                    {"sweep",3,zero,crate,{4,0,0},targets,2,{},1},
+                })
+                local h = pair[1][1]
+                assert(h[2] == 7 and h[1] == 0 and h[3] == nil)
+                assert(pair[2][1][2] == 9 and math.abs(pair[2][1][1]-0.5) < 0.001)
+            end
         elseif batch == 11 then
             local bad = if dim == 2 then 1/0 else {0,0,0,0}
             crate[3] = bad; reject("invalid")

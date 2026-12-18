@@ -6,27 +6,79 @@ use std::cell::Cell;
 #[derive(Default)]
 struct Capture {
     limits_only: bool,
-    draw: Cell<Option<DrawRow>>,
+    work: Cell<Option<Charge>>,
     line: Cell<Option<u32>>,
     memory: Cell<bool>,
     last: Cell<Option<(Option<u32>, String)>>,
 }
 
-struct DrawRow {
-    call: &'static str,
-    row: i64,
+enum Operation {
+    Draw(&'static str, i64),
+    Query {
+        requests: usize,
+        targets: Option<usize>,
+    },
+}
+
+struct Charge {
+    operation: Operation,
     cost: u32,
     remaining: u32,
 }
 
-pub(super) unsafe fn draw_row(l: State, call: &'static str, row: i64, cost: u32, remaining: u32) {
+unsafe fn record(l: State, operation: Operation, cost: u32, remaining: u32) {
     if let Some(capture) = unsafe { ffi::lua_getthreaddata(l).cast::<Capture>().as_ref() } {
-        capture.draw.set(Some(DrawRow {
-            call,
-            row,
+        capture.work.set(Some(Charge {
+            operation,
             cost,
             remaining,
         }));
+    }
+}
+
+pub(super) unsafe fn draw_row(l: State, call: &'static str, row: i64, cost: u32, remaining: u32) {
+    unsafe { record(l, Operation::Draw(call, row), cost, remaining) }
+}
+
+impl Charge {
+    fn message(self) -> String {
+        let Self {
+            operation,
+            cost,
+            remaining,
+        } = self;
+        let max = Game::WORK_PER_CALL;
+        match operation {
+            Operation::Draw(call, row) => {
+                let list = match call {
+                    "sprite" | "text" => "HUD quad",
+                    _ => call,
+                };
+                if remaining < cost {
+                    format!(
+                        "ax.{call}: {list} {row} needs {cost} work units, {remaining} of {max} left"
+                    )
+                } else {
+                    format!(
+                        "draw exhausted {max} work units after charging ax.{call} for {list} {row} ({cost} units)"
+                    )
+                }
+            }
+            Operation::Query { requests, targets } => {
+                let query = match targets {
+                    Some(n) => format!("ax.query (requests {requests}, targets {n})"),
+                    None => format!("ax.query header (requests {requests})"),
+                };
+                if remaining < cost {
+                    format!("{query} needs at least {cost} work units, {remaining} of {max} left")
+                } else {
+                    format!(
+                        "update exhausted {max} work units after {query} used {cost}, leaving {}",
+                        remaining - cost
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -35,12 +87,22 @@ pub(super) unsafe fn draw_row(l: State, call: &'static str, row: i64, cost: u32,
 pub struct Diagnostics(Rc<Capture>);
 
 impl Diagnostics {
-    /// Only report measurements from the host's draw meter.
+    /// Only report measurements from the host's work meter.
     pub fn limits_only() -> Self {
         Self(Rc::new(Capture {
             limits_only: true,
             ..Default::default()
         }))
+    }
+
+    pub(crate) unsafe fn query(
+        l: State,
+        requests: usize,
+        targets: Option<usize>,
+        cost: u32,
+        remaining: u32,
+    ) {
+        unsafe { record(l, Operation::Query { requests, targets }, cost, remaining) }
     }
 
     /// One-based line in the linked Game chunk, when available, and a short cause.
@@ -59,27 +121,9 @@ impl Diagnostics {
 
     pub(super) unsafe fn finish(&self, l: State, failed: bool, stop: Option<Stop>) {
         let line = self.0.line.take();
-        let draw = self.0.draw.take();
+        let work = self.0.work.take();
         if stop == Some(Stop::Work) {
-            self.0.last.set(draw.map(|limit| {
-                let DrawRow {
-                    call,
-                    row,
-                    cost,
-                    remaining,
-                } = limit;
-                let list = match call {
-                    "sprite" | "text" => "HUD quad",
-                    _ => call,
-                };
-                let max = Game::WORK_PER_CALL;
-                let message = if remaining < cost {
-                    format!("ax.{call}: {list} {row} needs {cost} work units, {remaining} of {max} left")
-                } else {
-                    format!("draw exhausted {max} work units after charging ax.{call} for {list} {row} ({cost} units)")
-                };
-                (line,message)
-            }));
+            self.0.last.set(work.map(|charge| (line, charge.message())));
             return;
         }
         self.0

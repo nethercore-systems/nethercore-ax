@@ -13,6 +13,9 @@ type State = *mut ffi::lua_State;
 type Result<T> = std::result::Result<T, &'static CStr>;
 const INVALID: &CStr = c"invalid";
 const UNSUPPORTED: &CStr = c"unsupported";
+// Internal only. Unwind the native scan and drop the contact buffer before
+// raising the terminal Luau error at the binding boundary.
+const WORK: &CStr = c"work_budget";
 const SMALL: usize = 16;
 const ARENA: usize = 64;
 
@@ -51,6 +54,7 @@ impl Hit {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Query {
     Ray {
         ray: BoxRay,
@@ -64,12 +68,23 @@ enum Query {
     },
 }
 
+#[derive(Clone, Copy)]
 enum Target {
     Bounds([f32; 3], [f32; 3]),
     Body(Body),
 }
 
 impl Query {
+    fn limit(&self) -> usize {
+        match self {
+            Self::Volume {
+                source: Body::Ball(_),
+                ..
+            } => SMALL,
+            _ => ARENA,
+        }
+    }
+
     // Validate the whole record, even for a masked or excluded target.
     unsafe fn target(&self, l: State, dim: usize, fields: usize) -> Result<Target> {
         unsafe {
@@ -312,11 +327,16 @@ unsafe fn radius(l: State, index: usize) -> Result<f32> {
     (r > 0.0).then_some(r).ok_or(INVALID)
 }
 
-unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
+#[derive(Clone, Copy)]
+struct Request {
+    query: Query,
+    dim: usize,
+    mask: u32,
+    cap: usize,
+}
+
+unsafe fn request(l: State) -> Result<Request> {
     unsafe {
-        if ffi::lua_gettop(l) != 2 || ffi::lua_toboolean(l, 1) == 0 {
-            return Err(INVALID);
-        }
         let fields = sequence(l, 10, INVALID)?;
         if fields < 9 {
             return Err(INVALID);
@@ -371,21 +391,84 @@ unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
             let ray = BoxRay::new(dim, origin, direction).ok_or(INVALID)?;
             Query::Ray { ray, limit, normal }
         };
-        let max = match query {
-            Query::Volume {
-                source: Body::Ball(_),
-                ..
-            } => SMALL,
-            _ => ARENA,
-        };
-        if cap > max {
+        if cap > query.limit() {
             return Err(c"hit_limit");
         }
+        Ok(Request {
+            query,
+            dim,
+            mask,
+            cap,
+        })
+    }
+}
+
+// Leave the exclusion list on top for Scan::new. In a group the first
+// request supplies the only target list that needs a length check.
+unsafe fn exclusions(l: State, max: usize) -> Result<usize> {
+    unsafe {
+        ffi::lua_rawgeti(l, -1, 8);
+        sequence(l, max, c"exclusion_limit")
+    }
+}
+
+// Count through the first refused charge so diagnostics include headers,
+// filters and any initial contacts, even on a failed tick.
+struct Budget<'a> {
+    meter: &'a Meter,
+    requests: usize,
+    targets: Option<usize>,
+    cost: u32,
+}
+
+impl Budget<'_> {
+    fn charge(&mut self, units: u32) -> Result<()> {
+        self.cost += units;
+        self.meter.charge(units).map_err(|_| WORK)
+    }
+
+    fn reserve(&mut self, n: usize, bytes: usize, work: usize) -> Result<()> {
+        self.targets = Some(n);
+        if !self.meter.reserve_query(bytes) {
+            return Err(c"budget");
+        }
+        self.charge(work as u32)
+    }
+}
+
+unsafe fn cast(l: State, budget: &mut Budget) -> Result<()> {
+    unsafe {
+        budget.charge(128)?;
+        if ffi::lua_gettop(l) != 2
+            || ffi::lua_toboolean(l, 1) == 0
+            || ffi::lua_type(l, 2) != ffi::LUA_TTABLE
+        {
+            return Err(INVALID);
+        }
+        let grouped = ffi::lua_rawgeti(l, 2, 1) == ffi::LUA_TTABLE;
+        ffi::lua_pop(l, 1);
+        if grouped {
+            let count = sequence(l, SMALL, c"batch_limit")?;
+            // The outer call already paid for the first row.
+            budget.requests = count;
+            budget.charge(((count - 1) * 128) as u32)?;
+            return if count <= 4 {
+                group::<4>(l, budget, count)
+            } else if count <= 8 {
+                group::<8>(l, budget, count)
+            } else {
+                group::<SMALL>(l, budget, count)
+            };
+        }
+        let req = request(l)?;
+        let Request {
+            query, dim, cap, ..
+        } = req;
+        let max = query.limit();
         ffi::lua_rawgeti(l, -1, 6);
         let n = sequence(l, max, c"target_limit")?;
         ffi::lua_pop(l, 1);
-        ffi::lua_rawgeti(l, -1, 8);
-        let exclusions = sequence(l, max, c"exclusion_limit")?;
+        let exclusions = exclusions(l, max)?;
         let slots = n.max(exclusions);
         let capacity = if slots <= SMALL { SMALL } else { ARENA };
         // Validate and cast every candidate. Only a sorted prefix needs
@@ -419,45 +502,99 @@ unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
                 )
             }
         };
-        if !meter.reserve_query(bytes) {
-            return Err(c"budget");
-        }
-        charge(l, meter, work as u32);
-        let batch = Batch {
-            query,
-            dim,
-            mask,
-            cap,
-            n,
-            exclusions,
-        };
+        budget.reserve(n, bytes, work)?;
         if cap == 1 {
-            batch.scan::<ARENA, 1>(l)
+            single::<ARENA, 1>(l, req, n, exclusions)
         } else if capacity == SMALL {
-            batch.scan::<SMALL, SMALL>(l)
+            single::<SMALL, SMALL>(l, req, n, exclusions)
         } else {
-            batch.scan::<ARENA, ARENA>(l)
+            single::<ARENA, ARENA>(l, req, n, exclusions)
         }
     }
 }
 
-struct Batch {
-    query: Query,
-    dim: usize,
-    mask: u32,
-    cap: usize,
-    n: usize,
+#[derive(Clone, Copy)]
+struct Scan<const N: usize, const K: usize> {
+    req: Request,
+    excluded: [u32; N],
     exclusions: usize,
+    hits: [Hit; K],
+    count: usize,
 }
 
-impl Batch {
-    unsafe fn scan<const N: usize, const K: usize>(&self, l: State) -> Result<()> {
-        // Even the minimum reservation holds both ID sets and a single hit.
-        const {
-            assert!(K == 1 || K == N);
-            let slots = if K == 1 { SMALL } else { N };
-            assert!(K * size_of::<Hit>() + 2 * N * size_of::<u32>() <= 64 * slots);
+impl<const N: usize, const K: usize> Scan<N, K> {
+    unsafe fn new(l: State, req: Request, exclusions: usize) -> Result<Self> {
+        let mut excluded = [0; N];
+        unsafe {
+            for (i, id) in excluded[..exclusions].iter_mut().enumerate() {
+                *id = uint(l, i + 1)?;
+                if *id == 0 {
+                    return Err(INVALID);
+                }
+            }
+            ffi::lua_pop(l, 1);
         }
+        Ok(Self {
+            req,
+            excluded,
+            exclusions,
+            hits: [Hit::default(); K],
+            count: 0,
+        })
+    }
+
+    fn test(&mut self, id: u32, target: Target, scratch: &mut solids::Scratch) -> Result<()> {
+        let Some(hit) = self.req.query.hit(self.req.dim, target, id, scratch)? else {
+            return Ok(());
+        };
+        if std::iter::once(&hit.metric)
+            .chain(hit.vectors().iter().flatten())
+            .any(|x| !x.is_finite() || x.is_subnormal())
+        {
+            return Err(INVALID);
+        }
+        if self.count < K {
+            self.hits[self.count] = hit;
+            self.count += 1;
+        } else if self.req.order(&hit, &self.hits[0]).is_lt() {
+            self.hits[0] = hit;
+        }
+        Ok(())
+    }
+
+    unsafe fn push(&mut self, l: State) {
+        if K > 1 {
+            self.hits[..self.count].sort_unstable_by(|a, b| self.req.order(a, b));
+        }
+        let result = &self.hits[..self.count.min(self.req.cap)];
+        unsafe {
+            ffi::lua_createtable(l, result.len() as _, 0);
+            for (i, h) in result.iter().enumerate() {
+                push_hit(l, h, self.req.dim);
+                ffi::lua_rawseti(l, -2, (i + 1) as _);
+            }
+        }
+    }
+}
+
+impl Request {
+    fn group_is_ray(&self) -> Result<bool> {
+        if self.cap != 1 {
+            return Err(UNSUPPORTED);
+        }
+        match self.query {
+            Query::Ray { .. } => Ok(true),
+            Query::Volume {
+                op: Op::Sweep,
+                source: Body::Rect(..) | Body::Box(..),
+                ..
+            } => Ok(false),
+            _ => Err(UNSUPPORTED),
+        }
+    }
+
+    fn order(&self, a: &Hit, b: &Hit) -> std::cmp::Ordering {
+        let metric = a.metric.total_cmp(&b.metric);
         let deepest = matches!(
             self.query,
             Query::Volume {
@@ -465,66 +602,128 @@ impl Batch {
                 ..
             }
         );
-        let order = |a: &Hit, b: &Hit| {
-            let metric = a.metric.total_cmp(&b.metric);
-            (if deepest { metric.reverse() } else { metric }).then(a.id.cmp(&b.id))
-        };
-        unsafe {
-            let mut excluded = [0; N];
-            let excluded = &mut excluded[..self.exclusions];
-            for (i, id) in excluded.iter_mut().enumerate() {
-                *id = uint(l, i + 1)?;
-                if *id == 0 {
-                    return Err(INVALID);
+        (if deepest { metric.reverse() } else { metric }).then(a.id.cmp(&b.id))
+    }
+}
+
+// Validate every target once, even after a zero-distance hit or when no
+// request selected it. All requests have the same dimension and shape family.
+unsafe fn scan<const N: usize, const K: usize>(
+    l: State,
+    n: usize,
+    rows: &mut [Scan<N, K>],
+    group: Option<&mut Budget>,
+) -> Result<()> {
+    let mut ids = [0; N];
+    let mut scratch = solids::Scratch::new(group);
+    unsafe {
+        for i in 0..n {
+            ffi::lua_rawgeti(l, -1, (i + 1) as _);
+            let fields = sequence(l, 6, INVALID)?;
+            if fields < 5 {
+                return Err(INVALID);
+            }
+            let id = uint(l, 2)?;
+            let category = uint(l, 3)?;
+            if id == 0 || ids[..i].contains(&id) {
+                return Err(INVALID);
+            }
+            ids[i] = id;
+            let first = &rows[0].req;
+            // Price one decode, all filters and only the selected casts.
+            // A posed box also rotates the ray into its local frame.
+            let (decode, ray) = if fields == 6 { (40, 8) } else { (24, 4) };
+            let cast = if matches!(first.query, Query::Ray { .. }) {
+                ray
+            } else {
+                32
+            };
+            scratch.charge_group(decode + 2 * rows.len() as u32)?;
+            let target = first.query.target(l, first.dim, fields)?;
+            for row in &mut *rows {
+                if category & row.req.mask != 0 && !row.excluded[..row.exclusions].contains(&id) {
+                    scratch.charge_group(cast)?;
+                    row.test(id, target, &mut scratch)?;
                 }
             }
             ffi::lua_pop(l, 1);
-            ffi::lua_rawgeti(l, -1, 6);
-            let mut ids = [0; N];
-            let mut hits = [Hit::default(); K];
-            let mut count = 0;
-            let mut scratch = solids::Scratch::new();
-            for i in 0..self.n {
-                ffi::lua_rawgeti(l, -1, (i + 1) as _);
-                let fields = sequence(l, 6, INVALID)?;
-                if fields < 5 {
-                    return Err(INVALID);
-                }
-                let id = uint(l, 2)?;
-                if id == 0 || ids[..i].contains(&id) {
-                    return Err(INVALID);
-                }
-                ids[i] = id;
-                let selected = uint(l, 3)? & self.mask != 0 && !excluded.contains(&id);
-                let target = self.query.target(l, self.dim, fields)?;
-                if selected && let Some(hit) = self.query.hit(self.dim, target, id, &mut scratch)? {
-                    if std::iter::once(&hit.metric)
-                        .chain(hit.vectors().iter().flatten())
-                        .any(|x| !x.is_finite() || x.is_subnormal())
-                    {
-                        return Err(INVALID);
-                    }
-                    if count < K {
-                        hits[count] = hit;
-                        count += 1;
-                    } else if order(&hit, &hits[0]).is_lt() {
-                        hits[0] = hit;
-                    }
-                }
-                ffi::lua_pop(l, 1);
-            }
-            if K > 1 {
-                hits[..count].sort_unstable_by(order);
-            }
-            drop(scratch);
-            let result = &hits[..count.min(self.cap)];
-            ffi::lua_createtable(l, result.len() as _, 0);
-            for (i, h) in result.iter().enumerate() {
-                push_hit(l, h, self.dim);
-                ffi::lua_rawseti(l, -2, (i + 1) as _);
-            }
-            Ok(())
         }
+    }
+    Ok(())
+}
+
+unsafe fn single<const N: usize, const K: usize>(
+    l: State,
+    req: Request,
+    n: usize,
+    exclusions: usize,
+) -> Result<()> {
+    const {
+        assert!(K == 1 || K == N);
+        let slots = if K == 1 { SMALL } else { N };
+        assert!(K * size_of::<Hit>() + 2 * N * size_of::<u32>() <= 64 * slots);
+    }
+    unsafe {
+        let mut row = Scan::<N, K>::new(l, req, exclusions)?;
+        ffi::lua_rawgeti(l, -1, 6);
+        scan(l, n, std::slice::from_mut(&mut row), None)?;
+        row.push(l);
+    }
+    Ok(())
+}
+
+// A dense list of ordinary nearest requests. Slot 3 holds the shared Luau
+// table until the scan returns. No table handle or state survives this call.
+unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> Result<()> {
+    const ROW: usize = 448;
+    const {
+        assert!(size_of::<Scan<ARENA, 1>>() <= ROW);
+    }
+    unsafe {
+        ffi::lua_rawgeti(l, 2, 1);
+        let first = request(l)?;
+        let rays = first.group_is_ray()?;
+        let mut rows = [Scan::<ARENA, 1>::new(l, first, exclusions(l, ARENA)?)?; M];
+        let rows = &mut rows[..count];
+        ffi::lua_rawgeti(l, -1, 6);
+        ffi::lua_remove(l, -2);
+        for (i, row) in rows.iter_mut().enumerate().skip(1) {
+            ffi::lua_rawgeti(l, 2, (i + 1) as _);
+            let req = request(l)?;
+            if req.dim != first.dim || req.group_is_ray()? != rays {
+                return Err(UNSUPPORTED);
+            }
+            ffi::lua_rawgeti(l, -1, 6);
+            if ffi::lua_rawequal(l, 3, -1) == 0 {
+                return Err(c"target_set");
+            }
+            ffi::lua_pop(l, 1);
+            *row = Scan::new(l, req, exclusions(l, ARENA)?)?;
+            ffi::lua_pop(l, 1);
+        }
+        let n = sequence(l, ARENA, c"target_limit")?;
+        let outputs = rows
+            .iter()
+            .map(|s| match s.req.query {
+                Query::Ray { normal: false, .. } => 128,
+                Query::Ray { .. } => 256,
+                Query::Volume { .. } => 448,
+            })
+            .sum::<usize>();
+        let contacts = if !rays && first.dim == 3 {
+            solids::SCRATCH_BYTES
+        } else {
+            0
+        };
+        let bytes = ARENA * size_of::<u32>() + M * ROW + contacts + outputs;
+        budget.reserve(n, bytes, 32 * count)?;
+        scan(l, n, rows, Some(budget))?;
+        ffi::lua_createtable(l, count as _, 0);
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.push(l);
+            ffi::lua_rawseti(l, -2, (i + 1) as _);
+        }
+        Ok(())
     }
 }
 
@@ -547,24 +746,33 @@ unsafe fn push_hit(l: State, hit: &Hit, dim: usize) {
     }
 }
 
-// Shared work exhaustion stops Game; only scratch refusal is recoverable.
-unsafe fn charge(l: State, meter: &Meter, units: u32) {
-    if meter.charge(units).is_err() {
-        unsafe {
-            ffi::lua_pushnil(l);
-            ffi::lua_error(l);
-        }
-    }
-}
-
 // Only installed by Vm::new, whose boxed Meter outlives every protected
 // call. The trusted wrapper supplies the phase bit, never a guest grant.
 pub(crate) unsafe extern "C-unwind" fn query(l: State) -> i32 {
     unsafe {
         let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
-        charge(l, meter, 128);
-        if let Err(status) = cast(l, meter) {
+        let before = meter.remaining();
+        let mut budget = Budget {
+            meter,
+            requests: 1,
+            targets: None,
+            cost: 0,
+        };
+        let result = cast(l, &mut budget);
+        if ffi::lua_toboolean(l, 1) != 0 {
+            crate::game::Diagnostics::query(
+                l,
+                budget.requests,
+                budget.targets,
+                budget.cost,
+                before,
+            );
+        }
+        if let Err(status) = result {
             ffi::lua_pushnil(l);
+            if status == WORK {
+                ffi::lua_error(l);
+            }
             ffi::lua_pushstring(l, status.as_ptr());
         } else {
             ffi::lua_pushnil(l);

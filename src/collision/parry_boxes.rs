@@ -9,6 +9,7 @@ use parry3d::{
     query::{Ray as Ray3, RayCast as _},
 };
 
+#[derive(Clone, Copy)]
 pub(super) enum BoxRay {
     D2(Ray2),
     D3(Ray3),

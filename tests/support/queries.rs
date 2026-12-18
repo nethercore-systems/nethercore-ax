@@ -72,8 +72,8 @@ fn admission_and_recovery() {
         include_str!("../fixtures/invalid_queries.luau"),
     );
     c.command = "draw";
-    let r = c.run("validation", "14", "--neutral", 0);
-    assert_eq!(r["result"]["tick"], 13);
+    let r = c.run("validation", "15", "--neutral", 0);
+    assert_eq!(r["result"]["tick"], 14);
     c.export(CART, include_str!("../fixtures/ball_queries.luau"));
     let volumes = c.run("volumes", "28", "--neutral", 0);
     assert_eq!(volumes["result"]["tick"], 27);
@@ -128,6 +128,38 @@ fn admission_and_recovery() {
             assert(h[1] == 0.5 and h[2] == 2 and h[3][1] == 1)
         end
     "#;
+    // Four vehicles move, fire and ricochet against the same 25 targets.
+    // Starting inside every box instead must exhaust work during the sweep.
+    let convoy = r#"
+        local t = {}
+        local box = {"box",{1,1,1},{0,0,0,1}}
+        for i=1,21 do t[i] = {"box",26-i,1,{3,0,-1},{5,2,1}} end
+        for i=22,25 do t[i] = {"box",26-i,1,{4,1,0},box[2],box[3]} end
+        local q = {"sweep",3,{0,1,0},box,{4,0,0},t,1,{},1}
+        local group = {q,q,q,q}
+        local hits,why = ax.query(group)
+        assert(hits,why)
+        for i=1,4 do
+            local h = hits[i][1]
+            assert(h[2] == 1 and h[1] == 0.5 and h[3][1] == 1)
+        end
+        local r = {"ray",3,{0,1,0},{1,0,0},4,t,1,{1},1,"normal"}
+        local shots = ax.query({r,r,r,r})
+        assert(shots[4][1][2] == 2 and shots[4][1][3][1] == -1)
+        r[3],r[4],r[8] = {3,1,0},{-1,0,0},{2}
+        assert(ax.query({r,r,r,r})[4][1][1] == 0)
+    "#;
+    let grouped_rays = r#"
+        local t = {{"box",1,1,{1,0},{2,1}},{"box",2,2,{3,0},{4,1},0}}
+        local rays = {}
+        for i=1,16 do rays[i] = {"ray",2,{0,0},{1,0},5,t,1,{},1,"normal"} end
+        rays[16][7],rays[16][10] = 2,nil
+        local hits,why = ax.query(rays)
+        assert(hits,why)
+        assert(hits[1][1][3][1] == -1 and hits[16][1][2] == 2 and hits[16][1][3] == nil)
+        hits[1][1][2] = 0
+        assert(hits[2][1][2] == 1 and hits[17] == nil)
+    "#;
     let ball_batch = r#"
         local t = {}
         for i=1,16 do t[i] = {"ball",i,1,{1,0},1} end
@@ -138,6 +170,9 @@ fn admission_and_recovery() {
         ("wrong-type", "for i=1,80 do ax.query(false) end", 4),
         ("ball-control", ball_batch, 0),
         ("driving", driving, 0),
+        ("convoy", convoy, 0),
+        ("initial-contacts", &convoy.replace("{0,1,0}", "{3,1,0}"), 4),
+        ("grouped-rays", grouped_rays, 0),
         (
             "driving-over",
             &driving.replace("driver=1,2", "driver=1,3"),
@@ -176,6 +211,14 @@ fn admission_and_recovery() {
             assert_eq!(r["reason"], "work_budget");
             assert_eq!(r["failed_tick"], 0);
             assert_eq!(r["forward"], 0);
+            if name == "initial-contacts" {
+                assert!(
+                    r["detail"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("ax.query (requests 4, targets 25) needs at least ")
+                );
+            }
         }
     }
 }
@@ -187,14 +230,18 @@ fn moved_rom_and_deep_correction() {
     let lane = include_str!("../../examples/queries/balls.luau");
     replay("ball-v1", lane, true);
     replay("box-sweep-v1", lane, true);
+    replay("box-group-v1", lane, true);
 }
 
 fn replay(profile: &str, source: &str, volumes: bool) {
     println!("query profile {profile}");
     let mut c = Case::with_project(profile, CART, source);
     let mut session: Value = serde_json::from_str(SESSION).unwrap();
-    if profile == "box-sweep-v1" {
+    if matches!(profile, "box-sweep-v1" | "box-group-v1") {
         session["params"]["crates"] = json!(1);
+        if profile == "box-group-v1" {
+            session["params"]["group"] = json!(1);
+        }
         c.put("session.json", session.to_string());
     }
     let difference = |rows: &[[i32; 5]], moved| difference(rows, moved, volumes);

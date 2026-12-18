@@ -1,5 +1,5 @@
 //! Rigid, translated bodies. No world or contacts persist between calls.
-use super::{BoxRay, Hit, INVALID, Op, Result, UNSUPPORTED, balls::Ball};
+use super::{BoxRay, Budget, Hit, INVALID, Op, Result, UNSUPPORTED, balls::Ball};
 use parry2d::{
     math::{Pose as Pose2, Vector as Vec2},
     shape::Cuboid as Rect,
@@ -77,9 +77,31 @@ impl Body {
     }
 }
 
+pub(super) struct Scratch<'s, 'meter> {
+    manifold: parry3d::query::ContactManifold<(), ()>,
+    // Single requests already paid for the worst case. A grouped sweep
+    // charges the extra contact work only for an initial intersection.
+    group: Option<&'s mut Budget<'meter>>,
+}
+
+impl<'s, 'meter> Scratch<'s, 'meter> {
+    pub fn new(group: Option<&'s mut Budget<'meter>>) -> Self {
+        Self {
+            manifold: parry3d::query::ContactManifold::new(),
+            group,
+        }
+    }
+
+    pub fn charge_group(&mut self, units: u32) -> Result<()> {
+        if let Some(budget) = &mut self.group {
+            budget.charge(units)?;
+        }
+        Ok(())
+    }
+}
+
 // In 3D Parry clips two four-vertex faces: at most eight contained vertices
 // plus one candidate per edge pair. 2D stores two contacts inline.
-pub(super) type Scratch = parry3d::query::ContactManifold<(), ()>;
 const MAX_POINTS: usize = 4 + 4 + 4 * 4;
 pub(super) const SCRATCH_BYTES: usize =
     MAX_POINTS * size_of::<parry3d::query::TrackedContact<()>>();
@@ -116,6 +138,7 @@ pub(super) fn hit(
                 if op == Op::Overlap {
                     return Ok(Some(hit));
                 }
+                scratch.charge_group(64)?;
                 let (dist, n, pa, pb) = if let (Some(x), Some(y)) = (first.as_cuboid(), second.as_cuboid()) {
                     let m: &mut query::ContactManifold<(), ()> = $manifold;
                     m.points.clear();
@@ -182,10 +205,10 @@ pub(super) fn hit(
             parry3d,
             Box,
             {
-                if scratch.points.capacity() == 0 {
-                    scratch.points.reserve_exact(MAX_POINTS);
+                if scratch.manifold.points.capacity() == 0 {
+                    scratch.manifold.points.reserve_exact(MAX_POINTS);
                 }
-                &mut *scratch
+                &mut scratch.manifold
             },
             0,
             1,

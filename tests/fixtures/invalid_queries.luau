@@ -29,6 +29,18 @@ local batches = {
         q = request(); q[4] = {1048576,2e-38}; reject("invalid",q)
         q[2] = 4; reject("unsupported",q)
         q = request(); q[4] = {0,0}; q[6] = {}; reject("invalid",q)
+        q = request()
+        reject("invalid",{})
+        reject("invalid",{q,false})
+        reject("invalid",{q,[3]=q})
+        reject("target_set",{q,request()})
+        reject("unsupported",{q,{"ray",3,{0,0,0},{1,0,0},1,q[6],1,{},1}})
+        reject("unsupported",{q,{"sweep",2,o,{"box",{1,1},0},d,q[6],1,{},1}})
+        reject("unsupported",{{"sweep",2,o,1,d,q[6],1,{},1}})
+        local group = {}
+        for i=1,17 do group[i] = q end
+        reject("batch_limit",group)
+        q[9] = 2; reject("unsupported",{q})
     end,
     function()
         for i=1,2 do
@@ -42,6 +54,18 @@ local batches = {
         bad(8,{0}); bad(8,{1.5}); bad(8,{"1"}); bad(8,{1/0})
         bad(6,{a,a}); bad(6,{{"box",0,1,a[4],a[5]}})
         bad(6,{{"box",1.5,1,a[4],a[5]}}); bad(6,{{"box","1",1,a[4],a[5]}})
+    end,
+    function()
+        local q,r = request(),request()
+        q[3],q[5] = {2,0},0
+        r[6],r[7] = q[6],0
+        q[6][2] = {"box",2,0,{3,0},{1,1},0/0}
+        reject("invalid",{q,r})
+        q[6][2] = a
+        reject("invalid",{q,r})
+        q[6][2] = nil
+        local hits,why = ax.query({q,r})
+        assert(why == nil and hits[1][1][1] == 0 and hits[2][1] == nil)
     end,
     function()
         local q = request()
@@ -184,12 +208,18 @@ local batches = {
         local q = request()
         for i=1,65 do q[6][i] = {"box",66-i,1,a[4],a[5]} end
         q[9] = 0; reject("target_limit",q)
+        q[9] = 1; reject("target_limit",{q,q})
         q[6][65] = nil
         q[9],q[10] = 64,"normal"
         reject("budget",q)
         q[9],q[8] = 1,{2}
         local hits = ax.query(q)
         assert(hits[1][2] == 3 and hits[1][3][1] == -1 and hits[2] == nil)
+        local group = {}
+        for i=1,16 do group[i] = q end
+        reject("budget",group)
+        q[6] = {a}
+        assert(ax.query({q,q})[2][1][2] == 1)
     end,
     function()
         local q = request()
@@ -209,9 +239,9 @@ return {
     update=function()
         tick += 1
         batches[tick]()
-        if tick == 14 then
+        if tick == 15 then
             ax.finish_match({draw=true})
-        elseif tick == 10 then
+        elseif tick == 11 then
             -- The ten axial faces leave less than one more ray reservation.
             reject("budget",request())
         else
