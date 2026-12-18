@@ -25,7 +25,7 @@ mod modules;
 pub use modules::SourceMap;
 mod publication;
 mod streams;
-pub use streams::{RecordingCost, StreamReport};
+pub use streams::{RecordingCost, SampleCost, SampleReport, StreamReport};
 mod trackers;
 pub use trackers::{Module, TrackerReport};
 
@@ -161,6 +161,7 @@ pub struct Report {
     pub scene_bytes: usize,
     pub trackers: TrackerReport,
     pub streams: StreamReport,
+    pub samples: SampleReport,
     pub final_bytes: usize,
 }
 
@@ -183,6 +184,7 @@ impl Report {
             + self.atlas_bytes
             + self.trackers.resident
             + self.streams.resident
+            + self.samples.resident
             + self.meshes.iter().map(|m| m.resident).sum::<usize>()
             + self.model_bytes
             + mesh::directory_bytes(self.primitive_count)
@@ -207,7 +209,7 @@ impl fmt::Display for Report {
 impl Report {
     fn write_full(&self, f: &mut fmt::Formatter<'_>, atlases: &[AtlasCost]) -> fmt::Result {
         self.write_project(f, atlases)?;
-        write!(f, "{}{}", self.trackers, self.streams)?;
+        write!(f, "{}{}{}", self.trackers, self.streams, self.samples)?;
         self.write_summary(f)
     }
 
@@ -269,6 +271,7 @@ impl Report {
             self.final_bytes
                 - self.trackers.stored
                 - self.streams.stored
+                - self.samples.stored
                 - self.manifest_bytes
                 - self.compressed_bytes
                 - self.scene_bytes
@@ -288,6 +291,7 @@ impl Report {
             .streams
             .stored
             .max(self.trackers.stored)
+            .max(self.samples.stored)
             .max(self.scene_bytes)
             .max(self.model_stored)
             .max(self.compressed_bytes)
@@ -302,6 +306,15 @@ impl Report {
             write!(
                 f,
                 "\nax.toml [atlases]: reduce atlas dimensions or remove unused sheets"
+            )?;
+        } else if size > MAX_PACKAGED_BYTES
+            && self.samples.stored == largest
+            && let Some(a) = self.samples.assets.iter().max_by_key(|a| a.stored)
+        {
+            write!(
+                f,
+                "\n{}: shorten this sample, reduce sample_rate or put long recordings in [streams]",
+                a.name
             )?;
         } else if size > MAX_PACKAGED_BYTES
             && self.streams.stored == largest
@@ -562,7 +575,7 @@ fn pack_atlases(
         }
         *remaining -= bytes.len();
         let mut grid = None;
-        // Atlas pixels are stored raw in development envelopes 8 and 9.
+        // Atlas pixels are stored raw in development envelopes 8 through 10.
         let workspace = super::budget::RESIDENT_LIMIT - total;
         let pixels = gltf::png::decode(&bytes, &mut grid, workspace, MAX_PACKAGED_BYTES)
             .map_err(|e| format!("{name}: {e}"))?;
@@ -656,11 +669,12 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     drop(source);
     let mut audio = Vec::new();
     let mut modules = Vec::new();
-    let streams = streams::process(
+    let mut effects = Vec::new();
+    let (streams, samples) = streams::process(
         project,
         &streams,
         &mut limits,
-        Some(&mut audio),
+        Some((&mut audio, &mut effects)),
         document::Work::default(),
     )
     .map_err(|e| e.detail)?;
@@ -687,7 +701,9 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     }
 
     let mut bytes = b"AXCR".to_vec();
-    let envelope: u16 = if !directory.is_empty() {
+    let envelope: u16 = if !effects.is_empty() {
+        10
+    } else if !directory.is_empty() {
         9
     } else if !atlases.is_empty() {
         8
@@ -713,6 +729,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     bytes.extend(expanded);
     bytes.extend_from_slice(&compressed);
 
+    bytes.extend(effects);
     if envelope >= 7 && audio.is_empty() {
         bytes.extend([0; 4]);
     }
@@ -741,7 +758,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     }
     let model_bytes = directory.len();
     let at = bytes.len();
-    if envelope == 9 {
+    if !directory.is_empty() {
         bytes.extend(word(model_bytes)?);
         bytes.extend(miniz_oxide::deflate::compress_to_vec_zlib(&directory, 1));
         bytes.extend(Sha256::digest(&bytes[at..]));
@@ -761,6 +778,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         compressed_bytes: compressed.len(),
         scene_bytes: scene.len(),
         streams,
+        samples,
         trackers,
         meshes,
         final_bytes: bytes.len(),
@@ -964,6 +982,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 | "mesh_source"
                 | "trackers"
                 | "streams"
+                | "samples"
                 | "scene"
         ) {
             return Err(field(
@@ -1128,7 +1147,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             trackers.insert(id.to_owned(), name.to_owned());
         }
     }
-    let streams = streams::declarations(root.get("streams"), &ids, &trackers)?;
+    let streams = streams::declarations(root.get("streams"), root.get("samples"), &ids, &trackers)?;
     let duration = root
         .get("duration_seconds")
         .map(|item| {

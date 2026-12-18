@@ -346,3 +346,155 @@ fn check_matrix(reference: bool) {
         }
     }
 }
+
+#[test]
+fn sample_bank() {
+    let c = Case::empty("sample-bank");
+    let dir = &c.root;
+    let master = wave(48000, 2, 440);
+    fs::write(dir.join("theme.wav"), &master).unwrap();
+    let rows = format!(
+        "{THEME}[samples]\na={{source='theme.wav', sample_rate=24000}}\nb={{source='theme.wav', sample_rate=24000, loop=[100,24009]}}\nc={{source='theme.wav',mono=true}}"
+    );
+    project(dir, &rows);
+    let cart = build(dir).unwrap();
+    let bytes = cart.bytes();
+    let report = cart.report();
+    let effects = &report.samples;
+    assert_eq!(report.streams.assets[0].original, master.len());
+    assert!(effects.assets.iter().all(|a| a.original == 0));
+    assert_eq!(effects.pcm_bytes, (24009 * 2 + 48017) * 2);
+    assert_eq!(
+        effects.stored,
+        37 + effects.assets.iter().map(|a| a.stored).sum::<usize>()
+    );
+    assert_eq!(build(dir).unwrap().bytes(), bytes);
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(bytes, None).unwrap();
+    let rom = slot.installed().unwrap();
+    assert_eq!(rom.stream("theme").unwrap().frames, 48017);
+    let a = rom.sample("a").unwrap();
+    let b = rom.sample("b").unwrap();
+    assert_eq!((a.frames, a.sample_rate, a.channels), (24009, 24000, 2));
+    assert_eq!(a.pcm.as_ptr(), b.pcm.as_ptr());
+    assert_eq!(
+        (a.loop_frames, b.loop_frames, b.alias),
+        (None, Some(100..24009), Some("a"))
+    );
+    assert_eq!(rom.sample("c").unwrap().channels, 1);
+    let live = report.resident_bytes();
+    assert_eq!(budgets.usage(Pool::Resident).live, live);
+    let pressure = budgets
+        .reserve(Pool::Resident, (128 << 20) - 2 * live + 1)
+        .unwrap();
+    assert!(
+        slot.read_rom(bytes, None)
+            .unwrap_err()
+            .to_string()
+            .contains("resident")
+    );
+    drop(pressure);
+    // Mutate a valid export and repair the checksum to reach the structural reader.
+    let sample = bytes.windows(4).position(|w| w == b"qoaf").unwrap();
+    let start = sample - 4 - 14 - 5;
+    let end = start + effects.stored - 32;
+    let alias = sample + effects.assets[0].compiled;
+    for (at, bad) in [
+        (start, 2),
+        (start + 1, 255),
+        (sample - 4, 1),
+        (sample, 0),
+        (sample + 4, 255),
+        (sample + 8, 3),
+        (sample + 9, 255),
+        (sample + 12, 0),
+        (sample + 14, 0),
+        (alias - 1, 1),
+        (alias + 2, 2),
+        (alias + 13, 1),
+    ] {
+        let mut damaged = bytes.to_vec();
+        damaged[at] = bad;
+        let digest = Sha256::digest(&damaged[start..end]);
+        damaged[end..end + 32].copy_from_slice(&digest);
+        assert!(slot.read_rom(damaged.as_slice(), None).is_err(), "{at}");
+        assert_eq!(
+            slot.installed().unwrap().sample("b").unwrap().alias,
+            Some("a")
+        );
+        assert_eq!(budgets.usage(Pool::Resident).live, live);
+        assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+    }
+    slot.read_rom(bytes, None).unwrap();
+    slot.unload();
+    assert_eq!(budgets.usage(Pool::Resident).live, 0);
+}
+
+#[test]
+#[ignore = "independent QOA decode using FFmpeg"]
+fn qoa_landmarks() {
+    let c = Case::empty("qoa-reference");
+    let dir = &c.root;
+    fs::write(dir.join("theme.wav"), wave(44100, 2, 440)).unwrap();
+    let qoa = dir.join("check.qoa");
+    for (rate, mono) in [
+        (16000, false),
+        (22050, false),
+        (44100, false),
+        (48000, false),
+        (24000, true),
+    ] {
+        project(
+            dir,
+            &format!(
+                "{THEME}[samples]\nfx={{source='theme.wav',sample_rate={rate},mono={mono},loop=[1234,12345]}}"
+            ),
+        );
+        let cart = build(dir).unwrap();
+        let offset = cart.bytes().windows(4).position(|w| w == b"qoaf").unwrap();
+        let size = cart.report().samples.assets[0].compiled;
+        fs::write(&qoa, &cart.bytes()[offset..offset + size]).unwrap();
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(&qoa)
+            .args(["-f", "s16le", "-"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let budgets = Budgets::new(32 << 20);
+        let mut slot = CartridgeSlot::new(&budgets);
+        slot.read_rom(cart.bytes(), None).unwrap();
+        let s = slot.installed().unwrap().sample("fx").unwrap();
+        assert_eq!(s.frames, (44117u32 * rate).div_ceil(44100));
+        let channels = if mono { 1 } else { 2 };
+        assert_eq!(s.channels as usize, channels);
+        assert_eq!(output.stdout.len(), s.pcm.len() * 2);
+        assert!(
+            output
+                .stdout
+                .chunks_exact(2)
+                .zip(s.pcm)
+                .all(|(b, v)| b == v.to_le_bytes())
+        );
+        for start in [0, 1234, 12345, s.frames - 512] {
+            for (channel, hz) in [440, 1320].into_iter().take(channels).enumerate() {
+                let mut signal = 0.;
+                let mut error = 0.;
+                for i in start..start + 512 {
+                    let mut ideal = f64::from(tone(i, rate, hz));
+                    if mono {
+                        ideal = (ideal + f64::from(tone(i, rate, 1320))) * 0.5;
+                    }
+                    signal += ideal * ideal;
+                    error += (f64::from(s.pcm[i as usize * channels + channel]) - ideal).powi(2);
+                }
+                let rms = (error / signal).sqrt();
+                println!(
+                    "QOA {rate} Hz mono={mono} lane={channel} start={start} relative RMS={rms:.4}"
+                );
+                assert!(rms < 0.20);
+            }
+        }
+    }
+}

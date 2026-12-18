@@ -87,7 +87,7 @@ fn lines(v: &Value) -> Vec<String> {
     let blocks = [("entry", &v["entry"])]
         .into_iter()
         .chain(meshes(v).iter().map(|mesh| ("mesh", mesh)))
-        .chain(["models", "scene", "trackers", "streams"].map(|name| (name, &v[name])));
+        .chain(["models", "scene", "trackers", "streams", "samples"].map(|name| (name, &v[name])));
     for (name, block) in blocks {
         if block.is_null() || block["stored"] == 0 {
             continue;
@@ -160,9 +160,37 @@ fn lines(v: &Value) -> Vec<String> {
             }
         }
         if let Some(assets) = block["assets"].as_object() {
-            rows.push("  Audio preview and decoded PCM size unavailable".into());
-            for (id, asset) in assets {
-                rows.push(format!("  {id}: {asset}"));
+            if name == "samples" {
+                rows.push(format!(
+                    "  Decoded PCM {} bytes / Audio preview unavailable",
+                    block["decoded_pcm"]
+                ));
+                for (id, asset) in assets {
+                    let channels = if asset["channels"] == 1 {
+                        "mono"
+                    } else {
+                        "stereo"
+                    };
+                    rows.push(format!(
+                        "  {id} / {} Hz {channels} / {} frames",
+                        asset["sample_rate"], asset["frames"]
+                    ));
+                    let owner = match asset["alias"].as_str() {
+                        Some(other) => format!("shares PCM with {other}"),
+                        None => format!("PCM {} bytes", asset["decoded_pcm"]),
+                    };
+                    rows.push(format!("    Stored {} bytes / {owner}", asset["stored"]));
+                    if let Some(range) = asset["loop"].as_array() {
+                        rows.push(format!("    Loop {} to {} (exclusive)", range[0], range[1]));
+                    }
+                }
+            } else {
+                if matches!(name, "streams" | "trackers") {
+                    rows.push("  Audio preview and decoded PCM size unavailable".into());
+                }
+                for (id, asset) in assets {
+                    rows.push(format!("  {id}: {asset}"));
+                }
             }
         }
     }

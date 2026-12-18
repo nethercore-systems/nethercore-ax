@@ -58,6 +58,16 @@ Intact Blender models
   Use models.assets.crane.clips.bindings in inspect rom for Winch.
   Name each moving node. Keep skinned meshes under [meshes].
 
+Pack short effects and music in ax.toml
+  [samples]
+  fire = 'audio/fire.wav'
+  engine = {source='audio/motor.wav', sample_rate=24000, mono=true, loop=[0,24000]}
+  [streams]
+  harbour = {source='audio/bay.wav', usage='ambience'}
+  Run export and inspect rom to see channels, frames and stored sizes.
+  A loop ends just before the last number, in output frames. The example
+  engine needs one second of sound. Playback is still in development.
+
 Test two sticks and two buttons with rollback
   ax-devkit copy pulse duel
   ax-devkit test duel --scenario dodge
