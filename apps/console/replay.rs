@@ -348,15 +348,12 @@ impl Recording {
                 .next_if(|(t, _)| usize::from(*t) + 1 == i)
                 .map(|(_, r)| r);
             for wanted in [h.rows.get(i), expected].into_iter().flatten() {
-                if let Some(j) = row.iter().zip(wanted).position(|(a, b)| a != b)
-                    && run
-                        .first_difference
-                        .as_ref()
-                        .is_none_or(|d| d["tick"].as_i64() > Some(i as i64 - 1))
-                {
+                if let Some(j) = row.iter().zip(wanted).position(|(a, b)| a != b) {
                     let (key, index) = &h.plan.watches[j];
-                    run.first_difference = Some(
-                        json!({"tick":i as Frame-1,"watch":label(key,*index),"expected":wanted[j],"actual":row[j]}),
+                    note_difference(
+                        &mut run.first_difference,
+                        i as Frame - 1,
+                        || json!({"watch":label(key,*index),"expected":wanted[j],"actual":row[j]}),
                     );
                 }
             }
@@ -371,14 +368,11 @@ impl Recording {
             );
         }
         let mut difference = |tick: Frame, expected: Value, actual: Value| {
-            if run
-                .first_difference
-                .as_ref()
-                .is_none_or(|d| d["tick"].as_i64() > Some(tick.into()))
-            {
-                run.first_difference =
-                    Some(json!({"tick":tick,"expected":expected,"actual":actual}));
-            }
+            note_difference(
+                &mut run.first_difference,
+                tick,
+                || json!({"expected":expected,"actual":actual}),
+            );
         };
         if self.inputs.is_some() {
             if let Some(i) = (0..boundaries.len().max(h.boundaries.len()))

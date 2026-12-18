@@ -1,5 +1,6 @@
 //! Fixed authority and independent read-only views for an admitted Game entry.
 //! The caller owns input history, presentation cadence and output devices.
+mod audio;
 mod compile;
 mod contract;
 #[cfg(test)]
@@ -16,6 +17,7 @@ use crate::{
     host::Stop,
     scheduler::FixedClock,
 };
+pub use audio::{AudioTick, Sound};
 use ax_graphics::canvas::Scale;
 pub use contract::{Context, Outcome, OutcomeKind};
 use ggrs::{Frame, GgrsError, GgrsRequest, InputStatus};
@@ -184,6 +186,7 @@ pub enum Delivery {
 }
 
 struct Authority {
+    sounds: audio::Pending,
     pictures: Vec<(Frame, Option<Image>)>,
     watches: Vec<(String, Option<u8>)>,
     rows: Vec<Vec<Option<i32>>>,
@@ -277,6 +280,7 @@ impl Game {
         Ok(Self {
             clock: FixedClock::default(),
             state: Authority {
+                sounds: audio::Pending::new(rom)?,
                 pictures: Vec::new(),
                 watches: Vec::new(),
                 rows: Vec::new(),
@@ -467,8 +471,21 @@ impl Game {
         &mut self,
         elapsed: Duration,
         budget: u16,
+        supply: impl FnMut(Frame) -> Result<Step<Checkpoint>, GgrsError>,
+        publish: impl FnMut(&MatchResult),
+    ) -> Result<u16, Fault> {
+        self.dispatch_audio(elapsed, budget, supply, publish, |_| {})
+    }
+
+    /// Emit ordered audio after each successful input batch, even when
+    /// correction confirms older ticks without a new forward update.
+    pub fn dispatch_audio(
+        &mut self,
+        elapsed: Duration,
+        budget: u16,
         mut supply: impl FnMut(Frame) -> Result<Step<Checkpoint>, GgrsError>,
         mut publish: impl FnMut(&MatchResult),
+        mut present: impl FnMut(AudioTick<'_>),
     ) -> Result<u16, Fault> {
         let vm = self.vm.as_mut().ok_or("Game instance stopped")?;
         let result = self.clock.try_run_due(elapsed, budget, |tick| {
@@ -488,6 +505,11 @@ impl Game {
                 && self.delivery == Delivery::Live
             {
                 publish(result);
+            }
+            for tick in confirmed + 1..=self.state.confirmed {
+                self.state
+                    .sounds
+                    .confirm(tick, self.state.frame, &mut present);
             }
             if self.state.frame == frame
                 && repeated == self.state.work.resimulated
@@ -559,7 +581,8 @@ impl Authority {
                     }
                     let next = self.frame.checked_add(1).ok_or("tick overflow")?;
                     let samples = inputs.into_iter().map(|(s, _)| s).collect::<Vec<_>>();
-                    if let Some(outcome) = vm.update(&samples)?
+                    let sounds = self.sounds.begin(self.frame, self.confirmed)?;
+                    if let Some(outcome) = vm.update(&samples, sounds)?
                         && self.candidate.is_none()
                     {
                         self.candidate = Some(MatchResult {

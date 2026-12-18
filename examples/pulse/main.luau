@@ -8,8 +8,16 @@ local rails = {
 local s = {x={40,120}, y={64,64}, dx={1,-1}, dy={0,0},
            score={0,0}, shots={0,0}, guard={}, flash={0,0}, path={}, rail={0,0}}
 
+-- One listener per pilot. Each Console uses its first local pilot,
+-- even on a shared screen. Keep the ears in place as the last shot decays.
+local function listen()
+    for i = 1, 2 do
+        ax.listener({s.x[i], s.y[i], -20}, {1, 0, 0}, i)
+    end
+end
+
 local function update()
-    if s.finished then return end
+    if s.finished then listen() return end
     -- Resolve both movements before either shot. Positive stick Y points up.
     for i = 1, 2 do
         local input = ax.input(i)
@@ -20,9 +28,14 @@ local function update()
         if length > 0 then
             s.dx[i], s.dy[i] = aim[1]/length, -aim[2]/length
         end
+        if drive[1] ~= 0 or drive[2] ~= 0 then
+            local speed = math.max(math.abs(drive[1]), math.abs(drive[2])) / 32767
+            ax.loop(i, "drive", {position={s.x[i],s.y[i],0}, distance=55, gain=0.17, pitch=0.8+0.4*speed})
+        end
         s.guard[i] = ax.held(i, 2)
         s.flash[i] = math.max(0, s.flash[i] - 1)
     end
+    listen()
     for i = 1, 2 do
         local other = 3 - i
         if ax.pressed(i, 1) and not s.guard[i] then
@@ -30,7 +43,12 @@ local function update()
             s.flash[i] = 8
             local tagged, path, rail = hit(rails,s.x[i],s.y[i],s.dx[i],s.dy[i],s.x[other],s.y[other])
             s.path[i], s.rail[i] = path, rail
+            ax.sound(100+i, "fire", {position={s.x[i],s.y[i],0}, distance=64, gain=0.22})
+            if rail ~= 0 then
+                ax.sound(200+i, "bank", {position={path[2][1],path[2][2],0}, distance=70, gain=0.25})
+            end
             if tagged and not s.guard[other] then
+                ax.sound(300+i, "hit", {position={s.x[other],s.y[other],0}, distance=64, gain=0.3})
                 s.score[i] = 1
                 s.finished = true
             end

@@ -75,6 +75,8 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `ax.input` | AX | Yes 12 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.is_local` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.light` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
+`ax.listener` | AX | Yes 12 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
+`ax.loop` | AX | Yes 12 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.mesh` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.model` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.nodes` | AX | Yes 9 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
@@ -85,6 +87,7 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `ax.rect` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.released` | AX | Yes 12 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.session` | AX | Yes 9 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
+`ax.sound` | AX | Yes 12 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.sprite` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.text` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.view` | AX | Yes 14 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10

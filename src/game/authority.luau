@@ -131,7 +131,7 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, assets, assetCount, query, env, guestChunk)
+return function(ctx, records, assets, assetCount, bank, query, env, guestChunk)
     local defaultID, default = next(assets)
     default = default or {0, 0}
     local function unknown_clip(mesh, clips)
@@ -183,7 +183,64 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
         local bit = index - 1
         return bit32.extract(words[1 + bit // 32], bit % 32) == 1
     end
+    -- Capture values now. Game code can reuse or mutate its option tables
+    -- before update returns. The host chooses a listener only after confirmation.
+    local has_audio = next(bank) ~= nil
+    local sounds, emitted
+    local function emit(kind, id, row)
+        if not sounds then sounds, emitted = {}, {} end
+        if not emitted[kind] then emitted[kind] = {} end
+        assert(not emitted[kind][id], "duplicate sound, loop or listener ID in one update")
+        emitted[kind][id] = true
+        sounds[#sounds+1] = row
+    end
+    local function point(p)
+        assert(type(p) == "table", "expected an audio position or direction")
+        local x,y,z = p[1], p[2], p[3]
+        assert(position(x) and position(y) and position(z), "expected a finite audio vector")
+        return x,y,z
+    end
+    local function voice(kind, id, sample, options)
+        assert(inputs and integer(id, 0, 4294967295), "sound and loop require update and a u32 ID")
+        local asset = bank[sample]
+        assert(asset, "unknown sample, check [samples] in ax.toml")
+        local gain, pitch, pan, x,y,z, distance = 1, 1, 0, 0,0,0, 0
+        if options ~= nil then
+            assert(type(options) == "table", "expected sound options")
+            for key, v in next, options do
+                if key == "gain" then
+                    assert(position(v) and v >= 0, "expected nonnegative gain")
+                    gain = v
+                elseif key == "pitch" then
+                    assert(position(v) and v > 0, "expected positive pitch")
+                    pitch = v
+                elseif key == "pan" then
+                    assert(position(v) and math.abs(v) <= 1, "expected pan from -1 to 1")
+                    pan = v
+                elseif key == "position" then
+                    x,y,z = point(v)
+                    if distance == 0 then distance = 1 end
+                elseif key == "distance" then
+                    assert(rawget(options, "position") and position(v) and v > 0, "distance needs a position and a positive value")
+                    distance = v
+                else
+                    error("unknown sound option")
+                end
+            end
+        end
+        emit(kind, id, {kind, id, asset, gain, pitch, pan, x,y,z, distance})
+    end
     local ax = table.freeze({
+        sound = function(id, sample, options) voice(1, id, sample, options) end,
+        loop = function(id, sample, options) voice(2, id, sample, options) end,
+        listener = function(at, right, slot)
+            assert(inputs and (slot == nil or integer(slot, 1, players)), "listener requires update and an optional player slot")
+            local x,y,z = point(at)
+            local rx,ry,rz = point(right)
+            local scale = math.max(math.abs(rx),math.abs(ry),math.abs(rz))
+            assert(scale > 0, "listener needs a right direction")
+            emit(0, slot or 0, {0, slot or 0, x,y,z, rx/scale,ry/scale,rz/scale})
+        end,
         session = function() return ctx end,
         query = function(...) return query(inputs ~= nil, ...) end,
         record = function(id) return if records then records[id] else nil end,
@@ -434,9 +491,9 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
         inputs = samples
         update()
         inputs = nil
-        local result = first
-        first = nil
-        return result
+        local result, audio = first, if has_audio then sounds else nil
+        first, sounds, emitted = nil, nil, nil
+        return result, audio
     end
     -- The host rolls back this whole call, including the freeze and closure cells.
     local function paint(slot, locals, capacity, charge, width, height, fullWidth, fit, transform, maxSuns)

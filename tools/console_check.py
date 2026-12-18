@@ -159,7 +159,7 @@ def passed(output, name):
     return any(line.startswith(name + b' passed: ') for line in output.splitlines())
 
 
-def check_mixed(run, root):
+def check_mixed(run, root, console, env):
     run('copy pulse duel')
     project = root / 'duel'
     spec = project / 'tests.json'
@@ -176,6 +176,36 @@ def check_mixed(run, root):
     assert corrected['trace_sha256'] == replay['trace_sha256'] == straight['trace_sha256']
     assert (corrected['restores'], corrected['resimulated'], corrected['stalls']) == (1, 2, 1)
     assert not straight['restores'] and not straight['stalls']
+
+    # Pulse's bank shot is predicted away for twelve ticks. Use one ear for
+    # both rosters and require the same three starts and the same output.
+    plan = (project / 'bank.toml').read_bytes()
+    (stage / 'bank.toml').write_bytes(plan)
+    replay_cmd = 'run game.axrom --replay case-2.axr'
+    control = ('run game.axrom --session session.json --ticks 15 --input-schema schema.json '
+               '--inputs inputs-2.bin --expect expect-2.json --record straight-2.json')
+    for name, cmd in [('heard', replay_cmd), ('reference', control)]:
+        cli(console, stage, env, f'{cmd} --audio bank.toml --out {name}')
+        receipt = json.loads((stage / name / 'report.json').read_bytes())
+        assert receipt['trace_sha256'] == json.loads((stage / 'case-2/report.json').read_bytes())['trace_sha256']
+        assert receipt['audio']['starts'] == 3 and receipt['audio']['clipped'] == [0, 0]
+        assert receipt['audio']['mix']['max_confirmation_lag'] == (12 if name == 'heard' else 0)
+    for leaf in ('mix.wav', 'cues.tsv'):
+        assert (stage / 'heard' / leaf).read_bytes() == (stage / 'reference' / leaf).read_bytes()
+    with wave.open(str(stage / 'heard/mix.wav'), 'rb') as w:
+        assert (w.getframerate(), w.getnchannels(), w.getsampwidth(), w.getnframes()) == (48000, 2, 2, 6000)
+        assert w.readframes(400) == bytes(1600) and any(w.readframes(400))
+    (stage / 'wrong.toml').write_bytes(plan.replace(b'201,"bank"', b'202,"bank"'))
+    cli(console, stage, env, f'{replay_cmd} --audio wrong.toml --out missed', 1)
+    mismatch = json.loads((stage / 'missed/report.json').read_bytes())
+    assert mismatch['reason'] == 'audio_mismatch' and mismatch['first_difference']['frame'] == 400
+
+    # The rest and the attack share a window. Right crosses first, left at 630.
+    (stage / 'peak.toml').write_text('version=1\nstart=0\nend=15\nslot=1\n[[peaks]]\n'
+                                     'start=0\nend=800\nleft=[0.0,0.15]\nright=[0.0,0.01]\n')
+    cli(console, stage, env, f'{replay_cmd} --audio peak.toml --out excess', 1)
+    diff = json.loads((stage / 'excess/report.json').read_bytes())['first_difference']
+    assert (diff['audio'], diff['channel'], diff['tick'], diff['frame']) == ('peak', 'right', 1, 403)
 
     # y=56 occurs during the repeated update, after six forward updates.
     entry = project / 'main.luau'
@@ -310,11 +340,11 @@ def check_distribution(bin_dir, root, env):
         print(name, 'Console', report['exit'], rom, report['result'])
         return report
 
-    check_help(console, root, env, (b'run ', b'--session', b'--ticks', b'--out', b'--replay', b'--frames'), 2)
+    check_help(console, root, env, (b'run ', b'--session', b'--ticks', b'--out', b'--replay', b'--frames', b'--audio'), 2)
     check_help(kit, root, env, (b'examples', b'export PROJECT_DIR', b'test PROJECT_DIR', b'--capture',
                                 b'copy pulse duel', b'--scenario dodge', b'--@import hit beam'), 1)
     check_files(install, hashes)
-    check_mixed(run, root)
+    check_mixed(run, root, console, env)
     check_faults(run, root, console, env)
     run('copy pickup p')
     run('check p stage')

@@ -21,6 +21,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install ALSA headers for the Console audio backend
+        if: runner.os == 'Linux'
+        run: |
+          if ! pkg-config --exists alsa; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libasound2-dev
+          fi
       - run: ./tools/check.sh ci
       - name: Qualify Game axis rays and ball pairs on the native release Console
         run: |

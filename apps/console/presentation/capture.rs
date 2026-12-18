@@ -152,7 +152,8 @@ impl Capture {
             receipt["effective"] = receipt["required"].clone();
             receipt["completed"] = json!(scene.submissions);
             if let Some(diff) = scene.report.get("first_difference") {
-                run.first_difference.get_or_insert_with(|| diff.clone());
+                let tick = diff["tick"].as_i64().unwrap() as i32;
+                crate::note_difference(&mut run.first_difference, tick, || diff.clone());
             }
         }
         scene

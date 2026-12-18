@@ -1,6 +1,6 @@
 # Console: run a cartridge without devices
 
-Without `--frames`, the CPU-only `ax-console run` command runs an exported Game with local seats and no editor, graphics, audio, controllers or service. It requires `init`, `update` and `draw`, calls `init` once and never draws. It returns the first confirmed `ax.finish_match` outcome, if any, and continues to the requested tick count.
+By default, `ax-console run` runs an exported Game with local seats, silent mixing and no editor, graphics, audio device, controllers or service. It requires `init`, `update` and `draw`, calls `init` once and never draws. It returns the first confirmed `ax.finish_match` outcome, if any, and continues to the requested tick count.
 
 For a script-only obstacle sensor, see [Game lane queries](collision-queries.md). The example uses the same two-seat session and one-button schema as the duel below.
 
@@ -79,7 +79,7 @@ Riders and Flight request one shared screen. Room keeps separate cameras. See [l
 
 Both projects use [one Game](../examples/pickup/riders.luau) and [one atlas](../examples/pickup/riders.png). In `ax.toml`, `[atlases]` maps decimal sprite IDs above 2 to PNG paths such as `17 = "riders.png"` or `17 = "ui/riders.png"`. Use non-interlaced 8-bit RGB or RGBA. AX reads atlas colors as sRGB and [accepts common PNG metadata](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318). Development envelopes 8 through 10 store each atlas as raw RGBA8 before the counted mesh list. A 1,024 × 1,024 sheet costs 4 MiB plus its 12-byte entry, regardless of PNG size. glTF material images instead compress with their mesh. The complete ROM must fit in 16 MiB. Both kinds of image use bounded [import and upload space](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318). Missing sprite IDs and out-of-bounds regions skip that sprite. Bitmap fonts 1 and 2 are separate from sprite IDs. Without an atlas the existing envelopes still apply.
 
-Use `[samples]` for short effects and `[streams]` for longer recordings. The same file can supply both. DevKit packs and inspects these assets. The Game playback API is still in development.
+Use `[samples]` for short effects and `[streams]` for longer recordings. The same file can supply both. DevKit packs and inspects these assets. Games can [play QOA samples](luau-reference.md#play-samples-in-update) and [check the mix](#check-the-game-mix). Stream playback is still in development.
 
 For example, move `riders.png` into `ui` and change the path in the existing `[atlases]` section. A project with a 16-second stereo PCM16 master at 48 kHz could use these sections together in `ax.toml`.
 
@@ -97,9 +97,9 @@ harbour = { source = "audio/port/harbour.wav", usage = "ambience", loop = [0, 76
 
 The engine example needs at least one second of audio. By default an effect keeps its rate and channels. Use `sample_rate` (integer, 8,000–48,000 Hz) and `mono = true` to save memory. QOA has no bitrate setting. For a whole loop, inspect first and use `[0, frames]` from that sample’s report. Each sample uses two decoded bytes per frame per channel. An alias can use a different loop without storing its own PCM. See **Assets → Refresh → Saved sizes → Samples** or `ax-devkit inspect rom FILE`.
 
-Atlas, sample and stream paths start at the project folder. Separate components with `/`. Use 1–32 characters per folder and file stem, starting with a lowercase ASCII letter, then lowercase letters, digits, `_` or `-`. Use lowercase file extensions. No links, device names, empty segments, `.` or `..`. Keep each `[meshes]` or `[models]` source and its sidecars in a distinct direct subfolder. Luau modules and tracker files still belong at the root. Moving only an atlas, sample or stream and updating its path keeps the ROM identical. After export, `ax-devkit inspect rom FILE` shows each stream’s ID, usage, channel count, sample rate, audible frame count and loop, including aliases. Use `frames` as the exclusive end for a full 48 kHz loop. A null loop means play once. Audio playback remains separate.
+Atlas, sample and stream paths start at the project folder. Separate components with `/`. Use 1–32 characters per folder and file stem, starting with a lowercase ASCII letter, then lowercase letters, digits, `_` or `-`. Use lowercase file extensions. No links, device names, empty segments, `.` or `..`. Keep each `[meshes]` or `[models]` source and its sidecars in a distinct direct subfolder. Luau modules and tracker files still belong at the root. Moving only an atlas, sample or stream and updating its path keeps the ROM identical. After export, `ax-devkit inspect rom FILE` shows each stream’s ID, usage, channel count, sample rate, audible frame count and loop, including aliases. Use `frames` as the exclusive end for a full 48 kHz loop. A null stream loop means play once.
 
-Workshop reads up to 256 KiB for the manifest and the read-only `main.luau` viewer. Check, Run, Tests, Refresh and Export use the saved Game files under the same linked-source budget as the command line. For music, dialogue and ambience, you can import mono or stereo PCM16 WAVs at 44.1 or 48 kHz with [common tags](adr/0004-cartridge-budget-and-export.md#wav-to-the-same-stream-record-327). Workshop checks the headers during edits and streams the samples during export. A three-minute stereo recording at 48 kHz uses about 33 MiB of the 128 MiB combined import input allowance. Mesh and atlas sources have 8 MiB combined, shared with the bytes above 256 KiB of each distinct compressed recording. Large projects can still encounter the editor's per-operation work limit. Each glTF or GLB JSON section may use up to 1 MiB. See [import limits](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221) for separate binary and cartridge checks.
+Workshop reads up to 256 KiB for the manifest and the read-only `main.luau` viewer. Check, Run, Tests, Refresh and Export use the saved Game files under the same linked-source budget as the command line. For music, dialogue and ambience, you can import mono or stereo PCM16 WAVs from 8 through 48 kHz with [common tags](adr/0004-cartridge-budget-and-export.md#wav-to-the-same-stream-record-327). Workshop checks the headers during edits and streams the samples during export. A three-minute stereo recording at 48 kHz uses about 33 MiB of the 128 MiB combined import input allowance. Mesh and atlas sources have 8 MiB combined, shared with the bytes above 256 KiB of each distinct compressed recording. Large projects can still encounter the editor's per-operation work limit. Each glTF or GLB JSON section may use up to 1 MiB. See [import limits](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221) for separate binary and cartridge checks.
 
 Flight binds motions on two different rigs. Run `ax-devkit test race --scenario tie --capture` on the Flight copy to check all four poses with Vulkan. Swap the first two animations in `kite/mesh.gltf` and repeat. The cyan kite still rises. Now pass `dive` instead of `rise` on the first mesh call. The score still matches and the pose check fails. See [binding a motion](luau-reference.md#bind-a-motion). From a release checkout, `python tools/round_check.py fresh-directory` checks moved ROMs in shared and split layouts.
 
@@ -430,9 +430,37 @@ Click a viewport label marked `+` repeatedly to cycle through overlapping record
 
 For material editing, run `ax-devkit copy materials palette` and open `palette`. Select `west`, then `material` → `red`. Save and reopen. `east` stays blue. `ax-devkit check palette colors` reports the two RGB24 values, 16711680 and 255. This project declares `material` as a record reference and `base` as a number bounded by 0 and 16777215. The inspector offers records with integral base colors for this convention. **Mesh** attaches a catalog mesh or detaches it with **None**; it does not edit the source asset.
 
+## Check the Game mix
+
+[Pulse](../examples/pulse) ships four original PCM16 effects and a check for its bank shot. The first tick is an intentional rest. On the next tick the muzzle, rail and hit each start once. A late input changes the shot. Run the full suite so the bank case is recording 2.
+
+```text
+ax-devkit copy pulse duel
+ax-devkit test duel
+```
+
+Copy `duel/bank.toml` into the reported `ax-test-…` directory. From that directory with the matching Console on your path, run each command with a fresh output name.
+
+```text
+ax-console run game.axrom --replay case-2.axr --audio bank.toml --out heard
+ax-console run game.axrom --replay case-2.axr --audio 1..4 --out attack
+```
+
+Open `heard/mix.wav` for 6,000 stereo frames at 48 kHz. `heard/cues.tsv` lists starts in order by zero-based tick, logical ID, sample name and kind. `heard/report.json` includes artifact paths and hashes, plan hash, listener, cue and voice counts, confirmation lag in ticks and float peaks. Change `201` to `202` in the copied plan. Repeat with `--out missed`. Expect exit 1 and `first_difference` at frame 400, tick 1, both channels. Restore the plan. Use [the Game calls](luau-reference.md#play-samples-in-update) to move either pilot’s engine.
+
+**Capture.** Append `--audio START..END` or `--audio FILE` immediately before `--out` in a run or replay. It mixes the lead-in, retains the requested ticks and skips device and pacing waits, including for paced recordings. Every confirmed tick advances 400 frames. All ranges include the start and exclude the end. Frame numbers start at the beginning of the run. The WAV rounds the final mix to signed PCM16 and clamps it. Checks use stereo floats before clamping.
+
+**Checks.** [bank.toml](../examples/pulse/bank.toml) shows version 1. Supply `start` and `end` in ticks within the run. Optional `slot` selects one listener. `cues` checks an exact ordered list of starts in this interval, each with tick, ID, sample and a loop boolean. Omit it to allow any, use `[]` for no starts. A continuing loop can still be audible. Each `[[peaks]]` checks absolute peaks against inclusive left and right bounds in a frame range. Use `every` to split it into equal windows and detect dropouts. An overshoot points to the first excessive frame on either channel. A missing peak points to the start of the affected window. For a signed landmark add `[[marks]]` with `frame = 400`, `value = [0.0, 0.0]` and a nonnegative `tolerance` appropriate to your recording. Clipping fails unless `allow_clipping = true`. Nonfinite samples always fail.
+
+Plans fit 16 KiB, peak checks may scan up to four times the capture length, and the start log holds 16,384 rows. The normal 4,096 tick run limit and shared temporary memory budget apply. A missing bank, bad plan, incomplete capture or unavailable output fails the command. Inspect `partial`, `audio.complete` when present and the artifact list before consuming results.
+
+**Live playback.** Windows Play and interactive peers send the same mix to the default output. F9 toggles mute while the mix keeps moving. For a command-line run add `--paced` after the input arguments and `--listen` before `--out`, or use `--listen` with a paced recording. Use `--mute` instead to keep the device closed. Scripted runs and replays are silent by default. With no usable device, playback continues silently and reports `device_unavailable`. The device report separates queue drops, underruns and the driver’s estimated output delay from confirmation lag. These counters cannot prove what someone heard.
+
+The current host keeps up to 128 simultaneous voices and 27 queued device blocks. Existing voices keep playing when full. Additional starts are refused in call order and counted in `audio.mix.refused`. Network playback starts with up to three extra blocks (25 ms) to absorb short corrections. Local playback has no such lead. An overfull device queue drops the incoming block. These presentation budgets need hardware qualification. They do not limit the number of samples in a ROM.
+
 ## Planned DevKit workflow
 
-The exporter already accepts [specific mesh and audio inputs](adr/0004-cartridge-budget-and-export.md#export-a-script-project). Packaging is not audition or playback. The [integrated workflow](https://github.com/nethercore-systems/nethercore-ax/issues/261) is still ahead:
+The exporter already accepts [specific mesh and audio inputs](adr/0004-cartridge-budget-and-export.md#export-a-script-project). Game playback for samples works today. Workshop audition is separate. The [integrated workflow](https://github.com/nethercore-systems/nethercore-ax/issues/261) is still ahead:
 
 1. Open the same project in the AX DevKit editor beside your external Luau editor. Keep changing rules and rerunning as above; [autocomplete](https://github.com/nethercore-systems/nethercore-ax/issues/247) is separate.
 2. Import art and sound, inspect the mesh, [scrub a clip](https://github.com/nethercore-systems/nethercore-ax/issues/164) and [audition a cue](https://github.com/nethercore-systems/nethercore-ax/issues/165). Place two player spawns and [two instances of one pickup mesh](https://github.com/nethercore-systems/nethercore-ax/issues/256). Set their numeric `amount` fields to 25 and 10, then save.

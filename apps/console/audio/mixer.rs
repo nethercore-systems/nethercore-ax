@@ -1,0 +1,283 @@
+//! One stereo mix for every output. Only confirmed tick records reach here.
+use ax_core::{
+    cartridge::{Rom, Sample},
+    game::{AudioTick, Sound},
+    scheduler::TICK_HZ,
+};
+use glam::DVec3;
+use serde::Serialize;
+
+pub const RATE: u32 = 48_000;
+pub const FRAMES: usize = RATE as usize / TICK_HZ as usize;
+const _: () = assert!(RATE.is_multiple_of(TICK_HZ as u32));
+pub type Stereo = [f32; 2];
+pub type Block = [Stereo; FRAMES];
+
+// Provisional presentation work budget. A full mixer keeps existing voices
+// and refuses new starts in call order. It never changes Game execution.
+const VOICES: usize = 128;
+
+#[derive(Clone, Copy)]
+struct Listener {
+    at: DVec3,
+    right: DVec3,
+}
+
+impl Listener {
+    fn select(sounds: &[Sound], local: Option<u8>) -> Self {
+        let mut shared = Self {
+            at: DVec3::ZERO,
+            right: DVec3::X,
+        };
+        for &sound in sounds {
+            if let Sound::Listener {
+                slot,
+                position,
+                right,
+            } = sound
+            {
+                let ear = Self {
+                    at: glam::Vec3::from(position).as_dvec3(),
+                    right: glam::Vec3::from(right).as_dvec3().normalize(),
+                };
+                if Some(slot) == local {
+                    return ear;
+                }
+                if slot == 0 {
+                    shared = ear
+                }
+            }
+        }
+        shared
+    }
+
+    fn levels(&self, gain: f32, pan: f32, source: Option<([f32; 3], f64)>) -> Stereo {
+        let mut level = f64::from(gain) / 32768.;
+        let mut balance = f64::from(pan);
+        if let Some((position, radius)) = source {
+            let delta = glam::Vec3::from(position).as_dvec3() - self.at;
+            let distance = delta.length();
+            if distance > 0. {
+                level *= (radius / distance).min(1.);
+                balance = (balance + delta.dot(self.right) / distance).clamp(-1., 1.);
+            }
+        }
+        [
+            (level * (1. - balance.max(0.))) as f32,
+            (level * (1. + balance.min(0.))) as f32,
+        ]
+    }
+}
+
+struct Voice<'a> {
+    id: u32,
+    asset: usize,
+    sample: Sample<'a>,
+    looping: bool,
+    gain: f32,
+    pan: f32,
+    source: Option<([f32; 3], f64)>,
+    levels: Stereo,
+    // Numerator in source frames times RATE. Integral rates at unity pitch
+    // stay exact, including a 44.1 kHz loop after many small pulls.
+    cursor: f64,
+    step: f64,
+}
+
+impl Voice<'_> {
+    fn mix(&mut self, out: &mut [Stereo]) -> bool {
+        let s = &self.sample;
+        let range = if self.looping {
+            s.loop_frames.clone().unwrap_or(0..s.frames)
+        } else {
+            0..s.frames
+        };
+        let stride = usize::from(s.channels);
+        let start = f64::from(range.start) * f64::from(RATE);
+        let end = f64::from(range.end) * f64::from(RATE);
+        for frame in out {
+            let source = self.cursor / f64::from(RATE);
+            // A fractional position immediately below end can round up on division.
+            let index = (source as usize).min(range.end as usize - 1);
+            let fraction = (source - index as f64) as f32;
+            let next = if index + 1 < range.end as usize {
+                Some(index + 1)
+            } else {
+                self.looping.then_some(range.start as usize)
+            };
+            for (lane, mixed) in frame.iter_mut().enumerate() {
+                let get = |at: usize| f32::from(s.pcm[at * stride + lane.min(stride - 1)]);
+                let a = get(index);
+                let b = next.map_or(0., get);
+                *mixed += (a + (b - a) * fraction) * self.levels[lane];
+            }
+            self.cursor += self.step;
+            if self.cursor >= end {
+                if !self.looping {
+                    return false;
+                }
+                self.cursor = start + (self.cursor - end) % (end - start);
+            }
+        }
+        true
+    }
+}
+
+#[derive(Default, Serialize)]
+pub struct Stats {
+    pub starts: u64,
+    pub refused: u64,
+    pub peak_voices: usize,
+    pub peak_pending_ticks: usize,
+    pub max_confirmation_lag: i32,
+    pub ticks: u64,
+}
+
+pub struct Mixer<'a> {
+    rom: &'a Rom<'a>,
+    local: Option<u8>,
+    voices: Vec<Voice<'a>>,
+    pub stats: Stats,
+}
+
+impl<'a> Mixer<'a> {
+    pub const BYTES: usize = VOICES * size_of::<Voice<'a>>() + size_of::<Block>();
+
+    pub fn new(rom: &'a Rom<'a>, local: Option<u8>) -> Self {
+        Self {
+            rom,
+            local,
+            voices: Vec::with_capacity(VOICES),
+            stats: Stats::default(),
+        }
+    }
+
+    pub fn begin(&mut self, tick: &AudioTick<'_>, mut started: impl FnMut(u32, &'a str, bool)) {
+        let ear = Listener::select(tick.sounds, self.local);
+        self.stats.ticks += 1;
+        self.stats.max_confirmation_lag = self.stats.max_confirmation_lag.max(tick.lag);
+        self.stats.peak_pending_ticks = self.stats.peak_pending_ticks.max(tick.pending);
+        self.voices.retain(|v| {
+            !v.looping
+                || tick.sounds.iter().any(|s| {
+                    matches!(*s, Sound::Voice { id, sample, looping: true, .. }
+                    if id == v.id && sample == v.asset)
+                })
+        });
+        for &sound in tick.sounds {
+            let Sound::Voice {
+                id,
+                sample: asset,
+                looping,
+                gain,
+                pitch,
+                pan,
+                source,
+            } = sound
+            else {
+                continue;
+            };
+            if looping && let Some(v) = self.voices.iter_mut().find(|v| v.looping && v.id == id) {
+                v.step = f64::from(v.sample.sample_rate) * pitch;
+                v.gain = gain;
+                v.pan = pan;
+                v.source = source;
+                continue;
+            }
+            if self.voices.len() == VOICES {
+                self.stats.refused += 1;
+                continue;
+            }
+            let sample = self.rom.sample_at(asset).expect("admitted Game sample");
+            self.stats.starts += 1;
+            started(id, sample.id, looping);
+            self.voices.push(Voice {
+                id,
+                asset,
+                looping,
+                gain,
+                pan,
+                source,
+                levels: [0.; 2],
+                cursor: 0.,
+                step: f64::from(sample.sample_rate) * pitch,
+                sample,
+            });
+        }
+        for v in &mut self.voices {
+            v.levels = ear.levels(v.gain, v.pan, v.source);
+        }
+        self.stats.peak_voices = self.stats.peak_voices.max(self.voices.len());
+    }
+
+    pub fn pull(&mut self, out: &mut [Stereo]) {
+        out.fill([0.; 2]);
+        self.voices.retain_mut(|v| v.mix(out));
+    }
+}
+
+#[test]
+fn pulse_motor_survives_partitioned_pulls_and_a_full_mixer() {
+    crate::ax_compile_worker();
+    let cart = ax_core::cartridge::export::build(std::path::Path::new("examples/pulse")).unwrap();
+    let budgets = crate::Budgets::new(32 << 20);
+    let mut slot = crate::CartridgeSlot::new(&budgets);
+    slot.read_rom(cart.bytes(), None).unwrap();
+    let rom = slot.installed().unwrap();
+    let mut whole = Mixer::new(rom, None);
+    let mut split = Mixer::new(rom, None);
+    let motor = rom.samples().position(|s| s.id == "drive").unwrap();
+    let voice = |id| Sound::Voice {
+        id,
+        sample: motor,
+        looping: true,
+        gain: 0.5,
+        pitch: 1.,
+        pan: 0.,
+        source: None,
+    };
+    let mut a = [[0.; 2]; FRAMES];
+    let mut b = a;
+    // Run past the authored 24 kHz loop point, then fill every free voice.
+    for tick in 0..26 {
+        let sounds = if tick == 25 {
+            (0..=VOICES as u32).map(voice).collect()
+        } else {
+            vec![voice(0)]
+        };
+        let row = AudioTick {
+            tick,
+            lag: 0,
+            sounds: &sounds,
+            pending: 1,
+        };
+        whole.begin(&row, |_, _, _| {});
+        split.begin(&row, |_, _, _| {});
+        whole.pull(&mut a);
+        for part in b.chunks_mut(31) {
+            split.pull(part);
+        }
+        assert_eq!(a, b);
+        if tick < 25 {
+            assert_eq!(whole.stats.starts, 1);
+            let sample = &whole.voices[0].sample;
+            assert_eq!(
+                a[0][0],
+                f32::from(sample.pcm[(tick as usize * FRAMES / 2) % 4800]) / 65536.
+            );
+        }
+    }
+    assert_eq!(whole.stats.refused, 1);
+    assert_eq!(whole.stats.starts, VOICES as u64);
+    whole.begin(
+        &AudioTick {
+            tick: 26,
+            lag: 0,
+            sounds: &[],
+            pending: 1,
+        },
+        |_, _, _| unreachable!(),
+    );
+    whole.pull(&mut a);
+    assert_eq!(a, [[0.; 2]; FRAMES]);
+}

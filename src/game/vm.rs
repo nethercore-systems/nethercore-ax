@@ -9,7 +9,7 @@ mod baseline;
 mod diagnostic;
 mod models;
 
-use super::{Context, Fault, Game, Outcome, OutcomeKind, Screen, View};
+use super::{Context, Fault, Game, Outcome, OutcomeKind, Screen, Sound, View};
 use crate::{
     Sample,
     cartridge::scene::{Property, Scene},
@@ -168,6 +168,7 @@ impl Vm {
             .map(|m| (15 * m.node_count + m.clip_count) as u32)
             .sum::<u32>();
         let catalog_work = model_work
+            + rom.map_or(0, |r| r.samples().len() as u32)
             + assets()
                 .map(|m| 3 + m.skin.map_or(0, |s| s.clip_count() as u32))
                 .sum::<u32>();
@@ -274,11 +275,17 @@ impl Vm {
                     count += 1;
                 }
                 ffi::lua_pushinteger(l, count);
+                ffi::lua_createtable(l, 0, rom.map_or(0, |r| r.samples().len() as _));
+                for (index, sample) in rom.into_iter().flat_map(|r| r.samples()).enumerate() {
+                    ffi::lua_pushlstring(l, sample.id.as_ptr().cast(), sample.id.len());
+                    ffi::lua_pushinteger(l, index as _);
+                    ffi::lua_rawset(l, -3);
+                }
                 ffi::lua_pushcfunction(l, crate::collision::game::query);
                 // The loader and authority share only the guest table, never trusted globals.
                 Bindings::Game.push(l);
                 load(l, c"game", &guest, ffi::lua_gettop(l));
-                guest_call(l, 7, 4);
+                guest_call(l, 8, 4);
                 ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.cart".as_ptr());
                 for (key, name) in [
                     (c"ax.draw", "draw"),
@@ -616,7 +623,11 @@ impl Vm {
         })
     }
 
-    pub(super) fn update(&mut self, inputs: &[Sample]) -> Result<Option<Outcome>, Fault> {
+    pub(super) fn update(
+        &mut self,
+        inputs: &[Sample],
+        sounds: &mut Vec<Sound>,
+    ) -> Result<Option<Outcome>, Fault> {
         let mut outcome = None;
         // Per slot: 35 sample table writes (including nested fields) and one result entry.
         self.run("update", 36 * inputs.len() as u32, |l| unsafe {
@@ -655,7 +666,28 @@ impl Vm {
                 ffi::lua_rawsetfield(l, -2, c"motion".as_ptr());
                 ffi::lua_rawseti(l, -2, (i + 1) as _);
             }
-            guest_call(l, 1, 1);
+            guest_call(l, 1, 2);
+            if ffi::lua_type(l, -1) != ffi::LUA_TNIL {
+                let count = ffi::lua_objlen(l, -1);
+                let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
+                if meter.charge((count * (1 + Sound::FIELDS)) as u32).is_err() {
+                    ffi::lua_pushnil(l);
+                    ffi::lua_error(l);
+                }
+                sounds.reserve_exact(count);
+                for i in 1..=count {
+                    ffi::lua_rawgeti(l, -1, i as _);
+                    let values = std::array::from_fn(|field| {
+                        ffi::lua_rawgeti(l, -1, (field + 1) as _);
+                        let value = ffi::lua_tonumber(l, -1);
+                        ffi::lua_pop(l, 1);
+                        value
+                    });
+                    sounds.push(Sound::from_row(values));
+                    ffi::lua_pop(l, 1);
+                }
+            }
+            ffi::lua_pop(l, 1);
             if ffi::lua_type(l, -1) != ffi::LUA_TNIL {
                 outcome = Some(read_outcome(l));
             }
@@ -830,7 +862,7 @@ return {
         let initial = local.save();
         for vm in [&mut local, &mut ordinary] {
             vm.draw(None, &[], Screen::HEADLESS, 0)?;
-            vm.update(&[Sample::default()])?;
+            vm.update(&[Sample::default()], &mut Vec::new())?;
         }
         assert_eq!(local.requested_bytes(), ordinary.requested_bytes());
         assert!(diagnostics.take().is_none());
@@ -843,7 +875,7 @@ return {
             local.restore(&initial)?;
             local.draw(None, &[], Screen::HEADLESS, 0)?;
             assert!(diagnostics.take().is_none());
-            local.update(&[Sample::default()])?;
+            local.update(&[Sample::default()], &mut Vec::new())?;
         }
         Ok(())
     }

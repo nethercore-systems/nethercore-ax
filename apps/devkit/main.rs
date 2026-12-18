@@ -66,7 +66,10 @@ Pack short effects and music in ax.toml
   harbour = {source='audio/bay.wav', usage='ambience'}
   Run export and inspect rom to see channels, frames and stored sizes.
   A loop ends just before the last number, in output frames. The example
-  engine needs one second of sound. Playback is still in development.
+  engine needs one second of sound. In update(), use ax.sound(1, 'fire')
+  once per shot and ax.loop(2, 'engine', {gain=0.3, pitch=1.2}) each tick
+  while driving. See Pulse for ax.listener and an example bank.toml.
+  Games play samples. Streams currently support packaging and inspection.
 
 Test two sticks and two buttons with rollback
   ax-devkit copy pulse duel

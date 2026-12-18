@@ -11,7 +11,8 @@ use std::{
 };
 use wav_io::reader::Reader;
 
-const FORMAT: &str = "expected PCM16 WAV, mono/stereo at 44100 or 48000 Hz, 16-byte fmt and one whole-frame data chunk";
+const FORMAT: &str =
+    "expected PCM16 WAV, mono/stereo at 8000–48000 Hz, 16-byte fmt and one whole-frame data chunk";
 const ENCODE: &str = "cannot encode recording with pinned Opus settings";
 const SKIP: u16 = 120; // Restricted low delay at 48 kHz; verify against the live encoder.
 
@@ -151,7 +152,7 @@ impl Wave {
         let h = reader.read_header().map_err(|_| FORMAT)?;
         let align = h.channels * 2;
         let data = reader.cur.get_ref();
-        if !matches!(h.sample_rate, 44100 | 48000)
+        if !qoa::supported_rate(h.sample_rate)
             || h.bits_per_sample != 16
             || data[28..32] != (h.sample_rate * u32::from(align)).to_le_bytes()
             || data[32..34] != align.to_le_bytes()

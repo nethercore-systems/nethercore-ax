@@ -12,7 +12,8 @@ use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 #[cfg(test)]
 mod tests;
 
-pub(super) struct Offline {
+pub(super) struct Offline<'a> {
+    sound: Option<crate::audio::Output<'a>>,
     pub(super) reset: bool,
     pub(super) game: Game,
     pub(super) locals: Vec<Option<u8>>,
@@ -20,10 +21,11 @@ pub(super) struct Offline {
     schema: ActionSchema,
 }
 
-impl Offline {
+impl Offline<'_> {
     fn new(game: Game, schema: ActionSchema, slots: usize) -> Result<Self> {
         let history = local_history(&schema, slots, WINDOW)?;
         Ok(Self {
+            sound: None,
             reset: false,
             game,
             locals: history.local_slots().map(Some).collect(),
@@ -37,11 +39,16 @@ impl Offline {
         seats: &mut Seats<Id>,
     ) -> Result<()> {
         seats.poll_pads(elapsed.as_nanos() as u64)?;
-        self.game.dispatch_checked(
+        self.game.dispatch_audio(
             elapsed,
             8,
             |frame| self.history.step(frame, &self.schema, seats.row(frame)?),
             |_| {},
+            |tick| {
+                if let Some(output) = self.sound.as_mut() {
+                    output.tick(tick)
+                }
+            },
         )?;
         if self.game.work().stalls >= MAX_STALLS {
             return Err(Failure::host("stall_limit", "game"));
@@ -59,9 +66,17 @@ pub fn play(
     slots: usize,
 ) -> Result<bool> {
     let seats = Seats::new(&schema, slots, 0)?;
-    let offline = Offline::new(game, schema, slots)?;
+    let mut offline = Offline::new(game, schema, slots)?;
+    offline.sound = crate::audio::Output::new(
+        asset,
+        budgets,
+        offline.locals.first().copied().flatten(),
+        crate::audio::Route::Live,
+        None,
+    )?;
     let _charge = reserve_views(budgets, offline.locals.len())?;
-    install(events, asset, budgets, seats, Some(offline), None)
+    let mute = offline.sound.as_ref().and_then(crate::audio::Output::mute);
+    install(events, asset, budgets, seats, Some(offline), None, mute)
 }
 
 pub(super) type Views = (Option<crate::View>, Option<crate::View>, bool);
@@ -133,9 +148,10 @@ pub(crate) fn peer(
     asset: &Rom<'_>,
     budgets: &Budgets,
     peer: Peer<'_>,
+    mute: Option<crate::audio::Mute>,
 ) -> Result<()> {
     let seats = Seats::new(peer.schema, 1, 0)?;
-    install(events, asset, budgets, seats, None, Some(peer)).map(|_| ())
+    install(events, asset, budgets, seats, None, Some(peer), mute).map(|_| ())
 }
 
 fn install<'a>(
@@ -143,8 +159,9 @@ fn install<'a>(
     asset: &'a Rom<'a>,
     budgets: &'a Budgets,
     seats: Seats,
-    offline: Option<Offline>,
+    offline: Option<Offline<'a>>,
     peer: Option<Peer<'_>>,
+    mute: Option<crate::audio::Mute>,
 ) -> Result<bool> {
     let mut artifacts = Vec::new();
     let generation = Generation::default();
@@ -160,6 +177,7 @@ fn install<'a>(
             artifacts: &mut artifacts,
         },
     );
+    host.mute = mute;
     host.offline = offline;
     host.display.required = peer.is_some();
     host.peer = peer;

@@ -299,7 +299,7 @@ fn restore_replays_game_rng_not_document_state() {
     let image = vm.save();
     let inputs = [crate::Sample::default(); 2];
     let update = |vm: &mut super::Vm| {
-        let result = vm.update(&inputs).unwrap().unwrap();
+        let result = vm.update(&inputs, &mut Vec::new()).unwrap().unwrap();
         // Quiescent VM: these queries neither allocate nor advance the GC.
         unsafe {
             assert_eq!(lua_gc(vm.l, LUA_GCISRUNNING, 0), 0);
@@ -627,10 +627,20 @@ fn profiles(policy: &Value) -> BTreeMap<&'static str, Surface> {
     let mut profiles = BTreeMap::from([("Game", game_rows)]);
     let vm = game.vm.as_mut().unwrap();
     let inputs = [crate::Sample::default(); 2];
-    if let Some(early) = probe("Game", "update.1", "no result", vm.update(&inputs)) {
+    if let Some(early) = probe(
+        "Game",
+        "update.1",
+        "no result",
+        vm.update(&inputs, &mut Vec::new()),
+    ) {
         panic!("{}", diff("Game", "update.1", Value::Null, json!(early)));
     }
-    let result = probe("Game", "update.2", "two read receipts", vm.update(&inputs));
+    let result = probe(
+        "Game",
+        "update.2",
+        "two read receipts",
+        vm.update(&inputs, &mut Vec::new()),
+    );
     for tick in [1, 2] {
         let count = result.as_ref().and_then(|r| r.values.get(&tick)).copied();
         let count = completed("Game", count).unwrap_or_else(|error| panic!("{error}"));

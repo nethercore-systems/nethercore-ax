@@ -75,6 +75,28 @@ The [playable round](../examples/pickup/round.luau) uses `ax.held(slot, 1)` for 
 
 For vectors, scalars and deltas, `i` is 1 or 2. With look and wheel declared as deltas in that order, read `s.deltas[1]` for look and `s.deltas[2]` for wheel. To report a score, pickup calls `ax.finish_match({scores = score})` in `update()`. Only a [confirmed result](adr/0006-gameplay-lifecycle-and-multiplayer.md#when-an-outcome-may-leave-the-simulation) leaves Game.
 
+### Play samples in `update()`
+
+Declare effects in [`ax.toml`](console.md#check-the-game-mix) under `[samples]`. Give each event a numeric ID that you can reproduce on a corrected tick. Here a pilot keeps one motor running and can fire while moving.
+
+```luau
+ax.listener({x, y, -20}, {1, 0, 0}, pilot)
+if moving then
+    ax.loop(pilot, "drive", {position={x, y, 0}, distance=55, gain=0.17, pitch=0.9})
+end
+if justFired then
+    ax.sound(100 + pilot, "fire", {gain=0.22, pan=-0.3})
+end
+```
+
+- `ax.sound(id, sample, options?)` plays the whole recording once, ignoring any loop range. Reusing an ID on the next tick fires another shot. Keep IDs unique within one tick and kind. IDs are integers from 0 through 4294967295.
+- `ax.loop(id, sample, options?)` starts at frame zero, then repeats the declared interval or the whole sample. Issue it each tick. The same ID and sample keep their playhead as options change. Omit the call for a tick to stop, or choose a different sample to restart.
+- `ax.listener(position, right, slot?)` sets the ear for this tick. Supply three numbers in each array and a nonzero right vector. Supply at most one listener per slot and one common listener with no slot. The Console selects the first local slot, then the common listener if that slot has none, then the origin facing right along +X. A spectator uses the common listener or the origin. Emit for all players during simulation. Cameras and split views never multiply a sound.
+
+Options are copied at the call. `gain` is a nonnegative multiplier, `pitch` a positive playback speed. Both default to 1. `pan` ranges from −1 (left) through 0 (unchanged) to +1 (right). A positioned source uses the direction along the listener’s right vector plus pan, clamped to that range. Center keeps both channels at full gain. A hard pan attenuates the opposite channel to silence. Beyond `distance` (positive, default 1), gain falls by the ratio of that distance to actual separation. `distance` requires `position`. A shot stays at its launch position. A loop can move.
+
+Only confirmed ticks reach the device. A correction replaces the entire predicted tick, including any cancelled shot or changed parameters. Pending network confirmation delays playback. A later update cannot retract an audible one-shot. Game code never reads the device, PCM or playback position. Try the two pilots in [Pulse](../examples/pulse/main.luau) and [check the bank shot](console.md#check-the-game-mix).
+
 ### Use a Blender material
 
 Export indexed triangles. For several objects or moving parts, see [intact models](#draw-an-intact-blender-model). In `ax.toml`, add `[meshes]` with `sign = "sign/mesh.gltf"` or `sign = "sign/mesh.glb"`. Use a separate folder for each ID. For glTF Separate, keep `mesh.bin` and the PNG files alongside `mesh.gltf`. GLB embeds them. Use **Assets → Refresh** after a re-export. Use **Orbit** to check each side.
