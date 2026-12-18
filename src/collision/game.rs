@@ -103,11 +103,18 @@ impl Query {
 
 // All helpers use the table at the top, restore the stack on success and
 // abandon it on rejection. Only raw reads; never coerce strings to numbers.
-unsafe fn dense(l: State, max: usize) -> Result<usize> {
-    unsafe { sequence(l, max, INVALID) }
+unsafe fn sequence(l: State, max: usize, overflow: &'static CStr) -> Result<usize> {
+    unsafe { entries(l, max, overflow, |_| Ok(())) }
 }
 
-unsafe fn sequence(l: State, max: usize, overflow: &'static CStr) -> Result<usize> {
+// Visit values while checking keys. Use the actual index, never the order
+// of Luau's array and hash storage. The visitor leaves the stack unchanged.
+unsafe fn entries(
+    l: State,
+    max: usize,
+    overflow: &'static CStr,
+    mut visit: impl FnMut(usize) -> Result<()>,
+) -> Result<usize> {
     unsafe {
         if ffi::lua_type(l, -1) != ffi::LUA_TTABLE {
             return Err(INVALID);
@@ -115,20 +122,27 @@ unsafe fn sequence(l: State, max: usize, overflow: &'static CStr) -> Result<usiz
         let mut count = 0;
         let mut highest = 0;
         let mut valid_keys = true;
-        ffi::lua_pushnil(l);
-        while ffi::lua_next(l, -2) != 0 {
+        let mut cursor = 0;
+        loop {
+            cursor = ffi::lua_rawiter(l, -1, cursor);
+            if cursor < 0 {
+                break;
+            }
             if count == max {
                 return Err(overflow);
             }
             if ffi::lua_type(l, -2) == ffi::LUA_TNUMBER {
                 let k = ffi::lua_tonumber(l, -2);
                 valid_keys &= (1.0..=max as f64).contains(&k) && k.fract() == 0.0;
-                highest = highest.max(k as usize);
+                if valid_keys {
+                    highest = highest.max(k as usize);
+                    visit(k as usize - 1)?;
+                }
             } else {
                 valid_keys = false;
             }
             count += 1;
-            ffi::lua_pop(l, 1);
+            ffi::lua_pop(l, 2);
         }
         // Distinct positive integer keys with max == count are exactly 1..n.
         (valid_keys && highest == count)
@@ -143,8 +157,7 @@ unsafe fn tag<T>(
     parse: impl FnOnce(&[u8]) -> Option<T>,
 ) -> Result<T> {
     unsafe {
-        ffi::lua_rawgeti(l, -1, index);
-        if ffi::lua_type(l, -1) != ffi::LUA_TSTRING {
+        if ffi::lua_rawgeti(l, -1, index) != ffi::LUA_TSTRING {
             return Err(INVALID);
         }
         let mut len = 0;
@@ -157,8 +170,7 @@ unsafe fn tag<T>(
 
 unsafe fn number(l: State, index: usize) -> Result<f64> {
     unsafe {
-        ffi::lua_rawgeti(l, -1, index as _);
-        if ffi::lua_type(l, -1) != ffi::LUA_TNUMBER {
+        if ffi::lua_rawgeti(l, -1, index as _) != ffi::LUA_TNUMBER {
             return Err(INVALID);
         }
         let n = ffi::lua_tonumber(l, -1);
@@ -174,8 +186,7 @@ unsafe fn uint(l: State, index: usize) -> Result<u32> {
         .ok_or(INVALID)
 }
 
-unsafe fn component(l: State, index: usize) -> Result<f32> {
-    let n = unsafe { number(l, index)? };
+fn component(n: f64) -> Result<f32> {
     let x = n as f32;
     (valid(x) && (n == 0.0 || x != 0.0))
         .then_some(x + 0.0)
@@ -185,12 +196,16 @@ unsafe fn component(l: State, index: usize) -> Result<f32> {
 unsafe fn vector(l: State, index: usize, dim: usize) -> Result<[f32; 3]> {
     unsafe {
         ffi::lua_rawgeti(l, -1, index as _);
-        if dense(l, dim)? != dim {
-            return Err(INVALID);
-        }
         let mut v = [0.0; 3];
-        for (i, x) in v[..dim].iter_mut().enumerate() {
-            *x = component(l, i + 1)?;
+        let count = entries(l, dim, INVALID, |i| {
+            if ffi::lua_type(l, -1) != ffi::LUA_TNUMBER {
+                return Err(INVALID);
+            }
+            v[i] = component(ffi::lua_tonumber(l, -1))?;
+            Ok(())
+        })?;
+        if count != dim {
+            return Err(INVALID);
         }
         ffi::lua_pop(l, 1);
         Ok(v)
@@ -198,7 +213,7 @@ unsafe fn vector(l: State, index: usize, dim: usize) -> Result<[f32; 3]> {
 }
 
 unsafe fn radius(l: State, index: usize) -> Result<f32> {
-    let r = unsafe { component(l, index)? };
+    let r = component(unsafe { number(l, index)? })?;
     (r > 0.0).then_some(r).ok_or(INVALID)
 }
 
@@ -207,7 +222,7 @@ unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
         if ffi::lua_gettop(l) != 2 || ffi::lua_toboolean(l, 1) == 0 {
             return Err(INVALID);
         }
-        let fields = dense(l, 10)?;
+        let fields = sequence(l, 10, INVALID)?;
         if fields < 9 {
             return Err(INVALID);
         }
@@ -257,7 +272,7 @@ unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
                 tag(l, 10, |name| (name == b"normal").then_some(()))?;
             }
             let direction = vector(l, 4, dim)?;
-            let limit = component(l, 5)?;
+            let limit = component(number(l, 5)?)?;
             if limit < 0.0 {
                 return Err(INVALID);
             }
@@ -273,24 +288,30 @@ unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
         ffi::lua_pop(l, 1);
         ffi::lua_rawgeti(l, -1, 8);
         let exclusions = sequence(l, max, c"exclusion_limit")?;
-        let large = n.max(exclusions) > SMALL;
+        let slots = n.max(exclusions);
+        let capacity = if slots <= SMALL { SMALL } else { ARENA };
         let (bytes, work) = match &query {
-            Query::Ball { .. } => (1280 + 448 * n, 192),
+            Query::Ball { .. } => (1280 + 448 * n, 192 * n),
             // Existing distance/ID calls reserve one pair per candidate.
             // A cart can observe the exact dispatch that returns "budget".
-            Query::Ray { normal: false, .. } if !large => (1024 + 128 * n, 96),
+            Query::Ray { normal: false, .. } if slots <= SMALL => (1024 + 128 * n, 96 * n),
             Query::Ray { normal, .. } => {
-                // All candidates fit the fixed arrays below. Only the capped
-                // prefix needs output tables, one more per requested normal.
-                let slots = if large { ARENA } else { SMALL };
-                let output = if *normal { 256 } else { 128 };
-                (64 * slots + output * cap.min(n), 96)
+                let results = cap.min(n);
+                let output = results * if *normal { 256 } else { 128 };
+                // Validate and cast every candidate. Only a sorted prefix
+                // needs to retain a possible hit for each one.
+                let (reserved, retained) = if cap == 1 {
+                    (slots.max(SMALL), results)
+                } else {
+                    (capacity, n)
+                };
+                (64 * reserved + output, 64 * n + 32 * retained)
             }
         };
         if !meter.reserve_query(bytes) {
             return Err(c"budget");
         }
-        charge(l, meter, work * n as u32);
+        charge(l, meter, work as u32);
         let batch = Batch {
             query,
             dim,
@@ -299,10 +320,12 @@ unsafe fn cast(l: State, meter: &Meter) -> Result<()> {
             n,
             exclusions,
         };
-        if large {
-            batch.scan::<ARENA>(l)
+        if cap == 1 {
+            batch.scan::<ARENA, 1>(l)
+        } else if capacity == SMALL {
+            batch.scan::<SMALL, SMALL>(l)
         } else {
-            batch.scan::<SMALL>(l)
+            batch.scan::<ARENA, ARENA>(l)
         }
     }
 }
@@ -317,9 +340,24 @@ struct Batch {
 }
 
 impl Batch {
-    unsafe fn scan<const N: usize>(&self, l: State) -> Result<()> {
-        // Hit and both ID arrays together fit the reserved 64 bytes per slot.
-        const { assert!(size_of::<Hit>() + 2 * size_of::<u32>() <= 64) }
+    unsafe fn scan<const N: usize, const K: usize>(&self, l: State) -> Result<()> {
+        // Even the minimum reservation holds both ID sets and a single hit.
+        const {
+            assert!(K == 1 || K == N);
+            let slots = if K == 1 { SMALL } else { N };
+            assert!(K * size_of::<Hit>() + 2 * N * size_of::<u32>() <= 64 * slots);
+        }
+        let deepest = matches!(
+            self.query,
+            Query::Ball {
+                op: Op::Contact,
+                ..
+            }
+        );
+        let order = |a: &Hit, b: &Hit| {
+            let metric = a.metric.total_cmp(&b.metric);
+            (if deepest { metric.reverse() } else { metric }).then(a.id.cmp(&b.id))
+        };
         unsafe {
             let mut excluded = [0; N];
             let excluded = &mut excluded[..self.exclusions];
@@ -332,11 +370,11 @@ impl Batch {
             ffi::lua_pop(l, 1);
             ffi::lua_rawgeti(l, -1, 6);
             let mut ids = [0; N];
-            let mut hits = [Hit::default(); N];
+            let mut hits = [Hit::default(); K];
             let mut count = 0;
             for i in 0..self.n {
                 ffi::lua_rawgeti(l, -1, (i + 1) as _);
-                if dense(l, 5)? != 5 {
+                if sequence(l, 5, INVALID)? != 5 {
                     return Err(INVALID);
                 }
                 let id = uint(l, 2)?;
@@ -352,22 +390,18 @@ impl Batch {
                     {
                         return Err(INVALID);
                     }
-                    hits[count] = hit;
-                    count += 1;
+                    if count < K {
+                        hits[count] = hit;
+                        count += 1;
+                    } else if order(&hit, &hits[0]).is_lt() {
+                        hits[0] = hit;
+                    }
                 }
                 ffi::lua_pop(l, 1);
             }
-            let deepest = matches!(
-                self.query,
-                Query::Ball {
-                    op: Op::Contact,
-                    ..
-                }
-            );
-            hits[..count].sort_unstable_by(|a, b| {
-                let order = a.metric.total_cmp(&b.metric);
-                (if deepest { order.reverse() } else { order }).then(a.id.cmp(&b.id))
-            });
+            if K > 1 {
+                hits[..count].sort_unstable_by(order);
+            }
             let result = &hits[..count.min(self.cap)];
             ffi::lua_createtable(l, result.len() as _, 0);
             for (i, h) in result.iter().enumerate() {

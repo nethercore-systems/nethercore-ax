@@ -40,9 +40,14 @@
       }
     },
     {
-      "name":"crossfire", "ticks":2, "held":[1,1],
+      "name":"crossfire", "ticks":14, "held":[1,1],
       "axes":[[0,1,"aim",[16000,20000]], [0,2,"aim",[-16000,20000]]],
-      "expect":{"version":1,"seed":2,"tick":0,"scores":[1,1]}
+      "expect":{"version":1,"seed":2,"tick":0,"scores":[1,1]},
+      "replay":{
+        "remote":1,"from":0,"depth":12,"stalls":1,
+        "watches":[["shots",1],["shots",2],["rail",1],["rail",2],["score",1],["score",2]],
+        "checks":[[0,[1,1,1,1,1,1]], [1,[1,1,1,1,1,1]], [13,[1,1,1,1,1,1]]]
+      }
     }
   ]
 }
