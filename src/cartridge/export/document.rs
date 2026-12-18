@@ -1,6 +1,6 @@
 //! Single-document authoring service. The host owns the project and grants;
 //! Luau decides what constitutes an edit and when to undo, redo or save it.
-use super::{Declarations, Diagnostic, encode_manifest, limited_input, replace};
+use super::{Declarations, Diagnostic, encode_manifest, limited_input, publication::replace};
 use crate::host::{Bindings, HostVm, Profile, charge_native};
 use mlua::{Lua, Table, Value};
 use std::{
@@ -233,9 +233,13 @@ impl Buffer {
         match op {
             "save" => {
                 self.validate(current)?;
-                replace(&self.root.join(NAME), current.as_bytes(), || {
-                    self.unchanged()
-                })?;
+                replace(
+                    &self.root.join(NAME),
+                    current.as_bytes(),
+                    true,
+                    |e| Diagnostic::new("io", e),
+                    || self.unchanged(),
+                )?;
                 self.saved = current.clone();
             }
             "edit" => {

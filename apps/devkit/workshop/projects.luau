@@ -18,6 +18,7 @@ return function(ui,s,examples,refreshAssets)
             s.section = s.importError and 'failure' or 'summary'
         end
         local streams, trackers = ledger and ledger[4], ledger and ledger[5]
+        local exporting = s.panel=='export'
         local testing = s.panel=='test'
         local item = examples[s.example]
         local pos, nextLine, top = offset,line,48
@@ -26,7 +27,18 @@ return function(ui,s,examples,refreshAssets)
         if columns < 1 then columns = 1 end
         if columns > 160 then columns = 160 end
         if event=='paint' then s.frameBox=nil end
-        if testing then
+        if exporting then
+            row('cancelExport','Cancel',8,8,80,32)
+            if not s.importing then
+                row(s.replacing and 'replace' or 'submit',s.replacing and 'Replace' or 'Export',92,8,88,32)
+            end
+            row(false,s.replacing and 'Replace this file in the current folder?' or 'Export saved project to current folder',8,48,width-16,28)
+            local name = s.input:gsub('[\128-\255]','?')..(s.typing and '_' or '')
+            for i=1,#name,columns do
+                row(false,name:sub(i,i+columns-1),8,84+((i-1)//columns)*24,width-16,24,true)
+            end
+            if s.typing then row(false,'File name including .axrom ('..s.folderLimit..' bytes max)',8,204,width-16,28) end
+        elseif testing then
             if s.running then
                 row('stop','Cancel',8,8,80,32)
                 row(false,s.replaying and 'Replaying failure in Console...' or 'Testing saved project...',96,8,width-104,32)
@@ -79,9 +91,11 @@ return function(ui,s,examples,refreshAssets)
                 end
             elseif inspecting then
                 local failed = s.section=='failure'
-                local heading = failed and 'Refresh failed' or ledger[3] and 'Last import / Outdated sizes in bytes' or 'Saved project / Bytes'
+                local heading = if failed then (s.exportFailed and 'Export failed' or 'Refresh failed')
+                    elseif ledger[3] then 'Last import / Outdated sizes in bytes'
+                    elseif ledger[6] then 'Export / '..ledger[6] else 'Saved project / Bytes'
                 row(false,heading,88,8,width-188,32)
-                if (not ledger or ledger[3]) and not s.importing then row('refresh','Refresh',width-96,8,88,32) end
+                if s.assets and (not ledger or ledger[3]) and not s.importing then row('refresh','Refresh',width-96,8,88,32) end
                 if ledger and (streams or trackers or s.importError) then
                     if streams then row('streams','Streams',8,48,84,28,s.section=='streams') end
                     if trackers then row('trackers','Trackers',96,48,88,28,s.section=='trackers') end
@@ -166,7 +180,7 @@ return function(ui,s,examples,refreshAssets)
             end
         end
         if event == 'paint' then
-            if s.typing then
+            if s.typing and not exporting then
                 local prompt = 'New folder ('..s.folderLimit..' bytes max): '
                 local visible = columns-#prompt
                 if visible < 1 then visible = 1 end
@@ -176,6 +190,18 @@ return function(ui,s,examples,refreshAssets)
             local status = if audio and s.message=='' then ledger[1] else s.message
             row(false,s.confirm or status,8,height-34,width-16,28)
             return ancestor
+        end
+        if exporting and (not s.typing or (event~='text' and event~='Backspace')) then
+            local a = ui.update(rows,s,event,x,y,'cancelExport')
+            if event=='Escape' then a='cancelExport' end
+            if a then
+                s.capture=nil
+                if a=='cancelExport' then
+                    s.request=s.importing and 'cancelImport' or 'cancelExport'
+                    s.panel,s.focus,s.typing,s.replacing=nil,'export',nil,nil
+                elseif not s.overflow then s.request=s.replacing and 'replace' or 'export' end
+            end
+            return
         end
         if event == 'Escape' then
             if s.typing then s.typing,s.message=nil,'' return end
@@ -229,7 +255,7 @@ return function(ui,s,examples,refreshAssets)
         end
         if a=='back' then
             s.section=nil
-            s.focus = inspecting and 'ledger' or s.assets and 'sceneBack' or s.romName and 'tree'
+            s.focus = inspecting and (s.assets and 'ledger' or 'export') or s.assets and 'sceneBack' or s.romName and 'tree'
                 or item and 'examples' or 'source'
             s.romName,s.romLine,s.model,s.showMesh = nil,nil,nil,nil
             s.romIndex,s.romCount,s.romMesh = nil,nil,nil

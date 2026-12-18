@@ -3,6 +3,13 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         if s.costs then s.costs[3]=true end
         s.request='refresh'
     end
+    local function exportSaved()
+        if s.dirty then s.message='Save changes before export.'
+        elseif s.importing then s.message='Wait for Refresh or cancel it.'
+        else
+            s.panel,s.focus,s.typing,s.input,s.message,s.overflow='export','submit',true,'','',nil
+        end
+    end
     local panel = projects(ui,s,examples,refreshAssets)
     local file = 'ax.toml'
     local records, fields, ids, names = {}, {}, {}, {}
@@ -131,8 +138,8 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         local bottom = narrow and height-322 or height-42
         s.view = {left,52,right-left,bottom-52}
         if not s.assets then
-            local w = width < 610 and 112 or 168
-            row('tree',w==112 and 'Hierarchy' or hidden and 'Show hierarchy' or 'Hide hierarchy',width-w-8,8,w,32,hidden)
+            local w = doc and width < 680 and 48 or width < 610 and 112 or 168
+            row('tree',w==48 and 'Tree' or w==112 and 'Hierarchy' or hidden and 'Show hierarchy' or 'Hide hierarchy',width-w-8,8,w,32,hidden)
         end
         if not records[s.selected] then s.selected=ids[1] end
         if not index[s.mesh] then s.mesh=meshes[1] end
@@ -166,6 +173,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
                     costsTop += 24
                 else row(false,title..'   '..path,8,84,width-16,26) end
             end
+            row('export','Export',288,8,76,32)
             if s.costs then
                 row(false,s.costs[s.mesh] or '',8,costsTop,width-16,24)
                 row(false,(s.costs[3] and 'Outdated: ' or '')..s.costs[1],8,costsTop+24,width-16,24)
@@ -183,6 +191,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
                 if action then s.capture=nil end
                 if action=='sceneBack' or event=='Escape' then
                     s.assets,s.angle,s.zoom,s.focus = nil,s.sceneAngle,s.sceneZoom,'assets'
+                elseif action=='export' then exportSaved()
                 elseif action=='ledger' then s.panel,s.focus,s.message='ledger','back',''
                 elseif action=='cancelImport' then s.request=action
                 elseif action=='refresh' then refreshAssets()
@@ -203,7 +212,8 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             row('redo','Redo',168,8,54,32)
             row('save',s.dirty and 'Save *' or 'Save',226,8,68,32)
             row('assets','Assets',298,8,68,32)
-            row('test','Test',370,8,60,32)
+            row('test','Test',370,8,54,32)
+            row('export','Export',428,8,72,32)
             row('orbit','Orbit',left+4,56,58,26)
             row('in','Zoom +',left+66,56,70,26)
             row('out','Zoom -',left+140,56,70,26)
@@ -452,6 +462,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             else
                 picker = nil
             end
+        elseif action == 'export' then exportSaved()
         elseif action == 'assets' then
             if (not s.costs or s.costs[3]) and not s.importing then refreshAssets() end
             s.assets,s.sceneAngle,s.sceneZoom,s.focus,s.message=true,s.angle,s.zoom,'sceneBack',''

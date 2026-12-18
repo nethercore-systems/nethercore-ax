@@ -99,11 +99,18 @@ pub struct Job<'a> {
 
 impl<'a> Job<'a> {
     pub fn export(project: &Path, output: &Path) -> Result<Self, Error> {
-        Ok(Self {
-            candidate: build(project).map_err(Error::Build)?,
+        Ok(Self::compiled(
+            build(project).map_err(Error::Build)?,
+            output,
+        ))
+    }
+
+    pub(crate) fn compiled(candidate: Build, output: &Path) -> Self {
+        Self {
+            candidate,
             output: output.to_owned(),
             play: None,
-        })
+        }
     }
 
     pub fn example(
