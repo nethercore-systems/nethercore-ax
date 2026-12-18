@@ -26,6 +26,7 @@ impl std::error::Error for Stop {}
 
 // Development allowances shared by both embeddings, not AX machine limits.
 pub(crate) const FIXTURE_WORK: u32 = 10_000;
+pub(crate) const QUERY_BYTES: usize = 12 * 1024;
 pub(crate) const FIXTURE_WATCHDOG: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -40,7 +41,7 @@ impl Meter {
     pub(crate) fn begin(&self, work: u32, watchdog: Duration) -> Instant {
         let deadline = Instant::now() + watchdog;
         self.remaining.set(work);
-        self.query_bytes.set(12 * 1024);
+        self.query_bytes.set(QUERY_BYTES);
         self.deadline.set(Some(deadline));
         deadline
     }
