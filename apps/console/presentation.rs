@@ -370,7 +370,15 @@ impl<'a> Scene<'a> {
             capture.as_ref().is_some_and(capture::Request::software),
             generation.failure_callback(),
         )
-        .map_err(unsupported)?;
+        .map_err(|reason| {
+            let mut error = unsupported(reason);
+            if let Some(request) = &capture
+                && let Some(hint) = request.adapter_help(reason)
+            {
+                error.detail = Some(format!("{}. {hint}", request.resources()));
+            }
+            error
+        })?;
         let info = adapter.get_info();
         let display = surface
             .map(|s| {

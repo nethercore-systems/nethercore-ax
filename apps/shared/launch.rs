@@ -105,6 +105,11 @@ both controls, press F8, then use Space and the right mouse button.
 F11 toggles fullscreen. F10 alternates integer and fractional scaling
 for games that use a logical canvas. The 3D scene uses native pixels.
 
+Frame capture uses Vulkan. The software-vulkan profile in frames.json
+requires a CPU Vulkan adapter such as Mesa Lavapipe. The vulkan profile
+also allows a GPU. Check available devices with vulkaninfo if installed.
+Run the same scenario without capture to check simulation separately.
+
 Offline help is available via ax-console --help and ax-devkit --help.",
         PLAY_TICKS / TICK_HZ
     ))

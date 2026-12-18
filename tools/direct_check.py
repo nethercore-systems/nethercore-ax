@@ -223,15 +223,13 @@ def capture(root, console, exporter, profile='software-vulkan'):
         raise RuntimeError('enable Python assertions')
     root.mkdir()
     source, play = root/'source', root/'play'
-    play.mkdir()
     shutil.copytree('examples/pickup', source)
     path = source/'main.luau'
     pickup = path.read_text()
     # #213 control: the leading seat determines the far token at contact.
     path.write_text(pickup.replace('ax.mesh(0.25, 0, 0, 16711680)',
                                    'ax.mesh(0.25, 0, 0, if s.score[2] > 0 then 255 else 16711680)'))
-    subprocess.run([exporter, 'export', 'source', 'build.axrom'], cwd=root, timeout=30, check=True)
-    (root/'build.axrom').rename(play/'tokens.axrom')
+    subprocess.run([exporter, 'export', 'source', 'tokens.axrom'], cwd=root, timeout=30, check=True)
     shutil.rmtree(source)
     # Export the checked-in editable project unchanged, then mutate a second copy.
     project = Path('examples/frames')
@@ -244,23 +242,21 @@ def capture(root, console, exporter, profile='software-vulkan'):
         assert len(source_mesh[field]) == len(mesh[field]), field
         for i, (actual, expected) in enumerate(zip(source_mesh[field], mesh[field])):
             assert struct.pack(fmt, *actual) == struct.pack(fmt, *expected), (field, i)
-    subprocess.run([exporter, 'export', 'source', 'build.axrom'], cwd=root, timeout=30, check=True)
-    (root/'build.axrom').rename(play/'game.axrom')
+    # Let the public project test produce the ROM, input stream and both
+    # schedules. Keep its replay receipt for comparison after moving the stage.
+    subprocess.run([exporter, 'test', 'source', '--scenario', 'late'], cwd=root, timeout=90, check=True)
+    stage, = root.glob('ax-test-*')
+    stage.rename(play)
+    (root/'tokens.axrom').rename(play/'tokens.axrom')
     entry = path.read_text()
     marker = 'ax.mesh(0.5, y, 0, tint)'
     assert entry.count(marker) == 1
     path.write_text(entry.replace(marker, ''))
     subprocess.run([exporter, 'export', 'source', 'build.axrom'], cwd=root, timeout=30, check=True)
     (root/'build.axrom').rename(play/'omit.axrom')
-    write_pickup_inputs(play)
-    shutil.copyfile(source/'session.json', play/'session.json')
     shutil.rmtree(source)
-    (play/'wait.bin').write_bytes(recording([(1, 3), (1, 2), (1, 0), (1, 3)]))
+    assert (play/'inputs-0.bin').read_bytes() == recording([(1, 3), (1, 2), (1, 0), (1, 3)])
     (play/'both.bin').write_bytes(recording([(2, 3), (1, 0), (1, 3)]))
-    plan = dict(version=1, watches=[['x', 1], ['x', 2], ['score', 1], ['score', 2]],
-                checks=[[0, [-1, 1, 0, 0]], [1, [-1, 0, 0, 1]], [2, [-2, 2, 0, 1]], [3, [-1, 1, 0, 1]]])
-    for name, remote, arrivals in [('late', 1, [0, 4, 4, 4]), ('straight', None, [])]:
-        (play/name).write_text(json.dumps(dict(plan, remote=remote, arrivals=arrivals)))
     # Freeze every pixel before opening a device. The projected centres are even,
     # so the same derivative quads and top-left rule apply as in pickup-direct.
     w, h = 324, 256
@@ -285,9 +281,9 @@ def capture(root, console, exporter, profile='software-vulkan'):
     print('DevKit', digest(exporter.read_bytes()), 'Console', digest(console.read_bytes()),
           'ROM', digest((play/'game.axrom').read_bytes()), flush=True)
 
-    def run(out, code=0, *, spec=request, cart='game', schedule='late', inputs='wait', **variables):
+    def run(out, code=0, *, spec=request, cart='game', schedule='case-0.json', inputs='inputs-0', **variables):
         args = [console, 'run', cart+'.axrom', '--session', 'session.json', '--ticks', '4',
-                '--input-schema', 'move.json', '--inputs', inputs+'.bin']
+                '--input-schema', 'schema.json', '--inputs', inputs+'.bin']
         if schedule:
             args += ['--record', schedule]
         if spec:
@@ -310,6 +306,8 @@ def capture(root, console, exporter, profile='software-vulkan'):
         return r
 
     cpu = run('cpu', spec=None)
+    replay = json.loads((play/'replay-0/report.json').read_bytes())
+    assert replay['trace_sha256'] == cpu['trace_sha256'] and replay['result'] == cpu['result']
     assert [cpu[k] for k in ('attempts','restores','max_depth','resimulated','stalls')] == [5,1,2,2,1]
     assert 'graphics' not in cpu and 'capture' not in cpu
     assert [a['role'] for a in cpu['artifacts']] == ['recording']
@@ -317,6 +315,7 @@ def capture(root, console, exporter, profile='software-vulkan'):
     assert missing['failed_tick'] == -1 and missing['phase'] == 'presentation'
     assert 'indices' in missing['detail'] and missing['capture']['completed'] == 0
     assert missing['capture']['effective'] == [] and missing['reason'] == 'adapter'
+    assert profile in missing['detail'] and 'vulkaninfo' in missing['detail']
 
     for i, invalid in enumerate([dict(texture='unknown'), dict(buffer=['vertices',4,8]),
                                  dict(buffer=['indices',4,3]), dict(buffer=['indices',65536,4]),
@@ -339,7 +338,7 @@ def capture(root, console, exporter, profile='software-vulkan'):
         dict(at='confirmed:1', pixels=[pixel(137, CLEAR[:3]), pixel(182, blue)]),
         dict(at='confirmed:3', pixels=[pixel(137, green), pixel(182, blue)])])
     for name, status, changes, opts in [
-            ('tokens', 0, {}, {}), ('on-time', 0, {}, dict(schedule='straight')),
+            ('tokens', 0, {}, {}), ('on-time', 0, {}, dict(schedule='straight-0.json')),
             ('wrong-seat', 1, dict(view='slot:1'), {}),
             ('wrong-winner', 1, {}, dict(schedule=None, inputs='both'))]:
         r = run(name, status, cart='tokens', spec=dict(tokens, **changes), **opts)
@@ -364,7 +363,7 @@ def capture(root, console, exporter, profile='software-vulkan'):
                                 '--neutral', '--frames', 'solo.json', '--out', 'solo'], cwd=play, env=env, timeout=30)
     assert collision.returncode == 5 and (play/'solo/report.json').read_bytes() == before
     # Earlier watches and earlier pixel assertions each win over a later difference.
-    wrong = json.loads((play/'late').read_bytes())
+    wrong = json.loads((play/'case-0.json').read_bytes())
     wrong['checks'][0][1][0] = 123
     (play/'bad-plan').write_text(json.dumps(wrong))
     for name, selected, tick in [('watch-first', frames[2:], 0), ('picture-first', frames, -1)]:
@@ -373,7 +372,7 @@ def capture(root, console, exporter, profile='software-vulkan'):
         assert r['reason'] == ('trace_mismatch' if tick == 0 else 'pixel_mismatch')
     failures = []
     for name in ('corrected', 'repeat', 'control', 'omit'):
-        r = run(name, int(name == 'omit'), schedule='straight' if name == 'control' else 'late',
+        r = run(name, int(name == 'omit'), schedule='straight-0.json' if name == 'control' else 'case-0.json',
                 cart='omit' if name == 'omit' else 'game')
         assert r['trace_sha256'] == cpu['trace_sha256'] and r['result'] == cpu['result']
         receipt = r['capture']

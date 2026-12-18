@@ -32,6 +32,8 @@ const USAGE: &str = "usage: ax-devkit [COMMAND]
   test PROJECT_DIR [--scenario NAME] [--capture]
   check PROJECT_DIR NEW_DIR     Run 14 neutral ticks without a window
 Use a new folder name in the current directory for NEW_DIR.
+To check capture, run ax-devkit test p --scenario late --capture
+on the Pickup copy below. Its request is in p/frames.json.
 Scene record and mode IDs in ax.toml use 1-32 ASCII bytes. Start with
 a-z, then use a-z, 0-9, _ or -. For example, use bank_n.
 
@@ -56,17 +58,33 @@ impl fmt::Display for Error {
             Self::Wait(path, e) => {
                 write!(f, "cannot wait for ax-console ({}): {e}", path.display())
             }
+            Self::NoReceipt(status, path) => {
+                if status.success() {
+                    write!(
+                        f,
+                        "Console exited successfully but did not provide the required receipt"
+                    )?;
+                } else {
+                    write!(
+                        f,
+                        "Console failed ({status}) without a readable new receipt"
+                    )?;
+                }
+                write!(f, " at {}.", path.display())?;
+                if status.code() == Some(2) {
+                    write!(f, " Verify the matching ax-console is beside ax-devkit.")?;
+                }
+                Ok(())
+            }
             Self::Child(status, receipt, message) => {
                 if let Some(message) = message {
                     writeln!(f, "{message}")?;
                 }
-                write!(f, "Nethercore AX Console failed ({status}); ")?;
-                match receipt {
-                    Some(path) => write!(f, "check {}", path.display()),
-                    None => f.write_str(
-                        "no receipt written; verify the matching ax-console is beside ax-devkit",
-                    ),
-                }
+                write!(
+                    f,
+                    "Nethercore AX Console failed ({status}). Check {}",
+                    receipt.display()
+                )
             }
         }
     }
