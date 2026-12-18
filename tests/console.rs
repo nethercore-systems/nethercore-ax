@@ -507,23 +507,21 @@ fn pickup_draws_in_the_requested_view_without_changing_the_match() {
         assert_eq!(report["views"][1]["rects"][0], json!(right));
         assert_eq!(report["result"], score(1, 0));
     }
-    for (name, extra) in [
-        ("solo", "--paced --local-slots 2"),
-        ("spectator", "--paced --spectator"),
-        ("shared", ""),
+    for (name, options) in [
+        ("solo", "--paced --local-slots 2 --size 641x360 --fit"),
+        ("watch", "--paced --spectator --size 641x360 --fit"),
+        ("spectator", "--spectator --size 641x360"),
+        ("shared", "--size 641x360"),
     ] {
         if name == "shared" {
             c.export(PROJECT, &game.replace("\"split\"", "\"shared\""));
         }
-        let report = c.run(
-            name,
-            "4",
-            &format!("{BOTH} {extra} --size 641x360 --fit"),
-            0,
-        );
+        let report = c.run(name, "4", &format!("{BOTH} {options}"), 0);
         assert_eq!(report["views"].as_array().unwrap().len(), 1);
-        if name == "solo" {
-            assert_eq!(report["views"][0]["slot"], 2);
+        match name {
+            "solo" => assert_eq!(report["views"][0]["slot"], 2),
+            "shared" => assert_eq!(report["views"][0]["shared"], true),
+            _ => assert_eq!(report["identity"]["spectator"], true),
         }
         assert_eq!(report["views"][0]["rects"][0], json!([1, 0, 641, 360, 640]));
         assert_eq!(report["result"], score(1, 0));
