@@ -80,7 +80,12 @@ def key_checks(root, play, exporter, run, tie):
     # Two named clips share FLOAT time + translation data, charged twice.
     project = shutil.copytree(root / 'flight', root / 'pair')
     entry = project / 'main.luau'
-    entry.write_text(entry.read_text().replace('"clip-2"', '"clip-1"'))
+    # The key-limit case replaces both motions. Deliberately request their positions.
+    game = entry.read_text()
+    for key, slot in [('rise', 0), ('dive', 1), ('dash', 1)]:
+        assert game.count(f', {key},') == 1
+        game = game.replace(f', {key},', f', "clip-{slot}",')
+    entry.write_text(game)
     kite = project / 'kite'
     doc = json.loads((kite / 'mesh.gltf').read_bytes())
     doc['animations'].pop()
@@ -250,12 +255,21 @@ def main(root):
         ('split-riders', 'riders', ('ax.view("shared")', 'ax.view("split")'), set()),
         ('split-flight', 'flight', ('ax.view("shared")', 'ax.view("split")'), set()),
         ('solo', 'flight', None, {'gold', 'chase', 'dash', 'flag'}),
-        ('swap', 'flight', ('"clip-0", a', '"clip-1", a'), {'lead'}),
+        ('reordered', 'flight', None, set()),
+        ('swap', 'flight', ('rise, a', 'dive, a'), {'lead'}),
         ('region', 'riders', ('(seat-1)*8', '0'), {'gold'}),
         ('missing', 'riders', ('sprite(17', 'sprite(18'), {'cyan', 'gold', 'edge'}),
         ('outside', 'riders', ('(seat-1)*8', '9'), {'cyan', 'gold', 'edge'}),
     ]:
         project = root / source
+        if cart == 'reordered':
+            project = shutil.copytree(project, root / cart)
+            path = project / 'kite/mesh.gltf'
+            doc = json.loads(path.read_bytes())
+            clips = doc['animations']
+            clips[1]['name'] = clips[0]['name']
+            clips[0], clips[1] = clips[1], clips[0]
+            path.write_text(json.dumps(doc))
         if edit:
             project = shutil.copytree(project, root / cart)
             path = project / 'main.luau'

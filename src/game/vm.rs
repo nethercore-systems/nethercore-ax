@@ -97,6 +97,17 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
             ffi::lua_pushnil(l);
             ffi::lua_error(l);
         }
+        // A mesh row can also carry a positional ID. Resolve its canonical
+        // zero-based byte here without another guest call or a per-rig map.
+        if ffi::lua_type(l, 3) == ffi::LUA_TSTRING {
+            let mut len = 0;
+            let p = ffi::lua_tolstring(l, 3, &mut len);
+            let id = std::slice::from_raw_parts(p.cast::<u8>(), len);
+            if let Some(index) = crate::cartridge::Skin::position(id) {
+                ffi::lua_pushinteger(l, i64::from(index) + 1);
+                return 1;
+            }
+        }
     }
     0
 }
@@ -153,6 +164,16 @@ impl Vm {
             .map(|m| 3 + m.skin.map_or(0, |s| s.clip_count() as u32))
             .sum();
         let (wrapper, guest) = super::compile::compile(source)?;
+        // Prepare immutable presentation metadata outside the guest. The
+        // existing catalog grant bounds total keys before allocation. Each
+        // channel contributes once, within the admitted ROM's resident bytes.
+        if catalog_work > Game::WORK_PER_CALL {
+            return Err(Fault::Guest("load", Some(Stop::Work)));
+        }
+        let motions: Vec<_> = assets()
+            .filter_map(|m| m.skin)
+            .flat_map(|skin| skin.bindings())
+            .collect();
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
         if l.is_null() {
@@ -209,6 +230,7 @@ impl Vm {
                 }
                 ffi::lua_createtable(l, 0, 0);
                 let mut count = 0;
+                let mut keys = motions.iter();
                 for (index, mesh) in assets().enumerate() {
                     ffi::lua_pushlstring(l, mesh.id.as_ptr().cast(), mesh.id.len());
                     ffi::lua_createtable(l, 3, 0);
@@ -216,15 +238,19 @@ impl Vm {
                     ffi::lua_rawseti(l, -2, 1);
                     ffi::lua_pushnumber(l, f64::from(mesh.images.map_or(0, |i| i.layers)));
                     ffi::lua_rawseti(l, -2, 2);
-                    ffi::lua_createtable(l, 0, 0);
                     if let Some(skin) = mesh.skin {
-                        for (i, id) in skin.clip_ids().enumerate() {
-                            ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
-                            ffi::lua_pushnumber(l, i as f64);
-                            ffi::lua_rawset(l, -3);
+                        if skin.named().is_none() {
+                            ffi::lua_pushlstring(l, skin.clip.as_ptr().cast(), skin.clip.len());
+                            ffi::lua_rawseti(l, -2, 4);
+                        } else {
+                            ffi::lua_createtable(l, skin.clip_count() as _, 0);
+                            for (i, id) in keys.by_ref().take(skin.clip_count()).enumerate() {
+                                ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
+                                ffi::lua_rawseti(l, -2, (i + 1) as _);
+                            }
+                            ffi::lua_rawseti(l, -2, 3);
                         }
                     }
-                    ffi::lua_rawseti(l, -2, 3);
                     ffi::lua_rawset(l, -3);
                     count += 1;
                 }

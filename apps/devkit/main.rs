@@ -42,7 +42,11 @@ Blender materials
   Export one mesh and material with normals. Include UVs for maps and
   tangents for a normal map. Keep mesh.bin and PNGs beside mesh.gltf.
   Assets > Refresh reloads the material. In draw, ax.mesh(id, world)
-  uses its colors, maps and culling. Add nil, clip ID and seconds for pose.
+  uses its colors, maps and culling. For animation add nil, binding and seconds.
+  In inspect rom, pair each clips.named label with its clips.bindings key.
+  Reordering changes clip-0, clip-1 etc. Display names are labels only.
+  ax-devkit copy flight race
+  ax-devkit test race --scenario tie --capture
 
 Test two sticks and two buttons with rollback
   ax-devkit copy pulse duel

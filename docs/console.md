@@ -93,7 +93,7 @@ Atlas and stream paths start at the project folder. Separate components with `/`
 
 Workshop keeps its 256 KiB document and code allowance. Mesh and atlas sources have 8 MiB combined, shared with the bytes above 256 KiB of each distinct stream source. Large projects can still encounter the editor's per-operation work limit. Each glTF or GLB JSON section may use up to 1 MiB. See [import limits](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221) for separate binary and cartridge checks.
 
-Flight selects animations by mesh and zero-based source order (`clip-0` through `clip-255` within the byte index and import budgets), not by display name. The two Rise clips move on different axes. Change the lead's `clip-0` to `clip-1`: it dives instead of rising without changing the score. After a release build run `python tools/round_check.py fresh-directory` from the checkout for moved-ROM captures and controls at tick 179 in both shared and split layouts.
+Flight binds motions on two different rigs. Run `ax-devkit test race --scenario tie --capture` on the Flight copy to check all four poses with Vulkan. Swap the first two animations in `kite/mesh.gltf` and repeat. The cyan kite still rises. Now pass `dive` instead of `rise` on the first mesh call. The score still matches and the pose check fails. See [binding a motion](luau-reference.md#bind-a-motion). From a release checkout, `python tools/round_check.py fresh-directory` checks moved ROMs in shared and split layouts.
 
 In PowerShell, put `ax-devkit.exe` and the regular file `game.axrom` in a stable local folder. No project, session or Console is needed:
 

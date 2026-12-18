@@ -16,10 +16,15 @@ local function draw()
     local lead = ax.record("lead")
     if lead then
         local chase, flag = ax.record("chase"), ax.record("flag")
-        ax.mesh(lead.mesh, lead.world, 0x00ffff, "clip-0", a * 0.5)
-        ax.mesh(chase.mesh, chase.world, 0xffaa00, "clip-1", b * 0.75)
-        ax.mesh(flag.mesh, flag.world, 0xffffff, "clip-0", (a + b) * 0.25)
-        ax.mesh(lead.mesh, {1,0,0, 0,1,0, 0,0,1, 0,0.375,0}, 0xff00ff, "clip-2", b * 0.5)
+        -- Copy clips.bindings from ax-devkit inspect rom. Each rig has its own Rise.
+        local rise = "@f0ab3e5df792f9ab91f5e07bbed848dc"
+        local dive = "@f6a56efa4b5f6a20ecd20b5d04b217d7"
+        local dash = "@52b5982dd81f45832b435642fa69741c"
+        local wingRise = "@9364cc35d6447296a7888eda9600f6cd"
+        ax.mesh(lead.mesh, lead.world, 0x00ffff, rise, a * 0.5)
+        ax.mesh(chase.mesh, chase.world, 0xffaa00, dive, b * 0.75)
+        ax.mesh(flag.mesh, flag.world, 0xffffff, wingRise, (a + b) * 0.25)
+        ax.mesh(lead.mesh, {1,0,0, 0,1,0, 0,0,1, 0,0.375,0}, 0xff00ff, dash, b * 0.5)
     end
     ax.canvas(160, 128)
     for seat = 1, 2 do
