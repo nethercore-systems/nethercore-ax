@@ -211,7 +211,7 @@ impl Buffer {
             || candidate.atlases != base.atlases
             || candidate.trackers != base.trackers
             || candidate.streams != base.streams
-            || candidate.schema != base.schema
+            || candidate.actions != base.actions
             || candidate.manifest != base.manifest
         {
             return Err(Diagnostic::new("scope", "changed project declarations"));

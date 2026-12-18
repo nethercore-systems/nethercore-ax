@@ -66,7 +66,9 @@ impl ActionSampler {
                 Source::Motion(_) | Source::Wheel(_) => ActionKind::Delta,
                 _ => return Err(DigitalError::Bindings),
             };
-            let index = schema.index(name, kind).ok_or(DigitalError::Bindings)?;
+            let Some((_, index)) = schema.lookup(name).filter(|&(k, _)| k == kind) else {
+                return Err(DigitalError::Bindings);
+            };
             let axis = AxisBinding {
                 source,
                 ready: true,

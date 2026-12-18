@@ -26,18 +26,24 @@ pub(super) fn catalog(lua: &Lua) -> mlua::Result<Table> {
         item.set("capability", e.capability)?;
         item.set("description", e.description)?;
         item.set("window", e.window)?;
-        let files = lua.create_table()?;
-        for (name, bytes) in e.sources() {
-            let file = lua.create_table()?;
-            file.set("name", name)?;
-            file.set(
-                "source",
-                std::str::from_utf8(bytes)
-                    .unwrap_or("Binary asset. Duplicate the project to edit it externally."),
-            )?;
-            files.push(file)?;
-        }
-        item.set("files", files)?;
+        item.set(
+            "files",
+            lua.create_sequence_from(e.sources().map(|(name, _)| name))?,
+        )?;
+        // The editor's document shares its heap with this catalog. Only bring
+        // the selected bundled file into Luau, never a path from the project.
+        item.set(
+            "source",
+            lua.create_function(move |lua, index: usize| {
+                let (_, bytes) = index
+                    .checked_sub(1)
+                    .and_then(|i| e.sources().nth(i))
+                    .ok_or_else(|| mlua::Error::runtime("Unknown example file"))?;
+                super::charge_native(lua, bytes.len().div_ceil(1024).max(1) as u32)?;
+                Ok(std::str::from_utf8(bytes)
+                    .unwrap_or("Binary asset. Duplicate the project to edit it externally."))
+            })?,
+        )?;
         list.push(item)?;
     }
     Ok(list)

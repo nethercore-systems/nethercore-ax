@@ -1185,6 +1185,26 @@ fn duplicate_folder_limit() -> Result<()> {
 }
 
 #[test]
+fn mixed_input_example() -> Result<()> {
+    let app = App::start(None)?;
+    let size = [560, 540];
+    for key in ["Tab", "Enter"] {
+        app.dispatch(key, "", [0.; 2], size)?;
+    }
+    app.click_at("example:pulse", size)?;
+    painted_text(&app, size, 416, 59, "2D/3D queries")?;
+    painted_text(&app, size, 416, 93, "Inputs")?;
+    for (name, text) in [
+        ("main.luau", "--@import hit beam"),
+        ("beam.luau", "--@module game 1"),
+    ] {
+        app.click_at(&format!("file:{name}"), size)?;
+        assert!(app.labels(size)?.contains(text));
+    }
+    Ok(())
+}
+
+#[test]
 fn examples_to_source() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let root = &scratch.0;
@@ -2621,6 +2641,12 @@ fn dirty_resize() -> Result<()> {
         }
         assert_eq!(budgets.usage(Pool::Temporary).live, 0);
         assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
+        app.click("examples")?;
+        app.click("example:pulse")?;
+        app.click("file:main.luau")?;
+        assert!(app.labels(SIZE)?.contains("--@import hit beam"));
+        app.click("back")?;
+        app.check("d.dirty and r.training.properties.target==9")?;
         let size = [1920, 1080];
         let point = app.at("save", size)?;
         for event in ["down", "up"] {

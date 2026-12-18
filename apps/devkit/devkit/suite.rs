@@ -1,7 +1,10 @@
 //! Stage data only. The matching Console admits inputs and judges the result.
 use super::*;
 use ax_core::cartridge::export::document::Inputs;
-use ax_core::{Sample, input::MAX_SLOTS};
+use ax_core::{
+    Sample,
+    input::{ActionKind, ActionSchema, MAX_SLOTS},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{
@@ -37,11 +40,108 @@ struct Case {
     held: Vec<u64>,
     #[serde(default)]
     changes: Vec<(u16, Vec<u64>)>,
+    #[serde(default)]
+    axes: Vec<(u16, u8, String, ValueAtTick)>,
+    #[serde(skip)]
+    inputs: Vec<u8>,
     replay: Option<Object<Correction>>,
     frames: Option<String>,
     #[serde(skip)]
     pictures: Option<Result<media::Pictures, Error>>,
     expect: Object<launch::Expect>,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a scalar (0 to 65535) or an [x,y] pair (-32768 to 32767)"
+)]
+enum ValueAtTick {
+    Scalar(u16),
+    Pair([i16; 2]),
+}
+
+impl Case {
+    fn expand(&self, schema: &ActionSchema) -> Result<Vec<u8>, Error> {
+        let invalid = |reason: String| Error::Stage(format!("tests.json: {}: {reason}", self.name));
+        let mut rows = vec![Sample::default(); self.held.len()];
+        let mut bytes = Vec::with_capacity(usize::from(self.ticks) * rows.len() * Sample::BYTE_LEN);
+        let mut held = &self.held;
+        let mut changes = self.changes.iter().peekable();
+        let mut axes = self.axes.iter().peekable();
+        let mut assigned = BTreeSet::new();
+        for tick in 0..self.ticks {
+            if let Some((_, row)) = changes.next_if(|(at, _)| *at == tick) {
+                held = row;
+            }
+            assigned.clear();
+            while let Some((_, slot, name, value)) = axes.next_if(|(at, ..)| *at == tick) {
+                let Some(sample) = slot
+                    .checked_sub(1)
+                    .and_then(|i| rows.get_mut(usize::from(i)))
+                else {
+                    return Err(invalid(format!("axes tick {tick}: unknown slot {slot}")));
+                };
+                if !assigned.insert((slot, name)) {
+                    return Err(invalid(format!(
+                        "axes tick {tick}: duplicate {name:?} for slot {slot}"
+                    )));
+                }
+                match (schema.lookup(name), value) {
+                    (Some((ActionKind::Scalar, i)), ValueAtTick::Scalar(v)) => {
+                        sample.scalars[i] = *v;
+                    }
+                    (Some((ActionKind::Vector, i)), ValueAtTick::Pair(xy)) => {
+                        sample.vectors[i] = *xy;
+                        // Check the stick disk here for a source diagnostic. Console
+                        // still admits each complete sample, including button masks.
+                        schema
+                            .bind(Sample {
+                                vectors: sample.vectors,
+                                ..Sample::default()
+                            })
+                            .map_err(|e| {
+                                invalid(format!("axes tick {tick}: {name:?} slot {slot}: {e}"))
+                            })?;
+                    }
+                    (Some((ActionKind::Delta, i)), ValueAtTick::Pair(xy)) => {
+                        sample.deltas[i] = *xy;
+                    }
+                    (None, _) => {
+                        return Err(invalid(format!(
+                            "axes tick {tick}: unknown action {name:?} in ax.toml"
+                        )));
+                    }
+                    (Some((ActionKind::Button, _)), _) => {
+                        return Err(invalid(format!(
+                            "axes tick {tick}: set button {name:?} in held or changes"
+                        )));
+                    }
+                    _ => {
+                        return Err(invalid(format!(
+                            "axes tick {tick}: {name:?} needs an unsigned scalar or [x,y] for vector or delta"
+                        )));
+                    }
+                }
+            }
+            for (&mask, sample) in held.iter().zip(&mut rows) {
+                let previous = sample.buttons.held;
+                sample.buttons.held = mask;
+                sample.buttons.pressed = mask & !previous;
+                sample.buttons.released = previous & !mask;
+                bytes.extend(sample.to_le_bytes());
+                // Only displacement expires. Stick and trigger positions persist.
+                sample.deltas = Default::default();
+            }
+        }
+        if let Some((tick, ..)) = axes.next() {
+            return Err(invalid(format!(
+                "axes tick {tick}: use chronological ticks from 0 to {}",
+                self.ticks - 1
+            )));
+        }
+        Ok(bytes)
+    }
 }
 
 #[derive(Deserialize)]
@@ -146,10 +246,24 @@ pub fn open(
             )));
         }
     }
-    let actions: Vec<_> = suite
-        .buttons
+    let limit = limit.unwrap_or(usize::MAX);
+    let (build, sources) = Inputs::compile(project, limit).map_err(Error::Build)?;
+    let declared = build
+        .actions()
+        .ok_or_else(|| Error::Stage("ax.toml: declare actions to run tests".into()))?;
+    let declarations = declared.declarations();
+    let buttons = declarations
         .iter()
-        .map(|name| json!({"kind":"button","name":name}))
+        .filter(|(_, kind)| *kind == ActionKind::Button)
+        .map(|(name, _)| name.as_ref());
+    if !buttons.eq(suite.buttons.iter().map(String::as_str)) {
+        return Err(Error::Stage(
+            "tests.json: buttons must match ax.toml button names in declaration order".into(),
+        ));
+    }
+    let actions: Vec<_> = declarations
+        .iter()
+        .map(|(name, kind)| json!({"kind":kind,"name":name}))
         .collect();
     let schema = serde_json::to_vec(&json!({"version":1,"actions":actions})).unwrap();
     if schema.len() > launch::JSON_LIMIT {
@@ -157,8 +271,11 @@ pub fn open(
             "tests.json: input schema exceeds the Console limit".into(),
         ));
     }
-    let limit = limit.unwrap_or(usize::MAX);
-    let (build, sources) = Inputs::compile(project, limit).map_err(Error::Build)?;
+    // The whole suite is bounded above. Reject malformed rows before staging
+    // output or starting the first Console, even on a selected-case run.
+    for Object(case) in &mut suite.scenarios {
+        case.inputs = case.expand(declared)?;
+    }
     Ok(Tests {
         suite,
         schema,
@@ -395,30 +512,14 @@ pub fn execute(
             continue;
         }
         let start_case = run.files.len();
-        let mut bytes = Vec::new();
-        let mut previous = vec![0; case.held.len()];
-        let mut held = &case.held;
-        let mut changes = case.changes.iter().peekable();
-        for tick in 0..case.ticks {
-            if let Some((_, row)) = changes.next_if(|(at, _)| *at == tick) {
-                held = row;
-            }
-            for (&mask, last) in held.iter().zip(&mut previous) {
-                let mut sample = Sample::default();
-                sample.buttons.held = mask;
-                sample.buttons.pressed = mask & !*last;
-                sample.buttons.released = *last & !mask;
-                *last = mask;
-                bytes.extend(sample.to_le_bytes());
-            }
-        }
+        let bytes = &case.inputs;
         let expected = serde_json::to_vec(expectation).unwrap();
         let inputs = format!("inputs-{index}.bin");
         let expect = format!("expect-{index}.json");
 
-        write(&inputs, &bytes)?;
+        write(&inputs, bytes)?;
         write(&expect, &expected)?;
-        run.remember(&inputs, &bytes);
+        run.remember(&inputs, bytes);
         run.remember(&expect, &expected);
         let frames = format!("frames-{index}.json");
         let pictures = run.capture.then(|| case.pictures()).transpose()?;
@@ -564,7 +665,7 @@ pub fn execute(
                 && report["last_confirmed"] == case.ticks - 1
                 && id["rom_sha256"] == rom
                 && id["player_sha256"] == console
-                && id["inputs_sha256"] == hash(&bytes)
+                && id["inputs_sha256"] == hash(bytes)
                 && id["expect_sha256"] == hash(&expected)
                 && id["seed"] == expectation.seed
                 && id["slots"] == case.held.len()
