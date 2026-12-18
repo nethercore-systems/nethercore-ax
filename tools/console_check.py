@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -153,6 +154,62 @@ def check_help(exe, root, env, syntax, error):
         assert set(root.iterdir()) == before
 
 
+def check_mixed(run, root):
+    run('copy pulse duel')
+    project = root / 'duel'
+    spec = project / 'tests.json'
+    saved = spec.read_bytes()
+    before = set(root.glob('ax-test-*'))
+    output = run('test duel').stdout
+    assert b'guard passed:' in output and b'dodge passed:' in output
+    stage, = set(root.glob('ax-test-*')) - before
+    schema = json.loads((stage / 'schema.json').read_bytes())
+    assert [(a['name'], a['kind']) for a in schema['actions']] == [
+        ('drive', 'vector'), ('fire', 'button'), ('aim', 'vector'), ('guard', 'button')]
+    corrected, replay, straight = [json.loads((stage / f'{kind}-1/report.json').read_bytes())
+                                   for kind in ('case', 'replay', 'straight')]
+    assert corrected['trace_sha256'] == replay['trace_sha256'] == straight['trace_sha256']
+    assert (corrected['restores'], corrected['resimulated'], corrected['stalls']) == (1, 2, 1)
+    assert not straight['restores'] and not straight['stalls']
+
+    # The two sticks have independent effects on the outcome.
+    for tick, action, value, watch in [(4, 'drive', [0, 0], b'y.1'), (0, 'aim', [0, 32767], b'score.1')]:
+        suite = json.loads(saved)
+        axes = suite['scenarios'][1]['axes']
+        next(row for row in axes if row[:3] == [tick, 1, action])[3] = value
+        spec.write_text(json.dumps(suite))
+        assert watch in run('test duel --scenario dodge', 1).stdout
+
+    before = set(root.glob('ax-test-*'))
+    for row, rule in [([0, 1, 'drive', [0, 0]], b'duplicate'), ([2, 1, 'drive', [0, 0]], b'chronological'),
+                      ([8, 1, 'drive', [0, 0]], b'chronological'), ([7, 0, 'drive', [0, 0]], b'slot'),
+                      ([7, 3, 'aim', [0, 0]], b'slot'), ([7, 1, 'aim', [32767, 1]], b'unit length'),
+                      ([7, 1, 'gas', 100], b'unknown action'), ([7, 1, 'fire', 1], b'held'),
+                      ([7, 1, 'aim', 1], b'[x,y]'), ([7, 1, 'aim', [-32769, 0]], b'-32768')]:
+        suite = json.loads(saved)
+        axes = suite['scenarios'][1]['axes']
+        axes.insert(0 if row[0] == 0 else len(axes), row)
+        spec.write_text(json.dumps(suite))
+        assert rule in run('test duel', 1).stderr
+    suite = json.loads(saved)
+    spec.write_text(json.dumps(dict(suite, buttons=['guard', 'fire'])))
+    assert b'button names' in run('test duel', 1).stderr
+    assert set(root.glob('ax-test-*')) == before
+
+    # Independently check the second scalar and delta lanes, including expiry.
+    manifest = project / 'ax.toml'
+    manifest.write_text(manifest.read_text().replace('["guard", "button"]',
+        '["guard", "button"], ["lt","scalar"], ["pan","delta"], ["rt","scalar"], ["look","delta"]'))
+    suite['scenarios'][0]['axes'] = [[0, 2, 'rt', 65535], [0, 2, 'look', [-32768, 32767]]]
+    spec.write_text(json.dumps(suite))
+    run('test duel --scenario guard')
+    stage, = set(root.glob('ax-test-*')) - before
+    samples = list(struct.iter_unpack('<QQQhhhhHHhhhh', (stage / 'inputs-0.bin').read_bytes()))
+    assert samples[1] == (1, 1, 0, 0, 0, 0, 0, 0, 65535, 0, 0, -32768, 32767)
+    assert samples[3] == (1, 0, 0, 0, 0, 0, 0, 0, 65535, 0, 0, 0, 0)
+    assert samples[2] == (1, 1, 2) + (0,) * 10
+
+
 def check_distribution(bin_dir, root, env):
     install = root / 'apps'
     hashes = stage_pair(bin_dir, install)
@@ -177,8 +234,10 @@ def check_distribution(bin_dir, root, env):
         return any(line.startswith(name + b' passed: ') for line in output.splitlines())
 
     check_help(console, root, env, (b'run ', b'--session', b'--ticks', b'--out', b'--replay', b'--frames'), 2)
-    check_help(kit, root, env, (b'examples', b'export PROJECT_DIR', b'test PROJECT_DIR', b'--capture'), 1)
+    check_help(kit, root, env, (b'examples', b'export PROJECT_DIR', b'test PROJECT_DIR', b'--capture',
+                                b'copy pulse duel', b'--scenario dodge', b'--@import hit beam'), 1)
     check_files(install, hashes)
+    check_mixed(run, root)
     run('copy pickup p')
     run('check p stage')
     stage = root / 'stage'

@@ -163,11 +163,17 @@ impl ActionSchema {
         Ok(counts)
     }
 
-    pub(super) fn index(&self, name: &str, kind: ActionKind) -> Option<usize> {
-        self.declarations
-            .iter()
-            .filter(|(_, k)| *k == kind)
-            .position(|(n, _)| n.as_ref() == name)
+    /// The declared kind and its zero-based position in a tick sample.
+    pub fn lookup(&self, name: &str) -> Option<(ActionKind, usize)> {
+        let mut next = [0; 4];
+        for (key, kind) in &self.declarations {
+            let index = &mut next[*kind as usize];
+            if key.as_ref() == name {
+                return Some((*kind, *index));
+            }
+            *index += 1;
+        }
+        None
     }
 
     pub fn bind(&self, sample: ActionSample) -> Result<ActionSample, ActionError> {

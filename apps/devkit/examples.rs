@@ -195,6 +195,31 @@ pub const EXAMPLES: &[Example] = &[
             DUEL_SESSION,
         ],
     },
+    Example {
+        name: "pulse",
+        capability: "Inputs",
+        description: "Pulse: steer and aim independently. Duplicate and test dodge to see a late turn reverse a hit. main.luau imports the shot rule from beam.luau.",
+        window: false,
+        files: &[
+            ("ax.toml", include_bytes!("../../examples/pulse/ax.toml")),
+            (
+                "main.luau",
+                include_bytes!("../../examples/pulse/main.luau"),
+            ),
+            (
+                "beam.luau",
+                include_bytes!("../../examples/pulse/beam.luau"),
+            ),
+            (
+                "session.json",
+                include_bytes!("../../examples/pulse/session.json"),
+            ),
+            (
+                "tests.json",
+                include_bytes!("../../examples/pulse/tests.json"),
+            ),
+        ],
+    },
 ];
 
 pub fn leaf(name: &str) -> Result<&Path, String> {

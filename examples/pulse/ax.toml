@@ -1,0 +1,6 @@
+contract = 1
+entry = "main.luau"
+actions = [["drive", "vector"], ["fire", "button"], ["aim", "vector"], ["guard", "button"]]
+
+[modes]
+pulse = [[2, 1, 1]]

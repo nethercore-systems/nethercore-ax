@@ -30,7 +30,9 @@ Read the agreed, immutable context with `ax.session()`. Game seeds one random st
 
 ### Game source
 
-Use UTF-8 Luau with LF or CRLF. Type annotations, generics, casts, methods, `continue`, conditionals, escaped and long strings, long comments and binary, hexadecimal and exponent literals work without new library grants. `--!strict` does not run a type checker. Numeric `for`, `//` and `//=` remain available. Use [fixed imports](adr/0014-offline-modules.md) on their own comment lines; text inside a string or block comment never declares an import.
+Use UTF-8 Luau with LF or CRLF. Type annotations, generics, casts, methods, `continue`, conditionals, escaped and long strings, long comments and binary, hexadecimal and exponent literals work without new library grants. `--!strict` does not run a type checker. Numeric `for`, `//` and `//=` remain available.
+
+For a working multi-file Game, run `ax-devkit copy pulse duel`. The first line of [main.luau](../examples/pulse/main.luau), `--@import hit beam`, binds `hit` to the first value returned by [beam.luau](../examples/pulse/beam.luau). Put the module beside the entry and start it with `--@module game 1`. Use the file stem without a path or extension. The development linker resolves [fixed imports](adr/0014-offline-modules.md) at export and each Game evaluates the module once at load. Give each directive its own comment line. Runtime `require` is unavailable. Run `ax-devkit test duel --scenario dodge` to exercise the imported hit test.
 
 Game reserves `require`, `loadfile`, `loadstring`, `dofile` and `class`. It rejects generic iteration, `#`, backticks, power and remainder (including compound forms), attributes, `--!native` and `--!optimize`. These are admission restrictions, not Luau syntax errors. Export checks each reachable file and the single linked entry without running it. Reading a ROM checks framing and text; starting Game checks the entry again inside the bounded compiler worker. Supplied bytecode is not accepted.
 

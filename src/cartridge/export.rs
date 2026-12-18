@@ -297,6 +297,7 @@ impl fmt::Display for AtlasCost {
 /// Display writes the complete compiler report used by the DevKit CLI.
 pub struct Build {
     bytes: Vec<u8>,
+    actions: Option<ActionSchema>,
     report: Report,
     atlases: Vec<AtlasCost>,
 }
@@ -319,6 +320,12 @@ impl Build {
 
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// The ordered declarations used to write this exact ROM. An absent
+    /// schema differs from an explicitly empty action list.
+    pub fn actions(&self) -> Option<&ActionSchema> {
+        self.actions.as_ref()
     }
 
     /// The caller chooses the destination, never the manifest. Stage beside it so
@@ -471,7 +478,7 @@ pub fn build(project: &Path) -> Result<Build, String> {
 pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
     let config = limited_input(project, "ax.toml", limit).map_err(|e| e.detail)?;
     let Declarations {
-        schema,
+        actions,
         manifest,
         trackers,
         streams,
@@ -506,6 +513,7 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
         2
     };
     bytes.extend(envelope.to_le_bytes());
+    let schema: u16 = if actions.is_some() { 2 } else { 1 };
     bytes.extend(schema.to_le_bytes());
     bytes.extend(word(manifest.len())?);
     bytes.extend(word(compressed.len())?);
@@ -570,6 +578,7 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
     };
     Ok(Build {
         bytes,
+        actions,
         report,
         atlases: costs,
     })
@@ -684,7 +693,7 @@ struct Declarations {
     atlases: Vec<(u32, String)>,
     trackers: trackers::Inputs,
     streams: streams::Inputs,
-    schema: u16,
+    actions: Option<ActionSchema>,
     manifest: Vec<u8>,
     mesh: Vec<MeshInput>,
     scene: Vec<u8>,
@@ -950,7 +959,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     let Some(item) = root.get("actions") else {
         return Ok(Declarations {
             atlases,
-            schema: 1,
+            actions: None,
             streams,
             trackers,
             manifest: bytes,
@@ -986,7 +995,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             .ok_or_else(invalid)?;
         actions.push(Action { name, kind });
     }
-    ActionSchema::validate(&actions).map_err(|_| {
+    let schema = ActionSchema::new(&actions).map_err(|_| {
         field(
             "actions",
             "invalid or duplicate action or too many of this kind",
@@ -997,7 +1006,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     }
     Ok(Declarations {
         atlases,
-        schema: 2,
+        actions: Some(schema),
         streams,
         trackers,
         manifest: bytes,

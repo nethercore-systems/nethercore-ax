@@ -248,6 +248,20 @@ From a writable folder with the paired applications on PATH, run `ax-devkit copy
 
 [tests.json](../examples/pickup/round-tests.json) version 1 lists button names in bit order and 1–32 uniquely named scenarios. Use JSON objects with named fields for the suite, each scenario, its expectation and optional replay. Scenario names are case-sensitive labels, not filenames (`aux.run` is valid). Use 1–128 ASCII letters, digits, dots, underscores or hyphens; start with a letter or digit and do not end with a dot. Each scenario supplies 1–4096 ticks, one held mask per seat (pressed on the first tick), and a version 1 expectation for the session seed, zero-based first result tick and ordered seat scores. Expanded inputs are limited to 8 MiB per suite. Without `--capture`, tests stay CPU-only and do not record live input.
 
+### Script sticks, triggers and relative motion
+
+Run `ax-devkit copy pulse duel` and `ax-devkit test duel --scenario dodge`. [Pulse](../examples/pulse) uses two sticks and two buttons per player. The first pilot dodges a shot with a late turn, then fires back. Console checks the corrected run, its recording and the straight run. In [tests.json](../examples/pulse/tests.json), change `[4,1,"drive",[0,32767]]` to `[4,1,"drive",[0,0]]`. Rerun to see `y.1` at tick 4 change from 56 to 58. Restore the original row and rerun. This scripted test does not require live device bindings.
+
+DevKit uses the ordered actions compiled from `ax.toml`. List just the buttons in `buttons`, in their relative declaration order, or use `[]` for none. The first button has mask 1, the second 2, and so on. Start with `held`. Each optional `changes` row is `[tick, [maskForSlot1, maskForSlot2, ...]]` and replaces all masks on that tick. Use strictly increasing ticks after 0. DevKit derives press and release edges.
+
+In each scenario, optional `axes` rows are `[tick, slot, actionName, value]`. Ticks start at 0, slots at 1. Use chronological order, with at most one change per action per slot on a tick. Use the exact action name from the manifest. All axes start at zero.
+
+| Kind | Value | Following ticks |
+| --- | --- | --- |
+| `vector` | Integer pair `[x,y]` of length at most 32767 | Holds until changed |
+| `scalar` | Integer from 0 to 65535 | Holds until changed |
+| `delta` | Integer pair `[x,y]`, each from -32768 to 32767 | Returns to zero |
+
 ### Compare frames
 
 Copy [Frames](../examples/frames) as an ordinary folder named `Game` beside the matching applications. In the copy, keep `software-vulkan` for a software adapter or set `profile` to `vulkan` in `frames.json` to allow a hardware adapter. Run `ax-devkit test Game --capture` or `ax-devkit test Game --capture --scenario late`. Expect a 0:1 win on tick 1. The corrected run stalls once and restores two ticks; the straight run needs neither. Both must match the declared pixels and produce identical PNGs and confirmed traces. The intervening `.axr` replay stays CPU-only.

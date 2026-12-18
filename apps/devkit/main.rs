@@ -31,7 +31,15 @@ const USAGE: &str = "usage: ax-devkit [COMMAND]
   play PROJECT_DIR NEW_DIR      Open a Console window (Windows)
   test PROJECT_DIR [--scenario NAME] [--capture]
   check PROJECT_DIR NEW_DIR     Run 14 neutral ticks without a window
-Use a new folder name in the current directory for NEW_DIR.";
+Use a new folder name in the current directory for NEW_DIR.
+
+Test two sticks and two buttons with rollback
+  ax-devkit copy pulse duel
+  ax-devkit test duel --scenario dodge
+In tests.json, axes rows are [tick, slot, action, value]. Use [x,y] for
+vectors and one-tick deltas, or an unsigned scalar. Slots start at 1.
+In main.luau, --@import hit beam binds the first return value of the
+project file beam.luau. Start that file with --@module game 1.";
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

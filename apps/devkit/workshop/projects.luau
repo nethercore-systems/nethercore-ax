@@ -107,23 +107,26 @@ return function(ui,s,examples,refreshAssets)
                 row('run',item.window and 'Run' or 'Check',88,8,76,32)
                 row('copy','Duplicate',168,8,92,32)
                 row(false,item.name..'  /  Read only',272,8,width-280,32)
-                local w = (width-16)//#examples
+                -- Fit the longest example label and reuse the grid for files.
+                local perRow = (width-16)//130
+                if perRow < 1 then perRow = 1 end
+                if perRow > #examples then perRow = #examples end
+                local w = (width-16)//perRow
                 for i,e in examples do
+                    if i>1 and (i-1)%perRow==0 then top += 34 end
                     local id = 'example:'..e.name
-                    row(id,e.capability,8+(i-1)*w,48,w-4,30,i==s.example)
+                    row(id,e.capability,8+((i-1)%perRow)*w,top,w-4,30,i==s.example)
                     actions[id] = i
                 end
-                top = 84
+                top += 36
                 for start = 1,#item.description,columns do
                     row(false,item.description:sub(start,start+columns-1),8,top,width-16,20)
                     top += 20
                 end
-                local perRow = (width-16)//130
-                if perRow < 1 then perRow = 1 end
-                for i,f in item.files do
+                for i,name in item.files do
                     if i>1 and (i-1)%perRow==0 then top += 34 end
-                    local id = 'file:'..f.name
-                    row(id,f.name,8+((i-1)%perRow)*130,top,126,28,i==selected)
+                    local id = 'file:'..name
+                    row(id,name,8+((i-1)%perRow)*w,top,w-4,28,i==selected)
                     actions[id] = i
                 end
                 top += 34
@@ -146,7 +149,8 @@ return function(ui,s,examples,refreshAssets)
                 s.frameBox={8,y,if w<1 then 1 else w,if h<1 then 1 else h}
             end
         end
-        local src = testing and not s.comparing and s.report or ledger and ledger[2] or item and item.files[selected].source or s.source
+        if item and not s.source then s.source = item.source(selected) end
+        local src = testing and not s.comparing and s.report or ledger and ledger[2] or s.source
         local wrap = testing or (inspecting and s.section~='summary')
         if inspecting then
             if s.section=='failure' then src=s.importError
@@ -281,6 +285,7 @@ return function(ui,s,examples,refreshAssets)
         elseif a=='copy' then s.typing,s.input=true,''
         elseif actions[a] then
             if a:match('^example:') then s.example,selected=actions[a],1 else selected=actions[a] end
+            s.source=nil
             reset()
         elseif a=='next' then
             pages[#pages+1]={line,offset}
