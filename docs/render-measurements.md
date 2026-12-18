@@ -224,7 +224,9 @@ Optional occlusion supplies R. Absent AO, roughness and metallic samples use
 255. Emissive RGB is sRGB times linear `emissiveFactor` after decoding
 (white without a map, zero factor by default). Nonzero emission needs a texture
 grid and a single UNORM8 mask per texel that reproduces all three linear
-components at strength 1 within 1e−12 relative error, exact zero.
+components at strength 1 within 1e−12 relative error, exact zero. With linear
+filtering keep either the effective base color or the emission mask constant.
+If both vary, use Closest to avoid tinting the glow between texels.
 
 All maps share dimensions, UVs and one repeat sampler. Use nearest or linear
 for both minification and magnification. With one level AX uses the

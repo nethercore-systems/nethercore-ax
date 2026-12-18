@@ -307,6 +307,12 @@ impl Document {
                         )
                     })?;
             }
+            if linear == Some(true)
+                && factor != [0.; 3]
+                && let Some(id) = base
+            {
+                linear_emission(&decoded[id], base_factor, &mut orme)?;
+            }
             layers.push(orme);
             maps[1] = layers.len() as u32;
         }
@@ -335,6 +341,37 @@ impl Document {
         self.surface(data, source, images)?;
         Ok(external)
     }
+}
+
+// Filtering base and mask independently must preserve the filtered product.
+// A constant base or a constant mask commutes with bilinear interpolation.
+fn linear_emission(
+    base: &[[u8; 4]],
+    factor: [f64; 4],
+    orme: &mut [[u8; 4]],
+) -> Result<(), &'static str> {
+    let rgb = |c: &[u8; 4]| [0, 1, 2].map(|i| if factor[i] == 0. { 0 } else { c[i] });
+    let first = rgb(&base[0]);
+    if base.iter().all(|c| rgb(c) == first) {
+        return Ok(());
+    }
+    // Black paint does not determine its mask. Match its neighbours to
+    // preserve proportional emission along the transition out of black.
+    let mut masks = base
+        .iter()
+        .zip(orme.iter())
+        .filter_map(|(c, m)| (rgb(c) != [0; 3]).then_some(m[3]));
+    if let Some(value) = masks.next() {
+        if masks.any(|v| v != value) {
+            return Err(
+                "unrepresentable Linear emission with varying base color and emission mask; use Closest or a constant mask",
+            );
+        }
+        for pixel in orme {
+            pixel[3] = value;
+        }
+    }
+    Ok(())
 }
 
 // Fixed draw strength 1. Compare *all* linear components after quantization,

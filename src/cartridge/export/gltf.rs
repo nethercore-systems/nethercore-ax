@@ -190,7 +190,9 @@ impl Document {
                 .any(|k| matches!(k, Valid(Normals | Tangents | TexCoords(_))));
         if shaded && (primitive.material.map(|m| m.value()) != Some(0) || self.materials.len() != 1)
         {
-            return Err("use a single material and reference material 0 from the primitive");
+            return Err(
+                "use a NORMAL attribute and reference a single material 0 from the primitive",
+            );
         }
         if !shaded && !skinned && (self.accessors.len() != 2 || self.buffer_views.len() != 2) {
             return Err("use two accessors and two bufferViews for a static mesh");

@@ -442,6 +442,9 @@ class MaterialImport(unittest.TestCase):
             ('incompatible UVs', lambda d: d['materials'][0]['occlusionTexture'].update(texCoord=1)),
             ('sampler', lambda d: d['samplers'][0].update(wrapT=33071)),
             ('sampler', lambda d: d['samplers'][0].update(minFilter=9729)),
+            # The first row emits its albedo, the second is dark. Filtering
+            # paint and mask separately would leak the second row's colors.
+            ('unrepresentable Linear emission', lambda d: d['samplers'][0].update(magFilter=9729, minFilter=9987)),
             ('transforms', lambda d: d.update(extensionsUsed=['KHR_texture_transform'])),
             ('image URI', lambda d: d['images'][0].update(uri='../image0.png')),
             ('image URI', lambda d: d['images'][0].update(uri='%2e%2e/image0.png')),
