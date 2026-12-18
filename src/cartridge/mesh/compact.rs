@@ -135,22 +135,50 @@ thread_local! {
     static COMPRESSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn expanded_len(body: &[u8]) -> Result<u32> {
-    u32::try_from(body.len()).map_err(|_| "mesh expansion exceeds u32")
+fn expanded_len(bytes: usize) -> Result<u32> {
+    u32::try_from(bytes).map_err(|_| "mesh expansion exceeds u32")
 }
 
-fn compress(header: &[u8], stride: usize, body: &[u8], uv: &[Range]) -> Result<Vec<u8>> {
+fn compress(
+    header: &[u8],
+    stride: usize,
+    body: &[u8],
+    tail: &[u8],
+    uv: &[Range],
+) -> Result<Vec<u8>> {
+    use miniz_oxide::deflate::core::{
+        CompressorOxide, TDEFLFlush, TDEFLStatus, compress_to_output,
+    };
+
     #[cfg(test)]
     COMPRESSIONS.set(COMPRESSIONS.get() + 1);
     let mut bytes = header.to_vec();
     bytes[..4].copy_from_slice(&[5, 0, header[0], stride as u8]);
-    let len = expanded_len(body)?;
+    let len = expanded_len(body.len() + tail.len())?;
     bytes.extend(len.to_le_bytes());
     for r in uv {
         bytes.extend(r.0.to_le_bytes());
         bytes.extend(r.1.to_le_bytes());
     }
-    bytes.extend(miniz_oxide::deflate::compress_to_vec_zlib(body, 1));
+    // Feed unchanged image and skin data directly from the float record.
+    // The Vec convenience API also allocates half the input size up front.
+    let mut encoder = CompressorOxide::default();
+    encoder.set_format_and_level(miniz_oxide::DataFormat::Zlib, 1);
+    let mut write = |data: &[u8]| {
+        bytes.extend_from_slice(data);
+        true
+    };
+    if !body.is_empty()
+        && compress_to_output(&mut encoder, body, TDEFLFlush::None, &mut write)
+            != (TDEFLStatus::Okay, body.len())
+    {
+        return Err("mesh compression failed");
+    }
+    if compress_to_output(&mut encoder, tail, TDEFLFlush::Finish, write)
+        != (TDEFLStatus::Done, tail.len())
+    {
+        return Err("mesh compression failed");
+    }
     bytes.extend(Sha256::digest(&bytes));
     Ok(bytes)
 }
@@ -210,13 +238,14 @@ fn candidate(
     for index in mesh.indices() {
         packed.extend_from_slice(&index.to_le_bytes()[..width]);
     }
-    packed.extend_from_slice(&body[mesh.geometry().len()..]);
+    let tail = &body[mesh.geometry().len()..];
     let uv = if stride == MATERIAL {
         &ranges[3..]
     } else {
         &[]
     };
-    let bytes = compress(header, stride, &packed, uv).ok()?;
+    let bytes = compress(header, stride, &packed, tail, uv).ok()?;
+    drop(packed);
     // Quantization can collapse or reverse a very small triangle.
     let record = Record::parse(&bytes[..bytes.len() - super::CHECKSUM]).ok()?;
     let mut decoded = vec![0; record.resident];
@@ -279,14 +308,14 @@ pub(super) fn prepare(raw: &[u8], options: &Packing) -> Result<(Vec<u8>, usize)>
     let bytes = remap(raw, &mesh, options)?;
     let upload = super::validate(&bytes)?;
     // The float fallback must fit even if a smaller candidate would win.
-    expanded_len(&bytes[HEADER + mesh.id.len()..])?;
+    expanded_len(bytes.len() - HEADER - mesh.id.len())?;
     Ok((bytes, upload))
 }
 
 pub(super) fn encode(bytes: &[u8], motion: Option<f64>, grid: Option<[u32; 2]>) -> Result<Vec<u8>> {
     let mesh = StaticMesh::layout(bytes)?;
     let (header, body) = bytes.split_at(HEADER + mesh.id.len());
-    let mut selected = compress(header, mesh.stride, body, &[])?;
+    let mut selected = compress(header, mesh.stride, &[], body, &[])?;
     // All non-mesh bytes are identical. A tie is not a saving.
     // Neither lossy layout encodes both a tangent frame and influences.
     if matches!(mesh.stride, SKINNED | SURFACE)
@@ -374,7 +403,7 @@ fn compact_mesh_index_width_and_size_gate() {
     let mesh = StaticMesh::layout(&raw).unwrap();
     let (header, body) = raw.split_at(HEADER + 1);
     let packed = candidate(header, body, &mesh, 0., None).unwrap();
-    let float = compress(header, SURFACE, body, &[]).unwrap();
+    let float = compress(header, SURFACE, &[], body, &[]).unwrap();
     assert!(packed.len() >= float.len());
     let (prepared, _) = prepare(&raw, &Packing::default()).unwrap();
     assert_eq!(encode(&prepared, Some(0.), None).unwrap(), float);

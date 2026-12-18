@@ -73,16 +73,17 @@ fn linear_filter(s: &gltf::json::texture::Sampler) -> Result<bool, String> {
 
 pub(super) struct Paint {
     pub defaults: mesh::ImportedMaterial,
-    pub images: Option<mesh::ImageSource>,
-    pub textured: bool,
-    pub tangents: bool,
+    grid: Option<[u32; 2]>,
+    layers: Vec<Vec<[u8; 4]>>,
 }
 
 impl Paint {
+    pub(super) fn mapped(&self) -> bool {
+        self.defaults.maps != [0; 3]
+    }
+
     pub(super) fn image_bytes(&self) -> usize {
-        self.images
-            .as_ref()
-            .map_or(0, |i| i.layers.iter().map(|l| l.len() * 4).sum())
+        self.layers.iter().map(|l| l.len() * 4).sum()
     }
 }
 
@@ -93,9 +94,8 @@ impl Default for Paint {
                 maps: [0; 3],
                 ..mesh::ImportedMaterial::THREE_MAPS
             },
-            images: None,
-            textured: false,
-            tangents: false,
+            grid: None,
+            layers: Vec::new(),
         }
     }
 }
@@ -171,16 +171,15 @@ impl Document {
     }
 
     // Resolve images from the consuming material. A shared image decodes once
-    // but participates in the grid and workspace checks of every material.
+    // but participates in the grid check of every material.
     fn image(
         &self,
         maps: &mut Maps<'_>,
         i: usize,
         grid: &mut Option<[u32; 2]>,
-        count: usize,
     ) -> Result<(), Diagnostic> {
         if let Some(size) = maps.sizes[i] {
-            png::validate_grid(size, grid, count).map_err(|why| format!("image {i}: {why}"))?;
+            png::validate_grid(size, grid).map_err(|why| format!("image {i}: {why}"))?;
             return Ok(());
         }
         let image = &self.images[i];
@@ -215,7 +214,7 @@ impl Document {
                 );
             }
         };
-        let decoded = png::decode(bytes, grid, count, maps.remaining)
+        let decoded = png::decode(bytes, grid, maps.remaining, maps.remaining)
             .map_err(|why| format!("image {i}: {why}"))?;
         maps.remaining -= decoded.len() * 4;
         maps.decoded[i] = decoded;
@@ -321,13 +320,9 @@ impl Document {
             .as_ref()
             .map(|m| resolve(m.index.value(), m.tex_coord))
             .transpose()?;
-        let images: std::collections::BTreeSet<_> = [base, mr, normal, ao, emission]
-            .into_iter()
-            .flatten()
-            .collect();
         let mut grid = None;
-        for &i in &images {
-            self.image(maps, i, &mut grid, images.len())?;
+        for i in [base, mr, normal, ao, emission].into_iter().flatten() {
+            self.image(maps, i, &mut grid)?;
         }
         let mut factor = [0.; 3];
         let decoded = &maps.decoded;
@@ -416,11 +411,8 @@ impl Document {
         };
         Ok(Paint {
             defaults,
-            images: grid
-                .filter(|_| !layers.is_empty())
-                .map(|size| mesh::ImageSource { size, layers }),
-            textured: grid.is_some(),
-            tangents: normal.is_some(),
+            grid,
+            layers,
         })
     }
 }
@@ -496,17 +488,17 @@ impl Document {
         basis: glam::DMat3,
         data: &[u8],
         source: &mut mesh::Source,
-        paint: &Paint,
+        paint: &mut Paint,
         shared: bool,
     ) -> Result<(), &'static str> {
         let attrs = &primitive.attributes;
         if !attrs.contains_key(&Valid(Normals)) {
             return Err("missing NORMAL; export mesh normals");
         }
-        if paint.textured && !attrs.contains_key(&Valid(TexCoords(0))) {
+        if paint.grid.is_some() && !attrs.contains_key(&Valid(TexCoords(0))) {
             return Err("missing TEXCOORD_0; export the first UV map");
         }
-        if paint.tangents && !attrs.contains_key(&Valid(Tangents)) {
+        if paint.defaults.maps[2] != 0 && !attrs.contains_key(&Valid(Tangents)) {
             return Err(
                 "missing TANGENT for normalTexture; enable Tangents in Blender's glTF mesh export",
             );
@@ -514,7 +506,6 @@ impl Document {
         if !shared && paint.defaults != mesh::ImportedMaterial::THREE_MAPS {
             source.material = Some(paint.defaults);
         }
-        let images = if shared { None } else { paint.images.clone() };
         let a = attrs;
         let n = a[&Valid(Normals)];
         let t = a.get(&Valid(Tangents)).copied();
@@ -552,7 +543,7 @@ impl Document {
         let coords = uv
             .map(|id| self.rows::<[f32; 2]>(attribute(id, Vec2)?, data, Some(ArrayBuffer)))
             .transpose()?;
-        let surface = paint.images.is_some() || source.skin.is_some();
+        let surface = paint.mapped() || source.skin.is_some();
         let inverse_transpose = basis.inverse().transpose();
         let mut ns = Vec::new();
         let mut ts = Vec::new();
@@ -592,6 +583,15 @@ impl Document {
 
         source.normals = Some(ns);
         if surface {
+            // The first primitive owns the layers. Following primitives
+            // need only the grid for their UV error check.
+            let images = paint
+                .grid
+                .filter(|_| !shared && paint.mapped())
+                .map(|size| mesh::ImageSource {
+                    size,
+                    layers: std::mem::take(&mut paint.layers),
+                });
             source.surface = Some(mesh::Surface {
                 uv: coords.map_or_else(|| vec![[0.; 2]; source.positions.len()], Iterator::collect),
                 tangents: ts,
@@ -603,7 +603,7 @@ impl Document {
         }
         let mut packing = mesh::compact::Packing::default();
         if shared {
-            packing.shared_grid = paint.images.as_ref().map(|i| i.size);
+            packing.shared_grid = paint.grid;
         }
         source.packing = Some(packing);
         Ok(())

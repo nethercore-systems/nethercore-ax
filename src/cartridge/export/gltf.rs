@@ -246,7 +246,7 @@ impl Document {
                 Self::extent(&a, self.view(&a)?, false)?;
             }
         }
-        let (paints, external) = if painted {
+        let (mut paints, external) = if painted {
             self.paints(text, data, root, limit)?
         } else {
             (Vec::new(), 0)
@@ -270,32 +270,28 @@ impl Document {
                 let mut source = self.geometry(data, p, primitive, skin, basis, &mut remaining)?;
                 if shaded {
                     let mut shared = false;
-                    let default = material::Paint::default();
+                    let mut default = material::Paint::default();
                     let paint = if let Some(m) = p.material {
                         let owner = referenced
                             .get_mut(m.value())
                             .ok_or("invalid primitive material")?;
-                        let paint = &paints[m.value()];
+                        let paint = &mut paints[m.value()];
                         let first = *owner.get_or_insert(parts.len());
                         if let Some(group) = &mut model
                             && first != parts.len()
-                            && paint.images.is_some()
+                            && paint.mapped()
                         {
                             group.paints[parts.len()] = (first + 1) as u32;
                             shared = true;
                         }
                         paint
                     } else {
-                        &default
+                        &mut default
                     };
-                    let images = if shared { 0 } else { paint.image_bytes() };
+                    let images = paint.image_bytes();
                     // geometry charged positions and indices. Include the normals
                     // and any UV, tangent and color lanes before expanding them.
-                    let attributes = if paint.images.is_some() || skin {
-                        52
-                    } else {
-                        12
-                    };
+                    let attributes = if paint.mapped() || skin { 52 } else { 12 };
                     remaining = remaining
                         .checked_sub(images + source.positions.len() * attributes)
                         .ok_or("model surfaces exceed resident budget")?;

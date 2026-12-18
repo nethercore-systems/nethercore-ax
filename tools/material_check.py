@@ -154,10 +154,19 @@ return cart
         print(name,rom,flush=True)
         write_pickup_inputs(play)
         if mapped:
-            for cart,code,phase in [('invalid',4,'draw'),('pressure',6,'presentation')]:
-                r = run_pickup(console, play, mode='check-texture', out=cart, backend='Vulkan', cart=cart, code=code)
-                assert r['phase'] == phase and r['artifacts'] == [] and 'graphics' not in r
-                assert cart != 'pressure' or r['reason'] == 'mesh_staging'
+            r = run_pickup(console, play, mode='check-texture', out='invalid', backend='Vulkan', cart='invalid', code=4)
+            assert r['phase'] == 'draw' and r['artifacts'] == [] and 'graphics' not in r
+            # The padded upload is larger than the entire temporary pool.
+            # The same retained array must span submissions and still fit.
+            r = run_pickup(console, play, mode='check-texture', out='pressure', backend='Vulkan', cart='pressure')
+            pickup_trace(r, binary, digest((play/'pressure.axrom').read_bytes()), mode='check-texture')
+            g = r['graphics']
+            assert g['image_uploads'] == 1 and g['image_staging'] == 33 << 20
+            assert g['image_bytes'] == 33*4096*4 and g['unloaded']['temporary']['peak'] <= 32 << 20
+            assert all(pool['live'] == 0 for pool in g['unloaded'].values())
+            assert len(r['artifacts']) == len(cases[name])
+            for i, frame in enumerate(r['artifacts']):
+                assert frame['complete'] and frame['frame']['mesh_upload'] == (i == 0)
         for mode,backend in [('run',''),('draw','')] + [(m,b) for b in ('Vulkan','Dx12') for m in ('check-texture','check-window')]:
             out = backend+mode
             r = run_pickup(console, play, mode=mode, out=out, backend=backend)

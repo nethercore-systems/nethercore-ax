@@ -72,12 +72,9 @@ impl<'a> Idle<'a> {
         let charge = budgets
             .reserve(Pool::PlannedGraphics, canvas::TEXTURE_BYTES)
             .map_err(|_| "frame_memory")?;
-        let _upload = budgets
-            .reserve(Pool::Temporary, canvas::STAGING_BYTES)
+        let upload = surface::Staging::for_bitmap(device, &display.queue, budgets, &[])
             .map_err(|_| "frame_memory")?;
-        let bitmap = Bitmap::upload(device, &display.queue, display.format());
-        display.queue.submit([]);
-        surface::drain(device)?;
+        let bitmap = upload.install_bitmap(display.format(), &[])?;
         window.request_redraw();
         Ok(Self {
             window,

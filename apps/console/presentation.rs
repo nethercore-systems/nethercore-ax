@@ -319,7 +319,6 @@ struct Retained<'a> {
     asset: StaticMesh<'a>,
     renderer: MeshRenderer,
     mesh: Mesh,
-    upload: Option<Reservation<'a>>,
 }
 
 impl Retained<'_> {
@@ -346,7 +345,6 @@ pub(super) struct Scene<'a> {
     assets: Vec<Retained<'a>>,
     atlases: Vec<canvas::Atlas<'a>>,
     _atlas_directory: Reservation<'a>,
-    atlas_staging: usize,
     budgets: &'a Budgets,
     device: w::Device,
     queue: w::Queue,
@@ -500,14 +498,13 @@ impl<'a> Scene<'a> {
         )
         .map_err(unsupported)?;
         for asset in rom.meshes() {
-            let (renderer, mesh, upload) = uploads
+            let (renderer, mesh) = uploads
                 .upload(&asset, assets.len(), |i| &assets[i].mesh)
                 .map_err(unsupported)?;
             assets.push(Retained {
                 asset,
                 renderer,
                 mesh,
-                upload,
             });
         }
         let count = rom.atlases().count();
@@ -518,14 +515,11 @@ impl<'a> Scene<'a> {
             )
             .map_err(|_| unsupported("bitmap_resident"))?;
         let mut atlases = Vec::with_capacity(count);
-        let mut atlas_staging = 0usize;
         for atlas in rom.atlases() {
             let [w, h] = atlas.size;
             if w.max(h) > device.limits().max_texture_dimension_2d {
                 return Err(unsupported("atlas_dimensions"));
             }
-            atlas_staging +=
-                (w * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT) as usize * h as usize;
             atlases.push(atlas);
         }
         let blit = Blit::new(&device, format, true);
@@ -540,11 +534,10 @@ impl<'a> Scene<'a> {
         {
             report["mesh_allocations"] = json!({"before":before, "pending":pending});
         }
-        drop(uploads);
+        let staging = uploads.submit();
         let scene = Self {
             atlases,
             _atlas_directory: directory,
-            atlas_staging,
             assets,
             budgets,
             device,
@@ -564,6 +557,7 @@ impl<'a> Scene<'a> {
             origin: Instant::now(),
         };
         scene.drain()?;
+        drop(staging);
         Ok((scene, display))
     }
 
@@ -952,17 +946,12 @@ impl<'a> Scene<'a> {
         } else {
             None
         };
-        let _upload = self
-            .budgets
-            .reserve(
-                Pool::Temporary,
-                if install {
-                    canvas::STAGING_BYTES + self.atlas_staging
-                } else {
-                    0
-                },
-            )
-            .map_err(|_| unsupported("bitmap_staging"))?;
+        let mut upload = install
+            .then(|| {
+                surface::Staging::for_bitmap(&self.device, &self.queue, self.budgets, &self.atlases)
+            })
+            .transpose()
+            .map_err(unsupported)?;
         // The old output and new scene attachments never overlap. Admit
         // both phases before touching the surface. Native::acquire retires
         // the old charge before we allocate color and depth for this frame.
@@ -1037,9 +1026,9 @@ impl<'a> Scene<'a> {
         )?;
         debug_assert_eq!(view_uploads, actual_uploads);
         let mesh_encode_ns = begin.elapsed().as_nanos();
-        if let Some((resident, graphics)) = charges {
+        if let (Some((resident, graphics)), Some(upload)) = (charges, &mut upload) {
             self.bitmap = Some((
-                Bitmap::upload_with_atlases(device, &self.queue, self.format, &self.atlases),
+                upload.bitmap(self.format, &self.atlases).map_err(fault)?,
                 resident,
                 graphics,
             ));
@@ -1114,10 +1103,9 @@ impl<'a> Scene<'a> {
             (buffer, rx)
         });
         self.drain()?;
-        let mesh_upload = self
-            .assets
-            .iter_mut()
-            .fold(false, |any, a| a.upload.take().is_some() || any);
+        // Report installation on the first frame, including transfers that
+        // needed intermediate submissions before the scene was ready.
+        let mesh_upload = self.submissions == 1 && !self.assets.is_empty();
         let mut metrics = json!({"tick":frame.tick, "predicted":frame.predicted, "presentation_ns":presentation_ns,
             "canvas_scale": if self.scale == Scale::Fit { "fit" } else { "integer" },
             "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,

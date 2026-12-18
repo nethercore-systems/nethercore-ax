@@ -345,16 +345,12 @@ pub struct Bitmap {
 }
 
 impl Bitmap {
-    pub fn upload(device: &w::Device, queue: &w::Queue, format: w::TextureFormat) -> Self {
-        Self::upload_with_atlases(device, queue, format, &[])
-    }
-
-    pub fn upload_with_atlases(
+    pub fn upload<E>(
         device: &w::Device,
-        queue: &w::Queue,
         format: w::TextureFormat,
         atlases: &[Atlas<'_>],
-    ) -> Self {
+        mut write: impl FnMut(&w::Texture, &[u8]) -> Result<(), E>,
+    ) -> Result<Self, E> {
         let shader = device.create_shader_module(w::include_wgsl!("canvas.wgsl"));
         let pipeline = pipeline(
             device,
@@ -372,33 +368,31 @@ impl Bitmap {
             })],
             None,
         );
-        let upload = |size: [u32; 2], pixels: &[u8]| {
+        let mut textures = Vec::with_capacity(3 + atlases.len());
+        let mut upload = |size: [u32; 2], pixels: &[u8]| -> Result<(), E> {
             let image = texture(
                 device,
                 size,
                 w::TextureFormat::Rgba8UnormSrgb,
                 w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
             );
-            queue.write_texture(
-                image.as_image_copy(),
-                pixels,
-                w::TexelCopyBufferLayout {
-                    bytes_per_row: Some(size[0] * 4),
-                    ..Default::default()
-                },
-                image.size(),
-            );
+            write(&image, pixels)?;
             let view = image.create_view(&Default::default());
-            bind(device, &pipeline, 0, w::BindingResource::TextureView(&view))
+            textures.push(bind(
+                device,
+                &pipeline,
+                0,
+                w::BindingResource::TextureView(&view),
+            ));
+            Ok(())
         };
-        let mut textures = Vec::with_capacity(3 + atlases.len());
-        textures.extend([
-            upload([4, 3], SOLID.as_flattened()),
-            upload([4, 3], FADE.as_flattened()),
-            upload(FONT_SIZE, FONT.as_flattened()),
-        ]);
-        textures.extend(atlases.iter().map(|a| upload(a.size, a.pixels)));
-        Self { pipeline, textures }
+        upload([4, 3], SOLID.as_flattened())?;
+        upload([4, 3], FADE.as_flattened())?;
+        upload(FONT_SIZE, FONT.as_flattened())?;
+        for atlas in atlases {
+            upload(atlas.size, atlas.pixels)?;
+        }
+        Ok(Self { pipeline, textures })
     }
 
     /// One pass after all scene blits. Returns actual instanced draws, not commands received.
