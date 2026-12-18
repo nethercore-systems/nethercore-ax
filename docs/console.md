@@ -177,6 +177,8 @@ mv ../records/first.axrom .
 
 `ax.record("lane")` returns an immutable region; its `properties.start` names the `west` marker. Look up either kind by stable ID, not file order. A missing ID or absent scene returns nil. Each record has `id`, `kind`, optional `mesh` ID, `properties` and `world`. The latter holds four XYZ columns: the transformed X, Y and Z axes, then position in metres at indices 10–12. Records and their nested tables are read-only even through aliases. No collision or movement is implied.
 
+Scene records and modes share the [cartridge ID format](adr/0004-cartridge-budget-and-export.md). Use 1–32 ASCII bytes, starting with a lowercase letter and continuing with lowercase letters, digits, underscores or hyphens. For example, use `[scene.records.bank_n]`. Export rejects the uppercase `N` in `bankN` and points to the key in `ax.toml`. When renaming a record, update its parent and property references and Game lookups to match. Developer-defined property names have separate rules.
+
 The Luau runners collect 25 and 10 on tick 0. In `../records/ax.toml`, change only `west` to `amount = 40` and `translation = [1, 1, 3]`. Repeat the export, move and run with `second.axrom` and `--out second`. Parent scale and rotation move west from world X = 1 to 3. Expect 40 and 10 on tick 2, a different ROM hash, and identical mesh, rules and Console hashes. See [development encoding and limits](adr/0004-cartridge-budget-and-export.md#envelope-4-flat-scene-records-220).
 
 ### Edit the source without a window

@@ -891,6 +891,49 @@ fn room_directory_identity_and_recovery() {
     }
     let original = build(&dir).unwrap();
     let bytes = original.bytes();
+    // Scene diagnostics must identify the edited key, not the first scene table.
+    for (from, to, expected) in [
+        (
+            "pickup-duel",
+            "duelN",
+            "invalid mode ID \"duelN\": 'N' at position 5",
+        ),
+        (
+            "records.north",
+            "records.bankN",
+            "invalid record ID \"bankN\": 'N' at position 5",
+        ),
+        ("records.north", "records.\"bank.1\"", "'.'"),
+        ("records.north", "records.1bank", "'1'"),
+        ("records.north", "records.\"\"", "empty"),
+        (
+            "records.north",
+            "records.abcdefghijklmnopqrstuvwxyz1234567",
+            "33 bytes",
+        ),
+        ("base = { type", "base = { unknown", "declaration"),
+        ("kind = \"region\"", "kind = \"vehicle\"", "kind"),
+        (
+            "base = 0x207575",
+            "base = 0x1000000",
+            "outside declared range",
+        ),
+    ] {
+        let line = config.lines().position(|s| s.contains(from)).unwrap() + 1;
+        let source = config.replacen(from, to, 1);
+        fs::write(&manifest, source).unwrap();
+        let error = build(&dir).err().unwrap();
+        assert!(
+            error.starts_with(&format!("ax.toml:{line}:")) && error.contains(expected),
+            "{error}"
+        );
+        if from == "records.north" || from == "pickup-duel" {
+            assert!(
+                error.contains("1-32") && error.contains("[a-z][a-z0-9_-]*"),
+                "{error}"
+            );
+        }
+    }
     let block = "block = \"block/mesh.json\"";
     let globe = "globe = \"globe/mesh.json\"";
     fs::write(

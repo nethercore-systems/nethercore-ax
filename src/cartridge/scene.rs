@@ -133,12 +133,12 @@ pub(super) fn encode(scene: &Item, mesh: &[&str]) -> Result<(Vec<u8>, Schema), D
         .ok_or_else(|| Diagnostic::located("scene", None, "records", "expected 1-255 records"))?;
     let mut nodes = BTreeMap::new();
     for (id, item) in records.iter() {
-        if !valid_id(id) {
+        if let Err(why) = super::check_id(id) {
             return Err(Diagnostic::located(
                 "records",
                 Some(id),
                 "id",
-                "invalid record ID",
+                why.describe("record", id),
             ));
         }
         let node = item.as_table_like().ok_or_else(|| {
