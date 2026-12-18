@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 from pickup_support import digest, release_pair, write_pickup_inputs
-from render_support import SIZES, display
+from render_support import SIZES, VIEW_BYTES, display
 
 
 # Centred marker triangles, independently specified in metres. The camera looks
@@ -165,7 +165,7 @@ def main(root):
                 f = item['frame']
                 assert f['tick'] == tick and f['size'] == [w,h] and f['indexed_draws'] == 2
                 assert f['palette_bytes'] == 2*(5 if four else 2)*64
-                assert f['frame_upload_bytes'] == 2*(96+72) + f['palette_bytes']
+                assert f['frame_upload_bytes'] == 2*(VIEW_BYTES+72) + f['palette_bytes']
                 raw = (play / name / item['path']).read_bytes()
                 assert digest(raw) == item['sha256'] and item['complete']
                 bad, worst, error = compare(raw, oracle, w)

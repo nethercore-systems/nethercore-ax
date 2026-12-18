@@ -542,7 +542,13 @@ def shade(i, side, edited, fault='', pose='bind'):
         rough, metal = metal, rough
     if fault == 'ao-as-roughness':
         rough = AO[i][0]/255
-    direct = brdf(n, 0, (base,rough,metal,1))
+    material = (base,rough,metal,1)
+    sun = brdf(n, 0, material, toward=(2,6,4))
+    fill = brdf(n, 0, material, toward=(-4,2,-.5), radiance=(.68,.76,.9))
+    ao = 1 if fault == 'ignore-ao' else AO[i][0]/255
+    indirect = [ao*a*c*(1-metal)*(1-(.04*(1-metal)+metal*c))
+                for a,c in zip((.10,.12,.15),base)]
+    lit = [s+f+a for s,f,a in zip(sun, fill, indirect)]
     emission = [linear(c/255) for c in EMIT[i][:3]]
     if fault == 'drop-emission':
         emission = [0]*3
@@ -550,13 +556,13 @@ def shade(i, side, edited, fault='', pose='bind'):
         emission = [c*alpha for c in base]
     if fault == 'ignore-opacity':
         alpha = 1
-    return tuple((d+e)*alpha+c*(1-alpha) for d,e,c in zip(direct,emission,CLEAR))+(alpha,)
+    return tuple((d+e)*alpha+c*(1-alpha) for d,e,c in zip(lit,emission,CLEAR))+(alpha,)
 
 
 def oracle(root, w, h, edited, *, animated=False, tick=0):
     span, tile = w//2, h//8
     hdr = bytearray(struct.pack('<4e', *CLEAR)*(w*h))
-    faults = 'invert-x invert-y swap-gb ao-as-roughness drop-emission opacity-as-mask ignore-opacity'.split()
+    faults = 'invert-x invert-y swap-gb ao-as-roughness ignore-ao drop-emission opacity-as-mask ignore-opacity'.split()
     if animated:
         faults.append('bind-normal')
     witnesses = {}

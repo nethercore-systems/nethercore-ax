@@ -86,6 +86,7 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
         let (name, fields) = match CStr::from_ptr(kind).to_bytes() {
             b"rect" => ("rect", View::RECT_FIELDS),
             b"mesh" => ("mesh", View::MESH_FIELDS),
+            b"light" => ("light", View::LIGHT_FIELDS),
             b"sprite" => ("sprite", View::HUD_FIELDS),
             b"text" => ("text", View::HUD_FIELDS),
             _ => ffi::lua_error(l),
@@ -416,8 +417,8 @@ impl Vm {
         screen: Screen,
         index: usize,
     ) -> Result<View, Fault> {
-        const RESULTS: usize = 7;
-        // Four screen inputs and at most one canvas transform (three results).
+        const RESULTS: usize = 8;
+        // Directional capacity, four screen inputs and at most one canvas transform (three results).
         // List work shares the interpreter budget through record_draw.
         if screen.size.contains(&0) {
             return Err(Fault::TargetSize);
@@ -429,12 +430,13 @@ impl Vm {
         let [_, _, width, height] = screen.rect(count, index);
         let mut available = View::RECORDING_BYTES - size_of::<View>();
         let mut camera = None;
+        let mut lights = None;
         let mut rects = Vec::new();
         let mut meshes = Vec::new();
         let mut hud = Vec::new();
         let mut canvas = None;
         let mut shared = false;
-        let fixed = (RESULTS + 9 + 4 + 3 + locals.len()) as u32;
+        let fixed = (RESULTS + 9 + 1 + 4 + 3 + locals.len()) as u32;
         self.run("draw", fixed, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.draw".as_ptr());
             match slot {
@@ -453,16 +455,36 @@ impl Vm {
             }
             ffi::lua_pushboolean(l, i32::from(screen.scale == Scale::Fit));
             ffi::lua_pushcfunction(l, canvas_transform);
-            guest_call(l, 9, RESULTS as _);
+            ffi::lua_pushinteger(l, ax_graphics::DIRECTIONAL_LIMIT as _);
+            guest_call(l, 10, RESULTS as _);
             shared = ffi::lua_toboolean(l, -1) != 0;
             ffi::lua_pop(l, 1);
+            let number = |i: usize| {
+                ffi::lua_rawgeti(l, -1, (i + 1) as _);
+                let value = ffi::lua_tonumber(l, -1) as f32;
+                ffi::lua_pop(l, 1);
+                value
+            };
             if ffi::lua_isnil(l, -1) == 0 {
-                camera = Some(std::array::from_fn(|i| {
-                    ffi::lua_rawgeti(l, -1, (i + 1) as _);
-                    let value = ffi::lua_tonumber(l, -1) as f32;
+                // The host retains only the fixed-size per-view light set.
+                let lights = lights.insert(ax_graphics::Lights::default());
+                for i in 1..=ffi::lua_objlen(l, -1) {
+                    ffi::lua_rawgeti(l, -1, i as _);
+                    let [x, y, z, color, intensity]: [f32; View::LIGHT_FIELDS] =
+                        std::array::from_fn(number);
                     ffi::lua_pop(l, 1);
-                    value
-                }));
+                    let toward = glam::Vec3::new(x, y, z);
+                    let rgb = glam::Vec3::from(ax_graphics::Draw::rgb24(color as u32)) * intensity;
+                    if toward == glam::Vec3::ZERO {
+                        lights.add_ambient(rgb);
+                    } else if lights.add_directional(toward, rgb).is_none() {
+                        ffi::lua_error(l);
+                    }
+                }
+            }
+            ffi::lua_pop(l, 1);
+            if ffi::lua_isnil(l, -1) == 0 {
+                camera = Some(std::array::from_fn(number));
             }
             ffi::lua_pop(l, 1);
             if ffi::lua_isnil(l, -2) == 0 {
@@ -584,6 +606,7 @@ impl Vm {
         }
         Ok(View {
             camera,
+            lights,
             slot: if shared { None } else { slot },
             shared,
             rects,

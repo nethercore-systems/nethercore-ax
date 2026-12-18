@@ -1,6 +1,7 @@
 -- Replace pickup's draw callback. Image IDs refer to surface.images.layers
 -- in mesh.json; tools/material_check.py writes the editable project.
     draw = function()
+        ax.light("directional", {toward = {3, 0, 4}, intensity = 3.5})
         local view = ax.view()
         local spec = view.slot - 1
         local mapped = true

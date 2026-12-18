@@ -1,6 +1,7 @@
 -- Replace the pickup's draw callback. Both seats see the same geometry;
 -- only the dielectric specular intensity differs between the two views.
     draw = function()
+        ax.light("directional", {toward = {3, 0, 4}, intensity = 3.5})
         local view = ax.view()
         local m = {base = 13395507, specular = view.slot - 1}
         for row = 0, 1 do

@@ -13,7 +13,7 @@ use ax_core::{
     cartridge::budget::{Budgets, Pool, Reservation},
     host::{HostVm, charge_native},
 };
-use ax_graphics::{Blit, Draw, Lighting, Material, Mesh, MeshPass, MeshRenderer, Surface, Targets};
+use ax_graphics::{Blit, Draw, Material, Mesh, MeshPass, MeshRenderer, MeshView, Surface, Targets};
 use ax_graphics::{
     attachment,
     canvas::{self, Bitmap, Canvas, Frame, Quad},
@@ -976,19 +976,19 @@ impl App {
                 return Ok(None);
             };
             let target = Targets::new(device, size);
-            let light = Lighting {
+            let mesh_view = MeshView {
                 clip,
                 eye: if overhead { Vec3::Y } else { Vec3::Z },
-                toward_light: if asset || model.is_some() {
+                lights: ax_graphics::Lights::daylight(if asset || model.is_some() {
                     // Keep the key light above the viewer as the asset turns.
-                    Mat3::from_rotation_y(-angle) * Vec3::new(0., 3., 4.)
+                    Mat3::from_rotation_y(-angle)
                 } else {
-                    Vec3::new(3., if overhead { 5. } else { 0. }, 4.)
-                },
+                    Mat3::IDENTITY
+                }),
                 lit: true,
             };
             let mut start = 0;
-            let mut pass = MeshPass::new(device, encoder, &target, light);
+            let mut pass = MeshPass::new(device, encoder, &target, mesh_view);
             for batch in indices.chunk_by(|&(a, i), &(b, j)| {
                 let left = &assets[a].parts[i];
                 let right = &assets[b].parts[j];

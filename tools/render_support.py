@@ -6,6 +6,7 @@ import zlib
 from pickup_support import digest
 
 SIZES = [(640, 256), (768, 320)]
+VIEW_BYTES = 96 + 16 + 4*32  # Camera and mode, ambient/count, four directionals.
 
 
 def chunk(tag, data):
@@ -37,13 +38,15 @@ def compare(actual, expected, width):
                 observed=actual[i], expected=expected[i])
 
 
-def brdf(n, variance, material, fault=None):
-    x, _, z = n
+def brdf(n, variance, material, fault=None, *, toward=(3,0,4), radiance=(3.5,)*3):
     base, rough, metal, spec = material
-    nl, nv = max(0, .6*x+.8*z), max(z, .0001)
+    light = tuple(x/math.hypot(*toward) for x in toward)
+    nl, nv = max(0, sum(x*y for x,y in zip(n, light))), max(n[2], .0001)
     if nl == 0:
         return (0.,)*3
-    nh = max(0, min(1, (x+3*z)/math.sqrt(10)))
+    half = (light[0], light[1], light[2] + 1)
+    nh = max(0, min(1, sum(x*y for x,y in zip(n, half))/math.hypot(*half)))
+    vh = half[2]/math.hypot(*half)
     if fault == 'fixed-specular':
         spec = 1
     if fault == 'no-filter':
@@ -57,11 +60,11 @@ def brdf(n, variance, material, fault=None):
     g = 1/(1+lam(nl)+lam(nv))
     if fault == 'separable':
         g = 1/((1+lam(nl))*(1+lam(nv)))
-    def channel(c):
+    def channel(c, power):
         f0 = (1-metal)*.04*spec + metal*c
-        f = f0 + (1-f0)*(1-3/math.sqrt(10))**5
-        return 3.5*(nl*c*(1-f)*(1-metal)/math.pi + f*d*g/(4*nv))
-    return tuple(map(channel, base))
+        f = f0 + (1-f0)*(1-vh)**5
+        return power*(nl*c*(1-f)*(1-metal)/math.pi + f*d*g/(4*nv))
+    return tuple(map(channel, base, radiance))
 
 
 def close(actual, expected):
@@ -131,7 +134,7 @@ def verify(folder, report, cases, backend, window, mapped, *, imported=False, an
         assert f['presented'] == (window and i < len(cases)) and f['mesh_upload'] == (i == 0)
         assert f['draws_by_map_count'] == histogram and f['standard_draws'] == sum(histogram)
         assert f['palette_bytes'] == (256 if animated else 0)
-        assert f['instances'] == (2 if imported else 54 if mapped else 12) and f['frame_upload_bytes'] == 192+100*f['instances']+f['palette_bytes']
+        assert f['instances'] == (2 if imported else 54 if mapped else 12) and f['frame_upload_bytes'] == 2*VIEW_BYTES+100*f['instances']+f['palette_bytes']
         assert f['views'] == f['indexed_draws'] == 2 and f['bind_groups'] == 4 and f['hdr']['stride'] == w*4
         data,raw = [(folder / a['path']).read_bytes() for a in (f['hdr'],item)]
         for buf,meta in [(data,f['hdr']),(raw,item)]:

@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 from pickup_support import digest, pickup_trace, release_pair, run_pickup, write_pickup_inputs
-from render_support import SIZES, brdf, close, compare, display_frame
+from render_support import SIZES, VIEW_BYTES, brdf, close, compare, display_frame
 
 
 # Only the camera-facing hemisphere is visible. Snap source XY so every projected
@@ -130,7 +130,7 @@ def check(folder, receipt, cases, backend, window, mesh_bytes):
         assert f['mesh_upload'] == (i == 0)
         assert f['instances'] == 16-2*tick and f['standard_draws'] == 14-2*tick
         assert f['views'] == f['indexed_draws'] == 2 and f['bind_groups'] == 4
-        assert f['frame_upload_bytes'] == 192+72*f['instances']
+        assert f['frame_upload_bytes'] == 2*VIEW_BYTES+72*f['instances']
         assert f['hdr']['stride'] == w*4
         hdr, raw = [(folder / item['path']).read_bytes() for item in (f['hdr'],a)]
         for data, item in [(hdr,f['hdr']), (raw,a)]:

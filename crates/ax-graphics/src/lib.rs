@@ -264,10 +264,75 @@ impl Targets {
         }
     }
 }
-pub struct Lighting {
+// The development profile keeps the small global list in the view uniform.
+// Local lights have different, spatial selection semantics.
+pub const DIRECTIONAL_LIMIT: usize = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+struct Directional {
+    toward: [f32; 3],
+    _pad: u32,
+    radiance: [f32; 3],
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct Lights {
+    ambient: [f32; 3],
+    count: u32,
+    suns: [Directional; DIRECTIONAL_LIMIT],
+}
+
+impl Lights {
+    pub fn direct(toward: Vec3) -> Self {
+        let mut lights = Self::default();
+        lights.add_directional(toward, Vec3::splat(3.5)).unwrap();
+        lights
+    }
+
+    pub fn daylight(rotation: glam::Mat3) -> Self {
+        // Keep the forms of opposite faces readable as the camera turns.
+        let mut lights = Self::direct(rotation * Vec3::new(2., 6., 4.));
+        lights
+            .add_directional(
+                rotation * Vec3::new(-4., 2., -0.5),
+                Vec3::new(0.68, 0.76, 0.9),
+            )
+            .unwrap();
+        lights.ambient = [0.10, 0.12, 0.15];
+        lights
+    }
+
+    pub fn add_ambient(&mut self, color: Vec3) {
+        self.ambient = (Vec3::from(self.ambient) + color).to_array();
+    }
+
+    pub fn add_directional(&mut self, toward: Vec3, radiance: Vec3) -> Option<()> {
+        let sun = self.suns.get_mut(self.count as usize)?;
+        sun.toward = toward.try_normalize()?.to_array();
+        sun.radiance = radiance.to_array();
+        self.count += 1;
+        Some(())
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Frame {
+    clip: [f32; 16],
+    eye: [f32; 3],
+    joints: u32,
+    mode: u32,
+    _pad: [u32; 3],
+    lights: Lights,
+}
+
+pub struct MeshView {
     pub clip: Mat4,
     pub eye: Vec3,
-    pub toward_light: Vec3,
+    pub lights: Lights,
     pub lit: bool,
 }
 /// A project preview can read the bind pose directly, skipping joint attributes.
@@ -472,11 +537,11 @@ impl MeshRenderer {
         device: &w::Device,
         encoder: &mut w::CommandEncoder,
         target: &Targets,
-        lighting: Lighting,
+        view: MeshView,
         mesh: &Mesh,
         draws: &[Draw],
     ) -> usize {
-        let mut pass = MeshPass::new(device, encoder, target, lighting);
+        let mut pass = MeshPass::new(device, encoder, target, view);
         pass.draw(self, mesh, (draws, &[], &[]));
         pass.draws
     }
@@ -488,7 +553,7 @@ pub struct MeshPass<'a> {
     pass: w::RenderPass<'a>,
     device: &'a w::Device,
     pipeline: Option<&'a MeshRenderer>,
-    frame: [f32; 24],
+    frame: Frame,
     uniform: Option<w::Buffer>,
     pub draws: usize,
     pub pipeline_binds: usize,
@@ -496,13 +561,13 @@ pub struct MeshPass<'a> {
 }
 
 impl<'a> MeshPass<'a> {
-    pub const VIEW_BYTES: usize = size_of::<[f32; 24]>();
+    pub const VIEW_BYTES: usize = size_of::<Frame>();
 
     pub fn new(
         device: &'a w::Device,
         encoder: &'a mut w::CommandEncoder,
         target: &Targets,
-        lighting: Lighting,
+        view: MeshView,
     ) -> Self {
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("AX forward"),
@@ -519,16 +584,14 @@ impl<'a> MeshPass<'a> {
         });
         let [w, h] = target.viewport;
         pass.set_viewport(0., 0., w as f32, h as f32, 0., 1.);
-        let mut frame = [0f32; 24];
-        frame[..16].copy_from_slice(&lighting.clip.to_cols_array());
-        frame[16..19].copy_from_slice(&lighting.eye.to_array());
-        frame[20..24].copy_from_slice(
-            &lighting
-                .toward_light
-                .normalize()
-                .extend(u8::from(lighting.lit) as f32)
-                .to_array(),
-        );
+        let frame = Frame {
+            clip: view.clip.to_cols_array(),
+            eye: view.eye.to_array(),
+            joints: 0,
+            mode: u32::from(view.lit),
+            _pad: [0; 3],
+            lights: view.lights,
+        };
         Self {
             pass,
             device,
@@ -555,17 +618,17 @@ impl<'a> MeshPass<'a> {
         debug_assert!(palettes.len().is_multiple_of(draws.len()));
         debug_assert!(surfaces.is_empty() || surfaces.len() == draws.len());
         let device = self.device;
-        let stride = (palettes.len() / draws.len()) as f32;
-        let mode = if self.frame[23] == 0. {
-            0.
+        let stride = (palettes.len() / draws.len()) as u32;
+        let mode = if self.frame.mode == 0 {
+            0
         } else if surfaces.is_empty() {
-            1.
+            1
         } else {
-            2.
+            2
         };
-        if self.frame[19] != stride || self.frame[23] != mode {
-            self.frame[19] = stride;
-            self.frame[23] = mode;
+        if self.frame.joints != stride || self.frame.mode != mode {
+            self.frame.joints = stride;
+            self.frame.mode = mode;
             self.uniform = None;
         }
         let uniform = self.uniform.get_or_insert_with(|| {
@@ -573,7 +636,7 @@ impl<'a> MeshPass<'a> {
             buffer(
                 device,
                 "view and light",
-                cast_slice(&self.frame),
+                bytemuck::bytes_of(&self.frame),
                 w::BufferUsages::UNIFORM | w::BufferUsages::STORAGE,
             )
         });

@@ -113,7 +113,7 @@ fn take_calls(game: &mut Game) -> Vec<&'static str> {
 }
 
 #[test]
-fn draw_reserves_fixed_results_then_charges_all_three_lists() {
+fn draw_reserves_fixed_results_then_charges_each_recording() {
     let mut game = start(
         r#"
         local function noop() end
@@ -128,9 +128,9 @@ fn draw_reserves_fixed_results_then_charges_all_three_lists() {
         "#,
         Delivery::Live,
     );
-    // Seven paint results, nine camera fields, four display inputs and three
+    // Eight paint results, nine camera fields, five view inputs and three
     // fit values precede the 1,568 row units and Luau interrupts.
-    for (available, expected_calls) in [(23, 1), (22, 0), (1_591, 1), (1_590, 1)] {
+    for (available, expected_calls) in [(25, 1), (24, 0), (1_593, 1), (1_592, 1)] {
         game.vm.as_mut().unwrap().spent = Game::WORK_PER_CALL - available;
         assert!(matches!(
             game.draw(&[None]),
@@ -214,6 +214,12 @@ fn local_membership_is_frozen_and_only_visible_in_draw() {
         "ax.canvas(160, 128).scale = 0",
         "ax.is_local(3)",
         "ax.view('other')",
+        "ax.light('ambient',{}); ax.view('shared')",
+        "ax.light('spot',{})",
+        "ax.light('ambient',{intensity=1/0})",
+        "ax.light('ambient',{color=0.5})",
+        "ax.light('directional',{toward={0,0,0}})",
+        "for i=1,5 do ax.light('directional',{toward={1,0,0}}) end",
         "ax.rect(1,1,1,1,0); ax.view('shared')",
         "ax.view('shared'); ax.view('split')",
         "ax.view('split'); ax.view('shared')",
@@ -248,11 +254,21 @@ fn standard_material_copies_and_rejects_overrides() {
             m.base, m.roughness, m.metallic, m.specular = 255, 0, 0.5, 0
             ax.mesh(0,0,0,m)
             m.specular = 1
+            if ax.view().slot == 1 then
+                local t = {3,0,4}
+                ax.light("directional",{toward=t, intensity=3.5})
+                t[1] = 0
+            end
         end}
     "#;
     let mut game = start(source, Delivery::Live);
     let views = game.draw(BOTH).unwrap();
     assert_eq!(views[0].meshes.len(), 2);
+    assert_eq!(
+        views[0].lights,
+        Some(ax_graphics::Lights::direct(glam::Vec3::new(3., 0., 4.)))
+    );
+    assert_eq!(views[1].lights, None);
     let draws = &views[0].meshes;
     assert_eq!(
         (draws[0].rgb, draws[0].standard),
@@ -511,7 +527,12 @@ fn recording_is_bounded_and_only_available_in_draw() {
         }
     }
 
-    for call in ["ax.rect(0,0,1,1,0)", "ax.is_local(1)", "ax.view('shared')"] {
+    for call in [
+        "ax.rect(0,0,1,1,0)",
+        "ax.is_local(1)",
+        "ax.view('shared')",
+        "ax.light('ambient',{})",
+    ] {
         let fault = noop.replace("update=f", &format!("update=function() {call} end"));
         let mut game = start(&fault, Delivery::Live);
         game.draw(BOTH).unwrap();
