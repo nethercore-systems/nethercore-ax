@@ -149,6 +149,30 @@ fn admission_and_recovery() {
         r[3],r[4],r[8] = {3,1,0},{-1,0,0},{2}
         assert(ax.query({r,r})[2][1][1] == 0)
     "#;
+    // Tapered crossing. At x=-3 the shot starts outside the solid but
+    // inside its bounding box. Rays and falling bodies share the crown.
+    let crossing = r#"
+        local foot = {{-5,0.003,-2.2},{5,0.003,-2.2},{5,0.003,2.2},{-5,0.003,2.2}}
+        local points = {foot[1],foot[2],foot[3],foot[4],
+            {-1.25,1.5,-1.364},{1.25,1.5,-1.364},{1.25,1.5,1.364},{-1.25,1.5,1.364}}
+        local dock = {"hull",6,1,{0,0,-12.5},points}
+        local t = {dock}
+        local function shot(z) return {"ray",3,{-3,1.17,z},{1,0,0},8,t,1,{},1,"normal"} end
+        local cast = shot(-12.5)
+        local pair = ax.query({cast,shot(-10.6)})
+        local h = pair[1][1]
+        assert(h[2]==6 and math.round(h[1]*1000)==923 and h[3][2]>0.92 and not pair[2][1])
+        local drop = {"sweep",3,{0,3,-12.5},{"box",{1.07,0.825,1.42},{0,0,0,1}},{0,-3,0},t,1,{},1}
+        assert(math.round(ax.query(drop)[1][1]*10000)==2250)
+        drop[4] = 0.5
+        assert(math.round(ax.query(drop)[1][1]*3000)==1000)
+        drop[1],drop[5] = "contact",{0,0,0}
+        local hit,why = ax.query(drop)
+        assert(not hit and why=="unsupported")
+        dock[5],cast[7] = foot,0
+        local bad,err = ax.query(cast)
+        assert(not bad and err=="invalid")
+    "#;
     let grouped_rays = r#"
         local t = {{"box",1,1,{1,0},{2,1}},{"box",2,2,{3,0},{4,1},0}}
         local rays = {}
@@ -172,6 +196,7 @@ fn admission_and_recovery() {
         ("driving", driving, 0),
         ("convoy", convoy, 0),
         ("initial-contacts", &convoy.replace("{0,1,0}", "{3,1,0}"), 4),
+        ("crossing", crossing, 0),
         ("grouped-rays", grouped_rays, 0),
         (
             "driving-over",

@@ -16,6 +16,28 @@ pub(super) enum Body {
     Box(Pose3, Cuboid),
 }
 
+pub(super) fn pose3(center: [f32; 3], q: [f32; 4]) -> Result<Pose3> {
+    // q and -q must produce the same witnesses. Divide by the signed
+    // largest component before normalizing, even for very small rotations.
+    let scale = q.into_iter().fold(
+        0.0_f32,
+        |best, x| {
+            if x.abs() > best.abs() { x } else { best }
+        },
+    );
+    if scale == 0.0 {
+        return Err(INVALID);
+    }
+    let r = Rotation::from_array(q.map(|x| x / scale + 0.0)).normalize();
+    if q.into_iter()
+        .zip(r.to_array())
+        .any(|(x, u)| x != 0.0 && !u.is_normal())
+    {
+        return Err(INVALID);
+    }
+    Ok(Pose3::from_parts(Vec3::from_array(center), r))
+}
+
 impl Body {
     pub fn rect(center: [f32; 3], half: [f32; 3], angle: f32) -> Self {
         Self::Rect(
@@ -25,26 +47,8 @@ impl Body {
     }
 
     pub fn cuboid(center: [f32; 3], half: [f32; 3], q: [f32; 4]) -> Result<Self> {
-        // q and -q must produce the same witnesses. Divide by the signed
-        // largest component before normalizing, even for very small rotations.
-        let scale = q.into_iter().fold(
-            0.0_f32,
-            |best, x| {
-                if x.abs() > best.abs() { x } else { best }
-            },
-        );
-        if scale == 0.0 {
-            return Err(INVALID);
-        }
-        let r = Rotation::from_array(q.map(|x| x / scale + 0.0)).normalize();
-        if q.into_iter()
-            .zip(r.to_array())
-            .any(|(x, u)| x != 0.0 && !u.is_normal())
-        {
-            return Err(INVALID);
-        }
         Ok(Self::Box(
-            Pose3::from_parts(Vec3::from_array(center), r),
+            pose3(center, q)?,
             Cuboid::new(Vec3::from_array(half)),
         ))
     }
@@ -81,20 +85,22 @@ pub(super) struct Scratch<'s, 'meter> {
     manifold: parry3d::query::ContactManifold<(), ()>,
     // Single requests already paid for the worst case. A grouped sweep
     // charges the extra contact work only for an initial intersection.
-    group: Option<&'s mut Budget<'meter>>,
+    pub budget: &'s mut Budget<'meter>,
+    grouped: bool,
 }
 
 impl<'s, 'meter> Scratch<'s, 'meter> {
-    pub fn new(group: Option<&'s mut Budget<'meter>>) -> Self {
+    pub fn new(budget: &'s mut Budget<'meter>, grouped: bool) -> Self {
         Self {
             manifold: parry3d::query::ContactManifold::new(),
-            group,
+            budget,
+            grouped,
         }
     }
 
     pub fn charge_group(&mut self, units: u32) -> Result<()> {
-        if let Some(budget) = &mut self.group {
-            budget.charge(units)?;
+        if self.grouped {
+            self.budget.charge(units)?;
         }
         Ok(())
     }
@@ -105,6 +111,47 @@ impl<'s, 'meter> Scratch<'s, 'meter> {
 const MAX_POINTS: usize = 4 + 4 + 4 * 4;
 pub(super) const SCRATCH_BYTES: usize =
     MAX_POINTS * size_of::<parry3d::query::TrackedContact<()>>();
+
+// A fresh Parry simplex for every separated pair, including convex terrain.
+macro_rules! linear_cast {
+    ($backend:ident, $name:ident) => {
+        pub(super) fn $name(
+            a: $backend::math::Pose,
+            relative: &$backend::math::Pose,
+            first: &dyn $backend::shape::SupportMap,
+            second: &dyn $backend::shape::SupportMap,
+            velocity: $backend::math::Vector,
+            mut hit: Hit,
+        ) -> Result<Option<Hit>> {
+            use $backend::query::gjk;
+            let Some((t, n, pa, pb)) = gjk::directional_distance(
+                relative,
+                first,
+                second,
+                a.rotation.inverse() * -velocity,
+                &mut gjk::VoronoiSimplex::new(),
+            ) else {
+                return Ok(None);
+            };
+            if !t.is_finite() || t < 0.0 {
+                return Err(INVALID);
+            }
+            if t > 1.0 {
+                return Ok(None);
+            }
+            hit.metric = t + 0.0;
+            // At zero GJK has no witnesses. Both nonzero witnesses
+            // are in A's initial frame; only A moves.
+            if t == 0.0 {
+                return Ok(Some(hit));
+            }
+            hit.contact([a.rotation * n, a * pa + velocity * t, a * pb].map(|v| v.to_array()));
+            Ok(Some(hit))
+        }
+    };
+}
+linear_cast!(parry2d, sweep2);
+linear_cast!(parry3d, sweep3);
 
 pub(super) fn hit(
     op: Op,
@@ -118,8 +165,8 @@ pub(super) fn hit(
     // Parry's bounded box manifold at the start and its linear GJK cast for
     // separated pairs. Neither the contact set nor the simplex is warm-started.
     macro_rules! pair {
-        ($backend:ident, $kind:ident, $manifold:expr, $($i:literal),+) => {{
-            use $backend::{math::{Pose, Vector}, query::{self, details, gjk}, shape::{Ball, Shape}};
+        ($backend:ident, $kind:ident, $sweep:ident, $manifold:expr, $($i:literal),+) => {{
+            use $backend::{math::{Pose, Vector}, query::{self, details}, shape::{Ball, Shape}};
             let v = |p: [f32; 3]| Vector::new($(p[$i]),+);
             fn parts<'a>(body: &'a Body, ball: &'a mut Option<Ball>) -> Result<(Pose, &'a dyn Shape)> {
                 match body {
@@ -171,27 +218,7 @@ pub(super) fn hit(
                 if op != Op::Sweep || motion == [0.0; 3] {
                     return Ok(None);
                 }
-                let velocity = v(motion);
-                let Some((t, n, pa, pb)) = gjk::directional_distance(
-                    &relative,
-                    first.as_support_map().ok_or(UNSUPPORTED)?,
-                    second.as_support_map().ok_or(UNSUPPORTED)?,
-                    a.rotation.inverse() * -velocity,
-                    &mut gjk::VoronoiSimplex::new(),
-                ) else {return Ok(None)};
-                if !t.is_finite() || t < 0.0 {
-                    return Err(INVALID);
-                }
-                if t > 1.0 {
-                    return Ok(None);
-                }
-                hit.metric = t + 0.0;
-                // At zero GJK has no witnesses. Both nonzero witnesses
-                // are in A's initial frame; only A moves.
-                if t == 0.0 {
-                    return Ok(Some(hit));
-                }
-                (a.rotation * n, a * pa + velocity * t, a * pb)
+                return $sweep(a, &relative, first.as_support_map().ok_or(UNSUPPORTED)?, second.as_support_map().ok_or(UNSUPPORTED)?, v(motion), hit);
             };
             hit.contact([normal, wa, wb].map(|v| v.to_array()));
         }};
@@ -199,11 +226,19 @@ pub(super) fn hit(
     match (source, target) {
         (Body::Ball(_), Body::Ball(_)) => return Err(UNSUPPORTED),
         (Body::Rect(..), _) | (_, Body::Rect(..)) => {
-            pair!(parry2d, Rect, &mut query::ContactManifold::new(), 0, 1)
+            pair!(
+                parry2d,
+                Rect,
+                sweep2,
+                &mut query::ContactManifold::new(),
+                0,
+                1
+            )
         }
         _ => pair!(
             parry3d,
             Box,
+            sweep3,
             {
                 if scratch.manifold.points.capacity() == 0 {
                     scratch.manifold.points.reserve_exact(MAX_POINTS);

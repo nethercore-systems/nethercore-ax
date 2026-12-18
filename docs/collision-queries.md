@@ -28,7 +28,7 @@ The same moving body can test a mix of stationary targets.
 - `{"box", id, category, worldMin, worldMax}`
 - `{"box", id, category, worldCentre, halfExtents, rotation}`
 
-In 2D give the angle in radians. In 3D use a nonzero quaternion in [x, y, z, w order](adr/0017-spatial-conventions.md). AX normalizes it. Negating all four components gives the same pose. Both box target forms also work with rays.
+In 2D give the angle in radians. In 3D use a nonzero quaternion in [x, y, z, w order](adr/0017-spatial-conventions.md). AX normalizes it. Negating all four components gives the same pose. Both box target forms also work with rays. In 3D, rays, overlaps and sweeps can also select [convex hulls](#place-a-tapered-crossing).
 
 ```luau
 local target = {"ball", 7, 1, {6,2}, 1}
@@ -102,7 +102,45 @@ local ramp = slope("west")
 local hits, why = ax.query({"ray",3,{-10,1.17,-12.5},{1,0,0},20,{ramp},1,{},1,"normal"})
 ```
 
-Expect ID 6 after about 7.923 m, with normal (−0.371, 0.929, 0). Starting at x = −3 gives 0.923 m. At y = 1.521 the shot clears. Use that same `ramp` in a sweep. A vehicle with `body[3] = ramp[6]` can move from `{-4,1.5,-12.5}` by `{2,2*1.497/3.75,0}` without hitting it. This describes a rectangular slab. Other shapes of terrain need their own geometry. Game reads the region's world position here. Its visual scale and basis have no implicit collision effect.
+Expect ID 6 after about 7.923 m, with normal (−0.371, 0.929, 0). Starting at x = −3 gives 0.923 m. At y = 1.521 the shot clears. Use that same `ramp` in a sweep. A vehicle with `body[3] = ramp[6]` can move from `{-4,1.5,-12.5}` by `{2,2*1.497/3.75,0}` without hitting it. This describes a rectangular slab. Use a hull for a surface that tapers at the sides. Game reads the region's world position here. Its visual scale and basis have no implicit collision effect.
+
+## Place a tapered crossing
+
+Use the same convex solid for shots and moving bodies. A hull target takes `{"hull", id, category, centre, points}`. For a rotated placement append its XYZW quaternion. Supply dense local XYZ positions in metres. AX takes their convex hull, so an indentation will be filled. Use separate targets for separate solids. The points must span a volume after conversion to binary32. Repeated and interior points count toward the budget. Input order does not break ties.
+
+For example, put this region in a copy of Queries. The wide foot and narrow crown are independent of the visible mesh.
+
+```toml
+[scene.fields]
+query_id = "number"
+height = "number"
+
+[scene.records.rise]
+kind = "region"
+translation = [0, 0, -12.5]
+properties = {query_id=6, height=1.5}
+```
+
+```luau
+local r = ax.record("rise")
+local w, p = r.world, r.properties
+local function ring(x, y, z)
+    return {-x,y,-z}, {x,y,-z}, {x,y,z}, {-x,y,z}
+end
+local a,b,c,d = ring(5, 0.003, 2.2)
+local e,f,g,h = ring(1.25, p.height, 1.364)
+local dock = {"hull", p.query_id, 1, {w[10],w[11],w[12]}, {a,b,c,d,e,f,g,h}}
+
+-- In update()
+local targets = {dock}
+local shots, why = ax.query({"ray",3,{-10,1.17,w[12]},{1,0,0},20,targets,1,{},1,"normal"})
+assert(shots, why)
+local body = {"box",{1.07,0.825,1.42},{0,0,0,1}}
+local drops, err = ax.query({"sweep",3,{0,3,w[12]},body,{0,-3,0},targets,1,{},1})
+assert(drops, err)
+```
+
+In this placement the shot reaches ID 6 after about 7.923 m. Starting at −3 gives 0.923 m. At Y = 1.521 or 1.9 m to the side in Z it clears. The box lands on the crown after 0.225 of the move. To move the dock, change its centre or orientation before the next query. Each call reads the current values again.
 
 ## Results and validation
 
@@ -111,6 +149,8 @@ Use two components in 2D, three in 3D. Use dense sequences without extra keys, s
 | Dimension | Operation | Target | Result |
 |---|---|---|---|
 | 2 / 3 | ray, any direction | solid rectangle / box at any orientation | `{distance,id}` or `{distance,id,normal}` |
+| 3 | ray, any direction | solid convex hull | `{distance,id}` or `{distance,id,normal}` |
+| 3 | ball or box overlap / linear sweep | solid convex hull | `{0,id}` / `{fraction,id,normal,A,B}` |
 | 2 / 3 | ball or box overlap | ball or box | `{0,id}` by ID |
 | 2 / 3 | ball or box contact | ball or box | `{depth,id,normal,A,B}` deepest first |
 | 2 / 3 | linear ball or box sweep | stationary ball or box | `{fraction,id,normal,A,B}` earliest first |
@@ -124,13 +164,15 @@ Success returns a fresh list and nil. No hit is an empty list. Results are order
 - `unsupported` for mixed dimensions or operations, other group shapes or a group hit limit other than 1
 - `budget` for insufficient query scratch this update
 
-Ray/ball, distance, closest points, other shapes and cooked assets remain unavailable. Fatal Game work, memory and watchdog stops discard the tick.
+Hull sources, hull contact depth, ray/ball, distance, closest points, other shapes and cooked assets remain unavailable. Unsupported pairs refuse even if filtered out. Fatal Game work, memory and watchdog stops discard the tick.
 
 [World metres](adr/0017-spatial-conventions.md); convert Luau geometry once to scalar binary32, round nearest/ties even, canonicalize signed zero to +0. Reject nonfinite, subnormal, underflow-to-zero and magnitudes above 1,048,576 after conversion. Require strictly increasing bounds in each component and nonnegative maximum distance. For a nonzero direction, compute the Euclidean length and divide the converted components in binary64, then round each unit component to binary32. Reject any nonzero component lost to underflow or rounded to a subnormal. Axis directions normalize to exactly ±1. For quaternions, divide by the signed largest-magnitude component (first on ties), then normalize in binary32. Reject a lost or subnormal nonzero component. For volume queries, bounds convert to centre and half extents in binary32. The half extents must remain normal.
 
 Parry tests solid, closed slabs. Grazing counts and starting inside or on a boundary hits at +0 even at zero range. The binary32 entry distance must fit the inclusive cap without epsilon. The entry face supplies the outward normal. A simultaneous edge or corner entry can return the opposite normalized ray direction. Interior starts and departures without an entry face omit the normal. An axis-aligned face has exact components on the min/max path. The diagonal corner control checks against the analytic unit vector within 0.000001 per component. Peers and replay must still agree exactly.
 
-Parry tests inclusive intersection first. A zero-motion sweep tests only the start. Initial intersection returns fraction +0 even moving away. Contact depth is nonnegative, zero at touch. Box pairs use the deepest point of Parry's fresh contact manifold. If face clipping gives no points, AX asks Parry for a single box contact. An initial intersection always counts. When neither method returns a point, report zero depth or fraction and omit the vectors. Pairs involving a ball request predicted contact only after intersection because zero prediction can omit a touching pair. Separated sweeps use Parry's ball cast or, when either shape is a box, its linear support-map cast. Fractions lie in `[0,1]`.
+For a hull, Parry uses the extreme point along each search direction. AX sorts local vertices by X, Y and Z before the search, so tied projections always choose the same point. A hull ray starting at distance zero omits its normal. An initially intersecting hull sweep returns zero without witnesses.
+
+Parry tests inclusive intersection first. A zero-motion sweep tests only the start. Initial intersection returns fraction +0 even moving away. Contact depth is nonnegative, zero at touch. Box pairs use the deepest point of Parry's fresh contact manifold. If face clipping gives no points, AX asks Parry for a single box contact. An initial intersection always counts. When neither method returns a point, report zero depth or fraction and omit the vectors. For ball contacts against a ball or box, AX requests predicted contact only after intersection because zero prediction can omit a touching pair. For separated sweeps, two balls use Parry's ball cast. A box or hull in the pair selects its linear support-map cast. Fractions lie in `[0,1]`.
 
 For volumes the normal points from source A toward target B. Move A opposite it to separate. A and B are approximate world points on their respective shapes. Omit all three vectors for undefined direction (coincident centres at start, zero squared separation for balls, zero cast normal or a zero-time support-map cast without witnesses). Overlap sets and nine-field rays have no vectors. Widen binary32 results to Luau numbers with positive zero; reject nonfinite or subnormal outputs. Depth and points can exceed the input bound.
 
@@ -155,21 +197,27 @@ Two nearest sweeps of a 3D box against 25 targets each use a total of 5,824 byte
 
 For two simultaneous bank shots, ask for one hit with a normal on each segment. With 25 boxes and one excluded ID, each call reserves 1,856 bytes and 1,760 work units including the base charge. Four calls use 7,424 bytes and 7,040 units. Input, script execution and any other queries share the remaining work. With 64 boxes, one normal costs 4,352 bytes and asking for all 64 normals exceeds scratch.
 
-For single requests, reserve scratch and charge work before reading candidate records. Fixed arrays hold IDs, exclusions and hits. Work covers validation, filtering, casting, sorting and copying. Returned tables also occupy the metered VM heap. Scratch refusal spends only the request headers. The next update, including a replayed one, starts fresh. These development reservations do not measure stack frames or establish permanent limits.
+For single requests, reserve scratch and charge work before reading candidate records. Fixed arrays hold IDs, exclusions and hits. Work covers validation, filtering, casting, sorting and copying. Returned tables also occupy the metered VM heap. If the initial reservation fails, only the request headers have been charged. A later refusal keeps charges already made. The next update, including a replayed one, starts fresh. These development reservations do not measure stack frames or establish permanent limits.
 
 ### Shared targets
 
-Pay the 128-unit call charge once, plus 48 for each request header before reading the rows. After scratch admission add 16 per sweep and 2 per excluded ID, including duplicates. For each target pay 24 units to read a five-field record or 40 for a posed box, plus 2 per request to apply its filters. Charge each selected pair before casting.
+Pay the 128-unit call charge once, plus 48 for each request header before reading the rows. After scratch admission add 16 per sweep and 2 per excluded ID, including duplicates. For each target pay 24 units to read a five-field record or 40 for a six-field record, plus 2 per request to apply its filters. Charge each selected pair before casting.
 
 | Selected pair | Work units |
 |---|---|
-| Ray against bounds / posed box | 4 / 8 |
-| Box sweep against any admitted target | 32 |
+| Ray against a five-field / six-field target | 3 / 7 |
+| Validate and rank a ray hit | 1 |
+| Box sweep against any admitted target | 24 |
+| Validate and rank a sweep hit | 8 |
 | Additional contact geometry for a sweep starting in intersection | 64 |
 
-Scratch reserves 256 bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add one 864-byte contact buffer for a 3D sweep group. Add 128 per plain ray, 256 per normal ray or 448 per sweep, even on a miss. For example, two sweeps and two pairs of normal rays against 25 min/max boxes, each request excluding one ID and selecting the other 24 with no initial intersections, use 5,880 bytes and 4,736 work units across the three calls. Using separate calls for all six exceeds both budgets.
+Scratch reserves 256 bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add one 864-byte contact buffer for a 3D sweep group. Add 128 per plain ray, 256 per normal ray or 448 per sweep, even on a miss. For example, two sweeps and two pairs of normal rays against 25 min/max boxes, each request excluding one ID and hitting the other 24 with no initial intersections, use 5,880 bytes and 4,736 work units across the three calls. If all those casts miss, the same requests take 4,256 units. Using separate calls for all six exceeds both budgets.
 
 A `work_budget` report names the request and target counts when known. “Needs at least” includes the first charge that failed. If a later instruction exhausted the update it instead reports the last query's debit and remaining work. DevKit can also locate that fault in the project. These are host measurements. No timing value or remaining allowance is exposed to Game.
+
+### Convex target costs
+
+For single and grouped queries, each hull adds 12 bytes of scratch and 8 work units per point at decode, including points on excluded targets. Each selected ray or overlap adds 2 work units per point. A selected sweep adds 4 to cover both the initial intersection and the possible cast. A group reads each target once. No persistent shape or triangulation is built. These development estimates depend on point count and selected pairs. Time and iteration count do not determine admission.
 
 ## Reproduce
 
