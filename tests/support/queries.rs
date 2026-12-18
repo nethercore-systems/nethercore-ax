@@ -83,6 +83,29 @@ fn admission_and_recovery() {
     // casts and 385 interpreter interrupts. Removing one target per cast
     // (not one loop iteration) must buy exactly 4*96 extra loop edges.
     let fewer = full.replace("for i=1,4", "t[16]=nil; for i=1,4");
+    // Two simultaneous bank shots and both remaining segments. All 25
+    // boxes tie at the range limit. The lowest ID is excluded on each ray.
+    let salvos = r#"
+        local boxes = {}
+        for i=1,25 do boxes[i] = {"box",26-i,1,{1,0,-1},{2,1,1}} end
+        local ray = {"ray",3,{0,0,0},{1,0,0},1,boxes,1,{1},1,"normal"}
+        for i=1,4 do
+            local hits = ax.query(ray)
+            assert(hits[1][2] == 2 and hits[1][3][1] == -1 and hits[2] == nil)
+        end
+    "#;
+    // The four nearest calls leave 4,864 bytes. Four normals need 5,120.
+    let retry = r#"
+        ray[9] = 4
+        local hits, why = ax.query(ray)
+        assert(hits == nil and why == "budget")
+        ray[9] = 1
+        boxes[25][4][2] = "0"
+        hits, why = ax.query(ray)
+        assert(hits == nil and why == "invalid")
+        ray[6] = {boxes[1]}
+        assert(ax.query(ray)[1][2] == 25)
+    "#;
     let ball_batch = r#"
         local t = {}
         for i=1,16 do t[i] = {"ball",i,1,{1,0},1} end
@@ -92,6 +115,9 @@ fn admission_and_recovery() {
         ("control", "for i=1,4000 do end", 0),
         ("wrong-type", "for i=1,80 do ax.query(false) end", 4),
         ("ball-control", ball_batch, 0),
+        ("salvos-retry", &format!("{salvos} {retry}"), 0),
+        ("salvos-at", &format!("for i=1,2494 do end; {salvos}"), 0),
+        ("salvos-over", &format!("for i=1,2495 do end; {salvos}"), 4),
         (
             "ball-work",
             &format!("for i=1,7000 do end; {ball_batch}"),

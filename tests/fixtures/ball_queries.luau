@@ -60,6 +60,9 @@ local function update()
         q[5] = v(8,0); a[4] = v(5,7)
         h = check("sweep"); assert(h[1] == 0.5 and h[3][2] == 1)
         a[4] = v(5,7+1/4096); assert(check("sweep") == nil)
+        -- One contact keeps the deepest penetration, even at a higher ID.
+        q[5],q[6] = zero,{ball(1,3,2),ball(9,2,2)}
+        h = check("contact"); assert(h[1] == 2 and h[2] == 9)
     elseif batch == 3 then
         q[4] = 0; reject("invalid")
         q[4] = 1/0; reject("invalid")

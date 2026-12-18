@@ -35,7 +35,7 @@ Use two components in 2D, three in 3D. No extra keys, holes, coercions, scale or
 | 2 / 3 | circle / sphere contact | matching circle / sphere | `{depth,id,normal,A,B}` deepest first |
 | 2 / 3 | linear circle / sphere sweep | matching stationary circle / sphere | `{fraction,id,normal,A,B}` earliest first |
 
-Success returns a fresh list and nil. No hit is an empty list. Sort the exhaustive scan by the returned metric (ascending distance for rays), then ascending ID before taking a prefix. One hit per unique ID, no child or feature ties. Limit 0 still validates and charges. A refusal returns nil and one reason, with no partial hits.
+Success returns a fresh list and nil. No hit is an empty list. Results are ordered by the returned metric (ascending distance for rays), then ascending ID. Limit 1 keeps the best hit during the scan, using the same order as the full list. All targets still need to be valid, even after a hit at distance zero. One hit per unique ID, no child or feature ties. Limit 0 still validates and charges. A refusal returns nil and one reason, with no partial hits.
 
 - `invalid` for the wrong phase or malformed values
 - `unsupported` for other operations, shapes, dimensions or output tags
@@ -61,14 +61,19 @@ Each update has 12 KiB cumulative query scratch and 10,000 shared work units. Ev
 | Request | Max targets / exclusions / hits | Scratch bytes | Extra work |
 |---|---|---|---|
 | Nine-field ray with both lists ≤16 | 16 / 16 / 64 | 1024 + 128 × n | 96 × n |
+| Other ray with limit 1 | 64 / 64 / 1 | 64 × max(16, n, exclusions) + output × min(n, 1) | 64 × n + 32 × min(n, 1) |
 | Other ray | 64 / 64 / 64 | 64 × slots + output × min(n, limit) | 96 × n |
 | Ball | 16 / 16 / 16 | 1280 + 448 × n | 192 × n |
 
-Here n counts all candidates. Reserve 16 slots when both lists fit, otherwise 64. Output costs 128 bytes for each pair or 256 with a requested normal. For example, 64 boxes and one normal cost 4,352 bytes. Asking for all 64 normals exceeds scratch. The older short ray and ball calls keep their worst-case reservations even for zero hits, so a game sees the same refusal on replay.
+Use the first matching row. Here n counts all candidates, including masked and excluded ones. The full hit buffer reserves 16 slots when both lists fit, otherwise 64. Output costs 128 bytes for each pair or 256 with a requested normal. The older short ray and ball calls keep their worst-case reservations even for zero hits.
+
+For two simultaneous bank shots, ask for one hit with a normal on each segment. With 25 boxes and one excluded ID, each call reserves 1,856 bytes and 1,760 work units including the base charge. Four calls use 7,424 bytes and 7,040 units. Input, script execution and any other queries share the remaining work. With 64 boxes, one normal costs 4,352 bytes and asking for all 64 normals exceeds scratch.
 
 Reserve scratch and charge work before reading candidate records. The fixed arrays hold IDs, exclusions and hits. Work covers validation, filtering, casting, sorting and copying. Returned tables also occupy the metered VM heap. Scratch refusal spends base work only. The next update, including a replayed one, starts fresh. These development reservations do not measure stack frames or establish permanent limits.
 
 ## Reproduce
+
+Run `ax-devkit copy pulse duel` and `ax-devkit test duel --scenario crossfire`. The pilots fire together on tick 0. Both beams reflect off rail 1 and tag the other pilot. The replay delays seat one's shot by 12 ticks and checks that each pilot fires once and scores once through correction.
 
 From the repository root run `cargo test --locked --release -p ax-core --test console queries:: -- --nocapture --test-threads=1`. The [regression](../tests/support/queries.rs) exports, moves the ROM, removes the temporary source, and starts fresh Console processes for `run` and `draw`. It uses that same ROM with two in-memory GGRS sessions. Withhold slot 1's press at tick 1 through tick 12, then deliver before tick 13. Predicted gate 9 at 1.5 m must give way to ID 3 (not 7) at 3 m. Require one restore, 12 repeated updates and a confirmed 48/11 result at tick 13.
 
