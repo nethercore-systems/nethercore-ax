@@ -109,7 +109,29 @@ fn lines(v: &Value) -> Vec<String> {
                 rows.push(format!("  {key}: {}", block[key]));
             }
         }
-        if block["surface"] == true {
+        if let Some(m) = block["material"].as_object() {
+            let sides = if m["double_sided"] == true {
+                "two-sided"
+            } else {
+                "front only"
+            };
+            let filter = if m["linear"] == true {
+                "linear"
+            } else {
+                "nearest"
+            };
+            rows.push(format!("  Material {sides} / base {}", m["base"]));
+            rows.push(format!(
+                "  Metal {} / roughness {}",
+                m["metallic"], m["roughness"]
+            ));
+            if !block["images"].is_null() {
+                rows.push(format!(
+                    "  Layers (base/ORME/normal) {} / {filter}",
+                    m["maps"]
+                ));
+            }
+        } else if block["surface"] == true {
             rows.push("  Surface: vertex colors / Game material settings unavailable".into());
         }
         if !block["clips"].is_null() {
@@ -290,7 +312,15 @@ impl<'a> Model<'a> {
         if !fit.radius.is_normal() || !fit.center.is_finite() || !(1. / fit.radius).is_finite() {
             return Err("mesh scale".into());
         }
-        let (renderer, mesh, _stage, _) = surface::upload(device, queue, m, budgets, usage, None)?;
+        let (renderer, mesh, _stage, _) = surface::upload(
+            device,
+            queue,
+            m,
+            budgets,
+            usage,
+            None,
+            ax_graphics::Skinning::Animated,
+        )?;
         queue.submit([]);
         surface::drain(device)?;
         Ok(Self {

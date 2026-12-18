@@ -32,6 +32,7 @@ pub struct StaticMesh<'a> {
     pub bounds: [[f32; 3]; 2],
     pub skin: Option<skin::Skin<'a>>,
     pub images: Option<Images<'a>>,
+    pub material: Option<ImportedMaterial>,
     data: &'a [u8],
     vertex_bytes: usize,
     stride: usize,
@@ -129,9 +130,9 @@ impl<'a> StaticMesh<'a> {
         let stride = match header[..4] {
             [1, 0, 12, 0] => STATIC,
             [2 | 6 | 8, 0, 44, 0] => SKINNED,
-            [3, 0, 24, 0] => SMOOTH,
-            [4, 0, 64, 0] => SURFACE,
-            [7 | 9, 0, 96, 0] => SKIN_SURFACE,
+            [3 | 10, 0, 24, 0] => SMOOTH,
+            [4 | 10, 0, 64, 0] => SURFACE,
+            [7 | 9 | 10, 0, 96, 0] => SKIN_SURFACE,
             _ => return Err("unsupported mesh version or stride"),
         };
         let (name, data) = rest
@@ -152,7 +153,19 @@ impl<'a> StaticMesh<'a> {
             return Err("invalid mesh counts or length");
         }
         let (data, mut tail) = data.split_at(v * stride + i * 4);
-        let images = if stride == SKIN_SURFACE || (stride == SURFACE && !tail.is_empty()) {
+        let material = (header[0] == 10)
+            .then(|| ImportedMaterial::take(&mut tail))
+            .transpose()?;
+        let images = if let Some(m) = &material {
+            let count = m.maps.into_iter().max().unwrap();
+            let images = (count != 0).then(|| Images::take(&mut tail)).transpose()?;
+            if images.is_some_and(|i| i.layers != count || stride == SMOOTH)
+                || (count == 0 && (stride == SURFACE || m.linear))
+            {
+                return Err("material does not match mesh layers");
+            }
+            images
+        } else if stride == SKIN_SURFACE || (stride == SURFACE && !tail.is_empty()) {
             let images = Images::take(&mut tail)?;
             if stride == SKIN_SURFACE && images.layers != 3 {
                 return Err("expected three skinned surface layers");
@@ -161,6 +174,13 @@ impl<'a> StaticMesh<'a> {
         } else {
             None
         };
+        // The original three-layer profile has an implicit base / ORME / normal
+        // material. A Game can always supply an explicit replacement.
+        let material = material.or_else(|| {
+            images
+                .filter(|i| i.layers == 3)
+                .map(|_| ImportedMaterial::THREE_MAPS)
+        });
         let skin = if matches!(stride, SKINNED | SKIN_SURFACE) {
             Some(skin::Skin::layout(tail, header[0])?)
         } else if tail.is_empty() {
@@ -172,10 +192,79 @@ impl<'a> StaticMesh<'a> {
             id,
             skin,
             images,
+            material,
             bounds: [point(&header[12..]), point(&header[24..])],
             data,
             vertex_bytes: v * stride,
             stride,
+        })
+    }
+}
+
+/// Linear glTF factors. Absent channels have no layer and cost no texels.
+/// Layer IDs are one-based in base, ORME, normal order.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct ImportedMaterial {
+    pub base: [f32; 4],
+    pub roughness: f32,
+    pub metallic: f32,
+    pub maps: [u32; 3],
+    pub double_sided: bool,
+    pub linear: bool,
+}
+
+impl ImportedMaterial {
+    // The original three-map profile needed no extra bytes.
+    pub const THREE_MAPS: Self = Self {
+        base: [1.; 4],
+        roughness: 1.,
+        metallic: 1.,
+        maps: [1, 2, 3],
+        double_sided: false,
+        linear: false,
+    };
+
+    fn write(self, bytes: &mut Vec<u8>) {
+        bytes.extend(
+            self.base
+                .into_iter()
+                .chain([self.roughness, self.metallic])
+                .flat_map(f32::to_le_bytes),
+        );
+        let mut flags = (u8::from(self.double_sided) << 3) | (u8::from(self.linear) << 4);
+        for (bit, id) in self.maps.into_iter().enumerate() {
+            flags |= u8::from(id != 0) << bit;
+        }
+        bytes.push(flags);
+    }
+
+    fn take(bytes: &mut &[u8]) -> Result<Self, &'static str> {
+        let (data, rest) = bytes
+            .split_first_chunk::<25>()
+            .ok_or("short mesh material")?;
+        let values: [f32; 6] =
+            std::array::from_fn(|i| f32::from_le_bytes(data[4 * i..][..4].try_into().unwrap()));
+        let flags = data[24];
+        if flags & !31 != 0 || !values.into_iter().all(|v| (0.0..=1.).contains(&v)) {
+            return Err("invalid mesh material");
+        }
+        let mut layer = 0;
+        let maps = [1, 2, 4].map(|slot| {
+            if flags & slot == 0 {
+                0
+            } else {
+                layer += 1;
+                layer
+            }
+        });
+        *bytes = rest;
+        Ok(Self {
+            base: values[..4].try_into().unwrap(),
+            roughness: values[4],
+            metallic: values[5],
+            maps,
+            double_sided: flags & 8 != 0,
+            linear: flags & 16 != 0,
         })
     }
 }
@@ -341,6 +430,8 @@ fn packing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<compact::Pac
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Source {
+    #[serde(skip)]
+    pub material: Option<ImportedMaterial>,
     #[serde(default, deserialize_with = "packing")]
     pub packing: Option<compact::Packing>,
     pub positions: Vec<[f32; 3]>,
@@ -388,6 +479,7 @@ pub(super) fn json(source: &str) -> Result<Source, String> {
 // Catalog requests stop here, before compression, lossy trials and checksums.
 pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'static str> {
     let Source {
+        material,
         packing,
         positions,
         triangles,
@@ -411,12 +503,16 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
     if normals.as_ref().is_some_and(|n| n.len() != positions.len()) {
         return Err("expected one normal per vertex");
     }
-    if let Some(skin) = &skin {
+    let (version, stride) = if let Some(skin) = &skin {
         if skin.influences.len() != positions.len() {
             return Err("expected influences for every vertex");
         }
         if normals.is_some() {
-            if skin.names.is_none() || surface.as_ref().and_then(|s| s.images.as_ref()).is_none() {
+            if skin.names.is_none()
+                || surface
+                    .as_ref()
+                    .is_none_or(|s| material.is_none() && s.images.is_none())
+            {
                 return Err("use a textured glTF or GLB with named clips for skinned normals");
             }
             let version = if skin.names.as_ref().is_some_and(|n| n.len() == 2) {
@@ -424,21 +520,23 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
             } else {
                 9
             };
-            bytes.extend([version, 0, SKIN_SURFACE as u8, 0]);
+            (version, SKIN_SURFACE)
         } else {
             let version = skin
                 .names
                 .as_ref()
                 .map_or(2, |n| if n.len() == 2 { 6 } else { 8 });
-            bytes.extend([version, 0, SKINNED as u8, 0]);
+            (version, SKINNED)
         }
     } else if surface.is_some() {
-        bytes.extend([4, 0, SURFACE as u8, 0]);
+        (4, SURFACE)
     } else if normals.is_some() {
-        bytes.extend([3, 0, SMOOTH as u8, 0]);
+        (3, SMOOTH)
     } else {
-        bytes.extend([1, 0, STATIC as u8, 0]);
-    }
+        (1, STATIC)
+    };
+    let version = if material.is_some() { 10 } else { version };
+    bytes.extend([version, 0, stride as u8, 0]);
     for count in [positions.len(), triangles.as_flattened().len()] {
         bytes.extend(
             u32::try_from(count)
@@ -471,6 +569,9 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
         }
     }
     bytes.extend(triangles.into_iter().flatten().flat_map(u32::to_le_bytes));
+    if let Some(m) = material {
+        m.write(&mut bytes);
+    }
     if let Some(images) = surface.and_then(|s| s.images) {
         let [w, h] = images.size;
         let count = u32::try_from(images.layers.len()).map_err(|_| "layer count exceeds u32")?;
@@ -483,7 +584,7 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
         }
     }
     if let Some(skin) = skin {
-        skin.encode(&mut bytes)?;
+        skin.encode(&mut bytes, version)?;
     }
     let upload = validate(&bytes)?;
     if let Some(options) = packing {

@@ -3,7 +3,7 @@ use ax_core::cartridge::{
     StaticMesh,
     budget::{Budgets, Pool, Reservation},
 };
-use ax_graphics::{Mesh, MeshRenderer, display::Display};
+use ax_graphics::{Layers, Material, Mesh, MeshRenderer, Skinning, Surface, display::Display};
 use glam::{Mat4, Vec3};
 use std::{sync::Arc, time::Duration};
 use wgpu as w;
@@ -28,7 +28,13 @@ pub fn upload<'a>(
     budgets: &'a Budgets,
     image_usage: w::TextureUsages,
     shared: Option<&Mesh>,
+    skin: Skinning,
 ) -> Result<(MeshRenderer, Mesh, Reservation<'a>, usize)> {
+    let skin = if asset.skin.is_some() {
+        skin
+    } else {
+        Skinning::Static
+    };
     let bytes = asset.geometry();
     let mut image_staging = 0;
     let images = if let Some(i) = asset.images.filter(|_| shared.is_none()) {
@@ -43,7 +49,7 @@ pub fn upload<'a>(
         image_staging = (pitch as usize)
             .saturating_mul(height as usize)
             .saturating_mul(i.layers as usize);
-        Some((
+        Some(Layers::Upload(
             w::Extent3d {
                 width,
                 height,
@@ -52,29 +58,44 @@ pub fn upload<'a>(
             i.pixels,
         ))
     } else {
-        None
+        shared.map(Layers::Shared)
     };
     let upload = budgets
         .reserve(Pool::Temporary, bytes.len().saturating_add(image_staging))
         .map_err(|_| "mesh_staging")?;
     let (vertices, indices) = bytes.split_at(asset.vertices().len());
-    let (renderer, mesh) = if asset.has_surface() {
+    let (renderer, mut mesh) = if asset.has_surface() {
         MeshRenderer::surface(
             device,
             queue,
             vertices,
             indices,
             images,
-            shared,
-            asset.skin.is_some(),
+            asset.material.is_some_and(|m| m.linear),
+            skin,
         )
-    } else if asset.skin.is_some() {
-        MeshRenderer::skinned(device, vertices, indices)
     } else if asset.has_normals() {
         MeshRenderer::smooth(device, vertices, indices)
     } else {
-        MeshRenderer::positions(device, vertices, indices)
+        MeshRenderer::positions(device, vertices, indices, skin)
     };
+    if let Some(m) = asset.material {
+        let [r, g, b, opacity] = m.base;
+        mesh.imported = Some((
+            Material::new([r, g, b], m.roughness, m.metallic).ok_or("mesh_material")?,
+            Surface {
+                opacity,
+                emission: if m.maps[1] != 0 { 1. } else { 0. },
+                flags: if m.double_sided {
+                    Surface::DOUBLE_SIDED
+                } else {
+                    Surface::FRONT_ONLY
+                },
+                maps: m.maps,
+                ..Default::default()
+            },
+        ));
+    }
     Ok((renderer, mesh, upload, image_staging))
 }
 

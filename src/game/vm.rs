@@ -456,9 +456,13 @@ impl Vm {
                 ffi::lua_rawgeti(l, -1, i as _);
                 let mut seconds = None;
                 let mut lit = false;
+                let mut color = None;
                 let values: [f32; View::MESH_FIELDS] = std::array::from_fn(|j| {
                     ffi::lua_rawgeti(l, -1, (j + 1) as _);
                     let value = ffi::lua_tonumber(l, -1) as f32;
+                    if j == 3 && ffi::lua_isnil(l, -1) == 0 {
+                        color = Some(value as u32);
+                    }
                     if j == 4 && ffi::lua_isnil(l, -1) == 0 {
                         seconds = Some(value);
                     }
@@ -473,7 +477,7 @@ impl Vm {
                     x,
                     y,
                     z,
-                    rgb,
+                    _,
                     _,
                     rough,
                     metal,
@@ -493,7 +497,7 @@ impl Vm {
                     asset: asset as usize,
                     basis,
                     offset: [x, y, z],
-                    rgb: rgb as u32,
+                    rgb: color,
                     clip: clip as u8,
                     seconds,
                     standard: lit.then_some([rough, metal, spec]),
@@ -501,7 +505,7 @@ impl Vm {
                         opacity,
                         ao,
                         emission,
-                        vertex_color: tint as u32,
+                        flags: tint as u32,
                         maps: [base, orme, normal].map(|id| id as u32),
                     },
                 });

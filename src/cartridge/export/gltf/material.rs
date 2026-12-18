@@ -1,4 +1,4 @@
-//! One primitive, three ordinary surface layers, no runtime glTF state.
+//! One primitive, up to three ordinary surface layers, no runtime glTF state.
 use super::{DVec3, Diagnostic, Document, MAX_PACKAGED_BYTES, Path, mesh, mesh_file, numbers, png};
 use gltf::{
     Semantic::*,
@@ -20,6 +20,58 @@ struct Emission {
     factor: Option<[Box<serde_json::value::RawValue>; 3]>,
 }
 
+// The mesh owns only adjacent, regular PNG files. Decode escapes once before
+// checking for path components on either platform.
+fn image_name(uri: &str) -> Result<std::borrow::Cow<'_, str>, &'static str> {
+    const ERROR: &str = "disallowed image URI; use a PNG filename beside the glTF";
+    let name = percent_encoding::percent_decode_str(uri)
+        .decode_utf8()
+        .map_err(|_| ERROR)?;
+    if name.starts_with(['.', ' '])
+        || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '#', '%'])
+        || name.chars().any(char::is_control)
+        || !name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("png"))
+        || crate::cartridge::device_name(&name)
+    {
+        return Err(ERROR);
+    }
+    Ok(name)
+}
+
+// AX retains one image level. Use the corresponding level-zero fallback for
+// mip filters, as specified by glTF 2.0 §3.8.3. All slots share a sampler.
+fn linear_filter(s: &gltf::json::texture::Sampler) -> Result<bool, String> {
+    let mag = s.mag_filter.unwrap_or(Valid(MagFilter::Linear));
+    let min = s.min_filter.unwrap_or(Valid(MinFilter::Linear));
+    if s.wrap_s == Valid(WrappingMode::Repeat) && s.wrap_t == Valid(WrappingMode::Repeat) {
+        match (mag, min) {
+            (
+                Valid(MagFilter::Nearest),
+                Valid(
+                    MinFilter::Nearest
+                    | MinFilter::NearestMipmapNearest
+                    | MinFilter::NearestMipmapLinear,
+                ),
+            ) => return Ok(false),
+            (
+                Valid(MagFilter::Linear),
+                Valid(
+                    MinFilter::Linear
+                    | MinFilter::LinearMipmapNearest
+                    | MinFilter::LinearMipmapLinear,
+                ),
+            ) => return Ok(true),
+            _ => {}
+        }
+    }
+    Err(format!(
+        "incompatible sampler (magFilter {mag:?}, minFilter {min:?}, wrapS {:?}, wrapT {:?}); use Repeat with Closest or Linear for both filters",
+        s.wrap_s, s.wrap_t
+    ))
+}
+
 impl Document {
     pub(super) fn convert(
         &self,
@@ -31,39 +83,73 @@ impl Document {
         source: &mut mesh::Source,
     ) -> Result<usize, Diagnostic> {
         let p = &material.pbr_metallic_roughness;
-        let raw = &self.raw["materials"][0]["pbrMetallicRoughness"];
-        if numbers(raw.get("baseColorFactor"), [1.; 4])? != [1.; 4]
-            || ["metallicFactor", "roughnessFactor"]
-                .iter()
-                .any(|k| raw.get(k).is_some_and(|v| v.as_f64() != Some(1.)))
-        {
-            return Err("use unit base color, roughness and metallic factors".into());
+        let authored = &self.raw["materials"][0];
+        if let Some(cutoff) = authored.get("alphaCutoff") {
+            return Err(format!(
+                "alphaCutoff {cutoff} is unsupported; use OPAQUE or BLEND without a cutoff"
+            )
+            .into());
         }
+        for (slot, field) in [("normalTexture", "scale"), ("occlusionTexture", "strength")] {
+            if let Some(value) = authored[slot].get(field)
+                && value.as_f64() != Some(1.)
+            {
+                return Err(format!("{slot} {field} {value}; use 1").into());
+            }
+        }
+        let raw = &authored["pbrMetallicRoughness"];
+        let base_factor = numbers(raw.get("baseColorFactor"), [1.; 4])
+            .map_err(|_| "baseColorFactor requires four numbers")?;
+        if !base_factor.into_iter().all(|x| (0.0..=1.).contains(&x)) {
+            return Err(format!("baseColorFactor {base_factor:?} must be in [0,1]").into());
+        }
+        let scalar = |name: &str| -> Result<f32, String> {
+            let Some(v) = raw.get(name) else {
+                return Ok(1.);
+            };
+            v.as_f64()
+                .filter(|x| (0.0..=1.).contains(x))
+                .map(|x| x as f32)
+                .ok_or_else(|| format!("{name} {v} must be in [0,1]"))
+        };
+        let roughness = scalar("roughnessFactor")?;
+        let metallic = scalar("metallicFactor")?;
         let opaque = match material.alpha_mode {
             Valid(AlphaMode::Blend) => false,
             Valid(AlphaMode::Opaque) => true,
-            _ => return Err("use BLEND or OPAQUE alphaMode".into()),
+            _ => {
+                return Err(format!(
+                    "alphaMode {} is unsupported; use BLEND or OPAQUE",
+                    authored["alphaMode"]
+                )
+                .into());
+            }
         };
         let (textures, images, samplers) = (&self.textures, &self.images, &self.samplers);
         let mut used = vec![false; textures.len()];
         let mut sampled = vec![false; samplers.len()];
         let mut referenced = vec![false; images.len()];
-        let mut resolve = |index: usize, uv: u32| -> Result<usize, &'static str> {
+        let mut linear = None;
+        let mut resolve = |index: usize, uv: u32| -> Result<usize, String> {
             if uv != 0 {
-                return Err("incompatible UVs; use TEXCOORD_0 for all maps");
+                return Err("incompatible UVs; use TEXCOORD_0 for all maps".into());
             }
             let t = textures.get(index).ok_or("invalid texture reference")?;
-            let sampler = t.sampler.ok_or("missing sampler")?.value();
-            let s = samplers.get(sampler).ok_or("invalid sampler reference")?;
-            if s.mag_filter != Some(Valid(MagFilter::Nearest))
-                || s.min_filter != Some(Valid(MinFilter::Nearest))
-                || s.wrap_s != Valid(WrappingMode::Repeat)
-                || s.wrap_t != Valid(WrappingMode::Repeat)
-            {
-                return Err("incompatible sampler; use NEAREST and REPEAT on both axes");
+            let filter = if let Some(id) = t.sampler {
+                let s = samplers
+                    .get(id.value())
+                    .ok_or("invalid sampler reference")?;
+                sampled[id.value()] = true;
+                linear_filter(s)?
+            } else {
+                true
+            };
+            if linear.replace(filter).is_some_and(|old| old != filter) {
+                return Err(format!(
+                    "incompatible sampler for texture {index}; use one filter across the material"
+                ));
             }
             used[index] = true;
-            sampled[sampler] = true;
             *referenced
                 .get_mut(t.source.value())
                 .ok_or("invalid image reference")? = true;
@@ -72,18 +158,18 @@ impl Document {
         let base = p
             .base_color_texture
             .as_ref()
-            .ok_or("missing base color texture")?;
+            .map(|m| resolve(m.index.value(), m.tex_coord))
+            .transpose()?;
         let mr = p
             .metallic_roughness_texture
             .as_ref()
-            .ok_or("missing metallic roughness texture")?;
+            .map(|m| resolve(m.index.value(), m.tex_coord))
+            .transpose()?;
         let normal = material
             .normal_texture
             .as_ref()
-            .ok_or("missing normal texture")?;
-        let base = resolve(base.index.value(), base.tex_coord)?;
-        let mr = resolve(mr.index.value(), mr.tex_coord)?;
-        let normal = resolve(normal.index.value(), normal.tex_coord)?;
+            .map(|m| resolve(m.index.value(), m.tex_coord))
+            .transpose()?;
         let ao = material
             .occlusion_texture
             .as_ref()
@@ -97,6 +183,19 @@ impl Document {
         if used.contains(&false) || sampled.contains(&false) || referenced.contains(&false) {
             return Err("remove unused textures, samplers and images".into());
         }
+        let attrs = &self.meshes[0].primitives[0].attributes;
+        if !attrs.contains_key(&Valid(Normals)) {
+            return Err("missing NORMAL; export mesh normals".into());
+        }
+        if !images.is_empty() && !attrs.contains_key(&Valid(TexCoords(0))) {
+            return Err("missing TEXCOORD_0; export the first UV map".into());
+        }
+        if normal.is_some() && !attrs.contains_key(&Valid(Tangents)) {
+            return Err(
+                "missing TANGENT for normalTexture; enable Tangents in Blender's glTF mesh export"
+                    .into(),
+            );
+        }
         let packed = self.buffers[0].uri.is_none();
         let mut views: Vec<_> = self
             .accessors
@@ -109,7 +208,7 @@ impl Document {
                 .filter_map(|i| i.buffer_view.map(|v| v.value())),
         );
         views.sort_unstable();
-        if (source.skin.is_none() && self.accessors.len() != 5)
+        if (source.skin.is_none() && self.accessors.len() != attrs.len() + 1)
             || views.into_iter().ne(0..self.buffer_views.len())
         {
             return Err("use separate views for each accessor and embedded image".into());
@@ -135,12 +234,7 @@ impl Document {
                         [..v.byte_length.0 as usize]
                 }
                 (false, None, Some(uri), None | Some("image/png")) => {
-                    let name = format!("image{i}.png");
-                    if uri != name {
-                        return Err(
-                            format!("disallowed image URI; use {name} in project root").into()
-                        );
-                    }
+                    let name = image_name(uri)?;
                     let cap = limit.min(MAX_PACKAGED_BYTES - data.len() - external);
                     file = mesh_file(root, &name, "binary", cap)?;
                     external += file.len();
@@ -157,8 +251,6 @@ impl Document {
                     .map_err(|why| format!("image {i}: {why}"))?,
             );
         }
-        let mut color = decoded[base].clone();
-        let mut orme = decoded[mr].clone();
         let mut factor = [0.; 3];
         #[derive(serde::Deserialize)]
         struct Factors {
@@ -182,21 +274,64 @@ impl Document {
                 }
             }
         }
-        for (i, (c, packed)) in color.iter_mut().zip(&mut orme).enumerate() {
+        let mut layers = Vec::new();
+        let mut maps = [0; 3];
+        if let Some(i) = base {
+            let mut color = decoded[i].clone();
             if opaque {
-                c[3] = 255;
+                for c in &mut color {
+                    c[3] = 255;
+                }
             }
-            packed[0] = ao.map_or(255, |a| decoded[a][i][0]);
-            let rgb = emission.map_or([255; 4], |e| decoded[e][i]);
-            packed[3] = mask(*c, rgb, factor).ok_or_else(|| {
-                format!("unrepresentable emission at texel {i}; use albedo times a UNORM8 mask")
-            })?;
+            layers.push(color);
+            maps[0] = layers.len() as u32;
         }
-        let layers = vec![color, orme, std::mem::take(&mut decoded[normal])];
-        let images = mesh::ImageSource {
-            size: grid.unwrap(),
-            layers,
+        // ORME is needed only for an actual material channel. No dummy
+        // normal, albedo or metal image is required for uniform factors.
+        if mr.is_some() || ao.is_some() || factor != [0.; 3] {
+            let Some([w, h]) = grid else {
+                return Err(
+                    "nonzero emissiveFactor without a texture grid; use the Game emission factor"
+                        .into(),
+                );
+            };
+            let count = w as usize * h as usize;
+            let mut orme = mr.map_or_else(|| vec![[255; 4]; count], |id| decoded[id].clone());
+            for (i, texel) in orme.iter_mut().enumerate() {
+                let pixel = |id: Option<usize>| id.map_or([255; 4], |j| decoded[j][i]);
+                texel[0] = pixel(ao)[0];
+                texel[3] =
+                    mask(pixel(base), base_factor, pixel(emission), factor).ok_or_else(|| {
+                        format!(
+                            "unrepresentable emission at texel {i}; use albedo times a UNORM8 mask"
+                        )
+                    })?;
+            }
+            layers.push(orme);
+            maps[1] = layers.len() as u32;
+        }
+        if let Some(i) = normal {
+            layers.push(std::mem::take(&mut decoded[i]));
+            maps[2] = layers.len() as u32;
+        }
+        let mut base = base_factor.map(|v| v as f32);
+        if opaque {
+            base[3] = 1.;
+        }
+        let defaults = mesh::ImportedMaterial {
+            base,
+            metallic,
+            roughness,
+            maps,
+            double_sided: material.double_sided,
+            linear: linear.unwrap_or(false) && !layers.is_empty(),
         };
+        if defaults != mesh::ImportedMaterial::THREE_MAPS {
+            source.material = Some(defaults);
+        }
+        let images = grid
+            .filter(|_| !layers.is_empty())
+            .map(|size| mesh::ImageSource { size, layers });
         self.surface(data, source, images)?;
         Ok(external)
     }
@@ -204,7 +339,7 @@ impl Document {
 
 // Fixed draw strength 1. Compare *all* linear components after quantization,
 // including zero albedo. Never infer a ratio from opacity or normal-map alpha.
-fn mask(base: [u8; 4], emission: [u8; 4], factor: [f64; 3]) -> Option<u8> {
+fn mask(base: [u8; 4], base_factor: [f64; 4], emission: [u8; 4], factor: [f64; 3]) -> Option<u8> {
     fn linear(code: u8) -> f64 {
         let x = f64::from(code) / 255.;
         if x <= 0.04045 {
@@ -213,9 +348,12 @@ fn mask(base: [u8; 4], emission: [u8; 4], factor: [f64; 3]) -> Option<u8> {
             ((x + 0.055) / 1.055).powf(2.4)
         }
     }
+    if factor == [0.; 3] {
+        return Some(0);
+    }
     let mut mask = None;
     for i in 0..3 {
-        let a = linear(base[i]);
+        let a = linear(base[i]) * base_factor[i];
         let e = linear(emission[i]) * factor[i];
         // A positive product that underflowed cannot be encoded as a zero mask.
         if e == 0. && emission[i] != 0 && factor[i] > 0. {
@@ -237,16 +375,16 @@ impl Document {
         &self,
         data: &[u8],
         source: &mut mesh::Source,
-        images: mesh::ImageSource,
+        images: Option<mesh::ImageSource>,
     ) -> Result<(), &'static str> {
         let primitive = &self.meshes[0].primitives[0];
         let a = &primitive.attributes;
-        let [Some(n), Some(t), Some(uv)] =
-            [Normals, Tangents, TexCoords(0)].map(|k| a.get(&Valid(k)).copied())
-        else {
-            return Err("provide NORMAL, TANGENT and TEXCOORD_0");
-        };
-        let mut ids = [a[&Valid(Positions)], primitive.indices.unwrap(), n, t, uv];
+        let n = a[&Valid(Normals)];
+        let t = a.get(&Valid(Tangents)).copied();
+        let uv = a.get(&Valid(TexCoords(0))).copied();
+        let mut ids = vec![a[&Valid(Positions)], primitive.indices.unwrap(), n];
+        ids.extend(t);
+        ids.extend(uv);
         ids.sort_unstable_by_key(|i| i.value());
         if ids.windows(2).any(|pair| pair[0] == pair[1])
             || a.iter()
@@ -269,8 +407,13 @@ impl Document {
             Ok(accessor)
         };
         let normals = self.rows::<[f32; 3]>(attribute(n, Vec3)?, data, Some(ArrayBuffer))?;
-        let tangents = self.rows::<[f32; 4]>(attribute(t, Vec4)?, data, Some(ArrayBuffer))?;
-        let coords = self.rows::<[f32; 2]>(attribute(uv, Vec2)?, data, Some(ArrayBuffer))?;
+        let mut tangents = t
+            .map(|id| self.rows::<[f32; 4]>(attribute(id, Vec4)?, data, Some(ArrayBuffer)))
+            .transpose()?;
+        let coords = uv
+            .map(|id| self.rows::<[f32; 2]>(attribute(id, Vec2)?, data, Some(ArrayBuffer)))
+            .transpose()?;
+        let surface = images.is_some() || source.skin.is_some();
         // rig() requires an identity mesh node. Joint transforms apply at draw time.
         let basis = if source.skin.is_some() {
             glam::DMat3::IDENTITY
@@ -280,31 +423,51 @@ impl Document {
         let inverse_transpose = basis.inverse().transpose();
         let mut ns = Vec::new();
         let mut ts = Vec::new();
-        for (n, [x, y, z, sign]) in normals.zip(tangents) {
-            let n = DVec3::from(n.map(f64::from));
-            let t = DVec3::from([x, y, z].map(f64::from));
-            if ![n, t]
-                .iter()
-                .all(|v| (0.999999..=1.000001).contains(&v.length_squared()))
-                || n.dot(t).abs() > 1e-6
-                || sign.abs() != 1.
-            {
-                return Err("use orthogonal unit NORMAL and TANGENT with sign +/-1");
+        for normal in normals {
+            let n = DVec3::from(normal.map(f64::from));
+            if !(0.999999..=1.000001).contains(&n.length_squared()) {
+                return Err("use unit NORMAL vectors");
             }
-            let n = (inverse_transpose * n).normalize();
-            let t = basis * t;
-            let t = (t - n * n.dot(t)).normalize();
-            ns.push(n.as_vec3().to_array());
-            ts.push(t.as_vec3().extend(sign).to_array());
+            let transformed = (inverse_transpose * n).normalize();
+            ns.push(transformed.as_vec3().to_array());
+            if !surface && tangents.is_none() {
+                continue;
+            }
+            let tangent = if let Some(rows) = &mut tangents {
+                let [x, y, z, sign] = rows.next().unwrap();
+                let t = DVec3::from([x, y, z].map(f64::from));
+                if !(0.999999..=1.000001).contains(&t.length_squared())
+                    || n.dot(t).abs() > 1e-6
+                    || sign.abs() != 1.
+                {
+                    return Err("use orthogonal unit NORMAL and TANGENT with sign +/-1");
+                }
+                let t = basis * t;
+                (t - transformed * transformed.dot(t))
+                    .normalize()
+                    .as_vec3()
+                    .extend(sign)
+            } else {
+                // The fixed surface row includes a frame. A normal map always
+                // requires the artist's actual UV tangents above.
+                transformed.any_orthonormal_vector().as_vec3().extend(1.)
+            };
+            if surface {
+                ts.push(tangent.to_array());
+            }
         }
 
         source.normals = Some(ns);
-        source.surface = Some(mesh::Surface {
-            uv: coords.collect(),
-            tangents: ts,
-            colors: None,
-            images: Some(images),
-        });
+        if surface {
+            source.surface = Some(mesh::Surface {
+                uv: coords.map_or_else(|| vec![[0.; 2]; source.positions.len()], Iterator::collect),
+                tangents: ts,
+                colors: None,
+                images,
+            });
+        } else if coords.is_some_and(|mut uv| uv.any(|xy| !xy.into_iter().all(f32::is_finite))) {
+            return Err("use finite TEXCOORD_0");
+        }
         source.packing = Some(Default::default());
         Ok(())
     }

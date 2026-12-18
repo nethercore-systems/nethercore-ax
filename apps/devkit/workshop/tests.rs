@@ -3707,13 +3707,16 @@ fn placed_viewport() -> Result<()> {
         let _ = tx.send(());
     })?;
     let budgets = Budgets::new(32 << 20);
+    let usage = adapter
+        .get_texture_format_features(w::TextureFormat::Rgba8Unorm)
+        .allowed_usages;
     let dir = materials("viewport")?;
     let app = App::start(Some(&dir))?;
     let assets = app
         .project
         .as_ref()
         .unwrap()
-        .visit_meshes(|m| placement(&device, &budgets, m))
+        .visit_meshes(|m| placement(&device, &queue, usage, &budgets, m))
         .map_err(|e| e.detail)?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let blit = Blit::new(&device, format, true);
@@ -3806,9 +3809,6 @@ fn placed_viewport() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let detached = projects::Scratch::new()?;
     let mut inspector = App::start(None)?;
-    let usage = adapter
-        .get_texture_format_features(w::TextureFormat::Rgba8Unorm)
-        .allowed_usages;
     let load = |m: &ax_core::cartridge::StaticMesh<'_>| {
         rom::Model::load(&device, &queue, usage, &budgets, m)
     };
@@ -3867,7 +3867,7 @@ fn placed_viewport() -> Result<()> {
         .project
         .as_ref()
         .unwrap()
-        .visit_meshes(|m| placement(&device, &budgets, m))
+        .visit_meshes(|m| placement(&device, &queue, usage, &budgets, m))
         .map_err(|e| e.detail)?;
     let sample = |app: &App| sample_view(app, &props, SIZE, None);
     let identity = |state: &str| -> Result<()> {
@@ -3945,7 +3945,7 @@ fn placed_viewport() -> Result<()> {
             .project
             .as_ref()
             .unwrap()
-            .visit_meshes(|m| placement(&device, &budgets, m))
+            .visit_meshes(|m| placement(&device, &queue, usage, &budgets, m))
             .map_err(|e| e.detail)?;
         app.click("assets")?;
         app.click("nextMesh")?;

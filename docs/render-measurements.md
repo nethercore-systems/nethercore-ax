@@ -207,31 +207,40 @@ sizes. These are not hardware counters, helper lanes or cache traffic.
 ## pickup-import-v1: static glTF and GLB (#318)
 
 Select `mesh.gltf` or `mesh.glb` as in [ADR 0004](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221).
-Use material 0 on the sole indexed primitive. Add dense FLOAT `NORMAL` VEC3,
-`TANGENT` VEC4 and `TEXCOORD_0` VEC2 in separate views, no min/max on these
-three. Supply unit orthogonal directions and split mirrored seams. The importer
-uses inverse transpose for N, transforms and reprojects T, keeps W and leaves
-UVs untouched. No vertex tint, skin, extra UVs, extensions or texture transforms.
-The existing v5 packer preserves triangle order and decides compact versus float.
+Use material 0 on the sole indexed primitive. Export dense FLOAT `NORMAL` VEC3,
+plus `TEXCOORD_0` VEC2 for any map and `TANGENT` VEC4 for a normal map.
+Give each its own view without bounds. Supply unit orthogonal directions and
+split mirrored seams. AX uses inverse transpose for N, transforms and reprojects
+T, keeps W and leaves UVs untouched. No vertex tint, extra UVs, extensions or
+texture transforms. The v5 packer preserves triangle order.
 
-Provide `pbrMetallicRoughness` with base color and metallic-roughness textures,
-unit factors, and a normal texture with implicit unit scale. Use explicit nearest
-min/mag (9728), repeat (10497 or omitted), one matching grid and no unused
-maps, images or samplers. Use `BLEND` for straight opacity; default `OPAQUE`
-ignores source alpha. Optional occlusion takes its own R (implicit full strength;
-absent means 255). Optional emissive RGB is sRGB times linear `emissiveFactor`
-after decoding (white if the map is absent, zero factor by default). At fixed
-strength 1 require a single UNORM8 mask per texel matching all three linear
-components within 1e−12 relative error, exact zero. Otherwise export fails;
-there is no resampling or color approximation. Draw with ordinary Luau:
+[Draw with the imported settings](luau-reference.md#use-a-blender-material).
+The base RGBA, metallic and roughness factors are linear in [0,1] and multiply
+the optional base color and metallic-roughness maps. `BLEND` uses straight
+opacity. `OPAQUE` ignores alpha. A two-sided back reverses the mapped normal.
+A one-sided back contributes neither color nor depth. A reflection in the
+world transform reverses winding too. Use unit normal scale and AO strength.
+Optional occlusion supplies R. Absent AO, roughness and metallic samples use
+255. Emissive RGB is sRGB times linear `emissiveFactor` after decoding
+(white without a map, zero factor by default). Nonzero emission needs a texture
+grid and a single UNORM8 mask per texel that reproduces all three linear
+components at strength 1 within 1e−12 relative error, exact zero.
 
-```luau
-ax.mesh(0, 0, 0, {base_map=1, orme=2, normal=3, roughness=1, metallic=1, emission=1})
-```
+All maps share dimensions, UVs and one repeat sampler. Use nearest or linear
+for both minification and magnification. With one level AX uses the
+[glTF fallback](https://github.com/KhronosGroup/glTF/blob/main/specification/2.0/Specification.adoc#samplers)
+for mip filters. 9984 and 9986 use nearest, 9985 and 9987 use linear.
+Omitted filters default to linear. Base RGB is decoded from sRGB before
+filtering. Alpha, ORME and normal samples are linear. No unused images,
+textures or samplers.
 
-Use noninterlaced 8-bit RGB or RGBA PNG with only IHDR, IDAT and IEND.
-External image index N uses the literal root file `imageN.png` (zero-based);
-GLB uses one separate untargeted, unstrided `bufferView` per image with
+Use noninterlaced 8-bit RGB or RGBA PNG. Before consecutive IDAT chunks,
+AX accepts one each of cICP, cHRM, gAMA, sRGB, iCCP, eXIf, oFFs and pHYs.
+AX checks CRCs and framing. The consuming slot defines transfer and orientation.
+It neither applies profiles nor follows EXIF. External PNG names resolve
+beside the glTF after one UTF-8 percent decode. Spaces in names are fine.
+Paths, reserved device names, leading dots or spaces, queries and fragments
+are refused. GLB uses one separate untargeted, unstrided view per image with
 `mimeType` `image/png`. Count external PNG bytes with mesh.bin against the
 16 MiB binary import allowance; embedded bytes already count in BIN. Apply
 the host read limit per file. Before inflation bound pixels × (4 × (input image
@@ -285,9 +294,9 @@ In `draw`, call `ax.mesh(0, 0, 0, 16777215, "clip-1", seconds)` for the second a
 
 Development import profile:
 
-- One scene with two roots: an identity leaf referencing mesh 0 and skin 0, and the root of a joint-only tree. Use joint-local TRS, not matrices. One indexed CCW relief as above, with source-space POSITION bounds. Do not bake joint transforms into the vertices. Use metres, +Y up and +Z facing. The importer remaps nodes, palette slots and FLOAT MAT4 inverse binds together to parent-first order; omitted inverse binds mean identity.
+- Use an identity leaf referencing mesh 0 and skin 0 and the root of a joint-only tree. They can be separate scene roots or siblings under one unanimated identity armature. Use joint-local TRS, not matrices. One indexed CCW relief as above, with source-space POSITION bounds. Do not bake joint transforms into the vertices. Use metres, +Y up and +Z facing. The importer remaps nodes, palette slots and FLOAT MAT4 inverse binds together to parent-first order; omitted inverse binds mean identity.
 - Use dense views, unsigned byte or short VEC4 `JOINTS_0` and FLOAT VEC4 `WEIGHTS_0`. An optional matching `_1` pair is scanned too. Ignore zero weights before resolving indices. Require one to four distinct nonzero influences, positive and summing to one within 1e-6. Never truncate or renormalize.
-- Two nonblank named animations. Target a joint's translation, rotation or scale at most once per clip. Supply FLOAT SCALAR seconds with min/max and FLOAT VEC3 or XYZW VEC4 outputs; STEP, LINEAR (default) and CUBICSPLINE are sampled directly. Keep incoming/value/outgoing vectors for each cubic key. Reused samplers count each time against the tool's 16 MiB expanded key-data allowance. For materials see #320 below. No morphs, extensions, inferred collision or key reduction.
+- The example has two named animations. Target a joint's translation, rotation or scale at most once per clip. Supply FLOAT SCALAR seconds with min/max and FLOAT VEC3 or XYZW VEC4 outputs; STEP, LINEAR (default) and CUBICSPLINE are sampled directly. Keep incoming/value/outgoing vectors for each cubic key. Reused samplers count each time against the tool's 16 MiB expanded key-data allowance. For materials see #320 below. No morphs, extensions, inferred collision or key reduction.
 
 The exporter checks consumed accessor layouts and samples, not general glTF validity. POSITION bounds must match the vertices, optional index bounds must match the indices, and animation input min/max must match the first and last times. It does not compare optional animation output bounds with the keys. In an untextured skin, an unused accessor can refer to a missing bufferView without affecting the ROM. Textured skins also check unused accessor references and extents. Both containers check all declared bufferViews for range and overlap.
 
@@ -299,10 +308,10 @@ Two white squares mark the rigid tip and four-weight patch. Compare decoded cent
 
 ## pickup-skin-v1: textured animation (#320)
 
-Use the [two-root skinned profile](#two-named-clips-from-gltf-or-glb-278), not the static transform chain. Add [material 0 and its PNGs](#pickup-import-v1-static-gltf-and-glb-318) to that same primitive. Keep each accessor and embedded image in its own non-overlapping view. Supply distinct surface and influence accessors. The same image, sampling, emission and path restrictions apply. Use the existing material table followed by clip ID and seconds:
+Use the [skinned profile](#two-named-clips-from-gltf-or-glb-278). Add [material 0 and its PNGs](#pickup-import-v1-static-gltf-and-glb-318) to that same primitive. Keep each accessor and embedded image in its own non-overlapping view. Supply distinct surface and influence accessors. The same image, sampling, emission and path restrictions apply. Use `nil` for the imported material or supply a replacement table before the clip ID and seconds.
 
 ```luau
-ax.mesh(0, 0, 0, {base_map=1, orme=2, normal=3, roughness=1, metallic=1, emission=1}, "clip-1", 2)
+ax.mesh(0, 0, 0, nil, "clip-1", 2)
 ```
 
 The [development record](adr/0004-cartridge-budget-and-export.md#compressed-presentation-meshes-42) keeps the full row through welding and compression. The Console binds the image array and palette together. At each vertex, transform T by the weighted linear basis and N by its inverse transpose, adjusting handedness for reflection. A singular blend has no inverse; the existing face-normal fallback applies for a collapsed normal. UVs and colors remain attached to the vertex. No animation in gameplay or collision.

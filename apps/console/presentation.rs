@@ -101,7 +101,7 @@ impl Recording {
         self.views
             .iter()
             .flat_map(|v| &v.meshes)
-            .filter(|m| m.standard.is_some())
+            .filter(|m| m.is_standard())
             .count()
     }
 }
@@ -160,7 +160,9 @@ fn play_size(monitor: Option<PhysicalSize<u32>>) -> [u32; 2] {
 }
 
 fn has_overrides(view: &View) -> bool {
-    view.meshes.iter().any(|m| m.surface != Surface::default())
+    view.meshes
+        .iter()
+        .any(|m| m.rgb.is_none() || m.surface != Surface::default())
 }
 
 fn camera(view: &View, aspect: f32) -> Result<(Vec3, Mat4)> {
@@ -472,6 +474,7 @@ impl<'a> Scene<'a> {
                 budgets,
                 uses(w::TextureFormat::Rgba8Unorm),
                 shared,
+                ax_graphics::Skinning::Animated,
             )
             .map_err(unsupported)?;
             if shared.is_none() {
@@ -633,28 +636,34 @@ impl<'a> Scene<'a> {
                 palettes = remaining;
                 for draw in batch {
                     let offset = Vec3::from(draw.offset);
-                    let color = Draw::rgb24(draw.rgb);
-                    if extended {
-                        let s = draw.surface;
-                        if !(0.0..=1.).contains(&s.opacity)
-                            || !(0.0..=1.).contains(&s.ao)
-                            || !s.emission.is_finite()
-                            || s.emission < 0.
-                            || s.vertex_color > 1
-                            || s.maps
-                                .into_iter()
-                                .any(|id| id > asset.images.map_or(0, |i| i.layers))
-                        {
-                            return Err(fault("material"));
+                    let mut placed = if let Some(rgb) = draw.rgb {
+                        let color = Draw::rgb24(rgb);
+                        if extended {
+                            let s = draw.surface;
+                            if !(0.0..=1.).contains(&s.opacity)
+                                || !(0.0..=1.).contains(&s.ao)
+                                || !s.emission.is_finite()
+                                || s.emission < 0.
+                                || s.flags > Surface::VERTEX_COLOR
+                                || s.maps
+                                    .into_iter()
+                                    .any(|id| id > asset.images.map_or(0, |i| i.layers))
+                            {
+                                return Err(fault("material"));
+                            }
+                            surfaces.push(s);
                         }
-                        surfaces.push(s);
-                    }
-                    let mut placed = if let Some([rough, metal, spec]) = draw.standard {
-                        let material = Material::standard(color, rough, metal, spec)
-                            .ok_or_else(|| fault("material"))?;
-                        Draw::at(offset, material)
+                        if let Some([rough, metal, spec]) = draw.standard {
+                            let material = Material::standard(color, rough, metal, spec)
+                                .ok_or_else(|| fault("material"))?;
+                            Draw::at(offset, material)
+                        } else {
+                            Draw::unlit(offset, color)
+                        }
                     } else {
-                        Draw::unlit(offset, color)
+                        let (material, surface) = retained.mesh.material();
+                        surfaces.push(surface);
+                        Draw::at(offset, material)
                     };
                     placed.basis = draw.basis;
                     draws.push(placed);
@@ -1095,9 +1104,14 @@ impl<'a> Scene<'a> {
                 for draw in views
                     .iter()
                     .flat_map(|v| &v.meshes)
-                    .filter(|d| d.standard.is_some())
+                    .filter(|d| d.is_standard())
                 {
-                    samples[draw.surface.maps.iter().filter(|&&id| id != 0).count()] += 1;
+                    let surface = if draw.rgb.is_none() {
+                        self.assets[draw.asset].mesh.material().1
+                    } else {
+                        draw.surface
+                    };
+                    samples[surface.maps.iter().filter(|&&id| id != 0).count()] += 1;
                 }
                 metrics["draws_by_map_count"] = json!(samples);
                 metrics["hdr"] = json!({"path":name,"bytes":hdr.len(),"stride":hdr_stride,"sha256":files::hash(hdr)});

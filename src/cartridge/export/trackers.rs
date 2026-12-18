@@ -16,12 +16,7 @@ pub(super) fn filename(name: &str, extensions: &[&str]) -> bool {
 }
 
 pub(super) fn stem(stem: &str) -> bool {
-    valid_id(stem)
-        && !matches!(stem, "con" | "prn" | "aux" | "nul")
-        && !matches!(
-            stem.as_bytes(),
-            [b'c', b'o', b'm', b'0'..=b'9'] | [b'l', b'p', b't', b'0'..=b'9']
-        )
+    valid_id(stem) && !crate::cartridge::device_name(stem)
 }
 
 pub(super) fn load(

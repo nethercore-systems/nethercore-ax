@@ -264,12 +264,7 @@ pub fn identifier(name: &str) -> Result<(), &'static str> {
 // Portable leaf names only, including on Unix. Exclude Win32 devices and streams.
 pub fn leaf(name: &str) -> Result<(), &'static str> {
     identifier(name)?;
-    let stem = name.split('.').next().unwrap().to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || stem.len() == 4
-            && matches!(&stem[..3], "COM" | "LPT")
-            && stem.as_bytes()[3].is_ascii_digit()
-    {
+    if ax_core::cartridge::device_name(name) {
         return Err("reserved device name; choose another name");
     }
     Ok(())

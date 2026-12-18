@@ -82,7 +82,7 @@ return function(ui,s,examples,refreshAssets)
                     end
                     if s.showMesh then
                         row('orbit','Orbit',8,top,68,28)
-                        if s.layers>0 then row('layer',s.layer==0 and 'Vertex colors' or 'Base layer '..s.layer,80,top,184,28) end
+                        if s.layers>0 then row('layer',s.layer==0 and 'Default surface' or 'Base layer '..s.layer,80,top,184,28) end
                         if s.poses>0 then row('pose','Clip '..(s.pose//2+1)..' / Pose '..(s.pose%2+1),268,top,184,28) end
                         s.view,s.draws = {8,top+32,width-16,height-top-74},{}
                     end

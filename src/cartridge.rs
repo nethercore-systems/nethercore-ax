@@ -9,7 +9,7 @@ pub(crate) use reader::check_text;
 pub(crate) mod scene;
 mod skin;
 mod tracker;
-pub use mesh::StaticMesh;
+pub use mesh::{ImportedMaterial, StaticMesh};
 pub use reader::{Rom, RomError, inspect_mesh};
 pub use skin::Skin;
 #[cfg(test)]
@@ -94,6 +94,23 @@ pub fn validate_manifest(manifest: &Manifest<'_>) -> Result<(), ManifestError> {
 
 pub(crate) fn valid_id(id: &str) -> bool {
     check_id(id).is_ok()
+}
+
+/// Exclude Win32 devices on every export host, including names with extensions.
+pub fn device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']) || matches!(n, "¹" | "²" | "³"))
 }
 
 enum IdError {

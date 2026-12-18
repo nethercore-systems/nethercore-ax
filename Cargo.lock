@@ -155,6 +155,7 @@ dependencies = [
  "oxiarc-png",
  "parry2d",
  "parry3d",
+ "percent-encoding",
  "pollster",
  "robust",
  "serde",

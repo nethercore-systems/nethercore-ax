@@ -180,7 +180,7 @@ impl Document {
             || attr
                 .keys()
                 .any(|k| matches!(k, Valid(Joints(_) | Weights(_))));
-        let textured = primitive.material.is_some()
+        let shaded = primitive.material.is_some()
             || !self.materials.is_empty()
             || !self.textures.is_empty()
             || !self.images.is_empty()
@@ -188,12 +188,11 @@ impl Document {
             || attr
                 .keys()
                 .any(|k| matches!(k, Valid(Normals | Tangents | TexCoords(_))));
-        if textured
-            && (primitive.material.map(|m| m.value()) != Some(0) || self.materials.len() != 1)
+        if shaded && (primitive.material.map(|m| m.value()) != Some(0) || self.materials.len() != 1)
         {
-            return Err("use one material 0 with NORMAL, TANGENT and TEXCOORD_0");
+            return Err("use a single material and reference material 0 from the primitive");
         }
-        if !textured && !skinned && (self.accessors.len() != 2 || self.buffer_views.len() != 2) {
+        if !shaded && !skinned && (self.accessors.len() != 2 || self.buffer_views.len() != 2) {
             return Err("use two accessors and two bufferViews for a static mesh");
         }
         let pos = self.accessor(*attr.get(&Valid(Positions)).ok_or("missing POSITION")?)?;
@@ -236,7 +235,7 @@ impl Document {
                 .filter(|&n| n <= data.len())
                 .ok_or("bufferView exceeds buffer")?;
         }
-        if textured && skinned {
+        if shaded && skinned {
             for i in 0..self.accessors.len() {
                 let a = self.accessor(Index::new(i as u32))?;
                 Self::extent(&a, self.view(&a)?, false)?;
@@ -291,6 +290,7 @@ impl Document {
             }
         }
         Ok(mesh::Source {
+            material: None,
             packing: skin.as_ref().map(|_| Default::default()),
             positions,
             triangles,
@@ -405,7 +405,7 @@ pub(super) fn load(
     } else {
         if buffer.uri.as_deref() != Some(BUFFER) {
             return Err(invalid(
-                "disallowed buffer URI; use mesh.bin in the project root",
+                "disallowed buffer URI; use mesh.bin beside the glTF",
             ));
         }
         sidecar = binary(root, BUFFER, length)?;
@@ -505,11 +505,8 @@ fn parse(text: &str) -> Result<Document, String> {
                             return Err("unsupported extensions or texture transforms".into());
                         }
                         "matrix" | "targets" | "weights" | "extras" | "sparse" | "camera"
-                        | "cameras" | "minVersion" | "doubleSided" | "alphaCutoff" | "strength" => {
+                        | "cameras" | "minVersion" => {
                             return Err(format!("unsupported glTF field {k}"));
-                        }
-                        "normalTexture" if v.get("scale").is_some() => {
-                            return Err("unsupported normalTexture scale".into());
                         }
                         // Upstream parses numeric suffixes, merging TEXCOORD_00 with TEXCOORD_0.
                         "attributes" => {

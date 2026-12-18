@@ -1,4 +1,4 @@
-//! Offline PNG subset: dense 8-bit RGB(A), no interlace or ancillary chunks.
+//! Offline PNG subset: dense 8-bit RGB(A). The consuming channel defines its transfer function.
 use super::MAX_PACKAGED_BYTES;
 use crate::cartridge::reader::inflate;
 use oxiarc_png::{
@@ -54,11 +54,21 @@ pub(in crate::cartridge::export) fn decode(
     // The strict frame reader rejects valid IDAT splits. Join within the binary
     // input bound and require exact zlib consumption before reconstructing rows.
     let mut stream = Vec::with_capacity(bytes.len());
+    let mut seen = Vec::new();
+    let mut started = false;
     loop {
         match next()? {
-            (IDAT, data, _) => stream.extend_from_slice(data),
-            (IEND, [], end) if end == bytes.len() => break,
-            _ => return Err("use only PNG IHDR, IDAT and final IEND"),
+            (IDAT, data, _) => {
+                started = true;
+                stream.extend_from_slice(data);
+            }
+            (IEND, [], end) if started && end == bytes.len() => break,
+            // Blender and other exporters attach colour and physical metadata.
+            // Check framing and CRC, but never decompress profiles or follow EXIF.
+            (tag, data, _) if !started && !seen.contains(&tag) && metadata(&tag.0, data) => {
+                seen.push(tag);
+            }
+            _ => return Err("use PNG IHDR, supported metadata, consecutive IDAT and final IEND"),
         }
     }
     let mut raw = vec![0; stride * hgt as usize];
@@ -77,4 +87,20 @@ pub(in crate::cartridge::export) fn decode(
         );
     }
     Ok(result)
+}
+
+fn metadata(tag: &[u8; 4], data: &[u8]) -> bool {
+    match tag {
+        b"cICP" => data.len() == 4,
+        b"cHRM" => data.len() == 32,
+        b"gAMA" => data.len() == 4 && word(data) > 0,
+        b"sRGB" => matches!(data, [0..=3]),
+        b"pHYs" | b"oFFs" => data.len() == 9 && data[8] <= 1,
+        b"iCCP" => data
+            .iter()
+            .position(|&x| x == 0)
+            .is_some_and(|n| (1..=79).contains(&n) && data.len() > n + 2 && data[n + 1] == 0),
+        b"eXIf" => data.starts_with(b"MM\0*") || data.starts_with(b"II*\0"),
+        _ => false,
+    }
 }
