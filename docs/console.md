@@ -411,14 +411,16 @@ The exporter already accepts [specific mesh and audio inputs](adr/0004-cartridge
 
 ## Record one player on Windows
 
-Use a game and session that support one player. Run `ax-devkit play solo staged` or open the exported ROM with Console, choose the same session and select **Play**. Focus the window, release Space, press **F8**, then tap **Space**. The title shows one seat and counts ticks with a fresh press. Holding Space across a focus change requires releasing it before the next press. The mouse and F2 transfer are inactive.
+Use a game and session that support one player. With the matching apps beside your `solo` project, run `Start-Process .\ax-devkit.exe -ArgumentList 'play solo staged' -Wait -PassThru` in PowerShell. For a longer game, open the exported ROM with Console, choose the same session and select **Play**. Focus the window, release Space, press **F8**, then tap **Space**. The title shows one seat and counts ticks with a fresh press. Holding Space across a focus change requires releasing it before the next press. The mouse and F2 transfer are inactive.
 
-For a timed recording, `--split-kbm` uses the session's actual player count. In PowerShell, start in the new staged directory with the matching Console on PATH. Expect 44 bytes per tick for one player, 158,400 bytes in `live/inputs.bin`, and matching input hashes and results in both reports.
+For a timed recording, `--split-kbm` uses the session's actual player count. After Play exits successfully, run these commands in the new `staged` directory. Expect 44 bytes per tick for one player, 158,400 bytes in `live/inputs.bin`, and matching input hashes and results in both reports.
 
 ```powershell
-ax-console window game.axrom --session session.json --ticks 3600 --split-kbm --out live
-Copy-Item live/inputs.bin,live/schema.json .
-ax-console run game.axrom --session session.json --ticks 3600 --input-schema schema.json --inputs inputs.bin --out replay
+$live = Start-Process ..\ax-console.exe -ArgumentList 'window game.axrom --session session.json --ticks 3600 --split-kbm --out live' -WorkingDirectory $PWD -Wait -PassThru
+if ($live.ExitCode -ne 0) { throw 'Recording failed. Check live/report.json.' }
+Copy-Item live/inputs.bin,live/schema.json . -ErrorAction Stop
+$replay = Start-Process ..\ax-console.exe -ArgumentList 'run game.axrom --session session.json --ticks 3600 --input-schema schema.json --inputs inputs.bin --out replay' -WorkingDirectory $PWD -Wait -PassThru
+if ($replay.ExitCode -ne 0) { throw 'Playback failed. Check replay/report.json.' }
 ```
 
 ## Record two local seats in a Windows window
