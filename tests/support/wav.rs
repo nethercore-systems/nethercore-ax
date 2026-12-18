@@ -168,6 +168,54 @@ fn settings_and_recovery() {
 }
 
 #[test]
+fn tagged_master() {
+    use ax_core::cartridge::export::{SourceLimits, document::Inputs};
+    let c = Case::empty("tagged-master");
+    let dir = &c.root.canonicalize().unwrap();
+    let path = dir.join("theme.wav");
+    let original = include_bytes!("../fixtures/media-kit/pickup.wav");
+    fs::write(&path, original).unwrap();
+    project(
+        dir,
+        "intro={source='theme.wav',usage='music',loop=[0,6309]}\nvoice={source='theme.wav',usage='dialogue',bitrate=32}",
+    );
+    let limits = SourceLimits {
+        pcm_bytes: original.len() + 10,
+        ..4096.into()
+    };
+    let catalog = Project::open_with_sources(dir, limits, 8192).unwrap();
+    let (plain, reads) = Inputs::compile(dir, limits).unwrap();
+    reads.verify(dir, limits).unwrap();
+    // Add an odd-sized padded chunk before data. Retain both trailing tags.
+    let mut padded = original.to_vec();
+    padded.splice(36..36, *b"JUNK\x01\0\0\0.\0");
+    padded[4..8].copy_from_slice(&((original.len() + 2) as u32).to_le_bytes());
+    fs::write(&path, &padded).unwrap();
+    catalog.reload().unwrap();
+    let (cart, reads) = Inputs::compile(dir, limits).unwrap();
+    assert_eq!(plain.bytes(), cart.bytes());
+    assert_eq!(cart.report().streams.assets[0].original, padded.len());
+    reads.verify(dir, limits).unwrap();
+    for at in [44, 58, padded.len() - 1] {
+        padded[at] ^= 1;
+        fs::write(&path, &padded).unwrap();
+        assert!(
+            reads
+                .verify(dir, limits)
+                .unwrap_err()
+                .contains("theme.wav changed")
+        );
+        padded[at] ^= 1;
+    }
+    for bad in [*b"data\x02\0\0\0", *b"LIST\xff\xff\xff\xff"] {
+        padded[36..44].copy_from_slice(&bad);
+        fs::write(&path, &padded).unwrap();
+        assert!(catalog.reload().is_err());
+        assert!(build(dir).err().unwrap().contains("theme.wav"));
+    }
+}
+
+#[test]
 fn conversion_work() {
     let c = Case::empty("wav-work");
     let dir = &c.root;

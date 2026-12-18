@@ -1,4 +1,4 @@
-use super::{Diagnostic, read_bytes, trackers, valid_id};
+use super::{Diagnostic, document, trackers, valid_id};
 use crate::cartridge::{
     budget::RESIDENT_LIMIT,
     opus::{self, STEP, Usage},
@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fmt,
+    io::{Read, Seek},
     ops::Range,
     path::Path,
 };
@@ -24,6 +25,10 @@ pub(super) struct Input {
     range: Range<u32>,
     bitrate: Option<i32>,
     mono: Option<bool>,
+}
+
+pub(super) fn source_name(name: &str) -> bool {
+    super::asset_path(name, &["opus", "ogg", "wav", "flac", "mp3"])
 }
 
 pub(super) fn declarations(
@@ -62,7 +67,7 @@ pub(super) fn declarations(
             .get("source")
             .and_then(|v| v.as_str())
             .ok_or_else(|| error("source", "provide a project-relative audio path"))?;
-        if !super::asset_path(name, &["opus", "ogg", "wav", "flac", "mp3"]) {
+        if !source_name(name) {
             return Err(error(
                 "source",
                 &format!(
@@ -349,13 +354,78 @@ impl fmt::Display for StreamReport {
     }
 }
 
-// One read per path, one encode per distinct recipe, one body per compiled payload.
+// Select by bytes on the same regular file we consume. A PCM master may be
+// much larger than a source we must retain and decode in the editor.
+fn read_source(
+    root: &Path,
+    input: &Input,
+    limits: &mut super::SourceLimits,
+    remaining: &mut usize,
+    decoded: &mut usize,
+    catalog: bool,
+    meter: document::Work,
+) -> Result<(Source<Recording>, usize), Diagnostic> {
+    let name = &input.name;
+    let path = super::source_path(root, name)?;
+    let (file, len, pcm) = super::with_input(&path, format_args!("{name}:1"), |mut file| {
+        let len = file.metadata()?.len();
+        let mut tag = [0; 4];
+        if len >= 4 {
+            file.read_exact(&mut tag)?;
+            file.rewind()?;
+        }
+        Ok((file, len, tag == *b"RIFF"))
+    })
+    .map_err(|detail| Diagnostic::new("io", detail))?;
+    let base = if pcm {
+        limits.pcm_bytes.max(limits.input_bytes)
+    } else {
+        limits.input_bytes
+    };
+    if len > (*remaining).min(limits.media_bytes().max(base)) as u64 {
+        return Err(Diagnostic::new(
+            "limit",
+            "recording exceeds input allowance; shorten audio",
+        ));
+    }
+    let size = len as usize;
+    limits.extra_media -= size.saturating_sub(base);
+    *remaining -= size;
+    let source = if pcm {
+        Source::Wave(wav::Wave::open(
+            file,
+            size,
+            limits.input_bytes,
+            catalog,
+            meter,
+        )?)
+    } else {
+        meter.reserve(size.max(limits.input_bytes))?;
+        let mut data = Vec::new();
+        file.take(len + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| "recording read failed")?;
+        if data.len() != size {
+            return Err("recording changed during import; retry".into());
+        }
+        document::observe(root, name, &data)?;
+        if data.starts_with(b"OggS") {
+            parse(&data, decoded)?
+        } else {
+            Source::Wave(compressed::read(&data, decoded)?)
+        }
+    };
+    Ok((source, size))
+}
+
+// One open per path, one encode per distinct recipe, one body per compiled payload.
 // Catalog validation uses the same traversal but retains no packet bytes.
 pub(super) fn process(
     root: &Path,
     inputs: &Inputs,
     limits: &mut super::SourceLimits,
     mut output: Option<&mut Vec<u8>>,
+    meter: document::Work,
 ) -> Result<StreamReport, Diagnostic> {
     let mut report = StreamReport::default();
     if inputs.is_empty() {
@@ -363,6 +433,7 @@ pub(super) fn process(
     }
 
     let mut sources = BTreeMap::new();
+    let last: BTreeMap<_, _> = inputs.iter().map(|(id, item)| (&item.name, id)).collect();
     let mut recipes = BTreeMap::new();
     let mut work = RESIDENT_LIMIT / (2 * STEP as usize);
     let mut unique = BTreeMap::new();
@@ -392,26 +463,26 @@ pub(super) fn process(
             store(rec, id, cost, &mut unique, &mut bodies)
         };
         if let Entry::Vacant(entry) = sources.entry(name) {
-            let cap = limits.media_bytes().min(remaining);
-            let data = read_bytes(root, name, cap).map_err(|e| error(&e.detail))?;
-            if data.len() > cap {
-                let mut e = error("recording exceeds input allowance; shorten audio");
-                e.code = "limit";
-                return Err(e);
-            }
-            // One shared extension for large media across distinct source paths.
-            limits.extra_media -= data.len().saturating_sub(limits.input_bytes);
-            remaining -= data.len();
-            cost.original = data.len();
-            entry.insert(if data.starts_with(b"RIFF") {
-                Source::Wave(wav::Wave::open(data).map_err(error)?)
-            } else if data.starts_with(b"OggS") {
-                match parse(&data, &mut decoded).map_err(error)? {
-                    Source::Passthrough(rec) => Source::Passthrough(store(rec, &mut cost)),
-                    Source::Wave(pcm) => Source::Wave(pcm),
+            let (source, size) = read_source(
+                root,
+                input,
+                limits,
+                &mut remaining,
+                &mut decoded,
+                output.is_none(),
+                meter,
+            )
+            .map_err(|e| {
+                let mut diagnostic = error(&e.detail);
+                if e.code == "limit" {
+                    diagnostic.code = e.code;
                 }
-            } else {
-                Source::Wave(compressed::read(&data, &mut decoded).map_err(error)?)
+                diagnostic
+            })?;
+            cost.original = size;
+            entry.insert(match source {
+                Source::Passthrough(rec) => Source::Passthrough(store(rec, &mut cost)),
+                Source::Wave(pcm) => Source::Wave(pcm),
             });
         }
         let (index, owner, frames) = match sources.get_mut(name).unwrap() {
@@ -431,11 +502,19 @@ pub(super) fn process(
                         let rec = wave
                             .convert(kbps, mono, &mut work, output.is_some())
                             .map_err(error)?;
+                        if output.is_some()
+                            && let Some(digest) = wave.finish().map_err(error)?
+                        {
+                            document::observe_input(root, name, cost.original, || digest)?;
+                        }
                         e.insert(store(rec, &mut cost))
                     }
                 }
             }
         };
+        if last[name] == id {
+            sources.remove(name);
+        }
         if input.range.end > frames {
             return Err(error("loop exceeds trimmed Opus duration"));
         }

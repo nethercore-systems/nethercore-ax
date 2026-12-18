@@ -485,7 +485,8 @@ fn mixed_catalog() {
     );
     assert_eq!(
         view["streams"]["assets"]["voice"],
-        json!({"alias":"a","stored":16,"usage":"dialogue","loop":null})
+        json!({"alias":"a","stored":16,"usage":"dialogue","loop":null,
+            "channels":1,"sample_rate":48000,"frames":12000})
     );
     assert_eq!(view["streams"]["assets"]["a"]["usage"], "ambience");
     assert_eq!(view["streams"]["assets"]["a"]["loop"], json!([0, 12000]));
@@ -501,6 +502,24 @@ fn catalog_work() {
     }
     fs::write(c.root.join("a.opus"), TONE).unwrap();
     fs::write(c.root.join("b.opus"), TONE).unwrap();
+    // The same declared path can switch readers without a manifest change.
+    project(&c.root, &rows);
+    let path = c.root.join("a.opus");
+    fs::write(&path, include_bytes!("../fixtures/media-kit/pickup.wav")).unwrap();
+    let p = Project::open(
+        &c.root,
+        Limits {
+            input_bytes: 4900 * 1024,
+            history_bytes: 32768,
+        },
+    )
+    .unwrap();
+    let (vm, _lease) = p.grant(Access::Read).unwrap();
+    let list = || vm.run(|lua| lua.load("assert(project.list().assets.s254)").exec());
+    list().unwrap();
+    fs::write(path, TONE).unwrap();
+    assert!(format!("{:?}", list().unwrap_err()).contains("Work"));
+
     for (text, limit, ok) in [
         (rows.clone(), 4000, true),
         (rows.replacen("a.opus", "b.opus", 1), 4000, false),
