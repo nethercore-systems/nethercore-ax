@@ -1010,7 +1010,12 @@ fn draw_receipt_reserves_both_vectors() {
                     + v.hud.capacity() * size_of::<ax_graphics::canvas::Quad>()
             })
             .sum::<usize>();
-    assert_eq!(payload, bytes);
+    // Reserve the worst case before drawing. Pickup actually records five
+    // rectangles and two meshes per seat, with no unused HUD allocation.
+    let actual =
+        size_of::<View>() + 5 * size_of::<[i32; 5]>() + 2 * size_of::<ax_core::game::MeshDraw>();
+    assert_eq!(payload, seats.len() * actual);
+    assert!(payload < bytes);
     let receipt = json!(run);
     assert_eq!(receipt["views"].as_array().unwrap().len(), 2);
     assert!(receipt["views"][0].get("meshes").is_none());

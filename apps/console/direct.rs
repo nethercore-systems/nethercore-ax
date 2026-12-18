@@ -725,10 +725,13 @@ fn peer_report() {
                     menu.report,
                     q.dst
                 );
-                if w > 1 {
+                if matches!(q.image, ax_graphics::canvas::Image::Sprite(..)) {
                     assert!(y >= bottom);
                     bottom = y + h;
                     rows += 1;
+                } else {
+                    assert_eq!([w, h], [8, 8]);
+                    assert_eq!(end, bottom);
                 }
             }
             assert_eq!(rows, menu.report.len() + 2);
