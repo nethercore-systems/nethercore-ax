@@ -39,7 +39,7 @@ pub struct Endpoint {
 
 pub struct Setup<'a> {
     cart: Rc<CartridgeSlot<'a, Rom<'a>>>,
-    context: &'a Context,
+    context: Context,
     seats: &'a [(u8, u8)],
     local: Endpoint,
     schema: ActionSchema,
@@ -50,6 +50,99 @@ fn identity(value: &impl serde::Serialize) -> [u8; 32] {
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, value).expect("bounded declarations and integer context");
     hash.finalize().into()
+}
+
+fn check_roster(context: &Context, seats: &[(u8, u8)], local: Endpoint) -> Result<(), String> {
+    if !(1..=MAX_SLOTS).contains(&seats.len())
+        || seats.len() != context.teams.len()
+        || seats
+            .iter()
+            .enumerate()
+            .any(|(i, &(slot, _))| usize::from(slot) != i + 1)
+        || !seats.iter().any(|&(_, owner)| owner == local.peer)
+    {
+        return Err("invalid peer roster".into());
+    }
+    Ok(())
+}
+
+/// Admitted local bytes, before a transport assigns owners. No Game or
+/// offer exists until the trusted endpoint and roster are supplied.
+pub struct Installation<'a> {
+    cart: CartridgeSlot<'a, Rom<'a>>,
+    context: Context,
+    digest: [u8; 32],
+    schema: ActionSchema,
+}
+
+impl<'a> Installation<'a> {
+    pub fn read(budgets: &'a Budgets, input: impl Read, context: &Context) -> Result<Self, String> {
+        let mut cart = CartridgeSlot::new(budgets);
+        let mut reader = Hashed(input, Sha256::new());
+        cart.read_rom(&mut reader, Some(context))
+            .map_err(|e| e.to_string())?;
+        let rom = cart.installed().unwrap();
+        let schema = rom
+            .actions()
+            .map_err(|e| e.to_string())?
+            .ok_or("missing action schema")?;
+        Ok(Self {
+            cart,
+            context: context.clone(),
+            schema,
+            digest: reader.1.finalize().into(),
+        })
+    }
+    pub fn schema(&self) -> &ActionSchema {
+        &self.schema
+    }
+    pub fn rom_sha256(&self) -> &[u8] {
+        &self.digest
+    }
+    pub fn bind(
+        self,
+        seats: &'a [(u8, u8)],
+        local: Endpoint,
+        build: [u8; 32],
+    ) -> Result<Setup<'a>, String> {
+        check_roster(&self.context, seats, local)?;
+        Ok(self.setup(seats, local, build))
+    }
+    fn setup(self, seats: &'a [(u8, u8)], local: Endpoint, build: [u8; 32]) -> Setup<'a> {
+        let Self {
+            cart,
+            context,
+            digest,
+            schema,
+        } = self;
+        let rom = cart.installed().unwrap();
+        // Compare one exact record. No peer-controlled lengths or deserialization.
+        let mut offer = [0; 171];
+        offer[0] = VERSION;
+        offer[1..3].copy_from_slice(&rom.contract_version().to_le_bytes());
+        offer[3..11].copy_from_slice(&local.session.to_le_bytes());
+        offer[11..43].copy_from_slice(&build);
+        offer[ROM_SHA256].copy_from_slice(&digest);
+        offer[75..107].copy_from_slice(&Sha256::digest(rom.source()));
+        offer[107..139].copy_from_slice(&identity(&schema.declarations()));
+        offer[139..].copy_from_slice(&identity(&(
+            context.version,
+            &context.mode,
+            seats.len(),
+            seats,
+            &context.teams,
+            context.seed,
+            &context.params,
+        )));
+        Setup {
+            cart: Rc::new(cart),
+            context,
+            seats,
+            local,
+            schema,
+            offer,
+        }
+    }
 }
 
 impl<'a> Setup<'a> {
@@ -74,51 +167,12 @@ impl<'a> Setup<'a> {
         local: Endpoint,
         build: [u8; 32],
     ) -> Result<Self, String> {
-        if !(1..=MAX_SLOTS).contains(&seats.len())
-            || seats.len() != context.teams.len()
-            || seats
-                .iter()
-                .enumerate()
-                .any(|(i, &(slot, _))| usize::from(slot) != i + 1)
-            || !seats.iter().any(|&(_, owner)| owner == local.peer)
-        {
-            return Err("invalid peer roster".into());
-        }
-        let mut cart = CartridgeSlot::new(budgets);
-        let mut reader = Hashed(input, Sha256::new());
-        cart.read_rom(&mut reader, Some(context))
-            .map_err(|e| e.to_string())?;
-        let rom = cart.installed().unwrap();
-        let schema = rom
-            .actions()
-            .map_err(|e| e.to_string())?
-            .ok_or("missing action schema")?;
-        // Compare one exact record. No peer-controlled lengths or deserialization.
-        let mut offer = [0; 171];
-        offer[0] = VERSION;
-        offer[1..3].copy_from_slice(&rom.contract_version().to_le_bytes());
-        offer[3..11].copy_from_slice(&local.session.to_le_bytes());
-        offer[11..43].copy_from_slice(&build);
-        offer[ROM_SHA256].copy_from_slice(&reader.1.finalize());
-        offer[75..107].copy_from_slice(&Sha256::digest(rom.source()));
-        offer[107..139].copy_from_slice(&identity(&schema.declarations()));
-        offer[139..].copy_from_slice(&identity(&(
-            context.version,
-            &context.mode,
-            seats.len(),
-            seats,
-            &context.teams,
-            context.seed,
-            &context.params,
-        )));
-        Ok(Self {
-            cart: Rc::new(cart),
-            context,
-            seats,
-            local,
-            schema,
-            offer,
-        })
+        check_roster(context, seats, local)?;
+        Ok(Installation::read(budgets, input, context)?.setup(seats, local, build))
+    }
+
+    pub fn context(&self) -> &Context {
+        &self.context
     }
 
     pub fn offer(&self) -> &[u8] {
@@ -215,7 +269,7 @@ impl<'a> Peers<'a> {
             .collect();
         let history = InputSession::new(&roster, MAX_PREDICTION, s.schema.clone(), socket)
             .map_err(|e| Fault::Host(e.to_string()))?;
-        let game = Game::from_rom(s.cart.installed().unwrap(), s.context, Delivery::Live)?;
+        let game = Game::from_rom(s.cart.installed().unwrap(), &s.context, Delivery::Live)?;
         Ok((game, history))
     }
 

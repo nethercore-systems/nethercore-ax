@@ -46,6 +46,7 @@ mod tests;
 pub struct Seats<Id = DeviceId> {
     name: Box<str>,
     samplers: [ActionSampler; 2],
+    keyboard_only: bool,
     focused: bool,
     inside: bool,
     enabled: [bool; 2],
@@ -98,6 +99,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         Ok(Self {
             name: name.clone(),
             samplers: [sampler(SPACE)?, sampler(RIGHT)?],
+            keyboard_only: false,
             focused: false,
             inside: false,
             enabled: [false; 2],
@@ -111,6 +113,12 @@ impl<Id: Copy + Eq> Seats<Id> {
             rows: Vec::with_capacity(ticks.into()),
             live_frame: (ticks == 0).then_some(-1),
         })
+    }
+
+    pub fn peer(cart: &ActionSchema) -> Result<Self> {
+        let mut seats = Self::new(cart, 2, 0)?;
+        seats.keyboard_only = true;
+        Ok(seats)
     }
 
     fn room(&self) -> Result<()> {
@@ -155,7 +163,11 @@ impl<Id: Copy + Eq> Seats<Id> {
     fn command(&mut self, ns: u64, key: KeyCode, state: impl FnOnce() -> [bool; 2]) -> Result<()> {
         if self.focused && key == KeyCode::F8 {
             // Rejoin only missing devices. Do not reset the other seat's held contribution.
-            self.acquire(ns, state(), self.enabled.map(|on| !on))?;
+            self.acquire(
+                ns,
+                state(),
+                [!self.enabled[0], !self.enabled[1] && !self.keyboard_only],
+            )?;
         } else if self.focused && key == KeyCode::F2 && self.enabled[1] {
             self.room()?;
             self.transfers.push_back(tick_at(ns, TICK_HZ));

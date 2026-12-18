@@ -281,13 +281,22 @@ impl Game {
     /// the latest forward update. Read the GGRS save only after the whole
     /// correction batch succeeded, never by drawing inside resimulation.
     pub fn draw_previous(&mut self, checkpoint: &Checkpoint) -> Result<View, Fault> {
-        if checkpoint.frame < 1
+        self.draw_previous_for(checkpoint, None)
+    }
+
+    pub fn draw_previous_for(
+        &mut self,
+        checkpoint: &Checkpoint,
+        slot: Option<u8>,
+    ) -> Result<View, Fault> {
+        if slot.is_some_and(|s| !(1..=self.state.slots).contains(&usize::from(s)))
+            || checkpoint.frame < 1
             || checkpoint.frame != self.frame() - 1
             || checkpoint.frame - 1 > self.state.confirmed
         {
             return Err("expected previous confirmed boundary".into());
         }
-        self.draw_image(&checkpoint.image, None)
+        self.draw_image(&checkpoint.image, slot)
     }
 
     /// Select bounded post-update images before stepping. Initial is a normal draw.

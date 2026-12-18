@@ -2,16 +2,26 @@ use super::*;
 
 fn round(distance: usize, entry: &str) -> PathBuf {
     let root = prepare_inputs();
-    let project = root.join("source");
-    fs::create_dir(&project).unwrap();
-    for name in ["ax.toml", "mesh.json"] {
-        fs::copy(Path::new("examples/pickup").join(name), project.join(name)).unwrap();
-    }
-    fs::write(project.join("main.luau"), entry).unwrap();
-    ax_core::cartridge::export::build(&project)
-        .unwrap()
-        .publish(&root.join("pickup.axrom"))
-        .unwrap();
+    let author = root.join("author");
+    fs::create_dir(&author).unwrap();
+    let devkit = |args: [&str; 3]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ax-devkit"))
+            .current_dir(&author)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    devkit(["copy", "pickup", "source"]);
+    let path = author.join("source/main.luau");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        include_str!("../../examples/pickup/round.luau")
+    );
+    fs::write(path, entry).unwrap();
+    devkit(["export", "source", "pickup.axrom"]);
+    fs::rename(author.join("pickup.axrom"), root.join("pickup.axrom")).unwrap();
+    fs::copy(root.join("actions.json"), root.join("schema.json")).unwrap();
     let session = root.join("duel.json");
     let mut context: Value = serde_json::from_slice(&fs::read(&session).unwrap()).unwrap();
     context["params"]["spawn_distance"] = json!(distance);
@@ -24,7 +34,7 @@ fn round(distance: usize, entry: &str) -> PathBuf {
             row[8] = u8::from(tick == 0);
             row[16] = u8::from(tick == end);
         }
-        fs::write(root.join(name), bytes).unwrap();
+        fs::write(root.join(format!("{name}.bin")), bytes).unwrap();
     }
     root
 }
@@ -48,7 +58,11 @@ fn play(
             &name,
             0,
             "duel.json",
-            if first && release { "release" } else { "hold" },
+            if first && release {
+                "release.bin"
+            } else {
+                "hold.bin"
+            },
             (ticks, late.then_some(contact)),
             options,
         )

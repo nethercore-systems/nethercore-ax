@@ -6,7 +6,7 @@ For a script-only obstacle sensor, see [Game lane queries](collision-queries.md)
 
 ## Comparing builds and receipts (#338)
 
-ADR 0028 permits same-executable reproduction only. Keep the source ROM and ordered samples, not a VM image. For an upgrade run the same old ROM, session, schema and samples through each Console separately. Archive both complete receipts, the [linked compiler/VM inventory](../CONTRIBUTING.md#reproduce-the-linked-luau-inventory-334) (lock checksums, target, features, flags, vector width, O0/debug 1, type info/coverage off), [qualified semantics and budgets](core-vm.md) and the #335 production trace and fault controls. Compare these observations separately from admission. No upgrade or cross-host admission follows from equal traces.
+ADR 0028 permits same-executable reproduction only. Keep the source ROM and ordered samples, not a VM image. For an upgrade run the same old ROM, session, schema and samples through each Console separately. Archive both complete receipts, the [linked compiler/VM inventory](core-vm.md#reproduce-the-linked-luau-inventory-334) (lock checksums, target, features, flags, vector width, O0/debug 1, type info/coverage off), [qualified semantics and budgets](core-vm.md) and the #335 production trace and fault controls. Compare these observations separately from admission. No upgrade or cross-host admission follows from equal traces.
 
 | Evidence or change | Decision |
 | --- | --- |
@@ -41,7 +41,7 @@ Win again: the winner now gets two. Try `local reward = )` and repeat with `play
 
 DevKit launches carry a private build tag checked before Game admission. This catches mixed installations, not tampering. If Console rejects the launch without a receipt, replace both applications from one trusted build and retry in a fresh folder. Independently rebuilt copies can differ even at the same revision.
 
-Contributors: [verify a fresh installation](../CONTRIBUTING.md#check-the-distribution) without copying a release directory. For the independent score and pixel checks see [Race for one pickup](#race-for-one-pickup).
+Contributors: [verify a fresh installation](#check-the-distribution) without copying a release directory. For the independent score and pixel checks see [Race for one pickup](#race-for-one-pickup).
 
 ## Export from Workshop on Windows
 
@@ -232,7 +232,7 @@ $p = Start-Process .\ax-console.exe -ArgumentList 'window two.axrom --session se
 $p.ExitCode
 ```
 
-Use a new output name on replay. The [graphical launcher](https://github.com/nethercore-systems/nethercore-ax/issues/119) and [open/reset controls](https://github.com/nethercore-systems/nethercore-ax/issues/257) are planned. [#218](https://github.com/nethercore-systems/nethercore-ax/issues/218) will check the independent author handoff with prebuilt tools outside the checkout.
+Use a new output name on replay. For interactive play use the [Windows launcher](../README.md#open-nethercore-ax-console-on-windows) or [Host and Join](peer-input.md#host-and-join-on-windows-260). [#218](https://github.com/nethercore-systems/nethercore-ax/issues/218) will check the independent author handoff with prebuilt tools outside the checkout.
 
 ## Run project tests
 
@@ -411,3 +411,26 @@ Use the argument order above, choosing either `--neutral` or both script options
 - In a split window, a failed update reports the tick it attempted. A failed draw reports the tick whose state it drew, or `null` before the first update. Once the window is active, a fault retains the observed capabilities, including `standard_mesh` if a recorded view used it. Neither fault publishes an input recording.
 
 [ADR 0028](adr/0028-cpu-player.md) separates CPU reproduction from media capture. The split window writes only the input schema and canonical samples alongside the receipt, not a correction timeline or media capture.
+
+## Check the distribution
+
+Only Nethercore AX Console and Nethercore AX DevKit ship ([ADR 0029](adr/0029-production-applications.md)). From a fresh native target directory run `./tools/check.sh ci` first. It checks the workspace inventory and negative controls and provides the deliberately mismatched debug Console. It must not prebuild release dependencies: [CI](../.github/workflows/check.yml) records cold query compilation, verifies the pair's SHA-256 after release tests and reuses those binaries. To run just the release handoff after preflight, outside a cold measurement:
+
+```sh
+cargo build --locked --release -p ax-core --bin ax-console --bin ax-devkit
+python tools/console_check.py "${CARGO_TARGET_DIR:-target}/release"
+```
+
+Use a system temporary directory outside the checkout. The check creates and removes a private installation containing only `ax-console` and `ax-devkit` (`.exe` on Windows), runs embedded projects with an empty PATH and prints revision, application and ROM hashes, exits and scores. Additional process controls deliberately put a decoy Console on PATH. CI retains `apps.sha256` and `distribution.log`, not the executables. This does not qualify Explorer, graphics, physical controls or a human playtest.
+
+Reviewed internal Cargo binaries, never distribution contents:
+
+- `copy-floor` and `tools/compare.py` measure raw byte copies independently of gameplay.
+- `trusted-tick` feeds cross-host traces, pacing, `tools/test_tick_trace.py` and duel checks. Move overlapping work to ordinary projects, #335 and scoped validators only with comparable restore, fault, timing and cross-OS evidence.
+- `fixtures/material-inspector` retains the sphere reference, roughness test and #171/#176 checks until an ordinary material project (#206/#27) reproduces those observations. It isn't a shipped editor.
+
+When coverage transfers, remove redundant fixture targets, scripts, selectors and instructions together. Keep independent oracles. These migrations do not block distribution checks.
+
+### Shared widgets
+
+After editing widgets, copy `apps/shared/widgets.luau` to `examples/menu/widgets.luau` and run `cargo test --locked --test console menu_widgets_match_shared_source`. This vendored module keeps the editable Game self-contained; neither application loads it from the example.

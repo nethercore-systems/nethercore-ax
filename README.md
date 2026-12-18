@@ -23,7 +23,9 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 2. Choose the author's session JSON, check the mode and seed, then select **Play**. Windows local play supports canvas-only and 3D games with two local players and one button per player. No project, account or network is needed.
 3. Focus the game with the pointer inside, release both controls and press **F8**. Player 1 uses Space; player 2 uses the physical right mouse button. **F5** starts fresh with the same ROM and session. **Esc** or closing the game returns to the launcher. Select another cartridge or reopen a recent one and choose its session again. Close the launcher to quit.
 
-The trusted [System](docs/adr/0010-application-lifecycle.md) menu remembers up to six successfully started cartridges until Console closes. It rechecks files on selection. Neither reset nor return writes saves. For scripts, [wait for Console and check its exit code](docs/console.md#wait-for-console-on-windows). Contributors can [verify the two applications](CONTRIBUTING.md#check-the-distribution) separately.
+For [private loopback](docs/peer-input.md#host-and-join-on-windows-260), select **Host** instead of Play. Open the same ROM and session in the second Console it starts and select **Join**. Each window controls one seat.
+
+The trusted [System](docs/adr/0010-application-lifecycle.md) menu remembers up to six successfully started cartridges until Console closes. It rechecks files on selection. Neither reset nor return writes saves. For scripts, [wait for Console and check its exit code](docs/console.md#wait-for-console-on-windows). Contributors can [verify the two applications](docs/console.md#check-the-distribution) separately.
 
 For a single-file build with the MSVC runtime linked statically, run from the repository root in Git Bash on Windows:
 

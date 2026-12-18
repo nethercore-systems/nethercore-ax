@@ -5,11 +5,14 @@ mod wire;
 use super::*;
 use ax_core::{
     game::Context,
-    peer::{Peers, Setup},
+    peer::{Installation, Peers, Setup},
 };
 use ggrs::SessionState;
 use std::{cell::RefCell, path::Path, rc::Rc};
-use wire::{Phase, Wire};
+#[cfg(windows)]
+pub(super) use wire::Invitation;
+use wire::Phase;
+pub(super) use wire::Wire;
 
 const PREFIX: usize = 8;
 const SYNC_TIMEOUT: Duration = Duration::from_secs(2);
@@ -125,12 +128,12 @@ impl Receipt {
 fn agree<'a>(
     wire: &mut Wire,
     setup: Setup<'a>,
-    context: &Context,
     ticks: u16,
     late: Option<u16>,
 ) -> Result<Peers<'a>> {
     // The field digests diagnose disagreement. Only #29 admits the offer.
     let mut offer = setup.offer().to_vec();
+    let context = setup.context();
     let fields = [
         ("mode", json!(context.mode)),
         ("teams", json!(context.teams)),
@@ -157,6 +160,111 @@ fn agree<'a>(
         .map_err(|_| Failure::input("incompatible_setup", "peer"))?;
     wire.ready(Sha256::digest(&offer).into())?;
     Ok(peers)
+}
+
+#[cfg(windows)]
+pub(super) fn prepare<'a>(
+    budgets: &'a Budgets,
+    context: &Context,
+    file: std::fs::File,
+    recording: Option<(&[u8], &[u8])>,
+    late: Option<u16>,
+    digest: [u8; 32],
+) -> Result<Round<'a>> {
+    let setup = load(budgets, file, context)?;
+    if setup.rom_sha256() != digest {
+        return Err(Failure::input("changed_rom", "rom"));
+    }
+
+    let (ticks, samples) = if let Some((schema, bytes)) = recording {
+        let source = input::schema_bytes(schema, setup.schema())?;
+        let ticks = u16::try_from(bytes.len() / Sample::BYTE_LEN)
+            .ok()
+            .filter(|n| (1..=MAX_TICKS).contains(n))
+            .ok_or_else(|| Failure::input("recording_length", "inputs"))?;
+        (
+            ticks,
+            input::decode(bytes, setup.schema(), &source, 1, ticks)?.0,
+        )
+    } else {
+        (MAX_TICKS, Vec::new())
+    };
+    if late.is_some_and(|t| t >= ticks - 1) {
+        return Err(Failure::input("late_range", "inputs"));
+    }
+    if !matches!(
+        setup.schema().declarations(),
+        [(_, ax_core::input::ActionKind::Button)]
+    ) {
+        return Err(Failure::input("expected_one_button", "actions"));
+    }
+    Ok(Round {
+        installation: setup,
+        ticks,
+        late,
+        samples,
+    })
+}
+
+#[cfg(windows)]
+pub(super) fn window(
+    events: &mut winit::event_loop::EventLoop<()>,
+    budgets: &Budgets,
+    wire: Wire,
+    round: Round<'_>,
+) -> Result<Vec<String>> {
+    let _charge = reserve_views(budgets, 3)?;
+    let mut run = Run::default();
+    play(
+        &mut run,
+        budgets,
+        wire,
+        round,
+        Path::new(""),
+        Sink::Rects,
+        Some(events),
+    )?;
+    Ok(report(run))
+}
+#[cfg(windows)]
+fn report(run: Run<'_>) -> Vec<String> {
+    let peer = run.peer.unwrap();
+    let hud = peer.hud_trace.unwrap();
+    let mut lines = vec![format!(
+        "Seat {}   Confirmed ticks: {}   Rollback depth: {}",
+        peer.slot, hud.rows, run.work.max_depth
+    )];
+    if let Some(result) = run.result {
+        lines.push(format!(
+            "Tick {} {:?} {} {}",
+            result.tick,
+            result.outcome.kind,
+            if result.outcome.teams { "team" } else { "seat" },
+            result
+                .outcome
+                .values
+                .iter()
+                .map(|(id, n)| format!("{id}:{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for (name, hash) in [
+        ("HUD", hud.sha256),
+        ("Rects", peer.trace_sha256.unwrap()),
+        (
+            "ROM",
+            run.identity["rom_sha256"].as_str().unwrap().to_string(),
+        ),
+        (
+            "Build",
+            run.identity["player_sha256"].as_str().unwrap().to_string(),
+        ),
+    ] {
+        lines.push(format!("{name:6} {}", &hash[..32]));
+        lines.push(format!("       {}", &hash[32..]));
+    }
+    lines
 }
 
 fn history_error(_: GgrsError) -> Failure {
@@ -252,27 +360,69 @@ pub(super) fn execute<'a>(
     };
     run.requested = Some(ticks);
     let (context, hash) = input::session(session)?;
-    let build = files::console_hash().map_err(|_| Failure::host("hash_failed", "console"))?;
-    let mut wire = Wire::open(dir, port.parse().map_err(|_| usage())?)?;
-    let owner = if wire.slot == 1 {
-        wire.local.peer
-    } else {
-        wire.remote.peer
-    };
-    let seats = [(1, owner), (2, 1 - owner)];
-    let setup = Setup::read(
-        budgets,
-        files::open(path, "rom")?,
-        &context,
-        &seats,
-        wire.local,
-        build.into(),
-    )
-    .map_err(|e| Failure::input("peer_admission", "session").detail(e))?;
-    let source = input::script_schema(schema, setup.schema())?;
-    let (samples, inputs) = input::samples(Some(input), setup.schema(), &source, 1, ticks)?;
-    run.identity["player_sha256"] = json!(format!("{build:x}"));
+    let wire = Wire::open(dir, port.parse().map_err(|_| usage())?)?;
+    let installation = load(budgets, files::open(path, "rom")?, &context)?;
+    let source = input::script_schema(schema, installation.schema())?;
+    let (samples, inputs) = input::samples(Some(input), installation.schema(), &source, 1, ticks)?;
     run.identity["context_sha256"] = json!(hash);
+    run.identity["inputs_sha256"] = json!(inputs);
+    play(
+        run,
+        budgets,
+        wire,
+        Round {
+            installation,
+            ticks,
+            late,
+            samples,
+        },
+        dir,
+        sink,
+        #[cfg(windows)]
+        None,
+    )
+}
+
+pub(super) struct Round<'a> {
+    installation: Installation<'a>,
+    ticks: u16,
+    late: Option<u16>,
+    samples: Vec<Sample>,
+}
+fn admission(e: String) -> Failure {
+    Failure::input("peer_admission", "session").detail(e)
+}
+fn load<'a>(
+    budgets: &'a Budgets,
+    file: std::fs::File,
+    context: &Context,
+) -> Result<Installation<'a>> {
+    Installation::read(budgets, file, context).map_err(admission)
+}
+
+fn play<'a>(
+    run: &mut Run<'a>,
+    budgets: &'a Budgets,
+    mut wire: Wire,
+    round: Round<'_>,
+    dir: &Path,
+    sink: Sink,
+    #[cfg(windows)] window: Option<&mut winit::event_loop::EventLoop<()>>,
+) -> Result<()> {
+    let Round {
+        installation,
+        ticks,
+        late,
+        samples,
+    } = round;
+    let build = files::console_hash().map_err(|_| Failure::host("hash_failed", "console"))?;
+    let seats = wire.seats();
+    let setup = installation
+        .bind(&seats, wire.local, build.into())
+        .map_err(admission)?;
+    let source = setup.schema().clone();
+    let graphics = matches!(sink, Sink::Slow | Sink::Texture);
+    run.identity["player_sha256"] = json!(format!("{build:x}"));
     run.identity["rom_sha256"] = json!(
         setup
             .rom_sha256()
@@ -280,7 +430,6 @@ pub(super) fn execute<'a>(
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     );
-    run.identity["inputs_sha256"] = json!(inputs);
     run.identity["hz"] = json!(TICK_HZ);
     run.identity["owners"] = json!(seats);
     run.identity["local_peer"] = json!(wire.local.peer);
@@ -295,7 +444,7 @@ pub(super) fn execute<'a>(
     };
     let link = Rc::<RefCell<Link>>::default();
     let result = (|| {
-        let mut peers = agree(&mut wire, setup, &context, ticks, late)?;
+        let mut peers = agree(&mut wire, setup, ticks, late)?;
         receipt.agreed = true;
         let cart = peers.cartridge();
         let rom = cart.installed().unwrap();
@@ -350,8 +499,17 @@ pub(super) fn execute<'a>(
             None => Ok(view),
         };
         let mut trace = matches!(sink, Sink::Rects | Sink::Texture).then(Trace::default);
-        for (index, sample) in samples.iter().enumerate() {
-            let tick = index as Frame;
+        #[cfg(windows)]
+        let local = window.as_ref().map(|_| wire.slot);
+        #[cfg(not(windows))]
+        let local: Option<u8> = None;
+        #[cfg(windows)]
+        let initial = local.map(|slot| game.draw(&[Some(slot)])).transpose()?;
+        let mut step = |sample: &Sample| -> Result<_> {
+            let tick = game.frame();
+            let index = tick as usize;
+            let mut previous = None;
+            let mut current = None;
             let predict = Some(index as u16) == late;
             let packet = peers
                 .encode(wire.slot, tick, &source, std::slice::from_ref(sample))
@@ -411,10 +569,16 @@ pub(super) fn execute<'a>(
                         .as_ref()
                         .and_then(|cell| cell.data())
                         .ok_or_else(|| Failure::host("peer_checkpoint", "game"))?;
+                    if let Some(slot) = local {
+                        previous = Some(game.draw_previous_for(&image, Some(slot))?);
+                    }
                     let view = present(tick - 1, false, game.draw_previous(&image)?)?;
                     if let Some(trace) = &mut trace {
                         receipt.record(trace, view);
                     }
+                }
+                if let Some(slot) = local {
+                    current = Some(game.draw(&[Some(slot)])?.remove(0));
                 }
                 let view = present(tick, predict, game.draw(&[None])?.remove(0))?;
                 if predict {
@@ -431,6 +595,28 @@ pub(super) fn execute<'a>(
             if predict {
                 // Withhold both datagrams until the speculative step is complete.
                 deliver(history.tick())?;
+            }
+            Ok((previous, current, predict))
+        };
+        #[cfg(windows)]
+        if let Some(events) = window {
+            presentation::peer(
+                events,
+                rom,
+                budgets,
+                initial.unwrap(),
+                presentation::Peer {
+                    slot: local.unwrap(),
+                    ticks,
+                    samples: &samples,
+                    step: Box::new(&mut step),
+                    schema: &source,
+                },
+            )?;
+        }
+        if local.is_none() {
+            for sample in &samples {
+                step(sample)?;
             }
         }
         let hud_trace = trace.map(|trace| {
@@ -483,5 +669,76 @@ fn bound_peer_readbacks_before_opening_files_or_sockets() {
         ];
         let err = execute(&mut Run::default(), &args, Path::new("."), &budgets).unwrap_err();
         assert_eq!(err.reason, "texture_tick_range");
+    }
+}
+#[cfg(all(test, windows))]
+#[test]
+fn peer_report() {
+    use ax_core::game::{Outcome, OutcomeKind::*};
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = crate::launcher::Launcher::new(&budgets).unwrap();
+    for kind in [Some(Scores), Some(Winners), Some(Ranks), Some(Draw), None] {
+        for teams in [false, true] {
+            let ids = if teams { [254, 255] } else { [1, 2] };
+            let result = kind.map(|kind| MatchResult {
+                tick: 4095,
+                outcome: Outcome {
+                    kind,
+                    teams,
+                    values: if kind == Draw {
+                        Default::default()
+                    } else {
+                        [(ids[0], i32::MIN + 2), (ids[1], i32::MIN)].into()
+                    },
+                },
+            });
+            let hash = "0123456789abcdef".repeat(4);
+            let run = Run {
+                result,
+                identity: json!({"rom_sha256":hash,"player_sha256":hash}),
+                peer: Some(Receipt {
+                    slot: 2,
+                    hud_trace: Some(HudTrace {
+                        sha256: hash.clone(),
+                        rows: 4096,
+                        quads: 0,
+                    }),
+                    trace_sha256: Some(hash.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            menu.report = report(run);
+            if kind.is_some_and(|k| k != Draw) {
+                assert!(menu.report[1].ends_with(":-2147483648"));
+            }
+            assert!(menu.report.iter().all(|line| line.len() <= 56));
+            let (quads, _charge) = menu.paint(&budgets).unwrap();
+            let mut bottom = 0;
+            let mut rows = 0;
+            for q in quads {
+                let [x, y, w, h] = q.dst;
+                let [left, top, right, end] = q.clip;
+                assert!(
+                    x >= left && x + w <= right && y >= top && y + h <= end && end <= 270,
+                    "{:?}: {:?}",
+                    menu.report,
+                    q.dst
+                );
+                if w > 1 {
+                    assert!(y >= bottom);
+                    bottom = y + h;
+                    rows += 1;
+                }
+            }
+            assert_eq!(rows, menu.report.len() + 2);
+            assert_eq!(
+                menu.report
+                    .iter()
+                    .filter(|line| line.ends_with(&hash[..32]))
+                    .count(),
+                8
+            );
+        }
     }
 }

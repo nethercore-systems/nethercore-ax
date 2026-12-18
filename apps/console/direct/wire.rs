@@ -67,7 +67,20 @@ impl Wire {
         files::publish_bytes(dir, "bound", &port.to_le_bytes()).map_err(lost)?;
         let bytes = ticket();
         std::fs::remove_file(dir.join("bound")).map_err(lost)?;
-        let bytes = bytes?;
+        Self::connect(socket, bytes?, started)
+    }
+
+    pub(super) fn seats(&self) -> [(u8, u8); 2] {
+        let owner = if self.slot == 1 {
+            self.local.peer
+        } else {
+            self.remote.peer
+        };
+        [(1, owner), (2, 1 - owner)]
+    }
+
+    fn connect(socket: UdpSocket, bytes: [u8; 44], started: Instant) -> Result<Self> {
+        let port = socket.local_addr().map_err(lost)?.port();
         let peer = bytes[0];
         let slot = bytes[1];
         let other = u16::from_le_bytes([bytes[2], bytes[3]]);
@@ -153,3 +166,8 @@ impl Wire {
         Ok(data.to_vec())
     }
 }
+
+#[cfg(windows)]
+mod invitation;
+#[cfg(windows)]
+pub(crate) use invitation::Invitation;

@@ -1,6 +1,6 @@
 # Luau availability by profile
 
-Generated from the [checked inventory](../CONTRIBUTING.md#check-installed-luau-access-340). See [Game source admission](luau-reference.md#game-source) and [AX APIs and fixtures](luau-reference.md). These are observations and scoped decisions, not compatibility promises.
+Generated from the [checked inventory](core-vm.md#check-installed-luau-access-340). See [Game source admission](luau-reference.md#game-source) and [AX APIs and fixtures](luau-reference.md). These are observations and scoped decisions, not compatibility promises.
 
 - luau0-src `0.24.1+luau748`
 - mlua `0.12.3`

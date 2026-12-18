@@ -1072,10 +1072,98 @@ fn finish(mut host: Host<'_>) -> Result<Value> {
 mod offline;
 #[cfg(windows)]
 pub use offline::play;
+#[cfg(windows)]
+pub(crate) use offline::{Peer, peer};
+
+#[cfg(windows)]
+fn inspection_origin(presented: Instant, tick: i32) -> Instant {
+    presented + Duration::from_millis(500)
+        - Duration::from_nanos(crate::tick_deadline_ns(tick as u32))
+}
+
+// The committed frame stays in Host.frames[0]. A correction is the only
+// additional recording that must precede it, within the existing view charge.
+#[cfg(windows)]
+#[derive(Default)]
+struct PeerDisplay {
+    correction: Option<Recording>,
+    required: bool,
+    retry: Option<(Instant, Instant)>,
+    occluded: bool,
+}
+
+#[cfg(windows)]
+impl PeerDisplay {
+    fn visible(&self, size: [u32; 2], minimized: Option<bool>) -> bool {
+        !self.occluded && !size.contains(&0) && minimized != Some(true)
+    }
+    fn redraw_allowed(&self, size: [u32; 2], minimized: Option<bool>) -> bool {
+        !self.required && self.visible(size, minimized)
+    }
+    fn finished(&self, current: &Recording, ticks: u16) -> bool {
+        !self.required && current.tick + 1 == i32::from(ticks)
+    }
+
+    fn record(
+        &mut self,
+        generation: &Generation,
+        current: &mut Recording,
+        (tick, (previous, next, predicted), draw): (i32, offline::Views, offline::Paint),
+    ) -> Result<bool> {
+        let view = next.ok_or_else(|| fault("incomplete_presentation"))?;
+        *current = generation.record(tick, vec![view]);
+        current.predicted = predicted;
+        self.correction = previous.map(|v| generation.record(tick - 1, vec![v]));
+        self.required = draw == offline::Paint::Required;
+        Ok(draw == offline::Paint::Request)
+    }
+
+    // A refused resize or transient acquire is Ok without a submission. Keep
+    // both frames in order; retry from AboutToWait, not a second input step.
+    fn submit<'a>(
+        &mut self,
+        scene: &mut Scene<'a>,
+        current: &Recording,
+        now: Instant,
+        mut present: impl FnMut(&mut Scene<'a>, &Recording) -> Result<()>,
+    ) -> Result<Option<Instant>> {
+        if let Some((next, end)) = self.retry {
+            if now >= end {
+                return Err(fault("presentation_timeout"));
+            }
+            if now < next {
+                return Ok(Some(next));
+            }
+        }
+        loop {
+            let before = scene.submissions;
+            present(scene, self.correction.as_ref().unwrap_or(current))?;
+            if before == scene.submissions {
+                // One shared budget for both views, shorter than the peer's
+                // receive timeout. A coalesced redraw cannot disarm the timer.
+                let end = self
+                    .retry
+                    .map_or(now + Duration::from_secs(1), |(_, end)| end);
+                let next = (now + Duration::from_nanos(crate::tick_deadline_ns(1))).min(end);
+                self.retry = Some((next, end));
+                return Ok(Some(next));
+            }
+            if self.correction.take().is_none() {
+                self.required = false;
+                self.retry = None;
+                return Ok(None);
+            }
+        }
+    }
+}
 
 struct Host<'a> {
     #[cfg(windows)]
     offline: Option<offline::Offline>,
+    #[cfg(windows)]
+    peer: Option<Peer<'a>>,
+    #[cfg(windows)]
+    display: PeerDisplay,
     asset: Option<(&'a Rom<'a>, Generation)>,
     budgets: &'a Budgets,
     frames: &'a mut [Recording],
@@ -1105,6 +1193,10 @@ impl<'a> Host<'a> {
             local: None,
             #[cfg(windows)]
             offline: None,
+            #[cfg(windows)]
+            peer: None,
+            #[cfg(windows)]
+            display: PeerDisplay::default(),
             active: None,
             failure: None,
             resized: false,
@@ -1125,7 +1217,19 @@ impl<'a> Host<'a> {
             events.listen_device_events(winit::event_loop::DeviceEvents::WhenFocused);
             attrs
                 .with_active(self.offline.is_some())
-                .with_title(seats.title())
+                .with_title(if let Some(p) = &self.peer {
+                    let source = if p.samples.is_empty() {
+                        "F8: Enable Space"
+                    } else {
+                        "Recorded input"
+                    };
+                    format!(
+                        "Nethercore AX Console | Seat {} | {source} | Esc: Disconnect",
+                        p.slot
+                    )
+                } else {
+                    seats.title()
+                })
         } else {
             attrs
         };
@@ -1148,10 +1252,57 @@ impl<'a> Host<'a> {
         let native = Native::new(display.ok_or_else(|| fault("surface"))?);
         self.active = Some((window, native, scene));
         #[cfg(windows)]
-        if self.offline.is_some()
+        if (self.offline.is_some() || self.peer.is_some())
             && let Some((origin, _)) = &mut self.local
         {
             *origin = Instant::now();
+            events.set_control_flow(ControlFlow::Poll);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn peer_tick(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        let Some((window, native, scene)) = &mut self.active else {
+            return Ok(());
+        };
+        let (origin, seats) = self.local.as_mut().unwrap();
+        let peer = self.peer.as_mut().unwrap();
+        let current = &mut self.frames[0];
+        let size = window.inner_size().into();
+        let visible = self.display.visible(size, window.is_minimized());
+        if !self.display.required {
+            let tick = current.tick + 1;
+            let due = *origin + Duration::from_nanos(crate::tick_deadline_ns(tick as u32));
+            if Instant::now() < due {
+                events.set_control_flow(ControlFlow::WaitUntil(due));
+                return Ok(());
+            }
+            let batch = peer.advance(tick, origin.elapsed(), seats)?;
+            if self.display.record(&scene.generation, current, batch)? && visible {
+                window.request_redraw();
+            }
+        }
+        if self.display.required {
+            if let Some(next) =
+                self.display
+                    .submit(scene, current, Instant::now(), |scene, frame| {
+                        if visible {
+                            scene.frame(frame, size, Some((window, native)), &mut self.proof)?;
+                        }
+                        Ok(())
+                    })?
+            {
+                events.set_control_flow(ControlFlow::WaitUntil(next));
+                return Ok(());
+            }
+            if current.predicted && !peer.samples.is_empty() {
+                *origin = inspection_origin(Instant::now(), current.tick);
+            }
+        }
+        if self.display.finished(current, peer.ticks) {
+            events.exit();
+        } else {
             events.set_control_flow(ControlFlow::Poll);
         }
         Ok(())
@@ -1162,7 +1313,7 @@ impl<'a> Host<'a> {
             return Ok(());
         };
         #[cfg(windows)]
-        if let Some(offline) = &mut self.offline
+        if (self.offline.is_some() || self.peer.is_some())
             && let WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
@@ -1173,14 +1324,23 @@ impl<'a> Host<'a> {
             && !event.repeat
         {
             use winit::keyboard::KeyCode;
-            if event.physical_key == KeyCode::F5 || event.physical_key == KeyCode::Escape {
-                offline.reset = event.physical_key == KeyCode::F5;
+            if event.physical_key == KeyCode::Escape
+                || (event.physical_key == KeyCode::F5 && self.offline.is_some())
+            {
+                if let Some(offline) = &mut self.offline {
+                    offline.reset = event.physical_key == KeyCode::F5;
+                }
                 events.exit();
                 return Ok(());
             }
         }
         #[cfg(windows)]
-        if let Some((origin, seats)) = &mut self.local {
+        if self
+            .peer
+            .as_ref()
+            .is_none_or(|peer| peer.samples.is_empty())
+            && let Some((origin, seats)) = &mut self.local
+        {
             seats.window(origin.elapsed().as_nanos() as u64, &event)?;
         }
         let size: [u32; 2] = window.inner_size().into();
@@ -1201,7 +1361,20 @@ impl<'a> Host<'a> {
                 }
                 window.request_redraw();
             }
+            #[cfg(windows)]
+            WindowEvent::Occluded(hidden) if self.peer.is_some() => {
+                self.display.occluded = hidden;
+                if !hidden {
+                    window.request_redraw();
+                }
+            }
             WindowEvent::Occluded(false) => window.request_redraw(),
+            // Independent redraws may refresh an ordinary frame, never bypass
+            // an unsubmitted correction to display its following frame.
+            #[cfg(windows)]
+            WindowEvent::RedrawRequested
+                if self.peer.is_some()
+                    && !self.display.redraw_allowed(size, window.is_minimized()) => {}
             WindowEvent::RedrawRequested if drawable => {
                 let n = scene.submissions as usize;
                 let len = self.frames.len();
@@ -1243,6 +1416,10 @@ impl ApplicationHandler for Host<'_> {
         if !events.exiting()
             && self.failure.is_none()
             && let Some((origin, seats)) = &mut self.local
+            && self
+                .peer
+                .as_ref()
+                .is_none_or(|peer| peer.samples.is_empty())
             && let Err(e) = seats.device(origin.elapsed().as_nanos() as u64, id, event)
         {
             self.failure = Some(e);
@@ -1266,6 +1443,14 @@ impl ApplicationHandler for Host<'_> {
         }
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        #[cfg(windows)]
+        if !events.exiting() && self.peer.is_some() {
+            if let Err(e) = self.peer_tick(events) {
+                self.failure = Some(e);
+                events.exit();
+            }
+            return;
+        }
         #[cfg(windows)]
         if !events.exiting()
             && let Some(offline) = &mut self.offline
@@ -1551,6 +1736,10 @@ fn surface_admission() {
             frames: &mut frames,
             local: None,
             offline: None,
+            #[cfg(windows)]
+            peer: None,
+            #[cfg(windows)]
+            display: PeerDisplay::default(),
             proof: Proof {
                 check: false,
                 dir: Path::new("."),

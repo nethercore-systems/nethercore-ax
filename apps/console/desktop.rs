@@ -1,5 +1,8 @@
 //! One event loop; each handoff ends the current window's lifetime.
-use crate::{launcher::Launcher, surface};
+use crate::{
+    launcher::{Choice, Launcher},
+    surface,
+};
 
 use ax_core::cartridge::budget::{Budgets, Pool, Reservation};
 use ax_graphics::{
@@ -221,6 +224,17 @@ impl ApplicationHandler for Desktop<'_> {
                         KeyCode::ArrowDown | KeyCode::Tab => "Down",
                         KeyCode::ArrowUp => "Up",
                         KeyCode::Escape => "Escape",
+                        KeyCode::Backspace => "Backspace",
+                        KeyCode::Digit0 | KeyCode::Numpad0 => "0",
+                        KeyCode::Digit1 | KeyCode::Numpad1 => "1",
+                        KeyCode::Digit2 | KeyCode::Numpad2 => "2",
+                        KeyCode::Digit3 | KeyCode::Numpad3 => "3",
+                        KeyCode::Digit4 | KeyCode::Numpad4 => "4",
+                        KeyCode::Digit5 | KeyCode::Numpad5 => "5",
+                        KeyCode::Digit6 | KeyCode::Numpad6 => "6",
+                        KeyCode::Digit7 | KeyCode::Numpad7 => "7",
+                        KeyCode::Digit8 | KeyCode::Numpad8 => "8",
+                        KeyCode::Digit9 | KeyCode::Numpad9 => "9",
                         _ => return,
                     },
                     _ => return,
@@ -250,9 +264,34 @@ impl ApplicationHandler for Desktop<'_> {
                 self.result = Err("system");
                 events.exit();
             }
+            #[cfg(windows)]
+            Ok(false) if self.menu.close => return events.exit(),
             Ok(false) => (),
         }
         idle.window.request_redraw();
+    }
+
+    #[cfg(windows)]
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if !self.menu.waiting {
+            events.set_control_flow(winit::event_loop::ControlFlow::Wait);
+        } else if !events.exiting() {
+            if self.menu.poll() {
+                self.play = true;
+                events.exit();
+            } else if self.menu.close {
+                events.exit();
+            } else if !self.menu.waiting {
+                events.set_control_flow(winit::event_loop::ControlFlow::Wait);
+                if let Some(idle) = &self.idle {
+                    idle.window.request_redraw();
+                }
+            } else {
+                events.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                    std::time::Instant::now() + std::time::Duration::from_millis(20),
+                ));
+            }
+        }
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
@@ -261,7 +300,7 @@ impl ApplicationHandler for Desktop<'_> {
 }
 
 #[cfg(windows)]
-fn pick(window: &Window, session: bool) -> Result<Option<PathBuf>> {
+fn pick(window: &Window, choice: Choice) -> Result<Option<PathBuf>> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows_sys::{Win32::UI::Controls::Dialogs::*, w};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -273,10 +312,10 @@ fn pick(window: &Window, session: bool) -> Result<Option<PathBuf>> {
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: handle.hwnd.get() as _,
-        lpstrFilter: if session {
-            w!("Session files\0*.json\0")
-        } else {
-            w!("AX cartridges\0*.axrom\0")
+        lpstrFilter: match choice {
+            Choice::Session => w!("Session files\0*.json\0"),
+            Choice::Cartridge => w!("AX cartridges\0*.axrom\0"),
+            Choice::Recording => w!("Seat recordings (requires schema.json)\0*.bin\0"),
         },
         lpstrFile: path.as_mut_ptr(),
         nMaxFile: path.len() as u32,
@@ -302,7 +341,7 @@ fn pick(window: &Window, session: bool) -> Result<Option<PathBuf>> {
     Ok(Some(OsString::from_wide(&path[..end]).into()))
 }
 #[cfg(not(windows))]
-fn pick(_: &Window, _: bool) -> Result<Option<PathBuf>> {
+fn pick(_: &Window, _: Choice) -> Result<Option<PathBuf>> {
     Err("Offline play requires Windows.")
 }
 
@@ -334,6 +373,16 @@ fn run(path: Option<PathBuf>) -> Result<()> {
         if !desktop.play {
             return Ok(());
         }
+        #[cfg(windows)]
+        if let Some(wire) = desktop.menu.connection.take() {
+            desktop.menu.peer(&mut events, wire);
+            desktop
+                .menu
+                .event("reset", [-1.; 2], |_| unreachable!())
+                .map_err(|_| "system")?;
+            continue;
+        }
+        // A local game never published a port. Keep the invitation for return.
         let result = desktop.menu.play(|menu, game, schema| {
             #[cfg(windows)]
             {

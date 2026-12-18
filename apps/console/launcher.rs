@@ -96,14 +96,38 @@ fn label(path: &Path) -> String {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Choice {
+    Cartridge,
+    Session,
+    Recording,
+}
+
 pub struct Launcher<'a> {
     handler: Function,
     vm: HostVm,
     slot: CartridgeSlot<'a, Rom<'a>>,
     recent: Vec<PathBuf>,
     selected: Option<PathBuf>,
+    digest: [u8; 32],
     setup: Option<(Context, String)>,
     pub message: &'static str,
+    invited: bool,
+    pub waiting: bool,
+    #[cfg(windows)]
+    pub close: bool,
+    seat: u8,
+    recording: Option<PathBuf>,
+    late: Option<u16>,
+    pub(super) report: Vec<String>,
+    #[cfg(windows)]
+    invitation: super::direct::Invitation,
+    #[cfg(windows)]
+    budgets: &'a Budgets,
+    #[cfg(windows)]
+    pending: Option<(super::direct::Round<'a>, Option<Reservation<'a>>)>,
+    #[cfg(windows)]
+    pub connection: Option<super::direct::Wire>,
 }
 impl<'a> Launcher<'a> {
     pub fn new(budgets: &'a Budgets) -> Result<Self> {
@@ -114,34 +138,64 @@ impl<'a> Launcher<'a> {
             slot: CartridgeSlot::new(budgets),
             recent: vec![],
             selected: None,
+            digest: [0; 32],
             setup: None,
             message: "",
+            #[cfg(windows)]
+            invited: super::direct::Invitation::invited(),
+            #[cfg(not(windows))]
+            invited: false,
+            waiting: false,
+            #[cfg(windows)]
+            close: false,
+            seat: 1,
+            recording: None,
+            late: None,
+            report: vec![],
+            #[cfg(windows)]
+            invitation: Default::default(),
+            #[cfg(windows)]
+            budgets,
+            #[cfg(windows)]
+            pending: None,
+            #[cfg(windows)]
+            connection: None,
         })
     }
     pub fn back(&mut self, message: &'static str) {
         self.slot.unload();
         self.selected = None;
+        self.digest = [0; 32];
         self.setup = None;
         self.message = message;
+        self.report.clear();
+        self.seat = 1;
+        self.recording = None;
+        self.late = None;
     }
     pub fn select(&mut self, path: PathBuf) -> Result<()> {
         self.back("");
-
-        self.slot
-            .read_rom(file(&path, "axrom")?, None)
-            .map_err(|e| {
-                if e.is_host_error() {
-                    "Cannot load cartridge. Check file access and memory."
-                } else {
-                    "Invalid or unsupported ROM. Choose another cartridge."
-                }
-            })?;
-        let rom = self.slot.installed().unwrap();
-
-        super::check_compiler_input(rom.source())
-            .map_err(|_| "Game source exceeds the compiler limit.")?;
+        self.digest = self.load(&path)?;
         self.selected = Some(path);
         Ok(())
+    }
+    fn load(&mut self, path: &Path) -> Result<[u8; 32]> {
+        use sha2::Digest;
+        let mut stream = super::files::Hashed(file(path, "axrom")?, sha2::Sha256::new());
+        self.slot.read_rom(&mut stream, None).map_err(|e| {
+            if e.is_host_error() {
+                "Cannot load cartridge. Check file access and memory."
+            } else {
+                "Invalid or unsupported ROM. Choose another cartridge."
+            }
+        })?;
+        let rom = self.slot.installed().unwrap();
+
+        if super::check_compiler_input(rom.source()).is_err() {
+            self.slot.unload();
+            return Err("Game source exceeds the compiler limit.");
+        }
+        Ok(stream.1.finalize().into())
     }
     fn session(&mut self, path: &Path) -> Result<()> {
         let error = "Invalid session. Choose a matching session file.";
@@ -149,7 +203,7 @@ impl<'a> Launcher<'a> {
             .map_err(|_| error)?;
         let (ctx, _) = input::session_bytes(&bytes).map_err(|_| error)?;
         if ctx.teams.len() != 2 {
-            return Err("Choose a session for two local players.");
+            return Err("Choose a session for two players.");
         }
         let name = format!("{}  Seed {}", ctx.mode, ctx.seed);
         self.setup = Some((ctx, name));
@@ -172,6 +226,12 @@ impl<'a> Launcher<'a> {
                     self.setup.as_ref().map(|s| s.1.as_str()),
                     self.message,
                     cfg!(windows),
+                    self.invited,
+                    self.waiting,
+                    self.seat,
+                    self.recording.as_deref().map(label),
+                    self.late,
+                    self.report.clone(),
                 ))
             })
             .map_err(|_| SystemFailure)
@@ -186,7 +246,21 @@ impl<'a> Launcher<'a> {
         &mut self,
         event: &str,
         point: [f64; 2],
-        pick: impl FnOnce(bool) -> Result<Option<PathBuf>>,
+        pick: impl FnOnce(Choice) -> Result<Option<PathBuf>>,
+    ) -> Result<bool, SystemFailure> {
+        #[cfg(windows)]
+        if self.invited && !self.waiting && !super::direct::Invitation::invited() {
+            self.cancel("Host disconnected. Start a new session.");
+            self.dispatch("reset", [-1.; 2])?;
+            return Ok(false);
+        }
+        self.action(event, point, pick)
+    }
+    fn action(
+        &mut self,
+        event: &str,
+        point: [f64; 2],
+        pick: impl FnOnce(Choice) -> Result<Option<PathBuf>>,
     ) -> Result<bool, SystemFailure> {
         let (request, _) = self.dispatch(event, point)?;
         let selection = match request {
@@ -199,8 +273,10 @@ impl<'a> Launcher<'a> {
                 })
             }
             Value::String(s) => match s.as_bytes().as_ref() {
-                b"open" => pick(false).and_then(|path| path.map_or(Ok(()), |p| self.select(p))),
-                b"session" => pick(true).map(|path| {
+                b"open" => {
+                    pick(Choice::Cartridge).and_then(|path| path.map_or(Ok(()), |p| self.select(p)))
+                }
+                b"session" => pick(Choice::Session).map(|path| {
                     if let Some(path) = path
                         && let Err(message) = self.session(&path)
                     {
@@ -208,6 +284,60 @@ impl<'a> Launcher<'a> {
                         self.message = message;
                     }
                 }),
+                #[cfg(windows)]
+                b"host" | b"join"
+                    if !self.waiting
+                        && self.setup.is_some()
+                        && self.selected.is_some()
+                        && (s.as_bytes().as_ref() == b"join") == self.invited =>
+                {
+                    if let Err(message) = self.prepare() {
+                        self.message = message;
+                        return Ok(false);
+                    }
+                    self.message = "";
+                    self.waiting = true;
+                    Ok(())
+                }
+                #[cfg(windows)]
+                b"close" if self.waiting && self.invited => {
+                    self.stop_waiting("");
+                    Ok(())
+                }
+                #[cfg(windows)]
+                b"cancel" if self.waiting && !self.invited => {
+                    self.cancel("");
+                    Ok(())
+                }
+                b"seat" if !self.invited => {
+                    self.seat = 3 - self.seat;
+                    return Ok(false);
+                }
+                b"input" => {
+                    self.message = "";
+                    if self.recording.take().is_none() {
+                        match pick(Choice::Recording) {
+                            Ok(path) => self.recording = path,
+                            Err(e) => self.message = e,
+                        }
+                    }
+                    return Ok(false);
+                }
+                b"erase" => {
+                    self.message = "";
+                    self.late = self.late.filter(|n| *n >= 10).map(|n| n / 10);
+                    return Ok(false);
+                }
+                [digit @ b'0'..=b'9'] => {
+                    let value = self.late.unwrap_or(0) * 10 + u16::from(*digit - b'0');
+                    if value < super::MAX_TICKS {
+                        self.late = Some(value);
+                        self.message = ""
+                    } else {
+                        self.message = "Delay tick exceeds the session limit."
+                    }
+                    return Ok(false);
+                }
                 b"back" => {
                     self.back("");
                     Ok(())
@@ -224,6 +354,103 @@ impl<'a> Launcher<'a> {
         }
         Ok(false)
     }
+    #[cfg(windows)]
+    fn stop_waiting(&mut self, message: &'static str) {
+        // The waiting child has published a port on process-owned stdout.
+        // Only leaving this launcher closes both pipes, including a racing
+        // ticket. Never close borrowed stdio or stop a child from the host.
+        self.close = self.invited;
+        self.cancel(message);
+    }
+    #[cfg(windows)]
+    fn cancel(&mut self, message: &'static str) {
+        self.waiting = false;
+        self.invitation = Default::default();
+        self.invited = false;
+        self.connection = None;
+        self.pending = None;
+        self.message = message;
+    }
+
+    #[cfg(windows)]
+    pub fn poll(&mut self) -> bool {
+        if !self.waiting {
+            return false;
+        }
+        match self.invitation.poll(self.seat, self.invited) {
+            Ok(Some(wire)) => {
+                self.waiting = false;
+                self.connection = Some(wire);
+                true
+            }
+            Ok(None) => false,
+            Err(_) => {
+                self.stop_waiting("Connection lost. Host a new session.");
+                false
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    // Host/Join is the file snapshot boundary. Keep the same charged
+    // installation and decoded rows through agreement, never reopen on Ready.
+    fn prepare(&mut self) -> Result<()> {
+        let budgets = self.budgets;
+        let charge = self
+            .recording
+            .as_ref()
+            .map(|_| {
+                budgets
+                    .reserve(
+                        super::Pool::Temporary,
+                        input::JSON_LIMIT
+                            + 1
+                            + usize::from(super::MAX_TICKS)
+                                * (super::Sample::BYTE_LEN + size_of::<super::Sample>())
+                            + 1,
+                    )
+                    .map_err(|_| "Not enough memory for the recording.")
+            })
+            .transpose()?;
+        let recording = self.recording.as_deref().map(read_recording).transpose()?;
+        let rom = file(self.selected.as_ref().unwrap(), "axrom")?;
+        self.slot.unload();
+        let round = super::direct::prepare(
+            budgets,
+            &self.setup.as_ref().unwrap().0,
+            rom,
+            recording
+                .as_ref()
+                .map(|(s, b)| (s.as_slice(), b.as_slice())),
+            self.late,
+            self.digest,
+        )
+        .map_err(|e| peer_message(&e))?;
+        self.pending = Some((round, charge));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn peer(
+        &mut self,
+        events: &mut winit::event_loop::EventLoop<()>,
+        wire: super::direct::Wire,
+    ) {
+        let (round, _charge) = self.pending.take().unwrap();
+        let mut retry = false;
+        let result = super::direct::window(events, self.budgets, wire, round).map_err(|e| {
+            retry = matches!(e.reason, "incompatible_setup" | "incompatible_context");
+            peer_message(&e)
+        });
+        self.back(result.as_ref().err().copied().unwrap_or(""));
+        if !retry {
+            self.cancel(self.message);
+        }
+        if let Ok(lines) = result {
+            self.report = lines;
+        }
+    }
+
     // Only the admitted ROM and explicit setup survive a host reset. The
     // previous game's window, seats and history have dropped before start.
     pub fn play(
@@ -238,6 +465,14 @@ impl<'a> Launcher<'a> {
         }
     }
     fn start(&mut self) -> Result<(Game, super::ActionSchema)> {
+        // Peer admission replaces the inspection slot, even on cancellation.
+        if self.slot.installed().is_none() {
+            let path = self.selected.clone().ok_or("Choose a cartridge.")?;
+            if self.load(&path)? != self.digest {
+                self.slot.unload();
+                return Err("Cartridge changed. Open it again.");
+            }
+        }
         let (context, _) = self.setup.as_ref().ok_or("Choose a session file.")?;
         let rom = self.slot.installed().ok_or("Choose a cartridge.")?;
         let schema = rom
@@ -264,4 +499,49 @@ impl<'a> Launcher<'a> {
     pub fn rom(&self) -> &ax_core::cartridge::Rom<'_> {
         self.slot.installed().unwrap()
     }
+}
+#[cfg(windows)]
+fn peer_message(e: &super::Failure) -> &'static str {
+    match e.reason {
+        "changed_rom" => "Cartridge changed. Open it again.",
+        "incompatible_setup" => "Build, cartridge, rules or seats differ. Retry.",
+        "incompatible_context" => match e.field.as_str() {
+            "mode" => "Modes differ. Choose matching sessions.",
+            "teams" => "Teams differ. Choose matching sessions.",
+            "seed" => "Seeds differ. Choose matching sessions.",
+            "params" => "Parameters differ. Choose matching sessions.",
+            _ => "Match recording lengths and delay ticks.",
+        },
+        "peer_admission" => "Check the cartridge and session.",
+        "expected_one_button" => "Choose a game with one button per seat.",
+        "late_range" => "Leave a tick after the delayed input.",
+        "peer_timeout" | "peer_io" | "window_closed" => "Disconnected. Host a new session.",
+        "schema_mismatch" => "Choose a recording with a matching schema.json.",
+        "invalid_schema" | "invalid_json" => "Check the recording's schema.json.",
+        "recording_length" | "invalid_sample" => {
+            "Choose a valid seat recording for this cartridge."
+        }
+        _ => "Session stopped. Check game and display settings.",
+    }
+}
+#[cfg(windows)]
+fn read_recording(path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
+    let read = |p: &Path, ext, limit, message| {
+        let file = file(p, ext).map_err(|_| message)?;
+        super::files::bounded(file, "inputs", limit).map_err(|_| message)
+    };
+    Ok((
+        read(
+            &path.with_file_name("schema.json"),
+            "json",
+            input::JSON_LIMIT,
+            "Check schema.json beside the seat recording.",
+        )?,
+        read(
+            path,
+            "bin",
+            usize::from(super::MAX_TICKS) * super::Sample::BYTE_LEN,
+            "Cannot read the seat recording. Choose another file.",
+        )?,
+    ))
 }

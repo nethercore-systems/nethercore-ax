@@ -72,7 +72,7 @@ fn round_trip() {
     assert!(
         !menu
             .event("Enter", point, |session| {
-                assert!(!session);
+                assert_eq!(session, Choice::Cartridge);
                 Ok(Some(cart.clone()))
             })
             .unwrap()
@@ -107,7 +107,7 @@ fn round_trip() {
     assert!(
         !menu
             .event("Enter", point, |session| {
-                assert!(session);
+                assert_eq!(session, Choice::Session);
                 Ok(Some("examples/pickup/session.json".into()))
             })
             .unwrap()
@@ -152,4 +152,287 @@ fn system_failure_is_fatal() {
             Err(SystemFailure)
         ));
     }
+}
+
+#[test]
+fn peer_actions() {
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    let path = std::env::temp_dir().join(format!("peer-menu-{}.axrom", std::process::id()));
+    build(Path::new("examples/pickup"))
+        .unwrap()
+        .publish(&path)
+        .unwrap();
+    menu.select(path.clone()).unwrap();
+    fs::remove_file(path).unwrap();
+    menu.session(Path::new("examples/pickup/session.json"))
+        .unwrap();
+    let request = |event, y| menu.dispatch(event, [32., y]).unwrap().0;
+    request("reset", 0.);
+    request("Down", 0.);
+    request("Down", 0.);
+    assert_eq!(
+        request("Enter", 0.)
+            .as_string()
+            .unwrap()
+            .as_bytes()
+            .as_ref(),
+        b"host"
+    );
+    request("down", 126.);
+    request("blur", 0.);
+    assert!(request("up", 126.).is_nil());
+    request("down", 126.);
+    assert_eq!(
+        request("up", 126.).as_string().unwrap().as_bytes().as_ref(),
+        b"host"
+    );
+    for event in ["Down", "Enter", "Down", "Down", "1", "7", "9"] {
+        assert!(!key(&mut menu, event));
+    }
+    assert_eq!((menu.seat, menu.late), (2, Some(179)));
+    assert!(!menu.paint(&budgets).unwrap().0.is_empty());
+    for _ in 0..3 {
+        key(&mut menu, "Backspace");
+    }
+    assert_eq!(menu.late, None);
+    // The same bundled handler exposes Join only in the invited role.
+    // Inspect requests, never launch another test executable or open a window.
+    menu.invited = true;
+    let action = |event, y| menu.dispatch(event, [32., y]).unwrap().0;
+    action("reset", 0.);
+    action("Down", 0.);
+    action("Down", 0.);
+    assert_eq!(
+        action("Enter", 0.).as_string().unwrap().as_bytes().as_ref(),
+        b"join"
+    );
+    action("down", 126.);
+    assert_eq!(
+        action("up", 126.).as_string().unwrap().as_bytes().as_ref(),
+        b"join"
+    );
+    // Local play has no published port and must not consume the Join role.
+    crate::ax_compile_worker();
+    menu.play(|_, game, _| {
+        assert_eq!(game.frame(), 0);
+        Ok(false)
+    })
+    .unwrap();
+    assert!(menu.invited && !menu.waiting && !menu.close);
+    menu.waiting = true;
+    menu.invited = false;
+    assert!(!key(&mut menu, "Escape"));
+    assert!(!menu.invited && !menu.waiting && menu.connection.is_none());
+    key(&mut menu, "Escape");
+    assert!(menu.selected.is_none() && menu.setup.is_none() && !menu.waiting);
+    assert_eq!(menu.seat, 1);
+    assert_eq!(budgets.usage(Pool::Resident).live, 0);
+}
+#[test]
+fn peer_schema_message() {
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    let schema = crate::ActionSchema::new(&[ax_core::input::Action {
+        name: "move",
+        kind: ax_core::input::ActionKind::Button,
+    }])
+    .unwrap();
+    let good = r#"{"version":1,"actions":[{"name":"move","kind":"button"}]}"#;
+    for (bad, field) in [
+        (good.replace("move", "jump"), "actions[0].name"),
+        (good.replace("button", "scalar"), "actions[0].kind"),
+        (good.replace("button", "bad"), "actions"),
+        (String::new(), "input_schema"),
+    ] {
+        let error = input::schema_bytes(bad.as_bytes(), &schema).unwrap_err();
+        assert_eq!(error.field, field);
+        menu.back(peer_message(&error));
+        assert!(
+            menu.message.contains("schema.json"),
+            "{}: {}",
+            field,
+            menu.message
+        );
+        let rows = menu.dispatch("paint", [-1.; 2]).unwrap().1.unwrap();
+        assert!(
+            rows.sequence_values::<Table>()
+                .any(|row| row.unwrap().get::<String>(5).unwrap() == menu.message)
+        );
+        let (quads, _) = menu.paint(&budgets).unwrap();
+        assert!(quads.iter().any(|q| q.clip[1] == 225 && q.dst[2] == 1));
+    }
+    let dir = std::env::temp_dir().join(format!("peer-schema-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("seat.bin");
+    assert!(read_recording(&file).unwrap_err().contains("schema.json"));
+    fs::write(dir.join("schema.json"), good).unwrap();
+    assert!(
+        read_recording(&file)
+            .unwrap_err()
+            .contains("seat recording")
+    );
+    for bytes in [
+        vec![0],
+        vec![255; crate::Sample::BYTE_LEN],
+        vec![0; crate::Sample::BYTE_LEN],
+    ] {
+        fs::write(&file, &bytes).unwrap();
+        let (json, recording) = read_recording(&file).unwrap();
+        let source = input::schema_bytes(&json, &schema).unwrap();
+        let decoded = input::decode(&recording, &schema, &source, 1, 1);
+        if bytes == [0; crate::Sample::BYTE_LEN] {
+            decoded.unwrap();
+        } else {
+            assert!(peer_message(&decoded.unwrap_err()).contains("seat recording"));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert!(peer_message(&crate::Failure::host("peer_io", "peer")).contains("Disconnected"));
+    assert!(peer_message(&crate::Failure::host("device_error", "display")).contains("display"));
+}
+
+#[test]
+fn peer_cancel_owner() {
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    for invited in [false, true] {
+        menu.invited = invited;
+        menu.waiting = true;
+        assert_eq!(
+            menu.dispatch("Escape", [-1.; 2])
+                .unwrap()
+                .0
+                .as_string()
+                .unwrap()
+                .as_bytes()
+                .as_ref(),
+            if invited {
+                b"close".as_slice()
+            } else {
+                b"cancel"
+            }
+        );
+        menu.event("down", [32., 120.], |_| unreachable!()).unwrap();
+        menu.event("up", [32., 120.], |_| unreachable!()).unwrap();
+        assert_eq!(menu.close, invited);
+        assert!(!menu.waiting && !menu.invited && menu.connection.is_none());
+    }
+}
+#[test]
+fn retry_before_publication() {
+    let budgets = Budgets::new(32 << 20);
+    let root = std::env::temp_dir().join(format!("admit-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let cart = root.join("pickup.axrom");
+    build(Path::new("examples/pickup"))
+        .unwrap()
+        .publish(&cart)
+        .unwrap();
+    let session = Path::new("examples/pickup/session.json");
+    let original = fs::read(&cart).unwrap();
+    let alternate = root.join("alternate");
+    fs::create_dir(&alternate).unwrap();
+    for file in ["ax.toml", "mesh.json", "round.luau"] {
+        fs::copy(
+            session.with_file_name(file),
+            alternate.join(if file == "round.luau" {
+                "main.luau"
+            } else {
+                file
+            }),
+        )
+        .unwrap();
+    }
+    let changed = build(&alternate).unwrap();
+    let bad = root.join("bad.json");
+    fs::write(
+        &bad,
+        fs::read_to_string(session)
+            .unwrap()
+            .replace("pickup-duel", "unsupported"),
+    )
+    .unwrap();
+    let mut menu = Launcher::new(&budgets).unwrap();
+    for invited in [false, true] {
+        menu.invited = invited;
+        menu.select(cart.clone()).unwrap();
+        let click = |menu: &mut Launcher<'_>, y, file: Option<&Path>| {
+            for e in ["down", "up"] {
+                assert!(
+                    !menu
+                        .action(e, [32., y], |_| Ok(file.map(PathBuf::from)))
+                        .unwrap()
+                );
+            }
+            assert_eq!(menu.invited, invited);
+            assert!(!menu.close);
+            if !menu.waiting {
+                assert!(menu.pending.is_none() && !menu.poll());
+            }
+            (menu.waiting, menu.message)
+        };
+        click(&mut menu, 79., Some(&bad));
+        assert_eq!(
+            click(&mut menu, 126., None),
+            (false, "Check the cartridge and session.")
+        );
+        click(&mut menu, 79., Some(session));
+        fs::write(&cart, changed.bytes()).unwrap();
+        assert_eq!(
+            click(&mut menu, 126., None),
+            (false, "Cartridge changed. Open it again.")
+        );
+        fs::write(&cart, &original).unwrap();
+        if !invited {
+            click(&mut menu, 148., None);
+            assert_eq!(menu.seat, 2);
+        }
+        let schema = root.join("schema.json");
+        let recording = root.join("move.bin");
+        let good = r#"{"version":1,"actions":[{"name":"move","kind":"button"}]}"#;
+        fs::write(&recording, [0; crate::Sample::BYTE_LEN]).unwrap();
+        click(&mut menu, 168., Some(&recording));
+        for wrong in [
+            good.replace("move", "jump"),
+            good.replace("button", "scalar"),
+            String::new(),
+        ] {
+            fs::write(&schema, wrong).unwrap();
+            let (waiting, message) = click(&mut menu, 126., None);
+            assert!(!waiting && message.contains("schema.json"));
+            assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+        }
+        fs::write(&schema, good).unwrap();
+        fs::write(&recording, [255; crate::Sample::BYTE_LEN]).unwrap();
+        assert!(click(&mut menu, 126., None).1.contains("seat recording"));
+        fs::write(&recording, [0; crate::Sample::BYTE_LEN]).unwrap();
+        click(&mut menu, 192., None);
+        menu.action("0", [-1.; 2], |_| unreachable!()).unwrap();
+        click(&mut menu, 126., None);
+        assert!(!menu.waiting && menu.message.contains("delayed input"));
+        // Retry with a following row. Freeze the admitted bytes, not paths.
+        fs::write(&recording, [0; 2 * crate::Sample::BYTE_LEN]).unwrap();
+        click(&mut menu, 126., None);
+        assert!(menu.waiting && menu.pending.is_some() && menu.invited == invited);
+        assert!(budgets.usage(Pool::Temporary).live > 0 && menu.slot.installed().is_none());
+        fs::remove_file(&recording).unwrap();
+        fs::write(&cart, changed.bytes()).unwrap();
+        menu.cancel("");
+        assert_eq!(
+            menu.start().err(),
+            Some("Cartridge changed. Open it again.")
+        );
+        fs::write(&cart, &original).unwrap();
+        assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+        crate::ax_compile_worker();
+        menu.play(|_, game, _| {
+            assert_eq!(game.frame(), 0);
+            Ok(false)
+        })
+        .unwrap();
+        menu.back("");
+        assert_eq!(budgets.usage(Pool::Resident).live, 0);
+    }
+    fs::remove_dir_all(root).unwrap();
 }
