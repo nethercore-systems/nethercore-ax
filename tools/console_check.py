@@ -264,6 +264,8 @@ def check_distribution(bin_dir, root, env):
     # Uncompressed RGBA8 dominates this mixed cart. One row decides admission.
     run('copy room atlas')
     atlas = root / 'atlas'
+    run('export atlas plain.axrom')
+    room = (root / 'plain.axrom').stat().st_size
     with (atlas / 'ax.toml').open('a') as manifest:
         manifest.write('\n[atlases]\n')
         for i in range(3, 7):
@@ -271,6 +273,9 @@ def check_distribution(bin_dir, root, env):
             manifest.write(f'{i}="sheet{i}.png"\n')
     run('export atlas kept.axrom')
     kept = (root / 'kept.axrom').read_bytes()
+    # Room's own size is pinned by editable_room. Check the block header
+    # and each RGBA8 sheet against the actual size of the bare cartridge.
+    assert len(kept) == room + 4 + 4 * (12 + 1024 * 960 * 4)
     with (atlas / 'ax.toml').open('a') as manifest:
         manifest.write('7="last.png"\n')
     for width, height, code in [(1024, 256, 1), (65536, 1, 1), (1023, 256, 1), (1023, 255, 0)]:
@@ -291,11 +296,17 @@ def check_distribution(bin_dir, root, env):
         else:
             report = ordinary.stdout
             project = staged if code else json.loads(staged)['report'].encode()
+            final = len(kept) + 12 + width * height * 4
+            remaining = (16 << 20) - final
+            balance = f'over={-remaining}' if code else f'remaining={remaining}'
+            total = f'final={final} {balance}'.encode()
+            assert total in report.splitlines() and total in project.splitlines(), (total, report, project)
             if code:
-                assert b'over=1177' in project and b'reduce atlas dimensions' in project
-                assert b'over=1177' in report and b'reduce atlas dimensions' in report, report
+                assert remaining < 0 and b'reduce atlas dimensions' in project
+                assert b'reduce atlas dimensions' in report, report
             else:
-                assert b'remaining=' in report and (root / 'kept.axrom').read_bytes() != kept
+                assert remaining >= 0 and (root / 'kept.axrom').stat().st_size == final
+                assert (root / 'kept.axrom').read_bytes() != kept
         for i in range(7 if width >= 1024 else 3, 8):
             name = f'sheet{i}.png' if i < 7 else 'last.png'
             original = (atlas / name).stat().st_size
