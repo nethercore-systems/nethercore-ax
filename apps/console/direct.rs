@@ -400,6 +400,14 @@ fn load<'a>(
     Installation::read(budgets, file, context).map_err(admission)
 }
 
+pub(super) enum PeerFrame<'a> {
+    Tick(&'a Sample),
+    #[cfg(windows)]
+    Redraw {
+        correction: bool,
+    },
+}
+
 fn play<'a>(
     run: &mut Run<'a>,
     budgets: &'a Budgets,
@@ -491,8 +499,10 @@ fn play<'a>(
             }
             std::thread::yield_now();
         }
+        // Spectator observations must stay identical across local window sizes.
+        let probe = Screen::new(presentation::CHECK_SIZES[0]);
         if sink == Sink::Rects {
-            receipt.initial = game.draw(&[None])?.remove(0).rects;
+            receipt.initial = game.draw_at(&[None], probe)?.remove(0).rects;
         }
         let mut present = |tick, predicted, view: View| match &mut scene {
             Some(s) => s.check_view(tick, predicted, view, dir, &mut run.artifacts),
@@ -503,9 +513,27 @@ fn play<'a>(
         let local = window.as_ref().map(|_| wire.slot);
         #[cfg(not(windows))]
         let local: Option<u8> = None;
+        // The history owns the corrected boundary. Keep only its cell until
+        // the pending frames have been submitted, so resize needs no input.
         #[cfg(windows)]
-        let initial = local.map(|slot| game.draw(&[Some(slot)])).transpose()?;
-        let mut step = |sample: &Sample| -> Result<_> {
+        let mut corrected: Option<ggrs::GameStateCell<Checkpoint>> = None;
+        let mut step = |request: PeerFrame<'_>, screen: Screen| -> Result<_> {
+            let sample = match request {
+                PeerFrame::Tick(sample) => sample,
+                #[cfg(windows)]
+                PeerFrame::Redraw { correction } => {
+                    let previous = if correction {
+                        let image = corrected
+                            .as_ref()
+                            .and_then(|cell| cell.data())
+                            .ok_or_else(|| Failure::host("peer_checkpoint", "game"))?;
+                        Some(game.draw_previous_for(&image, local, screen)?)
+                    } else {
+                        None
+                    };
+                    return Ok((previous, game.draw_at(&[local], screen)?.pop(), false));
+                }
+            };
             let tick = game.frame();
             let index = tick as usize;
             let mut previous = None;
@@ -570,17 +598,25 @@ fn play<'a>(
                         .and_then(|cell| cell.data())
                         .ok_or_else(|| Failure::host("peer_checkpoint", "game"))?;
                     if let Some(slot) = local {
-                        previous = Some(game.draw_previous_for(&image, Some(slot))?);
+                        previous = Some(game.draw_previous_for(&image, Some(slot), screen)?);
                     }
-                    let view = present(tick - 1, false, game.draw_previous(&image)?)?;
+                    let view = present(
+                        tick - 1,
+                        false,
+                        game.draw_previous_for(&image, None, probe)?,
+                    )?;
                     if let Some(trace) = &mut trace {
                         receipt.record(trace, view);
                     }
                 }
                 if let Some(slot) = local {
-                    current = Some(game.draw(&[Some(slot)])?.remove(0));
+                    current = Some(game.draw_at(&[Some(slot)], screen)?.remove(0));
+                    #[cfg(windows)]
+                    {
+                        corrected = boundary.filter(|_| after);
+                    }
                 }
-                let view = present(tick, predict, game.draw(&[None])?.remove(0))?;
+                let view = present(tick, predict, game.draw_at(&[None], probe)?.remove(0))?;
                 if predict {
                     receipt.prediction = json!({"tick":tick,"confirmed":run.last_confirmed,"publications":receipt.publications,"rects":view.rects});
                     drop(view);
@@ -589,7 +625,7 @@ fn play<'a>(
                 }
                 if sink == Sink::Texture {
                     // An immediate independent redraw, without an update or a pacing wait.
-                    present(tick, predict, game.draw(&[None])?.remove(0))?;
+                    present(tick, predict, game.draw_at(&[None], probe)?.remove(0))?;
                 }
             }
             if predict {
@@ -604,7 +640,6 @@ fn play<'a>(
                 events,
                 rom,
                 budgets,
-                initial.unwrap(),
                 presentation::Peer {
                     slot: local.unwrap(),
                     ticks,
@@ -616,7 +651,7 @@ fn play<'a>(
         }
         if local.is_none() {
             for sample in &samples {
-                step(sample)?;
+                step(PeerFrame::Tick(sample), probe)?;
             }
         }
         let hud_trace = trace.map(|trace| {

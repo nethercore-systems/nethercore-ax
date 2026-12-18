@@ -448,6 +448,63 @@ fn display_checks_require_a_valid_texture_size() {
     c.command = "run";
     c.run("fit", "1", "--neutral --fit", 2);
     c.run("size", "1", "--neutral --size 1920x1080", 2);
+    c.command = "draw";
+    let tiny = "--neutral --size 1x1";
+    let game = ENTRY.replace(
+        "local s = view.sample",
+        r#"
+        ax.camera("orthographic", {0,3,5}, {0,1,0}, math.max(32, 28 / view.aspect), 0.1, 180)
+        ax.canvas(view.width, view.height)
+        local s = view.sample"#,
+    );
+    c.export(PROJECT, &game);
+    for mode in ["check-texture", "draw"] {
+        c.command = mode;
+        c.invoke(mode, "1", tiny, 6);
+        let failure: Value =
+            serde_json::from_slice(&fs::read(c.cwd.join(mode).join("report.json")).unwrap())
+                .unwrap();
+        assert_eq!(failure["reason"], "target_size");
+        assert_eq!(failure["forward"], 1);
+        assert!(failure["views"].is_null() && failure["result"].is_null());
+    }
+    c.export(PROJECT, &game.replace("ax.view()", "ax.view(\"shared\")"));
+    assert_eq!(c.run("shared", "1", tiny, 0)["views"][0]["shared"], true);
+}
+
+#[test]
+fn pickup_draws_in_the_requested_view_without_changing_the_match() {
+    // Record doubled canvas offsets to distinguish half pixels from rounding.
+    let game = ENTRY.replace(
+        "local view = ax.view()",
+        r#"local view = ax.view("split")
+        assert(view.aspect == view.width / view.height)
+        local c = ax.canvas(160, 90)
+        ax.rect(math.round(c.x*2), math.round(c.y*2), view.width, view.height, math.round(c.width))"#,
+    );
+    let mut c = Case::with_project("view-extent", PROJECT, &game);
+    c.command = "draw";
+    for (name, extra, right) in [
+        ("integer", "", [1, 180, 321, 360, 320]),
+        ("fit", " --fit", [0, 179, 321, 360, 321]),
+    ] {
+        let report = c.run(name, "4", &format!("{BOTH} --size 641x360{extra}"), 0);
+        assert_eq!(
+            report["views"][0]["rects"][0],
+            json!([0, 180, 320, 360, 320])
+        );
+        assert_eq!(report["views"][1]["rects"][0], json!(right));
+        assert_eq!(report["result"], score(1, 0));
+    }
+    for (name, extra) in [("spectator", "--spectator"), ("shared", "")] {
+        if name == "shared" {
+            c.export(PROJECT, &game.replace("\"split\"", "\"shared\""));
+        }
+        let report = c.run(name, "4", &format!("{BOTH} {extra} --size 641x360"), 0);
+        assert_eq!(report["views"].as_array().unwrap().len(), 1);
+        assert_eq!(report["views"][0]["rects"][0], json!([1, 0, 641, 360, 640]));
+        assert_eq!(report["result"], score(1, 0));
+    }
 }
 
 #[test]
@@ -478,6 +535,10 @@ fn split_input_requires_an_explicit_window_and_supported_schema() {
 fn unarmed_window_records_and_replays_without_devices() {
     let mut c = Case::new("split-window");
     c.command = "window";
+    c.invoke("first", "1", "--split-kbm", 0);
+    let first: Value =
+        serde_json::from_slice(&fs::read(c.cwd.join("first/report.json")).unwrap()).unwrap();
+    assert_eq!(first["graphics"]["last_frame"]["tick"], 0);
     c.invoke("live", "120", "--split-kbm", 0);
     let dir = c.cwd.join("live");
     let live: Value = serde_json::from_slice(&fs::read(dir.join("report.json")).unwrap()).unwrap();

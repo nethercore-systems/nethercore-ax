@@ -30,7 +30,12 @@ end
 -- Rebuild from the sample so correcting a move also rolls back its light.
 local function race(view)
     local s = view.sample
-    ax.canvas(160, 128)
+    -- Let the logical surface grow with the view. Keep whole-pixel text on
+    -- small screens and put the second gauge below the first on narrow ones.
+    local zoom = math.max(2, math.floor(view.height / 270))
+    zoom = math.max(1, math.min(zoom, view.width // 160, view.height // 128))
+    local w, h = math.max(112, view.width // zoom), math.max(64, view.height // zoom)
+    ax.canvas(w, h)
     for seat = 1, 2 do
         local progress = math.min(1, s.travel[seat] / distance)
         local color = lights[seat]
@@ -40,17 +45,19 @@ local function race(view)
                 ax.mesh("block", {0.65,0,0, 0,0.18,0, 0,0,0.1, (j-4)*0.8,3.72-seat*0.37,z}, lit)
             end
         end
-        local x = if seat == 1 then 4 else 84
-        box(x, 3, 72, 17, 0x030813e8)
-        if seat == view.slot then box(x, 3, 2, 17, 0xffffffff) end
-        ax.text(2, names[seat], x+8, 6, color*256+255)
-        box(x+8, 15, 56, 2, 0x172332ff)
+        local x = if seat == 1 or w < 160 then 4 else w - 76
+        local y = if seat == 2 and w < 160 then 22 else 3
+        box(x, y, 72, 17, 0x030813e8)
+        if seat == view.slot then box(x, y, 2, 17, 0xffffffff) end
+        ax.text(2, names[seat], x+8, y+3, color*256+255)
+        box(x+8, y+12, 56, 2, 0x172332ff)
         local width = math.floor(progress*56)
-        if width > 0 then box(x+8, 15, width, 2, color*256+255) end
+        if width > 0 then box(x+8, y+12, width, 2, color*256+255) end
     end
     local label = if s.winner then names[s.winner].." WINS" else "HOLD TO RACE"
-    box(28, 110, 104, 14, 0x030813e8)
-    ax.text(2, label, 32, 113, 0xffffffff)
+    local left = (w - 104) // 2
+    box(left, h-18, 104, 14, 0x030813e8)
+    ax.text(2, label, left+4, h-15, 0xffffffff)
 end
 
 local function draw()
@@ -58,7 +65,9 @@ local function draw()
     if view.slot then
         local p = view.sample.path[view.slot]
         local x, z = side(p - 200), side(p)
-        ax.camera("perspective", {x * 0.048, 2.3, z * 0.048}, {0, 1, 0}, 1.12, 0.1, 30)
+        -- Open the lens as the player's strip narrows.
+        local fov = 1.12 + 1.5 * math.clamp(1 - view.aspect, 0, 0.8)
+        ax.camera("perspective", {x * 0.048, 2.3, z * 0.048}, {0, 1, 0}, fov, 0.1, 30)
     else
         ax.camera("orthographic", {0, 3, 5}, {0, 1, 0}, 5, 0.1, 30)
     end

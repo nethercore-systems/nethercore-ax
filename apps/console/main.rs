@@ -25,7 +25,7 @@ use ax_core::{
         MAX_PACKAGED_BYTES,
         budget::{Budgets, CartridgeSlot, Pool, Reservation},
     },
-    game::{Checkpoint, Delivery, Diagnostics, Fault, Game, MatchResult, View, Work},
+    game::{Checkpoint, Delivery, Diagnostics, Fault, Game, MatchResult, Screen, View, Work},
     host::Stop,
     input::ActionSchema,
     scheduler::{TICK_HZ, tick_deadline_ns},
@@ -50,6 +50,7 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 type Result<T> = std::result::Result<T, Failure>;
 type Check<'a> = (
     &'a [Option<u8>],
+    &'a [Screen],
     &'a presentation::Generation,
     &'a mut Vec<presentation::Recording>,
 );
@@ -107,6 +108,7 @@ impl From<Fault> for Failure {
     fn from(error: Fault) -> Self {
         match error {
             Fault::Compiler => Self::host("compiler_stopped", "entry").phase("compile"),
+            Fault::TargetSize => presentation::unsupported("target_size"),
             Fault::Callback(name) => Self::rom("missing_callback", name).phase("load"),
             Fault::Invalid(_) => Self::rom("invalid_source", "entry").phase("compile"),
             Fault::Host(_) => Self::host("session_failed", "game"),
@@ -265,22 +267,21 @@ impl<'a> Run<'a> {
             [input @ .., "--expect", name] if *mode == "run" => (input, Some(*name)),
             _ => (rest, None),
         };
-        let fit = *mode == "check-texture" && rest.ends_with(&["--fit"]);
+        let view_options = matches!(*mode, "draw" | "check-texture");
+        let fit = view_options && rest.ends_with(&["--fit"]);
         let rest = &rest[..rest.len() - usize::from(fit)];
         let (rest, size) = match rest {
-            [input @ .., "--size", wh] if *mode == "check-texture" => {
+            [input @ .., "--size", wh] if view_options => {
                 let (w, h) = wh.split_once('x').ok_or_else(usage)?;
                 let dim = |s: &str| s.parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(usage);
                 (input, Some([dim(w)?, dim(h)?]))
             }
             _ => (rest, None),
         };
-        let spectator = *mode == "check-texture" && rest.ends_with(&["--spectator"]);
+        let spectator = view_options && rest.ends_with(&["--spectator"]);
         let rest = &rest[..rest.len() - usize::from(spectator)];
         let (rest, preview) = match rest {
-            [input @ .., "--local-slots", list]
-                if !spectator && matches!(*mode, "draw" | "check-texture") =>
-            {
+            [input @ .., "--local-slots", list] if !spectator && view_options => {
                 (input, Some(*list))
             }
             _ => (rest, None),
@@ -508,7 +509,19 @@ impl<'a> Run<'a> {
             capture.start(&mut game)?;
         }
         let check = matches!(*mode, "check-window" | "check-texture");
-        let capacity = usize::from(graphics) + usize::from(check && ticks > 1);
+        // Draw both retained ticks at each actual probe size. A cart can use the
+        // drawable dimensions to frame its camera and anchor its HUD.
+        let mut screen = Screen::new(size.unwrap_or(Screen::HEADLESS.size));
+        if fit {
+            screen.scale = ax_graphics::canvas::Scale::Fit;
+        }
+        let probes = presentation::CHECK_SIZES.map(|size| Screen { size, ..screen });
+        let screens = if check && size.is_none() {
+            probes.as_slice()
+        } else {
+            std::slice::from_ref(&screen)
+        };
+        let capacity = screens.len() * (usize::from(graphics) + usize::from(check && ticks > 1));
         let view_charge = graphics
             .then(|| reserve_views(budgets, capacity * seats.len()))
             .transpose()?;
@@ -528,7 +541,7 @@ impl<'a> Run<'a> {
                 generation
                     .as_ref()
                     .filter(|_| check)
-                    .map(|g| (seats.as_slice(), g, &mut frames)),
+                    .map(|g| (seats.as_slice(), screens, g, &mut frames)),
             )?;
         }
         if let Some(capture) = self.pictures.take() {
@@ -538,14 +551,16 @@ impl<'a> Run<'a> {
             slot.unload();
             self.graphics.as_mut().unwrap()["unloaded"] = presentation::usage(budgets);
         } else if *mode == "draw" {
-            self.draw_receipt(budgets, &mut game, &seats)?;
+            self.draw_receipt(budgets, &mut game, &seats, screen)?;
         } else if let Some(generation) = generation {
-            frames.push(generation.record(self.forward - 1, game.draw(&seats)?));
-            if rom.mesh().is_none() && frames.iter().any(presentation::Recording::draws_mesh) {
-                return Err(Failure::rom("missing_mesh", "mesh").phase("presentation"));
-            }
-            if frames.iter().any(|f| f.standard_draws() != 0) {
-                self.identity["required"][1] = json!("standard_mesh");
+            if check {
+                generation.draw(&mut game, &seats, screens, &mut frames)?;
+                // Both ticks at the first size precede the second size.
+                frames.sort_unstable_by_key(|frame| frame.order());
+                presentation::check_mesh(rom, &frames)?;
+            } else {
+                // A live camera needs the window's drawable, including at startup.
+                frames.push(generation.pending());
             }
             let mut graphics = if split {
                 #[cfg(not(windows))]
@@ -570,7 +585,7 @@ impl<'a> Run<'a> {
                         None,
                     );
                     // Keep observed capabilities even if a later update or draw failed.
-                    if desktop.used_standard {
+                    if desktop.used_standard() {
                         self.identity["required"][1] = json!("standard_mesh");
                     }
                     if desktop.is_active() {
@@ -583,15 +598,13 @@ impl<'a> Run<'a> {
                     report
                 }
             } else {
-                use ax_graphics::canvas::Scale;
                 use presentation::Output;
                 let output = match *mode {
                     "check-texture" => Output::Texture {
-                        size,
-                        scale: if fit { Scale::Fit } else { Scale::Integer },
+                        explicit: size.is_some(),
                     },
                     "check-window" => Output::CheckWindow,
-                    "window" => Output::Window,
+                    "window" => Output::Window(&mut game, &seats),
                     _ => unreachable!(),
                 };
                 let report = presentation::show(
@@ -602,7 +615,11 @@ impl<'a> Run<'a> {
                     &mut frames,
                     dir,
                     &mut self.artifacts,
-                )?;
+                );
+                if frames.iter().any(|f| f.used_standard) {
+                    self.identity["required"][1] = json!("standard_mesh");
+                }
+                let report = report?;
                 self.identity["effective"] = self.identity["required"].clone();
                 report
             };
@@ -659,9 +676,10 @@ impl<'a> Run<'a> {
         budgets: &'a Budgets,
         game: &mut Game,
         seats: &[Option<u8>],
+        screen: Screen,
     ) -> Result<()> {
         let charge = reserve_views(budgets, seats.len())?;
-        self.views = Some(game.draw(seats)?);
+        self.views = Some(game.draw_at(seats, screen)?);
         self.view_charge = Some(charge);
         Ok(())
     }
@@ -777,9 +795,9 @@ impl<'a> Run<'a> {
             if ran > 0 {
                 stalled = 0;
                 if self.forward == i32::from(ticks) - 1
-                    && let Some((seats, generation, frames)) = check.take()
+                    && let Some((seats, screens, generation, frames)) = check.take()
                 {
-                    frames.push(generation.record(self.forward - 1, game.draw(seats)?));
+                    generation.draw(game, seats, screens, frames)?;
                 }
             }
             stalled += self.work.stalls - before;
@@ -800,6 +818,12 @@ impl<'a> Run<'a> {
                 "unconfirmed",
                 self.last_confirmed.map_or(0, |t| t + 1),
             ));
+        }
+        // The last pump can dispatch a whole burst after creating the window.
+        // Paint that final boundary even for a one-tick play or a late resize.
+        #[cfg(windows)]
+        if let Feed::Desktop(desktop, _, slots) = &mut feed {
+            desktop.pump(game, origin, slots)?;
         }
         Ok(())
     }
@@ -918,7 +942,7 @@ const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
   --version                     Show runtime and executable SHA-256
   run ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] [--frames FILE] --out NEW_DIR
   run ROM --replay FILE.axr [--inspect AT --watch NAME] --out NEW_DIR
-  draw ROM --session FILE --ticks N INPUT [--paced] [--local-slots LIST] --out NEW_DIR
+  draw ROM --session FILE --ticks N INPUT [--paced] [--spectator | --local-slots LIST] [--size WxH] [--fit] --out NEW_DIR
   window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
   check-window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
   check-texture ROM --session FILE --ticks N INPUT [--paced] [--spectator | --local-slots LIST] [--size WxH] [--fit] --out NEW_DIR
@@ -928,7 +952,8 @@ INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
 Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
 --frames selects offscreen Vulkan frames using a JSON request.
 --local-slots 1,3 previews this screen with slots 1 and 3 local. Supply every player's inputs.
---size 1920x1080 checks final display pixels at that size. --fit allows fractional canvas scaling.
+draw uses a 1920x1080 target by default without a GPU. Use --size WxH for a different size.
+check-texture --size checks final display pixels at that size. --fit allows fractional canvas scaling.
 Peer requires a provisioned loopback session.";
 
 #[cfg(windows)]
@@ -1047,13 +1072,13 @@ fn draw_receipt_reserves_both_vectors() {
         .unwrap();
     let one = budgets.reserve(Pool::Temporary, 1).unwrap();
     let mut run = Run::default();
-    let result = run.draw_receipt(&budgets, &mut game, &seats);
+    let result = run.draw_receipt(&budgets, &mut game, &seats, Screen::HEADLESS);
     println!("need={bytes}, available={}, result={result:?}", bytes - 1);
     assert_eq!(result.unwrap_err().reason, "recording_memory");
     // An invalid seat would fail inside Game::draw if called before admission.
     let invalid = [Some(1), Some(3)];
     assert_eq!(
-        run.draw_receipt(&budgets, &mut game, &invalid)
+        run.draw_receipt(&budgets, &mut game, &invalid, Screen::HEADLESS)
             .unwrap_err()
             .reason,
         "recording_memory"
@@ -1061,12 +1086,13 @@ fn draw_receipt_reserves_both_vectors() {
     assert!(run.views.is_none());
     drop(one);
     assert_eq!(
-        run.draw_receipt(&budgets, &mut game, &invalid)
+        run.draw_receipt(&budgets, &mut game, &invalid, Screen::HEADLESS)
             .unwrap_err()
             .reason,
         "session_failed"
     );
-    run.draw_receipt(&budgets, &mut game, &seats).unwrap();
+    run.draw_receipt(&budgets, &mut game, &seats, Screen::HEADLESS)
+        .unwrap();
     drop(pressure);
     let views = run.views.as_ref().unwrap();
     let payload = views.capacity() * size_of::<View>()

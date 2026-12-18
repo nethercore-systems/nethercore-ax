@@ -30,6 +30,10 @@ Read the agreed, immutable context with `ax.session()`. Game seeds one random st
 
 During `draw`, request `ax.view("shared")` for one screen or `ax.view("split")` for each local player's camera and HUD. `ax.view()` reads the current view. Use `v.slot` to identify the viewer, `ax.is_local(slot)` for membership and `v.local_slots[1]` through `v.local_slots[v.local_count]` for the roster. See [local views and preview commands](console.md#local-views).
 
+Use the returned `v.width` and `v.height` in physical pixels. `v.aspect` is their ratio. To keep 28 world units visible across a narrow view, set an orthographic camera's vertical span to `math.max(32, 28 / v.aspect)`. Shared and spectator views cover the full drawable area. Split widths can differ by a pixel. Read these values on each draw, even at the same tick.
+
+Sprites and text use view-local pixels unless you call `local c = ax.canvas(w, h)` once before the HUD. Lay out against `w` and `h` in logical units. The fitted rectangle begins at `c.x, c.y` relative to this view's top left, spans `c.width, c.height` pixels and has `c.scale` pixels per unit. `v.fit` selects fractional fit. The default uses an integer scale whenever the canvas fits. See [Room](../examples/pickup/room.luau) for a HUD that grows and rearranges with the view.
+
 ### Game source
 
 Use UTF-8 Luau with LF or CRLF. Type annotations, generics, casts, methods, `continue`, conditionals, escaped and long strings, long comments and binary, hexadecimal and exponent literals work without new library grants. `--!strict` does not run a type checker. Numeric `for`, `//` and `//=` remain available.

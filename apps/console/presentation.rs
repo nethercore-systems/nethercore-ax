@@ -12,6 +12,7 @@ use ax_core::cartridge::{
     Rom, StaticMesh,
     budget::{Pool, Reservation},
 };
+use ax_core::game::Screen;
 use ax_core::input::MAX_SLOTS;
 use ax_graphics::{
     Blit, DEPTH, Draw, HDR, Lighting, Material, Mesh, MeshRenderer, Surface, Targets, attachment,
@@ -51,6 +52,8 @@ pub struct Generation(Arc<AtomicBool>);
 pub struct Recording {
     tick: i32,
     predicted: bool,
+    screen: Screen,
+    pub(super) used_standard: bool,
     views: Vec<View>,
     owner: Weak<AtomicBool>,
 }
@@ -63,15 +66,33 @@ struct PreparedViews<'a> {
     exceeds_work: bool,
 }
 
-// Integer boundaries partition every column, including odd window widths.
-// The last strip is always widest, so a full scratch image fits at each left edge.
-fn view_rect([width, height]: [u32; 2], count: usize, i: usize) -> [u32; 4] {
-    let edge = |j: usize| (j * width as usize / count) as u32;
-    let left = edge(i);
-    [left, 0, edge(i + 1) - left, height]
-}
-
 impl Recording {
+    pub(super) fn order(&self) -> ([u32; 2], i32) {
+        (self.screen.size, self.tick)
+    }
+
+    fn refresh(
+        &mut self,
+        game: &mut super::Game,
+        seats: &[Option<u8>],
+        screen: Screen,
+    ) -> Result<bool> {
+        let tick = game.frame() - 1;
+        if !self.views.is_empty() && self.tick == tick && self.screen == screen {
+            return Ok(false);
+        }
+        // Release the last drawing before filling the same reserved slot.
+        drop(std::mem::take(&mut self.views));
+        self.views = game.draw_at(seats, screen).map_err(|error| {
+            let failure = Failure::from(error);
+            if tick < 0 { failure } else { failure.at(tick) }
+        })?;
+        self.used_standard |= self.standard_draws() != 0;
+        self.tick = tick;
+        self.screen = screen;
+        Ok(true)
+    }
+
     pub(super) fn draws_mesh(&self) -> bool {
         self.views.iter().any(|view| !view.meshes.is_empty())
     }
@@ -86,10 +107,31 @@ impl Recording {
 }
 
 impl Generation {
-    pub fn record(&self, tick: i32, views: Vec<View>) -> Recording {
+    pub(super) fn draw(
+        &self,
+        game: &mut super::Game,
+        seats: &[Option<u8>],
+        screens: &[Screen],
+        frames: &mut Vec<Recording>,
+    ) -> Result<()> {
+        for &screen in screens {
+            let mut frame = self.pending();
+            frame.refresh(game, seats, screen)?;
+            frames.push(frame);
+        }
+        Ok(())
+    }
+
+    pub(super) fn pending(&self) -> Recording {
+        self.record(-1, Vec::new())
+    }
+
+    fn record(&self, tick: i32, views: Vec<View>) -> Recording {
         Recording {
             tick,
             predicted: false,
+            screen: Screen::HEADLESS,
+            used_standard: false,
             views,
             owner: Arc::downgrade(&self.0),
         }
@@ -105,7 +147,7 @@ impl Generation {
     }
 }
 const DEFAULT_CAMERA: [f32; 9] = [0., 0., 4., 0., 0., 0., -2., 0., 8.];
-const CHECK_SIZES: [[u32; 2]; 2] = [[640, 256], [768, 320]];
+pub(super) const CHECK_SIZES: [[u32; 2]; 2] = [[640, 256], [768, 320]];
 
 // Leave space for the desktop and window frame. Fullscreen and subsequent
 // resizes follow the drawable size, with no fixed aspect or resolution.
@@ -190,7 +232,7 @@ fn projected_pixels(
     Ok(span(width, radius.x) * span(height, radius.y))
 }
 
-fn unsupported(reason: &'static str) -> Failure {
+pub(super) fn unsupported(reason: &'static str) -> Failure {
     Failure::new(6, "unsupported", reason, "graphics").phase("presentation")
 }
 fn fault(reason: &'static str) -> Failure {
@@ -509,7 +551,7 @@ impl<'a> Scene<'a> {
     fn prepare_views<'v>(
         &self,
         views: &'v [View],
-        [span, height]: [u32; 2],
+        size: [u32; 2],
         palette_bytes: usize,
         full_coverage_fits: bool,
         hud_pixels: usize,
@@ -518,10 +560,12 @@ impl<'a> Scene<'a> {
         let mut palettes = vec![[0.; 16]; palette_bytes / 64];
         let mut remaining = palettes.as_mut_slice();
         // Only refine the conservative full-view bound for large frames.
-        let size = (!full_coverage_fits).then_some([span, height]);
+        let screen = Screen::new(size);
         let mut work = hud_pixels.saturating_mul(2);
         for (i, view) in views.iter().enumerate() {
-            cameras[i] = camera(view, span as f32 / height as f32)?;
+            let [_, _, width, height] = screen.rect(views.len(), i);
+            cameras[i] = camera(view, width as f32 / height as f32)?;
+            let bounds_size = (!full_coverage_fits).then_some([width, height]);
             for draw in &view.meshes {
                 let retained = &self.assets[draw.asset];
                 let asset = &retained.asset;
@@ -533,7 +577,7 @@ impl<'a> Scene<'a> {
                         .map_err(|_| unsupported("pose_range"))?;
                     bounds = surface::pose_bounds(bounds, pose).map_err(unsupported)?;
                 }
-                let area = projected_pixels(cameras[i].1, draw, bounds, size)?;
+                let area = projected_pixels(cameras[i].1, draw, bounds, bounds_size)?;
                 work = work.saturating_add(retained.mesh.triangles(1).saturating_mul(area));
             }
         }
@@ -560,10 +604,12 @@ impl<'a> Scene<'a> {
         let views = plan.views;
         let mut palettes = plan.palettes.as_slice();
         let span = width.div_ceil(views.len() as u32);
-        let target = Targets::with_readback(device, [span, height], hdr.is_some());
+        let mut target = Targets::with_readback(device, [span, height], hdr.is_some());
         let source = self.blit.source(device, &target.color);
         let mut indexed = 0;
         for (i, view) in views.iter().enumerate() {
+            let [left, _, visible, _] = Screen::new(size).rect(views.len(), i);
+            target.viewport = [visible, height];
             let (eye, clip) = plan.cameras[i];
             let extended = has_overrides(view);
             if let Some(set) = mesh_queries {
@@ -658,9 +704,7 @@ impl<'a> Scene<'a> {
                 color_attachments: &[Some(color)],
                 ..Default::default()
             });
-            // Crop a spare column in narrower strips. Never rescale a camera
-            // or let its image enter the next player's HUD.
-            let [left, _, visible, _] = view_rect(size, views.len(), i);
+            // Blit one-to-one. Crop only the unused column of the widest scratch.
             pass.set_scissor_rect(left, 0, visible, height);
             self.blit.draw(
                 &mut pass,
@@ -700,6 +744,9 @@ impl<'a> Scene<'a> {
         let mut triangles = 0usize;
         let mut palette_bytes = 0usize;
         let mut batches = views.iter().filter(|v| !v.meshes.is_empty()).count();
+        if batches != 0 && self.assets.is_empty() {
+            return Err(Failure::rom("missing_mesh", "mesh").phase("presentation"));
+        }
         for view in views {
             batches += view
                 .meshes
@@ -716,7 +763,7 @@ impl<'a> Scene<'a> {
             }
         }
         let canvas = |i: usize, view: &View| {
-            Canvas::scaled(view_rect(size, count, i), view.canvas, self.scale)
+            Canvas::scaled(Screen::new(size).rect(count, i), view.canvas, self.scale)
         };
         let texels = views
             .iter()
@@ -865,7 +912,7 @@ impl<'a> Scene<'a> {
         }
         let plan = self.prepare_views(
             views,
-            [span, height],
+            size,
             palette_bytes,
             surface::fits_frame(pixels, triangles, quads),
             hud.covered_pixels,
@@ -1129,17 +1176,21 @@ fn mesh_allocations(device: &w::Device, meshes: usize, textures: usize) -> Optio
     Some(json!({"vertices": vertices, "indices": indices, "images": images}))
 }
 
-pub enum Output {
-    Window,
+pub enum Output<'a> {
+    Window(&'a mut super::Game, &'a [Option<u8>]),
     CheckWindow,
-    Texture {
-        size: Option<[u32; 2]>,
-        scale: Scale,
-    },
+    Texture { explicit: bool },
+}
+
+pub(super) fn check_mesh(asset: &Rom<'_>, frames: &[Recording]) -> Result<()> {
+    if asset.mesh().is_none() && frames.iter().any(Recording::draws_mesh) {
+        return Err(Failure::rom("missing_mesh", "mesh").phase("presentation"));
+    }
+    Ok(())
 }
 
 pub fn show(
-    output: Output,
+    output: Output<'_>,
     asset: &Rom<'_>,
     budgets: &Budgets,
     generation: Generation,
@@ -1148,34 +1199,29 @@ pub fn show(
     artifacts: &mut Vec<Value>,
 ) -> Result<Value> {
     let mut proof = Proof {
-        check: !matches!(output, Output::Window),
+        check: !matches!(output, Output::Window(..)),
         dir,
         artifacts,
     };
-    if let Output::Texture { size, scale } = output {
+    if let Output::Texture { explicit } = output {
         // A requested display size needs only final pixels. Keep the default
         // pair of sizes and its additional HDR and allocation checks intact.
-        let target = if size.is_some() {
+        let target = if explicit {
             Target::Display
         } else {
             Target::CheckTexture
         };
         let mut scene = Scene::offscreen_target(asset, budgets, generation, target)?;
-        scene.scale = scale;
+        scene.scale = frames[0].screen.scale;
         let sample = |scene: &Scene<'_>| {
             let images = scene.report["image_uploads"].as_u64()? as usize;
             mesh_allocations(&scene.device, scene.assets.len(), images)
         };
         let observe = scene.report.get("mesh_allocations").is_some();
-        for &size in size
-            .as_ref()
-            .map_or(CHECK_SIZES.as_slice(), std::slice::from_ref)
-        {
-            for frame in frames.iter() {
-                scene.frame(frame, size, None, &mut proof)?;
-                if observe && scene.submissions == 1 {
-                    scene.report["mesh_allocations"]["first"] = json!(sample(&scene));
-                }
+        for frame in frames.iter() {
+            scene.frame(frame, frame.screen.size, None, &mut proof)?;
+            if observe && scene.submissions == 1 {
+                scene.report["mesh_allocations"]["first"] = json!(sample(&scene));
             }
         }
         if observe {
@@ -1189,8 +1235,23 @@ pub fn show(
     }
     #[cfg(test)]
     crate::compile_tests::device_boundary();
-    let events = EventLoop::new().map_err(|_| unsupported("event_loop"))?;
     let mut host = Host::new(asset, budgets, generation, frames, proof);
+    if let Output::Window(game, seats) = output {
+        host.preview = Some((game, seats));
+    }
+    let Ok(events) = EventLoop::new() else {
+        // Preserve a missing-mesh diagnosis without attributing faults at
+        // a hypothetical display size to the game.
+        if asset.mesh().is_none()
+            && let Some((game, seats)) = &mut host.preview
+            && host.frames[0]
+                .refresh(game, seats, Screen::HEADLESS)
+                .is_ok()
+        {
+            check_mesh(asset, host.frames)?;
+        }
+        return Err(unsupported("event_loop"));
+    };
     events.run_app(&mut host).map_err(|_| fault("event_loop"))?;
     finish(host)
 }
@@ -1202,19 +1263,15 @@ fn finish(mut host: Host<'_>) -> Result<Value> {
     }
     let (_, native, mut scene) = host.active.ok_or_else(|| fault("no_window"))?;
     scene.drain()?;
-    if scene.submissions == 0
-        || host.proof.check && scene.submissions != (CHECK_SIZES.len() * frames.len()) as u64
-    {
+    if scene.submissions == 0 || host.proof.check && scene.submissions != frames.len() as u64 {
         return Err(fault("incomplete_presentation"));
     }
     drop(native);
     // Replay the exact same recordings on the same device, without another
     // callback, upload, or surface acquisition. Only the bounded check does this.
     if host.proof.check && frames.iter().any(|f| f.standard_draws() != 0) {
-        for size in CHECK_SIZES {
-            for frame in frames.iter() {
-                scene.frame(frame, size, None, &mut host.proof)?;
-            }
+        for frame in frames.iter() {
+            scene.frame(frame, frame.screen.size, None, &mut host.proof)?;
         }
     }
     let mut report = scene.report;
@@ -1262,14 +1319,47 @@ impl PeerDisplay {
         &mut self,
         generation: &Generation,
         current: &mut Recording,
+        screen: Screen,
         (tick, (previous, next, predicted), draw): (i32, offline::Views, offline::Paint),
     ) -> Result<bool> {
         let view = next.ok_or_else(|| fault("incomplete_presentation"))?;
-        *current = generation.record(tick, vec![view]);
+        let record = |tick, view| Recording {
+            screen,
+            ..generation.record(tick, vec![view])
+        };
+        *current = record(tick, view);
         current.predicted = predicted;
-        self.correction = previous.map(|v| generation.record(tick - 1, vec![v]));
+        self.correction = previous.map(|v| record(tick - 1, v));
         self.required = draw == offline::Paint::Required;
         Ok(draw == offline::Paint::Request)
+    }
+
+    // Repaint at the same boundary. Retain prediction flags, retry deadline
+    // and correction order, without feeding a second input to either peer.
+    fn refresh(
+        &mut self,
+        current: &mut Recording,
+        peer: &mut Peer<'_>,
+        screen: Screen,
+    ) -> Result<()> {
+        if !current.views.is_empty() && current.screen == screen {
+            return Ok(());
+        }
+        drop(std::mem::take(&mut current.views));
+        if let Some(frame) = &mut self.correction {
+            drop(std::mem::take(&mut frame.views));
+        }
+        let request = super::direct::PeerFrame::Redraw {
+            correction: self.correction.is_some(),
+        };
+        let (previous, next, _) = (peer.step)(request, screen)?;
+        if let Some(frame) = &mut self.correction {
+            frame.views = vec![previous.ok_or_else(|| fault("incomplete_presentation"))?];
+            frame.screen = screen;
+        }
+        current.views = vec![next.ok_or_else(|| fault("incomplete_presentation"))?];
+        current.screen = screen;
+        Ok(())
     }
 
     // A refused resize or transient acquire is Ok without a submission. Keep
@@ -1312,6 +1402,7 @@ impl PeerDisplay {
 }
 
 struct Host<'a> {
+    preview: Option<(&'a mut super::Game, &'a [Option<u8>])>,
     #[cfg(windows)]
     offline: Option<offline::Offline>,
     #[cfg(windows)]
@@ -1339,6 +1430,7 @@ impl<'a> Host<'a> {
         proof: Proof<'a>,
     ) -> Self {
         Self {
+            preview: None,
             asset: Some((asset, generation)),
             budgets,
             frames,
@@ -1397,6 +1489,13 @@ impl<'a> Host<'a> {
                 .create_window(attrs)
                 .map_err(|_| unsupported("window"))?,
         );
+        let size: [u32; 2] = window.inner_size().into();
+        if !size.contains(&0)
+            && let Some((game, seats)) = &mut self.preview
+        {
+            self.frames[0].refresh(game, seats, Screen::new(size))?;
+            check_mesh(asset, self.frames)?;
+        }
         let (instance, surface) =
             surface::create(events, window.clone(), self.proof.check).map_err(unsupported)?;
         let (scene, display) = Scene::open(
@@ -1430,6 +1529,14 @@ impl<'a> Host<'a> {
         let current = &mut self.frames[0];
         let size = window.inner_size().into();
         let visible = self.display.visible(size, window.is_minimized());
+        let screen = if visible {
+            Screen {
+                size,
+                scale: scene.scale,
+            }
+        } else {
+            current.screen
+        };
         if !self.display.required {
             let tick = current.tick + 1;
             let due = *origin + Duration::from_nanos(crate::tick_deadline_ns(tick as u32));
@@ -1437,12 +1544,16 @@ impl<'a> Host<'a> {
                 events.set_control_flow(ControlFlow::WaitUntil(due));
                 return Ok(());
             }
-            let batch = peer.advance(tick, origin.elapsed(), seats)?;
-            if self.display.record(&scene.generation, current, batch)? && visible {
+            let batch = peer.advance(tick, origin.elapsed(), seats, screen)?;
+            let redraw = self
+                .display
+                .record(&scene.generation, current, screen, batch)?;
+            if redraw && visible {
                 window.request_redraw();
             }
         }
         if self.display.required {
+            self.display.refresh(current, peer, screen)?;
             if let Some(next) =
                 self.display
                     .submit(scene, current, Instant::now(), |scene, frame| {
@@ -1522,7 +1633,7 @@ impl<'a> Host<'a> {
         }
         let size: [u32; 2] = window.inner_size().into();
         let [width, height] = size;
-        let drawable = width >= self.frames[0].views.len() as u32 && height != 0;
+        let drawable = width >= self.frames[0].views.len().max(1) as u32 && height != 0;
         if width.max(height) > scene.device.limits().max_texture_dimension_2d {
             return Err(unsupported("surface_size"));
         }
@@ -1535,7 +1646,8 @@ impl<'a> Host<'a> {
                 // regression sequence cares which submission preceded it.
                 self.resized |= s == PhysicalSize::from(size)
                     && if self.proof.check {
-                        scene.submissions == self.frames.len() as u64 && size == CHECK_SIZES[1]
+                        scene.submissions == (self.frames.len() / CHECK_SIZES.len()) as u64
+                            && size == CHECK_SIZES[1]
                     } else {
                         native.output.as_ref().is_some_and(|(old, _)| *old != size)
                     };
@@ -1557,20 +1669,37 @@ impl<'a> Host<'a> {
                     && !self.display.redraw_allowed(size, window.is_minimized()) => {}
             WindowEvent::RedrawRequested if drawable => {
                 let n = scene.submissions as usize;
-                let len = self.frames.len();
+                let len = self.frames.len() / CHECK_SIZES.len();
+                let index = if self.proof.check { n } else { 0 };
                 if self.proof.check
-                    && (n >= 2 * len || size != CHECK_SIZES[n / len] || n >= len && !self.resized)
+                    && (n >= self.frames.len()
+                        || size != self.frames[n].screen.size
+                        || n >= len && !self.resized)
                 {
                     return Ok(());
                 }
-                scene.frame(
-                    &self.frames[n % len],
+                let frame = &mut self.frames[index];
+                let screen = Screen {
                     size,
-                    Some((window, native)),
-                    &mut self.proof,
-                )?;
+                    scale: scene.scale,
+                };
+                if let Some((game, seats)) = &mut self.preview {
+                    frame.refresh(game, seats, screen)?;
+                }
+                #[cfg(windows)]
+                if let Some(offline) = &mut self.offline {
+                    frame.refresh(&mut offline.game, &offline.locals, screen)?;
+                } else if let Some(peer) = &mut self.peer {
+                    self.display.refresh(frame, peer, screen)?;
+                } else if self.local.is_some() && (frame.views.is_empty() || frame.screen != screen)
+                {
+                    // The bounded desktop pump borrows Game outside this event.
+                    // It refreshes the recording before the next submission.
+                    return Ok(());
+                }
+                scene.frame(frame, size, Some((window, native)), &mut self.proof)?;
                 if self.proof.check && scene.submissions != n as u64 {
-                    if n + 1 == 2 * len {
+                    if n + 1 == self.frames.len() {
                         events.exit();
                     } else if n + 1 == len {
                         let _ =
@@ -1676,18 +1805,17 @@ fn refresh(
     window: &Window,
     seats: &super::local::Seats,
     slots: &[Option<u8>],
-) -> Result<bool> {
-    let tick = game.frame() - 1;
-    if current.tick == tick {
-        return Ok(false);
+) -> Result<()> {
+    let size = window.inner_size().into();
+    let screen = Screen {
+        size,
+        scale: scene.scale,
+    };
+    if !screen.size.contains(&0) && current.refresh(game, slots, screen)? {
+        window.set_title(&seats.title());
+        window.request_redraw();
     }
-    // Release the previous recording before filling the one reserved slot.
-    drop(std::mem::take(&mut current.views));
-    let views = game.draw(slots).map_err(|e| Failure::from(e).at(tick))?;
-    *current = scene.generation.record(tick, views);
-    window.set_title(&seats.title());
-    window.request_redraw();
-    Ok(current.standard_draws() != 0)
+    Ok(())
 }
 
 // Pump the same surface from the Console's bounded drive loop. Winit still
@@ -1696,7 +1824,6 @@ fn refresh(
 pub struct Desktop<'a> {
     host: Host<'a>,
     events: EventLoop<()>,
-    pub used_standard: bool,
 }
 
 #[cfg(windows)]
@@ -1725,11 +1852,7 @@ impl<'a> Desktop<'a> {
             },
         );
         host.local = Some((Instant::now(), seats));
-        Ok(Self {
-            host,
-            events,
-            used_standard: false,
-        })
+        Ok(Self { host, events })
     }
 
     pub fn seats(&mut self) -> &mut super::local::Seats {
@@ -1738,6 +1861,10 @@ impl<'a> Desktop<'a> {
 
     pub fn is_active(&self) -> bool {
         self.host.active.is_some()
+    }
+
+    pub fn used_standard(&self) -> bool {
+        self.host.frames[0].used_standard
     }
 
     pub fn pump(
@@ -1751,8 +1878,7 @@ impl<'a> Desktop<'a> {
         let local = host.local.as_mut().unwrap();
         local.0 = origin;
         if let Some((window, _, scene)) = &host.active {
-            self.used_standard |=
-                refresh(&mut host.frames[0], game, scene, window, &local.1, slots)?;
+            refresh(&mut host.frames[0], game, scene, window, &local.1, slots)?;
         }
         if let PumpStatus::Exit(_) = self
             .events
@@ -1809,9 +1935,18 @@ fn surface_admission() {
     let mut slot = super::CartridgeSlot::new(&b);
     let mut game = super::pickup(&mut slot);
     let rom = slot.installed().unwrap();
-    let _recording = super::reserve_views(&b, 2).unwrap();
+    let seats = [Some(1), Some(2)];
+    let _recording = super::reserve_views(&b, seats.len() * CHECK_SIZES.len()).unwrap();
     let generation = Generation::default();
-    let mut frames = [generation.record(-1, game.draw(&[Some(1), Some(2)]).unwrap())];
+    let mut frames = Vec::new();
+    generation
+        .draw(
+            &mut game,
+            &seats,
+            &CHECK_SIZES.map(Screen::new),
+            &mut frames,
+        )
+        .unwrap();
     struct Probe<'a>(Host<'a>, bool);
     impl ApplicationHandler for Probe<'_> {
         fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
@@ -1948,29 +2083,16 @@ fn surface_admission() {
             self.1 = true;
         }
     }
-    let mut probe = Probe(
-        Host {
-            asset: Some((rom, generation)),
-            budgets: &b,
-            frames: &mut frames,
-            local: None,
-            offline: None,
-            #[cfg(windows)]
-            peer: None,
-            #[cfg(windows)]
-            display: PeerDisplay::default(),
-            proof: Proof {
-                check: false,
-                dir: Path::new("."),
-                artifacts: &mut vec![],
-            },
-            active: None,
-            failure: None,
-            resized: false,
-            deadline: Instant::now() + Duration::from_secs(5),
-        },
-        false,
-    );
+    let mut artifacts = Vec::new();
+    let proof = Proof {
+        check: false,
+        dir: Path::new("."),
+        artifacts: &mut artifacts,
+    };
+    let mut host = Host::new(rom, &b, generation, &mut frames, proof);
+    host.preview = Some((&mut game, &seats));
+    host.deadline = Instant::now() + Duration::from_secs(5);
+    let mut probe = Probe(host, false);
     EventLoop::builder()
         .with_any_thread(true)
         .build()

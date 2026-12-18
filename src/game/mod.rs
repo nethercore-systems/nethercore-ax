@@ -15,6 +15,7 @@ use crate::{
     host::Stop,
     scheduler::FixedClock,
 };
+use ax_graphics::canvas::Scale;
 pub use contract::{Context, Outcome, OutcomeKind};
 use ggrs::{Frame, GgrsError, GgrsRequest, InputStatus};
 use std::time::Duration;
@@ -30,6 +31,7 @@ pub(crate) fn compiler() -> mlua::chunk::Compiler {
 #[derive(Debug)]
 pub enum Fault {
     Compiler,
+    TargetSize,
     Invalid(String),
     Callback(&'static str),
     Guest(&'static str, Option<Stop>),
@@ -46,6 +48,7 @@ impl From<Fault> for String {
     fn from(fault: Fault) -> Self {
         match fault {
             Fault::Compiler => "Game compiler stopped".into(),
+            Fault::TargetSize => "no drawable pixels for this view".into(),
             Fault::Invalid(s) | Fault::Host(s) => s,
             Fault::Callback(name) => format!("missing or non-callable callback: {name}"),
             Fault::Guest(_, Some(stop)) => stop.to_string(),
@@ -73,6 +76,32 @@ pub struct Checkpoint {
     frame: Frame,
     image: Image,
     candidate: Option<MatchResult>,
+}
+
+/// Presentation input for a single draw. Never part of a session or checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Screen {
+    pub size: [u32; 2],
+    pub scale: Scale,
+}
+
+impl Screen {
+    pub const HEADLESS: Self = Self::new([1920, 1080]);
+
+    pub const fn new(size: [u32; 2]) -> Self {
+        Self {
+            size,
+            scale: Scale::Integer,
+        }
+    }
+
+    /// Half-open strips partition every column, including odd target widths.
+    pub fn rect(self, count: usize, index: usize) -> [u32; 4] {
+        let [w, h] = self.size;
+        let edge = |i: usize| (i as u64 * u64::from(w) / count as u64) as u32;
+        let left = edge(index);
+        [left, 0, edge(index + 1) - left, h]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -292,6 +321,10 @@ impl Game {
     /// view starts from the same image. Supply the local slots in screen
     /// order, or [None] for a spectator. A shared screen needs one call.
     pub fn draw(&mut self, slots: &[Option<u8>]) -> Result<Vec<View>, Fault> {
+        self.draw_at(slots, Screen::HEADLESS)
+    }
+
+    pub fn draw_at(&mut self, slots: &[Option<u8>], screen: Screen) -> Result<Vec<View>, Fault> {
         let vm = self.vm.as_mut().ok_or("Game instance stopped")?;
         if slots.is_empty() {
             return Ok(Vec::new());
@@ -308,8 +341,8 @@ impl Game {
         }
         let image = vm.save();
         let mut views = Vec::with_capacity(slots.len());
-        for &slot in slots {
-            let result = vm.draw(slot, locals);
+        for (i, &slot) in slots.iter().enumerate() {
+            let result = vm.draw(slot, locals, screen, i);
             vm.restore(&image).map_err(Fault::Host)?;
             if let Err(error @ Fault::Guest(_, Some(Stop::HostTimeout))) = result {
                 self.vm = None;
@@ -329,13 +362,14 @@ impl Game {
     /// the latest forward update. Read the GGRS save only after the whole
     /// correction batch succeeded, never by drawing inside resimulation.
     pub fn draw_previous(&mut self, checkpoint: &Checkpoint) -> Result<View, Fault> {
-        self.draw_previous_for(checkpoint, None)
+        self.draw_previous_for(checkpoint, None, Screen::HEADLESS)
     }
 
     pub fn draw_previous_for(
         &mut self,
         checkpoint: &Checkpoint,
         slot: Option<u8>,
+        screen: Screen,
     ) -> Result<View, Fault> {
         if slot.is_some_and(|s| !(1..=self.state.slots).contains(&usize::from(s)))
             || checkpoint.frame < 1
@@ -344,7 +378,7 @@ impl Game {
         {
             return Err("expected previous confirmed boundary".into());
         }
-        self.draw_image(&checkpoint.image, slot)
+        self.draw_image(&checkpoint.image, slot, screen)
     }
 
     /// Select bounded post-update images before stepping. Initial is a normal draw.
@@ -365,7 +399,11 @@ impl Game {
     pub const MAX_PICTURES: usize = 6;
 
     /// Drain only after a successful dispatch, including a confirmation-only batch.
-    pub fn confirmed_picture(&mut self, slot: Option<u8>) -> Result<Option<(Frame, View)>, Fault> {
+    pub fn confirmed_picture(
+        &mut self,
+        slot: Option<u8>,
+        screen: Screen,
+    ) -> Result<Option<(Frame, View)>, Fault> {
         if slot.is_some_and(|s| !(1..=self.state.slots).contains(&usize::from(s))) {
             return Err("invalid local view".into());
         }
@@ -378,15 +416,20 @@ impl Game {
         };
         Ok(Some((
             tick,
-            self.draw_image(&image.ok_or("missing picture")?, slot)?,
+            self.draw_image(&image.ok_or("missing picture")?, slot, screen)?,
         )))
     }
 
-    fn draw_image(&mut self, image: &Image, slot: Option<u8>) -> Result<View, Fault> {
+    fn draw_image(
+        &mut self,
+        image: &Image,
+        slot: Option<u8>,
+        screen: Screen,
+    ) -> Result<View, Fault> {
         let vm = self.vm.as_mut().ok_or("Game instance stopped")?;
         let current = vm.save();
         vm.restore(image).map_err(Fault::Host)?;
-        let view = vm.draw(slot, slot.as_slice());
+        let view = vm.draw(slot, slot.as_slice(), screen, 0);
         vm.restore(&current).map_err(Fault::Host)?;
         if matches!(view, Err(Fault::Guest(_, Some(Stop::HostTimeout)))) {
             self.vm = None;

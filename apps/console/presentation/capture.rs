@@ -71,7 +71,7 @@ impl Capture {
     pub(crate) fn start(&mut self, game: &mut Game) -> Result<()> {
         if self.ticks[0] == -1 {
             let views = game
-                .draw(&[self.slot])
+                .draw_at(&[self.slot], Screen::new(self.request.size))
                 .map_err(|e| Failure::from(e).at(-1))?;
             self.frames.push(self.generation.record(-1, views));
         }
@@ -82,7 +82,7 @@ impl Capture {
     pub(crate) fn drain(&mut self, game: &mut Game) -> Result<()> {
         while let Some(&tick) = self.ticks.get(self.frames.len()) {
             let Some((actual, view)) = game
-                .confirmed_picture(self.slot)
+                .confirmed_picture(self.slot, Screen::new(self.request.size))
                 .map_err(|e| Failure::from(e).at(tick))?
             else {
                 break;

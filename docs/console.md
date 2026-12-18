@@ -218,7 +218,7 @@ The [pickup entry](../examples/pickup/main.luau) exposes its gameplay table as `
 
 For a clock or prompt, use `ax.text(2, "P1 READY  1:09", 8, 8, 0xffffffff)` in `draw`. Font 2 draws 8×8 printable ASCII, with `?` for other scalars. Font 1 keeps the digit face and hollow replacement box. Both advance eight logical units. Put each line in a separate call. Check the smallest view you support. For example, four side-by-side views at 640×256 each have 160 pixels of width. `ax.canvas(160,256)` keeps text at full size there. A 320-wide canvas shrinks the same text to four pixels high.
 
-Each view gets 10,000 work units for Luau and recording together. Allow 16 for fixed results and camera, one per local slot, 27 per mesh, 6 per rectangle and 16 per sprite or character, even for spaces, clipped text and missing handles. If a draw runs out, check the [recording costs and graphics bounds](render-measurements.md) and the last reported row. A CPU-only `run` does not call `draw`.
+Each view gets 10,000 work units for Luau and recording together. Allow 23 for fixed results, camera and display mapping, one per local slot, 27 per mesh, 6 per rectangle and 16 per sprite or character, even for spaces, clipped text and missing handles. If a draw runs out, check the [recording costs and graphics bounds](render-measurements.md) and the last reported row. A CPU-only `run` does not call `draw`.
 
 `Game::draw` saves one temporary 4 MiB image and restores it after each view, including errors. Draw-local changes, including captured values and RNG progress, do not persist even to the next view. Run `cargo test --locked --release -p ax-core --lib game::draw_tests -- --nocapture --test-threads=1` for rollback, effect isolation and cadence. A frame here covers both seats; maximum update burst excludes drawing.
 
@@ -248,6 +248,10 @@ If a later frame exceeds the work or planned graphics budget, Console keeps the 
 ## Local views
 
 The Console supplies the ordered player slots on this machine. In `draw`, choose the layout before recording the scene. A fighter can request one full screen with `ax.view("shared")`. A shooter can use `ax.view("split")` for a camera and HUD per local player. Existing `ax.view()` calls read the current view, initially slot-bound. A single player gets the full screen either way.
+
+Use the returned view's `width` and `height` in drawable pixels and `aspect` (width divided by height). A shared view and a spectator use the full display. Split views divide at whole columns, so two players at 1001×607 get widths 500 and 501. A split needs at least one pixel column per local player. Narrower targets return `target_size` unless the game chooses a shared view. Recompute framing in each draw. Resizing or switching F10 may call draw again without advancing the game.
+
+`ax-console draw` uses 1920×1080 by default. Add `--size 1001x607` after any `--local-slots` or `--spectator` and before `--out` to check other sizes without a GPU. Add `--fit` after the size for fractional scaling. Try the same options with `check-texture` to inspect actual pixels. [Room's guide](../examples/pickup/ROOM.txt) shows camera framing, corner anchors and the canvas mapping.
 
 ```luau
 local function draw()
