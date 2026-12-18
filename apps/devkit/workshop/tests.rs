@@ -1583,28 +1583,96 @@ fn paired_export() -> Result<()> {
     let app = App::start(Some(&flight))?;
     app.click("save")?;
     let mut app = App::start(Some(&flight))?;
-    app.click("assets")?;
-    let mut slot = None;
-    app.request_import(&mut slot, &jobs, &kit, root)?;
-    let mut assets = Vec::new();
-    while !app.poll_import(&mut slot, &mut assets, &budgets, |m| Ok(m.id.to_owned()))? {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert_eq!(assets, ["kite", "wing"]);
+    let refresh = |app: &mut App| -> Result<()> {
+        app.click("assets")?;
+        let mut slot = None;
+        app.request_import(&mut slot, &jobs, &kit, root)?;
+        assert!(slot.is_some());
+        let mut assets = Vec::new();
+        while !app.poll_import(&mut slot, &mut assets, &budgets, |m| Ok(m.id.to_owned()))? {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(assets, ["kite", "wing"]);
+        Ok(())
+    };
+    refresh(&mut app)?;
     export(&mut app, "flight", "flight.axrom", None)?;
     let cart = root.join("flight.axrom");
     let good = fs::read(&cart)?;
+    let sidecar = flight.join("wing/mesh.bin");
+    let bin = fs::read(&sidecar)?;
+    let stale = "Last import / Outdated sizes in bytes";
+    let current = format!("Export / {} bytes", good.len());
+    let report = |app: &App, heading: &str, failed: bool| -> Result<()> {
+        app.click("ledger")?;
+        assert_eq!(app.state.get::<bool>("importError")?, failed);
+        if failed {
+            painted_text(app, narrow, 88, 20, "Export failed")?;
+            app.click_at("summary", narrow)?;
+        }
+        for size in [narrow, SIZE] {
+            painted_text(app, size, 88, 20, heading)?;
+            assert!(app.labels(size)?.contains(&format!("final={}", good.len())));
+        }
+        app.click("back")?;
+        for size in [narrow, SIZE] {
+            painted_text(
+                app,
+                size,
+                8,
+                142,
+                if heading == stale {
+                    "Outdated: ROM "
+                } else {
+                    "ROM "
+                },
+            )?;
+        }
+        assert_eq!(fs::read(&cart)?, good);
+        Ok(())
+    };
+    let cancel = |app: &mut App, name: &str, submit: bool| -> Result<()> {
+        let mut slot = None;
+        app.enter("export", name)?;
+        app.request_import(&mut slot, &jobs, &kit, root)?;
+        assert!(slot.is_none());
+        if submit {
+            app.click("replace")?;
+            app.request_import(&mut slot, &jobs, &kit, root)?;
+            assert!(slot.is_some());
+        }
+        app.dispatch("Escape", "", [0.; 2], narrow)?;
+        app.request_import(&mut slot, &jobs, &kit, root)?;
+        assert!(slot.is_none() && app.play.is_none());
+        painted_text(app, narrow, 8, 490, "Export cancelled.")?;
+        Ok(())
+    };
+    for name in ["bad.txt", "flight.axrom"] {
+        cancel(&mut app, name, false)?;
+        report(&app, &current, false)?;
+    }
+    let mut cold = App::start(Some(&flight))?;
+    fs::remove_file(&sidecar)?;
+    export(&mut app, "flight", "flight.axrom", Some("wing/mesh.bin"))?;
+    report(&app, stale, true)?;
+    fs::copy(&cart, moved.join("last-good.axrom"))?;
+    export(&mut cold, "flight", "cold.axrom", Some("wing/mesh.bin"))?;
+    cold.check("not s.costs")?;
+    fs::write(&sidecar, &bin)?;
+    cancel(&mut app, "flight.axrom", true)?;
+    report(&app, stale, true)?;
+    export(&mut app, "flight", "flight.axrom", None)?;
     // Cancelling the CLI adapter means dropping its unpublished candidate.
     drop(crate::devkit::Job::export(&flight, &cart)?);
-    app.enter("export", "flight.axrom")?;
-    app.request_import(&mut slot, &jobs, &kit, root)?;
-    app.click("replace")?;
-    app.request_import(&mut slot, &jobs, &kit, root)?;
-    assert!(slot.is_some());
-    app.dispatch("Escape", "", [0.; 2], narrow)?;
-    app.request_import(&mut slot, &jobs, &kit, root)?;
-    assert!(slot.is_none() && app.play.is_none());
-    assert_eq!(fs::read(&cart)?, good);
+    for heading in [&current[..], "Saved project / Bytes"] {
+        report(&app, heading, false)?;
+        fs::remove_file(&sidecar)?;
+        cancel(&mut app, "flight.axrom", true)?;
+        report(&app, stale, false)?;
+        fs::write(&sidecar, &bin)?;
+        app.click("sceneBack")?;
+        refresh(&mut app)?;
+    }
     let partial = cart.with_added_extension("partial");
     let cli_partial = root.join("cli.axrom.partial");
     for p in [&partial, &cli_partial] {
@@ -1620,13 +1688,17 @@ fn paired_export() -> Result<()> {
         assert_eq!(fs::read(p)?, b"busy");
         fs::remove_file(p)?;
     }
-    let sidecar = flight.join("wing/mesh.bin");
-    let bin = fs::read(&sidecar)?;
-    fs::remove_file(&sidecar)?;
-    export(&mut app, "flight", "flight.axrom", Some("wing/mesh.bin"))?;
-    fs::copy(root.join("flight.axrom"), moved.join("last-good.axrom"))?;
-    fs::write(&sidecar, &bin)?;
+    report(&app, stale, true)?;
+    app.click("sceneBack")?;
+    refresh(&mut app)?;
+    let mut slot = None;
+    app.enter("export", "new.axrom")?;
+    app.request_import(&mut slot, &jobs, &root.join("missing.exe"), root)?;
+    assert!(slot.is_none());
+    app.click("back")?;
+    report(&app, stale, true)?;
     export(&mut app, "flight", "flight.axrom", None)?;
+    report(&app, &current, false)?;
     let source = flight.join("wing/mesh.gltf");
     let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&source)?)?;
     json["buffers"][0].as_object_mut().unwrap().remove("uri");

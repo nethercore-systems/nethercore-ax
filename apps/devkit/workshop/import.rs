@@ -572,6 +572,7 @@ fn import_process() -> Result<()> {
                 assert!(!app.poll_import(&mut slot, &mut assets, &budgets, geometry)?);
                 assert_eq!(app.state.get::<String>("message")?, "Export cancelled.");
                 assert_eq!(std::fs::read(&output)?, prior);
+                assert_eq!(assets, [240, 384]);
                 released(&dir)?;
                 continue;
             }
@@ -604,6 +605,11 @@ fn import_process() -> Result<()> {
         assert!(app.poll_import(&mut slot, &mut assets, &budgets, geometry)?);
         app.dispatch("up", "", cancel, size)?;
         assert!(!app.state.get::<bool>("request")?);
+        assert_eq!(assets, [240, 384]);
+        assert_eq!(
+            app.state.get::<mlua::Table>("costs")?.get::<bool>(3)?,
+            case != "commit"
+        );
         if case == "commit" {
             assert_eq!(app.state.get::<String>("message")?, "Already committed.");
             assert_eq!(std::fs::read(&output)?, candidate);
@@ -856,6 +862,10 @@ impl App {
             state.set("focus", "cancelExport")?;
             if state.get::<bool>("dirty")? || self._lease.is_none() {
                 return self.import_failed(&"Save changes before export.");
+            }
+            // Like Refresh, keep the last report but trust it again only after commit.
+            if let Some(costs) = state.get::<Option<mlua::Table>>("costs")? {
+                costs.set(3, true)?;
             }
         }
         let mut job = match Import::start(self, budgets, executable) {
