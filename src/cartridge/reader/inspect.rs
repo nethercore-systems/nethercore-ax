@@ -147,14 +147,19 @@ fn streams(rom: &Rom<'_>) -> Value {
         .expect("validated stream directory");
         let mut owners = Vec::new();
         for (id, i, usage, range, size) in rows {
-            assets[id] = if let Some(owner) = owners.get(i) {
+            assets[id] = if let Some((owner, _, _)) = owners.get(i) {
                 json!({"alias":owner, "stored":size})
             } else {
-                owners.push(id);
                 let before = bytes.len();
-                opus::payload(&mut bytes).expect("validated stream payload");
+                let body = opus::payload(&mut bytes).expect("validated stream payload");
+                let stream = opus::view(body, usage, range.clone()).expect("validated Opus index");
+                owners.push((id, stream.channels, stream.frames));
                 json!({"stored":size + before - bytes.len()})
             };
+            let (_, channels, frames) = owners[i];
+            assets[id]["channels"] = json!(channels);
+            assets[id]["sample_rate"] = json!(48000);
+            assets[id]["frames"] = json!(frames);
             assets[id]["usage"] = json!(usage);
             assets[id]["loop"] = json!((!range.is_empty()).then_some([range.start, range.end]));
         }

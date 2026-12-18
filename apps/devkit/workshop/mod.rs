@@ -65,6 +65,7 @@ const SOURCES: SourceLimits = SourceLimits {
     input_bytes: INPUT_BYTES,
     code_bytes: ax_core::game::Game::COMPILER_INPUT,
     extra_media: (8 << 20) - INPUT_BYTES,
+    pcm_bytes: ax_core::cartridge::export::document::INPUT_TOTAL,
 };
 
 impl App {

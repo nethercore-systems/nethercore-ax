@@ -96,7 +96,7 @@ pub(super) fn payload<'a>(bytes: &mut &'a [u8]) -> Check<&'a [u8]> {
     let len = word(take(bytes, 4)?) as usize;
     take(bytes, len)
 }
-fn view(mut bytes: &[u8], usage: Usage, range: Range<u32>) -> Check<Stream<'_>> {
+pub(super) fn view(mut bytes: &[u8], usage: Usage, range: Range<u32>) -> Check<Stream<'_>> {
     let header = take(&mut bytes, 11)?;
     let count = word(&header[7..]);
     let size = count

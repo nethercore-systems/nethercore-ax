@@ -25,23 +25,32 @@ struct Reads {
     inputs: Inputs,
     remaining: usize,
 }
-const INPUT_TOTAL: usize = super::super::budget::RESIDENT_LIMIT;
+pub const INPUT_TOTAL: usize = super::super::budget::RESIDENT_LIMIT;
 thread_local! {
     static READS: RefCell<Option<Reads>> = const { RefCell::new(None) };
 }
 
 pub(super) fn observe(root: &Path, name: &str, bytes: &[u8]) -> Result<(), Diagnostic> {
+    observe_input(root, name, bytes.len(), || Sha256::digest(bytes).into())
+}
+
+pub(super) fn observe_input(
+    root: &Path,
+    name: &str,
+    size: usize,
+    digest: impl FnOnce() -> [u8; 32],
+) -> Result<(), Diagnostic> {
     READS.with_borrow_mut(|reads| {
         if let Some(job) = reads {
             job.remaining = job
                 .remaining
-                .checked_sub(bytes.len())
+                .checked_sub(size)
                 .ok_or("Import input budget exceeded. Reduce source size.")?;
             let path = root
                 .strip_prefix(&job.root)
                 .map_err(|_| "Invalid source folder")?
                 .join(name);
-            let fingerprint = (bytes.len(), Sha256::digest(bytes).into());
+            let fingerprint = (size, digest());
             if job
                 .inputs
                 .0
@@ -103,14 +112,17 @@ impl Inputs {
                 limits.code_bytes
             } else if relative == Path::new(NAME) {
                 limits.input_bytes
+            } else if super::streams::source_name(&name) {
+                limits.media_bytes().max(limits.pcm_bytes)
             } else {
                 limits.media_bytes()
             };
             if *size > limit.min(remaining) {
                 return Err(format!("{name} exceeds the import allowance"));
             }
-            let actual = super::with_input(&file, format_args!("{name}:1"), *size, |input| {
-                let mut hashed = crate::peer::Hashed(input, Sha256::new());
+            let actual = super::with_input(&file, format_args!("{name}:1"), |input| {
+                use std::io::Read;
+                let mut hashed = crate::peer::Hashed(input.take(*size as u64 + 1), Sha256::new());
                 let len = std::io::copy(&mut hashed, &mut std::io::sink())?;
                 Ok((len, hashed.1.finalize()))
             })?;
@@ -158,7 +170,6 @@ struct Buffer {
     sources: SourceLimits,
     limits: Limits,
     declarations: Declarations,
-    audio_files: u32,
     saved: Rc<str>,
     versions: VecDeque<Rc<str>>,
     cursor: usize,
@@ -174,6 +185,23 @@ fn revision() -> Result<String, Diagnostic> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
+// Reserve work where validation actually reads a source. A path can change
+// from PCM to a buffered format between two Editor calls.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Work<'a>(Option<&'a Lua>);
+
+impl Work<'_> {
+    pub(super) fn reserve(self, bytes: usize) -> Result<usize, &'static str> {
+        let Some(lua) = self.0 else {
+            return Ok(usize::MAX);
+        };
+        let units = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX);
+        crate::host::charge_and_remaining(lua, units)
+            .map(|left| (left as usize).saturating_mul(1024))
+            .map_err(|_| "VM work budget exhausted")
+    }
+}
+
 impl Buffer {
     fn load(
         root: PathBuf,
@@ -186,9 +214,8 @@ impl Buffer {
         };
         let saved: Rc<str> = input(&root, NAME, limits)?.into();
         let declarations = encode_manifest(&saved)?;
-        let mut buffer = Self {
+        let buffer = Self {
             sources,
-            audio_files: 0,
             root,
             limits,
             declarations,
@@ -197,40 +224,52 @@ impl Buffer {
             cursor: 0,
             revision: revision()?,
         };
-        // Only reload can change declarations; count the files actually validated.
-        let mut limits = buffer.sources;
-        buffer.audio_files = buffer.catalog(&mut limits)?;
+        buffer.catalog(Work::default())?;
         Ok(buffer)
     }
 
-    fn catalog(&self, grant: &mut SourceLimits) -> Result<u32, Diagnostic> {
-        // A failed source read may have consumed the full allowance. Operations
-        // rejected before reaching the catalog do no media work.
-        let mut limits = *grant;
-        grant.extra_media = 0;
-        let mut seen = std::collections::BTreeSet::new();
+    fn catalog(&self, work: Work) -> Result<(), Diagnostic> {
+        let mut limits = self.sources;
         if !self.declarations.streams.is_empty() {
             check_root(&self.root)?;
-            super::streams::process(&self.root, &self.declarations.streams, &mut limits, None)?;
-            seen.extend(self.declarations.streams.values().map(|s| &s.name));
+            super::streams::process(
+                &self.root,
+                &self.declarations.streams,
+                &mut limits,
+                None,
+                work,
+            )?;
         }
-        let mut remaining = limits.media_bytes();
-        if !self.declarations.atlases.is_empty() {
-            check_root(&self.root)?;
-            super::pack_atlases(&self.root, &self.declarations.atlases, &mut remaining, None)?;
-        }
-        for mesh in &self.declarations.mesh {
-            check_root(&self.root)?;
-            mesh.prepare(&self.root, &mut remaining)?;
-        }
-        grant.extra_media = remaining.min(limits.extra_media);
+        let mut seen = std::collections::BTreeSet::new();
         for (id, name) in &self.declarations.trackers {
             if seen.insert(name) {
                 check_root(&self.root)?;
-                super::trackers::load(&self.root, id, name, self.limits.input_bytes)?;
+                work.reserve(limits.input_bytes)?;
+                super::trackers::load(&self.root, id, name, limits.input_bytes)?;
             }
         }
-        Ok(seen.len() as u32)
+
+        // Bound buffered artwork by the remaining dispatch. On failure the
+        // importer may already have consumed the entire extension.
+        let extra = limits.extra_media.min(work.reserve(0)?);
+        let mut remaining = limits.input_bytes.saturating_add(extra);
+        let result = (|| {
+            if !self.declarations.atlases.is_empty() {
+                check_root(&self.root)?;
+                super::pack_atlases(&self.root, &self.declarations.atlases, &mut remaining, None)?;
+            }
+            for mesh in &self.declarations.mesh {
+                check_root(&self.root)?;
+                mesh.prepare(&self.root, &mut remaining)?;
+            }
+            Ok(())
+        })();
+        work.reserve(if result.is_ok() {
+            extra.saturating_sub(remaining)
+        } else {
+            extra
+        })?;
+        result
     }
 
     fn unchanged(&self) -> Result<(), Diagnostic> {
@@ -240,7 +279,7 @@ impl Buffer {
         Ok(())
     }
 
-    fn validate(&self, source: &str, limits: &mut SourceLimits) -> Result<(), Diagnostic> {
+    fn validate(&self, source: &str, work: Work) -> Result<(), Diagnostic> {
         let candidate = encode_manifest(source)?;
         let base = &self.declarations;
         // A record grant cannot rewrite its own schema, asset ID or Game contract.
@@ -254,7 +293,7 @@ impl Buffer {
         {
             return Err(Diagnostic::new("scope", "changed project declarations"));
         }
-        self.catalog(limits)?;
+        self.catalog(work)?;
         self.unchanged()
     }
 
@@ -263,7 +302,7 @@ impl Buffer {
         op: &str,
         revision_read: &Value,
         candidate: &Value,
-        limits: &mut SourceLimits,
+        work: Work,
     ) -> Result<(), Diagnostic> {
         if !matches!(revision_read, Value::String(s) if *s == self.revision.as_str()) {
             return Err(Diagnostic::new("stale", "read the current revision"));
@@ -271,7 +310,7 @@ impl Buffer {
         let current = &self.versions[self.cursor];
         match op {
             "save" => {
-                self.validate(current, limits)?;
+                self.validate(current, work)?;
                 replace(
                     &self.root.join(NAME),
                     current.as_bytes(),
@@ -289,7 +328,7 @@ impl Buffer {
                     return Err(Diagnostic::new("limit", "candidate exceeds host allowance"));
                 }
                 let source = s.to_str().map_err(|_| "expected UTF-8 text")?;
-                self.validate(&source, limits)?;
+                self.validate(&source, work)?;
                 if *source == **current {
                     return Ok(());
                 }
@@ -325,7 +364,7 @@ impl Buffer {
                 }
                 .filter(|&i| i < self.versions.len())
                 .ok_or_else(|| Diagnostic::new("history_empty", "no such version"))?;
-                self.validate(&self.versions[i], limits)?;
+                self.validate(&self.versions[i], work)?;
                 self.revision = revision()?;
                 self.cursor = i;
             }
@@ -556,31 +595,19 @@ impl Project {
                             return refused(lua, Diagnostic::new("scope", "unknown document"));
                         }
                         let mut b = project.borrow_mut();
-                        // Reserve work at the host's worst-case input size per call.
-                        let units = b.limits.units();
-                        let work = if op == "read" {
-                            units
-                        } else {
-                            units
-                                .saturating_mul(1 + b.audio_files)
-                                .saturating_add(b.declarations.streams.len() as u32)
-                                .saturating_add(b.declarations.trackers.len() as u32)
-                        };
-                        let left = crate::host::charge_and_remaining(lua, work)?;
+                        charge_native(lua, b.limits.units())?;
                         if op != "read" {
-                            // No guest runs during validation. Bound large reads by the
-                            // remaining dispatch, then charge only the extra KiB used.
-                            let mut limits = b.sources;
-                            limits.extra_media =
-                                limits.extra_media.min((left as usize).saturating_mul(1024));
-                            let available = limits.extra_media;
+                            charge_native(
+                                lua,
+                                (b.declarations.streams.len() + b.declarations.trackers.len())
+                                    as u32,
+                            )?;
+                            let work = Work(Some(lua));
                             let check = if op == "list" {
-                                b.catalog(&mut limits).map(drop)
+                                b.catalog(work)
                             } else {
-                                b.change(op, &rev, &candidate, &mut limits)
+                                b.change(op, &rev, &candidate, work)
                             };
-                            let used = available - limits.extra_media;
-                            charge_native(lua, used.div_ceil(1024) as u32)?;
                             if let Err(e) = check {
                                 return refused(lua, e);
                             }

@@ -455,9 +455,10 @@ fn source_folder(root: &Path, relative: &Path) -> Result<PathBuf, &'static str> 
 /// Read at most limit + 1 bytes so callers can reject oversized inputs.
 /// Use a logical label, never the host path, in Workshop and CLI diagnostics.
 pub fn read_input(path: &Path, label: impl fmt::Display, limit: usize) -> Result<Vec<u8>, String> {
-    with_input(path, label, limit, |mut file| {
+    with_input(path, label, |file| {
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        file.take((limit as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
         Ok(bytes)
     })
 }
@@ -465,8 +466,7 @@ pub fn read_input(path: &Path, label: impl fmt::Display, limit: usize) -> Result
 fn with_input<T>(
     path: &Path,
     label: impl fmt::Display,
-    limit: usize,
-    read: impl FnOnce(io::Take<File>) -> io::Result<T>,
+    read: impl FnOnce(File) -> io::Result<T>,
 ) -> Result<T, String> {
     let read_error = |error: io::Error| {
         // Put the cause and next step first: Workshop may show only 36 characters.
@@ -493,14 +493,18 @@ fn with_input<T>(
         return Err(format!("{label}: {action}"));
     }
     let file = File::open(path).map_err(read_error)?;
-    read(file.take((limit as u64).saturating_add(1))).map_err(read_error)
+    read(file).map_err(read_error)
 }
 
-fn read_bytes(project: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Diagnostic> {
+fn source_path(project: &Path, name: &str) -> Result<PathBuf, Diagnostic> {
     let path = Path::new(name);
     let folder = source_folder(project, path.parent().ok_or("Invalid source path")?)
         .map_err(|why| Diagnostic::new("io", format!("{name}:1: {why}")))?;
-    let file = folder.join(path.file_name().ok_or("Invalid source path")?);
+    Ok(folder.join(path.file_name().ok_or("Invalid source path")?))
+}
+
+fn read_bytes(project: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Diagnostic> {
+    let file = source_path(project, name)?;
     let bytes = read_input(&file, format_args!("{name}:1"), limit)
         .map_err(|detail| Diagnostic::new("io", detail))?;
     document::observe(project, name, &bytes)?;
@@ -603,6 +607,8 @@ pub struct SourceLimits {
     pub input_bytes: usize,
     pub code_bytes: usize,
     pub extra_media: usize,
+    /// Streaming PCM can be larger than the buffered media allowance.
+    pub pcm_bytes: usize,
 }
 
 impl From<usize> for SourceLimits {
@@ -611,6 +617,7 @@ impl From<usize> for SourceLimits {
             input_bytes,
             code_bytes: input_bytes,
             extra_media: 0,
+            pcm_bytes: input_bytes,
         }
     }
 }
@@ -649,8 +656,14 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     drop(source);
     let mut audio = Vec::new();
     let mut modules = Vec::new();
-    let streams =
-        streams::process(project, &streams, &mut limits, Some(&mut audio)).map_err(|e| e.detail)?;
+    let streams = streams::process(
+        project,
+        &streams,
+        &mut limits,
+        Some(&mut audio),
+        document::Work::default(),
+    )
+    .map_err(|e| e.detail)?;
     let trackers = trackers::pack(project, trackers, limit, &mut modules)?;
     let mut remaining = limits.media_bytes().min(super::budget::RESIDENT_LIMIT);
     let mut sheets = Vec::new();
