@@ -29,6 +29,26 @@ fn focused() -> Seats<u8> {
     s
 }
 
+#[test]
+fn peer_owns_only_space() {
+    let schema = ActionSchema::new(&[ax_core::input::Action {
+        name: "move",
+        kind: ActionKind::Button,
+    }])
+    .unwrap();
+    let mut s = Seats::<u8>::peer(&schema).unwrap();
+    s.focus(0, true, || unreachable!()).unwrap();
+    s.inside = true;
+    s.command(0, KeyCode::F8, || [false; 2]).unwrap();
+    s.command(0, KeyCode::F2, || unreachable!()).unwrap();
+    s.device(0, 1, mouse(Pressed)).unwrap();
+    s.device(0, 2, key(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['P', 'I']);
+    s.focus(at(1), false, || unreachable!()).unwrap();
+    assert_eq!(pair(&mut s, 1), ['R', 'I']);
+    assert!(s.transfers.is_empty() && !s.shared);
+}
+
 fn armed(right: bool) -> Seats<u8> {
     let mut s = focused();
     s.command(0, KeyCode::F8, || [false, right]).unwrap();

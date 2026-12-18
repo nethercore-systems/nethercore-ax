@@ -9,7 +9,10 @@ use ax_core::{
 };
 use ggrs::SessionState;
 use std::{cell::RefCell, path::Path, rc::Rc};
-use wire::{Phase, Wire};
+#[cfg(windows)]
+pub(super) use wire::Invitation;
+use wire::Phase;
+pub(super) use wire::Wire;
 
 const PREFIX: usize = 8;
 const SYNC_TIMEOUT: Duration = Duration::from_secs(2);
@@ -159,6 +162,70 @@ fn agree<'a>(
     Ok(peers)
 }
 
+#[cfg(windows)]
+pub(super) fn window(
+    events: &mut winit::event_loop::EventLoop<()>,
+    budgets: &Budgets,
+    wire: Wire,
+    context: &Context,
+    file: std::fs::File,
+    recording: Option<(&[u8], &[u8])>,
+    options: (Option<u16>, [u8; 32]),
+) -> Result<Vec<String>> {
+    // Retained seat frame, correction and next view, apart from #428.
+    let _charge = reserve_views(budgets, 3)?;
+    let mut run = Run::default();
+    play(
+        &mut run,
+        budgets,
+        wire,
+        context,
+        file,
+        Route::Window {
+            events,
+            recording,
+            options,
+        },
+    )?;
+    let peer = run.peer.unwrap();
+    let hud = peer.hud_trace.unwrap();
+    let mut lines = vec![format!(
+        "Seat {}   Confirmed ticks: {}   Rollback depth: {}",
+        peer.slot, hud.rows, run.work.max_depth
+    )];
+    if let Some(result) = run.result {
+        lines.push(format!(
+            "Tick {}   {:?} by {}: {}",
+            result.tick,
+            result.outcome.kind,
+            if result.outcome.teams { "team" } else { "seat" },
+            result
+                .outcome
+                .values
+                .iter()
+                .map(|(id, n)| format!("{id}: {n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for (name, hash) in [
+        ("HUD", hud.sha256),
+        ("Rects", peer.trace_sha256.unwrap()),
+        (
+            "ROM",
+            run.identity["rom_sha256"].as_str().unwrap().to_string(),
+        ),
+        (
+            "Build",
+            run.identity["player_sha256"].as_str().unwrap().to_string(),
+        ),
+    ] {
+        lines.push(format!("{name:6} {}", &hash[..32]));
+        lines.push(format!("       {}", &hash[32..]));
+    }
+    Ok(lines)
+}
+
 fn history_error(_: GgrsError) -> Failure {
     Failure::host("peer_history", "peer")
 }
@@ -252,27 +319,111 @@ pub(super) fn execute<'a>(
     };
     run.requested = Some(ticks);
     let (context, hash) = input::session(session)?;
-    let build = files::console_hash().map_err(|_| Failure::host("hash_failed", "console"))?;
-    let mut wire = Wire::open(dir, port.parse().map_err(|_| usage())?)?;
-    let owner = if wire.slot == 1 {
-        wire.local.peer
-    } else {
-        wire.remote.peer
-    };
-    let seats = [(1, owner), (2, 1 - owner)];
-    let setup = Setup::read(
+    let wire = Wire::open(dir, port.parse().map_err(|_| usage())?)?;
+    play(
+        run,
         budgets,
-        files::open(path, "rom")?,
+        wire,
         &context,
-        &seats,
-        wire.local,
-        build.into(),
+        files::open(path, "rom")?,
+        Route::Command {
+            dir,
+            schema,
+            input,
+            ticks,
+            late,
+            sink,
+            hash,
+        },
     )
-    .map_err(|e| Failure::input("peer_admission", "session").detail(e))?;
-    let source = input::script_schema(schema, setup.schema())?;
-    let (samples, inputs) = input::samples(Some(input), setup.schema(), &source, 1, ticks)?;
+}
+
+enum Route<'a> {
+    Command {
+        dir: &'a Path,
+        schema: &'a str,
+        input: &'a str,
+        ticks: u16,
+        late: Option<u16>,
+        sink: Sink,
+        hash: String,
+    },
+    #[cfg(windows)]
+    Window {
+        events: &'a mut winit::event_loop::EventLoop<()>,
+        recording: Option<(&'a [u8], &'a [u8])>,
+        options: (Option<u16>, [u8; 32]),
+    },
+}
+
+fn play<'a>(
+    run: &mut Run<'a>,
+    budgets: &'a Budgets,
+    mut wire: Wire,
+    context: &Context,
+    file: std::fs::File,
+    route: Route<'_>,
+) -> Result<()> {
+    let build = files::console_hash().map_err(|_| Failure::host("hash_failed", "console"))?;
+    let seats = wire.seats();
+    let setup = Setup::read(budgets, file, context, &seats, wire.local, build.into())
+        .map_err(|e| Failure::input("peer_admission", "session").detail(e))?;
+    #[cfg(windows)]
+    let mut window = None;
+    let (dir, sink, ticks, late, samples) = match route {
+        Route::Command {
+            dir,
+            schema,
+            input,
+            ticks,
+            late,
+            sink,
+            hash,
+        } => {
+            let source = input::script_schema(schema, setup.schema())?;
+            let (samples, inputs) = input::samples(Some(input), setup.schema(), &source, 1, ticks)?;
+            run.identity["context_sha256"] = json!(hash);
+            run.identity["inputs_sha256"] = json!(inputs);
+            (dir, sink, ticks, late, samples)
+        }
+        #[cfg(windows)]
+        Route::Window {
+            events,
+            recording,
+            options: (late, digest),
+        } => {
+            if setup.rom_sha256() != digest {
+                return Err(Failure::input("changed_rom", "rom"));
+            }
+            window = Some(events);
+            let (ticks, samples) = if let Some((schema, bytes)) = recording {
+                let source = input::schema_bytes(schema, setup.schema())?;
+                let ticks = u16::try_from(bytes.len() / Sample::BYTE_LEN)
+                    .ok()
+                    .filter(|n| (1..=MAX_TICKS).contains(n))
+                    .ok_or_else(|| Failure::input("recording_length", "inputs"))?;
+                (
+                    ticks,
+                    input::decode(bytes, setup.schema(), &source, 1, ticks)?.0,
+                )
+            } else {
+                (MAX_TICKS, Vec::new())
+            };
+            if late.is_some_and(|t| t >= ticks - 1) {
+                return Err(Failure::input("late_range", "inputs"));
+            }
+            if !matches!(
+                setup.schema().declarations(),
+                [(_, ax_core::input::ActionKind::Button)]
+            ) {
+                return Err(Failure::input("expected_one_button", "actions"));
+            }
+            (Path::new(""), Sink::Rects, ticks, late, samples)
+        }
+    };
+    let source = setup.schema().clone();
+    let graphics = matches!(sink, Sink::Slow | Sink::Texture);
     run.identity["player_sha256"] = json!(format!("{build:x}"));
-    run.identity["context_sha256"] = json!(hash);
     run.identity["rom_sha256"] = json!(
         setup
             .rom_sha256()
@@ -280,7 +431,6 @@ pub(super) fn execute<'a>(
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     );
-    run.identity["inputs_sha256"] = json!(inputs);
     run.identity["hz"] = json!(TICK_HZ);
     run.identity["owners"] = json!(seats);
     run.identity["local_peer"] = json!(wire.local.peer);
@@ -295,7 +445,7 @@ pub(super) fn execute<'a>(
     };
     let link = Rc::<RefCell<Link>>::default();
     let result = (|| {
-        let mut peers = agree(&mut wire, setup, &context, ticks, late)?;
+        let mut peers = agree(&mut wire, setup, context, ticks, late)?;
         receipt.agreed = true;
         let cart = peers.cartridge();
         let rom = cart.installed().unwrap();
@@ -350,8 +500,17 @@ pub(super) fn execute<'a>(
             None => Ok(view),
         };
         let mut trace = matches!(sink, Sink::Rects | Sink::Texture).then(Trace::default);
-        for (index, sample) in samples.iter().enumerate() {
-            let tick = index as Frame;
+        #[cfg(windows)]
+        let local = window.as_ref().map(|_| wire.slot);
+        #[cfg(not(windows))]
+        let local: Option<u8> = None;
+        #[cfg(windows)]
+        let initial = local.map(|slot| game.draw(&[Some(slot)])).transpose()?;
+        let mut step = |sample: &Sample| -> Result<_> {
+            let tick = game.frame();
+            let index = tick as usize;
+            let mut previous = None;
+            let mut current = None;
             let predict = Some(index as u16) == late;
             let packet = peers
                 .encode(wire.slot, tick, &source, std::slice::from_ref(sample))
@@ -411,10 +570,16 @@ pub(super) fn execute<'a>(
                         .as_ref()
                         .and_then(|cell| cell.data())
                         .ok_or_else(|| Failure::host("peer_checkpoint", "game"))?;
+                    if let Some(slot) = local {
+                        previous = Some(game.draw_previous_for(&image, Some(slot))?);
+                    }
                     let view = present(tick - 1, false, game.draw_previous(&image)?)?;
                     if let Some(trace) = &mut trace {
                         receipt.record(trace, view);
                     }
+                }
+                if let Some(slot) = local {
+                    current = Some(game.draw(&[Some(slot)])?.remove(0));
                 }
                 let view = present(tick, predict, game.draw(&[None])?.remove(0))?;
                 if predict {
@@ -431,6 +596,28 @@ pub(super) fn execute<'a>(
             if predict {
                 // Withhold both datagrams until the speculative step is complete.
                 deliver(history.tick())?;
+            }
+            Ok((previous, current, predict))
+        };
+        #[cfg(windows)]
+        if let Some(events) = window {
+            presentation::peer(
+                events,
+                rom,
+                budgets,
+                initial.unwrap(),
+                presentation::Peer {
+                    slot: local.unwrap(),
+                    ticks,
+                    samples: &samples,
+                    step: Box::new(&mut step),
+                    schema: &source,
+                },
+            )?;
+        }
+        if local.is_none() {
+            for sample in &samples {
+                step(sample)?;
             }
         }
         let hud_trace = trace.map(|trace| {

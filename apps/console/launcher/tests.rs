@@ -72,7 +72,7 @@ fn round_trip() {
     assert!(
         !menu
             .event("Enter", point, |session| {
-                assert!(!session);
+                assert_eq!(session, Choice::Cartridge);
                 Ok(Some(cart.clone()))
             })
             .unwrap()
@@ -107,7 +107,7 @@ fn round_trip() {
     assert!(
         !menu
             .event("Enter", point, |session| {
-                assert!(session);
+                assert_eq!(session, Choice::Session);
                 Ok(Some("examples/pickup/session.json".into()))
             })
             .unwrap()
@@ -152,4 +152,81 @@ fn system_failure_is_fatal() {
             Err(SystemFailure)
         ));
     }
+}
+
+#[test]
+fn peer_actions() {
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    let path = std::env::temp_dir().join(format!("peer-menu-{}.axrom", std::process::id()));
+    build(Path::new("examples/pickup"))
+        .unwrap()
+        .publish(&path)
+        .unwrap();
+    menu.select(path.clone()).unwrap();
+    fs::remove_file(path).unwrap();
+    menu.session(Path::new("examples/pickup/session.json"))
+        .unwrap();
+    let request = |event, y| menu.dispatch(event, [32., y]).unwrap().0;
+    request("reset", 0.);
+    request("Down", 0.);
+    request("Down", 0.);
+    assert_eq!(
+        request("Enter", 0.)
+            .as_string()
+            .unwrap()
+            .as_bytes()
+            .as_ref(),
+        b"host"
+    );
+    request("down", 126.);
+    request("blur", 0.);
+    assert!(request("up", 126.).is_nil());
+    request("down", 126.);
+    assert_eq!(
+        request("up", 126.).as_string().unwrap().as_bytes().as_ref(),
+        b"host"
+    );
+    for event in ["Down", "Enter", "Down", "Down", "1", "7", "9"] {
+        assert!(!key(&mut menu, event));
+    }
+    assert_eq!((menu.seat, menu.late), (2, Some(179)));
+    assert!(!menu.paint(&budgets).unwrap().0.is_empty());
+    for _ in 0..3 {
+        key(&mut menu, "Backspace");
+    }
+    assert_eq!(menu.late, None);
+    // The same bundled handler exposes Join only in the invited role.
+    // Inspect requests, never launch another test executable or open a window.
+    menu.invited = true;
+    let action = |event, y| menu.dispatch(event, [32., y]).unwrap().0;
+    action("reset", 0.);
+    action("Down", 0.);
+    action("Down", 0.);
+    assert_eq!(
+        action("Enter", 0.).as_string().unwrap().as_bytes().as_ref(),
+        b"join"
+    );
+    action("down", 126.);
+    assert_eq!(
+        action("up", 126.).as_string().unwrap().as_bytes().as_ref(),
+        b"join"
+    );
+    menu.waiting = true;
+    assert_eq!(
+        menu.dispatch("Escape", [-1.; 2])
+            .unwrap()
+            .0
+            .as_string()
+            .unwrap()
+            .as_bytes()
+            .as_ref(),
+        b"cancel"
+    );
+    assert!(!key(&mut menu, "Escape"));
+    assert!(!menu.invited && !menu.waiting && menu.connection.is_none());
+    key(&mut menu, "Escape");
+    assert!(menu.selected.is_none() && menu.setup.is_none() && !menu.waiting);
+    assert_eq!(menu.seat, 1);
+    assert_eq!(budgets.usage(Pool::Resident).live, 0);
 }

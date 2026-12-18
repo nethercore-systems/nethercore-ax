@@ -15,7 +15,7 @@ fn render(matrix: &Value) -> (String, String) {
     let variants = &matrix["observations"]["variants"];
     let mut filter = json!({"schema":1, "packages":build["packages"], "membership_sha256":build["membership_sha256"]});
     let mut text = String::from(
-        "# Luau availability by profile\n\nGenerated from the [checked inventory](../CONTRIBUTING.md#check-installed-luau-access-340). See [Game source admission](luau-reference.md#game-source) and [AX APIs and fixtures](luau-reference.md). These are observations and scoped decisions, not compatibility promises.\n\n",
+        "# Luau availability by profile\n\nGenerated from the [checked inventory](core-vm.md#check-installed-luau-access-340). See [Game source admission](luau-reference.md#game-source) and [AX APIs and fixtures](luau-reference.md). These are observations and scoped decisions, not compatibility promises.\n\n",
     );
     for (name, package) in build["packages"].as_object().unwrap() {
         writeln!(text, "- {name} `{}`", package["version"].as_str().unwrap()).unwrap();

@@ -1072,10 +1072,14 @@ fn finish(mut host: Host<'_>) -> Result<Value> {
 mod offline;
 #[cfg(windows)]
 pub use offline::play;
+#[cfg(windows)]
+pub(crate) use offline::{Peer, peer};
 
 struct Host<'a> {
     #[cfg(windows)]
     offline: Option<offline::Offline>,
+    #[cfg(windows)]
+    peer: Option<Peer<'a>>,
     asset: Option<(&'a Rom<'a>, Generation)>,
     budgets: &'a Budgets,
     frames: &'a mut [Recording],
@@ -1105,6 +1109,8 @@ impl<'a> Host<'a> {
             local: None,
             #[cfg(windows)]
             offline: None,
+            #[cfg(windows)]
+            peer: None,
             active: None,
             failure: None,
             resized: false,
@@ -1125,7 +1131,19 @@ impl<'a> Host<'a> {
             events.listen_device_events(winit::event_loop::DeviceEvents::WhenFocused);
             attrs
                 .with_active(self.offline.is_some())
-                .with_title(seats.title())
+                .with_title(if let Some(p) = &self.peer {
+                    let source = if p.samples.is_empty() {
+                        "F8: Enable Space"
+                    } else {
+                        "Recorded input"
+                    };
+                    format!(
+                        "Nethercore AX Console | Seat {} | {source} | Esc: Disconnect",
+                        p.slot
+                    )
+                } else {
+                    seats.title()
+                })
         } else {
             attrs
         };
@@ -1148,10 +1166,59 @@ impl<'a> Host<'a> {
         let native = Native::new(display.ok_or_else(|| fault("surface"))?);
         self.active = Some((window, native, scene));
         #[cfg(windows)]
-        if self.offline.is_some()
+        if (self.offline.is_some() || self.peer.is_some())
             && let Some((origin, _)) = &mut self.local
         {
             *origin = Instant::now();
+            events.set_control_flow(ControlFlow::Poll);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn peer_tick(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        let Some((window, native, scene)) = &mut self.active else {
+            return Ok(());
+        };
+        let (origin, seats) = self.local.as_mut().unwrap();
+        let peer = self.peer.as_mut().unwrap();
+        let current = &mut self.frames[0];
+        let tick = current.tick + 1;
+        let due = *origin + Duration::from_nanos(crate::tick_deadline_ns(tick as u32));
+        if Instant::now() < due {
+            events.set_control_flow(ControlFlow::WaitUntil(due));
+            return Ok(());
+        }
+        let sample = if peer.samples.is_empty() {
+            &seats.row(tick).map_err(|_| fault("local_input"))?[0]
+        } else {
+            &peer.samples[tick as usize]
+        };
+        let (previous, next, predicted) = (peer.step)(sample)?;
+        let size @ [w, h]: [u32; 2] = window.inner_size().into();
+        // Skip obsolete ordinary redraws if the display is slower than 120 Hz.
+        // Never skip the predicted, corrected or immediately following view.
+        let last = tick + 1 == i32::from(peer.ticks);
+        let show = last
+            || predicted
+            || previous.is_some()
+            || origin.elapsed().as_nanos() < u128::from(crate::tick_deadline_ns(tick as u32 + 1));
+        for (frame, view) in [(tick - 1, previous), (tick, next)] {
+            let Some(view) = view else { continue };
+            *current = scene.generation.record(frame, vec![view]);
+            current.predicted = frame == tick && predicted;
+            if show && w > 0 && h > 0 && window.is_minimized() != Some(true) {
+                scene.frame(current, size, Some((window, native)), &mut self.proof)?;
+            }
+        }
+        // Keep a recorded prediction visible for inspection without sleeping
+        // the event thread or shifting physical input timestamps.
+        if predicted && !peer.samples.is_empty() {
+            *origin += Duration::from_millis(500);
+        }
+        if last {
+            events.exit();
+        } else {
             events.set_control_flow(ControlFlow::Poll);
         }
         Ok(())
@@ -1162,7 +1229,7 @@ impl<'a> Host<'a> {
             return Ok(());
         };
         #[cfg(windows)]
-        if let Some(offline) = &mut self.offline
+        if (self.offline.is_some() || self.peer.is_some())
             && let WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
@@ -1173,14 +1240,23 @@ impl<'a> Host<'a> {
             && !event.repeat
         {
             use winit::keyboard::KeyCode;
-            if event.physical_key == KeyCode::F5 || event.physical_key == KeyCode::Escape {
-                offline.reset = event.physical_key == KeyCode::F5;
+            if event.physical_key == KeyCode::Escape
+                || (event.physical_key == KeyCode::F5 && self.offline.is_some())
+            {
+                if let Some(offline) = &mut self.offline {
+                    offline.reset = event.physical_key == KeyCode::F5;
+                }
                 events.exit();
                 return Ok(());
             }
         }
         #[cfg(windows)]
-        if let Some((origin, seats)) = &mut self.local {
+        if self
+            .peer
+            .as_ref()
+            .is_none_or(|peer| peer.samples.is_empty())
+            && let Some((origin, seats)) = &mut self.local
+        {
             seats.window(origin.elapsed().as_nanos() as u64, &event)?;
         }
         let size: [u32; 2] = window.inner_size().into();
@@ -1243,6 +1319,10 @@ impl ApplicationHandler for Host<'_> {
         if !events.exiting()
             && self.failure.is_none()
             && let Some((origin, seats)) = &mut self.local
+            && self
+                .peer
+                .as_ref()
+                .is_none_or(|peer| peer.samples.is_empty())
             && let Err(e) = seats.device(origin.elapsed().as_nanos() as u64, id, event)
         {
             self.failure = Some(e);
@@ -1266,6 +1346,14 @@ impl ApplicationHandler for Host<'_> {
         }
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        #[cfg(windows)]
+        if !events.exiting() && self.peer.is_some() {
+            if let Err(e) = self.peer_tick(events) {
+                self.failure = Some(e);
+                events.exit();
+            }
+            return;
+        }
         #[cfg(windows)]
         if !events.exiting()
             && let Some(offline) = &mut self.offline
@@ -1551,6 +1639,8 @@ fn surface_admission() {
             frames: &mut frames,
             local: None,
             offline: None,
+            #[cfg(windows)]
+            peer: None,
             proof: Proof {
                 check: false,
                 dir: Path::new("."),

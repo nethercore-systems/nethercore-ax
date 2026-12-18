@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Pool,
-    launcher::{Launcher, route},
+    launcher::{Choice, Launcher, route},
 };
 use ax_core::cartridge::export::build;
 use std::fs;
@@ -62,7 +62,7 @@ fn room_switch() {
         menu.select(path.clone()).unwrap();
         menu.event("reset", [-1.; 2], |_| unreachable!()).unwrap();
         menu.event("Enter", [-1.; 2], |setup| {
-            assert!(setup);
+            assert_eq!(setup, Choice::Session);
             Ok(Some(session.clone()))
         })
         .unwrap();
@@ -169,7 +169,7 @@ fn reset_and_switch() {
             assert!(
                 !menu
                     .event("Enter", [-1.; 2], |s| {
-                        assert!(!s);
+                        assert_eq!(s, Choice::Cartridge);
                         Ok(Some(path.clone()))
                     })
                     .unwrap()
@@ -182,7 +182,7 @@ fn reset_and_switch() {
         assert!(
             !menu
                 .event("Enter", [-1.; 2], |s| {
-                    assert!(s);
+                    assert_eq!(s, Choice::Session);
                     Ok(Some(session.clone()))
                 })
                 .unwrap()

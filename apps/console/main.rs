@@ -609,25 +609,8 @@ impl<'a> Run<'a> {
         while self.forward < i32::from(ticks) {
             #[cfg(windows)]
             if let Feed::Desktop(desktop, _) = &mut feed {
-                if self.paired {
-                    use std::{os::windows::io::AsRawHandle, ptr::null_mut};
-                    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-                    // SAFETY: only probe our private launch pipe. No input data
-                    // enters Game. Closing the writer is equivalent to closing the window.
-                    let pipe = std::io::stdin();
-                    if unsafe {
-                        PeekNamedPipe(
-                            pipe.as_raw_handle(),
-                            null_mut(),
-                            0,
-                            null_mut(),
-                            null_mut(),
-                            null_mut(),
-                        )
-                    } == 0
-                    {
-                        return Err(Failure::host("window_closed", "window"));
-                    }
+                if self.paired && pipe_bytes(&std::io::stdin()).is_none() {
+                    return Err(Failure::host("window_closed", "window"));
                 }
                 desktop.pump(game, origin)?;
             }
@@ -861,6 +844,25 @@ Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
 On Windows, window also accepts --split-kbm instead of INPUT [--paced].
 Peer requires a provisioned loopback session. Use regular files and a new
 output folder name in the current directory.";
+
+#[cfg(windows)]
+fn pipe_bytes(pipe: &impl std::os::windows::io::AsRawHandle) -> Option<u32> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+    let mut bytes = 0;
+    // SAFETY: live borrowed handle, no data read; a closed writer cancels the operation.
+    (unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut bytes,
+            null_mut(),
+        )
+    } != 0)
+        .then_some(bytes)
+}
 
 fn main() -> ExitCode {
     ax_core::game::init_compiler();

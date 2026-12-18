@@ -1,4 +1,4 @@
-//! One live local installation. No recording files, transport or tick deadline.
+//! One desktop installation per play. Return to the same System event loop.
 use super::{Budgets, EventLoop, Failure, Generation, Host, Instant, Path, Proof, Result, Rom};
 use crate::{
     ActionSchema, Checkpoint, Game, InputSession, LocalOnly, MAX_STALLS, PlayerType, WINDOW,
@@ -57,30 +57,91 @@ pub fn play(
     let _charge = reserve_views(budgets, 2)?;
     let generation = Generation::default();
     let mut frames = [generation.record(-1, game.draw(&[Some(1), Some(2)])?)];
+    install(
+        events,
+        asset,
+        budgets,
+        generation,
+        &mut frames,
+        seats,
+        (Some(Offline::new(game, schema)?), None),
+    )
+}
+
+type Step<'a> =
+    dyn FnMut(&crate::Sample) -> Result<(Option<crate::View>, Option<crate::View>, bool)> + 'a;
+
+pub(crate) struct Peer<'a> {
+    pub slot: u8,
+    pub schema: &'a ActionSchema,
+    pub ticks: u16,
+    pub samples: &'a [crate::Sample],
+    pub step: Box<Step<'a>>,
+}
+
+pub(crate) fn peer(
+    events: &mut EventLoop<()>,
+    asset: &Rom<'_>,
+    budgets: &Budgets,
+    initial: Vec<crate::View>,
+    peer: Peer<'_>,
+) -> Result<()> {
+    let seats = Seats::peer(peer.schema)?;
+    let generation = Generation::default();
+    let mut frames = [generation.record(-1, initial)];
+    install(
+        events,
+        asset,
+        budgets,
+        generation,
+        &mut frames,
+        seats,
+        (None, Some(peer)),
+    )
+    .map(|_| ())
+}
+
+fn install<'a>(
+    events: &mut EventLoop<()>,
+    asset: &'a Rom<'a>,
+    budgets: &'a Budgets,
+    generation: Generation,
+    frames: &mut [super::Recording],
+    seats: Seats,
+    (offline, peer): (Option<Offline>, Option<Peer<'_>>),
+) -> Result<bool> {
     let mut artifacts = Vec::new();
     let mut host = Host::new(
         asset,
         budgets,
         generation,
-        &mut frames,
+        frames,
         Proof {
             check: false,
             dir: Path::new(""),
             artifacts: &mut artifacts,
         },
     );
-    host.offline = Some(Offline::new(game, schema)?);
+    host.offline = offline;
+    host.peer = peer;
     host.local = Some((Instant::now(), seats));
     events
         .run_app_on_demand(&mut host)
         .map_err(|_| super::unsupported("event_loop"))?;
+    if let Some((_, _, scene)) = &host.active {
+        scene.drain()?;
+    }
     if let Some(error) = host.failure {
         return Err(error);
     }
-    let (_, _, scene) = host
-        .active
+    if let Some(peer) = host.peer {
+        if host.frames[0].tick + 1 != i32::from(peer.ticks) {
+            return Err(Failure::host("window_closed", "peer"));
+        }
+        return Ok(false);
+    }
+    host.active
         .as_ref()
         .ok_or_else(|| super::fault("no_window"))?;
-    scene.drain()?;
     Ok(host.offline.unwrap().reset)
 }
