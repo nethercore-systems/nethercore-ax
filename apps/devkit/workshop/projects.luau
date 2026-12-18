@@ -107,27 +107,26 @@ return function(ui,s,examples,refreshAssets)
                 row('run',item.window and 'Run' or 'Check',88,8,76,32)
                 row('copy','Duplicate',168,8,92,32)
                 row(false,item.name..'  /  Read only',272,8,width-280,32)
-                -- Fit the longest example label and reuse the grid for files.
-                local perRow = (width-16)//130
-                if perRow < 1 then perRow = 1 end
-                if perRow > #examples then perRow = #examples end
-                local w = (width-16)//perRow
-                for i,e in examples do
-                    if i>1 and (i-1)%perRow==0 then top += 34 end
-                    local id = 'example:'..e.name
-                    row(id,e.capability,8+((i-1)%perRow)*w,top,w-4,30,i==s.example)
+                -- Wrap the actual button widths so a long title doesn't
+                -- squeeze the other labels or push the source off screen.
+                local left = 8
+                local function tab(id,label,i,active)
+                    local w = 16 + 8*#label
+                    if left>8 and left+w>width-8 then left,top = 8,top+34 end
+                    row(id,label,left,top,w,30,active)
+                    left += w+4
                     actions[id] = i
                 end
-                top += 36
+                for i,e in examples do
+                    tab('example:'..e.name,e.capability,i,i==s.example)
+                end
+                left,top = 8,top+36
                 for start = 1,#item.description,columns do
                     row(false,item.description:sub(start,start+columns-1),8,top,width-16,20)
                     top += 20
                 end
                 for i,name in item.files do
-                    if i>1 and (i-1)%perRow==0 then top += 34 end
-                    local id = 'file:'..name
-                    row(id,name,8+((i-1)%perRow)*w,top,w-4,28,i==selected)
-                    actions[id] = i
+                    tab('file:'..name,name,i,i==selected)
                 end
                 top += 34
             else

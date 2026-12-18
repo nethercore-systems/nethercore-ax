@@ -1207,8 +1207,9 @@ fn mixed_input_example() -> Result<()> {
         app.dispatch(key, "", [0.; 2], size)?;
     }
     app.click_at("example:pulse", size)?;
-    painted_text(&app, size, 416, 59, "2D/3D queries")?;
-    painted_text(&app, size, 416, 93, "Inputs")?;
+    painted_text(&app, size, 268, 59, "2D/3D queries")?;
+    painted_text(&app, size, 84, 93, "Inputs")?;
+    painted_text(&app, size, 152, 93, "Articulated models")?;
     for (name, text) in [
         ("main.luau", "--@import hit beam"),
         ("beam.luau", "--@module game 1"),
@@ -1216,6 +1217,9 @@ fn mixed_input_example() -> Result<()> {
         app.click_at(&format!("file:{name}"), size)?;
         assert!(app.labels(size)?.contains(text));
     }
+    app.click_at("example:winch", size)?;
+    app.click_at("file:main.luau", size)?;
+    assert!(app.labels(size)?.contains("Winch. Drop your crate"));
     Ok(())
 }
 
