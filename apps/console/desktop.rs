@@ -375,7 +375,7 @@ fn run(path: Option<PathBuf>) -> Result<()> {
         }
         #[cfg(windows)]
         if let Some(wire) = desktop.menu.connection.take() {
-            desktop.menu.peer(&mut events, &budgets, wire);
+            desktop.menu.peer(&mut events, wire);
             desktop
                 .menu
                 .event("reset", [-1.; 2], |_| unreachable!())

@@ -319,3 +319,120 @@ fn peer_cancel_owner() {
         assert!(!menu.waiting && !menu.invited && menu.connection.is_none());
     }
 }
+#[test]
+fn retry_before_publication() {
+    let budgets = Budgets::new(32 << 20);
+    let root = std::env::temp_dir().join(format!("admit-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let cart = root.join("pickup.axrom");
+    build(Path::new("examples/pickup"))
+        .unwrap()
+        .publish(&cart)
+        .unwrap();
+    let session = Path::new("examples/pickup/session.json");
+    let original = fs::read(&cart).unwrap();
+    let alternate = root.join("alternate");
+    fs::create_dir(&alternate).unwrap();
+    for file in ["ax.toml", "mesh.json", "round.luau"] {
+        fs::copy(
+            session.with_file_name(file),
+            alternate.join(if file == "round.luau" {
+                "main.luau"
+            } else {
+                file
+            }),
+        )
+        .unwrap();
+    }
+    let changed = build(&alternate).unwrap();
+    let bad = root.join("bad.json");
+    fs::write(
+        &bad,
+        fs::read_to_string(session)
+            .unwrap()
+            .replace("pickup-duel", "unsupported"),
+    )
+    .unwrap();
+    let mut menu = Launcher::new(&budgets).unwrap();
+    for invited in [false, true] {
+        menu.invited = invited;
+        menu.select(cart.clone()).unwrap();
+        let click = |menu: &mut Launcher<'_>, y, file: Option<&Path>| {
+            for e in ["down", "up"] {
+                assert!(
+                    !menu
+                        .action(e, [32., y], |_| Ok(file.map(PathBuf::from)))
+                        .unwrap()
+                );
+            }
+            assert_eq!(menu.invited, invited);
+            assert!(!menu.close);
+            if !menu.waiting {
+                assert!(menu.pending.is_none() && !menu.poll());
+            }
+            (menu.waiting, menu.message)
+        };
+        click(&mut menu, 79., Some(&bad));
+        assert_eq!(
+            click(&mut menu, 126., None),
+            (false, "Check the cartridge and session.")
+        );
+        click(&mut menu, 79., Some(session));
+        fs::write(&cart, changed.bytes()).unwrap();
+        assert_eq!(
+            click(&mut menu, 126., None),
+            (false, "Cartridge changed. Open it again.")
+        );
+        fs::write(&cart, &original).unwrap();
+        if !invited {
+            click(&mut menu, 148., None);
+            assert_eq!(menu.seat, 2);
+        }
+        let schema = root.join("schema.json");
+        let recording = root.join("move.bin");
+        let good = r#"{"version":1,"actions":[{"name":"move","kind":"button"}]}"#;
+        fs::write(&recording, [0; crate::Sample::BYTE_LEN]).unwrap();
+        click(&mut menu, 168., Some(&recording));
+        for wrong in [
+            good.replace("move", "jump"),
+            good.replace("button", "scalar"),
+            String::new(),
+        ] {
+            fs::write(&schema, wrong).unwrap();
+            let (waiting, message) = click(&mut menu, 126., None);
+            assert!(!waiting && message.contains("schema.json"));
+            assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+        }
+        fs::write(&schema, good).unwrap();
+        fs::write(&recording, [255; crate::Sample::BYTE_LEN]).unwrap();
+        assert!(click(&mut menu, 126., None).1.contains("seat recording"));
+        fs::write(&recording, [0; crate::Sample::BYTE_LEN]).unwrap();
+        click(&mut menu, 192., None);
+        menu.action("0", [-1.; 2], |_| unreachable!()).unwrap();
+        click(&mut menu, 126., None);
+        assert!(!menu.waiting && menu.message.contains("delayed input"));
+        // Retry with a following row. Freeze the admitted bytes, not paths.
+        fs::write(&recording, [0; 2 * crate::Sample::BYTE_LEN]).unwrap();
+        click(&mut menu, 126., None);
+        assert!(menu.waiting && menu.pending.is_some() && menu.invited == invited);
+        assert!(budgets.usage(Pool::Temporary).live > 0 && menu.slot.installed().is_none());
+        fs::remove_file(&recording).unwrap();
+        fs::write(&cart, changed.bytes()).unwrap();
+        menu.cancel("");
+        assert_eq!(
+            menu.start().err(),
+            Some("Cartridge changed. Open it again.")
+        );
+        fs::write(&cart, &original).unwrap();
+        assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+        crate::ax_compile_worker();
+        menu.play(|_, game, _| {
+            assert_eq!(game.frame(), 0);
+            Ok(false)
+        })
+        .unwrap();
+        menu.back("");
+        assert_eq!(budgets.usage(Pool::Resident).live, 0);
+    }
+    fs::remove_dir_all(root).unwrap();
+}

@@ -21,7 +21,7 @@ impl Invitation {
         std::env::var_os(MARKER).is_some() && crate::pipe_bytes(&io::stdin()).is_some()
     }
 
-    pub fn begin(&mut self, join: bool) -> Result<()> {
+    fn begin(&mut self, join: bool) -> Result<()> {
         if join {
             self.join = Some(publish(io::stdout().lock())?);
         } else if self
@@ -45,10 +45,11 @@ impl Invitation {
         Ok(())
     }
 
-    pub fn poll(&mut self, slot: u8) -> Result<Option<Wire>> {
-        let Some(started) = self.started else {
-            return Ok(None);
-        };
+    pub fn poll(&mut self, slot: u8, join: bool) -> Result<Option<Wire>> {
+        if self.started.is_none() {
+            self.begin(join)?;
+        }
+        let started = self.started.unwrap();
         if let Some(child) = &mut self.child {
             // An exited child can leave an unread port buffered in stdout.
             if child.try_wait().map_err(lost)?.is_some() {

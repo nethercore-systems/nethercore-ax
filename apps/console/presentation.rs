@@ -1076,16 +1076,22 @@ pub use offline::play;
 pub(crate) use offline::{Peer, peer};
 
 #[cfg(windows)]
+fn inspection_origin(presented: Instant, tick: i32) -> Instant {
+    presented + Duration::from_millis(500)
+        - Duration::from_nanos(crate::tick_deadline_ns(tick as u32))
+}
+
+#[cfg(windows)]
 impl Scene<'_> {
     fn peer_frames(
         &mut self,
         current: &mut Recording,
+        tick: i32,
         last: bool,
         (previous, next, predicted): (Option<View>, Option<View>, bool),
         request: impl FnOnce(),
         mut present: impl FnMut(&mut Self, &Recording) -> Result<()>,
     ) -> Result<()> {
-        let tick = current.tick + 1;
         let immediate = last || predicted || previous.is_some();
         for (frame, view) in [(tick - 1, previous), (tick, next)] {
             let Some(view) = view else { continue };
@@ -1218,36 +1224,32 @@ impl<'a> Host<'a> {
             events.set_control_flow(ControlFlow::WaitUntil(due));
             return Ok(());
         }
-        let sample = if peer.samples.is_empty() {
-            &seats.row(tick).map_err(|_| fault("local_input"))?[0]
-        } else {
-            &peer.samples[tick as usize]
-        };
-        let step = (peer.step)(sample)?;
-        let predicted = step.2;
         let size @ [w, h]: [u32; 2] = window.inner_size().into();
         let visible = w > 0 && h > 0 && window.is_minimized() != Some(true);
-        let last = tick + 1 == i32::from(peer.ticks);
-        scene.peer_frames(
-            current,
-            last,
-            step,
-            || {
-                if visible {
-                    window.request_redraw()
-                }
-            },
-            |scene, frame| {
-                if visible {
-                    scene.frame(frame, size, Some((window, native)), &mut self.proof)?;
-                }
-                Ok(())
-            },
-        )?;
+        let pause = peer.advance(tick, origin.elapsed(), seats, |tick, last, step| {
+            scene.peer_frames(
+                current,
+                tick,
+                last,
+                step,
+                || {
+                    if visible {
+                        window.request_redraw()
+                    }
+                },
+                |scene, frame| {
+                    if visible {
+                        scene.frame(frame, size, Some((window, native)), &mut self.proof)?;
+                    }
+                    Ok(())
+                },
+            )
+        })?;
+        let last = current.tick + 1 == i32::from(peer.ticks);
         // Keep a recorded prediction visible for inspection without sleeping
         // the event thread or shifting physical input timestamps.
-        if predicted && !peer.samples.is_empty() {
-            *origin += Duration::from_millis(500);
+        if pause {
+            *origin = inspection_origin(Instant::now(), current.tick);
         }
         if last {
             events.exit();

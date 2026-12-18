@@ -5,7 +5,7 @@ mod wire;
 use super::*;
 use ax_core::{
     game::Context,
-    peer::{Peers, Setup},
+    peer::{Installation, Peers, Setup},
 };
 use ggrs::SessionState;
 use std::{cell::RefCell, path::Path, rc::Rc};
@@ -128,12 +128,12 @@ impl Receipt {
 fn agree<'a>(
     wire: &mut Wire,
     setup: Setup<'a>,
-    context: &Context,
     ticks: u16,
     late: Option<u16>,
 ) -> Result<Peers<'a>> {
     // The field digests diagnose disagreement. Only #29 admits the offer.
     let mut offer = setup.offer().to_vec();
+    let context = setup.context();
     let fields = [
         ("mode", json!(context.mode)),
         ("teams", json!(context.teams)),
@@ -163,29 +163,66 @@ fn agree<'a>(
 }
 
 #[cfg(windows)]
+pub(super) fn prepare<'a>(
+    budgets: &'a Budgets,
+    context: &Context,
+    file: std::fs::File,
+    recording: Option<(&[u8], &[u8])>,
+    late: Option<u16>,
+    digest: [u8; 32],
+) -> Result<Round<'a>> {
+    let setup = load(budgets, file, context)?;
+    if setup.rom_sha256() != digest {
+        return Err(Failure::input("changed_rom", "rom"));
+    }
+
+    let (ticks, samples) = if let Some((schema, bytes)) = recording {
+        let source = input::schema_bytes(schema, setup.schema())?;
+        let ticks = u16::try_from(bytes.len() / Sample::BYTE_LEN)
+            .ok()
+            .filter(|n| (1..=MAX_TICKS).contains(n))
+            .ok_or_else(|| Failure::input("recording_length", "inputs"))?;
+        (
+            ticks,
+            input::decode(bytes, setup.schema(), &source, 1, ticks)?.0,
+        )
+    } else {
+        (MAX_TICKS, Vec::new())
+    };
+    if late.is_some_and(|t| t >= ticks - 1) {
+        return Err(Failure::input("late_range", "inputs"));
+    }
+    if !matches!(
+        setup.schema().declarations(),
+        [(_, ax_core::input::ActionKind::Button)]
+    ) {
+        return Err(Failure::input("expected_one_button", "actions"));
+    }
+    Ok(Round {
+        installation: setup,
+        ticks,
+        late,
+        samples,
+    })
+}
+
+#[cfg(windows)]
 pub(super) fn window(
     events: &mut winit::event_loop::EventLoop<()>,
     budgets: &Budgets,
     wire: Wire,
-    context: &Context,
-    file: std::fs::File,
-    recording: Option<(&[u8], &[u8])>,
-    options: (Option<u16>, [u8; 32]),
+    round: Round<'_>,
 ) -> Result<Vec<String>> {
-    // Retained seat frame, correction and next view, apart from #428.
     let _charge = reserve_views(budgets, 3)?;
     let mut run = Run::default();
     play(
         &mut run,
         budgets,
         wire,
-        context,
-        file,
-        Route::Window {
-            events,
-            recording,
-            options,
-        },
+        round,
+        Path::new(""),
+        Sink::Rects,
+        Some(events),
     )?;
     Ok(report(run))
 }
@@ -324,107 +361,65 @@ pub(super) fn execute<'a>(
     run.requested = Some(ticks);
     let (context, hash) = input::session(session)?;
     let wire = Wire::open(dir, port.parse().map_err(|_| usage())?)?;
+    let installation = load(budgets, files::open(path, "rom")?, &context)?;
+    let source = input::script_schema(schema, installation.schema())?;
+    let (samples, inputs) = input::samples(Some(input), installation.schema(), &source, 1, ticks)?;
+    run.identity["context_sha256"] = json!(hash);
+    run.identity["inputs_sha256"] = json!(inputs);
     play(
         run,
         budgets,
         wire,
-        &context,
-        files::open(path, "rom")?,
-        Route::Command {
-            dir,
-            schema,
-            input,
+        Round {
+            installation,
             ticks,
             late,
-            sink,
-            hash,
+            samples,
         },
+        dir,
+        sink,
+        #[cfg(windows)]
+        None,
     )
 }
 
-enum Route<'a> {
-    Command {
-        dir: &'a Path,
-        schema: &'a str,
-        input: &'a str,
-        ticks: u16,
-        late: Option<u16>,
-        sink: Sink,
-        hash: String,
-    },
-    #[cfg(windows)]
-    Window {
-        events: &'a mut winit::event_loop::EventLoop<()>,
-        recording: Option<(&'a [u8], &'a [u8])>,
-        options: (Option<u16>, [u8; 32]),
-    },
+pub(super) struct Round<'a> {
+    installation: Installation<'a>,
+    ticks: u16,
+    late: Option<u16>,
+    samples: Vec<Sample>,
+}
+fn admission(e: String) -> Failure {
+    Failure::input("peer_admission", "session").detail(e)
+}
+fn load<'a>(
+    budgets: &'a Budgets,
+    file: std::fs::File,
+    context: &Context,
+) -> Result<Installation<'a>> {
+    Installation::read(budgets, file, context).map_err(admission)
 }
 
 fn play<'a>(
     run: &mut Run<'a>,
     budgets: &'a Budgets,
     mut wire: Wire,
-    context: &Context,
-    file: std::fs::File,
-    route: Route<'_>,
+    round: Round<'_>,
+    dir: &Path,
+    sink: Sink,
+    #[cfg(windows)] window: Option<&mut winit::event_loop::EventLoop<()>>,
 ) -> Result<()> {
+    let Round {
+        installation,
+        ticks,
+        late,
+        samples,
+    } = round;
     let build = files::console_hash().map_err(|_| Failure::host("hash_failed", "console"))?;
     let seats = wire.seats();
-    let setup = Setup::read(budgets, file, context, &seats, wire.local, build.into())
-        .map_err(|e| Failure::input("peer_admission", "session").detail(e))?;
-    #[cfg(windows)]
-    let mut window = None;
-    let (dir, sink, ticks, late, samples) = match route {
-        Route::Command {
-            dir,
-            schema,
-            input,
-            ticks,
-            late,
-            sink,
-            hash,
-        } => {
-            let source = input::script_schema(schema, setup.schema())?;
-            let (samples, inputs) = input::samples(Some(input), setup.schema(), &source, 1, ticks)?;
-            run.identity["context_sha256"] = json!(hash);
-            run.identity["inputs_sha256"] = json!(inputs);
-            (dir, sink, ticks, late, samples)
-        }
-        #[cfg(windows)]
-        Route::Window {
-            events,
-            recording,
-            options: (late, digest),
-        } => {
-            if setup.rom_sha256() != digest {
-                return Err(Failure::input("changed_rom", "rom"));
-            }
-            window = Some(events);
-            let (ticks, samples) = if let Some((schema, bytes)) = recording {
-                let source = input::schema_bytes(schema, setup.schema())?;
-                let ticks = u16::try_from(bytes.len() / Sample::BYTE_LEN)
-                    .ok()
-                    .filter(|n| (1..=MAX_TICKS).contains(n))
-                    .ok_or_else(|| Failure::input("recording_length", "inputs"))?;
-                (
-                    ticks,
-                    input::decode(bytes, setup.schema(), &source, 1, ticks)?.0,
-                )
-            } else {
-                (MAX_TICKS, Vec::new())
-            };
-            if late.is_some_and(|t| t >= ticks - 1) {
-                return Err(Failure::input("late_range", "inputs"));
-            }
-            if !matches!(
-                setup.schema().declarations(),
-                [(_, ax_core::input::ActionKind::Button)]
-            ) {
-                return Err(Failure::input("expected_one_button", "actions"));
-            }
-            (Path::new(""), Sink::Rects, ticks, late, samples)
-        }
-    };
+    let setup = installation
+        .bind(&seats, wire.local, build.into())
+        .map_err(admission)?;
     let source = setup.schema().clone();
     let graphics = matches!(sink, Sink::Slow | Sink::Texture);
     run.identity["player_sha256"] = json!(format!("{build:x}"));
@@ -449,7 +444,7 @@ fn play<'a>(
     };
     let link = Rc::<RefCell<Link>>::default();
     let result = (|| {
-        let mut peers = agree(&mut wire, setup, context, ticks, late)?;
+        let mut peers = agree(&mut wire, setup, ticks, late)?;
         receipt.agreed = true;
         let cart = peers.cartridge();
         let rom = cart.installed().unwrap();

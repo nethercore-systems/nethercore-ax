@@ -91,6 +91,10 @@ fn agreement_precedes_launch_and_unwinds_refused_setups() {
     let remote = Setup::new(&b, rom(), &reordered, SEATS, B, BUILD).unwrap();
     let good = remote.offer();
     assert_eq!(good, local().offer());
+    let stage = || ax_core::peer::Installation::read(&b, rom(), &ctx).unwrap();
+    let staged = stage().bind(SEATS, A, BUILD).unwrap();
+    assert_eq!(good, staged.offer());
+    drop(staged.agree(&[(B, good)]).unwrap());
     assert_eq!(good[43..75], Sha256::digest(rom())[..]);
     assert_eq!(good[75..107], Sha256::digest(RULES)[..]);
     let actions = r#"[["fire","button"],["move","vector"],["brake","scalar"],["look","delta"]]"#;
@@ -157,6 +161,7 @@ fn agreement_precedes_launch_and_unwinds_refused_setups() {
     }
     for seats in [&[(2, 0), (1, 1)], &[(1, 0), (1, 1)], &[(1, 1), (2, 1)]] {
         assert!(Setup::new(&b, rom(), &ctx, seats, A, BUILD).is_err());
+        assert!(stage().bind(seats, A, BUILD).is_err());
     }
     for bad in [
         Context {

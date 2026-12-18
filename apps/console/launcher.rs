@@ -123,6 +123,10 @@ pub struct Launcher<'a> {
     #[cfg(windows)]
     invitation: super::direct::Invitation,
     #[cfg(windows)]
+    budgets: &'a Budgets,
+    #[cfg(windows)]
+    pending: Option<(super::direct::Round<'a>, Option<Reservation<'a>>)>,
+    #[cfg(windows)]
     pub connection: Option<super::direct::Wire>,
 }
 impl<'a> Launcher<'a> {
@@ -151,6 +155,10 @@ impl<'a> Launcher<'a> {
             #[cfg(windows)]
             invitation: Default::default(),
             #[cfg(windows)]
+            budgets,
+            #[cfg(windows)]
+            pending: None,
+            #[cfg(windows)]
             connection: None,
         })
     }
@@ -167,9 +175,13 @@ impl<'a> Launcher<'a> {
     }
     pub fn select(&mut self, path: PathBuf) -> Result<()> {
         self.back("");
-
+        self.digest = self.load(&path)?;
+        self.selected = Some(path);
+        Ok(())
+    }
+    fn load(&mut self, path: &Path) -> Result<[u8; 32]> {
         use sha2::Digest;
-        let mut stream = super::files::Hashed(file(&path, "axrom")?, sha2::Sha256::new());
+        let mut stream = super::files::Hashed(file(path, "axrom")?, sha2::Sha256::new());
         self.slot.read_rom(&mut stream, None).map_err(|e| {
             if e.is_host_error() {
                 "Cannot load cartridge. Check file access and memory."
@@ -179,11 +191,11 @@ impl<'a> Launcher<'a> {
         })?;
         let rom = self.slot.installed().unwrap();
 
-        super::check_compiler_input(rom.source())
-            .map_err(|_| "Game source exceeds the compiler limit.")?;
-        self.digest = stream.1.finalize().into();
-        self.selected = Some(path);
-        Ok(())
+        if super::check_compiler_input(rom.source()).is_err() {
+            self.slot.unload();
+            return Err("Game source exceeds the compiler limit.");
+        }
+        Ok(stream.1.finalize().into())
     }
     fn session(&mut self, path: &Path) -> Result<()> {
         let error = "Invalid session. Choose a matching session file.";
@@ -242,6 +254,14 @@ impl<'a> Launcher<'a> {
             self.dispatch("reset", [-1.; 2])?;
             return Ok(false);
         }
+        self.action(event, point, pick)
+    }
+    fn action(
+        &mut self,
+        event: &str,
+        point: [f64; 2],
+        pick: impl FnOnce(Choice) -> Result<Option<PathBuf>>,
+    ) -> Result<bool, SystemFailure> {
         let (request, _) = self.dispatch(event, point)?;
         let selection = match request {
             Value::Nil => return Ok(false),
@@ -271,11 +291,12 @@ impl<'a> Launcher<'a> {
                         && self.selected.is_some()
                         && (s.as_bytes().as_ref() == b"join") == self.invited =>
                 {
-                    self.message = "";
-                    match self.invitation.begin(self.invited) {
-                        Ok(()) => self.waiting = true,
-                        Err(_) => self.stop_waiting("Cannot connect. Host a new session."),
+                    if let Err(message) = self.prepare() {
+                        self.message = message;
+                        return Ok(false);
                     }
+                    self.message = "";
+                    self.waiting = true;
                     Ok(())
                 }
                 #[cfg(windows)]
@@ -293,6 +314,7 @@ impl<'a> Launcher<'a> {
                     return Ok(false);
                 }
                 b"input" => {
+                    self.message = "";
                     if self.recording.take().is_none() {
                         match pick(Choice::Recording) {
                             Ok(path) => self.recording = path,
@@ -346,12 +368,16 @@ impl<'a> Launcher<'a> {
         self.invitation = Default::default();
         self.invited = false;
         self.connection = None;
+        self.pending = None;
         self.message = message;
     }
 
     #[cfg(windows)]
     pub fn poll(&mut self) -> bool {
-        match self.invitation.poll(self.seat) {
+        if !self.waiting {
+            return false;
+        }
+        match self.invitation.poll(self.seat, self.invited) {
             Ok(Some(wire)) => {
                 self.waiting = false;
                 self.connection = Some(wire);
@@ -366,49 +392,56 @@ impl<'a> Launcher<'a> {
     }
 
     #[cfg(windows)]
+    // Host/Join is the file snapshot boundary. Keep the same charged
+    // installation and decoded rows through agreement, never reopen on Ready.
+    fn prepare(&mut self) -> Result<()> {
+        let budgets = self.budgets;
+        let charge = self
+            .recording
+            .as_ref()
+            .map(|_| {
+                budgets
+                    .reserve(
+                        super::Pool::Temporary,
+                        input::JSON_LIMIT
+                            + 1
+                            + usize::from(super::MAX_TICKS)
+                                * (super::Sample::BYTE_LEN + size_of::<super::Sample>())
+                            + 1,
+                    )
+                    .map_err(|_| "Not enough memory for the recording.")
+            })
+            .transpose()?;
+        let recording = self.recording.as_deref().map(read_recording).transpose()?;
+        let rom = file(self.selected.as_ref().unwrap(), "axrom")?;
+        self.slot.unload();
+        let round = super::direct::prepare(
+            budgets,
+            &self.setup.as_ref().unwrap().0,
+            rom,
+            recording
+                .as_ref()
+                .map(|(s, b)| (s.as_slice(), b.as_slice())),
+            self.late,
+            self.digest,
+        )
+        .map_err(|e| peer_message(&e))?;
+        self.pending = Some((round, charge));
+        Ok(())
+    }
+
+    #[cfg(windows)]
     pub fn peer(
         &mut self,
         events: &mut winit::event_loop::EventLoop<()>,
-        budgets: &Budgets,
         wire: super::direct::Wire,
     ) {
+        let (round, _charge) = self.pending.take().unwrap();
         let mut retry = false;
-        let result = (|| {
-            let _recording_charge = self
-                .recording
-                .as_ref()
-                .map(|_| {
-                    budgets
-                        .reserve(
-                            super::Pool::Temporary,
-                            input::JSON_LIMIT
-                                + 1
-                                + usize::from(super::MAX_TICKS)
-                                    * (super::Sample::BYTE_LEN + size_of::<super::Sample>())
-                                + 1,
-                        )
-                        .map_err(|_| "Not enough memory for the recording.")
-                })
-                .transpose()?;
-            let recording = self.recording.as_deref().map(read_recording).transpose()?;
-            let rom = file(self.selected.as_ref().unwrap(), "axrom")?;
-            self.slot.unload();
-            super::direct::window(
-                events,
-                budgets,
-                wire,
-                &self.setup.as_ref().unwrap().0,
-                rom,
-                recording
-                    .as_ref()
-                    .map(|(s, b)| (s.as_slice(), b.as_slice())),
-                (self.late, self.digest),
-            )
-            .map_err(|e| {
-                retry = matches!(e.reason, "incompatible_setup" | "incompatible_context");
-                peer_message(&e)
-            })
-        })();
+        let result = super::direct::window(events, self.budgets, wire, round).map_err(|e| {
+            retry = matches!(e.reason, "incompatible_setup" | "incompatible_context");
+            peer_message(&e)
+        });
         self.back(result.as_ref().err().copied().unwrap_or(""));
         if !retry {
             self.cancel(self.message);
@@ -432,6 +465,14 @@ impl<'a> Launcher<'a> {
         }
     }
     fn start(&mut self) -> Result<(Game, super::ActionSchema)> {
+        // Peer admission replaces the inspection slot, even on cancellation.
+        if self.slot.installed().is_none() {
+            let path = self.selected.clone().ok_or("Choose a cartridge.")?;
+            if self.load(&path)? != self.digest {
+                self.slot.unload();
+                return Err("Cartridge changed. Open it again.");
+            }
+        }
         let (context, _) = self.setup.as_ref().ok_or("Choose a session file.")?;
         let rom = self.slot.installed().ok_or("Choose a cartridge.")?;
         let schema = rom

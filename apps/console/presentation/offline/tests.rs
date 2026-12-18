@@ -236,9 +236,9 @@ fn peer_progress() {
     let game = crate::pickup(&mut slot);
     let asset = slot.installed().unwrap();
     let schema = asset.actions().unwrap().unwrap();
-    let mut seats = Seats::<u8>::new(&schema, 2, 0).unwrap();
+    let mut seats = Seats::<u8>::peer(&schema).unwrap();
     seats.queue_sprint();
-    let mut live = Offline::new(game, schema).unwrap();
+    let mut live = Offline::new(game, schema.clone()).unwrap();
     let mut scene = Scene::offscreen(asset, &budgets, Generation::default()).unwrap();
     let dir = std::env::temp_dir().join(format!("peer-progress-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -263,56 +263,157 @@ fn peer_progress() {
         Ok(())
     };
     println!("startup {:?} frames {}", origin.elapsed(), dir.display());
-    // Two display schedules against the same real seat draws. Here we check
-    // submission order, not prediction correctness (direct_peer does that).
-    for tick in 0..18 {
-        let previous = if tick == 13 {
-            live.game.draw(&[Some(1)]).unwrap().pop()
-        } else {
-            None
-        };
-        live.game
-            .dispatch_checked(
+    // Feed actual Pickup updates through the peer pacing and display path.
+    // Mark the boundary here; direct_peer independently proves restoration.
+    let mut peer = Peer {
+        slot: 1,
+        schema: &schema,
+        ticks: 18,
+        samples: &[],
+        step: Box::new(|sample| {
+            let tick = live.game.frame();
+            let previous = if tick == 13 {
+                live.game.draw(&[Some(1)])?.pop()
+            } else {
+                None
+            };
+            live.game.dispatch_checked(
                 Duration::MAX,
                 1,
-                |f| live.history.step(f, &live.schema, seats.row(f)?),
+                |f| {
+                    live.history
+                        .step(f, &live.schema, &[*sample, crate::Sample::default()])
+                },
                 |_| {},
-            )
-            .unwrap();
-        let next = live.game.draw(&[Some(1)]).unwrap().pop();
-        scene
-            .peer_frames(
+            )?;
+            Ok((previous, live.game.draw(&[Some(1)])?.pop(), tick == 12))
+        }),
+    };
+    let mut elapsed = Duration::from_millis(17);
+    while current.tick < 17 {
+        peer.advance(current.tick + 1, elapsed, &mut seats, |tick, last, step| {
+            scene.peer_frames(
                 &mut current,
-                tick == 17,
-                (previous, next, tick == 12),
+                tick,
+                last,
+                step,
                 || pending = true,
                 &mut submit,
             )
-            .unwrap();
-        assert_eq!(current.tick, tick);
-        if tick % 3 == 1 && std::mem::take(&mut pending) {
+        })
+        .unwrap();
+        // Deliver *every* request before AboutToWait runs again.
+        if std::mem::take(&mut pending) {
             submit(&mut scene, &current).unwrap();
         }
+        elapsed += Duration::from_millis(17);
     }
     scene.drain().unwrap();
-    assert_eq!(
-        ticks,
-        [
-            (1, false),
-            (4, false),
-            (7, false),
-            (10, false),
-            (12, true),
-            (12, false),
-            (13, false),
-            (13, false),
-            (16, false),
-            (17, false)
-        ]
+    // A slow exchange may yield an extra ordinary frame; never miss a
+    // mandatory one, or submit a stale tick on the next redraw.
+    assert!(
+        ticks
+            .windows(3)
+            .any(|w| w == [(12, true), (12, false), (13, false)])
     );
+    assert_eq!(ticks.last(), Some(&(17, false)));
+    assert!(
+        ticks
+            .windows(2)
+            .all(|w| w[0].0 < w[1].0 || w[0] == (12, true))
+    );
+    for expected in [1, 3, 5, 7, 9, 11] {
+        assert!(
+            ticks
+                .iter()
+                .any(|&(tick, _)| tick == expected || tick == expected - 1)
+        );
+    }
     let first = fs::read(dir.join("frame-1.raw")).unwrap();
     assert!(
         fs::read(dir.join("frame-4.raw")).unwrap() != first,
         "frozen seat view"
     );
+}
+#[test]
+fn every_redraw() {
+    let schema = ActionSchema::new(&[ax_core::input::Action {
+        name: "move",
+        kind: ax_core::input::ActionKind::Button,
+    }])
+    .unwrap();
+    for (count, recorded, late) in [
+        (4096, false, None),
+        (4096, true, Some(179)),
+        (4096, false, Some(179)),
+        (4096, true, Some(4094)),
+        (9, true, Some(7)),
+        (2, true, Some(0)),
+        (1, false, None),
+    ] {
+        let mut seats = Seats::<u8>::peer(&schema).unwrap();
+        seats.queue_sprint();
+        let samples = vec![crate::Sample::default(); if recorded { count as usize } else { 0 }];
+        let mut calls = 0;
+        let mut peer = Peer {
+            slot: 1,
+            schema: &schema,
+            ticks: count,
+            samples: &samples,
+            step: Box::new(|sample| {
+                if !recorded && calls < 7 {
+                    let bytes = sample.to_le_bytes();
+                    assert_eq!(
+                        (bytes[8], bytes[16]),
+                        [(0, 0), (0, 0), (1, 0), (0, 1), (1, 0), (0, 1), (1, 0)][calls as usize]
+                    );
+                }
+                let predicted = Some(calls) == late;
+                calls += 1;
+                Ok((None, None, predicted))
+            }),
+        };
+        let mut tick = 0;
+        let mut elapsed = Duration::from_millis(730);
+        let mut redraws = 0;
+        let mut offset = Duration::ZERO;
+        while tick < i32::from(count) {
+            let start = tick;
+            elapsed =
+                elapsed.max(offset + Duration::from_nanos(crate::tick_deadline_ns(tick as u32)));
+            let pause = peer
+                .advance(tick, elapsed - offset, &mut seats, |frame, last, step| {
+                    assert_eq!(last, frame + 1 == i32::from(count));
+                    assert_eq!(step.2, Some(frame) == late);
+                    if late.is_some_and(|t| start <= t) {
+                        assert!(frame <= late.unwrap());
+                    }
+                    tick = frame + 1;
+                    redraws += 1;
+                    elapsed += Duration::from_millis(16 + redraws % 2);
+                    Ok(())
+                })
+                .unwrap();
+            assert!((1..=8).contains(&(tick - start)));
+            assert_eq!(pause, recorded && Some(tick - 1) == late);
+            if !recorded && Some(tick - 1) == late {
+                // Mixed delivery: the recorded partner holds the prediction.
+                elapsed += Duration::from_millis(500);
+            }
+            if pause {
+                let base = Instant::now();
+                offset = super::super::inspection_origin(base + elapsed, tick - 1) - base;
+                assert!(
+                    offset + Duration::from_nanos(crate::tick_deadline_ns(tick as u32))
+                        >= elapsed + Duration::from_millis(500)
+                );
+            }
+        }
+        drop(peer);
+        assert_eq!(calls, tick);
+        println!(
+            "ticks={count} recorded={recorded} late={late:?} redraws={redraws} elapsed={elapsed:?}"
+        );
+        assert!(elapsed < crate::TIMEOUT);
+    }
 }

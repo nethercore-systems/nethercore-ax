@@ -68,8 +68,8 @@ pub fn play(
     )
 }
 
-type Step<'a> =
-    dyn FnMut(&crate::Sample) -> Result<(Option<crate::View>, Option<crate::View>, bool)> + 'a;
+type Views = (Option<crate::View>, Option<crate::View>, bool);
+type Step<'a> = dyn FnMut(&crate::Sample) -> Result<Views> + 'a;
 
 pub(crate) struct Peer<'a> {
     pub slot: u8,
@@ -77,6 +77,45 @@ pub(crate) struct Peer<'a> {
     pub ticks: u16,
     pub samples: &'a [crate::Sample],
     pub step: Box<Step<'a>>,
+}
+
+impl Peer<'_> {
+    // Same eight-tick ceiling as offline. Use the already committed frame as
+    // cursor; never predict more elapsed time while a peer exchange blocks.
+    pub(super) fn advance<Id: Copy + Eq>(
+        &mut self,
+        first: i32,
+        elapsed: Duration,
+        seats: &mut Seats<Id>,
+        mut present: impl FnMut(i32, bool, Views) -> Result<()>,
+    ) -> Result<bool> {
+        let start = Instant::now();
+        let mut tick = first;
+        loop {
+            let sample = if self.samples.is_empty() {
+                &seats.row(tick).map_err(|_| super::fault("local_input"))?[0]
+            } else {
+                &self.samples[tick as usize]
+            };
+            let step = (self.step)(sample)?;
+            let last = tick + 1 == i32::from(self.ticks);
+            // End at a mandatory view, or yield after a slow exchange. Only
+            // obsolete ordinary views can be discarded, never their samples.
+            // Return to input dispatch after three tick periods of wall time.
+            if last
+                || step.2
+                || step.0.is_some()
+                || tick == first + 7
+                || !crate::tick_wait(tick + 1, elapsed).is_zero()
+                || start.elapsed() >= Duration::from_nanos(crate::tick_deadline_ns(2))
+            {
+                let inspect = step.2 && !self.samples.is_empty();
+                present(tick, last, step)?;
+                return Ok(inspect);
+            }
+            tick += 1;
+        }
+    }
 }
 
 pub(crate) fn peer(
