@@ -1019,6 +1019,64 @@ fn test_selection() -> Result<()> {
 }
 
 #[test]
+fn atlas_open_status() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let room = scratch.0.join("room");
+    let cold = scratch.0.join("cold");
+    copy_room(&room)?;
+    copy_room(&cold)?;
+    let sheet = |name: &str, w, h| -> Result<()> {
+        let mut encoder = oxiarc_png::Encoder::new(fs::File::create(cold.join(name))?, w, h);
+        encoder.set_color(oxiarc_png::ColorType::Rgba);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&vec![0; (w * h * 4) as usize])?;
+        writer.finish()?;
+        Ok(())
+    };
+    let manifest = cold.join("ax.toml");
+    let config = fs::read_to_string(&manifest)?;
+    sheet("sheet.png", 1024, 960)?;
+    for (id, w, h) in [(7, 1024, 256), (u32::MAX, 65536, 1)] {
+        fs::write(
+            &manifest,
+            format!(
+                "{config}\n[atlases]\n3='sheet.png'\n4='sheet.png'\n5='sheet.png'\n6='sheet.png'\n{id}='last.png'"
+            ),
+        )?;
+        sheet("last.png", w, h)?;
+        // Screen::load reports the failed open on the previous app, not a new ledger.
+        let message = App::start(Some(&cold))
+            .err()
+            .expect("invalid atlas")
+            .to_string();
+        let action = format!("{id}: reduce atlas dimensions.");
+        for (root, left) in [(Some(room.as_path()), 250), (None, 92)] {
+            let app = App::start(root)?;
+            app.state.set("message", message.as_str())?;
+            for size in [[560, 540], SIZE] {
+                painted_text(&app, size, left, size[1] as i32 - 24, &action)?;
+            }
+            // A line break should paint as a blank cell, not a fallback glyph.
+            let prefix = format!("{action} atlas block=");
+            painted_text(&app, SIZE, left, SIZE[1] as i32 - 24, &prefix)?;
+            if let Some(root) = root {
+                app.click("assets")?;
+                stage_assets(&app, root)?;
+                app.state.set("message", message.as_str())?;
+                painted_text(&app, SIZE, 8, SIZE[1] as i32 - 50, &prefix)?;
+                app.click("ledger")?;
+                app.state.set("message", message.as_str())?;
+                painted_text(&app, SIZE, 8, SIZE[1] as i32 - 24, &prefix)?;
+                app.check("not s.dirty and s.costs and not s.importError")?;
+            }
+        }
+    }
+    sheet("last.png", 1023, 255)?;
+    App::start(Some(&cold))?;
+    Ok(())
+}
+
+#[test]
 fn project_input_status() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let root = &scratch.0;

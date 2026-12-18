@@ -487,7 +487,7 @@ fn pack_atlases(
             };
             return Err(Diagnostic::new(
                 "limit",
-                format!("{cost}\n{reason}: reduce atlas dimensions"),
+                format!("{id}: reduce atlas dimensions.\n{reason}\n{cost}"),
             ));
         }
         if let Some((out, costs)) = &mut output {

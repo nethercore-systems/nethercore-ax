@@ -282,7 +282,7 @@ def check_distribution(bin_dir, root, env):
             assert (root / 'kept.axrom').read_bytes() == kept
         if width >= 1024:  # Atlas guard, not a finished cartridge.
             assert not ordinary.stdout and ordinary.stderr == b'ax-devkit: ' + staged + b'\n', ordinary
-            assert b'final=' not in staged and b'reduce atlas dimensions' in staged
+            assert b'final=' not in staged and staged.startswith(b'7: reduce atlas dimensions.\n')
             if width == 1024:
                 assert b'atlas block=16777276 over=60' in staged, staged
             else:
