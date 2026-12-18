@@ -159,9 +159,9 @@ impl<'a> Job<'a> {
         self.play
             .map(|(dir, window)| {
                 let (mode, ticks, input) = if window {
-                    ("window", "3600", "--split-kbm")
+                    ("window", launch::PLAY_TICKS, "--split-kbm")
                 } else {
-                    ("run", "14", "--neutral")
+                    ("run", 14, "--neutral")
                 };
                 console(
                     dir,
@@ -171,7 +171,7 @@ impl<'a> Job<'a> {
                         "--session",
                         "session.json",
                         "--ticks",
-                        ticks,
+                        &ticks.to_string(),
                         input,
                     ],
                 )

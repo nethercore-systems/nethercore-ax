@@ -132,15 +132,22 @@ def cli(exe, root, env, args, code=0):
 
 def check_help(exe, root, env, syntax, error):
     before = set(root.iterdir())
+    version = cli(exe, root, env, '--version').stdout.decode().split()
+    assert version[0] == exe.stem and version[-2:] == ['SHA-256', digest(exe.read_bytes())]
+    assert set(root.iterdir()) == before
     for args in ('-h', '--help'):
         p = cli(exe, root, env, args)
         assert p.stdout.startswith(f'usage: {exe.stem} '.encode()), p
         assert all(part in p.stdout for part in syntax), p
+        for part in (b'--version', b'bare file names', b'cd stage', b'1-4096', b'120 Hz',
+                     b'3600 ticks', b'30 seconds', b'Windows', b'--split-kbm',
+                     b'two seats', b'one button', b'ax-console game.axrom', b'F8'):
+            assert part in p.stdout, (part, p)
         assert (b'--capture' in p.stdout) == (b'--capture' in syntax), p
         for private in (b'--ax-compile-worker', b'--devkit-out', b'--workshop'):
             assert private not in p.stdout, p
         assert set(root.iterdir()) == before
-    for args in ('unknown', '--help extra', '-h --help'):
+    for args in ('unknown', '--help extra', '-h --help', '--version extra'):
         p = cli(exe, root, env, args, error)
         assert not p.stdout and b'--help' in p.stderr, p
         assert set(root.iterdir()) == before
@@ -172,6 +179,23 @@ def check_distribution(bin_dir, root, env):
     check_help(console, root, env, (b'run ', b'--session', b'--ticks', b'--out', b'--replay', b'--frames'), 2)
     check_help(kit, root, env, (b'examples', b'export PROJECT_DIR', b'test PROJECT_DIR', b'--capture'), 1)
     check_files(install, hashes)
+    run('copy pickup p')
+    run('check p stage')
+    stage = root / 'stage'
+    smoke('stage')
+    command = 'run game.axrom --session session.json --ticks 1 --neutral --out first'
+    cli(console, stage, env, command)
+    first = json.loads((stage / 'first/report.json').read_bytes())
+    assert first['forward'] == 1 and first['identity']['player_sha256'] == hashes[console.name]
+    for index, name in enumerate(('./session.json', r'.\session.json', 'sub/session.json')):
+        out = f'path{index}'
+        bad = command.replace('session.json', name).replace('first', out)
+        refused = cli(console, stage, env, bad, 2)
+        assert b'unsafe_path (session)' in refused.stderr and b'bare file name' in refused.stderr
+        assert json.loads((stage / out / 'report.json').read_bytes())['reason'] == 'unsafe_path'
+    excess = command.replace('--ticks 1', '--ticks 36000').replace('first', 'excess')
+    failure = cli(console, stage, env, excess, 2)
+    assert b'tick_range' in failure.stderr and b'1-4096' in failure.stderr and b'launcher' in failure.stderr
     run('try queries sensor')
     assert smoke('sensor')['result']['outcome']['values'] == {'1': 126, '2': 3}
     assert passed(run('test sensor').stdout, b'lanes')
