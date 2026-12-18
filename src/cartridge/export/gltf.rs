@@ -544,7 +544,7 @@ impl<'de> serde::de::Visitor<'de> for SourceVisitor {
     type Value = Value;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("named objects, no nulls")
+        f.write_str("a glTF value")
     }
 
     fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
@@ -566,6 +566,9 @@ impl<'de> serde::de::Visitor<'de> for SourceVisitor {
         Ok(Value::Array(items))
     }
 
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
     fn visit_str<E>(self, v: &str) -> Result<Value, E> {
         Ok(v.into())
     }
@@ -602,8 +605,11 @@ fn parse(text: &str) -> Result<Document, String> {
                         "extensionsUsed" | "extensions" => {
                             return Err("unsupported extensions or texture transforms".into());
                         }
-                        "matrix" | "targets" | "weights" | "extras" | "sparse" | "camera"
-                        | "cameras" | "minVersion" => {
+                        // gltf-json recognizes extras only on schema objects. Its
+                        // contents are author data, never glTF fields or references.
+                        "extras" => continue,
+                        "matrix" | "targets" | "weights" | "sparse" | "camera" | "cameras"
+                        | "minVersion" => {
                             return Err(format!("unsupported glTF field {k}"));
                         }
                         // Upstream parses numeric suffixes, merging TEXCOORD_00 with TEXCOORD_0.
@@ -661,6 +667,7 @@ fn parse(text: &str) -> Result<Document, String> {
                     profile(item)?;
                 }
             }
+            Value::Null => return Err("expected named objects, no nulls".into()),
             Value::Number(n) if n.as_u64().is_some_and(|n| n > u32::MAX as u64) => {
                 return Err("glTF index or enum exceeds u32".into());
             }
