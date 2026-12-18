@@ -88,7 +88,7 @@ fn build() -> (Value, PathBuf) {
     let lock = toml_edit::Document::parse(include_str!("../../Cargo.lock")).unwrap();
     let mut chain = json!({});
     let mut src = PathBuf::new();
-    for name in ["mlua", "mlua-sys", "luau0-src"] {
+    for name in ["mlua", "mlua-sys", "luau0-src", "libm"] {
         let mut packages = meta["packages"]
             .as_array()
             .unwrap()
@@ -124,6 +124,7 @@ fn build() -> (Value, PathBuf) {
         "review registrations and flags on upgrade"
     );
     assert_eq!(chain["mlua"]["features"], json!(["luau"]));
+    assert_eq!(chain["libm"]["features"], json!(["arch", "default"]));
     // A package bump alone must not bless new tokens, productions or AST nodes.
     let ast = src.ancestors().nth(2).unwrap().join("Ast");
     for (path, expected) in [
@@ -292,6 +293,17 @@ fn decision(profile: &str, path: &str) -> Value {
                 "supported",
                 "math",
                 "native scalar operations and constants",
+                "docs/core-vm.md #342",
+            )
+        }
+        "math.sin" | "math.cos" | "math.tan" | "math.asin" | "math.acos" | "math.atan"
+        | "math.atan2"
+            if game =>
+        {
+            (
+                "modified",
+                "math",
+                "Luau arguments with a shared scalar libm for angles",
                 "docs/core-vm.md #342",
             )
         }

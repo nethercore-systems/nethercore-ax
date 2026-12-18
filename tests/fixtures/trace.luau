@@ -45,6 +45,9 @@ return {
         end
         local mask = bit32.bor(a, bit32.lshift(b, 1))
         assert(mask == a + 2*b and math.isfinite(mask))
+        local heading = math.atan2(-1, 1) + (mask % 2) * math.pi / 2
+        assert(math.sin(heading) == (2 * (mask % 2) - 1) * 0.7071067811865475)
+        state.heading = heading
         add(math.clamp(mask, 0, 3))
         random += if state.turn == 2 then math.random(0,65535) else ax.random_u16()
         if state.turn == 2 and a == 1 then
@@ -59,6 +62,10 @@ return {
     end,
     draw = function()
         local s = ax.view().sample
+        if s.heading then
+            assert(math.cos(s.heading) == 0.7071067811865476)
+            assert(math.sin(s.heading) == (2 * (s.total % 2) - 1) * 0.7071067811865475)
+        end
         ax.rect(s.turn, s.total, 1, 1, random)
         ax.rect(s.bonus or -1, ax.random_u16(), 1, 1, carry)
         for i = 1,11 do ax.rect(i, tag(values[i]), 1, 1, 0) end

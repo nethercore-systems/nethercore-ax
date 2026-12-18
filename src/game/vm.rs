@@ -1,5 +1,6 @@
 //! Same-instance snapshots of a quiescent interpreter. The only pointers outside the
 //! arena are immutable native code/data and host hooks whose owners outlive the VM.
+mod angles;
 #[path = "arena.rs"]
 mod arena;
 #[cfg(test)]
@@ -197,6 +198,7 @@ impl Vm {
                     ffi::lua_pushcfunction(l, open);
                     ffi::lua_call(l, 0, 0);
                 }
+                angles::install(l);
                 load(l, c"authority", &wrapper, 0);
                 ffi::lua_call(l, 0, 1);
                 push_context(l, context);

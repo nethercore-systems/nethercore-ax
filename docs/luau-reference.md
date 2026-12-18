@@ -10,7 +10,21 @@ Check [availability by profile](luau-profiles.md) before using a builtin. The [n
 
 Use `type`, `typeof`, `rawequal`, `rawget` and `rawset` for ordinary values. Raw writes still respect frozen inputs, views, session data and libraries. Game does not grant metatable access or object formatting.
 
-The read-only `math` table includes `abs`, `ceil`, `floor`, `round`, `min`, `max`, `clamp`, `sign`, `sqrt`, `modf`, `deg`, `rad`, `isfinite`, `isinf`, `isnan`, `pi`, `tau`, `sqrt2`, `e`, `phi`, `huge` and `nan`. Use numeric arguments. [Room](../examples/pickup/room.luau) uses `abs` and `clamp` for a square camera path. Trigonometry, powers and noise remain unavailable.
+The read-only `math` table includes `abs`, `ceil`, `floor`, `round`, `min`, `max`, `clamp`, `sign`, `sqrt`, `modf`, `deg`, `rad`, `isfinite`, `isinf`, `isnan`, `pi`, `tau`, `sqrt2`, `e`, `phi`, `huge` and `nan`. Use numeric arguments. Powers and noise remain unavailable.
+
+Use `math.sin`, `cos`, `tan`, `asin`, `acos`, `atan` and `atan2(y, x)` in radians. Game uses the [same scalar library](core-vm.md#game-numeric-libraries) in `init`, `update` and `draw`. To turn towards a stick with positive Y pointing up, keep your heading when the stick is at rest.
+
+```luau
+local stick = ax.input(slot).vectors[1] -- in update()
+if stick[1] ~= 0 or stick[2] ~= 0 then
+    local target = math.atan2(stick[2], stick[1])
+    local turn = (target - heading + math.pi) % math.tau - math.pi
+    heading += math.clamp(turn, -0.04, 0.04)
+end
+local dx, dy = math.cos(heading), math.sin(heading)
+```
+
+`%` and `%=` use Luau's floor rule. For example, `-7 % 3` is `2`. [Room](../examples/pickup/room.luau) wraps its camera path with `% 800`. Use a finite, nonzero divisor. A zero divisor gives NaN. Large ratios and fractional periods are subject to binary64 rounding. `math.fmod` uses a different rule and remains unavailable.
 
 `math.random()`, `math.random(upper)` and `math.random(lower, upper)` draw from the same session-seeded stream as `ax.random_u16()`. The first form draws a real. The others draw integers in inclusive ranges starting at 1 or the specified lower bound. Use numeric bounds that truncate to signed 32-bit integers. An empty interval or the entire signed range fails. Only the host can seed the stream. Calls made while drawing are discarded.
 
@@ -42,7 +56,7 @@ Use UTF-8 Luau with LF or CRLF. Type annotations, generics, casts, methods, `con
 
 For a working multi-file Game, run `ax-devkit copy pulse duel`. The first line of [main.luau](../examples/pulse/main.luau), `--@import hit beam`, binds `hit` to the first value returned by [beam.luau](../examples/pulse/beam.luau). Put the module beside the entry and start it with `--@module game 1`. Use the file stem without a path or extension. The development linker resolves [fixed imports](adr/0014-offline-modules.md) at export and each Game evaluates the module once at load. Give each directive its own comment line. Runtime `require` is unavailable. Run `ax-devkit test duel --scenario dodge` to exercise the imported hit test.
 
-Game reserves `require`, `loadfile`, `loadstring`, `dofile` and `class`. It rejects generic iteration, `#`, backticks, power and remainder (including compound forms), attributes, `--!native` and `--!optimize`. These are admission restrictions, not Luau syntax errors. Export checks each reachable file and the single linked entry without running it. Reading a ROM checks framing and text; starting Game checks the entry again inside the bounded compiler worker. Supplied bytecode is not accepted.
+Game reserves `require`, `loadfile`, `loadstring`, `dofile` and `class`. It rejects generic iteration, `#`, backticks, `^`, `^=`, attributes, `--!native` and `--!optimize`. These are admission restrictions, not Luau syntax errors. Export checks each reachable file and the single linked entry without running it. Reading a ROM checks framing and text; starting Game checks the entry again inside the bounded compiler worker. Supplied bytecode is not accepted.
 
 ### Read actions in `update()`
 

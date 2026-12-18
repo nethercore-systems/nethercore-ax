@@ -767,6 +767,21 @@ fn numeric_operations_match_the_linked_interpreter() {
         assert(whole == -3 and part == -0.25)
         local tiny = 2.2250738585072014e-308 / 2
         assert(tiny > 0 and math.sqrt(tiny) > tiny and math.ceil(tiny) == 1)
+        local least = tiny / 2251799813685248
+        assert(least > 0 and (-least) % 2 == -least)
+        local t, d = {-7}, 3
+        t[1] %= d
+        assert(t[1] == 2 and '7' % -d == -2 and -7 % -3 == -1)
+        assert(1 / (-6 % 3) == math.huge and 1 % 0.1 == 0 and 1e20 % d == 0)
+        assert(math.isnan(1 % 0) and math.isnan(1 % math.huge) and math.isnan(math.nan % d))
+        assert(1 % least == -math.huge)
+        assert(math.sin('0', 5) == 0 and math.cos(0) == 1 and math.tan(0) == 0)
+        assert(math.atan2(1, 0) == math.pi / 2 and math.atan2(-0.0, -1) == -math.pi)
+        assert(1 / math.sin(-0.0) == -math.huge and 1 / math.atan2(-0.0, 1) == -math.huge)
+        assert(math.sin(least) == least and math.asin(least) == least)
+        assert(math.acos(1) == 0 and math.atan(math.huge) == math.pi / 2)
+        assert(math.isnan(math.asin(2)) and math.isnan(math.acos(-2)))
+        assert(math.isnan(math.tan(math.huge)) and math.isnan(math.atan2(math.nan, 1)))
         assert(math.floor(9007199254740992 + 1) == 9007199254740992)
         assert(bit32.band() == 0xffffffff and bit32.bor() == 0 and bit32.bxor() == 0)
         assert(bit32.btest() and not bit32.btest(7,2,4))
@@ -795,6 +810,29 @@ fn numeric_operations_match_the_linked_interpreter() {
         value("next"),
     );
     draw_tests::start(&source, Delivery::OfflineReplay);
+}
+
+#[test]
+fn game_angles_keep_the_same_branch_on_both_hosts() {
+    // One differing input per operation on the unmodified Luau builds (#342),
+    // then a large range reduction. Keep expectations independent of the host.
+    draw_tests::start(
+        r#"
+        local sin = math.sin
+        local x = -math.pi / 4
+        assert(not (sin(x) < -0.7071067811865475))
+        assert(math.sin(-math.pi / 4) == -0.7071067811865475)
+        assert(math.cos(-7.4912109375) == 0.354865963825864)
+        assert(math.tan(-7.5869140625) == -3.6549220165896426)
+        assert(math.asin(-0.994140625) == -1.4624902235184056)
+        assert(math.acos(0.125) == 1.445468495626831)
+        assert(math.atan(-7.9990234375) == -1.446426306403684)
+        assert(math.atan2(-7.5693359375, -3.6171875) == -2.016586831711046)
+        assert(sin(1.7976931348623157e308) == 0.004961954789184062)
+        return {init=function() end, update=function() end, draw=function() end}
+        "#,
+        Delivery::OfflineReplay,
+    );
 }
 
 fn generate() -> Vec<u8> {

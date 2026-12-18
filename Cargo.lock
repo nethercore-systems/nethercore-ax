@@ -146,6 +146,7 @@ dependencies = [
  "gltf",
  "hmac",
  "libc",
+ "libm",
  "miniz_oxide",
  "mlua",
  "ogg",

@@ -4,8 +4,7 @@ local objects = {"floor", "north", "south", "east", "west", "plinth", "pickup", 
 local function update()
     for seat = 1, 2 do
         if ax.held(seat, 1) then
-            state.path[seat] += 1
-            if state.path[seat] == 800 then state.path[seat] = 0 end
+            state.path[seat] = (state.path[seat] + 1) % 800
             state.travel[seat] += 1
             if not state.winner and state.travel[seat] == distance then
                 state.winner = seat
@@ -16,8 +15,7 @@ local function update()
 end
 -- The two camera axes follow the same square path a quarter lap apart.
 local function side(p)
-    if p < 0 then p += 800 end
-    return math.clamp(math.abs(p - 400) - 200, -100, 100)
+    return math.clamp(math.abs(p % 800 - 400) - 200, -100, 100)
 end
 
 local names = {"P1 NOVA", "P2 ECHO"}
