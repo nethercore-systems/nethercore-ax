@@ -45,6 +45,16 @@ Win again: the winner now gets two. Try `local reward = )` and repeat with `play
 
 DevKit launches carry a private build tag checked before Game admission. This catches mixed installations, not tampering. If Console rejects the launch without a receipt, replace both applications from one trusted build and retry in a fresh folder. Independently rebuilt copies can differ even at the same revision.
 
+For a Game error, look for a line like
+`drive.luau:12: update tick 4: drive vector must be finite` in the DevKit
+output. The file and one-based line refer to the sources used for that
+build, including imported modules. During rollback the tick is the update
+that failed. Load and init run before tick 0. Local developer receipts can
+contain the linked Game line and a short, single-line cause. Keep assertion
+text free of private information. Path-like messages are withheld and long
+messages marked `[truncated]`. The map stays in DevKit. Standalone Console
+keeps the fault code, phase and available tick without guest text.
+
 Contributors: [verify a fresh installation](#check-the-distribution) without copying a release directory. For the independent score and pixel checks see [Race for one pickup](#race-for-one-pickup).
 
 ## Export from Workshop on Windows

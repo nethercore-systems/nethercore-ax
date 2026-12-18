@@ -3,6 +3,7 @@ use super::{check_text, limited_input, trackers, valid_id};
 use crate::game::{self, Game};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::ops::Range;
 use std::path::Path;
 
 fn validate(name: &str, source: &str, status: i32) -> Result<usize, String> {
@@ -100,6 +101,28 @@ fn imports<'a>(
     Ok((edges, validate(name, source, status)?))
 }
 
+/// Authored lines only. Generated factory headers and calls have no source
+/// address, and no module names or paths are added to the ROM.
+#[derive(Clone)]
+pub struct SourceMap(Vec<(Range<usize>, String)>);
+
+impl SourceMap {
+    pub fn location(&self, line: usize) -> Option<(&str, usize)> {
+        self.0.iter().find_map(|(lines, file)| {
+            lines
+                .contains(&line)
+                .then(|| (file.as_str(), line - lines.start + 1))
+        })
+    }
+}
+
+struct Factory {
+    lines: Range<usize>,
+    file: String,
+    chain: String,
+    imports: Vec<(String, usize)>,
+}
+
 #[derive(Default)]
 struct Linker {
     limit: usize,
@@ -107,49 +130,37 @@ struct Linker {
     slots: BTreeMap<String, usize>,
     original: usize,
     factories: String,
-    origins: Vec<(usize, String, Vec<usize>)>,
+    origins: Vec<Factory>,
     calls: String,
 }
 
 impl Linker {
-    // Keep factory boundaries off-ROM. Only walk the emitted text on failure.
     fn diagnostic(&self, error: &str) -> Option<String> {
         let (line, reason) = error.strip_prefix("linked entry:")?.split_once(':')?;
-        // The first factory starts on line two, after `local f={`.
-        let mut offset = line.parse::<usize>().ok()?.checked_sub(2)?;
-        let mut start = 0;
-        for (end, origin, declarations) in &self.origins {
-            let factory = &self.factories[start..*end];
-            start = *end;
-            let lines = factory.lines().count();
-            if offset >= lines {
-                offset -= lines;
+        let line = line.parse::<usize>().ok()?;
+        for factory in &self.origins {
+            if line < factory.lines.start - 1 || line >= factory.lines.end {
                 continue;
             }
-            // The closing `end,` has no authored location.
-            if offset == lines - 1 {
-                return None;
-            }
+            let mut offset = line + 1 - factory.lines.start;
             if offset == 0 {
                 // Parameters share one generated line. Count only authored imports.
-                let mut imports = factory
-                    .lines()
-                    .next()?
-                    .strip_prefix("function(")?
-                    .split(',')
-                    .zip(declarations);
+                let mut imports = factory.imports.iter();
                 let (allocation, limit) = reason
                     .split_once("allocate ")?
                     .1
                     .split_once(": exceeded limit ")?;
                 offset = if allocation.ends_with(" registers") {
                     // Aggregate failure: point to the first import beyond Luau's reported limit.
-                    *imports.nth(limit.parse().ok()?)?.1
+                    imports.nth(limit.parse().ok()?)?.1
                 } else {
-                    *imports.find(|&(alias, _)| alias == allocation)?.1
+                    imports.find(|(alias, _)| alias == allocation)?.1
                 };
             }
-            return Some(format!("{origin}:{offset}:{reason}"));
+            return Some(format!(
+                "{} -> {}:{offset}:{reason}",
+                factory.chain, factory.file
+            ));
         }
         None
     }
@@ -166,7 +177,7 @@ impl Linker {
         let mut args = Vec::new();
         let mut declarations = Vec::new();
         for (alias, dep, line) in edges {
-            declarations.push(line);
+            declarations.push((alias.to_owned(), line));
             let slot = if let Some(&slot) = self.slots.get(dep) {
                 slot
             } else {
@@ -204,11 +215,15 @@ impl Linker {
             params.join(",")
         )
         .unwrap();
-        self.origins.push((
-            self.factories.len(),
-            format!("{} -> {id}.luau", self.chain.join(" -> ")),
-            declarations,
-        ));
+        // The first two lines declare f and open the first function. Between
+        // sources the linker closes one function and opens the next.
+        let first = self.origins.last().map_or(3, |prev| prev.lines.end + 2);
+        self.origins.push(Factory {
+            lines: first..first + source.split('\n').count(),
+            file: format!("{id}.luau"),
+            chain: self.chain.join(" -> "),
+            imports: declarations,
+        });
         writeln!(self.calls, "v[{slot}]=f[{slot}]({})", args.join(",")).unwrap();
         Ok(slot)
     }
@@ -219,14 +234,15 @@ pub(super) fn link(
     root: &str,
     header: &str,
     limit: usize,
-) -> Result<(String, usize, usize), String> {
+) -> Result<(String, usize, usize, SourceMap), String> {
     let name = format!("{root}.luau");
     let source = limited_input(project, &name, limit).map_err(|e| e.detail)?;
     let (edges, compiled) =
         imports(&name, &source, header, true).map_err(|e| format!("{root}: {e}"))?;
     let original = source.len();
     if edges.is_empty() {
-        return Ok((source, original, compiled));
+        let map = SourceMap(vec![(1..1 + source.split('\n').count(), name)]);
+        return Ok((source, original, compiled, map));
     }
     if original > Game::COMPILER_INPUT {
         return Err(format!(
@@ -259,5 +275,12 @@ pub(super) fn link(
         game::source::parse(&linked, &mut []),
     )
     .map_err(|error| linker.diagnostic(&error).unwrap_or(error))?;
-    Ok((linked, linker.original, compiled))
+    let map = SourceMap(
+        linker
+            .origins
+            .into_iter()
+            .map(|f| (f.lines, f.file))
+            .collect(),
+    );
+    Ok((linked, linker.original, compiled, map))
 }

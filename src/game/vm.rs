@@ -5,6 +5,7 @@ mod arena;
 #[cfg(test)]
 #[path = "baseline.rs"]
 mod baseline;
+mod diagnostic;
 
 use super::{Context, Fault, Game, Outcome, OutcomeKind, View};
 use crate::{
@@ -14,6 +15,8 @@ use crate::{
 };
 use arena::{Arena, allocator};
 use ax_graphics::canvas::{Image as HudImage, Quad};
+pub use diagnostic::Diagnostics;
+use diagnostic::guest_call;
 use mlua::ffi;
 use std::{
     collections::BTreeMap,
@@ -43,6 +46,7 @@ pub(super) struct Vm {
     l: State,
     arena: Rc<Arena>,
     meter: Box<Meter>,
+    diagnostics: Option<Diagnostics>,
     #[cfg(test)]
     pub(super) calls: Vec<&'static str>,
     #[cfg(test)]
@@ -79,6 +83,7 @@ impl Vm {
         context: &Context,
         scene: Option<&Scene<'_>>,
         rom: Option<&crate::cartridge::Rom<'_>>,
+        diagnostics: Option<Diagnostics>,
     ) -> Result<Self, Fault> {
         let assets = || rom.into_iter().flat_map(|r| r.meshes());
         let catalog_work: u32 = assets()
@@ -94,6 +99,7 @@ impl Vm {
             l,
             arena,
             meter: Box::default(),
+            diagnostics,
             #[cfg(test)]
             calls: Vec::new(),
             #[cfg(test)]
@@ -105,6 +111,9 @@ impl Vm {
             let hooks = &mut *ffi::lua_callbacks(l);
             hooks.userdata = ptr::from_ref(&*vm.meter).cast_mut().cast();
             hooks.interrupt = Some(interrupt);
+            if let Some(capture) = &vm.diagnostics {
+                capture.attach(l);
+            }
         }
         let mut missing = None;
         vm.run(
@@ -115,6 +124,7 @@ impl Vm {
                 + 1,
             |l| unsafe {
                 ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
+                diagnostic::install(l);
                 for open in [
                     ffi::luaopen_base as ffi::lua_CFunction,
                     ffi::luaopen_bit32,
@@ -159,7 +169,7 @@ impl Vm {
                 // The loader and authority share only the guest table, never trusted globals.
                 Bindings::Game.push(l);
                 load(l, c"game", &guest, ffi::lua_gettop(l));
-                ffi::lua_call(l, 7, 4);
+                guest_call(l, 7, 4);
                 ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.cart".as_ptr());
                 for (key, name) in [
                     (c"ax.draw", "draw"),
@@ -178,7 +188,7 @@ impl Vm {
         }
         vm.run("init", 1, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.init".as_ptr());
-            ffi::lua_call(l, 0, 0);
+            guest_call(l, 0, 0);
         })?;
         Ok(vm)
     }
@@ -214,14 +224,21 @@ impl Vm {
         #[cfg(test)]
         self.calls.push(phase);
         self.meter.end();
-        // Guest error objects are neither trusted reason codes nor public diagnostics.
+        // Guest text never supplies reason codes or overrides a latched stop.
+        let memory = self
+            .diagnostics
+            .as_ref()
+            .is_some_and(Diagnostics::take_memory);
         let stop = if Instant::now() >= deadline {
             Some(Stop::HostTimeout)
         } else {
             self.meter
                 .take_stop()
-                .or((status == ffi::LUA_ERRMEM).then_some(Stop::Memory))
+                .or((status == ffi::LUA_ERRMEM || memory).then_some(Stop::Memory))
         };
+        if let Some(capture) = &self.diagnostics {
+            unsafe { capture.finish(self.l, status == ffi::LUA_ERRRUN && stop.is_none()) };
+        }
         unsafe { ffi::lua_settop(self.l, 0) };
         if status != ffi::LUA_OK || stop.is_some() {
             return Err(Fault::Guest(phase, stop));
@@ -305,7 +322,7 @@ impl Vm {
                 None => ffi::lua_pushnil(l),
             }
             ffi::lua_pushinteger(l, LIMIT as _);
-            ffi::lua_call(l, 2, RESULTS as _);
+            guest_call(l, 2, RESULTS as _);
             if ffi::lua_isnil(l, -1) == 0 {
                 camera = Some(std::array::from_fn(|i| {
                     ffi::lua_rawgeti(l, -1, (i + 1) as _);
@@ -483,7 +500,7 @@ impl Vm {
                 ffi::lua_rawsetfield(l, -2, c"motion".as_ptr());
                 ffi::lua_rawseti(l, -2, (i + 1) as _);
             }
-            ffi::lua_call(l, 1, 1);
+            guest_call(l, 1, 1);
             if ffi::lua_type(l, -1) != ffi::LUA_TNIL {
                 outcome = Some(read_outcome(l));
             }
@@ -634,6 +651,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_faults_follow_restores_without_changing_successful_allocations() -> Result<(), String>
+    {
+        crate::ax_compile_worker();
+        let context = Context {
+            version: 1,
+            mode: "test".into(),
+            teams: vec![None],
+            seed: 0,
+            params: BTreeMap::new(),
+        };
+        let source = r#"local n = 0
+return {
+    init = function() n = 1 end,
+    update = function() n += 1 end,
+    draw = function()
+        if n > 1 then error('[string "game"]:99: bad pose', 0) end
+    end
+}"#;
+        let diagnostics = Diagnostics::default();
+        let mut local = Vm::new(source, &context, None, None, Some(diagnostics.clone()))?;
+        let mut ordinary = Vm::new(source, &context, None, None, None)?;
+        let initial = local.save();
+        for vm in [&mut local, &mut ordinary] {
+            vm.draw(None)?;
+            vm.update(&[Sample::default()])?;
+        }
+        assert_eq!(local.requested_bytes(), ordinary.requested_bytes());
+        assert!(diagnostics.take().is_none());
+        for _ in 0..2 {
+            assert!(matches!(local.draw(None), Err(Fault::Guest("draw", None))));
+            assert_eq!(diagnostics.take(), Some((Some(6), "bad pose".into())));
+            local.restore(&initial)?;
+            local.draw(None)?;
+            assert!(diagnostics.take().is_none());
+            local.update(&[Sample::default()])?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_reservation_can_stop_before_guest_work() -> Result<(), String> {
         crate::ax_compile_worker();
         let context = Context {
@@ -646,6 +703,7 @@ mod tests {
         let mut vm = Vm::new(
             "local function noop() end; return {init=noop,update=noop,draw=noop}",
             &context,
+            None,
             None,
             None,
         )?;

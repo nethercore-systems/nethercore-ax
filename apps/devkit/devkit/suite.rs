@@ -155,10 +155,6 @@ struct Correction {
     checks: Vec<(u16, Vec<i32>)>,
 }
 
-fn hash(data: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(data))
-}
-
 // Bind each run to the saved inputs that produced its cartridge.
 pub struct Tests {
     suite: Suite,
@@ -748,7 +744,7 @@ pub fn execute(
                         }
                     },
                 );
-                let diagnostic = format!(
+                let mut diagnostic = format!(
                     "{} failed: {}: {} {} ({})",
                     case.name,
                     at,
@@ -762,6 +758,11 @@ pub fn execute(
                     },
                     Path::new(&folder).join(&child.receipt).display()
                 );
+                if status.code() == Some(4)
+                    && let Some(message) = game_fault(&report, &rom, tests.build.source_map())
+                {
+                    diagnostic.insert_str(0, &format!("{message}\n"));
+                }
                 writeln!(out, "{diagnostic}").map_err(output)?;
                 run.summary.insert_str(0, &format!("{diagnostic}\n"));
                 if status.code() == Some(1)

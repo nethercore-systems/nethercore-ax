@@ -18,6 +18,7 @@ use crate::{
 pub use contract::{Context, Outcome, OutcomeKind};
 use ggrs::{Frame, GgrsError, GgrsRequest, InputStatus};
 use std::time::Duration;
+pub use vm::Diagnostics;
 use vm::{Image, Vm};
 
 pub(crate) fn compiler() -> mlua::chunk::Compiler {
@@ -162,7 +163,7 @@ impl Game {
     ) -> Result<Self, String> {
         contract::validate(manifest, &context)?;
 
-        Self::launch(&context, entry, delivery, None, None).map_err(Into::into)
+        Self::launch(&context, entry, delivery, None, None, None).map_err(Into::into)
     }
 
     /// Borrow the reader's validated mode views without rebuilding an owned manifest.
@@ -171,6 +172,17 @@ impl Game {
         rom: &crate::cartridge::Rom<'_>,
         context: &Context,
         delivery: Delivery,
+    ) -> Result<Self, Fault> {
+        Self::from_rom_with_diagnostics(rom, context, delivery, None)
+    }
+
+    /// The matching development host may retain a bounded local error.
+    /// Game cannot request, inspect or checkpoint this channel.
+    pub fn from_rom_with_diagnostics(
+        rom: &crate::cartridge::Rom<'_>,
+        context: &Context,
+        delivery: Delivery,
+        diagnostics: Option<Diagnostics>,
     ) -> Result<Self, Fault> {
         let mut selected = context.check_mode(rom.contract_version(), None);
         rom.visit_modes(|mode| {
@@ -182,7 +194,14 @@ impl Game {
         selected.map_err(|message| Fault::Invalid(message.into()))?;
 
         let scene = rom.scene().map_err(|e| Fault::Host(e.to_string()))?;
-        Self::launch(context, rom.source(), delivery, scene.as_ref(), Some(rom))
+        Self::launch(
+            context,
+            rom.source(),
+            delivery,
+            scene.as_ref(),
+            Some(rom),
+            diagnostics,
+        )
     }
 
     fn launch(
@@ -191,6 +210,7 @@ impl Game {
         delivery: Delivery,
         scene: Option<&Scene<'_>>,
         rom: Option<&crate::cartridge::Rom<'_>>,
+        diagnostics: Option<Diagnostics>,
     ) -> Result<Self, Fault> {
         Ok(Self {
             clock: FixedClock::default(),
@@ -206,7 +226,7 @@ impl Game {
                 final_result: None,
             },
             delivery,
-            vm: Some(Vm::new(entry, context, scene, rom)?),
+            vm: Some(Vm::new(entry, context, scene, rom, diagnostics)?),
         })
     }
 

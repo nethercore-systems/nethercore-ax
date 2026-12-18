@@ -56,7 +56,10 @@ impl fmt::Display for Error {
             Self::Wait(path, e) => {
                 write!(f, "cannot wait for ax-console ({}): {e}", path.display())
             }
-            Self::Child(status, receipt) => {
+            Self::Child(status, receipt, message) => {
+                if let Some(message) = message {
+                    writeln!(f, "{message}")?;
+                }
                 write!(f, "Nethercore AX Console failed ({status}); ")?;
                 match receipt {
                     Some(path) => write!(f, "check {}", path.display()),

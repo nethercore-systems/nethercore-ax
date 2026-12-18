@@ -172,6 +172,21 @@ def check_mixed(run, root):
     assert (corrected['restores'], corrected['resimulated'], corrected['stalls']) == (1, 2, 1)
     assert not straight['restores'] and not straight['stalls']
 
+    # y=56 occurs during the repeated update, after six forward updates.
+    entry = project / 'main.luau'
+    source = entry.read_bytes()
+    line = source.split(b'local length =', 1)[0].count(b'\n') + 1
+    entry.write_bytes(source.replace(b'local length =',
+        b'assert(i ~= 1 or s.y[i] ~= 56, "corrected drive")\n        local length ='))
+    before = set(root.glob('ax-test-*'))
+    output = run('test duel --scenario dodge', 1).stdout
+    assert f'main.luau:{line}: update tick 4: corrected drive'.encode() in output
+    failed, = set(root.glob('ax-test-*')) - before
+    fault = json.loads((failed / 'case-1/report.json').read_bytes())
+    assert (fault['failed_tick'], fault['forward'], fault['restores']) == (4, 6, 1)
+    assert not (failed / 'case-1/run.axr').exists()
+    entry.write_bytes(source)
+
     # The two sticks have independent effects on the outcome.
     for tick, action, value, watch in [(4, 'drive', [0, 0], b'y.1'), (0, 'aim', [0, 32767], b'score.1')]:
         suite = json.loads(saved)
@@ -210,6 +225,49 @@ def check_mixed(run, root):
     assert samples[2] == (1, 1, 2) + (0,) * 10
 
 
+def check_faults(run, root, console, env):
+    run('copy pickup faults')
+    project = root / 'faults'
+    entry = project / 'main.luau'
+    update = ('local function update()\n    BODY\nend\n'
+              'return {init=function()end,update=update,draw=function()end}')
+    entry.write_text(update.replace('BODY', 'assert(math.sqrt(25)==5)'))
+    run('check faults healthy')
+    (project / 'drive.luau').write_bytes(
+        b'--@module game 1\r\n--@import steer wheel\r\nreturn function() steer() end')
+    (project / 'wheel.luau').write_bytes(
+        b'--@module game 1\r\nreturn function()\r\n  ax.input(0)\r\nend\r\n')
+    for case, source, message in [
+        ('assertion', update.replace('BODY', 'assert(false, "drive vector must be finite")'),
+         'main.luau:2: update tick 0: drive vector must be finite'),
+        ('missing', update.replace('BODY', 'local car = {}; local t = car.engine.rpm'),
+         "main.luau:2: update tick 0: attempt to index nil with 'rpm'"),
+        ('module', '--@import turn drive\n' + update.replace('BODY', 'turn()'),
+         'wheel.luau:3: update tick 0: input requires update and a valid slot'),
+        ('root', '--@import turn drive\n' + update.replace('BODY', 'error({})'),
+         'main.luau:3: update tick 0: non-string Game error'),
+        ('loading', 'error("bad data", 0)\nreturn {}', 'main.luau:1: load: bad data'),
+        ('boot', 'return {init=function()\n error("bad seed")\nend,update=function()end,draw=function()end}',
+         'main.luau:2: init: bad seed'),
+        ('limitwork', update.replace('BODY', 'while true do end'), 'work_budget'),
+        ('limitheap', update.replace('BODY', 'local s="x"; for i=1,24 do s=s..s end'), 'memory_budget'),
+    ]:
+        entry.write_text(source)
+        stage = root / f'fault-{case}'
+        err = run(f'check faults {stage.name}', 1).stderr
+        assert message.encode() in err and len(err) <= 4096, err
+        report = json.loads((stage / 'receipt/report.json').read_bytes())
+        assert report['exit'] == 4 and report['partial']
+        if report['reason'] == 'guest_error':
+            assert report.pop('game_line') > 0 and message.endswith(report['detail'])
+            report['detail'] = None
+        else:
+            assert report['reason'] == message and report['detail'] is None
+        direct = cli(console, stage, env, 'run game.axrom --session session.json --ticks 14 --neutral --out direct', 4)
+        assert b'.luau' not in direct.stderr and b'drive vector' not in direct.stderr
+        assert json.loads((stage / 'direct/report.json').read_bytes()) == report
+
+
 def check_distribution(bin_dir, root, env):
     install = root / 'apps'
     hashes = stage_pair(bin_dir, install)
@@ -238,6 +296,7 @@ def check_distribution(bin_dir, root, env):
                                 b'copy pulse duel', b'--scenario dodge', b'--@import hit beam'), 1)
     check_files(install, hashes)
     check_mixed(run, root)
+    check_faults(run, root, console, env)
     run('copy pickup p')
     run('check p stage')
     stage = root / 'stage'

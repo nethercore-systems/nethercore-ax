@@ -22,6 +22,7 @@ use toml_edit::{Document, Item};
 pub mod document;
 mod gltf;
 mod modules;
+pub use modules::SourceMap;
 mod publication;
 mod streams;
 pub use streams::{RecordingCost, StreamReport};
@@ -348,6 +349,7 @@ impl fmt::Display for AtlasCost {
 pub struct Build {
     bytes: Vec<u8>,
     actions: Option<ActionSchema>,
+    source_map: SourceMap,
     report: Report,
     atlases: Vec<AtlasCost>,
 }
@@ -376,6 +378,11 @@ impl Build {
     /// schema differs from an explicitly empty action list.
     pub fn actions(&self) -> Option<&ActionSchema> {
         self.actions.as_ref()
+    }
+
+    /// Local source locations for this exact linked entry.
+    pub fn source_map(&self) -> &SourceMap {
+        &self.source_map
     }
 
     /// The caller chooses the destination, never the manifest. Stage beside it so
@@ -537,7 +544,7 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
         scene,
         ..
     } = encode_manifest(&config).map_err(|e| e.detail)?;
-    let (source, original_source_bytes, compiled_bytes) =
+    let (source, original_source_bytes, compiled_bytes, source_map) =
         modules::link(project, "main", "--@module game 1", limit)?;
     let word = |n| {
         u32::try_from(n)
@@ -629,6 +636,7 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
     Ok(Build {
         bytes,
         actions,
+        source_map,
         report,
         atlases: costs,
     })
