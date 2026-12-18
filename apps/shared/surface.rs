@@ -3,9 +3,12 @@ use ax_core::cartridge::{
     StaticMesh,
     budget::{Budgets, Pool, Reservation},
 };
-use ax_graphics::{Layers, Material, Mesh, MeshRenderer, Skinning, Surface, display::Display};
+use ax_graphics::{
+    Geometry, Layers, Material, Mesh, MeshPipelines, MeshRenderer, Skinning, Surface,
+    display::Display,
+};
 use glam::{Mat4, Vec3};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use wgpu as w;
 use winit::{event_loop::ActiveEventLoop, window::Window};
 
@@ -21,82 +24,158 @@ pub fn fits_frame(pixels: usize, triangles: usize, quads: usize) -> bool {
         <= MAX_TRIANGLE_PIXELS
 }
 
-pub fn upload<'a>(
-    device: &w::Device,
-    queue: &w::Queue,
-    asset: &StaticMesh<'_>,
-    budgets: &'a Budgets,
-    image_usage: w::TextureUsages,
-    shared: Option<&Mesh>,
+type GeometryKey<'a> = (&'a [u8], usize);
+type ImageKey<'a> = ([u32; 2], u32, &'a [u8]);
+
+/// Match immutable streams independently of materials. The lookup tables
+/// borrow the admitted bytes and expire as soon as installation finishes.
+pub struct MeshUploads<'device, 'data, 'budget> {
+    device: &'device w::Device,
+    queue: &'device w::Queue,
+    budgets: &'budget Budgets,
+    usage: w::TextureUsages,
     skin: Skinning,
-) -> Result<(MeshRenderer, Mesh, Reservation<'a>, usize)> {
-    let skin = if asset.skin.is_some() {
-        skin
-    } else {
-        Skinning::Static
-    };
-    let bytes = asset.geometry();
-    let mut image_staging = 0;
-    let images = if let Some(i) = asset.images.filter(|_| shared.is_none()) {
-        let [width, height] = i.size;
-        if width.max(height) > device.limits().max_texture_dimension_2d
-            || i.layers > device.limits().max_texture_array_layers
-            || !image_usage.contains(w::TextureUsages::COPY_DST | w::TextureUsages::TEXTURE_BINDING)
-        {
-            return Err("material_images");
-        }
-        let pitch = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
-        image_staging = (pitch as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(i.layers as usize);
-        Some(Layers::Upload(
-            w::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: i.layers,
-            },
-            i.pixels,
-        ))
-    } else {
-        shared.map(Layers::Shared)
-    };
-    let upload = budgets
-        .reserve(Pool::Temporary, bytes.len().saturating_add(image_staging))
-        .map_err(|_| "mesh_staging")?;
-    let (vertices, indices) = bytes.split_at(asset.vertices().len());
-    let (renderer, mut mesh) = if asset.has_surface() {
-        MeshRenderer::surface(
+    pub pipelines: MeshPipelines<'device>,
+    pub geometry: HashMap<GeometryKey<'data>, usize>,
+    pub images: HashMap<ImageKey<'data>, usize>,
+    pub mesh_bytes: usize,
+    pub image_bytes: usize,
+    pub image_staging: usize,
+    _directory: Reservation<'budget>,
+}
+
+impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
+    pub fn new(
+        device: &'d w::Device,
+        queue: &'d w::Queue,
+        budgets: &'b Budgets,
+        usage: w::TextureUsages,
+        skin: Skinning,
+        counts: (usize, usize),
+    ) -> Result<Self> {
+        let (meshes, textured) = counts;
+        let bytes = meshes * size_of::<(GeometryKey<'_>, usize)>()
+            + textured * size_of::<(ImageKey<'_>, usize)>();
+        let directory = budgets
+            .reserve(Pool::Temporary, 2 * bytes)
+            .map_err(|_| "mesh_staging")?;
+        let mut geometry = HashMap::new();
+        let mut images = HashMap::new();
+        geometry.try_reserve(meshes).map_err(|_| "mesh_staging")?;
+        images.try_reserve(textured).map_err(|_| "mesh_staging")?;
+        Ok(Self {
             device,
             queue,
-            vertices,
-            indices,
-            images,
-            asset.material.is_some_and(|m| m.linear),
+            budgets,
+            usage,
             skin,
-        )
-    } else if asset.has_normals() {
-        MeshRenderer::smooth(device, vertices, indices)
-    } else {
-        MeshRenderer::positions(device, vertices, indices, skin)
-    };
-    if let Some(m) = asset.material {
-        let [r, g, b, opacity] = m.base;
-        mesh.imported = Some((
-            Material::new([r, g, b], m.roughness, m.metallic).ok_or("mesh_material")?,
-            Surface {
-                opacity,
-                emission: if m.maps[1] != 0 { 1. } else { 0. },
-                flags: if m.double_sided {
-                    Surface::DOUBLE_SIDED
-                } else {
-                    Surface::FRONT_ONLY
-                },
-                maps: m.maps,
-                ..Default::default()
-            },
-        ));
+            pipelines: MeshPipelines::new(device),
+            geometry,
+            images,
+            mesh_bytes: 0,
+            image_bytes: 0,
+            image_staging: 0,
+            _directory: directory,
+        })
     }
-    Ok((renderer, mesh, upload, image_staging))
+
+    pub fn upload<'m>(
+        &mut self,
+        asset: &StaticMesh<'data>,
+        index: usize,
+        previous: impl Fn(usize) -> &'m Mesh,
+    ) -> Result<(MeshRenderer, Mesh, Option<Reservation<'b>>)> {
+        let skin = if asset.skin.is_some() {
+            self.skin
+        } else {
+            Skinning::Static
+        };
+        let bytes = asset.geometry();
+        let split = asset.vertices().len();
+        let first = *self.geometry.entry((bytes, split)).or_insert(index);
+        let (geometry, upload_bytes) = if first == index {
+            let (vertices, indices) = bytes.split_at(split);
+            self.mesh_bytes += bytes.len();
+            (Geometry::Upload(vertices, indices), bytes.len())
+        } else {
+            (Geometry::Shared(previous(first)), 0)
+        };
+        let mut staging = 0;
+        let images = if asset.material_back != 0 {
+            Some(Layers::Shared(previous(index - asset.material_back)))
+        } else if let Some(i) = asset.images {
+            let first = *self
+                .images
+                .entry((i.size, i.layers, i.pixels))
+                .or_insert(index);
+            if first != index {
+                Some(Layers::Shared(previous(first)))
+            } else {
+                let [width, height] = i.size;
+                let limits = self.device.limits();
+                if width.max(height) > limits.max_texture_dimension_2d
+                    || i.layers > limits.max_texture_array_layers
+                    || !self
+                        .usage
+                        .contains(w::TextureUsages::COPY_DST | w::TextureUsages::TEXTURE_BINDING)
+                {
+                    return Err("material_images");
+                }
+                let pitch = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+                staging = (pitch as usize)
+                    .saturating_mul(height as usize)
+                    .saturating_mul(i.layers as usize);
+                self.image_bytes += i.pixels.len();
+                self.image_staging += staging;
+                Some(Layers::Upload(
+                    w::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: i.layers,
+                    },
+                    i.pixels,
+                ))
+            }
+        } else {
+            None
+        };
+        let total = upload_bytes.saturating_add(staging);
+        let upload = (total != 0)
+            .then(|| self.budgets.reserve(Pool::Temporary, total))
+            .transpose()
+            .map_err(|_| "mesh_staging")?;
+        let (renderer, mut mesh) = if asset.has_surface() {
+            self.pipelines.surface(
+                self.queue,
+                geometry,
+                images,
+                asset.material.is_some_and(|m| m.linear),
+                skin,
+            )
+        } else if asset.has_normals() {
+            self.pipelines.smooth(geometry)
+        } else {
+            self.pipelines.positions(geometry, skin)
+        };
+        if let Some(m) = asset.material {
+            let [r, g, b, opacity] = m.base;
+            mesh.imported = Some((
+                Material::new([r, g, b], m.roughness, m.metallic).ok_or("mesh_material")?,
+                Surface {
+                    opacity,
+                    emission: if m.maps[1] != 0 { 1. } else { 0. },
+                    flags: if m.double_sided {
+                        Surface::DOUBLE_SIDED
+                    } else {
+                        Surface::FRONT_ONLY
+                    },
+                    maps: m.maps,
+                    ..Default::default()
+                },
+            ));
+        }
+        Ok((renderer, mesh, upload))
+    }
 }
 
 pub fn pose_bounds(bounds: [[f32; 3]; 2], pose: &[[f32; 16]]) -> Result<[[f32; 3]; 2]> {

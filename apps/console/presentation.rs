@@ -12,16 +12,17 @@ use ax_core::cartridge::{
     Rom, StaticMesh,
     budget::{Pool, Reservation},
 };
-use ax_core::game::Screen;
+use ax_core::game::{MeshDraw, Screen};
 use ax_core::input::MAX_SLOTS;
 use ax_graphics::{
-    Blit, DEPTH, Draw, HDR, Lighting, Material, Mesh, MeshRenderer, Surface, Targets, attachment,
+    Blit, DEPTH, Draw, HDR, Lighting, Material, Mesh, MeshPass, MeshRenderer, Surface, Targets,
+    attachment,
     canvas::{self, Bitmap, Canvas, Scale},
     display::Display,
     texture,
 };
 use glam::{
-    Mat4, Vec3,
+    Mat4, Vec2, Vec3, Vec4Swizzles,
     camera::rh::{
         proj::directx::{orthographic, perspective},
         view::look_at_mat4,
@@ -63,6 +64,7 @@ struct PreparedViews<'a> {
     views: &'a [View],
     cameras: [(Vec3, Mat4); MAX_SLOTS],
     palettes: Vec<[f32; 16]>,
+    commands: Vec<Command<'a>>,
     exceeds_work: bool,
 }
 
@@ -191,15 +193,36 @@ fn camera(view: &View, aspect: f32) -> Result<(Vec3, Mat4)> {
     Ok((eye, clip))
 }
 
+struct Command<'a> {
+    draw: &'a MeshDraw,
+    coverage: Coverage,
+}
+
+struct Coverage {
+    min: Vec2,
+    max: Vec2,
+}
+
+impl Coverage {
+    const FULL: Self = Self {
+        min: Vec2::NEG_ONE,
+        max: Vec2::ONE,
+    };
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.min.cmple(other.max).all() && other.min.cmple(self.max).all()
+    }
+}
+
 // Bound a draw using the same affine basis and posed bounds as the
 // vertex pass. For visible NDC x in [-1,1], (w + dw) x = X + dX, so
 // |w x - X| <= |dX| + |dw|. This also bounds triangles crossing a clip plane.
-fn projected_pixels(
+fn projected_coverage(
     clip: Mat4,
-    draw: &ax_core::game::MeshDraw,
+    draw: &MeshDraw,
     bounds: [[f32; 3]; 2],
     size: Option<[u32; 2]>,
-) -> Result<usize> {
+) -> Result<(usize, Coverage)> {
     let [lo, hi] = bounds.map(Vec3::from);
     let offset = Vec3::from(draw.offset);
     let world = glam::Mat3::from_cols_array(&draw.basis).abs() * lo.abs().max(hi.abs());
@@ -208,7 +231,7 @@ fn projected_pixels(
         return Err(unsupported("transform_range"));
     }
     let Some([width, height]) = size else {
-        return Ok(0); // Full coverage already fits. Only check the transform.
+        return Ok((0, Coverage::FULL)); // No work refinement or reordering needed.
     };
     let center = clip * offset.extend(1.);
     // Include rounding of the two matrix products and translation even
@@ -216,22 +239,31 @@ fn projected_pixels(
     let radius =
         clip.abs() * world.extend(0.) + magnitude.max(glam::Vec4::ONE) * (32. * f32::EPSILON);
     if !radius.is_finite() || !center.is_finite() {
-        return Ok(width as usize * height as usize);
+        return Ok((width as usize * height as usize, Coverage::FULL));
     }
     // Reject a whole bound only if it lies outside one clip plane. In
     // particular a light beside or behind the eye can have w close to zero.
     let far_w = center.w + radius.w;
     if far_w < 0. || center.x.abs() > far_w + radius.x || center.y.abs() > far_w + radius.y {
-        return Ok(1);
+        return Ok((1, Coverage::FULL));
     }
     if center.w <= radius.w {
-        return Ok(width as usize * height as usize);
+        return Ok((width as usize * height as usize, Coverage::FULL));
     }
     let span = |n: u32, r: f32| {
         let pixels = n as f32 * ((r + radius.w) / center.w);
         (pixels.ceil() + 2.).min(n as f32) as usize
     };
-    Ok(span(width, radius.x) * span(height, radius.y))
+    // Include two pixels per edge for raster rounding. In particular, never
+    // move one draw across another on the strength of a subpixel gap.
+    let xy = center.xy();
+    let extent = radius.xy() + radius.w;
+    let pad = Vec2::new(4. / width as f32, 4. / height as f32);
+    let coverage = Coverage {
+        min: ((xy - extent) / center.w - pad).clamp(Vec2::NEG_ONE, Vec2::ONE),
+        max: ((xy + extent) / center.w + pad).clamp(Vec2::NEG_ONE, Vec2::ONE),
+    };
+    Ok((span(width, radius.x) * span(height, radius.y), coverage))
 }
 
 pub(super) fn unsupported(reason: &'static str) -> Failure {
@@ -288,6 +320,18 @@ struct Retained<'a> {
     renderer: MeshRenderer,
     mesh: Mesh,
     upload: Option<Reservation<'a>>,
+}
+
+impl Retained<'_> {
+    fn joints(&self) -> usize {
+        self.asset.skin.map_or(0, |s| s.joint_count())
+    }
+
+    fn compatible(&self, other: &Self) -> bool {
+        self.renderer == other.renderer
+            && self.joints() == other.joints()
+            && self.mesh.same_bindings(&other.mesh)
+    }
 }
 
 enum Target {
@@ -445,55 +489,31 @@ impl<'a> Scene<'a> {
             None
         };
         let begin = Instant::now();
-        let mut assets: Vec<Retained<'_>> = Vec::new();
-        // Borrow admitted bytes only during installation. Equal layer numbers
-        // need not mean equal pixels, or even equal dimensions, across meshes.
-        let mut images = std::collections::HashMap::new();
-        let textured = rom
-            .meshes()
-            .filter(|m| m.images.is_some() && m.material_back == 0)
-            .count();
-        let _directory = budgets
-            .reserve(
-                Pool::Temporary,
-                textured * 2 * size_of::<([u32; 2], u32, &[u8], usize)>(),
+        let counts = rom.meshes().fold((0, 0), |(all, textured), m| {
+            (
+                all + 1,
+                textured + usize::from(m.images.is_some() && m.material_back == 0),
             )
-            .map_err(|_| unsupported("mesh_staging"))?;
-        images
-            .try_reserve(textured)
-            .map_err(|_| unsupported("mesh_staging"))?;
-        let (mut image_bytes, mut mesh_bytes, mut image_staging) = (0, 0, 0);
+        });
+        let mut assets: Vec<Retained<'_>> = Vec::with_capacity(counts.0);
+        let mut uploads = surface::MeshUploads::new(
+            &device,
+            &queue,
+            budgets,
+            uses(w::TextureFormat::Rgba8Unorm),
+            ax_graphics::Skinning::Animated,
+            counts,
+        )
+        .map_err(unsupported)?;
         for asset in rom.meshes() {
-            let shared = if asset.material_back != 0 {
-                Some(&assets[assets.len() - asset.material_back].mesh)
-            } else {
-                asset.images.and_then(|i| {
-                    let index = *images
-                        .entry((i.size, i.layers, i.pixels))
-                        .or_insert(assets.len());
-                    assets.get(index).map(|a| &a.mesh)
-                })
-            };
-            let (renderer, mesh, upload, staging) = surface::upload(
-                &device,
-                &queue,
-                &asset,
-                budgets,
-                uses(w::TextureFormat::Rgba8Unorm),
-                shared,
-                ax_graphics::Skinning::Animated,
-            )
-            .map_err(unsupported)?;
-            if shared.is_none() {
-                image_bytes += asset.images.map_or(0, |i| i.pixels.len());
-            }
-            mesh_bytes += asset.geometry().len();
-            image_staging += staging;
+            let (renderer, mesh, upload) = uploads
+                .upload(&asset, assets.len(), |i| &assets[i].mesh)
+                .map_err(unsupported)?;
             assets.push(Retained {
                 asset,
                 renderer,
                 mesh,
-                upload: Some(upload),
+                upload,
             });
         }
         let count = rom.atlases().count();
@@ -517,13 +537,16 @@ impl<'a> Scene<'a> {
         let blit = Blit::new(&device, format, true);
         let mut report = json!({"adapter": info.name,"device_type":format!("{:?}",info.device_type), "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
             "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
-            "image_bytes":image_bytes, "image_staging":image_staging, "image_uploads":images.len(),
-            "mesh_uploads":assets.len(), "mesh_bytes":mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
+            "image_bytes":uploads.image_bytes, "image_staging":uploads.image_staging, "image_uploads":uploads.images.len(),
+            "mesh_assets":assets.len(), "mesh_pipelines":uploads.pipelines.variant_count(),
+            "mesh_uploads":uploads.geometry.len(), "mesh_bytes":uploads.mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
         if let Some(before) = before
-            && let Some(pending) = mesh_allocations(&device, assets.len(), images.len())
+            && let Some(pending) =
+                mesh_allocations(&device, uploads.geometry.len(), uploads.images.len())
         {
             report["mesh_allocations"] = json!({"before":before, "pending":pending});
         }
+        drop(uploads);
         let scene = Self {
             atlases,
             _atlas_directory: directory,
@@ -558,6 +581,11 @@ impl<'a> Scene<'a> {
         Ok(())
     }
 
+    fn compatible(&self, a: &Command<'_>, b: &Command<'_>) -> bool {
+        a.draw.asset == b.draw.asset
+            || self.assets[a.draw.asset].compatible(&self.assets[b.draw.asset])
+    }
+
     fn prepare_views<'v>(
         &self,
         views: &'v [View],
@@ -569,13 +597,16 @@ impl<'a> Scene<'a> {
         let mut cameras = [(Vec3::ZERO, Mat4::IDENTITY); MAX_SLOTS];
         let mut palettes = vec![[0.; 16]; palette_bytes / 64];
         let mut remaining = palettes.as_mut_slice();
-        // Only refine the conservative full-view bound for large frames.
+        let mut commands: Vec<Command<'v>> =
+            Vec::with_capacity(views.iter().map(|v| v.meshes.len()).sum());
         let screen = Screen::new(size);
         let mut work = hud_pixels.saturating_mul(2);
         for (i, view) in views.iter().enumerate() {
             let [_, _, width, height] = screen.rect(views.len(), i);
             cameras[i] = camera(view, width as f32 / height as f32)?;
-            let bounds_size = (!full_coverage_fits).then_some([width, height]);
+            let start = commands.len();
+            let bounds_size =
+                (!full_coverage_fits || view.meshes.len() > 2).then_some([width, height]);
             for draw in &view.meshes {
                 let retained = &self.assets[draw.asset];
                 let asset = &retained.asset;
@@ -587,14 +618,36 @@ impl<'a> Scene<'a> {
                         .map_err(|_| unsupported("pose_range"))?;
                     bounds = surface::pose_bounds(bounds, pose).map_err(unsupported)?;
                 }
-                let area = projected_pixels(cameras[i].1, draw, bounds, bounds_size)?;
+                let (area, coverage) = projected_coverage(cameras[i].1, draw, bounds, bounds_size)?;
                 work = work.saturating_add(retained.mesh.triangles(1).saturating_mul(area));
+
+                // Join the most recent compatible run only if every crossed
+                // draw is disjoint. Never cross a pose (palette order), a
+                // view boundary, or a potential depth tie.
+                let command = Command { draw, coverage };
+                let mut slot = commands.len();
+                if asset.skin.is_none() {
+                    for j in (start..commands.len()).rev() {
+                        let prev = &commands[j];
+                        if self.compatible(prev, &command) {
+                            slot = j + 1;
+                            break;
+                        }
+                        if self.assets[prev.draw.asset].asset.skin.is_some()
+                            || prev.coverage.overlaps(&command.coverage)
+                        {
+                            break;
+                        }
+                    }
+                }
+                commands.insert(slot, command);
             }
         }
         Ok(PreparedViews {
             views,
             cameras,
             palettes,
+            commands,
             exceeds_work: work > surface::MAX_TRIANGLE_PIXELS,
         })
     }
@@ -609,14 +662,15 @@ impl<'a> Scene<'a> {
         size @ [width, height]: [u32; 2],
         mesh_queries: Option<&w::QuerySet>,
         hdr: Option<(&w::Buffer, u32)>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, usize, usize)> {
         let device = &self.device;
         let views = plan.views;
         let mut palettes = plan.palettes.as_slice();
+        let mut commands = plan.commands.as_slice();
         let span = width.div_ceil(views.len() as u32);
         let mut target = Targets::with_readback(device, [span, height], hdr.is_some());
         let source = self.blit.source(device, &target.color);
-        let mut indexed = 0;
+        let (mut indexed, mut pipeline_binds, mut view_uploads) = (0, 0, 0);
         for (i, view) in views.iter().enumerate() {
             let [left, _, visible, _] = Screen::new(size).rect(views.len(), i);
             target.viewport = [visible, height];
@@ -625,23 +679,25 @@ impl<'a> Scene<'a> {
             if let Some(set) = mesh_queries {
                 encoder.write_timestamp(set, 1 + 2 * i as u32);
             }
-            let mut pending = view.meshes.as_slice();
-            let mut first = true;
-            if pending.is_empty() {
-                target.clear_color(encoder);
-            }
-            while let Some(draw) = pending.first() {
-                let id = draw.asset;
-                let retained = &self.assets[id];
-                let asset = &retained.asset;
-                let (batch, rest) =
-                    pending.split_at(pending.iter().take_while(|d| d.asset == id).count());
+            let light = Lighting {
+                clip,
+                eye,
+                toward_light: Vec3::new(3., 0., 4.),
+                lit: true,
+            };
+            let mut pass = MeshPass::new(device, encoder, &target, light);
+            let (visible_commands, rest) = commands.split_at(view.meshes.len());
+            commands = rest;
+            for batch in visible_commands.chunk_by(|a, b| self.compatible(a, b)) {
+                let first = &self.assets[batch[0].draw.asset];
                 let mut draws = Vec::with_capacity(batch.len());
                 let mut surfaces = Vec::with_capacity(if extended { batch.len() } else { 0 });
-                let joints = asset.skin.map_or(0, |skin| skin.joint_count());
-                let (poses, remaining) = palettes.split_at(joints * batch.len());
+                let (poses, remaining) = palettes.split_at(first.joints() * batch.len());
                 palettes = remaining;
-                for draw in batch {
+                for command in batch {
+                    let draw = command.draw;
+                    let retained = &self.assets[draw.asset];
+                    let asset = &retained.asset;
                     let offset = Vec3::from(draw.offset);
                     let mut placed = if let Some(rgb) = draw.rgb {
                         let color = Draw::rgb24(rgb);
@@ -675,24 +731,12 @@ impl<'a> Scene<'a> {
                     placed.basis = draw.basis;
                     draws.push(placed);
                 }
-                let light = Lighting {
-                    clip,
-                    eye,
-                    toward_light: Vec3::new(3., 0., 4.),
-                    lit: true,
-                };
-                indexed += retained.renderer.render_batch(
-                    device,
-                    encoder,
-                    &target,
-                    light,
-                    &retained.mesh,
-                    (&draws, poses, &surfaces),
-                    (first, rest.is_empty()),
-                );
-                first = false;
-                pending = rest;
+                pass.draw(&first.renderer, &first.mesh, (&draws, poses, &surfaces));
             }
+            indexed += pass.draws;
+            pipeline_binds += pass.pipeline_binds;
+            view_uploads += pass.view_uploads;
+            drop(pass);
             if let Some(set) = mesh_queries {
                 encoder.write_timestamp(set, 2 + 2 * i as u32);
             }
@@ -728,7 +772,7 @@ impl<'a> Scene<'a> {
                 [left as f32, 0., span as f32, height as f32],
             );
         }
-        Ok(indexed)
+        Ok((indexed, pipeline_binds, view_uploads))
     }
 
     fn frame(
@@ -759,23 +803,23 @@ impl<'a> Scene<'a> {
         let quads: usize = views.iter().map(|v| v.hud.len()).sum();
         let mut triangles = 0usize;
         let mut palette_bytes = 0usize;
-        let mut batches = views.iter().filter(|v| !v.meshes.is_empty()).count();
-        if batches != 0 && self.assets.is_empty() {
+        let mut view_uploads = 0;
+        if instances != 0 && self.assets.is_empty() {
             return Err(Failure::rom("missing_mesh", "mesh").phase("presentation"));
         }
         for view in views {
-            batches += view
-                .meshes
-                .windows(2)
-                .filter(|d| d[0].asset != d[1].asset)
-                .count();
+            let mut stride = None;
             for d in &view.meshes {
                 let retained = self
                     .assets
                     .get(d.asset)
                     .ok_or_else(|| fault("unknown_mesh"))?;
                 triangles = triangles.saturating_add(retained.mesh.triangles(1));
-                palette_bytes += retained.asset.skin.map_or(0, |s| s.joint_count() * 64);
+                let joints = retained.joints();
+                if stride.replace(joints) != Some(joints) {
+                    view_uploads += 1;
+                }
+                palette_bytes += joints * 64;
             }
         }
         let canvas = |i: usize, view: &View| {
@@ -854,8 +898,9 @@ impl<'a> Scene<'a> {
             .filter(|v| has_overrides(v))
             .map(|v| v.meshes.len() * size_of::<Surface>())
             .sum();
-        let scene_bytes = palette_bytes
-            .saturating_add(batches * 96 + instances * size_of::<Draw>() + surface_bytes);
+        let scene_bytes = palette_bytes.saturating_add(
+            view_uploads * MeshPass::VIEW_BYTES + instances * size_of::<Draw>() + surface_bytes,
+        );
         if hud.texel_bytes() > self.device.limits().max_storage_buffer_binding_size as usize {
             return Err(unsupported("bitmap_staging"));
         }
@@ -890,9 +935,12 @@ impl<'a> Scene<'a> {
         };
         let _temp = self
             .budgets
-            // Scene CPU data, all dynamic uploads and readback. HUD CPU capacity
-            // (including skipped commands) is already charged by the frame plan.
-            .reserve(Pool::Temporary, staging + packing + scene_bytes + dynamic)
+            // Include the ordered mesh commands through encoding. The HUD
+            // plan above already covers HUD commands, including skipped quads.
+            .reserve(
+                Pool::Temporary,
+                staging + packing + scene_bytes + dynamic + instances * size_of::<Command<'_>>(),
+            )
             .map_err(|_| unsupported("frame_staging"))?;
         // Admit the complete first upload before acquiring even a native target.
         let install = hud.bytes() != 0 && self.bitmap.is_none();
@@ -926,6 +974,7 @@ impl<'a> Scene<'a> {
         if scratch.saturating_sub(retiring) > self.budgets.remaining(Pool::PlannedGraphics) {
             return refused(&mut self.report, "frame_memory");
         }
+        let begin = Instant::now();
         let plan = self.prepare_views(
             views,
             size,
@@ -933,6 +982,7 @@ impl<'a> Scene<'a> {
             surface::fits_frame(pixels, triangles, quads),
             hud.covered_pixels,
         )?;
+        let mesh_plan_ns = begin.elapsed().as_nanos();
         if plan.exceeds_work {
             return refused(&mut self.report, "frame_work");
         }
@@ -978,7 +1028,7 @@ impl<'a> Scene<'a> {
             })
         });
         let begin = Instant::now();
-        let indexed = self.record_views(
+        let (indexed, pipeline_binds, actual_uploads) = self.record_views(
             &mut encoder,
             &output_view,
             &plan,
@@ -989,6 +1039,7 @@ impl<'a> Scene<'a> {
                 .filter(|_| hdr_bytes != 0)
                 .map(|b| (b, hdr_stride)),
         )?;
+        debug_assert_eq!(view_uploads, actual_uploads);
         let mesh_encode_ns = begin.elapsed().as_nanos();
         if let Some((resident, graphics)) = charges {
             self.bitmap = Some((
@@ -1073,8 +1124,8 @@ impl<'a> Scene<'a> {
             .fold(false, |any, a| a.upload.take().is_some() || any);
         let mut metrics = json!({"tick":frame.tick, "predicted":frame.predicted, "presentation_ns":presentation_ns,
             "canvas_scale": if self.scale == Scale::Fit { "fit" } else { "integer" },
-            "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_encode_ns":mesh_encode_ns,
-            "size":size,"views":count,"instances":instances,"indexed_draws":indexed,"bind_groups":indexed+count+batches+usize::from(batches != 0),
+            "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
+            "size":size,"views":count,"instances":instances,"mesh_passes":count,"pipeline_binds":pipeline_binds,"view_uploads":actual_uploads,"indexed_draws":indexed,"bind_groups":indexed+count+batches+usize::from(batches != 0),
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":dynamic,"charges":usage(self.budgets)});
         if quads != 0 {
             metrics["hud"] = json!({"batches":batches,"instance_bytes":hud.bytes(),"texture_upload":install,
@@ -1236,7 +1287,8 @@ pub fn show(
         scene.scale = frames[0].screen.scale;
         let sample = |scene: &Scene<'_>| {
             let images = scene.report["image_uploads"].as_u64()? as usize;
-            mesh_allocations(&scene.device, scene.assets.len(), images)
+            let meshes = scene.report["mesh_uploads"].as_u64()? as usize;
+            mesh_allocations(&scene.device, meshes, images)
         };
         let observe = scene.report.get("mesh_allocations").is_some();
         for frame in frames.iter() {

@@ -13,7 +13,7 @@ use ax_core::{
     cartridge::budget::{Budgets, Pool, Reservation},
     host::{HostVm, charge_native},
 };
-use ax_graphics::{Blit, Draw, Lighting, Material, Mesh, MeshRenderer, Surface, Targets};
+use ax_graphics::{Blit, Draw, Lighting, Material, Mesh, MeshPass, MeshRenderer, Surface, Targets};
 use ax_graphics::{
     attachment,
     canvas::{self, Bitmap, Canvas, Frame, Quad},
@@ -352,15 +352,28 @@ fn placement<'a>(
     let fit = Fit::new([lo.to_array(), hi.to_array()]);
     let mut parts: Vec<(MeshRenderer, Mesh, Reservation<'a>)> =
         Vec::with_capacity(asset.parts.len());
+    let textured = asset
+        .parts
+        .iter()
+        .filter(|m| m.images.is_some() && m.material_back == 0)
+        .count();
+    let mut uploads = surface::MeshUploads::new(
+        device,
+        queue,
+        budgets,
+        usage,
+        skin,
+        (asset.parts.len(), textured),
+    )?;
     for mesh in &asset.parts {
-        let shared = (mesh.material_back != 0).then(|| &parts[parts.len() - mesh.material_back].1);
         let charge = budgets
             .reserve(Pool::PlannedGraphics, mesh.planned_graphics())
             .map_err(|_| "Mesh exceeds graphics budget")?;
-        let (renderer, mesh, _stage, _) =
-            surface::upload(device, queue, mesh, budgets, usage, shared, skin)?;
-        queue.submit([]);
-        surface::drain(device).map_err(|e| e.to_string())?;
+        let (renderer, mesh, stage) = uploads.upload(mesh, parts.len(), |i| &parts[i].1)?;
+        if stage.is_some() {
+            queue.submit([]);
+            surface::drain(device).map_err(|e| e.to_string())?;
+        }
         parts.push((renderer, mesh, charge));
     }
     Ok(Placement {
@@ -808,8 +821,10 @@ impl App {
         while !size.contains(&0) {
             let pixels = size[0] as usize * size[1] as usize;
             if surface::fits_frame(pixels, triangles, 0)
-                && let Ok(charge) =
-                    budgets.reserve(Pool::PlannedGraphics, pixels * 12 + 96 + buffers)
+                && let Ok(charge) = budgets.reserve(
+                    Pool::PlannedGraphics,
+                    pixels * 12 + MeshPass::VIEW_BYTES + buffers,
+                )
             {
                 return Some((size, charge));
             }
@@ -966,17 +981,13 @@ impl App {
             if draws.is_empty() {
                 return Ok(None);
             }
-            let batches = indices.chunk_by(|a, b| a == b).count();
-            let Some((size, charge)) = Self::preview_target(
-                budgets,
-                [w as u32, h as u32],
-                buffers + batches.saturating_sub(1) * 96,
-                triangles,
-            ) else {
+            let Some((size, charge)) =
+                Self::preview_target(budgets, [w as u32, h as u32], buffers, triangles)
+            else {
                 return Ok(None);
             };
             let target = Targets::new(device, size);
-            let light = || Lighting {
+            let light = Lighting {
                 clip,
                 eye: if overhead { Vec3::Y } else { Vec3::Z },
                 toward_light: if asset || model.is_some() {
@@ -988,21 +999,23 @@ impl App {
                 lit: true,
             };
             let mut start = 0;
-            for batch in indices.chunk_by(|a, b| a == b) {
+            let mut pass = MeshPass::new(device, encoder, &target, light);
+            for batch in indices.chunk_by(|&(a, i), &(b, j)| {
+                let left = &assets[a].parts[i];
+                let right = &assets[b].parts[j];
+                left.0 == right.0 && left.1.same_bindings(&right.1)
+            }) {
                 let (id, part) = batch[0];
                 let (renderer, mesh, ..) = &assets[id].parts[part];
                 let end = start + batch.len();
-                renderer.render_batch(
-                    device,
-                    encoder,
-                    &target,
-                    light(),
+                pass.draw(
+                    renderer,
                     mesh,
                     (&draws[start..end], pose, &factors[start..end]),
-                    (start == 0, end == draws.len()),
                 );
                 start = end;
             }
+            drop(pass);
             let source = blit.source(device, &target.color);
             let mut color = attachment(view, w::Color::BLACK);
             color.ops.load = w::LoadOp::Load;
