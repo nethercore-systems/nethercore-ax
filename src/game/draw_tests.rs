@@ -62,12 +62,13 @@ fn menu_cadence() {
             assert_eq!(game.state.candidate.is_some(), tick >= 3);
             for _ in 0..draws {
                 let views = game.draw(BOTH).unwrap();
-                assert_eq!(views.len(), 2);
-                for view in views {
-                    assert_eq!(view.hud[0].rgba == 0x116699ff, tick < 3);
-                    assert_eq!(view.hud[1].rgba == 0xffcc33ff, tick == 0);
-                    assert_eq!(view.hud[2].rgba == 0x116699ff, tick >= 3);
-                }
+                let [view] = views.as_slice() else {
+                    panic!("expected a single menu")
+                };
+                assert!(view.shared && view.slot.is_none());
+                assert_eq!(view.hud[0].rgba == 0x116699ff, tick < 3);
+                assert_eq!(view.hud[1].rgba == 0xffcc33ff, tick == 0);
+                assert_eq!(view.hud[2].rgba == 0x116699ff, tick >= 3);
             }
             println!(
                 "menu {pair:?} draws={draws} {:?} VM requested={} resident={} temporary peak={}",
@@ -127,9 +128,9 @@ fn draw_reserves_fixed_results_then_charges_all_three_lists() {
         "#,
         Delivery::Live,
     );
-    // Six paint results and nine camera fields must fit before entry. The
+    // Seven paint results and nine camera fields must fit before entry. The
     // three full lists still require 1,568 more units plus Luau interrupts.
-    for (available, expected_calls) in [(15, 1), (14, 0), (1_583, 1), (1_582, 1)] {
+    for (available, expected_calls) in [(16, 1), (15, 0), (1_584, 1), (1_583, 1)] {
         game.vm.as_mut().unwrap().spent = Game::WORK_PER_CALL - available;
         assert!(matches!(
             game.draw(&[None]),
@@ -145,6 +146,93 @@ fn draw_reserves_fixed_results_then_charges_all_three_lists() {
             (32, 32, 32)
         );
         assert_eq!(take_calls(&mut game), ["draw"]);
+    }
+}
+
+#[test]
+fn the_game_can_share_a_screen_without_changing_local_input_or_state() {
+    let source = r#"
+        local sample = {together = true}
+        local function init()
+            assert(ax.view() == nil and ax.session().local_slots == nil)
+        end
+        local function update()
+            init()
+            sample.together = false
+        end
+        local function draw()
+            local v = ax.view(if ax.view().sample.together then "shared" else "split")
+            assert(v == ax.view())
+            local seats = v.local_slots
+            local mask = (if ax.is_local(1) then 1 else 0) + (if ax.is_local(2) then 2 else 0)
+            ax.rect(v.slot or 0, seats[1] or 0, 1+v.local_count, 1, mask)
+        end
+        return {sample=sample,init=init,update=update,draw=draw}
+    "#;
+    let mut game = start(source, Delivery::Live);
+    for (slots, first, count, mask) in [
+        (BOTH, 1, 2, 3),
+        (SWAPPED, 2, 2, 3),
+        (&[Some(2)][..], 2, 1, 2),
+        (&[None], 0, 0, 0),
+    ] {
+        let screen = game.draw(slots).unwrap();
+        assert_eq!(take_calls(&mut game), ["draw"]);
+        assert_eq!(screen.len(), 1);
+        assert_eq!(screen[0].slot, None);
+        assert_eq!(screen[0].shared, count != 0);
+        assert_eq!(screen[0].rects, [[0, first, 1 + count, 1, mask]]);
+    }
+    let mut control = start(source, Delivery::Live);
+    let schema = schema();
+    for g in [&mut game, &mut control] {
+        let mut history =
+            InputSession::new(&[Local; 2], 3, schema.clone(), Port(0, Default::default())).unwrap();
+        g.dispatch(
+            Duration::MAX,
+            1,
+            |f| history.step(f, &schema, &buttons(*b"II")),
+            |_| unreachable!(),
+        )
+        .unwrap();
+    }
+    let views = game.draw(BOTH).unwrap();
+    assert_eq!(views, control.draw(BOTH).unwrap());
+    assert_eq!(views.len(), 2);
+    for (i, v) in views.iter().enumerate() {
+        assert!(!v.shared);
+        assert_eq!(v.slot, BOTH[i]);
+        assert_eq!(v.rects, [[i as i32 + 1, 1, 3, 1, 3]]);
+    }
+}
+
+#[test]
+fn local_membership_is_frozen_and_only_visible_in_draw() {
+    for bad in [
+        "ax.view().local_slots[1] = 2",
+        "ax.is_local(3)",
+        "ax.view('other')",
+        "ax.rect(1,1,1,1,0); ax.view('shared')",
+        "ax.view('shared'); ax.view('split')",
+        "ax.view('split'); ax.view('shared')",
+        "if ax.view().slot == 2 then ax.view('shared') end",
+    ] {
+        let mut game = start(
+            &format!(
+                r#"
+            local function noop() end
+            return {{init=noop, update=noop, draw=function()
+                if ax.is_local(2) then {bad} end
+            end}}
+        "#
+            ),
+            Delivery::Live,
+        );
+        assert!(
+            matches!(game.draw(BOTH), Err(Fault::Guest("draw", None))),
+            "{bad}"
+        );
+        assert!(game.draw(&[Some(1)]).is_ok());
     }
 }
 
@@ -366,7 +454,13 @@ fn a_full_scene_can_share_work_with_labels_and_recover_after_a_long_line() {
 fn recording_is_bounded_and_only_available_in_draw() {
     let noop = "local function f() end; return {init=f,update=f,draw=f}";
     let mut game = start(noop, Delivery::Live);
-    for invalid in [&[Some(0)][..], &[Some(3)], &[None; MAX_SLOTS + 1]] {
+    for invalid in [
+        &[Some(0)][..],
+        &[Some(3)],
+        &[None; MAX_SLOTS + 1],
+        &[Some(1), Some(1)],
+        &[None, Some(1)],
+    ] {
         assert!(game.draw(invalid).is_err());
     }
     assert!(take_calls(&mut game).is_empty());
@@ -415,21 +509,26 @@ fn recording_is_bounded_and_only_available_in_draw() {
         }
     }
 
-    let fault = noop.replace("update=f", "update=function() ax.rect(0,0,1,1,0) end");
-    let mut game = start(&fault, Delivery::Live);
-    game.draw(BOTH).unwrap();
-    let schema = schema();
-    let mut history =
-        InputSession::new(&[Local; 2], 3, schema.clone(), Port(0, Default::default())).unwrap();
-    let failed = game.dispatch_checked(
-        Duration::MAX,
-        4,
-        |f| history.step(f, &schema, &wait(f)),
-        |_| panic!("published a failed update"),
-    );
-    assert!(matches!(failed, Err(Fault::Guest("update", None))));
-    assert_eq!((game.frame(), game.last_confirmed()), (0, None));
-    assert!(game.draw(BOTH).is_err());
+    for call in ["ax.rect(0,0,1,1,0)", "ax.is_local(1)", "ax.view('shared')"] {
+        let fault = noop.replace("update=f", &format!("update=function() {call} end"));
+        let mut game = start(&fault, Delivery::Live);
+        game.draw(BOTH).unwrap();
+        let schema = schema();
+        let mut history =
+            InputSession::new(&[Local; 2], 3, schema.clone(), Port(0, Default::default())).unwrap();
+        let failed = game.dispatch_checked(
+            Duration::MAX,
+            4,
+            |f| history.step(f, &schema, &wait(f)),
+            |_| panic!("published a failed update"),
+        );
+        assert!(
+            matches!(failed, Err(Fault::Guest("update", None))),
+            "{call}"
+        );
+        assert_eq!((game.frame(), game.last_confirmed()), (0, None));
+        assert!(game.draw(BOTH).is_err());
+    }
 }
 
 // Check every post-update row *inside* the ordinary cart, including skipped

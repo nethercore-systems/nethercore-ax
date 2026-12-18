@@ -75,9 +75,11 @@ Open in Console checks the file against the inspected bytes and opens a private 
 
 In Workshop, choose 2D race (`riders`) or 3D race (`flight`) and Run. Alternatively use `ax-devkit copy riders race`, `ax-devkit test race` and `ax-devkit play race first-run` in a writable directory. Repeat with `flight` and fresh directory names. Release both buttons, focus the window with the pointer inside, press F8 and hold Space or the right mouse button. Restart for a new race. Both riders start at zero. With the supplied session (seed 2, no saves), 180 held ticks reach the gate; seat one wins ties.
 
+Riders and Flight request one shared screen. Room keeps separate cameras. See [local views](#local-views).
+
 Both projects use [one Game](../examples/pickup/riders.luau) and [one atlas](../examples/pickup/riders.png). In `ax.toml`, `[atlases]` maps decimal sprite IDs above 2 to local PNG filenames, for example `17 = "riders.png"`. Use non-interlaced 8-bit RGB or RGBA without ancillary chunks. Export validates the image and packs RGBA8 in envelope 8 before the counted mesh list, which may be empty. Missing sprite IDs and out-of-bounds regions skip that sprite. Bitmap fonts 1 and 2 are separate from sprite IDs. Without an atlas the existing envelopes still apply.
 
-Flight selects animations by mesh and zero-based source order (`clip-0` through `clip-255` within the byte index and import budgets), not by display name. The two Rise clips move on different axes. Change the lead's `clip-0` to `clip-1`: it dives instead of rising without changing the score. After a release build run `python tools/round_check.py fresh-directory` from the checkout for moved-ROM captures and controls at tick 179 in both views.
+Flight selects animations by mesh and zero-based source order (`clip-0` through `clip-255` within the byte index and import budgets), not by display name. The two Rise clips move on different axes. Change the lead's `clip-0` to `clip-1`: it dives instead of rising without changing the score. After a release build run `python tools/round_check.py fresh-directory` from the checkout for moved-ROM captures and controls at tick 179 in both shared and split layouts.
 
 In PowerShell, put `ax-devkit.exe` and the regular file `game.axrom` in a stable local folder. No project, session or Console is needed:
 
@@ -212,13 +214,32 @@ python -m json.tool views/report.json
 
 Each `views` entry has a `slot` and ordered `rects`. The first three rectangles mark the pickup and players at x = 80, 68 and 92. The two score bars are 1 and 9 pixels wide. Each view emphasizes its own bar with height 4 instead of 2. This checks commands, not pixels.
 
-The [pickup entry](../examples/pickup/main.luau) exposes its gameplay table as `sample`. Only during `draw()` does `ax.view()` return a read-only view with that recursively frozen sample and the local `slot` (nil for a spectator). `ax.rect(x, y, width, height, rgb)` copies integer view-local coordinates, positive dimensions and an opaque RGB24 color. The development recorder allows 32 rectangles per view and up to 16 views to bound work and fit the receipt. A failed view discards the frame.
+The [pickup entry](../examples/pickup/main.luau) exposes its gameplay table as `sample`. Only during `draw()` does `ax.view()` return a read-only view with that recursively frozen sample and the current [view selection](#local-views). `ax.rect(x, y, width, height, rgb)` copies integer view-local coordinates, positive dimensions and an opaque RGB24 color. The development recorder allows 32 rectangles per view and up to 16 views to bound work and fit the receipt. A failed view discards the frame.
 
 For a clock or prompt, use `ax.text(2, "P1 READY  1:09", 8, 8, 0xffffffff)` in `draw`. Font 2 draws 8×8 printable ASCII, with `?` for other scalars. Font 1 keeps the digit face and hollow replacement box. Both advance eight logical units. Put each line in a separate call. Check the smallest view you support. For example, four side-by-side views at 640×256 each have 160 pixels of width. `ax.canvas(160,256)` keeps text at full size there. A 320-wide canvas shrinks the same text to four pixels high.
 
-Each view gets 10,000 work units for Luau and recording together. Allow 15 for fixed results, 27 per mesh, 6 per rectangle and 16 per sprite or character, even for spaces, clipped text and missing handles. If a draw runs out, check the [recording costs and graphics bounds](render-measurements.md) and the last reported row. A CPU-only `run` does not call `draw`.
+Each view gets 10,000 work units for Luau and recording together. Allow 16 for fixed results and camera, one per local slot, 27 per mesh, 6 per rectangle and 16 per sprite or character, even for spaces, clipped text and missing handles. If a draw runs out, check the [recording costs and graphics bounds](render-measurements.md) and the last reported row. A CPU-only `run` does not call `draw`.
 
 `Game::draw` saves one temporary 4 MiB image and restores it after each view, including errors. Draw-local changes, including captured values and RNG progress, do not persist even to the next view. Run `cargo test --locked --release -p ax-core --lib game::draw_tests -- --nocapture --test-threads=1` for rollback, effect isolation and cadence. A frame here covers both seats; maximum update burst excludes drawing.
+
+## Local views
+
+The Console supplies the ordered player slots on this machine. In `draw`, choose the layout before recording the scene. A fighter can request one full screen with `ax.view("shared")`. A shooter can use `ax.view("split")` for a camera and HUD per local player. Existing `ax.view()` calls read the current view, initially slot-bound. A single player gets the full screen either way.
+
+```luau
+local function draw()
+    local v = ax.view()
+    -- Share the results screen. During play each local player sees their own hand.
+    v = ax.view(if v.sample.finished then "shared" else "split")
+    for i = 1, ax.session().player_count do
+        drawHand(i, v.slot == i)
+    end
+end
+```
+
+Each split call starts from the same saved state. `v.slot` identifies the viewing player. Use `v.local_slots[1]` through `v.local_slots[v.local_count]` for the complete local roster. Checking `ax.is_local(i)` in place of the equality above would reveal **every** local hand. A shared local view has `v.shared` true and a nil slot. A spectator has a nil slot, `v.shared` false and zero local players. The roster is read-only and available only in draw. A hidden card remains part of the peer simulation.
+
+To preview multiple screens, use the same exported four-player game, session and inputs. Run `ax-console check-texture game.axrom --session session.json --ticks 2 --neutral --local-slots 1,2 --out pair`, then repeat with `3` and `4` and fresh output names. Compare `artifacts[].frame.views` and the pixels. The split game should show two views, one and one. The shared game should show one every time. `draw` also accepts `--local-slots`. Input files must still contain all players. An explicit `--spectator` previews no local players. A `slot:N` frame request previews that slot alone.
 
 ## Race for one pickup
 

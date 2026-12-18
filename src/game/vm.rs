@@ -344,9 +344,9 @@ impl Vm {
 
     // Called only inside Game::draw's save/restore pair. The trusted wrapper
     // bounds and validates the private dense list; no guest references escape.
-    pub(super) fn draw(&mut self, slot: Option<u8>) -> Result<View, Fault> {
-        const RESULTS: usize = 6;
-        // Six results and up to nine camera fields. List work is metered by
+    pub(super) fn draw(&mut self, slot: Option<u8>, locals: &[u8]) -> Result<View, Fault> {
+        const RESULTS: usize = 7;
+        // Results, local slots and up to nine camera fields. List work is metered by
         // record_draw against the same budget as the interpreter.
         let mut available = View::RECORDING_BYTES - size_of::<View>();
         let mut camera = None;
@@ -354,15 +354,23 @@ impl Vm {
         let mut meshes = Vec::new();
         let mut hud = Vec::new();
         let mut canvas = None;
-        self.run("draw", (RESULTS + 9) as u32, |l| unsafe {
+        let mut shared = false;
+        self.run("draw", (RESULTS + 9 + locals.len()) as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.draw".as_ptr());
             match slot {
                 Some(s) => ffi::lua_pushinteger(l, s.into()),
                 None => ffi::lua_pushnil(l),
             }
+            ffi::lua_createtable(l, locals.len() as _, 0);
+            for (i, &id) in locals.iter().enumerate() {
+                ffi::lua_pushinteger(l, id.into());
+                ffi::lua_rawseti(l, -2, (i + 1) as _);
+            }
             ffi::lua_pushinteger(l, View::RECT_LIMIT as _);
             ffi::lua_pushcfunction(l, record_draw);
-            guest_call(l, 3, RESULTS as _);
+            guest_call(l, 4, RESULTS as _);
+            shared = ffi::lua_toboolean(l, -1) != 0;
+            ffi::lua_pop(l, 1);
             if ffi::lua_isnil(l, -1) == 0 {
                 camera = Some(std::array::from_fn(|i| {
                     ffi::lua_rawgeti(l, -1, (i + 1) as _);
@@ -484,7 +492,8 @@ impl Vm {
         }
         Ok(View {
             camera,
-            slot,
+            slot: if shared { None } else { slot },
+            shared,
             rects,
             meshes,
             canvas,
@@ -705,16 +714,19 @@ return {
         let mut ordinary = Vm::new(source, &context, None, None, None)?;
         let initial = local.save();
         for vm in [&mut local, &mut ordinary] {
-            vm.draw(None)?;
+            vm.draw(None, &[])?;
             vm.update(&[Sample::default()])?;
         }
         assert_eq!(local.requested_bytes(), ordinary.requested_bytes());
         assert!(diagnostics.take().is_none());
         for _ in 0..2 {
-            assert!(matches!(local.draw(None), Err(Fault::Guest("draw", None))));
+            assert!(matches!(
+                local.draw(None, &[]),
+                Err(Fault::Guest("draw", None))
+            ));
             assert_eq!(diagnostics.take(), Some((Some(6), "bad pose".into())));
             local.restore(&initial)?;
-            local.draw(None)?;
+            local.draw(None, &[])?;
             assert!(diagnostics.take().is_none());
             local.update(&[Sample::default()])?;
         }

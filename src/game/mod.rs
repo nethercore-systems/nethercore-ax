@@ -88,13 +88,15 @@ pub struct MeshDraw {
     pub surface: ax_graphics::Surface,
 }
 
-/// One frame-local recording. None is a spectator, never an implicit first seat.
+/// One frame-local recording. Spectators and shared screens have no seat.
 #[derive(Debug, PartialEq, serde::Serialize)]
 pub struct View {
     /// Eye, target, signed vertical FOV (negative for ortho extent), near, far.
     #[serde(skip)]
     pub camera: Option<[f32; 9]>,
     pub slot: Option<u8>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
     /// Filled rectangles in painter order: view-local x, y, width, height, RGB24.
     pub rects: Vec<[i32; 5]>,
     /// Translation in metres, linear RGB24 and optional seconds for the resolved clip.
@@ -287,30 +289,38 @@ impl Game {
     }
 
     /// Present the current boundary, never an intermediate replay step. Each
-    /// view starts from the same image. No partial frame escapes on failure.
+    /// view starts from the same image. Supply the local slots in screen
+    /// order, or [None] for a spectator. A shared screen needs one call.
     pub fn draw(&mut self, slots: &[Option<u8>]) -> Result<Vec<View>, Fault> {
         let vm = self.vm.as_mut().ok_or("Game instance stopped")?;
-        if slots.len() > crate::input::MAX_SLOTS
-            || slots
-                .iter()
-                .flatten()
-                .any(|&s| !(1..=self.state.slots).contains(&usize::from(s)))
-        {
-            return Err("invalid local views".into());
-        }
         if slots.is_empty() {
             return Ok(Vec::new());
+        }
+        let mut locals = [0; crate::input::MAX_SLOTS];
+        let count = if slots == [None] { 0 } else { slots.len() };
+        let locals = locals.get_mut(..count).ok_or("invalid local views")?;
+        for (i, &slot) in slots.iter().take(count).enumerate() {
+            let s = slot.ok_or("invalid local views")?;
+            if !(1..=self.state.slots).contains(&usize::from(s)) || locals[..i].contains(&s) {
+                return Err("invalid local views".into());
+            }
+            locals[i] = s;
         }
         let image = vm.save();
         let mut views = Vec::with_capacity(slots.len());
         for &slot in slots {
-            let result = vm.draw(slot);
+            let result = vm.draw(slot, locals);
             vm.restore(&image).map_err(Fault::Host)?;
             if let Err(error @ Fault::Guest(_, Some(Stop::HostTimeout))) = result {
                 self.vm = None;
                 return Err(error);
             }
-            views.push(result?);
+            let view = result?;
+            let shared = view.shared;
+            views.push(view);
+            if shared {
+                break;
+            }
         }
         Ok(views)
     }
@@ -376,7 +386,7 @@ impl Game {
         let vm = self.vm.as_mut().ok_or("Game instance stopped")?;
         let current = vm.save();
         vm.restore(image).map_err(Fault::Host)?;
-        let view = vm.draw(slot);
+        let view = vm.draw(slot, slot.as_slice());
         vm.restore(&current).map_err(Fault::Host)?;
         if matches!(view, Err(Fault::Guest(_, Some(Stop::HostTimeout)))) {
             self.vm = None;

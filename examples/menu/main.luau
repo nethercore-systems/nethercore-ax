@@ -19,7 +19,7 @@ return {
         end
     end,
     draw=function()
-        local s = ax.view().sample
+        local s = ax.view("shared").sample
         ax.canvas(160,128)
         local rows = layout(s.selected)
         local focus = ui.resolve(rows, s)

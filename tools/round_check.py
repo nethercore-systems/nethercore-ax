@@ -141,7 +141,8 @@ def texel_checks(root, play, exporter, run, tie):
         for i, (n, start, size) in enumerate(cases):
             args = (1,n,30+i,start,1,size) if vertical else (n,1,start,30+i,size,1)
             draws.append('    ax.sprite(3,0,0,%d,%d,%d,%d,%d,%d,0xffffffff)' % args)
-        text, end = entry.read_text().rsplit('\nend', 1)
+        # Keep the split-screen texel and clip controls on both seats.
+        text, end = entry.read_text().replace('ax.view("shared")', 'ax.view("split")').rsplit('\nend', 1)
         entry.write_text(text+'\n'+'\n'.join(draws)+'\nend'+end)
         rom = root / (name+'.axrom')
         subprocess.run([exporter, 'export', project, rom], check=True, timeout=30)
@@ -246,6 +247,8 @@ def main(root):
     for cart, source, edit, rejected in [
         ('riders', 'riders', None, set()), ('flight', 'flight', None, set()),
         ('return', 'riders', None, set()),
+        ('split-riders', 'riders', ('ax.view("shared")', 'ax.view("split")'), set()),
+        ('split-flight', 'flight', ('ax.view("shared")', 'ax.view("split")'), set()),
         ('solo', 'flight', None, {'gold', 'chase', 'dash', 'flag'}),
         ('swap', 'flight', ('"clip-0", a', '"clip-1", a'), {'lead'}),
         ('region', 'riders', ('(seat-1)*8', '0'), {'gold'}),
@@ -265,21 +268,22 @@ def main(root):
         report = run(cart, cart, [(180, 1)] if cart == 'solo' else tie, (1, 0))
         gpu = report['graphics']
         animated = source == 'flight'
+        views = 2 if cart.startswith('split-') else 1
         assert gpu['mesh_uploads'] == (2 if animated else 0)
         assert all(p['live'] == 0 for p in gpu['unloaded'].values())
         if not animated:
             assert gpu['mesh_bytes'] == 0 and all(not a['frame']['mesh_upload'] for a in report['artifacts'])
         for art, (w, h) in zip(report['artifacts'][1::2], SIZES, strict=True):
             f = art['frame']
-            assert art['complete'] and f['tick'] == 179 and f['size'] == [w, h] and f['views'] == 2
-            assert f['instances'] == (8 if animated else 0) and bool(f['indexed_draws']) == animated
-            assert f['hud']['missing_sprite'] == (4 if cart == 'missing' else 0)
-            assert f['hud']['invalid_region'] == (4 if cart == 'outside' else 0)
+            assert art['complete'] and f['tick'] == 179 and f['size'] == [w, h] and f['views'] == views
+            assert f['instances'] == (4*views if animated else 0) and bool(f['indexed_draws']) == animated
+            assert f['hud']['missing_sprite'] == (2*views if cart == 'missing' else 0)
+            assert f['hud']['invalid_region'] == (2*views if cart == 'outside' else 0)
             raw = (play / cart / art['path']).read_bytes()
             assert digest(raw) == art['sha256'] and len(raw) == w*h*4
-            for seat in range(2):
+            for seat in range(views):
                 # Centered 160x128 canvas at 2x. Solid interiors allow one sRGB rounding step.
-                cx, cy = seat*w//2 + w//4, h//2
+                cx, cy = (2*seat+1)*w//(2*views), h//2
                 def pixel(x, y):
                     i = 4*((cy+y)*w+cx+x)
                     return raw[i:i+3][::-1]
