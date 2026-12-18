@@ -1,5 +1,5 @@
 //! Fixed imports are build inputs, never a guest lookup service.
-use super::{check_text, limited_input, trackers, valid_id};
+use super::{check_text, file_stem, limited_input, valid_id};
 use crate::game::{self, Game};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -75,11 +75,7 @@ fn imports<'a>(
         }
         let alias = parts.next().unwrap_or_default();
         let id = parts.next().unwrap_or_default();
-        if !valid_id(alias)
-            || alias.contains('-')
-            || !trackers::filename(&format!("{id}.luau"), &["luau"])
-            || parts.next().is_some()
-        {
+        if !valid_id(alias) || alias.contains('-') || !file_stem(id) || parts.next().is_some() {
             return Err(format!(
                 "{name}:{at}: use --@import name ID with a regular root file stem"
             ));

@@ -15,7 +15,7 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     ops::Range,
-    path::Path,
+    path::{Component, Path, PathBuf},
 };
 use toml_edit::{Document, Item};
 
@@ -402,9 +402,54 @@ impl Build {
     }
 }
 
+fn file_stem(stem: &str) -> bool {
+    valid_id(stem) && !super::device_name(stem)
+}
+
+fn filename(name: &str, extensions: &[&str]) -> bool {
+    name.split_once('.')
+        .is_some_and(|(stem, suffix)| file_stem(stem) && extensions.contains(&suffix))
+}
+
+// Check the authored spelling before Path normalizes separators and dot segments.
+fn asset_path(name: &str, extensions: &[&str]) -> bool {
+    let mut parts = name.rsplit('/');
+    filename(parts.next().unwrap(), extensions) && parts.all(file_stem)
+}
+
+fn source_folder(root: &Path, relative: &Path) -> Result<PathBuf, &'static str> {
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err("invalid source folder");
+        };
+        path.push(name);
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !reparse(&m))
+        {
+            return Err("restore the project folder or update ax.toml; links are not allowed");
+        }
+    }
+    Ok(path)
+}
+
 /// Read at most limit + 1 bytes so callers can reject oversized inputs.
 /// Use a logical label, never the host path, in Workshop and CLI diagnostics.
 pub fn read_input(path: &Path, label: impl fmt::Display, limit: usize) -> Result<Vec<u8>, String> {
+    with_input(path, label, limit, |mut file| {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+fn with_input<T>(
+    path: &Path,
+    label: impl fmt::Display,
+    limit: usize,
+    read: impl FnOnce(io::Take<File>) -> io::Result<T>,
+) -> Result<T, String> {
     let read_error = |error: io::Error| {
         // Put the cause and next step first: Workshop may show only 36 characters.
         let action = match error.kind() {
@@ -429,17 +474,16 @@ pub fn read_input(path: &Path, label: impl fmt::Display, limit: usize) -> Result
         };
         return Err(format!("{label}: {action}"));
     }
-    let mut bytes = Vec::new();
-    File::open(path)
-        .map_err(read_error)?
-        .take((limit as u64).saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(read_error)?;
-    Ok(bytes)
+    let file = File::open(path).map_err(read_error)?;
+    read(file.take((limit as u64).saturating_add(1))).map_err(read_error)
 }
 
 fn read_bytes(project: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Diagnostic> {
-    let bytes = read_input(&project.join(name), format_args!("{name}:1"), limit)
+    let path = Path::new(name);
+    let folder = source_folder(project, path.parent().ok_or("Invalid source path")?)
+        .map_err(|why| Diagnostic::new("io", format!("{name}:1: {why}")))?;
+    let file = folder.join(path.file_name().ok_or("Invalid source path")?);
+    let bytes = read_input(&file, format_args!("{name}:1"), limit)
         .map_err(|detail| Diagnostic::new("io", detail))?;
     document::observe(project, name, &bytes)?;
     Ok(bytes)
@@ -531,8 +575,33 @@ pub fn build(project: &Path) -> Result<Build, String> {
     build_with_limit(project, usize::MAX)
 }
 
-/// Apply the host's per-input allowance in addition to format and compiler limits.
-pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
+/// Authoring hosts can grant media reads additional space without enlarging
+/// documents, code, the cartridge or the runtime's memory pools.
+#[derive(Clone, Copy)]
+pub struct SourceLimits {
+    pub input_bytes: usize,
+    pub extra_media: usize,
+}
+
+impl From<usize> for SourceLimits {
+    fn from(input_bytes: usize) -> Self {
+        Self {
+            input_bytes,
+            extra_media: 0,
+        }
+    }
+}
+
+impl SourceLimits {
+    pub fn media_bytes(self) -> usize {
+        self.input_bytes.saturating_add(self.extra_media)
+    }
+}
+
+/// Apply the host's input allowance in addition to format and compiler limits.
+pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Result<Build, String> {
+    let mut limits = limits.into();
+    let limit = limits.input_bytes;
     let config = limited_input(project, "ax.toml", limit).map_err(|e| e.detail)?;
     let Declarations {
         actions,
@@ -581,7 +650,7 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
         bytes.extend([0; 4]);
     }
     let streams =
-        streams::process(project, &streams, limit, Some(&mut bytes)).map_err(|e| e.detail)?;
+        streams::process(project, &streams, &mut limits, Some(&mut bytes)).map_err(|e| e.detail)?;
     if envelope >= 6 && trackers.is_empty() {
         bytes.extend([0; 4]);
     }
@@ -591,7 +660,7 @@ pub fn build_with_limit(project: &Path, limit: usize) -> Result<Build, String> {
         bytes.extend_from_slice(&scene);
     }
     let mut meshes = Vec::new();
-    let mut remaining = limit.min(super::budget::RESIDENT_LIMIT);
+    let mut remaining = limits.media_bytes().min(super::budget::RESIDENT_LIMIT);
     let mut atlas_bytes = 0;
     let mut costs = Vec::new();
     if envelope == 8 {
@@ -671,17 +740,8 @@ impl MeshInput {
     fn load(&self, root: &Path, limit: usize) -> Result<(mesh::Source, usize), Diagnostic> {
         let dir;
         let root = if let Some(folder) = &self.folder {
-            dir = root.join(folder);
-            if !dir
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_dir() && !reparse(&m))
-            {
-                return Err(format!(
-                    "{}: restore the project folder or update ax.toml; links are not allowed",
-                    self.name()
-                )
-                .into());
-            }
+            dir = source_folder(root, Path::new(folder))
+                .map_err(|why| format!("{}: {why}", self.name()))?;
             dir.as_path()
         } else {
             root
@@ -848,7 +908,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             let (folder, file) = value
                 .as_str()
                 .and_then(|s| s.split_once('/'))
-                .filter(|(dir, _)| valid_id(id) && trackers::stem(dir) && folders.insert(*dir))
+                .filter(|(dir, _)| valid_id(id) && file_stem(dir) && folders.insert(*dir))
                 .ok_or_else(|| {
                     field(
                         "meshes",
@@ -887,10 +947,15 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 .ok()
                 .filter(|i| *i >= 3 && i.to_string() == key)
                 .ok_or_else(invalid)?;
-            let name = value
-                .as_str()
-                .filter(|s| trackers::filename(s, &["png"]))
-                .ok_or_else(invalid)?;
+            let name = value.as_str().ok_or_else(invalid)?;
+            if !asset_path(name, &["png"]) {
+                return Err(field(
+                    "atlases",
+                    &format!(
+                        "{name:?}: use a project-relative PNG path with ID names, such as ui/tiles.png"
+                    ),
+                ));
+            }
             atlases.push((id, name.to_owned()));
         }
         atlases.sort_unstable_by_key(|a| a.0);
@@ -918,7 +983,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             }
             let name = value
                 .as_str()
-                .filter(|n| trackers::filename(n, &["mod", "s3m", "xm", "it"]))
+                .filter(|n| filename(n, &["mod", "s3m", "xm", "it"]))
                 .ok_or_else(|| {
                     Diagnostic::located(
                         "trackers",

@@ -155,6 +155,42 @@ fn devkit_matches_direct_build_and_failed_publication() {
     let row = format!("atlas riders.png id=3 original={original} compiled=512 stored=524\n");
     assert!(full.contains(&row));
     assert_eq!(full.replace(&row, ""), format!("{}\n", atlas.report()));
+
+    let manifest = |name| {
+        fs::write(
+            dir.join("ax.toml"),
+            format!("{PROJECT}[atlases]\n3='{name}'\n"),
+        )
+        .unwrap()
+    };
+    fs::create_dir_all(dir.join("ui/hud")).unwrap();
+    fs::rename(dir.join("riders.png"), dir.join("ui/hud/riders.png")).unwrap();
+    manifest("ui/hud/riders.png");
+    assert_eq!(build(&dir).unwrap().bytes(), atlas.bytes());
+    for name in [
+        "ui//riders.png",
+        "ui/./riders.png",
+        "../riders.png",
+        "/riders.png",
+        "ui/../riders.png",
+        "aux/riders.png",
+        "ui/nul.png",
+        r"ui\riders.png",
+        "c:/riders.png",
+    ] {
+        manifest(name);
+        assert!(
+            build(&dir).err().unwrap().contains("project-relative"),
+            "{name}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("ui", dir.join("alias")).unwrap();
+        manifest("alias/hud/riders.png");
+        assert!(build(&dir).err().unwrap().contains("links are not allowed"));
+    }
+    assert_eq!(fs::read(&output).unwrap(), atlas.bytes());
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -688,7 +724,10 @@ fn gltf_packed_export_and_recovery() {
     ] {
         reject(&glb::pack(&text.replace(from, to), data), why);
     }
-    reject(&glb::pack(&"x".repeat((64 << 10) + 1), data), "exceeds");
+    let large = " ".repeat((1 << 20) - text.trim_end().len()) + text.trim_end();
+    fs::write(&asset, glb::pack(&large, data)).unwrap();
+    assert_eq!(build(&dir).unwrap().bytes(), good);
+    reject(&glb::pack(&(" ".to_owned() + &large), data), "exceeds");
     // Only the declared buffer, never its alignment bytes, is addressable.
     let padded_text = text.replace("\"byteLength\": 84", "\"byteLength\": 85");
     let mut padded = glb::pack(&padded_text, &[&data[..], &[42]].concat());
@@ -833,7 +872,7 @@ fn gltf_static_mesh_export_and_recovery() {
         fs::write(&asset, text.replace("mesh.bin", uri)).unwrap();
         reject("disallowed buffer URI");
     }
-    fs::write(&asset, " ".repeat((64 << 10) + 1)).unwrap();
+    fs::write(&asset, " ".repeat((1 << 20) + 1)).unwrap();
     reject("exceeds");
     fs::write(&asset, text).unwrap();
     fs::remove_file(&buffer).unwrap();

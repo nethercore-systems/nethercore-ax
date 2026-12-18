@@ -17,7 +17,7 @@ mod rig;
 
 pub(super) const NAME: &str = "mesh.gltf";
 pub(super) const GLB: &str = "mesh.glb";
-const MAX_JSON: usize = 64 << 10;
+const MAX_JSON: usize = 1 << 20;
 const BUFFER: &str = "mesh.bin";
 
 struct Document {

@@ -485,8 +485,10 @@ fn mixed_catalog() {
     );
     assert_eq!(
         view["streams"]["assets"]["voice"],
-        json!({"alias":"a","stored":16})
+        json!({"alias":"a","stored":16,"usage":"dialogue","loop":null})
     );
+    assert_eq!(view["streams"]["assets"]["a"]["usage"], "ambience");
+    assert_eq!(view["streams"]["assets"]["a"]["loop"], json!([0, 12000]));
     assert_eq!(c.run("mixed", "4", BOTH, 0)["result"], score(1, 0));
 }
 

@@ -110,10 +110,12 @@ fn streams(rom: &Rom<'_>) -> Value {
     let mut assets = json!({});
     if !bytes.is_empty() {
         let mut rows = Vec::new();
-        opus::directory(&mut bytes, |id, i, _, _, size| rows.push((id, i, size)))
-            .expect("validated stream directory");
+        opus::directory(&mut bytes, |id, i, usage, range, size| {
+            rows.push((id, i, usage, range, size))
+        })
+        .expect("validated stream directory");
         let mut owners = Vec::new();
-        for (id, i, size) in rows {
+        for (id, i, usage, range, size) in rows {
             assets[id] = if let Some(owner) = owners.get(i) {
                 json!({"alias":owner, "stored":size})
             } else {
@@ -122,6 +124,8 @@ fn streams(rom: &Rom<'_>) -> Value {
                 opus::payload(&mut bytes).expect("validated stream payload");
                 json!({"stored":size + before - bytes.len()})
             };
+            assets[id]["usage"] = json!(usage);
+            assets[id]["loop"] = json!((!range.is_empty()).then_some([range.start, range.end]));
         }
     }
     json!({"stored":rom.stream_stored, "resident":rom.streams.len(), "compression":"Opus", "decoded_pcm":null, "assets":assets})

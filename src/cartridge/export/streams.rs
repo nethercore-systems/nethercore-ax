@@ -61,13 +61,15 @@ pub(super) fn declarations(
         let name = row
             .get("source")
             .and_then(|v| v.as_str())
-            .filter(|n| trackers::filename(n, &["opus", "ogg", "wav", "flac", "mp3"]))
-            .ok_or_else(|| {
-                error(
-                    "source",
-                    "use a regular root file named id.opus, id.ogg, id.wav, id.flac or id.mp3",
-                )
-            })?;
+            .ok_or_else(|| error("source", "provide a project-relative audio path"))?;
+        if !super::asset_path(name, &["opus", "ogg", "wav", "flac", "mp3"]) {
+            return Err(error(
+                "source",
+                &format!(
+                    "{name:?}: use a project-relative path with ID names and .opus, .ogg, .wav, .flac or .mp3, such as audio/theme.wav"
+                ),
+            ));
+        }
         let bitrate = row
             .get("bitrate")
             .map(|v| {
@@ -352,7 +354,7 @@ impl fmt::Display for StreamReport {
 pub(super) fn process(
     root: &Path,
     inputs: &Inputs,
-    limit: usize,
+    limits: &mut super::SourceLimits,
     mut output: Option<&mut Vec<u8>>,
 ) -> Result<StreamReport, Diagnostic> {
     let mut report = StreamReport::default();
@@ -390,13 +392,15 @@ pub(super) fn process(
             store(rec, id, cost, &mut unique, &mut bodies)
         };
         if let Entry::Vacant(entry) = sources.entry(name) {
-            let cap = limit.min(remaining);
+            let cap = limits.media_bytes().min(remaining);
             let data = read_bytes(root, name, cap).map_err(|e| error(&e.detail))?;
             if data.len() > cap {
                 let mut e = error("recording exceeds input allowance; shorten audio");
                 e.code = "limit";
                 return Err(e);
             }
+            // One shared extension for large media across distinct source paths.
+            limits.extra_media -= data.len().saturating_sub(limits.input_bytes);
             remaining -= data.len();
             cost.original = data.len();
             entry.insert(if data.starts_with(b"RIFF") {

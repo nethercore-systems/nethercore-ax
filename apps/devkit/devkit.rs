@@ -3,7 +3,7 @@ use crate::{examples, launch};
 pub mod suite;
 use ax_core::cartridge::{
     self,
-    export::{Build, SourceMap, build, build_with_limit},
+    export::{Build, SourceLimits, SourceMap, build, build_with_limit},
 };
 use ax_core::peer::Hashed;
 use sha2::{Digest, Sha256};
@@ -166,10 +166,15 @@ impl<'a> Job<'a> {
         project: &Path,
         dir: &'a Path,
         window: bool,
-        limit: usize,
+        limits: impl Into<SourceLimits>,
     ) -> Result<Self, Error> {
-        let candidate = build_with_limit(project, limit).map_err(Error::Build)?;
-        let bytes = input(project, "session.json", limit.min(launch::JSON_LIMIT))?;
+        let limits = limits.into();
+        let candidate = build_with_limit(project, limits).map_err(Error::Build)?;
+        let bytes = input(
+            project,
+            "session.json",
+            limits.input_bytes.min(launch::JSON_LIMIT),
+        )?;
         Self::stage_session(dir, &bytes)?;
         Self::stage(dir, window, candidate)
     }

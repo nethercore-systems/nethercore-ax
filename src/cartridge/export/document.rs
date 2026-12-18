@@ -1,6 +1,8 @@
 //! Single-document authoring service. The host owns the project and grants;
 //! Luau decides what constitutes an edit and when to undo, redo or save it.
-use super::{Declarations, Diagnostic, encode_manifest, limited_input, publication::replace};
+use super::{
+    Declarations, Diagnostic, SourceLimits, encode_manifest, limited_input, publication::replace,
+};
 use crate::host::{Bindings, HostVm, Profile, charge_native};
 use mlua::{Lua, Table, Value};
 use std::{
@@ -17,7 +19,7 @@ const NAME: &str = "ax.toml";
 // bounded reads, including glTF sidecars and linked modules, not a directory scan.
 use sha2::{Digest, Sha256};
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-pub struct Inputs(std::collections::BTreeMap<PathBuf, [u8; 32]>);
+pub struct Inputs(std::collections::BTreeMap<PathBuf, (usize, [u8; 32])>);
 struct Reads {
     root: PathBuf,
     inputs: Inputs,
@@ -39,8 +41,13 @@ pub(super) fn observe(root: &Path, name: &str, bytes: &[u8]) -> Result<(), Diagn
                 .strip_prefix(&job.root)
                 .map_err(|_| "Invalid source folder")?
                 .join(name);
-            let hash = Sha256::digest(bytes).into();
-            if job.inputs.0.insert(path, hash).is_some_and(|h| h != hash) {
+            let fingerprint = (bytes.len(), Sha256::digest(bytes).into());
+            if job
+                .inputs
+                .0
+                .insert(path, fingerprint)
+                .is_some_and(|old| old != fingerprint)
+            {
                 return Err(format!("{name} changed during export; retry").into());
             }
         }
@@ -49,7 +56,10 @@ pub(super) fn observe(root: &Path, name: &str, bytes: &[u8]) -> Result<(), Diagn
 }
 
 impl Inputs {
-    pub fn compile(root: &Path, limit: usize) -> Result<(super::Build, Self), String> {
+    pub fn compile(
+        root: &Path,
+        limit: impl Into<SourceLimits>,
+    ) -> Result<(super::Build, Self), String> {
         READS.set(Some(Reads {
             root: root.to_owned(),
             inputs: Self::default(),
@@ -66,7 +76,7 @@ impl Inputs {
             return Err("Missing project revision".into());
         }
         let mut remaining = INPUT_TOTAL;
-        for (relative, expected) in &self.0 {
+        for (relative, (size, expected)) in &self.0 {
             if !relative
                 .components()
                 .all(|c| matches!(c, std::path::Component::Normal(_)))
@@ -79,18 +89,27 @@ impl Inputs {
                 .to_str()
                 .ok_or("Invalid source name")?
                 .replace(std::path::MAIN_SEPARATOR, "/");
-            if (parent != root && parent.parent() != Some(root))
+            if super::source_folder(root, relative.parent().ok_or("Invalid source folder")?)
+                .is_err()
                 || parent.canonicalize().ok().as_deref() != Some(parent)
             {
                 return Err(format!(
                     "{name}: project folder changed; restore the folder"
                 ));
             }
-            let bytes = super::read_input(&file, format_args!("{name}:1"), limit.min(remaining))?;
-            if bytes.len() > limit.min(remaining) || Sha256::digest(&bytes)[..] != expected[..] {
+            // Never reread a replaced document up to the larger media ceiling.
+            if *size > limit.min(remaining) {
+                return Err(format!("{name} exceeds the import allowance"));
+            }
+            let actual = super::with_input(&file, format_args!("{name}:1"), *size, |input| {
+                let mut hashed = crate::peer::Hashed(input, Sha256::new());
+                let len = std::io::copy(&mut hashed, &mut std::io::sink())?;
+                Ok((len, hashed.1.finalize()))
+            })?;
+            if actual.0 != *size as u64 || actual.1[..] != expected[..] {
                 return Err(format!("{name} changed"));
             }
-            remaining -= bytes.len();
+            remaining -= size;
         }
         Ok(())
     }
@@ -128,6 +147,7 @@ pub struct Grant(Rc<Access>);
 
 struct Buffer {
     root: PathBuf,
+    sources: SourceLimits,
     limits: Limits,
     declarations: Declarations,
     audio_files: u32,
@@ -147,10 +167,14 @@ fn revision() -> Result<String, Diagnostic> {
 }
 
 impl Buffer {
-    fn load(root: PathBuf, limits: Limits) -> Result<Self, Diagnostic> {
+    fn load(root: PathBuf, limits: Limits, extra_media: usize) -> Result<Self, Diagnostic> {
         let saved: Rc<str> = input(&root, NAME, limits)?.into();
         let declarations = encode_manifest(&saved)?;
         let mut buffer = Self {
+            sources: SourceLimits {
+                input_bytes: limits.input_bytes,
+                extra_media,
+            },
             audio_files: 0,
             root,
             limits,
@@ -161,12 +185,23 @@ impl Buffer {
             revision: revision()?,
         };
         // Only reload can change declarations; count the files actually validated.
-        buffer.audio_files = buffer.catalog()?;
+        let mut limits = buffer.sources;
+        buffer.audio_files = buffer.catalog(&mut limits)?;
         Ok(buffer)
     }
 
-    fn catalog(&self) -> Result<u32, Diagnostic> {
-        let mut remaining = self.limits.input_bytes;
+    fn catalog(&self, grant: &mut SourceLimits) -> Result<u32, Diagnostic> {
+        // A failed source read may have consumed the full allowance. Operations
+        // rejected before reaching the catalog do no media work.
+        let mut limits = *grant;
+        grant.extra_media = 0;
+        let mut seen = std::collections::BTreeSet::new();
+        if !self.declarations.streams.is_empty() {
+            check_root(&self.root)?;
+            super::streams::process(&self.root, &self.declarations.streams, &mut limits, None)?;
+            seen.extend(self.declarations.streams.values().map(|s| &s.name));
+        }
+        let mut remaining = limits.media_bytes();
         if !self.declarations.atlases.is_empty() {
             check_root(&self.root)?;
             super::pack_atlases(&self.root, &self.declarations.atlases, &mut remaining, None)?;
@@ -175,22 +210,12 @@ impl Buffer {
             check_root(&self.root)?;
             mesh.prepare(&self.root, &mut remaining)?;
         }
-        let mut seen = std::collections::BTreeSet::new();
+        grant.extra_media = remaining.min(limits.extra_media);
         for (id, name) in &self.declarations.trackers {
             if seen.insert(name) {
                 check_root(&self.root)?;
                 super::trackers::load(&self.root, id, name, self.limits.input_bytes)?;
             }
-        }
-        if !self.declarations.streams.is_empty() {
-            check_root(&self.root)?;
-            super::streams::process(
-                &self.root,
-                &self.declarations.streams,
-                self.limits.input_bytes,
-                None,
-            )?;
-            seen.extend(self.declarations.streams.values().map(|s| &s.name));
         }
         Ok(seen.len() as u32)
     }
@@ -202,7 +227,7 @@ impl Buffer {
         Ok(())
     }
 
-    fn validate(&self, source: &str) -> Result<(), Diagnostic> {
+    fn validate(&self, source: &str, limits: &mut SourceLimits) -> Result<(), Diagnostic> {
         let candidate = encode_manifest(source)?;
         let base = &self.declarations;
         // A record grant cannot rewrite its own schema, asset ID or Game contract.
@@ -216,7 +241,7 @@ impl Buffer {
         {
             return Err(Diagnostic::new("scope", "changed project declarations"));
         }
-        self.catalog()?;
+        self.catalog(limits)?;
         self.unchanged()
     }
 
@@ -225,6 +250,7 @@ impl Buffer {
         op: &str,
         revision_read: &Value,
         candidate: &Value,
+        limits: &mut SourceLimits,
     ) -> Result<(), Diagnostic> {
         if !matches!(revision_read, Value::String(s) if *s == self.revision.as_str()) {
             return Err(Diagnostic::new("stale", "read the current revision"));
@@ -232,7 +258,7 @@ impl Buffer {
         let current = &self.versions[self.cursor];
         match op {
             "save" => {
-                self.validate(current)?;
+                self.validate(current, limits)?;
                 replace(
                     &self.root.join(NAME),
                     current.as_bytes(),
@@ -250,7 +276,7 @@ impl Buffer {
                     return Err(Diagnostic::new("limit", "candidate exceeds host allowance"));
                 }
                 let source = s.to_str().map_err(|_| "expected UTF-8 text")?;
-                self.validate(&source)?;
+                self.validate(&source, limits)?;
                 if *source == **current {
                     return Ok(());
                 }
@@ -286,7 +312,7 @@ impl Buffer {
                 }
                 .filter(|&i| i < self.versions.len())
                 .ok_or_else(|| Diagnostic::new("history_empty", "no such version"))?;
-                self.validate(&self.versions[i])?;
+                self.validate(&self.versions[i], limits)?;
                 self.revision = revision()?;
                 self.cursor = i;
             }
@@ -364,7 +390,7 @@ impl Project {
         mut visit: impl FnMut(crate::cartridge::StaticMesh<'_>) -> Result<T, String>,
     ) -> Result<Vec<T>, Diagnostic> {
         let b = self.0.borrow();
-        let mut remaining = b.limits.input_bytes;
+        let mut remaining = b.sources.media_bytes();
         b.declarations
             .mesh
             .iter()
@@ -397,16 +423,28 @@ impl Project {
     }
 
     pub fn open(root: &Path, limits: Limits) -> Result<Self, Diagnostic> {
+        Self::open_with_media(root, limits, 0)
+    }
+
+    pub fn open_with_media(
+        root: &Path,
+        limits: Limits,
+        extra_media: usize,
+    ) -> Result<Self, Diagnostic> {
         let root = root
             .canonicalize()
             .map_err(|_| Diagnostic::new("io", "cannot open project"))?;
-        Ok(Self(Rc::new(RefCell::new(Buffer::load(root, limits)?))))
+        Ok(Self(Rc::new(RefCell::new(Buffer::load(
+            root,
+            limits,
+            extra_media,
+        )?))))
     }
 
     /// Deliberate host reconciliation. Failed reload leaves the dirty session intact.
     pub fn reload(&self) -> Result<(), Diagnostic> {
         let mut b = self.0.borrow_mut();
-        *b = Buffer::load(b.root.clone(), b.limits)?;
+        *b = Buffer::load(b.root.clone(), b.limits, b.sources.extra_media)?;
         Ok(())
     }
 
@@ -420,9 +458,14 @@ impl Project {
     }
 
     pub fn preview_inputs(&self) -> Result<(PathBuf, usize), Diagnostic> {
+        self.preview_sources()
+            .map(|(root, limits)| (root, limits.input_bytes))
+    }
+
+    pub fn preview_sources(&self) -> Result<(PathBuf, SourceLimits), Diagnostic> {
         let b = self.0.borrow();
         check_root(&b.root)?;
-        Ok((b.root.clone(), b.limits.input_bytes))
+        Ok((b.root.clone(), b.sources))
     }
 
     pub fn entry(&self) -> Result<String, Diagnostic> {
@@ -481,12 +524,27 @@ impl Project {
                                 .saturating_add(b.declarations.streams.len() as u32)
                                 .saturating_add(b.declarations.trackers.len() as u32)
                         };
-                        charge_native(lua, work)?;
+                        let left = crate::host::charge_and_remaining(lua, work)?;
+                        if op != "read" {
+                            // No guest runs during validation. Bound large reads by the
+                            // remaining dispatch, then charge only the extra KiB used.
+                            let mut limits = b.sources;
+                            limits.extra_media =
+                                limits.extra_media.min((left as usize).saturating_mul(1024));
+                            let available = limits.extra_media;
+                            let check = if op == "list" {
+                                b.catalog(&mut limits).map(drop)
+                            } else {
+                                b.change(op, &rev, &candidate, &mut limits)
+                            };
+                            let used = available - limits.extra_media;
+                            charge_native(lua, used.div_ceil(1024) as u32)?;
+                            if let Err(e) = check {
+                                return refused(lua, e);
+                            }
+                        }
                         let result = match op {
                             "list" => {
-                                if let Err(e) = b.catalog() {
-                                    return refused(lua, e);
-                                }
                                 let t = lua.create_table()?;
                                 t.set("documents", lua.create_sequence_from([NAME])?)?;
                                 let assets = lua.create_table()?;
@@ -522,12 +580,7 @@ impl Project {
                                 }
                                 Value::Table(t)
                             }
-                            _ => {
-                                if let Err(e) = b.change(op, &rev, &candidate) {
-                                    return refused(lua, e);
-                                }
-                                Value::Boolean(true)
-                            }
+                            _ => Value::Boolean(true),
                         };
                         Ok((result, None))
                     },

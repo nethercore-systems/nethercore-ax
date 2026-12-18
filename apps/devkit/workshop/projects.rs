@@ -197,7 +197,7 @@ impl App {
         }
         let (root, limit) = self
             .test_project()?
-            .preview_inputs()
+            .preview_sources()
             .map_err(|e| e.detail)?;
         if op == "reload" {
             let tests = suite::open(&root, None, false, Some(limit))?;
@@ -403,7 +403,7 @@ impl App {
                             super::INPUT_BYTES,
                         )?
                     } else {
-                        let (root, limit) = project?.preview_inputs().map_err(|e| e.detail)?;
+                        let (root, limit) = project?.preview_sources().map_err(|e| e.detail)?;
                         Job::project(&root, &dir, op == "run", limit)?
                     };
                     job.publish()?.ok_or("Missing preview")?
