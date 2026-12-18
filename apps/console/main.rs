@@ -854,10 +854,8 @@ fn wait_only_for_future_work() {
     assert_eq!(tick_wait(3, late), ns(8_333_334));
 }
 
-fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+fn command(args: &[std::ffi::OsString]) -> Result<()> {
     let usage = || Failure::input("usage", "arguments");
-    let args: Vec<_> = args.take(20).collect();
-
     let args = args
         .iter()
         .map(|a| a.to_str().filter(|s| s.len() <= 128).ok_or_else(usage))
@@ -873,12 +871,13 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
             return Err(usage());
         }
     }
-    let limit = if matches!(args, ["run", .., "--frames", _]) {
-        17
-    } else if matches!(args, ["peer", ..] | ["run", .., "--record", _]) {
-        15
-    } else {
-        13
+    // Bound each command before creating its output. The common scripted
+    // prefix through --paced takes 11 arguments, excluding --out and its path.
+    let limit = match args {
+        ["run", .., "--frames", _] => 17,
+        ["draw" | "check-texture", ..] => 16, // --local-slots LIST --size WxH --fit
+        ["peer", ..] | ["run", .., "--record", _] => 15,
+        _ => 13,
     };
     if args.len() > limit || args.contains(&"--out") {
         return Err(usage());
@@ -986,6 +985,7 @@ fn pipe_bytes(pipe: &impl std::os::windows::io::AsRawHandle) -> Option<u32> {
 
 fn main() -> ExitCode {
     ax_core::game::init_compiler();
+    // Keep one argument past the longest command so trailing input fails.
     let args: Vec<_> = env::args_os().skip(1).take(20).collect();
     if let Some(path) = launcher::route(&args) {
         return desktop::open(path);
@@ -1001,7 +1001,7 @@ fn main() -> ExitCode {
     } else {
         #[cfg(windows)]
         launch::attach_cli(false);
-        command(args.into_iter())
+        command(&args)
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

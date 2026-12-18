@@ -45,9 +45,19 @@ fn compiler_quota_refusal_and_retry() {
             "draw" | "window" | "check-texture" => probe.as_str(),
             _ => "run",
         };
-        let args =
-            format!("{mode} pickup.axrom --session session.json --ticks 4 --neutral --out receipt");
-        let result = command(args.split_whitespace().map(Into::into));
+        let args = [
+            mode,
+            "pickup.axrom",
+            "--session",
+            "session.json",
+            "--ticks",
+            "4",
+            "--neutral",
+            "--out",
+            "receipt",
+        ]
+        .map(Into::into);
+        let result = command(&args);
         std::process::exit(result.err().map_or(0, |e| e.exit.into()));
     }
     let root = env::var_os("TMPDIR")
