@@ -111,6 +111,19 @@ pub fn inspect_mesh(
     }
     report["trackers"] = trackers(rom);
     report["streams"] = streams(rom);
+    if rom.sample_stored > 0 {
+        let mut assets = json!({});
+        for s in rom.samples() {
+            assets[s.id] = json!({"sample_rate":s.sample_rate,"channels":s.channels,"frames":s.frames,
+                "loop":s.loop_frames.map(|r|[r.start,r.end]),"stored":s.stored,
+                "decoded_pcm":if s.alias.is_none(){size_of_val(s.pcm)}else{0}});
+            if let Some(owner) = s.alias {
+                assets[s.id]["alias"] = json!(owner);
+            }
+        }
+        report["samples"] = json!({"stored":rom.sample_stored,"compression":"QOA","decoded_pcm":rom.bank.pcm_bytes(),
+            "resident":rom.bank.pcm_bytes()+super::samples::directory_bytes(rom.samples().len()),"assets":assets});
+    }
     if let Some(first) = rom.assets().next() {
         visit(&first);
     }

@@ -210,6 +210,9 @@ fn audio_ledger() -> Result<()> {
 {owner}={{source='{name}',usage='music'}}
 reprise={{source='{name}',usage='ambience'}}
 solo={{source='{name}',usage='music',bitrate=32}}
+[samples]
+fire='{name}'
+motor={{source='{name}',loop=[320,4800]}}
 [trackers]
 intro='song.mod'
 repeat_song='song.mod'",
@@ -254,6 +257,13 @@ repeat_song='song.mod'",
             build.bytes().len(),
             ax_core::cartridge::MAX_PACKAGED_BYTES - build.bytes().len()
         )));
+        app.click_at("samples", size)?;
+        let text = app.labels(size)?.replace('\n', "");
+        assert!(
+            text.contains(&report.samples.to_string().replace('\n', "")),
+            "{text}"
+        );
+        assert!(text.contains("alias=fire") && text.contains("pcm16=9600"));
         app.click_at("trackers", size)?;
         let text = app.labels(size)?.replace('\n', "");
         assert!(
@@ -331,7 +341,7 @@ repeat_song='song.mod'",
     app.click("assets")?;
     app.click("ledger")?;
     for size in [small, SIZE] {
-        for section in ["streams", "trackers", "summary"] {
+        for section in ["streams", "trackers", "samples", "summary"] {
             app.click_at(section, size)?;
             let footer = size[1] as i32 - 24;
             app.check("s.message == '' and not s.confirm")?;

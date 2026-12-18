@@ -17,7 +17,7 @@ return function(ui,s,examples,refreshAssets)
             reset()
             s.section = s.importError and 'failure' or 'summary'
         end
-        local streams, trackers = ledger and ledger[4], ledger and ledger[5]
+        local streams, trackers, samples = ledger and ledger[4], ledger and ledger[5], ledger and ledger[7]
         local exporting = s.panel=='export'
         local testing = s.panel=='test'
         local item = examples[s.example]
@@ -96,11 +96,13 @@ return function(ui,s,examples,refreshAssets)
                     elseif ledger[6] then 'Export / '..ledger[6] else 'Saved project / Bytes'
                 row(false,heading,88,8,width-188,32)
                 if s.assets and (not ledger or ledger[3]) and not s.importing then row('refresh','Refresh',width-96,8,88,32) end
-                if ledger and (streams or trackers or s.importError) then
+                if ledger and (streams or trackers or samples or s.importError) then
                     if streams then row('streams','Streams',8,48,84,28,s.section=='streams') end
                     if trackers then row('trackers','Trackers',96,48,88,28,s.section=='trackers') end
-                    row('summary','Project',188,48,88,28,s.section=='summary')
-                    if s.importError then row('failure','Import error',280,48,120,28,failed) end
+                    if samples then row('samples','Samples',188,48,88,28,s.section=='samples') end
+                    local x1 = if samples then 280 else 188
+                    row('summary','Project',x1,48,88,28,s.section=='summary')
+                    if s.importError then row('failure','Import error',x1+92,48,120,28,failed) end
                     top = 80
                 end
             elseif item then
@@ -154,7 +156,8 @@ return function(ui,s,examples,refreshAssets)
         if inspecting then
             if s.section=='failure' then src=s.importError
             elseif s.section=='streams' then src=streams
-            elseif s.section=='trackers' then src=trackers end
+            elseif s.section=='trackers' then src=trackers
+            elseif s.section=='samples' then src=samples end
         end
         if (src or s.romLine) and not s.running and not s.showMesh then
             local more = false
@@ -189,7 +192,7 @@ return function(ui,s,examples,refreshAssets)
                 if visible < 1 then visible = 1 end
                 row(false,prompt..s.input:sub(-visible):gsub('[\128-\255]','?')..'_',8,height-68,width-16,28)
             end
-            local audio = inspecting and (s.section=='streams' or s.section=='trackers')
+            local audio = inspecting and (s.section=='streams' or s.section=='trackers' or s.section=='samples')
             local status = if audio and s.message=='' then ledger[1] else s.message
             row(false,s.confirm or status,8,height-34,width-16,28)
             return ancestor
@@ -266,7 +269,7 @@ return function(ui,s,examples,refreshAssets)
             s.panel,s.source,s.example = nil,nil,nil
             selected=1
             reset()
-        elseif a=='streams' or a=='trackers' or a=='summary' or a=='failure' then
+        elseif a=='streams' or a=='trackers' or a=='samples' or a=='summary' or a=='failure' then
             s.section=a
             reset()
         elseif a=='refresh' then refreshAssets()

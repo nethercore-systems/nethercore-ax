@@ -77,7 +77,9 @@ In Workshop, choose 2D race (`riders`) or 3D race (`flight`) and Run. Alternativ
 
 Riders and Flight request one shared screen. Room keeps separate cameras. See [local views](#local-views).
 
-Both projects use [one Game](../examples/pickup/riders.luau) and [one atlas](../examples/pickup/riders.png). In `ax.toml`, `[atlases]` maps decimal sprite IDs above 2 to PNG paths such as `17 = "riders.png"` or `17 = "ui/riders.png"`. Use non-interlaced 8-bit RGB or RGBA. AX reads atlas colors as sRGB and [accepts common PNG metadata](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318). Development envelopes 8 and 9 store each atlas as raw RGBA8 before the counted mesh list. A 1,024 × 1,024 sheet costs 4 MiB plus its 12-byte entry, regardless of PNG size. glTF material images instead compress with their mesh. The complete ROM must fit in 16 MiB. Both kinds of image use bounded [import and upload space](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318). Missing sprite IDs and out-of-bounds regions skip that sprite. Bitmap fonts 1 and 2 are separate from sprite IDs. Without an atlas the existing envelopes still apply.
+Both projects use [one Game](../examples/pickup/riders.luau) and [one atlas](../examples/pickup/riders.png). In `ax.toml`, `[atlases]` maps decimal sprite IDs above 2 to PNG paths such as `17 = "riders.png"` or `17 = "ui/riders.png"`. Use non-interlaced 8-bit RGB or RGBA. AX reads atlas colors as sRGB and [accepts common PNG metadata](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318). Development envelopes 8 through 10 store each atlas as raw RGBA8 before the counted mesh list. A 1,024 × 1,024 sheet costs 4 MiB plus its 12-byte entry, regardless of PNG size. glTF material images instead compress with their mesh. The complete ROM must fit in 16 MiB. Both kinds of image use bounded [import and upload space](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318). Missing sprite IDs and out-of-bounds regions skip that sprite. Bitmap fonts 1 and 2 are separate from sprite IDs. Without an atlas the existing envelopes still apply.
+
+Use `[samples]` for short effects and `[streams]` for longer recordings. The same file can supply both. DevKit packs and inspects these assets. The Game playback API is still in development.
 
 For example, move `riders.png` into `ui` and change the path in the existing `[atlases]` section. A project with a 16-second stereo PCM16 master at 48 kHz could use these sections together in `ax.toml`.
 
@@ -85,11 +87,17 @@ For example, move `riders.png` into `ui` and change the path in the existing `[a
 [atlases]
 17 = "ui/riders.png"
 
+[samples]
+fire = "audio/fire.wav"
+engine = { source = "audio/motor.wav", sample_rate = 24000, mono = true, loop = [0, 24000] }
+
 [streams]
 harbour = { source = "audio/port/harbour.wav", usage = "ambience", loop = [0, 768000] }
 ```
 
-Atlas and stream paths start at the project folder. Separate components with `/`. Use 1–32 characters per folder and file stem, starting with a lowercase ASCII letter, then lowercase letters, digits, `_` or `-`. Use lowercase file extensions. No links, device names, empty segments, `.` or `..`. Keep each `[meshes]` or `[models]` source and its sidecars in a distinct direct subfolder. Luau modules and tracker files still belong at the root. Moving only an atlas or stream and updating its path keeps the ROM identical. After export, `ax-devkit inspect rom FILE` shows each stream’s ID, usage, channel count, sample rate, audible frame count and loop, including aliases. Use `frames` as the exclusive end for a full 48 kHz loop. A null loop means play once. Audio playback remains separate.
+The engine example needs at least one second of audio. By default an effect keeps its rate and channels. Use `sample_rate` (integer, 8,000–48,000 Hz) and `mono = true` to save memory. QOA has no bitrate setting. For a whole loop, inspect first and use `[0, frames]` from that sample’s report. Each sample uses two decoded bytes per frame per channel. An alias can use a different loop without storing its own PCM. See **Assets → Refresh → Saved sizes → Samples** or `ax-devkit inspect rom FILE`.
+
+Atlas, sample and stream paths start at the project folder. Separate components with `/`. Use 1–32 characters per folder and file stem, starting with a lowercase ASCII letter, then lowercase letters, digits, `_` or `-`. Use lowercase file extensions. No links, device names, empty segments, `.` or `..`. Keep each `[meshes]` or `[models]` source and its sidecars in a distinct direct subfolder. Luau modules and tracker files still belong at the root. Moving only an atlas, sample or stream and updating its path keeps the ROM identical. After export, `ax-devkit inspect rom FILE` shows each stream’s ID, usage, channel count, sample rate, audible frame count and loop, including aliases. Use `frames` as the exclusive end for a full 48 kHz loop. A null loop means play once. Audio playback remains separate.
 
 Workshop reads up to 256 KiB for the manifest and the read-only `main.luau` viewer. Check, Run, Tests, Refresh and Export use the saved Game files under the same linked-source budget as the command line. For music, dialogue and ambience, you can import mono or stereo PCM16 WAVs at 44.1 or 48 kHz with [common tags](adr/0004-cartridge-budget-and-export.md#wav-to-the-same-stream-record-327). Workshop checks the headers during edits and streams the samples during export. A three-minute stereo recording at 48 kHz uses about 33 MiB of the 128 MiB combined import input allowance. Mesh and atlas sources have 8 MiB combined, shared with the bytes above 256 KiB of each distinct compressed recording. Large projects can still encounter the editor's per-operation work limit. Each glTF or GLB JSON section may use up to 1 MiB. See [import limits](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221) for separate binary and cartridge checks.
 

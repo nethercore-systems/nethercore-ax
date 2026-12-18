@@ -237,6 +237,18 @@ Append a little-endian `u32` expanded directory length, one zlib stream and SHA-
 
 Reserve expanded bytes before inflation. The immutable directory stays charged until the last holder (ROM or Game) releases it. Validate hierarchy, transforms, material references and channel ranges before installation. Static placements and real-time motion use the same primitive order. Inspect the [Winch example](../luau-reference.md#draw-an-intact-blender-model) before changing the format.
 
+### Envelope 10 for resident samples
+
+A nonempty `[samples]` table adds a positive `u32` block length and the sample block immediately after the compressed entry. Use the envelope 8 stream, tracker, scene, atlas and mesh fields after the block. If present, the remaining bytes must be a complete envelope 9 model directory. Repeated mesh IDs still require a model. Without samples the exporter writes exactly the earlier envelopes.
+
+The block starts with version byte 1 and a positive `u32` ID count. In ID order each row contains the ID length (`u8`), ID, zero-based owner row (`u32`) and two `u32` loop endpoints. Zeroes mean no loop. An owner names itself and appends a `u32` length and one complete, static [QOA 1.0 file](https://qoaformat.org/qoa-specification.pdf) in the format’s big-endian byte order. An alias names an earlier owner and keeps its own loop. End the block with the SHA-256 of its preceding bytes. The outer length counts this checksum.
+
+Validate all names, aliases, loops, QOA frame lengths, channels, rates, exact slice extents and final padding before reserving and decoding interleaved PCM16. Charge the resident directory separately. One owner stores one PCM buffer range. `Rom::sample(id)` borrows it. No compressed sample copy remains resident.
+
+Use the [same source readers](#wav-to-the-same-stream-record-327) and path, decode and conversion allowances for both tables. For effects, charge one 960-value work block per started group of 960 values at the larger of the source and output frame counts, times the output channels. Share matching settings on a path and store identical results once. Preserve rate and channels by default. For an explicit rate change, Rubato 5.1.1 uses 1,024 input frames per block, a 128-tap Blackman² sinc with 32 phases and linear interpolation. Align the first frame to the common rate grid, account for the first output step and emit exactly `ceil(input frames × target / source)`. Author loops in these output frames. QOA encoding uses one block of up to 5,120 frames. Distribute the [resampler notices](../rubato-LICENSE.txt) alongside the recording codec notices.
+
+Run `cargo test --locked --release --test console opus::wav:: -- --include-ignored --test-threads=1` with FFmpeg supporting QOA and Opus. The reference check compares both channels of actual exported QOA against FFmpeg and measures the error against the original signal. This checks the codec and sample bank independently of playback.
+
 ## Export a script project
 
 From the repository root, with the [pinned build prerequisites](../../CONTRIBUTING.md#fresh-checkout):
@@ -251,10 +263,11 @@ Copy [the two editable files](../../examples/duel) to start a project. Pass its 
 | Input | Packed development encoding | Reader and decoded limits | Loss |
 | --- | --- | --- | --- |
 | `ax.toml` Game declarations | Schema 1, uncompressed canonical bitcode records above | `CartridgeSlot::read_rom`, `Rom::visit_modes`; 14–303625 bytes, 1–256 modes, 1–64 layouts each, 1–16 players | Exact declarations |
-| `actions` before `[modes]` | Envelopes 2–6, manifest schema 2: schema 1 records followed by one bitcode `u8` count and that many separate `(&str, u8)` records in declared order | `Rom::actions`; count 0–70, unique nonblank names of 1–64 UTF-8 bytes, one byte for each name length and kind. Tags 0/1/2/3 = button/scalar/vector/delta, at most 64/2/2/2. No trailing bytes. | Exact order, names and kinds |
-| `main.luau` | UTF-8 source verbatim without imports, otherwise [linked source](0014-offline-modules.md); envelopes 2–6 store this entry in its own zlib stream (`miniz_oxide` 0.8.9, level 1) | Same reader, `Rom::source`; positive S, subject to aggregate resident reservation | Byte exact entry |
+| `actions` before `[modes]` | Envelopes 2–10, manifest schema 2: schema 1 records followed by one bitcode `u8` count and that many separate `(&str, u8)` records in declared order | `Rom::actions`; count 0–70, unique nonblank names of 1–64 UTF-8 bytes, one byte for each name length and kind. Tags 0/1/2/3 = button/scalar/vector/delta, at most 64/2/2/2. No trailing bytes. | Exact order, names and kinds |
+| `main.luau` | UTF-8 source verbatim without imports, otherwise [linked source](0014-offline-modules.md); envelopes 2–10 store this entry in its own zlib stream (`miniz_oxide` 0.8.9, level 1) | Same reader, `Rom::source`; positive S, subject to aggregate resident reservation | Byte exact entry |
+| `[samples]` [short effects](#envelope-10-for-resident-samples) | Envelope 10, QOA | `Rom::sample(id)` borrows PCM16, shared across aliases | Lossy |
 | `[streams]` [Ogg Opus, PCM WAV, FLAC, MP3 or Ogg Vorbis](#envelope-6-indexed-opus-packets-325) | Envelope 6, indexed packets | `Rom::stream(id)`; encoded bytes and index in aggregate resident pool | Opus packet exact; other inputs lossy |
-| `[trackers]` MOD, S3M, XM, IT [subset](#envelope-5-native-tracker-music-322) | Envelopes 5–6, unchanged manifest and optional scene/mesh encodings, independent level-1 zlib streams | `Rom::tracker(id)`; directory and unique native payloads in aggregate resident pool | Byte exact |
+| `[trackers]` MOD, S3M, XM, IT [subset](#envelope-5-native-tracker-music-322) | Envelopes 5–10, unchanged manifest and optional scene/mesh encodings, independent level-1 zlib streams | `Rom::tracker(id)`; directory and unique native payloads in aggregate resident pool | Byte exact |
 | `mesh.json` object: `positions` array of XYZ triples, `triangles` array of index triples, no other fields | Envelopes 3–6, `static-v1` above, raw positions and indices in authored order | `CartridgeSlot::read_rom`, `Rom::mesh`; exact file, resident and planned graphics checks above | JSON numbers read as binary32 positions and unsigned 32-bit indices; no further quantization |
 | Same object plus `skin` | Envelopes 3–6, `skin-v2` above | Same admission, plus `Skin::sample` in presentation | Binary32 TRS, times, tangents, inverse binds and weights; no resampling |
 | Surface or skin plus `packing` | [Mesh v5](#compressed-presentation-meshes-42), independent level-1 zlib body | Same reader, widened v4 or v2 resident and upload charges | Per-attribute and pose gates above or float |

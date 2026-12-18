@@ -2,6 +2,7 @@ use super::{Diagnostic, document, trackers, valid_id};
 use crate::cartridge::{
     budget::RESIDENT_LIMIT,
     opus::{self, STEP, Usage},
+    qoa, samples,
 };
 use ogg::reading::{BasePacketReader, PageParser};
 use sha2::{Digest, Sha256};
@@ -15,16 +16,23 @@ use std::{
 use toml_edit::Item;
 
 mod compressed;
+mod effects;
+pub use effects::{SampleCost, SampleReport};
 mod wav;
 
 pub(super) type Inputs = BTreeMap<String, Input>;
 #[derive(PartialEq)]
 pub(super) struct Input {
     pub name: String,
-    usage: Usage,
+    target: Target,
     range: Range<u32>,
-    bitrate: Option<i32>,
     mono: Option<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Stream(Usage, Option<i32>),
+    Sample(Option<u32>),
 }
 
 pub(super) fn source_name(name: &str) -> bool {
@@ -32,101 +40,168 @@ pub(super) fn source_name(name: &str) -> bool {
 }
 
 pub(super) fn declarations(
-    item: Option<&Item>,
+    streams: Option<&Item>,
+    samples: Option<&Item>,
     mesh: &[&str],
     modules: &trackers::Inputs,
 ) -> Result<Inputs, Diagnostic> {
     let mut inputs = Inputs::new();
-    let Some(item) = item else { return Ok(inputs) };
-    let table = item
-        .as_table()
-        .filter(|t| (1..=255).contains(&t.len()))
-        .ok_or_else(|| Diagnostic::new("invalid", "expected [streams] with 1-255 IDs"))?;
-    for (id, value) in table {
-        if !valid_id(id) {
-            return Err(Diagnostic::located(
-                "streams",
-                Some(id),
-                "id",
-                "expected a valid, distinct stream ID",
-            ));
-        }
-        let error = |field, why| Diagnostic::at("streams", id, field, why);
-        if mesh.binary_search(&id).is_ok() || modules.contains_key(id) {
-            return Err(error("id", "stream ID already used by a mesh or tracker"));
-        }
-        let row = value
-            .as_inline_table()
-            .ok_or_else(|| error("source", "expected { source, usage, optional loop }"))?;
-        for (field, _) in row {
-            if !matches!(field, "source" | "usage" | "loop" | "bitrate" | "mono") {
-                return Err(error(field, "unsupported stream setting"));
-            }
-        }
-        let name = row
-            .get("source")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| error("source", "provide a project-relative audio path"))?;
-        if !source_name(name) {
-            return Err(error(
-                "source",
-                &format!(
-                    "{name:?}: use a project-relative path with ID names and .opus, .ogg, .wav, .flac or .mp3, such as audio/theme.wav"
-                ),
-            ));
-        }
-        let bitrate = row
-            .get("bitrate")
-            .map(|v| {
-                v.as_integer()
-                    .filter(|n| (32..=128).contains(n))
-                    .map(|n| n as i32)
-                    .ok_or_else(|| error("bitrate", "expected 32–128 total kbps"))
-            })
-            .transpose()?;
-        let mono = row
-            .get("mono")
-            .map(|v| {
-                v.as_bool()
-                    .ok_or_else(|| error("mono", "expected true or false"))
-            })
-            .transpose()?;
-        let usage = match row.get("usage").and_then(|v| v.as_str()) {
-            Some("music") => Usage::Music,
-            Some("dialogue") => Usage::Dialogue,
-            Some("ambience") => Usage::Ambience,
-            _ => return Err(error("usage", "expected music, dialogue or ambience")),
-        };
-        let mut range = 0..0;
-        if let Some(v) = row.get("loop") {
-            let invalid = || {
-                error(
-                    "loop",
-                    "expected [start, exclusive end] in trimmed 48 kHz frames",
+    for (section, item, effect) in [("streams", streams, false), ("samples", samples, true)] {
+        let Some(item) = item else { continue };
+        let table = item
+            .as_table()
+            .filter(|t| !t.is_empty() && (effect || t.len() <= 255))
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    "invalid",
+                    if effect {
+                        "expected [samples] with at least one ID"
+                    } else {
+                        "expected [streams] with 1-255 IDs"
+                    },
                 )
-            };
-            let a = v.as_array().filter(|a| a.len() == 2).ok_or_else(invalid)?;
-            let frame = |i| {
-                a.get(i)
-                    .and_then(|v| v.as_integer())
-                    .and_then(|n| u32::try_from(n).ok())
-                    .ok_or_else(invalid)
-            };
-            range = frame(0)?..frame(1)?;
-            if range.is_empty() {
-                return Err(invalid());
+            })?;
+        for (id, value) in table {
+            let error = |field, why| Diagnostic::at(section, id, field, why);
+            if !valid_id(id) {
+                return Err(Diagnostic::located(
+                    section,
+                    Some(id),
+                    "id",
+                    if effect {
+                        "expected a valid, distinct sample ID"
+                    } else {
+                        "expected a valid, distinct stream ID"
+                    },
+                ));
             }
+            if mesh.binary_search(&id).is_ok()
+                || modules.contains_key(id)
+                || inputs.contains_key(id)
+            {
+                return Err(error(
+                    "id",
+                    if effect {
+                        "sample ID already used by another asset"
+                    } else {
+                        "stream ID already used by a mesh or tracker"
+                    },
+                ));
+            }
+            let row = value.as_inline_table();
+            if let Some(row) = row {
+                for (field, _) in row {
+                    if !matches!(field, "source" | "usage" | "loop" | "mono")
+                        && field != if effect { "sample_rate" } else { "bitrate" }
+                    {
+                        return Err(error(
+                            field,
+                            if effect {
+                                "expected source, optional sample_rate, mono and loop"
+                            } else {
+                                "unsupported stream setting"
+                            },
+                        ));
+                    }
+                }
+            } else if !effect || value.as_str().is_none() {
+                return Err(error(
+                    "source",
+                    if effect {
+                        "expected a path or { source, optional sample_rate, mono, loop }"
+                    } else {
+                        "expected { source, usage, optional loop }"
+                    },
+                ));
+            }
+            let get = |key: &str| row.and_then(|r| r.get(key));
+            let name = value
+                .as_str()
+                .or_else(|| get("source").and_then(|v| v.as_str()))
+                .ok_or_else(|| error("source", "provide a project-relative audio path"))?;
+            if !source_name(name) {
+                return Err(error(
+                    "source",
+                    &format!(
+                        "{name:?}: use a project-relative path with ID names and .opus, .ogg, .wav, .flac or .mp3, such as audio/theme.wav"
+                    ),
+                ));
+            }
+            let target = if effect {
+                if get("usage").is_some_and(|v| v.as_str() != Some("effect")) {
+                    return Err(error(
+                        "usage",
+                        "[samples] holds effects; put music, dialogue and ambience in [streams]",
+                    ));
+                }
+                let rate = get("sample_rate")
+                    .map(|v| {
+                        v.as_integer()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .filter(|&n| qoa::supported_rate(n))
+                            .ok_or_else(|| {
+                                error("sample_rate", "expected an integer from 8000 to 48000 Hz")
+                            })
+                    })
+                    .transpose()?;
+                Target::Sample(rate)
+            } else {
+                let bitrate = get("bitrate")
+                    .map(|v| {
+                        v.as_integer()
+                            .filter(|n| (32..=128).contains(n))
+                            .map(|n| n as i32)
+                            .ok_or_else(|| error("bitrate", "expected 32–128 total kbps"))
+                    })
+                    .transpose()?;
+                let usage = match get("usage").and_then(|v| v.as_str()) {
+                    Some("music") => Usage::Music,
+                    Some("dialogue") => Usage::Dialogue,
+                    Some("ambience") => Usage::Ambience,
+                    _ => return Err(error("usage", "expected music, dialogue or ambience")),
+                };
+                Target::Stream(usage, bitrate)
+            };
+            let mono = get("mono")
+                .map(|v| {
+                    v.as_bool()
+                        .ok_or_else(|| error("mono", "expected true or false"))
+                })
+                .transpose()?;
+            let mut range = 0..0;
+            if let Some(v) = get("loop") {
+                let invalid = || {
+                    error(
+                        "loop",
+                        if effect {
+                            "expected [start, exclusive end] in output sample frames"
+                        } else {
+                            "expected [start, exclusive end] in trimmed 48 kHz frames"
+                        },
+                    )
+                };
+                let a = v.as_array().filter(|a| a.len() == 2).ok_or_else(invalid)?;
+                let frame = |i| {
+                    a.get(i)
+                        .and_then(|v| v.as_integer())
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(invalid)
+                };
+                range = frame(0)?..frame(1)?;
+                if range.is_empty() {
+                    return Err(invalid());
+                }
+            }
+            inputs.insert(
+                id.to_owned(),
+                Input {
+                    name: name.to_owned(),
+                    target,
+                    range,
+                    mono,
+                },
+            );
         }
-        inputs.insert(
-            id.to_owned(),
-            Input {
-                name: name.to_owned(),
-                usage,
-                range,
-                bitrate,
-                mono,
-            },
-        );
     }
     Ok(inputs)
 }
@@ -181,14 +256,62 @@ struct Recording {
     packets: Vec<u8>,
 }
 
-enum Source<T> {
-    Passthrough(T),
+impl Recording {
+    // An Opus source used as a short effect needs the audible PCM region,
+    // with the header pre-skip and final granule applied once.
+    fn decode(&self, budget: &mut usize) -> Result<wav::Wave, &'static str> {
+        use ::opus::{Channels, Decoder};
+        let channels = self.channels as usize;
+        let len = self.frames as usize * channels;
+        *budget = budget
+            .checked_sub((self.offsets.len() / 4 - 1) * STEP as usize * channels * 2)
+            .ok_or("source decode allowance exceeded")?;
+        let mut pcm = Vec::new();
+        pcm.try_reserve_exact(len)
+            .map_err(|_| "cannot allocate decoded sample")?;
+        let mut decoder = Decoder::new(
+            48000,
+            if channels == 1 {
+                Channels::Mono
+            } else {
+                Channels::Stereo
+            },
+        )
+        .map_err(|_| "cannot initialize Opus decoder")?;
+        let mut block = [0; 2 * STEP as usize];
+        let mut start = 0;
+        for offset in self.offsets.chunks_exact(4).skip(1) {
+            let end = u32::from_le_bytes(offset.try_into().unwrap()) as usize;
+            let n = decoder
+                .decode(&self.packets[start..end], &mut block, false)
+                .map_err(|_| "cannot decode Opus effect")?;
+            if n != STEP as usize {
+                return Err("invalid Opus effect duration");
+            }
+            let first = if start == 0 {
+                self.skip as usize * channels
+            } else {
+                0
+            };
+            let count = (len - pcm.len()).min(n * channels - first);
+            pcm.extend_from_slice(&block[first..first + count]);
+            start = end;
+        }
+        if pcm.len() != len {
+            return Err("truncated Opus effect");
+        }
+        Ok(wav::Wave::decoded(pcm.into_boxed_slice(), 48000, channels))
+    }
+}
+
+enum Source {
+    Passthrough(Recording),
     Wave(wav::Wave),
 }
 
 // Feed exact pages to the upstream reader. No resynchronization, multiplexing,
 // partial packets or continuation chains in this development profile.
-fn parse(mut bytes: &[u8], budget: &mut usize) -> Result<Source<Recording>, &'static str> {
+fn parse(mut bytes: &[u8], budget: &mut usize) -> Result<Source, &'static str> {
     let mut reader = BasePacketReader::new();
     let mut vorbis: Option<compressed::Vorbis> = None;
     let mut out = Recording::default();
@@ -364,7 +487,7 @@ fn read_source(
     decoded: &mut usize,
     catalog: bool,
     meter: document::Work,
-) -> Result<(Source<Recording>, usize), Diagnostic> {
+) -> Result<(Source, usize), Diagnostic> {
     let name = &input.name;
     let path = super::source_path(root, name)?;
     let (file, len, pcm) = super::with_input(&path, format_args!("{name}:1"), |mut file| {
@@ -418,133 +541,225 @@ fn read_source(
     Ok((source, size))
 }
 
-// One open per path, one encode per distinct recipe, one body per compiled payload.
-// Catalog validation uses the same traversal but retains no packet bytes.
+// Visit streams first so that an Opus source can pass through intact before
+// a sample recipe decodes it. One source grant and one conversion ledger cover
+// both tables, including WAVs used as both music and effects.
 pub(super) fn process(
     root: &Path,
     inputs: &Inputs,
     limits: &mut super::SourceLimits,
-    mut output: Option<&mut Vec<u8>>,
+    mut output: Option<(&mut Vec<u8>, &mut Vec<u8>)>,
     meter: document::Work,
-) -> Result<StreamReport, Diagnostic> {
-    let mut report = StreamReport::default();
-    if inputs.is_empty() {
-        return Ok(report);
-    }
-
+) -> Result<(StreamReport, SampleReport), Diagnostic> {
+    let mut music = OpusPack::default();
+    let mut effects = effects::Effects::default();
+    let streams = inputs
+        .iter()
+        .filter(|(_, input)| matches!(input.target, Target::Stream(..)));
+    let samples = inputs
+        .iter()
+        .filter(|(_, input)| matches!(input.target, Target::Sample(_)));
+    let count = streams.clone().count();
     let mut sources = BTreeMap::new();
-    let last: BTreeMap<_, _> = inputs.iter().map(|(id, item)| (&item.name, id)).collect();
-    let mut recipes = BTreeMap::new();
+    let ordered = streams.chain(samples);
+    let last: BTreeMap<_, _> = ordered.clone().map(|(id, item)| (&item.name, id)).collect();
     let mut work = RESIDENT_LIMIT / (2 * STEP as usize);
-    let mut unique = BTreeMap::new();
     let mut remaining = RESIDENT_LIMIT;
     let mut decoded = RESIDENT_LIMIT;
-    let mut bodies = Vec::new();
-    let start = output.as_ref().map_or(0, |v| v.len());
-    if let Some(v) = &mut output {
-        v.extend([0; 4]);
-        v.push(inputs.len() as u8);
-    }
-    for (id, input) in inputs {
-        let name = &input.name;
-        let error = |why: &str| Diagnostic::at("streams", id, name, why);
-        let mut cost = RecordingCost {
-            id: id.clone(),
-            name: name.clone(),
-            original: 0,
-            packets: 0,
-            index: 0,
-            alias: None,
-        };
-        let mut store = |rec: Recording, cost: &mut RecordingCost| {
-            if output.is_none() {
-                return (0, id, rec.frames);
-            }
-            store(rec, id, cost, &mut unique, &mut bodies)
-        };
-        if let Entry::Vacant(entry) = sources.entry(name) {
-            let (source, size) = read_source(
-                root,
-                input,
-                limits,
-                &mut remaining,
-                &mut decoded,
-                output.is_none(),
-                meter,
-            )
-            .map_err(|e| {
-                let mut diagnostic = error(&e.detail);
-                if e.code == "limit" {
-                    diagnostic.code = e.code;
-                }
-                diagnostic
-            })?;
-            cost.original = size;
-            entry.insert(match source {
-                Source::Passthrough(rec) => Source::Passthrough(store(rec, &mut cost)),
-                Source::Wave(pcm) => Source::Wave(pcm),
-            });
+    if let Some((streams, effects)) = &mut output {
+        if count > 0 {
+            streams.extend([0; 4]);
+            streams.push(count as u8);
         }
-        let (index, owner, frames) = match sources.get_mut(name).unwrap() {
-            Source::Passthrough(row) => {
-                if input.bitrate.is_some() || input.mono.is_some() {
-                    return Err(error("bitrate and mono cannot change Opus passthrough"));
-                }
-                *row
-            }
-            Source::Wave(wave) => {
-                let kbps = input.bitrate.unwrap_or(64);
-                let mono = input.mono.unwrap_or(false) && wave.stereo;
-                let entry = recipes.entry((name, kbps, mono));
-                *match entry {
-                    Entry::Occupied(e) => e.into_mut(),
-                    Entry::Vacant(e) => {
-                        let rec = wave
-                            .convert(kbps, mono, &mut work, output.is_some())
-                            .map_err(error)?;
-                        if output.is_some()
-                            && let Some(digest) = wave.finish().map_err(error)?
-                        {
-                            document::observe_input(root, name, cost.original, || digest)?;
-                        }
-                        e.insert(store(rec, &mut cost))
+        if count < inputs.len() {
+            effects.extend([0; 4]);
+            effects.push(samples::VERSION);
+            effects.extend(((inputs.len() - count) as u32).to_le_bytes());
+        }
+    }
+    for (id, input) in ordered {
+        let name = &input.name;
+        let table = if matches!(input.target, Target::Sample(_)) {
+            "samples"
+        } else {
+            "streams"
+        };
+        let error = |why: &str| Diagnostic::at(table, id, name, why);
+        let prior_decode = decoded;
+        let mut original = 0;
+        let (source, size) = match sources.entry(name) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let loaded = read_source(
+                    root,
+                    input,
+                    limits,
+                    &mut remaining,
+                    &mut decoded,
+                    output.is_none(),
+                    meter,
+                )
+                .map_err(|e| {
+                    let mut diagnostic = error(&e.detail);
+                    if e.code == "limit" {
+                        diagnostic.code = e.code;
                     }
-                }
+                    diagnostic
+                })?;
+                original = loaded.1;
+                e.insert(loaded)
             }
         };
+        let fingerprint = match input.target {
+            Target::Sample(_) => {
+                if let Source::Passthrough(rec) = source {
+                    *source = Source::Wave(rec.decode(&mut decoded).map_err(error)?);
+                }
+                effects.report.decode_work_bytes += prior_decode - decoded;
+                let Source::Wave(wave) = source else {
+                    unreachable!()
+                };
+                effects
+                    .write(
+                        input,
+                        id,
+                        wave,
+                        &mut work,
+                        (original, *size),
+                        output.as_mut().map(|(_, samples)| &mut **samples),
+                    )
+                    .map_err(error)?
+            }
+            Target::Stream(..) => {
+                music.report.decode_work_bytes += prior_decode - decoded;
+                music
+                    .write(
+                        input,
+                        id,
+                        source,
+                        &mut work,
+                        original,
+                        output.as_mut().map(|(v, _)| &mut **v),
+                    )
+                    .map_err(error)?
+            }
+        };
+        if let Some(hash) = fingerprint {
+            document::observe_input(root, name, *size, || hash)?;
+        }
         if last[name] == id {
             sources.remove(name);
         }
-        if input.range.end > frames {
-            return Err(error("loop exceeds trimmed Opus duration"));
-        }
-        if owner != id {
-            cost.alias = Some(owner.clone());
-        }
-        if let Some(v) = &mut output {
-            v.push(id.len() as u8);
-            v.extend(id.as_bytes());
-            v.extend([index, input.usage as u8]);
-            v.extend(input.range.start.to_le_bytes());
-            v.extend(input.range.end.to_le_bytes());
-        }
-        report.assets.push(cost);
     }
-    report.decode_work_bytes = RESIDENT_LIMIT - decoded;
-    if let Some(v) = output {
-        v.extend(bodies);
-        report.resident = v.len() - start - 4;
-        v.extend(Sha256::digest(&v[start + 4..]));
-        report.stored = report.resident + 32;
-        v[start..start + 4].copy_from_slice(&(report.stored as u32).to_le_bytes());
+    let mut report = music.report;
+    let mut samples = effects.report;
+    if let Some((v, s)) = output {
+        v.extend(music.bodies);
+        report.stored = seal(v);
+        report.resident = report.stored.saturating_sub(32);
+        samples.stored = seal(s);
+        samples.resident = samples::directory_bytes(samples.assets.len()) + samples.pcm_bytes;
     }
-    Ok(report)
+    Ok((report, samples))
+}
+
+fn seal(bytes: &mut Vec<u8>) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    bytes.extend(Sha256::digest(&bytes[4..]));
+    let size = bytes.len() - 4;
+    bytes[..4].copy_from_slice(&(size as u32).to_le_bytes());
+    size
 }
 
 type Row<'a> = (u8, &'a String, u32);
 
+#[derive(Default)]
+struct OpusPack<'a> {
+    report: StreamReport,
+    recipes: BTreeMap<(&'a String, Option<i32>, bool), Row<'a>>,
+    unique: BTreeMap<[u8; 32], Row<'a>>,
+    bodies: Vec<u8>,
+}
+
+impl<'a> OpusPack<'a> {
+    fn write(
+        &mut self,
+        input: &'a Input,
+        id: &'a String,
+        source: &mut Source,
+        work: &mut usize,
+        original: usize,
+        output: Option<&mut Vec<u8>>,
+    ) -> Result<Option<[u8; 32]>, &'static str> {
+        let Target::Stream(usage, bitrate) = input.target else {
+            unreachable!()
+        };
+        let name = &input.name;
+        let mut fingerprint = None;
+        let mut cost = RecordingCost {
+            id: id.clone(),
+            name: name.clone(),
+            original,
+            packets: 0,
+            index: 0,
+            alias: None,
+        };
+        let key = match source {
+            Source::Passthrough(_) => {
+                if bitrate.is_some() || input.mono.is_some() {
+                    return Err("bitrate and mono cannot change Opus passthrough");
+                }
+                (name, None, false)
+            }
+            Source::Wave(wave) => (
+                name,
+                Some(bitrate.unwrap_or(64)),
+                input.mono.unwrap_or(false) && wave.stereo,
+            ),
+        };
+        let (index, owner, frames) = *match self.recipes.entry(key) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let converted;
+                let rec = match source {
+                    Source::Passthrough(rec) => &*rec,
+                    Source::Wave(wave) => {
+                        converted = wave.convert(key.1.unwrap(), key.2, work, output.is_some())?;
+                        if output.is_some() {
+                            fingerprint = wave.finish()?;
+                        }
+                        &converted
+                    }
+                };
+                e.insert(if output.is_none() {
+                    (0, id, rec.frames)
+                } else {
+                    store(rec, id, &mut cost, &mut self.unique, &mut self.bodies)
+                })
+            }
+        };
+        if input.range.end > frames {
+            return Err("loop exceeds trimmed Opus duration");
+        }
+        if owner != id {
+            cost.alias = Some(owner.clone());
+        }
+        if let Some(v) = output {
+            v.push(id.len() as u8);
+            v.extend(id.as_bytes());
+            v.extend([index, usage as u8]);
+            v.extend(input.range.start.to_le_bytes());
+            v.extend(input.range.end.to_le_bytes());
+        }
+        self.report.assets.push(cost);
+        Ok(fingerprint)
+    }
+}
+
 fn store<'a>(
-    rec: Recording,
+    rec: &Recording,
     id: &'a String,
     cost: &mut RecordingCost,
     unique: &mut BTreeMap<[u8; 32], Row<'a>>,
@@ -566,8 +781,8 @@ fn store<'a>(
         cost.packets = rec.packets.len();
         bodies.extend(((header.len() + cost.index + cost.packets) as u32).to_le_bytes());
         bodies.extend(header);
-        bodies.extend(rec.offsets);
-        bodies.extend(rec.packets);
+        bodies.extend(&rec.offsets);
+        bodies.extend(&rec.packets);
         (next, id, rec.frames)
     })
 }

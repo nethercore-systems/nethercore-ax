@@ -550,6 +550,13 @@ fn ceiling() {
     check_ceiling(dir, "", 0);
     fs::write(dir.join("theme.wav"), wav::wave(44100, 2, 440)).unwrap();
     check_ceiling(dir, wav::THEME, 8610);
+    // Same master as a 44,117-frame stereo QOA effect in envelope 10.
+    let qoa = 8 + 9 * 40 + 2206 * 16;
+    check_ceiling(
+        dir,
+        &format!("{}[samples]\nfx='theme.wav'\n", wav::THEME),
+        8610 + 12 + 37 + 19 + qoa,
+    );
 }
 
 fn check_ceiling(dir: &Path, extra: &str, stored: usize) {
@@ -573,7 +580,7 @@ fn check_ceiling(dir: &Path, extra: &str, stored: usize) {
         ("voice", 16777216),
         ("voices", 16777217),
     ] {
-        project(dir, &format!("{extra}{}", VOICE.replace("voice", id)));
+        project(dir, &format!("{}{extra}", VOICE.replace("voice", id)));
         let cart = build(dir).unwrap();
         assert_eq!(cart.bytes().len(), size);
         assert_eq!(cart.report().final_bytes, size);
@@ -582,6 +589,12 @@ fn check_ceiling(dir: &Path, extra: &str, stored: usize) {
             cart.publish(&dest).unwrap();
             last = hash(&dest);
             slot.read_rom(cart.bytes(), None).unwrap();
+            if extra.contains("[samples]") {
+                assert_eq!(
+                    slot.installed().unwrap().sample("fx").unwrap().frames,
+                    44117
+                );
+            }
             if !extra.is_empty() {
                 assert_eq!(
                     slot.installed().unwrap().stream("theme").unwrap().frames,

@@ -2,7 +2,8 @@
 use super::{
     Layout, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES, Mode,
     budget::{Budgets, CartridgeSlot, Pool, Reservation},
-    check_packaged_size, mesh, model, opus, scene, tracker, valid_counts, valid_id, valid_sizes,
+    check_packaged_size, mesh, model, opus, samples, scene, tracker, valid_counts, valid_id,
+    valid_sizes,
 };
 use crate::{
     game::Context,
@@ -101,6 +102,9 @@ pub struct Rom<'a> {
     rest: Vec<mesh::Entry>,
     tracker_stored: usize,
     stream_stored: usize,
+    sample_stored: usize,
+    bank: samples::Bank,
+    _sample_directory: Reservation<'a>,
     module_info: Vec<(&'static str, usize, usize)>,
     manifest: Vec<u8>,
     mesh: Vec<u8>,
@@ -131,6 +135,12 @@ fn raw_part<'a>(
 }
 
 impl Rom<'_> {
+    pub fn sample(&self, id: &str) -> Option<samples::Sample<'_>> {
+        self.bank.index(id).map(|i| self.bank.get(i))
+    }
+    pub fn samples(&self) -> impl ExactSizeIterator<Item = samples::Sample<'_>> {
+        self.bank.samples()
+    }
     pub fn stream(&self, id: &str) -> Option<opus::Stream<'_>> {
         opus::lookup(&self.streams, id)
     }
@@ -287,6 +297,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 expanded,
                 trackers,
                 streams,
+                samples,
                 atlases,
                 scene,
                 mesh,
@@ -318,13 +329,9 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     })?;
             }
             let start = HEADER + manifest.len() + if expanded.is_some() { 4 } else { 0 };
-            let stream_at = start + entry.len() + 4;
-            let tracker_at = stream_at
-                + if streams.is_empty() {
-                    0
-                } else {
-                    streams.len() + 4
-                };
+            let sample_at = start + entry.len() + 4;
+            let stream_at = sample_at + samples.len() + 4 * usize::from(envelope >= 10);
+            let tracker_at = stream_at + streams.len() + 4 * usize::from(envelope >= 6);
             let mesh_at = bytes.len() - mesh.map_or(0, |m| m.len());
             let mut tail = mesh.unwrap_or_default();
             let count = if envelope >= 7 {
@@ -421,7 +428,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 parts.push((payload, packed, at));
             }
             let model_at = bytes.len() - tail.len();
-            let (model_stream, model_len) = if envelope == 9 {
+            let (model_stream, model_len) = if envelope == 9 || (envelope >= 10 && !tail.is_empty())
+            {
                 let (payload, digest) = tail
                     .split_last_chunk::<32>()
                     .ok_or(invalid(model_at, "missing model table"))?;
@@ -439,6 +447,9 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             } else {
                 if !tail.is_empty() {
                     return Err(invalid(mesh_at, "trailing mesh data"));
+                }
+                if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+                    return Err(invalid(model_at, "duplicate mesh outside model"));
                 }
                 (tail, 0)
             };
@@ -462,6 +473,32 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 opus::validate(streams, mesh_id, trackers).map_err(|e| invalid(stream_at, e))?;
                 &streams[..streams.len() - 32]
             };
+            let resident_error = |_| {
+                RomError(
+                    HEADER,
+                    "resident budget exceeded",
+                    "free assets and retry",
+                    Cause::Rom,
+                )
+            };
+            let _sample_work = budgets
+                .reserve(
+                    Pool::Temporary,
+                    if samples.is_empty() {
+                        0
+                    } else {
+                        samples::SCRATCH
+                    },
+                )
+                .map_err(temporary)?;
+            let sample_error = |cause| invalid(sample_at, cause);
+            let sample_count = samples::count(samples).map_err(sample_error)?;
+            let sample_directory = budgets
+                .reserve(Pool::Resident, samples::directory_bytes(sample_count))
+                .map_err(resident_error)?;
+            let (mut bank, pcm_bytes) =
+                samples::Bank::plan(samples, sample_count, mesh_id, streams, trackers)
+                    .map_err(sample_error)?;
             let scene_work = if !scene.is_empty() {
                 let _work = budgets
                     .reserve(Pool::Temporary, scene::SCRATCH)
@@ -492,6 +529,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 .and_then(|n| n.checked_add(scene.len()))
                 .and_then(|n| n.checked_add(tracker_len))
                 .and_then(|n| n.checked_add(streams.len()))
+                .and_then(|n| n.checked_add(pcm_bytes))
                 .ok_or(invalid(start, "length overflow"))?;
             let _decoder = if expanded.is_some() {
                 Some(
@@ -515,17 +553,11 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             // Raw costs are known before allocation. Packed costs require validated output.
             let raw = graphics(upload)?;
             let mut packed_upload = 0usize;
-            let resident_error = |_| {
-                RomError(
-                    HEADER,
-                    "resident budget exceeded",
-                    "free assets and retry",
-                    Cause::Rom,
-                )
-            };
             let resident = budgets
                 .reserve(Pool::Resident, total - model_len)
                 .map_err(resident_error)?;
+            bank.decode(samples, pcm_bytes).map_err(sample_error)?;
+            drop(_sample_work);
             let models = if model_len != 0 {
                 let charge = budgets.hold_resident(model_len).map_err(resident_error)?;
                 let mut directory = Vec::new();
@@ -679,6 +711,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     + rest.capacity() * size_of::<mesh::Entry>()
                     + scene.capacity()
                     + streams.capacity()
+                    + bank.pcm_bytes()
                     + modules.capacity(),
                 total
             );
@@ -690,6 +723,9 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 rest,
                 tracker_stored: trackers.len(),
                 stream_stored,
+                sample_stored: samples.len(),
+                bank,
+                _sample_directory: sample_directory,
                 module_info,
                 models,
                 model_stored: tail.len(),
@@ -781,6 +817,7 @@ struct Sections<'a> {
     scene: &'a [u8],
     trackers: &'a [u8],
     streams: &'a [u8],
+    samples: &'a [u8],
 }
 
 fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
@@ -793,7 +830,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let envelope = u16::from_le_bytes(header[4..6].try_into().unwrap());
     let compressed = match envelope {
         1 => false,
-        2..=9 => true,
+        2..=10 => true,
         _ => return Err(invalid(4, "unsupported envelope")),
     };
     let actions = match &header[6..8] {
@@ -830,68 +867,38 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let mut scene = &[][..];
     let mut trackers = &[][..];
     let mut streams = &[][..];
+    let mut samples = &[][..];
     let mut atlases = &[][..];
     let (entry, mesh) = if envelope >= 3 {
-        let (stream, section) = entry
+        let (stream, mut section) = entry
             .split_at_checked(s)
             .ok_or(invalid(12, "truncated source"))?;
-        let section = if envelope >= 6 {
+        // A section must be present and nonempty in its first envelope.
+        // Later envelopes may have an empty earlier section before new data.
+        let mut take = |since, missing, bad| {
+            if envelope < since {
+                return Ok(&[][..]);
+            }
             let at = bytes.len() - section.len();
             let (word, rest) = section
                 .split_first_chunk::<4>()
-                .ok_or(invalid(at, "missing stream length"))?;
+                .ok_or(invalid(at, missing))?;
             let (block, tail) = rest
                 .split_at_checked(u32::from_le_bytes(*word) as usize)
-                .filter(|(b, _)| !b.is_empty() || envelope >= 7)
-                .ok_or(invalid(at, "invalid stream length"))?;
-            streams = block;
-            tail
-        } else {
-            section
+                .filter(|(b, _)| !b.is_empty() || envelope > since)
+                .ok_or(invalid(at, bad))?;
+            section = tail;
+            Ok::<_, RomError>(block)
         };
-        let section = if envelope >= 5 {
-            let at = bytes.len() - section.len();
-            let (word, rest) = section
-                .split_first_chunk::<4>()
-                .ok_or(invalid(at, "missing tracker length"))?;
-            let (block, tail) = rest
-                .split_at_checked(u32::from_le_bytes(*word) as usize)
-                .filter(|(b, _)| !b.is_empty() || envelope >= 6)
-                .ok_or(invalid(at, "invalid tracker length"))?;
-            trackers = block;
-            tail
-        } else {
-            section
-        };
-        if envelope >= 4 {
-            let at = bytes.len() - section.len();
-            let (word, rest) = section
-                .split_first_chunk::<4>()
-                .ok_or(invalid(at, "missing scene length"))?;
-            let len = u32::from_le_bytes(*word) as usize;
-            let (data, tail) = rest
-                .split_at_checked(len)
-                .filter(|_| len != 0 || envelope >= 5)
-                .ok_or(invalid(at, "invalid scene length"))?;
-            scene = data;
-            let tail = if envelope >= 8 {
-                let at = bytes.len() - tail.len();
-                let (len, rest) = tail
-                    .split_first_chunk::<4>()
-                    .ok_or(invalid(at, "missing atlas length"))?;
-                let (block, tail) = rest
-                    .split_at_checked(u32::from_le_bytes(*len) as usize)
-                    .filter(|(block, _)| !block.is_empty() || envelope >= 9)
-                    .ok_or(invalid(at, "invalid atlas length"))?;
-                atlases = block;
-                tail
-            } else {
-                tail
-            };
-            (stream, (!tail.is_empty()).then_some(tail))
-        } else {
-            (stream, Some(section))
-        }
+        samples = take(10, "missing sample length", "invalid sample length")?;
+        streams = take(6, "missing stream length", "invalid stream length")?;
+        trackers = take(5, "missing tracker length", "invalid tracker length")?;
+        scene = take(4, "missing scene length", "invalid scene length")?;
+        atlases = take(8, "missing atlas length", "invalid atlas length")?;
+        (
+            stream,
+            (envelope == 3 || !section.is_empty()).then_some(section),
+        )
     } else {
         (entry, None)
     };
@@ -903,6 +910,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         envelope,
         trackers,
         streams,
+        samples,
         mesh,
         scene,
         manifest,

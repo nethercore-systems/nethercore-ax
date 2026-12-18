@@ -31,6 +31,7 @@ struct Ledger {
     inputs: Inputs,
     report: String,
     streams: String,
+    samples: String,
     trackers: String,
     total: usize,
     sizes: BTreeMap<String, String>,
@@ -70,7 +71,12 @@ pub(super) fn export(root: &Path, output: &Path, mut out: impl Write) -> Result<
         report.write_summary(&mut project)?;
         project.push('\n');
         build.write_project(&mut project)?;
-        write!(reply, "{project}{}{}", report.trackers, report.streams).map_err(|_| TOO_LARGE)?;
+        write!(
+            reply,
+            "{project}{}{}{}",
+            report.trackers, report.streams, report.samples
+        )
+        .map_err(|_| TOO_LARGE)?;
         let len = reply.position() as usize;
         out.write_all(&bytes[..len])?;
         return Err(error.into());
@@ -94,6 +100,7 @@ pub(super) fn export(root: &Path, output: &Path, mut out: impl Write) -> Result<
             inputs,
             report: project,
             streams: report.streams.to_string(),
+            samples: report.samples.to_string(),
             trackers: report.trackers.to_string(),
             total: report.final_bytes,
             sizes,
@@ -698,7 +705,11 @@ impl App {
             )?;
             table.set(2, ledger.report.as_str())?;
             // String keys belong to mesh IDs, including "streams" and "trackers".
-            for (slot, text) in [(4, &ledger.streams), (5, &ledger.trackers)] {
+            for (slot, text) in [
+                (4, &ledger.streams),
+                (5, &ledger.trackers),
+                (7, &ledger.samples),
+            ] {
                 if !text.is_empty() {
                     table.set(slot, text.as_str())?;
                 }
