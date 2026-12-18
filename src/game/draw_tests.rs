@@ -256,11 +256,11 @@ fn standard_material_copies_and_rejects_overrides() {
     let draws = &views[0].meshes;
     assert_eq!(
         (draws[0].rgb, draws[0].standard),
-        (0xffffff, Some([0.8, 0., 1.]))
+        (Some(0xffffff), Some([0.8, 0., 1.]))
     );
     assert_eq!(
         (draws[1].rgb, draws[1].standard),
-        (255, Some([0., 0.5, 0.]))
+        (Some(255), Some([0., 0.5, 0.]))
     );
     for invalid in [
         "specular=0/0",
@@ -497,7 +497,7 @@ fn recording_is_bounded_and_only_available_in_draw() {
                         offset: [0.25, 0., 1.],
                         asset: 0,
                         basis: glam::Mat3::IDENTITY.to_cols_array(),
-                        rgb: 0xffffff,
+                        rgb: Some(0xffffff),
                         clip: 0,
                         seconds: None,
                         standard: None,
@@ -610,7 +610,7 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
                 offset: [-0.25, 0., 1.],
                 asset: 0,
                 basis: glam::Mat3::IDENTITY.to_cols_array(),
-                rgb: tint,
+                rgb: Some(tint),
                 clip: 0,
                 seconds: None,
                 standard: None,
@@ -621,7 +621,7 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
             offset: [0.25, 0., 0.],
             asset: 0,
             basis: glam::Mat3::IDENTITY.to_cols_array(),
-            rgb: 0xff0000,
+            rgb: Some(0xff0000),
             clip: 0,
             seconds: None,
             standard: None,
@@ -631,7 +631,7 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
             offset: [0.; 3],
             asset: 0,
             basis: glam::Mat3::IDENTITY.to_cols_array(),
-            rgb: 0xffffff,
+            rgb: Some(0xffffff),
             clip: 0,
             seconds: None,
             standard: Some([0.8, f32::from(w1 == 9), f32::from(w2 == 9)]),
@@ -925,7 +925,10 @@ fn selected_draws_restore_current_even_after_an_error() {
         .confirmed_picture(Some(2), Screen::HEADLESS)
         .unwrap()
         .unwrap();
-    assert_eq!((tick, first.slot, first.meshes[0].rgb), (0, Some(2), 65280));
+    assert_eq!(
+        (tick, first.slot, first.meshes[0].rgb),
+        (0, Some(2), Some(65280))
+    );
     assert!(matches!(
         game.confirmed_picture(None, Screen::HEADLESS),
         Err(Fault::Guest("draw", _))
@@ -935,7 +938,10 @@ fn selected_draws_restore_current_even_after_an_error() {
         .confirmed_picture(None, Screen::HEADLESS)
         .unwrap()
         .unwrap();
-    assert_eq!((tick, reset.slot, reset.meshes[0].rgb), (2, None, 65535));
+    assert_eq!(
+        (tick, reset.slot, reset.meshes[0].rgb),
+        (2, None, Some(65535))
+    );
     assert!(
         game.confirmed_picture(None, Screen::HEADLESS)
             .unwrap()

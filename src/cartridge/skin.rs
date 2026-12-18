@@ -112,10 +112,10 @@ impl Source {
         Ok(())
     }
 
-    pub fn encode(self, out: &mut Vec<u8>) -> Result<()> {
+    pub fn encode(self, out: &mut Vec<u8>, version: u8) -> Result<()> {
         let clips = self.names.as_ref().map_or(1, Vec::len);
         if let Some(names) = &self.names {
-            if clips != 2 {
+            if version >= 8 {
                 out.push(u8::try_from(clips - 1).map_err(|_| "invalid clip count")?);
             }
             let mut durations = vec![0f32; clips];

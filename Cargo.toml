@@ -37,6 +37,7 @@ harness = false
 ax-graphics = { path = "crates/ax-graphics" }
 glam = "0.33"
 gltf = { version = "=1.4.1", default-features = false, features = ["utils", "names"] }
+percent-encoding = "2"
 pollster = "1.0"
 wgpu = { version = "31", default-features = false }
 winit = "0.30"

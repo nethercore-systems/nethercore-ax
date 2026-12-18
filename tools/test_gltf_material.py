@@ -205,6 +205,28 @@ def decoded_static(record):
 
 
 class MaterialImport(unittest.TestCase):
+    def test_painted_skin(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src, out = Path(folder)/'p', Path(folder)/'paint.axrom'
+            doc = project(src, False, animated=True)
+            doc['materials'] = [dict(doubleSided=True, pbrMetallicRoughness=dict(
+                baseColorTexture=dict(index=0), baseColorFactor=[.5,1,1,1],
+                roughnessFactor=.75, metallicFactor=0))]
+            doc['textures'] = doc['textures'][:1]
+            doc['images'] = [dict(uri='Wet%20paint.png')]
+            doc['samplers'][0]['minFilter'] = 9984
+            del doc['meshes'][0]['primitives'][0]['attributes']['TANGENT']
+            data = (src/'image0.png').read_bytes()
+            (src/'Wet paint.png').write_bytes(data[:33]+chunk(b'sRGB', b'\0')+data[33:])
+            (src/'mesh.gltf').write_bytes(json.dumps(doc).encode())
+            subprocess.run([DEVKIT, 'export', src, out], check=True, capture_output=True)
+            report = json.loads(subprocess.check_output([DEVKIT,'inspect','rom',out]))
+            material = report['mesh']['material']
+            self.assertEqual(material, dict(base=[.5,1,1,1], roughness=.75, metallic=0,
+                                            maps=[1,0,0], double_sided=True, linear=False))
+            self.assertEqual(report['mesh']['images']['rgba8_bytes'], 16)
+            self.assertEqual(report['mesh']['clips']['ids'], ['clip-0','clip-1'])
+
     def test_unused_accessor_extent(self):
         exe = DEVKIT
         for name in ('mesh.gltf', 'mesh.glb'):
@@ -420,9 +442,16 @@ class MaterialImport(unittest.TestCase):
             ('incompatible UVs', lambda d: d['materials'][0]['occlusionTexture'].update(texCoord=1)),
             ('sampler', lambda d: d['samplers'][0].update(wrapT=33071)),
             ('sampler', lambda d: d['samplers'][0].update(minFilter=9729)),
+            # The first row emits its albedo, the second is dark. Filtering
+            # paint and mask separately would leak the second row's colors.
+            ('unrepresentable Linear emission', lambda d: d['samplers'][0].update(magFilter=9729, minFilter=9987)),
             ('transforms', lambda d: d.update(extensionsUsed=['KHR_texture_transform'])),
             ('image URI', lambda d: d['images'][0].update(uri='../image0.png')),
             ('image URI', lambda d: d['images'][0].update(uri='%2e%2e/image0.png')),
+            ('image URI', lambda d: d['images'][0].update(uri='%2e%2e%5cimage0.png')),
+            ('image URI', lambda d: d['images'][0].update(uri='COM1.png')),
+            ('missing TANGENT', lambda d: d['meshes'][0]['primitives'][0]['attributes'].pop('TANGENT')),
+            ('roughnessFactor', lambda d: d['materials'][0]['pbrMetallicRoughness'].update(roughnessFactor=2)),
             ('image reference', lambda d: d['textures'][2].update(source=99)),
             ('unrepresentable emission', lambda d: d['materials'][0].update(emissiveFactor=[.5]*3)),
             ('vertex order', lambda d: d['accessors'][2].update(count=2**64-1)),

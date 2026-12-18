@@ -43,8 +43,20 @@ pub struct Mesh {
     indices: w::Buffer,
     count: u32,
     images: Option<w::TextureView>,
+    filtered: Option<(w::TextureView, w::Sampler)>,
+    pub imported: Option<(Material, Surface)>,
 }
+
+pub enum Layers<'a> {
+    Upload(w::Extent3d, &'a [u8]),
+    Shared(&'a Mesh),
+}
+
 impl Mesh {
+    pub fn material(&self) -> (Material, Surface) {
+        self.imported
+            .unwrap_or_else(|| (Material::new([1.; 3], 0.8, 0.).unwrap(), Surface::default()))
+    }
     pub fn triangles(&self, instances: usize) -> usize {
         (self.count as usize / 3).saturating_mul(instances)
     }
@@ -65,6 +77,8 @@ impl Mesh {
             ),
             count: u32::try_from(indices.len() / 4).unwrap(),
             images: None,
+            filtered: None,
+            imported: None,
         }
     }
 }
@@ -75,8 +89,14 @@ pub struct Surface {
     pub opacity: f32,
     pub ao: f32,
     pub emission: f32,
-    pub vertex_color: u32,
+    pub flags: u32,
     pub maps: [u32; 3],
+}
+
+impl Surface {
+    pub const VERTEX_COLOR: u32 = 1;
+    pub const FRONT_ONLY: u32 = 2;
+    pub const DOUBLE_SIDED: u32 = 4;
 }
 
 impl Default for Surface {
@@ -234,32 +254,36 @@ pub struct Lighting {
     pub toward_light: Vec3,
     pub lit: bool,
 }
+/// A project preview can read the bind pose directly, skipping joint attributes.
+#[derive(Clone, Copy)]
+pub enum Skinning {
+    Static,
+    BindPose,
+    Animated,
+}
+
 pub struct MeshRenderer(w::RenderPipeline);
 impl MeshRenderer {
-    /// Unlit positions with one world matrix per draw in the existing palette buffer.
-    pub fn placed(
+    /// XYZ or XYZ followed by four joint indices and weights.
+    pub fn positions(
         device: &w::Device,
         vertices: &[u8],
-        stride: u64,
         indices: &[u8],
+        skin: Skinning,
     ) -> (Self, Mesh) {
-        let renderer = Self::with_layout(
-            device,
-            ("placed", "fragment"),
-            stride,
-            &w::vertex_attr_array![0=>Float32x3],
-        );
+        let attributes = w::vertex_attr_array![0=>Float32x3,4=>Uint32x4,5=>Float32x4];
+        let renderer = match skin {
+            Skinning::Static => {
+                Self::with_layout(device, ("position_only", "fragment"), 12, &attributes[..1])
+            }
+            Skinning::BindPose => {
+                Self::with_layout(device, ("position_only", "fragment"), 44, &attributes[..1])
+            }
+            Skinning::Animated => {
+                Self::with_layout(device, ("skinned", "fragment"), 44, &attributes)
+            }
+        };
         (renderer, Mesh::buffers(device, vertices, indices))
-    }
-    /// Use the admitted static-v1 buffers directly, without expanding normals/UVs.
-    pub fn positions(device: &w::Device, xyz: &[u8], indices: &[u8]) -> (Self, Mesh) {
-        let renderer = Self::with_layout(
-            device,
-            ("position_only", "fragment"),
-            12,
-            &w::vertex_attr_array![0=>Float32x3],
-        );
-        (renderer, Mesh::buffers(device, xyz, indices))
     }
     /// Little-endian XYZ and normal, with u32 triangle indices.
     pub fn smooth(device: &w::Device, vertices: &[u8], indices: &[u8]) -> (Self, Mesh) {
@@ -279,13 +303,14 @@ impl MeshRenderer {
         queue: &w::Queue,
         vertices: &[u8],
         indices: &[u8],
-        images: Option<(w::Extent3d, &[u8])>,
-        shared: Option<&Mesh>,
-        skinned: bool,
+        images: Option<Layers<'_>>,
+        linear: bool,
+        skin: Skinning,
     ) -> (Self, Mesh) {
         let mut mesh = Mesh::buffers(device, vertices, indices);
-        mesh.images = shared.and_then(|m| m.images.clone()).or_else(|| {
-            images.map(|(size, pixels)| {
+        mesh.images = images.map(|source| match source {
+            Layers::Shared(m) => m.images.clone().expect("shared image layers"),
+            Layers::Upload(size, pixels) => {
                 let image = device.create_texture(&w::TextureDescriptor {
                     label: Some("mesh images"),
                     size,
@@ -294,7 +319,7 @@ impl MeshRenderer {
                     dimension: w::TextureDimension::D2,
                     format: w::TextureFormat::Rgba8Unorm,
                     usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
-                    view_formats: &[],
+                    view_formats: &[w::TextureFormat::Rgba8UnormSrgb],
                     texture_binding_view_dimension: None,
                 });
                 queue.write_texture(
@@ -311,31 +336,45 @@ impl MeshRenderer {
                     dimension: Some(w::TextureViewDimension::D2Array),
                     ..Default::default()
                 })
-            })
+            }
         });
-        let fragment = if mesh.images.is_some() {
-            "mapped"
+        let fragment = if let Some(view) = &mesh.images {
+            if linear {
+                // Hardware filters base RGB in linear space. The data maps
+                // read the same allocation through the original UNORM view.
+                let color = view.texture().create_view(&w::TextureViewDescriptor {
+                    dimension: Some(w::TextureViewDimension::D2Array),
+                    format: Some(w::TextureFormat::Rgba8UnormSrgb),
+                    ..Default::default()
+                });
+                let sampler = device.create_sampler(&w::SamplerDescriptor {
+                    address_mode_u: w::AddressMode::Repeat,
+                    address_mode_v: w::AddressMode::Repeat,
+                    mag_filter: w::FilterMode::Linear,
+                    min_filter: w::FilterMode::Linear,
+                    ..Default::default()
+                });
+                mesh.filtered = Some((color, sampler));
+                "filtered"
+            } else {
+                "mapped"
+            }
         } else {
             "fragment"
         };
         let attributes = w::vertex_attr_array![0=>Float32x3,1=>Float32x3,7=>Float32x2,8=>Float32x4,9=>Float32x4,4=>Uint32x4,5=>Float32x4];
-        let renderer = if skinned {
-            Self::with_layout(device, ("skinned_surface", fragment), 96, &attributes)
-        } else {
-            Self::with_layout(device, ("surface", fragment), 64, &attributes[..5])
+        let renderer = match skin {
+            Skinning::Static => {
+                Self::with_layout(device, ("surface", fragment), 64, &attributes[..5])
+            }
+            Skinning::BindPose => {
+                Self::with_layout(device, ("surface", fragment), 96, &attributes[..5])
+            }
+            Skinning::Animated => {
+                Self::with_layout(device, ("skinned_surface", fragment), 96, &attributes)
+            }
         };
         (renderer, mesh)
-    }
-
-    /// Admitted XYZ, four joint indices and four weights per vertex.
-    pub fn skinned(device: &w::Device, vertices: &[u8], indices: &[u8]) -> (Self, Mesh) {
-        let renderer = Self::with_layout(
-            device,
-            ("skinned", "fragment"),
-            44,
-            &w::vertex_attr_array![0=>Float32x3,4=>Uint32x4,5=>Float32x4],
-        );
-        (renderer, Mesh::buffers(device, vertices, indices))
     }
     fn with_layout(
         device: &w::Device,
@@ -493,12 +532,19 @@ impl MeshRenderer {
             entry(2, extra.as_ref().unwrap_or(&uniform).as_entire_binding()),
             entry(0, uniform.as_entire_binding()),
             entry(0, uniform.as_entire_binding()),
+            entry(0, uniform.as_entire_binding()),
+            entry(0, uniform.as_entire_binding()),
         ];
         let mut count = 2;
         let poses;
         if let Some(images) = &mesh.images {
             entries[count] = entry(3, w::BindingResource::TextureView(images));
             count += 1;
+        }
+        if let Some((color, sampler)) = &mesh.filtered {
+            entries[count] = entry(4, w::BindingResource::TextureView(color));
+            entries[count + 1] = entry(5, w::BindingResource::Sampler(sampler));
+            count += 2;
         }
         if !palettes.is_empty() {
             poses = buffer(

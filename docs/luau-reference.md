@@ -75,6 +75,20 @@ The [playable round](../examples/pickup/round.luau) uses `ax.held(slot, 1)` for 
 
 For vectors, scalars and deltas, `i` is 1 or 2. With look and wheel declared as deltas in that order, read `s.deltas[1]` for look and `s.deltas[2]` for wheel. To report a score, pickup calls `ax.finish_match({scores = score})` in `update()`. Only a [confirmed result](adr/0006-gameplay-lifecycle-and-multiplayer.md#when-an-outcome-may-leave-the-simulation) leaves Game.
 
+### Use a Blender material
+
+Export one selected mesh with one material and indexed triangles. In `ax.toml`, add `[meshes]` with `sign = "sign/mesh.gltf"` or `sign = "sign/mesh.glb"`. Use a separate folder for each ID. For glTF Separate, keep `mesh.bin` and the PNG files alongside `mesh.gltf`. GLB embeds them. Use **Assets → Refresh** after a re-export. Use **Orbit** to check each side.
+
+```luau
+local world = {1,0,0, 0,1,0, 0,0,1, 0,0,0}
+ax.mesh("sign", world)                        -- use the imported material
+ax.mesh("vane", world, nil, "clip-0", seconds) -- same for a skinned mesh
+```
+
+Choose the call for your mesh inside `draw`. An RGB24 number or material table replaces the imported settings for that draw. The single-mesh form also accepts `ax.mesh(x, y, z)`. Without an imported material the default is white with roughness 0.8 and metallic 0. The original three-layer format defaults to base, ORME and normal in that order.
+
+Keep **Normals** enabled. A solid color needs no images. For paint, connect a Base Color image and export UVs. Enable **Tangents** when using a normal map. Use the same image size, first UV set, Repeat and either Closest or Linear throughout a material. AX uses a single texture level. Enable **Backface Culling** for a front-only sheet or leave it off to light both faces. Run `ax-devkit inspect rom game.axrom` to check factors, side visibility, filtering, map order and clip IDs. The three `maps` entries are base, ORME and normal. Zero means absent. [Import limits and color rules](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318) apply.
+
 ### Compatibility and fixtures
 
 Older Game entries can still read `s.held`, `s.pressed` and `s.released` (low eight bits only), `s.axis` (first vector X) and `s.motion` (first delta pair only). Holding just the ninth button gives `s.buttons.held[1] == 256` but `s.held == 0`. The global `random_u16()` is an alias, not a second stream. The [schema-1 duel](../examples/duel) uses `axis` and omits actions. It tests export; the Console rejects it with `missing_schema`.

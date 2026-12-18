@@ -15,7 +15,7 @@ fn observe(view: &View, at: &str) -> Value {
         let s = m.surface;
         json!({"offset":m.offset.map(f32::to_bits), "rgb":m.rgb, "clip":m.clip,
             "seconds":m.seconds.map(f32::to_bits), "standard":m.standard.map(|v| v.map(f32::to_bits)),
-            "surface":[s.opacity.to_bits(),s.ao.to_bits(),s.emission.to_bits(),s.vertex_color,s.maps]})
+            "surface":[s.opacity.to_bits(),s.ao.to_bits(),s.emission.to_bits(),s.flags,s.maps]})
     }).collect();
     let mut bytes = vec![];
     let hud: Vec<_> = view

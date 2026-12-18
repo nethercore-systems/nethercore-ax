@@ -37,6 +37,13 @@ on the Pickup copy below. Its request is in p/frames.json.
 Scene record and mode IDs in ax.toml use 1-32 ASCII bytes. Start with
 a-z, then use a-z, 0-9, _ or -. For example, use bank_n.
 
+Blender materials
+  [meshes] in ax.toml can map sign to sign/mesh.gltf or sign/mesh.glb.
+  Export one mesh and material with normals. Include UVs for maps and
+  tangents for a normal map. Keep mesh.bin and PNGs beside mesh.gltf.
+  Assets > Refresh reloads the material. In draw, ax.mesh(id, world)
+  uses its colors, maps and culling. Add nil, clip ID and seconds for pose.
+
 Test two sticks and two buttons with rollback
   ax-devkit copy pulse duel
   ax-devkit test duel --scenario dodge

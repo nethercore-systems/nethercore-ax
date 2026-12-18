@@ -30,8 +30,30 @@ impl Document {
         let [scene] = self.scenes.as_slice() else {
             return Err("export one scene");
         };
-        let [a, b] = scene.nodes[..] else {
-            return Err("use separate scene roots for mesh and skeleton");
+        let identity = |index: usize| -> Result<bool> {
+            let raw = &self.raw["nodes"][index];
+            Ok(numbers(raw.get("translation"), [0.; 3])? == [0.; 3]
+                && numbers(raw.get("scale"), [1.; 3])? == [1.; 3]
+                && numbers(raw.get("rotation"), [0., 0., 0., 1.])? == [0., 0., 0., 1.])
+        };
+        // Blender parents the mesh and the root bone under an armature
+        // object. Only an unanimated identity parent leaves both spaces intact.
+        let (roots, extra) = if let [parent] = scene.nodes[..] {
+            let armature = self
+                .nodes
+                .get(parent.value())
+                .ok_or("invalid armature node")?;
+            if armature.mesh.is_some() || armature.skin.is_some() || !identity(parent.value())? {
+                return Err("use an identity armature parent for mesh and skeleton");
+            }
+            (armature.children.as_deref().unwrap_or_default(), 1)
+        } else {
+            (scene.nodes.as_slice(), 0)
+        };
+        let [a, b] = *roots else {
+            return Err(
+                "use separate roots for mesh and skeleton, optionally under an identity armature",
+            );
         };
         let (mesh, root) = if self.nodes.get(a.value()).is_some_and(|n| n.mesh.is_some()) {
             (a, b)
@@ -39,19 +61,18 @@ impl Document {
             (b, a)
         };
         let m = self.nodes.get(mesh.value()).ok_or("invalid mesh node")?;
-        let raw = &self.raw["nodes"][mesh.value()];
         if m.mesh.map(|i| i.value()) != Some(0)
             || m.skin.map(|i| i.value()) != Some(0)
             || m.children.is_some()
-            || numbers(raw.get("translation"), [0.; 3])? != [0.; 3]
-            || numbers(raw.get("scale"), [1.; 3])? != [1.; 3]
-            || numbers(raw.get("rotation"), [0., 0., 0., 1.])? != [0., 0., 0., 1.]
+            || !identity(mesh.value())?
         {
             return Err(
                 "use one identity mesh node referencing mesh 0 and skin 0; transform the skeleton",
             );
         }
-        if skin.skeleton.is_some_and(|s| s != root) || skin.joints.len() + 1 != self.nodes.len() {
+        if skin.skeleton.is_some_and(|s| s != root)
+            || skin.joints.len() + 1 + extra != self.nodes.len()
+        {
             return Err("include the skeleton root and every joint exactly once");
         }
         let mut slots = vec![None; self.nodes.len()];

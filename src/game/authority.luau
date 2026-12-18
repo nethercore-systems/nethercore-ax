@@ -274,7 +274,8 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
                 tint = if material.vertex_color then 1 else 0
                 baseMap, orme, normal = material.base_map or 0, material.orme or 0, material.normal or 0
             end
-            assert(position(x) and position(y) and position(z) and integer(rgb, 0, 16777215))
+            -- An omitted material selects this asset's imported settings.
+            assert(position(x) and position(y) and position(z) and (rgb == nil or integer(rgb, 0, 16777215)))
             local index = 0
             if clip ~= nil or seconds ~= nil then
                 index = clips[clip]

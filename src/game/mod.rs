@@ -109,12 +109,19 @@ pub struct MeshDraw {
     pub asset: usize,
     pub basis: [f32; 9],
     pub offset: [f32; 3],
-    pub rgb: u32,
+    /// An omitted material uses the imported surface, resolved only at presentation.
+    pub rgb: Option<u32>,
     pub clip: u8,
     pub seconds: Option<f32>,
     /// Perceptual roughness, metallic, dielectric specular; absent for unlit.
     pub standard: Option<[f32; 3]>,
     pub surface: ax_graphics::Surface,
+}
+
+impl MeshDraw {
+    pub fn is_standard(&self) -> bool {
+        self.rgb.is_none() || self.standard.is_some()
+    }
 }
 
 /// One frame-local recording. Spectators and shared screens have no seat.
