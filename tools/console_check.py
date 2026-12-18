@@ -253,8 +253,8 @@ def check_faults(run, root, console, env):
         ('limitheap', update.replace('BODY', 'local s="x"; for i=1,24 do s=s..s end'), 'memory_budget'),
     ]:
         entry.write_text(source)
-        stage = root / case
-        err = run(f'check faults {case}', 1).stderr
+        stage = root / f'fault-{case}'
+        err = run(f'check faults {stage.name}', 1).stderr
         assert message.encode() in err and len(err) <= 4096, err
         report = json.loads((stage / 'receipt/report.json').read_bytes())
         assert report['exit'] == 4 and report['partial']
