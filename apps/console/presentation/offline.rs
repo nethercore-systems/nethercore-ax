@@ -68,7 +68,7 @@ pub fn play(
     )
 }
 
-type Views = (Option<crate::View>, Option<crate::View>, bool);
+pub(super) type Views = (Option<crate::View>, Option<crate::View>, bool);
 type Step<'a> = dyn FnMut(&crate::Sample) -> Result<Views> + 'a;
 
 pub(crate) struct Peer<'a> {
@@ -79,6 +79,26 @@ pub(crate) struct Peer<'a> {
     pub step: Box<Step<'a>>,
 }
 
+#[derive(PartialEq)]
+pub(super) enum Paint {
+    Yield,
+    Request,
+    Required,
+}
+
+// None continues this pump; on return, tell the window whether to redraw.
+fn redraw(tick: i32, elapsed: Duration, spent: Duration, required: bool) -> Option<Paint> {
+    // Anchor the eight-tick bound to committed ticks, not pump starts: a
+    // blocking exchange may yield for input dispatch several times in a row.
+    if required {
+        Some(Paint::Required)
+    } else if tick % 8 == 7 || !crate::tick_wait(tick + 1, elapsed).is_zero() {
+        Some(Paint::Request)
+    } else {
+        (spent >= Duration::from_nanos(crate::tick_deadline_ns(2))).then_some(Paint::Yield)
+    }
+}
+
 impl Peer<'_> {
     // Same eight-tick ceiling as offline. Use the already committed frame as
     // cursor; never predict more elapsed time while a peer exchange blocks.
@@ -87,8 +107,7 @@ impl Peer<'_> {
         first: i32,
         elapsed: Duration,
         seats: &mut Seats<Id>,
-        mut present: impl FnMut(i32, bool, Views) -> Result<()>,
-    ) -> Result<bool> {
+    ) -> Result<(i32, Views, Paint)> {
         let start = Instant::now();
         let mut tick = first;
         loop {
@@ -99,19 +118,13 @@ impl Peer<'_> {
             };
             let step = (self.step)(sample)?;
             let last = tick + 1 == i32::from(self.ticks);
-            // End at a mandatory view, or yield after a slow exchange. Only
-            // obsolete ordinary views can be discarded, never their samples.
-            // Return to input dispatch after three tick periods of wall time.
-            if last
-                || step.2
-                || step.0.is_some()
-                || tick == first + 7
-                || !crate::tick_wait(tick + 1, elapsed).is_zero()
-                || start.elapsed() >= Duration::from_nanos(crate::tick_deadline_ns(2))
-            {
-                let inspect = step.2 && !self.samples.is_empty();
-                present(tick, last, step)?;
-                return Ok(inspect);
+            if let Some(draw) = redraw(
+                tick,
+                elapsed,
+                start.elapsed(),
+                last || step.2 || step.0.is_some(),
+            ) {
+                return Ok((tick, step, draw));
             }
             tick += 1;
         }
@@ -162,6 +175,7 @@ fn install<'a>(
         },
     );
     host.offline = offline;
+    host.display.required = peer.is_some();
     host.peer = peer;
     host.local = Some((Instant::now(), seats));
     events
@@ -174,7 +188,7 @@ fn install<'a>(
         return Err(error);
     }
     if let Some(peer) = host.peer {
-        if host.frames[0].tick + 1 != i32::from(peer.ticks) {
+        if !host.display.finished(&host.frames[0], peer.ticks) {
             return Err(Failure::host("window_closed", "peer"));
         }
         return Ok(false);

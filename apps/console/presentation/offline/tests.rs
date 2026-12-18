@@ -247,8 +247,18 @@ fn peer_progress() {
     let mut current = scene
         .generation
         .record(-1, live.game.draw(&[Some(1)]).unwrap());
-    let mut pending = false;
+    let mut display = super::super::PeerDisplay {
+        required: true,
+        ..Default::default()
+    };
+    let mut refused = None;
+    let mut retries = vec![];
     let mut submit = |scene: &mut Scene<'_>, frame: &super::super::Recording| {
+        let key = (frame.tick, frame.predicted);
+        if matches!(frame.tick, -1 | 12 | 13 | 16 | 17) && refused != Some(key) {
+            refused = Some(key);
+            return Ok(());
+        }
         scene.frame(
             frame,
             [640, 256],
@@ -272,7 +282,7 @@ fn peer_progress() {
         samples: &[],
         step: Box::new(|sample| {
             let tick = live.game.frame();
-            let previous = if tick == 13 {
+            let previous = if matches!(tick, 13 | 17) {
                 live.game.draw(&[Some(1)])?.pop()
             } else {
                 None
@@ -286,28 +296,62 @@ fn peer_progress() {
                 },
                 |_| {},
             )?;
-            Ok((previous, live.game.draw(&[Some(1)])?.pop(), tick == 12))
+            Ok((
+                previous,
+                live.game.draw(&[Some(1)])?.pop(),
+                matches!(tick, 12 | 16),
+            ))
         }),
     };
-    let mut elapsed = Duration::from_millis(17);
-    while current.tick < 17 {
-        peer.advance(current.tick + 1, elapsed, &mut seats, |tick, last, step| {
-            scene.peer_frames(
-                &mut current,
-                tick,
-                last,
-                step,
-                || pending = true,
-                &mut submit,
-            )
-        })
-        .unwrap();
-        // Deliver *every* request before AboutToWait runs again.
-        if std::mem::take(&mut pending) {
-            submit(&mut scene, &current).unwrap();
+    let mut elapsed = Duration::ZERO;
+    while !display.finished(&current, peer.ticks) {
+        if !display.required {
+            let batch = peer.advance(current.tick + 1, elapsed, &mut seats).unwrap();
+            if display
+                .record(&scene.generation, &mut current, batch)
+                .unwrap()
+            {
+                submit(&mut scene, &current).unwrap();
+            }
         }
-        elapsed += Duration::from_millis(17);
+        if display.required {
+            let now = origin + elapsed;
+            if let Some(next) = display
+                .submit(&mut scene, &current, now, &mut submit)
+                .unwrap()
+            {
+                let held = display.correction.as_ref().unwrap_or(&current);
+                retries.push((held.tick, held.predicted));
+                assert!(!display.redraw_allowed([640, 256], Some(false)));
+                assert!(!display.finished(&current, peer.ticks));
+                assert_eq!(
+                    display
+                        .submit(&mut scene, &current, now, |_, _| unreachable!())
+                        .unwrap(),
+                    Some(next)
+                );
+                elapsed = next - origin;
+                continue;
+            }
+        }
+        if current.tick >= 0 {
+            elapsed += Duration::from_millis(17);
+        }
     }
+    assert_eq!(
+        retries,
+        [
+            (-1, false),
+            (12, true),
+            (12, false),
+            (13, false),
+            (16, true),
+            (16, false),
+            (17, false)
+        ]
+    );
+    assert!(ticks.ends_with(&[(16, true), (16, false), (17, false)]));
+    assert_eq!(scene.submissions, ticks.len() as u64);
     scene.drain().unwrap();
     // A slow exchange may yield an extra ordinary frame; never miss a
     // mandatory one, or submit a stale tick on the next redraw.
@@ -320,7 +364,7 @@ fn peer_progress() {
     assert!(
         ticks
             .windows(2)
-            .all(|w| w[0].0 < w[1].0 || w[0] == (12, true))
+            .all(|w| w[0].0 < w[1].0 || w[0] == (12, true) || w[0] == (16, true))
     );
     for expected in [1, 3, 5, 7, 9, 11] {
         assert!(
@@ -329,11 +373,42 @@ fn peer_progress() {
                 .any(|&(tick, _)| tick == expected || tick == expected - 1)
         );
     }
-    let first = fs::read(dir.join("frame-1.raw")).unwrap();
+    assert!(!display.redraw_allowed([0, 0], None));
+    assert!(!display.redraw_allowed([640, 256], Some(true)));
+    display.occluded = true;
+    assert!(!display.redraw_allowed([640, 256], Some(false)));
+    display.occluded = false;
+    assert!(display.redraw_allowed([640, 256], Some(false)));
+    display.required = true;
+    let now = Instant::now();
+    let err = display
+        .submit(&mut scene, &current, now, |_, _| {
+            Err(super::super::fault("surface_lost"))
+        })
+        .unwrap_err();
+    assert_eq!(err.reason, "surface_lost");
     assert!(
-        fs::read(dir.join("frame-4.raw")).unwrap() != first,
-        "frozen seat view"
+        display
+            .submit(&mut scene, &current, now, |_, _| Ok(()))
+            .unwrap()
+            .is_some()
     );
+    let err = display
+        .submit(
+            &mut scene,
+            &current,
+            now + Duration::from_secs(1),
+            |_, _| unreachable!(),
+        )
+        .unwrap_err();
+    assert_eq!(err.reason, "presentation_timeout");
+    assert!(!display.finished(&current, peer.ticks));
+    // Capture numbers include the initial frame and may vary with yields.
+    let pixels = |tick| {
+        let index = ticks.iter().position(|&(t, _)| t >= tick).unwrap() + 1;
+        fs::read(dir.join(format!("frame-{index}.raw"))).unwrap()
+    };
+    assert!(pixels(7) != pixels(0), "frozen seat view");
 }
 #[test]
 fn every_redraw() {
@@ -381,19 +456,19 @@ fn every_redraw() {
             let start = tick;
             elapsed =
                 elapsed.max(offset + Duration::from_nanos(crate::tick_deadline_ns(tick as u32)));
-            let pause = peer
-                .advance(tick, elapsed - offset, &mut seats, |frame, last, step| {
-                    assert_eq!(last, frame + 1 == i32::from(count));
-                    assert_eq!(step.2, Some(frame) == late);
-                    if late.is_some_and(|t| start <= t) {
-                        assert!(frame <= late.unwrap());
-                    }
-                    tick = frame + 1;
-                    redraws += 1;
-                    elapsed += Duration::from_millis(16 + redraws % 2);
-                    Ok(())
-                })
-                .unwrap();
+            let (frame, step, draw) = peer.advance(tick, elapsed - offset, &mut seats).unwrap();
+            let pause = step.2 && !peer.samples.is_empty();
+            assert_eq!(step.2, Some(frame) == late);
+            if late.is_some_and(|t| start <= t) {
+                assert!(frame <= late.unwrap());
+            }
+            tick = frame + 1;
+            if draw != Paint::Yield {
+                redraws += 1;
+                elapsed += Duration::from_millis(16 + redraws % 2);
+            } else {
+                assert!(!step.2 && tick < i32::from(count));
+            }
             assert!((1..=8).contains(&(tick - start)));
             assert_eq!(pause, recorded && Some(tick - 1) == late);
             if !recorded && Some(tick - 1) == late {
@@ -416,4 +491,61 @@ fn every_redraw() {
         );
         assert!(elapsed < crate::TIMEOUT);
     }
+}
+// Two hosts rendezvous for each input. Charge every requested redraw before
+// that host can exchange again. Not a native timing measurement.
+#[test]
+fn paired_redraw() {
+    let ms = Duration::from_millis;
+    let due = |t| Duration::from_nanos(crate::tick_deadline_ns(t as u32));
+    let mut worst = Duration::ZERO;
+    for (display, us, mixed) in [
+        ([16, 17], [1400; 2], false),
+        ([17, 17], [4000; 2], false),
+        ([16, 17], [4000; 2], false),
+        ([16, 17], [4000; 2], true),
+        ([17, 16], [3600, 4400], true),
+    ] {
+        let mut origin = [ms(0), ms(10)];
+        let mut now = [ms(display[0]), origin[1] + ms(display[1])];
+        let mut begin = now;
+        let mut first = [0; 2];
+        let mut shown = [-1; 2];
+        let mut draws = [0; 2];
+        for tick in 0..4096 {
+            for j in 0..2 {
+                if first[j] == tick {
+                    now[j] = now[j].max(origin[j] + due(tick));
+                    begin[j] = now[j];
+                }
+            }
+            let service = us[tick as usize % 2];
+            let sync = now[0].max(now[1]) + Duration::from_micros(service);
+            for j in 0..2 {
+                now[j] = sync;
+                let required = tick == 4095 || mixed && matches!(tick, 179 | 180);
+                if let Some(draw) = redraw(tick, begin[j] - origin[j], sync - begin[j], required) {
+                    assert!(tick - first[j] < 8);
+                    first[j] = tick + 1;
+                    if draw != Paint::Yield {
+                        assert!(tick - shown[j] <= 8);
+                        shown[j] = tick;
+                        draws[j] += 1;
+                        now[j] += ms(display[j]);
+                        if mixed && tick == 180 {
+                            now[j] += ms(display[j]);
+                        }
+                        if mixed && tick == 179 && j == 0 {
+                            now[j] += ms(500);
+                            origin[j] = now[j] - due(tick);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(shown, [4095; 2]);
+        println!("{display:?} {us:?}us mixed={mixed} {draws:?} {now:?}");
+        worst = worst.max(now[0]).max(now[1]);
+    }
+    assert!(worst < crate::TIMEOUT, "{worst:?}");
 }
