@@ -350,8 +350,9 @@ impl App {
         };
         let result = match child.poll() {
             Ok(None) => return Ok(false),
-            Ok(Some(path)) | Err(Error::Child(_, Some(path))) => outcome(&path),
-            Err(Error::Child(_, None)) => Err(Error::MissingConsole.into()),
+            Err(Error::Child(_, _, Some(message))) => Ok(message),
+            Ok(Some(path)) | Err(Error::Child(_, Some(path), None)) => outcome(&path),
+            Err(Error::Child(_, None, None)) => Err(Error::MissingConsole.into()),
             Err(e) => Err(e.into()),
         };
         self.finish(&result.unwrap_or_else(|e| e.to_string()))?;

@@ -25,7 +25,7 @@ use ax_core::{
         MAX_PACKAGED_BYTES,
         budget::{Budgets, CartridgeSlot, Pool, Reservation},
     },
-    game::{Checkpoint, Delivery, Fault, Game, MatchResult, View, Work},
+    game::{Checkpoint, Delivery, Diagnostics, Fault, Game, MatchResult, View, Work},
     host::Stop,
     input::ActionSchema,
     scheduler::{TICK_HZ, tick_deadline_ns},
@@ -63,6 +63,8 @@ struct Failure {
     phase: &'static str,
     failed_tick: Option<Frame>,
     detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    game_line: Option<u32>,
 }
 
 impl Failure {
@@ -75,6 +77,7 @@ impl Failure {
             phase: "admission",
             failed_tick: None,
             detail: None,
+            game_line: None,
         }
     }
     fn input(reason: &'static str, field: &'static str) -> Self {
@@ -122,9 +125,8 @@ impl From<Fault> for Failure {
 
 #[derive(Default, Serialize)]
 struct Run<'a> {
-    #[cfg(windows)]
     #[serde(skip)]
-    paired: bool,
+    diagnostics: Option<Diagnostics>,
     identity: Value,
     limits: Value,
     requested: Option<u16>,
@@ -431,7 +433,8 @@ impl<'a> Run<'a> {
         } else {
             None
         };
-        let mut game = Game::from_rom(rom, &context, delivery)?;
+        let mut game =
+            Game::from_rom_with_diagnostics(rom, &context, delivery, self.diagnostics.clone())?;
         self.initialized = true;
         if let Some(rec) = &recording {
             rec.watch(&mut game)?;
@@ -609,7 +612,7 @@ impl<'a> Run<'a> {
         while self.forward < i32::from(ticks) {
             #[cfg(windows)]
             if let Feed::Desktop(desktop, _) = &mut feed {
-                if self.paired && pipe_bytes(&std::io::stdin()).is_none() {
+                if self.diagnostics.is_some() && pipe_bytes(&std::io::stdin()).is_none() {
                     return Err(Failure::host("window_closed", "window"));
                 }
                 desktop.pump(game, origin)?;
@@ -781,8 +784,7 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let dir = files::create_output(name)?;
     let budgets = Budgets::new(32 << 20);
     let mut run = Run {
-        #[cfg(windows)]
-        paired: *_output == launch::DEVKIT_OUT,
+        diagnostics: (*_output == launch::DEVKIT_OUT).then(Diagnostics::default),
         limits: json!({"ticks": MAX_TICKS,
             "vm_heap_bytes": Game::HEAP_BYTES, "work_per_call": Game::WORK_PER_CALL,
             "call_timeout_seconds": Game::WATCHDOG.as_secs(),
@@ -792,7 +794,7 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
             "json_bytes_each": input::JSON_LIMIT, "report_bytes": files::REPORT_LIMIT, "timeout_seconds": TIMEOUT.as_secs()}),
         ..Default::default()
     };
-    let result = if *_output == launch::DEVKIT_OUT && args == ["open", "game.axrom"] {
+    let mut result = if *_output == launch::DEVKIT_OUT && args == ["open", "game.axrom"] {
         // Only System selects a session and starts Game. Closing it is not a game result.
         run.identity = json!({"application":"Console"});
         if desktop::open(Some("game.axrom".into())) == ExitCode::SUCCESS {
@@ -803,6 +805,13 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     } else {
         run.execute(args, dir, &budgets)
     };
+    if let Err(failure) = &mut result
+        && failure.reason == "guest_error"
+        && let Some((line, cause)) = run.diagnostics.as_ref().and_then(Diagnostics::take)
+    {
+        failure.game_line = line;
+        failure.detail.get_or_insert(cause);
+    }
     let partial = result.as_ref().is_err_and(|e| e.exit != 1);
     if partial {
         run.result = None;

@@ -3,7 +3,7 @@ use crate::{examples, launch};
 pub mod suite;
 use ax_core::cartridge::{
     self,
-    export::{Build, build, build_with_limit},
+    export::{Build, SourceMap, build, build_with_limit},
 };
 use ax_core::peer::Hashed;
 use sha2::{Digest, Sha256};
@@ -26,7 +26,39 @@ pub enum Error {
     Output(String, io::Error),
     Start(PathBuf, io::Error),
     Wait(PathBuf, io::Error),
-    Child(ExitStatus, Option<PathBuf>),
+    Child(ExitStatus, Option<PathBuf>, Option<String>),
+}
+
+fn hash(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+
+// Resolve only against the exact linked source staged for this child. Neither
+// current editor contents nor a location supplied in a guest string is trusted.
+fn game_fault(report: &serde_json::Value, rom: &str, map: &SourceMap) -> Option<String> {
+    if report["version"] != 1
+        || report["exit"] != 4
+        || report["status"] != "guest_fault"
+        || report["reason"] != "guest_error"
+        || report["identity"]["rom_sha256"] != rom
+    {
+        return None;
+    }
+    let phase = report["phase"].as_str()?;
+    let at = match phase {
+        "load" | "init" => phase.to_owned(),
+        "draw" if report["failed_tick"].is_null() || report["failed_tick"] == -1 => {
+            "draw initial".into()
+        }
+        "update" | "draw" => format!("{phase} tick {}", report["failed_tick"].as_i64()?),
+        _ => return None,
+    };
+    let (file, line) = map.location(report["game_line"].as_u64()?.try_into().ok()?)?;
+    let cause = report["detail"].as_str()?;
+    if cause.is_empty() || cause.len() > 252 || cause.chars().any(char::is_control) {
+        return None;
+    }
+    Some(format!("{file}:{line}: {at}: {cause}"))
 }
 
 fn open_rom(path: &Path) -> Result<Hashed<fs::File>, Error> {
@@ -163,7 +195,7 @@ impl<'a> Job<'a> {
                 } else {
                     ("run", 14, "--neutral")
                 };
-                console(
+                let mut child = console(
                     dir,
                     &[
                         mode,
@@ -174,7 +206,12 @@ impl<'a> Job<'a> {
                         &ticks.to_string(),
                         input,
                     ],
-                )
+                )?;
+                child.source = Some((
+                    hash(self.candidate.bytes()),
+                    self.candidate.source_map().clone(),
+                ));
+                Ok(child)
             })
             .transpose()
     }
@@ -232,6 +269,7 @@ fn spawn(dir: &Path, args: &[&str], out: &str) -> Result<Console, Error> {
         child,
         dir: dir.to_owned(),
         receipt,
+        source: None,
         #[cfg(windows)]
         job: None,
     };
@@ -246,6 +284,7 @@ pub struct Console {
     child: Child,
     dir: PathBuf,
     receipt: PathBuf,
+    source: Option<(String, SourceMap)>,
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
 }
@@ -314,7 +353,14 @@ impl Console {
             .symlink_metadata()
             .is_ok_and(|m| launch::regular(&m));
         if !status.success() || !present {
-            return Err(Error::Child(status, present.then_some(receipt)));
+            let message = self.source.as_ref().and_then(|(rom, map)| {
+                if !present || status.code() != Some(4) {
+                    return None;
+                }
+                let data = input(&self.dir, &self.receipt, launch::REPORT_LIMIT).ok()?;
+                game_fault(&serde_json::from_slice(&data).ok()?, rom, map)
+            });
+            return Err(Error::Child(status, present.then_some(receipt), message));
         }
         Ok(receipt)
     }
