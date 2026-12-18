@@ -2110,6 +2110,17 @@ fn paired_preview() -> Result<()> {
     assert!(!second.exists());
     app.check("s.dirty and s.focus=='run' and not s.capture and r.training.properties.target==25")?;
     let finish = |a: &mut App| wait_for_console(a, 30);
+    // Remove the successful child's output before Workshop collects it.
+    // An incomplete handoff must not be reported as a missing installation.
+    app.dispatch("Enter", "", [0.; 2], SIZE)?;
+    app.serve(root)?;
+    let receipt = app.play.as_mut().unwrap().0.wait()?;
+    fs::remove_file(receipt)?;
+    let missing = finish(&mut app)?;
+    assert!(
+        missing.contains("exited successfully") && missing.contains("report.json"),
+        "{missing}"
+    );
     app.dispatch("Enter", "", [0.; 2], SIZE)?;
     app.serve(root)?;
     assert_eq!(finish(&mut app)?, "Scores: 126 / 3");

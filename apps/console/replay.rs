@@ -420,7 +420,7 @@ impl Recording {
                 bytes.extend(sample.to_le_bytes());
             }
             files::publish_bytes(dir, "run.axr", &bytes)
-                .map_err(|_| Failure::host("publish_failed", "record"))?;
+                .map_err(|e| Failure::host("publish_failed", "record").detail(e.to_string()))?;
             run.artifacts.push(json!({"role":"recording","path":"run.axr","bytes":bytes.len(),"sha256":files::hash(&bytes),"complete":true}));
         }
         Ok(())

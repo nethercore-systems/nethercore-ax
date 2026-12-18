@@ -26,7 +26,8 @@ pub enum Error {
     Output(String, io::Error),
     Start(PathBuf, io::Error),
     Wait(PathBuf, io::Error),
-    Child(ExitStatus, Option<PathBuf>, Option<String>),
+    NoReceipt(ExitStatus, PathBuf),
+    Child(ExitStatus, PathBuf, Option<String>),
 }
 
 fn hash(data: &[u8]) -> String {
@@ -350,20 +351,29 @@ impl Console {
         self.try_wait()?.map(|s| self.result(s)).transpose()
     }
 
+    fn no_receipt(&self, status: ExitStatus) -> Error {
+        // Only identify the fresh stage, never Workshop's host path.
+        let stage = Path::new(self.dir.file_name().unwrap_or_default());
+        Error::NoReceipt(status, stage.join(&self.receipt))
+    }
+
     fn result(&self, status: ExitStatus) -> Result<PathBuf, Error> {
         let receipt = self.dir.join(&self.receipt);
-        let present = receipt
+        if !receipt
             .symlink_metadata()
-            .is_ok_and(|m| launch::regular(&m));
-        if !status.success() || !present {
+            .is_ok_and(|m| launch::regular(&m))
+        {
+            return Err(self.no_receipt(status));
+        }
+        if !status.success() {
             let message = self.source.as_ref().and_then(|(rom, map)| {
-                if !present || status.code() != Some(4) {
+                if status.code() != Some(4) {
                     return None;
                 }
                 let data = input(&self.dir, &self.receipt, launch::REPORT_LIMIT).ok()?;
                 game_fault(&serde_json::from_slice(&data).ok()?, rom, map)
             });
-            return Err(Error::Child(status, present.then_some(receipt), message));
+            return Err(Error::Child(status, receipt, message));
         }
         Ok(receipt)
     }

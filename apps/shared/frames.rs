@@ -42,6 +42,28 @@ pub fn png_limit([w, h]: [u32; 2]) -> usize {
 }
 
 impl Request {
+    pub fn software(&self) -> bool {
+        self.profile == "software-vulkan"
+    }
+
+    pub fn adapter_help(&self, reason: &str) -> Option<&'static str> {
+        Some(match reason {
+            "device" if self.software() => {
+                "software-vulkan found a CPU adapter but could not open it. Check the driver and limits in vulkaninfo."
+            }
+            "device" => {
+                "vulkan found an adapter but could not open it. Check the driver and limits in vulkaninfo."
+            }
+            "adapter" | "software_adapter" if self.software() => {
+                "software-vulkan needs a CPU Vulkan adapter. Check for a CPU device in vulkaninfo. To allow a GPU, choose vulkan in the frame request."
+            }
+            "adapter" => {
+                "vulkan needs a usable Vulkan adapter. Check that vulkaninfo lists a device in this environment."
+            }
+            _ => return None,
+        })
+    }
+
     pub fn required(&self) -> Vec<&str> {
         let mut required = vec![self.profile.as_str(), "rgba8-srgb"];
         if self.texture.is_some() {

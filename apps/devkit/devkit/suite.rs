@@ -631,8 +631,12 @@ pub fn execute(
                 }
                 std::thread::sleep(Duration::from_millis(10));
             };
-            run.check_folder(&child.receipt)?;
-            let data = input(&dir, &child.receipt, launch::REPORT_LIMIT)?;
+            // A new report is a Console output. Missing or unreadable output
+            // cannot be fixed by restoring a file from an earlier run.
+            let data = run
+                .check_folder(&child.receipt)
+                .and_then(|()| input(&dir, &child.receipt, launch::REPORT_LIMIT))
+                .map_err(|_| child.no_receipt(status))?;
             run.remember(&child.receipt, &data);
             let invalid = || {
                 Error::Stage(format!(
@@ -763,7 +767,21 @@ pub fn execute(
                 {
                     diagnostic.insert_str(0, &format!("{message}\n"));
                 }
+                if let Some(pictures) = media {
+                    diagnostic.push_str(&format!(" [{}]", pictures.request.profile));
+                }
                 writeln!(out, "{diagnostic}").map_err(output)?;
+                // Console already explains the profile on stderr. Workshop
+                // needs the same advice from its own validated request.
+                if status.code() == Some(6)
+                    && report["exit"] == 6
+                    && report["phase"] == "presentation"
+                    && let Some(pictures) = media
+                    && let Some(reason) = report["reason"].as_str()
+                    && let Some(hint) = pictures.request.adapter_help(reason)
+                {
+                    diagnostic.push_str(&format!("\n{hint}"));
+                }
                 run.summary.insert_str(0, &format!("{diagnostic}\n"));
                 if status.code() == Some(1)
                     && report["exit"] == 1

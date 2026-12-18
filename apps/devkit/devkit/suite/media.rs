@@ -13,7 +13,7 @@ pub struct Comparison {
 pub(super) struct Pictures {
     file: String,
     pub(super) bytes: Vec<u8>,
-    request: Request,
+    pub(super) request: Request,
     ticks: Vec<i32>,
 }
 
@@ -96,7 +96,7 @@ impl Pictures {
             || !["adapter", "driver", "driver_info", "device_type"]
                 .iter()
                 .all(|k| graphics[*k].is_string())
-            || request.profile == "software-vulkan" && graphics["device_type"] != "Cpu"
+            || request.software() && graphics["device_type"] != "Cpu"
         {
             return Err(invalid());
         }

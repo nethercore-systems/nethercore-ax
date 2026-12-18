@@ -205,10 +205,6 @@ impl Request {
         )
     }
 
-    pub(super) fn software(&self) -> bool {
-        self.profile == "software-vulkan"
-    }
-
     pub(super) fn publish(
         &self,
         proof: &mut Proof,

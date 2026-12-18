@@ -897,7 +897,7 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
             .extend(fields.as_object().unwrap().clone());
     }
     files::publish(dir, &serde_json::to_vec(&report).unwrap())
-        .map_err(|_| Failure::host("publish_failed", "out"))?;
+        .map_err(|e| Failure::host("publish_failed", "out").detail(e.to_string()))?;
     result
 }
 
@@ -967,12 +967,15 @@ fn main() -> ExitCode {
                 "Nethercore AX Console: {}: {} ({})",
                 e.status, e.reason, e.field
             );
+            if let Some(detail) = e.detail
+                && (matches!(
+                    e.reason,
+                    "publish_failed" | "adapter" | "software_adapter" | "device"
+                ) || e.reason == "work_budget" && e.phase == "draw")
+            {
+                let _ = writeln!(err, "{detail}");
+            }
             match e.reason {
-                "work_budget" if e.phase == "draw" => {
-                    if let Some(detail) = e.detail {
-                        let _ = writeln!(err, "{detail}");
-                    }
-                }
                 "usage" => {
                     let _ = writeln!(err, "Run ax-console --help for syntax.");
                 }

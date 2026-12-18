@@ -135,7 +135,25 @@ pub fn select_device(
         return Err("software_adapter");
     }
     let timestamps = w::Features::TIMESTAMP_QUERY | w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-    let mut request = w::DeviceDescriptor::default();
+    // Each pass has one color target. Mesh reads a palette in the vertex
+    // stage and factors in the fragment stage. Canvas reads texels in its
+    // own fragment pass. No pass uses dynamic offsets or storage textures.
+    // WebGPU's default counts can exclude a capable software adapter.
+    let limits = w::Limits {
+        max_color_attachments: 1,
+        max_dynamic_storage_buffers_per_pipeline_layout: 0,
+        max_storage_buffers_per_shader_stage: 1,
+        max_storage_buffers_in_vertex_stage: 1,
+        max_storage_buffers_in_fragment_stage: 1,
+        max_storage_textures_per_shader_stage: 0,
+        max_storage_textures_in_vertex_stage: 0,
+        max_storage_textures_in_fragment_stage: 0,
+        ..Default::default()
+    };
+    let mut request = w::DeviceDescriptor {
+        required_limits: limits,
+        ..Default::default()
+    };
     if check && adapter.features().contains(timestamps) {
         request.required_features = timestamps;
     }
