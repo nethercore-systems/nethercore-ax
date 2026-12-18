@@ -255,22 +255,17 @@ impl Document {
         let mut remaining = crate::cartridge::budget::RESIDENT_LIMIT;
         let mut parts = Vec::new();
         for (mesh, raw) in self.inner.meshes().zip(&self.meshes) {
-            for (primitive, p) in mesh.primitives().zip(&raw.primitives) {
+            for (index, (primitive, p)) in mesh.primitives().zip(&raw.primitives).enumerate() {
                 let shaded = p.material.is_some()
                     || p.attributes
                         .keys()
                         .any(|k| matches!(k, Valid(Normals | Tangents | TexCoords(_))));
-                if !multi && !skin {
-                    if !shaded && (self.accessors.len() != 2 || self.buffer_views.len() != 2) {
-                        return Err(
-                            "use two accessors and two bufferViews for a static mesh".into()
-                        );
-                    }
-                    if shaded && self.accessors.len() != p.attributes.len() + 1 {
-                        return Err(
-                            "use separate views for POSITION, NORMAL, each other accessor and embedded image".into()
-                        );
-                    }
+                if !multi
+                    && !skin
+                    && !shaded
+                    && (self.accessors.len() != 2 || self.buffer_views.len() != 2)
+                {
+                    return Err("use two accessors and two bufferViews for a static mesh".into());
                 }
                 let mut source = self.geometry(data, p, primitive, skin, basis, &mut remaining)?;
                 if shaded {
@@ -305,9 +300,12 @@ impl Document {
                         .checked_sub(images + source.positions.len() * attributes)
                         .ok_or("model surfaces exceed resident budget")?;
                     self.surface(p, basis.matrix3, data, &mut source, paint, shared)
-                        .map_err(|why| {
-                            format!("mesh {} primitive {}: {why}", mesh.index(), parts.len())
-                        })?;
+                        .map_err(|why| format!("mesh {} primitive {index}: {why}", mesh.index()))?;
+                    if !multi && !skin && self.accessors.len() != p.attributes.len() + 1 {
+                        return Err(
+                            "use separate views for POSITION, NORMAL, each other accessor and embedded image".into()
+                        );
+                    }
                 }
                 parts.push(source);
             }

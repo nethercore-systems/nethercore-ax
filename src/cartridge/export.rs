@@ -558,7 +558,8 @@ fn pack_atlases(
         }
         *remaining -= bytes.len();
         let mut grid = None;
-        let pixels = gltf::png::decode(&bytes, &mut grid, 0).map_err(|e| format!("{name}: {e}"))?;
+        let pixels = gltf::png::decode(&bytes, &mut grid, 0, MAX_PACKAGED_BYTES)
+            .map_err(|e| format!("{name}: {e}"))?;
         let [w, h] = grid.unwrap();
         let compiled = pixels.as_flattened().len();
         let cost = AtlasCost {

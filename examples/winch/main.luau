@@ -21,6 +21,11 @@ local lower = "@18c1cd74cad1349a1d1a05efc6b1f2bf"
 local reel = "@a7f5abf31e3e7fea661b7b25f82087a4"
 local colors = {0x32efff, 0xff9950}
 
+-- Keep the signal on the moving hook even after the cargo drops.
+local rig = ax.nodes("crane")
+local lamp = rig.index.Lamp
+assert(rig[lamp].parent == rig.index.Lower, "Parent the Lamp socket to Lower")
+
 local function bar(x, y, w, h, rgba)
     ax.sprite(1, 1, 1, 1, 1, x, y, w, h, rgba)
 end
@@ -44,7 +49,7 @@ local function draw()
             },
             nodes = {Freight = {visible = carrying}},
         })
-        local p = pose.Lamp
+        local p = pose[lamp]
         local color = colors[seat]
         ax.mesh("lamp", {0.11,0,0, 0,0.11,0, 0,0,0.11, p[10],p[11],p[12]}, color)
 

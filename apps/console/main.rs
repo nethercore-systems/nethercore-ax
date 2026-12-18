@@ -562,7 +562,6 @@ impl<'a> Run<'a> {
             capture.show(rom, budgets, dir, self)?;
             self.view_charge = None;
             slot.unload();
-            self.graphics.as_mut().unwrap()["unloaded"] = presentation::usage(budgets);
         } else if *mode == "draw" {
             self.draw_receipt(budgets, &mut game, &seats, screen)?;
         } else if let Some(generation) = generation {
@@ -575,7 +574,7 @@ impl<'a> Run<'a> {
                 // A live camera needs the window's drawable, including at startup.
                 frames.push(generation.pending());
             }
-            let mut graphics = if split {
+            let graphics = if split {
                 #[cfg(not(windows))]
                 unreachable!("split input rejected at admission");
                 #[cfg(windows)]
@@ -639,12 +638,17 @@ impl<'a> Run<'a> {
             drop(frames);
             drop(view_charge);
             slot.unload();
-            graphics["unloaded"] = presentation::usage(budgets);
             self.graphics = Some(graphics);
         }
         self.result = game.confirmed_result().cloned();
         if let Some(rec) = recording {
             rec.finish(self, &game, &samples, dir)?;
+        }
+        // A draw can outlive the ROM slot. The Game keeps its model directory
+        // charged until the last use, including recording finalization.
+        drop(game);
+        if let Some(graphics) = &mut self.graphics {
+            graphics["unloaded"] = presentation::usage(budgets);
         }
         if let Some((expected, _)) = expectation {
             let wanted = expected.map(|e| e.result());

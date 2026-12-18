@@ -436,9 +436,27 @@ class MaterialImport(unittest.TestCase):
         self.assertEqual(body[-45:-32:4], bytes([153,240,128,192]))
         asset.write_bytes(original)
         self.assertEqual(export(exe, source, out), rom)
+        # Two primitives can share the same five source maps, accessors and
+        # baked layers. A fault in the second must leave the good pair intact.
+        doc = json.loads(original)
+        parts = doc['meshes'][0]['primitives']
+        parts.append(dict(parts[0]))
+        asset.write_bytes(json.dumps(doc).encode())
+        subprocess.run([exe, 'export', source, out], check=True, capture_output=True)
+        pair = out.read_bytes()
+        report = json.loads(subprocess.check_output([exe, 'inspect', 'rom', out]))
+        self.assertEqual(report['models']['assets']['pickup']['count'], 2)
+        first, second = report['meshes']
+        self.assertEqual(first['images']['rgba8_bytes'], 48)
+        self.assertEqual(second['material_source'], 1)
+        self.assertEqual(first['material'], second['material'])
+        del parts[1]['indices']
+        asset.write_bytes(json.dumps(doc).encode())
+        self.assertEqual(export(exe, source, out, 'missing indices'), pair)
+        asset.write_bytes(original)
+        self.assertEqual(export(exe, source, out), rom)
         for reason, mutate in [
             ('EXT_missing', lambda d: d.update(extensionsRequired=['EXT_missing'])),
-            ('one primitive', lambda d: d['meshes'][0]['primitives'].append(d['meshes'][0]['primitives'][0])),
             ('incompatible UVs', lambda d: d['materials'][0]['occlusionTexture'].update(texCoord=1)),
             ('sampler', lambda d: d['samplers'][0].update(wrapT=33071)),
             ('sampler', lambda d: d['samplers'][0].update(minFilter=9729)),
