@@ -53,7 +53,8 @@ local function update()
     assert(none[1] == nil and pair[3] == nil)
     local inside = ax.query({"ray",dim,point(gate+0.5,0.5),point(1,0),0,{a},1,{},1})
     assert(inside[1][2] == 9 and inside[1][1] == 0 and 1/inside[1][1] > 0)
-    local partial, budget = ax.query({"ray",dim,point(0,0),point(4,0),6,targets,3,{},3,"normal"})
+    local lane = {a,b,c,box(11,1,7),box(12,1,8),box(13,1,9),box(14,1,10)}
+    local partial, budget = ax.query({"ray",dim,point(0,0),point(4,0),10,lane,3,{},7,"normal"})
     assert(partial == nil and ray({a},3,{},1,6)[1][2] == 9)
     local function code(s)
         return if s == "invalid" then 1 elseif s == "unsupported" then 2 elseif s == "budget" then 3 else 0

@@ -403,8 +403,7 @@ unsafe fn request(l: State) -> Result<Request> {
     }
 }
 
-// Leave the exclusion list on top for Scan::new. In a group the first
-// request supplies the only target list that needs a length check.
+// Leave the exclusion list on top. Check its length before reserving scratch.
 unsafe fn exclusions(l: State, max: usize) -> Result<usize> {
     unsafe {
         ffi::lua_rawgeti(l, -1, 8);
@@ -449,9 +448,9 @@ unsafe fn cast(l: State, budget: &mut Budget) -> Result<()> {
         ffi::lua_pop(l, 1);
         if grouped {
             let count = sequence(l, SMALL, c"batch_limit")?;
-            // The outer call already paid for the first row.
+            // Pay for the native entry once, then for each request header.
             budget.requests = count;
-            budget.charge(((count - 1) * 128) as u32)?;
+            budget.charge((48 * count) as u32)?;
             return if count <= 4 {
                 group::<4>(l, budget, count)
             } else if count <= 8 {
@@ -513,34 +512,31 @@ unsafe fn cast(l: State, budget: &mut Budget) -> Result<()> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Scan<const N: usize, const K: usize> {
+unsafe fn read_exclusions(l: State, ids: &mut [u32]) -> Result<()> {
+    for (i, id) in ids.iter_mut().enumerate() {
+        *id = unsafe { uint(l, i + 1)? };
+        if *id == 0 {
+            return Err(INVALID);
+        }
+    }
+    Ok(())
+}
+
+struct Scan<const K: usize> {
     req: Request,
-    excluded: [u32; N],
-    exclusions: usize,
+    excluded: std::ops::Range<usize>,
     hits: [Hit; K],
     count: usize,
 }
 
-impl<const N: usize, const K: usize> Scan<N, K> {
-    unsafe fn new(l: State, req: Request, exclusions: usize) -> Result<Self> {
-        let mut excluded = [0; N];
-        unsafe {
-            for (i, id) in excluded[..exclusions].iter_mut().enumerate() {
-                *id = uint(l, i + 1)?;
-                if *id == 0 {
-                    return Err(INVALID);
-                }
-            }
-            ffi::lua_pop(l, 1);
-        }
-        Ok(Self {
+impl<const K: usize> Scan<K> {
+    fn new(req: Request, excluded: std::ops::Range<usize>) -> Self {
+        Self {
             req,
             excluded,
-            exclusions,
             hits: [Hit::default(); K],
             count: 0,
-        })
+        }
     }
 
     fn test(&mut self, id: u32, target: Target, scratch: &mut solids::Scratch) -> Result<()> {
@@ -611,7 +607,8 @@ impl Request {
 unsafe fn scan<const N: usize, const K: usize>(
     l: State,
     n: usize,
-    rows: &mut [Scan<N, K>],
+    rows: &mut [Scan<K>],
+    excluded: &[u32],
     group: Option<&mut Budget>,
 ) -> Result<()> {
     let mut ids = [0; N];
@@ -641,7 +638,7 @@ unsafe fn scan<const N: usize, const K: usize>(
             scratch.charge_group(decode + 2 * rows.len() as u32)?;
             let target = first.query.target(l, first.dim, fields)?;
             for row in &mut *rows {
-                if category & row.req.mask != 0 && !row.excluded[..row.exclusions].contains(&id) {
+                if category & row.req.mask != 0 && !excluded[row.excluded.clone()].contains(&id) {
                     scratch.charge_group(cast)?;
                     row.test(id, target, &mut scratch)?;
                 }
@@ -664,9 +661,12 @@ unsafe fn single<const N: usize, const K: usize>(
         assert!(K * size_of::<Hit>() + 2 * N * size_of::<u32>() <= 64 * slots);
     }
     unsafe {
-        let mut row = Scan::<N, K>::new(l, req, exclusions)?;
+        let mut ids = [0; N];
+        read_exclusions(l, &mut ids[..exclusions])?;
+        ffi::lua_pop(l, 1);
+        let mut row = Scan::<K>::new(req, 0..exclusions);
         ffi::lua_rawgeti(l, -1, 6);
-        scan(l, n, std::slice::from_mut(&mut row), None)?;
+        scan::<N, K>(l, n, std::slice::from_mut(&mut row), &ids, None)?;
         row.push(l);
     }
     Ok(())
@@ -675,15 +675,17 @@ unsafe fn single<const N: usize, const K: usize>(
 // A dense list of ordinary nearest requests. Slot 3 holds the shared Luau
 // table until the scan returns. No table handle or state survives this call.
 unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> Result<()> {
-    const ROW: usize = 448;
+    const ROW: usize = 192;
     const {
-        assert!(size_of::<Scan<ARENA, 1>>() <= ROW);
+        assert!(size_of::<Scan<1>>() <= ROW);
     }
     unsafe {
         ffi::lua_rawgeti(l, 2, 1);
         let first = request(l)?;
         let rays = first.group_is_ray()?;
-        let mut rows = [Scan::<ARENA, 1>::new(l, first, exclusions(l, ARENA)?)?; M];
+        let mut total = exclusions(l, ARENA)?;
+        ffi::lua_pop(l, 1);
+        let mut rows: [Scan<1>; M] = std::array::from_fn(|_| Scan::new(first, 0..total));
         let rows = &mut rows[..count];
         ffi::lua_rawgeti(l, -1, 6);
         ffi::lua_remove(l, -2);
@@ -698,8 +700,10 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
                 return Err(c"target_set");
             }
             ffi::lua_pop(l, 1);
-            *row = Scan::new(l, req, exclusions(l, ARENA)?)?;
-            ffi::lua_pop(l, 1);
+            let start = total;
+            total += exclusions(l, ARENA)?;
+            *row = Scan::new(req, start..total);
+            ffi::lua_pop(l, 2);
         }
         let n = sequence(l, ARENA, c"target_limit")?;
         let outputs = rows
@@ -715,9 +719,22 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
         } else {
             0
         };
-        let bytes = ARENA * size_of::<u32>() + M * ROW + contacts + outputs;
-        budget.reserve(n, bytes, 32 * count)?;
-        scan(l, n, rows, Some(budget))?;
+        let bytes = (ARENA + total) * size_of::<u32>() + M * ROW + contacts + outputs;
+        let bodies = if rays { 0 } else { 16 * count };
+        budget.reserve(n, bytes, bodies + 2 * total)?;
+        // A driver usually excludes only itself. Pack all the lists into one
+        // reservation, then release it before allocating any guest tables.
+        let mut ids = vec![0; total];
+        for (i, row) in rows.iter().enumerate() {
+            if !row.excluded.is_empty() {
+                ffi::lua_rawgeti(l, 2, (i + 1) as _);
+                ffi::lua_rawgeti(l, -1, 8);
+                read_exclusions(l, &mut ids[row.excluded.clone()])?;
+                ffi::lua_pop(l, 2);
+            }
+        }
+        scan::<ARENA, 1>(l, n, rows, &ids, Some(budget))?;
+        drop(ids);
         ffi::lua_createtable(l, count as _, 0);
         for (i, row) in rows.iter_mut().enumerate() {
             row.push(l);

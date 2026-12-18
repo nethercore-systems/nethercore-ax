@@ -128,7 +128,7 @@ fn admission_and_recovery() {
             assert(h[1] == 0.5 and h[2] == 2 and h[3][1] == 1)
         end
     "#;
-    // Four vehicles move, fire and ricochet against the same 25 targets.
+    // Four vehicles move, eight shots fly and two rebound against 25 targets.
     // Starting inside every box instead must exhaust work during the sweep.
     let convoy = r#"
         local t = {}
@@ -144,10 +144,10 @@ fn admission_and_recovery() {
             assert(h[2] == 1 and h[1] == 0.5 and h[3][1] == 1)
         end
         local r = {"ray",3,{0,1,0},{1,0,0},4,t,1,{1},1,"normal"}
-        local shots = ax.query({r,r,r,r})
-        assert(shots[4][1][2] == 2 and shots[4][1][3][1] == -1)
+        local shots = ax.query({r,r,r,r,r,r,r,r})
+        assert(shots[8][1][2] == 2 and shots[8][1][3][1] == -1)
         r[3],r[4],r[8] = {3,1,0},{-1,0,0},{2}
-        assert(ax.query({r,r,r,r})[4][1][1] == 0)
+        assert(ax.query({r,r})[2][1][1] == 0)
     "#;
     let grouped_rays = r#"
         local t = {{"box",1,1,{1,0},{2,1}},{"box",2,2,{3,0},{4,1},0}}

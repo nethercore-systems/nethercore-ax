@@ -159,7 +159,7 @@ For single requests, reserve scratch and charge work before reading candidate re
 
 ### Shared targets
 
-A dense group pays 128 per request before reading the rows, including the first 128 for the call. After scratch admission add 32 per request. For each target pay 24 units to read a five-field record or 40 for a posed box, plus 2 per request to apply its filters. Charge each selected pair before casting.
+Pay the 128-unit call charge once, plus 48 for each request header before reading the rows. After scratch admission add 16 per sweep and 2 per excluded ID, including duplicates. For each target pay 24 units to read a five-field record or 40 for a posed box, plus 2 per request to apply its filters. Charge each selected pair before casting.
 
 | Selected pair | Work units |
 |---|---|
@@ -167,7 +167,7 @@ A dense group pays 128 per request before reading the rows, including the first 
 | Box sweep against any admitted target | 32 |
 | Additional contact geometry for a sweep starting in intersection | 64 |
 
-Scratch reserves 256 bytes for IDs plus 448 per request slot (4, 8 or 16 slots, whichever fits first). Add one 864-byte contact buffer for a 3D sweep group. Add 128 per plain ray, 256 per normal ray or 448 per sweep, even on a miss. For example, two sweeps and two pairs of normal rays against 25 min/max boxes, each request excluding one ID and selecting the other 24 with no initial intersections, use 8,928 bytes and 4,980 work units across the three calls. Using separate calls for all six exceeds both budgets.
+Scratch reserves 256 bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add one 864-byte contact buffer for a 3D sweep group. Add 128 per plain ray, 256 per normal ray or 448 per sweep, even on a miss. For example, two sweeps and two pairs of normal rays against 25 min/max boxes, each request excluding one ID and selecting the other 24 with no initial intersections, use 5,880 bytes and 4,736 work units across the three calls. Using separate calls for all six exceeds both budgets.
 
 A `work_budget` report names the request and target counts when known. “Needs at least” includes the first charge that failed. If a later instruction exhausted the update it instead reports the last query's debit and remaining work. DevKit can also locate that fault in the project. These are host measurements. No timing value or remaining allowance is exposed to Game.
 

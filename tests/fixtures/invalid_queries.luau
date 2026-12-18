@@ -217,6 +217,7 @@ local batches = {
         assert(hits[1][2] == 3 and hits[1][3][1] == -1 and hits[2] == nil)
         local group = {}
         for i=1,16 do group[i] = q end
+        for i=1,64 do q[8][i] = 2 end
         reject("budget",group)
         q[6] = {a}
         assert(ax.query({q,q})[2][1][2] == 1)
