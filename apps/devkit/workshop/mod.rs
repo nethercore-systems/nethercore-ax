@@ -620,7 +620,9 @@ impl<'a> Screen<'a> {
             .as_ref()
             .zip(self.app.state.get::<Option<[i32; 4]>>("frameBox")?);
         let extra = if picture.is_some() { 3 } else { 0 };
-        let texels = picture.map_or(0, |(image, _)| Frame::texel_capacity(image.sprite(), size));
+        let canvas = Canvas::new([0, 0, width, height], None);
+        let texels = canvas.texels(&quads)
+            + picture.map_or(0, |(image, _)| Frame::texel_capacity(image.sprite(), size));
         let count = quads.len() + extra;
         let Ok(_cpu) = budgets.reserve(
             Pool::Temporary,
@@ -630,7 +632,7 @@ impl<'a> Screen<'a> {
             return Ok(());
         };
         let mut ui = Frame::with_texels(count, texels);
-        ui.view(size, Canvas::new([0, 0, width, height], None), &quads);
+        ui.view(size, canvas, &quads);
         let mut _upload = None;
         if let Some((image, rect)) = picture {
             let atlases = image.atlases();
@@ -664,7 +666,11 @@ impl<'a> Screen<'a> {
         } else {
             self.compare = None;
         }
-        let Ok(_gpu) = budgets.reserve(Pool::PlannedGraphics, ui.bytes() + ui.texel_bytes()) else {
+        let bytes = ui.bytes() + ui.texel_bytes();
+        let (Ok(_gpu), Ok(_upload)) = (
+            budgets.reserve(Pool::PlannedGraphics, bytes),
+            budgets.reserve(Pool::Temporary, bytes),
+        ) else {
             defer();
             return Ok(());
         };

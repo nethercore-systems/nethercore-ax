@@ -1,12 +1,33 @@
-//! A paired developer run can retain one fault outside the checkpoint arena.
-use super::{CStr, Rc, State, ffi};
+//! Retain one fault outside the checkpoint arena. Only paired developer
+//! runs inspect the guest stack or its error string.
+use super::{CStr, Game, Rc, State, Stop, ffi};
 use std::cell::Cell;
 
 #[derive(Default)]
 struct Capture {
+    limits_only: bool,
+    draw: Cell<Option<DrawRow>>,
     line: Cell<Option<u32>>,
     memory: Cell<bool>,
     last: Cell<Option<(Option<u32>, String)>>,
+}
+
+struct DrawRow {
+    call: &'static str,
+    row: i64,
+    cost: u32,
+    remaining: u32,
+}
+
+pub(super) unsafe fn draw_row(l: State, call: &'static str, row: i64, cost: u32, remaining: u32) {
+    if let Some(capture) = unsafe { ffi::lua_getthreaddata(l).cast::<Capture>().as_ref() } {
+        capture.draw.set(Some(DrawRow {
+            call,
+            row,
+            cost,
+            remaining,
+        }));
+    }
 }
 
 /// Host-owned sink shared with one Game, including its load and init phases.
@@ -14,6 +35,14 @@ struct Capture {
 pub struct Diagnostics(Rc<Capture>);
 
 impl Diagnostics {
+    /// Only report measurements from the host's draw meter.
+    pub fn limits_only() -> Self {
+        Self(Rc::new(Capture {
+            limits_only: true,
+            ..Default::default()
+        }))
+    }
+
     /// One-based line in the linked Game chunk, when available, and a short cause.
     pub fn take(&self) -> Option<(Option<u32>, String)> {
         self.0.last.take()
@@ -28,22 +57,47 @@ impl Diagnostics {
         self.0.memory.take()
     }
 
-    pub(super) unsafe fn finish(&self, l: State, failed: bool) {
+    pub(super) unsafe fn finish(&self, l: State, failed: bool, stop: Option<Stop>) {
         let line = self.0.line.take();
-        self.0.last.set(failed.then(|| {
-            // Inspect only a raw string. No tostring, metamethod or guest code.
-            let message = unsafe {
-                if ffi::lua_type(l, -1) == ffi::LUA_TSTRING {
-                    let mut len = 0;
-                    let p = ffi::lua_tolstring(l, -1, &mut len);
-                    let bytes = std::slice::from_raw_parts(p.cast(), len.min(512));
-                    cause(bytes, bytes.len() < len)
+        let draw = self.0.draw.take();
+        if stop == Some(Stop::Work) {
+            self.0.last.set(draw.map(|limit| {
+                let DrawRow {
+                    call,
+                    row,
+                    cost,
+                    remaining,
+                } = limit;
+                let list = match call {
+                    "sprite" | "text" => "HUD quad",
+                    _ => call,
+                };
+                let max = Game::WORK_PER_CALL;
+                let message = if remaining < cost {
+                    format!("ax.{call}: {list} {row} needs {cost} work units, {remaining} of {max} left")
                 } else {
-                    "non-string Game error".into()
-                }
-            };
-            (line, message)
-        }));
+                    format!("draw exhausted {max} work units after charging ax.{call} for {list} {row} ({cost} units)")
+                };
+                (line,message)
+            }));
+            return;
+        }
+        self.0
+            .last
+            .set((failed && stop.is_none() && !self.0.limits_only).then(|| {
+                // Inspect only a raw string. No tostring, metamethod or guest code.
+                let message = unsafe {
+                    if ffi::lua_type(l, -1) == ffi::LUA_TSTRING {
+                        let mut len = 0;
+                        let p = ffi::lua_tolstring(l, -1, &mut len);
+                        let bytes = std::slice::from_raw_parts(p.cast(), len.min(512));
+                        cause(bytes, bytes.len() < len)
+                    } else {
+                        "non-string Game error".into()
+                    }
+                };
+                (line, message)
+            }));
     }
 }
 
@@ -139,7 +193,7 @@ pub(super) unsafe fn guest_call(l: State, nargs: i32, results: i32) {
         let function = ffi::lua_gettop(l) - nargs;
         ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.location".as_ptr());
         ffi::lua_insert(l, function);
-        if capture.is_null() {
+        if capture.is_null() || (*capture).limits_only {
             ffi::lua_call(l, nargs, results);
         } else {
             let status = ffi::lua_pcall(l, nargs, results, function);

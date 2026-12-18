@@ -8,29 +8,37 @@ from pickup_support import SESSION, digest, release_pair
 from render_support import SIZES, compare, display
 
 
-# Invert pixel centers with a common denominator of twice the view width.
-# Both logical grids fit by width at both output sizes.
-def glyph(width, height, grid, left, clip):
+# All grids fit by width. AX centers whole-number enlargements.
+def glyph(width, height, grid, left, clip, labels=False):
     span = width // 2
-    d = 2 * span
     w, h = grid
+    scaled = span if span < w else span // w * w
+    d = 2 * scaled
     l, t, r, b = clip
     clear = bytes([*map(display, (.024, .031, .044)), 255])
     black = bytes([0, 0, 0, 255])
     white = bytes([255] * 4)
+    # Leftmost pixel is the low bit. The space consumes a whole cell.
+    question = (30, 51, 48, 24, 12, 0, 12, 0)
+    cells = [(12, 30, 51, 51, 63, 51, 51, 0), (0, 12, 12, 0, 0, 12, 12, 0),
+             (0,) * 8, question, question]
     result = bytearray()
     for y in range(height):
-        v = (2*y + 1 - height)*w + span*h
-        row = (v - 12*d) // (2*d)
+        v = (2*y + 1 - height)*w + scaled*h
+        step = d if labels else 2*d
+        row = (v - 12*d) // step
         line = bytearray()
         for x in range(span):
-            u = (2*x + 1)*w
-            col = (u - left*d) // (2*d)
-            ink = 0 <= row < 5 and 0 <= col < 3 and (row % 2 == 0 or col != 1)
+            u = (2*x + 1 - span + scaled)*w
+            col = (u - left*d) // step
+            if labels:
+                ink = 0 <= row < 8 and 0 <= col < 40 and cells[col//8][row] & (1 << (col%8))
+            else:
+                ink = 0 <= row < 5 and 0 <= col < 3 and (row % 2 == 0 or col != 1)
             if ink and l*d <= u < r*d and t*d <= v < b*d:
                 line.extend(white)
             else:
-                line.extend(black if 0 <= v < h*d else clear)
+                line.extend(black if 0 <= v < h*d and 0 <= u < w*d else clear)
         result.extend(line * 2)
     return bytes(result)
 
@@ -58,7 +66,7 @@ def main(root):
         config = Path('examples/pickup/ax.toml').read_text().replace('mesh = "pickup"\n', '')
         (source / 'ax.toml').write_text(config)
         (source / 'main.luau').write_text('local function noop() end\nreturn {init=noop,update=noop,draw=function()\n'
-                                          + draw + '\nend}\n')
+                                          + draw + '\nend}\n', encoding='utf-8')
         (path / 'session.json').write_text(json.dumps(SESSION))
         subprocess.run([exporter, 'export', 'source', 'hud.axrom'], cwd=path, check=True, timeout=30)
         subprocess.run([console, 'check-texture', 'hud.axrom', '--session', 'session.json', '--ticks', '1',
@@ -93,6 +101,10 @@ def main(root):
                              ('left21', 896, 20, (21, 0, 896, 103))]:
         draw = f'ax.canvas({w},103)\n' + black + f'ax.text(1,"8",{x},12,4294967295,{{{",".join(map(str, clip))}}})'
         check(name, draw, lambda width, height: glyph(width, height, (w, 103), x, clip))
+    for w in (160, 448):
+        draw = f'ax.canvas({w},103)\n' + black + 'ax.text(2,"A: ?\u2603",20,12,4294967295,{21,13,59,20})'
+        check(f'labels-{w}', draw,
+              lambda width, height: glyph(width, height, (w, 103), 20, (21, 13, 59, 20), True))
     for name, x, width, transition in [('wide', -999999900, 2000000000, 100), ('ordinary', 0, 200, 100),
                                        ('shifted', -999999901, 2000000000, 99)]:
         check(name, black + f'ax.sprite(1,1,1,2,1,{x},0,{width},64,4294967295)',

@@ -104,16 +104,22 @@ impl<'a> Idle<'a> {
             .transpose()
             .map_err(|_| "frame_memory")?;
         let (quads, _charge) = menu.paint(budgets)?;
+        let grid = canvas(size);
+        let texels = grid.texels(&quads);
         let _cpu = budgets
-            .reserve(Pool::Temporary, quads.len() * Frame::CPU_PER_QUAD)
+            .reserve(
+                Pool::Temporary,
+                quads.len() * Frame::CPU_PER_QUAD + texels * size_of::<u32>(),
+            )
             .map_err(|_| "frame_memory")?;
-        let mut ui = Frame::new(quads.len());
-        ui.view(size, canvas(size), &quads);
+        let mut ui = Frame::with_texels(quads.len(), texels);
+        ui.view(size, grid, &quads);
+        let bytes = ui.bytes() + ui.texel_bytes();
         let _gpu = budgets
-            .reserve(Pool::PlannedGraphics, ui.bytes())
+            .reserve(Pool::PlannedGraphics, bytes)
             .map_err(|_| "frame_memory")?;
         let _upload = budgets
-            .reserve(Pool::Temporary, ui.bytes())
+            .reserve(Pool::Temporary, bytes)
             .map_err(|_| "frame_memory")?;
         let Some(frame) = self.native.acquire(&self.window, size, replacement)? else {
             return Ok(());

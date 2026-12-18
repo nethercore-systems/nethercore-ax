@@ -185,7 +185,7 @@ fn reference_hud() {
                 if variant == "unclipped" { 4 } else { 5 }
             );
             assert_eq!(metrics["texture_upload"], size[0] == 640);
-            assert_eq!(metrics["texture_bytes"], 756);
+            assert_eq!(metrics["texture_bytes"], 25_952);
             assert_eq!(metrics["instance_bytes"], 9 * 52);
         }
         let mut report = scene.report.clone();
@@ -236,17 +236,17 @@ fn admission() {
     let live = || [Resident, PlannedGraphics, Temporary].map(|p| b.usage(p).live);
     let before = live();
     let costs = [
-        (Resident, 128 << 20, 756, "bitmap_resident"),
+        (Resident, 128 << 20, 25_952, "bitmap_resident"),
         (
             PlannedGraphics,
             128 << 20,
-            64 * 64 * 16 + 52 + 756,
+            64 * 64 * 16 + 52 + 25_952,
             "frame_memory",
         ),
         (
             Temporary,
             32 << 20,
-            canvas::Frame::CPU_PER_QUAD + 52 + 11 * 256,
+            canvas::Frame::CPU_PER_QUAD + 52 + 107 * 256,
             "bitmap_staging",
         ),
     ];
@@ -270,7 +270,11 @@ fn admission() {
     drop(pressure);
     assert_eq!(
         live(),
-        [before[0] + 756, before[1] + 756, View::RECORDING_BYTES]
+        [
+            before[0] + 25_952,
+            before[1] + 25_952,
+            View::RECORDING_BYTES
+        ]
     );
     assert_eq!(scene.submissions, 1);
     println!("exact fit: before={before:?} retained={:?}", live());

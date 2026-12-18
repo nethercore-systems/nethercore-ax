@@ -438,10 +438,10 @@ fn editable_room() -> Result<()> {
     app.click("ledger")?;
     let outdated = "Last import / Outdated sizes in bytes";
     let current = "Saved project / Bytes";
-    // Room's compressed entry is 693 bytes. Detaching the globe removes
+    // Room's compressed entry is 1312 bytes. Detaching the globe removes
     // its five-byte scene reference but leaves the packaged mesh intact.
-    let old = "final=2185 remaining=16775031";
-    let new = "final=2180 remaining=16775036";
+    let old = "final=2804 remaining=16774412";
+    let new = "final=2799 remaining=16774417";
     let check = |heading: &str, total: &str, scene: &str| -> Result<()> {
         let text = app.labels(SIZE)?;
         for expected in [heading, total, scene, "    1  code main.luau"] {
@@ -487,7 +487,7 @@ fn editable_room() -> Result<()> {
     stage(&app)?;
     check(
         current,
-        "final=2036 remaining=16775180",
+        "final=2655 remaining=16774561",
         "globe/mesh.json id=globe encoding=static-v1 original=285",
     )?;
     fs::write(&path, original)?;
@@ -959,24 +959,37 @@ fn preview_work() {
 // Check the visible bitmap, not the unbounded Luau label.
 fn painted_text(app: &App, size: [u32; 2], left: i32, top: i32, expected: &str) -> Result<()> {
     use font8x8::{BASIC_FONTS, UnicodeFonts};
-    let mut visible = vec![[0u8; 8]; expected.len()];
+    let bitmap = |ch| {
+        BASIC_FONTS
+            .get(ch)
+            .unwrap_or_else(|| BASIC_FONTS.get('?').unwrap())
+    };
+    let mut visible = vec![[0u8; 8]; expected.chars().count()];
     for q in app.dispatch("paint", "", [0.; 2], size)? {
-        let [x, y, _, _] = q.dst;
+        let canvas::Image::Glyph(canvas::LABEL_FONT, code) = q.image else {
+            continue;
+        };
+        let [x, y, w, h] = q.dst;
         let col = x - left - 8;
-        let row = y - top;
-        if q.clip[0] == left
-            && x < q.clip[2]
-            && (0..8).contains(&row)
-            && col >= 0
-            && let Some(bits) = visible.get_mut(col as usize / 8)
-        {
-            bits[row as usize] |= 1 << (col % 8);
+        if q.clip[0] != left || y != top || col < 0 {
+            continue;
+        }
+        assert_eq!((w, h, col % 8), (8, 8, 0));
+        let Some(ink) = visible.get_mut(col as usize / 8) else {
+            continue;
+        };
+        let glyph = bitmap(char::from_u32(code).unwrap());
+        for (j, bits) in glyph.into_iter().enumerate() {
+            if (q.clip[1]..q.clip[3]).contains(&(y + j as i32)) {
+                let width = (q.clip[2] - x).clamp(0, 8);
+                ink[j] |= bits & ((1u16 << width) - 1) as u8;
+            }
         }
     }
     for (bits, ch) in visible.iter().zip(expected.chars()) {
         assert_eq!(
             *bits,
-            BASIC_FONTS.get(ch).unwrap(),
+            bitmap(ch),
             "{size:?}: expected {expected}, got {:?}",
             app.labels(size)?
         );

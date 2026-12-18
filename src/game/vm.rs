@@ -72,6 +72,49 @@ unsafe extern "C-unwind" fn interrupt(l: State, gc: i32) {
     }
 }
 
+// Only the trusted paint wrapper holds this callback. Charge each row
+// before it enters the private list, while the original caller is live.
+unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
+    unsafe {
+        let kind = ffi::lua_tostring(l, 1);
+        if kind.is_null() {
+            ffi::lua_error(l);
+        }
+        let (name, fields) = match CStr::from_ptr(kind).to_bytes() {
+            b"rect" => ("rect", View::RECT_FIELDS),
+            b"mesh" => ("mesh", View::MESH_FIELDS),
+            b"sprite" => ("sprite", View::HUD_FIELDS),
+            b"text" => ("text", View::HUD_FIELDS),
+            _ => ffi::lua_error(l),
+        };
+        let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
+        let cost = fields as u32 + 1;
+        // Keep the last attempted row too. The interpreter can exhaust the
+        // shared allowance between two successful native charges.
+        diagnostic::draw_row(l, name, ffi::lua_tointeger(l, 2), cost, meter.remaining());
+        if meter.charge(cost).is_err() {
+            ffi::lua_pushnil(l);
+            ffi::lua_error(l);
+        }
+    }
+    0
+}
+
+// All counts originate in the wrapper. Check the combined payload again
+// before allocating native vectors against the retained view reservation.
+unsafe fn draw_rows<T>(l: State, available: &mut usize, out: &mut Vec<T>) -> usize {
+    unsafe {
+        ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
+        let count = ffi::lua_objlen(l, -1);
+        if count > *available / size_of::<T>() {
+            ffi::lua_error(l);
+        }
+        *available -= count * size_of::<T>();
+        out.reserve_exact(count);
+        count
+    }
+}
+
 impl Vm {
     #[cfg(test)]
     pub(super) fn requested_bytes(&self) -> u64 {
@@ -237,7 +280,7 @@ impl Vm {
                 .or((status == ffi::LUA_ERRMEM || memory).then_some(Stop::Memory))
         };
         if let Some(capture) = &self.diagnostics {
-            unsafe { capture.finish(self.l, status == ffi::LUA_ERRRUN && stop.is_none()) };
+            unsafe { capture.finish(self.l, status == ffi::LUA_ERRRUN, stop) };
         }
         unsafe { ffi::lua_settop(self.l, 0) };
         if status != ffi::LUA_OK || stop.is_some() {
@@ -302,27 +345,24 @@ impl Vm {
     // Called only inside Game::draw's save/restore pair. The trusted wrapper
     // bounds and validates the private dense list; no guest references escape.
     pub(super) fn draw(&mut self, slot: Option<u8>) -> Result<View, Fault> {
-        const LIMIT: usize = View::CAPACITY;
         const RESULTS: usize = 6;
-        const RECT_FIELDS: usize = 5;
-        const MESH_FIELDS: usize = 26;
-        const HUD_FIELDS: usize = 15;
-        // Reserve each list independently, including one lookup per row.
-        const NATIVE_UNITS: usize =
-            RESULTS + 9 + LIMIT * ((1 + RECT_FIELDS) + (1 + MESH_FIELDS) + (1 + HUD_FIELDS));
+        // Six results and up to nine camera fields. List work is metered by
+        // record_draw against the same budget as the interpreter.
+        let mut available = View::RECORDING_BYTES - size_of::<View>();
         let mut camera = None;
-        let mut rects = Vec::with_capacity(LIMIT);
-        let mut meshes = Vec::with_capacity(LIMIT);
-        let mut hud = Vec::with_capacity(LIMIT);
+        let mut rects = Vec::new();
+        let mut meshes = Vec::new();
+        let mut hud = Vec::new();
         let mut canvas = None;
-        self.run("draw", NATIVE_UNITS as u32, |l| unsafe {
+        self.run("draw", (RESULTS + 9) as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.draw".as_ptr());
             match slot {
                 Some(s) => ffi::lua_pushinteger(l, s.into()),
                 None => ffi::lua_pushnil(l),
             }
-            ffi::lua_pushinteger(l, LIMIT as _);
-            guest_call(l, 2, RESULTS as _);
+            ffi::lua_pushinteger(l, View::RECT_LIMIT as _);
+            ffi::lua_pushcfunction(l, record_draw);
+            guest_call(l, 3, RESULTS as _);
             if ffi::lua_isnil(l, -1) == 0 {
                 camera = Some(std::array::from_fn(|i| {
                     ffi::lua_rawgeti(l, -1, (i + 1) as _);
@@ -339,14 +379,10 @@ impl Vm {
                 ]);
             }
             ffi::lua_pop(l, 2);
-            ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
-            let count = ffi::lua_objlen(l, -1);
-            if count > LIMIT {
-                ffi::lua_error(l);
-            }
+            let count = draw_rows(l, &mut available, &mut hud);
             for i in 1..=count {
                 ffi::lua_rawgeti(l, -1, i as _);
-                let values: [i64; HUD_FIELDS] = std::array::from_fn(|j| {
+                let values: [i64; View::HUD_FIELDS] = std::array::from_fn(|j| {
                     ffi::lua_rawgeti(l, -1, (j + 1) as _);
                     let n = ffi::lua_tonumber(l, -1) as i64;
                     ffi::lua_pop(l, 1);
@@ -366,16 +402,12 @@ impl Vm {
                 });
             }
             ffi::lua_pop(l, 1);
-            ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
-            let count = ffi::lua_objlen(l, -1);
-            if count > LIMIT {
-                ffi::lua_error(l);
-            }
+            let count = draw_rows(l, &mut available, &mut meshes);
             for i in 1..=count {
                 ffi::lua_rawgeti(l, -1, i as _);
                 let mut seconds = None;
                 let mut lit = false;
-                let values: [f32; MESH_FIELDS] = std::array::from_fn(|j| {
+                let values: [f32; View::MESH_FIELDS] = std::array::from_fn(|j| {
                     ffi::lua_rawgeti(l, -1, (j + 1) as _);
                     let value = ffi::lua_tonumber(l, -1) as f32;
                     if j == 4 && ffi::lua_isnil(l, -1) == 0 {
@@ -426,14 +458,13 @@ impl Vm {
                 });
             }
             ffi::lua_pop(l, 1);
-            ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
-            let count = ffi::lua_objlen(l, -1);
-            if count > LIMIT {
+            let count = draw_rows(l, &mut available, &mut rects);
+            if count > View::RECT_LIMIT {
                 ffi::lua_error(l);
             }
             for i in 1..=count {
                 ffi::lua_rawgeti(l, -1, i as _);
-                let mut rect = [0; RECT_FIELDS];
+                let mut rect = [0; View::RECT_FIELDS];
                 for (j, value) in rect.iter_mut().enumerate() {
                     ffi::lua_rawgeti(l, -1, (j + 1) as _);
                     *value = ffi::lua_tonumber(l, -1) as i32;

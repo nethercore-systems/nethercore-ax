@@ -267,6 +267,23 @@ def check_faults(run, root, console, env):
         assert b'.luau' not in direct.stderr and b'drive vector' not in direct.stderr
         assert json.loads((stage / 'direct/report.json').read_bytes()) == report
 
+    # Public Console can identify a draw overrun without revealing the text.
+    (root / 'label-session.json').write_bytes((project / 'session.json').read_bytes())
+    for count, code in [(1000, 4), (100, 0)]:
+        text = 'A' * count
+        entry.write_text('local function noop() end\nreturn {init=noop,update=noop,'
+                         f'draw=function() ax.text(2,"{text}",0,0,0xffffffff) end}}')
+        run(f'export faults label-{count}.axrom')
+        args = f'draw label-{count}.axrom --session label-session.json --ticks 2 --neutral --out label-{count}'
+        result = cli(console, root, env, args, code)
+        report = json.loads((root / f'label-{count}/report.json').read_bytes())
+        assert report['exit'] == code and report['partial'] == bool(code)
+        if code:
+            assert report['reason'] == 'work_budget' and report.get('game_line') is None
+            assert b'AAAA' not in result.stderr and b'.luau' not in result.stderr
+            assert 'ax.text' in report['detail'] and '10000' in report['detail']
+            assert 'HUD quad' in report['detail'] and '16' in report['detail']
+
 
 def check_distribution(bin_dir, root, env):
     install = root / 'apps'

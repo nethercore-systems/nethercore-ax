@@ -148,20 +148,20 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
         end
     end
 
-    local inputs, first, view, rects, meshes, limit
+    local inputs, first, view, rects, meshes, rectLimit, record
     local hud, canvasWidth, canvasHeight
     local function coordinate(n) return integer(n, -2147483648, 2147483647) end
-    local function quad(id, code, sx, sy, sw, sh, x, y, w, h, rgba, clip)
-        assert(hud and #hud < limit, "HUD requires draw and available space")
+    local function style(id, x, y, rgba, clip)
+        assert(hud, "HUD requires draw")
         assert(integer(id, 0, 4294967295) and integer(rgba, 0, 4294967295))
-        assert(coordinate(x) and coordinate(y) and integer(w, 1, 2147483647) and integer(h, 1, 2147483647))
+        assert(coordinate(x) and coordinate(y))
         local l, t, r, b = 0, 0, 2147483647, 2147483647
         if clip ~= nil then
             assert(type(clip) == "table")
             l, t, r, b = clip[1], clip[2], clip[3], clip[4]
             assert(coordinate(l) and coordinate(t) and coordinate(r) and coordinate(b))
         end
-        hud[#hud + 1] = {id, code, sx, sy, sw, sh, x, y, w, h, rgba, l, t, r, b}
+        return l, t, r, b
     end
     local function random_u16() return math.random(0, 65535) end
     local function input(slot)
@@ -186,12 +186,20 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
         sprite = function(id, sx, sy, sw, sh, x, y, w, h, rgba, clip)
             assert(integer(sx, 0, 2147483647) and integer(sy, 0, 2147483647))
             assert(integer(sw, 1, 2147483647) and integer(sh, 1, 2147483647))
-            quad(id, -1, sx, sy, sw, sh, x, y, w, h, rgba, clip)
+            assert(integer(w, 1, 2147483647) and integer(h, 1, 2147483647))
+            local l, t, r, b = style(id, x, y, rgba, clip)
+            record("sprite", #hud + 1)
+            hud[#hud + 1] = {id, -1, sx, sy, sw, sh, x, y, w, h, rgba, l, t, r, b}
         end,
         text = function(font, s, x, y, rgba, clip)
-            assert(hud and type(s) == "string" and #s <= 4 * (limit - #hud))
+            assert(hud and type(s) == "string", "text requires draw and a string")
+            if #s == 0 then return end
+            local l, t, r, b = style(font, x, y, rgba, clip)
+            local w, h = if font == 2 then 8 else 6, if font == 2 then 8 else 10
             for _, code in utf8.codes(s) do
-                quad(font, code, 0, 0, 0, 0, x, y, 6, 10, rgba, clip)
+                assert(x <= 2147483647, "text exceeds coordinate range")
+                record("text", #hud + 1)
+                hud[#hud + 1] = {font, code, 0, 0, 0, 0, x, y, w, h, rgba, l, t, r, b}
                 x += 8
             end
         end,
@@ -205,7 +213,8 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
             camera = {eye[1],eye[2],eye[3],target[1],target[2],target[3],if mode == "perspective" then vertical else -vertical,near,far}
         end,
         mesh = function(x, y, z, rgb, clip, seconds)
-            assert(meshes and #meshes < limit, "mesh requires draw and available space")
+            assert(meshes, "mesh requires draw")
+            record("mesh", #meshes + 1)
             local asset, world = default, nil
             if type(x) == "string" then
                 asset, world = assets[x], y
@@ -251,7 +260,9 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
             if world then table.move(world, 1, 9, 18, meshes[#meshes]) end
         end,
         rect = function(x, y, w, h, rgb)
-            assert(rects and #rects < limit, "rect requires draw and available space")
+            assert(rects, "rect requires draw")
+            assert(#rects < rectLimit, "ax.rect exceeds 32 rectangles per view")
+            record("rect", #rects + 1)
             assert(integer(x, -2147483648, 2147483647) and integer(y, -2147483648, 2147483647))
             assert(integer(w, 1, 2147483647) and integer(h, 1, 2147483647))
             assert(integer(rgb, 0, 16777215))
@@ -293,10 +304,10 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
         return result
     end
     -- The host rolls back this whole call, including the freeze and closure cells.
-    local function paint(slot, capacity)
+    local function paint(slot, capacity, charge)
         view = {slot = slot, sample = cart.sample}
         freeze_tree(view)
-        rects, meshes, hud, limit = {}, {}, {}, capacity
+        rects, meshes, hud, rectLimit, record = {}, {}, {}, capacity, charge
         draw()
         return rects, meshes, hud, canvasWidth, canvasHeight, camera
     end

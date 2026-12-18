@@ -173,6 +173,7 @@ name = "ax-graphics"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
+ "font8x8",
  "glam",
  "wgpu",
 ]

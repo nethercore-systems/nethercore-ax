@@ -15,6 +15,9 @@ pub enum Image {
     Glyph(u32, u32),       // font handle, Unicode scalar
 }
 
+/// Fixed 8×8 ASCII face shared by Game labels and host widgets.
+pub const LABEL_FONT: u32 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Quad {
     pub image: Image,
@@ -80,9 +83,22 @@ impl Canvas {
     fn bounds(&self, edges: [i128; 4]) -> [u32; 4] {
         std::array::from_fn(|i| self.edge(i % 2, edges[i], 1))
     }
+
+    /// An expanded lookup never exceeds its projected destination, even
+    /// before scissoring. Short source axes use the inline instance cuts.
+    pub fn texels(&self, draws: &[Quad]) -> usize {
+        draws
+            .iter()
+            .map(|q| {
+                let [x, y, w, h] = q.dst.map(i128::from);
+                let [l, t, r, b] = self.bounds([x, y, x + w, y + h]);
+                Frame::texel_capacity(q.image, [r.saturating_sub(l), b.saturating_sub(t)])
+            })
+            .sum()
+    }
 }
 
-// Two small development atlases and the host scoreboard face. The outer
+// Two small development atlases and the host bitmap faces. The outer
 // texels distinguish region-local sampling from clamping to the whole image.
 const GUARD: [u8; 4] = [255, 0, 255, 255];
 const fn atlas(alpha: u8) -> [[u8; 4]; 12] {
@@ -93,7 +109,11 @@ const fn atlas(alpha: u8) -> [[u8; 4]; 12] {
 }
 const SOLID: [[u8; 4]; 12] = atlas(255);
 const FADE: [[u8; 4]; 12] = atlas(128);
-const FONT: [[u8; 4]; 165] = {
+// Keep the original scoreboard in the first five rows. Pack eight ASCII
+// cells per aligned row below it so every bitmap still uses one texture.
+const FONT_SIZE: [u32; 2] = [64, 5 + 12 * 8];
+const FONT_PIXELS: usize = (FONT_SIZE[0] * FONT_SIZE[1]) as usize;
+static FONT: [[u8; 4]; FONT_PIXELS] = {
     let digits = [
         [2, 5, 5, 5, 2],
         [2, 6, 2, 2, 7],
@@ -107,11 +127,21 @@ const FONT: [[u8; 4]; 165] = {
         [7, 5, 7, 1, 7],
         [7, 5, 5, 5, 7],
     ];
-    let mut pixels = [[0; 4]; 165];
+    let mut pixels = [[0; 4]; FONT_PIXELS];
     let mut i = 0;
-    while i < pixels.len() {
+    while i < 165 {
         if digits[i % 33 / 3][i / 33] & (4 >> (i % 3)) != 0 {
-            pixels[i] = [255; 4];
+            pixels[i / 33 * 64 + i % 33] = [255; 4];
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < FONT_PIXELS - 5 * 64 {
+        let col = i % 64;
+        let row = i / 64;
+        let code = 32 + row / 8 * 8 + col / 8;
+        if font8x8::legacy::BASIC_LEGACY[code][row % 8] & (1 << (col % 8)) != 0 {
+            pixels[5 * 64 + i] = [255; 4];
         }
         i += 1;
     }
@@ -119,7 +149,8 @@ const FONT: [[u8; 4]; 165] = {
 };
 
 pub const TEXTURE_BYTES: usize = size_of_val(&SOLID) + size_of_val(&FADE) + size_of_val(&FONT);
-pub const STAGING_BYTES: usize = (3 + 3 + 5) * w::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+pub const STAGING_BYTES: usize =
+    (3 + 3 + FONT_SIZE[1] as usize) * w::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -160,6 +191,7 @@ impl Frame {
             Image::Sprite(_, [_, _, w, h]) => {
                 usize::from(w > 4) * width as usize + usize::from(h > 5) * height as usize
             }
+            Image::Glyph(LABEL_FONT, _) => width as usize + height as usize,
             _ => 0,
         }
     }
@@ -218,6 +250,14 @@ impl Frame {
                         _ => 10,
                     };
                     (2, [index * 3, 0, 3, 5])
+                }
+                Image::Glyph(LABEL_FONT, code) => {
+                    let index = match code {
+                        32 => continue,
+                        33..=126 => code - 32,
+                        _ => u32::from(b'?') - 32,
+                    };
+                    (2, [index % 8 * 8, 5 + index / 8 * 8, 8, 8])
                 }
                 Image::Glyph(..) => {
                     self.missing_font += 1;
@@ -336,7 +376,7 @@ impl Bitmap {
         textures.extend([
             upload([4, 3], SOLID.as_flattened()),
             upload([4, 3], FADE.as_flattened()),
-            upload([33, 5], FONT.as_flattened()),
+            upload(FONT_SIZE, FONT.as_flattened()),
         ]);
         textures.extend(atlases.iter().map(|a| upload(a.size, a.pixels)));
         Self { pipeline, textures }
@@ -394,6 +434,44 @@ impl Bitmap {
             start = batch.end;
         }
         frame.batches.len()
+    }
+}
+
+#[test]
+fn labels_select_the_bundled_face_and_charge_visible_lookup_axes() {
+    use font8x8::{BASIC_FONTS, UnicodeFonts};
+    for ch in (' '..='~').chain(['\0', '\u{7f}', '☃']) {
+        let label = Quad {
+            image: Image::Glyph(LABEL_FONT, ch as u32),
+            dst: [0, 0, 8, 8],
+            rgba: u32::MAX,
+            clip: [0, 0, 8, 8],
+        };
+        for side in [5, 8, 16] {
+            let grid = Canvas::new([0, 0, side, side], Some([8, 8]));
+            let limit = grid.texels(&[label]);
+            let mut frame = Frame::with_texels(1, limit);
+            frame.view([side; 2], grid, &[label]);
+            assert_eq!(frame.missing_font, 0);
+            if ch == ' ' {
+                assert!(frame.instances.is_empty() && frame.texels.is_empty());
+                continue;
+            }
+            assert_eq!(frame.texels.len(), limit);
+            let src = frame.instances[0].source as usize;
+            let base = (src >> 16) * FONT_SIZE[0] as usize + (src & 0xffff);
+            let expected = BASIC_FONTS
+                .get(if ch.is_ascii_graphic() { ch } else { '?' })
+                .unwrap();
+            let lookup: Vec<_> = (0..side).map(|p| (2 * p + 1) * 8 / (2 * side)).collect();
+            assert_eq!(frame.texels, lookup.repeat(2));
+            for (j, bits) in expected.into_iter().enumerate() {
+                for x in 0..8 {
+                    let ink = if bits & (1 << x) != 0 { 255 } else { 0 };
+                    assert_eq!(FONT[base + j * 64 + x], [ink; 4], "{ch:?} at {x},{j}");
+                }
+            }
+        }
     }
 }
 

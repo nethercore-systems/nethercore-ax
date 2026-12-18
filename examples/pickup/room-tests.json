@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "buttons": ["move"],
+  "scenarios": [
+    {"name":"tie", "ticks":180, "held":[1,1], "expect":{"version":1,"seed":2,"tick":179,"scores":[1,0]}},
+    {"name":"second", "ticks":180, "held":[0,1], "expect":{"version":1,"seed":2,"tick":179,"scores":[0,1]}},
+    {
+      "name":"finish", "ticks":182, "held":[1,1],
+      "changes":[[179,[0,1]],[180,[0,0]]],
+      "expect":{"version":1,"seed":2,"tick":179,"scores":[0,1]},
+      "frames":"frames.json",
+      "replay":{
+        "remote":1,"from":179,"depth":2,"stalls":1,
+        "watches":[["travel",1],["travel",2],["path",1],["path",2]],
+        "checks":[[0,[1,1,1,401]], [178,[179,179,179,579]],
+                  [179,[179,180,179,580]], [180,[179,180,179,580]], [181,[179,180,179,580]]]
+      }
+    }
+  ]
+}
