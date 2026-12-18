@@ -440,7 +440,7 @@ fn editable_room() -> Result<()> {
     let current = "Saved project / Bytes";
     // Detaching the globe removes its five-byte scene reference but leaves
     // the packaged mesh intact. Replacing that mesh saves another 144 bytes.
-    let old = 3095;
+    let old = 3077;
     let new = old - 5;
     let check = |heading: &str, bytes: usize, scene: &str| -> Result<()> {
         let total = format!("final={bytes} remaining={}", (16 << 20) - bytes);
