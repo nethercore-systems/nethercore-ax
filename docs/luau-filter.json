@@ -80,8 +80,13 @@
       "error",
       "math",
       "math.abs",
+      "math.acos",
+      "math.asin",
+      "math.atan",
+      "math.atan2",
       "math.ceil",
       "math.clamp",
+      "math.cos",
       "math.deg",
       "math.e",
       "math.floor",
@@ -99,8 +104,10 @@
       "math.random",
       "math.round",
       "math.sign",
+      "math.sin",
       "math.sqrt",
       "math.sqrt2",
+      "math.tan",
       "math.tau",
       "random_u16",
       "rawequal",
@@ -117,6 +124,14 @@
   },
   "membership_sha256": "2904d6861db8e85e496b9e2a1c5f93c295d663cfe3a50c92cbe0c08f0a23b78d",
   "packages": {
+    "libm": {
+      "checksum": "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981",
+      "features": [
+        "arch",
+        "default"
+      ],
+      "version": "0.2.16"
+    },
     "luau0-src": {
       "checksum": "ab2f621c6f730cd6bce953ba86144e1c3acd1e7b4f0032bfac14d31ea2c9fb34",
       "features": [],

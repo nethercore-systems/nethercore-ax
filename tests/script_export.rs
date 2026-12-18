@@ -1465,7 +1465,7 @@ fn refusals_preserve_the_last_good_file() {
         "-- hello\nfor k in {} do end",
         "-- hello\nlocal n=#{}",
         "-- hello\nlocal s=`{ {1} }`",
-        "-- hello\nlocal n=2; n%=1",
+        "-- hello\nlocal n=2; n^=1",
         "-- hello\n-- bare\rCR",
     ] {
         fs::write(&entry, input).unwrap();

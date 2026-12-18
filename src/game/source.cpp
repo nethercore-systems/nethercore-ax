@@ -35,8 +35,7 @@ struct Policy : AstVisitor {
         return node->op != AstExprUnary::Op::Len || reject(node->location);
     }
     bool arithmetic(AstExprBinary::Op op, Location location) {
-        using Op = AstExprBinary::Op;
-        return (op != Op::Mod && op != Op::Pow) || reject(location);
+        return op != AstExprBinary::Op::Pow || reject(location);
     }
     bool visit(AstExprBinary* node) override { return arithmetic(node->op, node->location); }
     bool visit(AstStatCompoundAssign* node) override { return arithmetic(node->op, node->location); }
