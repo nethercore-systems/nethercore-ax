@@ -791,11 +791,11 @@ impl<'a> Scene<'a> {
         let dynamic = scene_bytes.saturating_add(hud.bytes() + hud.texel_bytes());
         let reserve = |bytes| self.budgets.reserve(Pool::PlannedGraphics, bytes);
         let current = native.as_ref().and_then(|(_, n)| n.output.as_ref());
-        let resizing = current.is_some_and(|(old, _)| *old != size);
         let can_retry = native.is_some() && !proof.check && self.submissions != 0;
         let refused = |report: &mut Value, reason| {
-            // Only a later interactive frame can wait for the next size event.
-            if can_retry && (resizing || reason == "frame_memory") {
+            // A later interactive frame can retry on a resize, a scale
+            // change or the next draw. Initial frames and checks must fail.
+            if can_retry {
                 report["refused_resize"] = json!(size);
                 report["resize_reason"] = json!(reason);
                 Ok(())
@@ -1522,12 +1522,15 @@ impl<'a> Host<'a> {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(s) if drawable => {
                 native.reconfigure = true;
-                if scene.submissions == self.frames.len() as u64
-                    && size == CHECK_SIZES[1]
-                    && s == PhysicalSize::from(size)
-                {
-                    self.resized = true;
-                }
+                // Acknowledge a current, changed client size. Initial and
+                // same-size notifications are common on Windows. Only the
+                // regression sequence cares which submission preceded it.
+                self.resized |= s == PhysicalSize::from(size)
+                    && if self.proof.check {
+                        scene.submissions == self.frames.len() as u64 && size == CHECK_SIZES[1]
+                    } else {
+                        native.output.as_ref().is_some_and(|(old, _)| *old != size)
+                    };
                 window.request_redraw();
             }
             #[cfg(windows)]
@@ -1857,6 +1860,9 @@ fn surface_admission() {
             );
             assert_eq!(b.usage(PlannedGraphics).live, 108 + 640 * 256 * 4);
             let window = host.active.as_ref().unwrap().0.clone();
+            host.event(events, WindowEvent::Resized(window.inner_size()))
+                .unwrap();
+            assert!(!host.resized);
             let size = PhysicalSize::<u32>::from(CHECK_SIZES[1]);
             let _ = window.request_inner_size(size);
             assert_eq!(window.inner_size(), size);
@@ -1876,6 +1882,7 @@ fn surface_admission() {
                     .reserve(PlannedGraphics, (128 << 20) - live - extra)
                     .unwrap();
                 host.event(events, WindowEvent::Resized(size)).unwrap();
+                assert!(host.resized);
                 if i == 0 {
                     let one = b.reserve(PlannedGraphics, 1).unwrap();
                     assert_eq!(host.active.as_ref().unwrap().2.capture_work, [0, 0]);

@@ -241,7 +241,9 @@ ax-console check-texture room.axrom --session session.json --ticks 1 --neutral -
 
 With `--size WIDTHxHEIGHT`, Console writes the final display pixels at that size. Each `frame-N.raw` contains four bytes per pixel, top down, with channel order in `graphics.format` in `report.json`. Check `artifacts[].frame.size`, `views`, `canvas_scale` and `charges`. Without `--size`, the two smaller regression sizes also exercise HDR readback on standard materials. The separate PNG requests in `run --frames` retain their own memory limits. Available display sizes depend on the adapter, game and [frame budgets](render-measurements.md).
 
-If a larger window exceeds the frame work or planned graphics budget, Console keeps the previous image. Shrink the window or leave fullscreen to resume rendering. The report records the rejected size in `graphics.refused_resize` and the cause in `graphics.resize_reason`. At 3840×2160 a single 3D view needs about 126.6 MiB of the 128 MiB graphics budget for output, color and depth alone. Large textures can put a scene over budget even on a capable display.
+In regular play, `graphics.resize_ack` means the window reported a drawable client size different from the configured surface. Initial and same-size events do not count. The flag stays true across later redraws. Use `graphics.last_frame.size` and `presented` to verify the resulting image independently. In `check-window` the acknowledgement requires the prescribed second size after all first-size submissions.
+
+If a later frame exceeds the work or planned graphics budget, Console keeps the previous image. Shrink the window, switch back with F10 or leave fullscreen to resume rendering. The report records the rejected size in `graphics.refused_resize` and the cause in `graphics.resize_reason`. At 3840×2160 a single 3D view needs about 126.6 MiB of the 128 MiB graphics budget for output, color and depth alone. Large textures can put a scene over budget even on a capable display.
 
 ## Local views
 
