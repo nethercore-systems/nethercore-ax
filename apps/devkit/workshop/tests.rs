@@ -301,6 +301,17 @@ repeat_song='song.mod'",
     for size in [small, SIZE] {
         for section in ["streams", "trackers", "summary"] {
             app.click_at(section, size)?;
+            let footer = size[1] as i32 - 24;
+            app.check("s.message == '' and not s.confirm")?;
+            if section != "summary" {
+                painted_text(&app, size, 8, footer, &prior.get::<String>(1)?)?;
+            }
+            // Screen::load refuses a dropped project while this edit is dirty.
+            let refusal = "Save changes before opening another project";
+            app.state.set("message", refusal)?;
+            painted_text(&app, size, 8, footer, refusal)?;
+            app.state.set("message", "Refresh cancelled.")?;
+            painted_text(&app, size, 8, footer, "Refresh cancelled.")?;
             app.dispatch("close", "", [0.; 2], size)?;
             app.check("s.dirty and s.confirm and not s.close")?;
             for status in ["Assets refreshed.", "Refresh cancelled."] {

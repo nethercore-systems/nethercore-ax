@@ -273,23 +273,35 @@ def check_distribution(bin_dir, root, env):
     kept = (root / 'kept.axrom').read_bytes()
     with (atlas / 'ax.toml').open('a') as manifest:
         manifest.write('7="last.png"\n')
-    for height, code in [(256, 1), (255, 0)]:
-        (atlas / 'last.png').write_bytes(png(None, (1023, height), filtered=bytes(4093 * height)))
-        report = run('export atlas kept.axrom', code).stdout
+    for width, height, code in [(1024, 256, 1), (65536, 1, 1), (1023, 256, 1), (1023, 255, 0)]:
+        pixels = bytes((4 * width + 1) * height)
+        (atlas / 'last.png').write_bytes(png(None, (width, height), filtered=pixels))
+        ordinary = run('export atlas kept.axrom', code)
         staged = run('export atlas staged.axrom --workshop', code).stdout
-        project = staged if code else json.loads(staged)['report'].encode()
-        for i in range(3, 8):
+        if code:
+            assert (root / 'kept.axrom').read_bytes() == kept
+        if width >= 1024:  # Atlas guard, not a finished cartridge.
+            assert not ordinary.stdout and ordinary.stderr == b'ax-devkit: ' + staged + b'\n', ordinary
+            assert b'final=' not in staged and b'reduce atlas dimensions' in staged
+            if width == 1024:
+                assert b'atlas block=16777276 over=60' in staged, staged
+            else:
+                assert b'65536x1' in staged and b'over=' not in staged, staged
+            report = project = staged
+        else:
+            report = ordinary.stdout
+            project = staged if code else json.loads(staged)['report'].encode()
+            if code:
+                assert b'over=1177' in project and b'reduce atlas dimensions' in project
+                assert b'over=1177' in report and b'reduce atlas dimensions' in report, report
+            else:
+                assert b'remaining=' in report and (root / 'kept.axrom').read_bytes() != kept
+        for i in range(7 if width >= 1024 else 3, 8):
             name = f'sheet{i}.png' if i < 7 else 'last.png'
             original = (atlas / name).stat().st_size
-            compiled = 1024 * 960 * 4 if i < 7 else 1023 * height * 4
+            compiled = 1024 * 960 * 4 if i < 7 else width * height * 4
             row = f'atlas {name} id={i} original={original} compiled={compiled} stored={compiled + 12}'.encode()
             assert row in report.splitlines() and row in project.splitlines(), (row, report, project)
-        if code:
-            assert b'over=1177' in project and b'reduce atlas dimensions' in project
-            assert b'over=1177' in report and b'reduce atlas dimensions' in report, report
-            assert (root / 'kept.axrom').read_bytes() == kept
-        else:
-            assert b'remaining=' in report and (root / 'kept.axrom').read_bytes() != kept
     run('copy pickup original')
     run('copy pickup edited')
     prior = set(root.glob('ax-test-*'))

@@ -90,7 +90,8 @@ impl From<&str> for Diagnostic {
     }
 }
 
-/// Compiler output is measured, never packaged.
+/// Compiler output is measured, never packaged. Display preserves the aggregate
+/// atlas totals; format the [`Build`] for the full CLI report with each sheet.
 #[derive(Debug)]
 pub struct Report {
     pub project_bytes: usize,
@@ -181,12 +182,8 @@ impl Report {
                 "atlases rgba8 stored={} resident={} planned_gpu={}",
                 self.atlas_bytes, self.atlas_bytes, self.atlas_pixels
             )?;
-            for a in atlases {
-                writeln!(
-                    f,
-                    "atlas {} id={} original={} compiled={} stored={}",
-                    a.name, a.id, a.original, a.compiled, a.stored
-                )?;
+            for atlas in atlases {
+                writeln!(f, "{atlas}")?;
             }
         }
         for m in &self.meshes {
@@ -285,7 +282,18 @@ struct AtlasCost {
     stored: usize,
 }
 
+impl fmt::Display for AtlasCost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "atlas {} id={} original={} compiled={} stored={}",
+            self.name, self.id, self.original, self.compiled, self.stored
+        )
+    }
+}
+
 /// An unpublished candidate may exceed the file or resident budget.
+/// Display writes the complete compiler report used by the DevKit CLI.
 pub struct Build {
     bytes: Vec<u8>,
     report: Report,
@@ -463,22 +471,27 @@ fn pack_atlases(
         let pixels = gltf::png::decode(&bytes, &mut grid, 0).map_err(|e| format!("{name}: {e}"))?;
         let [w, h] = grid.unwrap();
         let compiled = pixels.as_flattened().len();
-        let stored = 12 + compiled;
-        total += stored;
+        let cost = AtlasCost {
+            id: *id,
+            name: name.clone(),
+            original: bytes.len(),
+            compiled,
+            stored: 12 + compiled,
+        };
+        total += cost.stored;
         if total > MAX_PACKAGED_BYTES || w.max(h) > u16::MAX.into() {
+            let reason = if total > MAX_PACKAGED_BYTES {
+                format!("atlas block={total} over={}", total - MAX_PACKAGED_BYTES)
+            } else {
+                format!("atlas block={total} dimensions={w}x{h} limit=65535")
+            };
             return Err(Diagnostic::new(
                 "limit",
-                format!("{name}: reduce atlas dimensions"),
+                format!("{cost}\n{reason}: reduce atlas dimensions"),
             ));
         }
         if let Some((out, costs)) = &mut output {
-            costs.push(AtlasCost {
-                id: *id,
-                name: name.clone(),
-                original: bytes.len(),
-                compiled,
-                stored,
-            });
+            costs.push(cost);
             out.extend([*id, w, h].into_iter().flat_map(u32::to_le_bytes));
             out.extend_from_slice(pixels.as_flattened());
         }

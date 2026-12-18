@@ -173,7 +173,8 @@ return function(ui,s,examples,refreshAssets)
                 row(false,prompt..s.input:sub(-visible):gsub('[\128-\255]','?')..'_',8,height-68,width-16,28)
             end
             local audio = inspecting and (s.section=='streams' or s.section=='trackers')
-            row(false,s.confirm or audio and ledger[1] or s.message,8,height-34,width-16,28)
+            local status = if audio and s.message=='' then ledger[1] else s.message
+            row(false,s.confirm or status,8,height-34,width-16,28)
             return ancestor
         end
         if event == 'Escape' then

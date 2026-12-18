@@ -122,6 +122,7 @@ fn devkit_matches_direct_build_and_failed_publication() {
     let output = dir.join("game.axrom");
     let good = build(&dir).unwrap();
     assert_eq!(cli(&dir, &output, true), format!("{}\n", good.report()));
+    assert_eq!(good.to_string(), good.report().to_string());
     assert_eq!(fs::read(&output).unwrap(), good.bytes());
     assert_eq!(good.report().final_bytes, good.bytes().len());
     fs::write(dir.join("main.luau"), "return 7").unwrap();
@@ -140,6 +141,20 @@ fn devkit_matches_direct_build_and_failed_publication() {
     let error = build(&dir).err().unwrap();
     assert!(cli(&dir, &output, false).contains(&error));
     assert_eq!(fs::read(&output).unwrap(), edit.bytes());
+
+    fs::write(dir.join("main.luau"), ENTRY).unwrap();
+    fs::write(
+        dir.join("ax.toml"),
+        format!("{PROJECT}[atlases]\n3='riders.png'\n"),
+    )
+    .unwrap();
+    let original = fs::copy("examples/pickup/riders.png", dir.join("riders.png")).unwrap();
+    let atlas = build(&dir).unwrap();
+    let full = cli(&dir, &output, true);
+    assert_eq!(full, format!("{atlas}\n"));
+    let row = format!("atlas riders.png id=3 original={original} compiled=512 stored=524\n");
+    assert!(full.contains(&row));
+    assert_eq!(full.replace(&row, ""), format!("{}\n", atlas.report()));
     fs::remove_dir_all(dir).unwrap();
 }
 
