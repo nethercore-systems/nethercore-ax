@@ -26,6 +26,23 @@
           [6,[60,62,1,1,1,0]], [7,[60,62,1,1,1,0]]
         ]
       }
+    },
+    {
+      "name":"bank", "ticks":15, "held":[0,0],
+      "changes":[[1,[1,0]],[2,[0,0]]],
+      "axes":[[1,1,"aim",[16000,20000]]],
+      "expect":{"version":1,"seed":2,"tick":1,"scores":[1,0]},
+      "frames":"frames.json",
+      "replay":{
+        "remote":1,"from":1,"depth":12,"stalls":1,
+        "watches":[["shots",1],["score",1],["score",2],["rail",1]],
+        "checks":[[0,[0,0,0,0]], [1,[1,1,0,1]], [13,[1,1,0,1]]]
+      }
+    },
+    {
+      "name":"crossfire", "ticks":2, "held":[1,1],
+      "axes":[[0,1,"aim",[16000,20000]], [0,2,"aim",[-16000,20000]]],
+      "expect":{"version":1,"seed":2,"tick":0,"scores":[1,1]}
     }
   ]
 }

@@ -1,6 +1,6 @@
 //! First-playable host input policy. This fixture layout is not the cartridge ABI or wire format.
 pub mod cartridge;
-pub mod collision;
+mod collision;
 pub mod game;
 pub mod host;
 pub mod input;

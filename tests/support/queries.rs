@@ -15,7 +15,7 @@ use std::{cell::RefCell, rc::Rc};
 const CART: &str = include_str!("../../examples/queries/ax.toml");
 const SOURCE: &str = include_str!("../../examples/queries/main.luau");
 
-// Axis-box rows: metres x 2, ID for all three hits, dimension,
+// Box ray rows: metres x 2, ID for all three hits, dimension,
 // mask/exclusion winners, then invalid/unsupported/budget status digits.
 // The ray grazes y=0. Gate 9 at 1.5 m moves to 5.5 m on press;
 // 3 and 7 both enter at 3 m. No backend or captured output as oracle.
@@ -65,8 +65,8 @@ fn admission_and_recovery() {
         include_str!("../fixtures/invalid_queries.luau"),
     );
     c.command = "draw";
-    let r = c.run("validation", "10", "--neutral", 0);
-    assert_eq!(r["result"]["tick"], 9);
+    let r = c.run("validation", "14", "--neutral", 0);
+    assert_eq!(r["result"]["tick"], 13);
     c.export(CART, include_str!("../fixtures/ball_queries.luau"));
     let balls = c.run("balls", "16", "--neutral", 0);
     assert_eq!(balls["result"]["tick"], 15);
@@ -129,7 +129,7 @@ fn admission_and_recovery() {
 #[test]
 fn moved_rom_and_deep_correction() {
     ax_compile_worker();
-    replay("axis-box-v1", SOURCE, false);
+    replay("box-ray-v2", SOURCE, false);
     replay(
         "ball-v1",
         include_str!("../../examples/queries/balls.luau"),
