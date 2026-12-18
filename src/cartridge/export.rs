@@ -12,7 +12,7 @@ use std::{
     collections::BTreeSet,
     fmt,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     ops::Range,
     path::Path,
 };
@@ -21,6 +21,7 @@ use toml_edit::{Document, Item};
 pub mod document;
 mod gltf;
 mod modules;
+mod publication;
 mod streams;
 pub use streams::{RecordingCost, StreamReport};
 mod trackers;
@@ -332,46 +333,9 @@ impl Build {
         let _graphics = budgets
             .reserve(Pool::PlannedGraphics, self.report.planned_graphics())
             .map_err(|_| "planned graphics budget exceeded; simplify the mesh")?;
-        if output
-            .extension()
-            .is_none_or(|s| !s.eq_ignore_ascii_case("axrom"))
-            || output
-                .file_name()
-                .is_none_or(|s| s.as_encoded_bytes().contains(&b':'))
-            || output.symlink_metadata().is_ok_and(|m| !m.is_file())
-        {
-            return Err("choose a regular .axrom output file".into());
-        }
-        replace(output, &self.bytes, || Ok(())).map_err(|e| e.detail)
+        publication::output_file(output)?;
+        publication::replace(output, &self.bytes, true, |s| s, || Ok(()))
     }
-}
-
-fn replace(
-    output: &Path,
-    bytes: &[u8],
-    verify: impl FnOnce() -> Result<(), Diagnostic>,
-) -> Result<(), Diagnostic> {
-    let stage = output.with_added_extension("partial");
-    let mut file = File::create_new(&stage)
-        .map_err(|e| Diagnostic::new("io", format!("cannot create staging file: {e}")))?;
-    let result = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        if file.metadata()?.len() != bytes.len() as u64 {
-            return Err(io::Error::other("staged length changed"));
-        }
-        Ok(())
-    })();
-    drop(file);
-    let failed = |e| Diagnostic::new("io", format!("cannot publish file: {e}"));
-    let result = result
-        .map_err(failed)
-        .and_then(|()| verify())
-        .and_then(|()| fs::rename(&stage, output).map_err(failed));
-    if result.is_err() {
-        let _ = fs::remove_file(stage);
-    }
-    result
 }
 
 /// Read at most limit + 1 bytes so callers can reject oversized inputs.

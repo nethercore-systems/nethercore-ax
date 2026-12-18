@@ -98,8 +98,39 @@ fn import_focus() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let root = scratch.0.join("room");
     copy_room(&root)?;
-    let app = App::start(Some(&root))?;
+    let mut app = App::start(Some(&root))?;
     let size = [560, 540];
+    let jobs = Budgets::new(import::JOB);
+    let mut slot = None;
+    let kit = std::env::current_exe()?;
+    let long = format!("{}.axrom", "a".repeat(crate::launch::IDENTIFIER_BYTES - 6));
+    fs::write(scratch.0.join(&long), b"keep")?;
+    fs::create_dir(scratch.0.join("dir.axrom"))?;
+    for (name, reason) in [
+        ("../escape.axrom", "start with an ASCII letter or digit"),
+        ("sub/out.axrom", "use ASCII letters, digits or . _ -"),
+        ("NUL.axrom", "reserved device name; choose another name"),
+        ("dir.axrom", "choose a regular .axrom output file"),
+        ("ax.toml", "choose a regular .axrom output file"),
+        (&long[..], ""),
+    ] {
+        app.click_at("export", size)?;
+        app.dispatch("text", name, [0.; 2], size)?;
+        app.dispatch("Enter", "", [0.; 2], size)?;
+        app.request_import(&mut slot, &jobs, &kit, &scratch.0)?;
+        assert!(slot.is_none());
+        if reason.is_empty() {
+            app.highlighted("cancelExport", size)?;
+            painted_text(&app, size, 8, 140, "aa.axrom")?;
+        } else {
+            painted_text(&app, size, 8, 516, reason)?;
+        }
+        app.dispatch("Escape", "", [0.; 2], size)?;
+        app.request_import(&mut slot, &jobs, &kit, &scratch.0)?;
+        assert!(app.destination.is_none());
+        app.highlighted("export", size)?;
+    }
+    assert_eq!(fs::read(scratch.0.join(long))?, b"keep");
     app.click_at("assets", size)?;
     app.state.set("request", mlua::Nil)?;
     for (busy, action, replacement) in [
@@ -141,7 +172,7 @@ fn stage_assets(app: &App, root: &Path) -> Result<(Option<App>, Vec<String>)> {
         &dir.0.join("preview.axrom"),
         fs::File::create_new(dir.0.join("ledger"))?,
     )?;
-    app.refresh(&project.revision(), &dir.0, &budgets, |m| {
+    app.refresh(None, &project.revision(), &dir.0, &budgets, |m| {
         Ok(m.id.to_owned())
     })
 }
@@ -1394,6 +1425,241 @@ fn preview_input_limits() -> Result<()> {
     Ok(())
 }
 
+fn checked_pickup(root: &Path) -> Result<(App, Vec<u8>)> {
+    let mut app = edited_pickup(root)?;
+    app.click("check")?;
+    app.serve(root)?;
+    let preview = fs::read(app.play.as_ref().unwrap().1.0.join("run/game.axrom"))?;
+    assert_eq!(wait_for_console(&mut app, 30)?, "Run complete");
+    Ok((app, preview))
+}
+
+#[path = "../../../tests/support/glb.rs"]
+mod glb;
+
+#[test]
+#[ignore = "stage beside matching Console and DevKit; keeps moved ROMs for player checks"]
+fn paired_export() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let kit = std::env::current_exe()?
+        .with_file_name(format!("ax-devkit{}", std::env::consts::EXE_SUFFIX));
+    let moved = root.with_extension("handoff");
+    crate::launch::create(&moved)?;
+    println!("Workshop handoff: {}", moved.display());
+    let jobs = Budgets::new(import::JOB);
+    let budgets = Budgets::new(32 << 20);
+    let narrow = [560, 540];
+    let export = |app: &mut App, src: &str, name: &str, failure: Option<&str>| -> Result<()> {
+        let mut slot = None;
+        let mut assets = Vec::new();
+        let output = root.join(name);
+        let prior = fs::read(&output).ok();
+        let prior_cli = fs::read(root.join("cli.axrom")).ok();
+        app.click_at("export", narrow)?;
+        app.highlighted("submit", narrow)?;
+        app.dispatch("text", name, [0.; 2], narrow)?;
+        app.dispatch("Enter", "", [0.; 2], narrow)?;
+        app.request_import(&mut slot, &jobs, &kit, root)?;
+        if prior.is_some() {
+            painted_text(
+                app,
+                narrow,
+                8,
+                58,
+                "Replace this file in the current folder?",
+            )?;
+            app.highlighted("cancelExport", narrow)?;
+            app.dispatch("Tab", "", [0.; 2], narrow)?;
+            app.dispatch("Enter", "", [0.; 2], narrow)?;
+            app.request_import(&mut slot, &jobs, &kit, root)?;
+        }
+        assert!(slot.is_some(), "{}", app.labels(narrow)?);
+        while !app.poll_import(&mut slot, &mut assets, &budgets, |m| Ok(m.id.to_string()))? {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.play.is_none());
+        let cli = std::process::Command::new(&kit)
+            .args(["export", src, "cli.axrom"])
+            .current_dir(root)
+            .output()?;
+        let labels = app.labels(narrow)?;
+        if let Some(reason) = failure {
+            let error = app.state.get::<String>("importError")?;
+            assert_eq!(cli.status.code(), Some(1));
+            assert_eq!(
+                String::from_utf8(cli.stderr)?.trim_end(),
+                format!("ax-devkit: {error}")
+            );
+            assert!(
+                error.contains(reason) && labels.contains(reason),
+                "{labels}"
+            );
+            painted_text(app, narrow, 88, 20, "Export failed")?;
+            assert_eq!(fs::read(&output).ok(), prior);
+            assert_eq!(fs::read(root.join("cli.axrom")).ok(), prior_cli);
+            println!("{name}: {error}");
+        } else {
+            assert!(cli.status.success(), "{cli:?}");
+            assert!(!output.with_added_extension("partial").exists());
+            let data = fs::read(&output)?;
+            assert_eq!(fs::read(root.join("cli.axrom"))?, data);
+            let costs = app.state.get::<Table>("costs")?;
+            assert_eq!(
+                costs.get::<String>(2)?,
+                String::from_utf8(cli.stdout)?.trim_end()
+            );
+            painted_text(
+                app,
+                narrow,
+                88,
+                20,
+                &format!("Export / {} bytes", data.len()),
+            )?;
+            painted_text(app, narrow, 8, 516, "Export complete.")?;
+            println!(
+                "{name}: {:x}\n{}",
+                Sha256::digest(&data),
+                costs.get::<String>(2)?
+            );
+        }
+        app.click("back")?;
+        Ok(())
+    };
+    let room = root.join("room");
+    copy_room(&room)?;
+    let mut app = App::start(Some(&room))?;
+    export(&mut app, "room", "room.axrom", None)?;
+    app.click("node:pickup")?;
+    app.enter("field:base", "4607")?;
+    app.click("export")?;
+    app.check("s.dirty and not s.request and not s.panel")?;
+    painted_text(&app, narrow, 250, 516, "Save changes before export.")?;
+    app.click("save")?;
+    let mut app = App::start(Some(&room))?;
+    app.check("r.pickup.properties.base==4607 and not s.dirty")?;
+    export(&mut app, "room", "blue.axrom", None)?;
+    app.click("node:pickup")?;
+    app.enter("field:base", "16759576")?;
+    app.click("mesh")?;
+    app.click("choose:block")?;
+    app.click("save")?;
+    export(&mut app, "room", "box.axrom", None)?;
+
+    let (mut app, preview) = checked_pickup(root)?;
+    app.click("back")?;
+    export(&mut app, "mine", "edited.axrom", None)?;
+    assert_eq!(preview, fs::read(root.join("edited.axrom"))?);
+    let mut original = App::start(Some(&root.join("mine2")))?;
+    export(&mut original, "mine2", "original.axrom", None)?;
+    let pickup = root.join("mine2");
+    let manifest = pickup.join("ax.toml");
+    fs::write(
+        &manifest,
+        format!("mesh_source='mesh.glb'\n{}", fs::read_to_string(&manifest)?),
+    )?;
+    fs::write(
+        pickup.join("mesh.glb"),
+        glb::pack(
+            &glb::pickup(),
+            include_bytes!("../../../examples/pickup/mesh.bin"),
+        ),
+    )?;
+    fs::remove_file(pickup.join("mesh.json"))?;
+    export(
+        &mut App::start(Some(&pickup))?,
+        "mine2",
+        "packed.axrom",
+        None,
+    )?;
+
+    let flight = root.join("flight");
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "flight")
+        .unwrap()
+        .copy(&flight)?;
+    let app = App::start(Some(&flight))?;
+    app.click("save")?;
+    let mut app = App::start(Some(&flight))?;
+    app.click("assets")?;
+    let mut slot = None;
+    app.request_import(&mut slot, &jobs, &kit, root)?;
+    let mut assets = Vec::new();
+    while !app.poll_import(&mut slot, &mut assets, &budgets, |m| Ok(m.id.to_owned()))? {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(assets, ["kite", "wing"]);
+    export(&mut app, "flight", "flight.axrom", None)?;
+    let cart = root.join("flight.axrom");
+    let good = fs::read(&cart)?;
+    // Cancelling the CLI adapter means dropping its unpublished candidate.
+    drop(crate::devkit::Job::export(&flight, &cart)?);
+    app.enter("export", "flight.axrom")?;
+    app.request_import(&mut slot, &jobs, &kit, root)?;
+    app.click("replace")?;
+    app.request_import(&mut slot, &jobs, &kit, root)?;
+    assert!(slot.is_some());
+    app.dispatch("Escape", "", [0.; 2], narrow)?;
+    app.request_import(&mut slot, &jobs, &kit, root)?;
+    assert!(slot.is_none() && app.play.is_none());
+    assert_eq!(fs::read(&cart)?, good);
+    let partial = cart.with_added_extension("partial");
+    let cli_partial = root.join("cli.axrom.partial");
+    for p in [&partial, &cli_partial] {
+        fs::write(p, b"busy")?;
+    }
+    export(
+        &mut app,
+        "flight",
+        "flight.axrom",
+        Some("cannot create staging file"),
+    )?;
+    for p in [&partial, &cli_partial] {
+        assert_eq!(fs::read(p)?, b"busy");
+        fs::remove_file(p)?;
+    }
+    let sidecar = flight.join("wing/mesh.bin");
+    let bin = fs::read(&sidecar)?;
+    fs::remove_file(&sidecar)?;
+    export(&mut app, "flight", "flight.axrom", Some("wing/mesh.bin"))?;
+    fs::copy(root.join("flight.axrom"), moved.join("last-good.axrom"))?;
+    fs::write(&sidecar, &bin)?;
+    export(&mut app, "flight", "flight.axrom", None)?;
+    let source = flight.join("wing/mesh.gltf");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&source)?)?;
+    json["buffers"][0].as_object_mut().unwrap().remove("uri");
+    fs::write(
+        source.with_extension("glb"),
+        glb::pack(&json.to_string(), &bin),
+    )?;
+    fs::remove_file(&sidecar)?;
+    fs::remove_file(source)?;
+    let manifest = flight.join("ax.toml");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)?.replace("wing/mesh.gltf", "wing/mesh.glb"),
+    )?;
+    export(
+        &mut App::start(Some(&flight))?,
+        "flight",
+        "mixed.axrom",
+        None,
+    )?;
+    assert_eq!(
+        fs::read(root.join("mixed.axrom"))?,
+        fs::read(root.join("flight.axrom"))?
+    );
+    for name in [
+        "room", "blue", "box", "edited", "original", "packed", "flight", "mixed",
+    ] {
+        let file = format!("{name}.axrom");
+        fs::rename(root.join(&file), moved.join(&file))?;
+    }
+    Ok(())
+}
+
 fn wait_for_console(app: &mut App, seconds: u64) -> Result<String> {
     let start = Instant::now();
     while app.busy() {
@@ -2037,7 +2303,7 @@ fn paired_preview() -> Result<()> {
     assert!(a.state.get::<bool>("close")?);
     drop(a);
 
-    let mut pickup = edited_pickup(root)?;
+    let (_, rom) = checked_pickup(root)?;
     assert!(kit(&["copy", "pickup", "original"])?.status.success());
     assert_eq!(
         fs::read(root.join("mine/session.json"))?,
@@ -2048,10 +2314,7 @@ fn paired_preview() -> Result<()> {
         fs::read(&original)?,
         include_bytes!("../../../examples/pickup/round.luau")
     );
-    pickup.click("check")?;
-    pickup.serve(root)?;
-    let rom = fs::read(stage(&pickup).join("run/game.axrom"))?;
-    assert_eq!(finish(&mut pickup)?, "Run complete");
+
     assert!(kit(&["check", "mine", "same"])?.status.success());
     assert_eq!(rom, fs::read(root.join("same/game.axrom"))?);
     assert!(kit(&["check", "original", "baseline"])?.status.success());

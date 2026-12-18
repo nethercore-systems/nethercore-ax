@@ -43,6 +43,14 @@ DevKit launches carry a private build tag checked before Game admission. This ca
 
 Contributors: [verify a fresh installation](../CONTRIBUTING.md#check-the-distribution) without copying a release directory. For the independent score and pixel checks see [Race for one pickup](#race-for-one-pickup).
 
+## Export from Workshop on Windows
+
+1. Open DevKit from a private writable folder. Drop the project folder or `ax.toml` on the window. For an editable example, open **Examples**, choose **Local play** (Pickup), then **Duplicate**. Enter a new folder name. Tab and Shift+Tab move between actions; Enter activates one.
+2. In **Scene**, save changes first. For a Luau edit, save `main.luau` in your IDE and reopen **Source** to check it. **Run saved** launches a separate Console; stop it before exporting.
+3. Choose **Export** in **Scene** or **Assets**. Wait for any asset refresh to finish or cancel it. Enter a file name such as `race.axrom` in DevKit’s working folder (the same name rules as Duplicate, including the extension in the 128 bytes). Press Enter. If the file exists, check the full name and choose **Replace**. Escape cancels before publication. A completed replacement cannot be undone.
+4. Check the byte count and compiler report. Only a successful export publishes a ROM. On failure, correct the reported source or choose another destination and retry. For a changed `ax.toml`, reopen the project first. No session or project files are bundled beside the ROM.
+5. Move only `race.axrom` to the player. Open it with Console and select a matching session. For Pickup, export an untouched copy, then change `local reward = 1` to `local reward = 2` in the duplicate and export under a second name. Compare the winner’s points in both ROMs with the same session and controls.
+
 ## Inspect a moved ROM
 
 Drop a local `.axrom` onto DevKit to inspect it read-only. Back returns to the editor without replacing your project. Dropping another ROM replaces the report, even on failure. Use Previous/Next and Left/Right for longer reports. Preview shows the selected mesh with a reference material. For multiple meshes, use Previous mesh or Next mesh. Switching checks the ROM against the inspected bytes before loading the selected mesh. Cycle RGBA layers as base color and step through two poses per clip (start and midpoint for named clips, otherwise start and 0.5 s). Game-selected materials, continuous animation and audio playback are unavailable.

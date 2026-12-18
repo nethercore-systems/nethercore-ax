@@ -33,6 +33,7 @@ use winit::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 struct App {
+    destination: Option<import::Destination>,
     rom: Option<rom::Inspection>,
     play: Option<projects::Preview>,
     tests: projects::Panel,
@@ -201,6 +202,7 @@ impl App {
         Ok(Self {
             play: None,
             tests: Default::default(),
+            destination: None,
             rom: None,
             handler,
             vm,
@@ -413,11 +415,11 @@ impl<'a> Screen<'a> {
     fn load(&mut self, path: &Path, budgets: &'a Budgets) -> Result<()> {
         if Self::rom_drop(path) {
             let s = self.app.state.clone();
-            if self.app.busy() || s.get::<bool>("typing")? {
-                s.set(
-                    "message",
-                    "Stop the current run or finish naming the copy first.",
-                )?;
+            if self.app.busy()
+                || s.get::<bool>("typing")?
+                || s.get::<Option<String>>("panel")?.as_deref() == Some("export")
+            {
+                s.set("message", "Finish or cancel the current operation first.")?;
             } else {
                 self.app.tests = Default::default();
                 self.preview(Some(path), budgets)?;
@@ -575,9 +577,13 @@ impl<'a> Screen<'a> {
             }
             match self.app.state.get::<Option<String>>("request")?.as_deref() {
                 Some("romMesh") => self.preview(None, budgets)?,
-                Some("refresh" | "cancelImport") => {
-                    self.app
-                        .request_import(&mut self.import, imports, &std::env::current_exe()?)?
+                Some("refresh" | "cancelImport" | "export" | "replace" | "cancelExport") => {
+                    self.app.request_import(
+                        &mut self.import,
+                        imports,
+                        &std::env::current_exe()?,
+                        Path::new("."),
+                    )?
                 }
                 _ => match self.app.serve(Path::new(".")) {
                     Ok(Some(path)) => return self.load(&path, budgets),
