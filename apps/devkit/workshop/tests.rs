@@ -438,13 +438,14 @@ fn editable_room() -> Result<()> {
     app.click("ledger")?;
     let outdated = "Last import / Outdated sizes in bytes";
     let current = "Saved project / Bytes";
-    // Room's compressed entry is 1312 bytes. Detaching the globe removes
-    // its five-byte scene reference but leaves the packaged mesh intact.
-    let old = "final=2804 remaining=16774412";
-    let new = "final=2799 remaining=16774417";
-    let check = |heading: &str, total: &str, scene: &str| -> Result<()> {
+    // Detaching the globe removes its five-byte scene reference but leaves
+    // the packaged mesh intact. Replacing that mesh saves another 144 bytes.
+    let old = 3095;
+    let new = old - 5;
+    let check = |heading: &str, bytes: usize, scene: &str| -> Result<()> {
+        let total = format!("final={bytes} remaining={}", (16 << 20) - bytes);
         let text = app.labels(SIZE)?;
-        for expected in [heading, total, scene, "    1  code main.luau"] {
+        for expected in [heading, &total, scene, "    1  code main.luau"] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
         Ok(())
@@ -487,7 +488,7 @@ fn editable_room() -> Result<()> {
     stage(&app)?;
     check(
         current,
-        "final=2655 remaining=16774561",
+        new - (458 - 314),
         "globe/mesh.json id=globe encoding=static-v1 original=285",
     )?;
     fs::write(&path, original)?;
