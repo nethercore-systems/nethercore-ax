@@ -1,5 +1,6 @@
 -- Move a unit ball or a crate eight metres along the same lane.
-local crates = ax.session().params.crates == 1
+local params = ax.session().params
+local crates = params.crates == 1
 local tick, gate, score, rows = 0, 4, 0, {}
 local function update()
     if tick == 14 then return end
@@ -15,12 +16,30 @@ local function update()
     end
     local a,b,c = target(9,1,gate),target(7,2,6),target(3,2,6)
     local function sweep(set,exclude,cap)
-        return ax.query({"sweep",dim,point(0),body,if dim == 2 then {8,0} else {0,0,-8},set,3,exclude,cap})
+        return {"sweep",dim,point(0),body,if dim == 2 then {8,0} else {0,0,-8},set,3,exclude,cap}
     end
-    local hits,err = sweep({a,b,c},{},3)
+    local hits,err = ax.query(sweep({a,b,c},{},3))
     assert(err == nil and hits[4] == nil)
-    local prefix = sweep({c,b,a},{},2)
-    assert(prefix[3] == nil)
+    local excluded
+    if crates and params.group == 1 then
+        local reversed = {c,b,a}
+        local pair,why = ax.query({sweep(reversed,{},1),sweep(reversed,{9},1)})
+        assert(pair,why)
+        excluded = pair[2]
+        for i=1,2 do
+            local h = pair[i][1]
+            local expected = hits[if i==2 and hits[1][2]==9 then 2 else 1]
+            assert(pair[i][2] == nil and h[1] == expected[1] and h[2] == expected[2])
+            for k=3,5 do
+                for j=1,dim do assert(h[k][j] == expected[k][j]) end
+            end
+        end
+    else
+        local prefix = ax.query(sweep({c,b,a},{},2))
+        assert(prefix[3] == nil)
+        for i=1,2 do assert(prefix[i][1] == hits[i][1] and prefix[i][2] == hits[i][2]) end
+        excluded = ax.query(sweep({a,c,b},{9},1))
+    end
     local normal = if dim == 2 then {1,0} else {0,0,-1}
     for i=1,3 do
         local h = hits[i]
@@ -28,9 +47,7 @@ local function update()
         for j=1,dim do
             assert(h[3][j] == normal[j] and h[4][j] == at[j] and h[5][j] == at[j])
         end
-        if i < 3 then assert(prefix[i][1] == h[1] and prefix[i][2] == h[2]) end
     end
-    local excluded = sweep({a,c,b},{9},1)
     assert(excluded[1][1] == 0.5 and excluded[2] == nil)
     local zero = if dim == 2 then {0,0} else {0,0,0}
     local overlap = ax.query({"overlap",dim,point(3),body,zero,{a},1,{},1})
@@ -50,7 +67,7 @@ local function update()
         assert(overlap[1] == nil)
     end
     if not crates or dim == 3 then
-        local partial,why = sweep({a,b,c},{},3)
+        local partial,why = ax.query(sweep({a,b,c},{},3))
         assert(partial == nil and why == "budget")
     end
     score += hits[1][2]

@@ -1016,7 +1016,7 @@ fn main() -> ExitCode {
                 && (matches!(
                     e.reason,
                     "publish_failed" | "adapter" | "software_adapter" | "device"
-                ) || e.reason == "work_budget" && e.phase == "draw")
+                ) || e.reason == "work_budget" && matches!(e.phase, "draw" | "update"))
             {
                 let _ = writeln!(err, "{detail}");
             }

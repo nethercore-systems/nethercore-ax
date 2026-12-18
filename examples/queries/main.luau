@@ -31,9 +31,17 @@ local function update()
     assert(slope[2] == nil and first[1] == hits[1][1]*1.25 and first[2] == hits[1][2])
     local normal = point(-1,0)
     for i=1,dim do assert(first[3][i] == normal[i]) end
-    local filtered = ray(targets,2,{},1,3)
-    local excluded = ray(targets,3,{9},1,3)
+    -- Both sensors use the same targets and choose their own filters.
+    local sensors, why = ax.query({
+        {"ray",dim,point(0,0),point(4,0),3,targets,2,{},1,"normal"},
+        {"ray",dim,point(0,0),point(4,0),3,targets,3,{9},1,"normal"},
+    })
+    assert(sensors, why)
+    local filtered, excluded = sensors[1], sensors[2]
     assert(filtered[1][1] == 3 and excluded[1][1] == 3)
+    for i=1,dim do
+        assert(filtered[1][3][i] == normal[i] and excluded[1][3][i] == normal[i])
+    end
     local miss, ok = ray(targets,3,{},1,1)
     assert(ok == nil and miss[1] == nil)
     local bad, invalid = ax.query(false)
@@ -45,7 +53,8 @@ local function update()
     assert(none[1] == nil and pair[3] == nil)
     local inside = ax.query({"ray",dim,point(gate+0.5,0.5),point(1,0),0,{a},1,{},1})
     assert(inside[1][2] == 9 and inside[1][1] == 0 and 1/inside[1][1] > 0)
-    local partial, budget = ax.query({"ray",dim,point(0,0),point(4,0),6,targets,3,{},3,"normal"})
+    local lane = {a,b,c,box(11,1,7),box(12,1,8),box(13,1,9),box(14,1,10)}
+    local partial, budget = ax.query({"ray",dim,point(0,0),point(4,0),10,lane,3,{},7,"normal"})
     assert(partial == nil and ray({a},3,{},1,6)[1][2] == 9)
     local function code(s)
         return if s == "invalid" then 1 elseif s == "unsupported" then 2 elseif s == "budget" then 3 else 0
