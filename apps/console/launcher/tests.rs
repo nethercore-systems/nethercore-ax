@@ -220,6 +220,18 @@ fn peer_actions() {
     })
     .unwrap();
     assert!(menu.invited && !menu.waiting && !menu.close);
+    // A solo setup leaves only local play in either role.
+    menu.setup.as_mut().unwrap().0.teams.truncate(1);
+    for invited in [true, false] {
+        menu.invited = invited;
+        menu.dispatch("reset", [-1.; 2]).unwrap();
+        menu.dispatch("down", [32., 126.]).unwrap();
+        assert!(menu.dispatch("up", [32., 126.]).unwrap().0.is_nil());
+        let play = menu.dispatch("Enter", [-1.; 2]).unwrap().0;
+        assert_eq!(play.as_string().unwrap().as_bytes().as_ref(), b"play");
+    }
+    menu.session(Path::new("examples/pickup/session.json"))
+        .unwrap();
     menu.waiting = true;
     menu.invited = false;
     assert!(!key(&mut menu, "Escape"));

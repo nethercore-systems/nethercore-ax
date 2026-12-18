@@ -191,6 +191,20 @@ impl NonBlockingSocket<u8> for LocalOnly {
     }
 }
 
+fn local_history(
+    schema: &ActionSchema,
+    slots: usize,
+    window: usize,
+) -> Result<InputSession<Checkpoint>> {
+    InputSession::new(
+        &vec![PlayerType::Local; slots],
+        window,
+        schema.clone(),
+        LocalOnly,
+    )
+    .map_err(|_| Failure::host("session_failed", "game"))
+}
+
 fn check_compiler_input(source: &str) -> Result<()> {
     if source.len() > Game::COMPILER_INPUT {
         return Err(Failure::new(
@@ -437,13 +451,7 @@ impl<'a> Run<'a> {
             self.sender = Some(sender);
             receiver
         } else {
-            InputSession::new(
-                &vec![PlayerType::Local; slots],
-                window,
-                cart.clone(),
-                LocalOnly,
-            )
-            .map_err(|_| Failure::host("session_failed", "game"))?
+            local_history(&cart, slots, window)?
         };
         let seats = if spectator {
             self.identity["spectator"] = json!(true);
@@ -949,6 +957,7 @@ const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
   peer ROM --session FILE --ticks N SCRIPT --bind PORT [--late T] [--no-draw] --out NEW_DIR
 
 INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
+On Windows, window also accepts --split-kbm for live input.
 Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
 --frames selects offscreen Vulkan frames using a JSON request.
 --local-slots 1,3 previews this screen with slots 1 and 3 local. Supply every player's inputs.

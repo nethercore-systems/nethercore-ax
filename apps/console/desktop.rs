@@ -392,8 +392,15 @@ fn run(path: Option<PathBuf>) -> Result<()> {
         let result = desktop.menu.play(|menu, game, schema| {
             #[cfg(windows)]
             {
-                super::presentation::play(&mut events, menu.rom(), &budgets, game, schema)
-                    .map_err(|_| "Game stopped. Check cartridge and display settings.")
+                super::presentation::play(
+                    &mut events,
+                    menu.rom(),
+                    &budgets,
+                    game,
+                    schema,
+                    menu.slots(),
+                )
+                .map_err(|_| "Game stopped. Check cartridge and display settings.")
             }
             #[cfg(not(windows))]
             {

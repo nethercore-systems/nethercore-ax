@@ -1,6 +1,6 @@
 -- Bundled System application. Only the host resolves file and transport requests.
 local state = {}
-return function(event, x, y, names, selected, setup, message, windows, invited, waiting, seat, input, late, report)
+return function(event, x, y, names, selected, setup, slots, message, windows, invited, waiting, seat, input, late, report)
     local rows = {n=0}
     local function line(id, text, top)
         widgets.row(rows, id, text, 12, top, 456, 20, 468, 270)
@@ -21,14 +21,15 @@ return function(event, x, y, names, selected, setup, message, windows, invited, 
         end
     elseif selected then
         line(nil, selected, 4)
-        line(nil, 'Local: Space / right mouse    F8 Enable    F5 Reset', 26)
         if setup then
+            local controls = if slots == 1 then 'Space' else 'Space / right mouse'
+            line(nil, 'Local: '..controls..'    F8 Enable    F5 Reset', 26)
             line('play', 'Play: '..setup, 48)
         else
             line(nil, 'Select the session JSON supplied with this game.', 48)
         end
         line('session', 'Choose session file...', 70)
-        if setup then
+        if slots == 2 then
             line(nil, 'Loopback    F8 Enable Space    Esc Disconnect', 94)
             line(if invited then 'join' else 'host', if invited then 'Join' else 'Host - open second Console', 116)
             if not invited then line('seat', 'Host seat: '..seat, 138) end
@@ -52,7 +53,7 @@ return function(event, x, y, names, selected, setup, message, windows, invited, 
         if waiting then return if invited then 'close' else 'cancel' end
         if selected or #report > 0 then return 'back' end
     end
-    if not waiting and setup and state.focus == 'late' then
+    if not waiting and slots == 2 and state.focus == 'late' then
         if event == 'Backspace' then return 'erase' end
         if #event == 1 and event >= '0' and event <= '9' then return event end
     end

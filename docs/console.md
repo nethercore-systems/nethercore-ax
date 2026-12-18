@@ -20,7 +20,7 @@ ADR 0028 permits same-executable reproduction only. Keep the source ROM and orde
 
 Run `ax-devkit --help` or `ax-console --help` for an offline walkthrough. Each tool’s `--version` prints its own executable SHA-256, Luau runtime and tick rate. The Console hash matches `identity.player_sha256` in a run receipt.
 
-For a longer Windows playtest, open `ax-console game.axrom`, choose the matching session and select **Play**. The launcher has no CLI tick limit. DevKit `play` lasts 3,600 ticks (30 seconds at 120 Hz), and Console `--ticks` accepts 1 through 4,096. Live controls currently require two seats and one button action. Neutral or recorded runs can use other layouts.
+For a longer Windows playtest, open `ax-console game.axrom`, choose the matching session and select **Play**. The launcher has no CLI tick limit. DevKit `play` lasts 3,600 ticks (30 seconds at 120 Hz), and Console `--ticks` accepts 1 through 4,096. Windows live play supports one or two seats with one button action. Neutral or recorded runs can use other layouts.
 
 Open PowerShell in a private, writable Windows folder containing `ax-devkit.exe` and `ax-console.exe` from the same trusted build. Keep the installation separate from untrusted projects. Use a stable local filesystem with hard links. DevKit carries the example sources; no checkout, network, Cargo, Python or session setup is needed. For `copy` and Workshop **Duplicate**, choose a new folder in the current directory: 1–128 ASCII letters, digits, dots, hyphens or underscores. Start with a letter or digit, avoid reserved device names and don’t end with a dot. In Workshop, use Backspace to correct a refused name, Enter to retry or Escape to cancel. Both applications are GUI executables; wait explicitly and check the exit code before continuing.
 
@@ -408,6 +408,18 @@ The exporter already accepts [specific mesh and audio inputs](adr/0004-cartridge
 2. Import art and sound, inspect the mesh, [scrub a clip](https://github.com/nethercore-systems/nethercore-ax/issues/164) and [audition a cue](https://github.com/nethercore-systems/nethercore-ax/issues/165). Place two player spawns and [two instances of one pickup mesh](https://github.com/nethercore-systems/nethercore-ax/issues/256). Set their numeric `amount` fields to 25 and 10, then save.
 3. Use stable IDs in Luau, not source paths. In the [working records example](#read-two-placements-of-one-pickup), `west.mesh` identifies `pickup` and `west.properties.amount` sets the reward. [Completing references and keeping them through reimport](https://github.com/nethercore-systems/nethercore-ax/issues/248) is planned.
 4. [Run and stop](https://github.com/nethercore-systems/nethercore-ax/issues/222) an isolated Game in a separate Console process with ordinary grants. [Export the saved scene](https://github.com/nethercore-systems/nethercore-ax/issues/259) through the same compiler as the CLI and hand off the ROM, matching Console and controls.
+
+## Record one player on Windows
+
+Use a game and session that support one player. Run `ax-devkit play solo staged` or open the exported ROM with Console, choose the same session and select **Play**. Focus the window, release Space, press **F8**, then tap **Space**. The title shows one seat and counts ticks with a fresh press. Holding Space across a focus change requires releasing it before the next press. The mouse and F2 transfer are inactive.
+
+For a timed recording, `--split-kbm` uses the session's actual player count. In PowerShell, start in the new staged directory with the matching Console on PATH. Expect 44 bytes per tick for one player, 158,400 bytes in `live/inputs.bin`, and matching input hashes and results in both reports.
+
+```powershell
+ax-console window game.axrom --session session.json --ticks 3600 --split-kbm --out live
+Copy-Item live/inputs.bin,live/schema.json .
+ax-console run game.axrom --session session.json --ticks 3600 --input-schema schema.json --inputs inputs.bin --out replay
+```
 
 ## Record two local seats in a Windows window
 

@@ -141,6 +141,8 @@ fn reset_and_switch() {
     }
     let session = root.join("two players.json");
     fs::copy(pickup.join("session.json"), &session).unwrap();
+    let solo = root.join("solo.json");
+    fs::write(&solo, r#"{"version":1,"mode":"pickup-duel","player_count":1,"slots":[1],"teams":[1],"seed":2,"params":{},"starting_saves":[null]}"#).unwrap();
     let save = root.join("progress.sav");
     fs::write(&save, b"keep").unwrap();
     let a = root.join("A race.axrom");
@@ -151,6 +153,9 @@ fn reset_and_switch() {
     ] {
         fs::copy(source, project.join("main.luau")).unwrap();
         if path == &b {
+            let manifest = project.join("ax.toml");
+            let source = fs::read_to_string(&manifest).unwrap();
+            fs::write(manifest, source.replace("[[2],", "[[1, 1], [2],")).unwrap();
             let module = project.join("probe.luau");
             let entry = project.join("main.luau");
             let body = fs::read_to_string(&entry).unwrap();
@@ -173,9 +178,13 @@ fn reset_and_switch() {
     fs::remove_dir_all(project).unwrap();
     let budgets = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();
-    let mut initial = [None, None];
-    for (turn, path) in [&a, &b, &a, &b, &a].into_iter().enumerate() {
+    let mut initial = [None, None, None];
+    let race = (&a, &session);
+    let duel = (&b, &session);
+    let rounds = [race, duel, race, (&b, &solo), race, duel, race];
+    for (turn, (path, setup)) in rounds.into_iter().enumerate() {
         let sprint = path == &b;
+        let count = if setup == &solo { 1 } else { 2 };
         if turn == 0 {
             menu.select(route(&[path.into()]).unwrap().unwrap())
                 .unwrap();
@@ -197,20 +206,21 @@ fn reset_and_switch() {
             !menu
                 .event("Enter", [-1.; 2], |s| {
                     assert_eq!(s, Choice::Session);
-                    Ok(Some(session.clone()))
+                    Ok(Some(setup.clone()))
                 })
                 .unwrap()
         );
         assert!(menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap());
         let mut launches = 0;
-        menu.play(|_, game, schema| {
-            let mut seats = Seats::<u8>::new(&schema, 2, 0).unwrap();
-            let mut live = Offline::new(game, schema).unwrap();
+        menu.play(|menu, game, schema| {
+            let mut seats = Seats::<u8>::new(&schema, menu.slots(), 0).unwrap();
+            let mut live = Offline::new(game, schema, menu.slots()).unwrap();
             assert_eq!(live.game.frame(), 0);
             assert!(live.game.confirmed_result().is_none());
-            let slots = &[Some(1), Some(2)];
+            let slots = &[Some(1), Some(2)][..count];
+            assert_eq!(live.locals, slots);
             let clean = live.game.draw(slots).unwrap();
-            let reference = initial[usize::from(sprint)].get_or_insert(clean);
+            let reference = initial[if sprint { count } else { 0 }].get_or_insert(clean);
             assert_eq!(&live.game.draw(slots).unwrap(), reference);
             seats.queue_sprint();
             for ms in [8, 16, 40, 70, 100] {
@@ -221,7 +231,11 @@ fn reset_and_switch() {
             if sprint {
                 let result = live.game.confirmed_result().unwrap();
                 assert_eq!(result.tick, 6);
-                assert_eq!(result.outcome.values, [(1, 3), (2, 0)].into());
+                let points = [(1, 3), (2, 0)];
+                assert_eq!(
+                    result.outcome.values,
+                    points[..count].iter().copied().collect()
+                );
             } else {
                 assert!(live.game.confirmed_result().is_none());
             }
@@ -238,6 +252,7 @@ fn reset_and_switch() {
         assert_eq!(fs::read(&save).unwrap(), b"keep");
     }
     assert_ne!(initial[0], initial[1]);
+    assert_ne!(initial[1], initial[2]);
     fs::remove_dir_all(root).unwrap();
 }
 #[test]
@@ -250,9 +265,9 @@ fn peer_progress() {
     let game = crate::pickup(&mut slot);
     let asset = slot.installed().unwrap();
     let schema = asset.actions().unwrap().unwrap();
-    let mut seats = Seats::<u8>::peer(&schema).unwrap();
+    let mut seats = Seats::<u8>::new(&schema, 1, 0).unwrap();
     seats.queue_sprint();
-    let mut live = Offline::new(game, schema.clone()).unwrap();
+    let mut live = Offline::new(game, schema.clone(), 2).unwrap();
     let mut scene = Scene::offscreen(asset, &budgets, Generation::default()).unwrap();
     let dir = std::env::temp_dir().join(format!("peer-progress-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -461,7 +476,7 @@ fn every_redraw() {
         (2, true, Some(0)),
         (1, false, None),
     ] {
-        let mut seats = Seats::<u8>::peer(&schema).unwrap();
+        let mut seats = Seats::<u8>::new(&schema, 1, 0).unwrap();
         seats.queue_sprint();
         let samples = vec![crate::Sample::default(); if recorded { count as usize } else { 0 }];
         let mut calls = 0;

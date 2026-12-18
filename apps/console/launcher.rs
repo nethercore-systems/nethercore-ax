@@ -202,13 +202,16 @@ impl<'a> Launcher<'a> {
         let bytes = super::files::bounded(file(path, "json")?, "session", input::JSON_LIMIT)
             .map_err(|_| error)?;
         let (ctx, _) = input::session_bytes(&bytes).map_err(|_| error)?;
-        if ctx.teams.len() != 2 {
-            return Err("Choose a session for two players.");
+        if !(1..=2).contains(&ctx.teams.len()) {
+            return Err("Choose a session for one or two players.");
         }
         let name = format!("{}  Seed {}", ctx.mode, ctx.seed);
         self.setup = Some((ctx, name));
         self.message = "";
         Ok(())
+    }
+    pub fn slots(&self) -> usize {
+        self.setup.as_ref().map_or(0, |(ctx, _)| ctx.teams.len())
     }
     fn dispatch(
         &self,
@@ -224,6 +227,7 @@ impl<'a> Launcher<'a> {
                     self.recent.iter().map(|p| label(p)).collect::<Vec<_>>(),
                     self.selected.as_deref().map(label),
                     self.setup.as_ref().map(|s| s.1.as_str()),
+                    self.slots(),
                     self.message,
                     cfg!(windows),
                     self.invited,
@@ -287,7 +291,7 @@ impl<'a> Launcher<'a> {
                 #[cfg(windows)]
                 b"host" | b"join"
                     if !self.waiting
-                        && self.setup.is_some()
+                        && self.slots() == 2
                         && self.selected.is_some()
                         && (s.as_bytes().as_ref() == b"join") == self.invited =>
                 {
