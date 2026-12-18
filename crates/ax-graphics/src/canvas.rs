@@ -26,6 +26,13 @@ pub struct Quad {
     pub clip: [i32; 4], // half-open left, top, right, bottom
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scale {
+    #[default]
+    Integer,
+    Fit,
+}
+
 pub struct Canvas {
     // Target coordinate = (origin + logical coordinate * step) / denominator.
     // Keep the centered fit exact, including half pixels and fractional texel edges.
@@ -37,11 +44,19 @@ pub struct Canvas {
 
 impl Canvas {
     /// Nonempty host view in target pixels, optional nonzero logical dimensions.
-    pub fn new([x, y, w, h]: [u32; 4], logical: Option<[u32; 2]>) -> Self {
+    pub fn new(view: [u32; 4], logical: Option<[u32; 2]>) -> Self {
+        Self::scaled(view, logical, Scale::Integer)
+    }
+
+    pub fn scaled([x, y, w, h]: [u32; 4], logical: Option<[u32; 2]>, scale: Scale) -> Self {
         let [lw, lh] = logical.unwrap_or([w, h]).map(i128::from);
         let [x, y, w, h] = [x, y, w, h].map(i128::from);
         let (n, d) = if w * lh <= h * lw { (w, lw) } else { (h, lh) };
-        let (n, d) = if n >= d { (n / d, 1) } else { (n, d) };
+        let (n, d) = if scale == Scale::Integer && n >= d {
+            (n / d, 1)
+        } else {
+            (n, d)
+        };
         Self {
             origin: [(2 * x + w) * d - lw * n, (2 * y + h) * d - lh * n],
             logical: [lw, lh],
@@ -172,6 +187,7 @@ pub struct Frame {
     instances: Vec<Instance>,
     texels: Vec<u32>,
     batches: Vec<Batch>,
+    pub covered_pixels: usize,
     pub missing_sprite: usize,
     pub missing_font: usize,
     pub invalid_region: usize,
@@ -201,6 +217,7 @@ impl Frame {
             instances: Vec::with_capacity(count),
             texels: Vec::with_capacity(texels),
             batches: Vec::with_capacity(count),
+            covered_pixels: 0,
             missing_sprite: 0,
             missing_font: 0,
             invalid_region: 0,
@@ -270,6 +287,8 @@ impl Frame {
             if x0.max(l) >= x1.min(r) || y0.max(t) >= y1.min(b) {
                 continue;
             }
+            let area = (x1.min(r) - x0.max(l)) as usize * (y1.min(b) - y0.max(t)) as usize;
+            self.covered_pixels = self.covered_pixels.saturating_add(area);
             let nx = |v| 2. * v as f32 / width as f32 - 1.;
             let ny = |v| 1. - 2. * v as f32 / height as f32;
             // Inline short cut lists. Otherwise expand the same exact cuts into
@@ -527,6 +546,7 @@ fn only_consecutive_visible_compatible_quads_merge() {
     assert_eq!(runs, [(0, 2), (1, 3), (0, 4), (0, 5)]);
     assert_eq!(frame.batches[0].clip, [8, 0, 16, 8]);
     assert_eq!(frame.batches[3].clip, [9, 1, 10, 2]);
+    assert_eq!(frame.covered_pixels, 4 * 8 * 8 + 1);
 }
 
 #[test]
@@ -575,6 +595,24 @@ fn fractional_pointer_excludes_adjacent_views() {
         }
     }
     assert!(leaks.is_empty(), "adjacent view hits: {leaks:?}");
+}
+
+#[test]
+fn fitting_a_canvas_uses_the_same_fractional_edges_for_drawing_and_input() {
+    let view = [100, 0, 900, 500];
+    let logical = Some([320, 200]);
+    let integer = Canvas::new(view, logical);
+    let fit = Canvas::scaled(view, logical, Scale::Fit);
+    assert_eq!(integer.bounds([0, 0, 320, 200]), [230, 50, 870, 450]);
+    assert_eq!(fit.bounds([0, 0, 320, 200]), [150, 0, 950, 500]);
+    assert_eq!(fit.pointer([150., 0.]), Some([0., 0.]));
+    assert_eq!(fit.pointer([550., 250.]), Some([160., 100.]));
+    assert_eq!(fit.pointer([950., 250.]), None);
+    assert_eq!(fit.pointer([149.5, 250.]), None);
+    assert_eq!(
+        Canvas::scaled(view, None, Scale::Fit).pointer([999., 5.]),
+        Some([899., 5.])
+    );
 }
 
 #[test]

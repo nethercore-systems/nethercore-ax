@@ -12,9 +12,10 @@ use ax_core::cartridge::{
     Rom, StaticMesh,
     budget::{Pool, Reservation},
 };
+use ax_core::input::MAX_SLOTS;
 use ax_graphics::{
     Blit, DEPTH, Draw, HDR, Lighting, Material, Mesh, MeshRenderer, Surface, Targets, attachment,
-    canvas::{self, Bitmap, Canvas},
+    canvas::{self, Bitmap, Canvas, Scale},
     display::Display,
     texture,
 };
@@ -39,7 +40,7 @@ use winit::{
     dpi::PhysicalSize,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    window::{Window, WindowId},
+    window::{Fullscreen, Window, WindowId},
 };
 
 // One owner per installation. Neither a pending recording nor a device
@@ -52,6 +53,14 @@ pub struct Recording {
     predicted: bool,
     views: Vec<View>,
     owner: Weak<AtomicBool>,
+}
+
+// Admission and encoding must use the very same camera and sampled pose.
+struct PreparedViews<'a> {
+    views: &'a [View],
+    cameras: [(Vec3, Mat4); MAX_SLOTS],
+    palettes: Vec<[f32; 16]>,
+    exceeds_work: bool,
 }
 
 // Integer boundaries partition every column, including odd window widths.
@@ -96,10 +105,89 @@ impl Generation {
     }
 }
 const DEFAULT_CAMERA: [f32; 9] = [0., 0., 4., 0., 0., 0., -2., 0., 8.];
-const SIZES: [[u32; 2]; 2] = [[640, 256], [768, 320]];
+const CHECK_SIZES: [[u32; 2]; 2] = [[640, 256], [768, 320]];
+
+// Leave space for the desktop and window frame. Fullscreen and subsequent
+// resizes follow the drawable size, with no fixed aspect or resolution.
+fn play_size(monitor: Option<PhysicalSize<u32>>) -> [u32; 2] {
+    let Some(size) = monitor else {
+        return [1280, 720];
+    };
+    let unit = ((size.width / 16).min(size.height / 9) * 5 / 6).clamp(1, 120);
+    [16 * unit, 9 * unit]
+}
 
 fn has_overrides(view: &View) -> bool {
     view.meshes.iter().any(|m| m.surface != Surface::default())
+}
+
+fn camera(view: &View, aspect: f32) -> Result<(Vec3, Mat4)> {
+    let [x, y, z, tx, ty, tz, v, near, far] = view.camera.unwrap_or(DEFAULT_CAMERA);
+    let eye = Vec3::new(x, y, z);
+    let target = Vec3::new(tx, ty, tz);
+    if view.camera.is_some()
+        && (near <= 0.
+            || far <= near
+            || v == 0.
+            || v >= std::f32::consts::PI
+            || (target - eye).cross(Vec3::Y).try_normalize().is_none())
+    {
+        return Err(unsupported("camera_range"));
+    }
+    let projection = if v > 0. {
+        perspective(v, aspect, near, far)
+    } else {
+        let half = -v * 0.5;
+        orthographic(-half * aspect, half * aspect, -half, half, near, far)
+    };
+    let clip = projection * look_at_mat4(eye, target, Vec3::Y);
+    if !clip.is_finite() {
+        return Err(unsupported("camera_range"));
+    }
+    Ok((eye, clip))
+}
+
+// Bound a draw using the same affine basis and posed bounds as the
+// vertex pass. For visible NDC x in [-1,1], (w + dw) x = X + dX, so
+// |w x - X| <= |dX| + |dw|. This also bounds triangles crossing a clip plane.
+fn projected_pixels(
+    clip: Mat4,
+    draw: &ax_core::game::MeshDraw,
+    bounds: [[f32; 3]; 2],
+    size: Option<[u32; 2]>,
+) -> Result<usize> {
+    let [lo, hi] = bounds.map(Vec3::from);
+    let offset = Vec3::from(draw.offset);
+    let world = glam::Mat3::from_cols_array(&draw.basis).abs() * lo.abs().max(hi.abs());
+    let magnitude = clip.abs() * (world + offset.abs()).extend(1.);
+    if !magnitude.is_finite() {
+        return Err(unsupported("transform_range"));
+    }
+    let Some([width, height]) = size else {
+        return Ok(0); // Full coverage already fits. Only check the transform.
+    };
+    let center = clip * offset.extend(1.);
+    // Include rounding of the two matrix products and translation even
+    // under cancellation. Fall back to the full view at the eye.
+    let radius =
+        clip.abs() * world.extend(0.) + magnitude.max(glam::Vec4::ONE) * (32. * f32::EPSILON);
+    if !radius.is_finite() || !center.is_finite() {
+        return Ok(width as usize * height as usize);
+    }
+    // Reject a whole bound only if it lies outside one clip plane. In
+    // particular a light beside or behind the eye can have w close to zero.
+    let far_w = center.w + radius.w;
+    if far_w < 0. || center.x.abs() > far_w + radius.x || center.y.abs() > far_w + radius.y {
+        return Ok(1);
+    }
+    if center.w <= radius.w {
+        return Ok(width as usize * height as usize);
+    }
+    let span = |n: u32, r: f32| {
+        let pixels = n as f32 * ((r + radius.w) / center.w);
+        (pixels.ceil() + 2.).min(n as f32) as usize
+    };
+    Ok(span(width, radius.x) * span(height, radius.y))
 }
 
 fn unsupported(reason: &'static str) -> Failure {
@@ -161,6 +249,7 @@ struct Retained<'a> {
 enum Target {
     Standard,
     CheckTexture,
+    Display,
     Capture(capture::Request),
 }
 
@@ -177,6 +266,8 @@ pub(super) struct Scene<'a> {
     blit: Blit,
     format: w::TextureFormat,
     hdr_copy: bool,
+    display_only: bool,
+    scale: Scale,
     capture: Option<capture::Request>,
     report: Value,
     submissions: u64,
@@ -223,7 +314,7 @@ impl<'a> Scene<'a> {
         frame.predicted = predicted;
         self.frame(
             &frame,
-            SIZES[0],
+            CHECK_SIZES[0],
             None,
             &mut Proof {
                 check: true,
@@ -267,6 +358,7 @@ impl<'a> Scene<'a> {
         target: Target,
     ) -> Result<(Self, Option<Display>)> {
         let observe = matches!(target, Target::CheckTexture);
+        let display_only = matches!(target, Target::Display);
         let capture = match target {
             Target::Capture(request) => Some(request),
             _ => None,
@@ -282,7 +374,7 @@ impl<'a> Scene<'a> {
         let info = adapter.get_info();
         let display = surface
             .map(|s| {
-                Display::unconfigured(&adapter, device.clone(), queue.clone(), s, SIZES[0], check)
+                Display::unconfigured(&adapter, device.clone(), queue.clone(), s, [1, 1], check)
                     .map_err(unsupported)
             })
             .transpose()?;
@@ -384,6 +476,8 @@ impl<'a> Scene<'a> {
             bitmap: None,
             capture,
             hdr_copy: uses(HDR).contains(U::COPY_SRC),
+            display_only,
+            scale: Scale::Integer,
             blit,
             format,
             report,
@@ -404,54 +498,66 @@ impl<'a> Scene<'a> {
         Ok(())
     }
 
+    fn prepare_views<'v>(
+        &self,
+        views: &'v [View],
+        [span, height]: [u32; 2],
+        palette_bytes: usize,
+        full_coverage_fits: bool,
+        hud_pixels: usize,
+    ) -> Result<PreparedViews<'v>> {
+        let mut cameras = [(Vec3::ZERO, Mat4::IDENTITY); MAX_SLOTS];
+        let mut palettes = vec![[0.; 16]; palette_bytes / 64];
+        let mut remaining = palettes.as_mut_slice();
+        // Only refine the conservative full-view bound for large frames.
+        let size = (!full_coverage_fits).then_some([span, height]);
+        let mut work = hud_pixels.saturating_mul(2);
+        for (i, view) in views.iter().enumerate() {
+            cameras[i] = camera(view, span as f32 / height as f32)?;
+            for draw in &view.meshes {
+                let retained = &self.assets[draw.asset];
+                let asset = &retained.asset;
+                let mut bounds = asset.bounds;
+                if let Some(skin) = asset.skin {
+                    let (pose, rest) = remaining.split_at_mut(skin.joint_count());
+                    remaining = rest;
+                    skin.sample_clip(draw.clip.into(), draw.seconds, pose)
+                        .map_err(|_| unsupported("pose_range"))?;
+                    bounds = surface::pose_bounds(bounds, pose).map_err(unsupported)?;
+                }
+                let area = projected_pixels(cameras[i].1, draw, bounds, size)?;
+                work = work.saturating_add(retained.mesh.triangles(1).saturating_mul(area));
+            }
+        }
+        Ok(PreparedViews {
+            views,
+            cameras,
+            palettes,
+            exceeds_work: work > surface::MAX_TRIANGLE_PIXELS,
+        })
+    }
+
     // Both sinks record exactly this sequence. Reuse the cleared scratch targets
     // across views, preserving only the previously blitted output rectangles.
     fn record_views(
         &self,
         encoder: &mut w::CommandEncoder,
         output: &w::TextureView,
-        views: &[View],
+        plan: &PreparedViews<'_>,
         size @ [width, height]: [u32; 2],
         mesh_queries: Option<&w::QuerySet>,
         hdr: Option<(&w::Buffer, u32)>,
     ) -> Result<usize> {
         let device = &self.device;
+        let views = plan.views;
+        let mut palettes = plan.palettes.as_slice();
         let span = width.div_ceil(views.len() as u32);
         let target = Targets::with_readback(device, [span, height], hdr.is_some());
         let source = self.blit.source(device, &target.color);
-        let aspect = span as f32 / height as f32;
-        let [x, y, z, _, _, _, v, near, far] = DEFAULT_CAMERA;
-        let eye = Vec3::new(x, y, z);
-        let half = -v * 0.5;
-        let clip = orthographic(-half * aspect, half * aspect, -half, half, near, far)
-            * Mat4::from_translation(-eye);
         let mut indexed = 0;
         for (i, view) in views.iter().enumerate() {
-            let (eye, clip) = if let Some([x, y, z, tx, ty, tz, v, near, far]) = view.camera {
-                let eye = Vec3::new(x, y, z);
-                let target = Vec3::new(tx, ty, tz);
-                if near <= 0.
-                    || far <= near
-                    || v == 0.
-                    || v >= std::f32::consts::PI
-                    || (target - eye).cross(Vec3::Y).try_normalize().is_none()
-                {
-                    return Err(unsupported("camera_range"));
-                }
-                let half = -v * 0.5;
-                let projection = if v > 0. {
-                    perspective(v, aspect, near, far)
-                } else {
-                    orthographic(-half * aspect, half * aspect, -half, half, near, far)
-                };
-                let clip = projection * look_at_mat4(eye, target, Vec3::Y);
-                if !clip.is_finite() {
-                    return Err(unsupported("camera_range"));
-                }
-                (eye, clip)
-            } else {
-                (eye, clip)
-            };
+            let (eye, clip) = plan.cameras[i];
+            let extended = has_overrides(view);
             if let Some(set) = mesh_queries {
                 encoder.write_timestamp(set, 1 + 2 * i as u32);
             }
@@ -462,31 +568,17 @@ impl<'a> Scene<'a> {
             }
             while let Some(draw) = pending.first() {
                 let id = draw.asset;
-                let retained = self.assets.get(id).ok_or_else(|| fault("unknown_mesh"))?;
+                let retained = &self.assets[id];
                 let asset = &retained.asset;
                 let (batch, rest) =
                     pending.split_at(pending.iter().take_while(|d| d.asset == id).count());
                 let mut draws = Vec::with_capacity(batch.len());
-                let extended = has_overrides(view);
                 let mut surfaces = Vec::with_capacity(if extended { batch.len() } else { 0 });
                 let joints = asset.skin.map_or(0, |skin| skin.joint_count());
-                let mut palettes = vec![[0.; 16]; joints * batch.len()];
-                for (instance, draw) in batch.iter().enumerate() {
+                let (poses, remaining) = palettes.split_at(joints * batch.len());
+                palettes = remaining;
+                for draw in batch {
                     let offset = Vec3::from(draw.offset);
-                    let mut bounds = asset.bounds;
-                    if let Some(skin) = asset.skin {
-                        let pose = &mut palettes[instance * joints..][..joints];
-                        skin.sample_clip(draw.clip.into(), draw.seconds, pose)
-                            .map_err(|_| unsupported("pose_range"))?;
-                        bounds = surface::pose_bounds(bounds, pose).map_err(unsupported)?;
-                    }
-                    let [lo, hi] = bounds.map(Vec3::from);
-                    let extent = glam::Mat3::from_cols_array(&draw.basis).abs()
-                        * lo.abs().max(hi.abs())
-                        + offset.abs();
-                    if !(clip.abs() * extent.extend(1.)).is_finite() {
-                        return Err(unsupported("transform_range"));
-                    }
                     let color = Draw::rgb24(draw.rgb);
                     if extended {
                         let s = draw.surface;
@@ -525,7 +617,7 @@ impl<'a> Scene<'a> {
                     &target,
                     light,
                     &retained.mesh,
-                    (&draws, &palettes, &surfaces),
+                    (&draws, poses, &surfaces),
                     (first, rest.is_empty()),
                 );
                 first = false;
@@ -586,6 +678,7 @@ impl<'a> Scene<'a> {
         let [width, height] = size;
         let count = views.len();
         if count == 0
+            || count > MAX_SLOTS
             || width < count as u32
             || height == 0
             || width.max(height) > self.device.limits().max_texture_dimension_2d
@@ -614,10 +707,9 @@ impl<'a> Scene<'a> {
                 palette_bytes += retained.asset.skin.map_or(0, |s| s.joint_count() * 64);
             }
         }
-        if !surface::fits_frame(pixels, triangles, quads) {
-            return Err(unsupported("frame_work"));
-        }
-        let canvas = |i: usize, view: &View| Canvas::new(view_rect(size, count, i), view.canvas);
+        let canvas = |i: usize, view: &View| {
+            Canvas::scaled(view_rect(size, count, i), view.canvas, self.scale)
+        };
         let texels = views
             .iter()
             .enumerate()
@@ -642,13 +734,10 @@ impl<'a> Scene<'a> {
             }
             let stride = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
             let padded = stride as usize * height as usize;
-            let packing = if let Some(request) = &self.capture {
-                output + capture::png_limit(request.size)
-            } else if padded != output {
-                output
-            } else {
-                0
-            };
+            let packing = self
+                .capture
+                .as_ref()
+                .map_or(0, |request| output + capture::png_limit(request.size));
             (frame.standard_draws(), stride, padded, packing)
         } else {
             (0, 0, 0, 0)
@@ -656,7 +745,7 @@ impl<'a> Scene<'a> {
         let (hdr_stride, hdr_bytes) = if self
             .capture
             .as_ref()
-            .map_or(standard != 0, |r| r.texture.is_some())
+            .map_or(standard != 0 && !self.display_only, |r| r.texture.is_some())
         {
             if !self.hdr_copy {
                 return Err(unsupported("hdr_copy"));
@@ -701,26 +790,32 @@ impl<'a> Scene<'a> {
         }
         let dynamic = scene_bytes.saturating_add(hud.bytes() + hud.texel_bytes());
         let reserve = |bytes| self.budgets.reserve(Pool::PlannedGraphics, bytes);
-        let mut refused = || {
-            // Only a later interactive frame can wait for the next size event.
-            if native.is_some() && !proof.check && self.submissions != 0 {
-                self.report["refused_resize"] = json!(size);
+        let current = native.as_ref().and_then(|(_, n)| n.output.as_ref());
+        let can_retry = native.is_some() && !proof.check && self.submissions != 0;
+        let refused = |report: &mut Value, reason| {
+            // A later interactive frame can retry on a resize, a scale
+            // change or the next draw. Initial frames and checks must fail.
+            if can_retry {
+                report["refused_resize"] = json!(size);
+                report["resize_reason"] = json!(reason);
                 Ok(())
             } else {
-                Err(unsupported("frame_memory"))
+                Err(unsupported(reason))
             }
         };
-        let Ok(_graphics) = reserve(dynamic.saturating_add(pixels * 12 + query_bytes)) else {
-            return refused();
+        let Ok(_graphics) = reserve(dynamic.saturating_add(query_bytes)) else {
+            return refused(&mut self.report, "frame_memory");
         };
         // Keep the old output charged until configure replaces it. Reusing the
         // same size (including an outdated surface) needs no second charge.
-        let current = native.as_ref().and_then(|(_, n)| n.output.as_ref());
+        let retiring = current
+            .filter(|(old, _)| *old != size)
+            .map_or(0, |([w, h], _)| *w as usize * *h as usize * 4);
         let Ok(replacement) = (current.map(|c| c.0) != Some(size))
             .then(|| reserve(output))
             .transpose()
         else {
-            return refused();
+            return refused(&mut self.report, "frame_memory");
         };
         let _temp = self
             .budgets
@@ -736,7 +831,7 @@ impl<'a> Scene<'a> {
                 .reserve(Pool::Resident, canvas::TEXTURE_BYTES)
                 .map_err(|_| unsupported("bitmap_resident"))?;
             let Ok(texture) = reserve(canvas::TEXTURE_BYTES) else {
-                return refused();
+                return refused(&mut self.report, "frame_memory");
             };
             Some((resident, texture))
         } else {
@@ -753,6 +848,23 @@ impl<'a> Scene<'a> {
                 },
             )
             .map_err(|_| unsupported("bitmap_staging"))?;
+        // The old output and new scene attachments never overlap. Admit
+        // both phases before touching the surface. Native::acquire retires
+        // the old charge before we allocate color and depth for this frame.
+        let scratch = pixels * 12;
+        if scratch.saturating_sub(retiring) > self.budgets.remaining(Pool::PlannedGraphics) {
+            return refused(&mut self.report, "frame_memory");
+        }
+        let plan = self.prepare_views(
+            views,
+            [span, height],
+            palette_bytes,
+            surface::fits_frame(pixels, triangles, quads),
+            hud.covered_pixels,
+        )?;
+        if plan.exceeds_work {
+            return refused(&mut self.report, "frame_work");
+        }
         let surface = if let Some((window, native)) = native {
             let Some(frame) = native.acquire(window, size, replacement).map_err(fault)? else {
                 return Ok(());
@@ -761,6 +873,7 @@ impl<'a> Scene<'a> {
         } else {
             None
         };
+        let _targets = reserve(scratch).map_err(|_| fault("frame_memory"))?;
         let device = &self.device;
         let owned;
         let image = if let Some((_, frame)) = &surface {
@@ -797,7 +910,7 @@ impl<'a> Scene<'a> {
         let indexed = self.record_views(
             &mut encoder,
             &output_view,
-            views,
+            &plan,
             size,
             queries.as_ref().filter(|_| mesh_queries != 0),
             readback
@@ -888,6 +1001,7 @@ impl<'a> Scene<'a> {
             .iter_mut()
             .fold(false, |any, a| a.upload.take().is_some() || any);
         let mut metrics = json!({"tick":frame.tick, "predicted":frame.predicted, "presentation_ns":presentation_ns,
+            "canvas_scale": if self.scale == Scale::Fit { "fit" } else { "integer" },
             "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_encode_ns":mesh_encode_ns,
             "size":size,"views":count,"instances":instances,"indexed_draws":indexed,"bind_groups":indexed+count+batches+usize::from(batches != 0),
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":dynamic,"charges":usage(self.budgets)});
@@ -956,18 +1070,17 @@ impl<'a> Scene<'a> {
                     metrics["hud"]["gpu_ns"] = json!(duration(query_count - 2, query_count - 1));
                 }
             }
-            let mut packed = Vec::with_capacity(packing);
-            let pixels = if packing != 0 {
-                for row in pixels.chunks_exact(stride as usize) {
-                    packed.extend_from_slice(&row[..width as usize * 4]);
-                }
-                &packed[..]
-            } else {
-                pixels
-            };
+            // Write directly from the mapping. A padded 4K row must not
+            // require another display-sized buffer just to omit its tail.
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            let rows = pixels
+                .chunks_exact(stride as usize)
+                .map(|row| &row[..width as usize * 4])
+                .inspect(|row| hash.update(row));
             let name = format!("frame-{}.raw", self.submissions);
-            files::publish_bytes(proof.dir, &name, pixels).map_err(|_| fault("frame_write"))?;
-            proof.artifacts.push(json!({"role":"mesh_check","path":name,"bytes":pixels.len(),"sha256":files::hash(pixels),"complete":true,"frame":metrics}));
+            files::publish_parts(proof.dir, &name, rows).map_err(|_| fault("frame_write"))?;
+            proof.artifacts.push(json!({"role":"mesh_check","path":name,"bytes":output,"sha256":format!("{:x}", hash.finalize()),"complete":true,"frame":metrics}));
             drop(data);
             buffer.unmap();
         }
@@ -1008,8 +1121,17 @@ fn mesh_allocations(device: &w::Device, meshes: usize, textures: usize) -> Optio
     Some(json!({"vertices": vertices, "indices": indices, "images": images}))
 }
 
+pub enum Output {
+    Window,
+    CheckWindow,
+    Texture {
+        size: Option<[u32; 2]>,
+        scale: Scale,
+    },
+}
+
 pub fn show(
-    mode: &str,
+    output: Output,
     asset: &Rom<'_>,
     budgets: &Budgets,
     generation: Generation,
@@ -1018,18 +1140,29 @@ pub fn show(
     artifacts: &mut Vec<Value>,
 ) -> Result<Value> {
     let mut proof = Proof {
-        check: mode != "window",
+        check: !matches!(output, Output::Window),
         dir,
         artifacts,
     };
-    if mode == "check-texture" {
-        let mut scene = Scene::offscreen_target(asset, budgets, generation, Target::CheckTexture)?;
+    if let Output::Texture { size, scale } = output {
+        // A requested display size needs only final pixels. Keep the default
+        // pair of sizes and its additional HDR and allocation checks intact.
+        let target = if size.is_some() {
+            Target::Display
+        } else {
+            Target::CheckTexture
+        };
+        let mut scene = Scene::offscreen_target(asset, budgets, generation, target)?;
+        scene.scale = scale;
         let sample = |scene: &Scene<'_>| {
             let images = scene.report["image_uploads"].as_u64()? as usize;
             mesh_allocations(&scene.device, scene.assets.len(), images)
         };
         let observe = scene.report.get("mesh_allocations").is_some();
-        for size in SIZES {
+        for &size in size
+            .as_ref()
+            .map_or(CHECK_SIZES.as_slice(), std::slice::from_ref)
+        {
             for frame in frames.iter() {
                 scene.frame(frame, size, None, &mut proof)?;
                 if observe && scene.submissions == 1 {
@@ -1062,7 +1195,7 @@ fn finish(mut host: Host<'_>) -> Result<Value> {
     let (_, native, mut scene) = host.active.ok_or_else(|| fault("no_window"))?;
     scene.drain()?;
     if scene.submissions == 0
-        || host.proof.check && scene.submissions != (SIZES.len() * frames.len()) as u64
+        || host.proof.check && scene.submissions != (CHECK_SIZES.len() * frames.len()) as u64
     {
         return Err(fault("incomplete_presentation"));
     }
@@ -1070,7 +1203,7 @@ fn finish(mut host: Host<'_>) -> Result<Value> {
     // Replay the exact same recordings on the same device, without another
     // callback, upload, or surface acquisition. Only the bounded check does this.
     if host.proof.check && frames.iter().any(|f| f.standard_draws() != 0) {
-        for size in SIZES {
+        for size in CHECK_SIZES {
             for frame in frames.iter() {
                 scene.frame(frame, size, None, &mut host.proof)?;
             }
@@ -1221,10 +1354,15 @@ impl<'a> Host<'a> {
         let Some((asset, generation)) = self.asset.take() else {
             return Ok(());
         };
+        let size = if self.proof.check {
+            CHECK_SIZES[0]
+        } else {
+            play_size(events.primary_monitor().map(|monitor| monitor.size()))
+        };
         let attrs = Window::default_attributes()
             .with_active(!self.proof.check && !cfg!(test))
             .with_title("Nethercore AX Console")
-            .with_inner_size(PhysicalSize::<u32>::from(SIZES[0]));
+            .with_inner_size(PhysicalSize::<u32>::from(size));
         #[cfg(windows)]
         let attrs = if let Some((_, seats)) = &self.local {
             events.listen_device_events(winit::event_loop::DeviceEvents::WhenFocused);
@@ -1325,8 +1463,7 @@ impl<'a> Host<'a> {
         let Some((window, native, scene)) = &mut self.active else {
             return Ok(());
         };
-        #[cfg(windows)]
-        if (self.offline.is_some() || self.peer.is_some())
+        if !self.proof.check
             && let WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
@@ -1337,8 +1474,27 @@ impl<'a> Host<'a> {
             && !event.repeat
         {
             use winit::keyboard::KeyCode;
-            if event.physical_key == KeyCode::Escape
-                || (event.physical_key == KeyCode::F5 && self.offline.is_some())
+            if event.physical_key == KeyCode::F11 {
+                window.set_fullscreen(
+                    window
+                        .fullscreen()
+                        .is_none()
+                        .then_some(Fullscreen::Borderless(None)),
+                );
+                return Ok(());
+            }
+            if event.physical_key == KeyCode::F10 {
+                scene.scale = match scene.scale {
+                    Scale::Integer => Scale::Fit,
+                    Scale::Fit => Scale::Integer,
+                };
+                window.request_redraw();
+                return Ok(());
+            }
+            #[cfg(windows)]
+            if (self.offline.is_some() || self.peer.is_some())
+                && (event.physical_key == KeyCode::Escape
+                    || (event.physical_key == KeyCode::F5 && self.offline.is_some()))
             {
                 if let Some(offline) = &mut self.offline {
                     offline.reset = event.physical_key == KeyCode::F5;
@@ -1366,12 +1522,15 @@ impl<'a> Host<'a> {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(s) if drawable => {
                 native.reconfigure = true;
-                if scene.submissions == self.frames.len() as u64
-                    && size == SIZES[1]
-                    && s == PhysicalSize::from(size)
-                {
-                    self.resized = true;
-                }
+                // Acknowledge a current, changed client size. Initial and
+                // same-size notifications are common on Windows. Only the
+                // regression sequence cares which submission preceded it.
+                self.resized |= s == PhysicalSize::from(size)
+                    && if self.proof.check {
+                        scene.submissions == self.frames.len() as u64 && size == CHECK_SIZES[1]
+                    } else {
+                        native.output.as_ref().is_some_and(|(old, _)| *old != size)
+                    };
                 window.request_redraw();
             }
             #[cfg(windows)]
@@ -1392,7 +1551,7 @@ impl<'a> Host<'a> {
                 let n = scene.submissions as usize;
                 let len = self.frames.len();
                 if self.proof.check
-                    && (n >= 2 * len || size != SIZES[n / len] || n >= len && !self.resized)
+                    && (n >= 2 * len || size != CHECK_SIZES[n / len] || n >= len && !self.resized)
                 {
                     return Ok(());
                 }
@@ -1406,7 +1565,8 @@ impl<'a> Host<'a> {
                     if n + 1 == 2 * len {
                         events.exit();
                     } else if n + 1 == len {
-                        let _ = window.request_inner_size(PhysicalSize::<u32>::from(SIZES[1]));
+                        let _ =
+                            window.request_inner_size(PhysicalSize::<u32>::from(CHECK_SIZES[1]));
                     } else {
                         window.request_redraw();
                     }
@@ -1605,6 +1765,19 @@ impl<'a> Desktop<'a> {
 }
 
 #[test]
+fn play_starts_at_sixteen_by_nine_with_room_for_window_borders() {
+    for (display, expected) in [
+        ([1920, 1080], [1600, 900]),
+        ([3840, 2160], [1920, 1080]),
+        ([1080, 1920], [880, 495]),
+        ([2560, 1080], [1600, 900]),
+    ] {
+        assert_eq!(play_size(Some(display.into())), expected);
+    }
+    assert_eq!(play_size(None), [1280, 720]);
+}
+
+#[test]
 fn unsupported_attachments() {
     let output = w::TextureFormat::Bgra8UnormSrgb;
     for (missing, reason) in [
@@ -1647,7 +1820,10 @@ fn surface_admission() {
                     (128 << 20) - 108 - 640 * 256 * 10 - DRAWS + 1,
                 )
                 .unwrap();
+            // Exercise admission at the two exact sizes used by this check.
+            host.proof.check = true;
             host.start(events).unwrap();
+            host.proof.check = false;
             let configured = |host: &Host<'_>| {
                 host.active
                     .as_ref()
@@ -1676,7 +1852,7 @@ fn surface_admission() {
             drop(pressure);
             assert_eq!(b.usage(PlannedGraphics).live, 108);
             host.event(events, WindowEvent::RedrawRequested).unwrap();
-            assert_eq!(configured(host), Some(SIZES[0]));
+            assert_eq!(configured(host), Some(CHECK_SIZES[0]));
             let frame = &host.active.as_ref().unwrap().2.report["last_frame"];
             assert_eq!(
                 frame["charges"]["planned_graphics"]["live"],
@@ -1684,20 +1860,29 @@ fn surface_admission() {
             );
             assert_eq!(b.usage(PlannedGraphics).live, 108 + 640 * 256 * 4);
             let window = host.active.as_ref().unwrap().0.clone();
-            let size = PhysicalSize::<u32>::from(SIZES[1]);
+            host.event(events, WindowEvent::Resized(window.inner_size()))
+                .unwrap();
+            assert!(!host.resized);
+            let size = PhysicalSize::<u32>::from(CHECK_SIZES[1]);
             let _ = window.request_inner_size(size);
             assert_eq!(window.inner_size(), size);
             // Resize, then force a same-size reconfiguration. Neither may
             // touch the surface under pressure; both must recover in place.
-            for (i, extra) in [768 * 320 * 10 + DRAWS, 768 * 320 * 6 + DRAWS]
-                .into_iter()
-                .enumerate()
+            // On replacement the new output overlaps the old one. The
+            // larger peak is the new output + scratch after the swap.
+            for (i, extra) in [
+                768 * 320 * 10 + DRAWS - 640 * 256 * 4,
+                768 * 320 * 6 + DRAWS,
+            ]
+            .into_iter()
+            .enumerate()
             {
                 let live = b.usage(PlannedGraphics).live;
                 let pressure = b
                     .reserve(PlannedGraphics, (128 << 20) - live - extra)
                     .unwrap();
                 host.event(events, WindowEvent::Resized(size)).unwrap();
+                assert!(host.resized);
                 if i == 0 {
                     let one = b.reserve(PlannedGraphics, 1).unwrap();
                     assert_eq!(host.active.as_ref().unwrap().2.capture_work, [0, 0]);
@@ -1731,16 +1916,17 @@ fn surface_admission() {
                 let one = b.reserve(PlannedGraphics, 1).unwrap();
                 host.event(events, WindowEvent::RedrawRequested).unwrap();
                 let (_, native, scene) = host.active.as_ref().unwrap();
-                assert_eq!(configured(host), Some(SIZES[i]));
+                assert_eq!(configured(host), Some(CHECK_SIZES[i]));
                 assert!(native.reconfigure);
                 assert_eq!(native.acquisitions, i + 1);
                 assert_eq!(scene.submissions, (i + 1) as u64);
-                assert_eq!(scene.report["refused_resize"], json!(SIZES[1]));
+                assert_eq!(scene.report["refused_resize"], json!(CHECK_SIZES[1]));
+                assert_eq!(scene.report["resize_reason"], "frame_memory");
                 drop(one);
                 host.event(events, WindowEvent::RedrawRequested).unwrap();
                 drop(pressure);
                 let (_, native, scene) = host.active.as_ref().unwrap();
-                assert_eq!(configured(host), Some(SIZES[1]));
+                assert_eq!(configured(host), Some(CHECK_SIZES[1]));
                 assert_eq!(native.acquisitions, i + 2);
                 assert_eq!(scene.submissions, (i + 2) as u64);
                 assert_eq!(b.usage(PlannedGraphics).live, 108 + 768 * 320 * 4);
@@ -1834,12 +2020,16 @@ fn retained_installation() {
             // generation, even on a byte-identical reload into the same slot.
             complete();
             assert!(stale.owner.upgrade().is_none());
-            let err = scene.frame(&stale, SIZES[0], None, &mut proof).unwrap_err();
+            let err = scene
+                .frame(&stale, CHECK_SIZES[0], None, &mut proof)
+                .unwrap_err();
             assert_eq!(err.reason, "stale_recording");
             assert_eq!(scene.submissions, 0);
             scene.drain().unwrap();
         }
-        scene.frame(&recording, SIZES[0], None, &mut proof).unwrap();
+        scene
+            .frame(&recording, CHECK_SIZES[0], None, &mut proof)
+            .unwrap();
         assert_eq!(scene.capture_work, [1, 1]);
         if pass == "installed" {
             // The old ROM cannot be unloaded while its GPU scene borrows it.
@@ -1866,7 +2056,7 @@ fn retained_installation() {
             let pressure = b.reserve(PlannedGraphics, (128 << 20) - 108).unwrap();
             assert_eq!(
                 scene
-                    .frame(&recording, SIZES[0], None, &mut proof)
+                    .frame(&recording, CHECK_SIZES[0], None, &mut proof)
                     .unwrap_err()
                     .reason,
                 "frame_memory"
@@ -1882,7 +2072,9 @@ fn retained_installation() {
                 );
             }
             assert_eq!(scene.submissions, 1);
-            scene.frame(&recording, SIZES[0], None, &mut proof).unwrap();
+            scene
+                .frame(&recording, CHECK_SIZES[0], None, &mut proof)
+                .unwrap();
             // A lit frame needs a second mapped region, but no geometry upload.
             let _charge = super::reserve_views(&b, 2).unwrap();
             let mut lit = scene
@@ -1891,7 +2083,7 @@ fn retained_installation() {
             lit.views[0].meshes[0].standard = Some([0.5, 0., f32::NAN]);
             assert_eq!(
                 scene
-                    .frame(&lit, SIZES[0], None, &mut proof)
+                    .frame(&lit, CHECK_SIZES[0], None, &mut proof)
                     .unwrap_err()
                     .reason,
                 "material"
@@ -1901,7 +2093,7 @@ fn retained_installation() {
             scene.hdr_copy = false;
             assert_eq!(
                 scene
-                    .frame(&lit, SIZES[0], None, &mut proof)
+                    .frame(&lit, CHECK_SIZES[0], None, &mut proof)
                     .unwrap_err()
                     .reason,
                 "hdr_copy"
@@ -1915,14 +2107,14 @@ fn retained_installation() {
                 .unwrap();
             assert_eq!(
                 scene
-                    .frame(&lit, SIZES[0], None, &mut proof)
+                    .frame(&lit, CHECK_SIZES[0], None, &mut proof)
                     .unwrap_err()
                     .reason,
                 "frame_staging"
             );
             drop(pressure);
             assert_eq!(scene.submissions, 2);
-            scene.frame(&lit, SIZES[0], None, &mut proof).unwrap();
+            scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
             let check = proof.artifacts.pop().unwrap();
             assert_eq!(check["frame"]["mesh_upload"], false);
             assert_ne!(check["sha256"], proof.artifacts[0]["sha256"]);
