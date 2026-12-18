@@ -220,7 +220,7 @@ Use `[meshes]` instead of `mesh` to associate logical IDs with files, for exampl
 
 Zero or one record retains the previous framing. For two or more, follow envelope 6 through the scene, writing zero lengths for absent stream, tracker and scene sections. Append a little-endian u32 count, then for each ID in strictly increasing byte order a little-endian u32 stored length and that many bytes of the existing complete mesh record, including checksum. No trailing bytes. Validate scene references against the whole directory. Reserve reader scratch for the bounded count, decoded bytes and directory storage against resident capacity, and each mesh's geometry and images against planned graphics before replacing the installed cartridge.
 
-The Console shares one texture view for identical dimensions, layer count and RGBA bytes within an installation. Planned graphics stays conservative per record; `image_uploads`, `image_bytes` and `image_staging` count actual distinct uploads. Instance transforms, clip choice and material overrides do not duplicate geometry. Adjacent equal IDs can batch; a change of ID preserves order and the current view's depth.
+Within one installation the Console shares identical vertex and index streams, even across different IDs. Texture reuse requires identical dimensions, layer count and RGBA bytes. Planned graphics stays conservative per record. The upload counters measure distinct transfers. Transforms, material factors and poses stay per instance. The forward pass preserves order wherever it can affect the image.
 
 ### Envelope 9 for rigid models
 

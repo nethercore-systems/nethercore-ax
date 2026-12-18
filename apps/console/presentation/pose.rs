@@ -324,7 +324,13 @@ fn palette_pressure() {
             64 * 64 * 16 + dynamic,
             "frame_memory",
         ),
-        (Temporary, 32 << 20, 2 * dynamic, "frame_staging"),
+        // Two CPU command references and their coverage bounds live through encoding.
+        (
+            Temporary,
+            32 << 20,
+            2 * dynamic + 2 * size_of::<Command<'_>>(),
+            "frame_staging",
+        ),
     ];
     let pressure =
         costs.map(|(pool, max, need, _)| b.reserve(pool, max - b.usage(pool).live - need).unwrap());

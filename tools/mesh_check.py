@@ -196,6 +196,8 @@ def room(root, console, exporter, binary, require_allocations=False):
             number, size = live[label]
             assert number == count and (size > 0 if count else size == 0), (case, label, live)
 
+    overlap = ('ax.toml', 'translation = [1.7, 0.5, 0]',
+               'translation = [0, 1.1, 0]\nscale = [0.8, 0.8, 0.8]')
     mapped = ('main.luau', 'emission = 0.28', 'emission = 0.28, base_map = 1')
     for case, edit in {
         'base': None,
@@ -213,6 +215,8 @@ def room(root, console, exporter, binary, require_allocations=False):
         'split': mapped,
         'omit': ('main.luau', '"plinth", "pickup", "cube"', '"plinth", "pickup"'),
         'mesh': ('ax.toml', 'mesh = "globe"', 'mesh = "block"'),
+        'alias': overlap,
+        'depth-tie': overlap,
         'material': ('ax.toml', '0xffbb18', '0x0011ff'),
         'transform': ('ax.toml', '[-1.6, 0, 0]', '[-3.6, 0, 0]'),
         'camera': ('main.luau', '{0, 400}', '{0, 0}'),
@@ -260,6 +264,13 @@ scale = [6, 4, 1]
                 section = f'[scene.records.{name}]'
                 text = text.replace(section, section + '\nrotation = [0, 0, 0.38268343, 0.92387953]')
             path.write_bytes(text.encode())
+        if edit == overlap:
+            # Place the gold pickup and red cube on exactly the same faces.
+            # Reversing triangle order alone requires a second index stream.
+            mesh = json.loads((src / 'block/mesh.json').read_bytes())
+            if case == 'depth-tie':
+                mesh['triangles'].reverse()
+            (src / 'globe/mesh.json').write_text(json.dumps(mesh))
         if case == 'narrow':
             path = src / 'globe/mesh.json'
             mesh = json.loads(path.read_bytes())
@@ -303,7 +314,7 @@ scale = [6, 4, 1]
                 context = identity['context_sha256']
         assert identity['context_sha256'] == context
         g = report['graphics']
-        meshes = 1 if front else 2 + animated
+        meshes = 1 if front or case == 'alias' else 2 + animated
         expected_images = 2 if case == 'split' else int(edit == mapped)
         check_allocations(g, case, meshes, expected_images)
         if front:
@@ -315,8 +326,11 @@ scale = [6, 4, 1]
                 assert len(pixels) == w*h*4 and digest(pixels) == artifact['sha256']
                 check_front(pixels, w, h)
             continue
-        assert g['format'] == 'Bgra8UnormSrgb' and g['mesh_uploads'] == 2 + animated
-        if edit == mapped:
+        assert g['format'] == 'Bgra8UnormSrgb' and g['mesh_uploads'] == meshes
+        assert g['mesh_assets'] == 2 + animated and g['mesh_pipelines'] == 1 + animated
+        if edit == overlap:
+            assert g['mesh_bytes'] == meshes * (8*12 + 36*4) and g['image_bytes'] == 0
+        elif edit == mapped:
             assert g['mesh_bytes'] == 20*64 + 96*4
             images = g['image_uploads'], g['image_bytes'], g['image_staging']
             assert images == ((2, 8, 512) if case == 'split' else (1, 4, 256)), (case, images)
@@ -332,7 +346,8 @@ scale = [6, 4, 1]
             # Each seat adds two rows of seven progress lights on both walls.
             # They share the block upload and follow the globe even without cube.
             assert f['instances'] == (14 if case == 'omit' else 16 + 2*animated) + 2*28
-            assert f['indexed_draws'] == (2 if case == 'mesh' else 6 + 2*animated)
+            assert f['indexed_draws'] == (2 if case in ('mesh', 'alias') else 6 + 2*animated)
+            assert f['mesh_passes'] == 2 and f['pipeline_binds'] == f['view_uploads'] == 2 + 2*animated
             assert f['mesh_upload'] == (n == 0) and a['complete']
             pixels = (play / 'check-texture' / f'frame-{n+1}.raw').read_bytes()
             assert len(pixels) == w*h*4 and digest(pixels) == a['sha256']
@@ -357,7 +372,12 @@ scale = [6, 4, 1]
                             assert (max(pixels[k:k+3]) > 100) == (case == 'shared'), (case, x, y, pixels[k:k+3])
             expected = {'omit': 'camera', 'narrow': 'mesh', 'black': 'material', 'split': 'material', 'mesh': 'mesh',
                         'material': 'material', 'transform': 'transform', 'camera': 'camera'}
-            assert failed == expected.get(case), (case, n, failed)
+            if edit == overlap:
+                assert failed == 'mesh'  # Gold won in both views, as in submission order.
+                if case == 'depth-tie':
+                    assert pixels == (root / 'alias' / 'check-texture' / a['path']).read_bytes()
+            else:
+                assert failed == expected.get(case), (case, n, failed)
             if case in ('narrow', 'reordered', 'scale'):
                 base = root / 'base'
                 original = (base / 'check-texture' / a['path']).read_bytes()
@@ -383,6 +403,10 @@ scale = [6, 4, 1]
                 w, h = SIZES[n//2]
                 assert a['frame']['views'] == 1 and a['frame']['instances'] == 8 + 28 + animated
                 assert a['frame']['tick'] == (178, 179)[n%2] and a['frame']['size'] == [w, h]
+                # Only the overhead view proves that the blocks and progress
+                # lights after the globe can safely join the first block run.
+                assert a['frame']['mesh_passes'] == 1
+                assert a['frame']['indexed_draws'] == (3 if case == 'base' else 2 + animated)
                 pixels = (play / 'spectator' / a['path']).read_bytes()
                 assert len(pixels) == w*h*4 and digest(pixels) == a['sha256']
                 if case != 'base':
