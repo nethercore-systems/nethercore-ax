@@ -90,6 +90,10 @@ impl Meter {
         Ok(())
     }
 
+    pub(crate) fn remaining(&self) -> u32 {
+        self.remaining.get()
+    }
+
     fn stop(&self, reason: Stop) -> Error {
         Error::external(self.record(reason))
     }

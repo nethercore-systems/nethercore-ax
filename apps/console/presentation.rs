@@ -604,10 +604,12 @@ impl<'a> Scene<'a> {
         if !surface::fits_frame(pixels, triangles, quads) {
             return Err(unsupported("frame_work"));
         }
+        let canvas =
+            |i: usize, view: &View| Canvas::new([i as u32 * span, 0, span, height], view.canvas);
         let texels = views
             .iter()
-            .flat_map(|v| &v.hud)
-            .map(|q| canvas::Frame::texel_capacity(q.image, [span, height]))
+            .enumerate()
+            .map(|(i, v)| canvas(i, v).texels(&v.hud))
             .sum::<usize>();
         let _plan = self
             .budgets
@@ -618,8 +620,7 @@ impl<'a> Scene<'a> {
             .map_err(|_| unsupported("frame_staging"))?;
         let mut hud = canvas::Frame::with_texels(quads, texels);
         for (i, view) in views.iter().enumerate() {
-            let canvas = Canvas::new([i as u32 * span, 0, span, height], view.canvas);
-            hud.view_with_atlases(size, canvas, &view.hud, &self.atlases);
+            hud.view_with_atlases(size, canvas(i, view), &view.hud, &self.atlases);
         }
         let output = width as usize * height as usize * 4;
         let (standard, stride, padded, packing) = if proof.check {

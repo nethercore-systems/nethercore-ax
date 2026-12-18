@@ -115,6 +115,10 @@ pub const EXAMPLES: &[Example] = &[
             ),
             ("ROOM.txt", include_bytes!("../../examples/pickup/ROOM.txt")),
             (
+                "frames.json",
+                include_bytes!("../../examples/pickup/room-frames.json"),
+            ),
+            (
                 "block/mesh.json",
                 include_bytes!("../../examples/pickup/block/mesh.json"),
             ),
@@ -124,7 +128,7 @@ pub const EXAMPLES: &[Example] = &[
             ),
             (
                 "tests.json",
-                include_bytes!("../../examples/pickup/tests.json"),
+                include_bytes!("../../examples/pickup/room-tests.json"),
             ),
             DUEL_SESSION,
         ],

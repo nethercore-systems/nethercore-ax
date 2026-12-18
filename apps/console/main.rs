@@ -125,8 +125,11 @@ impl From<Fault> for Failure {
 
 #[derive(Default, Serialize)]
 struct Run<'a> {
+    #[cfg(windows)]
     #[serde(skip)]
-    diagnostics: Option<Diagnostics>,
+    paired: bool,
+    #[serde(skip)]
+    diagnostics: Diagnostics,
     identity: Value,
     limits: Value,
     requested: Option<u16>,
@@ -433,8 +436,12 @@ impl<'a> Run<'a> {
         } else {
             None
         };
-        let mut game =
-            Game::from_rom_with_diagnostics(rom, &context, delivery, self.diagnostics.clone())?;
+        let mut game = Game::from_rom_with_diagnostics(
+            rom,
+            &context,
+            delivery,
+            Some(self.diagnostics.clone()),
+        )?;
         self.initialized = true;
         if let Some(rec) = &recording {
             rec.watch(&mut game)?;
@@ -612,7 +619,7 @@ impl<'a> Run<'a> {
         while self.forward < i32::from(ticks) {
             #[cfg(windows)]
             if let Feed::Desktop(desktop, _) = &mut feed {
-                if self.diagnostics.is_some() && pipe_bytes(&std::io::stdin()).is_none() {
+                if self.paired && pipe_bytes(&std::io::stdin()).is_none() {
                     return Err(Failure::host("window_closed", "window"));
                 }
                 desktop.pump(game, origin)?;
@@ -784,7 +791,13 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let dir = files::create_output(name)?;
     let budgets = Budgets::new(32 << 20);
     let mut run = Run {
-        diagnostics: (*_output == launch::DEVKIT_OUT).then(Diagnostics::default),
+        #[cfg(windows)]
+        paired: *_output == launch::DEVKIT_OUT,
+        diagnostics: if *_output == launch::DEVKIT_OUT {
+            Diagnostics::default()
+        } else {
+            Diagnostics::limits_only()
+        },
         limits: json!({"ticks": MAX_TICKS,
             "vm_heap_bytes": Game::HEAP_BYTES, "work_per_call": Game::WORK_PER_CALL,
             "call_timeout_seconds": Game::WATCHDOG.as_secs(),
@@ -806,8 +819,8 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
         run.execute(args, dir, &budgets)
     };
     if let Err(failure) = &mut result
-        && failure.reason == "guest_error"
-        && let Some((line, cause)) = run.diagnostics.as_ref().and_then(Diagnostics::take)
+        && matches!(failure.reason, "guest_error" | "work_budget")
+        && let Some((line, cause)) = run.diagnostics.take()
     {
         failure.game_line = line;
         failure.detail.get_or_insert(cause);
@@ -901,6 +914,11 @@ fn main() -> ExitCode {
                 e.status, e.reason, e.field
             );
             match e.reason {
+                "work_budget" if e.phase == "draw" => {
+                    if let Some(detail) = e.detail {
+                        let _ = writeln!(err, "{detail}");
+                    }
+                }
                 "usage" => {
                     let _ = writeln!(err, "Run ax-console --help for syntax.");
                 }

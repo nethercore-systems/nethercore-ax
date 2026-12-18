@@ -35,7 +35,6 @@ harness = false
 
 [dependencies]
 ax-graphics = { path = "crates/ax-graphics" }
-font8x8 = "0.3"
 glam = "0.33"
 gltf = { version = "=1.4.1", default-features = false, features = ["utils", "names"] }
 pollster = "1.0"
@@ -62,6 +61,9 @@ toml_edit = { version = "=0.25.21", default-features = false, features = ["parse
 parry2d = { version = "=0.31.1", features = ["enhanced-determinism"] }
 parry3d = { version = "=0.31.1", features = ["enhanced-determinism"] }
 robust = "=1.2.0"
+
+[dev-dependencies]
+font8x8 = "0.3"
 
 [build-dependencies]
 getrandom = "0.2"

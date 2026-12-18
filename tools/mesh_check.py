@@ -164,6 +164,21 @@ def check_front(pixels, w, h):
         assert area < 0  # screen Y points down
 
 
+def room_winner(frame, w, h, seat, winner):
+    # Both split sizes fit 160x128 at exactly 2x with centered bars.
+    left = seat*(w//2) + (w//2-320)//2
+    top = (h-256)//2
+    def white(x, y):
+        i = 4*((top+y)*w + left+x)
+        return frame[i:i+4] == bytes([255]*4)
+    assert white(8, 8) == (seat == 0) and white(168, 8) == (seat == 1)
+    # The digit in the second cell of the winning name, including every
+    # blank pixel. Wrong ink must fail even with an identical match result.
+    mask = ((12, 14, 12, 12, 12, 12, 63, 0), (30, 51, 48, 28, 6, 51, 63, 0))[winner]
+    return all(white(80+x, 226+y) == bool(mask[y//2] & (1 << (x//2)))
+               for y in range(16) for x in range(16))
+
+
 def room(root, console, exporter, binary, require_allocations=False):
     unknown = set()
 
@@ -201,6 +216,7 @@ def room(root, console, exporter, binary, require_allocations=False):
         'material': ('ax.toml', '0xffbb18', '0x0011ff'),
         'transform': ('ax.toml', '[-1.6, 0, 0]', '[-3.6, 0, 0]'),
         'camera': ('main.luau', '{0, 400}', '{0, 0}'),
+        'label': ('main.luau', 'names[s.winner]', 'names[3-s.winner]'),
         'front-float': None,
         'front-auto': None,
     }.items():
@@ -313,8 +329,10 @@ scale = [6, 4, 1]
             f = a['frame']
             w, h = SIZES[n//2]
             assert f['size'] == [w, h] and f['tick'] == n%2 and f['views'] == 2
-            assert f['instances'] == (14 if case == 'omit' else 16 + 2*animated)
-            assert f['indexed_draws'] == {'omit': 4, 'mesh': 2}.get(case, 6 + 2*animated)
+            # Each seat adds two rows of seven progress lights on both walls.
+            # They share the block upload and follow the globe even without cube.
+            assert f['instances'] == (14 if case == 'omit' else 16 + 2*animated) + 2*28
+            assert f['indexed_draws'] == (2 if case == 'mesh' else 6 + 2*animated)
             assert f['mesh_upload'] == (n == 0) and a['complete']
             pixels = (play / 'check-texture' / f'frame-{n+1}.raw').read_bytes()
             assert len(pixels) == w*h*4 and digest(pixels) == a['sha256']
@@ -363,7 +381,7 @@ scale = [6, 4, 1]
             assert len(watch['artifacts']) == 4
             for n, a in enumerate(watch['artifacts']):
                 w, h = SIZES[n//2]
-                assert a['frame']['views'] == 1 and a['frame']['instances'] == 8 + animated
+                assert a['frame']['views'] == 1 and a['frame']['instances'] == 8 + 28 + animated
                 assert a['frame']['tick'] == (178, 179)[n%2] and a['frame']['size'] == [w, h]
                 pixels = (play / 'spectator' / a['path']).read_bytes()
                 assert len(pixels) == w*h*4 and digest(pixels) == a['sha256']
@@ -389,8 +407,11 @@ scale = [6, 4, 1]
                 k += 4*(round(1.7*h/5) + w*round(0.46*h/5))
                 b, g, r = pixels[k:k+3]
                 assert r > b > g
-        if case == 'base':
-            (stage / 'inputs-1.bin').rename(play / 'inputs-1.bin')
+        if case in ('base', 'camera', 'label'):
+            if case == 'base':
+                (stage / 'inputs-1.bin').rename(play / 'inputs-1.bin')
+            else:
+                shutil.copyfile(root / 'base/inputs-1.bin', play / 'inputs-1.bin')
             for index, scores in enumerate(({'1': 1, '2': 0}, {'1': 0, '2': 1})):
                 out = f'orbit-{index}'
                 subprocess.run([console, 'check-texture', 'game.axrom', '--session', 'session.json',
@@ -405,9 +426,19 @@ scale = [6, 4, 1]
                     assert a['frame']['tick'] == 179 and a['frame']['size'] == [w, h]
                     frame = (play / out / a['path']).read_bytes()
                     still = (play / 'check-texture' / f'frame-{2*n+2}.raw').read_bytes()
-                    # Seat two looks east at the violet wall. Seat one sees west
-                    # (blue) only when held; otherwise its entire view stays put.
                     for seat in (0, 1):
+                        assert room_winner(frame, w, h, seat, index) == (case != 'label')
+                        if case == 'label':
+                            assert room_winner(frame, w, h, seat, 1-index)
+                            continue
+                        if case == 'camera':
+                            # Same score, progress and lights. Only seat two
+                            # starts at a different angle. Compare every pixel.
+                            base = (root / 'base' / out / a['path']).read_bytes()
+                            assert all(frame[i:i+2*w] == base[i:i+2*w]
+                                       for i in range(0, 4*w*h, 4*w))
+                            assert frame != base
+                            break
                         x = (1+2*seat)*w//4
                         k = 4*(round(70*h/256)*w+x)
                         b, g, r = frame[k:k+3]
@@ -416,7 +447,20 @@ scale = [6, 4, 1]
                         elif index == 0:
                             assert b > g > r, (out, w, b, g, r)
                         else:
-                            assert all(frame[i:i+2*w] == still[i:i+2*w] for i in range(0, 4*w*h, 4*w))
+                            # The fixed camera sees three changes. Compare
+                            # every other pixel, including the other lights.
+                            dx, dy = w//4 - 160, h//2 - 128
+                            masked = bytearray(frame)
+                            for x, y, width, height in [
+                                (dx + 184, dy + 30, 112, 4),     # seat two progress
+                                (w//4 - h*7//32, h*7//32, h*7//16, h//64+1),  # lamps
+                                (dx + 64, dy + 226, 192, 16),    # winner
+                            ]:
+                                for row in range(y, y+height):
+                                    i = (row*w+x)*4
+                                    masked[i:i+4*width] = still[i:i+4*width]
+                            assert all(masked[i:i+2*w] == still[i:i+2*w]
+                                       for i in range(0, 4*w*h, 4*w))
 
     if unknown:
         sys.stdout.flush()

@@ -39,7 +39,10 @@ fn game_fault(report: &serde_json::Value, rom: &str, map: &SourceMap) -> Option<
     if report["version"] != 1
         || report["exit"] != 4
         || report["status"] != "guest_fault"
-        || report["reason"] != "guest_error"
+        || !matches!(
+            report["reason"].as_str(),
+            Some("guest_error" | "work_budget")
+        )
         || report["identity"]["rom_sha256"] != rom
     {
         return None;

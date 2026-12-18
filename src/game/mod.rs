@@ -108,13 +108,31 @@ pub struct View {
 }
 
 impl View {
-    const CAPACITY: usize = 32;
-    /// Host payload reserved per recorded view, excluding allocator overhead.
-    pub const RECORDING_BYTES: usize = size_of::<Self>()
-        + Self::CAPACITY
-            * (size_of::<[i32; 5]>()
-                + size_of::<MeshDraw>()
-                + size_of::<ax_graphics::canvas::Quad>());
+    const RECT_LIMIT: usize = 32; // The CPU receipt includes rectangles only.
+    const RECT_FIELDS: usize = 5;
+    const MESH_FIELDS: usize = 26;
+    const HUD_FIELDS: usize = 15;
+
+    /// Each copied row costs one lookup plus its fields. Reserve for the
+    /// densest possible mix at the work limit, even across retained frames.
+    pub const RECORDING_BYTES: usize = {
+        let costs = [
+            (size_of::<[i32; 5]>(), Self::RECT_FIELDS),
+            (size_of::<MeshDraw>(), Self::MESH_FIELDS),
+            (size_of::<ax_graphics::canvas::Quad>(), Self::HUD_FIELDS),
+        ];
+        let mut maximum = 0;
+        let mut i = 0;
+        while i < costs.len() {
+            let (bytes, fields) = costs[i];
+            let limit = bytes * Game::WORK_PER_CALL as usize / (1 + fields);
+            if limit > maximum {
+                maximum = limit;
+            }
+            i += 1;
+        }
+        size_of::<Self>() + maximum
+    };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

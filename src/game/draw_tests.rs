@@ -112,7 +112,7 @@ fn take_calls(game: &mut Game) -> Vec<&'static str> {
 }
 
 #[test]
-fn draw_reserves_all_three_lists_before_invocation() {
+fn draw_reserves_fixed_results_then_charges_all_three_lists() {
     let mut game = start(
         r#"
         local function noop() end
@@ -127,9 +127,9 @@ fn draw_reserves_all_three_lists_before_invocation() {
         "#,
         Delivery::Live,
     );
-    // Six paint results, nine camera fields, 32 rows of 5 rect + 26 mesh + 15 HUD fields and three lookups.
-    // Exact native fit leaves nothing for even the first Luau interrupt.
-    for (available, expected_calls) in [(1_583, 1), (1_582, 0)] {
+    // Six paint results and nine camera fields must fit before entry. The
+    // three full lists still require 1,568 more units plus Luau interrupts.
+    for (available, expected_calls) in [(15, 1), (14, 0), (1_583, 1), (1_582, 1)] {
         game.vm.as_mut().unwrap().spent = Game::WORK_PER_CALL - available;
         assert!(matches!(
             game.draw(&[None]),
@@ -266,7 +266,7 @@ fn draw_effects_are_discarded_even_on_error() {
         "ax.canvas(320,180); ax.canvas(640,360)",
         "ax.sprite(1,0,0,0,1,0,0,1,1,0)",
         "ax.text(1,'8',0,0,0,{1,2,3,0/0})",
-        "ax.text(1,'123456789012345678901234567890123',0,0,0)",
+        "ax.text(2,'AB',2147483647,0,0)",
         "for i=1,32 do ax.rect(i,0,1,1,1) end",
         "while true do end",
         "local s='x'; for i=1,24 do s=s..s end",
@@ -333,6 +333,36 @@ fn bitmap_recording_is_view_local_and_copies_clip_and_scalars() {
 }
 
 #[test]
+fn a_full_scene_can_share_work_with_labels_and_recover_after_a_long_line() {
+    let mut game = start(
+        &format!(
+            r#"
+        local function noop() end
+        return {{init=noop,update=noop,draw=function()
+            for i=1,36 do ax.mesh(i,0,0,0) end
+            ax.text(1,'123456789012345678901234567890123',0,0,0)
+            for i=1,4 do ax.text(2,'P1 SKIPPER  HP 100  READY',0,10*i,0) end
+            if ax.view().slot==2 then ax.text(2,'{}',0,0,0) end
+        end}}
+        "#,
+            " ".repeat(1000)
+        ),
+        Delivery::Live,
+    );
+    let first = game.draw(&[Some(1)]).unwrap();
+    assert_eq!(first[0].meshes.len(), 36);
+    let hud = &first[0].hud;
+    assert_eq!(hud.len(), 33 + 4 * 25);
+    assert_eq!(hud[32].dst, [256, 0, 6, 10]);
+    assert_eq!(hud[33].dst, [0, 10, 8, 8]);
+    assert!(matches!(
+        game.draw(BOTH),
+        Err(Fault::Guest("draw", Some(Stop::Work)))
+    ));
+    assert_eq!(game.draw(&[Some(1)]).unwrap(), first);
+}
+
+#[test]
 fn recording_is_bounded_and_only_available_in_draw() {
     let noop = "local function f() end; return {init=f,update=f,draw=f}";
     let mut game = start(noop, Delivery::Live);
@@ -350,7 +380,7 @@ fn recording_is_bounded_and_only_available_in_draw() {
 
     for (count, args, valid) in [
         (32, "0.25,0,1,16777215", true),
-        (33, "0,0,0,0", false),
+        (33, "0.25,0,1,16777215", true),
         (1, "0/0,0,0,0", false),
         (1, "0,1000000000000000000000000000000000000000,0,0", false),
         (1, "0,0,0,-1", false),
@@ -366,16 +396,19 @@ fn recording_is_bounded_and_only_available_in_draw() {
         if valid {
             assert_eq!(
                 result.unwrap()[1].meshes,
-                [MeshDraw {
-                    offset: [0.25, 0., 1.],
-                    asset: 0,
-                    basis: glam::Mat3::IDENTITY.to_cols_array(),
-                    rgb: 0xffffff,
-                    clip: 0,
-                    seconds: None,
-                    standard: None,
-                    surface: Default::default(),
-                }; 32]
+                vec![
+                    MeshDraw {
+                        offset: [0.25, 0., 1.],
+                        asset: 0,
+                        basis: glam::Mat3::IDENTITY.to_cols_array(),
+                        rgb: 0xffffff,
+                        clip: 0,
+                        seconds: None,
+                        standard: None,
+                        surface: Default::default(),
+                    };
+                    count
+                ]
             );
         } else {
             assert!(matches!(result, Err(Fault::Guest("draw", None))));

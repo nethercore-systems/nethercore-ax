@@ -260,7 +260,9 @@ fn peer_schema_message() {
                 .any(|row| row.unwrap().get::<String>(5).unwrap() == menu.message)
         );
         let (quads, _) = menu.paint(&budgets).unwrap();
-        assert!(quads.iter().any(|q| q.clip[1] == 225 && q.dst[2] == 1));
+        assert!(quads.iter().any(|q| q.clip[1] == 225
+            && q.dst[2..] == [8, 8]
+            && matches!(q.image, ax_graphics::canvas::Image::Glyph(2, 33..=126))));
     }
     let dir = std::env::temp_dir().join(format!("peer-schema-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
