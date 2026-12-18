@@ -1,14 +1,15 @@
 //! Offline single-entry development export. Never evaluate project code.
 use super::{
-    MATCH_CONTRACT_VERSION, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES,
+    IdError, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES,
     budget::{Budgets, Pool},
-    check_packaged_size, mesh,
+    check_id, check_packaged_size, mesh,
     reader::check_text,
     scene, valid_counts, valid_id, valid_sizes,
 };
 use crate::input::{Action, ActionKind, ActionSchema};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     fmt,
     fs::{self, File},
@@ -48,27 +49,28 @@ impl Diagnostic {
         }
     }
 
+    // Hash oversized keys and literals that would impersonate a digest.
+    fn address(s: &str) -> Cow<'_, str> {
+        let digest = s.strip_prefix("sha256:").is_some_and(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+        if s.len() > 255 || digest {
+            Cow::Owned(format!("sha256:{:x}", Sha256::digest(s)))
+        } else {
+            Cow::Borrowed(s)
+        }
+    }
+
     pub(super) fn located(
         context: &'static str,
         record: Option<&str>,
         field: &str,
         detail: impl Into<String>,
     ) -> Self {
-        // Hash oversized keys and literals that would impersonate a digest.
-        let key = |s: &str| {
-            let digest = s.strip_prefix("sha256:").is_some_and(|hex| {
-                hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            });
-            if s.len() > 255 || digest {
-                format!("sha256:{:x}", Sha256::digest(s))
-            } else {
-                s.to_owned()
-            }
-        };
         Self {
             context: Some(context),
-            record: record.map(key),
-            field: Some(key(field)),
+            record: record.map(|id| Self::address(id).into_owned()),
+            field: Some(Self::address(field).into_owned()),
             ..Self::new("invalid", detail)
         }
     }
@@ -76,6 +78,54 @@ impl Diagnostic {
     pub(super) fn at(context: &'static str, id: &str, field: &str, why: &str) -> Self {
         let label = &field[..field.floor_char_boundary(255)];
         Self::located(context, Some(id), field, format!("{id}.{label:?}: {why}"))
+    }
+
+    /// Follow the same field address that Editor receives. For a missing
+    /// member, point to the nearest enclosing key that actually exists.
+    fn scene_span(&self, mut item: &Item) -> Option<Range<usize>> {
+        let field = self.field.as_deref().unwrap_or_default();
+        let id = self.record.as_deref().unwrap_or_default();
+        let path: &[&str] = match self.context {
+            Some("scene") => &[field],
+            Some("fields") => &["fields", field],
+            Some("records") => &["records", id],
+            Some("record") => &["records", id, field],
+            Some("properties") => &["records", id, "properties", field],
+            _ => &[],
+        };
+        let mut span = item.span();
+        for &part in path {
+            let Some(table) = item.as_table_like() else {
+                break;
+            };
+            let Some((key, child)) = table.iter().find(|(k, _)| Self::address(k) == part) else {
+                break;
+            };
+            span = table
+                .key(key)
+                .and_then(|k| k.span())
+                .or_else(|| child.span())
+                .or(span);
+            item = child;
+        }
+        span
+    }
+}
+
+impl IdError {
+    pub(super) fn describe(self, kind: &str, id: &str) -> String {
+        let reason = match self {
+            Self::Empty => "is empty".to_owned(),
+            Self::TooLong => format!(
+                "{:?}... ({} bytes)",
+                &id[..id.floor_char_boundary(MAX_ID_BYTES)],
+                id.len()
+            ),
+            Self::Character(i, c) => format!("{id:?}: {c:?} at position {i}"),
+        };
+        format!(
+            "invalid {kind} ID {reason}. Use 1-{MAX_ID_BYTES} ASCII bytes matching [a-z][a-z0-9_-]*"
+        )
     }
 }
 
@@ -840,7 +890,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     let ids: Vec<_> = mesh.iter().map(|m| m.id.as_str()).collect();
     let (scene, fields) = match root.get("scene") {
         Some(item) => scene::encode(item, &ids).map_err(|mut e| {
-            e.detail = detail(item.span(), &format!("scene: {}", e.detail));
+            e.detail = detail(e.scene_span(item), &format!("scene: {}", e.detail));
             e
         })?,
         None => Default::default(),
@@ -909,10 +959,13 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     for (id, item) in sorted {
         let error =
             |span, reason: &str| Diagnostic::located("modes", None, id, detail(span, reason));
-        if !valid_id(id) {
+        if let Err(why) = check_id(id) {
             return Err(error(
-                item.span(),
-                "invalid mode ID; use 1-32 lowercase ASCII ID bytes",
+                modes
+                    .key(id)
+                    .and_then(|key| key.span())
+                    .or_else(|| item.span()),
+                &why.describe("mode", id),
             ));
         }
         let rows = item

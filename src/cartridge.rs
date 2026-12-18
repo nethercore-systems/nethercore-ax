@@ -93,12 +93,28 @@ pub fn validate_manifest(manifest: &Manifest<'_>) -> Result<(), ManifestError> {
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    bytes.len() <= MAX_ID_BYTES
-        && bytes.first().is_some_and(u8::is_ascii_lowercase)
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    check_id(id).is_ok()
+}
+
+enum IdError {
+    Empty,
+    TooLong,
+    Character(usize, char),
+}
+
+fn check_id(id: &str) -> Result<(), IdError> {
+    if id.is_empty() {
+        return Err(IdError::Empty);
+    }
+    if id.len() > MAX_ID_BYTES {
+        return Err(IdError::TooLong);
+    }
+    for (i, c) in id.char_indices() {
+        if !(c.is_ascii_lowercase() || i > 0 && (c.is_ascii_digit() || matches!(c, '-' | '_'))) {
+            return Err(IdError::Character(i + 1, c));
+        }
+    }
+    Ok(())
 }
 
 fn valid_counts(players: u8, teams: usize) -> bool {

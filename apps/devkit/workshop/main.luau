@@ -53,6 +53,10 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
     local function change(op, source, selectId)
         local ok, err = project[op](file, doc.revision, source)
         if not ok then
+            if err.context == 'records' and err.field == 'id' then
+                s.message = 'ID 1-32: a-z then a-z 0-9 _ or -'
+                return
+            end
             s.message = (err.record and err.record..' / ' or '')..(err.field and err.field..': ' or '')..err.detail
             return
         end
@@ -77,7 +81,6 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         local value = edit.text
         if edit.create then
             if records[value] then s.message = 'ID already exists: '..value return end
-            if not value:match('^[a-z][a-z0-9_-]*$') then s.message = 'Use a lowercase ID starting with a letter' return end
             local record = 'kind = "region"'
             if edit.create == 'place' then
                 local parent = records[s.selected].kind == 'region' and s.selected or records[s.selected].parent

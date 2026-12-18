@@ -32,6 +32,8 @@ const USAGE: &str = "usage: ax-devkit [COMMAND]
   test PROJECT_DIR [--scenario NAME] [--capture]
   check PROJECT_DIR NEW_DIR     Run 14 neutral ticks without a window
 Use a new folder name in the current directory for NEW_DIR.
+Scene record and mode IDs in ax.toml use 1-32 ASCII bytes. Start with
+a-z, then use a-z, 0-9, _ or -. For example, use bank_n.
 
 Test two sticks and two buttons with rollback
   ax-devkit copy pulse duel

@@ -3207,6 +3207,10 @@ fn collection_creation() -> Result<()> {
             assert_eq!(fs::read_to_string(&path)?, src);
         }
         let a = App::start(Some(&dir))?;
+        a.enter("scene", "bankN")?;
+        a.check("not d.dirty and not r.bankN")?;
+        painted_text(&a, [560, 540], 250, 516, "ID 1-32: a-z then a-z 0-9 _ or -")?;
+        a.dispatch("Escape", "", [0.; 2], SIZE)?;
         a.enter("scene", "training")?;
         a.check("not d.dirty and s.message:find('already exists')")?;
         a.dispatch("Escape", "", [0.; 2], SIZE)?;
