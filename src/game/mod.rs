@@ -6,6 +6,7 @@ mod contract;
 mod draw_tests;
 pub(crate) mod source;
 mod vm;
+pub(crate) use compile::validate_entry;
 pub use compile::{init_compiler, init_test_compiler, limit_worker};
 pub use source::check_source;
 
@@ -203,7 +204,9 @@ pub struct Game {
 
 impl Game {
     // Current development profile, also reported by the Console.
-    pub const COMPILER_INPUT: usize = 64 << 10;
+    // Bound the private pipe by the largest possible admitted entry. The
+    // reader charges the expanded source together with every other asset.
+    pub const COMPILER_INPUT: usize = crate::cartridge::budget::RESIDENT_LIMIT;
     pub const COMPILER_BYTES: usize = 128 << 20;
     pub const COMPILER_REPLY: usize = 4 << 20;
     pub const COMPILER_SECONDS: u64 = 1;

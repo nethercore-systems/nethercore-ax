@@ -70,7 +70,8 @@ impl Inputs {
         Ok((result?, inputs))
     }
 
-    pub fn verify(&self, root: &Path, limit: usize) -> Result<(), String> {
+    pub fn verify(&self, root: &Path, limits: impl Into<SourceLimits>) -> Result<(), String> {
+        let limits = limits.into();
         check_root(root).map_err(|e| e.detail)?;
         if !self.0.contains_key(Path::new(NAME)) {
             return Err("Missing project revision".into());
@@ -97,7 +98,14 @@ impl Inputs {
                     "{name}: project folder changed; restore the folder"
                 ));
             }
-            // Never reread a replaced document up to the larger media ceiling.
+            // Recheck exactly the observed length within the original grant.
+            let limit = if parent == root && relative.extension().is_some_and(|ext| ext == "luau") {
+                limits.code_bytes
+            } else if relative == Path::new(NAME) {
+                limits.input_bytes
+            } else {
+                limits.media_bytes()
+            };
             if *size > limit.min(remaining) {
                 return Err(format!("{name} exceeds the import allowance"));
             }
@@ -167,14 +175,19 @@ fn revision() -> Result<String, Diagnostic> {
 }
 
 impl Buffer {
-    fn load(root: PathBuf, limits: Limits, extra_media: usize) -> Result<Self, Diagnostic> {
+    fn load(
+        root: PathBuf,
+        sources: SourceLimits,
+        history_bytes: usize,
+    ) -> Result<Self, Diagnostic> {
+        let limits = Limits {
+            input_bytes: sources.input_bytes,
+            history_bytes,
+        };
         let saved: Rc<str> = input(&root, NAME, limits)?.into();
         let declarations = encode_manifest(&saved)?;
         let mut buffer = Self {
-            sources: SourceLimits {
-                input_bytes: limits.input_bytes,
-                extra_media,
-            },
+            sources,
             audio_files: 0,
             root,
             limits,
@@ -445,20 +458,35 @@ impl Project {
         limits: Limits,
         extra_media: usize,
     ) -> Result<Self, Diagnostic> {
+        Self::open_with_sources(
+            root,
+            SourceLimits {
+                extra_media,
+                ..limits.input_bytes.into()
+            },
+            limits.history_bytes,
+        )
+    }
+
+    pub fn open_with_sources(
+        root: &Path,
+        sources: SourceLimits,
+        history_bytes: usize,
+    ) -> Result<Self, Diagnostic> {
         let root = root
             .canonicalize()
             .map_err(|_| Diagnostic::new("io", "cannot open project"))?;
         Ok(Self(Rc::new(RefCell::new(Buffer::load(
             root,
-            limits,
-            extra_media,
+            sources,
+            history_bytes,
         )?))))
     }
 
     /// Deliberate host reconciliation. Failed reload leaves the dirty session intact.
     pub fn reload(&self) -> Result<(), Diagnostic> {
         let mut b = self.0.borrow_mut();
-        *b = Buffer::load(b.root.clone(), b.limits, b.sources.extra_media)?;
+        *b = Buffer::load(b.root.clone(), b.sources, b.limits.history_bytes)?;
         Ok(())
     }
 

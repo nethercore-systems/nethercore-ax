@@ -236,6 +236,13 @@ fn import_process() -> Result<()> {
         .find(|e| e.name == "room")
         .unwrap()
         .copy(&root)?;
+    // Refresh a saved module larger than the editor's document window.
+    let main = root.join("main.luau");
+    let room = root.join("room.luau");
+    let mut code = format!("--@module game 1\n{}", std::fs::read_to_string(&main)?).into_bytes();
+    code.resize(INPUT_BYTES + 1, b' ');
+    std::fs::write(&room, &code)?;
+    std::fs::write(&main, "--@import level room\nreturn level\n")?;
     let app = App::start(Some(&root))?;
     let budgets = Budgets::new(32 << 20);
     let jobs = Budgets::new(JOB);
@@ -349,6 +356,17 @@ fn import_process() -> Result<()> {
     });
     assert_eq!(failed.err().unwrap().to_string(), "upload refused");
     assert_eq!(prior, app.state.get::<mlua::Table>("costs")?);
+    code[INPUT_BYTES] = b'\n';
+    std::fs::write(&room, &code)?;
+    assert!(
+        commit(&job)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("room.luau changed. Refresh again.")
+    );
+    code[INPUT_BYTES] = b' ';
+    std::fs::write(&room, &code)?;
     let source = root.join("globe/mesh.json");
     let mut bytes = std::fs::read(&source)?;
     bytes.push(b' ');
@@ -783,7 +801,7 @@ impl App {
         let verify = || {
             ledger
                 .inputs
-                .verify(&root, limits.media_bytes())
+                .verify(&root, limits)
                 .map_err(|e| format!("{e}. Refresh again."))
         };
         if let Some(dest) = output {

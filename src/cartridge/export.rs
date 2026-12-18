@@ -594,11 +594,12 @@ pub fn build(project: &Path) -> Result<Build, String> {
     build_with_limit(project, usize::MAX)
 }
 
-/// Authoring hosts can grant media reads additional space without enlarging
-/// documents, code, the cartridge or the runtime's memory pools.
+/// The host grants code, document and media reads separately. None of
+/// these allowances changes the cartridge or the runtime's memory pools.
 #[derive(Clone, Copy)]
 pub struct SourceLimits {
     pub input_bytes: usize,
+    pub code_bytes: usize,
     pub extra_media: usize,
 }
 
@@ -606,6 +607,7 @@ impl From<usize> for SourceLimits {
     fn from(input_bytes: usize) -> Self {
         Self {
             input_bytes,
+            code_bytes: input_bytes,
             extra_media: 0,
         }
     }
@@ -633,14 +635,16 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         ..
     } = encode_manifest(&config).map_err(|e| e.detail)?;
     let (source, original_source_bytes, compiled_bytes, source_map) =
-        modules::link(project, "main", "--@module game 1", limit)?;
+        modules::link(project, "main", "--@module game 1", limits.code_bytes)?;
     let word = |n| {
         u32::try_from(n)
             .map(u32::to_le_bytes)
             .map_err(|_| "section not representable in development envelope")
     };
-    let expanded = word(source.len())?;
+    let source_bytes = source.len();
+    let expanded = word(source_bytes)?;
     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(source.as_bytes(), 1);
+    drop(source);
     let mut audio = Vec::new();
     let mut modules = Vec::new();
     let streams =
@@ -737,7 +741,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         project_bytes: config.len(),
         manifest_bytes: manifest.len(),
         original_source_bytes,
-        source_bytes: source.len(),
+        source_bytes,
         compiled_bytes,
         compressed_bytes: compressed.len(),
         scene_bytes: scene.len(),

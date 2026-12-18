@@ -4,7 +4,7 @@
 
 use std::{cell::Cell, ops::Deref, rc::Rc};
 
-pub(super) const RESIDENT_LIMIT: usize = 128 << 20;
+pub(crate) const RESIDENT_LIMIT: usize = 128 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pool {

@@ -16,6 +16,7 @@ static WORKER_ARGS: OnceLock<&[&str]> = OnceLock::new();
 const MARKER: &str = "AX_COMPILER_CHILD";
 const SYNTAX: i32 = 73;
 const STOPPED: i32 = 5;
+const DIAGNOSTIC_CHARS: usize = 200;
 
 #[cfg(target_os = "linux")]
 pub fn limit_worker(seconds: u64) -> Option<()> {
@@ -128,16 +129,17 @@ fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compil
     {
         process::exit(STOPPED);
     }
-    let compiler = compiler();
-    let Ok(wrapper) = compiler.compile(include_str!("authority.luau")) else {
-        process::exit(STOPPED)
-    };
-    probe(&source, &compiler);
-    if super::check_source(&source).is_err() {
-        process::exit(SYNTAX);
-    }
-    let Ok(guest) = compiler.compile(&source) else {
-        process::exit(SYNTAX)
+    let (wrapper, guest) = match chunks(&source, probe) {
+        Ok(chunks) => chunks,
+        Err(Fault::Invalid(message)) => {
+            // A diagnostic is never a successful reply. Only the authoring
+            // host exposes it, with the corresponding local source location.
+            if io::stderr().write_all(message.as_bytes()).is_err() {
+                process::exit(STOPPED);
+            }
+            process::exit(SYNTAX);
+        }
+        Err(_) => process::exit(STOPPED),
     };
     // Only this child writes the private reply pipe. stdout belongs to libtest.
     // Frame both chunks together; never interpret diagnostics as bytecode.
@@ -145,13 +147,83 @@ fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compil
     reply.extend(wrapper);
     reply.extend(guest);
     reply.extend(Sha256::digest(&reply));
-    if reply.len() > Game::COMPILER_REPLY || io::stderr().write_all(&reply).is_err() {
+    if io::stderr().write_all(&reply).is_err() {
         process::exit(STOPPED);
     }
     process::exit(0);
 }
 
-pub(super) fn compile(source: &str) -> Result<(Vec<u8>, Vec<u8>), Fault> {
+type Chunks = (Vec<u8>, Vec<u8>);
+
+fn chunks(source: &str, probe: fn(&str, &mlua::chunk::Compiler)) -> Result<Chunks, Fault> {
+    let compiler = compiler();
+    let wrapper = compiler
+        .compile(include_str!("authority.luau"))
+        .map_err(|_| Fault::Compiler)?;
+    probe(source, &compiler);
+    let status = super::source::parse(source, &mut []);
+    if status == i32::MIN {
+        return Err(Fault::Compiler);
+    }
+    if status > 0 {
+        return Err(Fault::Invalid(format!(
+            "{status}: unsupported Game syntax or runtime import"
+        )));
+    }
+    // The parser reports malformed text and bytecode with the same
+    // negative status. Only ask Luau for details about text.
+    if status < 0 && crate::cartridge::check_text(source.as_bytes(), 0).is_err() {
+        return Err(Fault::Invalid("1: expected Game text".into()));
+    }
+    let guest = compiler.compile(source).map_err(|error| match error {
+        mlua::Error::SyntaxError { message, .. } => Fault::Invalid(
+            message
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(DIAGNOSTIC_CHARS)
+                .collect(),
+        ),
+        _ => Fault::Compiler,
+    })?;
+    if status < 0 {
+        return Err(Fault::Invalid(format!(
+            "{}: invalid Game syntax",
+            status.unsigned_abs()
+        )));
+    }
+    // Both chunks, a u32 wrapper length and the SHA-256 trailer.
+    if 4 + wrapper.len() + guest.len() + 32 > Game::COMPILER_REPLY {
+        return Err(Fault::Compiler);
+    }
+    Ok((wrapper, guest))
+}
+
+/// DevKit validates the exact entry before publication without executing it.
+/// The Workshop import worker is already isolated. Trusted library builders
+/// that never opted into host re-entry also compile in their calling process.
+pub(crate) fn validate_entry(source: &str) -> Result<usize, String> {
+    let result = if WORKER_ARGS.get().is_some() {
+        worker(source)
+    } else {
+        chunks(source, |_, _| {})
+    };
+    match result {
+        Ok((_, guest)) => Ok(guest.len()),
+        Err(Fault::Invalid(message)) => Err(message),
+        _ => Err(
+            "1: Game compiler stopped. Check host resources and simplify the linked entry.".into(),
+        ),
+    }
+}
+
+pub(super) fn compile(source: &str) -> Result<Chunks, Fault> {
+    worker(source).map_err(|e| match e {
+        Fault::Invalid(_) => Fault::Invalid("invalid Game source".into()),
+        _ => e,
+    })
+}
+
+fn worker(source: &str) -> Result<Chunks, Fault> {
     let args = WORKER_ARGS
         .get()
         .ok_or("call game::init_compiler first in main")?;
@@ -209,9 +281,9 @@ pub(super) fn compile(source: &str) -> Result<(Vec<u8>, Vec<u8>), Fault> {
         }
         let status = child.wait().map_err(|_| Fault::Compiler)?;
         match (status.code(), reply) {
-            (Some(SYNTAX), Some(r)) if r.is_empty() => {
-                Err(Fault::Invalid("invalid Game source".into()))
-            }
+            (Some(SYNTAX), Some(r)) if r.len() <= 4 * DIAGNOSTIC_CHARS => Err(Fault::Invalid(
+                String::from_utf8(r).map_err(|_| Fault::Compiler)?,
+            )),
             (Some(0), Some(r)) => Ok(r),
             _ => Err(Fault::Compiler),
         }
