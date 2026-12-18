@@ -142,7 +142,7 @@ def check_help(exe, root, env, syntax, error):
         assert all(part in p.stdout for part in syntax), p
         for part in (b'--version', b'bare file names', b'cd stage', b'1-4096', b'120 Hz',
                      b'3600 ticks', b'30 seconds', b'Windows', b'--split-kbm',
-                     b'one or two seats', b'one button', b'ax-console game.axrom', b'F8',
+                     b'declared actions', b'WASD', b'gamepads', b'right, left', b'ax-console game.axrom', b'F8',
                      b'software-vulkan', b'CPU Vulkan adapter', b'vulkaninfo'):
             assert part in p.stdout, (part, p)
         assert (b'--capture' in p.stdout) == (b'--capture' in syntax), p

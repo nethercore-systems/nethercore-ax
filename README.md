@@ -9,9 +9,9 @@ AX specifies the machine, not how you build your game. Your Luau code owns movem
 
 A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB** is the aim for ordinary arcade games. Source projects have no AX size cap. The [development exporter](docs/adr/0004-cartridge-budget-and-export.md#export-a-script-project) packages a Luau entry, its declarations and assets.
 
-**Playing?** Get the trusted `.axrom`, matching **Nethercore AX Console**, session settings and controls from the author. Use the [Windows pickup round command](docs/console.md#give-the-round-to-a-player). Opening a ROM by filename alone isn't supported yet.
+**Playing?** Get the trusted `.axrom`, matching **Nethercore AX Console**, session settings and controls from the author. Open the ROM in the [Windows launcher](#open-nethercore-ax-console-on-windows) and choose the session file.
 
-**Making a game?** With DevKit and the matching Console, [list examples, play the Windows pickup round and change its score](docs/console.md#play-and-copy-staged-examples). No checkout or build tools needed. The [visual editor](docs/console.md#planned-devkit-workflow) is planned; there’s no public bundle yet. Contributors can also [replay four ticks from source](docs/console.md#try-the-pickup-duel).
+**Making a game?** With DevKit and the matching Console, [list examples, play the Windows pickup round and change its score](docs/console.md#play-and-copy-staged-examples). No checkout or build tools needed. Open a project or copy an example in [Workshop](docs/console.md#export-from-workshop-on-windows). There’s no public bundle yet. Contributors can also [replay four ticks from source](docs/console.md#try-the-pickup-duel).
 
 [Luau author reference](docs/luau-reference.md) · [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Local contributor preflight](CONTRIBUTING.md#fresh-checkout) · [Security](SECURITY.md)
 
@@ -20,10 +20,10 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 ## Open Nethercore AX Console on Windows
 
 1. In File Explorer, double-click `ax-console.exe`. Under **Local cartridges**, choose **Open cartridge...** and pick a local `.axrom`. You can also drag one ROM onto the executable. Use the mouse or Up/Down and Enter. Cancel leaves the launcher open.
-2. Choose the author's session JSON, check the mode and seed, then select **Play**. Windows local play supports canvas-only and 3D games with one or two local players and one button per player. No project, account or network is needed.
-3. Focus the game with the pointer inside, release the controls and press **F8**. Use Space for player 1. In a two-player session, player 2 uses the physical right mouse button. **F5** starts fresh with the same ROM and session. **Esc** or closing the game returns to the launcher. Select another cartridge or reopen a recent one and choose its session again. Close the launcher to quit.
+2. Choose the author's session JSON, check the mode, seed and [local controls](docs/console.md#local-controls-on-windows), then select **Play**. The game chooses whether local players share a view or see separate views. No project, account or network is needed.
+3. Focus the game with the pointer inside, release the controls and press **F8**. In Pickup, use Space for player 1 and right mouse for player 2. In Pulse, use WASD, arrows, Space and E for player 1 and a standard gamepad for player 2. **F5** starts fresh with the same ROM and session. **Esc** or closing the game returns to the launcher. Select another cartridge or reopen a recent one and choose its session again. Close the launcher to quit.
 
-For [private loopback](docs/peer-input.md#host-and-join-on-windows-260), choose a two-player session and select **Host** instead of Play. Open the same ROM and session in the second Console it starts and select **Join**. Each window controls one seat.
+For [private loopback](docs/peer-input.md#host-and-join-on-windows-260), choose a two-player session with one button action and select **Host** instead of Play. Open the same ROM and session in the second Console it starts and select **Join**. Each window controls one seat.
 
 The trusted [System](docs/adr/0010-application-lifecycle.md) menu remembers up to six successfully started cartridges until Console closes. It rechecks files on selection. Neither reset nor return writes saves. For scripts, [wait for Console and check its exit code](docs/console.md#wait-for-console-on-windows). Contributors can [verify the two applications](docs/console.md#check-the-distribution) separately.
 

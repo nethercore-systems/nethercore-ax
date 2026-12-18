@@ -287,11 +287,7 @@ pub fn open(
             "tests.json: buttons must match ax.toml button names in declaration order".into(),
         ));
     }
-    let actions: Vec<_> = declarations
-        .iter()
-        .map(|(name, kind)| json!({"kind":kind,"name":name}))
-        .collect();
-    let schema = serde_json::to_vec(&json!({"version":1,"actions":actions})).unwrap();
+    let schema = declared.recording_json();
     if schema.len() > launch::JSON_LIMIT {
         return Err(Error::Stage(
             "tests.json: input schema exceeds the Console limit".into(),

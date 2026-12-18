@@ -210,8 +210,8 @@ pub const EXAMPLES: &[Example] = &[
     Example {
         name: "pulse",
         capability: "Inputs",
-        description: "Pulse: steer and aim independently. Test dodge for a late turn or bank for a reflected shot. main.luau imports the shot rule from beam.luau.",
-        window: false,
+        description: "Pulse: F8 to join. P1 WASD to steer, arrows to aim, Space to fire, E to guard. P2 pad sticks, South and East. Test dodge or bank. main.luau imports the shot rule from beam.luau.",
+        window: cfg!(windows),
         files: &[
             ("ax.toml", include_bytes!("../../examples/pulse/ax.toml")),
             (
