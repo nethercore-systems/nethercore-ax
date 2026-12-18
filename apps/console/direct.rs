@@ -518,9 +518,11 @@ fn play<'a>(
         #[cfg(windows)]
         let mut corrected: Option<ggrs::GameStateCell<Checkpoint>> = None;
         let mut step = |request: PeerFrame<'_>, screen: Screen| -> Result<_> {
+            #[cfg(not(windows))]
+            let PeerFrame::Tick(sample) = request;
+            #[cfg(windows)]
             let sample = match request {
                 PeerFrame::Tick(sample) => sample,
-                #[cfg(windows)]
                 PeerFrame::Redraw { correction } => {
                     let previous = if correction {
                         let image = corrected
