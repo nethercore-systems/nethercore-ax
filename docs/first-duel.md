@@ -9,7 +9,7 @@ ax-devkit copy pickup race
 ax-devkit test race
 ```
 
-Keep the `Test folder: ax-test-…` name from this run. All three cases in [race/tests.json](../examples/pickup/round-tests.json) should pass: `tie`, `second` and `late`. DevKit exports the game and asks Console to play the recorded button inputs.
+Keep the `Test folder: ax-test-…` name from this run. DevKit exports the game and asks Console to play the four cases in [race/tests.json](../examples/pickup/round-tests.json). `tie`, `second` and `late` check the winner. `opening` checks the first 15 ticks with a delayed start by seat one. The race must still be in progress.
 
 Open [race/main.luau](../examples/pickup/round.luau). The round uses one seeded random draw to place the pickup. With seed 2 and no saves, it starts at x = 80 and the players start at 20 and 140. Each moves one pixel per three held ticks. In `tie` both hold for 180 ticks. They arrive together on tick **179** (counting from zero). The game moves both players before checking for contact in seat order, so seat one wins **1–0**.
 

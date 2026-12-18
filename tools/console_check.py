@@ -480,7 +480,7 @@ def check_distribution(bin_dir, root, env):
     suite = run('test original').stdout
     staged, = set(root.glob('ax-test-*')) - prior
     assert passed(suite, b'tie') and passed(suite, b'second')
-    assert passed(suite, b'late')
+    assert passed(suite, b'late') and passed(suite, b'opening')
     late = json.loads((staged / 'case-2/report.json').read_bytes())
     assert (late['restores'], late['max_depth'], late['resimulated'], late['stalls']) == (1, 2, 2, 1)
     assert (staged / 'inputs-2.bin').read_bytes() == recording([(179, 3), (1, 2), (1, 0), (1, 3), (1, 0)])
@@ -498,10 +498,17 @@ def check_distribution(bin_dir, root, env):
                                              result=late['result'] if tick >= 179 else None)
         assert report['artifacts'] == [] and report['identity'] == late['identity']
 
-    # A wrong watched reset and a wrong correction depth must both travel
-    # with the recording, independent of the actual rows and work totals.
     spec = root / 'edited/tests.json'
     saved = spec.read_bytes()
+    # The opening must still be in play. Extending that assertion past
+    # the actual finish must fail even if all watched positions match.
+    unfinished = json.loads(saved)
+    del unfinished['scenarios'][2]['expect']
+    spec.write_text(json.dumps(unfinished))
+    assert b'late failed: tick 179: result_mismatch' in run('test edited --scenario late', 1).stdout
+    del unfinished['scenarios'][0]['expect']
+    spec.write_text(json.dumps(unfinished))
+    assert b'supply expect' in run('test edited', 1).stderr
     # Same game, release and reset. Delay 100 and 150 ms at 120 Hz.
     long = json.loads(saved)
     scenario = long['scenarios'][2]
@@ -526,6 +533,8 @@ def check_distribution(bin_dir, root, env):
     assert b'19-tick prediction window, maximum 18' in run('test edited --scenario late', 1).stderr
     assert set(root.glob('ax-test-*')) == prior
 
+    # A wrong watched reset and a wrong correction depth must both travel
+    # with the recording, independent of the actual rows and work totals.
     for case in ('reset', 'depth'):
         wrong = json.loads(saved)
         plan = wrong['scenarios'][2]['replay']

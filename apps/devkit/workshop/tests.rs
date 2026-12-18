@@ -2359,6 +2359,9 @@ fn paired_preview() -> Result<()> {
     command(&mut a, "reload")?;
     command(&mut a, "prevCase")?;
     command(&mut a, "case")?;
+    assert!(report(&mut a)?.contains("opening passed"));
+    command(&mut a, "prevCase")?;
+    command(&mut a, "case")?;
     let failure = report(&mut a)?;
     assert!(
         failure.contains("late failed: tick 182")
@@ -2413,7 +2416,8 @@ fn paired_preview() -> Result<()> {
     assert!(
         text.contains("tie passed")
             && text.contains("second passed")
-            && text.contains("late passed"),
+            && text.contains("late passed")
+            && text.contains("opening passed"),
         "{text}"
     );
     assert!(a.point("replay").is_err());

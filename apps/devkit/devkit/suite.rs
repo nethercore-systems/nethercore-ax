@@ -48,7 +48,7 @@ struct Case {
     frames: Option<String>,
     #[serde(skip)]
     pictures: Option<Result<media::Pictures, Error>>,
-    expect: Object<launch::Expect>,
+    expect: Option<Object<launch::Expect>>,
 }
 
 #[derive(Deserialize)]
@@ -211,7 +211,10 @@ pub fn open(
             return Err(invalid(&format!("ticks must be 1–{}", launch::MAX_TICKS)));
         }
         if !(1..=MAX_SLOTS).contains(&case.held.len())
-            || case.held.len() != case.expect.0.scores.len()
+            || case
+                .expect
+                .as_ref()
+                .is_some_and(|Object(e)| case.held.len() != e.scores.len())
         {
             return Err(invalid(&format!(
                 "held and scores must cover the same 1–{MAX_SLOTS} slots"
@@ -226,6 +229,9 @@ pub fn open(
             return Err(invalid(
                 "changes need increasing ticks after 0 and before the end, with one mask per slot",
             ));
+        }
+        if case.expect.is_none() && case.replay.is_none() {
+            return Err(invalid("supply expect or a mid-match replay with checks"));
         }
         if case.replay.as_ref().is_some_and(|Object(r)| {
             r.depth == 0 || r.checks.is_empty() || r.from.saturating_add(r.depth) >= case.ticks
@@ -525,16 +531,21 @@ pub fn execute(
 
     writeln!(out, "Test folder: {folder}").map_err(|e| Error::Output(folder.clone(), e))?;
 
+    let seed = serde_json::from_slice::<Value>(&tests.session)
+        .ok()
+        .and_then(|s| s["seed"].as_u64());
     for (index, Object(case)) in suite.scenarios.iter().enumerate() {
         let output = |e| Error::Output(case.name.clone(), e);
-        let Object(expectation) = &case.expect;
         if selected.is_some_and(|s| s != case.name) {
             continue;
         }
         let start_case = run.files.len();
         let window = case.window();
         let bytes = &case.inputs;
-        let expected = serde_json::to_vec(expectation).unwrap();
+        // A staged null asserts the match is still running. Omitting --expect
+        // would let an early finish pass, including on detached replay.
+        let expected = serde_json::to_vec(&case.expect).unwrap();
+        let result = json!(case.expect.as_ref().map(|Object(e)| e.result()));
         let inputs = format!("inputs-{index}.bin");
         let expect = format!("expect-{index}.json");
 
@@ -693,7 +704,11 @@ pub fn execute(
                 && id["player_sha256"] == console
                 && id["inputs_sha256"] == hash(bytes)
                 && id["expect_sha256"] == hash(&expected)
-                && id["seed"] == expectation.seed
+                && seed.is_some_and(|n| id["seed"] == n)
+                && case
+                    .expect
+                    .as_ref()
+                    .is_none_or(|Object(e)| id["seed"] == e.seed)
                 && id["slots"] == case.held.len()
                 && id["neutral"] == false
                 && id["paced"] == false
@@ -721,7 +736,7 @@ pub fn execute(
                 && report["stalls"] == work.stalls
                 && report["attempts"] == u64::from(case.ticks) + work.stalls
                 && report.get("first_difference") == Some(&Value::Null)
-                && report["result"] == json!(expectation.result());
+                && report.get("result") == Some(&result);
             if let Some(Object(r)) = &case.replay {
                 complete &= report["trace_sha256"]
                     .as_str()
