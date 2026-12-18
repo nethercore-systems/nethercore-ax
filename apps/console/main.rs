@@ -108,6 +108,7 @@ impl From<Fault> for Failure {
     fn from(error: Fault) -> Self {
         match error {
             Fault::Compiler => Self::host("compiler_stopped", "entry").phase("compile"),
+            Fault::TargetSize => presentation::unsupported("target_size"),
             Fault::Callback(name) => Self::rom("missing_callback", name).phase("load"),
             Fault::Invalid(_) => Self::rom("invalid_source", "entry").phase("compile"),
             Fault::Host(_) => Self::host("session_failed", "game"),
@@ -678,11 +679,7 @@ impl<'a> Run<'a> {
         screen: Screen,
     ) -> Result<()> {
         let charge = reserve_views(budgets, seats.len())?;
-        let views = game.draw_at(seats, screen)?;
-        if screen.size[0] < views.len() as u32 {
-            return Err(presentation::unsupported("target_size"));
-        }
-        self.views = Some(views);
+        self.views = Some(game.draw_at(seats, screen)?);
         self.view_charge = Some(charge);
         Ok(())
     }

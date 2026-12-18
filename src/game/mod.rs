@@ -31,6 +31,7 @@ pub(crate) fn compiler() -> mlua::chunk::Compiler {
 #[derive(Debug)]
 pub enum Fault {
     Compiler,
+    TargetSize,
     Invalid(String),
     Callback(&'static str),
     Guest(&'static str, Option<Stop>),
@@ -47,6 +48,7 @@ impl From<Fault> for String {
     fn from(fault: Fault) -> Self {
         match fault {
             Fault::Compiler => "Game compiler stopped".into(),
+            Fault::TargetSize => "no drawable pixels for this view".into(),
             Fault::Invalid(s) | Fault::Host(s) => s,
             Fault::Callback(name) => format!("missing or non-callable callback: {name}"),
             Fault::Guest(_, Some(stop)) => stop.to_string(),

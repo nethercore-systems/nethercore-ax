@@ -373,10 +373,14 @@ impl Vm {
         const RESULTS: usize = 7;
         // Four screen inputs and at most one canvas transform (three results).
         // List work shares the interpreter budget through record_draw.
-        let [_, _, width, height] = screen.rect(locals.len().max(1), index);
         if screen.size.contains(&0) {
-            return Err("empty draw target".into());
+            return Err(Fault::TargetSize);
         }
+        // If fewer columns than seats are available, only a shared screen
+        // can fit. Let the game select it without exposing a zero aspect.
+        let shared_only = (screen.size[0] as usize) < locals.len();
+        let count = if shared_only { 1 } else { locals.len().max(1) };
+        let [_, _, width, height] = screen.rect(count, index);
         let mut available = View::RECORDING_BYTES - size_of::<View>();
         let mut camera = None;
         let mut rects = Vec::new();
@@ -517,6 +521,9 @@ impl Vm {
                 rects.push(rect);
             }
         })?;
+        if shared_only && !shared {
+            return Err(Fault::TargetSize);
+        }
         for draw in &meshes {
             let mut world = [0.; 12];
             world[..9].copy_from_slice(&draw.basis);

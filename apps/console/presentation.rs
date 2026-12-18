@@ -1240,8 +1240,16 @@ pub fn show(
         host.preview = Some((game, seats));
     }
     let Ok(events) = EventLoop::new() else {
-        // Preserve a missing-mesh diagnosis even on a machine with no display.
-        host.prepare_preview(asset, Screen::HEADLESS)?;
+        // Preserve a missing-mesh diagnosis without attributing faults at
+        // a hypothetical display size to the game.
+        if asset.mesh().is_none()
+            && let Some((game, seats)) = &mut host.preview
+            && host.frames[0]
+                .refresh(game, seats, Screen::HEADLESS)
+                .is_ok()
+        {
+            check_mesh(asset, host.frames)?;
+        }
         return Err(unsupported("event_loop"));
     };
     events.run_app(&mut host).map_err(|_| fault("event_loop"))?;
@@ -1442,14 +1450,6 @@ impl<'a> Host<'a> {
         }
     }
 
-    fn prepare_preview(&mut self, asset: &Rom<'_>, screen: Screen) -> Result<()> {
-        if let Some((game, seats)) = &mut self.preview {
-            self.frames[0].refresh(game, seats, screen)?;
-            check_mesh(asset, self.frames)?;
-        }
-        Ok(())
-    }
-
     fn start(&mut self, events: &ActiveEventLoop) -> Result<()> {
         let Some((asset, generation)) = self.asset.take() else {
             return Ok(());
@@ -1490,8 +1490,11 @@ impl<'a> Host<'a> {
                 .map_err(|_| unsupported("window"))?,
         );
         let size: [u32; 2] = window.inner_size().into();
-        if !size.contains(&0) {
-            self.prepare_preview(asset, Screen::new(size))?;
+        if !size.contains(&0)
+            && let Some((game, seats)) = &mut self.preview
+        {
+            self.frames[0].refresh(game, seats, Screen::new(size))?;
+            check_mesh(asset, self.frames)?;
         }
         let (instance, surface) =
             surface::create(events, window.clone(), self.proof.check).map_err(unsupported)?;
@@ -1932,9 +1935,18 @@ fn surface_admission() {
     let mut slot = super::CartridgeSlot::new(&b);
     let mut game = super::pickup(&mut slot);
     let rom = slot.installed().unwrap();
-    let _recording = super::reserve_views(&b, 2).unwrap();
+    let seats = [Some(1), Some(2)];
+    let _recording = super::reserve_views(&b, seats.len() * CHECK_SIZES.len()).unwrap();
     let generation = Generation::default();
-    let mut frames = [generation.record(-1, game.draw(&[Some(1), Some(2)]).unwrap())];
+    let mut frames = Vec::new();
+    generation
+        .draw(
+            &mut game,
+            &seats,
+            &CHECK_SIZES.map(Screen::new),
+            &mut frames,
+        )
+        .unwrap();
     struct Probe<'a>(Host<'a>, bool);
     impl ApplicationHandler for Probe<'_> {
         fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
@@ -2071,30 +2083,16 @@ fn surface_admission() {
             self.1 = true;
         }
     }
-    let mut probe = Probe(
-        Host {
-            preview: None,
-            asset: Some((rom, generation)),
-            budgets: &b,
-            frames: &mut frames,
-            local: None,
-            offline: None,
-            #[cfg(windows)]
-            peer: None,
-            #[cfg(windows)]
-            display: PeerDisplay::default(),
-            proof: Proof {
-                check: false,
-                dir: Path::new("."),
-                artifacts: &mut vec![],
-            },
-            active: None,
-            failure: None,
-            resized: false,
-            deadline: Instant::now() + Duration::from_secs(5),
-        },
-        false,
-    );
+    let mut artifacts = Vec::new();
+    let proof = Proof {
+        check: false,
+        dir: Path::new("."),
+        artifacts: &mut artifacts,
+    };
+    let mut host = Host::new(rom, &b, generation, &mut frames, proof);
+    host.preview = Some((&mut game, &seats));
+    host.deadline = Instant::now() + Duration::from_secs(5);
+    let mut probe = Probe(host, false);
     EventLoop::builder()
         .with_any_thread(true)
         .build()

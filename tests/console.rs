@@ -450,13 +450,25 @@ fn display_checks_require_a_valid_texture_size() {
     c.run("size", "1", "--neutral --size 1920x1080", 2);
     c.command = "draw";
     let tiny = "--neutral --size 1x1";
-    c.invoke("split", "1", tiny, 6);
-    let failure: Value =
-        serde_json::from_slice(&fs::read(c.cwd.join("split/report.json")).unwrap()).unwrap();
-    assert_eq!(failure["reason"], "target_size");
-    assert_eq!(failure["forward"], 1);
-    assert!(failure["views"].is_null() && failure["result"].is_null());
-    c.export(PROJECT, &ENTRY.replace("ax.view()", "ax.view(\"shared\")"));
+    let game = ENTRY.replace(
+        "local s = view.sample",
+        r#"
+        ax.camera("orthographic", {0,3,5}, {0,1,0}, math.max(32, 28 / view.aspect), 0.1, 180)
+        ax.canvas(view.width, view.height)
+        local s = view.sample"#,
+    );
+    c.export(PROJECT, &game);
+    for mode in ["check-texture", "draw"] {
+        c.command = mode;
+        c.invoke(mode, "1", tiny, 6);
+        let failure: Value =
+            serde_json::from_slice(&fs::read(c.cwd.join(mode).join("report.json")).unwrap())
+                .unwrap();
+        assert_eq!(failure["reason"], "target_size");
+        assert_eq!(failure["forward"], 1);
+        assert!(failure["views"].is_null() && failure["result"].is_null());
+    }
+    c.export(PROJECT, &game.replace("ax.view()", "ax.view(\"shared\")"));
     assert_eq!(c.run("shared", "1", tiny, 0)["views"][0]["shared"], true);
 }
 

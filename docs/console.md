@@ -249,7 +249,7 @@ If a later frame exceeds the work or planned graphics budget, Console keeps the 
 
 The Console supplies the ordered player slots on this machine. In `draw`, choose the layout before recording the scene. A fighter can request one full screen with `ax.view("shared")`. A shooter can use `ax.view("split")` for a camera and HUD per local player. Existing `ax.view()` calls read the current view, initially slot-bound. A single player gets the full screen either way.
 
-Use the returned view's `width` and `height` in drawable pixels and `aspect` (width divided by height). A shared view and a spectator use the full display. Split views divide at whole columns, so two players at 1001×607 get widths 500 and 501. Recompute framing in each draw. Resizing or switching F10 may call draw again without advancing the game.
+Use the returned view's `width` and `height` in drawable pixels and `aspect` (width divided by height). A shared view and a spectator use the full display. Split views divide at whole columns, so two players at 1001×607 get widths 500 and 501. A split needs at least one pixel column per local player. Narrower targets return `target_size` unless the game chooses a shared view. Recompute framing in each draw. Resizing or switching F10 may call draw again without advancing the game.
 
 `ax-console draw` uses 1920×1080 by default. Add `--size 1001x607` after any `--local-slots` or `--spectator` and before `--out` to check other sizes without a GPU. Add `--fit` after the size for fractional scaling. Try the same options with `check-texture` to inspect actual pixels. [Room's guide](../examples/pickup/ROOM.txt) shows camera framing, corner anchors and the canvas mapping.
 
