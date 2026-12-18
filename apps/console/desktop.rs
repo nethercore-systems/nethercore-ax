@@ -264,6 +264,8 @@ impl ApplicationHandler for Desktop<'_> {
                 self.result = Err("system");
                 events.exit();
             }
+            #[cfg(windows)]
+            Ok(false) if self.menu.close => return events.exit(),
             Ok(false) => (),
         }
         idle.window.request_redraw();
@@ -276,6 +278,8 @@ impl ApplicationHandler for Desktop<'_> {
         } else if !events.exiting() {
             if self.menu.poll() {
                 self.play = true;
+                events.exit();
+            } else if self.menu.close {
                 events.exit();
             } else if !self.menu.waiting {
                 events.set_control_flow(winit::event_loop::ControlFlow::Wait);
@@ -378,8 +382,7 @@ fn run(path: Option<PathBuf>) -> Result<()> {
                 .map_err(|_| "system")?;
             continue;
         }
-        #[cfg(windows)]
-        desktop.menu.cancel("");
+        // A local game never published a port. Keep the invitation for return.
         let result = desktop.menu.play(|menu, game, schema| {
             #[cfg(windows)]
             {

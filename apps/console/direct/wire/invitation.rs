@@ -23,14 +23,7 @@ impl Invitation {
 
     pub fn begin(&mut self, join: bool) -> Result<()> {
         if join {
-            let socket = UdpSocket::bind((LOCAL, 0)).map_err(lost)?;
-            let port = socket.local_addr().map_err(lost)?.port();
-            let mut output = io::stdout().lock();
-            output
-                .write_all(&port.to_le_bytes())
-                .and_then(|_| output.flush())
-                .map_err(lost)?;
-            self.join = Some(socket);
+            self.join = Some(publish(io::stdout().lock())?);
         } else if self
             .child
             .as_mut()
@@ -57,6 +50,10 @@ impl Invitation {
             return Ok(None);
         };
         if let Some(child) = &mut self.child {
+            // An exited child can leave an unread port buffered in stdout.
+            if child.try_wait().map_err(lost)?.is_some() {
+                return Err(Failure::host("peer_io", "peer"));
+            }
             let output = child.stdout.as_mut().unwrap();
             if !available(output, 2, started, TIMEOUT)? {
                 return Ok(None);
@@ -89,6 +86,16 @@ fn available(pipe: &impl AsRawHandle, len: u32, since: Instant, limit: Duration)
     }
 }
 
+fn publish(mut output: impl Write) -> Result<UdpSocket> {
+    let socket = UdpSocket::bind((LOCAL, 0)).map_err(lost)?;
+    let port = socket.local_addr().map_err(lost)?.port();
+    output
+        .write_all(&port.to_le_bytes())
+        .and_then(|_| output.flush())
+        .map_err(lost)?;
+    Ok(socket)
+}
+
 fn host(slot: u8, mut output: impl Read, mut input: impl Write) -> Result<Wire> {
     let mut bytes = [0; 44];
     let mut bound = [0; 2];
@@ -111,11 +118,8 @@ fn private_tickets() {
     let mut last = None;
     for slot in [1, 2] {
         let start = Instant::now();
-        let join = UdpSocket::bind((LOCAL, 0)).unwrap();
         assert!(!available(&reader, 2, start, WAIT).unwrap());
-        writer
-            .write_all(&join.local_addr().unwrap().port().to_le_bytes())
-            .unwrap();
+        let join = publish(&mut writer).unwrap();
         assert!(available(&reader, 2, start, WAIT).unwrap());
         let a = host(slot, &mut reader, &mut send).unwrap();
         assert!(available(&tickets, 44, start, WAIT).unwrap());
@@ -138,4 +142,37 @@ fn private_tickets() {
     }
     drop(writer);
     assert!(available(&reader, 2, Instant::now(), WAIT).is_err());
+}
+#[test]
+fn cancelled_pipes() {
+    let start = Instant::now();
+    let (mut port, output) = io::pipe().unwrap();
+    let (input, mut ticket) = io::pipe().unwrap();
+    assert_eq!(
+        available(&port, 2, start, Duration::ZERO)
+            .unwrap_err()
+            .reason,
+        "peer_timeout"
+    );
+    let socket = publish(output).unwrap();
+    assert!(available(&port, 2, start, WAIT).unwrap());
+    assert_eq!(
+        available(&input, 44, start, Duration::ZERO)
+            .unwrap_err()
+            .reason,
+        "peer_timeout"
+    );
+    // Child exit with a queued port cannot complete even a racing Host.
+    drop((input, socket));
+    assert!(host(1, &mut port, &mut ticket).is_err());
+    assert!(available(&port, 2, start, WAIT).is_err());
+    // Host cancellation before publication, then with a pending Join.
+    for after in [false, true] {
+        let (port, mut output) = io::pipe().unwrap();
+        let (input, ticket) = io::pipe().unwrap();
+        let _join = after.then(|| publish(&mut output).unwrap());
+        drop((port, ticket));
+        assert!(available(&input, 44, start, WAIT).is_err());
+        assert!(publish(output).is_err());
+    }
 }

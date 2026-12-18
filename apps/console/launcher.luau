@@ -12,8 +12,13 @@ return function(event, x, y, names, selected, setup, message, windows, invited, 
         for i = 1, #report do line(nil, report[i], i*21-18) end
         line('back', 'Return to cartridges', 218)
     elseif waiting then
-        line(nil, if invited then 'Waiting for host...' else 'Select Join in the second Console.', 80)
-        line('cancel', 'Cancel', 110)
+        if invited then
+            line(nil, 'Waiting for host. This window closes on timeout.', 80)
+            line('close', 'Cancel and close this Console', 110)
+        else
+            line(nil, 'Select Join in the second Console.', 80)
+            line('cancel', 'Cancel', 110)
+        end
     elseif selected then
         line(nil, selected, 4)
         line(nil, 'Local: Space / right mouse    F8 Enable    F5 Reset', 26)
@@ -27,7 +32,7 @@ return function(event, x, y, names, selected, setup, message, windows, invited, 
             line(nil, 'Loopback    F8 Enable Space    Esc Disconnect', 94)
             line(if invited then 'join' else 'host', if invited then 'Join' else 'Host - open second Console', 116)
             if not invited then line('seat', 'Host seat: '..seat, 138) end
-            line('input', if input then 'Clear recording: '..input else 'Choose seat recording...', 160)
+            line('input', if input then 'Clear: '..input else 'Choose seat recording...', 160)
             line('late', 'Delay tick: '..(late or 'Off')..'    Enter digits / Backspace', 182)
         end
         line('back', 'Back to cartridges', 204)
@@ -37,14 +42,14 @@ return function(event, x, y, names, selected, setup, message, windows, invited, 
         for i = 1, #names do line(i, names[i], 44 + i*24) end
     end
     if message ~= '' then line(nil, message, 225) end
-    if windows then line(nil, 'Up / Down   Enter Select   Esc Back', 246) end
+    if windows then line(nil, if waiting then 'Enter / Esc Cancel' else 'Up / Down   Enter Select   Esc Back', 246) end
     if event == 'paint' then
         local focus = widgets.resolve(rows, state)
         if focus then rows[focus][6] = 0x154283ff end
         return nil, rows
     end
     if event == 'Escape' then
-        if waiting then return 'cancel' end
+        if waiting then return if invited then 'close' else 'cancel' end
         if selected or #report > 0 then return 'back' end
     end
     if not waiting and setup and state.focus == 'late' then

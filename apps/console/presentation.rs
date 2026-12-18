@@ -1075,6 +1075,35 @@ pub use offline::play;
 #[cfg(windows)]
 pub(crate) use offline::{Peer, peer};
 
+#[cfg(windows)]
+impl Scene<'_> {
+    fn peer_frames(
+        &mut self,
+        current: &mut Recording,
+        last: bool,
+        (previous, next, predicted): (Option<View>, Option<View>, bool),
+        request: impl FnOnce(),
+        mut present: impl FnMut(&mut Self, &Recording) -> Result<()>,
+    ) -> Result<()> {
+        let tick = current.tick + 1;
+        let immediate = last || predicted || previous.is_some();
+        for (frame, view) in [(tick - 1, previous), (tick, next)] {
+            let Some(view) = view else { continue };
+            *current = self.generation.record(frame, vec![view]);
+            current.predicted = frame == tick && predicted;
+            if immediate {
+                present(self, current)?;
+            }
+        }
+        // Winit coalesces ordinary requests. RedrawRequested reads the latest
+        // recording regardless of startup skew or a delayed peer's clock.
+        if !immediate {
+            request();
+        }
+        Ok(())
+    }
+}
+
 struct Host<'a> {
     #[cfg(windows)]
     offline: Option<offline::Offline>,
@@ -1194,23 +1223,27 @@ impl<'a> Host<'a> {
         } else {
             &peer.samples[tick as usize]
         };
-        let (previous, next, predicted) = (peer.step)(sample)?;
+        let step = (peer.step)(sample)?;
+        let predicted = step.2;
         let size @ [w, h]: [u32; 2] = window.inner_size().into();
-        // Skip obsolete ordinary redraws if the display is slower than 120 Hz.
-        // Never skip the predicted, corrected or immediately following view.
+        let visible = w > 0 && h > 0 && window.is_minimized() != Some(true);
         let last = tick + 1 == i32::from(peer.ticks);
-        let show = last
-            || predicted
-            || previous.is_some()
-            || origin.elapsed().as_nanos() < u128::from(crate::tick_deadline_ns(tick as u32 + 1));
-        for (frame, view) in [(tick - 1, previous), (tick, next)] {
-            let Some(view) = view else { continue };
-            *current = scene.generation.record(frame, vec![view]);
-            current.predicted = frame == tick && predicted;
-            if show && w > 0 && h > 0 && window.is_minimized() != Some(true) {
-                scene.frame(current, size, Some((window, native)), &mut self.proof)?;
-            }
-        }
+        scene.peer_frames(
+            current,
+            last,
+            step,
+            || {
+                if visible {
+                    window.request_redraw()
+                }
+            },
+            |scene, frame| {
+                if visible {
+                    scene.frame(frame, size, Some((window, native)), &mut self.proof)?;
+                }
+                Ok(())
+            },
+        )?;
         // Keep a recorded prediction visible for inspection without sleeping
         // the event thread or shifting physical input timestamps.
         if predicted && !peer.samples.is_empty() {

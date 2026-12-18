@@ -212,21 +212,110 @@ fn peer_actions() {
         action("up", 126.).as_string().unwrap().as_bytes().as_ref(),
         b"join"
     );
+    // Local play has no published port and must not consume the Join role.
+    crate::ax_compile_worker();
+    menu.play(|_, game, _| {
+        assert_eq!(game.frame(), 0);
+        Ok(false)
+    })
+    .unwrap();
+    assert!(menu.invited && !menu.waiting && !menu.close);
     menu.waiting = true;
-    assert_eq!(
-        menu.dispatch("Escape", [-1.; 2])
-            .unwrap()
-            .0
-            .as_string()
-            .unwrap()
-            .as_bytes()
-            .as_ref(),
-        b"cancel"
-    );
+    menu.invited = false;
     assert!(!key(&mut menu, "Escape"));
     assert!(!menu.invited && !menu.waiting && menu.connection.is_none());
     key(&mut menu, "Escape");
     assert!(menu.selected.is_none() && menu.setup.is_none() && !menu.waiting);
     assert_eq!(menu.seat, 1);
     assert_eq!(budgets.usage(Pool::Resident).live, 0);
+}
+#[test]
+fn peer_schema_message() {
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    let schema = crate::ActionSchema::new(&[ax_core::input::Action {
+        name: "move",
+        kind: ax_core::input::ActionKind::Button,
+    }])
+    .unwrap();
+    let good = r#"{"version":1,"actions":[{"name":"move","kind":"button"}]}"#;
+    for (bad, field) in [
+        (good.replace("move", "jump"), "actions[0].name"),
+        (good.replace("button", "scalar"), "actions[0].kind"),
+        (good.replace("button", "bad"), "actions"),
+        (String::new(), "input_schema"),
+    ] {
+        let error = input::schema_bytes(bad.as_bytes(), &schema).unwrap_err();
+        assert_eq!(error.field, field);
+        menu.back(peer_message(&error));
+        assert!(
+            menu.message.contains("schema.json"),
+            "{}: {}",
+            field,
+            menu.message
+        );
+        let rows = menu.dispatch("paint", [-1.; 2]).unwrap().1.unwrap();
+        assert!(
+            rows.sequence_values::<Table>()
+                .any(|row| row.unwrap().get::<String>(5).unwrap() == menu.message)
+        );
+        let (quads, _) = menu.paint(&budgets).unwrap();
+        assert!(quads.iter().any(|q| q.clip[1] == 225 && q.dst[2] == 1));
+    }
+    let dir = std::env::temp_dir().join(format!("peer-schema-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("seat.bin");
+    assert!(read_recording(&file).unwrap_err().contains("schema.json"));
+    fs::write(dir.join("schema.json"), good).unwrap();
+    assert!(
+        read_recording(&file)
+            .unwrap_err()
+            .contains("seat recording")
+    );
+    for bytes in [
+        vec![0],
+        vec![255; crate::Sample::BYTE_LEN],
+        vec![0; crate::Sample::BYTE_LEN],
+    ] {
+        fs::write(&file, &bytes).unwrap();
+        let (json, recording) = read_recording(&file).unwrap();
+        let source = input::schema_bytes(&json, &schema).unwrap();
+        let decoded = input::decode(&recording, &schema, &source, 1, 1);
+        if bytes == [0; crate::Sample::BYTE_LEN] {
+            decoded.unwrap();
+        } else {
+            assert!(peer_message(&decoded.unwrap_err()).contains("seat recording"));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert!(peer_message(&crate::Failure::host("peer_io", "peer")).contains("Disconnected"));
+    assert!(peer_message(&crate::Failure::host("device_error", "display")).contains("display"));
+}
+
+#[test]
+fn peer_cancel_owner() {
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    for invited in [false, true] {
+        menu.invited = invited;
+        menu.waiting = true;
+        assert_eq!(
+            menu.dispatch("Escape", [-1.; 2])
+                .unwrap()
+                .0
+                .as_string()
+                .unwrap()
+                .as_bytes()
+                .as_ref(),
+            if invited {
+                b"close".as_slice()
+            } else {
+                b"cancel"
+            }
+        );
+        menu.event("down", [32., 120.], |_| unreachable!()).unwrap();
+        menu.event("up", [32., 120.], |_| unreachable!()).unwrap();
+        assert_eq!(menu.close, invited);
+        assert!(!menu.waiting && !menu.invited && menu.connection.is_none());
+    }
 }

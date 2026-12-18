@@ -226,3 +226,93 @@ fn reset_and_switch() {
     assert_ne!(initial[0], initial[1]);
     fs::remove_dir_all(root).unwrap();
 }
+#[test]
+#[ignore = "requires an offscreen GPU adapter"]
+fn peer_progress() {
+    use super::super::Scene;
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = crate::CartridgeSlot::new(&budgets);
+    let origin = Instant::now();
+    let game = crate::pickup(&mut slot);
+    let asset = slot.installed().unwrap();
+    let schema = asset.actions().unwrap().unwrap();
+    let mut seats = Seats::<u8>::new(&schema, 2, 0).unwrap();
+    seats.queue_sprint();
+    let mut live = Offline::new(game, schema).unwrap();
+    let mut scene = Scene::offscreen(asset, &budgets, Generation::default()).unwrap();
+    let dir = std::env::temp_dir().join(format!("peer-progress-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut artifacts = vec![];
+    let mut ticks = vec![];
+    let mut current = scene
+        .generation
+        .record(-1, live.game.draw(&[Some(1)]).unwrap());
+    let mut pending = false;
+    let mut submit = |scene: &mut Scene<'_>, frame: &super::super::Recording| {
+        scene.frame(
+            frame,
+            [640, 256],
+            None,
+            &mut Proof {
+                check: true,
+                dir: &dir,
+                artifacts: &mut artifacts,
+            },
+        )?;
+        ticks.push((frame.tick, frame.predicted));
+        Ok(())
+    };
+    println!("startup {:?} frames {}", origin.elapsed(), dir.display());
+    // Two display schedules against the same real seat draws. Here we check
+    // submission order, not prediction correctness (direct_peer does that).
+    for tick in 0..18 {
+        let previous = if tick == 13 {
+            live.game.draw(&[Some(1)]).unwrap().pop()
+        } else {
+            None
+        };
+        live.game
+            .dispatch_checked(
+                Duration::MAX,
+                1,
+                |f| live.history.step(f, &live.schema, seats.row(f)?),
+                |_| {},
+            )
+            .unwrap();
+        let next = live.game.draw(&[Some(1)]).unwrap().pop();
+        scene
+            .peer_frames(
+                &mut current,
+                tick == 17,
+                (previous, next, tick == 12),
+                || pending = true,
+                &mut submit,
+            )
+            .unwrap();
+        assert_eq!(current.tick, tick);
+        if tick % 3 == 1 && std::mem::take(&mut pending) {
+            submit(&mut scene, &current).unwrap();
+        }
+    }
+    scene.drain().unwrap();
+    assert_eq!(
+        ticks,
+        [
+            (1, false),
+            (4, false),
+            (7, false),
+            (10, false),
+            (12, true),
+            (12, false),
+            (13, false),
+            (13, false),
+            (16, false),
+            (17, false)
+        ]
+    );
+    let first = fs::read(dir.join("frame-1.raw")).unwrap();
+    assert!(
+        fs::read(dir.join("frame-4.raw")).unwrap() != first,
+        "frozen seat view"
+    );
+}

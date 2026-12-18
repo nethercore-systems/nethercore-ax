@@ -187,6 +187,10 @@ pub(super) fn window(
             options,
         },
     )?;
+    Ok(report(run))
+}
+#[cfg(windows)]
+fn report(run: Run<'_>) -> Vec<String> {
     let peer = run.peer.unwrap();
     let hud = peer.hud_trace.unwrap();
     let mut lines = vec![format!(
@@ -195,7 +199,7 @@ pub(super) fn window(
     )];
     if let Some(result) = run.result {
         lines.push(format!(
-            "Tick {}   {:?} by {}: {}",
+            "Tick {} {:?} {} {}",
             result.tick,
             result.outcome.kind,
             if result.outcome.teams { "team" } else { "seat" },
@@ -203,7 +207,7 @@ pub(super) fn window(
                 .outcome
                 .values
                 .iter()
-                .map(|(id, n)| format!("{id}: {n}"))
+                .map(|(id, n)| format!("{id}:{n}"))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -223,7 +227,7 @@ pub(super) fn window(
         lines.push(format!("{name:6} {}", &hash[..32]));
         lines.push(format!("       {}", &hash[32..]));
     }
-    Ok(lines)
+    lines
 }
 
 fn history_error(_: GgrsError) -> Failure {
@@ -670,5 +674,76 @@ fn bound_peer_readbacks_before_opening_files_or_sockets() {
         ];
         let err = execute(&mut Run::default(), &args, Path::new("."), &budgets).unwrap_err();
         assert_eq!(err.reason, "texture_tick_range");
+    }
+}
+#[cfg(all(test, windows))]
+#[test]
+fn peer_report() {
+    use ax_core::game::{Outcome, OutcomeKind::*};
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = crate::launcher::Launcher::new(&budgets).unwrap();
+    for kind in [Some(Scores), Some(Winners), Some(Ranks), Some(Draw), None] {
+        for teams in [false, true] {
+            let ids = if teams { [254, 255] } else { [1, 2] };
+            let result = kind.map(|kind| MatchResult {
+                tick: 4095,
+                outcome: Outcome {
+                    kind,
+                    teams,
+                    values: if kind == Draw {
+                        Default::default()
+                    } else {
+                        [(ids[0], i32::MIN + 2), (ids[1], i32::MIN)].into()
+                    },
+                },
+            });
+            let hash = "0123456789abcdef".repeat(4);
+            let run = Run {
+                result,
+                identity: json!({"rom_sha256":hash,"player_sha256":hash}),
+                peer: Some(Receipt {
+                    slot: 2,
+                    hud_trace: Some(HudTrace {
+                        sha256: hash.clone(),
+                        rows: 4096,
+                        quads: 0,
+                    }),
+                    trace_sha256: Some(hash.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            menu.report = report(run);
+            if kind.is_some_and(|k| k != Draw) {
+                assert!(menu.report[1].ends_with(":-2147483648"));
+            }
+            assert!(menu.report.iter().all(|line| line.len() <= 56));
+            let (quads, _charge) = menu.paint(&budgets).unwrap();
+            let mut bottom = 0;
+            let mut rows = 0;
+            for q in quads {
+                let [x, y, w, h] = q.dst;
+                let [left, top, right, end] = q.clip;
+                assert!(
+                    x >= left && x + w <= right && y >= top && y + h <= end && end <= 270,
+                    "{:?}: {:?}",
+                    menu.report,
+                    q.dst
+                );
+                if w > 1 {
+                    assert!(y >= bottom);
+                    bottom = y + h;
+                    rows += 1;
+                }
+            }
+            assert_eq!(rows, menu.report.len() + 2);
+            assert_eq!(
+                menu.report
+                    .iter()
+                    .filter(|line| line.ends_with(&hash[..32]))
+                    .count(),
+                8
+            );
+        }
     }
 }
