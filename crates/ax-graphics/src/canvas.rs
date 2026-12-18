@@ -113,7 +113,7 @@ const FADE: [[u8; 4]; 12] = atlas(128);
 // cells per aligned row below it so every bitmap still uses one texture.
 const FONT_SIZE: [u32; 2] = [64, 5 + 12 * 8];
 const FONT_PIXELS: usize = (FONT_SIZE[0] * FONT_SIZE[1]) as usize;
-const FONT: [[u8; 4]; FONT_PIXELS] = {
+static FONT: [[u8; 4]; FONT_PIXELS] = {
     let digits = [
         [2, 5, 5, 5, 2],
         [2, 6, 2, 2, 7],
