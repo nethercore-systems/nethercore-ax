@@ -480,7 +480,7 @@ pub(super) struct Surface {
     pub images: Option<ImageSource>,
 }
 
-#[derive(Clone, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ImageSource {
     pub size: [u32; 2],

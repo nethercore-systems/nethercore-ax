@@ -558,7 +558,9 @@ fn pack_atlases(
         }
         *remaining -= bytes.len();
         let mut grid = None;
-        let pixels = gltf::png::decode(&bytes, &mut grid, 0, MAX_PACKAGED_BYTES)
+        // Atlas pixels are stored raw in development envelopes 8 and 9.
+        let workspace = super::budget::RESIDENT_LIMIT - total;
+        let pixels = gltf::png::decode(&bytes, &mut grid, workspace, MAX_PACKAGED_BYTES)
             .map_err(|e| format!("{name}: {e}"))?;
         let [w, h] = grid.unwrap();
         let compiled = pixels.as_flattened().len();

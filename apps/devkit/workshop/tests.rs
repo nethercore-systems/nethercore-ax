@@ -1963,7 +1963,10 @@ fn paired_frames() -> Result<()> {
                 format,
                 w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
             );
-            let bitmap = Bitmap::upload_with_atlases(&device, &queue, format, &image.atlases());
+            let atlases = image.atlases();
+            let budgets = Budgets::new(canvas::STAGING_BYTES);
+            let upload = surface::Staging::for_bitmap(&device, &queue, &budgets, &atlases)?;
+            let bitmap = upload.install_bitmap(format, &atlases)?;
             for (points, expected) in [
                 ([(16, y - 16), (288, y - 16)], image.samples),
                 ([(x + 226, y + 128), (288, y - 16)], [image.samples[1]; 2]),
@@ -3755,7 +3758,8 @@ fn placed_viewport() -> Result<()> {
         .map_err(|e| e.detail)?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let blit = Blit::new(&device, format, true);
-    let bitmap = Bitmap::upload(&device, &queue, format);
+    let upload = surface::Staging::for_bitmap(&device, &queue, &budgets, &[])?;
+    let bitmap = upload.install_bitmap(format, &[])?;
     let sample_view = |app: &App,
                        assets: &[Placement<'_>],
                        size @ [width, height]: [u32; 2],
@@ -4104,7 +4108,12 @@ fn placed_viewport() -> Result<()> {
         .unwrap()
         .push(serde_json::json!([4096, 0, 0]));
     source["normals"] = serde_json::json!(vec![[0, 0, 1]; 6]);
-    source["surface"] = serde_json::json!({"uv":vec![[0,0];6], "tangents":vec![[1,0,0,1];6],"images":{"size":[1,1],"layers":[[[255,0,0,255]],[[0,0,255,255]]]}});
+    // One 129-pixel row needs 768 aligned bytes. Sample the second row
+    // of both layers after retrying with room for just one row at a time.
+    source["surface"] = serde_json::json!({
+        "uv":vec![[0.75,0.75];6], "tangents":vec![[1,0,0,1];6],
+        "images":{"size":[129,2],"layers":[vec![[255,0,0,255];258],vec![[0,0,255,255];258]]}
+    });
     let mut reference = None;
     let mut packed = offset.clone();
     packed["packing"] = serde_json::json!({"float":true});
@@ -4126,12 +4135,15 @@ fn placed_viewport() -> Result<()> {
         fs::write(dir.join("mesh.json"), data)?;
         crate::devkit::Job::export(&dir, &path)?.publish()?;
         let loaded = viewer.preview(Some(&path), |m| {
-            if case == "offset" {
+            if matches!(case, "offset" | "layers") {
+                let minimum = if case == "layers" {
+                    768
+                } else {
+                    m.parts[0].geometry().len()
+                };
+                let before = budgets.remaining(Pool::Temporary);
                 let pressure = budgets
-                    .reserve(
-                        Pool::Temporary,
-                        budgets.remaining(Pool::Temporary) - m.parts[0].geometry().len() + 1,
-                    )
+                    .reserve(Pool::Temporary, before - minimum + 1)
                     .unwrap();
                 assert_eq!(
                     rom::Model::load(&device, &queue, usage, &budgets, m)
@@ -4141,6 +4153,11 @@ fn placed_viewport() -> Result<()> {
                     "mesh_staging"
                 );
                 drop(pressure);
+                assert_eq!(budgets.remaining(Pool::Temporary), before);
+                if case == "layers" {
+                    let _tight = budgets.reserve(Pool::Temporary, before - 1024).unwrap();
+                    return load(m);
+                }
             }
             load(m)
         })?;

@@ -54,7 +54,7 @@ pub enum Geometry<'a> {
 }
 
 pub enum Layers<'a> {
-    Upload(w::Extent3d, &'a [u8]),
+    Uploaded(w::Texture),
     Shared(&'a Mesh),
 }
 
@@ -391,10 +391,24 @@ impl<'a> MeshPipelines<'a> {
         );
         (renderer, Mesh::buffers(self.device, geometry))
     }
+    /// One retained array. The host can fill it in several bounded transfers.
+    pub fn material_image(&self, size: w::Extent3d) -> w::Texture {
+        self.device.create_texture(&w::TextureDescriptor {
+            label: Some("mesh images"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba8Unorm,
+            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+            view_formats: &[w::TextureFormat::Rgba8UnormSrgb],
+            texture_binding_view_dimension: None,
+        })
+    }
+
     /// Admitted XYZ, normal, UV, signed tangent, linear color and optional RGBA8 layers.
     pub fn surface(
         &mut self,
-        queue: &w::Queue,
         geometry: Geometry<'_>,
         images: Option<Layers<'_>>,
         linear: bool,
@@ -409,33 +423,10 @@ impl<'a> MeshPipelines<'a> {
                 }
                 m.images.clone().expect("shared image layers")
             }
-            Layers::Upload(size, pixels) => {
-                let image = device.create_texture(&w::TextureDescriptor {
-                    label: Some("mesh images"),
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: w::TextureDimension::D2,
-                    format: w::TextureFormat::Rgba8Unorm,
-                    usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
-                    view_formats: &[w::TextureFormat::Rgba8UnormSrgb],
-                    texture_binding_view_dimension: None,
-                });
-                queue.write_texture(
-                    image.as_image_copy(),
-                    pixels,
-                    w::TexelCopyBufferLayout {
-                        bytes_per_row: Some(size.width * 4),
-                        rows_per_image: Some(size.height),
-                        ..Default::default()
-                    },
-                    size,
-                );
-                image.create_view(&w::TextureViewDescriptor {
-                    dimension: Some(w::TextureViewDimension::D2Array),
-                    ..Default::default()
-                })
-            }
+            Layers::Uploaded(image) => image.create_view(&w::TextureViewDescriptor {
+                dimension: Some(w::TextureViewDimension::D2Array),
+                ..Default::default()
+            }),
         });
         let fragment = if let Some(view) = &mesh.images {
             if linear {

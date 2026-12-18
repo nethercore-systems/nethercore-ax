@@ -485,11 +485,12 @@ class MaterialImport(unittest.TestCase):
         stream = valid_png[41:-16]
         def idat(data):
             return valid_png[:33]+chunk(b'IDAT', data)+valid_png[-12:]
-        ceiling = (16<<20)//(4*(5+3)+5)
         for i, blob, reason in [
             (0, idat(stream[:-1]), 'zlib'), (0, idat(stream+b'\0'), 'zlib'),
             (0, valid_png[:33]+chunk(b'tEXt', b'k\0v')+valid_png[33:], 'IHDR'),
-            (0, png(BASE, (ceiling,1)), 'zlib'), (0, png(BASE, (ceiling+1,1)), 'oversized'),
+            # The compressed data holds only four pixels. A 1K grid can
+            # reach inflate. A 4K grid plus its row tags exceeds workspace.
+            (0, png(BASE, (1024,1024)), 'zlib'), (0, png(BASE, (4096,4096)), 'workspace'),
             (3, png(AO, (1,4)), 'grids'), (0, png(BASE, (2**32-1,2**32-1)), 'oversized'),
             (0, png(BASE, (1,1)), 'zlib'), (0, png(BASE)[:-1], 'truncated'),
             (0, png(None, filtered=b'\5'+bytes(17)), 'row filter'),

@@ -1,5 +1,4 @@
 //! Offline PNG subset: dense 8-bit RGB(A). The consuming channel defines its transfer function.
-use super::MAX_PACKAGED_BYTES;
 use crate::cartridge::reader::inflate;
 use oxiarc_png::{
     BytesPerPixel, RowFilter,
@@ -12,26 +11,20 @@ fn word(b: &[u8]) -> u32 {
 }
 
 pub(super) fn validate_grid(
-    size @ [w, hgt]: [u32; 2],
+    size: [u32; 2],
     grid: &mut Option<[u32; 2]>,
-    count: usize,
-) -> Result<usize, &'static str> {
+) -> Result<(), &'static str> {
     if grid.get_or_insert(size) != &size {
         return Err("incompatible image grids");
     }
-    // Include every resident input, output layers and one filtered scratch image.
-    let pixels = u64::from(w) * u64::from(hgt);
-    if pixels == 0 || pixels > (MAX_PACKAGED_BYTES / (4 * (count + 3) + 5)) as u64 {
-        return Err("empty or oversized PNG decode; reduce image dimensions");
-    }
-    Ok(pixels as usize)
+    Ok(())
 }
 
 pub(in crate::cartridge::export) fn decode(
     bytes: &[u8],
     grid: &mut Option<[u32; 2]>,
-    count: usize,
-    remaining: usize,
+    workspace: usize,
+    output_limit: usize,
 ) -> Result<Vec<[u8; 4]>, &'static str> {
     if !oxiarc_png::is_png(bytes) {
         return Err("expected PNG signature");
@@ -53,10 +46,12 @@ pub(in crate::cartridge::export) fn decode(
         return Err("use noninterlaced 8-bit RGB or RGBA PNG");
     }
     let size @ [w, hgt] = [word(h), word(&h[4..])];
-    let pixels = validate_grid(size, grid, count)?;
-    if pixels > remaining / 4 {
-        return Err("decoded images exceed import budget");
+    validate_grid(size, grid)?;
+    let pixels = u64::from(w) * u64::from(hgt);
+    if pixels == 0 || pixels > (output_limit.min(workspace) / 4) as u64 {
+        return Err("empty or oversized PNG decode; reduce image dimensions");
     }
+    let pixels = pixels as usize;
     let bpp = if h[9] == 6 {
         BytesPerPixel::Four
     } else {
@@ -64,6 +59,12 @@ pub(in crate::cartridge::export) fn decode(
     };
     let channels = bpp.into_usize();
     let stride = w as usize * channels + 1;
+    let filtered = stride * hgt as usize;
+    // The input is borrowed. Filtered rows coexist first with the joined
+    // IDAT data, then with the RGBA pixels. Only those pixels survive decode.
+    if filtered + bytes.len().max(pixels * 4) > workspace {
+        return Err("PNG rows and pixels exceed import workspace");
+    }
     // The strict frame reader rejects valid IDAT splits. Join within the binary
     // input bound and require exact zlib consumption before reconstructing rows.
     let mut stream = Vec::with_capacity(bytes.len());
@@ -84,7 +85,7 @@ pub(in crate::cartridge::export) fn decode(
             _ => return Err("use PNG IHDR, supported metadata, consecutive IDAT and final IEND"),
         }
     }
-    let mut raw = vec![0; stride * hgt as usize];
+    let mut raw = vec![0; filtered];
     inflate(&stream, &mut raw)?;
     drop(stream);
     let mut result = Vec::with_capacity(pixels);

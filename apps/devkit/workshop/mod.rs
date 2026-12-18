@@ -348,17 +348,19 @@ fn placement<'a>(
         Vec::with_capacity(asset.parts.len());
     let mut uploads =
         surface::MeshUploads::new(device, queue, budgets, usage, skin, || asset.parts.iter())?;
-    for mesh in &asset.parts {
+    let prepared = asset.parts.iter().try_for_each(|mesh| {
         let charge = budgets
             .reserve(Pool::PlannedGraphics, mesh.planned_graphics())
             .map_err(|_| "Mesh exceeds graphics budget")?;
-        let (renderer, mesh, stage) = uploads.upload(mesh, parts.len(), |i| &parts[i].1)?;
-        if stage.is_some() {
-            queue.submit([]);
-            surface::drain(device).map_err(|e| e.to_string())?;
-        }
+        let (renderer, mesh) = uploads.upload(mesh, parts.len(), |i| &parts[i].1)?;
         parts.push((renderer, mesh, charge));
-    }
+        Ok::<_, &'static str>(())
+    });
+    // On a refused replacement, retire queued writes before releasing
+    // their scratch and returning to the last usable preview.
+    let _stage = uploads.submit();
+    surface::drain(device).map_err(|e| e.to_string())?;
+    prepared?;
     Ok(Placement {
         parts,
         groups: asset.groups.clone(),
@@ -415,12 +417,9 @@ impl<'a> Screen<'a> {
         let atlas = budgets
             .reserve(Pool::PlannedGraphics, canvas::TEXTURE_BYTES)
             .map_err(|_| "atlas memory")?;
-        let _upload = budgets
-            .reserve(Pool::Temporary, canvas::STAGING_BYTES)
+        let upload = surface::Staging::for_bitmap(&display.device, &display.queue, budgets, &[])
             .map_err(|_| "upload memory")?;
-        let bitmap = Bitmap::upload(&display.device, &display.queue, display.format());
-        display.queue.submit([]);
-        surface::drain(&display.device)?;
+        let bitmap = upload.install_bitmap(display.format(), &[])?;
         window.request_redraw();
         let blit = Blit::new(&display.device, display.format(), true);
         let mut screen = Self {
@@ -693,7 +692,6 @@ impl<'a> Screen<'a> {
         };
         let mut ui = Frame::with_texels(count, texels);
         ui.view(size, canvas, &quads);
-        let mut _upload = None;
         if let Some((image, rect)) = picture {
             let atlases = image.atlases();
             if self.compare.is_none() {
@@ -701,7 +699,12 @@ impl<'a> Screen<'a> {
                 let bytes = image.pixels.len() + 8;
                 let (Ok(memory), Ok(staging)) = (
                     budgets.reserve(Pool::PlannedGraphics, bytes + canvas::TEXTURE_BYTES),
-                    budgets.reserve(Pool::Temporary, bytes + canvas::STAGING_BYTES),
+                    surface::Staging::for_bitmap(
+                        &display.device,
+                        &display.queue,
+                        budgets,
+                        &atlases,
+                    ),
                 ) else {
                     self.app.state.set("comparing", false)?;
                     self.app.state.set(
@@ -711,16 +714,7 @@ impl<'a> Screen<'a> {
                     self.window.request_redraw();
                     return Ok(());
                 };
-                _upload = Some(staging);
-                self.compare = Some((
-                    Bitmap::upload_with_atlases(
-                        &display.device,
-                        &display.queue,
-                        display.format(),
-                        &atlases,
-                    ),
-                    memory,
-                ));
+                self.compare = Some((staging.install_bitmap(display.format(), &atlases)?, memory));
             }
             image.draw(&mut ui, size, rect);
         } else {

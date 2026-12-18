@@ -5,6 +5,7 @@ use ax_core::cartridge::{
 };
 use ax_graphics::{
     Geometry, Layers, Material, Mesh, MeshPipelines, MeshRenderer, Skinning, Surface,
+    canvas::{self, Bitmap},
     display::Display,
 };
 use glam::{Mat4, Vec3};
@@ -95,12 +96,137 @@ fn upload_directory_pressure() {
     assert_eq!(budgets.usage(Temporary).live, 0);
 }
 
+fn pitch(width: u32) -> usize {
+    (width as usize * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT as usize)
+}
+
+/// Retain one staging reservation through the last drain. Only transfers
+/// that exceed the available window need an intermediate submission.
+pub struct Staging<'d, 'b> {
+    device: &'d w::Device,
+    queue: &'d w::Queue,
+    charge: Reservation<'b>,
+    capacity: usize,
+    pending: usize,
+}
+
+impl<'d, 'b> Staging<'d, 'b> {
+    fn new(
+        device: &'d w::Device,
+        queue: &'d w::Queue,
+        budgets: &'b Budgets,
+        minimum: usize,
+        total: usize,
+    ) -> Option<Self> {
+        let capacity = total.min(budgets.remaining(Pool::Temporary));
+        if capacity < minimum {
+            return None;
+        }
+        let charge = budgets.reserve(Pool::Temporary, capacity).ok()?;
+        Some(Self {
+            device,
+            queue,
+            charge,
+            capacity,
+            pending: 0,
+        })
+    }
+
+    pub fn for_bitmap(
+        device: &'d w::Device,
+        queue: &'d w::Queue,
+        budgets: &'b Budgets,
+        atlases: &[canvas::Atlas<'_>],
+    ) -> Result<Self> {
+        let mut minimum = canvas::STAGING_BYTES;
+        let mut total = minimum;
+        for atlas in atlases {
+            let [width, height] = atlas.size;
+            let row = pitch(width);
+            minimum = minimum.max(row);
+            total += row * height as usize;
+        }
+        Self::new(device, queue, budgets, minimum, total).ok_or("bitmap_staging")
+    }
+
+    pub fn bitmap(
+        &mut self,
+        format: w::TextureFormat,
+        atlases: &[canvas::Atlas<'_>],
+    ) -> Result<Bitmap> {
+        Bitmap::upload(self.device, format, atlases, |image, pixels| {
+            self.write_layers(image, pixels).map(drop)
+        })
+    }
+
+    /// Standalone installations can outlive a skipped or deferred redraw.
+    pub fn install_bitmap(
+        mut self,
+        format: w::TextureFormat,
+        atlases: &[canvas::Atlas<'_>],
+    ) -> Result<Bitmap> {
+        let bitmap = self.bitmap(format, atlases)?;
+        self.queue.submit([]);
+        drain(self.device)?;
+        Ok(bitmap)
+    }
+
+    fn stage(&mut self, bytes: usize) -> Result<()> {
+        debug_assert!(bytes <= self.capacity);
+        if bytes > self.capacity - self.pending {
+            self.queue.submit([]);
+            drain(self.device)?;
+            self.pending = 0;
+        }
+        self.pending += bytes;
+        Ok(())
+    }
+
+    fn write_layers(&mut self, image: &w::Texture, pixels: &[u8]) -> Result<usize> {
+        let size = image.size();
+        let stride = size.width * 4;
+        let pitch = pitch(size.width);
+        let layout = w::TexelCopyBufferLayout {
+            bytes_per_row: Some(stride),
+            rows_per_image: Some(size.height),
+            ..Default::default()
+        };
+        let bytes = pitch * size.height as usize * size.depth_or_array_layers as usize;
+        if bytes <= self.capacity {
+            self.stage(bytes)?;
+            self.queue
+                .write_texture(image.as_image_copy(), pixels, layout, size);
+            return Ok(bytes);
+        }
+
+        let layer = stride as usize * size.height as usize;
+        let rows = self.capacity / pitch;
+        for (z, plane) in pixels.chunks_exact(layer).enumerate() {
+            for (i, band) in plane.chunks(rows * stride as usize).enumerate() {
+                let height = band.len() / stride as usize;
+                self.stage(pitch * height)?;
+                let mut dest = image.as_image_copy();
+                dest.origin.y = (i * rows) as u32;
+                dest.origin.z = z as u32;
+                self.queue.write_texture(
+                    dest,
+                    band,
+                    layout,
+                    w::Extent3d {
+                        width: size.width,
+                        height: height as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+        Ok(bytes)
+    }
+}
+
 /// The directory borrows admitted streams only during installation.
 pub struct MeshUploads<'device, 'data, 'budget> {
-    device: &'device w::Device,
-    queue: &'device w::Queue,
-    budgets: &'budget Budgets,
-    usage: w::TextureUsages,
+    staging: Staging<'device, 'budget>,
     skin: Skinning,
     pub pipelines: MeshPipelines<'device>,
     directory: Directory<'budget, 'data>,
@@ -135,11 +261,35 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                 std::iter::once((geometry, index)).chain(layers)
             })
         })?;
+        // A geometry stream is one buffer pair. A texture can be copied a
+        // row at a time. Admit both before creating any GPU resources.
+        let mut required = 0;
+        let limits = device.limits();
+        let mut total = 0usize;
+        for &(key, _) in &directory.entries {
+            let (minimum, bytes) = match key {
+                Stream::Geometry(_, bytes) => (bytes.len(), bytes.len()),
+                Stream::Layers([width, height], layers, _) => {
+                    if width.max(height) > limits.max_texture_dimension_2d
+                        || layers > limits.max_texture_array_layers
+                        || !usage.contains(
+                            w::TextureUsages::COPY_DST | w::TextureUsages::TEXTURE_BINDING,
+                        )
+                    {
+                        return Err("material_images");
+                    }
+                    let pitch = pitch(width);
+                    let bytes = pitch * height as usize * layers as usize;
+                    (pitch, bytes)
+                }
+            };
+            required = required.max(minimum);
+            total = total.saturating_add(bytes);
+        }
+        let staging =
+            Staging::new(device, queue, budgets, required, total).ok_or("mesh_staging")?;
         Ok(Self {
-            device,
-            queue,
-            budgets,
-            usage,
+            staging,
             skin,
             pipelines: MeshPipelines::new(device),
             directory,
@@ -151,12 +301,21 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         })
     }
 
+    // Unmapping initialized vertex and index buffers also queues copies.
+    // Submit them before the host drains and releases the staging charge.
+    pub fn submit(self) -> Reservation<'b> {
+        if self.staging.pending != 0 {
+            self.staging.queue.submit([]);
+        }
+        self.staging.charge
+    }
+
     pub fn upload<'m>(
         &mut self,
         asset: &StaticMesh<'data>,
         index: usize,
         previous: impl Fn(usize) -> &'m Mesh,
-    ) -> Result<(MeshRenderer, Mesh, Option<Reservation<'b>>)> {
+    ) -> Result<(MeshRenderer, Mesh)> {
         let skin = if asset.skin.is_some() {
             self.skin
         } else {
@@ -173,7 +332,6 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         } else {
             (Geometry::Shared(previous(first)), 0)
         };
-        let mut staging = 0;
         let images = if asset.material_back != 0 {
             Some(Layers::Shared(previous(index - asset.material_back)))
         } else if let Some(i) = asset.images {
@@ -184,42 +342,22 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                 Some(Layers::Shared(previous(first)))
             } else {
                 let [width, height] = i.size;
-                let limits = self.device.limits();
-                if width.max(height) > limits.max_texture_dimension_2d
-                    || i.layers > limits.max_texture_array_layers
-                    || !self
-                        .usage
-                        .contains(w::TextureUsages::COPY_DST | w::TextureUsages::TEXTURE_BINDING)
-                {
-                    return Err("material_images");
-                }
-                let pitch = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
-                staging = (pitch as usize)
-                    .saturating_mul(height as usize)
-                    .saturating_mul(i.layers as usize);
                 self.image_uploads += 1;
                 self.image_bytes += i.pixels.len();
-                self.image_staging += staging;
-                Some(Layers::Upload(
-                    w::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: i.layers,
-                    },
-                    i.pixels,
-                ))
+                let texture = self.pipelines.material_image(w::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: i.layers,
+                });
+                self.image_staging += self.staging.write_layers(&texture, i.pixels)?;
+                Some(Layers::Uploaded(texture))
             }
         } else {
             None
         };
-        let total = upload_bytes.saturating_add(staging);
-        let upload = (total != 0)
-            .then(|| self.budgets.reserve(Pool::Temporary, total))
-            .transpose()
-            .map_err(|_| "mesh_staging")?;
+        self.staging.stage(upload_bytes)?;
         let (renderer, mut mesh) = if asset.has_surface() {
             self.pipelines.surface(
-                self.queue,
                 geometry,
                 images,
                 asset.material.is_some_and(|m| m.linear),
@@ -247,7 +385,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                 },
             ));
         }
-        Ok((renderer, mesh, upload))
+        Ok((renderer, mesh))
     }
 }
 

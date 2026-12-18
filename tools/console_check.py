@@ -429,8 +429,9 @@ def check_distribution(bin_dir, root, env):
     room = (root / 'plain.axrom').stat().st_size
     with (atlas / 'ax.toml').open('a') as manifest:
         manifest.write('\n[atlases]\n')
-        for i in range(3, 7):
-            (atlas / f'sheet{i}.png').write_bytes(png(None, (1024, 960), filtered=bytes(4097 * 960)))
+        heights = {3:1024, 4:896, 5:960, 6:960}
+        for i, rows in heights.items():
+            (atlas / f'sheet{i}.png').write_bytes(png(None, (1024, rows), filtered=bytes(4097 * rows)))
             manifest.write(f'{i}="sheet{i}.png"\n')
     run('export atlas kept.axrom')
     kept = (root / 'kept.axrom').read_bytes()
@@ -471,7 +472,7 @@ def check_distribution(bin_dir, root, env):
         for i in range(7 if width >= 1024 else 3, 8):
             name = f'sheet{i}.png' if i < 7 else 'last.png'
             original = (atlas / name).stat().st_size
-            compiled = 1024 * 960 * 4 if i < 7 else width * height * 4
+            compiled = 1024 * heights[i] * 4 if i < 7 else width * height * 4
             row = f'atlas {name} id={i} original={original} compiled={compiled} stored={compiled + 12}'.encode()
             assert row in report.splitlines() and row in project.splitlines(), (row, report, project)
     run('copy pickup original')

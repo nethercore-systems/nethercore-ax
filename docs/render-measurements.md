@@ -34,7 +34,7 @@ The [regression](../tools/mesh_check.py) exports the ordinary pickup, moves only
 
 Oracle: two equal side-by-side views, eye (0,0,4) toward −Z, orthographic vertical extent 2 m, depth distances 0–8. At each pixel centre use `abs(x-cx)/0.5 + abs(y)/0.75 < 1`. At tick 0 the first instance (cx = −0.25, z = 1; cyan for slot 1, green for slot 2) covers the later red instance (cx = 0.25, z = 0) throughout the overlap: the mesh relief is only 0.25 m. At tick 1 contact removes only the first instance. Expect 1–0 on tick 1 throughout. Use linear clear (0.024, 0.031, 0.044), binary16 rounding, `c/(1+c)` and sRGB transfer. Allow one byte code per RGB channel for conversion, exact opaque alpha, no excluded pixels. Moving the first instance to z = −1 must reverse occlusion; lowering the top vertex to 0.375 must change upper coverage. Each must fail the unchanged reference and pass its own on both sinks and sizes.
 
-`ax.mesh(x,y,z,rgb)` copies finite binary32 translations in metres and a linear RGB24 factor for the sole validated static mesh, only in `draw`. Each mesh draws from the shared Game work allowance. The host reserves enough recording space for the most expensive mix in bytes per work unit. It reuses the ROM's graphics charge for the original 12-byte positions and 4-byte indices, holding upload staging through the first drain. One frame in flight, one submission per frame. Each nonempty view uses one instanced indexed draw and one group bind; every view has a separate blit bind. The same scratch color/depth pair is cleared per view. The ledger estimates 12 bytes per view pixel, one 4-byte output per target pixel, uniforms, instances and optional timestamp resolve, separately from temporary copies and mapping. These are logical payloads, not driver allocations, swapchain depth or peak VRAM. Console bounds overdraw at 2³⁰ triangle-pixels before submission. If assuming full coverage would exceed that bound, charge both triangles of each visible HUD quad over its clipped destination and meshes over their conservative projected bounds. Animated draws use the same sampled palette for bounds and rendering. The calculation includes perspective variation across each bound and uses full coverage for uncertain transforms at the eye. This conservative development guard is not a machine limit or GPU deadline. No display is opened in ordinary CI.
+`ax.mesh(x,y,z,rgb)` copies finite binary32 translations in metres and a linear RGB24 factor for the sole validated static mesh, only in `draw`. Each mesh draws from the shared Game work allowance. The host reserves enough recording space for the most expensive mix in bytes per work unit. It reuses the ROM's graphics charge for the original 12-byte positions and 4-byte indices, holding upload staging through installation. One frame in flight, one render submission per frame. Large texture uploads can require separate copy submissions. Each nonempty view uses one instanced indexed draw and one group bind; every view has a separate blit bind. The same scratch color/depth pair is cleared per view. The ledger estimates 12 bytes per view pixel, one 4-byte output per target pixel, uniforms, instances and optional timestamp resolve, separately from temporary copies and mapping. These are logical payloads, not driver allocations, swapchain depth or peak VRAM. Console bounds overdraw at 2³⁰ triangle-pixels before submission. If assuming full coverage would exceed that bound, charge both triangles of each visible HUD quad over its clipped destination and meshes over their conservative projected bounds. Animated draws use the same sampled palette for bounds and rendering. The calculation includes perspective variation across each bound and uses full coverage for uncertain transforms at the eye. This conservative development guard is not a machine limit or GPU deadline. No display is opened in ordinary CI.
 
 The CPU `draw` receipt retains the temporary charge for all command vectors until the views are dropped, even though only rectangles are serialized. The Console admits the whole frame before configuring or acquiring a surface. Its output stays charged between redraws; a resize reserves the replacement alongside the old output until configuration, while same-size reconfiguration reuses the charge. The new color and depth attachments are allocated only after configuration releases the old output. Admission checks both peaks before touching the surface. A requested display size in `check-texture` reads only the final color, writing and hashing unpadded rows directly from the mapped buffer. The Windows pressure test leaves one byte too little, then retries at capacity using only the two small sizes above.
 
@@ -175,9 +175,13 @@ drop or store them in opacity.
 stride 64: XYZ, normal, UV, tangent and RGBA as little-endian binary32. An
 optional tail before the digest holds positive little-endian u32 width, height
 and layer count then exactly the RGBA8 bytes. Validate in place and charge
-the full payload once as resident. Planned graphics is `64V + 4I + 4WHL`;
-temporary upload reserves geometry plus `align256(4W) × H × L` until drain.
-Reject unsupported device dimensions or insufficient staging before upload.
+the full payload once as resident. Planned graphics is `64V + 4I + 4WHL`.
+Each distinct array transfers `align256(4W) × H × L` bytes including padding.
+`image_staging` reports that total. The peak temporary reservation covers
+only the transfers in flight. If they exceed available staging, submit and
+drain between transfers, splitting a large image along layer and row boundaries.
+Each geometry buffer pair and each aligned image row must fit individually.
+Check those costs and device dimensions before upload.
 Batches using extra factors, tint or maps add 28 bytes per instance to the 72-byte
 draw and reserve CPU and upload copies. The vertex stage forwards factors and
 map IDs as flat attributes. On Mesa 21.2.6 Lavapipe, reading the normal map ID
@@ -205,7 +209,8 @@ qualify an environment. Use the daylight glTF checks below to exercise nonzero i
 Compare the moved image-free and mapped ROMs with drawing off, CPU drawing,
 Vulkan and DX12 window and texture checks. Require a single retained upload,
 same-device replay, matching gameplay, zero live charges after unload and
-refusal of an invalid reference or oversized staging. `draws_by_map_count`
+refusal of an invalid reference. A 33 MiB padded array must upload within
+32 MiB of temporary space. `draws_by_map_count`
 counts standard instances using 0/1/2/3 loads per covered fragment. Each
 nonoverlapping square covers `(height/8)²` pixels; verify actual coverage
 and exclude the discarded unmapped squares. The image-free case uses zero
@@ -253,10 +258,12 @@ beside the glTF after one UTF-8 percent decode. Spaces in names are fine.
 Paths, reserved device names, leading dots or spaces, queries and fragments
 are refused. GLB uses one separate untargeted, unstrided view per image with
 `mimeType` `image/png`. Count external PNG bytes with mesh.bin against the
-16 MiB binary import allowance; embedded bytes already count in BIN. Apply
-the host read limit per file. Before inflation bound pixels × (4 × (input image
-count + 3 layers) + 5 filtered bytes) to 16 MiB for decoded working data.
-These are offline safeguards, not new cartridge limits.
+16 MiB binary import allowance. Embedded bytes already count in BIN. Apply
+the host read limit per file. The 128 MiB import workspace includes cached
+RGBA8 images, baked layers and the current decoder buffers. Filtered rows
+coexist first with joined IDAT data, then with RGBA8 output. A material's
+first primitive takes its layers and the rest share them. Workshop also
+bounds the entire worker process, including code, input and compression.
 
 ```sh
 cargo build --locked --bin ax-devkit --bin ax-console

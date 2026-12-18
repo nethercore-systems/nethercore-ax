@@ -289,7 +289,7 @@ impl<'a> Model<'a> {
         asset: &MeshAsset<'_>,
     ) -> Result<Self> {
         let m = &asset.parts[0];
-        // Geometry alone must fit before walking it. Upload owns the full padded reservation.
+        // Geometry alone must fit before walking it. Upload also admits padded image rows.
         if m.geometry().len() > budgets.remaining(Pool::Temporary) {
             return Err("mesh_staging".into());
         }
