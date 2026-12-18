@@ -1,5 +1,5 @@
 //! Run with `cargo test -p material-inspector --test roughness -- --ignored` on a graphics host.
-use ax_graphics::{Draw, HDR, Lighting, Material, MeshRenderer, Targets, texture};
+use ax_graphics::{Draw, HDR, Material, MeshRenderer, MeshView, Targets, texture};
 use glam::{
     Vec3,
     camera::rh::{proj::directx::perspective, view::look_at_mat4},
@@ -64,18 +64,18 @@ fn sphere_v1() {
     let render = |material, lit, toward_light| {
         let eye = Vec3::Z * 4.;
         let mut encoder = device.create_command_encoder(&Default::default());
-        let light = Lighting {
+        let mesh_view = MeshView {
             eye,
             clip: perspective(38f32.to_radians(), 1., 0.1, 100.)
                 * look_at_mat4(eye, Vec3::ZERO, Vec3::Y),
-            toward_light,
+            lights: ax_graphics::Lights::direct(toward_light),
             lit,
         };
         renderer.render(
             &device,
             &mut encoder,
             &target,
-            light,
+            mesh_view,
             &mesh,
             &[Draw::at(Vec3::ZERO, material)],
         );

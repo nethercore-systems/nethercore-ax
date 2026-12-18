@@ -141,7 +141,8 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
         end
         error("Unknown clip on " .. mesh .. ". See clips.bindings in ax-devkit inspect rom. Try " .. table.concat(choices, ", "))
     end
-    local camera
+    local camera, lights, sunLimit
+    local suns = 0
     local function position(v)
         return type(v) == "number" and math.abs(v) <= 3.4028234663852886e38
     end
@@ -192,7 +193,7 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
             assert(not layout or layout == mode, "choose one screen layout per draw")
             layout = mode
             if mode == "shared" and view.slot then
-                assert(view.slot == view.local_slots[1] and not camera and not canvasWidth
+                assert(view.slot == view.local_slots[1] and not camera and not lights and not canvasWidth
                     and #rects == 0 and #hud == 0 and #meshes == 0,
                     "choose a shared screen before drawing the first local view")
                 -- The sample and slot list were frozen at entry. Keep a
@@ -234,6 +235,40 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
                 hud[#hud + 1] = {font, code, 0, 0, 0, 0, x, y, w, h, rgba, l, t, r, b}
                 x += 8
             end
+        end,
+        light = function(kind, options)
+            assert(meshes, "light requires draw")
+            assert(kind == "ambient" or kind == "directional", "expected ambient or directional light")
+            assert(type(options) == "table", "expected light options")
+            for key in next, options do
+                assert(key == "color" or key == "intensity" or (kind == "directional" and key == "toward"),
+                    "unknown light option")
+            end
+            local color = if options.color == nil then 0xffffff else options.color
+            local intensity = if options.intensity == nil then 1 else options.intensity
+            assert(integer(color, 0, 0xffffff), "expected a linear RGB24 light color")
+            assert(type(intensity) == "number" and intensity >= 0 and intensity <= 65504,
+                "expected light intensity in 0..65504")
+            local x,y,z = 0,0,0
+            if kind == "directional" then
+                if suns >= sunLimit then
+                    error("ax.light: directional light " .. (suns + 1) .. " exceeds " .. sunLimit .. " per view")
+                end
+                local t = options.toward
+                assert(type(t) == "table", "supply toward = {x,y,z} pointing at the light")
+                x,y,z = t[1],t[2],t[3]
+                assert(type(x) == "number" and type(y) == "number" and type(z) == "number"
+                    and math.isfinite(x) and math.isfinite(y) and math.isfinite(z),
+                    "expected a finite light direction")
+                -- Scale before the binary32 conversion, including very small directions.
+                local scale = math.max(math.abs(x),math.abs(y),math.abs(z))
+                assert(scale > 0, "expected a nonzero light direction")
+                x,y,z = x/scale,y/scale,z/scale
+                suns += 1
+            end
+            if not lights then lights = {} end
+            record("light", #lights + 1)
+            lights[#lights + 1] = {x,y,z,color,intensity}
         end,
         camera = function(mode, eye, target, vertical, near, far)
             assert(meshes and not camera, "set one camera per draw")
@@ -404,7 +439,8 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
         return result
     end
     -- The host rolls back this whole call, including the freeze and closure cells.
-    local function paint(slot, locals, capacity, charge, width, height, fullWidth, fit, transform)
+    local function paint(slot, locals, capacity, charge, width, height, fullWidth, fit, transform, maxSuns)
+        sunLimit = maxSuns
         screenWidth, canvasTransform = fullWidth, transform
         view = {
             slot = slot, sample = cart.sample, local_slots = locals, local_count = #locals, shared = false,
@@ -413,7 +449,7 @@ return function(ctx, records, assets, assetCount, query, env, guestChunk)
         freeze_tree(view)
         rects, meshes, hud, rectLimit, record = {}, {}, {}, capacity, charge
         draw()
-        return rects, meshes, hud, canvasWidth, canvasHeight, camera, view.shared
+        return rects, meshes, hud, canvasWidth, canvasHeight, camera, lights, view.shared
     end
     -- Signal absent callbacks by type, never by matching guest error text.
     return init, update and tick, draw and paint, cart

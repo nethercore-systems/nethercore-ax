@@ -38,6 +38,12 @@ Oracle: two equal side-by-side views, eye (0,0,4) toward −Z, orthographic vert
 
 The CPU `draw` receipt retains the temporary charge for all command vectors until the views are dropped, even though only rectangles are serialized. The Console admits the whole frame before configuring or acquiring a surface. Its output stays charged between redraws; a resize reserves the replacement alongside the old output until configuration, while same-size reconfiguration reuses the charge. The new color and depth attachments are allocated only after configuration releases the old output. Admission checks both peaks before touching the surface. A requested display size in `check-texture` reads only the final color, writing and hashing unpadded rows directly from the mapped buffer. The Windows pressure test leaves one byte too little, then retries at capacity using only the two small sizes above.
 
+## Daylight and explicit lights (#45)
+
+For the current shader, label runs `daylight-v1` with the underlying workload. Use distinct timing series from the original single-light shader. Each view upload uses 240 bytes including camera, palette stride, mode, ambient RGB, directional count and four padded direction/radiance pairs. The provisional four-light budget keeps the list in one uniform and bounds direct evaluations. Compare one through four, the fifth-light diagnostic and recovery. Per-light intensity stops at finite binary16 white. Sum contributions in binary32 before clamping the HDR target.
+
+With no submissions, the two world-space directions toward the sources are (2,6,4) and (−4,2,−0.5). Their linear RGB radiances are (3.5,3.5,3.5) and (0.68,0.76,0.9). Ambient is (0.10,0.12,0.15). Normalize each direction before the GGX evaluation below. Add `ambient × AO × (1−F0) × (1−metallic) × base` and emission once. Ambient represents diffuse irradiance divided by π. See [Game calls](luau-reference.md#light-a-view). A roughness-filtered environment remains separate in #44.
+
 ## pickup-direct-v1: one directional light (#19)
 
 Pass a table instead of RGB24 to opt a draw into standard shading, e.g.
@@ -87,6 +93,7 @@ for fine 2×2 differences of normalized normals. Add half the sum of squared
 differences (capped at 0.18) to roughness⁴, then clamp to [0.08⁴,1]. This
 filters within triangles, not silhouettes or jumps between flat faces; a
 subpixel highlight can still shimmer. No temporal filtering or motion verdict.
+The direct and material controls explicitly select one directional with no ambient.
 Use light direction (0.6,0,0.8), radiance 3.5, Schlick with F0 interpolated
 from 0.04 × specular to base by metallic, (1−F)(1−metal) Lambert and GGX D.
 The independent reference uses 1/(1+ΛV+ΛL) for correlated Smith, not a
@@ -127,7 +134,7 @@ neighbors sharing a table. Numeric RGB24 remains unlit.
 Scalar factors are finite in [0,1] except nonnegative binary32 emission
 strength, which may exceed one. Dielectric F0 is `0.04 × specular` (default
 specular 1), not a texture. Add evaluated albedo × emission mask × strength
-once outside lighting. AO scales only indirect diffuse, currently zero (#44).
+once outside lighting. AO scales only indirect diffuse, zero in this direct-only comparison.
 The HDR pass blends straight RGB over the previous color using evaluated
 opacity once and stores that opacity in A. Zero discards; other fragments
 use the existing less/write depth test, so submit translucent layers far to
@@ -171,8 +178,12 @@ and layer count then exactly the RGBA8 bytes. Validate in place and charge
 the full payload once as resident. Planned graphics is `64V + 4I + 4WHL`;
 temporary upload reserves geometry plus `align256(4W) × H × L` until drain.
 Reject unsupported device dimensions or insufficient staging before upload.
-Views using extra factors, tint or maps add 28 bytes per instance to the 72-byte
-draw and reserve CPU and upload copies. These are payloads, not physical VRAM.
+Batches using extra factors, tint or maps add 28 bytes per instance to the 72-byte
+draw and reserve CPU and upload copies. The vertex stage forwards factors and
+map IDs as flat attributes. On Mesa 21.2.6 Lavapipe, reading the normal map ID
+from fragment storage produced a false variance spike along triangle edges
+even with a constant normal map. The static and animated glTF checks below
+include those pixels.
 
 ### Check the Console
 
@@ -189,9 +200,7 @@ within `0.00015 + 0.005 × |reference|`, exact opaque alpha, display RGB ±1
 code. The split square has N=(0,0.6,0.8), T=±X, W=∓1; the mirrored halves
 share B. Test both sides of the seam and all four texels without masking.
 Require unchanged direct and emissive output as AO varies; this does not
-qualify an environment. A separate diagnostic can substitute 0.5 for the
-zero indirect term: first-row fourth and third-row first two squares must
-gain 0.5, `0.5 × 48/255` and zero respectively, not sRGB-decoded gains.
+qualify an environment. Use the daylight glTF checks below to exercise nonzero indirect diffuse.
 
 Compare the moved image-free and mapped ROMs with drawing off, CPU drawing,
 Vulkan and DX12 window and texture checks. Require a single retained upload,
@@ -258,12 +267,12 @@ python -B tools/test_gltf_material.py "$TMPDIR/pickup-import-v1"
 
 The first check runs in ordinary CI after Cargo tests on each host. It compares
 repeat builds to a fixed whole-ROM hash, independently unpacks v5 including AO
-(no indirect light yet), and checks rejection, last-good preservation and retry.
+and checks rejection, last-good preservation and retry.
 The last command needs a new directory and Vulkan. It retains editable projects
 beside separate play directories, moving only the ROM. Before capture it freezes
 reference frames and rejecting controls for both versions of a split, mirrored
 pickup. Use the #43 tolerances above on every HDR and display pixel at both
-sizes, seats and ticks. Reject flipped normal X or Y, swapped G/B, AO as roughness,
+sizes, seats and ticks under default daylight. Reject flipped normal X or Y, swapped G/B, ignored AO, AO as roughness,
 dropped emission, opacity as emission mask and ignored opacity. Changing only
 the lower-left base texel must change exactly its projected footprint. Compare
 CPU and GPU gameplay, one retained upload and zero live charges after unload.
@@ -348,7 +357,7 @@ The [reference entry and independent oracle](../apps/console/presentation/bitmap
 
 A shared screen uses the whole target. Split screens use vertical strips with edges at `floor(i × width / views)`. Mesh passes reuse a scratch target as wide as the widest strip. A scissor trims the spare column for narrower strips. HUD canvases use each strip's exact bounds.
 
-Each view has 10,000 work units shared with Luau execution. Draw reserves 23 for its fixed results, camera and display mapping plus one per local slot, then charges 6 per rectangle, 27 per mesh, 16 per sprite or text scalar, including spaces, clipped quads and missing handles. The CPU receipt still allows 32 rectangles. Each quad counts as two triangles for frame admission. One display pass follows tone mapping, with linear premultiplied source-over in submission order. Only consecutive matching texture and scissor runs merge. The first visible batch charges the three textures once (25,952 bytes each in resident and planned graphics, 107 aligned upload rows temporary); the scene holds them until teardown. Frame charges include CPU plan capacity, actual 52-byte instances, 4-byte sample indices for each visible column and row of an 8×8 glyph, staging and any padded readback and PNG packing. The separate admission check refuses one byte short in each pool before submission, then retries at capacity.
+Each view has 10,000 work units shared with Luau execution. Draw reserves 25 for its fixed results, camera, light capacity and display mapping plus one per local slot, then charges 6 per rectangle or light, 27 per mesh, 16 per sprite or text scalar, including spaces, clipped quads and missing handles. The CPU receipt still allows 32 rectangles. Each quad counts as two triangles for frame admission. One display pass follows tone mapping, with linear premultiplied source-over in submission order. Only consecutive matching texture and scissor runs merge. The first visible batch charges the three textures once (25,952 bytes each in resident and planned graphics, 107 aligned upload rows temporary); the scene holds them until teardown. Frame charges include CPU plan capacity, actual 52-byte instances, 4-byte sample indices for each visible column and row of an 8×8 glyph, staging and any padded readback and PNG packing. The separate admission check refuses one byte short in each pool before submission, then retries at capacity.
 
 Compare every top-down BGRA8 sRGB pixel in `frame-1.raw` (640×480, 2× with 60-pixel bars) and `frame-2.raw` (240×135, 0.75×) with the corresponding `expected-WIDTH.rgba` after channel swap. Allow ±1 display code for RGB conversion and rounding, exact opaque alpha. Swapping blue and green or removing the text clip must each fail the base reference at both sizes and pass its own. `report.json` records actual batch and byte counts. `hud.encode_ns` times instance-buffer creation and pass encoding on the CPU, excluding preparation, pipeline creation, queue submission and readback. `hud.gpu_ns` spans encoder timestamps immediately around the HUD only, or null when unavailable. One observation per size, no warmup, first upload then retained reuse; not a performance threshold.
 

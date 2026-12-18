@@ -130,6 +130,8 @@ pub struct View {
     /// Eye, target, signed vertical FOV (negative for ortho extent), near, far.
     #[serde(skip)]
     pub camera: Option<[f32; 9]>,
+    #[serde(skip)]
+    pub lights: Option<ax_graphics::Lights>,
     pub slot: Option<u8>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
@@ -149,6 +151,7 @@ impl View {
     const RECT_LIMIT: usize = 32; // The CPU receipt includes rectangles only.
     const RECT_FIELDS: usize = 5;
     const MESH_FIELDS: usize = 26;
+    const LIGHT_FIELDS: usize = 5;
     const HUD_FIELDS: usize = 15;
 
     /// Each copied row costs one lookup plus its fields. Reserve for the

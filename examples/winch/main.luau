@@ -34,6 +34,9 @@ local function draw()
     local v = ax.view("shared")
     local s = v.sample
     ax.camera("orthographic", {2,5,11}, {0,1.4,0}, math.max(5.2, 8.4 / v.aspect), 0.1, 40)
+    -- Skylight keeps the underside visible as the carriers swing.
+    ax.light("ambient", {color = 0xadc9ff, intensity = 0.18})
+    ax.light("directional", {toward = {3,4,4}, intensity = 3.9})
     ax.canvas(320, 180)
     for seat = 1, 2 do
         local stand = ax.record(if seat == 1 then "left" else "right")

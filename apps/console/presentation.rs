@@ -15,7 +15,7 @@ use ax_core::cartridge::{
 use ax_core::game::{MeshDraw, Screen};
 use ax_core::input::MAX_SLOTS;
 use ax_graphics::{
-    Blit, DEPTH, Draw, HDR, Lighting, Material, Mesh, MeshPass, MeshRenderer, Surface, Targets,
+    Blit, DEPTH, Draw, HDR, Material, Mesh, MeshPass, MeshRenderer, MeshView, Surface, Targets,
     attachment,
     canvas::{self, Bitmap, Canvas, Scale},
     display::Display,
@@ -673,13 +673,15 @@ impl<'a> Scene<'a> {
             if let Some(set) = mesh_queries {
                 encoder.write_timestamp(set, 1 + 2 * i as u32);
             }
-            let light = Lighting {
+            let mesh_view = MeshView {
                 clip,
                 eye,
-                toward_light: Vec3::new(3., 0., 4.),
+                lights: view
+                    .lights
+                    .unwrap_or_else(|| ax_graphics::Lights::daylight(glam::Mat3::IDENTITY)),
                 lit: true,
             };
-            let mut pass = MeshPass::new(device, encoder, &target, light);
+            let mut pass = MeshPass::new(device, encoder, &target, mesh_view);
             let (visible_commands, rest) = commands.split_at(view.meshes.len());
             commands = rest;
             for batch in visible_commands.chunk_by(|a, b| self.compatible(a, b)) {
@@ -2021,8 +2023,8 @@ fn surface_admission() {
             events.exit();
             let host = &mut self.0;
             let b = host.budgets;
-            // Two 96-byte view batches, each with two 18-float draws (including basis).
-            const DRAWS: usize = 2 * (96 + 2 * 18 * 4);
+            // Two view uniforms, each with two 18-float draws (including basis).
+            const DRAWS: usize = 2 * (MeshPass::VIEW_BYTES + 2 * 18 * 4);
             // Leave one byte less than scratch + output + dynamic draws.
             let pressure = b
                 .reserve(

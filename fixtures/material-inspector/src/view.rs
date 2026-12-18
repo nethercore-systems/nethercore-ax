@@ -1,5 +1,5 @@
 use super::inspector::{H, Inspector, State, W};
-use ax_graphics::{Blit, Draw, Lighting, Mesh, MeshRenderer, Targets, attachment, texture};
+use ax_graphics::{Blit, Draw, Mesh, MeshRenderer, MeshView, Targets, attachment, texture};
 use glam::{
     Vec3,
     camera::rh::{proj::directx::perspective, view::look_at_mat4},
@@ -174,10 +174,10 @@ impl View {
             &self.display.device,
             &mut encoder,
             &self.target,
-            Lighting {
+            MeshView {
                 eye,
                 clip,
-                toward_light: self.frame.light,
+                lights: ax_graphics::Lights::direct(self.frame.light),
                 lit: self.frame.lit,
             },
             &self.mesh,

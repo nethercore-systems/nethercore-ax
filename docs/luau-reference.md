@@ -89,6 +89,24 @@ Choose the call for your mesh inside `draw`. An RGB24 number or material table r
 
 Keep **Normals** enabled. A solid color needs no images. For paint, connect a Base Color image and export UVs. Enable **Tangents** when using a normal map. Use the same image size, first UV set, Repeat and either Closest or Linear throughout a material. AX uses a single texture level. Enable **Backface Culling** for a front-only sheet or leave it off to light both faces. Run `ax-devkit inspect rom game.axrom` to check factors, side visibility, filtering, map order and clip IDs. The three `maps` entries are base, ORME and normal. Zero means absent. [Import limits and color rules](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318) apply.
 
+### Light a view
+
+With no light calls, AX lights standard materials from above with a weaker light on the other side and a cool ambient fill. Omit the material to use the Blender surface, pass `{base = 0xff3850}` for a lit pink surface, or pass `0xff3850` for flat unlit pink. All three calls use the same `ax.mesh` geometry.
+
+For your own setup, choose the screen layout first. [Winch](../examples/winch/main.luau) lights both cranes in a shared view.
+
+```luau
+-- Inside draw, after ax.view("shared") or ax.view("split")
+ax.light("ambient", {color = 0xadc9ff, intensity = 0.18})
+ax.light("directional", {toward = {3,4,4}, intensity = 3.9})
+```
+
+The first call replaces all default lights for this view. Further calls add light. Every mesh in the view gets the same lighting, including meshes drawn before the calls. Submit lights again on the next draw. You can give each split-screen view a different setup.
+
+- `toward` points from the surface toward the light in world coordinates. Use any finite nonzero XYZ direction. Positive Y lights a floor from above.
+- `color` is linear RGB24, default white. `intensity` scales that color, default 1. Directionals supply direct light. Ambient supplies diffuse fill, reduced by occlusion and the metallic and specular shares. Full metal has no ambient diffuse contribution.
+- This development profile accepts intensity from 0 to 65,504 and up to four directionals per view. A fifth fails the draw. Use `ax.light("ambient", {intensity = 0})` alone to see just emission and unlit surfaces. Point lights, spots, shadows and environment reflections are still pending.
+
 ### Draw an intact Blender model
 
 Use `ax-devkit copy winch dock`, then `ax-devkit test dock --capture`. [Winch](../examples/winch/main.luau) runs two cranes from the same GLB on one screen. Each player drops a crate by pressing once as the marker crosses the line. Press Space for the left crane or right mouse for the right crane. The supplied replay corrects a late first drop. At tick 198 only the left crate and its band disappear. Both lamps stay attached.

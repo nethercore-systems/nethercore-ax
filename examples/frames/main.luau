@@ -33,6 +33,7 @@ return {
     end,
 -- Alternate draw for main.luau with the direct-light sphere mesh.
     draw = function()
+        ax.light("directional", {toward = {3, 0, 4}, intensity = 3.5})
         local view = ax.view()
         local s = view.sample
         ax.mesh(-0.5, 0, 0, {base = 13395507, roughness = 0.5, metallic = 0, specular = 1})

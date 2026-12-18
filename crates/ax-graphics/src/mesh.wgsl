@@ -1,64 +1,63 @@
-struct Frame { clip: mat4x4f, eye: vec4f, light: vec4f }
+struct Directional { toward: vec3f, radiance: vec3f }
+struct Frame {
+    clip: mat4x4f, eye: vec3f, joints: u32, mode: u32,
+    ambient: vec3f, count: u32, suns: array<Directional, 4>,
+}
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> palettes: array<mat4x4f>;
 struct Factors {
     opacity: f32, ao: f32, emission: f32, flags: u32,
     base: u32, orme: u32, normal: u32,
 }
-@group(0) @binding(2) var<storage, read> factors: array<Factors>;
-@group(0) @binding(3) var images: texture_2d_array<f32>;
-@group(0) @binding(4) var colors: texture_2d_array<f32>;
-@group(0) @binding(5) var linear_repeat: sampler;
+@group(0) @binding(2) var images: texture_2d_array<f32>;
+@group(0) @binding(3) var colors: texture_2d_array<f32>;
+@group(0) @binding(4) var linear_repeat: sampler;
+struct Instance {
+    @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f, @location(6) specular: f32,
+    @location(10) x: vec3f, @location(11) y: vec3f, @location(12) z: vec3f,
+    @location(13) factors: vec3f, @location(14) flags_maps: vec4u,
+}
+fn matrix(b: Instance) -> mat3x3f { return mat3x3f(b.x,b.y,b.z); }
 struct Surface {
     @builtin(position) clip: vec4f,
     @location(0) world: vec3f, @location(1) normal: vec3f,
     @location(2) @interpolate(flat) base_metal: vec4f,
     @location(3) @interpolate(flat) roughness: f32,
     @location(4) @interpolate(flat) specular: f32,
-    @location(5) @interpolate(flat) instance: u32,
+    @location(5) @interpolate(flat) factors: vec3f,
+    @location(10) @interpolate(flat) flags_maps: vec4u,
     @location(6) uv: vec2f, @location(7) tangent: vec4f, @location(8) color: vec4f,
     @location(9) @interpolate(flat) orientation: f32,
 }
-fn transform(p: vec3f, n: vec3f, offset_rough: vec4f, base_metal: vec4f, specular: f32, instance: u32) -> Surface {
-    let world = p + offset_rough.xyz;
-    return Surface(frame.clip * vec4f(world, 1), world, n, base_metal, offset_rough.w, specular,
-                   instance, vec2f(0), vec4f(0), vec4f(1), 1);
+fn transform(p: vec3f, n: vec3f, d: Instance) -> Surface {
+    let world = p + d.offset_rough.xyz;
+    return Surface(frame.clip * vec4f(world, 1), world, n, d.base_metal, d.offset_rough.w, d.specular,
+                   d.factors, d.flags_maps, vec2f(0), vec4f(0), vec4f(1), 1);
 }
-struct Basis { @location(10) x: vec3f, @location(11) y: vec3f, @location(12) z: vec3f }
-fn matrix(b: Basis) -> mat3x3f { return mat3x3f(b.x,b.y,b.z); }
-@vertex fn vertex(b: Basis, @location(0) p: vec3f, @location(1) n: vec3f,
-                  @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f,
-                  @location(6) specular: f32, @builtin(instance_index) instance: u32) -> Surface {
-    return shaded(matrix(b)*p, matrix(b), n, vec4f(0), vec2f(0), vec4f(1), offset_rough, base_metal, specular, instance);
+@vertex fn vertex(d: Instance, @location(0) p: vec3f, @location(1) n: vec3f) -> Surface {
+    return shaded(matrix(d)*p, matrix(d), n, vec4f(0), vec2f(0), vec4f(1), d);
 }
-@vertex fn surface(b: Basis, @location(0) p: vec3f, @location(1) n: vec3f,
-                   @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f,
-                   @location(6) specular: f32, @builtin(instance_index) instance: u32,
+@vertex fn surface(d: Instance, @location(0) p: vec3f, @location(1) n: vec3f,
                    @location(7) uv: vec2f, @location(8) tangent: vec4f, @location(9) color: vec4f) -> Surface {
-    return shaded(matrix(b)*p, matrix(b), n, tangent, uv, color, offset_rough, base_metal, specular, instance);
+    return shaded(matrix(d)*p, matrix(d), n, tangent, uv, color, d);
 }
-@vertex fn position_only(b: Basis, @location(0) p: vec3f, @location(2) offset_rough: vec4f,
-                         @location(3) base_metal: vec4f, @location(6) specular: f32,
-                         @builtin(instance_index) instance: u32) -> Surface {
-    return transform(matrix(b)*p, vec3f(0), offset_rough, base_metal, specular, instance);
+@vertex fn position_only(d: Instance, @location(0) p: vec3f) -> Surface {
+    return transform(matrix(d)*p, vec3f(0), d);
 }
-@vertex fn skinned(b: Basis, @location(0) p: vec3f, @location(2) offset_rough: vec4f,
-                   @location(3) base_metal: vec4f, @location(4) joints: vec4u,
-                   @location(6) specular: f32,
+@vertex fn skinned(d: Instance, @location(0) p: vec3f, @location(4) joints: vec4u,
                    @location(5) weights: vec4f, @builtin(instance_index) instance: u32) -> Surface {
-    let base = instance * u32(frame.eye.w);
+    let base = instance * frame.joints;
     var point = vec3f(0);
     for (var i = 0u; i < 4u; i++) {
         point += weights[i] * (palettes[base + joints[i]] * vec4f(p, 1)).xyz;
     }
-    return transform(matrix(b)*point, vec3f(0), offset_rough, base_metal, specular, instance);
+    return transform(matrix(d)*point, vec3f(0), d);
 }
-@vertex fn skinned_surface(b: Basis, @location(0) p: vec3f, @location(1) n: vec3f,
-                           @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f,
+@vertex fn skinned_surface(d: Instance, @location(0) p: vec3f, @location(1) n: vec3f,
                            @location(4) joints: vec4u, @location(5) weights: vec4f,
-                           @location(6) specular: f32, @builtin(instance_index) instance: u32,
+                           @builtin(instance_index) instance: u32,
                            @location(7) uv: vec2f, @location(8) tangent: vec4f, @location(9) color: vec4f) -> Surface {
-    let base = instance * u32(frame.eye.w);
+    let base = instance * frame.joints;
     var point = vec3f(0);
     var linear = mat3x3f();
     for (var i = 0u; i < 4u; i++) {
@@ -66,10 +65,10 @@ fn matrix(b: Basis) -> mat3x3f { return mat3x3f(b.x,b.y,b.z); }
         point += weights[i] * (m * vec4f(p, 1)).xyz;
         linear += weights[i] * mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz);
     }
-    return shaded(matrix(b)*point, matrix(b)*linear, n, tangent, uv, color, offset_rough, base_metal, specular, instance);
+    return shaded(matrix(d)*point, matrix(d)*linear, n, tangent, uv, color, d);
 }
 fn shaded(point: vec3f, linear: mat3x3f, n: vec3f, tangent: vec4f, uv: vec2f, color: vec4f,
-          offset_rough: vec4f, base_metal: vec4f, specular: f32, instance: u32) -> Surface {
+          d: Instance) -> Surface {
     // Inverse transpose up to positive scale. Bound the cross products and
     // carry reflections into both the normal and the tangent handedness.
     let peak = max(max(abs(linear[0]), abs(linear[1])), abs(linear[2]));
@@ -78,14 +77,19 @@ fn shaded(point: vec3f, linear: mat3x3f, n: vec3f, tangent: vec4f, uv: vec2f, co
     let orientation = sign(dot(a[0], cofactor[0]));
     let normal = orientation * (cofactor * n);
     let t = a * tangent.xyz;
-    var s = transform(point, normal * inverseSqrt(max(dot(normal,normal), 1e-30)), offset_rough, base_metal, specular, instance);
+    var s = transform(point, normal * inverseSqrt(max(dot(normal,normal), 1e-30)), d);
     s.uv = uv; s.color = color;
     s.orientation = orientation;
     s.tangent = vec4f(t * inverseSqrt(max(dot(t,t), 1e-30)), tangent.w * orientation);
     return s;
 }
 fn overrides(s: Surface) -> Factors {
-    if frame.light.w == 2 { return factors[s.instance]; }
+    // Quad helpers need the same normal map across triangle edges.
+    // Flat instance inputs avoid a per-fragment storage read for these lanes.
+    if frame.mode == 2 {
+        return Factors(s.factors.x, s.factors.y, s.factors.z, s.flags_maps.x,
+                       s.flags_maps.y, s.flags_maps.z, s.flags_maps.w);
+    }
     return Factors(1, 1, 0, 0u, 0u, 0u, 0u);
 }
 @fragment fn fragment(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
@@ -149,18 +153,13 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orme: vec4f, direction: vec3f, fro
     unit = select(unit, -unit, back && (f.flags & 4u) != 0u);
     let dx = dpdxFine(unit); let dy = dpdyFine(unit);
     if back && (f.flags & 2u) != 0u { discard; }
-    if frame.light.w == 0 || s.specular < 0 { return vec4f(s.base_metal.rgb, 1); }
+    if frame.mode == 0 || s.specular < 0 { return vec4f(s.base_metal.rgb, 1); }
     if albedo.a == 0 { discard; }
     let n = select(unit, face * inverseSqrt(max(dot(face,face), 1e-30)), length2 < 1e-12);
-    // Parallel rays for the Console's axis-aligned orthographic camera.
+    // Orthographic rays are parallel even when the view rotates.
     let parallel = all(vec3f(frame.clip[0].w, frame.clip[1].w, frame.clip[2].w) == vec3f(0));
-    let v = normalize(select(frame.eye.xyz - s.world, -transpose(frame.clip)[2].xyz, parallel));
-    let l = frame.light.xyz;
-    let h = (l + v) * inverseSqrt(max(dot(l+v, l+v), 1e-10));
+    let v = normalize(select(frame.eye - s.world, -transpose(frame.clip)[2].xyz, parallel));
     let nv = max(dot(n,v), 0.0001);
-    let nl = clamp(dot(n,l), 0, 1);
-    let nh = clamp(dot(n,h), 0, 1);
-    let vh = clamp(dot(v,h), 0, 1);
     let roughness = s.roughness * orme.g;
     let alpha = roughness * roughness;
 
@@ -168,18 +167,28 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orme: vec4f, direction: vec3f, fro
     // Floor the filtered lobe, not the authored roughness. In alpha² units the floor is 0.08⁴.
     const min_a2 = 0.08 * 0.08 * 0.08 * 0.08;
     let a2 = clamp(alpha*alpha + variance, min_a2, 1.0);
-    let tangent = cross(n,h);
-    // Use 1 − nh² after clamping, but avoid cancellation near the mirror peak.
-    let sin2 = select(1.0, dot(tangent,tangent), nh > 0.0);
-    let d = max(sin2 + nh*nh*a2, min_a2);
-    let distribution = a2 / (3.14159265*d*d);
-    let visibility = 0.5 / max(nl*sqrt(a2+(1-a2)*nv*nv) + nv*sqrt(a2+(1-a2)*nl*nl), 1e-6);
     let f0 = mix(vec3f(0.04 * s.specular), base, m);
-    let fresnel = f0 + (1-f0)*pow(1-vh, 5);
-    let diffuse = (1-fresnel)*(1-m)*base/3.14159265;
-    let direct = 3.5*nl*(diffuse + distribution*visibility*fresnel);
+    var direct = vec3f(0);
+    for (var i = 0u; i < frame.count; i++) {
+        let sun = frame.suns[i];
+        let l = sun.toward;
+        let nl = clamp(dot(n,l), 0, 1);
+        if nl == 0 { continue; }
+        let h = (l + v) * inverseSqrt(max(dot(l+v, l+v), 1e-10));
+        let nh = clamp(dot(n,h), 0, 1);
+        let vh = clamp(dot(v,h), 0, 1);
+        let tangent = cross(n,h);
+        // Use 1 − nh² after clamping, but avoid cancellation near the mirror peak.
+        let sin2 = select(1.0, dot(tangent,tangent), nh > 0.0);
+        let d = max(sin2 + nh*nh*a2, min_a2);
+        let distribution = a2 / (3.14159265*d*d);
+        let visibility = 0.5 / max(nl*sqrt(a2+(1-a2)*nv*nv) + nv*sqrt(a2+(1-a2)*nl*nl), 1e-6);
+        let fresnel = f0 + (1-f0)*pow(1-vh, 5);
+        let diffuse = (1-fresnel)*(1-m)*base/3.14159265;
+        direct += sun.radiance*nl*(diffuse + distribution*visibility*fresnel);
+    }
     let emission = base * orme.a * f.emission;
     let ao = f.ao * orme.r;
-    let indirect_diffuse = vec3f(0); // No environment in this direct-only pass (#44).
+    let indirect_diffuse = frame.ambient * (1-f0) * (1-m) * base;
     return vec4f(min(direct + emission + ao * indirect_diffuse, vec3f(65504)), albedo.a);
 }
