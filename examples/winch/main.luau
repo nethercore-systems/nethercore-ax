@@ -70,13 +70,13 @@ local function draw()
         bar(x-1, 146, 2, 12, 0xffffffff)
         bar(x-60+math.floor(sweep*120)-2, 148, 4, 8, color*256+255)
         local key = if seat == 1 then "P1 SPACE" else "P2 RMB"
-        ax.text(2, key, x-(if seat == 1 then 32 else 24), 162, color*256+255)
+        ax.text(2, key, x - 4 * key:len(), 162, color*256+255)
     end
     local label = "DROP ON WHITE"
     if s.tick == 440 then
         label = if s.score[1] == s.score[2] then "DRAW" elseif s.score[1] > s.score[2] then "P1 WINS" else "P2 WINS"
     end
-    ax.text(2, label, if s.tick < 440 then 108 elseif label == "DRAW" then 144 else 132, 8, 0xffffffff)
+    ax.text(2, label, 160 - 4 * label:len(), 8, 0xffffffff)
 end
 
 return {sample = state, init = function() end, update = update, draw = draw}

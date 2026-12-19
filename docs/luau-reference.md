@@ -6,9 +6,21 @@ AX has three host-selected profiles. Start with the profile that runs your code.
 
 Check [availability by profile](luau-profiles.md) before using a builtin. The [name filter](luau-filter.json) lists qualified suggestions, not signatures or permission to call an operation in every phase.
 
-### Game numbers and tables
+### Game strings, numbers and tables
 
 Use `type`, `typeof`, `rawequal`, `rawget` and `rawset` for ordinary values. Raw writes still respect frozen inputs, views, session data and libraries. Game does not grant metatable access or object formatting.
+
+Use `string.len(prompt)` or `prompt:len()` for a byte count. The built-in ASCII font advances eight pixels per character. On a 320-wide canvas, [Winch](../examples/winch/main.luau) centers a changing label with `ax.text(2, label, 160 - 4 * label:len(), 8, 0xffffffff)`. A byte count includes embedded zero bytes. It does not measure Unicode display width. For an array, keep an explicit count.
+
+Use `table.clone` to edit a copy of a placement or a set of [node controls](#draw-an-intact-blender-model). The outer table is writable even when the original is frozen. Nested values still point to the originals. Replace a whole entry to leave the shared data alone.
+
+```luau
+local parts = table.clone(ax.view().sample.placement)
+parts.box_nw = {visible = false}
+ax.model("store", world, {nodes = parts})
+```
+
+These are the only Game operations in `string` and `table`. A copy allocates space for all array and hash slots, including unused capacity. Prefer a small table of changes when the source is large.
 
 The read-only `math` table includes `abs`, `ceil`, `floor`, `round`, `min`, `max`, `clamp`, `sign`, `sqrt`, `modf`, `deg`, `rad`, `isfinite`, `isinf`, `isnan`, `pi`, `tau`, `sqrt2`, `e`, `phi`, `huge` and `nan`. Use numeric arguments. Powers and noise remain unavailable.
 

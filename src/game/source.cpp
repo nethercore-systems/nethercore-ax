@@ -39,7 +39,7 @@ struct Policy : AstVisitor {
     bool visit(AstStatClass* node) override { return reject(node->location, reservedClass); }
     bool visit(AstExprInterpString* node) override { return reject(node->location, backticks); }
     bool visit(AstExprUnary* node) override {
-        return node->op != AstExprUnary::Op::Len || reject(node->location, "Game does not support #. Keep an explicit count");
+        return node->op != AstExprUnary::Op::Len || reject(node->location, "Game does not support #. Keep an explicit count for arrays or use string.len for bytes");
     }
     bool arithmetic(AstExprBinary::Op op, Location location) {
         return op != AstExprBinary::Op::Pow || reject(location, "Game does not support ^ or ^=");
