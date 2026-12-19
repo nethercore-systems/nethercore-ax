@@ -149,6 +149,15 @@ local function update()
             q[5] = zero; assert(not check("sweep"))
             q[5] = v(1.99,0); assert(not check("sweep"))
             q[5] = v(2,0); assert(check("sweep")[1] == 1)
+            -- Check the compact lists before the named adapter takes the nearest hit.
+            local targets = {{"box",5,1,v(6,0),half,identity},block,{"box",3,1,v(6,0),half,identity}}
+            local pair = ax.query({
+                {"sweep",dim,zero,crate,v(8,0),targets,1,{},1},
+                {"sweep",dim,zero,crate,v(8,0),targets,1,{7},1},
+            })
+            assert(pair[1][2] == nil and pair[2][2] == nil)
+            assert(pair[1][1][2] == 7 and pair[1][1][1] == 0.25)
+            assert(pair[2][1][2] == 3 and pair[2][1][1] == 0.5)
         elseif batch == 10 then
             -- Both orders of the mixed pair. Check the world axis, motion and witnesses.
             for i=1,2 do
