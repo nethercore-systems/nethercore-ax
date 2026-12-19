@@ -802,8 +802,11 @@ impl<'a> Scene<'a> {
                             slot = j + 1;
                             break;
                         }
+                        // Solid draws always precede blended ones. Only an
+                        // overlap within a group can constrain their order.
                         if self.assets[prev.draw.asset].asset.skin.is_some()
-                            || prev.overlaps(&command)
+                            || (prev.blend_depth.is_some() == command.blend_depth.is_some()
+                                && prev.overlaps(&command))
                         {
                             break;
                         }
