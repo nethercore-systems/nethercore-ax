@@ -52,26 +52,52 @@ Try `body[3] = {0,0.38268343,0,0.92387953}` for 45° of yaw. Against `{"box",4,1
 
 ## Share a target list
 
-When several vehicles move together, compute their proposed moves against one snapshot of the level. Pass a list of ordinary nearest requests to `ax.query`. Use the **same table** in slot 6 of every row. Here each vehicle ignores only itself. Both drivers see the original centres.
+For several shots or moving bodies, use `ax.query_group` during `update`. Supply the dimension and targets once. Choose either `rays` or `sweeps`, with 1–16 rows. Each request specifies a mask, an array of excluded IDs and `limit=1` for the nearest hit. The target records are the same ones you use with `ax.query`.
+
+```luau
+local cover = {{"box",2,1,{-2.5,0,-8.5},{2.5,1.36,-7.5}}}
+local shots, reason, detail = ax.query_group({
+    dimension=3, targets=cover,
+    rays={
+        {origin={-12,1.17,0}, direction={12,0,-7.5}, distance=20,
+            mask=1, exclude={}, limit=1, normal=true},
+        {origin={12,1.17,0}, direction={-12,0,-7.5}, distance=20,
+            mask=1, exclude={}, limit=1, normal=false},
+    }
+})
+assert(shots, detail or reason)
+local hit = shots[1]
+if hit and hit.normal then
+    -- Use hit.distance, hit.id and hit.normal to aim the next segment.
+end
+```
+
+Each ray must choose `normal=true` or `normal=false`. A hit from inside a solid may lack a normal even when requested. A miss is `false` at that row, so later shots keep their indices. Shoot the reflected segments as a second group. Run `ax-devkit copy queries sensor` and open `sensor/main.luau` for annotated Luau request and result types.
+
+For a sweep, supply a box and its proposed displacement. Both drivers below see the current positions. Each ignores only its own box.
 
 ```luau
 local half, q = {1.07,0.825,1.42}, {0,0,0,1}
 local body = {"box",half,q}
 local west = {"box",22,1,{-3,0.875,0},half,q}
 local east = {"box",23,1,{3,0.875,0},half,q}
-local targets = {west,east,{"box",7,1,{-0.5,0,-1},{0.5,2,1}}}
-local hits, why = ax.query({
-    {"sweep",3,west[4],body,{2,0,0},targets,1,{22},1},
-    {"sweep",3,east[4],body,{-2,0,0},targets,1,{23},1},
+local hits, reason, detail = ax.query_group({
+    dimension=3, targets={west,east,{"box",7,1,{-0.5,0,-1},{0.5,2,1}}},
+    sweeps={
+        {origin=west[4], body=body, motion={2,0,0}, mask=1, exclude={22}, limit=1},
+        {origin=east[4], body=body, motion={-2,0,0}, mask=1, exclude={23}, limit=1},
+    }
 })
-assert(hits, why)
-local left, right = hits[1][1], hits[2][1]
--- Both hit wall 7 at about 0.715 of their step.
+assert(hits, detail or reason)
+-- Each driver's hit.id is 7 and hit.fraction is about 0.715.
+local step = if hits[1] then 2 * hits[1].fraction else 2
 ```
 
-Apply the results in Game, then use the updated table for the next call. This does not solve one moving vehicle against another's planned motion. For bank shots, submit all active rays together, then submit the reflected segments together. See the [two sensors](../examples/queries/main.luau).
+Sweep hits have `id`, `fraction` and, when available, `normal`, `source_point` and `target_point`. Apply motion in Game. AX keeps no bodies and makes no prediction about the other driver's next position.
 
-Use 1–16 rows in one dimension. Either send rays (each may ask for a normal) or linear box sweeps (the targets may include balls). Every hit limit must be 1. Each row has its own origin, motion, category mask and exclusions. Each reply is the same hit list as a single request, in request order. Check `hits[i][1]` for a hit. A miss leaves `hits[i]` empty. AX reads each target record once, validates even the excluded ones and keeps no cache. One refusal rejects the whole call.
+The whole group succeeds or fails together. A refusal gives `nil`, a stable [reason](#results-and-validation) and a diagnostic string. Show the diagnostic when debugging and use the reason in Game logic. For example, a zero direction in the second ray gives `invalid` and `row 2.direction (invalid)`. A successful retry is independent.
+
+**Compact rows.** `ax.query({first, second})` also scans once when given ordinary nearest-ray rows or box-sweep rows. In this form slot 6 of every row must be the **same table**. Equal copies return `target_set`. Each result is a list as for a single request. Look at `hits[i][1]` for the nearest hit. An empty list means a miss. Both forms validate every target, including excluded ones.
 
 ## Use a named slope
 
@@ -144,7 +170,7 @@ In this placement the shot reaches ID 6 after about 7.923 m. Starting at −3 gi
 
 ## Results and validation
 
-Use two components in 2D, three in 3D. Use dense sequences without extra keys, scale fields or numeric strings. IDs are unique positive u32s; exclusions are positive u32s (duplicates harmless). Category and mask are u32 bitsets. Use mask 4294967295 and empty exclusions for every nonzero category. All targets must validate, including excluded ones. Keep only nonexcluded IDs with a nonzero category/mask intersection.
+Use two components in 2D, three in 3D. Use dense sequences for vectors, targets and compact rows without extra keys, scale fields or numeric strings. IDs are unique positive u32s; exclusions are positive u32s (duplicates harmless). Category and mask are u32 bitsets. Use mask 4294967295 and empty exclusions for every nonzero category. All targets must validate, including excluded ones. Keep only nonexcluded IDs with a nonzero category/mask intersection.
 
 | Dimension | Operation | Target | Result |
 |---|---|---|---|
@@ -155,7 +181,7 @@ Use two components in 2D, three in 3D. Use dense sequences without extra keys, s
 | 2 / 3 | ball or box contact | ball or box | `{depth,id,normal,A,B}` deepest first |
 | 2 / 3 | linear ball or box sweep | stationary ball or box | `{fraction,id,normal,A,B}` earliest first |
 
-Success returns a fresh list and nil. No hit is an empty list. Results are ordered by the returned metric (ascending distance for rays), then ascending ID. Limit 1 keeps the best hit during the scan, using the same order as the full list. All targets still need to be valid, even after a hit at distance zero. One hit per unique ID, no child or feature ties. Limit 0 still validates and charges. A refusal returns nil and one reason, with no partial hits.
+For `ax.query`, success returns a fresh list and nil. No hit is an empty list. Results are ordered by the returned metric (ascending distance for rays), then ascending ID. Limit 1 keeps the best hit during the scan, using the same order as the full list. All targets still need to be valid, even after a hit at distance zero. One hit per unique ID, no child or feature ties. Limit 0 still validates and charges. A refusal returns nil and one reason, with no partial hits.
 
 - `invalid` for the wrong phase or malformed values
 - `unsupported` for other operations, shapes, dimensions or output tags
@@ -184,7 +210,7 @@ For volumes the normal points from source A toward target B. Move A opposite it 
 
 ## Development admission
 
-Each update has 15,000 work units shared with Luau and 1 MiB for temporary native query data. A call pays 128 units before argument checks. Every scan releases its temporary storage when it returns, including on failure. Returned tables use the 8 MiB Game heap. Retaining hits can fill that heap. Copy just the fields the game needs across updates.
+Each update has 15,000 work units shared with Luau and 1 MiB for temporary native query data. The native call pays 128 units before reading compact arguments. Every scan releases its temporary storage when it returns, including on failure. Returned tables use the 8 MiB Game heap. Retaining hits can fill that heap. Copy just the fields the game needs across updates.
 
 | Single request | Max targets / exclusions / hits | Additional work |
 |---|---|---|
@@ -199,7 +225,9 @@ Single requests reserve 704 native bytes for limit 1. Other requests reserve 1,0
 
 ### Shared targets
 
-Pay the 128-unit call charge once, plus 20 for each request header before reading the rows. After scratch admission add 16 per sweep and 2 per excluded ID, including duplicates. For each target pay 10 units to read a five-field record or 16 for a six-field record. For each target add 1 for every two requests, rounding up, for filtering and simple ray tests against min/max bounds. Other selected pairs pay the following extra charges before casting.
+The Luau helper `ax.query_group` checks named fields and builds compact requests on the Game heap. This spends ordinary Luau work and can reject a malformed group before reaching the native call. The helper returns named hits on the same heap. The native scan and scratch costs below apply to both forms.
+
+Pay the 128-unit native entry charge once, plus 20 for each request header before reading the rows. After scratch admission add 16 per sweep and 2 per excluded ID, including duplicates. For each target pay 10 units to read a five-field record or 16 for a six-field record. For each target add 1 for every two requests, rounding up, for filtering and simple ray tests against min/max bounds. Other selected pairs pay the following extra charges before casting.
 
 | Selected pair | Work units |
 |---|---|
@@ -209,7 +237,7 @@ Pay the 128-unit call charge once, plus 20 for each request header before readin
 | Validate and rank a sweep hit | 8 |
 | Additional contact geometry for a sweep starting in intersection | 72 |
 
-Count 256 native bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add 864 bytes for a 3D sweep group and 12 per point in the largest hull. A group validates the whole scan before creating its Luau results. A miss returns an empty list.
+Count 256 native bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add 864 bytes for a 3D sweep group and 12 per point in the largest hull. A group validates the whole scan before creating its Luau results.
 
 Two sweeps followed by two pairs of normal rays against 25 min/max boxes, each request excluding one ID, use a peak workspace of 1,896 bytes. Hitting the other 24 targets with no initial intersections uses 2,621 work units across all three calls. If they all miss the cost drops to 2,141 units. Six separate calls spend 13,760 units.
 
@@ -229,7 +257,7 @@ From the repository root run `cargo test --locked --release -p ax-core --test co
 
 The observer reads the whole Luau history without drawing during replay. Per tick the two integer rows encode `[2*d1,id1,2*d2,id2,dimension]` and `[2*d3,id3,maskWinner,exclusionWinner,seventhHitId]`. The last ID is 14. The cart also checks the order, distances and normals of all seven hits. Doubling is exact for these analytic distances; nonintegral values fail the observer. On each update a second, oblique ray hits the same ID after 5/4 of the axial distance and checks the exact outward normal. The cart checks reversed and capped prefixes, miss, positive zero, invalid and unsupported arguments and recovery in the update itself. The first difference check rejects both a deliberately wrong tie and the discarded prediction.
 
-The same test exports [balls.luau](../examples/queries/balls.luau) as `main.luau` with the queries manifest through DevKit, then runs the moved ROM in fresh Console processes. Gate 9 moves from 4 to 10 m, losing its 1 m penetration and changing the winning fraction from 1/4 to 1/2. Expect 48/10. Rows encode fractions × 8 instead of doubled distances, depth + 1 instead of mask and `1000 + 100*normal + 10*A + B` along the winning axis instead of error digits. Luau checks every sweep vector. The separate 3–4–5 impact control allows 0.000001 absolute error per analytic component, never for ranking or peer comparison.
+The same test exports [balls.luau](../examples/queries/balls.luau) as `main.luau` with the queries manifest through DevKit, then runs the moved ROM in fresh Console processes. Gate 9 moves from 4 to 10 m, losing its 1 m penetration and changing the winning fraction from 1/4 to 1/2. Expect 48/10. Rows encode fractions × 8 instead of doubled distances, depth + 1 instead of mask and `1000 + 100*normal + 10*A + B` along the winning axis in place of the seventh hit ID. Luau checks every sweep vector. The separate 3–4–5 impact control allows 0.000001 absolute error per analytic component, never for ranking or peer comparison.
 
 Repeat the same lane with session parameter `crates = 1` for `box-sweep-v1`. Unit boxes take the place of the balls and use the same score and ordering checks. Add `group = 1` for `box-group-v1` to compare both nearest results and every witness component against the exhaustive list, including when gate 9 is excluded. The [Game controls](../tests/fixtures/ball_queries.luau) exercise mixed targets, touch, receding motion, sign-equivalent rotations, error recovery and the f32 sphere/box edge case.
 

@@ -4,6 +4,12 @@
 -- Check the second return for target_limit, exclusion_limit or hit_limit.
 -- Ask for one hit when only the nearest obstacle matters. Returned
 -- lists live in Game memory. Each cast also spends update work.
+-- These are ordinary Luau annotations for completion in a typed editor.
+type Ray = {
+    origin: {number}, direction: {number}, distance: number,
+    mask: number, exclude: {number}, limit: number, normal: boolean,
+}
+type RayHit = {id: number, distance: number, normal: {number}?}
 local tick, gate, score, rows = 0, 1.5, 0, {}
 local function update()
     assert(not project and not editor_clock)
@@ -31,15 +37,17 @@ local function update()
     local normal = point(-1,0)
     for i=1,dim do assert(first[3][i] == normal[i]) end
     -- Both sensors use the same targets and choose their own filters.
-    local sensors, why = ax.query({
-        {"ray",dim,point(0,0),point(4,0),3,targets,2,{},1,"normal"},
-        {"ray",dim,point(0,0),point(4,0),3,targets,3,{9},1,"normal"},
-    })
-    assert(sensors, why)
+    local rays: {Ray} = {
+        {origin=point(0,0), direction=point(4,0), distance=3, mask=2, exclude={}, limit=1, normal=true},
+        {origin=point(0,0), direction=point(4,0), distance=3, mask=3, exclude={9}, limit=1, normal=true},
+    }
+    local sensors: {RayHit | false}?, why, detail = ax.query_group({dimension=dim, targets=targets, rays=rays})
+    assert(sensors, detail or why)
     local filtered, excluded = sensors[1], sensors[2]
-    assert(filtered[1][1] == 3 and excluded[1][1] == 3)
+    assert(filtered and excluded and filtered.distance == 3 and excluded.distance == 3)
+    assert(filtered.normal and excluded.normal)
     for i=1,dim do
-        assert(filtered[1][3][i] == normal[i] and excluded[1][3][i] == normal[i])
+        assert(filtered.normal[i] == normal[i] and excluded.normal[i] == normal[i])
     end
     local miss, ok = ray(targets,3,{},1,1)
     assert(ok == nil and miss[1] == nil)
@@ -67,7 +75,7 @@ local function update()
     assert(all[8] == nil and ray({a},3,{},1,6)[1][2] == 9)
     score += hits[1][2]
     tick += 1
-    rows[tick] = {dim=dim,hits=hits,mask=filtered[1][2],exclude=excluded[1][2],last=all[7][2]}
+    rows[tick] = {dim=dim,hits=hits,mask=filtered.id,exclude=excluded.id,last=all[7][2]}
     if tick == 14 then ax.finish_match({scores={score,gate*2}}) end
 end
 

@@ -97,7 +97,7 @@ impl<'s, 'meter> Scratch<'s, 'meter> {
 
     pub fn charge_group(&mut self, units: u32) -> Result<()> {
         // Single requests already paid for the worst case.
-        if self.budget.grouped {
+        if self.budget.group_row.is_some() {
             self.budget.charge(units)?;
         }
         Ok(())

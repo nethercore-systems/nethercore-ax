@@ -421,19 +421,22 @@ struct Request {
     cap: usize,
 }
 
-unsafe fn request(l: State) -> Result<Request> {
+unsafe fn request(l: State, header: &mut Budget<'_>) -> Result<Request> {
     unsafe {
-        let fields = sequence(l, 10, INVALID)?;
+        let fields = header.field("request", sequence(l, 10, INVALID))?;
         if fields < 9 {
-            return Err(INVALID);
+            return header.field("request", Err(INVALID));
         }
-        let op = tag(l, 1, |name| match name {
-            b"ray" => Some(None),
-            b"overlap" => Some(Some(Op::Overlap)),
-            b"contact" => Some(Some(Op::Contact)),
-            b"sweep" => Some(Some(Op::Sweep)),
-            _ => None,
-        })?;
+        let op = header.field(
+            "operation",
+            tag(l, 1, |name| match name {
+                b"ray" => Some(None),
+                b"overlap" => Some(Some(Op::Overlap)),
+                b"contact" => Some(Some(Op::Contact)),
+                b"sweep" => Some(Some(Op::Sweep)),
+                _ => None,
+            }),
+        )?;
         if !cfg!(all(
             target_arch = "x86_64",
             any(
@@ -444,41 +447,47 @@ unsafe fn request(l: State) -> Result<Request> {
         )) {
             return Err(UNSUPPORTED);
         }
-        let dim = uint(l, 2)? as usize;
+        let dim = header.field("dimension", uint(l, 2))? as usize;
         if !matches!(dim, 2 | 3) {
-            return Err(UNSUPPORTED);
+            return header.field("dimension", Err(UNSUPPORTED));
         }
-        let origin = vector(l, 3, dim)?;
-        let mask = uint(l, 7)?;
-        let cap = uint(l, 9)? as usize;
+        let origin = header.field("origin", vector(l, 3, dim))?;
+        let mask = header.field("mask", uint(l, 7))?;
+        let cap = header.field("limit", uint(l, 9))? as usize;
         let query = if let Some(op) = op {
             if fields != 9 {
-                return Err(INVALID);
+                return header.field("normal", Err(INVALID));
             }
-            let motion = vector(l, 5, dim)?;
+            let motion = header.field("motion", vector(l, 5, dim))?;
             if op != Op::Sweep && motion != [0.0; 3] {
-                return Err(INVALID);
+                return header.field("motion", Err(INVALID));
             }
             Query::Volume {
                 op,
-                source: source(l, dim, origin)?,
+                source: header.field("body", source(l, dim, origin))?,
                 motion,
             }
         } else {
             let normal = fields == 10;
             if normal {
-                tag(l, 10, |name| (name == b"normal").then_some(()))?;
+                header.field(
+                    "normal",
+                    tag(l, 10, |name| (name == b"normal").then_some(())),
+                )?;
             }
-            let direction = vector(l, 4, dim)?;
-            let limit = component(number(l, 5)?)?;
+            let direction = header.field("direction", vector(l, 4, dim))?;
+            let limit = header.field("distance", number(l, 5).and_then(component))?;
             if limit < 0.0 {
-                return Err(INVALID);
+                return header.field("distance", Err(INVALID));
             }
-            let ray = BoxRay::new(dim, origin, direction).ok_or(INVALID)?;
+            let ray = header.field(
+                "direction",
+                BoxRay::new(dim, origin, direction).ok_or(INVALID),
+            )?;
             Query::Ray { ray, limit, normal }
         };
         if cap > query.limit() {
-            return Err(c"hit_limit");
+            return header.field("limit", Err(c"hit_limit"));
         }
         Ok(Request {
             query,
@@ -497,6 +506,12 @@ unsafe fn exclusions(l: State, max: usize) -> Result<usize> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Refusal {
+    Scratch(usize),
+    Field(usize, &'static str),
+}
+
 // Count through the first refused charge so diagnostics include headers,
 // filters and any initial contacts, even on a failed tick.
 struct Budget<'a> {
@@ -504,12 +519,19 @@ struct Budget<'a> {
     requests: usize,
     targets: Option<usize>,
     cost: u32,
-    refused: Option<usize>,
+    refused: Option<Refusal>,
+    group_row: Option<usize>,
     workspace: usize,
-    grouped: bool,
 }
 
 impl Budget<'_> {
+    // Keep only the failing field. The compact single-call API has no row.
+    fn field<T>(&mut self, name: &'static str, value: Result<T>) -> Result<T> {
+        value.inspect_err(|_| {
+            self.refused = self.group_row.map(|row| Refusal::Field(row, name));
+        })
+    }
+
     fn charge(&mut self, units: u32) -> Result<()> {
         self.cost += units;
         self.meter.charge(units).map_err(|_| WORK)
@@ -526,7 +548,7 @@ impl Budget<'_> {
         self.meter
             .reserve_query(self.workspace + points)
             .map_err(|bytes| {
-                self.refused = Some(bytes);
+                self.refused = Some(Refusal::Scratch(bytes));
                 c"budget"
             })
     }
@@ -546,7 +568,6 @@ unsafe fn cast(l: State, budget: &mut Budget) -> Result<()> {
         if grouped {
             let count = sequence(l, SMALL, c"batch_limit")?;
             // Pay for the native entry once, then for each request header.
-            budget.grouped = true;
             budget.requests = count;
             budget.charge((20 * count) as u32)?;
             return if count <= 4 {
@@ -557,7 +578,7 @@ unsafe fn cast(l: State, budget: &mut Budget) -> Result<()> {
                 group::<SMALL>(l, budget, count)
             };
         }
-        let req = request(l)?;
+        let req = request(l, budget)?;
         let max = req.query.limit();
         ffi::lua_rawgeti(l, -1, 6);
         let n = sequence(l, max, c"target_limit")?;
@@ -641,9 +662,9 @@ impl<const K: usize> Scan<K> {
 }
 
 impl Request {
-    fn group_is_ray(&self) -> Result<bool> {
+    fn group_is_ray(&self, header: &mut Budget<'_>) -> Result<bool> {
         if self.cap != 1 {
-            return Err(UNSUPPORTED);
+            return header.field("limit", Err(UNSUPPORTED));
         }
         match self.query {
             Query::Ray { .. } => Ok(true),
@@ -652,7 +673,7 @@ impl Request {
                 source: Body::Rect(..) | Body::Box(..),
                 ..
             } => Ok(false),
-            _ => Err(UNSUPPORTED),
+            _ => header.field("body", Err(UNSUPPORTED)),
         }
     }
 
@@ -784,9 +805,10 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
     }
     unsafe {
         ffi::lua_rawgeti(l, 2, 1);
-        let first = request(l)?;
-        let rays = first.group_is_ray()?;
-        let mut total = exclusions(l, ARENA)?;
+        budget.group_row = Some(1);
+        let first = request(l, budget)?;
+        let rays = first.group_is_ray(budget)?;
+        let mut total = budget.field("exclude", exclusions(l, ARENA))?;
         ffi::lua_pop(l, 1);
         let mut rows: [Scan<1>; M] = std::array::from_fn(|_| Scan::new(first, 0..total));
         let rows = &mut rows[..count];
@@ -794,21 +816,26 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
         ffi::lua_remove(l, -2);
         for (i, row) in rows.iter_mut().enumerate().skip(1) {
             ffi::lua_rawgeti(l, 2, (i + 1) as _);
-            let req = request(l)?;
-            if req.dim != first.dim || req.group_is_ray()? != rays {
-                return Err(UNSUPPORTED);
+            budget.group_row = Some(i + 1);
+            let req = request(l, budget)?;
+            if req.dim != first.dim {
+                return budget.field("dimension", Err(UNSUPPORTED));
+            }
+            if req.group_is_ray(budget)? != rays {
+                return budget.field("operation", Err(UNSUPPORTED));
             }
             ffi::lua_rawgeti(l, -1, 6);
             if ffi::lua_rawequal(l, 3, -1) == 0 {
-                return Err(c"target_set");
+                return budget.field("targets", Err(c"target_set"));
             }
             ffi::lua_pop(l, 1);
             let start = total;
-            total += exclusions(l, ARENA)?;
+            total += budget.field("exclude", exclusions(l, ARENA))?;
             *row = Scan::new(req, start..total);
             ffi::lua_pop(l, 2);
         }
-        let n = sequence(l, ARENA, c"target_limit")?;
+        budget.group_row = Some(1);
+        let n = budget.field("targets", sequence(l, ARENA, c"target_limit"))?;
         let contacts = if !rays && first.dim == 3 {
             solids::SCRATCH_BYTES
         } else {
@@ -824,7 +851,11 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
             if !row.excluded.is_empty() {
                 ffi::lua_rawgeti(l, 2, (i + 1) as _);
                 ffi::lua_rawgeti(l, -1, 8);
-                read_exclusions(l, &mut ids[row.excluded.clone()])?;
+                budget.group_row = Some(i + 1);
+                budget.field(
+                    "exclude",
+                    read_exclusions(l, &mut ids[row.excluded.clone()]),
+                )?;
                 ffi::lua_pop(l, 2);
             }
         }
@@ -870,8 +901,8 @@ pub(crate) unsafe extern "C-unwind" fn query(l: State) -> i32 {
             targets: None,
             cost: 0,
             refused: None,
+            group_row: None,
             workspace: 0,
-            grouped: false,
         };
         let result = cast(l, &mut budget);
         if ffi::lua_toboolean(l, 1) != 0 {
@@ -890,6 +921,11 @@ pub(crate) unsafe extern "C-unwind" fn query(l: State) -> i32 {
                 ffi::lua_error(l);
             }
             ffi::lua_pushstring(l, status.as_ptr());
+            if let Some(Refusal::Field(row, field)) = budget.refused {
+                ffi::lua_pushinteger(l, row as _);
+                ffi::lua_pushlstring(l, field.as_ptr().cast(), field.len());
+                return 4;
+            }
         } else {
             ffi::lua_pushnil(l);
         }

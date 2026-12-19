@@ -255,6 +255,82 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
         assert(fade == nil or integer(fade, 0, 4294967295), "expected fade duration in frames")
         emit(3, id, {3, id, 0, 0, 0, -1, fade or 0})
     end
+    -- Translate named rows at the Game boundary. Geometry, filters and hit
+    -- ordering still go through the same single native scan as ax.query.
+    local rayFields = {origin=true, direction=true, distance=true, mask=true, exclude=true, limit=true, normal=true}
+    local sweepFields = {origin=true, body=true, motion=true, mask=true, exclude=true, limit=true}
+    local function unknown_field(row, allowed)
+        local bad, count = nil, 0
+        for key in next, row do
+            if not allowed[key] then
+                count += 1
+                if count > 1 then return "unknown fields" end
+                bad = key
+            end
+        end
+        if count == 0 then return nil end
+        if type(bad) == "string" and #bad > 0 and #bad <= 32 then
+            return "unknown field " .. bad
+        end
+        return "unknown field"
+    end
+    local function query_group(group)
+        if not inputs or type(group) ~= "table" then return nil, "invalid", "query_group requires update and a group" end
+        local rays = group.rays ~= nil
+        local rows = if rays then group.rays else group.sweeps
+        if type(rows) ~= "table" or (rays and group.sweeps ~= nil) then
+            return nil, "invalid", "supply either rays or sweeps"
+        end
+        for key in next, group do
+            if key ~= "dimension" and key ~= "targets" and key ~= "rays" and key ~= "sweeps" then
+                return nil, "invalid", "unknown query group field"
+            end
+        end
+        -- Decide overflow before malformed indices, independent of hash order.
+        local count, valid = 0, true
+        for index in next, rows do
+            count += 1
+            if count > 16 then return nil, "batch_limit", "at most 16 rows" end
+            local inRange = integer(index, 1, 16)
+            valid = valid and inRange
+        end
+        if not valid then return nil, "invalid", "expected rows indexed from 1" end
+        if count == 0 then return nil, "invalid", "expected at least one row" end
+        local fields = if rays then rayFields else sweepFields
+        local batch = table.create(count)
+        for i = 1, count do
+            local r = rows[i]
+            if type(r) ~= "table" then return nil, "invalid", "expected table at row " .. i end
+            local problem = unknown_field(r, fields)
+            if problem then return nil, "invalid", problem .. " in row " .. i end
+            -- Keep missing fields in place so native validation locates them.
+            local shape = if rays then r.direction else r.body
+            local travel = if rays then r.distance else r.motion
+            local row = {if rays then "ray" else "sweep", group.dimension or false,
+                r.origin or false, shape or false, travel or false, group.targets or false,
+                r.mask or false, r.exclude or false, r.limit or false}
+            if rays then
+                if type(r.normal) ~= "boolean" then return nil, "invalid", "row " .. i .. ".normal must be true or false" end
+                if r.normal then row[10] = "normal" end
+            end
+            batch[i] = row
+        end
+        local hits, reason, row, field = query(true, batch)
+        if not hits then
+            return nil, reason, if row then "row " .. row .. "." .. field .. " (" .. reason .. ")" else reason
+        end
+        for i = 1, count do
+            local h = hits[i][1]
+            if not h then
+                hits[i] = false
+            elseif rays then
+                hits[i] = {id=h[2], distance=h[1], normal=h[3]}
+            else
+                hits[i] = {id=h[2], fraction=h[1], normal=h[3], source_point=h[4], target_point=h[5]}
+            end
+        end
+        return hits, nil
+    end
     local ax = table.freeze({
         music = music,
         stop_music = stop_music,
@@ -269,7 +345,11 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             emit(0, slot or 0, {0, slot or 0, x,y,z, rx/scale,ry/scale,rz/scale})
         end,
         session = function() return ctx end,
-        query = function(...) return query(inputs ~= nil, ...) end,
+        query = function(...)
+            local hits, reason = query(inputs ~= nil, ...)
+            return hits, reason
+        end,
+        query_group = query_group,
         record = function(id) return if records then records[id] else nil end,
         view = function(mode)
             if mode == nil then return view end
