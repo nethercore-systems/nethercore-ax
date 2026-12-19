@@ -30,6 +30,11 @@ thread_local! {
     static READS: RefCell<Option<Reads>> = const { RefCell::new(None) };
 }
 
+// Earlier reads of the manifest, linked code and audio count against the job.
+pub(super) fn remaining_input() -> usize {
+    READS.with_borrow(|reads| reads.as_ref().map_or(INPUT_TOTAL, |job| job.remaining))
+}
+
 pub(super) fn observe(root: &Path, name: &str, bytes: &[u8]) -> Result<(), Diagnostic> {
     observe_input(root, name, bytes.len(), || Sha256::digest(bytes).into())
 }

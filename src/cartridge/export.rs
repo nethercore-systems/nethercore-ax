@@ -525,23 +525,45 @@ fn read_bytes(project: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Diagn
 }
 
 fn artwork_file(project: &Path, name: &str, kind: &str, cap: usize) -> Result<Vec<u8>, Diagnostic> {
+    read_artwork(project, name, 0..=cap, |_| {
+        Diagnostic::new(
+            "limit",
+            format!(
+                "{name}: input exceeds {kind} allowance of {cap} bytes (at least {} bytes); reduce source size",
+                cap + 1
+            ),
+        )
+    })
+}
+
+fn read_artwork(
+    project: &Path,
+    name: &str,
+    sizes: std::ops::RangeInclusive<usize>,
+    wrong_size: impl FnOnce(usize) -> Diagnostic,
+) -> Result<Vec<u8>, Diagnostic> {
     let path = source_path(project, name)?;
-    // A file known to be too large must not consume the worker's memory
-    // just to report the overrun. Still bound the read if it grows.
+    // Reject a known mismatch before buffering. Check again after reading
+    // in case the file changed between the metadata and the last byte.
     let bytes = with_input(&path, format_args!("{name}:1"), |file| {
-        let len = file.metadata()?.len();
-        if len > cap as u64 {
-            return Ok(None);
+        let bound = *sizes.end() as u64 + 1;
+        let len = file.metadata()?.len().min(bound) as usize;
+        if !sizes.contains(&len) {
+            return Ok(Err(len));
         }
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len as usize + 1).map_err(|_| io::ErrorKind::OutOfMemory)?;
-        file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
-        Ok((bytes.len() <= cap).then_some(bytes))
+        bytes
+            .try_reserve_exact(len + 1)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        file.take(bound).read_to_end(&mut bytes)?;
+        Ok(if sizes.contains(&bytes.len()) {
+            Ok(bytes)
+        } else {
+            Err(bytes.len())
+        })
     })
     .map_err(|detail| Diagnostic::new("io", detail))?
-    .ok_or_else(|| Diagnostic::new("limit", format!(
-        "{name}: input exceeds {kind} allowance of {cap} bytes (at least {} bytes); reduce source size", cap + 1
-    )))?;
+    .map_err(wrong_size)?;
     document::observe(project, name, &bytes)?;
     Ok(bytes)
 }
@@ -691,7 +713,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     )
     .map_err(|e| e.detail)?;
     let trackers = trackers::pack(project, trackers, limit, &mut modules)?;
-    let mut remaining = limits.artwork_budget();
+    let mut remaining = limits.artwork_budget().min(document::remaining_input());
     let mut sheets = Vec::new();
     let mut costs = Vec::new();
     let atlas_bytes = pack_atlases(
