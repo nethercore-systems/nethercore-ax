@@ -227,20 +227,25 @@ pub struct View {
 impl View {
     const RECT_LIMIT: usize = 32; // The CPU receipt includes rectangles only.
     const RECT_FIELDS: usize = 5;
-    const MESH_FIELDS: usize = 26;
+    pub(crate) const MESH_FIELDS: usize = 26;
     const LIGHT_FIELDS: usize = 5;
     const LOCAL_LIGHT_FIELDS: usize = 11;
     // A direct canvas command costs one native append, like a model part.
     // Its bounds are checked on the original call, without a Luau row.
     const HUD_QUAD: usize = 4;
 
-    // The private transform buffer serves both call forms. Only ax.model
-    // also publishes the twelve numbers per node to the game. A material
-    // row, if supplied by ax.mesh, has already paid its own charge.
+    // A prepared placement walks each node and emits its primitives in
+    // one pass. ax.model also publishes a 12-number transform per node.
+    const REST_PART: u32 = 2;
+    pub(crate) fn rest_work(nodes: usize, instances: u64, publish: bool) -> u64 {
+        let nodes = nodes as u64;
+        1 + instances.max(nodes) * u64::from(Self::REST_PART) + if publish { nodes * 3 } else { 0 }
+    }
+
     pub(crate) const MODEL_CHANNEL: u32 = 1;
     pub(crate) const MODEL_PART: u32 = 4;
-    pub(crate) fn model_work(nodes: usize, publish: bool, clocks: usize) -> u32 {
-        (1 + nodes * if publish { 6 } else { 3 } + clocks) as u32
+    pub(crate) fn model_work(nodes: usize, clocks: usize) -> u32 {
+        (1 + nodes * 6 + clocks) as u32
     }
 
     /// Reserve for the densest possible mix at the work limit, even
@@ -253,7 +258,7 @@ impl View {
                 size_of::<ax_graphics::LocalLight>(),
                 Self::LOCAL_LIGHT_FIELDS + 1,
             ),
-            (size_of::<MeshDraw>(), Self::MODEL_PART as usize),
+            (size_of::<MeshDraw>(), Self::REST_PART as usize),
             (size_of::<[f32; 16]>(), 6),
             (size_of::<ax_graphics::canvas::Quad>(), Self::HUD_QUAD),
         ];

@@ -99,7 +99,14 @@ pub(crate) struct AssetBytes {
     _resident: super::budget::OwnedReservation,
 }
 
-impl AssetBytes {
+pub(crate) struct ModelData {
+    bytes: Vec<u8>,
+    pub rest: Vec<model::Rest>,
+    _directory: super::budget::OwnedReservation,
+    _placements: super::budget::OwnedReservation,
+}
+
+impl ModelData {
     // Keep just the offset in the private model catalog. The immutable ROM
     // already contains a dense primitive-to-slot map for every placement.
     pub(crate) fn slot_offset(&self, materials: model::Materials<'_>) -> usize {
@@ -128,7 +135,7 @@ pub struct Rom<'a> {
     module_info: Vec<(&'static str, usize, usize)>,
     manifest: Vec<u8>,
     pub(crate) mesh: std::rc::Rc<AssetBytes>,
-    pub(crate) models: Option<std::rc::Rc<AssetBytes>>,
+    pub(crate) models: Option<std::rc::Rc<ModelData>>,
     model_stored: usize,
     scene: Vec<u8>,
     trackers: Vec<u8>,
@@ -635,6 +642,12 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     .map_err(|_| ALLOCATION)?;
                 directory.resize(model_len, 0);
                 inflate(model_stream, &mut directory).map_err(|e| invalid(model_at, e))?;
+                let nodes = model::rest_count(&directory).map_err(|e| invalid(model_at, e))?;
+                let placements = budgets
+                    .hold_resident(nodes * size_of::<model::Rest>())
+                    .map_err(resident_error)?;
+                let mut rest = Vec::new();
+                rest.try_reserve_exact(nodes).map_err(|_| ALLOCATION)?;
                 let mut data = directory.as_slice();
                 let mut next = 0;
                 while !data.is_empty() {
@@ -653,15 +666,20 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     let _scratch = budgets
                         .reserve(Pool::Temporary, m.scratch())
                         .map_err(temporary)?;
-                    m.validate().map_err(|e| invalid(model_at, e))?;
+                    m.validate(|node| rest.push(node))
+                        .map_err(|e| invalid(model_at, e))?;
                     next = end;
                 }
                 if (next..ids.len()).any(|i| i > 0 && ids[i - 1] == ids[i]) {
                     return Err(invalid(model_at, "duplicate mesh outside model"));
                 }
-                Some(std::rc::Rc::new(AssetBytes {
+                debug_assert_eq!(rest.len(), nodes);
+                debug_assert_eq!(rest.capacity(), nodes);
+                Some(std::rc::Rc::new(ModelData {
                     bytes: directory,
-                    _resident: charge,
+                    rest,
+                    _directory: charge,
+                    _placements: placements,
                 }))
             } else {
                 None

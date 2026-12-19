@@ -598,7 +598,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 record("mesh", meshes[0] + 1, nil, nil)
                 surface = {[9] = 1, [10] = 1, [11] = strength, [17] = assets[id][1], [-1] = edits}
             end
-            return data.submit(meshes, world, clocks, overrides, surface, true)
+            return data.submit(meshes, world, clocks, overrides, surface)
         end,
         mesh = function(x, y, z, rgb, clip, seconds)
             assert(meshes, "mesh requires draw")
@@ -612,7 +612,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 assert(assetCount <= 1, "specify a mesh ID")
             end
             local imageCount, data = asset[2], asset[3]
-            local submit = data and data.submit
+            local rest = data and data.rest
             local roughness, metallic, specular
             local opacity, ao, emission, surfaceFlags = 1, 1, 0, 0
             local baseMap, orm, normal = 0, 0, 0
@@ -624,7 +624,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             elseif material then
                 for key, value in next, material do
                     if key == "base_map" or key == "orm" or key == "normal" or key == "emissive_map" then
-                        assert(not submit and (asset[4] or 1) == 1, "model parts own their image layers")
+                        assert(not rest and (asset[4] or 1) == 1, "model parts own their image layers")
                         assert(integer(value, 1, imageCount), "unknown mesh image")
                     elseif key == "vertex_color" then
                         assert(type(value) == "boolean")
@@ -663,18 +663,15 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 index = clip_slot(data, id, clip, 1) - 1
                 assert(position(seconds), "expected finite clip seconds")
             end
-            record("mesh", meshes[0] + 1, emission, if submit then nil else world, asset[4])
+            record("mesh", meshes[0] + 1, emission, world, rest or asset[4])
             local entry = {x, y, z, rgb, seconds, roughness, metallic, specular,
                 opacity, ao, emission, surfaceFlags, baseMap, orm, normal, index, asset[1],
                 1,0,0,0,1,0,0,0,1}
-            if submit then
-                submit(meshes, world or {1,0,0,0,1,0,0,0,1,x,y,z}, nil, nil, entry, false)
-            else
-                if world then table.move(world, 1, 9, 18, entry) end
-                meshes[#meshes + 1] = entry
-                if asset[4] then entry[0] = asset[4] end
-                meshes[0] += asset[4] or 1
-            end
+            if world then table.move(world, 1, 9, 18, entry) end
+            meshes[#meshes + 1] = entry
+            if rest or asset[4] then entry[0] = rest or asset[4] end
+            if rest and rest.parents > (meshes.parents or 0) then meshes.parents = rest.parents end
+            meshes[0] += if rest then rest.parts else asset[4] or 1
         end,
         rect = function(x, y, w, h, rgb)
             assert(rects, "rect requires draw")

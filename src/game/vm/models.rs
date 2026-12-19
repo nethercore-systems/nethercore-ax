@@ -4,7 +4,7 @@ use super::super::MeshDraw;
 use super::{Fault, Game, Meter, State, View, Vm, charge_draw, ffi};
 use crate::cartridge::{
     Skin,
-    model::{Bindings, Materials, Model, Node, Trs},
+    model::{Bindings, Materials, Model, Rest, Trs},
     scene, skin,
 };
 use glam::{Affine3A, Mat4};
@@ -245,16 +245,45 @@ pub(super) unsafe fn push_skin(
     }
 }
 
-pub(super) unsafe fn push(l: State, m: Model<'_>, bindings: &Bindings<'_>, hierarchy: i32) {
+pub(super) unsafe fn push(
+    l: State,
+    m: Model<'_>,
+    rest: &[Rest],
+    start: usize,
+    bindings: &Bindings<'_>,
+    hierarchy: i32,
+) {
     unsafe {
         push_catalog(l, m.clip_bytes, bindings, &[], hierarchy);
         // Keep the admitted node range. Locating it from the record header
         // would rescan all animation labels on every draw, even at rest.
+        let rest = &rest[start..start + m.node_count];
+        let instances = rest.iter().map(|node| u64::from(node.count)).sum();
+        let cost =
+            |publish| View::rest_work(rest.len(), instances, publish).min(i32::MAX as u64) as i32;
+        // One immutable description shared by every placement in every view.
+        // No pose table or per-node Luau recording for ax.mesh.
+        let parents = rest
+            .iter()
+            .filter_map(Rest::parent)
+            .max()
+            .map_or(0, |p| p + 1);
+        ffi::lua_createtable(l, 0, 5);
+        super::int_field(l, c"start", start as _);
+        super::int_field(l, c"nodes", rest.len() as _);
+        super::int_field(l, c"parents", parents as _);
+        super::int_field(l, c"parts", instances.min(i32::MAX as u64) as _);
+        super::int_field(l, c"work", cost(false));
+        ffi::lua_setreadonly(l, -1, 1);
+        ffi::lua_rawsetfield(l, -2, c"rest".as_ptr());
+
         push_bytes(l, m.node_bytes);
-        for n in [m.first, m.node_count, m.clip_count] {
+        ffi::lua_pushlightuserdata(l, rest.as_ptr().cast_mut().cast());
+        for n in [rest.len(), m.clip_count] {
             ffi::lua_pushinteger(l, n as _);
         }
-        ffi::lua_pushcclosure(l, submit, 5);
+        ffi::lua_pushinteger(l, cost(true).into());
+        ffi::lua_pushcclosure(l, submit, 6);
         ffi::lua_rawsetfield(l, -2, c"submit".as_ptr());
     }
 }
@@ -360,7 +389,7 @@ unsafe fn build_pose(l: State) -> Result<i32, &'static str> {
             l,
             call,
             row,
-            View::model_work(count, true, if custom { 0 } else { count * rows.clips }),
+            View::model_work(count, if custom { 0 } else { count * rows.clips }),
         );
         let root = if sample {
             None
@@ -426,17 +455,15 @@ unsafe fn build_pose(l: State) -> Result<i32, &'static str> {
 // Luau arena. No native owner or mutable pose can escape a failed draw.
 unsafe extern "C-unwind" fn submit(l: State) -> i32 {
     unsafe {
-        let publish = ffi::lua_toboolean(l, 6) != 0;
-        ffi::lua_pop(l, 1);
-        if let Err(detail) = expand(l, publish) {
+        if let Err(detail) = expand(l) {
             text(l, detail);
             ffi::lua_error(l);
         }
-        i32::from(publish)
+        1
     }
 }
 
-// The draw wrapper owns one private Luau buffer per submitted model.
+// The draw wrapper owns one private Luau buffer per ax.model pose.
 // It doubles as parent scratch and the ordered list of primitive ranges.
 // All fields accept any bit pattern. Buffer alignment is immaterial.
 #[repr(C)]
@@ -448,7 +475,93 @@ struct Instance {
     hidden: u32,
 }
 
-pub(super) unsafe fn append(l: State, mut draw: MeshDraw, out: &mut Vec<MeshDraw>, total: usize) {
+#[repr(C, packed)]
+pub(super) struct Parent([f32; 12]);
+
+impl Instance {
+    fn place(
+        node: &Rest,
+        parent: Affine3A,
+        local: Affine3A,
+        hidden: bool,
+    ) -> Result<Self, &'static str> {
+        let world = (parent * local).to_cols_array();
+        if !scene::valid_world(&world) {
+            return Err("invalid or singular model transform");
+        }
+        Ok(Self {
+            world,
+            first: node.first,
+            count: if hidden { 0 } else { node.count },
+            hidden: hidden.into(),
+        })
+    }
+}
+
+unsafe fn emit(
+    l: State,
+    mut draw: MeshDraw,
+    part: Instance,
+    out: &mut Vec<MeshDraw>,
+    total: usize,
+) {
+    if part.count as usize > total - out.len() {
+        unsafe { ffi::lua_error(l) };
+    }
+    draw.offset.copy_from_slice(&part.world[9..]);
+    draw.basis.copy_from_slice(&part.world[..9]);
+    for index in 0..part.count {
+        draw.asset = part.first as usize + index as usize;
+        out.push(draw);
+    }
+}
+
+// Expand a rigid ax.mesh directly into the final recording.
+pub(super) unsafe fn append_rest(
+    l: State,
+    draw: MeshDraw,
+    rest: &[Rest],
+    scratch: &mut [Parent],
+    out: &mut Vec<MeshDraw>,
+    total: usize,
+) {
+    unsafe {
+        let get = |key: &std::ffi::CStr| {
+            ffi::lua_rawgetfield(l, -1, key.as_ptr());
+            let n = ffi::lua_tointeger(l, -1) as usize;
+            ffi::lua_pop(l, 1);
+            n
+        };
+        let start = get(c"start");
+        let nodes = &rest[start..start + get(c"nodes")];
+        let parents = &mut scratch[..get(c"parents")];
+        let root = Affine3A::from_mat3_translation(
+            glam::Mat3::from_cols_array(&draw.basis),
+            draw.offset.into(),
+        );
+        for (i, node) in nodes.iter().enumerate() {
+            // Every parent precedes its child, including empty sockets.
+            let parent = node.parent().map_or(root, |p| {
+                let world = parents[p].0;
+                Affine3A::from_cols_array(&world)
+            });
+            let local = Affine3A::from_cols_array(&node.local);
+            let part = match Instance::place(node, parent, local, false) {
+                Ok(part) => part,
+                Err(detail) => {
+                    text(l, detail);
+                    ffi::lua_error(l)
+                }
+            };
+            if i < parents.len() {
+                parents[i] = Parent(part.world);
+            }
+            emit(l, draw, part, out, total);
+        }
+    }
+}
+
+pub(super) unsafe fn append(l: State, draw: MeshDraw, out: &mut Vec<MeshDraw>, total: usize) {
     unsafe {
         let mut bytes = 0;
         let p = ffi::lua_tobuffer(l, -1, &mut bytes).cast::<Instance>();
@@ -456,27 +569,26 @@ pub(super) unsafe fn append(l: State, mut draw: MeshDraw, out: &mut Vec<MeshDraw
             ffi::lua_error(l);
         }
         for i in 0..bytes / size_of::<Instance>() {
-            let part = p.add(i).read_unaligned();
-            if part.count as usize > total - out.len() {
-                ffi::lua_error(l);
-            }
-            draw.offset.copy_from_slice(&part.world[9..]);
-            draw.basis.copy_from_slice(&part.world[..9]);
-            for index in 0..part.count {
-                draw.asset = part.first as usize + index as usize;
-                out.push(draw);
-            }
+            emit(l, draw, p.add(i).read_unaligned(), out, total);
         }
     }
 }
 
 // Arguments are the existing private mesh list, the root affine, numeric
 // clip clocks, numeric node overrides and an optional material row.
-unsafe fn expand(l: State, publish: bool) -> Result<(), &'static str> {
+unsafe fn expand(l: State) -> Result<(), &'static str> {
     unsafe {
-        let [first, node_count, clip_count] =
-            [3, 4, 5].map(|i| ffi::lua_tointeger(l, ffi::lua_upvalueindex(i)) as usize);
-        let root = Affine3A::from_cols_array(&read_transform(l, 2));
+        // The validated slice and its charge are pinned by Vm::models
+        // across every arena restore, just like the original node bytes.
+        let rest = ffi::lua_tolightuserdata(l, ffi::lua_upvalueindex(3)).cast::<Rest>();
+        let [node_count, clip_count] =
+            [4, 5].map(|i| ffi::lua_tointeger(l, ffi::lua_upvalueindex(i)) as usize);
+        let rest = std::slice::from_raw_parts(rest, node_count);
+        let world = read_transform(l, 2);
+        if !scene::valid_world(&world) {
+            return Err("invalid or singular model transform");
+        }
+        let root = Affine3A::from_cols_array(&world);
         ffi::lua_rawgeti(l, 1, 0);
         let before = ffi::lua_tointeger(l, -1) as usize;
         ffi::lua_pop(l, 1);
@@ -486,72 +598,68 @@ unsafe fn expand(l: State, publish: bool) -> Result<(), &'static str> {
         } else {
             0
         };
-        charge(
-            l,
-            "model",
-            row + 1,
-            View::model_work(node_count, publish, clocks),
-        );
-        let times = clip_times(l, clocks);
         let controls = ffi::lua_isnil(l, 4) == 0;
+        let dynamic = clocks != 0 || controls;
+        let work = if dynamic {
+            View::model_work(node_count, clocks)
+        } else {
+            ffi::lua_tointeger(l, ffi::lua_upvalueindex(6)) as u32
+        };
+        charge(l, "model", row + 1, work);
+        let times = clip_times(l, clocks);
         // Slot 6 is rooted until the batch is installed. Luau does not
         // move buffers and admission requires each parent to precede its child.
         let parts = ffi::lua_newbuffer(l, node_count * size_of::<Instance>()).cast::<Instance>();
-        if publish {
-            ffi::lua_createtable(l, node_count as _, node_count as _); // 7: poses
-        }
-        for (index, node) in Node::iter(model_bytes(l), node_count).enumerate() {
-            let (parent, mut hidden) = if let Some(i) = node.parent {
+        ffi::lua_createtable(l, node_count as _, node_count as _); // 7: poses
+        let source = model_bytes(l);
+        for (index, node) in rest.iter().enumerate() {
+            let (parent, mut hidden) = if let Some(i) = node.parent() {
                 let parent = parts.add(i).read_unaligned();
                 (Affine3A::from_cols_array(&parent.world), parent.hidden != 0)
             } else {
                 (root, false)
             };
-            let mut local = if let Some(times) = times {
-                node.sample(|i| {
-                    charge(l, "model", row + 1, View::MODEL_CHANNEL);
-                    // Model admission checks every channel's clip index.
-                    let t = times.add(i).read_unaligned();
-                    Ok(t.is_finite().then_some(t))
-                })?
-            } else {
-                node.local
-            };
-            if controls {
-                if ffi::lua_rawgeti(l, 4, (index + 1) as _) != ffi::LUA_TNIL {
-                    override_vector(l, 1, &mut local.translation);
-                    override_vector(l, 2, &mut local.rotation);
-                    override_vector(l, 3, &mut local.scale);
-                    ffi::lua_rawgeti(l, -1, 4);
-                    hidden |= ffi::lua_toboolean(l, -1) != 0;
+            let local = if dynamic {
+                let row_data = node.node(source);
+                let mut local = if let Some(times) = times {
+                    row_data.sample(|i| {
+                        charge(l, "model", row + 1, View::MODEL_CHANNEL);
+                        // Model admission checks every channel's clip index.
+                        let t = times.add(i).read_unaligned();
+                        Ok(t.is_finite().then_some(t))
+                    })?
+                } else {
+                    row_data.local
+                };
+                if controls {
+                    if ffi::lua_rawgeti(l, 4, (index + 1) as _) != ffi::LUA_TNIL {
+                        override_vector(l, 1, &mut local.translation);
+                        override_vector(l, 2, &mut local.rotation);
+                        override_vector(l, 3, &mut local.scale);
+                        ffi::lua_rawgeti(l, -1, 4);
+                        hidden |= ffi::lua_toboolean(l, -1) != 0;
+                        ffi::lua_pop(l, 1);
+                    }
                     ffi::lua_pop(l, 1);
                 }
-                ffi::lua_pop(l, 1);
+                local.matrix()?
+            } else {
+                Affine3A::from_cols_array(&node.local)
+            };
+            let part = Instance::place(node, parent, local, hidden)?;
+            if dynamic && part.count != 0 {
+                charge(l, "model", row + 1, part.count * View::MODEL_PART);
             }
-            let world = (parent * local.matrix()?).to_cols_array();
-            if !scene::valid_world(&world) {
-                return Err("invalid or singular model transform");
+            row += part.count as usize;
+            parts.add(index).write_unaligned(part);
+            vector(l, &part.world, true);
+            let name = node.name(source);
+            if !name.is_empty() {
+                text(l, name);
+                ffi::lua_pushvalue(l, -2);
+                ffi::lua_rawset(l, 7);
             }
-            let count = if hidden { 0 } else { node.count as u32 };
-            if count != 0 {
-                charge(l, "model", row + 1, count * View::MODEL_PART);
-                row += count as usize;
-            }
-            parts.add(index).write_unaligned(Instance {
-                world,
-                first: (first + node.first) as u32,
-                count,
-                hidden: hidden.into(),
-            });
-            if publish {
-                vector(l, &world, true);
-                if !node.name.is_empty() {
-                    text(l, node.name);
-                    ffi::lua_pushvalue(l, -2);
-                    ffi::lua_rawset(l, 7);
-                }
-                ffi::lua_rawseti(l, 7, (index + 1) as _);
-            }
+            ffi::lua_rawseti(l, 7, (index + 1) as _);
         }
         if row != before {
             ffi::lua_pushvalue(l, 6);
@@ -563,9 +671,7 @@ unsafe fn expand(l: State, publish: bool) -> Result<(), &'static str> {
             ffi::lua_pushinteger(l, row as _);
             ffi::lua_rawseti(l, 1, 0);
         }
-        if publish {
-            ffi::lua_setreadonly(l, 7, 1);
-        }
+        ffi::lua_setreadonly(l, 7, 1);
         Ok(())
     }
 }

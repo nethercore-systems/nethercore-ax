@@ -155,6 +155,7 @@ pub struct Report {
     pub meshes: Vec<MeshReport>,
     pub primitive_count: usize,
     pub model_bytes: usize,
+    pub prepared_bytes: usize,
     pub model_stored: usize,
     pub atlas_bytes: usize,
     pub atlas_pixels: usize,
@@ -187,6 +188,7 @@ impl Report {
             + self.samples.resident
             + self.meshes.iter().map(|m| m.resident).sum::<usize>()
             + self.model_bytes
+            + self.prepared_bytes
             + mesh::directory_bytes(self.primitive_count)
     }
 
@@ -247,8 +249,10 @@ impl Report {
         if self.model_bytes != 0 {
             writeln!(
                 f,
-                "models zlib stored={} resident={}",
-                self.model_stored, self.model_bytes
+                "models zlib stored={} resident={} prepared={}",
+                self.model_stored,
+                self.model_bytes + self.prepared_bytes,
+                self.prepared_bytes
             )?;
         }
         for m in &self.meshes {
@@ -816,6 +820,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         atlas_bytes,
         primitive_count,
         model_bytes,
+        prepared_bytes: model::rest_count(&directory)? * size_of::<model::Rest>(),
         model_stored,
         atlas_pixels: atlas_bytes - 12 * atlases.len(),
         project_bytes: config.len(),

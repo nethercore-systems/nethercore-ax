@@ -9,7 +9,7 @@ mod qoa;
 mod samples;
 pub use samples::Sample;
 mod reader;
-pub(crate) use reader::{AssetBytes, check_text};
+pub(crate) use reader::{AssetBytes, ModelData, check_text};
 pub(crate) mod scene;
 pub(crate) mod skin;
 mod tracker;
