@@ -25,7 +25,7 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 
 For [private loopback](docs/peer-input.md#host-and-join-on-windows-260), choose a two-player session. For games with several actions, open **Controls** to check the bindings, then go back and select **Host**. Open the same ROM and session in the second Console it starts and select **Join**. Each window controls one seat. Focus it and press **F8** to enable input.
 
-The trusted [System](docs/adr/0010-application-lifecycle.md) menu remembers up to six successfully started cartridges until Console closes. It rechecks files on selection. Neither reset nor return writes saves. For scripts, [wait for Console and check its exit code](docs/console.md#wait-for-console-on-windows). Contributors can [verify the two applications](docs/console.md#check-the-distribution) separately.
+The trusted [System](docs/adr/0010-application-lifecycle.md) menu remembers up to six successfully started cartridges until Console closes. Reset reopens the selected cartridge and checks its contents. If you replaced or moved the file, open it again from the menu. Neither reset nor return writes saves. For scripts, [wait for Console and check its exit code](docs/console.md#wait-for-console-on-windows). Contributors can [verify the two applications](docs/console.md#check-the-distribution) separately.
 
 For a single-file build with the MSVC runtime linked statically, run from the repository root in Git Bash on Windows:
 

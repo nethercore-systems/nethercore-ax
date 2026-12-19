@@ -10,7 +10,7 @@ mod bitmap;
 #[cfg(test)]
 mod pose;
 use ax_core::cartridge::{
-    Rom, StaticMesh,
+    Artwork, Rom, StaticMesh,
     budget::{OwnedReservation, Pool, Reservation},
 };
 use ax_core::game::{MeshDraw, Motion, Screen, Viewports};
@@ -463,7 +463,7 @@ fn region_buffer(
 pub(super) struct Scene<'a> {
     generation: Generation,
     assets: Vec<Retained<'a>>,
-    atlases: Vec<canvas::Atlas<'a>>,
+    atlases: Vec<canvas::AtlasInfo>,
     _atlas_directory: Reservation<'a>,
     budgets: &'a Budgets,
     device: w::Device,
@@ -486,7 +486,7 @@ pub(super) struct Scene<'a> {
 
 impl<'a> Scene<'a> {
     pub(super) fn offscreen(
-        asset: &'a Rom<'a>,
+        asset: &'a mut Artwork,
         budgets: &'a Budgets,
         generation: Generation,
     ) -> Result<Self> {
@@ -494,7 +494,7 @@ impl<'a> Scene<'a> {
     }
 
     fn offscreen_target(
-        asset: &'a Rom<'a>,
+        asset: &'a mut Artwork,
         budgets: &'a Budgets,
         generation: Generation,
         target: Target,
@@ -540,7 +540,7 @@ impl<'a> Scene<'a> {
     fn open(
         instance: &w::Instance,
         surface: Option<w::Surface<'static>>,
-        rom: &'a Rom<'a>,
+        rom: &'a mut Artwork,
         budgets: &'a Budgets,
         check: bool,
         generation: Generation,
@@ -559,12 +559,15 @@ impl<'a> Scene<'a> {
     fn open_target(
         instance: &w::Instance,
         surface: Option<w::Surface<'static>>,
-        rom: &'a Rom<'a>,
+        rom: &'a mut Artwork,
         budgets: &'a Budgets,
         check: bool,
         generation: Generation,
         target: Target,
     ) -> Result<(Self, Option<Display>)> {
+        if rom.uploaded() {
+            return Err(fault("stale_installation"));
+        }
         let observe = matches!(target, Target::CheckTexture);
         let display_only = matches!(target, Target::Display);
         let capture = match target {
@@ -609,7 +612,8 @@ impl<'a> Scene<'a> {
             None
         };
         let begin = Instant::now();
-        let mut assets: Vec<Retained<'_>> = Vec::new();
+        let decoded = rom.upload_bytes();
+        let mut parts = Vec::new();
         let mut uploads = surface::MeshUploads::new(
             &device,
             &queue,
@@ -621,30 +625,30 @@ impl<'a> Scene<'a> {
         .map_err(unsupported)?;
         for asset in rom.meshes() {
             let part = uploads
-                .upload(&asset, assets.len(), |i| &assets[i].part)
+                .upload(&asset, parts.len(), |i| &parts[i])
                 .map_err(unsupported)?;
-            assets.push(Retained { asset, part });
+            parts.push(part);
         }
         let count = rom.atlases().count();
         let directory = budgets
             .reserve(
                 Pool::Resident,
-                count * (size_of::<canvas::Atlas>() + size_of::<w::BindGroup>()),
+                count * (size_of::<canvas::AtlasInfo>() + size_of::<w::BindGroup>()),
             )
             .map_err(|_| unsupported("bitmap_resident"))?;
-        let mut atlases = Vec::with_capacity(count);
+        let mut sources = Vec::with_capacity(count);
         for atlas in rom.atlases() {
             let [w, h] = atlas.size;
             if w.max(h) > device.limits().max_texture_dimension_2d {
                 return Err(unsupported("atlas_dimensions"));
             }
-            atlases.push(atlas);
+            sources.push(atlas);
         }
         let blit = Blit::new(&device, format, true);
         let mut report = json!({"adapter": info.name,"device_type":format!("{:?}",info.device_type), "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
             "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
             "image_bytes":uploads.image_bytes, "image_staging":uploads.image_staging, "image_uploads":uploads.image_uploads,
-            "mesh_assets":assets.len(), "mesh_pipelines":uploads.pipelines.variant_count(), "blend_pipelines":uploads.pipelines.variant_count(),
+            "mesh_assets":parts.len(), "mesh_pipelines":uploads.pipelines.variant_count(), "blend_pipelines":uploads.pipelines.variant_count(),
             "shadow_pipelines":uploads.pipelines.variant_count(),
             "mesh_uploads":uploads.mesh_uploads, "mesh_bytes":uploads.mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
         if let Some(before) = before
@@ -654,6 +658,35 @@ impl<'a> Scene<'a> {
             report["mesh_allocations"] = json!({"before":before, "pending":pending});
         }
         let staging = uploads.submit();
+        surface::drain(&device).map_err(fault)?;
+        drop(staging);
+        let bitmap = if sources.is_empty() {
+            None
+        } else {
+            let resident = budgets
+                .reserve(Pool::Resident, canvas::TEXTURE_BYTES)
+                .map_err(|_| unsupported("bitmap_resident"))?;
+            let graphics = budgets
+                .reserve(Pool::PlannedGraphics, canvas::TEXTURE_BYTES)
+                .map_err(|_| unsupported("frame_memory"))?;
+            let bitmap = surface::Staging::for_bitmap(&device, &queue, budgets, &sources)
+                .map_err(unsupported)?
+                .install_bitmap(format, &sources)
+                .map_err(fault)?;
+            Some((bitmap, resident, graphics))
+        };
+        if generation.0.load(Ordering::Acquire) {
+            return Err(fault("device_error"));
+        }
+        let atlases = sources.into_iter().map(|a| a.info()).collect();
+        rom.finish_upload();
+        report["cpu_artwork"] =
+            json!({"decoded":decoded,"retained":rom.upload_bytes(),"atlases_uploaded":count});
+        let assets = parts
+            .into_iter()
+            .zip(rom.meshes())
+            .map(|(part, asset)| Retained { asset, part })
+            .collect();
         let scene = Self {
             atlases,
             _atlas_directory: directory,
@@ -662,7 +695,7 @@ impl<'a> Scene<'a> {
             device,
             queue,
             generation,
-            bitmap: None,
+            bitmap,
             capture,
             hdr_copy: uses(HDR).contains(U::COPY_SRC),
             display_only,
@@ -677,8 +710,6 @@ impl<'a> Scene<'a> {
             capture_work: [0; 2],
             origin: Instant::now(),
         };
-        scene.drain()?;
-        drop(staging);
         Ok((scene, display))
     }
 
@@ -905,7 +936,6 @@ impl<'a> Scene<'a> {
                         for command in batch {
                             let draw = command.draw;
                             let retained = &self.assets[draw.asset];
-                            let asset = &retained.asset;
                             let offset = Vec3::from(draw.offset);
                             let s = draw.surface;
                             if !s.glow.is_finite() || s.glow < 0. {
@@ -921,7 +951,7 @@ impl<'a> Scene<'a> {
                                         || !s.emissive.into_iter().all(|v| v.is_finite() && v >= 0.)
                                         || s.maps
                                             .into_iter()
-                                            .any(|id| id > asset.images.map_or(0, |i| i.layers))
+                                            .any(|id| id > retained.part.mesh.image_layers())
                                     {
                                         return Err(fault("material"));
                                     }
@@ -1249,9 +1279,7 @@ impl<'a> Scene<'a> {
             None
         };
         let mut upload = install
-            .then(|| {
-                surface::Staging::for_bitmap(&self.device, &self.queue, self.budgets, &self.atlases)
-            })
+            .then(|| surface::Staging::for_bitmap(&self.device, &self.queue, self.budgets, &[]))
             .transpose()
             .map_err(unsupported)?;
         if staging as u64 > self.device.limits().max_buffer_size {
@@ -1412,7 +1440,7 @@ impl<'a> Scene<'a> {
         let mesh_encode_ns = begin.elapsed().as_nanos();
         if let (Some((resident, graphics)), Some(upload)) = (charges, &mut upload) {
             self.bitmap = Some((
-                upload.bitmap(self.format, &self.atlases).map_err(fault)?,
+                upload.bitmap(self.format, &[]).map_err(fault)?,
                 resident,
                 graphics,
             ));
@@ -1528,7 +1556,7 @@ impl<'a> Scene<'a> {
         }
         if quads != 0 {
             metrics["hud"] = json!({"batches":batches,"instance_bytes":hud.bytes(),"planned_bytes":hud.planned_bytes(),"texture_upload":install,
-                "texture_bytes":if self.bitmap.is_some() {canvas::TEXTURE_BYTES + self.atlases.iter().map(|a| a.pixels.len()).sum::<usize>()} else {0},
+                "texture_bytes":if self.bitmap.is_some() {canvas::TEXTURE_BYTES + self.atlases.iter().map(|a| a.size[0] as usize * a.size[1] as usize * 4).sum::<usize>()} else {0},
                 "missing_sprite":hud.missing_sprite,"missing_font":hud.missing_font,"invalid_region":hud.invalid_region,
                 "encode_ns":encode_ns,"gpu_ns":null});
         }
@@ -1656,7 +1684,7 @@ pub enum Output<'a> {
     Texture { explicit: bool },
 }
 
-pub(super) fn check_mesh(asset: &Rom<'_>, frames: &[Recording]) -> Result<()> {
+pub(super) fn check_mesh(asset: &Artwork, frames: &[Recording]) -> Result<()> {
     if asset.mesh().is_none()
         && let Some(frame) = frames.iter().find(|f| f.draws_mesh())
     {
@@ -1669,7 +1697,7 @@ pub(super) fn check_mesh(asset: &Rom<'_>, frames: &[Recording]) -> Result<()> {
 
 pub fn show(
     output: Output<'_>,
-    asset: &Rom<'_>,
+    asset: &mut Artwork,
     budgets: &Budgets,
     generation: Generation,
     frames: &mut [Recording],
@@ -1721,7 +1749,8 @@ pub fn show(
     let Ok(events) = EventLoop::new() else {
         // Preserve a missing-mesh diagnosis without attributing faults at
         // a hypothetical display size to the game.
-        if asset.mesh().is_none()
+        if let Some((asset, _)) = &host.asset
+            && asset.mesh().is_none()
             && let Some((game, seats)) = &mut host.preview
             && host.frames[0]
                 .refresh(game, seats, Screen::HEADLESS, budgets)
@@ -1890,7 +1919,7 @@ struct Host<'a> {
     peer: Option<Peer<'a>>,
     #[cfg(windows)]
     display: PeerDisplay,
-    asset: Option<(&'a Rom<'a>, Generation)>,
+    asset: Option<(&'a mut Artwork, Generation)>,
     budgets: &'a Budgets,
     frames: &'a mut [Recording],
     #[cfg(windows)]
@@ -1904,7 +1933,7 @@ struct Host<'a> {
 
 impl<'a> Host<'a> {
     fn new(
-        asset: &'a Rom<'a>,
+        asset: &'a mut Artwork,
         budgets: &'a Budgets,
         generation: Generation,
         frames: &'a mut [Recording],
@@ -2313,7 +2342,7 @@ pub struct Desktop<'a> {
 #[cfg(windows)]
 impl<'a> Desktop<'a> {
     pub fn open(
-        asset: &'a Rom<'a>,
+        asset: &'a mut Artwork,
         budgets: &'a Budgets,
         generation: Generation,
         frames: &'a mut [Recording],
@@ -2422,7 +2451,7 @@ fn surface_admission() {
     let b = Budgets::new(32 << 20);
     let mut slot = super::CartridgeSlot::new(&b);
     let mut game = super::pickup(&mut slot);
-    let rom = slot.installed().unwrap();
+    let (_, mut art) = slot.take_media().unwrap();
     let seats = [Some(1), Some(2)];
     let generation = Generation::default();
     let mut frames = CHECK_SIZES.map(|size| {
@@ -2589,7 +2618,7 @@ fn surface_admission() {
         dir: Path::new("."),
         artifacts: &mut artifacts,
     };
-    let mut host = Host::new(rom, &b, generation, &mut frames, proof);
+    let mut host = Host::new(&mut art, &b, generation, &mut frames, proof);
     host.preview = Some((&mut game, &seats));
     host.deadline = Instant::now() + Duration::from_secs(5);
     let mut probe = Probe(host, false);
@@ -2605,7 +2634,7 @@ fn surface_admission() {
     drop(probe);
     assert_eq!(b.usage(Pool::Display).live, 0);
     assert_eq!(b.usage(PlannedGraphics).live, 108);
-    slot.unload();
+    drop(art);
     assert_eq!(b.usage(PlannedGraphics).live, 0);
 }
 
@@ -2637,7 +2666,8 @@ fn retained_installation() {
         let mut game = Game::from_rom(rom, &context, Delivery::OfflineReplay).unwrap();
         let generation = Generation::default();
         let recording = generation.record(-1, game.draw(&[Some(1), Some(2)]).unwrap());
-        let (mut scene, _) = Scene::open(&instance, None, rom, &b, true, generation).unwrap();
+        let (_, mut art) = slot.take_media().unwrap();
+        let (mut scene, _) = Scene::open(&instance, None, &mut art, &b, true, generation).unwrap();
         let dir = root.join(pass);
         std::fs::create_dir(&dir).unwrap();
         let mut artifacts = vec![];
@@ -2663,24 +2693,24 @@ fn retained_installation() {
             .unwrap();
         assert_eq!(scene.capture_work, [1, 1]);
         if pass == "installed" {
-            // The old ROM cannot be unloaded while its GPU scene borrows it.
+            // The previous installation stays playable during the attempt.
             // Stage the replacement privately under the very same host ledger.
             let resident = b.usage(Resident).live;
             let mut candidate = CartridgeSlot::new(&b);
             candidate.read_rom(build.bytes(), Some(&context)).unwrap();
             assert_eq!(b.usage(PlannedGraphics).live, 216);
             let pressure = b.reserve(Temporary, (32 << 20) - 107).unwrap();
-            let replacement = candidate.installed().unwrap();
+            let (_, mut replacement) = candidate.take_media().unwrap();
             let attempt = Generation::default();
             let pending = Arc::downgrade(&attempt.0);
             let complete = attempt.failure_callback();
             assert!(
-                matches!(Scene::open(&instance,None,replacement,&b,true,attempt),Err(e) if e.reason=="mesh_staging")
+                matches!(Scene::open(&instance,None,&mut replacement,&b,true,attempt),Err(e) if e.reason=="mesh_staging")
             );
             complete();
             assert!(pending.upgrade().is_none());
             drop(pressure);
-            candidate.unload();
+            drop(replacement);
             assert_eq!(b.usage(Resident).live, resident);
             assert_eq!(b.usage(PlannedGraphics).live, 108);
             assert_eq!(b.usage(Temporary).live, 0);
@@ -2845,7 +2875,11 @@ fn retained_installation() {
         hashes.extend(artifacts.into_iter().map(|a| a["sha256"].clone()));
         drop(scene);
         drop(game);
-        slot.unload();
+        assert!(matches!(
+            Scene::open(&instance, None, &mut art, &b, true, Generation::default()),
+            Err(e) if e.reason == "stale_installation"
+        ));
+        drop(art);
         for pool in [Resident, Temporary, PlannedGraphics, Pool::Display] {
             assert_eq!(b.usage(pool).live, 0);
         }

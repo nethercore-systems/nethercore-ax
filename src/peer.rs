@@ -2,7 +2,7 @@
 use crate::{
     InputSession, MAX_PREDICTION,
     cartridge::{
-        Rom,
+        Artwork, Rom, SoundBank,
         budget::{Budgets, CartridgeSlot},
     },
     game::{Checkpoint, Context, Delivery, Fault, Game},
@@ -249,6 +249,12 @@ impl<'a> Peers<'a> {
         &self.setup.schema
     }
 
+    /// After Game startup a single presenter may take the media. Packet
+    /// agreement, ordinals and retransmission cursors are independent of it.
+    pub fn take_media(&mut self) -> Option<(SoundBank<'a>, Artwork)> {
+        Rc::get_mut(&mut self.setup.cart)?.take_media()
+    }
+
     /// Only the agreed setup can launch. As in InputSession, the GGRS socket
     /// here is trusted and in-process; never deserialize peer traffic into it.
     pub fn start(
@@ -269,7 +275,11 @@ impl<'a> Peers<'a> {
             .collect();
         let history = InputSession::new(&roster, MAX_PREDICTION, s.schema.clone(), socket)
             .map_err(|e| Fault::Host(e.to_string()))?;
-        let game = Game::from_rom(s.cart.installed().unwrap(), &s.context, Delivery::Live)?;
+        let rom = s
+            .cart
+            .installed()
+            .ok_or_else(|| Fault::Host("peer media already taken".into()))?;
+        let game = Game::from_rom(rom, &s.context, Delivery::Live)?;
         Ok((game, history))
     }
 

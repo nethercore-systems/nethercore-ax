@@ -1,6 +1,6 @@
 //! One desktop installation per play. Return to the same System event loop.
 use super::{
-    Budgets, EventLoop, Failure, Generation, Host, Instant, Path, Proof, Result, Rom, Screen,
+    Artwork, Budgets, EventLoop, Failure, Generation, Host, Instant, Path, Proof, Result, Screen,
 };
 use crate::{
     ActionSchema, Checkpoint, Game, InputSession, MAX_STALLS, WINDOW, direct::PeerFrame,
@@ -59,23 +59,24 @@ impl Offline<'_> {
 
 pub fn play(
     events: &mut EventLoop<()>,
-    asset: &Rom<'_>,
+    media: (ax_core::cartridge::SoundBank<'_>, Artwork),
     budgets: &Budgets,
     game: Game,
     schema: ActionSchema,
     slots: usize,
 ) -> Result<bool> {
     let seats = Seats::new(&schema, slots, 0)?;
+    let (audio, mut art) = media;
     let mut offline = Offline::new(game, schema, slots)?;
     offline.sound = crate::audio::Output::new(
-        asset,
+        &audio,
         budgets,
         offline.locals.first().copied().flatten(),
         crate::audio::Route::Live,
         None,
     )?;
     let mute = offline.sound.as_ref().and_then(crate::audio::Output::mute);
-    install(events, asset, budgets, seats, Some(offline), None, mute)
+    install(events, &mut art, budgets, seats, Some(offline), None, mute)
 }
 
 pub(super) type Views = (Option<crate::View>, Option<crate::View>, bool);
@@ -147,7 +148,7 @@ impl Peer<'_> {
 
 pub(crate) fn peer(
     events: &mut EventLoop<()>,
-    asset: &Rom<'_>,
+    asset: &mut Artwork,
     budgets: &Budgets,
     peer: Peer<'_>,
     mute: Option<crate::audio::Mute>,
@@ -158,7 +159,7 @@ pub(crate) fn peer(
 
 fn install<'a>(
     events: &mut EventLoop<()>,
-    asset: &'a Rom<'a>,
+    asset: &'a mut Artwork,
     budgets: &'a Budgets,
     seats: Seats,
     offline: Option<Offline<'a>>,

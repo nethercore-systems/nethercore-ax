@@ -468,11 +468,11 @@ impl<'a> Launcher<'a> {
         }
     }
 
-    // Only the admitted ROM and explicit setup survive a host reset. The
-    // previous game's window, seats and history have dropped before start.
+    // Only the selected identity and session survive a host reset. Read
+    // fresh media after the old window, seats and history have dropped.
     pub fn play(
         &mut self,
-        mut run: impl FnMut(&Self, Game, super::ActionSchema) -> Result<bool>,
+        mut run: impl FnMut(&mut Self, Game, super::ActionSchema) -> Result<bool>,
     ) -> Result<()> {
         loop {
             let (game, schema) = self.start()?;
@@ -482,7 +482,8 @@ impl<'a> Launcher<'a> {
         }
     }
     fn schema(&mut self) -> Result<super::ActionSchema> {
-        // Peer admission replaces the inspection slot, even on cancellation.
+        // A local upload or a peer attempt consumes the inspection slot.
+        // Reopen only at setup and require the exact selection.
         if self.slot.installed().is_none() {
             let path = self.selected.clone().ok_or("Choose a cartridge.")?;
             if self.load(&path)? != self.digest {
@@ -512,8 +513,13 @@ impl<'a> Launcher<'a> {
         Ok((game, schema))
     }
     #[cfg(windows)]
-    pub fn rom(&self) -> &ax_core::cartridge::Rom<'_> {
-        self.slot.installed().unwrap()
+    pub fn media(
+        &mut self,
+    ) -> (
+        ax_core::cartridge::SoundBank<'a>,
+        ax_core::cartridge::Artwork,
+    ) {
+        self.slot.take_media().unwrap()
     }
 }
 #[cfg(windows)]

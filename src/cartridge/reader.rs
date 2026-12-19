@@ -63,6 +63,15 @@ impl RomError {
 fn invalid(at: usize, cause: &'static str) -> RomError {
     RomError(at, cause, "re-export", Cause::Rom)
 }
+fn resident_error(_: Pool) -> RomError {
+    RomError(
+        HEADER,
+        "resident budget exceeded",
+        "free assets and retry",
+        Cause::Rom,
+    )
+}
+
 fn temporary(_: Pool) -> RomError {
     RomError(
         0,
@@ -99,6 +108,14 @@ pub(crate) struct AssetBytes {
     _resident: super::budget::OwnedReservation,
 }
 
+impl AssetBytes {
+    fn trim(&mut self, len: usize) {
+        self.bytes.truncate(len);
+        self.bytes.shrink_to_fit();
+        self._resident.shrink_to(self.bytes.capacity());
+    }
+}
+
 pub(crate) struct ModelData {
     bytes: Vec<u8>,
     pub rest: Vec<model::Rest>,
@@ -119,46 +136,69 @@ impl ModelData {
     }
 }
 
+/// Immutable data used by the mixer. Playback can borrow this while the
+/// renderer consumes the upload buffers from the same installation.
+pub struct SoundBank<'a> {
+    bank: samples::Bank,
+    _sample_directory: Reservation<'a>,
+    trackers: Vec<u8>,
+    streams: Vec<u8>,
+    _resident: Reservation<'a>,
+}
+
+/// An upload owns its decoded storage and the graphics reservation.
+pub struct Artwork {
+    uploaded: bool,
+    first: mesh::Entry,
+    rest: Vec<mesh::Entry>,
+    mesh: std::rc::Rc<AssetBytes>,
+    pub(crate) skins: Option<std::rc::Rc<AssetBytes>>,
+    pub(crate) models: Option<std::rc::Rc<ModelData>>,
+    atlases: Vec<u8>,
+    _graphics: Option<[super::budget::OwnedReservation; 2]>,
+    _resident: super::budget::OwnedReservation,
+}
+
 /// Immutable compiler input, not proof of valid syntax or permission to execute.
 /// Retain compact declarations, borrowing one decoded mode at a time on demand.
 pub struct Rom<'a> {
+    art: Artwork,
+    audio: SoundBank<'a>,
     envelope: u16,
     packaged: usize,
     entry_stored: usize,
-    first: mesh::Entry,
-    rest: Vec<mesh::Entry>,
     tracker_stored: usize,
     stream_stored: usize,
     sample_stored: usize,
-    bank: samples::Bank,
-    _sample_directory: Reservation<'a>,
     module_info: Vec<(&'static str, usize, usize)>,
     manifest: Vec<u8>,
-    pub(crate) mesh: std::rc::Rc<AssetBytes>,
-    pub(crate) models: Option<std::rc::Rc<ModelData>>,
     model_stored: usize,
     scene: Vec<u8>,
-    trackers: Vec<u8>,
-    streams: Vec<u8>,
-    atlases: Vec<u8>,
     scene_work: u32,
     modes_end: usize,
     source: String,
     duration: Option<Duration>,
     pub(crate) budgets: &'a Budgets,
     _resident: Reservation<'a>,
-    _graphics: Option<[Reservation<'a>; 2]>,
 }
 
 fn raw_part<'a>(
     bytes: &'a [u8],
+    rigs: &'a [u8],
     first: mesh::Entry,
     rest: &[mesh::Entry],
     index: usize,
 ) -> mesh::StaticMesh<'a> {
-    let end = |i: usize| if i == 0 { first.end } else { rest[i - 1].end };
-    let start = index.checked_sub(1).map_or(0, end);
-    mesh::StaticMesh::layout(&bytes[start..end(index)]).expect("validated immutable mesh")
+    let entry = |i: usize| if i == 0 { first } else { rest[i - 1] };
+    let from = index.checked_sub(1).map(entry).unwrap_or_default();
+    let to = entry(index);
+    let body = &bytes[from.end as usize..to.end as usize];
+    let rig = if rigs.is_empty() {
+        &[]
+    } else {
+        &rigs[from.skin_end as usize..to.skin_end as usize]
+    };
+    mesh::StaticMesh::with_rig(body, rig).expect("validated immutable mesh")
 }
 
 fn model_directory(mut data: &[u8]) -> impl Iterator<Item = model::Model<'_>> {
@@ -186,7 +226,14 @@ fn groups<'a>(
     })
 }
 
-impl Rom<'_> {
+impl<'a> std::ops::Deref for Rom<'a> {
+    type Target = Artwork;
+    fn deref(&self) -> &Self::Target {
+        &self.art
+    }
+}
+
+impl SoundBank<'_> {
     pub fn sample(&self, id: &str) -> Option<samples::Sample<'_>> {
         self.bank.index(id).map(|i| self.bank.get(i))
     }
@@ -214,9 +261,140 @@ impl Rom<'_> {
     pub fn tracker(&self, id: &str) -> Option<&[u8]> {
         tracker::lookup(&self.trackers, id)
     }
+}
+
+impl<'a> Rom<'a> {
+    pub fn audio(&self) -> &SoundBank<'a> {
+        &self.audio
+    }
+    pub fn sample(&self, id: &str) -> Option<samples::Sample<'_>> {
+        self.audio.sample(id)
+    }
+    pub fn sample_at(&self, index: usize) -> Option<samples::Sample<'_>> {
+        self.audio.sample_at(index)
+    }
+    pub fn samples(&self) -> impl ExactSizeIterator<Item = samples::Sample<'_>> {
+        self.audio.samples()
+    }
+    pub fn stream(&self, id: &str) -> Option<opus::Stream<'_>> {
+        self.audio.stream(id)
+    }
+    pub fn streams(&self) -> impl ExactSizeIterator<Item = (&str, opus::Stream<'_>)> {
+        self.audio.streams()
+    }
+    pub fn stream_count(&self) -> usize {
+        self.audio.stream_count()
+    }
+    pub fn has_audio(&self) -> bool {
+        self.audio.has_audio()
+    }
+    pub fn tracker(&self, id: &str) -> Option<&[u8]> {
+        self.audio.tracker(id)
+    }
     pub fn envelope_version(&self) -> u16 {
         self.envelope
     }
+}
+
+impl Artwork {
+    // A single primitive can inline its rig after the pixels. Isolate those
+    // bytes before publishing VM pointers. Grouped rigs already live in the
+    // model directory. Keep the original allocation if scratch is busy.
+    fn detach_rigs(&mut self, budgets: &Budgets) -> Result<(), RomError> {
+        let len = self.rest.last().unwrap_or(&self.first).skin_end as usize;
+        if len == 0 {
+            return Ok(());
+        }
+        let mut rigs = Vec::new();
+        let scratch = budgets
+            .reserve(Pool::Temporary, len)
+            .or_else(|_| budgets.reserve(Pool::Resident, len));
+        if scratch.is_err() || rigs.try_reserve_exact(len).is_err() {
+            for entry in std::iter::once(&mut self.first).chain(&mut self.rest) {
+                entry.skin_end = 0;
+            }
+            self.skins = Some(self.mesh.clone());
+            return Ok(());
+        }
+        let storage = std::rc::Rc::get_mut(&mut self.mesh).expect("unpublished cartridge");
+        let mut start = 0;
+        for entry in std::iter::once(&mut self.first).chain(&mut self.rest) {
+            let end = entry.end as usize;
+            let split = end - (entry.skin_end as usize - rigs.len());
+            let next = start - rigs.len();
+            rigs.extend_from_slice(&storage.bytes[split..end]);
+            storage.bytes.copy_within(start..split, next);
+            entry.end -= entry.skin_end;
+            start = end;
+        }
+        storage.trim(start - len);
+        drop(scratch);
+        self.skins = Some(std::rc::Rc::new(AssetBytes {
+            _resident: budgets
+                .hold_resident(rigs.capacity())
+                .map_err(resident_error)?,
+            bytes: rigs,
+        }));
+        Ok(())
+    }
+
+    fn rigs(&self) -> &[u8] {
+        self.skins.as_ref().map_or(&[], |s| s.bytes.as_slice())
+    }
+
+    /// Actual bytes retained for decoded draw payloads, excluding the directory.
+    pub fn upload_bytes(&self) -> usize {
+        let rigs = self
+            .skins
+            .as_ref()
+            .filter(|s| !std::rc::Rc::ptr_eq(s, &self.mesh))
+            .map_or(0, |s| s.bytes.capacity());
+        self.mesh.bytes.capacity() + self.atlases.capacity() + rigs
+    }
+
+    /// A new device needs fresh media from the same verified cartridge.
+    pub fn uploaded(&self) -> bool {
+        self.uploaded
+    }
+
+    /// Call once after a successful upload and drain. Keep exact geometry
+    /// for coverage checks and leave GPU charges alive with the installation.
+    pub fn finish_upload(&mut self) {
+        if self.uploaded {
+            return;
+        }
+        self.uploaded = true;
+        self.atlases = Vec::new();
+        self._resident
+            .shrink_to(self.rest.capacity() * size_of::<mesh::Entry>());
+        // A standalone skin may still have live pointers into the payload.
+        let Some(storage) = std::rc::Rc::get_mut(&mut self.mesh) else {
+            return;
+        };
+        if self.first.end == 0 {
+            return;
+        }
+        let mut start = 0;
+        let mut out = 0;
+        let mut from = 0;
+        let rigs = self.skins.as_ref().map_or(&[][..], |s| s.bytes.as_slice());
+        for entry in std::iter::once(&mut self.first).chain(&mut self.rest) {
+            let to = entry.skin_end as usize;
+            out = mesh::retain_geometry(
+                &mut storage.bytes,
+                start,
+                entry.end as usize,
+                out,
+                &rigs[from..to],
+            );
+            from = to;
+            start = entry.end as usize;
+            entry.end = out as u32;
+            entry.paint = 0;
+        }
+        storage.trim(out);
+    }
+
     pub fn atlases(&self) -> impl Iterator<Item = ax_graphics::canvas::Atlas<'_>> {
         let mut bytes = self.atlases.as_slice();
         std::iter::from_fn(move || {
@@ -239,7 +417,7 @@ impl Rom<'_> {
         )
     }
     fn part(&self, index: usize) -> mesh::StaticMesh<'_> {
-        raw_part(&self.mesh.bytes, self.first, &self.rest, index)
+        raw_part(&self.mesh.bytes, self.rigs(), self.first, &self.rest, index)
     }
     /// Game needs just the logical catalog, without walking each internal primitive.
     pub(crate) fn declarations(
@@ -279,11 +457,15 @@ impl Rom<'_> {
                         .with_paint(self.part(owner), index - owner)
                         .expect("validated shared material");
                 }
-                let len = e.end - start;
-                start = e.end;
+                let end = (e.end + e.skin_end) as usize;
+                let len = end - start;
+                start = end;
                 (part, e, len)
             })
     }
+}
+
+impl Rom<'_> {
     pub(crate) fn scene(&self) -> Result<Option<scene::Scene<'_>>, RomError> {
         if self.scene.is_empty() {
             return Ok(None);
@@ -333,14 +515,21 @@ impl Rom<'_> {
 }
 
 impl<'a> CartridgeSlot<'a, Rom<'a>> {
+    /// Transfer the media after Game setup. The editor and headless reader
+    /// can continue to inspect their own complete installations.
+    pub fn take_media(&mut self) -> Option<(SoundBank<'a>, Artwork)> {
+        let rom = self.take()?;
+        Some((rom.audio, rom.art))
+    }
+
     /// Consume an inspected installation for editor upload. Each retained
     /// preview charges its own buffers, replacing the reader's estimate.
     pub fn into_preview<T>(
-        self,
+        mut self,
         visit: impl FnMut(super::MeshAsset<'_>) -> Result<T, String>,
     ) -> Result<Vec<T>, String> {
         let mut rom = self.take().ok_or("missing preview ROM")?;
-        rom._graphics.take();
+        rom.art._graphics.take();
         rom.assets().map(visit).collect()
     }
 
@@ -548,14 +737,6 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 opus::validate(streams, mesh_id, trackers).map_err(|e| invalid(stream_at, e))?;
                 &streams[..streams.len() - 32]
             };
-            let resident_error = |_| {
-                RomError(
-                    HEADER,
-                    "resident budget exceeded",
-                    "free assets and retry",
-                    Cause::Rom,
-                )
-            };
             let _sample_work = budgets
                 .reserve(
                     Pool::Temporary,
@@ -616,7 +797,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 None
             };
             let graphics = |bytes| {
-                budgets.reserve(Pool::PlannedGraphics, bytes).map_err(|_| {
+                budgets.hold_graphics(bytes).map_err(|_| {
                     RomError(
                         mesh_at,
                         "planned graphics budget exceeded",
@@ -628,8 +809,17 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             // Raw costs are known before allocation. Packed costs require validated output.
             let raw = graphics(upload)?;
             let mut packed_upload = 0usize;
+            let audio_len = tracker_len + streams.len() + pcm_bytes;
+            let art_len = atlases.len() + mesh::directory_bytes(count);
+            let audio_charge = budgets
+                .reserve(Pool::Resident, audio_len)
+                .map_err(resident_error)?;
+            let art_charge = budgets.hold_resident(art_len).map_err(resident_error)?;
             let resident = budgets
-                .reserve(Pool::Resident, total - model_len - mesh_len)
+                .reserve(
+                    Pool::Resident,
+                    total - model_len - mesh_len - audio_len - art_len,
+                )
                 .map_err(resident_error)?;
             let mesh_charge = budgets.hold_resident(mesh_len).map_err(resident_error)?;
             bank.decode(samples, pcm_bytes).map_err(sample_error)?;
@@ -710,7 +900,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     None
                 };
                 let entry = mesh::Entry {
-                    end: mesh.len(),
+                    end: mesh.len() as u32,
+                    skin_end: 0,
                     stored: (payload.len() + mesh::CHECKSUM) as u32,
                     paint: 0,
                     packing,
@@ -722,18 +913,26 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 }
             }
             let table = models.as_ref().map_or(&[][..], |m| m.bytes.as_slice());
+            let mut rig_end = 0;
             for (start, group) in groups(count, model_directory(table)) {
                 for i in 0..group.map_or(1, |m| m.parts) {
                     let index = start + i;
-                    let part = raw_part(&mesh, first, &rest, index)
+                    let part = raw_part(&mesh, &[], first, &rest, index)
                         .link_rig(group, i)
                         .map_err(|e| invalid(model_at, e))?;
+                    rig_end += part.inline_bytes as u32;
+                    let entry = if index == 0 {
+                        &mut first
+                    } else {
+                        &mut rest[index - 1]
+                    };
+                    entry.skin_end = rig_end;
                     if group.is_some_and(|m| m.rig.is_some()) {
                         part.validate_weights().map_err(|e| invalid(mesh_at, e))?;
                     }
                     if let Some(owner) = group.and_then(|m| m.paint(i)) {
                         let owner = start + owner;
-                        part.with_paint(raw_part(&mesh, first, &rest, owner), index - owner)
+                        part.with_paint(raw_part(&mesh, &[], first, &rest, owner), index - owner)
                             .map_err(|e| invalid(model_at, e))?;
                         rest[index - 1].paint = (owner + 1) as u32;
                     } else if part.missing_layers() {
@@ -805,29 +1004,17 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     + modules.capacity(),
                 total
             );
-            Ok(Rom {
+            let mut rom = Rom {
                 envelope,
                 packaged: bytes.len(),
                 entry_stored: entry.len(),
-                first,
-                rest,
                 tracker_stored: trackers.len(),
                 stream_stored,
                 sample_stored: samples.len(),
-                bank,
-                _sample_directory: sample_directory,
                 module_info,
-                models,
                 model_stored: tail.len(),
-                mesh: std::rc::Rc::new(AssetBytes {
-                    bytes: mesh,
-                    _resident: mesh_charge,
-                }),
-                atlases,
                 scene,
                 scene_work,
-                trackers: modules,
-                streams,
                 manifest: declarations,
                 modes_end,
                 source: String::from_utf8(text)
@@ -835,8 +1022,33 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 duration,
                 budgets,
                 _resident: resident,
-                _graphics: Some(graphics),
-            })
+                audio: SoundBank {
+                    bank,
+                    _sample_directory: sample_directory,
+                    trackers: modules,
+                    streams,
+                    _resident: audio_charge,
+                },
+                art: Artwork {
+                    uploaded: false,
+                    first,
+                    rest,
+                    models,
+                    skins: None,
+                    mesh: std::rc::Rc::new(AssetBytes {
+                        bytes: mesh,
+                        _resident: mesh_charge,
+                    }),
+                    atlases,
+                    _graphics: Some(graphics),
+                    _resident: art_charge,
+                },
+            };
+            drop(bytes);
+            drop(_decoder);
+            drop(_staging);
+            rom.art.detach_rigs(budgets)?;
+            Ok(rom)
         })
     }
 }

@@ -25,7 +25,7 @@ pub struct Usage {
 pub struct Budgets {
     resident: Rc<Cell<Usage>>,
     temporary: Rc<Cell<Usage>>,
-    planned_graphics: Cell<Usage>,
+    planned_graphics: Rc<Cell<Usage>>,
     display: Cell<Usage>,
     temporary_limit: usize,
 }
@@ -36,7 +36,7 @@ impl Budgets {
         Self {
             resident: Rc::default(),
             temporary: Rc::default(),
-            planned_graphics: Cell::default(),
+            planned_graphics: Rc::default(),
             display: Cell::default(),
             temporary_limit,
         }
@@ -103,6 +103,14 @@ impl Budgets {
         Ok(())
     }
 
+    pub(super) fn hold_graphics(&self, bytes: usize) -> Result<OwnedReservation, Pool> {
+        self.charge(Pool::PlannedGraphics, bytes)?;
+        Ok(Charge {
+            ledger: self.planned_graphics.clone(),
+            bytes,
+        })
+    }
+
     // The Game can retain immutable model bytes after its cartridge is unloaded.
     pub(super) fn hold_resident(&self, bytes: usize) -> Result<OwnedReservation, Pool> {
         self.charge(Pool::Resident, bytes)?;
@@ -163,8 +171,8 @@ impl<'a, T> CartridgeSlot<'a, T> {
         Ok(())
     }
 
-    pub(super) fn take(self) -> Option<T> {
-        self.installed
+    pub(super) fn take(&mut self) -> Option<T> {
+        self.installed.take()
     }
 
     pub fn unload(&mut self) {

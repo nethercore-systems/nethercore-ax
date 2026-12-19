@@ -3,6 +3,22 @@ use super::{attachment, bind, pipeline, texture};
 use bytemuck::{Pod, Zeroable, cast_slice};
 use wgpu as w;
 
+/// Frame planning needs just a sprite ID and the extent of the uploaded image.
+#[derive(Clone, Copy)]
+pub struct AtlasInfo {
+    pub id: u32,
+    pub size: [u32; 2],
+}
+
+impl Atlas<'_> {
+    pub fn info(&self) -> AtlasInfo {
+        AtlasInfo {
+            id: self.id,
+            size: self.size,
+        }
+    }
+}
+
 pub struct Atlas<'a> {
     pub id: u32,
     pub size: [u32; 2],
@@ -317,7 +333,7 @@ impl Frame {
         [width, height]: [u32; 2],
         canvas: Canvas,
         draws: &[Quad],
-        atlases: &[Atlas<'_>],
+        atlases: &[AtlasInfo],
     ) {
         for q in draws {
             let (texture, region) = match q.image {

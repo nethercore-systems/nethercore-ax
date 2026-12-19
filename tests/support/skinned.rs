@@ -529,7 +529,9 @@ return {init=function() end, update=function() end, draw=draw}
     slot.read_rom(fs::File::open(cart).unwrap(), Some(&ctx))
         .unwrap();
     let rom = slot.installed().unwrap();
-    let skin = rom.mesh().unwrap().skin.unwrap();
+    let mesh = rom.mesh().unwrap();
+    let without_geometry = rom.upload_bytes() - mesh.geometry().len();
+    let skin = mesh.skin.unwrap();
     let mut reference = [[0.; 16]; 6];
     skin.sample_clip(0, Some(0.75), &mut reference).unwrap();
     let resident = b.usage(Resident).live;
@@ -552,9 +554,20 @@ return {init=function() end, update=function() end, draw=draw}
     skin.apply_binds(&mut view.joints[..6]).unwrap();
     assert_eq!(view.joints[..6], reference);
     slot.unload();
-    assert!(b.usage(Resident).live > 0);
+    let retained = b.usage(Resident).live;
+    assert!(retained > 0);
     assert_eq!(b.usage(PlannedGraphics).live, 0);
     assert_eq!(game.draw(&[Some(1)]).unwrap()[0].joints, before);
+    if parts == 1 {
+        // Clip bindings must not pin the original vertex and index buffers.
+        assert!(retained <= without_geometry);
+    } else {
+        let models = &c.inspect()["models"];
+        assert_eq!(
+            retained as u64,
+            models["decoded"].as_u64().unwrap() + models["prepared"].as_u64().unwrap()
+        );
+    }
     drop(game);
     assert_eq!(b.usage(Resident).live, 0);
 }

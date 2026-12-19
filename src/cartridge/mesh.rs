@@ -18,10 +18,56 @@ pub(super) const CHECKSUM: usize = 32;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Entry {
-    pub end: usize,
+    // Both streams together fit the decoded 256 MiB allowance.
+    pub end: u32,
+    pub skin_end: u32,
     pub stored: u32,
     pub paint: u32,
     pub packing: Option<&'static str>,
+}
+
+/// After upload only indexed positions (and skin weights) are needed for
+/// exact coverage. Reuse the admitted position-only layouts. Each write
+/// ends before the next input row, including across adjacent records.
+pub(super) fn retain_geometry(
+    bytes: &mut [u8],
+    start: usize,
+    end: usize,
+    mut out: usize,
+    rig: &[u8],
+) -> usize {
+    let mesh = StaticMesh::with_rig(&bytes[start..end], rig).expect("admitted mesh");
+    let header = HEADER + mesh.id.len();
+    let stride = mesh.stride;
+    let vertices = mesh.vertex_bytes;
+    let indices = mesh.indices().len() * 4;
+    let skinned = matches!(stride, SKIN_SURFACE | SKINNED);
+    let compact = if skinned { SKINNED } else { STATIC };
+    debug_assert!(out <= start && (mesh.skin.is_none() || !rig.is_empty()));
+    bytes.copy_within(start..start + header, out);
+    bytes[out] = match bytes[out] {
+        2 | 6 | 8 | 11 => bytes[out],
+        7 => 6, // two-clip skin without the surface rows
+        9 | 10 if skinned => 8,
+        _ => 1,
+    };
+    bytes[out + 2] = compact as u8;
+    let data = start + header;
+    out += header;
+    if compact == stride {
+        let size = vertices + indices;
+        bytes.copy_within(data..data + size, out);
+        return out + size;
+    }
+    for at in (data..data + vertices).step_by(stride) {
+        bytes.copy_within(at..at + STATIC, out);
+        if skinned {
+            bytes.copy_within(at + SURFACE..at + stride, out + STATIC);
+        }
+        out += compact;
+    }
+    bytes.copy_within(data + vertices..data + vertices + indices, out);
+    out + indices
 }
 
 pub(super) fn directory_bytes(count: usize) -> usize {
@@ -56,6 +102,7 @@ pub struct StaticMesh<'a> {
     pub skin: Option<skin::Skin<'a>>,
     /// Zero-based primitive index for draws sharing one skin palette.
     pub skin_part: Option<usize>,
+    pub(super) inline_bytes: usize,
     pub images: Option<Images<'a>>,
     pub material: Option<ImportedMaterial>,
     /// Distance to the earlier primitive owning these layers, zero if unshared.
@@ -233,6 +280,10 @@ impl<'a> StaticMesh<'a> {
     }
 
     pub(super) fn layout(bytes: &'a [u8]) -> Result<Self, &'static str> {
+        Self::with_rig(bytes, &[])
+    }
+
+    pub(super) fn with_rig(bytes: &'a [u8], rig: &'a [u8]) -> Result<Self, &'static str> {
         let (header, rest) = bytes
             .split_first_chunk::<HEADER>()
             .ok_or("short mesh header")?;
@@ -296,6 +347,10 @@ impl<'a> StaticMesh<'a> {
                 .filter(|i| i.layers == 3)
                 .map(|_| ImportedMaterial::THREE_MAPS)
         });
+        if !rig.is_empty() {
+            debug_assert!(tail.is_empty());
+            tail = rig;
+        }
         let skin = if !shared && matches!(stride, SKINNED | SKIN_SURFACE) {
             Some(skin::Skin::layout(tail, header[0])?)
         } else if tail.is_empty() {
@@ -310,6 +365,7 @@ impl<'a> StaticMesh<'a> {
             material,
             material_back: 0,
             skin_part: None,
+            inline_bytes: tail.len(),
             bounds: [point(&header[12..]), point(&header[24..])],
             data,
             vertex_bytes: v * stride,

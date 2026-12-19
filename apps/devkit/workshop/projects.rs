@@ -131,7 +131,7 @@ impl suite::Comparison {
             size,
             canvas::Canvas::new([0, 0, w, h], None),
             &[quad(self.sprite(), rect), sample(0, 8), sample(1, 280)],
-            &self.atlases(),
+            &self.atlases().map(|atlas| atlas.info()),
         );
     }
 }

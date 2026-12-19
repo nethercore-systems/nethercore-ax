@@ -168,8 +168,8 @@ pub fn inspect_mesh(
                 assets[s.id]["alias"] = json!(owner);
             }
         }
-        report["samples"] = json!({"stored":rom.sample_stored,"compression":"QOA","decoded_pcm":rom.bank.pcm_bytes(),
-            "resident":rom.bank.pcm_bytes()+super::samples::directory_bytes(rom.samples().len()),"assets":assets});
+        report["samples"] = json!({"stored":rom.sample_stored,"compression":"QOA","decoded_pcm":rom.audio.bank.pcm_bytes(),
+            "resident":rom.audio.bank.pcm_bytes()+super::samples::directory_bytes(rom.samples().len()),"assets":assets});
     }
     if let Some(first) = rom.assets().next() {
         visit(&first);
@@ -179,9 +179,9 @@ pub fn inspect_mesh(
 
 fn trackers(rom: &Rom<'_>) -> Value {
     let mut assets = json!({});
-    if !rom.trackers.is_empty() {
+    if !rom.audio.trackers.is_empty() {
         let mut owners = Vec::new();
-        tracker::directory(&mut rom.trackers.as_slice(), |id, index| {
+        tracker::directory(&mut rom.audio.trackers.as_slice(), |id, index| {
             let i = usize::from(index);
             let (format, stored, decoded) = rom.module_info[i];
             assets[id] = if let Some(owner) = owners.get(i) {
@@ -193,12 +193,12 @@ fn trackers(rom: &Rom<'_>) -> Value {
         })
         .expect("validated tracker directory");
     }
-    json!({"stored":rom.tracker_stored, "resident":rom.trackers.len(), "compression":"zlib", "assets":assets})
+    json!({"stored":rom.tracker_stored, "resident":rom.audio.trackers.len(), "compression":"zlib", "assets":assets})
 }
 
 fn streams(rom: &Rom<'_>) -> Value {
     let mut assets = json!({});
-    for entry in opus::entries(&rom.streams) {
+    for entry in opus::entries(&rom.audio.streams) {
         let s = entry.stream;
         let mut info = json!({"stored":entry.stored, "channels":s.channels, "sample_rate":48000,
             "frames":s.frames, "usage":s.usage, "loop":s.loop_frames.map(|r|[r.start,r.end])});
@@ -207,5 +207,5 @@ fn streams(rom: &Rom<'_>) -> Value {
         }
         assets[entry.id] = info;
     }
-    json!({"stored":rom.stream_stored, "resident":rom.streams.len(), "compression":"Opus", "decoded_pcm":null, "assets":assets})
+    json!({"stored":rom.stream_stored, "resident":rom.audio.streams.len(), "compression":"Opus", "decoded_pcm":null, "assets":assets})
 }

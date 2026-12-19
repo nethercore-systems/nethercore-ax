@@ -383,7 +383,7 @@ fn run(path: Option<PathBuf>) -> Result<()> {
             {
                 super::presentation::play(
                     &mut events,
-                    menu.rom(),
+                    menu.media(),
                     &budgets,
                     game,
                     schema,

@@ -259,9 +259,7 @@ impl Vm {
             meter: Box::default(),
             hud: Box::default(),
             models: rom.and_then(|r| r.models.clone()),
-            _skins: rom
-                .filter(|_| !motions.is_empty())
-                .map(|r| Rc::clone(&r.mesh)),
+            _skins: rom.and_then(|r| r.skins.clone()),
             diagnostics: diagnostics.clone(),
             #[cfg(test)]
             calls: Vec::new(),

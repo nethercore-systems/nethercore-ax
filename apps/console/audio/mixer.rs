@@ -1,7 +1,7 @@
 //! One stereo mix for every output. Only confirmed tick records reach here.
 use super::music::Music;
 use ax_core::{
-    cartridge::{Rom, Sample},
+    cartridge::{Sample, SoundBank},
     game::{AudioTick, Sound},
 };
 use glam::DVec3;
@@ -132,7 +132,7 @@ pub struct Stats {
 }
 
 pub struct Mixer<'a> {
-    rom: &'a Rom<'a>,
+    rom: &'a SoundBank<'a>,
     local: Option<u8>,
     voices: Vec<Voice<'a>>,
     pub music: Music<'a>,
@@ -142,7 +142,7 @@ pub struct Mixer<'a> {
 impl<'a> Mixer<'a> {
     pub const BYTES: usize = VOICES * size_of::<Voice<'a>>() + size_of::<Block>();
 
-    pub fn new(rom: &'a Rom<'a>, local: Option<u8>) -> Self {
+    pub fn new(rom: &'a SoundBank<'a>, local: Option<u8>) -> Self {
         Self {
             rom,
             local,
@@ -237,8 +237,8 @@ fn pulse_motor_survives_partitioned_pulls_and_a_full_mixer() {
     let mut slot = crate::CartridgeSlot::new(&budgets);
     slot.read_rom(cart.bytes(), None).unwrap();
     let rom = slot.installed().unwrap();
-    let mut whole = Mixer::new(rom, None);
-    let mut split = Mixer::new(rom, None);
+    let mut whole = Mixer::new(rom.audio(), None);
+    let mut split = Mixer::new(rom.audio(), None);
     let motor = rom.samples().position(|s| s.id == "drive").unwrap();
     let voice = |id| Sound::Voice {
         id,
