@@ -115,6 +115,10 @@ impl TryFrom<Vec<(u32, f32)>> for Influences {
     type Error = &'static str;
 
     fn try_from(pairs: Vec<(u32, f32)>) -> Result<Self> {
+        // mesh.json lists only active influences. glTF pads each set to four.
+        if !(1..=4).contains(&pairs.len()) {
+            return Err("expected one to four influences per vertex");
+        }
         let mut row = Self::default();
         for (i, weight) in pairs {
             row.push(i, weight)?;
