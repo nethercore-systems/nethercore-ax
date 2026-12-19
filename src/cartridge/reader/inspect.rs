@@ -77,7 +77,7 @@ pub fn inspect_mesh(
             models[id] = json!({"nodes":nodes,
                 "draw_work":{"instances":instances, "channels":channels,
                     "rest": work(0), "with_clocks": work(m.clip_count) + channels * u64::from(View::MODEL_CHANNEL),
-                    "view_budget":Game::WORK_PER_CALL}, "first":m.first+1,"count":m.parts,
+                    "view_budget":Game::DRAW_WORK}, "first":m.first+1,"count":m.parts,
                 "clips":{"named":m.clips().collect::<Vec<_>>(),"bindings":m.bindings().keys}});
         }
         report_models = Some(

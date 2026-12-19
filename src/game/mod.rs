@@ -184,7 +184,7 @@ impl View {
         let mut i = 0;
         while i < costs.len() {
             let (bytes, units) = costs[i];
-            let limit = bytes * Game::WORK_PER_CALL as usize / units;
+            let limit = bytes * Game::DRAW_WORK as usize / units;
             if limit > maximum {
                 maximum = limit;
             }
@@ -229,8 +229,11 @@ impl Game {
     pub const COMPILER_REPLY: usize = 4 << 20;
     pub const COMPILER_SECONDS: u64 = 1;
     pub const COMPILER_TIMEOUT: Duration = Duration::from_secs(5);
-    pub const HEAP_BYTES: usize = 4 << 20;
-    pub const WORK_PER_CALL: u32 = crate::host::FIXTURE_WORK;
+    pub const HEAP_BYTES: usize = 8 << 20;
+    /// Base allowance for load, init and diagnostic observation.
+    pub const BASE_WORK: u32 = 10_000;
+    pub const UPDATE_WORK: u32 = 15_000;
+    pub const DRAW_WORK: u32 = 25_000;
     pub const QUERY_BYTES: usize = crate::host::QUERY_BYTES;
     pub const WATCHDOG: Duration = crate::host::FIXTURE_WATCHDOG;
 

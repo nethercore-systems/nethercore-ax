@@ -132,7 +132,7 @@ fn draw_reserves_fixed_results_then_charges_each_recording() {
     // fit values precede the records and Luau interrupts.
     let records = 25 + 32 * (6 + 27 + 4);
     for (available, expected_calls) in [(25, 1), (24, 0), (records, 1), (records - 1, 1)] {
-        game.vm.as_mut().unwrap().spent = Game::WORK_PER_CALL - available;
+        game.vm.as_mut().unwrap().spent = Game::DRAW_WORK - available;
         assert!(matches!(
             game.draw(&[None]),
             Err(Fault::Guest("draw", Some(Stop::Work)))
@@ -466,7 +466,7 @@ fn a_full_scene_can_share_work_with_labels_and_recover_after_a_long_line() {
             if ax.view().slot==2 then ax.text(2,'{}',0,0,0) end
         end}}
         "#,
-            " ".repeat(Game::WORK_PER_CALL as usize / View::HUD_QUAD)
+            " ".repeat(Game::DRAW_WORK as usize / View::HUD_QUAD)
         ),
         Delivery::Live,
     );

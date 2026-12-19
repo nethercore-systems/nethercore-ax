@@ -34,7 +34,7 @@ pub(super) fn prepare<'a>(
     count: usize,
 ) -> Result<Vec<i32>, Fault> {
     const ROW: u32 = 14; // Ten TRS components, name, parent, primitive count and index.
-    const BATCH: usize = (Game::WORK_PER_CALL / ROW) as usize;
+    const BATCH: usize = (Game::BASE_WORK / ROW) as usize;
     let mut tables = vec![];
     let mut rows = models.flat_map(|m| {
         m.nodes()

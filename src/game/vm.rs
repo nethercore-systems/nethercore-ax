@@ -190,7 +190,7 @@ impl Vm {
                 capture.load_failure(fault, load_work, catalog_work, nodes);
             }
         };
-        if load_work > Game::WORK_PER_CALL as usize {
+        if load_work > Game::BASE_WORK as usize {
             let fault = Fault::Guest("load", Some(Stop::Work));
             report_load(&fault);
             return Err(fault);
@@ -365,7 +365,12 @@ impl Vm {
             }
             0
         }
-        let deadline = self.meter.begin(Game::WORK_PER_CALL, Game::WATCHDOG);
+        let allowance = match phase {
+            "update" => Game::UPDATE_WORK,
+            "draw" => Game::DRAW_WORK,
+            _ => Game::BASE_WORK,
+        };
+        let deadline = self.meter.begin(allowance, Game::WATCHDOG);
         #[cfg(test)]
         self.meter.charge(self.spent).unwrap();
         if self.meter.charge(native_units).is_err() {
@@ -669,7 +674,7 @@ impl Vm {
         }
         painted?;
         Ok(View {
-            work_units: Game::WORK_PER_CALL - self.meter.remaining(),
+            work_units: Game::DRAW_WORK - self.meter.remaining(),
             camera,
             lights,
             slot: if shared { None } else { slot },
@@ -955,14 +960,22 @@ return {
             None,
             None,
         )?;
-        vm.run("update", Game::WORK_PER_CALL, |_| {})?;
-        assert_eq!(
-            vm.run("update", Game::WORK_PER_CALL + 1, |_| panic!(
-                "entered an exhausted dispatch"
-            ))
-            .map_err(String::from),
-            Err(Stop::Work.to_string())
-        );
+        for (phase, units) in [
+            ("load", 10_000),
+            ("init", 10_000),
+            ("observe", 10_000),
+            ("update", 15_000),
+            ("draw", 25_000),
+        ] {
+            vm.protected(phase, units, |_| {})?;
+            assert_eq!(
+                vm.protected(phase, units + 1, |_| panic!(
+                    "entered an exhausted dispatch"
+                ))
+                .map_err(String::from),
+                Err(Stop::Work.to_string())
+            );
+        }
         Ok(())
     }
 }

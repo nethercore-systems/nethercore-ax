@@ -31,9 +31,9 @@ fn expected(tick: usize, moved: bool, volumes: bool) -> [[i32; 5]; 2] {
         };
     }
     if moved && tick >= 1 {
-        [[6, 3, 6, 7, dim], [11, 9, 3, 3, 123]]
+        [[6, 3, 6, 7, dim], [11, 9, 3, 3, 14]]
     } else {
-        [[3, 9, 6, 3, dim], [6, 7, 3, 3, 123]]
+        [[3, 9, 6, 3, dim], [6, 7, 3, 3, 14]]
     }
 }
 
@@ -52,7 +52,7 @@ fn difference(rows: &[[i32; 5]], moved: bool, volumes: bool) -> Option<(usize, &
                 if volumes {
                     "normal/witnesses"
                 } else {
-                    "errors"
+                    "seventh hit"
                 },
             ),
         ] {
@@ -101,11 +101,10 @@ fn admission_and_recovery() {
             assert(hits[1][2] == 2 and hits[1][3][1] == -1 and hits[2] == nil)
         end
     "#;
-    // The four nearest calls leave 4,864 bytes. Four normals need 5,120.
     let retry = r#"
         ray[9] = 4
         local hits, why = ax.query(ray)
-        assert(hits == nil and why == "budget")
+        assert(why == nil and hits[4][2] == 5 and hits[5] == nil)
         ray[9] = 1
         boxes[25][4][2] = "0"
         hits, why = ax.query(ray)
@@ -114,16 +113,16 @@ fn admission_and_recovery() {
         assert(ax.query(ray)[1][2] == 25)
     "#;
     // Two drivers, 25 colliders each. All hit at half travel. One
-    // excluded, with the rest in reverse ID order. Retry after refusal.
+    // excluded, with the rest in reverse ID order. Compare a sorted prefix.
     let driving = r#"
         local t = {}
         for i=1,25 do t[i] = {"box",26-i,1,{4,1,0},{1,1,1},{0,0,0,1}} end
         local q = {"sweep",3,{0,1,0},{"box",{1,1,1},{0,0,0,1}},{4,0,0},t,1,{1},1}
+        q[9] = 17
+        local hits,why = ax.query(q)
+        assert(why == nil and hits[17][2] == 18 and hits[18] == nil)
+        q[9] = 1
         for driver=1,2 do
-            q[9] = 17
-            local hits,why = ax.query(q)
-            assert(hits == nil and why == "budget")
-            q[9] = 1
             local h = ax.query(q)[1]
             assert(h[1] == 0.5 and h[2] == 2 and h[3][1] == 1)
         end
@@ -183,16 +182,12 @@ fn admission_and_recovery() {
         assert(hits[1][1][3][1] == -1 and hits[16][1][2] == 2 and hits[16][1][3] == nil)
         hits[1][1][2] = 0
         assert(hits[2][1][2] == 1 and hits[17] == nil)
-        -- Keep the first results alive. The scan fits again, but a third
-        -- set of results would exceed the update. A smaller retry fits.
         local second = assert(ax.query(rays))
-        local third, reason = ax.query(rays)
-        assert(third == nil and reason == "budget")
+        assert(ax.query(rays)[16][1][2] == 2)
         assert(ax.query({rays[1], rays[2]})[2][1][2] == 1)
         assert(hits[1][1][2] == 0 and second[1][1][2] == 1)
     "#;
-    // Four volleys miss. Their empty lists survive, but the unproduced
-    // normals must leave space for the returning shots to hit.
+    // Keep earlier misses alive as the next volley hits.
     let rebounds = r#"
         local t = {{"box",1,1,{1,0},{2,1}}}
         local r = {"ray",2,{0,0},{-1,0},5,t,1,{},1,"normal"}
@@ -203,11 +198,10 @@ fn admission_and_recovery() {
         r[4] = {1,0}
         assert(a[1][1] == nil and b[1][1] == nil and a[1] ~= b[1])
         local hits,why = ax.query(rays)
-        assert(hits == nil and why == "budget")
+        assert(why == nil and hits[16][1][3][1] == -1)
         assert(ax.query({r,r})[2][1][3][1] == -1)
     "#;
-    // Growing the shared point buffer must leave room even for empty
-    // replies. The second masked hull would exhaust work if scanned.
+    // Reuse the same point buffer across two masked hulls and a smaller cast.
     let hull_room = r#"
         local foot = {{0,0,0},{1,0,0},{0,1,0},{0,0,1}}
         local points = {}
@@ -217,13 +211,8 @@ fn admission_and_recovery() {
         local rays = {}
         for i=1,16 do rays[i] = r end
         local hits,why = ax.query(rays)
-        assert(hits == nil and why == "budget")
-        -- At 575 points empty lists fit by 12 bytes. The first normal
-        -- makes a reply impossible. Stop before the other fifteen casts.
-        for i=576,600 do points[i] = nil end
+        assert(why == nil and hits[16][1] == nil)
         t[2],r[7],r[10] = nil,1,"normal"
-        hits,why = ax.query(rays)
-        assert(hits == nil and why == "budget")
         t[1][5] = foot
         assert(ax.query({r})[1][1][2] == 1)
     "#;
@@ -234,40 +223,50 @@ fn admission_and_recovery() {
     "#;
     for (name, body, exit) in [
         ("control", "for i=1,4000 do end", 0),
-        ("wrong-type", "for i=1,80 do ax.query(false) end", 4),
+        ("wrong-type", "for i=1,120 do ax.query(false) end", 4),
         ("ball-control", ball_batch, 0),
         ("driving", driving, 0),
         ("convoy", convoy, 0),
-        ("initial-contacts", &convoy.replace("{0,1,0}", "{3,1,0}"), 4),
+        (
+            "initial-contacts",
+            &convoy
+                .replace("{0,1,0}", "{3,1,0}")
+                .replace("{q,q,q,q}", "{q,q,q,q,q,q,q,q}"),
+            4,
+        ),
         ("crossing", crossing, 0),
         ("grouped-rays", grouped_rays, 0),
         ("rebounds", rebounds, 0),
         ("hull-room", hull_room, 0),
+        ("hull-over", &hull_room.replace("i=1,600", "i=1,1200"), 4),
         (
             "driving-over",
-            &driving.replace("driver=1,2", "driver=1,3"),
+            &driving.replace("driver=1,2", "driver=1,4"),
             4,
         ),
         ("salvos-retry", &format!("{salvos} {retry}"), 0),
-        ("salvos-at", &format!("for i=1,2494 do end; {salvos}"), 0),
-        ("salvos-over", &format!("for i=1,2495 do end; {salvos}"), 4),
+        ("salvos-at", &format!("for i=1,7494 do end; {salvos}"), 0),
+        ("salvos-over", &format!("for i=1,7495 do end; {salvos}"), 4),
         (
             "ball-work",
-            &format!("for i=1,7000 do end; {ball_batch}"),
+            &format!("for i=1,12000 do end; {ball_batch}"),
             4,
         ),
         (
             "ball-empty",
-            &format!("for i=1,7000 do end; {}", ball_batch.replace(",t,", ",{},")),
+            &format!(
+                "for i=1,12000 do end; {}",
+                ball_batch.replace(",t,", ",{},")
+            ),
             0,
         ),
         ("full", full, 0),
-        ("below", &format!("for i=1,2886 do end; {full}"), 0),
-        ("at", &format!("for i=1,2887 do end; {full}"), 0),
-        ("one-over", &format!("for i=1,2888 do end; {full}"), 4),
-        ("fewer", &format!("for i=1,3271 do end; {fewer}"), 0),
-        ("fewer-over", &format!("for i=1,3272 do end; {fewer}"), 4),
-        ("over", &format!("for i=1,4000 do end; {full}"), 4),
+        ("below", &format!("for i=1,7886 do end; {full}"), 0),
+        ("at", &format!("for i=1,7887 do end; {full}"), 0),
+        ("one-over", &format!("for i=1,7888 do end; {full}"), 4),
+        ("fewer", &format!("for i=1,8271 do end; {fewer}"), 0),
+        ("fewer-over", &format!("for i=1,8272 do end; {fewer}"), 4),
+        ("over", &format!("for i=1,9000 do end; {full}"), 4),
         ("fresh", full, 0),
     ] {
         c.export(
@@ -277,14 +276,13 @@ fn admission_and_recovery() {
             ),
         );
         let r = c.run(name, "2", "--neutral", exit);
-        if name == "rebounds" {
-            assert_eq!(r["limits"]["query_scratch"]["peak"], 12_032);
-        }
-        if name == "grouped-rays" {
-            // 3328 shared + 2 * (15 * 256 + 128) retained + 2 * 256 retry.
-            assert_eq!(r["limits"]["query_scratch"]["peak"], 11_776);
-            assert_eq!(r["limits"]["query_scratch"]["budget"], 12_288);
-            assert!(r["limits"]["peak_update_work"].as_u64().unwrap() < 10_000);
+        let scratch = &r["limits"]["query_scratch"];
+        assert_eq!(scratch["budget"], 1 << 20);
+        match name {
+            "salvos-at" => assert_eq!(scratch["peak"], 2 * 64 * 4 + 192),
+            "grouped-rays" | "rebounds" => assert_eq!(scratch["peak"], 3_328),
+            "hull-room" => assert_eq!(scratch["peak"], 3_328 + 600 * 12),
+            _ => {}
         }
         if exit == 4 {
             assert_eq!(r["reason"], "work_budget");
@@ -295,21 +293,11 @@ fn admission_and_recovery() {
                     r["detail"]
                         .as_str()
                         .unwrap()
-                        .starts_with("ax.query (requests 4, targets 25) needs at least ")
+                        .starts_with("ax.query (requests 8, targets 25) needs at least ")
                 );
             }
         }
     }
-    c.export(
-        CART,
-        &format!("return {{init=function() end,draw=function() end,update=function() {grouped_rays} assert(ax.query(rays)) end}}"),
-    );
-    let refused = c.run("last-group", "2", "--neutral", 4);
-    assert_eq!(refused["reason"], "guest_error");
-    assert_eq!(
-        refused["detail"],
-        "last ax.query (requests 16, targets 2) refused 3968 scratch bytes, 11776 of 12288 used"
-    );
 }
 
 #[test]

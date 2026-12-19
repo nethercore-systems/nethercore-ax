@@ -2,9 +2,8 @@
 -- Ray limits per call are 64 boxes, 64 excluded IDs and 64 hits. Append
 -- "normal" for the outward vector at hit[3]. Inside a solid it can be absent.
 -- Check the second return for target_limit, exclusion_limit or hit_limit.
--- All calls share 12 KiB of scratch per update, including result tables.
--- Request one hit for a bank shot. Even 64 valid boxes can exceed scratch
--- if you ask for every normal. A refused call returns nil, "budget".
+-- Ask for one hit when only the nearest obstacle matters. Returned
+-- lists live in Game memory. Each cast also spends update work.
 local tick, gate, score, rows = 0, 1.5, 0, {}
 local function update()
     assert(not project and not editor_clock)
@@ -46,7 +45,7 @@ local function update()
     assert(ok == nil and miss[1] == nil)
     local bad, invalid = ax.query(false)
     local absent, unsupported = ax.query({"distance",dim,point(0,0),point(1,0),1,{},3,{},1})
-    assert(bad == nil and absent == nil)
+    assert(bad == nil and invalid == "invalid" and absent == nil and unsupported == "unsupported")
     local pair = ray({c,b,a},3,{},2,6)
     for i=1,2 do assert(pair[i][1] == hits[i][1] and pair[i][2] == hits[i][2]) end
     local none = ray(targets,3,{},0,6)
@@ -54,14 +53,21 @@ local function update()
     local inside = ax.query({"ray",dim,point(gate+0.5,0.5),point(1,0),0,{a},1,{},1})
     assert(inside[1][2] == 9 and inside[1][1] == 0 and 1/inside[1][1] > 0)
     local lane = {a,b,c,box(11,1,7),box(12,1,8),box(13,1,9),box(14,1,10)}
-    local partial, budget = ax.query({"ray",dim,point(0,0),point(4,0),10,lane,3,{},7,"normal"})
-    assert(partial == nil and ray({a},3,{},1,6)[1][2] == 9)
-    local function code(s)
-        return if s == "invalid" then 1 elseif s == "unsupported" then 2 elseif s == "budget" then 3 else 0
+    local all, reason = ax.query({"ray",dim,point(0,0),point(4,0),10,lane,3,{},7,"normal"})
+    assert(all, reason)
+    for i=1,7 do
+        local h = all[i]
+        if i<=3 then
+            assert(h[1] == hits[i][1] and h[2] == hits[i][2])
+        else
+            assert(h[1] == i+3 and h[2] == i+7)
+        end
+        for j=1,dim do assert(h[3][j] == normal[j]) end
     end
+    assert(all[8] == nil and ray({a},3,{},1,6)[1][2] == 9)
     score += hits[1][2]
     tick += 1
-    rows[tick] = {dim=dim,hits=hits,mask=filtered[1][2],exclude=excluded[1][2],errors=100*code(invalid)+10*code(unsupported)+code(budget)}
+    rows[tick] = {dim=dim,hits=hits,mask=filtered[1][2],exclude=excluded[1][2],last=all[7][2]}
     if tick == 14 then ax.finish_match({scores={score,gate*2}}) end
 end
 
@@ -71,7 +77,7 @@ local function draw()
         local row = rows[i]
         local a,b,c = row.hits[1],row.hits[2],row.hits[3]
         ax.rect(a[1]*2,a[2],b[1]*2,b[2],row.dim)
-        ax.rect(c[1]*2,c[2],row.mask,row.exclude,row.errors)
+        ax.rect(c[1]*2,c[2],row.mask,row.exclude,row.last)
     end
 end
 return {init=function() end,update=update,draw=draw}
