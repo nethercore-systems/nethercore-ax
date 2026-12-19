@@ -384,13 +384,18 @@ class MaterialImport(unittest.TestCase):
     def skin_refusals(self, exe, source, out, rom, doc):
         asset = source/'mesh.gltf'
         original = asset.read_bytes()
+        # In glTF the skeleton supplies placement. A mesh leaf must not offset it twice.
+        placed = json.loads(original)
+        placed['nodes'][0]['translation'] = [1, 0, 0]
+        asset.write_bytes(json.dumps(placed).encode())
+        self.assertEqual(export(exe, source, out, animated=True), rom)
         for reason, mutate in [
             ('EXT_missing', lambda d: d.update(extensionsRequired=['EXT_missing'])),
             ('material 0: incompatible sampler', lambda d: d['samplers'][0].update(wrapT=33071)),
             ('material 0: disallowed image URI', lambda d: d['images'][0].update(uri='../image0.png')),
             ('material 0: incompatible UVs', lambda d: d['materials'][0]['occlusionTexture'].update(texCoord=1)),
             ('invalid animation sampler', lambda d: d['animations'][1]['channels'][0].update(sampler=99)),
-            ('identity mesh node', lambda d: d['nodes'][0].update(translation=[1,0,0])),
+            ('animate the rig', lambda d: d['animations'][1]['channels'][0]['target'].update(node=0)),
             ('separate views', lambda d: d['accessors'][2].update(bufferView=6)),
         ]:
             bad = json.loads(original)

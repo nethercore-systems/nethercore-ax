@@ -567,6 +567,7 @@ pub struct MeshPass<'a> {
     pipeline: Option<&'a MeshRenderer>,
     frame: Frame,
     uniform: Option<w::Buffer>,
+    palette: Option<(&'a [[f32; 16]], w::Buffer)>,
     pub draws: usize,
     pub pipeline_binds: usize,
     pub view_uploads: usize,
@@ -610,6 +611,7 @@ impl<'a> MeshPass<'a> {
             pipeline: None,
             frame,
             uniform: None,
+            palette: None,
             draws: 0,
             pipeline_binds: 0,
             view_uploads: 0,
@@ -622,7 +624,7 @@ impl<'a> MeshPass<'a> {
         &mut self,
         renderer: &'a MeshRenderer,
         mesh: &Mesh,
-        (draws, palettes, surfaces): (&[Draw], &[[f32; 16]], &[Surface]),
+        (draws, palettes, surfaces): (&[Draw], &'a [[f32; 16]], &[Surface]),
     ) {
         if draws.is_empty() {
             return;
@@ -663,7 +665,6 @@ impl<'a> MeshPass<'a> {
         let entry = |binding, resource| w::BindGroupEntry { binding, resource };
         let mut entries: [_; 5] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
         let mut count = 1;
-        let poses;
         if let Some(images) = &mesh.images {
             entries[count] = entry(2, w::BindingResource::TextureView(images));
             count += 1;
@@ -674,12 +675,23 @@ impl<'a> MeshPass<'a> {
             count += 2;
         }
         if !palettes.is_empty() {
-            poses = buffer(
-                device,
-                "joint palettes",
-                cast_slice(palettes),
-                w::BufferUsages::STORAGE,
-            );
+            // All parts borrow the same immutable palette for the pass lifetime.
+            if self
+                .palette
+                .as_ref()
+                .is_none_or(|(last, _)| !std::ptr::eq(*last, palettes))
+            {
+                self.palette = Some((
+                    palettes,
+                    buffer(
+                        device,
+                        "joint palettes",
+                        cast_slice(palettes),
+                        w::BufferUsages::STORAGE,
+                    ),
+                ));
+            }
+            let (_, poses) = self.palette.as_ref().unwrap();
             entries[count] = entry(1, poses.as_entire_binding());
             count += 1;
         }

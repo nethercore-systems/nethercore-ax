@@ -4,6 +4,8 @@
 
 **Common case.** Select a clip and play it on the skinned mesh; no joint traversal, graphics math or custom controller is required. A small Luau playback helper can advance a clock, loop or clamp using clip duration, and submit a single sampled clip. Zero duration holds the pose. [Select a clip](../luau-reference.md#bind-a-motion) by its unique exact name, positional ID or explicit binding. Only a binding pins the channel content.
 
+One placement draws all material primitives on the same skin. The [cartridge](0004-cartridge-budget-and-export.md#envelope-9-for-rigid-models) holds the rig once. Sample and upload one palette per placement. A rig without animation draws its rest pose. Preserve non-weighted attachment transforms in the same hierarchy, including chains. Only entries in the source joint list can receive vertex weights.
+
 **Explicit control.** A tool can scrub in seconds. A fighting game can hold a particular authored pose for three simulation ticks, pause in hit-stop or seek to the next attack frame. The cart owns its integer move counter and maps it to authored sample times; channels need not have identical key indices. Checkpoint the game counter. Never derive authoritative hit windows or root motion from an interpolated display pose.
 
 Preserve glTF skeletal translation, rotation and scale channels with STEP, LINEAR and CUBICSPLINE interpolation. Rigid skinning (one weight of one) and up to four nonzero joint influences per vertex share the skinning path. Report unsupported channels, excess influences, missing or ambiguous joints rather than silently changing the animation. Skeletal parity does not promise morph targets or every glTF extension.

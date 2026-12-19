@@ -994,7 +994,9 @@ impl App {
             for batch in indices.chunk_by(|&(a, i), &(b, j)| {
                 let left = &assets[a].parts[i].0;
                 let right = &assets[b].parts[j].0;
-                left.renderer == right.renderer && left.mesh.same_bindings(&right.mesh)
+                pose.is_empty()
+                    && left.renderer == right.renderer
+                    && left.mesh.same_bindings(&right.mesh)
             }) {
                 let (id, part) = batch[0];
                 let part = &assets[id].parts[part].0;

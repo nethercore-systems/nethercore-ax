@@ -14,78 +14,36 @@ use gltf::{
 type Result<T> = std::result::Result<T, String>;
 
 impl Document {
-    pub(super) fn rig(
-        &self,
-        primitive: &gltf::Primitive<'_>,
-        data: &[u8],
-        vertices: usize,
-    ) -> Result<skin::Source> {
+    pub(super) fn rig(&self, data: &[u8]) -> Result<(skin::Source, Vec<u32>)> {
         let [skin] = self.skins.as_slice() else {
             return Err("export one skin".into());
         };
-        let clips = self.animations.len();
-        if !(1..=skin::CLIP_SLOTS).contains(&clips) {
+        if self.animations.len() > skin::CLIP_SLOTS {
             return Err("expected named animations fitting the byte clip index".into());
         }
-        let [scene] = self.scenes.as_slice() else {
-            return Err("export one scene".into());
-        };
-        let identity = |index: usize| -> Result<bool> {
-            let raw = &self.raw["nodes"][index];
-            Ok(numbers(raw.get("translation"), [0.; 3])? == [0.; 3]
-                && numbers(raw.get("scale"), [1.; 3])? == [1.; 3]
-                // Both signs represent identity. Never snap an actual turn.
-                && self.node_rotation(index)?.to_array()[..3] == [0.; 3])
-        };
-        // Blender parents the mesh and the root bone under an armature
-        // object. Only an unanimated identity parent leaves both spaces intact.
-        let (roots, extra) = if let [parent] = scene.nodes[..] {
-            let armature = self
-                .nodes
-                .get(parent.value())
-                .ok_or("invalid armature node")?;
-            if armature.mesh.is_some() || armature.skin.is_some() || !identity(parent.value())? {
-                return Err("use an identity armature parent for mesh and skeleton".into());
+        if skin.joints.is_empty() {
+            return Err("expected at least one skin joint".into());
+        }
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node.mesh.is_some() && node.children.as_ref().is_some_and(|v| !v.is_empty()) {
+                return Err(format!(
+                    "node {i}{}: attach children to the rig instead of a weighted mesh",
+                    super::name_suffix(node.name.as_deref())
+                ));
             }
-            (armature.children.as_deref().unwrap_or_default(), 1)
-        } else {
-            (scene.nodes.as_slice(), 0)
-        };
-        let [a, b] = *roots else {
-            return Err(
-                "use separate roots for mesh and skeleton, optionally under an identity armature"
-                    .into(),
-            );
-        };
-        let (mesh, root) = if self.nodes.get(a.value()).is_some_and(|n| n.mesh.is_some()) {
-            (a, b)
-        } else {
-            (b, a)
-        };
-        let m = self.nodes.get(mesh.value()).ok_or("invalid mesh node")?;
-        if m.mesh.map(|i| i.value()) != Some(0)
-            || m.skin.map(|i| i.value()) != Some(0)
-            || m.children.is_some()
-            || !identity(mesh.value())?
-        {
-            return Err(
-                "use one identity mesh node referencing mesh 0 and skin 0; transform the skeleton"
-                    .into(),
-            );
+            if node.skin.map(|s| s.value()) != node.mesh.map(|_| 0) {
+                return Err(format!(
+                    "node {i}{}: use skin 0 on every mesh of this rig",
+                    super::name_suffix(node.name.as_deref())
+                ));
+            }
         }
-        if skin.skeleton.is_some_and(|s| s != root)
-            || skin.joints.len() + 1 + extra != self.nodes.len()
-        {
-            return Err("include the skeleton root and every joint exactly once".into());
-        }
-        let mut slots = vec![None; self.nodes.len()];
-        for (i, &node) in skin.joints.iter().enumerate() {
-            if slots
-                .get_mut(node.value())
-                .ok_or("invalid joint node")?
-                .replace(i)
-                .is_some()
-            {
+        let (tree, order) = self.hierarchy(data)?;
+        let index = |n: usize| order.get(n).copied().ok_or("invalid joint node");
+        let skeleton = skin.skeleton.map(|i| index(i.value())).transpose()?;
+        let mut slots = vec![None; tree.nodes.len()];
+        for (slot, joint) in skin.joints.iter().enumerate() {
+            if slots[index(joint.value())?].replace(slot).is_some() {
                 return Err("duplicate joint node".into());
             }
         }
@@ -102,38 +60,99 @@ impl Document {
                 dst.copy_from_slice(row.as_flattened());
             }
         }
-        let mut order = vec![None; skin.joints.len()];
+
+        // Mesh leaves supply primitives, not pose matrices. Omit Blender's
+        // inert armature wrapper to preserve existing joint numbers and clip
+        // bindings. A transformed or animated ancestor contributes to the pose.
+        let root = &tree.nodes[0];
+        let wrapper = self.scenes[0].nodes.len() == 1
+            && root.count == 0
+            && slots[0].is_none()
+            && skeleton != Some(0)
+            && root.channels.is_empty()
+            && root.local.translation == [0.; 3]
+            && root.local.scale == [1.; 3]
+            && root.local.rotation[..3] == [0.; 3]
+            && tree
+                .nodes
+                .iter()
+                .any(|n| n.parent == Some(0) && n.count != 0)
+            && tree
+                .nodes
+                .iter()
+                .filter(|n| n.parent == Some(0) && n.count == 0)
+                .count()
+                == 1;
+        let mut pose = vec![None; tree.nodes.len()];
+        let mut below = vec![false; tree.nodes.len()];
+        let mut palette = vec![0; skin.joints.len()];
         let mut joints = Vec::new();
-        let mut pending = vec![(root, None)];
-        while let Some((index, parent)) = pending.pop() {
-            let slot = slots
-                .get(index.value())
-                .copied()
-                .flatten()
-                .ok_or("expected a joint node in skeleton")?;
-            let n = &self.nodes[index.value()];
+        for (i, node) in tree.nodes.into_iter().enumerate() {
+            below[i] =
+                skeleton.is_none() || skeleton == Some(i) || node.parent.is_some_and(|p| below[p]);
+            if node.count != 0 {
+                if slots[i].is_some() || skeleton == Some(i) {
+                    return Err("a weighted mesh must be separate from its skeleton".into());
+                }
+                if !node.channels.is_empty() {
+                    return Err(
+                        "animate the rig, not a skinned mesh node; target a joint or attachment"
+                            .into(),
+                    );
+                }
+                continue;
+            }
+            if i == 0 && wrapper {
+                continue;
+            }
+            let parent = node.parent.and_then(|p| pose[p]);
+            if parent.is_none() && !joints.is_empty() {
+                return Err("place joints and attachments under one skeleton root".into());
+            }
             let id = joints.len() as u32;
-            if order[slot].replace(id).is_some() || n.mesh.is_some() || n.skin.is_some() {
-                return Err("cyclic, repeated or ambiguous joint node".into());
-            }
-            if let Some(children) = &n.children {
-                pending.extend(children.iter().rev().map(|&child| (child, Some(id))));
-            }
+            pose[i] = Some(id);
+            // Unweighted nodes still carry local transforms and names. They
+            // never enter the glTF joint-index lookup used by vertex weights.
+            let inverse_bind = if let Some(slot) = slots[i] {
+                if !below[i] {
+                    return Err("joint outside the declared skeleton root".into());
+                }
+                palette[slot] = id;
+                binds[slot]
+            } else {
+                glam::Mat4::IDENTITY.to_cols_array()
+            };
             joints.push(Joint {
-                name: n.name.clone().unwrap_or_default(),
+                name: node.name,
                 parent,
-                inverse_bind: binds[slot],
-                translation: n.translation.unwrap_or_default(),
-                rotation: self.node_rotation(index.value())?.as_quat().to_array(),
-                scale: n.scale.unwrap_or([1.; 3]),
-                channels: Vec::new(),
+                inverse_bind,
+                translation: node.local.translation,
+                rotation: node.local.rotation,
+                scale: node.local.scale,
+                channels: node.channels,
             });
         }
-        if joints.len() != order.len() {
-            return Err("unreachable skin joint".into());
-        }
-        let mut influences = vec![Vec::new(); vertices];
-        let attr = &self.meshes[0].primitives[0].attributes;
+        Ok((
+            skin::Source {
+                clip: String::new(),
+                names: Some(tree.clips),
+                joints,
+                influences: Vec::new(),
+            },
+            palette,
+        ))
+    }
+
+    pub(super) fn influences(
+        &self,
+        raw: &gltf::json::mesh::Primitive,
+        primitive: &gltf::Primitive<'_>,
+        data: &[u8],
+        vertices: usize,
+        order: &[u32],
+    ) -> Result<Vec<skin::Influences>> {
+        let mut influences = vec![skin::Influences::default(); vertices];
+        let attr = &raw.attributes;
         let reader = primitive.reader(|_| Some(data));
         for set in 0..=1 {
             let (j, w) = (
@@ -168,42 +187,18 @@ impl Document {
                     if weight == 0. {
                         continue;
                     }
-                    if row.len() == 4 {
-                        return Err(
-                            "more than four nonzero skin influences; reduce weights at source"
-                                .into(),
-                        );
-                    }
-
                     let id = order
                         .get(slot as usize)
                         .copied()
-                        .flatten()
                         .ok_or("skin joint index out of range")?;
-                    row.push((id, weight));
+                    row.push(id, weight)?;
                 }
             }
         }
-        // The original pair already included two channel counts per joint outside
-        // the key allowance. Charge only additional directory bytes against it.
-        let mut remaining = super::super::IMPORT_WORKSPACE
-            .checked_sub(joints.len() * clips.saturating_sub(2))
-            .ok_or("expanded animation exceeds import allowance")?;
-        let names = self.channels(data, &mut remaining, |node, track| {
-            let slot = slots
-                .get(node)
-                .copied()
-                .flatten()
-                .ok_or("animation must target a joint")?;
-            joints[order[slot].unwrap() as usize].channels.push(track);
-            Ok(())
-        })?;
-        Ok(skin::Source {
-            clip: String::new(),
-            names: Some(names),
-            joints,
-            influences,
-        })
+        for row in &influences {
+            row.validate()?;
+        }
+        Ok(influences)
     }
 
     pub(super) fn channels(

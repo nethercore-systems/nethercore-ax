@@ -198,6 +198,7 @@ fn camera(view: &View, aspect: f32) -> Result<(Vec3, Mat4)> {
 
 struct Command<'a> {
     draw: &'a MeshDraw,
+    palette_start: usize,
     coverage: [Vec2; 2],
     work: usize,
 }
@@ -334,7 +335,10 @@ impl Retained<'_> {
     }
 
     fn compatible(&self, other: &Self) -> bool {
-        self.part.renderer == other.part.renderer
+        // A shared pose spans separate material draws, even for aliased geometry.
+        self.asset.skin_part.is_none()
+            && other.asset.skin_part.is_none()
+            && self.part.renderer == other.part.renderer
             && self.joints() == other.joints()
             && self.part.mesh.same_bindings(&other.part.mesh)
     }
@@ -645,7 +649,7 @@ impl<'a> Scene<'a> {
     ) -> Result<PreparedViews<'v>> {
         let mut cameras = [(Vec3::ZERO, Mat4::IDENTITY); MAX_SLOTS];
         let mut palettes = vec![[0.; 16]; palette_bytes / 64];
-        let mut remaining = palettes.as_mut_slice();
+        let mut cursor = 0;
         let mut commands: Vec<Command<'v>> =
             Vec::with_capacity(views.iter().map(|v| v.meshes.len()).sum());
         let layout = Viewports::for_views(views);
@@ -660,9 +664,9 @@ impl<'a> Scene<'a> {
             for draw in &view.meshes {
                 let retained = &self.assets[draw.asset];
                 let asset = &retained.asset;
-                let pose: &[[f32; 16]] = if let Some(skin) = asset.skin {
-                    let (pose, rest) = remaining.split_at_mut(skin.joint_count());
-                    remaining = rest;
+                if let Some(skin) = asset.skin.filter(|_| !asset.shares_pose()) {
+                    let pose = &mut palettes[cursor..cursor + skin.joint_count()];
+                    cursor += pose.len();
                     match draw.motion {
                         Motion::Rest => skin.sample(None, pose),
                         Motion::Clip(clip, t) => skin.sample_clip(clip.into(), Some(t), pose),
@@ -678,10 +682,10 @@ impl<'a> Scene<'a> {
                         }
                     }
                     .map_err(|_| unsupported("pose_range"))?;
-                    pose
-                } else {
-                    &[]
-                };
+                }
+                // The VM expands a placement into consecutive parts in ROM order.
+                let palette_start = cursor - retained.joints();
+                let pose = &palettes[palette_start..cursor];
                 let triangles = retained.part.mesh.triangles(1);
                 let (estimate, coverage) = retained
                     .part
@@ -707,6 +711,7 @@ impl<'a> Scene<'a> {
                 // view boundary, or a potential depth tie.
                 let command = Command {
                     draw,
+                    palette_start,
                     coverage,
                     work: cost,
                 };
@@ -733,7 +738,6 @@ impl<'a> Scene<'a> {
         if work > surface::MAX_TRIANGLE_PIXELS {
             let mut remaining_faces = surface::MAX_TRIANGLE_PIXELS / Command::REFINE_PIXELS;
             let mut recorded = commands.as_mut_slice();
-            let mut poses = palettes.as_slice();
             work = hud_pixels.saturating_mul(2);
             for (i, view) in views.iter().enumerate() {
                 let [_, _, width, height] = layout.rect(size, i);
@@ -741,8 +745,7 @@ impl<'a> Scene<'a> {
                 recorded = rest;
                 for command in batch {
                     let retained = &self.assets[command.draw.asset];
-                    let (pose, tail) = poses.split_at(retained.joints());
-                    poses = tail;
+                    let pose = &palettes[command.palette_start..][..retained.joints()];
                     command.refine(
                         retained,
                         pose,
@@ -776,7 +779,6 @@ impl<'a> Scene<'a> {
     ) -> Result<(usize, usize, usize)> {
         let device = &self.device;
         let views = plan.views;
-        let mut palettes = plan.palettes.as_slice();
         let mut commands = plan.commands.as_slice();
         let layout = Viewports::for_views(views);
         let [span, rows] = layout.extent(size);
@@ -805,8 +807,8 @@ impl<'a> Scene<'a> {
                 let first = &self.assets[batch[0].draw.asset];
                 let mut draws = Vec::with_capacity(batch.len());
                 let mut surfaces = Vec::with_capacity(if extended { batch.len() } else { 0 });
-                let (poses, remaining) = palettes.split_at(first.joints() * batch.len());
-                palettes = remaining;
+                let poses =
+                    &plan.palettes[batch[0].palette_start..][..first.joints() * batch.len()];
                 for command in batch {
                     let draw = command.draw;
                     let retained = &self.assets[draw.asset];
@@ -1001,7 +1003,9 @@ impl<'a> Scene<'a> {
                 if stride.replace(joints) != Some(joints) {
                     view_uploads += 1;
                 }
-                palette_bytes += joints * 64;
+                if !retained.asset.shares_pose() {
+                    palette_bytes += joints * 64;
+                }
             }
         }
         let canvas = |i: usize, view: &View| {

@@ -33,13 +33,16 @@ pub fn inspect_mesh(
                 "id": m.id, "stored": entry.stored, "decoded": decoded,
                 "compression": if entry.packing.is_some() { "zlib" } else { "none" },
                 "packing": entry.packing, "surface": m.has_surface(), "images": images,
-                "clips": m.skin.map(|s| json!({
+                "clips": m.skin.filter(|_| !m.shares_pose()).map(|s| json!({
                     "ids": s.clip_ids().collect::<Vec<_>>(),
                     "named": s.named().map(|n| n.collect::<Vec<_>>()),
                     "bindings": s.bindings().collect::<Vec<_>>()
                 }))
             });
-            if let Some(skin) = m.skin {
+            if let Some(part) = m.skin_part {
+                item["skin_part"] = json!(part + 1);
+            }
+            if let Some(skin) = m.skin.filter(|_| !m.shares_pose()) {
                 item["joints"] = Value::Array(skin.nodes().map(|(name, parent, local)| {
                     json!({"name": name, "parent": parent.map(|p| p+1), "local": local})
                 }).collect());
@@ -63,6 +66,10 @@ pub fn inspect_mesh(
         let mut models = json!({});
         for m in rom.models() {
             let id = meshes[m.first]["id"].as_str().unwrap();
+            if m.rig.is_some() {
+                models[id] = json!({"first":m.first+1,"count":m.parts,"skin":m.first+1});
+                continue;
+            }
             let mut instances = 0u64;
             let mut channels = 0u64;
             let nodes: Vec<_> = m

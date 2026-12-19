@@ -225,7 +225,10 @@ impl Rom<'_> {
     pub(crate) fn declarations(
         &self,
     ) -> impl Iterator<Item = (usize, mesh::StaticMesh<'_>, Option<model::Model<'_>>)> {
-        self.groups().map(|(i, model)| (i, self.part(i), model))
+        self.groups().map(|(i, model)| {
+            let first = self.part(i).link_rig(model, 0).expect("validated model");
+            (i, first, model)
+        })
     }
     /// One logical asset per declaration, with the rest-pose placements of its shared meshes.
     pub fn assets(&self) -> impl Iterator<Item = super::MeshAsset<'_>> {
@@ -237,12 +240,20 @@ impl Rom<'_> {
     }
     fn entries(&self) -> impl Iterator<Item = (mesh::StaticMesh<'_>, mesh::Entry, usize)> {
         let mut start = 0;
-        std::iter::once(self.first)
-            .chain(self.rest.iter().copied())
-            .filter(|e| e.end != 0)
-            .enumerate()
-            .map(move |(index, e)| {
-                let mut part = self.part(index);
+        self.groups()
+            .flat_map(|(base, group)| {
+                (0..group.map_or(1, |m| m.parts)).map(move |i| (base + i, group, i))
+            })
+            .map(move |(index, group, i)| {
+                let e = if index == 0 {
+                    self.first
+                } else {
+                    self.rest[index - 1]
+                };
+                let mut part = self
+                    .part(index)
+                    .link_rig(group, i)
+                    .expect("validated model");
                 if let Some(owner) = (e.paint as usize).checked_sub(1) {
                     part = part
                         .with_paint(self.part(owner), index - owner)
@@ -683,9 +694,11 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             for (start, group) in groups(count, model_directory(table)) {
                 for i in 0..group.map_or(1, |m| m.parts) {
                     let index = start + i;
-                    let part = raw_part(&mesh, first, &rest, index);
-                    if group.is_some() && part.skin.is_some() {
-                        return Err(invalid(model_at, "skinned part in rigid model"));
+                    let part = raw_part(&mesh, first, &rest, index)
+                        .link_rig(group, i)
+                        .map_err(|e| invalid(model_at, e))?;
+                    if group.is_some_and(|m| m.rig.is_some()) {
+                        part.validate_weights().map_err(|e| invalid(mesh_at, e))?;
                     }
                     if let Some(owner) = group.and_then(|m| m.paint(i)) {
                         let owner = start + owner;

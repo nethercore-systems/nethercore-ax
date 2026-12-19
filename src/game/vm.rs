@@ -92,7 +92,12 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
             b"text" => return hud::record(l, meter, "text"),
             _ => ffi::lua_error(l),
         };
-        charge_draw(l, meter, name, ffi::lua_tointeger(l, 2), fields as u32 + 1);
+        let mut work = fields as u32 + 1;
+        if name == "mesh" && ffi::lua_gettop(l) >= 5 {
+            let parts = ffi::lua_tointeger(l, 5) as u32;
+            work += parts.saturating_sub(1) * View::MODEL_PART;
+        }
+        charge_draw(l, meter, name, ffi::lua_tointeger(l, 2), work);
         // Only ordinary named meshes pass an affine here. Translation-only
         // calls have an identity basis. Models validate each composed node
         // in submit, before expanding its primitives.
@@ -203,7 +208,11 @@ impl Vm {
                 (skin.motions(), ids)
             })
             .collect();
-        let groups = || rom.into_iter().flat_map(|r| r.models());
+        let groups = || {
+            rom.into_iter()
+                .flat_map(|r| r.models())
+                .filter(|m| m.rig.is_none())
+        };
         let bindings: Vec<_> = groups().map(|m| m.bindings()).collect();
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
@@ -267,12 +276,12 @@ impl Vm {
             let mut models = bindings.iter().zip(rigid);
             for (index, mesh, model) in assets() {
                 ffi::lua_pushlstring(l, mesh.id.as_ptr().cast(), mesh.id.len());
-                ffi::lua_createtable(l, 3, 0);
+                ffi::lua_createtable(l, 4, 0);
                 ffi::lua_pushnumber(l, index as f64);
                 ffi::lua_rawseti(l, -2, 1);
                 ffi::lua_pushnumber(l, f64::from(mesh.images.map_or(0, |i| i.layers)));
                 ffi::lua_rawseti(l, -2, 2);
-                if let Some(model) = model {
+                if let Some(model) = model.filter(|m| m.rig.is_none()) {
                     let (keys, &hierarchy) = models.next().expect("prepared hierarchy");
                     models::push(l, model, keys, hierarchy);
                     ffi::lua_rawseti(l, -2, 3);
@@ -280,6 +289,10 @@ impl Vm {
                     let ((bindings, ids), &hierarchy) = keys.next().expect("prepared skin");
                     models::push_skin(l, skin, bindings, ids, hierarchy);
                     ffi::lua_rawseti(l, -2, 3);
+                    if let Some(model) = model {
+                        ffi::lua_pushinteger(l, model.parts as _);
+                        ffi::lua_rawseti(l, -2, 4);
+                    }
                 }
                 ffi::lua_rawset(l, -3);
                 count += 1;
@@ -686,12 +699,20 @@ impl Vm {
                         maps: [base, orm, normal, light[3]].map(|id| id as u32),
                     },
                 };
-                if ffi::lua_rawgeti(l, -1, 0) != ffi::LUA_TNIL {
-                    models::append(l, draw, &mut meshes, total);
-                } else if meshes.len() < total {
-                    meshes.push(draw);
-                } else {
-                    ffi::lua_error(l);
+                match ffi::lua_rawgeti(l, -1, 0) {
+                    ffi::LUA_TBUFFER => models::append(l, draw, &mut meshes, total),
+                    ffi::LUA_TNIL if meshes.len() < total => meshes.push(draw),
+                    ffi::LUA_TNUMBER => {
+                        // Expand one placement. Each primitive keeps its imported paint.
+                        let parts = ffi::lua_tointeger(l, -1) as usize;
+                        if parts > total - meshes.len() {
+                            ffi::lua_error(l);
+                        }
+                        for asset in draw.asset..draw.asset + parts {
+                            meshes.push(super::MeshDraw { asset, ..draw });
+                        }
+                    }
+                    _ => ffi::lua_error(l),
                 }
                 ffi::lua_pop(l, 2);
             }

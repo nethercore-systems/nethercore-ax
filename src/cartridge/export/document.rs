@@ -499,7 +499,11 @@ impl Project {
                     .transpose()?;
                 let mut parts = Vec::with_capacity(prepared.parts.len());
                 for (i, bytes) in prepared.parts.iter().enumerate() {
-                    let mut part = crate::cartridge::StaticMesh::layout(bytes)?;
+                    let mut part =
+                        crate::cartridge::StaticMesh::layout(bytes)?.link_rig(model, i)?;
+                    if model.is_some_and(|m| m.rig.is_some()) {
+                        part.validate_weights()?;
+                    }
                     if let Some(owner) = model.and_then(|m| m.paint(i)) {
                         part = part.with_paint(
                             crate::cartridge::StaticMesh::layout(&prepared.parts[owner])?,

@@ -149,7 +149,11 @@ fn lines(v: &Value) -> Vec<String> {
                     rows.push(format!("  Clip {id}"));
                 }
             }
-            rows.push("  Two poses per clip. Continuous playback unavailable.".into());
+            if ids.is_empty() {
+                rows.push("  Rest pose. No animation clips.".into());
+            } else {
+                rows.push("  Two poses per clip. Continuous playback unavailable.".into());
+            }
         }
         if let Some(records) = block["records"].as_object() {
             rows.push("  Scene preview unavailable. Records only.".into());
@@ -319,38 +323,57 @@ impl<'a> Model<'a> {
     ) -> Result<Self> {
         let m = &asset.parts[0];
         // Geometry alone must fit before walking it. Upload also admits padded image rows.
-        if m.geometry().len() > budgets.remaining(Pool::Temporary) {
+        if asset
+            .parts
+            .iter()
+            .any(|part| part.geometry().len() > budgets.remaining(Pool::Temporary))
+        {
             return Err("mesh_staging".into());
         }
-        let count = m.skin.map_or(0, |s| s.joint_count() * s.clip_count() * 2);
+        let count = m
+            .skin
+            .map_or(0, |s| s.joint_count() * (s.clip_count() * 2).max(1));
         let cpu = budgets
             .reserve(Pool::Resident, count * 64)
             .map_err(|_| "pose budget")?;
         let mut poses = Vec::new();
-        let [lo, hi] = m.bounds.map(Vec3::from);
-        let mut arithmetic_extent = lo.abs().max(hi.abs());
+        let mut arithmetic_extent = Vec3::ZERO;
         if let Some(skin) = m.skin {
-            arithmetic_extent = Vec3::ZERO;
+            let extent = asset
+                .parts
+                .iter()
+                .flat_map(|part| part.bounds)
+                .fold(Vec3::ZERO, |extent, p| extent.max(Vec3::from(p).abs()));
+            let bounds = [(-extent).to_array(), extent.to_array()];
             let mut names = skin.named();
-            for i in 0..skin.clip_count() {
-                for t in [
-                    0.,
-                    names.as_mut().map_or(0.5, |n| n.next().unwrap().1 * 0.5),
-                ] {
-                    let mut pose = vec![[0.; 16]; skin.joint_count()];
-                    skin.sample_clip(i, Some(t), &mut pose)?;
-                    // Check every joint, including intermediates that cancel in the blend.
-                    let [_, extent] = surface::pose_bounds(m.bounds, &pose)?;
-                    arithmetic_extent = arithmetic_extent.max(extent.into());
-                    poses.push(pose);
-                }
+            for frame in 0..(skin.clip_count() * 2).max(1) {
+                let t = if skin.clip_count() == 0 {
+                    None
+                } else if frame % 2 == 0 {
+                    Some(0.)
+                } else {
+                    Some(names.as_mut().map_or(0.5, |n| n.next().unwrap().1 * 0.5))
+                };
+                let mut pose = vec![[0.; 16]; skin.joint_count()];
+                skin.sample_clip(frame / 2, t, &mut pose)?;
+                // Check every joint, including intermediates that cancel in the blend.
+                let [_, extent] = surface::pose_bounds(bounds, &pose)?;
+                arithmetic_extent = arithmetic_extent.max(extent.into());
+                poses.push(pose);
             }
         }
-        let fit = if asset.is_model {
+        let fit = if asset.is_model && m.skin.is_none() {
             None
         } else {
-            let mut fit = super::Fit::new(m.displayed_bounds(&poses, budgets)?);
-            fit.extent = arithmetic_extent;
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for part in &asset.parts {
+                let [a, b] = part.displayed_bounds(&poses, budgets)?;
+                lo = lo.min(a.into());
+                hi = hi.max(b.into());
+            }
+            let mut fit = super::Fit::new([lo.to_array(), hi.to_array()]);
+            fit.extent = fit.extent.max(arithmetic_extent);
             Some(fit)
         };
         let mut placement = placement(

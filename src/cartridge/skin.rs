@@ -32,7 +32,7 @@ pub(super) struct Source {
     pub clip: String,
     #[serde(skip)]
     pub names: Option<Vec<String>>,
-    pub influences: Vec<Vec<(u32, f32)>>,
+    pub influences: Vec<Influences>,
     pub joints: Vec<Joint>,
 }
 
@@ -70,6 +70,101 @@ pub(super) fn interpolation(name: &str) -> Result<(u8, usize)> {
     }
 }
 
+/// One ordinary skin or the vertex weights of a primitive on a shared rig.
+#[derive(Deserialize)]
+#[serde(from = "Source")]
+pub(super) enum Binding {
+    Inline(Source),
+    Shared {
+        influences: Vec<Influences>,
+        motion: Option<f64>,
+    },
+}
+
+impl From<Source> for Binding {
+    fn from(source: Source) -> Self {
+        Self::Inline(source)
+    }
+}
+
+impl Binding {
+    pub fn influences(&self) -> &[Influences] {
+        match self {
+            Self::Inline(s) => &s.influences,
+            Self::Shared { influences, .. } => influences,
+        }
+    }
+
+    pub fn translation_bound(&self) -> Option<f64> {
+        match self {
+            Self::Inline(s) => s.translation_bound(),
+            Self::Shared { motion, .. } => *motion,
+        }
+    }
+}
+
+// Four fixed lanes match the ROM and avoid allocating a list for every vertex.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(try_from = "Vec<(u32, f32)>")]
+pub(super) struct Influences {
+    indices: [u32; 4],
+    weights: [f32; 4],
+}
+
+impl TryFrom<Vec<(u32, f32)>> for Influences {
+    type Error = &'static str;
+
+    fn try_from(pairs: Vec<(u32, f32)>) -> Result<Self> {
+        // mesh.json lists only active influences. glTF pads each set to four.
+        if !(1..=4).contains(&pairs.len()) {
+            return Err("expected one to four influences per vertex");
+        }
+        let mut row = Self::default();
+        for (i, weight) in pairs {
+            row.push(i, weight)?;
+        }
+        row.validate()?;
+        Ok(row)
+    }
+}
+
+impl Influences {
+    pub fn push(&mut self, joint: u32, weight: f32) -> Result<()> {
+        if weight <= 0. {
+            return Err("supply positive weights; omit unused influences");
+        }
+        let i = self
+            .weights
+            .iter()
+            .position(|&w| w == 0.)
+            .ok_or("more than four nonzero skin influences; reduce weights at source")?;
+        self.indices[i] = joint;
+        self.weights[i] = weight;
+        Ok(())
+    }
+
+    pub fn validate(self) -> Result<()> {
+        let Self { indices, weights } = self;
+        for (i, &weight) in weights.iter().enumerate() {
+            let index = indices[i];
+            if !(0.0..=1.0).contains(&weight)
+                || weight > 0. && (indices[..i].contains(&index) || i > 0 && weights[i - 1] == 0.)
+            {
+                return Err("invalid weight or duplicate influence");
+            }
+        }
+        if (weights.into_iter().map(f64::from).sum::<f64>() - 1.).abs() > 1e-6 {
+            return Err("skin weights must sum to one");
+        }
+        Ok(())
+    }
+
+    pub fn write(self, out: &mut Vec<u8>) {
+        out.extend(self.indices.into_iter().flat_map(u32::to_le_bytes));
+        out.extend(self.weights.into_iter().flat_map(f32::to_le_bytes));
+    }
+}
+
 impl Source {
     // Bound the shared binary32 palette, including bind and interior samples.
     // STEP/linear translations stay in the key hull before rounding. Allow
@@ -101,29 +196,10 @@ impl Source {
         Some(bound)
     }
 
-    pub fn vertex(&self, i: usize, out: &mut Vec<u8>) -> Result<()> {
-        let row = &self.influences[i];
-        if !(1..=4).contains(&row.len()) {
-            return Err("expected one to four influences per vertex");
-        }
-        let mut indices = [0u32; 4];
-        let mut weights = [0f32; 4];
-        for (k, &(joint, weight)) in row.iter().enumerate() {
-            if weight <= 0. {
-                return Err("supply positive weights; omit unused influences");
-            }
-            indices[k] = joint;
-            weights[k] = weight;
-        }
-        out.extend(indices.into_iter().flat_map(u32::to_le_bytes));
-        out.extend(weights.into_iter().flat_map(f32::to_le_bytes));
-        Ok(())
-    }
-
-    pub fn encode(self, out: &mut Vec<u8>, version: u8) -> Result<()> {
+    pub fn encode(self, out: &mut Vec<u8>, store_count: bool) -> Result<()> {
         let clips = self.names.as_ref().map_or(1, Vec::len);
         if let Some(names) = &self.names {
-            if version >= 8 {
+            if store_count {
                 out.push(u8::try_from(clips - 1).map_err(|_| "invalid clip count")?);
             }
             let mut durations = vec![0f32; clips];
@@ -378,25 +454,34 @@ impl<'a> Skin<'a> {
     }
 
     pub(super) fn layout(mut data: &'a [u8], version: u8) -> Result<Self> {
-        let (clip, names, clips) = if version != 2 {
-            let clips = if version >= 8 {
-                usize::from(take(&mut data, 1)?[0]) + 1
-            } else {
-                2
-            };
-            let start = data;
-            for _ in 0..clips {
-                Self::metadata(&mut data)?;
-            }
-            ("clip-0", &start[..start.len() - data.len()], clips)
-        } else {
+        if version == 2 {
             let len = take(&mut data, 1)?[0] as usize;
             let id = std::str::from_utf8(take(&mut data, len)?)
                 .ok()
                 .filter(|s| valid_id(s))
                 .ok_or("invalid clip ID")?;
-            (id, &data[..0], 1)
+            return Self::read(data, Some(id), 1);
+        }
+        let clips = if version >= 8 {
+            usize::from(take(&mut data, 1)?[0]) + 1
+        } else {
+            2
         };
+        Self::read(data, None, clips)
+    }
+
+    pub(super) fn read(mut data: &'a [u8], legacy: Option<&'a str>, clips: usize) -> Result<Self> {
+        if clips > CLIP_SLOTS {
+            return Err("invalid skin clip count");
+        }
+        let clip = legacy.unwrap_or(if clips == 0 { "" } else { "clip-0" });
+        let start = data;
+        if legacy.is_none() {
+            for _ in 0..clips {
+                Self::metadata(&mut data)?;
+            }
+        }
+        let names = &start[..start.len() - data.len()];
         let tag = word(take(&mut data, 4)?);
         let count = (tag & !LABELED) as usize;
         if count == 0 || count > data.len() / (64 + 44 + clips) {
@@ -425,25 +510,21 @@ impl<'a> Skin<'a> {
         self.binds.len() / 64
     }
 
-    pub(super) fn validate(self, vertices: impl Iterator<Item = &'a [u8]>) -> Result<()> {
+    pub(super) fn validate_vertices(self, vertices: impl Iterator<Item = &'a [u8]>) -> Result<()> {
         for vertex in vertices {
             let (indices, weights) = influences(vertex);
-            for (i, &weight) in weights.iter().enumerate() {
-                let index = indices[i];
-                if index as usize >= self.joint_count() {
-                    return Err("skin joint index out of range");
-                }
-                if !(0.0..=1.0).contains(&weight)
-                    || weight > 0.
-                        && (indices[..i].contains(&index) || i > 0 && weights[i - 1] == 0.)
-                {
-                    return Err("invalid weight or duplicate influence");
-                }
+            if indices
+                .iter()
+                .any(|&index| index as usize >= self.joint_count())
+            {
+                return Err("skin joint index out of range");
             }
-            if (weights.into_iter().map(f64::from).sum::<f64>() - 1.).abs() > 1e-6 {
-                return Err("skin weights must sum to one");
-            }
+            Influences { indices, weights }.validate()?;
         }
+        Ok(())
+    }
+
+    pub(super) fn validate(self) -> Result<()> {
         for bind in self.binds.chunks_exact(64) {
             let m: [f32; 16] = floats(bind);
             let affine = std::array::from_fn(|i| m[i + i / 3]);
@@ -498,7 +579,7 @@ impl<'a> Skin<'a> {
 
     pub fn named(self) -> Option<impl Iterator<Item = (&'a str, f32)>> {
         let mut data = self.names;
-        (!data.is_empty()).then(|| {
+        (self.clips == 0 || !data.is_empty()).then(|| {
             (0..self.clips)
                 .map(move |_| Self::metadata(&mut data).expect("validated clip directory"))
         })
@@ -540,7 +621,7 @@ impl<'a> Skin<'a> {
             model::Bindings::labels(self.named().into_iter().flatten().map(|(n, _)| n));
         // Source-order IDs win over display names with the same spelling.
         labels.retain(|n, _| Self::position(n.as_bytes()).is_none());
-        let keys = if self.names.is_empty() {
+        let keys = if self.clips != 0 && self.names.is_empty() {
             vec![self.clip.to_owned()]
         } else {
             self.bindings().collect()
@@ -580,7 +661,7 @@ impl<'a> Skin<'a> {
         seconds: Option<f32>,
         palette: &mut [[f32; 16]],
     ) -> Result<()> {
-        if index >= self.clips {
+        if index >= self.clips && !(self.clips == 0 && index == 0 && seconds.is_none()) {
             return Err("invalid clip index");
         }
         if seconds.is_some_and(|t| !t.is_finite()) || palette.len() != self.joint_count() {
