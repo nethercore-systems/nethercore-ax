@@ -2525,6 +2525,22 @@ fn surface_admission() {
                     let err = host
                         .event(events, WindowEvent::RedrawRequested)
                         .unwrap_err();
+                    // The check used its second, already recorded size. A live
+                    // resize first needs space to replace the original commands.
+                    assert_eq!((err.exit, err.reason), (5, "recording_memory"));
+                    assert!(host.frames[0].views.is_empty());
+                    assert_eq!(host.active.as_ref().unwrap().1.acquisitions, 1);
+                    drop(temp);
+                    let (game, seats) = host.preview.as_mut().unwrap();
+                    host.frames[0]
+                        .refresh(game, seats, Screen::new(CHECK_SIZES[1]), b)
+                        .unwrap();
+                    let temp = b
+                        .reserve(Pool::Temporary, b.remaining(Pool::Temporary))
+                        .unwrap();
+                    let err = host
+                        .event(events, WindowEvent::RedrawRequested)
+                        .unwrap_err();
                     assert_eq!((err.exit, err.reason), (6, "frame_staging"));
                     drop(temp);
                     assert!(
