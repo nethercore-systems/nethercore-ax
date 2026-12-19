@@ -342,9 +342,11 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     // Draw a later model three ways. A reflected, nonuniform basis makes
     // reassociating parent multiplications visible in the final transforms.
     let placements = r#"    local w = {0.12,0,-1.75, 0,0.7,0, -0.9,0,-0.08, 3.1,0,-12.2}
-    ax.mesh("bay40", w, {glow=0.25})
-    local a = ax.model("bay40", w, {glow=0.25})
-    local b = ax.model("bay40", w, {glow=0.25, nodes={}})
+    ax.mesh("bay40", w, {glow=0.25}, {cast_shadow=false})
+    local a = ax.model("bay40", w, {glow=0.25, cast_shadow=false})
+    local b = ax.model("bay40", w, {glow=0.25, nodes={
+        Crane={cast_shadow=false}, Freight={cast_shadow=true},
+    }})
     for i=1,12 do assert(a.Lamp[i] == b.Lamp[i]) end
     ax.canvas(320, 180)"#;
     fs::write(
@@ -378,6 +380,9 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     assert_eq!(parts[..16], parts[16..32]);
     assert_eq!(parts[..16], parts[32..48]);
     assert_ne!(parts[0].asset, parts[48].asset);
+    // A disabled root also excludes descendants. Other placements still cast.
+    assert!(parts[..48].iter().all(|p| !p.casts_shadow()));
+    assert!(parts[48..].iter().all(|p| p.casts_shadow()));
     let draw = serde_json::to_value(diagnostics.draw_usage().unwrap()).unwrap();
     assert_eq!(
         draw[0]["mesh"],

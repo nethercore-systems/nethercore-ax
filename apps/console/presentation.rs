@@ -16,8 +16,8 @@ use ax_core::cartridge::{
 use ax_core::game::{MeshDraw, Motion, Screen, Viewports};
 use ax_core::input::MAX_SLOTS;
 use ax_graphics::{
-    Blit, Clusters, DEPTH, Draw, HDR, Material, MeshPass, MeshStreams, MeshView, Surface, Targets,
-    attachment,
+    Blit, Clusters, DEPTH, Draw, HDR, Material, MeshPass, MeshStats, MeshStreams, MeshView,
+    Surface, Targets, attachment,
     canvas::{self, Bitmap, Canvas, Scale},
     display::Display,
     texture,
@@ -176,7 +176,7 @@ fn play_size(monitor: Option<PhysicalSize<u32>>) -> [u32; 2] {
 fn has_overrides(view: &View) -> bool {
     view.meshes
         .iter()
-        .any(|m| m.rgb.is_none() || m.surface != Surface::default())
+        .any(|m| m.rgb.is_none() || m.color_surface() != Surface::default())
 }
 
 fn camera(view: &View, aspect: f32) -> Result<(Vec3, Mat4)> {
@@ -827,7 +827,7 @@ impl<'a> Scene<'a> {
                             if draw.rgb.is_none() {
                                 retained.part.mesh.material().1
                             } else {
-                                draw.surface
+                                draw.color_surface()
                             },
                             cameras[i].1,
                             origin,
@@ -904,14 +904,14 @@ impl<'a> Scene<'a> {
         size: [u32; 2],
         mesh_queries: Option<&w::QuerySet>,
         hdr: Option<(&w::Buffer, u32)>,
-    ) -> Result<(usize, usize, usize)> {
+    ) -> Result<MeshStats> {
         let device = &self.device;
         let views = plan.views;
         let mut commands = plan.commands.as_slice();
         let layout = Viewports::for_views(views);
         let [span, rows] = layout.extent(size);
         let source = self.blit.source(device, &target.color);
-        let (mut indexed, mut pipeline_binds, mut view_uploads) = (0, 0, 0);
+        let mut stats = MeshStats::default();
         for (i, view) in views.iter().enumerate() {
             let [left, top, visible, height] = layout.rect(size, i);
             target.viewport = [visible, height];
@@ -945,7 +945,7 @@ impl<'a> Scene<'a> {
                             let draw = command.draw;
                             let retained = &self.assets[draw.asset];
                             let offset = Vec3::from(draw.offset);
-                            let s = draw.surface;
+                            let s = draw.color_surface();
                             if !s.glow.is_finite() || s.glow < 0. {
                                 return Err(fault("material"));
                             }
@@ -1007,13 +1007,8 @@ impl<'a> Scene<'a> {
                 }
                 for (layer, &clip) in lights.projections().iter().enumerate() {
                     let mut pass = MeshPass::shadow(device, encoder, maps, layer, clip);
-                    for batch in &retained {
-                        pass.submit(batch);
-                    }
-                    let pass = pass.finish();
-                    indexed += pass.draws;
-                    pipeline_binds += pass.pipeline_binds;
-                    view_uploads += pass.view_uploads;
+                    shadows::submit(&mut pass, &retained, visible_commands);
+                    stats += pass.finish();
                 }
             }
             let mut pass = MeshPass::new(device, encoder, target, mesh_view, plan.layers[i]);
@@ -1021,10 +1016,7 @@ impl<'a> Scene<'a> {
             for batch in retained.into_iter().map(Ok).chain(batches) {
                 pass.submit(&batch?);
             }
-            let pass = pass.finish();
-            indexed += pass.draws;
-            pipeline_binds += pass.pipeline_binds;
-            view_uploads += pass.view_uploads;
+            stats += pass.finish();
             if let Some(set) = mesh_queries {
                 encoder.write_timestamp(set, 2 + 2 * i as u32);
             }
@@ -1060,7 +1052,7 @@ impl<'a> Scene<'a> {
                 [left as f32, top as f32, span as f32, rows as f32],
             );
         }
-        Ok((indexed, pipeline_binds, view_uploads))
+        Ok(stats)
     }
 
     fn frame(
@@ -1433,7 +1425,7 @@ impl<'a> Scene<'a> {
             set
         });
         let begin = Instant::now();
-        let (indexed, pipeline_binds, actual_uploads) = self.record_views(
+        let stats = self.record_views(
             &mut encoder,
             (&output_view, &mut attachments.scene, &shadows),
             &plan,
@@ -1444,7 +1436,7 @@ impl<'a> Scene<'a> {
                 .filter(|_| hdr_bytes != 0)
                 .map(|b| (b, hdr_stride)),
         )?;
-        debug_assert_eq!(view_uploads + shadows.uploads, actual_uploads);
+        debug_assert_eq!(view_uploads + shadows.uploads, stats.view_uploads);
         let mesh_encode_ns = begin.elapsed().as_nanos();
         if let (Some((resident, graphics)), Some(upload)) = (charges, &mut upload) {
             self.bitmap = Some((
@@ -1543,7 +1535,7 @@ impl<'a> Scene<'a> {
             "draw_work":views.iter().map(|v| v.work_units).collect::<Vec<_>>(),
             "triangle_pixels":plan.triangle_pixels+shadows.work,"triangle_pixel_budget":surface::MAX_TRIANGLE_PIXELS,
             "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
-            "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes,"blended_instances":&plan.layers[..count],"pipeline_binds":pipeline_binds,"view_uploads":actual_uploads,"indexed_draws":indexed,"bind_groups":indexed+count+batches+usize::from(batches != 0)+usize::from(divisor!=1),
+            "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes,"blended_instances":&plan.layers[..count],"pipeline_binds":stats.pipeline_binds,"view_uploads":stats.view_uploads,"indexed_draws":stats.draws,"bind_groups":stats.bind_groups+count+batches+usize::from(batches != 0)+usize::from(divisor!=1),
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":scene_bytes+shadows.bytes+hud.bytes()+hud.texel_bytes(),"charges":usage(self.budgets)});
         if shadows.requested != 0 {
             metrics["shadows"] = shadows.report();
@@ -1602,7 +1594,7 @@ impl<'a> Scene<'a> {
                     let surface = if draw.rgb.is_none() {
                         self.assets[draw.asset].part.mesh.material().1
                     } else {
-                        draw.surface
+                        draw.color_surface()
                     };
                     samples[surface.maps.iter().filter(|&&id| id != 0).count()] += 1;
                 }
