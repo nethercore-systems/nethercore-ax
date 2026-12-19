@@ -390,6 +390,17 @@ def check_distribution(bin_dir, root, env):
     for name in ('case-0', 'replay-0', 'straight-0'):
         music = json.loads((stage / name / 'report.json').read_bytes())['audio']['music']
         assert (music['starts'], music['wraps'], music['peak_players'], music['errors']) == (2, 1, 1, 0)
+    # A dotted plan is a local file. Only the complete numeric range wins over a file.
+    replay = 'run game.axrom --replay case-0.axr'
+    (stage / '0..2.toml').write_bytes(b'version=1\nstart=0\nend=2\n')
+    (stage / '0..2').write_bytes(b'bad plan')
+    for arg, out in [('0..2.toml', 'dotted'), ('0..2', 'ticks')]:
+        cli(console, stage, env, f'{replay} --audio {arg} --out {out}')
+    audio = json.loads((stage / 'dotted/report.json').read_bytes())['audio']
+    assert audio['plan_sha256'] == digest((stage / '0..2.toml').read_bytes())
+    assert (stage / 'dotted/mix.wav').read_bytes() == (stage / 'ticks/mix.wav').read_bytes()
+    refused = cli(console, stage, env, f'{replay} --audio ../mix.toml --out parent', 2)
+    assert b'unsafe_path (audio)' in refused.stderr and b'bare file name' in refused.stderr
     plan = root / 'band/encore.toml'
     plan.write_bytes(plan.read_bytes().replace(b'1355,11', b'1356,11'))
     assert b'audio_mismatch' in run('test band', 1).stdout

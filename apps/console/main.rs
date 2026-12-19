@@ -1076,7 +1076,8 @@ With SCRIPT or --neutral, window shows the final state until you close it.
 --paced spaces the updates. Use window --split-kbm [--mute] on Windows for live play.
 AUDIO is --audio START..END or --audio PLAN.toml for mix.wav and cues.tsv,
 --mute to mix silently or --listen for paced playback on the default device.
-Try --audio 0..15 for the first 15 ticks. Audio capture never opens a device.
+Try --audio 0..15 for the first 15 ticks. A numeric range takes precedence
+over a file of the same name. Audio capture never opens a device.
 For a soundtrack and a checked rematch, try ax-devkit copy cue band,
 then ax-devkit test band --scenario encore. Open case-0/mix.wav.
 Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
