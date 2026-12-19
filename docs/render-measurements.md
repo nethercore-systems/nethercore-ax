@@ -230,8 +230,10 @@ Select `mesh.gltf` or `mesh.glb` as in [ADR 0004](adr/0004-cartridge-budget-and-
 Assign materials per indexed primitive. [Intact models](luau-reference.md#draw-an-intact-blender-model) can reference several meshes and materials. Export dense FLOAT `NORMAL` VEC3,
 plus `TEXCOORD_0` VEC2 for any map and `TANGENT` VEC4 for a normal map.
 Give each its own view without bounds. Supply unit orthogonal directions and
-split mirrored seams. AX uses inverse transpose for N, transforms and reprojects
-T, keeps W and leaves UVs untouched. No vertex tint, extra UVs, extensions or
+split mirrored seams. The [importer](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221)
+corrects rounding up to 0.0001 in direction length and normalized absolute dot product.
+AX projects T off N before baking scale, uses inverse transpose for N, reprojects the
+transformed T, keeps W and leaves UVs untouched. No vertex tint, extra UVs, extensions or
 texture transforms. The v5 packer preserves triangle order.
 
 [Draw with the imported settings](luau-reference.md#use-a-blender-material).

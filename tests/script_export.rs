@@ -814,6 +814,10 @@ fn gltf_static_mesh_export_and_recovery() {
         assert_eq!(build(&dir).unwrap().bytes(), good);
     }
     fs::write(&buffer, data).unwrap();
+    let rounded = text.replace("[0, 0, 1, 0]", "[0, 0, 1.00005, 0]");
+    assert_ne!(rounded, text);
+    fs::write(&asset, rounded).unwrap();
+    assert_eq!(build(&dir).unwrap().bytes(), good);
     // The legacy file must never mask a bad explicitly selected asset.
     fs::copy("examples/pickup/mesh.json", dir.join("mesh.json")).unwrap();
     let reject = |reason: &str| {

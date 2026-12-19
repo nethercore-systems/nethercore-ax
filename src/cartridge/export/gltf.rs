@@ -36,13 +36,46 @@ impl std::ops::Deref for Document {
     }
 }
 
+// Allow small rounding errors only on import. The ROM still requires
+// normalized directions and rotation keys.
+const UNIT_TOLERANCE: f64 = 0.0001;
+
+fn unit_length(length: f64) -> bool {
+    (1. - UNIT_TOLERANCE..=1. + UNIT_TOLERANCE).contains(&length)
+}
+
+fn label(name: &str) -> String {
+    format!("{:?}", &name[..name.floor_char_boundary(80)])
+}
+
+fn name_suffix(name: Option<&str>) -> String {
+    name.map_or_else(String::new, |s| format!(" {}", label(s)))
+}
+
 impl Document {
-    fn transform(&self) -> Result<DAffine3, &'static str> {
+    fn rotation(&self, node: usize, xyzw: [f64; 4]) -> Result<DQuat, String> {
+        let q = DQuat::from_array(xyzw);
+        let length = q.length();
+        if !unit_length(length) {
+            let name = name_suffix(self.nodes.get(node).and_then(|n| n.name.as_deref()));
+            return Err(format!(
+                "node {node}{name}: expected a unit XYZW rotation, got {xyzw:?} (length {length}, tolerance {UNIT_TOLERANCE})"
+            ));
+        }
+        Ok(q.normalize())
+    }
+
+    fn node_rotation(&self, node: usize) -> Result<DQuat, String> {
+        let value = self.raw["nodes"][node].get("rotation");
+        self.rotation(node, numbers(value, [0., 0., 0., 1.])?)
+    }
+
+    fn transform(&self) -> Result<DAffine3, String> {
         let [scene] = self.scenes.as_slice() else {
-            return Err("export exactly one scene");
+            return Err("export exactly one scene".into());
         };
         let [mut index] = scene.nodes[..] else {
-            return Err("expected one scene root");
+            return Err("expected one scene root".into());
         };
         let mut world = DAffine3::IDENTITY;
         for step in 1..=self.nodes.len() {
@@ -52,17 +85,16 @@ impl Document {
                 .ok_or("invalid node reference")?;
             let raw = &self.raw["nodes"][index.value()];
             let scale = DVec3::from_array(numbers(raw.get("scale"), [1.; 3])?);
-            let rotation = DQuat::from_array(numbers(raw.get("rotation"), [0., 0., 0., 1.])?);
-            if scale.min_element() <= 0. || (rotation.length() - 1.).abs() > 1e-6 {
-                return Err("use positive scale and a unit XYZW rotation");
+            if scale.min_element() <= 0. {
+                return Err("use positive scale".into());
             }
             world *= DAffine3::from_scale_rotation_translation(
                 scale,
-                rotation.normalize(),
+                self.node_rotation(index.value())?,
                 numbers(raw.get("translation"), [0.; 3])?.into(),
             );
             if !super::scene::valid_world(&world.to_cols_array().map(|n| n as f32)) {
-                return Err("invalid or singular node transform");
+                return Err("invalid or singular node transform".into());
             }
             match (node.mesh.map(|m| m.value()), node.children.as_deref()) {
                 (None, Some([child])) => index = *child,
@@ -70,7 +102,7 @@ impl Document {
                 _ => break,
             }
         }
-        Err("export one node chain ending in mesh 0; ambiguous or cyclic scene")
+        Err("export one node chain ending in mesh 0; ambiguous or cyclic scene".into())
     }
 
     // gltf 1.4 assumes valid links and computes offset + stride * (count - 1)
@@ -306,7 +338,10 @@ impl Document {
                         .checked_sub(images + source.positions.len() * attributes)
                         .ok_or("model surfaces exceed resident budget")?;
                     self.surface(p, basis.matrix3, data, &mut source, paint, shared)
-                        .map_err(|why| format!("mesh {} primitive {index}: {why}", mesh.index()))?;
+                        .map_err(|why| {
+                            let name = name_suffix(raw.name.as_deref());
+                            format!("mesh {}{name} primitive {index}: {why}", mesh.index())
+                        })?;
                     if !multi && !skin && self.accessors.len() != p.attributes.len() + 1 {
                         return Err(
                             "use separate views for POSITION, NORMAL, each other accessor and embedded image".into()
@@ -330,7 +365,7 @@ impl Document {
         skinned: bool,
         basis: DAffine3,
         remaining: &mut usize,
-    ) -> Result<mesh::Source, &'static str> {
+    ) -> Result<mesh::Source, String> {
         let attr = &primitive.attributes;
         let pos = self.accessor(*attr.get(&Valid(Positions)).ok_or("missing POSITION")?)?;
         let idx = self.accessor(primitive.indices.ok_or("missing indices")?)?;
@@ -342,13 +377,13 @@ impl Document {
             || !idx.count().is_multiple_of(3)
             || self.accessors[pos.index()].buffer_view == self.accessors[idx.index()].buffer_view
         {
-            return Err("use indexed TRIANGLES and FLOAT VEC3 POSITION in separate views");
+            return Err("use indexed TRIANGLES and FLOAT VEC3 POSITION in separate views".into());
         }
         let restart = match idx.data_type() {
             U8 => 255,
             U16 => 65535,
             U32 => u32::MAX,
-            _ => return Err("use unsigned byte, short or int indices"),
+            _ => return Err("use unsigned byte, short or int indices".into()),
         };
         self.check(&pos, Some(ArrayBuffer))?;
         // Shared accessors can expand many times even from a tiny document.
@@ -363,7 +398,7 @@ impl Document {
             .zip(mesh::bounds(positions.iter().copied())?)
         {
             if numbers(declared.as_ref(), [f64::NAN; 3])?.map(|n| n as f32) != actual {
-                return Err("POSITION min/max must match local bounds");
+                return Err("POSITION min/max must match local bounds".into());
             }
         }
         let reader = source.reader(|_| Some(data));
@@ -383,7 +418,7 @@ impl Document {
         let (mut min, mut max) = (u32::MAX, 0);
         for (out, index) in triangles.as_flattened_mut().iter_mut().zip(indices) {
             if index == restart {
-                return Err("reserved primitive restart index");
+                return Err("reserved primitive restart index".into());
             }
             min = min.min(index);
             max = max.max(index);
@@ -391,7 +426,7 @@ impl Document {
         }
         for (bound, n) in [(idx.min(), min), (idx.max(), max)] {
             if numbers(bound.as_ref(), [f64::from(n)])? != [f64::from(n)] {
-                return Err("incorrect index min/max");
+                return Err("incorrect index min/max".into());
             }
         }
         Ok(mesh::Source {
@@ -596,7 +631,6 @@ fn unsupported_extension(root: &Value, name: Option<&str>, required: bool) -> St
     let Some(name) = name else {
         return "invalid glTF extension declaration".into();
     };
-    let label = |s: &str| format!("{:?}", &s[..s.floor_char_boundary(80)]);
     let kind = if required { "required " } else { "" };
     let mut message = format!("unsupported {kind}extension {}", label(name));
     if let Some((index, material)) = root["materials"].as_array().and_then(|materials| {
@@ -606,10 +640,7 @@ fn unsupported_extension(root: &Value, name: Option<&str>, required: bool) -> St
             .find(|(_, m)| m["extensions"].get(name).is_some())
     }) {
         message.push_str(&format!(" on material {index}"));
-        if let Some(s) = material["name"].as_str() {
-            message.push(' ');
-            message.push_str(&label(s));
-        }
+        message.push_str(&name_suffix(material["name"].as_str()));
     }
     message.push_str(match name {
         "KHR_materials_transmission" => {

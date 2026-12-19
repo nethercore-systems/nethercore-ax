@@ -534,6 +534,18 @@ fn mask(base: [u8; 4], base_factor: [f64; 4], emission: [u8; 4], factor: [f64; 3
     Some(mask.unwrap_or(0))
 }
 
+fn direction(value: [f32; 3], kind: &str, vertex: usize) -> Result<DVec3, String> {
+    let v = DVec3::from_array(value.map(f64::from));
+    let length = v.length();
+    if !super::unit_length(length) {
+        return Err(format!(
+            "vertex {vertex}: expected unit {kind}, got length {length} (tolerance {})",
+            super::UNIT_TOLERANCE
+        ));
+    }
+    Ok(v / length)
+}
+
 impl Document {
     pub(super) fn surface(
         &self,
@@ -543,17 +555,18 @@ impl Document {
         source: &mut mesh::Source,
         paint: &mut Paint,
         shared: bool,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), String> {
         let attrs = &primitive.attributes;
         if !attrs.contains_key(&Valid(Normals)) {
-            return Err("missing NORMAL; export mesh normals");
+            return Err("missing NORMAL; export mesh normals".into());
         }
         if paint.grid.is_some() && !attrs.contains_key(&Valid(TexCoords(0))) {
-            return Err("missing TEXCOORD_0; export the first UV map");
+            return Err("missing TEXCOORD_0; export the first UV map".into());
         }
         if paint.defaults.maps[2] != 0 && !attrs.contains_key(&Valid(Tangents)) {
             return Err(
-                "missing TANGENT for normalTexture; enable Tangents in Blender's glTF mesh export",
+                "missing TANGENT for normalTexture; enable Tangents in Blender's glTF mesh export"
+                    .into(),
             );
         }
         let a = attrs;
@@ -569,7 +582,7 @@ impl Document {
                 .any(|(k, id)| matches!(k, Valid(Joints(_) | Weights(_))) && ids.contains(id))
         {
             return Err(
-                "use distinct accessors for POSITION, NORMAL, TANGENT, TEXCOORD_0, skin and indices",
+                "use distinct accessors for POSITION, NORMAL, TANGENT, TEXCOORD_0, skin and indices".into(),
             );
         }
         let attribute = |id, kind| {
@@ -597,11 +610,8 @@ impl Document {
         let inverse_transpose = basis.inverse().transpose();
         let mut ns = Vec::new();
         let mut ts = Vec::new();
-        for normal in normals {
-            let n = DVec3::from(normal.map(f64::from));
-            if !(0.999999..=1.000001).contains(&n.length_squared()) {
-                return Err("use unit NORMAL vectors");
-            }
+        for (vertex, normal) in normals.enumerate() {
+            let n = direction(normal, "NORMAL", vertex)?;
             let transformed = (inverse_transpose * n).normalize();
             ns.push(transformed.as_vec3().to_array());
             if !surface && tangents.is_none() {
@@ -609,14 +619,16 @@ impl Document {
             }
             let tangent = if let Some(rows) = &mut tangents {
                 let [x, y, z, sign] = rows.next().unwrap();
-                let t = DVec3::from([x, y, z].map(f64::from));
-                if !(0.999999..=1.000001).contains(&t.length_squared())
-                    || n.dot(t).abs() > 1e-6
-                    || sign.abs() != 1.
-                {
-                    return Err("use orthogonal unit NORMAL and TANGENT with sign +/-1");
+                let t = direction([x, y, z], "TANGENT", vertex)?;
+                let dot = n.dot(t);
+                if dot.abs() > super::UNIT_TOLERANCE || sign.abs() != 1. {
+                    return Err(format!(
+                        "vertex {vertex}: expected orthogonal unit NORMAL and TANGENT with sign +/-1, got normalized dot {dot}, sign {sign} (tolerance {})",
+                        super::UNIT_TOLERANCE
+                    ));
                 }
-                let t = basis * t;
+                // Remove source skew before a nonuniform scale can amplify it.
+                let t = basis * (t - n * dot);
                 (t - transformed * transformed.dot(t))
                     .normalize()
                     .as_vec3()
@@ -649,7 +661,7 @@ impl Document {
                 images,
             });
         } else if coords.is_some_and(|mut uv| uv.any(|xy| !xy.into_iter().all(f32::is_finite))) {
-            return Err("use finite TEXCOORD_0");
+            return Err("use finite TEXCOORD_0".into());
         }
         let mut packing = mesh::compact::Packing::default();
         if shared {

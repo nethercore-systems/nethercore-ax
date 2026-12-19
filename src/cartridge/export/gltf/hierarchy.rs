@@ -1,18 +1,17 @@
 //! Retain a Blender node forest as local transforms and references to primitives.
-use super::{Document, numbers};
+use super::Document;
 use crate::cartridge::model::{Part, Source, Trs};
-use glam::DQuat;
 
 impl Document {
-    pub(super) fn hierarchy(&self, data: &[u8]) -> Result<Source, &'static str> {
+    pub(super) fn hierarchy(&self, data: &[u8]) -> Result<Source, String> {
         let [scene] = self.scenes.as_slice() else {
-            return Err("export exactly one scene");
+            return Err("export exactly one scene".into());
         };
         let mut offsets = Vec::new();
         let mut first = 0;
         for mesh in &self.meshes {
             if mesh.primitives.is_empty() {
-                return Err("a mesh needs at least one primitive");
+                return Err("a mesh needs at least one primitive".into());
             }
             offsets.push((first, mesh.primitives.len()));
             first += mesh.primitives.len();
@@ -29,7 +28,7 @@ impl Document {
             let i = nodes.len();
             if order[index.value()].replace(i).is_some() {
                 return Err(
-                    "attach each node to one scene root or parent; repeated or cyclic node",
+                    "attach each node to one scene root or parent; repeated or cyclic node".into(),
                 );
             }
             if let Some(children) = &n.children {
@@ -44,18 +43,13 @@ impl Document {
                 }
                 None => (0, 0),
             };
-            let raw = &self.raw["nodes"][index.value()];
-            let rotation = DQuat::from_array(numbers(raw.get("rotation"), [0., 0., 0., 1.])?);
-            if (rotation.length() - 1.).abs() > 1e-6 {
-                return Err("use a unit XYZW rotation");
-            }
             nodes.push(Part {
                 parent,
                 first,
                 count,
                 name: n.name.clone().unwrap_or_default(),
                 local: Trs {
-                    rotation: rotation.normalize().as_quat().to_array(),
+                    rotation: self.node_rotation(index.value())?.as_quat().to_array(),
                     scale: n.scale.unwrap_or([1.; 3]),
                     translation: n.translation.unwrap_or_default(),
                 },
@@ -64,7 +58,8 @@ impl Document {
         }
         if nodes.len() != self.nodes.len() || referenced.contains(&false) || first == 0 {
             return Err(
-                "include every mesh and node in the scene; check for cyclic or unreachable nodes",
+                "include every mesh and node in the scene; check for cyclic or unreachable nodes"
+                    .into(),
             );
         }
         let mut remaining = super::super::IMPORT_WORKSPACE;

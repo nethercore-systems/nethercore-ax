@@ -433,6 +433,20 @@ class MaterialImport(unittest.TestCase):
             self.assertEqual(export(exe, source, out), rom)
         normal.write_bytes(saved)
         doc = json.loads(original)
+        # Slight skew along the normal must not change the mapped highlight
+        # or the mirrored tangent sign. Keep refusing a genuinely bad frame.
+        path = source/'mesh.bin'
+        buffer = path.read_bytes()
+        row = doc['bufferViews'][3]['byteOffset']
+        for skew in (0.000034, 0.0002):
+            data = bytearray(buffer)
+            struct.pack_into('<4f', data, row, 1.000008, .6*skew, .8*skew, -1)
+            path.write_bytes(data)
+            if skew < .0001:
+                self.assertEqual(export(exe, source, out), rom)
+            else:
+                reject('vertex 0: expected orthogonal unit NORMAL and TANGENT')
+        path.write_bytes(buffer)
         doc['materials'][0]['emissiveFactor'] = [112/255]*3
         asset.write_bytes(json.dumps(doc).encode())
         scaled = export(exe, source, out)
