@@ -41,6 +41,26 @@ local batches = {
         for i=1,17 do group[i] = q end
         reject("batch_limit",group)
         q[9] = 2; reject("unsupported",{q})
+
+        local r = {origin=o,direction=d,distance=2,mask=1,exclude={},limit=1,normal=true}
+        local other = {origin=o,direction=d,distance=2,mask=1,exclude={1},limit=1}
+        local pair = {dimension=2,targets={a},rays={r,other}}
+        local hits,why,detail = ax.query_group(pair)
+        assert(not hits and why=="invalid" and detail=="row 2.normal must be true or false")
+        local x,y = {},{}
+        r[x],r[y] = 1,2
+        hits,why,detail = ax.query_group(pair)
+        assert(not hits and why=="invalid" and detail=="unknown fields in row 1")
+        r[x],r[y] = nil,nil
+        other.normal,other.exclude = false,{0}
+        hits,why,detail = ax.query_group(pair)
+        assert(not hits and why=="invalid" and detail=="row 2.exclude (invalid)")
+        other.exclude = {1}
+        hits = assert(ax.query_group(pair))
+        assert(hits[1].distance==2 and hits[1].id==1 and hits[1].normal[1]==-1 and hits[2]==false)
+        other.exclude = {}
+        hits = assert(ax.query_group(pair))
+        assert(hits[2].id==1 and hits[2].normal==nil)
     end,
     function()
         for i=1,2 do
@@ -234,10 +254,17 @@ local batches = {
         assert(hits[65] == nil)
     end,
 }
+local function outside_update()
+    reject("invalid",request())
+    local hit,why = ax.query_group({dimension=2,targets={a},rays={
+        {origin=o,direction=d,distance=2,mask=1,exclude={},limit=1,normal=true}
+    }})
+    assert(not hit and why=="invalid")
+end
 local tick = 0
 return {
-    init=function() reject("invalid",request()) end,
-    draw=function() reject("invalid",request()) end,
+    init=outside_update,
+    draw=outside_update,
     update=function()
         tick += 1
         batches[tick]()

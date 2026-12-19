@@ -15,30 +15,39 @@ local function update()
         return {"ball",id,category,point(d),1}
     end
     local a,b,c = target(9,1,gate),target(7,2,6),target(3,2,6)
+    local motion = if dim == 2 then {8,0} else {0,0,-8}
     local function sweep(set,exclude,cap)
-        return {"sweep",dim,point(0),body,if dim == 2 then {8,0} else {0,0,-8},set,3,exclude,cap}
+        return {"sweep",dim,point(0),body,motion,set,3,exclude,cap}
     end
     local hits,err = ax.query(sweep({a,b,c},{},3))
     assert(err == nil and hits[4] == nil)
     local excluded
     if crates and params.group == 1 then
-        local reversed = {c,b,a}
-        local pair,why = ax.query({sweep(reversed,{},1),sweep(reversed,{9},1)})
-        assert(pair,why)
-        excluded = pair[2]
+        local pair,why,detail = ax.query_group({
+            dimension=dim, targets={c,b,a}, sweeps={
+                {origin=point(0),body=body,motion=motion,mask=3,exclude={},limit=1},
+                {origin=point(0),body=body,motion=motion,mask=3,exclude={9},limit=1},
+            }
+        })
+        assert(pair,detail or why)
+        excluded = pair[2].id
+        assert(pair[2].fraction == 0.5)
         for i=1,2 do
-            local h = pair[i][1]
+            local h = pair[i]
             local expected = hits[if i==2 and hits[1][2]==9 then 2 else 1]
-            assert(pair[i][2] == nil and h[1] == expected[1] and h[2] == expected[2])
-            for k=3,5 do
-                for j=1,dim do assert(h[k][j] == expected[k][j]) end
+            assert(h.fraction == expected[1] and h.id == expected[2])
+            for j=1,dim do
+                assert(h.normal[j] == expected[3][j])
+                assert(h.source_point[j] == expected[4][j] and h.target_point[j] == expected[5][j])
             end
         end
     else
         local prefix = ax.query(sweep({c,b,a},{},2))
         assert(prefix[3] == nil)
         for i=1,2 do assert(prefix[i][1] == hits[i][1] and prefix[i][2] == hits[i][2]) end
-        excluded = ax.query(sweep({a,c,b},{9},1))
+        local other = ax.query(sweep({a,c,b},{9},1))
+        assert(other[1][1] == 0.5 and other[2] == nil)
+        excluded = other[1][2]
     end
     local normal = if dim == 2 then {1,0} else {0,0,-1}
     for i=1,3 do
@@ -48,7 +57,6 @@ local function update()
             assert(h[3][j] == normal[j] and h[4][j] == at[j] and h[5][j] == at[j])
         end
     end
-    assert(excluded[1][1] == 0.5 and excluded[2] == nil)
     local zero = if dim == 2 then {0,0} else {0,0,0}
     local overlap = ax.query({"overlap",dim,point(3),body,zero,{a},1,{},1})
     local contact = ax.query({"contact",dim,point(3),body,zero,{a},1,{},1})
@@ -70,7 +78,7 @@ local function update()
     assert(again[3][2] == hits[3][2])
     score += hits[1][2]
     tick += 1
-    rows[tick] = {dim=dim,hits=hits,depth=if contact[1] then contact[1][1] else 0,exclude=excluded[1][2]}
+    rows[tick] = {dim=dim,hits=hits,depth=if contact[1] then contact[1][1] else 0,exclude=excluded}
     if tick == 14 then ax.finish_match({scores={score,gate}}) end
 end
 local function draw()

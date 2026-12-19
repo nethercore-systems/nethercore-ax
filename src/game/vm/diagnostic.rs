@@ -1,6 +1,7 @@
 //! Retain one fault outside the checkpoint arena. Only paired developer
 //! runs inspect the guest stack or its error string.
 use super::{CStr, Fault, Game, Meter, Rc, State, Stop, ffi};
+use crate::collision::game::Refusal;
 use std::cell::{Cell, RefCell};
 
 #[derive(Clone, Default, serde::Serialize)]
@@ -35,7 +36,7 @@ enum Operation {
     Query {
         requests: usize,
         targets: Option<usize>,
-        refused: Option<usize>,
+        refused: Option<Refusal>,
     },
 }
 
@@ -232,7 +233,7 @@ impl Diagnostics {
         targets: Option<usize>,
         cost: u32,
         remaining: u32,
-        refused: Option<usize>,
+        refused: Option<Refusal>,
     ) {
         unsafe {
             record(
@@ -313,15 +314,29 @@ impl Diagnostics {
             // guest error followed it in the same call, never a later retry.
             if let Some(Operation::Query {
                 requests,
-                targets: Some(n),
-                refused: Some(bytes),
+                targets,
+                refused: Some(refusal),
             }) = work.map(|charge| charge.operation)
             {
-                let note = format!(
-                    "last ax.query (requests {requests}, targets {n}) needs {bytes} scratch bytes, limit {}",
-                    Game::QUERY_BYTES
-                );
-                if !message.is_empty() {
+                let note = match refusal {
+                    Refusal::Scratch(bytes) => format!(
+                        "last ax.query (requests {requests}, targets {}) needs {bytes} scratch bytes, limit {}",
+                        targets.unwrap_or_default(),
+                        Game::QUERY_BYTES
+                    ),
+                    Refusal::Field(row, "targets") if row > 1 => format!(
+                        "last native ax.query row {row}.targets must reuse the same table as row 1. Use ax.query_group to supply targets once"
+                    ),
+                    Refusal::Field(row, field) => {
+                        let at = format!("row {row}.{field}");
+                        if message.contains(&at) {
+                            String::new()
+                        } else {
+                            format!("last native ax.query {at}")
+                        }
+                    }
+                };
+                if !note.is_empty() && !message.is_empty() {
                     message.truncate(message.floor_char_boundary(250 - note.len()));
                     message.push_str(". ");
                 }

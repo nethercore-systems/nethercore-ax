@@ -16,7 +16,7 @@ const CART: &str = include_str!("../../examples/queries/ax.toml");
 const SOURCE: &str = include_str!("../../examples/queries/main.luau");
 
 // Box ray rows: metres x 2, ID for all three hits, dimension,
-// mask/exclusion winners, then invalid/unsupported/budget status digits.
+// mask/exclusion winners, then the seventh hit ID.
 // The ray grazes y=0. Gate 9 at 1.5 m moves to 5.5 m on press;
 // 3 and 7 both enter at 3 m. No backend or captured output as oracle.
 fn expected(tick: usize, moved: bool, volumes: bool) -> [[i32; 5]; 2] {

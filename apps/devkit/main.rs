@@ -88,6 +88,8 @@ project file beam.luau. Start that file with --@module game 1.
 In update(), beam.luau casts a ray and reflects it off a box. See also
   ax-devkit copy queries sensor
   ax-devkit test sensor
+Use ax.query_group for named rays or box sweeps against shared targets.
+See the annotated rows and hits in sensor/main.luau.
 A ray accepts up to 64 boxes, excluded IDs and hits. For ball queries
 each limit is 16. Ask for 1 hit when only the nearest matters. Check
 the second return value for target_limit, exclusion_limit, hit_limit
