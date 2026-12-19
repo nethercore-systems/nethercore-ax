@@ -484,17 +484,6 @@ fn play<'a>(
     let result = (|| {
         let mut peers = agree(&mut wire, setup, ticks, late)?;
         receipt.agreed = true;
-        let cart = peers.cartridge();
-        let rom = cart.installed().unwrap();
-        let mut scene = if graphics {
-            Some(presentation::Scene::offscreen(
-                rom,
-                budgets,
-                Default::default(),
-            )?)
-        } else {
-            None
-        };
         let (mut game, mut history) =
             peers
                 .start(Port(wire.local.peer, link.clone()))
@@ -503,6 +492,17 @@ fn play<'a>(
                     other => Failure::from(other),
                 })?;
         run.initialized = true;
+        let (bank, mut art) = peers.take_media().expect("sole agreed installation");
+        let mut display = Some(&mut art);
+        let mut scene = if graphics {
+            Some(presentation::Scene::offscreen(
+                display.take().unwrap(),
+                budgets,
+                Default::default(),
+            )?)
+        } else {
+            None
+        };
         let roster = seats.map(|(_, id)| {
             if id == wire.remote.peer {
                 PlayerType::Local
@@ -547,7 +547,7 @@ fn play<'a>(
         } else {
             crate::audio::Route::Silent
         };
-        let mut sound = crate::audio::Output::new(rom, budgets, Some(wire.slot), route, None)?;
+        let mut sound = crate::audio::Output::new(&bank, budgets, Some(wire.slot), route, None)?;
         #[cfg(windows)]
         let mute = sound.as_ref().and_then(crate::audio::Output::mute);
         // The history owns the corrected boundary. Keep only its cell until
@@ -681,7 +681,7 @@ fn play<'a>(
         if let Some(events) = window {
             presentation::peer(
                 events,
-                rom,
+                display.take().unwrap(),
                 budgets,
                 presentation::Peer {
                     slot: local.unwrap(),

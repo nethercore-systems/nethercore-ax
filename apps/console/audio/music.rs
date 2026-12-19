@@ -2,7 +2,7 @@
 //! receives the same finished stereo blocks as it does for sample voices.
 use super::mixer::{RATE, Stereo};
 use ax_core::cartridge::{
-    Rom,
+    SoundBank,
     opus::{STEP, Stream},
 };
 use opus::{Channels, Decoder};
@@ -163,7 +163,7 @@ impl<'a> Music<'a> {
             + PLAYERS * (size_of::<Player<'_>>() + size_of::<[Pcm; 2]>() + decoder)
     }
 
-    pub fn new(rom: &'a Rom<'a>) -> Self {
+    pub fn new(rom: &'a SoundBank<'a>) -> Self {
         let tracks: Vec<_> = rom.streams().collect();
         let players = Vec::with_capacity(if tracks.is_empty() { 0 } else { PLAYERS });
         Self {

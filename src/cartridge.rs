@@ -15,7 +15,7 @@ pub(crate) mod skin;
 mod tracker;
 pub use mesh::{ImportedMaterial, StaticMesh};
 pub use model::{MeshAsset, Placement};
-pub use reader::{Rom, RomError, inspect_mesh};
+pub use reader::{Artwork, Rom, RomError, SoundBank, inspect_mesh};
 pub use skin::Skin;
 #[cfg(test)]
 mod reader_tests;

@@ -500,11 +500,27 @@ fn retry_before_publication() {
         fs::write(&cart, &original).unwrap();
         assert_eq!(budgets.usage(Pool::Temporary).live, 0);
         crate::ax_compile_worker();
-        menu.play(|_, game, _| {
+        menu.play(|launcher, game, _| {
             assert_eq!(game.frame(), 0);
+            let (_, mut art) = launcher.media();
+            art.finish_upload();
             Ok(false)
         })
         .unwrap();
+        // A local reset also reopens the selected cartridge. A missing,
+        // damaged or different but valid file cannot replace the game.
+        fs::remove_file(&cart).unwrap();
+        assert!(menu.start().is_err());
+        fs::write(&cart, b"broken").unwrap();
+        assert!(menu.start().is_err());
+        fs::write(&cart, changed.bytes()).unwrap();
+        assert_eq!(
+            menu.start().err(),
+            Some("Cartridge changed. Open it again.")
+        );
+        assert!(menu.slot.installed().is_none());
+        fs::write(&cart, &original).unwrap();
+        assert_eq!(menu.start().unwrap().0.frame(), 0);
         menu.back("");
         assert_eq!(budgets.usage(Pool::Resident).live, 0);
     }

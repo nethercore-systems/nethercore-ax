@@ -2042,8 +2042,8 @@ fn paired_frames() -> Result<()> {
             );
             let atlases = image.atlases();
             let budgets = Budgets::new(canvas::STAGING_BYTES);
-            let upload = surface::Staging::for_bitmap(&device, &queue, &budgets, &atlases)?;
-            let bitmap = upload.install_bitmap(format, &atlases)?;
+            let upload = surface::Staging::for_bitmap(&device, &queue, &budgets, atlases)?;
+            let bitmap = upload.install_bitmap(format, atlases)?;
             for (points, expected) in [
                 ([(16, y - 16), (288, y - 16)], image.samples),
                 ([(x + 226, y + 128), (288, y - 16)], [image.samples[1]; 2]),
@@ -3873,8 +3873,8 @@ fn placed_viewport() -> Result<()> {
         .map_err(|e| e.detail)?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let blit = Blit::new(&device, format, true);
-    let upload = surface::Staging::for_bitmap(&device, &queue, &budgets, &[])?;
-    let bitmap = upload.install_bitmap(format, &[])?;
+    let upload = surface::Staging::for_bitmap(&device, &queue, &budgets, [])?;
+    let bitmap = upload.install_bitmap(format, [])?;
     let sample_view = |app: &App,
                        assets: &[Placement<'_>],
                        size @ [width, height]: [u32; 2],

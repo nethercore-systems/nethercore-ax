@@ -355,7 +355,8 @@ fn palette_pressure() {
     let guard = reserve_views(&b, 1).unwrap();
     let gen_id = Generation::default();
     let mut frame = gen_id.record(-1, g.draw(&[None]).unwrap());
-    let mut scene = Scene::offscreen(rom, &b, gen_id).unwrap();
+    let (_, mut art) = slot.take_media().unwrap();
+    let mut scene = Scene::offscreen(&mut art, &b, gen_id).unwrap();
     let mut proof = Proof {
         check: false,
         dir: Path::new("."),
@@ -400,6 +401,6 @@ fn palette_pressure() {
     assert_eq!(b.usage(Temporary).live, View::RECORDING_BYTES);
     assert_eq!(b.usage(PlannedGraphics).live, 432);
     drop((scene, frame, guard, g));
-    slot.unload();
+    drop(art);
     assert_eq!(live(), [0; 3]);
 }

@@ -268,7 +268,8 @@ fn reference_hud() {
         let charge = reserve_views(&b, 1).unwrap();
         let generation = Generation::default();
         let frame = generation.record(-1, game.draw(&[Some(1)]).unwrap());
-        let (mut scene, _) = Scene::open(&instance, None, rom, &b, true, generation).unwrap();
+        let (_, mut art) = slot.take_media().unwrap();
+        let (mut scene, _) = Scene::open(&instance, None, &mut art, &b, true, generation).unwrap();
         if variant == "base" {
             split_edges(&scene);
         }
@@ -311,7 +312,7 @@ fn reference_hud() {
         drop(frame);
         drop(charge);
         drop(game);
-        slot.unload();
+        drop(art);
         for p in [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics] {
             assert_eq!(b.usage(p).live, 0);
         }
@@ -343,8 +344,8 @@ fn admission() {
         clip: [0, 0, 64, 64],
     });
     let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
-    let mesh = slot.installed().unwrap();
-    let (mut scene, _) = Scene::open(&instance, None, mesh, &b, false, generation).unwrap();
+    let (_, mut art) = slot.take_media().unwrap();
+    let (mut scene, _) = Scene::open(&instance, None, &mut art, &b, false, generation).unwrap();
     let mut proof = Proof {
         check: false,
         dir: Path::new("."),
@@ -443,6 +444,6 @@ fn admission() {
     drop(frame);
     drop(recording);
     drop(game);
-    slot.unload();
+    drop(art);
     assert_eq!(live(), [0; 3]);
 }

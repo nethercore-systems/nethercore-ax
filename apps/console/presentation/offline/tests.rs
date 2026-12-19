@@ -58,8 +58,7 @@ fn room_switch() {
         .into_iter()
         .enumerate()
     {
-        let dir = root.join(i.to_string());
-        fs::create_dir(&dir).unwrap();
+        let mut restart = false;
         menu.select(path.clone()).unwrap();
         menu.event("reset", [-1.; 2], |_| unreachable!()).unwrap();
         menu.event("Enter", [-1.; 2], |setup| {
@@ -69,13 +68,16 @@ fn room_switch() {
         .unwrap();
         assert!(menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap());
         menu.play(|launcher, mut game, _| {
+            let dir = root.join(format!("{i}-{restart}"));
+            fs::create_dir(&dir).unwrap();
             let generation = Generation::default();
             let frame = generation.record(
                 -1,
                 game.draw_at(&[Some(1), Some(2)], Screen::new([640, 256]))
                     .unwrap(),
             );
-            let mut scene = Scene::offscreen(launcher.rom(), &budgets, generation).unwrap();
+            let (_, mut art) = launcher.media();
+            let mut scene = Scene::offscreen(&mut art, &budgets, generation).unwrap();
             let mut artifacts = vec![];
             scene
                 .frame(
@@ -107,10 +109,18 @@ fn room_switch() {
                 }
             );
             if flat || path == &flight {
-                assert_eq!(artifacts[0]["frame"]["hud"]["texture_upload"], true);
+                assert_eq!(scene.report["cpu_artwork"]["atlases_uploaded"], 1);
+                assert_eq!(artifacts[0]["frame"]["hud"]["texture_upload"], false);
             }
-            images.push(fs::read(dir.join("frame-1.raw")).unwrap());
-            Ok(false)
+            let frame = fs::read(dir.join("frame-1.raw")).unwrap();
+            if restart {
+                assert!(images.last() == Some(&frame));
+                return Ok(false);
+            }
+            images.push(frame);
+            // Recreate both the mesh and the authored HUD on a local reset.
+            restart = path == &flight;
+            Ok(restart)
         })
         .unwrap();
         menu.back("");
@@ -270,7 +280,8 @@ fn peer_progress() {
     let mut seats = Seats::<u8>::new(&schema, 1, 0).unwrap();
     seats.queue_sprint();
     let mut live = Offline::new(game, schema.clone(), 2).unwrap();
-    let mut scene = Scene::offscreen(asset, &budgets, Generation::default()).unwrap();
+    let (_, mut art) = slot.take_media().unwrap();
+    let mut scene = Scene::offscreen(&mut art, &budgets, Generation::default()).unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     let mut artifacts = vec![];

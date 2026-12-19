@@ -3,6 +3,23 @@ use super::{attachment, bind, pipeline, texture};
 use bytemuck::{Pod, Zeroable, cast_slice};
 use wgpu as w;
 
+/// Frame planning needs just a sprite ID and the extent of the uploaded image.
+#[derive(Clone, Copy)]
+pub struct AtlasInfo {
+    pub id: u32,
+    pub size: [u32; 2],
+}
+
+impl Atlas<'_> {
+    pub fn info(&self) -> AtlasInfo {
+        AtlasInfo {
+            id: self.id,
+            size: self.size,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct Atlas<'a> {
     pub id: u32,
     pub size: [u32; 2],
@@ -317,7 +334,7 @@ impl Frame {
         [width, height]: [u32; 2],
         canvas: Canvas,
         draws: &[Quad],
-        atlases: &[Atlas<'_>],
+        atlases: &[AtlasInfo],
     ) {
         for q in draws {
             let (texture, region) = match q.image {
@@ -422,10 +439,10 @@ pub struct Bitmap {
 }
 
 impl Bitmap {
-    pub fn upload<E>(
+    pub fn upload<'a, E>(
         device: &w::Device,
         format: w::TextureFormat,
-        atlases: &[Atlas<'_>],
+        atlases: impl IntoIterator<Item = Atlas<'a>, IntoIter: ExactSizeIterator>,
         mut write: impl FnMut(&w::Texture, &[u8]) -> Result<(), E>,
     ) -> Result<Self, E> {
         let shader = device.create_shader_module(w::include_wgsl!("canvas.wgsl"));
@@ -445,6 +462,7 @@ impl Bitmap {
             })],
             None,
         );
+        let atlases = atlases.into_iter();
         let mut textures = Vec::with_capacity(3 + atlases.len());
         let mut upload = |size: [u32; 2], pixels: &[u8]| -> Result<(), E> {
             let image = texture(

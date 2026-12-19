@@ -578,7 +578,7 @@ impl<'a> Run<'a> {
                 .map(|arg| audio::Plan::read(arg, ticks, slots, self))
                 .transpose()?;
             let mut sound = audio::Output::new(
-                rom,
+                rom.audio(),
                 budgets,
                 listener,
                 match route {
@@ -613,8 +613,8 @@ impl<'a> Run<'a> {
         }
         if let Some(capture) = self.pictures.take() {
             drop(images);
-            capture.show(rom, budgets, dir, self)?;
-            slot.unload();
+            let (_, mut art) = slot.take_media().unwrap();
+            capture.show(&mut art, budgets, dir, self)?;
         } else if *mode == "draw" {
             self.draw_receipt(budgets, &mut game, &seats, screen)?;
         } else if let Some(generation) = generation {
@@ -626,6 +626,7 @@ impl<'a> Run<'a> {
                 // Wait for the window's actual drawable size.
                 frames.push(generation.pending());
             }
+            let (_bank, mut art) = slot.take_media().unwrap();
             let graphics = if split {
                 #[cfg(not(windows))]
                 unreachable!("split input rejected at admission");
@@ -633,7 +634,7 @@ impl<'a> Run<'a> {
                 {
                     let mut artifacts = Vec::new();
                     let mut desktop = presentation::Desktop::open(
-                        rom,
+                        &mut art,
                         budgets,
                         generation,
                         &mut frames,
@@ -642,7 +643,7 @@ impl<'a> Run<'a> {
                         local.unwrap(),
                     )?;
                     let mut sound = audio::Output::new(
-                        rom,
+                        &_bank,
                         budgets,
                         listener,
                         route.unwrap_or(audio::Route::Live),
@@ -685,7 +686,7 @@ impl<'a> Run<'a> {
                 };
                 let report = presentation::show(
                     output,
-                    rom,
+                    &mut art,
                     budgets,
                     generation,
                     &mut frames,
@@ -700,7 +701,6 @@ impl<'a> Run<'a> {
                 report
             };
             drop(frames);
-            slot.unload();
             self.graphics = Some(graphics);
         }
         self.result = game.confirmed_result().cloned();

@@ -114,7 +114,7 @@ impl<'a> Capture<'a> {
 
     pub(crate) fn show(
         self,
-        rom: &Rom<'_>,
+        rom: &mut Artwork,
         budgets: &Budgets,
         dir: &Path,
         run: &mut Run<'_>,

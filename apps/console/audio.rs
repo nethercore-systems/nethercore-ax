@@ -5,7 +5,7 @@ mod mixer;
 mod music;
 
 use crate::{Budgets, Failure, Pool, Reservation, Result, Run};
-use ax_core::{cartridge::Rom, game::AudioTick};
+use ax_core::{cartridge::SoundBank, game::AudioTick};
 pub use capture::Plan;
 use device::Device;
 #[cfg(windows)]
@@ -33,7 +33,7 @@ pub struct Output<'a> {
 
 impl<'a> Output<'a> {
     pub fn new(
-        rom: &'a Rom<'a>,
+        rom: &'a SoundBank<'a>,
         budgets: &'a Budgets,
         local: Option<u8>,
         route: Route,
@@ -177,7 +177,7 @@ fn cue_desk_can_unload_mid_crossfade_and_play_again() {
     for chunk in [FRAMES, 31] {
         slot.read_rom(cart.bytes(), None).unwrap();
         let rom = slot.installed().unwrap();
-        let mut output = Output::new(rom, &budgets, None, Route::Silent, None)
+        let mut output = Output::new(rom.audio(), &budgets, None, Route::Silent, None)
             .unwrap()
             .unwrap();
         let mixer = &mut output.mixer;

@@ -67,6 +67,13 @@ impl Mesh {
         self.imported
             .unwrap_or_else(|| (Material::new([1.; 3], 0.8, 0.).unwrap(), Surface::default()))
     }
+    /// The bound array includes layers shared from another finish.
+    pub fn image_layers(&self) -> u32 {
+        self.images
+            .as_ref()
+            .map_or(0, |view| view.texture().depth_or_array_layers())
+    }
+
     pub fn triangles(&self, instances: usize) -> usize {
         (self.count as usize / 3).saturating_mul(instances)
     }
