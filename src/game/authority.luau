@@ -614,7 +614,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             local imageCount, data = asset[2], asset[3]
             local submit = data and data.submit
             local roughness, metallic, specular
-            local opacity, ao, emission, tint = 1, 1, 0, 0
+            local opacity, ao, emission, surfaceFlags = 1, 1, 0, 0
             local baseMap, orm, normal = 0, 0, 0
             local material = type(rgb) == "table" and rgb
             if material and material.glow ~= nil then
@@ -628,6 +628,8 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                         assert(integer(value, 1, imageCount), "unknown mesh image")
                     elseif key == "vertex_color" then
                         assert(type(value) == "boolean")
+                    elseif key == "blend" then
+                        assert(value == "alpha" or value == "additive", "expected alpha or additive blending")
                     elseif key == "emission" then
                         if type(value) == "table" then
                             assert(#value == 3, "expected linear emission RGB")
@@ -648,7 +650,9 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                     emission = {scale, scale, scale, material.emissive_map}
                 end
                 opacity, ao = material.opacity or 1, material.ao or 1
-                tint = if material.vertex_color then 1 else 0
+                -- Match Surface.VERTEX_COLOR and Surface.ADDITIVE in ax-graphics.
+                surfaceFlags = if material.vertex_color then 1 else 0
+                if material.blend == "additive" then surfaceFlags += 16 end
                 baseMap, orm, normal = material.base_map or 0, material.orm or 0, material.normal or 0
             end
             -- An omitted material selects this asset's imported settings.
@@ -661,7 +665,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             end
             record("mesh", meshes[0] + 1, emission, if submit then nil else world, asset[4])
             local entry = {x, y, z, rgb, seconds, roughness, metallic, specular,
-                opacity, ao, emission, tint, baseMap, orm, normal, index, asset[1],
+                opacity, ao, emission, surfaceFlags, baseMap, orm, normal, index, asset[1],
                 1,0,0,0,1,0,0,0,1}
             if submit then
                 submit(meshes, world or {1,0,0,0,1,0,0,0,1,x,y,z}, nil, nil, entry, false)

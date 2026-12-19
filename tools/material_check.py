@@ -60,6 +60,15 @@ def swatches(slot, tick, mapped, pixel, side, fault=''):
                    shade(WHITE,ORM,emitter=True,metal=.6,strength=2,spec=slot), shade(base,ORM,emitter=True,metal=.6,strength=2,spec=slot),
                    shade(base,ORM,True,True,True,.75,emitter=True,metal=.6,strength=2,spec=slot), CLEAR, shade(metal=1), (0,1,1,1),
                    shade(base,strength=1 if tick else 3), shade(base if tick else WHITE,strength=1), shade(base,strength=1)]
+        # Each half-opacity layer reflects the same direct light on black
+        # paint. The middle layer adds a spark without obscuring the rear.
+        reflected = brdf((0,.6,.8), 0, ((0,0,0),.8,0,1))
+        def over(background, emission, coverage=.5):
+            return tuple((e+d)*.5 + b*(1-coverage) for e,d,b in zip(emission,reflected,background))
+        green = (0,1,0)
+        blue = green if fault == 'lost-rear' else over(green, (0,0,1))
+        spark = over(blue, (1,.5,.25), .5 if fault == 'dimmed-by-spark' else 0)
+        colors.append(over(spark, (1,0,0)) + (.5,))
     return colors
 
 
@@ -67,6 +76,7 @@ def oracle(root, w, h, tick, mapped):
     span, tile = w//2, h//8
     hdr = bytearray(struct.pack('<4e', *CLEAR)*(w*h))
     faults = 'linear-base gamma-alpha no-tint no-vertex-alpha gamma-g gamma-b linear-emissive paint-light emissive-alpha no-normal gamma-normal no-sign no-mirror ao-direct ao-emission fixed-specular'.split()
+    faults += ['lost-rear', 'dimmed-by-spark']
     witnesses = {}
     for slot in range(2):
         for side in (1,-1):
@@ -99,10 +109,10 @@ def oracle(root, w, h, tick, mapped):
     if mapped:
         assert set(faults) <= witnesses.keys(), witnesses.keys()
     bgra = display_frame(root, w, h, tick, hdr)
-    # Each nonoverlapping tile covers exactly tile² samples, no hidden fragments.
+    # Only the last tile overlaps. Its four draws read no maps.
     counts = [0]*6
     if mapped:
-        counts += [3,1,1,1,1,1, 1,1,1,1,1,1, 2,3,4,0,1, 1,1,1]
+        counts += [3,1,1,1,1,1, 1,1,1,1,1,1, 2,3,4,0,1, 1,1,1, 0,0,0]
     histogram = [2*counts.count(i) for i in range(5)]
     print(w,tick,'reject',list(witnesses),'draws',histogram,'logical loads',2*sum(counts)*tile**2,flush=True)
     return (w,h,tick,hdr,bgra,witnesses,histogram)

@@ -68,6 +68,7 @@ struct PreparedViews<'a> {
     cluster_build: Duration,
     palettes: Vec<[f32; 16]>,
     commands: Vec<Command<'a>>,
+    layers: [usize; MAX_SLOTS],
     triangle_pixels: usize,
 }
 
@@ -272,6 +273,7 @@ struct Command<'a> {
     palette_start: usize,
     coverage: [Vec2; 2],
     work: usize,
+    blend_depth: Option<f64>,
 }
 
 impl Command<'_> {
@@ -638,7 +640,7 @@ impl<'a> Scene<'a> {
         let mut report = json!({"adapter": info.name,"device_type":format!("{:?}",info.device_type), "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
             "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
             "image_bytes":uploads.image_bytes, "image_staging":uploads.image_staging, "image_uploads":uploads.image_uploads,
-            "mesh_assets":assets.len(), "mesh_pipelines":uploads.pipelines.variant_count(),
+            "mesh_assets":assets.len(), "mesh_pipelines":uploads.pipelines.variant_count(), "blend_pipelines":uploads.pipelines.variant_count(),
             "shadow_pipelines":uploads.pipelines.variant_count(),
             "mesh_uploads":uploads.mesh_uploads, "mesh_bytes":uploads.mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
         if let Some(before) = before
@@ -685,8 +687,9 @@ impl<'a> Scene<'a> {
     }
 
     fn compatible(&self, a: &Command<'_>, b: &Command<'_>) -> bool {
-        a.draw.asset == b.draw.asset
-            || self.assets[a.draw.asset].compatible(&self.assets[b.draw.asset])
+        a.blend_depth == b.blend_depth
+            && (a.draw.asset == b.draw.asset
+                || self.assets[a.draw.asset].compatible(&self.assets[b.draw.asset]))
     }
 
     fn prepare_views<'v>(
@@ -701,6 +704,7 @@ impl<'a> Scene<'a> {
         let mut cameras = [(Vec3::ZERO, Mat4::IDENTITY); MAX_SLOTS];
         let mut clusters = std::array::from_fn(|_| None);
         let mut cluster_build = Duration::ZERO;
+        let mut layers = [0; MAX_SLOTS];
         let mut palettes = vec![[0.; 16]; palette_bytes / 64];
         let mut cursor = 0;
         let mut commands: Vec<Command<'v>> =
@@ -752,17 +756,12 @@ impl<'a> Scene<'a> {
                 let palette_start = cursor - retained.joints();
                 let pose = &palettes[palette_start..cursor];
                 let triangles = retained.part.mesh.triangles(1);
+                let origin = draw.offset.into();
+                let basis = glam::Mat3::from_cols_array(&draw.basis);
                 let (estimate, coverage) = retained
                     .part
                     .footprint
-                    .project(
-                        cameras[i].1,
-                        draw.offset.into(),
-                        glam::Mat3::from_cols_array(&draw.basis),
-                        pose,
-                        triangles,
-                        bounds_size,
-                    )
+                    .project(cameras[i].1, origin, basis, pose, triangles, bounds_size)
                     .map_err(unsupported)?;
                 let cost = if bounds_size.is_some() {
                     estimate
@@ -779,7 +778,22 @@ impl<'a> Scene<'a> {
                     palette_start,
                     coverage,
                     work: cost,
+                    blend_depth: retained
+                        .part
+                        .blend_depth(
+                            if draw.rgb.is_none() {
+                                retained.part.mesh.material().1
+                            } else {
+                                draw.surface
+                            },
+                            cameras[i].1,
+                            origin,
+                            basis,
+                            pose,
+                        )
+                        .map_err(unsupported)?,
                 };
+                layers[i] += usize::from(command.blend_depth.is_some());
                 let mut slot = commands.len();
                 if asset.skin.is_none() {
                     for j in (start..commands.len()).rev() {
@@ -788,8 +802,11 @@ impl<'a> Scene<'a> {
                             slot = j + 1;
                             break;
                         }
+                        // Solid draws always precede blended ones. Only an
+                        // overlap within a group can constrain their order.
                         if self.assets[prev.draw.asset].asset.skin.is_some()
-                            || prev.overlaps(&command)
+                            || (prev.blend_depth.is_some() == command.blend_depth.is_some()
+                                && prev.overlaps(&command))
                         {
                             break;
                         }
@@ -829,6 +846,7 @@ impl<'a> Scene<'a> {
             cluster_build,
             palettes,
             commands,
+            layers,
             triangle_pixels: work,
         })
     }
@@ -894,7 +912,8 @@ impl<'a> Scene<'a> {
                                 if extended {
                                     if !(0.0..=1.).contains(&s.opacity)
                                         || !(0.0..=1.).contains(&s.ao)
-                                        || s.flags > Surface::VERTEX_COLOR
+                                        || s.flags & !(Surface::VERTEX_COLOR | Surface::ADDITIVE)
+                                            != 0
                                         || !s.emissive.into_iter().all(|v| v.is_finite() && v >= 0.)
                                         || s.maps
                                             .into_iter()
@@ -930,6 +949,7 @@ impl<'a> Scene<'a> {
                             &first.part.renderer,
                             &first.part.mesh,
                             (&draws, poses, &surfaces),
+                            batch[0].blend_depth,
                         ))
                     });
             // Stream ordinary draws directly. Only retain GPU buffer handles
@@ -948,20 +968,21 @@ impl<'a> Scene<'a> {
                     for batch in &retained {
                         pass.submit(batch);
                     }
+                    let pass = pass.finish();
                     indexed += pass.draws;
                     pipeline_binds += pass.pipeline_binds;
                     view_uploads += pass.view_uploads;
                 }
             }
-            let mut pass = MeshPass::new(device, encoder, target, mesh_view);
+            let mut pass = MeshPass::new(device, encoder, target, mesh_view, plan.layers[i]);
             pass.lighting(plan.clusters[i].as_ref(), shadow);
             for batch in retained.into_iter().map(Ok).chain(batches) {
                 pass.submit(&batch?);
             }
+            let pass = pass.finish();
             indexed += pass.draws;
             pipeline_binds += pass.pipeline_binds;
             view_uploads += pass.view_uploads;
-            drop(pass);
             if let Some(set) = mesh_queries {
                 encoder.write_timestamp(set, 2 + 2 * i as u32);
             }
@@ -1243,6 +1264,12 @@ impl<'a> Scene<'a> {
                 && !views.iter().any(|v| v.shadows[0].is_some()),
             hud.covered_pixels,
         )?;
+        // The forward pass releases its queued layers before the next view.
+        let layers = plan.layers.into_iter().max().unwrap();
+        let _layers = self
+            .budgets
+            .reserve(Pool::Temporary, layers * MeshPass::LAYER_BYTES)
+            .map_err(|_| unsupported("frame_staging"))?;
         let mut mesh_plan_ns = begin.elapsed().as_nanos();
         if plan.triangle_pixels > surface::MAX_TRIANGLE_PIXELS {
             let (cost, asset) = plan
@@ -1477,7 +1504,7 @@ impl<'a> Scene<'a> {
             "draw_work":views.iter().map(|v| v.work_units).collect::<Vec<_>>(),
             "triangle_pixels":plan.triangle_pixels+shadows.work,"triangle_pixel_budget":surface::MAX_TRIANGLE_PIXELS,
             "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
-            "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes,"pipeline_binds":pipeline_binds,"view_uploads":actual_uploads,"indexed_draws":indexed,"bind_groups":indexed+count+batches+usize::from(batches != 0)+usize::from(divisor!=1),
+            "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes,"blended_instances":&plan.layers[..count],"pipeline_binds":pipeline_binds,"view_uploads":actual_uploads,"indexed_draws":indexed,"bind_groups":indexed+count+batches+usize::from(batches != 0)+usize::from(divisor!=1),
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":scene_bytes+shadows.bytes+hud.bytes()+hud.texel_bytes(),"charges":usage(self.budgets)});
         if shadows.requested != 0 {
             metrics["shadows"] = shadows.report();

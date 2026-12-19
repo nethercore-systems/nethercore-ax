@@ -167,7 +167,7 @@ fn coverage(s: Surface, f: Factors, sampled: f32, back: bool) -> f32 {
 // Use the color pass vertex entries and coverage, without any BRDF work.
 // A partially transparent sample receives light but casts no opaque shadow.
 fn cast_depth(s: Surface, f: Factors, alpha: f32, front: bool) {
-    if coverage(s, f, alpha, front == (s.orientation < 0)) < 1 { discard; }
+    if (f.flags & 16u) != 0u || coverage(s, f, alpha, front == (s.orientation < 0)) < 1 { discard; }
 }
 @fragment fn cast_solid(s: Surface, @builtin(front_facing) front: bool) {
     cast_depth(s, overrides(s), 1, front);
@@ -302,5 +302,7 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     let emission = light + base * f.glow;
     let ao = f.ao * orm.r;
     let indirect_diffuse = frame.ambient * (1-f0) * (1-m) * base;
-    return vec4f(min(direct + emission + ao * indirect_diffuse, vec3f(65504)), opacity);
+    // One premultiplied blend equation. Additive light has no coverage.
+    let radiance = min(direct + emission + ao * indirect_diffuse, vec3f(65504));
+    return vec4f(radiance * opacity, select(opacity, 0., (f.flags & 16u) != 0u));
 }

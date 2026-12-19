@@ -3923,10 +3923,7 @@ fn placed_viewport() -> Result<()> {
             // The sampled shape fits both native preview sizes. The same
             // triangle count at full coverage still halves in preview_work.
             let pixels = if size == SIZE { 1136 * 614 } else { 704 * 446 };
-            let buffers = size_of::<Draw>()
-                + size_of::<Surface>()
-                + size_of::<(usize, usize)>()
-                + size_of::<[f32; 16]>();
+            let buffers = size_of::<Draw>() + size_of::<Surface>() + size_of::<[f32; 16]>();
             assert_eq!(bytes, MeshPass::VIEW_BYTES + buffers);
             assert_eq!(budgets.usage(Pool::Display).live, pixels * 12);
         }

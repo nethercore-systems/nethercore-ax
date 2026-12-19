@@ -82,6 +82,15 @@ impl<'a> StaticMesh<'a> {
         matches!(self.stride, SURFACE | SKIN_SURFACE)
     }
 
+    /// Surface rows end in linear RGBA, before any joint influences.
+    pub fn has_vertex_alpha(&self) -> bool {
+        self.has_surface()
+            && self
+                .vertices()
+                .chunks_exact(self.stride)
+                .any(|row| row[SURFACE - 4..SURFACE] != 1f32.to_le_bytes())
+    }
+
     pub fn positions(&self) -> impl ExactSizeIterator<Item = [f32; 3]> + '_ {
         self.vertices().chunks_exact(self.stride).map(point)
     }

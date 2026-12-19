@@ -13,6 +13,7 @@ pub struct Footprint<'a> {
 
 struct Spans<'a> {
     vertices: usize,
+    vertex_alpha: bool,
     sum: Summary,
     _charge: Reservation<'a>,
 }
@@ -27,6 +28,16 @@ struct Joint {
     lo: DVec3,
     hi: DVec3,
     span: DVec4,
+}
+
+impl Joint {
+    fn center(&self) -> DVec4 {
+        ((self.hi + self.lo) * 0.5).extend(1.)
+    }
+
+    fn radius(&self) -> DVec4 {
+        ((self.hi - self.lo) * 0.5).extend(0.)
+    }
 }
 
 impl Spans<'_> {
@@ -125,8 +136,8 @@ fn skin_work(
         let w = m.row(3);
         // Nonnegative weights keep a point inside the transformed joint
         // hull, up to the 1e-6 weight tolerance and GPU arithmetic below.
-        let center = m * ((joint.hi + joint.lo) * 0.5).extend(1.);
-        let radius = m.abs() * ((joint.hi - joint.lo) * 0.5).extend(0.);
+        let center = m * joint.center();
+        let radius = m.abs() * joint.radius();
         lo = lo.min(center - radius);
         hi = hi.max(center + radius);
         xx += (m.row(0).abs() + w.abs()).dot(joint.span).powi(2);
@@ -194,6 +205,7 @@ impl<'a> Footprint<'a> {
             };
             Rc::new(Spans {
                 vertices,
+                vertex_alpha: asset.has_vertex_alpha(),
                 sum,
                 _charge: charge,
             })
@@ -202,6 +214,51 @@ impl<'a> Footprint<'a> {
             spans,
             bounds: asset.bounds,
         })
+    }
+
+    pub fn vertex_alpha(&self) -> bool {
+        self.spans.vertex_alpha
+    }
+
+    /// Sort by the center of the geometry along this camera's depth axis.
+    /// Ignore the common camera offset. Pivots can be far outside the mesh,
+    /// and the symmetric safety bounds below lose animated translation.
+    pub fn depth(&self, clip: Mat4, origin: Vec3, basis: Mat3, pose: &[[f32; 16]]) -> Result<f64> {
+        if self.spans.joints() != pose.len() {
+            return Err("pose_range");
+        }
+        // Perspective W and orthographic Z increase with view distance.
+        let axis = if clip.row(3).truncate() == Vec3::ZERO {
+            clip.row(2)
+        } else {
+            clip.row(3)
+        }
+        .truncate()
+        .as_dvec3();
+        let local = basis.as_dmat3().transpose() * axis;
+        let depth = axis.dot(origin.as_dvec3())
+            + match &self.spans.sum {
+                Summary::Rigid(_) => {
+                    let [lo, hi] = self.bounds.map(|p| Vec3::from(p).as_dvec3());
+                    local.dot((lo + hi) * 0.5)
+                }
+                Summary::Skin(joints) => {
+                    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                    for (joint, m) in joints.iter().zip(pose) {
+                        if joint.lo.x > joint.hi.x {
+                            continue;
+                        }
+                        let row =
+                            Mat4::from_cols_array(m).as_dmat4().transpose() * local.extend(0.);
+                        let center = row.dot(joint.center());
+                        let radius = row.abs().dot(joint.radius());
+                        lo = lo.min(center - radius);
+                        hi = hi.max(center + radius);
+                    }
+                    (lo + hi) * 0.5
+                }
+            };
+        depth.is_finite().then_some(depth).ok_or("transform_range")
     }
 
     // Bound all intermediate products, including cancelling joint transforms.
@@ -326,6 +383,47 @@ impl<'a> Footprint<'a> {
 }
 
 #[test]
+fn transparent_depth_follows_the_joint_across_another_layer() {
+    use glam::camera::rh::{
+        proj::directx::{orthographic, perspective},
+        view::look_at_mat4,
+    };
+    let budgets = Budgets::new(0);
+    let panel = Footprint {
+        bounds: [[-1., -1., 0.], [1., 1., 0.]],
+        spans: Rc::new(Spans {
+            vertices: 3,
+            vertex_alpha: false,
+            sum: Summary::Skin(vec![Joint {
+                lo: DVec3::new(-1., -1., 0.),
+                hi: DVec3::new(1., 1., 0.),
+                span: DVec4::ZERO,
+            }]),
+            _charge: budgets
+                .reserve(Pool::Resident, size_of::<Spans>() + size_of::<Joint>())
+                .unwrap(),
+        }),
+    };
+    for side in [1., -1.] {
+        let view = look_at_mat4(Vec3::Z * (side * 2.), Vec3::ZERO, Vec3::Y);
+        for projection in [
+            orthographic(-1., 1., -1., 1., 0.1, 10.),
+            perspective(1., 1., 0.1, 10.),
+        ] {
+            let depth = |origin, z| {
+                let pose = Mat4::from_translation(Vec3::Z * z).to_cols_array();
+                panel
+                    .depth(projection * view, origin, Mat3::IDENTITY, &[pose])
+                    .unwrap()
+            };
+            let smoke = depth(Vec3::Z * 0.31, 0.);
+            assert_eq!(depth(Vec3::ZERO, 0.) > smoke, side > 0.);
+            assert_eq!(depth(Vec3::ZERO, 0.56) < smoke, side > 0.);
+        }
+    }
+}
+
+#[test]
 fn projected_rigid_work_bounds_each_face_even_with_a_distant_pivot() {
     let size = [1920, 1080];
     let faces = (0..32).map(|i| {
@@ -342,6 +440,7 @@ fn projected_rigid_work_bounds_each_face_even_with_a_distant_pivot() {
         bounds: [[18., 0., 0.], [19.5, 1., 0.8]],
         spans: Rc::new(Spans {
             vertices: 96,
+            vertex_alpha: false,
             sum: Summary::Rigid(sum),
             _charge: budgets.reserve(Pool::Resident, size_of::<Spans>()).unwrap(),
         }),

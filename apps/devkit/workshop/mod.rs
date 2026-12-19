@@ -860,9 +860,11 @@ impl App {
             };
             let buffers = count
                 .saturating_mul(size_of::<Draw>() + size_of::<Surface>())
-                .saturating_add(size_of_val(pose))
-                .saturating_add(count.saturating_mul(size_of::<(usize, usize)>()));
-            let Ok(_staging) = budgets.reserve(Pool::Temporary, buffers) else {
+                .saturating_add(size_of_val(pose));
+            let staging =
+                buffers
+                    .saturating_add(count.saturating_mul(size_of::<(usize, usize, Option<f64>)>()));
+            let Ok(_staging) = budgets.reserve(Pool::Temporary, staging) else {
                 return Ok(None);
             };
             let mut draws = Vec::with_capacity(count);
@@ -879,6 +881,7 @@ impl App {
             } else {
                 0
             };
+            let mut layers = 0;
             let mut emit = |index: usize, base: Mat4, rgb: Option<u32>, selected: bool| {
                 let placement = &assets[index];
                 for group in &placement.groups {
@@ -887,8 +890,8 @@ impl App {
                         continue;
                     }
                     for part in group.parts.clone() {
-                        let mesh = &placement.parts[part].0.mesh;
-                        indices.push((index, part));
+                        let uploaded = &placement.parts[part].0;
+                        let mesh = &uploaded.mesh;
                         triangles += mesh.triangles(1);
                         let origin = world.w_axis.truncate();
                         let (mut draw, surface) = if layer != 0 {
@@ -922,14 +925,23 @@ impl App {
                             };
                             (Draw::unlit(origin, color), Surface::default())
                         };
-                        draw.basis = Mat3::from_mat4(world).to_cols_array();
+                        let basis = Mat3::from_mat4(world);
+                        let depth = uploaded
+                            .blend_depth(surface, clip, origin, basis, pose)
+                            .ok()?;
+                        layers += usize::from(depth.is_some());
+                        indices.push((index, part, depth));
+                        draw.basis = basis.to_cols_array();
                         draws.push(draw);
                         factors.push(surface);
                     }
                 }
+                Some(())
             };
             if model.is_some() {
-                emit(0, Mat4::IDENTITY, None, false);
+                if emit(0, Mat4::IDENTITY, None, false).is_none() {
+                    return Ok(None);
+                }
             } else {
                 for item in items.sequence_values::<Table>() {
                     let item = item?;
@@ -942,22 +954,30 @@ impl App {
                     } else {
                         Mat4::from(Affine3A::from_cols_array(&item.get(1)?))
                     };
-                    emit(
+                    if emit(
                         index,
                         base,
                         item.get(3)?,
                         item.get::<Option<bool>>(2)?.unwrap_or_default(),
-                    );
+                    )
+                    .is_none()
+                    {
+                        return Ok(None);
+                    }
                 }
             }
             if draws.is_empty() {
                 return Ok(None);
             }
+            let Ok(_layers) = budgets.reserve(Pool::Temporary, layers * MeshPass::LAYER_BYTES)
+            else {
+                return Ok(None);
+            };
             let Some((target, charge)) =
                 Self::preview_target(budgets, [w as u32, h as u32], buffers, |size| {
                     if !surface::fits_frame(size[0] as usize * size[1] as usize, triangles, 0) {
                         let mut remaining = surface::MAX_TRIANGLE_PIXELS;
-                        for (&(id, part), draw) in indices.iter().zip(&draws) {
+                        for (&(id, part, _), draw) in indices.iter().zip(&draws) {
                             let part = &assets[id].parts[part].0;
                             let (cost, _) = part
                                 .footprint
@@ -990,25 +1010,27 @@ impl App {
                 lit: true,
             };
             let mut start = 0;
-            let mut pass = MeshPass::new(device, encoder, &target, mesh_view);
-            for batch in indices.chunk_by(|&(a, i), &(b, j)| {
+            let mut pass = MeshPass::new(device, encoder, &target, mesh_view, layers);
+            for batch in indices.chunk_by(|&(a, i, a_depth), &(b, j, b_depth)| {
                 let left = &assets[a].parts[i].0;
                 let right = &assets[b].parts[j].0;
                 pose.is_empty()
+                    && a_depth == b_depth
                     && left.renderer == right.renderer
                     && left.mesh.same_bindings(&right.mesh)
             }) {
-                let (id, part) = batch[0];
+                let (id, part, depth) = batch[0];
                 let part = &assets[id].parts[part].0;
                 let end = start + batch.len();
                 pass.draw(
                     &part.renderer,
                     &part.mesh,
                     (&draws[start..end], pose, &factors[start..end]),
+                    depth,
                 );
                 start = end;
             }
-            drop(pass);
+            pass.finish();
             let source = blit.source(device, &target.color);
             let mut color = attachment(view, w::Color::BLACK);
             color.ops.load = w::LoadOp::Load;

@@ -723,7 +723,7 @@ impl Vm {
                     opacity,
                     ao,
                     glow,
-                    tint,
+                    flags,
                     base,
                     orm,
                     normal,
@@ -768,7 +768,7 @@ impl Vm {
                         ao,
                         glow,
                         emissive: [light[0], light[1], light[2]],
-                        flags: tint as u32,
+                        flags: flags as u32,
                         maps: [base, orm, normal, light[3]].map(|id| id as u32),
                         ..Default::default()
                     },

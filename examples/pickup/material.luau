@@ -45,5 +45,11 @@
         ax.mesh(0, -0.75, 0, m)
         m.base_map = 3
         ax.mesh(0.375, -0.75, 0, m)
+
+        -- A spark between two wisps over green. Submit the far one last.
+        ax.mesh(0.75, -0.75, 0, {base=0, emission={1,0.5,0.25}, opacity=0.5, blend="additive"})
+        ax.mesh(0.75, -0.75, -0.5, 0x00ff00)
+        ax.mesh(0.75, -0.75, 0.25, {base=0, emission={1,0,0}, opacity=0.5})
+        ax.mesh(0.75, -0.75, -0.25, {base=0, emission={0,0,1}, opacity=0.5})
     end,
 }

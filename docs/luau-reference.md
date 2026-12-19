@@ -172,6 +172,21 @@ Within a rigid model several finishes can share images. `layer_source` names the
 
 Use glTF `OPAQUE` for solid surfaces, `MASK` for cutouts such as grilles and leaves, and `BLEND` for alpha blending. For a cutout, AX multiplies base factor alpha, base texture alpha and vertex alpha. At or above `alphaCutoff` (default 0.5) the pixel is solid and writes depth. Below it the whole pixel disappears, including emission. The background remains visible even if drawn later. A cutoff of zero keeps every pixel. Use a positive normal 32-bit float for any other threshold. Inspect `material.alpha_cutoff` on the exported part. To keep its cutout, draw with the imported finish. AX rejects `KHR_materials_transmission` on import.
 
+### Draw smoke and sparks
+
+Draw a mesh with a material table to set its opacity or add light to the picture. For example, use two sheet meshes with soft edges in the alpha channel of their first image.
+
+```luau
+ax.mesh("smoke", smokeWorld, {base=0x818181, base_map=1, opacity=0.45})
+ax.mesh("spark", sparkWorld, {
+    base=0, base_map=1, emission={4,1,0.2}, blend="additive",
+})
+```
+
+The default `blend="alpha"` covers the background in proportion to the final opacity. With `blend="additive"`, opacity scales the light added to the background. A spark behind smoke looks dimmer. A solid wall hides both.
+
+AX orders the layers for each camera. At equal depths the later call appears on top. Sorting uses the center of each primitive’s bounds along the view direction, including joint motion. Intersecting sheets and triangles inside one primitive can still appear out of order. Split large crossing surfaces into separate parts or use cutouts for hard edges.
+
 ### Light a view
 
 With no light calls, AX lights standard materials from above with a weaker light on the other side and a cool ambient fill. Omit the material to use the Blender surface, pass `{base = 0xff3850}` for a lit pink surface, or pass `0xff3850` for flat unlit pink. All three calls use the same `ax.mesh` geometry.
@@ -209,7 +224,7 @@ Use `ax.light("ambient", {intensity = 0})` alone to see just emission and unlit 
 
 Set `shadows = true` on a directional light or spot to let walls block it. Shadows default to off. A shadowed spot needs `outer` strictly below π/2. Ambient and point lights do not take this option. The development profile supports four shadowed lights in total per view, enough for four torches. A fifth fails the draw.
 
-Submit the blockers in each view that needs their shadows, even if the camera cannot see them. Opaque faces and solid parts of a cutout cast shadows. On a blended face, only fully opaque samples cast. Standard materials receive shadows, including blended surfaces. Unlit geometry casts but stays its original color. A shadow removes only its own light’s direct contribution. Ambient, emission and other lights still work.
+Submit the blockers in each view that needs their shadows, even if the camera cannot see them. Opaque faces and solid parts of a cutout cast shadows. On an alpha-blended face, only fully opaque samples cast. Additive surfaces never cast. Standard materials receive shadows, including blended surfaces. Unlit geometry casts but stays its original color. A shadow removes only its own light’s direct contribution. Ambient, emission and other lights still work.
 
 For example, raise the cube in [Room](../examples/pickup/room.toml) from 0.5 to 2 metres and aim the directional light above at the floor. From the Top camera the shadow moves away from the cube even though its outline stays fixed. For finer shadows keep the lit world compact and choose a spot range close to the desired reach. See [shadow costs and fallback](render-measurements.md#shadows-61).
 

@@ -135,8 +135,16 @@ def verify(folder, report, cases, backend, window, mapped, *, imported=False, an
         assert f['presented'] == (window and i < len(cases)) and f['mesh_upload'] == (i == 0)
         assert f['draws_by_map_count'] == histogram and f['standard_draws'] == sum(histogram)
         assert f['palette_bytes'] == (256 if animated else 0)
-        assert f['instances'] == (2 if imported else 54 if mapped else 12) and f['frame_upload_bytes'] == 2*VIEW_BYTES+120*f['instances']+f['palette_bytes']
-        assert f['views'] == f['indexed_draws'] == 2 and f['bind_groups'] == 4 and f['hdr']['stride'] == w*4
+        assert f['instances'] == (2 if imported else 62 if mapped else 12)
+        assert f['frame_upload_bytes'] == 2*VIEW_BYTES+120*f['instances']+f['palette_bytes']
+        # Each view instances all solid tiles and all coplanar layers. Only
+        # the overlapping red and blue planes need separate depths.
+        indexed = 2 if imported else 8 if mapped else 4
+        blended = 13+tick if mapped and not imported else 1
+        assert f['views'] == f['mesh_passes'] == f['view_uploads'] == 2
+        assert f['blended_instances'] == [blended, blended]
+        assert f['indexed_draws'] == indexed and f['bind_groups'] == indexed+2
+        assert f['pipeline_binds'] == (2 if imported else 4) and f['hdr']['stride'] == w*4
         data,raw = [(folder / a['path']).read_bytes() for a in (f['hdr'],item)]
         for buf,meta in [(data,f['hdr']),(raw,item)]:
             assert len(buf) == meta['bytes'] and digest(buf) == meta['sha256']
@@ -151,8 +159,8 @@ def verify(folder, report, cases, backend, window, mapped, *, imported=False, an
                 bad += 1
             worst = max(worst, *(abs(c-e)/(.00015+.005*e) for c,e in zip(actual,ref)))
         error = compare(raw,bgra,w)
-        # The mapped run has one discarded (zero-alpha, no maps) square per seat.
-        visible = f['instances'] - (2 if mapped and not imported else 0)
+        # Each mapped view has a discarded tile and four draws sharing one tile.
+        visible = f['instances'] - (8 if mapped and not imported else 0)
         assert covered == visible*(h//8)**2
         loads = (covered//visible)*sum(n*draws for n,draws in enumerate(f['draws_by_map_count']))
         print(i+1,w,tick,'covered/loads, HDR bad/max ratio, display max, submit/gpu ns',covered,loads,bad,round(worst,5),error['maximum'],f['submit_ns'],f['gpu_ns'],flush=True)
