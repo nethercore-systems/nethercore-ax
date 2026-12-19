@@ -222,7 +222,7 @@ fn score(one: i32, two: i32) -> Value {
 fn winch_keeps_model_bytes_charged_through_arena_restore() {
     use ax_core::{
         cartridge::budget::{Budgets, CartridgeSlot, Pool},
-        game::{Context, Delivery, Game},
+        game::{Context, Delivery, Diagnostics, Game},
     };
     ax_compile_worker();
     let c = Case::empty("winch");
@@ -254,12 +254,19 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     .unwrap();
     let rom = slot.installed().unwrap();
     assert_eq!(rom.assets().count(), 2);
-    let mut game = Game::from_rom(rom, &context, Delivery::OfflineReplay).unwrap();
+    let diagnostics = Diagnostics::limits_only();
+    let mut game = Game::from_rom_with_diagnostics(
+        rom,
+        &context,
+        Delivery::OfflineReplay,
+        Some(diagnostics.clone()),
+    )
+    .unwrap();
     let view = game.draw(&[Some(1), Some(2)]).unwrap();
     assert_eq!(view.len(), 1);
     assert_eq!(view[0].meshes.len(), 34);
     // Each independently posed crane is followed by its ordinary ax.mesh
-    // attachment. Preserve that order when expanding the shared material.
+    // attachment. Both start fully visible, with all four named clocks.
     let work = &report["models"]["assets"]["crane"]["draw_work"];
     assert_eq!(work["instances"], 16);
     let (a, b) = view[0].meshes.split_at(17);
@@ -267,7 +274,9 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     assert_eq!(b[16].rgb, Some(0xff9950));
     assert_ne!(a[16].offset, b[16].offset);
     assert!(a.iter().zip(b).all(|(a, b)| a.asset == b.asset));
-    assert!(view[0].work_units as u64 > 2 * work["with_clocks"].as_u64().unwrap());
+    let draw = serde_json::to_value(diagnostics.draw_usage().unwrap()).unwrap();
+    assert_eq!(draw[0]["model"], 2 * work["with_clocks"].as_u64().unwrap());
+    assert!(view[0].work_units as u64 > draw[0]["model"].as_u64().unwrap());
     slot.unload();
     assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
     assert_eq!(

@@ -169,12 +169,15 @@ crane = "crane/mesh.glb"
 Use `[models]` to keep the pivot and hierarchy even for one object. A rigid glTF or GLB under `[meshes]` with several meshes, primitives, branches or node animations also becomes a model. A simple static chain under `[meshes]` keeps its baked transform. Both tables use the same ID space. Skinned assets still use the [single skinned mesh path](#bind-a-motion) with one primitive. This version cannot combine an armature and rigid parts in one file.
 
 ```luau
--- Inside draw, with the four binding constants from Winch.
+-- Inside draw, using the track names from Winch.
 local crane = ax.record("left")
 local nodes = ax.nodes(crane.mesh)
 local hook = nodes[nodes.index.Lower]
 local pose = ax.model(crane.mesh, crane.world, {
-    clips = {[swing]=0.4, [reach]=0.15, [lower]=0.5, [reel]=0.25},
+    clips = {
+        SwingMotion=0.4, ReachMotion=0.15,
+        LowerMotion=0.5, ReelMotion=0.25,
+    },
     nodes = {
         Freight = {visible=false},
         Cab = {rotation={0,0,0,1}},
@@ -186,8 +189,9 @@ local lamp = pose.Lamp
 * `ax.nodes(id)` returns the same read-only hierarchy on every call for that ID. AX prepares the tables and name lookups during load, before the first module runs. Iterate from 1 to `nodes.count` in parent-first order. A node has `name`, a one-based `parent` or nil for a root, `primitives` and rest-local `translation`, `rotation`, `scale`. An unnamed static node has an empty name and no name lookup. An empty socket has zero primitives. Resolve names again after reimport.
 * `ax.model(id, world)` uses the rest pose. Supply a column-major 3×3 basis followed by XYZ translation, as in `ax.mesh`. The optional third argument applies clip times in seconds, clamped per channel. Two active clips targeting the same property of one node cause a draw error. Controls in `nodes` replace the sampled local properties before parent composition. Supply XYZ translation in metres, a unit XYZW quaternion or positive XYZ scale. Set `visible=false` to hide the subtree. Controls last one call.
 * The returned read-only table contains world transforms by index and by node name, including hidden nodes. Use these for attachments during draw. Keep clocks and collision decisions in the simulation. `ax.mesh(id, world)` can also draw the whole model at rest. Omit the material to retain each part’s imported settings. An explicit color or material replaces them across the model. Image layer numbers are local to individual primitives.
-* Run `ax-devkit inspect rom game.axrom`. Under `models.assets.crane.clips`, match `named` to `bindings` by row. Copy the binding string as the key in `clips`. A unique track name **and** its target node names and properties identify a motion through reorder and resampling. A rename or retarget can invalidate a key. Blank or repeated track labels use exact motion data, so re-exporting those may require rebinding. An unknown key or node fails in draw.
-* Before play, look at `models.assets.crane.draw_work` in the same report. `rest` and `with_clocks` estimate the native cost of one fully visible `ax.model` call. Multiply by the number on screen, including repeated instances. Leave room for Luau, other objects and HUD work in the [per-view budget](render-measurements.md). Each call costs 27 units for one shared row, eight per node, one per clip, one per channel visited with clocks and four per visible primitive. The `ax.mesh` convenience form also pays its own row charge.
+* Use an exact, unique track name from this model as a key in `clips`. For names with spaces, write `clips = {["Raise Arm"] = 0.5}`. Run `ax-devkit inspect rom game.axrom` and find `models.assets.crane.clips.named` for the names and durations. An unknown or ambiguous name fails in draw. Use just one key per motion.
+* To pin the motion to its targets, use the corresponding `bindings` entry as the key. A unique name plus the targeted node names and properties keeps this binding stable through reorder and resampling. Renames or retargeting can invalidate it. Blank or repeated labels require a binding based on exact motion data and may need rebinding after export. AX reserves `@` followed by 32 hexadecimal digits for bindings.
+* Before play, look at `models.assets.crane.draw_work` in the same report. `rest` and `with_clocks` estimate the native cost of one fully visible `ax.model` call. Multiply by the number on screen, including repeated instances. Leave room for Luau, other objects and HUD work in the [per-view budget](render-measurements.md). A model costs one unit per submission, six per node and four per visible primitive. Supplying `clips` adds one per clip slot and per channel visited. At rest, `ax.mesh` pays the usual 27-unit material row and the same submission and primitive costs, with three per node because it returns no pose.
 * Run `ax-console draw game.axrom --session session.json --ticks 2 --neutral --out cost` and check `limits.draw_work` in `cost/report.json` for actual usage per view. [Read the breakdown](console.md#local-views) in `limits.draw_breakdown` to see which calls used that allowance, even when a view failed. For a large library, also check [`limits.load`](console.md#load-cost) before adding more models. With `check-texture`, compare `graphics.last_frame.draw_work`, `instances`, `indexed_draws` and `triangle_pixels`. The renderer shares geometry and image uploads and groups compatible draws automatically.
 
 ### Bind a motion

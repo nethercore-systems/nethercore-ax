@@ -162,12 +162,13 @@ impl View {
     // Its bounds are checked on the original call, without a Luau row.
     const HUD_QUAD: usize = 4;
 
-    // The parent pose now comes directly from the contiguous transform
-    // buffer. Publishing the child's Luau pose is the remaining table copy.
+    // The private transform buffer serves both call forms. Only ax.model
+    // also publishes the twelve numbers per node to the game. A material
+    // row, if supplied by ax.mesh, has already paid its own charge.
     pub(crate) const MODEL_CHANNEL: u32 = 1;
     pub(crate) const MODEL_PART: u32 = 4;
-    pub(crate) fn model_work(model: crate::cartridge::model::Model<'_>) -> u32 {
-        (model.node_count * 8 + model.clip_count + 1 + Self::MESH_FIELDS) as u32
+    pub(crate) fn model_work(nodes: usize, publish: bool, clocks: usize) -> u32 {
+        (1 + nodes * if publish { 6 } else { 3 } + clocks) as u32
     }
 
     /// Reserve for the densest possible mix at the work limit, even

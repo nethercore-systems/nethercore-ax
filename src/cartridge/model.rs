@@ -147,6 +147,12 @@ pub(crate) struct Model<'a> {
     pub bytes: &'a [u8],
 }
 
+pub(crate) struct Bindings<'a> {
+    pub keys: Vec<String>,
+    /// One-based clip slot by name. Zero marks an ambiguous name.
+    pub named: std::collections::BTreeMap<&'a str, u32>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Node<'a> {
     pub name: &'a str,
@@ -343,15 +349,19 @@ impl<'a> Model<'a> {
 
     /// A unique authored track plus its named targets survives reordering and
     /// Blender resampling. With ambiguous labels, pin the exact motion instead.
-    pub fn bindings(self) -> impl Iterator<Item = String> {
+    /// The same decision also determines which labels can select a clock.
+    pub fn bindings(self) -> Bindings<'a> {
         let mut labels = std::collections::BTreeMap::new();
-        for (name, _) in self.clips() {
-            *labels.entry(name).or_insert(0usize) += 1;
+        for (i, (name, _)) in self.clips().enumerate() {
+            labels
+                .entry(name)
+                .and_modify(|v| *v = 0)
+                .or_insert((i + 1) as u32);
         }
         let mut hashes: Vec<_> = self
             .clips()
             .map(|(name, _)| {
-                let named = !name.trim().is_empty() && labels[name] == 1;
+                let named = !name.trim().is_empty() && labels[name] != 0;
                 let mut hash = Sha256::new();
                 hash.update([u8::from(named)]);
                 if named {
@@ -380,7 +390,17 @@ impl<'a> Model<'a> {
                 }
             }
         }
-        hashes.into_iter().map(|(h, _)| skin::binding(h))
+        // Never let a stale binding retarget by name.
+        labels.retain(|name, _| {
+            !name.trim().is_empty()
+                && !name
+                    .strip_prefix('@')
+                    .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+        Bindings {
+            keys: hashes.into_iter().map(|(h, _)| skin::binding(h)).collect(),
+            named: labels,
+        }
     }
 }
 

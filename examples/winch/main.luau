@@ -14,11 +14,6 @@ local function update()
     if state.tick == 440 then ax.finish_match({scores = state.score}) end
 end
 
--- From models.assets.crane.clips in ax-devkit inspect rom.
-local swing = "@c9f744afeb6ba1bf959341f65687f4fa"
-local reach = "@44e97f3dacfb642e4f60f1d4e68ce693"
-local lower = "@18c1cd74cad1349a1d1a05efc6b1f2bf"
-local reel = "@a7f5abf31e3e7fea661b7b25f82087a4"
 local colors = {0x32efff, 0xff9950}
 
 -- Keep the signal on the moving hook even after the cargo drops.
@@ -46,9 +41,9 @@ local function draw()
         local sweep = math.clamp(0.5 + offset / 360, 0, 1)
         local pose = ax.model(stand.mesh, stand.world, {
             clips = {
-                [swing] = sweep, [reach] = 1 - math.abs(2 * sweep - 1),
-                [lower] = math.clamp(1 - math.abs(offset) / 100, 0, 1),
-                [reel] = (time % 45) / 45,
+                SwingMotion = sweep, ReachMotion = 1 - math.abs(2 * sweep - 1),
+                LowerMotion = math.clamp(1 - math.abs(offset) / 100, 0, 1),
+                ReelMotion = (time % 45) / 45,
             },
             nodes = {Freight = {visible = carrying}},
         })
