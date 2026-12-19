@@ -191,6 +191,42 @@ fn admission_and_recovery() {
         assert(ax.query({rays[1], rays[2]})[2][1][2] == 1)
         assert(hits[1][1][2] == 0 and second[1][1][2] == 1)
     "#;
+    // Four volleys miss. Their empty lists survive, but the unproduced
+    // normals must leave space for the returning shots to hit.
+    let rebounds = r#"
+        local t = {{"box",1,1,{1,0},{2,1}}}
+        local r = {"ray",2,{0,0},{-1,0},5,t,1,{},1,"normal"}
+        local rays = {}
+        for i=1,16 do rays[i] = r end
+        local a,b = ax.query(rays),ax.query(rays)
+        assert(ax.query(rays)[16][1] == nil and ax.query(rays)[16][1] == nil)
+        r[4] = {1,0}
+        assert(a[1][1] == nil and b[1][1] == nil and a[1] ~= b[1])
+        local hits,why = ax.query(rays)
+        assert(hits == nil and why == "budget")
+        assert(ax.query({r,r})[2][1][3][1] == -1)
+    "#;
+    // Growing the shared point buffer must leave room even for empty
+    // replies. The second masked hull would exhaust work if scanned.
+    let hull_room = r#"
+        local foot = {{0,0,0},{1,0,0},{0,1,0},{0,0,1}}
+        local points = {}
+        for i=1,600 do points[i] = foot[i] or foot[1] end
+        local t = {{"hull",1,1,{0,0,0},points},{"hull",2,1,{0,0,0},points}}
+        local r = {"ray",3,{-1,0.25,0.25},{1,0,0},2,t,0,{},1}
+        local rays = {}
+        for i=1,16 do rays[i] = r end
+        local hits,why = ax.query(rays)
+        assert(hits == nil and why == "budget")
+        -- At 575 points empty lists fit by 12 bytes. The first normal
+        -- makes a reply impossible. Stop before the other fifteen casts.
+        for i=576,600 do points[i] = nil end
+        t[2],r[7],r[10] = nil,1,"normal"
+        hits,why = ax.query(rays)
+        assert(hits == nil and why == "budget")
+        t[1][5] = foot
+        assert(ax.query({r})[1][1][2] == 1)
+    "#;
     let ball_batch = r#"
         local t = {}
         for i=1,16 do t[i] = {"ball",i,1,{1,0},1} end
@@ -205,6 +241,8 @@ fn admission_and_recovery() {
         ("initial-contacts", &convoy.replace("{0,1,0}", "{3,1,0}"), 4),
         ("crossing", crossing, 0),
         ("grouped-rays", grouped_rays, 0),
+        ("rebounds", rebounds, 0),
+        ("hull-room", hull_room, 0),
         (
             "driving-over",
             &driving.replace("driver=1,2", "driver=1,3"),
@@ -239,6 +277,9 @@ fn admission_and_recovery() {
             ),
         );
         let r = c.run(name, "2", "--neutral", exit);
+        if name == "rebounds" {
+            assert_eq!(r["limits"]["query_scratch"]["peak"], 12_032);
+        }
         if name == "grouped-rays" {
             // 3328 shared + 2 * (15 * 256 + 128) retained + 2 * 256 retry.
             assert_eq!(r["limits"]["query_scratch"]["peak"], 11_776);

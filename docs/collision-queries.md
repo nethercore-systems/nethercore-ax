@@ -201,19 +201,19 @@ For single requests, reserve scratch and charge work before reading candidate re
 
 ### Shared targets
 
-Pay the 128-unit call charge once, plus 24 for each request header before reading the rows. After scratch admission add 16 per sweep and 2 per excluded ID, including duplicates. For each target pay 16 units to read a five-field record or 24 for a six-field record, plus 1 per request to apply its filters. Charge each selected pair before casting.
+Pay the 128-unit call charge once, plus 20 for each request header before reading the rows. After scratch admission add 16 per sweep and 2 per excluded ID, including duplicates. For each target pay 10 units to read a five-field record or 16 for a six-field record. For each target add 1 for every two requests, rounding up, for filtering and simple ray tests against min/max bounds. Other selected pairs pay the following extra charges before casting.
 
 | Selected pair | Work units |
 |---|---|
-| Ray against a five-field / six-field target | 2 / 4 |
+| Ray against an unposed hull / any six-field target | 2 / 4 |
 | Validate and rank a ray hit | 1 |
 | Box sweep against any admitted target | 16 |
 | Validate and rank a sweep hit | 8 |
 | Additional contact geometry for a sweep starting in intersection | 72 |
 
-Grouped calls share the largest scan workspace required in the update. Count 256 bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add 864 bytes for a 3D sweep group and 12 per point in its largest hull. The workspace is free for the next group when the call returns. The result tables can still be in use. Count 128 bytes per plain ray, 256 per normal ray or 448 per sweep every time, even on misses. Add single-request reservations in full.
+Grouped calls share the largest scan workspace required in the update. Count 256 bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add 864 bytes for a 3D sweep group and 12 per point in its largest hull. The workspace is free for the next group when the call returns. Each miss costs 128 bytes for its empty list. A hit costs 128 bytes per plain ray, 256 per normal ray or 448 per sweep. AX checks space for all empty lists before scanning, then checks again when a hull needs more room or a row gets its first hit. A refusal during the scan quotes the full requested reply plus any workspace growth. The reserved rows hold the nearest hits until AX can reserve the entire reply together. If the results do not fit, the group spends no result bytes. Work and workspace already used still count. Add single-request reservations in full.
 
-For example, two sweeps followed by two pairs of normal rays against 25 min/max boxes, each request excluding one ID, share a 1,896-byte workspace and reserve 1,920 bytes of results. Total scratch is 3,816 bytes. Hitting the other 24 targets with no initial intersections uses 3,362 work units across all three calls. If all those casts miss, the cost is 2,882 units. Using separate calls for all six exceeds both budgets.
+For example, two sweeps followed by two pairs of normal rays against 25 min/max boxes, each request excluding one ID, share a 1,896-byte workspace and reserve up to 1,920 bytes of results. Total scratch is at most 3,816 bytes. Hitting the other 24 targets with no initial intersections uses 2,621 work units across all three calls. If all those casts miss, peak scratch drops to 2,664 bytes and the cost is 2,141 units. Using separate calls for all six exceeds both budgets.
 
 Check `limits.peak_update_work` and `limits.query_scratch.peak` against `limits.work_per_call` and `limits.query_scratch.budget` in the Console report. These are separate maxima across attempted updates, including prediction and replay. A refusal leaves its requested bytes unspent. If Game raises an error after a scratch refusal, the report identifies the last query's request and target counts, additional bytes requested and bytes already reserved. A successful retry clears that context.
 

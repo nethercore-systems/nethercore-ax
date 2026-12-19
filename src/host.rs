@@ -58,10 +58,11 @@ impl Meter {
         &self,
         payload: usize,
         workspace: usize,
+        keep_free: usize,
     ) -> std::result::Result<(), usize> {
         let growth = workspace.saturating_sub(self.query_workspace.get());
         let bytes = payload + growth;
-        if bytes > QUERY_BYTES - self.query_bytes.get() {
+        if bytes + keep_free > QUERY_BYTES - self.query_bytes.get() {
             return Err(bytes);
         }
         self.query_workspace
