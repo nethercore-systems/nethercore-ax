@@ -105,6 +105,25 @@ impl Seats<u8> {
             .unwrap();
     }
 
+    pub(crate) fn aim_and_guard(&mut self, tick: u64) {
+        use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+        let ns = at(tick);
+        self.device(ns, 1, physical(KeyCode::ArrowRight, Pressed))
+            .unwrap();
+        self.pad_report(ns, 0, Some(GamepadReading::default()))
+            .unwrap();
+        self.pad_report(
+            ns,
+            0,
+            Some(GamepadReading {
+                LeftThumbstickX: -1.,
+                Buttons: GamepadButtons::B,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    }
+
     pub(crate) fn check_live(&self) {
         assert_eq!(self.samples.len(), self.samplers.len());
         assert_eq!(self.presses[0], 3);

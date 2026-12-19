@@ -334,6 +334,66 @@ fn peer_cancel_owner() {
     }
 }
 #[test]
+fn multi_action_peer() {
+    crate::ax_compile_worker();
+    let budgets = Budgets::new(32 << 20);
+    let root = std::env::temp_dir().join(format!("peer-pulse-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let cart = root.join("pulse.axrom");
+    build(Path::new("examples/pulse"))
+        .unwrap()
+        .publish(&cart)
+        .unwrap();
+    let recording = root.join("seat.bin");
+    fs::write(&recording, [0; 2 * crate::Sample::BYTE_LEN]).unwrap();
+    let mut menu = Launcher::new(&budgets).unwrap();
+    for invited in [false, true] {
+        menu.select(cart.clone()).unwrap();
+        menu.session(Path::new("examples/pulse/session.json"))
+            .unwrap();
+        let click = |menu: &mut Launcher<'_>, y| {
+            for event in ["down", "up"] {
+                assert!(
+                    !menu
+                        .action(event, [32., y], |kind| {
+                            assert_eq!(kind, Choice::Recording);
+                            Ok(Some(recording.clone()))
+                        })
+                        .unwrap()
+                );
+            }
+        };
+        menu.invited = invited;
+        click(&mut menu, 126.);
+        assert!(menu.waiting && menu.pending.is_some() && menu.invited == invited);
+        menu.cancel("");
+        menu.invited = invited;
+        click(&mut menu, 103.);
+        let rows = menu.dispatch("paint", [-1.; 2]).unwrap().1.unwrap();
+        let labels: Vec<_> = rows
+            .sequence_values::<Table>()
+            .map(|row| row.unwrap().get::<String>(5).unwrap())
+            .collect();
+        for control in ["Pad L stick", "Arrows", "Space/Left", "/Right"] {
+            assert!(labels.iter().any(|s| s.contains(control)), "{labels:?}");
+        }
+        assert!(!menu.action("Escape", [-1.; 2], |_| unreachable!()).unwrap());
+        click(&mut menu, 168.);
+        let schema = root.join("schema.json");
+        fs::write(&schema, b"{}").unwrap();
+        click(&mut menu, 126.);
+        assert!(!menu.waiting && menu.message.contains("schema.json"));
+        fs::write(schema, menu.schema().unwrap().recording_json()).unwrap();
+        click(&mut menu, 126.);
+        assert!(menu.waiting && menu.pending.is_some() && menu.invited == invited);
+        menu.cancel("");
+        menu.back("");
+        assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn retry_before_publication() {
     let budgets = Budgets::new(32 << 20);
     let root = std::env::temp_dir().join(format!("admit-{}", std::process::id()));

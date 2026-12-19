@@ -208,6 +208,13 @@ impl<'a> Launcher<'a> {
                     info.set("single", layout.single)?;
                     info.set("desktop", layout.desktop_seats())?;
                     info.set("actions", layout.legend())?;
+                    // Only a split desktop changes bindings when one Console owns one seat.
+                    if ctx.teams.len() == 2 && !layout.single && layout.desktop_seats() == 2 {
+                        info.set(
+                            "peer",
+                            super::local::Layout::new(&layout.schema, 1).legend(),
+                        )?;
+                    }
                 }
                 Ok(info)
             })
@@ -522,7 +529,6 @@ fn peer_message(e: &super::Failure) -> &'static str {
             _ => "Match recording lengths and delay ticks.",
         },
         "peer_admission" => "Check the cartridge and session.",
-        "expected_one_button" => "Choose a game with one button per seat.",
         "late_range" => "Leave a tick after the delayed input.",
         "peer_timeout" | "peer_io" | "window_closed" => "Disconnected. Host a new session.",
         "schema_mismatch" => "Choose a recording with a matching schema.json.",

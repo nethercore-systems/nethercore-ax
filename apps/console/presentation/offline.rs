@@ -121,6 +121,9 @@ impl Peer<'_> {
         screen: Screen,
     ) -> Result<(i32, Views, Paint)> {
         let start = Instant::now();
+        if self.samples.is_empty() {
+            seats.poll_pads(elapsed.as_nanos() as u64)?;
+        }
         let mut tick = first;
         loop {
             let sample = if self.samples.is_empty() {
