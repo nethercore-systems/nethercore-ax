@@ -1,6 +1,6 @@
 //! Bounded, device-free evidence from the production mix before clipping.
 use super::mixer::{FRAMES, RATE, Stereo};
-use crate::{Failure, Result, Run, files};
+use crate::{Budgets, Failure, Pool, Result, Run, files};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{fmt::Write, path::Path};
@@ -119,8 +119,14 @@ impl Plan {
     fn frames(&self) -> std::ops::Range<usize> {
         self.start as usize * FRAMES..self.end as usize * FRAMES
     }
+    pub(super) fn wav_bytes(&self) -> usize {
+        self.frames().len() * 4 + 44
+    }
+
     pub fn bytes(&self) -> usize {
-        self.frames().len() * (size_of::<Stereo>() + 4) + 44 + CUES * (size_of::<Cue>() + CUE_BYTES)
+        self.frames().len() * size_of::<Stereo>()
+            + self.wav_bytes()
+            + CUES * (size_of::<Cue>() + CUE_BYTES)
     }
 }
 
@@ -263,7 +269,7 @@ impl<'a> Capture<'a> {
         diff
     }
 
-    pub fn finish(self, dir: &Path, run: &mut Run<'_>) -> Result<()> {
+    pub fn finish(self, budgets: &Budgets, dir: &Path, run: &mut Run<'_>) -> Result<()> {
         let receipt = run.audio.as_mut().unwrap();
         if self.overflow || self.pcm.len() != self.plan.frames().len() {
             return Err(Failure::host("incomplete_audio", "audio"));
@@ -277,6 +283,14 @@ impl<'a> Capture<'a> {
         if receipt["nonfinite"] != 0 {
             return Err(Failure::host("nonfinite_audio", "audio"));
         }
+        // Completed pictures retain only their commands. Admit the WAV
+        // alongside those commands before publishing either audio artifact.
+        let bytes = self.plan.wav_bytes();
+        let _staging = budgets.reserve(Pool::Temporary, bytes).map_err(|_| {
+            Failure::host("audio_memory", "audio").detail(format!(
+                "Writing the WAV needs {bytes} bytes alongside the mix and retained pictures. Use a shorter audio interval or fewer pictures."
+            ))
+        })?;
         let mut log = String::with_capacity(self.cues.len() * CUE_BYTES);
         for (tick, id, sample, looping) in self.cues {
             let kind = if looping { "loop" } else { "sound" };

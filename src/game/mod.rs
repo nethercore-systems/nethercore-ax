@@ -472,8 +472,15 @@ impl Game {
         screen: Screen,
         budgets: &Budgets,
     ) -> Result<(Vec<View>, OwnedReservation), Fault> {
+        // Reserve the vector and first camera before Game receives the request.
+        let count = slots.len().min(crate::input::MAX_SLOTS);
+        let first = if count == 0 {
+            0
+        } else {
+            View::RECORDING_BYTES + (count - 1) * size_of::<View>()
+        };
         let mut charge = budgets
-            .hold_temporary(0)
+            .hold_temporary(first)
             .map_err(|_| Fault::RecordingMemory)?;
         let views = self.draw_views(slots, screen, Some((budgets, &mut charge)))?;
         Ok((views, charge))
@@ -500,15 +507,12 @@ impl Game {
             locals[i] = s;
         }
         let mut retained = slots.len() * size_of::<View>();
-        if let Some((budgets, charge)) = &mut recording {
-            budgets
-                .extend_temporary(charge, retained)
-                .map_err(|_| Fault::RecordingMemory)?;
-        }
         let image = vm.save();
         let mut views: Vec<View> = Vec::with_capacity(slots.len());
         for (i, &slot) in slots.iter().enumerate() {
-            if let Some((budgets, charge)) = &mut recording {
+            if i > 0
+                && let Some((budgets, charge)) = &mut recording
+            {
                 budgets
                     .extend_temporary(charge, View::RECORDING_BYTES - size_of::<View>())
                     .map_err(|_| Fault::RecordingMemory)?;

@@ -393,6 +393,16 @@ def check_distribution(bin_dir, root, env):
     plan = root / 'band/encore.toml'
     plan.write_bytes(plan.read_bytes().replace(b'1355,11', b'1356,11'))
     assert b'audio_mismatch' in run('test band', 1).stdout
+    # A full local roster still needs only one shared Cue screen.
+    manifest = root / 'band/ax.toml'
+    manifest.write_bytes(manifest.read_bytes().replace(b'[[2,1,1]]', b'[[16]]'))
+    seats = json.loads((root / 'band/session.json').read_bytes())
+    seats.update(player_count=16, slots=list(range(1, 17)), teams=[None]*16, starting_saves=[None]*16)
+    (root / 'seats.json').write_text(json.dumps(seats))
+    run('export band band.axrom')
+    cli(console, root, env, 'draw band.axrom --session seats.json --ticks 2 --neutral --out band-view')
+    shared, = json.loads((root / 'band-view/report.json').read_bytes())['views']
+    assert shared['shared']
     check_faults(run, root, console, env)
     run('copy pickup p')
     run('check p stage')

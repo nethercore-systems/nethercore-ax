@@ -472,9 +472,9 @@ fn play<'a>(
     let bytes =
         prefix * size_of::<Vec<[i32; 5]>>() + lists * View::RECT_LIMIT * size_of::<[i32; 5]>();
     let mut charge = (sink != Sink::Disabled)
-        .then(|| budgets.reserve(Pool::Temporary, bytes + View::RECORDING_BYTES))
+        .then(|| budgets.hold_temporary(bytes + View::RECORDING_BYTES))
         .transpose()
-        .map_err(|_| Failure::host("recording_memory", "graphics"))?;
+        .map_err(|_| Fault::RecordingMemory)?;
     let mut receipt = Receipt {
         slot: wire.slot,
         confirmed: Vec::with_capacity(prefix),

@@ -24,7 +24,7 @@ use ax_core::{
     InputSession, Sample,
     cartridge::{
         MAX_PACKAGED_BYTES,
-        budget::{Budgets, CartridgeSlot, Pool, Reservation},
+        budget::{Budgets, CartridgeSlot, OwnedReservation, Pool, Reservation},
     },
     game::{Checkpoint, Delivery, Diagnostics, Fault, Game, MatchResult, Screen, View, Work},
     host::Stop,
@@ -157,7 +157,7 @@ struct Run<'a> {
     views: Option<Vec<View>>,
     // The receipt owns the vectors until after serialization. Drop them first.
     #[serde(skip)]
-    view_charge: Option<Reservation<'a>>,
+    view_charge: Option<OwnedReservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     graphics: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,7 +165,7 @@ struct Run<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     audio: Option<Value>,
     #[serde(skip)]
-    pictures: Option<presentation::Capture>,
+    pictures: Option<presentation::Capture<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     artifacts: Vec<Value>,
 }
@@ -238,10 +238,10 @@ fn recorded_bytes(views: &Vec<View>) -> usize {
     views.capacity() * size_of::<View>() + views.iter().map(View::payload_bytes).sum::<usize>()
 }
 
-fn reserve_views(budgets: &Budgets, count: usize) -> Result<Reservation<'_>> {
+fn reserve_views(budgets: &Budgets, count: usize) -> Result<OwnedReservation> {
     budgets
-        .reserve(Pool::Temporary, count * View::RECORDING_BYTES)
-        .map_err(|_| Failure::host("recording_memory", "graphics"))
+        .hold_temporary(count * View::RECORDING_BYTES)
+        .map_err(|_| Fault::RecordingMemory.into())
 }
 
 impl<'a> Run<'a> {
@@ -521,7 +521,7 @@ impl<'a> Run<'a> {
         // pending copies and the transient restore separately alongside history.
         let memory = Budgets::new((Game::MAX_PICTURES + 1) * Game::HEAP_BYTES);
         let images = if let Some(file) = frames_file {
-            let capture = presentation::Capture::read(file, ticks, slots, rom, self)?;
+            let capture = presentation::Capture::read(file, ticks, slots, rom, budgets, self)?;
             let reserve = |n| {
                 memory
                     .reserve(Pool::Temporary, n)
@@ -531,7 +531,6 @@ impl<'a> Run<'a> {
                 reserve(capture.pending_bytes())?,
                 reserve(Game::HEAP_BYTES)?,
             );
-            self.view_charge = Some(reserve_views(budgets, capture.len())?);
             self.pictures = Some(capture);
             Some(images)
         } else {
@@ -615,7 +614,6 @@ impl<'a> Run<'a> {
         if let Some(capture) = self.pictures.take() {
             drop(images);
             capture.show(rom, budgets, dir, self)?;
-            self.view_charge = None;
             slot.unload();
         } else if *mode == "draw" {
             self.draw_receipt(budgets, &mut game, &seats, screen)?;
@@ -759,8 +757,7 @@ impl<'a> Run<'a> {
         seats: &[Option<u8>],
         screen: Screen,
     ) -> Result<()> {
-        let charge = reserve_views(budgets, seats.len())?;
-        let views = game.draw_at(seats, screen)?;
+        let (views, charge) = game.record_at(seats, screen, budgets)?;
         self.limits["draw_work"] = json!(views.iter().map(|v| v.work_units).collect::<Vec<_>>());
         self.views = Some(views);
         self.view_charge = Some(charge);
@@ -1209,7 +1206,10 @@ fn draw_receipt_reserves_both_vectors() {
     let mut slot = CartridgeSlot::new(&budgets);
     let mut game = pickup(&mut slot);
     let seats = [Some(1), Some(2)];
-    let bytes = 2 * View::RECORDING_BYTES;
+    // Pickup records five rectangles and two meshes per camera.
+    let actual =
+        size_of::<View>() + 5 * size_of::<[i32; 5]>() + 2 * size_of::<ax_core::game::MeshDraw>();
+    let bytes = actual + View::RECORDING_BYTES;
     let pressure = budgets
         .reserve(Pool::Temporary, (32 << 20) - bytes)
         .unwrap();
@@ -1218,7 +1218,11 @@ fn draw_receipt_reserves_both_vectors() {
     let result = run.draw_receipt(&budgets, &mut game, &seats, Screen::HEADLESS);
     println!("need={bytes}, available={}, result={result:?}", bytes - 1);
     assert_eq!(result.unwrap_err().reason, "recording_memory");
-    // An invalid seat would fail inside Game::draw if called before admission.
+    // Leave one byte too little for the first camera. Even an invalid seat
+    // must be rejected before entering Game with insufficient capacity.
+    let first = budgets
+        .reserve(Pool::Temporary, actual - size_of::<View>())
+        .unwrap();
     let invalid = [Some(1), Some(3)];
     assert_eq!(
         run.draw_receipt(&budgets, &mut game, &invalid, Screen::HEADLESS)
@@ -1227,6 +1231,7 @@ fn draw_receipt_reserves_both_vectors() {
         "recording_memory"
     );
     assert!(run.views.is_none());
+    drop(first);
     drop(one);
     assert_eq!(
         run.draw_receipt(&budgets, &mut game, &invalid, Screen::HEADLESS)
@@ -1239,30 +1244,27 @@ fn draw_receipt_reserves_both_vectors() {
     drop(pressure);
     let views = run.views.as_ref().unwrap();
     let payload = recorded_bytes(views);
-    // Reserve the worst case before drawing. Pickup actually records five
-    // rectangles and two meshes per seat, with no unused HUD allocation.
-    let actual =
-        size_of::<View>() + 5 * size_of::<[i32; 5]>() + 2 * size_of::<ax_core::game::MeshDraw>();
     assert_eq!(payload, seats.len() * actual);
     assert!(payload < bytes);
     let receipt = json!(run);
     assert_eq!(receipt["views"].as_array().unwrap().len(), 2);
     assert!(receipt["views"][0].get("meshes").is_none());
     assert!(receipt["views"][0].get("hud").is_none());
-    assert_eq!(budgets.usage(Pool::Temporary).live, bytes);
+    assert_eq!(budgets.usage(Pool::Temporary).live, payload);
     drop(run);
     assert_eq!(budgets.usage(Pool::Temporary).live, 0);
-    println!("receipt held {bytes} bytes through serialization, released to zero");
+    println!("receipt held {payload} bytes through serialization, released to zero");
 
     // The graphics path overlaps only one worst-case camera with the
     // completed camera. Reject the second one cleanly and retry at exact fit.
-    let peak = actual + View::RECORDING_BYTES;
-    let pressure = budgets.reserve(Pool::Temporary, (32 << 20) - peak).unwrap();
+    let pressure = budgets
+        .reserve(Pool::Temporary, (32 << 20) - bytes)
+        .unwrap();
     let one = budgets.reserve(Pool::Temporary, 1).unwrap();
     let generation = presentation::Generation::default();
     let draw = |game: &mut Game| generation.draw(game, &seats, Screen::HEADLESS, &budgets);
     assert_eq!(draw(&mut game).err().unwrap().reason, "recording_memory");
-    assert_eq!(budgets.remaining(Pool::Temporary), peak - 1);
+    assert_eq!(budgets.remaining(Pool::Temporary), bytes - 1);
     drop(one);
     let frame = draw(&mut game).unwrap();
     drop(pressure);

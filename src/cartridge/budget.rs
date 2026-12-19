@@ -83,7 +83,7 @@ impl Budgets {
     }
 
     // Pending output can outlive presentation, including recording finalization.
-    pub(crate) fn hold_temporary(&self, bytes: usize) -> Result<OwnedReservation, Pool> {
+    pub fn hold_temporary(&self, bytes: usize) -> Result<OwnedReservation, Pool> {
         self.charge(Pool::Temporary, bytes)?;
         Ok(Charge {
             ledger: self.temporary.clone(),

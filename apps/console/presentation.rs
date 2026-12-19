@@ -57,7 +57,7 @@ pub struct Recording {
     screen: Screen,
     pub(super) used_standard: bool,
     views: Vec<View>,
-    // Peer and confirmed-picture paths precharge their bounded histories.
+    // The peer path reserves its bounded display and scratch views separately.
     charge: Option<OwnedReservation>,
     owner: Weak<AtomicBool>,
 }
