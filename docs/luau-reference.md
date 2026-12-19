@@ -170,7 +170,7 @@ For a lit screen, connect the same image to Base Color and Emission or give the 
 
 Within a rigid model several finishes can share images. `layer_source` names the earlier part supplying the images. `material_source` supplies the entire finish. The inspector shows each part’s resolved settings. See [import limits and color rules](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318).
 
-Use glTF `OPAQUE` for solid surfaces and `BLEND` for alpha blending. AX rejects `KHR_materials_transmission` on import. Alpha blending does not simulate light passing through glass.
+Use glTF `OPAQUE` for solid surfaces, `MASK` for cutouts such as grilles and leaves, and `BLEND` for alpha blending. For a cutout, AX multiplies base factor alpha, base texture alpha and vertex alpha. At or above `alphaCutoff` (default 0.5) the pixel is solid and writes depth. Below it the whole pixel disappears, including emission. The background remains visible even if drawn later. A cutoff of zero keeps every pixel. Inspect `material.alpha_cutoff` on the exported part. To keep its cutout, draw with the imported finish. AX rejects `KHR_materials_transmission` on import.
 
 ### Light a view
 

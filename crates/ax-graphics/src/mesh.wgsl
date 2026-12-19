@@ -17,7 +17,7 @@ struct Factors {
 struct Instance {
     @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f, @location(6) specular: f32,
     @location(10) x: vec3f, @location(11) y: vec3f, @location(12) z: vec3f,
-    @location(13) factors: vec3f, @location(14) maps: vec4u, @location(15) flags_emissive: vec4u,
+    @location(13) factors: vec4f, @location(14) maps: vec4u, @location(15) flags_emissive: vec4u,
 }
 fn matrix(b: Instance) -> mat3x3f { return mat3x3f(b.x,b.y,b.z); }
 struct Surface {
@@ -26,7 +26,7 @@ struct Surface {
     @location(2) @interpolate(flat) base_metal: vec4f,
     @location(3) @interpolate(flat) roughness: f32,
     @location(4) @interpolate(flat) specular: f32,
-    @location(5) @interpolate(flat) factors: vec3f,
+    @location(5) @interpolate(flat) factors: vec4f,
     @location(10) @interpolate(flat) maps: vec4u,
     @location(11) @interpolate(flat) flags_emissive: vec4u,
     @location(6) uv: vec2f, @location(7) tangent: vec4f, @location(8) color: vec4f,
@@ -214,7 +214,9 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     let dx = dpdxFine(unit); let dy = dpdyFine(unit);
     if back && (f.flags & 2u) != 0u { discard; }
     if frame.mode == 0 || s.specular < 0 { return vec4f(s.base_metal.rgb, 1); }
-    if albedo.a == 0 { discard; }
+    // glTF MASK includes equality, even zero alpha at a zero cutoff.
+    let opacity = select(albedo.a, step(s.factors.w, albedo.a), (f.flags & 8u) != 0u);
+    if opacity == 0 { discard; }
     let n = select(unit, face * inverseSqrt(max(dot(face,face), 1e-30)), length2 < 1e-12);
     // Orthographic rays are parallel even when the view rotates.
     let parallel = all(vec3f(frame.clip[0].w, frame.clip[1].w, frame.clip[2].w) == vec3f(0));
@@ -252,5 +254,5 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     let emission = light + base * f.glow;
     let ao = f.ao * orm.r;
     let indirect_diffuse = frame.ambient * (1-f0) * (1-m) * base;
-    return vec4f(min(direct + emission + ao * indirect_diffuse, vec3f(65504)), albedo.a);
+    return vec4f(min(direct + emission + ao * indirect_diffuse, vec3f(65504)), opacity);
 }

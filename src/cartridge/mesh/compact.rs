@@ -18,6 +18,17 @@ pub(crate) struct Packing {
     partitions: Vec<u32>,
 }
 
+impl Packing {
+    // Even a one-quantum change can open or close a hole in a cutout.
+    // Normalized byte and short colors already round-trip through UNORM16.
+    pub(crate) fn preserve_alpha(&mut self, colors: &[[f32; 4]]) {
+        self.float |= colors.iter().any(|c| {
+            let alpha = c[3];
+            unorm16(Range(0., 1.).pack(alpha)) != alpha
+        });
+    }
+}
+
 fn misses(faces: &[[u32; 3]]) -> usize {
     let mut cache = [u32::MAX; 16];
     let mut count = 0;
@@ -532,6 +543,10 @@ fn pack_vertex(row: &[u8], ranges: &[Range; 5], out: &mut Vec<u8>) -> Option<()>
     Some(())
 }
 
+fn unorm16(value: u16) -> f32 {
+    f32::from(value) / 65535.
+}
+
 fn unpack_vertex(row: &[u8], ranges: &[Range; 5]) -> Result<[u8; SURFACE]> {
     let mut out = [0; SURFACE];
     for (i, r) in ranges[..3].iter().enumerate() {
@@ -559,9 +574,7 @@ fn unpack_vertex(row: &[u8], ranges: &[Range; 5]) -> Result<[u8; SURFACE]> {
             ranges[3].unpack(short(&row[10..]))?,
             ranges[4].unpack(short(&row[12..]))?,
         ];
-        let rgba = row[19..]
-            .chunks_exact(2)
-            .map(|x| f32::from(short(x)) / 65535.);
+        let rgba = row[19..].chunks_exact(2).map(|x| unorm16(short(x)));
         let components = n
             .as_vec3()
             .to_array()

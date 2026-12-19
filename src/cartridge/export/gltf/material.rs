@@ -273,12 +273,6 @@ impl Document {
         let material = &self.materials[index];
         let p = &material.pbr_metallic_roughness;
         let authored = &self.raw["materials"][index];
-        if let Some(cutoff) = authored.get("alphaCutoff") {
-            return Err(format!(
-                "alphaCutoff {cutoff} is unsupported; use OPAQUE or BLEND without a cutoff"
-            )
-            .into());
-        }
         for (slot, field) in [("normalTexture", "scale"), ("occlusionTexture", "strength")] {
             if let Some(value) = authored[slot].get(field)
                 && value.as_f64() != Some(1.)
@@ -303,12 +297,21 @@ impl Document {
         };
         let roughness = scalar("roughnessFactor")?;
         let metallic = scalar("metallicFactor")?;
-        let opaque = match material.alpha_mode {
-            Valid(AlphaMode::Blend) => false,
-            Valid(AlphaMode::Opaque) => true,
+        let cutoff = material.alpha_cutoff.unwrap_or_default().0;
+        if !cutoff.is_finite()
+            || authored
+                .get("alphaCutoff")
+                .is_some_and(|v| v.as_f64().is_none_or(|n| n < 0.))
+        {
+            return Err("alphaCutoff must be a finite nonnegative number".into());
+        }
+        let (opaque, alpha_cutoff) = match material.alpha_mode {
+            Valid(AlphaMode::Opaque) => (true, None),
+            Valid(AlphaMode::Blend) => (false, None),
+            Valid(AlphaMode::Mask) => (false, Some(cutoff)),
             _ => {
                 return Err(format!(
-                    "alphaMode {} is unsupported; use BLEND or OPAQUE",
+                    "alphaMode {} is unsupported; use OPAQUE, MASK or BLEND",
                     authored["alphaMode"]
                 )
                 .into());
@@ -418,6 +421,7 @@ impl Document {
         }
         let defaults = mesh::ImportedMaterial {
             base: color,
+            alpha_cutoff,
             metallic,
             roughness,
             maps: slots,
@@ -684,6 +688,11 @@ impl Document {
         source.normals = Some(ns);
         let mut packing = mesh::compact::Packing::default();
         if keep {
+            if input.material().alpha_mode() == AlphaMode::Mask
+                && let Some(colors) = &surface.colors
+            {
+                packing.preserve_alpha(colors);
+            }
             // The first primitive takes the layers. Following primitives need
             // only the grid for their UV error check.
             if paint.mapped() && paint.layers.is_empty() {

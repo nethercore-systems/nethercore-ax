@@ -331,12 +331,37 @@ class MaterialImport(unittest.TestCase):
             # first v5 surface directly to catch lost tint or leaked alpha.
             start = 20 + sum(struct.unpack_from('<II', good, 8))
             self.assertEqual(struct.unpack_from('<5I', good, start), (0,0,0,0,2))
-            record = good[start+24:]
-            self.assertEqual(struct.unpack_from('<HBBI', record), (5,10,27,8))
-            rows = zlib.decompress(record[63:])
-            for i, (r,g,b,_) in enumerate(struct.iter_unpack('4B', colors)):
-                self.assertEqual(struct.unpack_from('<4H', rows, 27*i+19),
-                                 (r*257, g*257, b*257, 65535))
+            def check_tint(rom, opaque):
+                record = rom[start+24:]
+                self.assertEqual(struct.unpack_from('<HBBI', record), (5,10,27,8))
+                rows = zlib.decompress(record[63:])
+                for i, (r,g,b,a) in enumerate(struct.iter_unpack('4B', colors)):
+                    self.assertEqual(struct.unpack_from('<4H', rows, 27*i+19),
+                                     (r*257, g*257, b*257, 65535 if opaque else a*257))
+            check_tint(good, True)
+            # Different cutoffs keep a single image and the original vertex alpha.
+            masked = [dict(m, alphaMode='MASK') for m in doc['materials']]
+            masked[1]['alphaCutoff'] = .75
+            asset.write_bytes(json.dumps(dict(doc, materials=masked)).encode())
+            gate = out.with_name('gate.axrom')
+            subprocess.run([DEVKIT,'export',src,gate], check=True, capture_output=True)
+            first, second = json.loads(subprocess.check_output([DEVKIT,'inspect','rom',gate]))['meshes']
+            self.assertEqual(second['layer_source'], 1)
+            self.assertEqual([part['material']['alpha_cutoff'] for part in (first,second)], [.5,.75])
+            check_tint(gate.read_bytes(), False)
+            # 0.5 would decode as 32768/65535, passing the first cutoff.
+            exact = json.loads(asset.read_bytes())
+            exact['materials'][0]['alphaCutoff'] = .500001
+            exact['accessors'][-1].update(componentType=5126, normalized=False)
+            rgba = struct.pack('<4f', 1,1,1,.5)*8
+            exact['bufferViews'][-1]['byteLength'] = len(rgba)
+            exact['buffers'][0]['byteLength'] = len(data)+len(rgba)
+            asset.write_bytes(json.dumps(exact).encode())
+            path.write_bytes(data+rgba)
+            subprocess.run([DEVKIT,'export',src,gate], check=True, capture_output=True)
+            parts_report = json.loads(subprocess.check_output([DEVKIT,'inspect','rom',gate]))['meshes']
+            self.assertEqual(parts_report[0]['packing'], 'float-v5')
+            path.write_bytes(data+colors)
             # Validate the name ranges, search order and primitive slots
             # before loading any callbacks that read the immutable index.
             at = start+20
@@ -655,6 +680,7 @@ class MaterialImport(unittest.TestCase):
             ('image URI', lambda d: d['images'][0].update(uri='%2e%2e%5cimage0.png')),
             ('image URI', lambda d: d['images'][0].update(uri='COM1.png')),
             ('missing TEXCOORD_0', lambda d: d['meshes'][0]['primitives'][0]['attributes'].pop('TEXCOORD_0')),
+            ('alphaCutoff', lambda d: d['materials'][0].update(alphaMode='MASK', alphaCutoff=-.1)),
             ('roughnessFactor', lambda d: d['materials'][0]['pbrMetallicRoughness'].update(roughnessFactor=2)),
             ('image reference', lambda d: d['textures'][2].update(source=99)),
             ('emissiveFactor', lambda d: d['materials'][0].update(emissiveFactor=[1.5]*3)),

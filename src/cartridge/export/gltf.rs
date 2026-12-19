@@ -705,7 +705,7 @@ fn unsupported_extension(root: &Value, name: Option<&str>, required: bool) -> St
     }
     message.push_str(match name {
         "KHR_materials_transmission" => {
-            ". AX supports opaque and alpha-blended surfaces. Glass transmission is unavailable."
+            ". AX supports opaque, masked and alpha-blended surfaces. Glass transmission is unavailable."
         }
         "KHR_texture_transform" => ". Bake texture transforms into the mesh UVs.",
         _ => ". Export core glTF 2.0.",

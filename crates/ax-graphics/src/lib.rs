@@ -114,6 +114,7 @@ pub struct Surface {
     pub ao: f32,
     /// Extra light proportional to the painted surface, controlled by Game.
     pub glow: f32,
+    pub alpha_cutoff: f32,
     pub maps: [u32; 4],
     pub flags: u32,
     /// Authored linear light, independent of base color and vertex tint.
@@ -124,6 +125,7 @@ impl Surface {
     pub const VERTEX_COLOR: u32 = 1;
     pub const FRONT_ONLY: u32 = 2;
     pub const DOUBLE_SIDED: u32 = 4;
+    pub const MASK: u32 = 8;
 }
 
 impl Default for Surface {
@@ -503,7 +505,7 @@ impl<'a> MeshPipelines<'a> {
             ];
             // Read flags and the three emissive float bits as a single
             // attribute to stay within 16 locations even for a skinned mesh.
-            let factors = w::vertex_attr_array![13=>Float32x3, 14=>Uint32x4, 15=>Uint32x4];
+            let factors = w::vertex_attr_array![13=>Float32x4, 14=>Uint32x4, 15=>Uint32x4];
             MeshRenderer(pipeline(
                 device,
                 shader,

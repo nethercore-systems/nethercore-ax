@@ -135,7 +135,7 @@ def verify(folder, report, cases, backend, window, mapped, *, imported=False, an
         assert f['presented'] == (window and i < len(cases)) and f['mesh_upload'] == (i == 0)
         assert f['draws_by_map_count'] == histogram and f['standard_draws'] == sum(histogram)
         assert f['palette_bytes'] == (256 if animated else 0)
-        assert f['instances'] == (2 if imported else 54 if mapped else 12) and f['frame_upload_bytes'] == 2*VIEW_BYTES+116*f['instances']+f['palette_bytes']
+        assert f['instances'] == (2 if imported else 54 if mapped else 12) and f['frame_upload_bytes'] == 2*VIEW_BYTES+120*f['instances']+f['palette_bytes']
         assert f['views'] == f['indexed_draws'] == 2 and f['bind_groups'] == 4 and f['hdr']['stride'] == w*4
         data,raw = [(folder / a['path']).read_bytes() for a in (f['hdr'],item)]
         for buf,meta in [(data,f['hdr']),(raw,item)]:

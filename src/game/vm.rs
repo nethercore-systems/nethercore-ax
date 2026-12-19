@@ -753,6 +753,7 @@ impl Vm {
                         emissive: [light[0], light[1], light[2]],
                         flags: tint as u32,
                         maps: [base, orm, normal, light[3]].map(|id| id as u32),
+                        ..Default::default()
                     },
                 };
                 let start = meshes.len();
