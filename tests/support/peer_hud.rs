@@ -1,7 +1,8 @@
 use super::*;
 
-fn round(distance: usize, entry: &str) -> PathBuf {
-    let root = prepare_inputs();
+fn round(distance: usize, entry: &str) -> TempDir {
+    let receipts = prepare_inputs();
+    let root = receipts.path();
     let author = root.join("author");
     fs::create_dir(&author).unwrap();
     let devkit = |args: [&str; 3]| {
@@ -36,7 +37,7 @@ fn round(distance: usize, entry: &str) -> PathBuf {
         }
         fs::write(root.join(format!("{name}.bin")), bytes).unwrap();
     }
-    root
+    receipts
 }
 
 fn play(
@@ -124,18 +125,18 @@ fn edited() -> String {
 fn confirmed_round() {
     let entry = edited();
     let root = round(60, &entry);
-    let held = play(&root, 182, false, false, false, &[]);
-    let straight = play(&root, 182, true, false, false, &[]);
+    let held = play(root.path(), 182, false, false, false, &[]);
+    let straight = play(root.path(), 182, true, false, false, &[]);
     let correct = &straight[0]["peer"]["hud_trace"];
     assert_ne!(correct["sha256"], held[0]["peer"]["hud_trace"]["sha256"]);
-    let swapped = play(&root, 182, true, false, true, &[]);
+    let swapped = play(root.path(), 182, true, false, true, &[]);
     assert_eq!(&swapped[0]["peer"]["hud_trace"], correct);
     for swap in [false, true] {
-        let late = play(&root, 182, true, true, swap, &[]);
+        let late = play(root.path(), 182, true, true, swap, &[]);
         assert_eq!(&late[0]["peer"]["hud_trace"], correct);
     }
-    let unchanged = play(&root, 182, false, true, false, &[]);
-    play(&root, 182, true, true, false, &["--no-draw"]);
+    let unchanged = play(root.path(), 182, false, true, false, &[]);
+    play(root.path(), 182, true, true, false, &["--no-draw"]);
     assert_eq!(
         unchanged[0]["peer"]["hud_trace"],
         held[0]["peer"]["hud_trace"]
@@ -145,7 +146,7 @@ fn confirmed_round() {
     // must still compare equal; neither ROM nor inputs are the observation.
     for (digits, visible) in [(r#""0", "1", "1""#, true), (r#""0", "1", ("2")"#, false)] {
         let variant = round(60, &entry.replace(r#""0", "1", "2""#, digits));
-        let other = play(&variant, 182, true, false, false, &[]);
+        let other = play(variant.path(), 182, true, false, false, &[]);
         for (a, b) in straight.iter().zip(other) {
             assert_ne!(a["identity"]["rom_sha256"], b["identity"]["rom_sha256"]);
             assert_eq!(
@@ -165,11 +166,11 @@ fn confirmed_round() {
 #[ignore = "requires an offscreen graphics adapter"]
 fn texture_round() {
     let root = round(2, &edited());
-    let cpu = play(&root, 8, true, false, false, &[]);
+    let cpu = play(root.path(), 8, true, false, false, &[]);
     let texture = &["--check-texture"];
-    let held = play(&root, 8, false, false, false, texture);
-    let straight = play(&root, 8, true, false, false, texture);
-    let late = play(&root, 8, true, true, false, texture);
+    let held = play(root.path(), 8, false, false, false, texture);
+    let straight = play(root.path(), 8, true, false, false, texture);
+    let late = play(root.path(), 8, true, true, false, texture);
     for (a, b) in straight.iter().zip(late) {
         for r in [a, &b] {
             assert_eq!(r["peer"]["hud_trace"], cpu[0]["peer"]["hud_trace"]);

@@ -11,9 +11,10 @@ use std::fs;
 fn room_switch() {
     use super::super::Scene;
     crate::ax_compile_worker();
-    let root = std::env::temp_dir().join(format!("ax-room-switch-{}", std::process::id()));
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let source = root.join("source");
-    fs::create_dir_all(&source).unwrap();
+    fs::create_dir(&source).unwrap();
     let pickup = Path::new("examples/pickup");
     for folder in ["block", "globe"] {
         fs::create_dir(source.join(folder)).unwrap();
@@ -125,15 +126,17 @@ fn room_switch() {
         let k = (640 * y + x) * 4;
         assert_eq!(images[0][k..k + 4] == images[1][k..k + 4], same);
     }
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn reset_and_switch() {
     crate::ax_compile_worker();
-    let root = std::env::temp_dir().join(format!("AX offline {}", std::process::id()));
+    let scratch = tempfile::Builder::new()
+        .prefix("AX offline ")
+        .tempdir()
+        .unwrap();
+    let root = scratch.path();
     let project = root.join("source");
-    fs::create_dir(&root).unwrap();
     fs::create_dir(&project).unwrap();
     let pickup = Path::new("examples/pickup");
     for name in ["ax.toml", "mesh.json"] {
@@ -253,7 +256,6 @@ fn reset_and_switch() {
     }
     assert_ne!(initial[0], initial[1]);
     assert_ne!(initial[1], initial[2]);
-    fs::remove_dir_all(root).unwrap();
 }
 #[test]
 #[ignore = "requires an offscreen GPU adapter"]
@@ -269,8 +271,8 @@ fn peer_progress() {
     seats.queue_sprint();
     let mut live = Offline::new(game, schema.clone(), 2).unwrap();
     let mut scene = Scene::offscreen(asset, &budgets, Generation::default()).unwrap();
-    let dir = std::env::temp_dir().join(format!("peer-progress-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     let mut artifacts = vec![];
     let mut ticks = vec![];
     let mut screen = Screen::new([640, 256]);
@@ -295,7 +297,7 @@ fn peer_progress() {
             None,
             &mut Proof {
                 check: true,
-                dir: &dir,
+                dir,
                 artifacts: &mut artifacts,
             },
         )?;

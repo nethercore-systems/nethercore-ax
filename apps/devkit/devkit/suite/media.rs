@@ -2,10 +2,85 @@
 use super::*;
 use oxiarc_png::{BitDepth, ColorType, Decoder, SrgbRenderingIntent};
 
+// Record requested outputs before any comparison can fail. Only host-generated
+// names enter the inventory, never paths taken from a report.
+pub(super) fn remember_outputs(
+    run: &mut Run,
+    receipt: &str,
+    items: Option<&[Value]>,
+    mix: bool,
+    pictures: Option<&Pictures>,
+    recording: bool,
+) {
+    let mut remember = |role: &str, name: &str, limit: usize| {
+        let Some(items) = items else {
+            // Stop can reap Console between publishing a WAV and its report.
+            // Snapshot only this invocation's fresh outputs and staging files.
+            for leaf in [name.to_owned(), format!("{name}.partial")] {
+                let path = Path::new(receipt).join(leaf);
+                let full = run.dir.join(&path);
+                if run.check_folder(&path).is_ok()
+                    && let Ok(m) = full.symlink_metadata()
+                    && launch::regular(&m)
+                    && m.len() <= limit as u64
+                    && let Ok(digest) = fs::File::open(full).and_then(launch::file_hash)
+                {
+                    run.files
+                        .push((path, m.len() as usize, format!("{digest:x}")));
+                }
+            }
+            return;
+        };
+        if let Some(item) = items
+            .iter()
+            .find(|a| a["role"] == role && a["path"] == name)
+            && item["complete"] == true
+            && let Some(len) = item["bytes"].as_u64().filter(|&n| n <= limit as u64)
+            && let Some(digest) = item["sha256"].as_str().filter(|s| s.len() == 64)
+        {
+            run.files.push((
+                Path::new(receipt).join(name),
+                len as usize,
+                digest.to_owned(),
+            ));
+        }
+    };
+    if items.is_none() {
+        remember("", "report.json", launch::REPORT_LIMIT);
+    }
+    if recording {
+        remember("recording", "run.axr", 8 << 20);
+    }
+    if mix {
+        remember("cues", "cues.tsv", launch::CUES * launch::CUE_BYTES);
+        remember(
+            "audio",
+            "mix.wav",
+            44 + launch::MAX_TICKS as usize * launch::MIX_FRAMES * 4,
+        );
+    }
+    if let Some(pictures) = pictures {
+        let request = &pictures.request;
+        for i in 1..=pictures.ticks.len() {
+            remember("frame", &format!("frame-{i}.png"), png_limit(request.size));
+            if request.texture.is_some() {
+                remember(
+                    "scene",
+                    &format!("frame-{i}.rgba16f"),
+                    (request.stride(8) * request.size[1]) as usize,
+                );
+            }
+            if let Some((_, _, len)) = request.buffer {
+                remember("indices", &format!("frame-{i}.indices"), len as usize);
+            }
+        }
+    }
+}
+
 // Console owns plan parsing and signal checks. Verify exactly the two files
 // it produced, then compare the selected ear across all runs on this host.
 pub(super) fn check_mix(
-    run: &mut Run,
+    run: &Run,
     receipt: &str,
     plan: &[u8],
     report: &Value,
@@ -54,7 +129,6 @@ pub(super) fn check_mix(
                 "{receipt}/{name} differs from the corrected run. Set slot in the audio plan to compare the same listener."
             )));
         }
-        run.remember(path, &bytes);
     }
     Ok(())
 }
@@ -187,7 +261,6 @@ impl Pictures {
                 {
                     return Err(invalid());
                 }
-                run.remember(path, &bytes);
                 Ok((item, bytes))
             };
             if request.texture.is_some() {

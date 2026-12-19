@@ -5,13 +5,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{ErrorKind, Read, Write},
+    io::{Read, Write},
     net::{Ipv4Addr, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
+use tempfile::TempDir;
 
 #[path = "support/peer_hud.rs"]
 mod peer_hud;
@@ -172,44 +173,37 @@ fn ticket() -> [u8; 40] {
     bytes
 }
 
-fn receipt_root(now: SystemTime) -> PathBuf {
-    let target =
-        PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into()));
-    fs::create_dir_all(&target).unwrap();
-    let pid = std::process::id();
-    let stamp = now.duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    for attempt in 0..64 {
-        let root = target.join(format!("direct-peer-{pid}-{stamp}-{attempt}"));
-        match fs::create_dir(&root) {
-            Ok(()) => return root,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => panic!("cannot create {}: {e}", root.display()),
-        }
-    }
-    panic!("all 64 direct-peer receipt roots occupied for {pid}-{stamp}");
+fn receipt_root() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("direct-peer-")
+        .tempdir()
+        .unwrap()
 }
 
 #[test]
-fn same_timestamp_preserves_receipts() {
-    let now = SystemTime::now();
-    let first = receipt_root(now);
-    fs::write(first.join("marker"), b"first").unwrap();
-    let second = receipt_root(now);
-    assert_ne!(first, second);
-    fs::write(second.join("marker"), b"second").unwrap();
-    assert_eq!(fs::read(first.join("marker")).unwrap(), b"first");
+fn concurrent_receipts_are_private_and_temporary() {
+    let first = receipt_root();
+    let marker = first.path().join("marker");
+    fs::write(&marker, b"first").unwrap();
+    let second = receipt_root();
+    let path = second.path().to_owned();
+    assert_ne!(first.path(), path);
+    fs::write(path.join("marker"), b"second").unwrap();
+    drop(second);
+    assert!(!path.exists());
+    assert_eq!(fs::read(marker).unwrap(), b"first");
 }
 
-fn prepare() -> PathBuf {
+fn prepare() -> TempDir {
     let root = prepare_inputs();
     let cart = ax_core::cartridge::export::build(Path::new("examples/pickup")).unwrap();
-    cart.publish(&root.join("pickup.axrom")).unwrap();
+    cart.publish(&root.path().join("pickup.axrom")).unwrap();
     root
 }
 
-fn prepare_inputs() -> PathBuf {
-    let root = receipt_root(SystemTime::now());
-    println!("receipts: {}", root.file_name().unwrap().to_string_lossy());
+fn prepare_inputs() -> TempDir {
+    let receipts = receipt_root();
+    let root = receipts.path();
     let session = json!({"version":1,"mode":"pickup-duel","player_count":2,"slots":[1,2],"teams":[1,2],"seed":2,"params":{"spawn_distance":2},"starting_saves":[null,null]});
     fs::write(root.join("duel.json"), session.to_string()).unwrap();
     fs::write(
@@ -226,7 +220,7 @@ fn prepare_inputs() -> PathBuf {
         }
         fs::write(root.join(name), bytes).unwrap();
     }
-    root
+    receipts
 }
 
 fn pair(
@@ -303,14 +297,15 @@ fn peer_limits(r: &Value, presentation: &str, ticks: u16) {
 
 #[test]
 fn peer_limits_before_admission() {
-    let root = receipt_root(SystemTime::now());
+    let receipts = receipt_root();
+    let root = receipts.path();
     for (flag, sink) in [("--check-slow", "slow"), ("--check-texture", "texture")] {
         for (ticks, exit, reason) in [("8", 5, "read_failed"), ("9", 2, "texture_tick_range")] {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-console"));
             cmd.args(["peer", "missing", "--session", "missing", "--ticks", ticks])
                 .args(["--input-schema", "missing", "--inputs", "missing"])
                 .args(["--bind", "0", flag]);
-            let r = Console::spawn(&root, &format!("{sink}-{ticks}"), &mut cmd).finish(exit);
+            let r = Console::spawn(root, &format!("{sink}-{ticks}"), &mut cmd).finish(exit);
             assert_eq!(r["reason"], reason);
             peer_limits(&r, sink, 8);
             assert!(r["identity"].get("rom_sha256").is_none());
@@ -327,7 +322,8 @@ fn peer_limits_before_admission() {
 
 #[test]
 fn agreed_start_matches_local_console() {
-    let root = prepare_inputs();
+    let receipts = prepare_inputs();
+    let root = receipts.path();
     let project = root.join("source");
     fs::create_dir(&project).unwrap();
     for file in ["ax.toml", "mesh.json"] {
@@ -364,7 +360,7 @@ fn agreed_start_matches_local_console() {
             "4",
             "--neutral",
         ]);
-        let local = Console::spawn(&root, name, &mut cmd).finish(exit);
+        let local = Console::spawn(root, name, &mut cmd).finish(exit);
         let rom = fs::read(root.join("pickup.axrom")).unwrap();
         assert_eq!(
             local["identity"]["rom_sha256"],
@@ -377,7 +373,7 @@ fn agreed_start_matches_local_console() {
         assert!(local["limits"].get("sync_timeout_seconds").is_none());
         let launch = |id, port| {
             let out = format!("{name}-{id}");
-            Console::launch(&root, &out, port, "duel.json", "idle", false)
+            Console::launch(root, &out, port, "duel.json", "idle", false)
         };
         let (a, b) = (launch('a', ports[0]), launch('b', ports[1]));
         for r in finish_pair(a, b, &mut ports, false, exit) {
@@ -429,7 +425,8 @@ fn failed_update_after_publication() {
 }
 
 fn check_failed_update(publish: bool) {
-    let root = prepare();
+    let receipts = prepare();
+    let root = receipts.path();
     let dir = root.join("fault");
     fs::create_dir(&dir).unwrap();
     for file in ["duel.json", "actions.json", "release"] {
@@ -487,13 +484,14 @@ fn check_failed_update(publish: bool) {
 
 #[test]
 fn direct_peer() {
-    let root = prepare();
+    let receipts = prepare();
+    let root = receipts.path();
     let mut ports = [0, 0];
     let mut reference = None;
     for swap in [false, true] {
         for late in [false, true] {
             let name = format!("swap-{swap}-late-{late}");
-            for r in pair(&root, &mut ports, &name, swap, late, "wait", "duel.json") {
+            for r in pair(root, &mut ports, &name, swap, late, "wait", "duel.json") {
                 let peer = &r["peer"];
                 assert_eq!(r["identity"]["hz"], 120);
                 let correction = late && peer["slot"] == 2;
@@ -551,7 +549,7 @@ fn direct_peer() {
         }
     }
     for r in pair(
-        &root,
+        root,
         &mut ports,
         "unchanged",
         false,
@@ -577,9 +575,9 @@ fn direct_peer() {
         ("bad-ready", "peer_authentication"),
         ("unreachable", "peer_timeout"),
     ] {
-        refusal(&root, ports, fault, reason);
+        refusal(root, ports, fault, reason);
     }
-    contexts(&root, &mut ports);
+    contexts(root, &mut ports);
     for port in ports {
         UdpSocket::bind((LOCAL, port)).unwrap();
     }

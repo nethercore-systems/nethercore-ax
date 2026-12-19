@@ -54,7 +54,7 @@ pub const REPLAY_WINDOWS: std::ops::RangeInclusive<usize> = 2..=ax_core::MAX_PRE
 pub const INPUT_DELAY: usize = 0;
 pub const MANIFEST_VERSION: u16 = 2;
 
-pub fn executable_hash(file: fs::File) -> io::Result<sha2::digest::Output<Sha256>> {
+pub fn file_hash(file: fs::File) -> io::Result<sha2::digest::Output<Sha256>> {
     let mut reader = ax_core::peer::Hashed(file, Sha256::new());
     io::copy(&mut reader, &mut io::sink())?;
     Ok(reader.1.finalize())
@@ -65,7 +65,7 @@ pub fn current_hash() -> io::Result<sha2::digest::Output<Sha256>> {
     let exe = fs::File::open("/proc/self/exe")?;
     #[cfg(not(target_os = "linux"))]
     let exe = fs::File::open(std::env::current_exe()?)?;
-    executable_hash(exe)
+    file_hash(exe)
 }
 
 /// Both standalone tools describe the same handoff, even without a checkout.

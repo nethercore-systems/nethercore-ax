@@ -238,14 +238,10 @@ impl App {
                 replay.as_ref(),
                 &mut std::io::sink(),
             );
-            // Hash all staged files on the cancellable worker, not the window thread.
-            let result = match run.finish() {
-                Ok(()) => result,
-                Err(e) => {
-                    run.failed = None;
-                    Err(e)
-                }
-            };
+            // The new run has finished using the previous failure's files.
+            drop(replay);
+            // Keep verification and retirement on the cancellable worker.
+            let result = run.finish(&tests, result);
             (run, result)
         })?;
         self.tests.worker = Some(Worker {
