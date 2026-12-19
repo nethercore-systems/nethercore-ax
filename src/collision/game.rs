@@ -182,12 +182,7 @@ impl Query {
             if (0..dim).any(|k| p[k] >= hi[k]) {
                 return Err(INVALID);
             }
-            if ray {
-                // Keep exact min/max on the existing slab path.
-                Ok(Target::Bounds(p, hi))
-            } else {
-                Ok(Target::Body(Body::bounds(dim, p, hi)?))
-            }
+            Ok(Target::Bounds(p, hi))
         }
     }
 
@@ -662,17 +657,17 @@ impl<const K: usize> Scan<K> {
 }
 
 impl Request {
-    fn group_is_ray(&self, header: &mut Budget<'_>) -> Result<bool> {
+    fn group_is_sweep(&self, header: &mut Budget<'_>) -> Result<bool> {
         if self.cap != 1 {
             return header.field("limit", Err(UNSUPPORTED));
         }
         match self.query {
-            Query::Ray { .. } => Ok(true),
+            Query::Ray { .. } => Ok(false),
             Query::Volume {
                 op: Op::Sweep,
                 source: Body::Rect(..) | Body::Box(..),
                 ..
-            } => Ok(false),
+            } => Ok(true),
             _ => header.field("body", Err(UNSUPPORTED)),
         }
     }
@@ -691,7 +686,7 @@ impl Request {
 }
 
 // Validate every target once, even after a zero-distance hit or when no
-// request selected it. All requests have the same dimension and shape family.
+// request selected it. A group can contain both rays and box sweeps.
 unsafe fn scan<const N: usize, const K: usize>(
     l: State,
     n: usize,
@@ -702,6 +697,16 @@ unsafe fn scan<const N: usize, const K: usize>(
     let mut ids = [0; N];
     let mut points = Vec::new();
     let mut scratch = solids::Scratch::new(budget);
+    // Any ray rules out ball targets and needs the original slab endpoints.
+    // With no ray, all rows have the same target rules.
+    let decoder = rows
+        .iter()
+        .find(|row| matches!(row.req.query, Query::Ray { .. }))
+        .unwrap_or(&rows[0])
+        .req;
+    let volumes = rows
+        .iter()
+        .any(|row| matches!(row.req.query, Query::Volume { .. }));
     unsafe {
         for i in 0..n {
             ffi::lua_rawgeti(l, -1, (i + 1) as _);
@@ -722,30 +727,41 @@ unsafe fn scan<const N: usize, const K: usize>(
                 return Err(INVALID);
             }
             ids[i] = id;
-            let first = &rows[0].req;
             // Pay once for decoding. Each pair of rows pays for filtering
             // and simple slab tests. Posed rays, hulls and sweeps cost extra.
             let decode = if fields == 6 { 16 } else { 10 };
             scratch.charge_group(decode + rows.len().div_ceil(2) as u32)?;
-            let target = first
-                .query
-                .target(l, first.dim, fields, &mut points, scratch.budget)?;
-            let sweep = matches!(first.query, Query::Volume { op: Op::Sweep, .. });
-            let cast = match (first.query, target) {
-                (_, Target::Bounds(..)) => 0,
-                (Query::Ray { .. }, _) if fields == 6 => 4,
-                (Query::Ray { .. }, _) => 2,
-                _ => 16,
+            let target =
+                decoder
+                    .query
+                    .target(l, decoder.dim, fields, &mut points, scratch.budget)?;
+            // Convert min/max once for all sweeps, even if every sweep masks
+            // this box. Reconstructing the endpoints would change ray hits.
+            let solid = match target {
+                Target::Bounds(lo, hi) if volumes => {
+                    Target::Body(Body::bounds(decoder.dim, lo, hi)?)
+                }
+                _ => target,
+            };
+            let ray_cost = match target {
+                Target::Bounds(..) => 0,
+                _ if fields == 6 => 4,
+                _ => 2,
             };
             for row in &mut *rows {
                 if category & row.req.mask != 0 && !excluded[row.excluded.clone()].contains(&id) {
+                    let (shape, cast) = match row.req.query {
+                        Query::Ray { .. } => (target, ray_cost),
+                        Query::Volume { .. } => (solid, 16),
+                    };
                     if cast != 0 {
                         scratch.charge_group(cast)?;
                     }
-                    if let Target::Hull(hull) = target {
+                    if let Target::Hull(hull) = shape {
+                        let sweep = matches!(row.req.query, Query::Volume { op: Op::Sweep, .. });
                         scratch.budget.charge(hull.work(sweep))?;
                     }
-                    row.test(id, target, &mut scratch)?;
+                    row.test(id, shape, &mut scratch)?;
                 }
             }
             ffi::lua_pop(l, 1);
@@ -807,7 +823,7 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
         ffi::lua_rawgeti(l, 2, 1);
         budget.group_row = Some(1);
         let first = request(l, budget)?;
-        let rays = first.group_is_ray(budget)?;
+        let mut sweeps = usize::from(first.group_is_sweep(budget)?);
         let mut total = budget.field("exclude", exclusions(l, ARENA))?;
         ffi::lua_pop(l, 1);
         let mut rows: [Scan<1>; M] = std::array::from_fn(|_| Scan::new(first, 0..total));
@@ -821,9 +837,7 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
             if req.dim != first.dim {
                 return budget.field("dimension", Err(UNSUPPORTED));
             }
-            if req.group_is_ray(budget)? != rays {
-                return budget.field("operation", Err(UNSUPPORTED));
-            }
+            sweeps += usize::from(req.group_is_sweep(budget)?);
             ffi::lua_rawgeti(l, -1, 6);
             if ffi::lua_rawequal(l, 3, -1) == 0 {
                 return budget.field("targets", Err(c"target_set"));
@@ -836,14 +850,13 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
         }
         budget.group_row = Some(1);
         let n = budget.field("targets", sequence(l, ARENA, c"target_limit"))?;
-        let contacts = if !rays && first.dim == 3 {
+        let contacts = if sweeps != 0 && first.dim == 3 {
             solids::SCRATCH_BYTES
         } else {
             0
         };
         let workspace = (ARENA + total) * size_of::<u32>() + M * ROW + contacts;
-        let bodies = if rays { 0 } else { 16 * count };
-        budget.reserve(n, workspace, bodies + 2 * total)?;
+        budget.reserve(n, workspace, 16 * sweeps + 2 * total)?;
         // A driver usually excludes only itself. Pack all the lists into one
         // reservation, then release it before allocating any guest tables.
         let mut ids = vec![0; total];

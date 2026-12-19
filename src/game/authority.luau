@@ -264,7 +264,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
     end
     -- Translate named rows at the Game boundary. Geometry, filters and hit
     -- ordering still go through the same single native scan as ax.query.
-    local groupFields = {dimension=true, targets=true, rays=true, sweeps=true}
+    local groupFields = {dimension=true, targets=true, rays=true, sweeps=true, rows=true}
     local rayFields = {origin=true, direction=true, distance=true, mask=true, exclude=true, limit=true, normal=true}
     local sweepFields = {origin=true, body=true, motion=true, mask=true, exclude=true, limit=true}
     local function unknown_field(row, allowed)
@@ -289,9 +289,10 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
     local function query_group(group)
         if not inputs or type(group) ~= "table" then return nil, "invalid", "query_group requires update and a group" end
         local rays = group.rays ~= nil
-        local rows = if rays then group.rays else group.sweeps
-        if type(rows) ~= "table" or (rays and group.sweeps ~= nil) then
-            return nil, "invalid", "supply either rays or sweeps"
+        local sweeps = group.sweeps ~= nil
+        local rows = if rays then group.rays elseif sweeps then group.sweeps else group.rows
+        if type(rows) ~= "table" or (rays and sweeps) or ((rays or sweeps) and group.rows ~= nil) then
+            return nil, "invalid", "supply one of rows, rays or sweeps"
         end
         local extra = unknown_field(group, groupFields)
         if extra then return nil, "invalid", extra .. " in query group" end
@@ -302,20 +303,21 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             if count > 16 then return nil, "batch_limit", "at most 16 rows" end
         end
         if count == 0 then return nil, "invalid", "expected at least one row" end
-        local fields = if rays then rayFields else sweepFields
         local batch = table.create(count)
         for i = 1, count do
             local r = rows[i]
             if type(r) ~= "table" then return nil, "invalid", "expected table at row " .. i end
-            local problem = unknown_field(r, fields)
+            -- A mixed list uses the same named rows. Reject crossed fields.
+            local ray = rays or (not sweeps and r.body == nil and r.motion == nil)
+            local problem = unknown_field(r, if ray then rayFields else sweepFields)
             if problem then return nil, "invalid", problem .. " in row " .. i end
             -- Keep missing fields in place so native validation locates them.
-            local shape = if rays then r.direction else r.body
-            local travel = if rays then r.distance else r.motion
-            local row = {if rays then "ray" else "sweep", group.dimension or false,
+            local shape = if ray then r.direction else r.body
+            local travel = if ray then r.distance else r.motion
+            local row = {if ray then "ray" else "sweep", group.dimension or false,
                 r.origin or false, shape or false, travel or false, group.targets or false,
                 r.mask or false, r.exclude or false, r.limit or false}
-            if rays then
+            if ray then
                 if type(r.normal) ~= "boolean" then return nil, "invalid", "row " .. i .. ".normal must be true or false" end
                 if r.normal then row[10] = "normal" end
             end
@@ -329,7 +331,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             local h = hits[i][1]
             if not h then
                 hits[i] = false
-            elseif rays then
+            elseif batch[i][1] == "ray" then
                 hits[i] = {id=h[2], distance=h[1], normal=h[3]}
             else
                 hits[i] = {id=h[2], fraction=h[1], normal=h[3], source_point=h[4], target_point=h[5]}
