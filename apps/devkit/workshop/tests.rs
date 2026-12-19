@@ -953,7 +953,9 @@ fn preview_work() {
     assert!(surface::fits_frame(1024 * 1024, 1022, 1));
     assert!(!surface::fits_frame(1024 * 1024, 1023, 1));
     let full = |triangles| {
-        move |[w, h]: [u32; 2]| surface::fits_frame(w as usize * h as usize, triangles, 0)
+        move |[w, h]: [u32; 2]| {
+            surface::fits_frame(w as usize * h as usize, triangles, 0).then_some([w, h])
+        }
     };
     assert!(App::preview_target(&budgets, SIZE, 0, full(usize::MAX)).is_none());
     for (size, triangles, expected) in [
@@ -1992,7 +1994,7 @@ fn paired_frames() -> Result<()> {
                         &device,
                         &mut encoder,
                         &output.create_view(&Default::default()),
-                        &ui
+                        &surface::hud_upload(&device, &ui)?
                     ) > 0
                 );
                 assert_eq!(
@@ -2693,16 +2695,13 @@ fn dirty_resize() -> Result<()> {
             let (quads, _charge) = app.deliver("paint", "", [0.; 2], size, &budgets)?;
             assert!(budgets.usage(Pool::Temporary).live >= quads.capacity() * size_of::<Quad>());
             let _output = budgets
-                .reserve(
-                    Pool::PlannedGraphics,
-                    size[0] as usize * size[1] as usize * 4,
-                )
+                .reserve(Pool::Display, size[0] as usize * size[1] as usize * 4)
                 .unwrap();
             let [_, _, w, h]: [u32; 4] = app.state.get("view")?;
             let (target, _scene) =
-                App::preview_target(&budgets, [w, h], count * (64 + size_of::<Draw>()), |_| true)
+                App::preview_target(&budgets, [w, h], count * (64 + size_of::<Draw>()), Some)
                     .unwrap();
-            assert_eq!(target == [w, h], size[0] != 5120);
+            assert_eq!(target, [w, h]);
             println!(
                 "{count} children {size:?} target {target:?} temporary {:?} graphics {:?}",
                 budgets.usage(Pool::Temporary),
@@ -2736,8 +2735,13 @@ fn recover_dirty_editor() -> Result<()> {
     let small = Budgets::new(1);
     assert!(app.deliver("paint", "", [0.; 2], SIZE, &small).is_err());
     assert_eq!(small.usage(Pool::Temporary).peak, 0);
-    let full = small.reserve(Pool::PlannedGraphics, 128 << 20).unwrap();
-    assert!(App::preview_target(&small, SIZE, 0, |_| true).is_none());
+    let full = small
+        .reserve(
+            Pool::PlannedGraphics,
+            small.remaining(Pool::PlannedGraphics),
+        )
+        .unwrap();
+    assert!(App::preview_target(&small, SIZE, 0, Some).is_none());
     drop(full);
     assert!(app.vm.run(|lua| charge_native(lua, u32::MAX)).is_err());
     assert!(app.dispatch("paint", "", [0.; 2], SIZE).is_err());
@@ -3828,11 +3832,19 @@ fn placed_viewport() -> Result<()> {
                 + size_of::<Surface>()
                 + size_of::<(usize, usize)>()
                 + size_of::<[f32; 16]>();
-            assert_eq!(bytes, pixels * 12 + MeshPass::VIEW_BYTES + buffers);
+            assert_eq!(bytes, MeshPass::VIEW_BYTES + buffers);
+            assert_eq!(budgets.usage(Pool::Display).live, pixels * 12);
         }
         let mut ui = Frame::new(quads.len());
         ui.view(size, Canvas::new([0, 0, width, height], None), &quads);
-        assert!(bitmap.draw(&device, &mut encoder, &view, &ui) > 0);
+        assert!(
+            bitmap.draw(
+                &device,
+                &mut encoder,
+                &view,
+                &surface::hud_upload(&device, &ui)?
+            ) > 0
+        );
         // Sample above each label, inside the upper half of each diamond.
 
         let [left, top, span, h]: [u32; 4] = app.state.get("view")?;

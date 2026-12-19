@@ -255,13 +255,8 @@ fn admission() {
     let live = || [Resident, PlannedGraphics, Temporary].map(|p| b.usage(p).live);
     let before = live();
     let costs = [
-        (Resident, 128 << 20, 25_952, "bitmap_resident"),
-        (
-            PlannedGraphics,
-            128 << 20,
-            64 * 64 * 16 + 52 + 25_952,
-            "frame_memory",
-        ),
+        (Resident, 256 << 20, 25_952, "bitmap_resident"),
+        (PlannedGraphics, 256 << 20, 52 + 25_952, "frame_memory"),
         (
             Temporary,
             32 << 20,

@@ -252,7 +252,7 @@ impl Document {
             (Vec::new(), 0)
         };
         let mut referenced = vec![None; paints.len()];
-        let mut remaining = crate::cartridge::budget::RESIDENT_LIMIT;
+        let mut remaining = super::IMPORT_WORKSPACE;
         let mut parts = Vec::new();
         for (mesh, raw) in self.inner.meshes().zip(&self.meshes) {
             for (index, (primitive, p)) in mesh.primitives().zip(&raw.primitives).enumerate() {

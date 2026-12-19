@@ -27,7 +27,7 @@ fn compressed_admission_is_exact_and_recoverable() {
     println!("compressed admission temporary peak {peak}");
     assert!(peak >= 16_777_217 + size_of::<miniz_oxide::inflate::core::DecompressorOxide>());
     let scratch = b.reserve(Temporary, (32 << 20) - peak).unwrap();
-    let assets = b.reserve(Resident, (128 << 20) - 44).unwrap();
+    let assets = b.reserve(Resident, (256 << 20) - 44).unwrap();
     for pool in [Temporary, Resident] {
         let over = b.reserve(pool, 1).unwrap();
         let before = [Temporary, Resident].map(|p| b.usage(p).live);
@@ -75,7 +75,7 @@ fn compressed_admission_is_exact_and_recoverable() {
         assert!(slot.read_rom(&bad[..], None).is_err());
     }
     let mut bomb = V2.to_vec();
-    bomb[33..37].copy_from_slice(&(128u32 << 20).to_le_bytes());
+    bomb[33..37].copy_from_slice(&(256u32 << 20).to_le_bytes());
     assert!(
         slot.read_rom(&bomb[..], None)
             .unwrap_err()
@@ -520,7 +520,7 @@ fn records_validate_before_publish_and_resident_allocation() {
         reject(&bad, cause);
     }
     for (pool, free) in [
-        (Resident, (128 << 20) - resident * 2),
+        (Resident, (256 << 20) - resident * 2),
         (Temporary, (32 << 20) - peak),
     ] {
         let pressure = budgets.reserve(pool, free).unwrap();
@@ -1087,7 +1087,7 @@ fn room_directory_identity_and_recovery() {
         assert_eq!(isolated.remaining(PlannedGraphics), 0);
     }
     for (pool, bytes_needed) in [(Resident, costs[0]), (PlannedGraphics, costs[2])] {
-        let spare = (128 << 20) - budgets.usage(pool).live - bytes_needed;
+        let spare = budgets.remaining(pool) - bytes_needed;
         let fill = budgets.reserve(pool, spare).unwrap();
         let last = budgets.reserve(pool, 1).unwrap();
         let prior = live();
@@ -1210,8 +1210,8 @@ fn static_mesh_clean_exports_and_recovery() {
     let old = view.geometry().to_vec();
     for (pool, available) in [
         (Temporary, (32 << 20) - peak),
-        (Resident, (128 << 20) - 2 * resident),
-        (PlannedGraphics, (128 << 20) - 216),
+        (Resident, (256 << 20) - 2 * resident),
+        (PlannedGraphics, (256 << 20) - 216),
     ] {
         let pressure = budgets.reserve(pool, available).unwrap();
         let over = budgets.reserve(pool, 1).unwrap();
@@ -1302,7 +1302,7 @@ fn surface_mesh_charges_and_recovers() {
         mesh.images.unwrap().pixels[0]
     };
     for (pool, cost) in [(Resident, resident), (PlannedGraphics, upload)] {
-        let pressure = b.reserve(pool, (128 << 20) - 2 * cost).unwrap();
+        let pressure = b.reserve(pool, (256 << 20) - 2 * cost).unwrap();
         let over = b.reserve(pool, 1).unwrap();
         let before = live();
         assert!(

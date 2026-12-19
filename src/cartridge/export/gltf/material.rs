@@ -146,7 +146,7 @@ impl Document {
             root,
             data,
             limit,
-            remaining: crate::cartridge::budget::RESIDENT_LIMIT,
+            remaining: super::super::IMPORT_WORKSPACE,
             external: 0,
             textures: vec![false; self.textures.len()],
             samplers: vec![false; self.samplers.len()],

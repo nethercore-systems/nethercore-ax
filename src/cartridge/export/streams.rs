@@ -1,6 +1,5 @@
 use super::{Diagnostic, document, trackers, valid_id};
 use crate::cartridge::{
-    budget::RESIDENT_LIMIT,
     opus::{self, STEP, Usage},
     qoa, samples,
 };
@@ -563,9 +562,9 @@ pub(super) fn process(
     let mut sources = BTreeMap::new();
     let ordered = streams.chain(samples);
     let last: BTreeMap<_, _> = ordered.clone().map(|(id, item)| (&item.name, id)).collect();
-    let mut work = RESIDENT_LIMIT / (2 * STEP as usize);
-    let mut remaining = RESIDENT_LIMIT;
-    let mut decoded = RESIDENT_LIMIT;
+    let mut work = super::IMPORT_WORKSPACE / (2 * STEP as usize);
+    let mut remaining = document::INPUT_TOTAL;
+    let mut decoded = super::IMPORT_WORKSPACE;
     if let Some((streams, effects)) = &mut output {
         if count > 0 {
             streams.extend([0; 4]);

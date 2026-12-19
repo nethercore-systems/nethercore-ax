@@ -25,7 +25,7 @@ struct Reads {
     inputs: Inputs,
     remaining: usize,
 }
-pub const INPUT_TOTAL: usize = super::super::budget::RESIDENT_LIMIT;
+pub const INPUT_TOTAL: usize = 128 << 20;
 thread_local! {
     static READS: RefCell<Option<Reads>> = const { RefCell::new(None) };
 }

@@ -7,7 +7,7 @@ use crate::{
 use ax_core::cartridge::budget::{Budgets, Pool, Reservation};
 use ax_graphics::{
     attachment,
-    canvas::{self, Bitmap, Canvas, Frame},
+    canvas::{self, Bitmap, Canvas},
     display::Display,
 };
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
@@ -96,29 +96,21 @@ impl<'a> Idle<'a> {
         if w.max(h) > self.native.display.device.limits().max_texture_dimension_2d {
             return Err("surface_size");
         }
-        let replacement = (self.native.output.as_ref().map(|c| c.0) != Some(size))
-            .then(|| budgets.reserve(Pool::PlannedGraphics, w as usize * h as usize * 4))
-            .transpose()
-            .map_err(|_| "frame_memory")?;
         let (quads, _charge) = menu.paint(budgets)?;
         let grid = canvas(size);
         let texels = grid.texels(&quads);
-        let _cpu = budgets
-            .reserve(
-                Pool::Temporary,
-                quads.len() * Frame::CPU_PER_QUAD + texels * size_of::<u32>(),
-            )
-            .map_err(|_| "frame_memory")?;
-        let mut ui = Frame::with_texels(quads.len(), texels);
+        let (mut ui, _plan) =
+            surface::hud_frame(&self.native.display.device, budgets, quads.len(), texels)?;
         ui.view(size, grid, &quads);
-        let bytes = ui.bytes() + ui.texel_bytes();
+        let bytes = ui.bytes();
         let _gpu = budgets
             .reserve(Pool::PlannedGraphics, bytes)
             .map_err(|_| "frame_memory")?;
         let _upload = budgets
             .reserve(Pool::Temporary, bytes)
             .map_err(|_| "frame_memory")?;
-        let Some(frame) = self.native.acquire(&self.window, size, replacement)? else {
+        let ui = surface::hud_upload(&self.native.display.device, &ui)?;
+        let Some(frame) = self.native.acquire(&self.window, size, budgets)? else {
             return Ok(());
         };
         let display = &self.native.display;
@@ -506,7 +498,7 @@ fn idle_surface() {
             assert_eq!(b.usage(Pool::Temporary).live, 0);
             let label = b.usage(Pool::PlannedGraphics).live;
             let pressure = b
-                .reserve(Pool::PlannedGraphics, (128 << 20) - label)
+                .reserve(Pool::PlannedGraphics, b.remaining(Pool::PlannedGraphics))
                 .unwrap();
             assert_eq!(idle.redraw(b, &host.menu), Err("frame_memory"));
             assert_eq!(idle.native.acquisitions, 0);
@@ -520,12 +512,17 @@ fn idle_surface() {
             assert_eq!(idle.presented, 1);
             let config = idle.native.display.surface.get_configuration().unwrap();
             let live = b.usage(Pool::PlannedGraphics).live;
-            assert_eq!(live, label + (config.width * config.height * 4) as usize);
+            assert_eq!(live, label);
+            assert_eq!(
+                b.usage(Pool::Display).live,
+                (config.width * config.height * 4) as usize
+            );
             host.window_event(events, id, WindowEvent::CloseRequested);
             assert!(events.exiting());
             host.exiting(events);
             assert!(window.upgrade().is_none());
             assert_eq!(b.usage(Pool::PlannedGraphics).live, 0);
+            assert_eq!(b.usage(Pool::Display).live, 0);
             println!(
                 "refused before acquisition; presented {}x{} {:?}; graphics {live} -> 0; window released",
                 config.width, config.height, config.format

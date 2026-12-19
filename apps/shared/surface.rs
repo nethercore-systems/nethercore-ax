@@ -26,6 +26,56 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 pub const MAX_TRIANGLE_PIXELS: usize = 1 << 30;
 
+/// Check the actual device allocation before using a target. Validation
+/// and device loss still follow the normal failure callback.
+pub fn allocate<T>(device: &w::Device, make: impl FnOnce() -> T) -> Result<T> {
+    let scope = device.push_error_scope(w::ErrorFilter::OutOfMemory);
+    let resource = make();
+    match pollster::block_on(scope.pop()) {
+        None => Ok(resource),
+        Some(_) => Err("target_memory"),
+    }
+}
+
+pub fn targets(device: &w::Device, size: [u32; 2], readback: bool) -> Result<ax_graphics::Targets> {
+    use ax_graphics::Targets;
+    allocate(device, || Targets::textures(device, size, readback)).map(Targets::from_textures)
+}
+
+// The game supplies the quads. Scaling them to a physical display also
+// needs column/row indices on the CPU, in upload staging and on the GPU.
+pub fn hud_frame<'a>(
+    device: &w::Device,
+    budgets: &'a Budgets,
+    count: usize,
+    texels: usize,
+) -> Result<(canvas::Frame, [Reservation<'a>; 2])> {
+    let plan = budgets
+        .reserve(Pool::Temporary, count * canvas::Frame::CPU_PER_QUAD)
+        .map_err(|_| "frame_staging")?;
+    let bytes = texels.saturating_mul(size_of::<u32>());
+    if bytes > device.limits().max_storage_buffer_binding_size as usize {
+        return Err("bitmap_staging");
+    }
+    let lookup = budgets
+        .reserve(Pool::Display, bytes * 3)
+        .map_err(|_| "bitmap_staging")?;
+    let frame = canvas::Frame::with_texels(count, texels).ok_or("bitmap_staging")?;
+    Ok((frame, [plan, lookup]))
+}
+
+pub fn hud_upload<'a>(
+    device: &w::Device,
+    frame: &'a canvas::Frame,
+) -> Result<canvas::Uploaded<'a>> {
+    frame.upload(|desc| {
+        if desc.size > device.limits().max_buffer_size {
+            return Err("bitmap_staging");
+        }
+        allocate(device, || device.create_buffer(&desc))
+    })
+}
+
 // Quick upper bound assuming full view coverage by every triangle.
 pub fn fits_frame(pixels: usize, triangles: usize, quads: usize) -> bool {
     triangles
@@ -536,11 +586,19 @@ impl<'a> Native<'a> {
         &mut self,
         window: &Window,
         size: [u32; 2],
-        replacement: Option<Reservation<'a>>,
+        budgets: &'a Budgets,
     ) -> Result<Option<w::SurfaceTexture>> {
         use w::CurrentSurfaceTexture as S;
+        // Account for one output image. The platform owns the swapchain
+        // length. Hold the old size through reconfiguration on a resize.
+        let replacement = (self.output.as_ref().map(|c| c.0) != Some(size))
+            .then(|| budgets.reserve(Pool::Display, size[0] as usize * size[1] as usize * 4))
+            .transpose()
+            .map_err(|_| "target_size")?;
         if replacement.is_some() || self.reconfigure {
-            self.display.resize(size[0], size[1]);
+            let device = self.display.device.clone();
+            self.reconfigure = true;
+            allocate(&device, || self.display.resize(size[0], size[1]))?;
             if let Some(charge) = replacement {
                 self.output = Some((size, charge));
             }
