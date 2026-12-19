@@ -13,7 +13,11 @@ pub use source::check_source;
 
 use crate::{
     Step,
-    cartridge::{Manifest, scene::Scene},
+    cartridge::{
+        Manifest,
+        budget::{Budgets, OwnedReservation},
+        scene::Scene,
+    },
     host::Stop,
     scheduler::FixedClock,
 };
@@ -35,6 +39,7 @@ pub(crate) fn compiler() -> mlua::chunk::Compiler {
 pub enum Fault {
     Compiler,
     TargetSize,
+    RecordingMemory,
     Invalid(String),
     Callback(&'static str),
     Guest(&'static str, Option<Stop>),
@@ -51,6 +56,7 @@ impl From<Fault> for String {
     fn from(fault: Fault) -> Self {
         match fault {
             Fault::Compiler => "Game compiler stopped".into(),
+            Fault::RecordingMemory => "insufficient temporary memory for draw commands".into(),
             Fault::TargetSize => "no drawable pixels for this view".into(),
             Fault::Invalid(s) | Fault::Host(s) => s,
             Fault::Callback(name) => format!("missing or non-callable callback: {name}"),
@@ -225,22 +231,37 @@ pub struct View {
 }
 
 impl View {
-    const RECT_LIMIT: usize = 32; // The CPU receipt includes rectangles only.
+    /// Maximum number of rectangles retained in the CPU projection.
+    pub const RECT_LIMIT: usize = 32;
     const RECT_FIELDS: usize = 5;
-    const MESH_FIELDS: usize = 26;
+    pub(crate) const MESH_FIELDS: usize = 26;
     const LIGHT_FIELDS: usize = 5;
     const LOCAL_LIGHT_FIELDS: usize = 11;
     // A direct canvas command costs one native append, like a model part.
     // Its bounds are checked on the original call, without a Luau row.
     const HUD_QUAD: usize = 4;
 
-    // The private transform buffer serves both call forms. Only ax.model
-    // also publishes the twelve numbers per node to the game. A material
-    // row, if supplied by ax.mesh, has already paid its own charge.
+    // A prepared placement walks each node and emits its primitives in
+    // one pass. ax.model also publishes a 12-number transform per node.
+    const REST_PART: u32 = 2;
+    pub(crate) fn rest_work(nodes: usize, instances: u64, publish: bool) -> u64 {
+        let nodes = nodes as u64;
+        1 + instances.max(nodes) * u64::from(Self::REST_PART) + if publish { nodes * 3 } else { 0 }
+    }
+
     pub(crate) const MODEL_CHANNEL: u32 = 1;
     pub(crate) const MODEL_PART: u32 = 4;
-    pub(crate) fn model_work(nodes: usize, publish: bool, clocks: usize) -> u32 {
-        (1 + nodes * if publish { 6 } else { 3 } + clocks) as u32
+    pub(crate) fn model_work(nodes: usize, clocks: usize) -> u32 {
+        (1 + nodes * 6 + clocks) as u32
+    }
+
+    /// Payload owned by the recording, in addition to the View itself.
+    pub fn payload_bytes(&self) -> usize {
+        self.rects.capacity() * size_of::<[i32; 5]>()
+            + self.local_lights.capacity() * size_of::<ax_graphics::LocalLight>()
+            + self.meshes.capacity() * size_of::<MeshDraw>()
+            + self.joints.capacity() * size_of::<[f32; 16]>()
+            + self.hud.capacity() * size_of::<ax_graphics::canvas::Quad>()
     }
 
     /// Reserve for the densest possible mix at the work limit, even
@@ -253,7 +274,7 @@ impl View {
                 size_of::<ax_graphics::LocalLight>(),
                 Self::LOCAL_LIGHT_FIELDS + 1,
             ),
-            (size_of::<MeshDraw>(), Self::MODEL_PART as usize),
+            (size_of::<MeshDraw>(), Self::REST_PART as usize),
             (size_of::<[f32; 16]>(), 6),
             (size_of::<ax_graphics::canvas::Quad>(), Self::HUD_QUAD),
         ];
@@ -440,6 +461,37 @@ impl Game {
     }
 
     pub fn draw_at(&mut self, slots: &[Option<u8>], screen: Screen) -> Result<Vec<View>, Fault> {
+        self.draw_views(slots, screen, None)
+    }
+
+    /// Keep the actual commands charged until the host releases the frame.
+    /// Only the camera being drawn can still fill its work allowance.
+    pub fn record_at(
+        &mut self,
+        slots: &[Option<u8>],
+        screen: Screen,
+        budgets: &Budgets,
+    ) -> Result<(Vec<View>, OwnedReservation), Fault> {
+        // Reserve the vector and first camera before Game receives the request.
+        let count = slots.len().min(crate::input::MAX_SLOTS);
+        let first = if count == 0 {
+            0
+        } else {
+            View::RECORDING_BYTES + (count - 1) * size_of::<View>()
+        };
+        let mut charge = budgets
+            .hold_temporary(first)
+            .map_err(|_| Fault::RecordingMemory)?;
+        let views = self.draw_views(slots, screen, Some((budgets, &mut charge)))?;
+        Ok((views, charge))
+    }
+
+    fn draw_views(
+        &mut self,
+        slots: &[Option<u8>],
+        screen: Screen,
+        mut recording: Option<(&Budgets, &mut OwnedReservation)>,
+    ) -> Result<Vec<View>, Fault> {
         let vm = self.vm.as_mut().ok_or("Game instance stopped")?;
         if slots.is_empty() {
             return Ok(Vec::new());
@@ -454,9 +506,17 @@ impl Game {
             }
             locals[i] = s;
         }
+        let mut retained = slots.len() * size_of::<View>();
         let image = vm.save();
         let mut views: Vec<View> = Vec::with_capacity(slots.len());
         for (i, &slot) in slots.iter().enumerate() {
+            if i > 0
+                && let Some((budgets, charge)) = &mut recording
+            {
+                budgets
+                    .extend_temporary(charge, View::RECORDING_BYTES - size_of::<View>())
+                    .map_err(|_| Fault::RecordingMemory)?;
+            }
             let result = vm.draw(slot, locals, screen, i);
             vm.restore(&image).map_err(Fault::Host)?;
             if let Err(error @ Fault::Guest(_, Some(Stop::HostTimeout))) = result {
@@ -468,6 +528,10 @@ impl Game {
             // would give different cameras ownership of the same pixels.
             if views.first().is_some_and(|first| first.grid != view.grid) {
                 return Err(Fault::Guest("draw", None));
+            }
+            if let Some((_, charge)) = &mut recording {
+                retained += view.payload_bytes();
+                charge.shrink_to(retained);
             }
             let shared = view.shared;
             views.push(view);

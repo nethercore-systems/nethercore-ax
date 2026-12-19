@@ -94,19 +94,25 @@ pub fn inspect_mesh(
                     })
                 })
                 .collect();
-            let work = |clocks| {
-                u64::from(View::model_work(m.node_count, true, clocks))
+            let rest = View::rest_work(m.node_count, instances, true);
+            let with_clocks = if m.clip_count == 0 {
+                rest
+            } else {
+                u64::from(View::model_work(m.node_count, m.clip_count))
                     + instances * u64::from(View::MODEL_PART)
+                    + channels * u64::from(View::MODEL_CHANNEL)
             };
+            let mesh =
+                View::rest_work(m.node_count, instances, false) + (View::MESH_FIELDS + 1) as u64;
             models[id]["nodes"] = json!(nodes);
             models[id]["draw_work"] = json!({"instances":instances, "channels":channels,
-                    "rest": work(0), "with_clocks": work(m.clip_count) + channels * u64::from(View::MODEL_CHANNEL),
+                    "rest":rest, "mesh":mesh, "with_clocks":with_clocks,
                     "view_budget":Game::DRAW_WORK});
             models[id]["clips"] =
                 json!({"named":m.clips().collect::<Vec<_>>(),"bindings":m.bindings().keys});
         }
         report_models = Some(
-            json!({"stored":rom.model_stored,"decoded":table.bytes.len(),"compression":"zlib","assets":models}),
+            json!({"stored":rom.model_stored,"decoded":table.bytes.len(),"prepared":size_of_val(table.rest.as_slice()),"compression":"zlib","assets":models}),
         );
     }
     let mesh = meshes.first();

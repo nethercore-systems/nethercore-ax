@@ -62,10 +62,18 @@ pub(super) struct Receipt {
     elapsed_us: u128,
     publications: u32,
     initial: Vec<[i32; 5]>,
-    prediction: Value,
+    prediction: Option<Prediction>,
     confirmed: Vec<Vec<[i32; 5]>>,
     trace_sha256: Option<String>,
     hud_trace: Option<HudTrace>,
+}
+
+#[derive(Serialize)]
+struct Prediction {
+    tick: Frame,
+    confirmed: Option<Frame>,
+    publications: u32,
+    rects: Vec<[i32; 5]>,
 }
 
 #[derive(Serialize)]
@@ -84,6 +92,22 @@ struct Trace {
 }
 
 impl Receipt {
+    fn retained_bytes(&self) -> usize {
+        let rects = self.initial.capacity()
+            + self.prediction.as_ref().map_or(0, |p| p.rects.capacity())
+            + self.confirmed.iter().map(Vec::capacity).sum::<usize>();
+        self.confirmed.capacity() * size_of::<Vec<[i32; 5]>>() + rects * size_of::<[i32; 5]>()
+    }
+
+    fn predict(&mut self, tick: Frame, confirmed: Option<Frame>, view: View) {
+        self.prediction = Some(Prediction {
+            tick,
+            confirmed,
+            publications: self.publications,
+            rects: view.rects,
+        });
+    }
+
     fn record(&mut self, trace: &mut Trace, view: View) {
         use ax_graphics::canvas::Image;
 
@@ -207,6 +231,7 @@ pub(super) fn window(
     wire: Wire,
     round: Round<'_>,
 ) -> Result<Vec<String>> {
+    // Displayed frame plus a replacement and its possible correction.
     let _charge = reserve_views(budgets, 3)?;
     let mut run = Run::default();
     play(
@@ -436,12 +461,23 @@ fn play<'a>(
     run.identity["owners"] = json!(seats);
     run.identity["local_peer"] = json!(wire.local.peer);
     run.identity["late"] = json!(late);
-    // Hold the receipt's prefix, initial/predicted views and one scratch view.
-    let charge = (sink != Sink::Disabled)
-        .then(|| reserve_views(budgets, PREFIX + 3))
-        .transpose()?;
+    // Each spectator draw drains before the next. Only the rectangle lists
+    // survive in the initial, predicted and confirmed parts of the receipt.
+    let prefix = if matches!(sink, Sink::Rects | Sink::Texture) {
+        PREFIX.min(usize::from(ticks))
+    } else {
+        0
+    };
+    let lists = prefix + usize::from(sink == Sink::Rects) + usize::from(late.is_some());
+    let bytes =
+        prefix * size_of::<Vec<[i32; 5]>>() + lists * View::RECT_LIMIT * size_of::<[i32; 5]>();
+    let mut charge = (sink != Sink::Disabled)
+        .then(|| budgets.hold_temporary(bytes + View::RECORDING_BYTES))
+        .transpose()
+        .map_err(|_| Fault::RecordingMemory)?;
     let mut receipt = Receipt {
         slot: wire.slot,
+        confirmed: Vec::with_capacity(prefix),
         ..Default::default()
     };
     let link = Rc::<RefCell<Link>>::default();
@@ -626,8 +662,7 @@ fn play<'a>(
                 }
                 let view = present(tick, predict, game.draw_at(&[None], probe)?.remove(0))?;
                 if predict {
-                    receipt.prediction = json!({"tick":tick,"confirmed":run.last_confirmed,"publications":receipt.publications,"rects":view.rects});
-                    drop(view);
+                    receipt.predict(tick, run.last_confirmed, view);
                 } else if let Some(trace) = &mut trace {
                     receipt.record(trace, view);
                 }
@@ -681,8 +716,10 @@ fn play<'a>(
         run.result = game.confirmed_result().cloned();
         Ok(())
     })();
-    // The scene and both installation references are gone. Only the
-    // receipt's view reservation survives until serialization.
+    // The scene and draw scratch are gone. Keep the receipt through serialization.
+    if let Some(charge) = &mut charge {
+        charge.shrink_to(receipt.retained_bytes());
+    }
     if let Some(graphics) = &mut run.graphics {
         graphics["unloaded"] = presentation::usage(budgets);
     }

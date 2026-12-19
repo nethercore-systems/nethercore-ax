@@ -11,7 +11,7 @@ mod bitmap;
 mod pose;
 use ax_core::cartridge::{
     Rom, StaticMesh,
-    budget::{Pool, Reservation},
+    budget::{OwnedReservation, Pool, Reservation},
 };
 use ax_core::game::{MeshDraw, Motion, Screen, Viewports};
 use ax_core::input::MAX_SLOTS;
@@ -57,6 +57,8 @@ pub struct Recording {
     screen: Screen,
     pub(super) used_standard: bool,
     views: Vec<View>,
+    // The peer path reserves its bounded display and scratch views separately.
+    charge: Option<OwnedReservation>,
     owner: Weak<AtomicBool>,
 }
 
@@ -86,17 +88,21 @@ impl Recording {
         game: &mut super::Game,
         seats: &[Option<u8>],
         screen: Screen,
+        budgets: &Budgets,
     ) -> Result<bool> {
         let tick = game.frame() - 1;
         if !self.views.is_empty() && self.tick == tick && self.screen == screen {
             return Ok(false);
         }
-        // Release the last drawing before filling the same reserved slot.
-        drop(std::mem::take(&mut self.views));
-        self.views = game.draw_at(seats, screen).map_err(|error| {
+        // A resize replaces the recording. Never charge or retain both.
+        self.views = Vec::new();
+        self.charge = None;
+        let (views, charge) = game.record_at(seats, screen, budgets).map_err(|error| {
             let failure = Failure::from(error);
             if tick < 0 { failure } else { failure.at(tick) }
         })?;
+        self.views = views;
+        self.charge = Some(charge);
         self.used_standard |= self.standard_draws() != 0;
         self.tick = tick;
         self.screen = screen;
@@ -121,15 +127,12 @@ impl Generation {
         &self,
         game: &mut super::Game,
         seats: &[Option<u8>],
-        screens: &[Screen],
-        frames: &mut Vec<Recording>,
-    ) -> Result<()> {
-        for &screen in screens {
-            let mut frame = self.pending();
-            frame.refresh(game, seats, screen)?;
-            frames.push(frame);
-        }
-        Ok(())
+        screen: Screen,
+        budgets: &Budgets,
+    ) -> Result<Recording> {
+        let mut frame = self.pending();
+        frame.refresh(game, seats, screen, budgets)?;
+        Ok(frame)
     }
 
     pub(super) fn pending(&self) -> Recording {
@@ -143,6 +146,7 @@ impl Generation {
             screen: Screen::HEADLESS,
             used_standard: false,
             views,
+            charge: None,
             owner: Arc::downgrade(&self.0),
         }
     }
@@ -1114,10 +1118,16 @@ impl<'a> Scene<'a> {
         let mut triangles = 0usize;
         let mut palette_bytes = 0usize;
         let mut view_uploads = 0;
+        let mut streams = 0;
+        let mut largest_stream = 0;
         if instances != 0 && self.assets.is_empty() {
             return Err(Failure::rom("missing_mesh", "mesh").phase("presentation"));
         }
         for view in views {
+            let bytes = view.meshes.len()
+                * (size_of::<Draw>() + usize::from(has_overrides(view)) * size_of::<Surface>());
+            streams += bytes;
+            largest_stream = largest_stream.max(bytes);
             let mut stride = None;
             for d in &view.meshes {
                 let retained = self
@@ -1201,22 +1211,13 @@ impl<'a> Scene<'a> {
         if palette_bytes > self.device.limits().max_storage_buffer_binding_size as usize {
             return Err(unsupported("palette_binding"));
         }
-        let surface_bytes: usize = views
-            .iter()
-            .filter(|v| has_overrides(v))
-            .map(|v| v.meshes.len() * size_of::<Surface>())
-            .sum();
         let cluster_bytes: usize = views
             .iter()
             .filter(|v| !v.meshes.is_empty())
             .map(|v| Clusters::bytes(v.local_lights.len()))
             .sum();
-        let scene_bytes = palette_bytes.saturating_add(
-            cluster_bytes
-                + view_uploads * MeshPass::VIEW_BYTES
-                + instances * size_of::<Draw>()
-                + surface_bytes,
-        );
+        let shared = palette_bytes + cluster_bytes + view_uploads * MeshPass::VIEW_BYTES;
+        let scene_bytes = shared + streams;
         let dynamic = scene_bytes + hud.planned_bytes();
         let reserve = |bytes| {
             self.budgets
@@ -1226,11 +1227,13 @@ impl<'a> Scene<'a> {
         let _graphics = reserve(dynamic)?;
         let _temp = self
             .budgets
-            // Include the ordered mesh commands through encoding. The HUD
-            // plan above already covers HUD commands, including skipped quads.
+            // All GPU staging lives through submission. record_views drops
+            // the CPU draw and surface arrays after uploading each batch,
+            // so the largest single view bounds those arrays. Keep every
+            // command, palette, cluster and uniform charged across views.
             .reserve(
                 Pool::Temporary,
-                scene_bytes + dynamic + instances * size_of::<Command<'_>>(),
+                shared + largest_stream + dynamic + instances * size_of::<Command<'_>>(),
             )
             .map_err(|_| unsupported("frame_staging"))?;
         // Admit the complete first upload before acquiring even a native target.
@@ -1721,7 +1724,7 @@ pub fn show(
         if asset.mesh().is_none()
             && let Some((game, seats)) = &mut host.preview
             && host.frames[0]
-                .refresh(game, seats, Screen::HEADLESS)
+                .refresh(game, seats, Screen::HEADLESS, budgets)
                 .is_ok()
         {
             check_mesh(asset, host.frames)?;
@@ -1965,7 +1968,7 @@ impl<'a> Host<'a> {
         if !size.contains(&0)
             && let Some((game, seats)) = &mut self.preview
         {
-            self.frames[0].refresh(game, seats, Screen::new(size))?;
+            self.frames[0].refresh(game, seats, Screen::new(size), self.budgets)?;
             check_mesh(asset, self.frames)?;
         }
         let (instance, surface) =
@@ -2165,11 +2168,11 @@ impl<'a> Host<'a> {
                     scale: scene.scale,
                 };
                 if let Some((game, seats)) = &mut self.preview {
-                    frame.refresh(game, seats, screen)?;
+                    frame.refresh(game, seats, screen, self.budgets)?;
                 }
                 #[cfg(windows)]
                 if let Some(offline) = &mut self.offline {
-                    frame.refresh(&mut offline.game, &offline.locals, screen)?;
+                    frame.refresh(&mut offline.game, &offline.locals, screen, self.budgets)?;
                 } else if let Some(peer) = &mut self.peer {
                     self.display.refresh(frame, peer, screen)?;
                 } else if self.local.is_some() && (frame.views.is_empty() || frame.screen != screen)
@@ -2292,7 +2295,7 @@ fn refresh(
         size,
         scale: scene.scale,
     };
-    if !screen.size.contains(&0) && current.refresh(game, slots, screen)? {
+    if !screen.size.contains(&0) && current.refresh(game, slots, screen, scene.budgets)? {
         window.set_title(&seats.title());
         window.request_redraw();
     }
@@ -2421,17 +2424,12 @@ fn surface_admission() {
     let mut game = super::pickup(&mut slot);
     let rom = slot.installed().unwrap();
     let seats = [Some(1), Some(2)];
-    let _recording = super::reserve_views(&b, seats.len() * CHECK_SIZES.len()).unwrap();
     let generation = Generation::default();
-    let mut frames = Vec::new();
-    generation
-        .draw(
-            &mut game,
-            &seats,
-            &CHECK_SIZES.map(Screen::new),
-            &mut frames,
-        )
-        .unwrap();
+    let mut frames = CHECK_SIZES.map(|size| {
+        generation
+            .draw(&mut game, &seats, Screen::new(size), &b)
+            .unwrap()
+    });
     struct Probe<'a>(Host<'a>, bool);
     impl ApplicationHandler for Probe<'_> {
         fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
@@ -2465,18 +2463,26 @@ fn surface_admission() {
             assert_eq!(configured(host), None);
             assert_eq!(host.active.as_ref().unwrap().1.acquisitions, 0);
             drop(pressure);
+            // Both streams stay staged, but only one view's CPU array
+            // is live at a time. Refuse one byte short and retry exactly.
+            let staging = DRAWS
+                + 2 * MeshPass::VIEW_BYTES
+                + 2 * size_of::<Draw>()
+                + 4 * size_of::<Command<'_>>();
             let pressure = b
-                .reserve(Pool::Temporary, (32 << 20) - b.usage(Pool::Temporary).live)
+                .reserve(Pool::Temporary, b.remaining(Pool::Temporary) - staging)
                 .unwrap();
+            let one = b.reserve(Pool::Temporary, 1).unwrap();
             let error = host
                 .event(events, WindowEvent::RedrawRequested)
                 .unwrap_err();
             assert_eq!(error.reason, "frame_staging");
             assert_eq!(configured(host), None);
             assert_eq!(host.active.as_ref().unwrap().1.acquisitions, 0);
-            drop(pressure);
+            drop(one);
             assert_eq!(b.usage(PlannedGraphics).live, 108);
             host.event(events, WindowEvent::RedrawRequested).unwrap();
+            drop(pressure);
             assert_eq!(configured(host), Some(CHECK_SIZES[0]));
             let frame = &host.active.as_ref().unwrap().2.report["last_frame"];
             assert_eq!(frame["charges"]["planned_graphics"]["live"], 108 + DRAWS);
@@ -2516,6 +2522,22 @@ fn surface_admission() {
                         .reserve(Pool::Temporary, b.remaining(Pool::Temporary))
                         .unwrap();
                     drop(one);
+                    let err = host
+                        .event(events, WindowEvent::RedrawRequested)
+                        .unwrap_err();
+                    // The check used its second, already recorded size. A live
+                    // resize first needs space to replace the original commands.
+                    assert_eq!((err.exit, err.reason), (5, "recording_memory"));
+                    assert!(host.frames[0].views.is_empty());
+                    assert_eq!(host.active.as_ref().unwrap().1.acquisitions, 1);
+                    drop(temp);
+                    let (game, seats) = host.preview.as_mut().unwrap();
+                    host.frames[0]
+                        .refresh(game, seats, Screen::new(CHECK_SIZES[1]), b)
+                        .unwrap();
+                    let temp = b
+                        .reserve(Pool::Temporary, b.remaining(Pool::Temporary))
+                        .unwrap();
                     let err = host
                         .event(events, WindowEvent::RedrawRequested)
                         .unwrap_err();

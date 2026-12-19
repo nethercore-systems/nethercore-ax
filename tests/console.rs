@@ -304,8 +304,9 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     slot.unload();
     assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
     assert_eq!(
-        report["models"]["decoded"],
-        budgets.usage(Pool::Resident).live
+        report["models"]["decoded"].as_u64().unwrap()
+            + report["models"]["prepared"].as_u64().unwrap(),
+        budgets.usage(Pool::Resident).live as u64
     );
     assert_eq!(game.draw(&[Some(1), Some(2)]).unwrap(), view);
     drop(game);
@@ -337,9 +338,18 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
         assert(n[n.index.Lamp].parent == n.index.Lower)
     end
 "#;
+    let source = fs::read_to_string(&entry).unwrap();
+    // Draw a later model three ways. A reflected, nonuniform basis makes
+    // reassociating parent multiplications visible in the final transforms.
+    let placements = r#"    local w = {0.12,0,-1.75, 0,0.7,0, -0.9,0,-0.08, 3.1,0,-12.2}
+    ax.mesh("bay40", w, {glow=0.25})
+    local a = ax.model("bay40", w, {glow=0.25})
+    local b = ax.model("bay40", w, {glow=0.25, nodes={}})
+    for i=1,12 do assert(a.Lamp[i] == b.Lamp[i]) end
+    ax.canvas(320, 180)"#;
     fs::write(
         &entry,
-        check.to_owned() + &fs::read_to_string(&entry).unwrap(),
+        check.to_owned() + &source.replace("    ax.canvas(320, 180)", placements),
     )
     .unwrap();
     fs::copy(dock.join("session.json"), c.cwd.join("session.json")).unwrap();
@@ -348,6 +358,34 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     let loaded = &c.run("roster", "1", "--neutral", 0)["limits"]["load"];
     assert_eq!(loaded["model_nodes"], 720);
     assert!(loaded["luau_bytes"].as_u64().unwrap() > 0);
+    slot.read_rom(
+        fs::File::open(c.cwd.join("game.axrom")).unwrap(),
+        Some(&context),
+    )
+    .unwrap();
+    let mut game = Game::from_rom_with_diagnostics(
+        slot.installed().unwrap(),
+        &context,
+        Delivery::OfflineReplay,
+        Some(diagnostics.clone()),
+    )
+    .unwrap();
+    slot.unload();
+    let original_mesh = draw[0]["mesh"].as_u64().unwrap();
+    let views = game.draw(&[Some(1)]).unwrap();
+    let parts = &views[0].meshes;
+    assert_eq!(parts.len(), 3 * 16 + 34);
+    assert_eq!(parts[..16], parts[16..32]);
+    assert_eq!(parts[..16], parts[32..48]);
+    assert_ne!(parts[0].asset, parts[48].asset);
+    let draw = serde_json::to_value(diagnostics.draw_usage().unwrap()).unwrap();
+    assert_eq!(
+        draw[0]["mesh"],
+        original_mesh + work["mesh"].as_u64().unwrap() + 2 * 27
+    );
+    assert_eq!(game.draw(&[Some(1)]).unwrap(), views);
+    drop(game);
+    assert_eq!(budgets.usage(Pool::Resident).live, 0);
 }
 
 #[test]

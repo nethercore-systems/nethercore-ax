@@ -4,7 +4,8 @@ use super::*;
 use crate::launch::frames::REQUEST_LIMIT;
 pub(super) use crate::launch::frames::{Request, png_limit};
 use crate::{Game, Run, input, launch::Object};
-pub(crate) struct Capture {
+pub(crate) struct Capture<'a> {
+    budgets: &'a Budgets,
     request: Request,
     ticks: Vec<i32>,
     slot: Option<u8>,
@@ -16,12 +17,13 @@ fn invalid() -> Failure {
     Failure::input("invalid_capture", "frames")
 }
 
-impl Capture {
+impl<'a> Capture<'a> {
     pub(crate) fn read(
         file: &str,
         ticks: u16,
         slots: usize,
         rom: &Rom<'_>,
+        budgets: &'a Budgets,
         run: &mut Run<'_>,
     ) -> Result<Self> {
         let bytes = files::bytes(file, "frames", REQUEST_LIMIT)?;
@@ -52,6 +54,7 @@ impl Capture {
         run.capture = Some(json!({"request":request,"sha256":files::hash(&bytes),
             "required":request.required(),"effective":[],"completed":0}));
         Ok(Self {
+            budgets,
             request,
             ticks: selected,
             slot,
@@ -64,16 +67,22 @@ impl Capture {
         (self.len() - usize::from(self.ticks[0] == -1)) * Game::HEAP_BYTES
     }
 
-    pub(crate) fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.ticks.len()
     }
 
     pub(crate) fn start(&mut self, game: &mut Game) -> Result<()> {
         if self.ticks[0] == -1 {
-            let views = game
-                .draw_at(&[self.slot], Screen::new(self.request.size))
-                .map_err(|e| Failure::from(e).at(-1))?;
-            self.frames.push(self.generation.record(-1, views));
+            let frame = self
+                .generation
+                .draw(
+                    game,
+                    &[self.slot],
+                    Screen::new(self.request.size),
+                    self.budgets,
+                )
+                .map_err(|e| e.at(-1))?;
+            self.frames.push(frame);
         }
         game.request_pictures(&self.ticks[self.frames.len()..])?;
         Ok(())
@@ -81,16 +90,24 @@ impl Capture {
 
     pub(crate) fn drain(&mut self, game: &mut Game) -> Result<()> {
         while let Some(&tick) = self.ticks.get(self.frames.len()) {
-            let Some((actual, view)) = game
+            if game
+                .last_confirmed()
+                .is_none_or(|confirmed| tick > confirmed)
+            {
+                break;
+            }
+            let mut charge = crate::reserve_views(self.budgets, 1).map_err(|e| e.at(tick))?;
+            let (actual, view) = game
                 .confirmed_picture(self.slot, Screen::new(self.request.size))
                 .map_err(|e| Failure::from(e).at(tick))?
-            else {
-                break;
-            };
+                .ok_or_else(|| fault("missing_picture").at(tick))?;
             if actual != tick {
                 return Err(fault("picture_order").at(tick));
             }
-            self.frames.push(self.generation.record(tick, vec![view]));
+            let mut frame = self.generation.record(tick, vec![view]);
+            charge.shrink_to(frame.retained_bytes());
+            frame.charge = Some(charge);
+            self.frames.push(frame);
         }
         Ok(())
     }
@@ -106,10 +123,6 @@ impl Capture {
             return Err(fault("missing_picture"));
         }
         check_mesh(rom, &self.frames)?;
-        run.view_charge
-            .as_mut()
-            .unwrap()
-            .shrink_to(self.frames.iter().map(Recording::retained_bytes).sum());
         let receipt = run.capture.as_mut().unwrap();
         let renderer = if self.frames.iter().any(|f| f.standard_draws() > 0) {
             "standard_mesh"

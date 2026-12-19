@@ -298,6 +298,27 @@ scale = [6, 4, 1]
         stage, = play.glob('ax-test-*')
         for name in ('game.axrom', 'session.json', 'schema.json', 'inputs-0.bin', 'expect-0.json'):
             (stage / name).rename(play / name)
+        if case == 'base':
+            # Give the race lights 112 segments per lane. Holding three completed
+            # frames leaves room to draw a camera, but not sixteen at maximum.
+            manifest, game = src / 'ax.toml', src / 'main.luau'
+            manifest.write_bytes(manifest.read_bytes().replace(b'[[2], [2, 1, 1]]', b'[[16]]'))
+            game.write_bytes(game.read_bytes().replace(b'ax.view()', b'ax.view("grid")')
+                             .replace(b'view.sample.path[view.slot]', b'view.sample.path[1] + 50*(view.slot - 1)')
+                             .replace(b'for j = 1, 7 do', b'for j = 1, 112 do')
+                             .replace(b'progress * 7 then', b'progress * 112 then')
+                             .replace(b'(j-4)*0.8', b'(j-56.5)*0.05')
+                             .replace(b'0.65,0,0, 0,0.18', b'0.04,0,0, 0,0.18'))
+            seats = json.loads((play / 'session.json').read_bytes())
+            seats.update(player_count=16, slots=list(range(1, 17)), teams=[None]*16, starting_saves=[None]*16)
+            (play / 'seats.json').write_text(json.dumps(seats))
+            subprocess.run([exporter, 'export', 'source', 'grid.axrom'], cwd=play, check=True, timeout=45)
+            subprocess.run([console, 'check-texture', 'grid.axrom', '--session', 'seats.json',
+                            '--ticks', '2', '--neutral', '--out', 'grid'], cwd=play, check=True, timeout=60)
+            grid = json.loads((play / 'grid/report.json').read_bytes())
+            assert len(grid['artifacts']) == 4
+            assert all(a['frame']['views'] == 16 and a['frame']['instances'] == 16*(8 + 4*112) for a in grid['artifacts'])
+            assert all(pool['live'] == 0 for pool in grid['graphics']['unloaded'].values())
         shutil.rmtree(src)
         rom = digest((play / 'game.axrom').read_bytes())
         for mode, args in [('run', ['--ticks', '180', '--input-schema', 'schema.json', '--inputs', 'inputs-0.bin', '--expect', 'expect-0.json']),

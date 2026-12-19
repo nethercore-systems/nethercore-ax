@@ -109,11 +109,20 @@ fn exercise(root: &Path, option: &str, late: bool, swap: bool) {
         let unloaded = &r["graphics"]["unloaded"];
         assert_eq!(unloaded["resident"]["live"], 0);
         assert_eq!(unloaded["planned_graphics"]["live"], 0);
-        // The peer receipt still owns its reserved rectangle prefix.
-        assert_eq!(
-            unloaded["temporary"]["live"],
-            11 * ax_core::game::View::RECORDING_BYTES
+        // The receipt must leave the rest of the pool for geometry at upload.
+        // A single spectator scratch view plus this small mesh fits below two.
+        assert!(
+            r["graphics"]["upload_charges"]["temporary"]["live"]
+                .as_u64()
+                .unwrap()
+                < 2 * ax_core::game::View::RECORDING_BYTES as u64
         );
+        // Every Pickup draw emits five rectangles. Even a corrected texture
+        // run retains no mesh, HUD or unused scratch capacity in the receipt.
+        let rows = if option == "--check-texture" { 4 } else { 0 };
+        let bytes = rows * size_of::<Vec<[i32; 5]>>()
+            + (rows + usize::from(late)) * 5 * size_of::<[i32; 5]>();
+        assert_eq!(unloaded["temporary"]["live"], bytes);
         let expected: &[i32] = match (option, late) {
             ("--check-slow", false) => &[1, 3],
             ("--check-slow", true) => &[1, 1, 2, 3],

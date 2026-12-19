@@ -277,7 +277,9 @@ fn peer_progress() {
     let mut ticks = vec![];
     let mut screen = Screen::new([640, 256]);
     let mut current = scene.generation.pending();
-    current.refresh(&mut live.game, &[Some(1)], screen).unwrap();
+    current
+        .refresh(&mut live.game, &[Some(1)], screen, &budgets)
+        .unwrap();
     live.game.request_pictures(&[12, 16]).unwrap();
     let mut display = super::super::PeerDisplay {
         required: true,

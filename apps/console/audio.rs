@@ -22,6 +22,7 @@ pub enum Route {
 }
 
 pub struct Output<'a> {
+    budgets: &'a Budgets,
     mixer: Mixer<'a>,
     slot: Option<u8>,
     device: Option<Device>,
@@ -51,7 +52,7 @@ impl<'a> Output<'a> {
             + music::Music::bytes(count)
             + if audible { device::BUFFER_BYTES } else { 0 }
             + plan.as_ref().map_or(0, Plan::bytes);
-        let work = budgets
+        let mut work = budgets
             .reserve(Pool::Temporary, bytes)
             .map_err(|_| {
                 let failure = Failure::host("audio_memory", "audio");
@@ -63,6 +64,11 @@ impl<'a> Output<'a> {
                     failure
                 }
             })?;
+        // Check the full mix and export up front. The WAV does not exist
+        // during play, so confirmed cameras can use that staging space.
+        if let Some(plan) = &plan {
+            work.shrink_to(bytes - plan.wav_bytes());
+        }
         let device = if audible {
             // Confirmed audio can pause for a full prediction window. Use
             // the actual session setting for the remote reserve.
@@ -74,6 +80,7 @@ impl<'a> Output<'a> {
             None
         };
         Ok(Some(Self {
+            budgets,
             mixer: Mixer::new(rom, slot),
             slot,
             device,
@@ -134,7 +141,7 @@ impl<'a> Output<'a> {
             return Err(Failure::host("music_decode", "audio"));
         }
         if let Some(capture) = self.capture {
-            capture.finish(dir, run)?
+            capture.finish(self.budgets, dir, run)?
         }
         Ok(())
     }

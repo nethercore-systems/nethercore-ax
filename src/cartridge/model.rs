@@ -111,7 +111,7 @@ impl Source {
         }
         let bytes = word(out.len() - start - 4)?;
         out[start..start + 4].copy_from_slice(&bytes);
-        Model::read(&mut &out[start..])?.validate()
+        Model::read(&mut &out[start..])?.validate(|_| {})
     }
 
     fn encode_rigid(self, out: &mut Vec<u8>) -> Result<()> {
@@ -325,6 +325,40 @@ impl<'a> Bindings<'a> {
     }
 }
 
+/// Decoded once per rigid node. Keep the original parent multiplication
+/// order even for rotated or nonuniformly scaled instances. Baking out the
+/// parent can change rounding or hide a singular intermediate transform.
+pub(crate) struct Rest {
+    pub local: [f32; 12],
+    parent: u32,
+    pub first: u32,
+    pub count: u32,
+    offset: u32,
+}
+
+impl Rest {
+    pub fn parent(&self) -> Option<usize> {
+        (self.parent as usize).checked_sub(1)
+    }
+
+    pub fn node<'a>(&self, bytes: &'a [u8]) -> Node<'a> {
+        Node::read(&mut &bytes[self.offset as usize..]).expect("validated model node")
+    }
+
+    pub fn name<'a>(&self, bytes: &'a [u8]) -> &'a str {
+        name(&mut &bytes[self.offset as usize..]).expect("validated model label")
+    }
+}
+
+// Directory headers bound the prepared allocation before reading any rows.
+pub(super) fn rest_count(mut directory: &[u8]) -> Result<usize> {
+    let mut count = 0;
+    while !directory.is_empty() {
+        count += Model::read(&mut directory)?.node_count;
+    }
+    Ok(count)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Node<'a> {
     pub name: &'a str,
@@ -455,7 +489,7 @@ impl<'a> Model<'a> {
             + self.clip_count * size_of::<f32>()
     }
 
-    pub(super) fn validate(self) -> Result<()> {
+    pub(super) fn validate(self, mut prepare: impl FnMut(Rest)) -> Result<()> {
         self.materials.validate()?;
         for i in 0..self.parts {
             if self
@@ -474,6 +508,7 @@ impl<'a> Model<'a> {
         let mut durations = vec![-1f32; self.clip_count];
         let mut ranges = vec![0usize; self.parts];
         for index in 0..self.node_count {
+            let offset = self.node_bytes.len() - bytes.len();
             let node = Node::read(&mut bytes)?;
             if !node.name.is_empty() {
                 names.push(node.name);
@@ -499,6 +534,13 @@ impl<'a> Model<'a> {
                     return Err("inconsistent shared mesh range");
                 }
             }
+            prepare(Rest {
+                local: local.to_cols_array(),
+                parent: node.parent.map_or(0, |i| i as u32 + 1),
+                first: (self.first + node.first) as u32,
+                count: node.count as u32,
+                offset: offset as u32,
+            });
             let mut channels = node.tracks;
             let mut last = None;
             while !channels.is_empty() {

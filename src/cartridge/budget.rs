@@ -83,12 +83,24 @@ impl Budgets {
     }
 
     // Pending output can outlive presentation, including recording finalization.
-    pub(crate) fn hold_temporary(&self, bytes: usize) -> Result<OwnedReservation, Pool> {
+    pub fn hold_temporary(&self, bytes: usize) -> Result<OwnedReservation, Pool> {
         self.charge(Pool::Temporary, bytes)?;
         Ok(Charge {
             ledger: self.temporary.clone(),
             bytes,
         })
+    }
+
+    // A recording grows one camera at a time, then releases unused capacity.
+    pub(crate) fn extend_temporary(
+        &self,
+        charge: &mut OwnedReservation,
+        bytes: usize,
+    ) -> Result<(), Pool> {
+        assert!(Rc::ptr_eq(&self.temporary, &charge.ledger));
+        self.charge(Pool::Temporary, bytes)?;
+        charge.bytes += bytes;
+        Ok(())
     }
 
     // The Game can retain immutable model bytes after its cartridge is unloaded.
@@ -108,7 +120,7 @@ pub struct Charge<L: Deref<Target = Cell<Usage>>> {
 }
 
 pub type Reservation<'a> = Charge<&'a Cell<Usage>>;
-pub(crate) type OwnedReservation = Charge<Rc<Cell<Usage>>>;
+pub type OwnedReservation = Charge<Rc<Cell<Usage>>>;
 
 impl<L: Deref<Target = Cell<Usage>>> Charge<L> {
     /// Release unused headroom once the payload can no longer grow.

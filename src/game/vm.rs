@@ -31,7 +31,7 @@ pub(super) struct Vm {
     arena: Rc<Arena>,
     meter: Box<Meter>,
     hud: Box<hud::List>,
-    models: Option<Rc<crate::cartridge::AssetBytes>>,
+    models: Option<Rc<crate::cartridge::ModelData>>,
     _skins: Option<Rc<crate::cartridge::AssetBytes>>,
     diagnostics: Option<Diagnostics>,
     #[cfg(test)]
@@ -119,13 +119,22 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
         };
         let mut work = fields as u32 + 1;
         if name == "mesh" && ffi::lua_gettop(l) >= 5 {
-            let parts = ffi::lua_tointeger(l, 5) as u32;
-            work += parts.saturating_sub(1) * View::MODEL_PART;
+            match ffi::lua_type(l, 5) {
+                ffi::LUA_TTABLE => {
+                    ffi::lua_rawgetfield(l, 5, c"work".as_ptr());
+                    work += ffi::lua_tointeger(l, -1) as u32;
+                    ffi::lua_pop(l, 1);
+                }
+                ffi::LUA_TNUMBER => {
+                    let parts = ffi::lua_tointeger(l, 5) as u32;
+                    work += parts.saturating_sub(1) * View::MODEL_PART;
+                }
+                _ => {}
+            }
         }
         charge_draw(l, meter, name, ffi::lua_tointeger(l, 2), work);
-        // Only ordinary named meshes pass an affine here. Translation-only
-        // calls have an identity basis. Models validate each composed node
-        // in submit, before expanding its primitives.
+        // Validate the caller's affine while its source location is live.
+        // Rigid models also check each composed transform on expansion.
         if name == "mesh"
             && ffi::lua_isnil(l, 4) == 0
             && !crate::cartridge::scene::valid_world(&models::read_transform(l, 4))
@@ -299,6 +308,10 @@ impl Vm {
             let (rigid, skinned) = hierarchies.split_at(bindings.len());
             let mut keys = motions.iter().zip(skinned);
             let mut models = bindings.iter().zip(rigid);
+            let mut start = 0;
+            let rest = rom
+                .and_then(|r| r.models.as_deref())
+                .map_or(&[][..], |table| table.rest.as_slice());
             for (index, mesh, model) in assets() {
                 ffi::lua_pushlstring(l, mesh.id.as_ptr().cast(), mesh.id.len());
                 ffi::lua_createtable(l, 4, 0);
@@ -308,7 +321,8 @@ impl Vm {
                 ffi::lua_rawseti(l, -2, 2);
                 if let Some(model) = model.filter(|m| m.rig.is_none()) {
                     let (keys, &hierarchy) = models.next().expect("prepared hierarchy");
-                    models::push(l, model, keys, hierarchy);
+                    models::push(l, model, rest, start, keys, hierarchy);
+                    start += model.node_count;
                     ffi::lua_rawseti(l, -2, 3);
                 } else if let Some(skin) = mesh.skin {
                     let ((bindings, ids), &hierarchy) = keys.next().expect("prepared skin");
@@ -666,6 +680,19 @@ impl Vm {
             let joint_count = ffi::lua_tointeger(l, -1) as usize;
             ffi::lua_pop(l, 1);
             reserve_rows(l, &mut available, &mut joints, joint_count);
+            // Reuse one parent prefix across all rigid ax.mesh placements.
+            // Luau buffers are zeroed and nonmoving, Parent is byte-aligned,
+            // and the private mesh list roots the buffer until transfer ends.
+            ffi::lua_rawgetfield(l, -1, c"parents".as_ptr());
+            let count = ffi::lua_tointeger(l, -1) as usize;
+            ffi::lua_pop(l, 1);
+            let parents = if count == 0 {
+                &mut [][..]
+            } else {
+                let data = ffi::lua_newbuffer(l, count * size_of::<models::Parent>());
+                ffi::lua_rawsetfield(l, -2, c"parents".as_ptr());
+                std::slice::from_raw_parts_mut(data.cast::<models::Parent>(), count)
+            };
             for i in 1..=ffi::lua_objlen(l, -1) {
                 if ffi::lua_rawgeti(l, -1, i as _) == ffi::LUA_TBUFFER {
                     // append fills the asset and transform from each posed node.
@@ -776,6 +803,10 @@ impl Vm {
                 let start = meshes.len();
                 match ffi::lua_rawgeti(l, -1, 0) {
                     ffi::LUA_TBUFFER => models::append(l, draw, &mut meshes, total),
+                    ffi::LUA_TTABLE => {
+                        let rest = &directory.as_ref().expect("prepared model").rest;
+                        models::append_rest(l, draw, rest, parents, &mut meshes, total);
+                    }
                     ffi::LUA_TNIL if meshes.len() < total => meshes.push(draw),
                     ffi::LUA_TNUMBER => {
                         // Expand one placement. Each primitive keeps its imported paint.
