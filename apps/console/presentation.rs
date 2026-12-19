@@ -2733,6 +2733,26 @@ fn retained_installation() {
             let restored = proof.artifacts.pop().unwrap();
             assert_eq!(restored["frame"]["shadows"]["passes"], 1);
             assert_eq!(restored["frame"]["shadows"]["side"], 1024);
+
+            // Seat two can request a lamp whose near plane underflows.
+            // Its fallback must leave seat one's sun and both colors intact.
+            lit.views[1].lights = Some(ax_graphics::Lights::direct(Vec3::Y));
+            lit.views[1].local_lights.push(ax_graphics::LocalLight::new(
+                Vec3::Y,
+                1e-35,
+                Vec3::ZERO,
+                -Vec3::Y,
+                0.,
+                0.5,
+            ));
+            scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
+            let reference = proof.artifacts.pop().unwrap();
+            lit.views[1].shadows[0] = Some(ax_graphics::ShadowLight::Spot(0));
+            scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
+            let isolated = proof.artifacts.pop().unwrap();
+            assert_eq!(isolated["frame"]["shadows"]["fallback"], "projection");
+            assert_eq!(isolated["frame"]["shadows"]["passes"], 1);
+            assert_eq!(isolated["sha256"], reference["sha256"]);
             assert_eq!(b.usage(Temporary).live, 2 * View::RECORDING_BYTES);
             assert_eq!(b.usage(Pool::Display).live, 0);
         }

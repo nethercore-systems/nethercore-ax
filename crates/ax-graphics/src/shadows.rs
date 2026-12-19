@@ -36,24 +36,29 @@ impl ShadowViews {
         selections: &[Option<ShadowLight>; SHADOW_LIMIT],
         lights: &Lights,
         locals: &[LocalLight],
-        [lo, hi]: [Vec3; 2],
-    ) -> Option<Self> {
+        bounds: Option<[Vec3; 2]>,
+    ) -> Self {
         let mut out = Self {
             keys: [0; SHADOW_LIMIT],
             clips: [Mat4::IDENTITY; SHADOW_LIMIT],
             count: 0,
         };
+        // A light can be valid for shading but have no representable
+        // projection. Keep every other light, including its original key.
         for &source in selections.iter().flatten() {
             let (key, clip) = match source {
                 ShadowLight::Directional(i) => {
-                    let view = rotation(-Vec3::from(lights.suns.get(i)?.toward));
+                    let (Some([lo, hi]), Some(sun)) = (bounds, lights.suns.get(i)) else {
+                        continue;
+                    };
+                    let view = rotation(-Vec3::from(sun.toward));
                     let center = lo * 0.5 + hi * 0.5;
                     let extent = hi * 0.5 - lo * 0.5;
                     // Enclose even off-camera casters. Give a planar level
                     // some depth and keep edge samples inside the texture.
                     let r = (view.abs().transform_vector3(extent) * 1.02).max(Vec3::splat(0.0001));
                     if !r.is_finite() || !center.is_finite() {
-                        return None;
+                        continue;
                     }
                     let projection = orthographic(-r.x, r.x, -r.y, r.y, 0., 2. * r.z);
                     let translate = Mat4::from_translation(-Vec3::Z * r.z);
@@ -63,10 +68,11 @@ impl ShadowViews {
                     )
                 }
                 ShadowLight::Spot(i) => {
-                    let (eye, direction, range, outer) = locals.get(i)?.beam();
+                    let Some(spot) = locals.get(i) else { continue };
+                    let (eye, direction, range, outer) = spot.beam();
                     let near = range / 4096.;
                     if !(near.is_normal() && outer > 0. && outer < std::f32::consts::FRAC_PI_2) {
-                        return None;
+                        continue;
                     }
                     let projection = perspective(2. * outer, 1., near, range);
                     (
@@ -76,13 +82,13 @@ impl ShadowViews {
                 }
             };
             if !clip.is_finite() {
-                return None;
+                continue;
             }
             out.keys[out.count] = key as u32 + 1;
             out.clips[out.count] = clip;
             out.count += 1;
         }
-        Some(out)
+        out
     }
 
     pub fn projections(&self) -> &[Mat4] {

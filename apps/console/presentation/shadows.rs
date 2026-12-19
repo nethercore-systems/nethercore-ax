@@ -87,26 +87,27 @@ impl<'a> Scene<'a> {
                     && other.joints == view.joints
                 {
                     frame.owner[i] = frame.owner[i - 1];
-                    bytes += frame.views[frame.owner[i]].as_ref().unwrap().bytes();
+                    bytes += frame.views[frame.owner[i]]
+                        .as_ref()
+                        .map_or(0, ShadowViews::bytes);
                     continue;
                 }
             }
-            let mut lo = Vec3::INFINITY;
-            let mut hi = Vec3::NEG_INFINITY;
             let mut stride = None;
             let mut uniforms = 0;
-            let sun = view
+            let mut bounds = view
                 .shadows
                 .iter()
                 .flatten()
-                .any(|s| matches!(s, ax_graphics::ShadowLight::Directional(_)));
+                .any(|s| matches!(s, ax_graphics::ShadowLight::Directional(_)))
+                .then_some([Vec3::INFINITY, Vec3::NEG_INFINITY]);
             for cmd in batch {
                 let part = &self.assets[cmd.draw.asset];
                 let n = part.joints();
                 if stride.replace(n) != Some(n) {
                     uniforms += 1;
                 }
-                if sun {
+                if let Some([lo, hi]) = &mut bounds {
                     let pose = &plan.palettes[cmd.palette_start..][..n];
                     let basis = glam::Mat3::from_cols_array(&cmd.draw.basis);
                     let offset = Vec3::from(cmd.draw.offset);
@@ -115,24 +116,27 @@ impl<'a> Scene<'a> {
                             .footprint
                             .bounds_and_error(Mat4::IDENTITY, offset, basis, pose)
                     else {
-                        frame.fallback = Some("projection");
-                        return frame;
+                        bounds = None;
+                        continue;
                     };
                     let center = basis * (a * 0.5 + b * 0.5) + offset;
                     let radius = basis.abs() * (b * 0.5 - a * 0.5);
-                    lo = lo.min(center - radius);
-                    hi = hi.max(center + radius);
+                    *lo = lo.min(center - radius);
+                    *hi = hi.max(center + radius);
                 }
             }
-            let Some(v) = ShadowViews::new(
+            let v = ShadowViews::new(
                 &view.shadows,
                 view.lights.as_ref().unwrap(),
                 &view.local_lights,
-                [lo, hi],
-            ) else {
+                bounds,
+            );
+            if v.projections().len() != view.shadows.iter().flatten().count() {
                 frame.fallback = Some("projection");
-                return frame;
-            };
+                if v.projections().is_empty() {
+                    continue;
+                }
+            }
             passes += v.projections().len();
             layers = layers.max(v.projections().len());
             uploads += uniforms * v.projections().len();
@@ -141,6 +145,9 @@ impl<'a> Scene<'a> {
                 batch.len() * size_of::<MeshBatch>() + Clusters::bytes(view.local_lights.len()),
             );
             frame.views[i] = Some(v);
+        }
+        if passes == 0 {
+            return frame;
         }
         bytes += uploads * MeshPass::VIEW_BYTES;
         let (Ok(graphics), Ok(temp)) = (
