@@ -62,7 +62,10 @@ impl Body {
         if dim == 2 {
             Ok(Self::rect(center, half, 0.0))
         } else {
-            Self::cuboid(center, half, Rotation::IDENTITY.to_array())
+            Ok(Self::Box(
+                Pose3::from_translation(Vec3::from_array(center)),
+                Cuboid::new(Vec3::from_array(half)),
+            ))
         }
     }
 
@@ -112,11 +115,14 @@ pub(super) const SCRATCH_BYTES: usize =
 // A fresh Parry simplex for every separated pair, including convex terrain.
 macro_rules! linear_cast {
     ($backend:ident, $name:ident) => {
-        pub(super) fn $name(
+        pub(super) fn $name<
+            A: ?Sized + $backend::shape::SupportMap,
+            B: ?Sized + $backend::shape::SupportMap,
+        >(
             a: $backend::math::Pose,
             relative: &$backend::math::Pose,
-            first: &dyn $backend::shape::SupportMap,
-            second: &dyn $backend::shape::SupportMap,
+            first: &A,
+            second: &B,
             velocity: $backend::math::Vector,
             mut hit: Hit,
         ) -> Result<Option<Hit>> {
@@ -177,15 +183,23 @@ pub(super) fn hit(
             let (a, first) = parts(&source, &mut a_ball)?;
             let (b, second) = parts(&target, &mut b_ball)?;
             let relative = a.inv_mul(&b);
-            let (normal, wa, wb) = if DefaultQueryDispatcher.intersection_test(&relative, first, second)
-                .map_err(|_| UNSUPPORTED)?.intersecting {
+            // Keep concrete cuboids through Parry's intersection test and GJK
+            // support calls. The dispatcher uses this same test for two boxes.
+            let boxes = first.as_cuboid().zip(second.as_cuboid());
+            let intersecting = if let Some((x, y)) = boxes {
+                details::intersection_test_cuboid_cuboid(&relative, x, y)
+            } else {
+                DefaultQueryDispatcher.intersection_test(&relative, first, second)
+                    .map_err(|_| UNSUPPORTED)?.intersecting
+            };
+            let (normal, wa, wb) = if intersecting {
                 if op == Op::Overlap {
                     return Ok(Some(hit));
                 }
                 // Keep the full 96-unit contact path including the initial
                 // test (16) and hit validation (8).
                 scratch.charge_group(72)?;
-                let (dist, n, pa, pb) = if let (Some(x), Some(y)) = (first.as_cuboid(), second.as_cuboid()) {
+                let (dist, n, pa, pb) = if let Some((x, y)) = boxes {
                     let m: &mut query::ContactManifold<(), ()> = $manifold;
                     m.points.clear();
                     details::contact_manifold_cuboid_cuboid(&relative, x, y, 0.0, m);
@@ -216,6 +230,9 @@ pub(super) fn hit(
             } else {
                 if op != Op::Sweep || motion == [0.0; 3] {
                     return Ok(None);
+                }
+                if let Some((x, y)) = boxes {
+                    return $sweep(a, &relative, x, y, v(motion), hit);
                 }
                 return $sweep(a, &relative, first.as_support_map().ok_or(UNSUPPORTED)?, second.as_support_map().ok_or(UNSUPPORTED)?, v(motion), hit);
             };

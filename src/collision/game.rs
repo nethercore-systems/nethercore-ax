@@ -19,6 +19,8 @@ const UNSUPPORTED: &CStr = c"unsupported";
 // Internal only. Unwind the native scan and drop the contact buffer before
 // raising the terminal Luau error at the binding boundary.
 const WORK: &CStr = c"work_budget";
+// A miss still returns its own empty list, charged like a plain ray.
+const RESULT_LIST: usize = 128;
 const SMALL: usize = 16;
 const ARENA: usize = 64;
 
@@ -81,7 +83,7 @@ enum Target<'a> {
 impl Query {
     fn output_bytes(&self) -> usize {
         match self {
-            Self::Ray { normal: false, .. } => 128,
+            Self::Ray { normal: false, .. } => RESULT_LIST,
             Self::Ray { .. } => 256,
             Self::Volume { .. } => 448,
         }
@@ -351,7 +353,10 @@ unsafe fn number(l: State, index: usize) -> Result<f64> {
 }
 
 unsafe fn uint(l: State, index: usize) -> Result<u32> {
-    let n = unsafe { number(l, index)? };
+    unsigned(unsafe { number(l, index)? })
+}
+
+fn unsigned(n: f64) -> Result<u32> {
     (n == f64::from(n as u32))
         .then_some(n as u32)
         .ok_or(INVALID)
@@ -526,7 +531,7 @@ unsafe fn cast(l: State, budget: &mut Budget) -> Result<()> {
             let count = sequence(l, SMALL, c"batch_limit")?;
             // Pay for the native entry once, then for each request header.
             budget.requests = count;
-            budget.charge((24 * count) as u32)?;
+            budget.charge((20 * count) as u32)?;
             return if count <= 4 {
                 group::<4>(l, budget, count)
             } else if count <= 8 {
@@ -701,30 +706,43 @@ unsafe fn scan<const N: usize, const K: usize>(
     unsafe {
         for i in 0..n {
             ffi::lua_rawgeti(l, -1, (i + 1) as _);
-            let fields = sequence(l, 6, INVALID)?;
-            if fields < 5 {
-                return Err(INVALID);
-            }
-            let id = uint(l, 2)?;
-            let category = uint(l, 3)?;
-            if id == 0 || ids[..i].contains(&id) {
+            // Read the filter fields while validating the dense record, in
+            // whatever order Luau visits its array and hash parts.
+            let mut filter = [0; 2];
+            let fields = entries(l, 6, INVALID, |key| {
+                if matches!(key, 1 | 2) {
+                    if ffi::lua_type(l, -1) != ffi::LUA_TNUMBER {
+                        return Err(INVALID);
+                    }
+                    filter[key - 1] = unsigned(ffi::lua_tonumber(l, -1))?;
+                }
+                Ok(())
+            })?;
+            let [id, category] = filter;
+            if fields < 5 || id == 0 || ids[..i].contains(&id) {
                 return Err(INVALID);
             }
             ids[i] = id;
             let first = &rows[0].req;
-            // Price one decode, all filters and only the selected casts.
-            // A posed box also rotates the ray into its local frame.
-            let (decode, ray) = if fields == 6 { (24, 4) } else { (16, 2) };
-            let is_ray = matches!(first.query, Query::Ray { .. });
-            let sweep = matches!(first.query, Query::Volume { op: Op::Sweep, .. });
-            let cast = if is_ray { ray } else { 16 };
-            scratch.charge_group(decode + rows.len() as u32)?;
+            // Pay once for decoding. Each pair of rows pays for filtering
+            // and simple slab tests. Posed rays, hulls and sweeps cost extra.
+            let decode = if fields == 6 { 16 } else { 10 };
+            scratch.charge_group(decode + rows.len().div_ceil(2) as u32)?;
             let target = first
                 .query
                 .target(l, first.dim, fields, &mut points, scratch.budget)?;
+            let sweep = matches!(first.query, Query::Volume { op: Op::Sweep, .. });
+            let cast = match (first.query, target) {
+                (_, Target::Bounds(..)) => 0,
+                (Query::Ray { .. }, _) if fields == 6 => 4,
+                (Query::Ray { .. }, _) => 2,
+                _ => 16,
+            };
             for row in &mut *rows {
                 if category & row.req.mask != 0 && !excluded[row.excluded.clone()].contains(&id) {
-                    scratch.charge_group(cast)?;
+                    if cast != 0 {
+                        scratch.charge_group(cast)?;
+                    }
                     if let Target::Hull(hull) = target {
                         scratch.budget.charge(hull.work(sweep))?;
                     }
@@ -800,10 +818,18 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
         } else {
             0
         };
-        budget.group = Some((ARENA + total) * size_of::<u32>() + M * ROW + contacts);
-        let outputs = rows.iter().map(|s| s.req.query.output_bytes()).sum();
+        let workspace = (ARENA + total) * size_of::<u32>() + M * ROW + contacts;
+        budget.group = Some(workspace);
+        // If even empty lists cannot fit, refuse the full request now.
+        // Otherwise reserve only the scan and price the actual reply below.
+        let room = budget.meter.query_room(workspace);
+        let upfront = if count * RESULT_LIST > room {
+            rows.iter().map(|row| row.req.query.output_bytes()).sum()
+        } else {
+            0
+        };
         let bodies = if rays { 0 } else { 16 * count };
-        budget.reserve(n, outputs, bodies + 2 * total)?;
+        budget.reserve(n, upfront, bodies + 2 * total)?;
         // A driver usually excludes only itself. Pack all the lists into one
         // reservation, then release it before allocating any guest tables.
         let mut ids = vec![0; total];
@@ -817,6 +843,17 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
         }
         scan::<ARENA, 1>(l, n, rows, &ids, budget)?;
         drop(ids);
+        // Scan already holds the nearest hits in its reserved rows. Price the
+        // whole reply before allocating any Luau tables. A refusal spends no
+        // result bytes, so the caller can retry with a smaller group.
+        let outputs = rows
+            .iter()
+            .map(|row| match row.count {
+                0 => RESULT_LIST,
+                _ => row.req.query.output_bytes(),
+            })
+            .sum();
+        budget.scratch(outputs, 0)?;
         ffi::lua_createtable(l, count as _, 0);
         for (i, row) in rows.iter_mut().enumerate() {
             row.push(l);
