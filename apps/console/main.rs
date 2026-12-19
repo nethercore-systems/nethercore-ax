@@ -1024,6 +1024,11 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
         failure.game_line = line;
         failure.detail.get_or_insert(cause);
     }
+    let (work, scratch) = run.diagnostics.update_peaks();
+    if work != 0 {
+        run.limits["peak_update_work"] = json!(work);
+        run.limits["query_scratch"] = json!({"peak":scratch,"budget":Game::QUERY_BYTES});
+    }
     let partial = result.as_ref().is_err_and(|e| e.exit != 1);
     if partial {
         run.result = None;

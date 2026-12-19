@@ -83,23 +83,20 @@ impl Body {
 
 pub(super) struct Scratch<'s, 'meter> {
     manifold: parry3d::query::ContactManifold<(), ()>,
-    // Single requests already paid for the worst case. A grouped sweep
-    // charges the extra contact work only for an initial intersection.
     pub budget: &'s mut Budget<'meter>,
-    grouped: bool,
 }
 
 impl<'s, 'meter> Scratch<'s, 'meter> {
-    pub fn new(budget: &'s mut Budget<'meter>, grouped: bool) -> Self {
+    pub fn new(budget: &'s mut Budget<'meter>) -> Self {
         Self {
             manifold: parry3d::query::ContactManifold::new(),
             budget,
-            grouped,
         }
     }
 
     pub fn charge_group(&mut self, units: u32) -> Result<()> {
-        if self.grouped {
+        // Single requests already paid for the worst case.
+        if self.budget.group.is_some() {
             self.budget.charge(units)?;
         }
         Ok(())
@@ -166,7 +163,7 @@ pub(super) fn hit(
     // separated pairs. Neither the contact set nor the simplex is warm-started.
     macro_rules! pair {
         ($backend:ident, $kind:ident, $sweep:ident, $manifold:expr, $($i:literal),+) => {{
-            use $backend::{math::{Pose, Vector}, query::{self, details}, shape::{Ball, Shape}};
+            use $backend::{math::{Pose, Vector}, query::{self, DefaultQueryDispatcher, QueryDispatcher as _, details}, shape::{Ball, Shape}};
             let v = |p: [f32; 3]| Vector::new($(p[$i]),+);
             fn parts<'a>(body: &'a Body, ball: &'a mut Option<Ball>) -> Result<(Pose, &'a dyn Shape)> {
                 match body {
@@ -180,12 +177,14 @@ pub(super) fn hit(
             let (a, first) = parts(&source, &mut a_ball)?;
             let (b, second) = parts(&target, &mut b_ball)?;
             let relative = a.inv_mul(&b);
-            let (normal, wa, wb) = if query::intersection_test(&a, first, &b, second)
+            let (normal, wa, wb) = if DefaultQueryDispatcher.intersection_test(&relative, first, second)
                 .map_err(|_| UNSUPPORTED)?.intersecting {
                 if op == Op::Overlap {
                     return Ok(Some(hit));
                 }
-                scratch.charge_group(64)?;
+                // Keep the full 96-unit contact path including the initial
+                // test (16) and hit validation (8).
+                scratch.charge_group(72)?;
                 let (dist, n, pa, pb) = if let (Some(x), Some(y)) = (first.as_cuboid(), second.as_cuboid()) {
                     let m: &mut query::ContactManifold<(), ()> = $manifold;
                     m.points.clear();

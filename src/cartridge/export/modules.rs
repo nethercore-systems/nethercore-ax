@@ -1,5 +1,5 @@
 //! Fixed imports are build inputs, never a guest lookup service.
-use super::{check_text, file_stem, limited_input, valid_id};
+use super::{check_text, file_stem, limited_input};
 use crate::game::{self, Game};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -50,18 +50,23 @@ fn imports<'a>(
         if directive != Some("--@import") {
             continue;
         }
-        let alias = parts.next().unwrap_or_default();
-        let id = parts.next().unwrap_or_default();
-        if !valid_id(alias) || alias.contains('-') || !file_stem(id) || parts.next().is_some() {
+        let (Some(alias), Some(id), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(format!("{name}:{at}: use --@import name ID"));
+        };
+        // Only the ID names a file. Admit one token for the generated parameter
+        // and let Luau enforce its grammar and Game's reserved names.
+        if !alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || game::check_source(&format!("return function({alias}) end")).is_err()
+        {
             return Err(format!(
-                "{name}:{at}: use --@import name ID with a regular root file stem"
+                "{name}:{at}: invalid import binding, use one Game identifier such as drawTank"
             ));
         }
-        // Check the generated parameter here, while its original location is known.
-        let parameter = format!("return function({alias}) end");
-        if game::check_source(&parameter).is_err() {
+        if !file_stem(id) {
             return Err(format!(
-                "{name}:{at}: invalid import binding '{alias}'; choose a Game identifier"
+                "{name}:{at}: the import ID must be a regular root file stem"
             ));
         }
         if !names.insert(alias) || !ids.insert(id) {

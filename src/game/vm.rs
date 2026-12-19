@@ -357,7 +357,7 @@ impl Vm {
                 .or((status == ffi::LUA_ERRMEM || memory).then_some(Stop::Memory))
         };
         if let Some(capture) = &self.diagnostics {
-            unsafe { capture.finish(self.l, status == ffi::LUA_ERRRUN, stop) };
+            unsafe { capture.finish(self.l, status == ffi::LUA_ERRRUN, stop, phase, &self.meter) };
         }
         unsafe { ffi::lua_settop(self.l, 0) };
         if status != ffi::LUA_OK || stop.is_some() {

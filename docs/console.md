@@ -227,6 +227,8 @@ Edits cannot redefine the schema, Game declarations or catalog. History counts w
 
 ## Check the final draw without a display
 
+For a completed or failed update, `report.json` shows the highest work charged in `limits.peak_update_work` and the highest [query reservation](collision-queries.md#development-admission) in `limits.query_scratch.peak`. Compare them with `limits.work_per_call` and `limits.query_scratch.budget` (bytes). Each maximum includes attempted predictions and corrections. The two peaks may occur on different ticks.
+
 From the same `play` directory, use `draw` instead of `run` to record one frame after the final confirmed update, once per local slot in order:
 
 ```sh
@@ -240,7 +242,7 @@ The [pickup entry](../examples/pickup/main.luau) exposes its gameplay table as `
 
 For a clock or prompt, use `ax.text(2, "P1 READY  1:09", 8, 8, 0xffffffff)` in `draw`. Font 2 draws 8×8 printable ASCII, with `?` for other scalars. Font 1 keeps the digit face and hollow replacement box. Both advance eight logical units. Put each line in a separate call. Check the smallest view you support. For example, four side-by-side views at 640×256 each have 160 pixels of width. `ax.canvas(160,256)` keeps text at full size there. A 320-wide canvas shrinks the same text to four pixels high.
 
-Each view gets 10,000 work units for Luau and recording together. Allow 25 for fixed results, camera, light capacity and display mapping, one per local slot, 27 per mesh, 6 per rectangle or [light](luau-reference.md#light-a-view) and 16 per sprite or character, even for spaces, clipped text and missing handles. If a draw runs out, check the [recording costs and graphics bounds](render-measurements.md) and the last reported row. A CPU-only `run` does not call `draw`.
+Each view gets 10,000 work units for Luau and recording together. Allow 25 for fixed results, camera, light capacity and display mapping, one per local slot, 27 per direct mesh row (see [model costs](luau-reference.md#draw-an-intact-blender-model)), 6 per rectangle or [light](luau-reference.md#light-a-view) and 16 per sprite or character, even for spaces, clipped text and missing handles. If a draw runs out, check the [recording costs and graphics bounds](render-measurements.md) and the last reported row. A CPU-only `run` does not call `draw`.
 
 `Game::draw` saves one temporary 4 MiB image and restores it after each view, including errors. Draw-local changes, including captured values and RNG progress, do not persist even to the next view. Run `cargo test --locked --release -p ax-core --lib game::draw_tests -- --nocapture --test-threads=1` for rollback, effect isolation and cadence. A frame here covers both seats; maximum update burst excludes drawing.
 

@@ -1,11 +1,12 @@
 //! Retain one fault outside the checkpoint arena. Only paired developer
 //! runs inspect the guest stack or its error string.
-use super::{CStr, Game, Rc, State, Stop, ffi};
+use super::{CStr, Game, Meter, Rc, State, Stop, ffi};
 use std::cell::Cell;
 
 #[derive(Default)]
 struct Capture {
     limits_only: bool,
+    update_peaks: Cell<(u32, usize)>,
     work: Cell<Option<Charge>>,
     line: Cell<Option<u32>>,
     memory: Cell<bool>,
@@ -17,6 +18,7 @@ enum Operation {
     Query {
         requests: usize,
         targets: Option<usize>,
+        refused: Option<usize>,
     },
 }
 
@@ -64,7 +66,9 @@ impl Charge {
                     )
                 }
             }
-            Operation::Query { requests, targets } => {
+            Operation::Query {
+                requests, targets, ..
+            } => {
                 let query = match targets {
                     Some(n) => format!("ax.query (requests {requests}, targets {n})"),
                     None => format!("ax.query header (requests {requests})"),
@@ -101,8 +105,26 @@ impl Diagnostics {
         targets: Option<usize>,
         cost: u32,
         remaining: u32,
+        refused: Option<usize>,
     ) {
-        unsafe { record(l, Operation::Query { requests, targets }, cost, remaining) }
+        unsafe {
+            record(
+                l,
+                Operation::Query {
+                    requests,
+                    targets,
+                    refused,
+                },
+                cost,
+                remaining,
+            )
+        }
+    }
+
+    /// Independent maxima of charged work and query scratch in any update,
+    /// including repeated and failed updates. Never part of a Game snapshot.
+    pub fn update_peaks(&self) -> (u32, usize) {
+        self.0.update_peaks.get()
     }
 
     /// One-based line in the linked Game chunk, when available, and a short cause.
@@ -119,18 +141,34 @@ impl Diagnostics {
         self.0.memory.take()
     }
 
-    pub(super) unsafe fn finish(&self, l: State, failed: bool, stop: Option<Stop>) {
+    pub(super) unsafe fn finish(
+        &self,
+        l: State,
+        failed: bool,
+        stop: Option<Stop>,
+        phase: &str,
+        meter: &Meter,
+    ) {
+        if phase == "update" {
+            let (work, bytes) = self.update_peaks();
+            self.0.update_peaks.set((
+                work.max(Game::WORK_PER_CALL - meter.remaining()),
+                bytes.max(meter.query_used()),
+            ));
+        }
         let line = self.0.line.take();
         let work = self.0.work.take();
         if stop == Some(Stop::Work) {
             self.0.last.set(work.map(|charge| (line, charge.message())));
             return;
         }
-        self.0
-            .last
-            .set((failed && stop.is_none() && !self.0.limits_only).then(|| {
+        self.0.last.set(None);
+        if failed && stop.is_none() {
+            let mut message = if self.0.limits_only {
+                String::new()
+            } else {
                 // Inspect only a raw string. No tostring, metamethod or guest code.
-                let message = unsafe {
+                unsafe {
                     if ffi::lua_type(l, -1) == ffi::LUA_TSTRING {
                         let mut len = 0;
                         let p = ffi::lua_tolstring(l, -1, &mut len);
@@ -139,9 +177,31 @@ impl Diagnostics {
                     } else {
                         "non-string Game error".into()
                     }
-                };
-                (line, message)
-            }));
+                }
+            };
+            // A refusal is recoverable. Only describe the latest query if a
+            // guest error followed it in the same call, never a later retry.
+            if let Some(Operation::Query {
+                requests,
+                targets: Some(n),
+                refused: Some(bytes),
+            }) = work.map(|charge| charge.operation)
+            {
+                let note = format!(
+                    "last ax.query (requests {requests}, targets {n}) refused {bytes} scratch bytes, {} of {} used",
+                    meter.query_used(),
+                    Game::QUERY_BYTES
+                );
+                if !message.is_empty() {
+                    message.truncate(message.floor_char_boundary(250 - note.len()));
+                    message.push_str(". ");
+                }
+                message.push_str(&note);
+            }
+            if !message.is_empty() {
+                self.0.last.set(Some((line, message)));
+            }
+        }
     }
 }
 

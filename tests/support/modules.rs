@@ -5,7 +5,7 @@ use ax_core::{
 };
 
 const MAIN: &str = "--@import a left\n--@import b right\n--@import shared counter\nassert(a == 1 and b == 2 and shared() == 3)\n";
-const SIDE: &str = "--@module game 1\n--@import next_value counter\nreturn next_value()";
+const SIDE: &str = "--@module game 1\n--@import nextValue counter\nreturn nextValue()";
 const COUNTER: &str = "--@module game 1\n--!strict\nassert(not editor_clock and not project and not io and not os and not debug)\nlocal n: number = 0\nreturn function(): number n += 1 return n end -- once";
 
 #[test]
@@ -74,6 +74,11 @@ fn import_errors_point_to_the_declaration() {
         "--@import end tally",
         "--@import require tally",
         "--@import class tally",
+        "--@import a,b tally",
+        "--@import ... tally",
+        "--@import 2points tally",
+        "--@import score.total tally",
+        "--@import points Tally",
         "--@import end tally\nreturn end",
         "--@import require tally\nreturn require",
         "--@import class tally\nreturn class",
@@ -86,6 +91,11 @@ fn import_errors_point_to_the_declaration() {
         let out = export();
         let err = String::from_utf8_lossy(&out.stderr);
         println!("{directive}: {err}");
+        if directive == "--@import a,b tally" {
+            assert!(err.contains("invalid import binding"), "{err}");
+        } else if directive == "--@import points Tally" {
+            assert!(err.contains("import ID"), "{err}");
+        }
         assert!(
             !out.status.success() && err.contains("main -> face") && err.contains("face.luau:2:"),
             "{err}"
@@ -94,7 +104,7 @@ fn import_errors_point_to_the_declaration() {
     }
     c.put(
         "face.luau",
-        "--@module game 1\n--@import points tally\nreturn points",
+        "--@module game 1\n--@import _points2 tally\nreturn _points2",
     );
     assert!(export().status.success());
     assert_eq!(c.run("points", "4", BOTH, 0)["result"], score(1, 0));

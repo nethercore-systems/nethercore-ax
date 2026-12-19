@@ -180,7 +180,7 @@ For volumes the normal points from source A toward target B. Move A opposite it 
 
 ## Development admission
 
-Each update has 12 KiB cumulative query scratch and 10,000 shared work units. Every call charges 128 work units before even checking arity. Dense sequences require distinct positive integer keys with highest equal to count. The bounded Game heap also bounds internal table storage.
+Each update has 12 KiB for query results and temporary storage and 10,000 shared work units. Every call charges 128 work units before even checking arity. Dense sequences require distinct positive integer keys with highest equal to count. The bounded Game heap also bounds internal table storage.
 
 | Request | Max targets / exclusions / hits | Scratch bytes | Extra work |
 |---|---|---|---|
@@ -201,23 +201,27 @@ For single requests, reserve scratch and charge work before reading candidate re
 
 ### Shared targets
 
-Pay the 128-unit call charge once, plus 48 for each request header before reading the rows. After scratch admission add 16 per sweep and 2 per excluded ID, including duplicates. For each target pay 24 units to read a five-field record or 40 for a six-field record, plus 2 per request to apply its filters. Charge each selected pair before casting.
+Pay the 128-unit call charge once, plus 24 for each request header before reading the rows. After scratch admission add 16 per sweep and 2 per excluded ID, including duplicates. For each target pay 16 units to read a five-field record or 24 for a six-field record, plus 1 per request to apply its filters. Charge each selected pair before casting.
 
 | Selected pair | Work units |
 |---|---|
-| Ray against a five-field / six-field target | 3 / 7 |
+| Ray against a five-field / six-field target | 2 / 4 |
 | Validate and rank a ray hit | 1 |
-| Box sweep against any admitted target | 24 |
+| Box sweep against any admitted target | 16 |
 | Validate and rank a sweep hit | 8 |
-| Additional contact geometry for a sweep starting in intersection | 64 |
+| Additional contact geometry for a sweep starting in intersection | 72 |
 
-Scratch reserves 256 bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add one 864-byte contact buffer for a 3D sweep group. Add 128 per plain ray, 256 per normal ray or 448 per sweep, even on a miss. For example, two sweeps and two pairs of normal rays against 25 min/max boxes, each request excluding one ID and hitting the other 24 with no initial intersections, use 5,880 bytes and 4,736 work units across the three calls. If all those casts miss, the same requests take 4,256 units. Using separate calls for all six exceeds both budgets.
+Grouped calls share the largest scan workspace required in the update. Count 256 bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add 864 bytes for a 3D sweep group and 12 per point in its largest hull. The workspace is free for the next group when the call returns. The result tables can still be in use. Count 128 bytes per plain ray, 256 per normal ray or 448 per sweep every time, even on misses. Add single-request reservations in full.
 
-A `work_budget` report names the request and target counts when known. “Needs at least” includes the first charge that failed. If a later instruction exhausted the update it instead reports the last query's debit and remaining work. DevKit can also locate that fault in the project. These are host measurements. No timing value or remaining allowance is exposed to Game.
+For example, two sweeps followed by two pairs of normal rays against 25 min/max boxes, each request excluding one ID, share a 1,896-byte workspace and reserve 1,920 bytes of results. Total scratch is 3,816 bytes. Hitting the other 24 targets with no initial intersections uses 3,362 work units across all three calls. If all those casts miss, the cost is 2,882 units. Using separate calls for all six exceeds both budgets.
+
+Check `limits.peak_update_work` and `limits.query_scratch.peak` against `limits.work_per_call` and `limits.query_scratch.budget` in the Console report. These are separate maxima across attempted updates, including prediction and replay. A refusal leaves its requested bytes unspent. If Game raises an error after a scratch refusal, the report identifies the last query's request and target counts, additional bytes requested and bytes already reserved. A successful retry clears that context.
+
+A `work_budget` report names the request and target counts when known. “Needs at least” includes the first charge that failed. If a later instruction exhausted the update it instead reports the last query's debit and remaining work. DevKit can also locate that fault in the project. These measurements stay in the host.
 
 ### Convex target costs
 
-For single and grouped queries, each hull adds 12 bytes of scratch and 8 work units per point at decode, including points on excluded targets. Each selected ray or overlap adds 2 work units per point. A selected sweep adds 4 to cover both the initial intersection and the possible cast. A group reads each target once. No persistent shape or triangulation is built. These development estimates depend on point count and selected pairs. Time and iteration count do not determine admission.
+Each hull costs 8 work units per point at decode, including points on excluded targets. Single requests reserve 12 bytes for every point. A group uses one point buffer sized to its largest hull. Each selected ray or overlap adds 2 work units per point. A selected sweep adds 4 to cover both the initial intersection and the possible cast. A group reads each target once. No persistent shape or triangulation is built. These development estimates depend on point count and selected pairs. Time and iteration count do not determine admission.
 
 ## Reproduce
 
