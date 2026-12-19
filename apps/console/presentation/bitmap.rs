@@ -23,6 +23,80 @@ fn split_views_cover_each_column_once() {
     }
 }
 
+// Distinct adjacent strips make a one-column leak visible. Read every
+// pixel on the GPU path used to present a reduced frame, including seams.
+fn split_edges(scene: &Scene<'_>) {
+    let device = &scene.device;
+    let blit = Blit::strips(device, scene.format);
+    for (width, views) in [(1923u32, 2), (1919, 3), (1597, 4), (4095, 16)] {
+        let reduced = width.div_ceil(2);
+        let colors = |w| {
+            (0..w)
+                .map(|x| {
+                    let seat = ((x + 1) * views - 1) / w;
+                    if seat % 2 == 0 {
+                        [255u8, 0, 0, 255]
+                    } else {
+                        [0, 255, 0, 255]
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let input = texture(
+            device,
+            [reduced, 1],
+            scene.format,
+            U::TEXTURE_BINDING | U::COPY_DST,
+        );
+        let output = texture(
+            device,
+            [width, 1],
+            scene.format,
+            U::RENDER_ATTACHMENT | U::COPY_SRC,
+        );
+        scene.queue.write_texture(
+            input.as_image_copy(),
+            colors(reduced).as_flattened(),
+            Default::default(),
+            input.size(),
+        );
+        let buffer = device.create_buffer(&w::BufferDescriptor {
+            label: None,
+            size: u64::from(width) * 4,
+            usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let strips = strip_buffer(device, [width, 1], [reduced, 1], views as usize).unwrap();
+        let source = blit.source(device, &input.create_view(&Default::default()));
+        {
+            let out = output.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                color_attachments: &[Some(attachment(&out, w::Color::BLACK))],
+                ..Default::default()
+            });
+            blit.draw_strips(&mut pass, &source, &strips);
+        }
+        encoder.copy_texture_to_buffer(
+            output.as_image_copy(),
+            w::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: Default::default(),
+            },
+            output.size(),
+        );
+        scene.queue.submit([encoder.finish()]);
+        let rx = map_readback(&buffer);
+        scene.drain().unwrap();
+        map_ready(rx).unwrap();
+        let bytes = buffer.get_mapped_range(..).unwrap();
+        for (x, (actual, expected)) in bytes.chunks_exact(4).zip(colors(width)).enumerate() {
+            assert_eq!(actual, expected, "width {width}, {views} views, x={x}");
+        }
+        println!("backing {reduced} -> {width}, {views} strips without leaks");
+    }
+}
+
 const ENTRY: &str = r#"
 local function noop() end
 return {init=noop, update=noop, draw=function()
@@ -174,6 +248,9 @@ fn reference_hud() {
         let generation = Generation::default();
         let frame = generation.record(-1, game.draw(&[Some(1)]).unwrap());
         let (mut scene, _) = Scene::open(&instance, None, rom, &b, true, generation).unwrap();
+        if variant == "base" {
+            split_edges(&scene);
+        }
         let mut artifacts = vec![];
         for size in [[640, 480], [240, 135]] {
             let mut proof = Proof {
@@ -292,6 +369,55 @@ fn admission() {
     );
     assert_eq!(scene.submissions, 1);
     println!("exact fit: before={before:?} retained={:?}", live());
+    // These two sprites resolve to one visible instance at 720p and
+    // two at 4K. Reinstall the bitmap under the same pressure at both.
+    scene.bitmap = None;
+    let view = &mut frame.views[0];
+    view.canvas = Some([3840, 2160]);
+    let sprite = canvas::Quad {
+        image: canvas::Image::Sprite(1, [1, 1, 1, 1]),
+        dst: [0, 0, 3, 3],
+        rgba: u32::MAX,
+        clip: [0, 0, 3840, 2160],
+    };
+    let small = canvas::Quad {
+        dst: [0, 0, 1, 1],
+        ..sprite
+    };
+    let exact = b
+        .reserve(
+            PlannedGraphics,
+            b.remaining(PlannedGraphics) - 25_952 - 2 * 52,
+        )
+        .unwrap();
+    for (size, visible) in [([1280, 720], 52), ([3840, 2160], 104)] {
+        frame.views[0].hud = vec![small];
+        let tight = b.reserve(Resident, b.remaining(Resident) - 25_951).unwrap();
+        assert_eq!(
+            scene
+                .frame(&frame, size, None, &mut proof)
+                .unwrap_err()
+                .reason,
+            "bitmap_resident"
+        );
+        drop(tight);
+        frame.views[0].hud.push(sprite);
+        let tight = b.reserve(PlannedGraphics, 52).unwrap();
+        assert_eq!(
+            scene
+                .frame(&frame, size, None, &mut proof)
+                .unwrap_err()
+                .reason,
+            "frame_memory"
+        );
+        drop(tight);
+        scene.frame(&frame, size, None, &mut proof).unwrap();
+        let hud = &scene.report["last_frame"]["hud"];
+        assert_eq!(hud["planned_bytes"], 104);
+        assert_eq!(hud["instance_bytes"], visible);
+        scene.bitmap = None;
+    }
+    drop(exact);
     drop(scene);
     drop(frame);
     drop(recording);

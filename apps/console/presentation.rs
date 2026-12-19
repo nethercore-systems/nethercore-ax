@@ -321,10 +321,48 @@ enum Target {
 // the intermediate output. Offscreen and readback targets are frame-local.
 struct Attachments<'a> {
     size: [u32; 2],
-    span: u32,
+    display: [u32; 2],
+    views: usize,
+    strips: Option<w::Buffer>,
     scene: Targets,
     image: Option<w::Texture>,
     _memory: Reservation<'a>,
+}
+
+fn strip_buffer(
+    device: &w::Device,
+    display: [u32; 2],
+    size: [u32; 2],
+    views: usize,
+) -> Result<w::Buffer> {
+    const STRIDE: usize = size_of::<[f32; 4]>();
+    let buffer = surface::allocate(device, || {
+        device.create_buffer(&w::BufferDescriptor {
+            label: Some("per-view display and source edges"),
+            size: (views * STRIDE) as u64,
+            usage: w::BufferUsages::VERTEX,
+            mapped_at_creation: true,
+        })
+    })
+    .map_err(unsupported)?;
+    {
+        let mut data = buffer
+            .get_mapped_range_mut(..)
+            .map_err(|_| unsupported("target_memory"))?;
+        for i in 0..views {
+            let edges = |extent: [u32; 2]| {
+                let [x, _, w, _] = Screen::new(extent).rect(views, i);
+                [x, x + w].map(|v| v as f32 / extent[0] as f32)
+            };
+            let [left, right] = edges(display);
+            let [u, v] = edges(size);
+            let bytes = [left, right, u, v].map(f32::to_ne_bytes);
+            data.slice(i * STRIDE..(i + 1) * STRIDE)
+                .copy_from_slice(bytes.as_flattened());
+        }
+    }
+    buffer.unmap();
+    Ok(buffer)
 }
 
 pub(super) struct Scene<'a> {
@@ -912,8 +950,9 @@ impl<'a> Scene<'a> {
             }
         }
         let canvas = |i: usize, view: &View| {
-            Canvas::scaled(Screen::new(display).rect(count, i), view.canvas, self.scale)
-                .downsample(divisor)
+            let view_rect = Screen::new(display).rect(count, i);
+            Canvas::scaled(view_rect, view.canvas, self.scale)
+                .on_target(view_rect, Screen::new(size).rect(count, i))
         };
         let texels = views
             .iter()
@@ -985,7 +1024,7 @@ impl<'a> Scene<'a> {
         let scene_bytes = palette_bytes.saturating_add(
             view_uploads * MeshPass::VIEW_BYTES + instances * size_of::<Draw>() + surface_bytes,
         );
-        let dynamic = scene_bytes + hud.bytes();
+        let dynamic = scene_bytes + hud.planned_bytes();
         let reserve = |bytes| {
             self.budgets
                 .reserve(Pool::PlannedGraphics, bytes)
@@ -1002,7 +1041,7 @@ impl<'a> Scene<'a> {
             )
             .map_err(|_| unsupported("frame_staging"))?;
         // Admit the complete first upload before acquiring even a native target.
-        let install = hud.bytes() != 0 && self.bitmap.is_none();
+        let install = hud.planned_bytes() != 0 && self.bitmap.is_none();
         let charges = if install {
             let resident = self
                 .budgets
@@ -1070,13 +1109,15 @@ impl<'a> Scene<'a> {
         };
         let _capture = display_bytes(staging + packing + query_bytes)?;
         // Drop incompatible attachments before allocating replacements.
-        let reuse = self.attachments.take().filter(|a| {
-            keep && a.size == size && a.span == span && a.image.is_some() == intermediate
-        });
+        let reuse = self
+            .attachments
+            .take()
+            .filter(|a| keep && a.size == size && a.display == display && a.views == count);
         let mut attachments = if let Some(a) = reuse {
             a
         } else {
-            let memory = display_bytes(pixels * 12 + usize::from(intermediate) * output)?;
+            let edges = usize::from(divisor != 1) * count * size_of::<[f32; 4]>();
+            let memory = display_bytes(pixels * 12 + usize::from(intermediate) * output + edges)?;
             let scene =
                 surface::targets(device, [span, height], hdr_bytes != 0).map_err(unsupported)?;
             let image = intermediate
@@ -1094,13 +1135,14 @@ impl<'a> Scene<'a> {
                 .map_err(unsupported)?;
             Attachments {
                 size,
-                span,
+                display,
+                views: count,
+                strips: None,
                 scene,
                 image,
                 _memory: memory,
             }
         };
-        let hud_data = surface::hud_upload(device, &hud).map_err(unsupported)?;
         let readback = proof
             .check
             .then(|| {
@@ -1126,6 +1168,12 @@ impl<'a> Scene<'a> {
         } else {
             None
         };
+        // Unmapping an initialized wgpu buffer queues a staging copy.
+        // Skip all such uploads when the surface isn't ready to present.
+        let hud_data = surface::hud_upload(device, &hud).map_err(unsupported)?;
+        if divisor != 1 && attachments.strips.is_none() {
+            attachments.strips = Some(strip_buffer(device, display, size, count)?);
+        }
         let image = attachments
             .image
             .as_ref()
@@ -1171,23 +1219,17 @@ impl<'a> Scene<'a> {
         let batches = self.bitmap.as_ref().map_or(0, |(bitmap, _, _)| {
             bitmap.draw(device, &mut encoder, &output_view, &hud_data)
         });
-        if divisor != 1
-            && let Some((_, frame)) = &surface
-        {
+        if let (Some(edges), Some((_, frame))) = (&attachments.strips, &surface) {
             let blit = self
                 .upscale
-                .get_or_insert_with(|| Blit::new(device, self.format, false));
+                .get_or_insert_with(|| Blit::strips(device, self.format));
             let source = blit.source(device, &output_view);
             let view = frame.texture.create_view(&Default::default());
             let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 color_attachments: &[Some(attachment(&view, w::Color::BLACK))],
                 ..Default::default()
             });
-            blit.draw(
-                &mut pass,
-                &source,
-                [0., 0., (width * divisor) as f32, (height * divisor) as f32],
-            );
+            blit.draw_strips(&mut pass, &source, edges);
         }
         let encode_ns = begin.elapsed().as_nanos();
         if let Some(buffer) = &readback {
@@ -1259,9 +1301,9 @@ impl<'a> Scene<'a> {
             "triangle_pixels":plan.triangle_pixels,"triangle_pixel_budget":surface::MAX_TRIANGLE_PIXELS,
             "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
             "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count,"pipeline_binds":pipeline_binds,"view_uploads":actual_uploads,"indexed_draws":indexed,"bind_groups":indexed+count+batches+usize::from(batches != 0)+usize::from(divisor!=1),
-            "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":dynamic+hud.texel_bytes(),"charges":usage(self.budgets)});
+            "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":scene_bytes+hud.bytes()+hud.texel_bytes(),"charges":usage(self.budgets)});
         if quads != 0 {
-            metrics["hud"] = json!({"batches":batches,"instance_bytes":hud.bytes(),"texture_upload":install,
+            metrics["hud"] = json!({"batches":batches,"instance_bytes":hud.bytes(),"planned_bytes":hud.planned_bytes(),"texture_upload":install,
                 "texture_bytes":if self.bitmap.is_some() {canvas::TEXTURE_BYTES + self.atlases.iter().map(|a| a.pixels.len()).sum::<usize>()} else {0},
                 "missing_sprite":hud.missing_sprite,"missing_font":hud.missing_font,"invalid_region":hud.invalid_region,
                 "encode_ns":encode_ns,"gpu_ns":null});

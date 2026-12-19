@@ -712,7 +712,7 @@ impl<'a> Screen<'a> {
         } else {
             self.compare = None;
         }
-        let bytes = ui.bytes();
+        let bytes = ui.planned_bytes();
         let (Ok(_gpu), Ok(_upload)) = (
             budgets.reserve(Pool::PlannedGraphics, bytes),
             budgets.reserve(Pool::Temporary, bytes),
@@ -720,11 +720,11 @@ impl<'a> Screen<'a> {
             defer();
             return Ok(());
         };
-        let Ok(ui) = surface::hud_upload(&self.native.display.device, &ui) else {
-            defer();
+        let Some(frame) = self.native.acquire(&self.window, size, budgets)? else {
             return Ok(());
         };
-        let Some(frame) = self.native.acquire(&self.window, size, budgets)? else {
+        let Ok(ui) = surface::hud_upload(&self.native.display.device, &ui) else {
+            defer();
             return Ok(());
         };
         let display = &self.native.display;

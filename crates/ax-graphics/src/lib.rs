@@ -735,6 +735,31 @@ impl Blit {
             None,
         ))
     }
+    /// Per-instance display and source edges (left, right, in [0, 1]).
+    pub fn strips(device: &w::Device, format: w::TextureFormat) -> Self {
+        let shader = device.create_shader_module(w::include_wgsl!("blit.wgsl"));
+        Self(pipeline(
+            device,
+            &shader,
+            ("strip", "display"),
+            format.into(),
+            &[Some(w::VertexBufferLayout {
+                array_stride: size_of::<[f32; 4]>() as u64,
+                step_mode: w::VertexStepMode::Instance,
+                attributes: &w::vertex_attr_array![0 => Float32x4],
+            })],
+            None,
+        ))
+    }
+    pub fn draw_strips(&self, pass: &mut w::RenderPass, source: &w::BindGroup, edges: &w::Buffer) {
+        pass.set_pipeline(&self.0);
+        pass.set_bind_group(0, source, &[]);
+        pass.set_vertex_buffer(0, edges.slice(..));
+        pass.draw(
+            0..6,
+            0..(edges.size() / size_of::<[f32; 4]>() as u64) as u32,
+        );
+    }
     pub fn source(&self, device: &w::Device, image: &w::TextureView) -> w::BindGroup {
         bind(device, &self.0, 0, w::BindingResource::TextureView(image))
     }

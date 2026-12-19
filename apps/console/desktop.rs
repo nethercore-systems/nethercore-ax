@@ -102,18 +102,18 @@ impl<'a> Idle<'a> {
         let (mut ui, _plan) =
             surface::hud_frame(&self.native.display.device, budgets, quads.len(), texels)?;
         ui.view(size, grid, &quads);
-        let bytes = ui.bytes();
+        let bytes = ui.planned_bytes();
         let _gpu = budgets
             .reserve(Pool::PlannedGraphics, bytes)
             .map_err(|_| "frame_memory")?;
         let _upload = budgets
             .reserve(Pool::Temporary, bytes)
             .map_err(|_| "frame_memory")?;
-        let ui = surface::hud_upload(&self.native.display.device, &ui)?;
         let Some(frame) = self.native.acquire(&self.window, size, budgets)? else {
             return Ok(());
         };
         let display = &self.native.display;
+        let ui = surface::hud_upload(&display.device, &ui)?;
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = display.device.create_command_encoder(&Default::default());
         let clear = w::Color {
