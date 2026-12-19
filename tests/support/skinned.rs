@@ -466,8 +466,14 @@ fn offset(doc: &Value, view: usize) -> usize {
 
 #[test]
 fn skinned_attachment_after_unload() {
-    use ax_core::game::{Context, Delivery, Game, Motion};
     ax_compile_worker();
+    // Inline and shared skins have different owners after the ROM unloads.
+    attachment_after_unload(1);
+    attachment_after_unload(2);
+}
+
+fn attachment_after_unload(parts: usize) {
+    use ax_core::game::{Context, Delivery, Game, Motion};
     let c = Case::new("skinned-attachment");
     let dir = project(&c, "mesh.glb");
     let (mut doc, data) = fixture();
@@ -476,13 +482,15 @@ fn skinned_attachment_after_unload() {
         .as_array_mut()
         .unwrap()
         .push(json!({"name":"grip","translation":[0.125,0,0]}));
-    let piece = doc["meshes"][0].clone();
-    doc["meshes"].as_array_mut().unwrap().push(piece);
-    doc["nodes"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"mesh":1,"skin":0}));
-    doc["scenes"][0]["nodes"] = json!([0, 2, 7]);
+    if parts == 2 {
+        let piece = doc["meshes"][0].clone();
+        doc["meshes"].as_array_mut().unwrap().push(piece);
+        doc["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"mesh":1,"skin":0}));
+        doc["scenes"][0]["nodes"] = json!([0, 2, 7]);
+    }
     source(&dir, "mesh.glb", doc, &data);
     fs::write(
         dir.join("main.luau"),
@@ -528,14 +536,14 @@ return {init=function() end, update=function() end, draw=draw}
     let mut game = Game::from_rom(rom, &ctx, Delivery::Live).unwrap();
     assert_eq!(b.usage(Resident).live, resident);
     let mut view = game.draw(&[Some(1)]).unwrap().remove(0);
-    assert_eq!(view.meshes.len(), 4);
+    assert_eq!(view.meshes.len(), parts * 2);
     assert_eq!(view.joints.len(), 12);
     for (i, draw) in view.meshes.iter().enumerate() {
-        assert_eq!(draw.asset, i % 2);
+        assert_eq!(draw.asset, i % parts);
         assert_eq!(
             draw.motion,
             Motion::Joints {
-                start: (i / 2 * 6) as _,
+                start: (i / parts * 6) as _,
                 count: 6
             }
         );
