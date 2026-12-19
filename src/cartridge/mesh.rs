@@ -625,12 +625,7 @@ pub(super) fn json(source: &str) -> Result<Source, String> {
     if !source.trim_start().starts_with('{') {
         return Err("mesh.json: expected an object".into());
     }
-    serde_json::from_str(source).map_err(|e| {
-        format!(
-            "mesh.json:{}: expected XYZ positions, indexed triangles and optional normals with surface data or skeletal TRS skin",
-            e.line()
-        )
-    })
+    serde_json::from_str(source).map_err(|e| format!("mesh.json:{}: {e}", e.line()))
 }
 
 // Validate the exact float layout used by the reader, including any remap.
