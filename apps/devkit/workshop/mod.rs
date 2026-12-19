@@ -1,4 +1,4 @@
-use crate::{rows, surface};
+use crate::{devkit::INPUT_BYTES, rows, surface};
 pub(crate) mod import;
 mod projects;
 mod rom;
@@ -59,7 +59,6 @@ fn camera([_, _, width, height]: [f32; 4], angle: f32, zoom: f32, high: bool) ->
         * Mat4::from_rotation_y(angle)
 }
 
-const INPUT_BYTES: usize = 256 << 10;
 // The Editor also reserves document and dispatch work within its 10,000 units.
 const SOURCES: SourceLimits = SourceLimits {
     input_bytes: INPUT_BYTES,

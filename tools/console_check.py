@@ -558,6 +558,21 @@ def check_distribution(bin_dir, root, env):
 
     spec = root / 'edited/tests.json'
     saved = spec.read_bytes()
+    # Play the same match locally. Only the delivery schedule changes.
+    local = json.loads(saved)
+    plan = local['scenarios'][2]['replay']
+    for key in ('remote', 'from', 'depth', 'stalls'):
+        del plan[key]
+    spec.write_bytes(json.dumps(local).encode().ljust(256 << 10))
+    prior = set(root.glob('ax-test-*'))
+    assert passed(run('test edited --scenario late').stdout, b'late')
+    local_run, = set(root.glob('ax-test-*')) - prior
+    for tag in ('case', 'replay'):
+        result = json.loads((local_run / f'{tag}-2/report.json').read_bytes())
+        assert result['identity']['roster'] == 'local' and result['restores'] == 0
+        assert result['trace_sha256'] == late['trace_sha256']
+    spec.write_bytes(spec.read_bytes() + b' ')
+    assert b'tests.json: 262145 bytes, limit 262144' in run('test edited', 1).stderr
     # The opening must still be in play. Extending that assertion past
     # the actual finish must fail even if all watched positions match.
     unfinished = json.loads(saved)

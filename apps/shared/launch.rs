@@ -35,6 +35,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 
 pub const JSON_LIMIT: usize = 16 << 10;
 pub const AUDIO_PLAN_BYTES: usize = 16 << 10;
+pub const REPLAY_PLAN_BYTES: usize = 64 << 10;
 pub const CUES: usize = 16384;
 pub const CUE_BYTES: usize = 64;
 pub const MIX_RATE: u32 = 48_000;

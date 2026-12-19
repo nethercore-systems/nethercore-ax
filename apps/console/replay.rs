@@ -195,7 +195,10 @@ impl Recording {
             session: text(session, "session")?,
             schema: text(schema, "input_schema")?,
             expect: expect.map(|n| text(n, "expect")).transpose()?,
-            plan: input::parse(&files::bytes(plan, "schedule", 64 << 10)?, "schedule")?,
+            plan: input::parse(
+                &files::bytes(plan, "schedule", launch::REPLAY_PLAN_BYTES)?,
+                "schedule",
+            )?,
             identity: None,
             rows: vec![],
             boundaries: vec![],
@@ -245,7 +248,7 @@ impl Recording {
         let n = self.ticks();
         let schedule = serde_json::to_vec(p).unwrap();
         if p.version != 1
-            || schedule.len() > 64 << 10
+            || schedule.len() > launch::REPLAY_PLAN_BYTES
             || p.expected_work.as_ref().is_some_and(|w| !valid_work(w))
             || !(1..=8).contains(&p.watches.len())
             || p.watches.iter().enumerate().any(|(j, (k, i))| {
