@@ -35,7 +35,14 @@ local batches = {
         reject("invalid",{q,[3]=q})
         reject("target_set",{q,request()})
         reject("unsupported",{q,{"ray",3,{0,0,0},{1,0,0},1,q[6],1,{},1}})
-        reject("unsupported",{q,{"sweep",2,o,{"box",{1,1},0},d,q[6],1,{},1}})
+        local reach = {"sweep",2,o,{"box",{1,1},0},d,q[6],1,{},1}
+        local mixed = assert(ax.query({q,reach}))
+        assert(mixed[1][1][1]==2 and mixed[2][1][1]==1)
+        local balls = {{"ball",2,1,{2,0},1}}
+        local masked = {"ray",2,o,d,2,balls,0,{},1}
+        reach[6] = balls
+        reject("unsupported",{reach,masked})
+        reject("unsupported",{masked,reach})
         reject("unsupported",{{"sweep",2,o,1,d,q[6],1,{},1}})
         local group = {}
         for i=1,17 do group[i] = q end
@@ -61,6 +68,15 @@ local batches = {
         other.exclude = {}
         hits = assert(ax.query_group(pair))
         assert(hits[2].id==1 and hits[2].normal==nil)
+        pair.rows = {{origin=o,body=reach[4],motion=d,mask=1,exclude={},limit=1},r}
+        hits,why = ax.query_group(pair)
+        assert(not hits and why=="invalid")
+        pair.rays = nil
+        hits = assert(ax.query_group(pair))
+        assert(hits[1].fraction==1 and hits[2].distance==2)
+        r.motion = d
+        hits,why = ax.query_group(pair)
+        assert(not hits and why=="invalid")
     end,
     function()
         for i=1,2 do

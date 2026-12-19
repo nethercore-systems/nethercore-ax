@@ -52,7 +52,7 @@ Try `body[3] = {0,0.38268343,0,0.92387953}` for 45° of yaw. Against `{"box",4,1
 
 ## Share a target list
 
-For several shots or moving bodies, use `ax.query_group` during `update`. Supply the dimension and targets once. Choose either `rays` or `sweeps`, with 1–16 rows. Each request specifies a mask, an array of excluded IDs and `limit=1` for the nearest hit. The target records are the same ones you use with `ax.query`.
+For several shots or moving bodies, use `ax.query_group` during `update`. Supply the dimension and targets once. Supply 1–16 requests in `rows`. You can also use `rays` or `sweeps` when every row has the same operation. Each request specifies a mask, an array of excluded IDs and `limit=1` for the nearest hit. The target records are the same ones you use with `ax.query`.
 
 ```luau
 local cover = {{"box",2,1,{-2.5,0,-8.5},{2.5,1.36,-7.5}}}
@@ -95,9 +95,25 @@ local step = if hits[1] then 2 * hits[1].fraction else 2
 
 Sweep hits have `id`, `fraction` and, when available, `normal`, `source_point` and `target_point`. Apply motion in Game. AX keeps no bodies and makes no prediction about the other driver's next position.
 
+Use `rows` to check sight and reach together. Write each ray with `direction`, `distance` and `normal`, each sweep with `body` and `motion`. Results follow request order, with `false` for each miss.
+
+```luau
+local switch = {{"box",7,1,{0.4,-1},{0.6,1}}}
+local hits, reason, detail = ax.query_group({
+    dimension=2, targets=switch, rows={
+        {origin={0,0}, direction={1,0}, distance=1, normal=false, mask=1, exclude={}, limit=1},
+        {origin={0,0}, body={"box",{0.1,0.1},0}, motion={0.5,0}, mask=1, exclude={}, limit=1},
+    }
+})
+assert(hits, detail or reason)
+-- hits[1].distance is about 0.4 metres. hits[2].fraction is about 0.6.
+```
+
+Every target must support every operation in the group, even when masked or excluded. A group containing a ray can use boxes and 3D hulls. It cannot include ball targets.
+
 The whole group succeeds or fails together. A refusal gives `nil`, a stable [reason](#results-and-validation) and a diagnostic string. Show the diagnostic when debugging and use the reason in Game logic. For example, a zero direction in the second ray gives `invalid` and `row 2.direction (invalid)`. A successful retry is independent.
 
-**Compact rows.** `ax.query({first, second})` also scans once when given ordinary nearest-ray rows or box-sweep rows. In this form slot 6 of every row must be the **same table**. Equal copies return `target_set`. Each result is a list as for a single request. Look at `hits[i][1]` for the nearest hit. An empty list means a miss. Both forms validate every target, including excluded ones.
+**Compact rows.** `ax.query({first, second})` also scans once for any mix of nearest rays and box sweeps in one dimension. In this form slot 6 of every row must be the **same table**. Equal copies return `target_set`. Each result is a list as for a single request. Look at `hits[i][1]` for the nearest hit. An empty list means a miss. Both forms validate every target, including excluded ones.
 
 ## Use a named slope
 
@@ -187,7 +203,7 @@ For `ax.query`, success returns a fresh list and nil. No hit is an empty list. R
 - `unsupported` for other operations, shapes, dimensions or output tags
 - `target_limit`, `exclusion_limit` or `hit_limit` for an oversized list or requested prefix
 - `batch_limit` for more than 16 requests or `target_set` for distinct target lists
-- `unsupported` for mixed dimensions or operations, other group shapes or a group hit limit other than 1
+- `unsupported` for mixed dimensions, unsupported group operations or shapes or a group hit limit other than 1
 - `budget` for insufficient query scratch this update
 
 Hull sources, hull contact depth, ray/ball, distance, closest points, other shapes and cooked assets remain unavailable. Unsupported pairs refuse even if filtered out. Fatal Game work, memory and watchdog stops discard the tick.
@@ -237,7 +253,7 @@ Pay the 128-unit native entry charge once, plus 20 for each request header befor
 | Validate and rank a sweep hit | 8 |
 | Additional contact geometry for a sweep starting in intersection | 72 |
 
-Count 256 native bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add 864 bytes for a 3D sweep group and 12 per point in the largest hull. A group validates the whole scan before creating its Luau results.
+Count 256 native bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add 864 bytes when any row is a 3D sweep and 12 per point in the largest hull. A group validates the whole scan before creating its Luau results.
 
 Two sweeps followed by two pairs of normal rays against 25 min/max boxes, each request excluding one ID, use a peak workspace of 1,896 bytes. Hitting the other 24 targets with no initial intersections uses 2,621 work units across all three calls. If they all miss the cost drops to 2,141 units. Six separate calls spend 13,760 units.
 
