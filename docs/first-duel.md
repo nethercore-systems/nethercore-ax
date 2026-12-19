@@ -9,7 +9,7 @@ ax-devkit copy pickup race
 ax-devkit test race
 ```
 
-Keep the `Test folder: ax-test-…` name from this run. DevKit exports the game and asks Console to play the four cases in [race/tests.json](../examples/pickup/round-tests.json). `tie`, `second` and `late` check the winner. `opening` checks the first 15 ticks with a delayed start by seat one. The race must still be in progress.
+Each run prints its test folder. Rename it before the next run if you want to keep it. DevKit exports the game and asks Console to play the four cases in [race/tests.json](../examples/pickup/round-tests.json). `tie`, `second` and `late` check the winner. `opening` checks the first 15 ticks with a delayed start by seat one. The race must still be in progress.
 
 Open [race/main.luau](../examples/pickup/round.luau). The round uses one seeded random draw to place the pickup. With seed 2 and no saves, it starts at x = 80 and the players start at 20 and 140. Each moves one pixel per three held ticks. In `tie` both hold for 180 ticks. They arrive together on tick **179** (counting from zero). The game moves both players before checking for contact in seat order, so seat one wins **1–0**.
 
@@ -25,9 +25,10 @@ Expect exit 1: `result_mismatch` at tick 179, expected **1–0**, actual **2–0
 
 ## 3. Move the ROM and replay the late release
 
-Export the restored game. Replace `ax-test-REPLACE_ME` with the **first** test folder from step 1, not either tie-only run. Replay requires the same ROM and Console build. If your editor changed other bytes such as line endings, run `ax-devkit test race` again and use that new folder instead.
+Run the full suite again so the latest folder includes the late release. Replace `ax-test-REPLACE_ME` with the folder this run prints. Replay requires the same ROM and Console build.
 
 ```sh
+ax-devkit test race
 suite=ax-test-REPLACE_ME
 ax-devkit export race race.axrom
 mkdir replay

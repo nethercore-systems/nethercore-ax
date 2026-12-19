@@ -16,7 +16,7 @@ Follow [ADR 0008](docs/adr/0008-luau-first-applications.md) and [ADR 0029](docs/
 
 ## Prove it and ship it
 
-Exercise the real workflow early. Run affected checks and a failing control. Keep regression coverage, budget and performance checks, and human gates. Change expected results only for the behavior being corrected. Use [change-specific evidence](docs/design-philosophy.md#change-specific-evidence) for gameplay, presentation, design and retirement.
+Exercise the real workflow early. Run affected checks and a failing control. Keep regression coverage, budget and performance checks, and human gates. Run private diagnostics in automatically cleaned temporary directories and reuse build outputs across revisions. Keep captures only for an explicit handoff or review. Change expected results only for the behavior being corrected. Use [change-specific evidence](docs/design-philosophy.md#change-specific-evidence) for gameplay, presentation, design and retirement.
 
 Move affected issues to In Progress at dispatch and again on repair. Use Review only during active review. Verify each transition. One fresh independent reviewer checks each issue, contract, full diff and production evidence against pinned head and base. Reject duplicated ownership, unrelated scope or weaker checks. Cite the unmet requirement and evidence. Return repairs to the original writer on the same branch; requalify on head or base change.
 

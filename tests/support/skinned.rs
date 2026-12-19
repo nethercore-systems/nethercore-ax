@@ -1045,12 +1045,13 @@ fn landmarks(raw: &[u8], width: usize, height: usize) -> [DVec2; 4] {
 }
 
 #[test]
-#[ignore = "requires a Vulkan or DX12 adapter; retains sources, ROMs and captures under TMPDIR"]
+#[ignore = "requires a Vulkan or DX12 adapter; set AX_RIG_OUT to a fresh directory to keep evidence"]
 fn skinned_gltf_readback() {
     let mut c = Case::new("rig-gpu");
-    let proof = c.root.with_extension("proof");
+    let proof = std::env::var_os("AX_RIG_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| c.root.join("proof"));
     fs::create_dir(&proof).unwrap();
-    println!("evidence: {}", proof.display());
     let expected = [0, 1].map(|clip| TIMES[clip].map(|t| centers(clip, t.into())));
     for case in ["mesh.gltf", "mesh.glb", "wrong-clip", "no-bind", "weights"] {
         let valid = case.starts_with("mesh.");

@@ -22,6 +22,7 @@ use launch::{
     frames::{REQUEST_LIMIT, Request, png_limit},
 };
 mod media;
+mod retention;
 pub use media::Comparison;
 
 #[derive(Deserialize)]
@@ -376,6 +377,8 @@ impl Tests {
     }
 }
 
+type FileRecord = (PathBuf, usize, String);
+
 #[derive(Default)]
 pub struct Run {
     pub capture: bool,
@@ -386,8 +389,11 @@ pub struct Run {
     pub summary: String,
     pub failed: Option<String>,
     dir: PathBuf,
-    files: Vec<(PathBuf, usize, String)>,
+    files: Vec<FileRecord>,
     recorded: Option<Value>,
+    // Keep the directory live while Workshop offers Replay failure.
+    lease: Option<fs::File>,
+    reported: bool,
     console: String,
 }
 
@@ -402,9 +408,8 @@ pub fn run(
         capture,
         ..Default::default()
     };
-    execute(&mut run, &tests, selected, Path::new(""), None, out)?;
-    run.verify()?;
-    run.verify_inputs(&tests)?;
+    let result = execute(&mut run, &tests, selected, Path::new(""), None, out);
+    run.finish(&tests, result)?;
     // Do not print a pass before the project and all staged outputs are verified.
     for (index, name) in tests.names().enumerate() {
         if selected.is_none_or(|s| s == name) {
@@ -463,11 +468,24 @@ impl Run {
         Ok(())
     }
 
-    pub fn finish(&mut self) -> Result<(), Error> {
+    pub fn finish(&mut self, tests: &Tests, result: Result<(), Error>) -> Result<(), Error> {
+        if self.dir.as_os_str().is_empty() {
+            return result;
+        }
         let start = std::time::SystemTime::now();
-        self.verify()?;
-        self.verified = Some(start);
-        Ok(())
+        let checked = self.verify().and_then(|()| self.verify_inputs(tests));
+        if checked.is_ok() {
+            self.verified = Some(start);
+        } else {
+            self.failed = None;
+        }
+        let complete = checked.is_ok() && (result.is_ok() || self.reported);
+        if let Err(e) = self.retain(&tests.root, complete) {
+            let warning = format!("Could not rotate test results: {e}");
+            self.summary.push_str(&format!("{warning}\n"));
+            eprintln!("{warning}");
+        }
+        checked.and(result)
     }
 
     fn verify(&self) -> Result<(), Error> {
@@ -529,8 +547,8 @@ pub fn execute(
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let file =
         fs::File::open(&path).map_err(|e| Error::Stage(format!("cannot open {name}: {e}")))?;
-    let digest = launch::executable_hash(file)
-        .map_err(|e| Error::Stage(format!("cannot hash {name}: {e}")))?;
+    let digest =
+        launch::file_hash(file).map_err(|e| Error::Stage(format!("cannot hash {name}: {e}")))?;
     let console = format!("{digest:x}");
     let mut nonce = [0; 8];
     getrandom::getrandom(&mut nonce)
@@ -905,6 +923,7 @@ pub fn execute(
                     diagnostic.push_str(&format!("\n{hint}"));
                 }
                 run.summary.insert_str(0, &format!("{diagnostic}\n"));
+                run.reported = true;
                 if status.code() == Some(1)
                     && report["exit"] == 1
                     && report["status"] == "mismatch"

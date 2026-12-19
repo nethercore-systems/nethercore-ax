@@ -346,7 +346,9 @@ Use a new output name on replay. For interactive play use the [Windows launcher]
 
 ## Run project tests
 
-In the editor, open a saved project and choose **Test**. Opening the panel prepares the saved inputs without running the game. Choose **Run suite**, or use **Previous case** / **Next case** and **Run case**. **Cancel** or Escape stops the run; closing DevKit also stops Console. Each run uses a new `ax-test-*` folder in DevKit's working directory. Cancelled runs may leave incomplete files there.
+In the editor, open a saved project and choose **Test**. Opening the panel prepares the saved inputs without running the game. Choose **Run suite**, or use **Previous case** / **Next case** and **Run case**. **Cancel** or Escape stops the run; closing DevKit also stops Console.
+
+Workshop and `ax-devkit test` create a fresh `ax-test-*` folder in the working directory. The next verified run for the same project replaces the previous set, even for a single scenario or a failed check. A cancelled launch leaves the last complete set available. To keep a recording, rename or move its folder before testing again. AX skips active replays, older folders without an ownership stamp and sets with edited or extra files. Console's explicit `--out` folders remain yours.
 
 For a complete mismatch, choose **Replay failure**. Console replays the checked recording or repeats the same scripted case when there is no recording. Use **Reload** after changing source, assets, session or `tests.json`; reopen the project after external `ax.toml` changes. For example, change `late`'s `from` from 179 to 178 in Pickup, reload and run `late`. Replay the tick 182 mismatch (expected `max_depth` 2, actual 1), restore 179, reload and rerun. The commands below use the same CPU tests.
 

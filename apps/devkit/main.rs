@@ -32,6 +32,7 @@ const USAGE: &str = "usage: ax-devkit [COMMAND]
   test PROJECT_DIR [--scenario NAME] [--capture]
   check PROJECT_DIR NEW_DIR     Run 14 neutral ticks without a window
 Use a new folder name in the current directory for NEW_DIR.
+Test keeps the latest run per project here. Rename a test folder to keep it.
 To check capture, run ax-devkit test p --scenario late --capture
 on the Pickup copy below. Its request is in p/frames.json.
 Scene record and mode IDs in ax.toml use 1-32 ASCII bytes. Start with

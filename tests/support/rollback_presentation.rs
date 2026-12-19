@@ -1,8 +1,9 @@
 //! pickup-rollback-v1: the result carries the gameplay trace even without draw().
 use super::*;
 
-fn fixture() -> PathBuf {
-    let root = prepare();
+fn fixture() -> TempDir {
+    let receipts = prepare();
+    let root = receipts.path();
     let project = root.join("source");
     fs::create_dir(&project).unwrap();
     for name in ["ax.toml", "mesh.json"] {
@@ -52,7 +53,7 @@ return cart
     for name in ["duel.json", "actions.json", "wait", "move"] {
         fs::copy(root.join(name), play.join(name)).unwrap();
     }
-    play
+    receipts
 }
 
 fn exercise(root: &Path, option: &str, late: bool, swap: bool) {
@@ -197,7 +198,8 @@ fn mismatches(bytes: &[u8], tick: i32, wrong: bool) -> usize {
 
 #[test]
 fn disabled() {
-    let root = fixture();
+    let receipts = fixture();
+    let root = receipts.path().join("play");
     for late in [false, true] {
         exercise(&root, "--no-draw", late, false);
     }
@@ -206,7 +208,8 @@ fn disabled() {
 #[test]
 #[ignore = "requires a Vulkan or DX12 adapter"]
 fn textures() {
-    let root = fixture();
+    let receipts = fixture();
+    let root = receipts.path().join("play");
     for option in ["--no-draw", "--check-slow", "--check-texture"] {
         for late in [false, true] {
             for swap in [false, true] {

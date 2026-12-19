@@ -599,12 +599,15 @@ def check_distribution(bin_dir, root, env):
     scenario = long['scenarios'][2]
     scenario['ticks'] = 199
     trace = None
+    previous = local_run
     for depth, stalls in [(12, 0), (17, 1)]:
         scenario['replay'].update(depth=depth, stalls=stalls)
         spec.write_text(json.dumps(long))
         prior = set(root.glob('ax-test-*'))
         assert passed(run('test edited --scenario late').stdout, b'late')
         stage, = set(root.glob('ax-test-*')) - prior
+        assert not previous.exists() and staged.is_dir()
+        previous = stage
         for kind in ('case', 'replay', 'straight'):
             result = json.loads((stage / f'{kind}-2/report.json').read_bytes())
             assert result['identity']['prediction_window'] == depth + 1
@@ -631,6 +634,8 @@ def check_distribution(bin_dir, root, env):
         prior = set(root.glob('ax-test-*'))
         failure = run('test edited --scenario late', 1).stdout
         failed, = set(root.glob('ax-test-*')) - prior
+        assert not previous.exists() and staged.is_dir()
+        previous = failed
         recorded = json.loads((failed / 'case-2/report.json').read_bytes())
         assert recorded['exit'] == 1 and not recorded['partial']
         diff = recorded['first_difference']

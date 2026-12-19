@@ -1952,9 +1952,19 @@ fn paired_frames() -> Result<()> {
     command(&mut app, "case")?;
     assert!(report(&mut app)?.contains("frames.json changed"));
     command(&mut app, "reload")?;
+    let mut previous = None;
     for op in ["case", "replay"] {
         command(&mut app, op)?;
         let failure = report(&mut app)?;
+        let folder = root.join(
+            failure
+                .lines()
+                .find_map(|s| s.strip_prefix("Folder: "))
+                .unwrap(),
+        );
+        if let Some(old) = previous.replace(folder.clone()) {
+            assert!(!old.exists());
+        }
         assert!(failure.contains("initial: pixel_mismatch"), "{failure}");
         command(&mut app, "compare")?;
         let labels = app.labels([560, 540])?;
@@ -2008,12 +2018,15 @@ fn paired_frames() -> Result<()> {
                 );
             }
         }
-        if op == "replay" {
-            let folder = failure
-                .lines()
-                .find_map(|s| s.strip_prefix("Folder: "))
-                .unwrap();
-            fs::write(root.join(folder).join("case-0/frame-1.png"), b"broken")?;
+        if op == "case" {
+            // Another launch can finish without invalidating this window's pending replay.
+            let mut other = App::start(Some(&dir))?;
+            command(&mut other, "test")?;
+            command(&mut other, "case")?;
+            assert!(report(&mut other)?.contains("late passed"));
+            assert!(folder.join("case-0/frame-1.png").is_file());
+        } else {
+            fs::write(folder.join("case-0/frame-1.png"), b"broken")?;
         }
     }
     command(&mut app, "replay")?;
@@ -2023,6 +2036,10 @@ fn paired_frames() -> Result<()> {
     command(&mut app, "reload")?;
     command(&mut app, "suite")?;
     assert!(report(&mut app)?.contains("late passed"));
+    assert_eq!(
+        fs::read(previous.unwrap().join("case-0/frame-1.png"))?,
+        b"broken"
+    );
     command(&mut app, "compare")?;
     assert!(app.labels(SIZE)?.contains("Expected [0, 188, 0, 255]"));
     command(&mut app, "nextCase")?;
