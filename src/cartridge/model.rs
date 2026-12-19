@@ -142,9 +142,8 @@ pub(crate) struct Model<'a> {
     pub node_count: usize,
     pub clip_count: usize,
     paints: &'a [u8],
-    names: &'a [u8],
-    nodes: &'a [u8],
-    pub bytes: &'a [u8],
+    pub clip_bytes: &'a [u8],
+    pub node_bytes: &'a [u8],
 }
 
 pub(crate) struct Bindings<'a> {
@@ -164,6 +163,10 @@ pub(crate) struct Node<'a> {
 }
 
 impl<'a> Node<'a> {
+    pub fn iter(mut bytes: &'a [u8], count: usize) -> impl ExactSizeIterator<Item = Self> {
+        (0..count).map(move |_| Self::read(&mut bytes).expect("validated model node"))
+    }
+
     fn read(data: &mut &'a [u8]) -> Result<Self> {
         Ok(Self {
             name: name(data)?,
@@ -206,7 +209,6 @@ impl<'a> Node<'a> {
 
 impl<'a> Model<'a> {
     pub(crate) fn read(data: &mut &'a [u8]) -> Result<Self> {
-        let record = *data;
         let mut body = block(data)?;
         let first = number(&mut body)?;
         let parts = number(&mut body)?;
@@ -231,9 +233,8 @@ impl<'a> Model<'a> {
             node_count,
             clip_count,
             paints,
-            names,
-            nodes: body,
-            bytes: &record[..record.len() - data.len()],
+            clip_bytes: &names[..names.len() - body.len()],
+            node_bytes: body,
         })
     }
 
@@ -244,12 +245,11 @@ impl<'a> Model<'a> {
     }
 
     pub fn nodes(self) -> impl ExactSizeIterator<Item = Node<'a>> {
-        let mut bytes = self.nodes;
-        (0..self.node_count).map(move |_| Node::read(&mut bytes).expect("validated model node"))
+        Node::iter(self.node_bytes, self.node_count)
     }
 
     pub fn clips(self) -> impl ExactSizeIterator<Item = (&'a str, f32)> {
-        let mut bytes = self.names;
+        let mut bytes = self.clip_bytes;
         (0..self.clip_count).map(move |_| clip(&mut bytes).expect("validated model clip"))
     }
 
@@ -268,7 +268,7 @@ impl<'a> Model<'a> {
                 return Err("expected an earlier direct model material");
             }
         }
-        let mut bytes = self.nodes;
+        let mut bytes = self.node_bytes;
         let mut worlds = Vec::with_capacity(self.node_count);
         let mut names = Vec::with_capacity(self.node_count);
         let mut durations = vec![-1f32; self.clip_count];

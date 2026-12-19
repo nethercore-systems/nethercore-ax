@@ -125,6 +125,13 @@ unsafe extern "C-unwind" fn named(l: State) -> i32 {
     }
 }
 
+unsafe fn push_bytes(l: State, bytes: &[u8]) {
+    unsafe {
+        ffi::lua_pushlightuserdata(l, bytes.as_ptr().cast_mut().cast());
+        ffi::lua_pushinteger(l, bytes.len() as _);
+    }
+}
+
 unsafe fn model_bytes<'a>(l: State) -> &'a [u8] {
     unsafe {
         // Constructed only by push, from Vm::_models. The pair of upvalues
@@ -149,17 +156,14 @@ pub(super) unsafe fn push(l: State, m: Model<'_>, bindings: &Bindings<'_>, hiera
             ffi::lua_rawset(l, -3);
         }
         ffi::lua_rawsetfield(l, -2, c"clips".as_ptr());
-        ffi::lua_pushlightuserdata(l, m.bytes.as_ptr().cast_mut().cast());
-        ffi::lua_pushinteger(l, m.bytes.len() as _);
         if !bindings.named.is_empty() {
-            ffi::lua_pushvalue(l, -2);
-            ffi::lua_pushvalue(l, -2);
+            push_bytes(l, m.clip_bytes);
             let buf =
                 ffi::lua_newbuffer(l, bindings.named.len() * size_of::<Label>()).cast::<Label>();
             // The binding pass already sorted these names. Each is a slice
             // of this model's length-prefixed u32 record.
             for (i, (&name, &slot)) in bindings.named.iter().enumerate() {
-                let start = name.as_ptr().addr() - m.bytes.as_ptr().addr();
+                let start = name.as_ptr().addr() - m.clip_bytes.as_ptr().addr();
                 buf.add(i).write(Label {
                     start: start as u32,
                     end: (start + name.len()) as u32,
@@ -167,9 +171,15 @@ pub(super) unsafe fn push(l: State, m: Model<'_>, bindings: &Bindings<'_>, hiera
                 });
             }
             ffi::lua_pushcclosure(l, named, 3);
-            ffi::lua_rawsetfield(l, -4, c"named".as_ptr());
+            ffi::lua_rawsetfield(l, -2, c"named".as_ptr());
         }
-        ffi::lua_pushcclosure(l, submit, 2);
+        // Keep the admitted node range. Locating it from the record header
+        // would rescan all animation labels on every draw, even at rest.
+        push_bytes(l, m.node_bytes);
+        for n in [m.first, m.node_count, m.clip_count] {
+            ffi::lua_pushinteger(l, n as _);
+        }
+        ffi::lua_pushcclosure(l, submit, 5);
         ffi::lua_rawsetfield(l, -2, c"submit".as_ptr());
     }
 }
@@ -232,9 +242,8 @@ unsafe fn charge(l: State, row: usize, cost: u32) {
 // Luau arena. No native owner or mutable pose can escape a failed draw.
 unsafe extern "C-unwind" fn submit(l: State) -> i32 {
     unsafe {
-        let model = Model::read(&mut model_bytes(l)).expect("admitted model");
         let publish = ffi::lua_isnil(l, 5) != 0;
-        if let Err(detail) = expand(l, model, publish) {
+        if let Err(detail) = expand(l, publish) {
             text(l, detail);
             ffi::lua_error(l);
         }
@@ -278,28 +287,30 @@ pub(super) unsafe fn append(l: State, mut draw: MeshDraw, out: &mut Vec<MeshDraw
 
 // Arguments are the existing private mesh list, the root affine, numeric
 // clip clocks, numeric node overrides and an optional ax.mesh material row.
-unsafe fn expand(l: State, m: Model<'_>, publish: bool) -> Result<(), &'static str> {
+unsafe fn expand(l: State, publish: bool) -> Result<(), &'static str> {
     unsafe {
+        let [first, node_count, clip_count] =
+            [3, 4, 5].map(|i| ffi::lua_tointeger(l, ffi::lua_upvalueindex(i)) as usize);
         let root = Affine3A::from_cols_array(&read_transform(l, 2));
         ffi::lua_rawgeti(l, 1, 0);
         let before = ffi::lua_tointeger(l, -1) as usize;
         ffi::lua_pop(l, 1);
         let mut row = before;
         let clocks = if ffi::lua_isnil(l, 3) == 0 {
-            m.clip_count
+            clip_count
         } else {
             0
         };
-        charge(l, row + 1, View::model_work(m.node_count, publish, clocks));
+        charge(l, row + 1, View::model_work(node_count, publish, clocks));
         let times = clip_times(l, clocks);
         let controls = ffi::lua_isnil(l, 4) == 0;
         // Slot 6 is rooted until the batch is installed. Luau does not
         // move buffers and admission requires each parent to precede its child.
-        let parts = ffi::lua_newbuffer(l, m.node_count * size_of::<Instance>()).cast::<Instance>();
+        let parts = ffi::lua_newbuffer(l, node_count * size_of::<Instance>()).cast::<Instance>();
         if publish {
-            ffi::lua_createtable(l, m.node_count as _, m.node_count as _); // 7: poses
+            ffi::lua_createtable(l, node_count as _, node_count as _); // 7: poses
         }
-        for (index, node) in m.nodes().enumerate() {
+        for (index, node) in Node::iter(model_bytes(l), node_count).enumerate() {
             let (parent, mut hidden) = if let Some(i) = node.parent {
                 let parent = parts.add(i).read_unaligned();
                 (Affine3A::from_cols_array(&parent.world), parent.hidden != 0)
@@ -338,7 +349,7 @@ unsafe fn expand(l: State, m: Model<'_>, publish: bool) -> Result<(), &'static s
             }
             parts.add(index).write_unaligned(Instance {
                 world,
-                first: (m.first + node.first) as u32,
+                first: (first + node.first) as u32,
                 count,
                 hidden: hidden.into(),
             });
