@@ -9,10 +9,13 @@ use std::{
     fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom},
 };
-use wav_io::reader::Reader;
+use symphonia::core::audio::conv::FromSample;
+use wav_io::{
+    header::{SampleFormat, WavHeader},
+    reader::Reader,
+};
 
-const FORMAT: &str =
-    "expected PCM16 WAV, mono/stereo at 8000–48000 Hz, 16-byte fmt and one whole-frame data chunk";
+const FORMAT: &str = "expected 8/16/24/32-bit integer or 32-bit float WAV, mono/stereo at 8000–48000 Hz with one whole-frame data chunk";
 const ENCODE: &str = "cannot encode recording with pinned Opus settings";
 const SKIP: u16 = 120; // Restricted low delay at 48 kHz; verify against the live encoder.
 
@@ -28,9 +31,74 @@ enum Samples {
     Decoded(Box<[i16]>),
 }
 
+#[derive(Clone, Copy)]
+enum Encoding {
+    Unsigned8,
+    Signed(usize),
+    Float32,
+}
+
+impl Encoding {
+    fn parse(h: &WavHeader, extra: &[u8]) -> Result<Self, &'static str> {
+        use SampleFormat::{Float, Int, SubFormat};
+        let bits = h.bits_per_sample;
+        let kind = match (h.sample_format, extra) {
+            (kind @ (Int | Float), [] | [0, 0]) => kind,
+            // WAVEFORMATEXTENSIBLE carries the real format in a subtype GUID.
+            (SubFormat, e) if e.len() == 24 && e[..2] == [22, 0] => {
+                let valid = u16::from_le_bytes([e[2], e[3]]);
+                let mask = u32::from_le_bytes(e[4..8].try_into().unwrap());
+                if !(1..=bits).contains(&valid)
+                    || !matches!((h.channels, mask), (_, 0) | (1, 4) | (2, 3))
+                    || e[12..] != [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]
+                {
+                    return Err(FORMAT);
+                }
+                match u32::from_le_bytes(e[8..12].try_into().unwrap()) {
+                    1 => Int,
+                    3 if valid == 32 => Float,
+                    _ => return Err(FORMAT),
+                }
+            }
+            _ => return Err(FORMAT),
+        };
+        match (kind, bits) {
+            (Int, 8) => Ok(Self::Unsigned8),
+            (Int, 16 | 24 | 32) => Ok(Self::Signed(usize::from(bits / 8))),
+            (Float, 32) => Ok(Self::Float32),
+            _ => Err(FORMAT),
+        }
+    }
+
+    // Use the same PCM16 conversion as the compressed recording readers.
+    fn read(self, r: &mut impl Read) -> Result<i16, &'static str> {
+        let mut word = [0; 4];
+        let width = match self {
+            Self::Unsigned8 => 1,
+            Self::Signed(bytes) => bytes,
+            Self::Float32 => 4,
+        };
+        // Left-align signed samples, including packed 24-bit negatives.
+        r.read_exact(&mut word[4 - width..])
+            .map_err(|_| "truncated PCM")?;
+        Ok(match self {
+            Self::Unsigned8 => i16::from_sample(word[3]),
+            Self::Signed(_) => i16::from_sample(i32::from_le_bytes(word)),
+            Self::Float32 => {
+                let value = f32::from_le_bytes(word);
+                if !value.is_finite() {
+                    return Err("nonfinite WAV sample");
+                }
+                i16::from_sample(value)
+            }
+        })
+    }
+}
+
 // The catalog seeks past PCM and opaque metadata. Export hashes the bytes it
 // actually consumes, including the tags, without retaining a track in memory.
 struct Pcm {
+    encoding: Encoding,
     input: Hashed<File>,
     start: u64,
     bytes: u64,
@@ -41,9 +109,14 @@ struct Pcm {
 }
 
 impl Pcm {
-    fn chunks(&mut self, catalog: bool, work: Work) -> Result<(), &'static str> {
+    fn chunks(
+        &mut self,
+        catalog: bool,
+        work: Work,
+        prefix_bytes: usize,
+    ) -> Result<(), &'static str> {
         // The first KiB is covered by the directory row. Meter extra headers before reading them.
-        let mut window = 1024 - 40;
+        let mut window = (1024 - prefix_bytes) / 8;
         while self.trailing > 0 {
             self.headers = self
                 .headers
@@ -51,9 +124,9 @@ impl Pcm {
                 .ok_or("WAV headers exceed input allowance")?;
             if window == 0 {
                 work.reserve(1024)?;
-                window = 1024;
+                window = 1024 / 8;
             }
-            window -= 8;
+            window -= 1;
             let mut chunk = [0; 8];
             self.input.read_exact(&mut chunk).map_err(|_| FORMAT)?;
             let len = u64::from(u32::from_le_bytes(chunk[4..].try_into().unwrap()));
@@ -68,8 +141,10 @@ impl Pcm {
                         return Ok(());
                     }
                 }
-                b"LIST" | b"id3 " | b"ID3 " | b"JUNK" | b"bext" => {}
-                _ => return Err(FORMAT),
+                b"data" | b"fmt " => return Err(FORMAT),
+                // The game supplies loop points. Skip well-framed metadata
+                // (including fact, PEAK and editor tags) without allocating it.
+                _ => {}
             }
             if catalog {
                 self.input
@@ -110,7 +185,12 @@ impl Pcm {
             return Ok(None);
         }
         self.first = Some(hash);
-        self.chunks(false, Work::default())?;
+        // A mono 8- or 24-bit recording can end on an odd byte. Hash
+        // the RIFF pad once as metadata, never as another sample.
+        if self.bytes % 2 == 1 {
+            self.input.read_exact(&mut [0]).map_err(|_| FORMAT)?;
+        }
+        self.chunks(false, Work::default(), 0)?;
         if self.input.read(&mut [0]).map_err(|_| FORMAT)? != 0 {
             return Err(FORMAT);
         }
@@ -136,30 +216,36 @@ impl Wave {
         work: Work,
     ) -> Result<Self, &'static str> {
         // wav_io reads the whole file and allocates from LIST sizes. Give its
-        // format reader only the fixed prefix, after checking fields it defaults.
+        // format reader only the bounded prefix, after checking fields it defaults.
         let mut input = Hashed(file, Sha256::new());
         let mut data = vec![0; 36];
         input.read_exact(&mut data).map_err(|_| FORMAT)?;
-        if size <= 44
-            || data[12..20] != *b"fmt \x10\0\0\0"
+        if size < 36
+            || data[12..16] != *b"fmt "
             || data[4..8] != ((size - 8) as u32).to_le_bytes()
-            || data[20..22] != 1u16.to_le_bytes()
             || !matches!(&data[22..24], [1 | 2, 0])
         {
             return Err(FORMAT);
         }
+        let len = u32::from_le_bytes(data[16..20].try_into().unwrap());
+        if !matches!(len, 16 | 18 | 40) || size <= 28 + len as usize {
+            return Err(FORMAT);
+        }
+        data.resize(20 + len as usize, 0);
+        input.read_exact(&mut data[36..]).map_err(|_| FORMAT)?;
         let mut reader = Reader::from_vec(data).map_err(|_| FORMAT)?;
         let h = reader.read_header().map_err(|_| FORMAT)?;
-        let align = h.channels * 2;
         let data = reader.cur.get_ref();
+        let encoding = Encoding::parse(&h, &data[36..])?;
+        let align = h.channels * (h.bits_per_sample / 8);
         if !qoa::supported_rate(h.sample_rate)
-            || h.bits_per_sample != 16
             || data[28..32] != (h.sample_rate * u32::from(align)).to_le_bytes()
             || data[32..34] != align.to_le_bytes()
         {
             return Err(FORMAT);
         }
         let mut pcm = Pcm {
+            encoding,
             input,
             start: 0,
             bytes: 0,
@@ -168,7 +254,7 @@ impl Wave {
             first: None,
             headers: header_limit.saturating_sub(data.len()),
         };
-        pcm.chunks(catalog, work)?;
+        pcm.chunks(catalog, work, data.len())?;
         if !pcm.bytes.is_multiple_of(u64::from(align)) {
             return Err(FORMAT);
         }
@@ -193,19 +279,19 @@ impl Wave {
     ) -> Result<impl FnMut() -> Result<[i32; 2], &'static str> + '_, &'static str> {
         let stereo = self.stereo;
         let (mut stream, mut decoded) = match &mut self.samples {
-            Samples::Wav(pcm) => (Some(pcm.samples()?), [].iter()),
+            Samples::Wav(pcm) => (Some((pcm.encoding, pcm.samples()?)), [].iter()),
             Samples::Decoded(pcm) => (None, pcm.iter()),
         };
         let mut sample = move || {
-            let value = if let Some(r) = &mut stream {
-                let mut bytes = [0; 2];
-                r.read_exact(&mut bytes)
-                    .ok()
-                    .map(|()| i16::from_le_bytes(bytes))
+            if let Some((encoding, r)) = &mut stream {
+                encoding.read(r).map(i32::from)
             } else {
-                decoded.next().copied()
-            };
-            value.map(i32::from).ok_or("truncated PCM")
+                decoded
+                    .next()
+                    .copied()
+                    .map(i32::from)
+                    .ok_or("truncated PCM")
+            }
         };
         Ok(move || {
             let l = sample()?;

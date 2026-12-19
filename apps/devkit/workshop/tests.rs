@@ -189,11 +189,13 @@ fn audio_ledger() -> Result<()> {
     let audio = root.join(name);
     let mesh = "sphere_mountain_pass_evening_123";
     fs::rename(root.join("globe"), root.join(mesh))?;
-    // 100 ms mono PCM16 at 48 kHz. Same file, two distinct encodings.
-    let mut wave = b"RIFF\xa4%\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0w\x01\0\x02\0\x10\0data\x80%\0\0".to_vec();
-    for i in 0..4800 {
-        wave.extend(((i % 100 * 200 - 10000) as i16).to_le_bytes());
-    }
+    // One floating-point master for the sample bank and music streams.
+    let mut format = wav_io::header::WavHeader::new_mono_f32_cd();
+    format.sample_rate = 48000;
+    let pcm = (0..4800)
+        .map(|i| (i % 100 * 200 - 10000) as f32 / 32768.)
+        .collect();
+    let wave = wav_io::write_to_bytes(&format, &pcm).unwrap();
     fs::write(&audio, &wave)?;
     let mut song = [0; 2140];
     song[43] = 16;

@@ -1,5 +1,6 @@
 //! Export-only readers. Never reserve from the recording's claimed total duration.
 use super::{comments, take, wav::Wave};
+use crate::cartridge::qoa;
 use ogg::reading::BasePacketReader;
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
@@ -19,8 +20,9 @@ use symphonia::default::{
 };
 
 const LIMIT: &str = "decoded recording allowance exceeded; shorten audio";
-const SPEC: &str = "expected mono/stereo at 44100 or 48000 Hz";
-const FLAC: &str = "expected PCM16 FLAC with STREAMINFO, optional comments and padding";
+const SPEC: &str =
+    "expected mono/stereo at 8000–48000 Hz for FLAC, 44100 or 48000 Hz for MP3 and Vorbis";
+const FLAC: &str = "expected 8/16/24-bit FLAC with STREAMINFO, optional comments and padding";
 const MP3: &str = "expected MPEG-1 Layer III with Xing/Info length and gapless encoder tag";
 const VORBIS: &str = "expected Ogg Vorbis with libvorbis quality 3, 4 or 5 setup";
 
@@ -32,7 +34,7 @@ struct Pcm {
 
 impl Pcm {
     fn new(rate: u32, channels: usize) -> Result<Self, &'static str> {
-        if !matches!(rate, 44100 | 48000) || !matches!(channels, 1 | 2) {
+        if !qoa::supported_rate(rate) || !matches!(channels, 1 | 2) {
             return Err(SPEC);
         }
         Ok(Self {
@@ -180,7 +182,7 @@ pub(super) fn read(mut data: &[u8], budget: &mut usize) -> Result<Wave, &'static
     let frames = track.num_frames.ok_or("missing recording duration")?;
     let mut raw = frames;
     if flac {
-        if params.codec != CODEC_ID_FLAC || params.bits_per_sample != Some(16) {
+        if params.codec != CODEC_ID_FLAC || !matches!(params.bits_per_sample, Some(8 | 16 | 24)) {
             return Err(FLAC);
         }
     } else {
@@ -243,6 +245,9 @@ impl Vorbis {
             return Err(VORBIS);
         }
         let rate = u32::from_le_bytes(id[12..16].try_into().unwrap());
+        if !matches!(rate, 44100 | 48000) {
+            return Err(SPEC);
+        }
         Ok(Self {
             pcm: Pcm::new(rate, id[11] as usize)?,
             ident: id.to_vec(),
