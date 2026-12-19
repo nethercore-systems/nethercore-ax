@@ -184,24 +184,18 @@ For volumes the normal points from source A toward target B. Move A opposite it 
 
 ## Development admission
 
-Each update has 12 KiB for query results and temporary storage and 10,000 shared work units. Every call charges 128 work units before even checking arity. Dense sequences require distinct positive integer keys with highest equal to count. The bounded Game heap also bounds internal table storage.
+Each update has 15,000 work units shared with Luau and 1 MiB for temporary native query data. A call pays 128 units before argument checks. Every scan releases its temporary storage when it returns, including on failure. Returned tables use the 8 MiB Game heap. Retaining hits can fill that heap. Copy just the fields the game needs across updates.
 
-| Request | Max targets / exclusions / hits | Scratch bytes | Extra work |
-|---|---|---|---|
-| Nine-field ray with both lists ≤16 | 16 / 16 / 64 | 1024 + 128 × n | 96 × n |
-| Other ray with limit 1 | 64 / 64 / 1 | 64 × max(16, n, exclusions) + output × min(n, 1) | 64 × n + 32 × min(n, 1) |
-| Other ray | 64 / 64 / 64 | 64 × slots + output × min(n, limit) | 96 × n |
-| Ball source | 16 / 16 / 16 | 1280 + 448 × n | 192 × n |
-| Box source with limit 1 | 64 / 64 / 1 | 64 × max(16, n, exclusions) + 448 × min(n, 1) + contacts | 128 × n + 32 × min(n, 1) |
-| Other box source | 64 / 64 / 64 | 64 × slots + 448 × min(n, limit) + contacts | 160 × n |
+| Single request | Max targets / exclusions / hits | Additional work |
+|---|---|---|
+| Plain ray with both lists ≤16 | 16 / 16 / 64 | 96 × n |
+| Other ray | 64 / 64 / 64 | 64 × n + 32 × k |
+| Ball source | 16 / 16 / 16 | 192 × n |
+| Box source | 64 / 64 / 64 | 128 × n + 32 × k |
 
-Use the first matching row. Here n counts all candidates, including masked and excluded ones. The full hit buffer reserves 16 slots when both lists fit, otherwise 64. Output costs 128 bytes for each pair or 256 with a requested normal. The older short ray and ball calls keep their worst-case reservations even for zero hits. Contacts cost 864 bytes for a 3D box source with `contact` or `sweep` and zero otherwise. This covers a single reusable buffer for up to 24 manifold points. The input maxima do not guarantee admission.
+Use the first matching row. Here n includes masked and excluded targets. A nearest-only scan keeps at most one hit, so k = min(n, 1) for limit 1. Other scans can sort all hits, so k = n. Work covers validation, filtering, casting, sorting and copying. Single requests pay up front. Four nearest 3D box sweeps against 25 targets use 13,440 units including entry charges. Four nearest rays with normals against those targets use 7,040 units. Group requests that share targets to avoid repeating work.
 
-Two nearest sweeps of a 3D box against 25 targets each use a total of 5,824 bytes and 6,720 work units including both base charges. A third full sweep exceeds the work budget. Allow for other queries and script work on the same tick.
-
-For two simultaneous bank shots, ask for one hit with a normal on each segment. With 25 boxes and one excluded ID, each call reserves 1,856 bytes and 1,760 work units including the base charge. Four calls use 7,424 bytes and 7,040 units. Input, script execution and any other queries share the remaining work. With 64 boxes, one normal costs 4,352 bytes and asking for all 64 normals exceeds scratch.
-
-For single requests, reserve scratch and charge work before reading candidate records. Fixed arrays hold IDs, exclusions and hits. Work covers validation, filtering, casting, sorting and copying. Returned tables also occupy the metered VM heap. If the initial reservation fails, only the request headers have been charged. A later refusal keeps charges already made. The next update, including a replayed one, starts fresh. These development reservations do not measure stack frames or establish permanent limits.
+Single requests reserve 704 native bytes for limit 1. Other requests reserve 1,040 bytes when both lists fit in 16 slots, otherwise 3,728 bytes. These bounds cover target IDs, exclusions and fixed scan records. Add 864 bytes for a 3D box contact or sweep and 12 per point in the largest hull. A scan reserves memory before use. Native reservation failure returns `nil, "budget"` without partial hits. Work or heap exhaustion stops the update.
 
 ### Shared targets
 
@@ -215,17 +209,17 @@ Pay the 128-unit call charge once, plus 20 for each request header before readin
 | Validate and rank a sweep hit | 8 |
 | Additional contact geometry for a sweep starting in intersection | 72 |
 
-Grouped calls share the largest scan workspace required in the update. Count 256 bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add 864 bytes for a 3D sweep group and 12 per point in its largest hull. The workspace is free for the next group when the call returns. Each miss costs 128 bytes for its empty list. A hit costs 128 bytes per plain ray, 256 per normal ray or 448 per sweep. AX checks space for all empty lists before scanning, then checks again when a hull needs more room or a row gets its first hit. A refusal during the scan quotes the full requested reply plus any workspace growth. The reserved rows hold the nearest hits until AX can reserve the entire reply together. If the results do not fit, the group spends no result bytes. Work and workspace already used still count. Add single-request reservations in full.
+Count 256 native bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add 864 bytes for a 3D sweep group and 12 per point in the largest hull. A group validates the whole scan before creating its Luau results. A miss returns an empty list.
 
-For example, two sweeps followed by two pairs of normal rays against 25 min/max boxes, each request excluding one ID, share a 1,896-byte workspace and reserve up to 1,920 bytes of results. Total scratch is at most 3,816 bytes. Hitting the other 24 targets with no initial intersections uses 2,621 work units across all three calls. If all those casts miss, peak scratch drops to 2,664 bytes and the cost is 2,141 units. Using separate calls for all six exceeds both budgets.
+Two sweeps followed by two pairs of normal rays against 25 min/max boxes, each request excluding one ID, use a peak workspace of 1,896 bytes. Hitting the other 24 targets with no initial intersections uses 2,621 work units across all three calls. If they all miss the cost drops to 2,141 units. Six separate calls spend 13,760 units.
 
-Check `limits.peak_update_work` and `limits.query_scratch.peak` against `limits.work_per_call` and `limits.query_scratch.budget` in the Console report. These are separate maxima across attempted updates, including prediction and replay. A refusal leaves its requested bytes unspent. If Game raises an error after a scratch refusal, the report identifies the last query's request and target counts, additional bytes requested and bytes already reserved. A successful retry clears that context.
+Check `limits.peak_update_work` and `limits.query_scratch.peak` against `limits.work_per_update` and `limits.query_scratch.budget` in the Console report. Peak scratch counts the largest native workspace across individual and grouped calls. The two maxima include prediction and replay and can occur on different ticks. If a Game error follows a scratch refusal, the report identifies the last request and target counts, workspace needed and limit. A successful retry clears that context.
 
 A `work_budget` report names the request and target counts when known. “Needs at least” includes the first charge that failed. If a later instruction exhausted the update it instead reports the last query's debit and remaining work. DevKit can also locate that fault in the project. These measurements stay in the host.
 
 ### Convex target costs
 
-Each hull costs 8 work units per point at decode, including points on excluded targets. Single requests reserve 12 bytes for every point. A group uses one point buffer sized to its largest hull. Each selected ray or overlap adds 2 work units per point. A selected sweep adds 4 to cover both the initial intersection and the possible cast. A group reads each target once. No persistent shape or triangulation is built. These development estimates depend on point count and selected pairs. Time and iteration count do not determine admission.
+Each hull costs 8 work units per point at decode, including points on excluded targets. Each scan reuses one point buffer and stops checking the list when another point would exceed the remaining decode work. Each selected ray or overlap adds 2 work units per point. A selected sweep adds 4 to cover both the initial intersection and the possible cast. A group reads each target once. No persistent shape or triangulation is built. These development estimates depend on point count and selected pairs. Time and iteration count do not determine admission.
 
 ## Reproduce
 
@@ -233,7 +227,7 @@ Run `ax-devkit copy pulse duel` and `ax-devkit test duel --scenario crossfire`. 
 
 From the repository root run `cargo test --locked --release -p ax-core --test console queries:: -- --nocapture --test-threads=1`. The [regression](../tests/support/queries.rs) exports, moves the ROM, removes the temporary source, and starts fresh Console processes for `run` and `draw`. It uses that same ROM with two in-memory GGRS sessions. Withhold slot 1's press at tick 1 through tick 12, then deliver before tick 13. Predicted gate 9 at 1.5 m must give way to ID 3 (not 7) at 3 m. Require one restore, 12 repeated updates and a confirmed 48/11 result at tick 13.
 
-The observer reads the whole Luau history without drawing during replay. Per tick the two integer rows encode `[2*d1,id1,2*d2,id2,dimension]` and `[2*d3,id3,maskWinner,exclusionWinner,123]`; the digits identify invalid, unsupported and scratch refusal respectively. Doubling is exact for these analytic distances; nonintegral values fail the observer. On each update a second, oblique ray hits the same ID after 5/4 of the axial distance and checks the exact outward normal. The cart checks reversed and capped prefixes, miss, positive zero and post-refusal recovery in the update itself. The first difference check rejects both a deliberately wrong tie and the discarded prediction.
+The observer reads the whole Luau history without drawing during replay. Per tick the two integer rows encode `[2*d1,id1,2*d2,id2,dimension]` and `[2*d3,id3,maskWinner,exclusionWinner,seventhHitId]`. The last ID is 14. The cart also checks the order, distances and normals of all seven hits. Doubling is exact for these analytic distances; nonintegral values fail the observer. On each update a second, oblique ray hits the same ID after 5/4 of the axial distance and checks the exact outward normal. The cart checks reversed and capped prefixes, miss, positive zero, invalid and unsupported arguments and recovery in the update itself. The first difference check rejects both a deliberately wrong tie and the discarded prediction.
 
 The same test exports [balls.luau](../examples/queries/balls.luau) as `main.luau` with the queries manifest through DevKit, then runs the moved ROM in fresh Console processes. Gate 9 moves from 4 to 10 m, losing its 1 m penetration and changing the winning fraction from 1/4 to 1/2. Expect 48/10. Rows encode fractions × 8 instead of doubled distances, depth + 1 instead of mask and `1000 + 100*normal + 10*A + B` along the winning axis instead of error digits. Luau checks every sweep vector. The separate 3–4–5 impact control allows 0.000001 absolute error per analytic component, never for ranking or peer comparison.
 

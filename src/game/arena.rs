@@ -225,7 +225,7 @@ impl Drop for Arena {
 fn arena_exact_fit_after_restore() {
     // One live byte costs an aligned block. The next allocation must also
     // fit its header; restoring must recover precisely that free extent.
-    let capacity = 4 << 20;
+    let capacity = 8 << 20;
     let arena = Rc::new(Arena::new(capacity));
     let fit = capacity - 2 * HEADER - ALIGN;
     // No guest or aliases; probes never dereference or retain a freed pointer.

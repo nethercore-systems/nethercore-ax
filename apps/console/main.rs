@@ -1000,7 +1000,8 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
             Diagnostics::limits_only()
         },
         limits: json!({"ticks": MAX_TICKS,
-            "vm_heap_bytes": Game::HEAP_BYTES, "work_per_call": Game::WORK_PER_CALL,
+            "vm_heap_bytes": Game::HEAP_BYTES, "base_work": Game::BASE_WORK,
+            "work_per_update": Game::UPDATE_WORK, "work_per_view": Game::DRAW_WORK,
             "call_timeout_seconds": Game::WATCHDOG.as_secs(),
             "rom_bytes": MAX_PACKAGED_BYTES, "compiler_input_bytes": Game::COMPILER_INPUT,
             "compiler_process_bytes": Game::COMPILER_BYTES, "compiler_cpu_seconds": Game::COMPILER_SECONDS,

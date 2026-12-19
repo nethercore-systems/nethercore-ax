@@ -26,14 +26,13 @@ impl std::error::Error for Stop {}
 
 // Development allowances shared by both embeddings, not AX machine limits.
 pub(crate) const FIXTURE_WORK: u32 = 10_000;
-pub(crate) const QUERY_BYTES: usize = 12 * 1024;
+pub(crate) const QUERY_BYTES: usize = 1 << 20;
 pub(crate) const FIXTURE_WATCHDOG: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(crate) struct Meter {
     remaining: Cell<u32>,
     query_bytes: Cell<usize>,
-    query_workspace: Cell<usize>,
     deadline: Cell<Option<Instant>>,
     stopped: Cell<Option<Stop>>,
 }
@@ -43,7 +42,6 @@ impl Meter {
         let deadline = Instant::now() + watchdog;
         self.remaining.set(work);
         self.query_bytes.set(0);
-        self.query_workspace.set(0);
         self.deadline.set(Some(deadline));
         deadline
     }
@@ -52,22 +50,12 @@ impl Meter {
         self.deadline.set(None);
     }
 
-    // Results can survive a call. Native group scans never overlap, so only
-    // growth of their workspace adds to the update's cumulative reservation.
-    pub(crate) fn reserve_query(
-        &self,
-        payload: usize,
-        workspace: usize,
-        keep_free: usize,
-    ) -> std::result::Result<(), usize> {
-        let growth = workspace.saturating_sub(self.query_workspace.get());
-        let bytes = payload + growth;
-        if bytes + keep_free > QUERY_BYTES - self.query_bytes.get() {
+    // Native scans never overlap. The Game allocator owns result tables.
+    pub(crate) fn reserve_query(&self, bytes: usize) -> std::result::Result<(), usize> {
+        if bytes > QUERY_BYTES {
             return Err(bytes);
         }
-        self.query_workspace
-            .set(self.query_workspace.get() + growth);
-        self.query_bytes.set(self.query_bytes.get() + bytes);
+        self.query_bytes.set(self.query_bytes.get().max(bytes));
         Ok(())
     }
 
@@ -379,6 +367,19 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_workspace_is_reusable_and_bounded() {
+        let meter = Meter::default();
+        meter.begin(1, FIXTURE_WATCHDOG);
+        assert_eq!(meter.reserve_query(1 << 20), Ok(()));
+        assert_eq!(meter.reserve_query(1 << 20), Ok(()));
+        assert_eq!(meter.reserve_query((1 << 20) + 1), Err((1 << 20) + 1));
+        assert_eq!(meter.reserve_query(256), Ok(()));
+        assert_eq!(meter.query_used(), 1 << 20);
+        meter.begin(1, FIXTURE_WATCHDOG);
+        assert_eq!(meter.query_used(), 0);
+    }
 
     #[test]
     fn document_rejects_non_native_method() -> Result<()> {

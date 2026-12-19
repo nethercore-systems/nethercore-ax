@@ -33,7 +33,7 @@ impl Sound {
     // Private rows from the trusted update wrapper. Each read consumes a
     // native unit, in addition to the Luau work building the row.
     pub(super) const FIELDS: usize = 10;
-    const PER_TICK: usize = Game::WORK_PER_CALL as usize / (Self::FIELDS + 1);
+    const PER_TICK: usize = Game::UPDATE_WORK as usize / (Self::FIELDS + 1);
 
     pub(super) fn from_row(row: [f64; Self::FIELDS]) -> Self {
         if row[0] == 0. {

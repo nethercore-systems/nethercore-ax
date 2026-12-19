@@ -113,9 +113,9 @@ impl Charge {
             cost,
             remaining,
         } = self;
-        let max = Game::WORK_PER_CALL;
         match operation {
             Operation::Draw(call, row) => {
+                let max = Game::DRAW_WORK;
                 let list = match call {
                     "sprite" | "text" => "HUD quad",
                     _ => call,
@@ -133,6 +133,7 @@ impl Charge {
             Operation::Query {
                 requests, targets, ..
             } => {
+                let max = Game::UPDATE_WORK;
                 let query = match targets {
                     Some(n) => format!("ax.query (requests {requests}, targets {n})"),
                     None => format!("ax.query header (requests {requests})"),
@@ -169,11 +170,9 @@ impl Diagnostics {
             1024 * ffi::lua_gc(l, ffi::LUA_GCCOUNT, 0) as usize
                 + ffi::lua_gc(l, ffi::LUA_GCCOUNTB, 0) as usize
         };
-        self.0.loaded.set(Some((
-            nodes,
-            Game::WORK_PER_CALL - meter.remaining(),
-            bytes,
-        )));
+        self.0
+            .loaded
+            .set(Some((nodes, Game::BASE_WORK - meter.remaining(), bytes)));
     }
 
     /// Prepared nodes, charged module work and Luau bytes before init.
@@ -197,7 +196,7 @@ impl Diagnostics {
         v.remaining = remaining;
         v.complete = complete;
         let native = v.fixed + v.model + v.mesh + v.rect + v.light + v.sprite + v.text;
-        v.luau = (Game::WORK_PER_CALL - remaining).saturating_sub(native);
+        v.luau = (Game::DRAW_WORK - remaining).saturating_sub(native);
     }
 
     /// Latest frame in submission order, including a refused view. The
@@ -210,7 +209,7 @@ impl Diagnostics {
     /// Setup failures can precede the first Game instruction. Report only
     /// measured sizes, in both standalone and paired runs.
     pub(super) fn load_failure(&self, fault: &Fault, setup: usize, catalog: usize, nodes: usize) {
-        let max = Game::WORK_PER_CALL;
+        let max = Game::BASE_WORK;
         let cause = match fault {
             Fault::Guest("load", Some(Stop::Work)) if setup > max as usize => format!(
                 "load needs {setup} setup units before Game code, including {catalog} for assets ({nodes} model nodes). Budget {max}"
@@ -280,7 +279,7 @@ impl Diagnostics {
         if phase == "update" {
             let (work, bytes) = self.update_peaks();
             self.0.update_peaks.set((
-                work.max(Game::WORK_PER_CALL - meter.remaining()),
+                work.max(Game::UPDATE_WORK - meter.remaining()),
                 bytes.max(meter.query_used()),
             ));
         }
@@ -319,8 +318,7 @@ impl Diagnostics {
             }) = work.map(|charge| charge.operation)
             {
                 let note = format!(
-                    "last ax.query (requests {requests}, targets {n}) refused {bytes} scratch bytes, {} of {} used",
-                    meter.query_used(),
+                    "last ax.query (requests {requests}, targets {n}) needs {bytes} scratch bytes, limit {}",
                     Game::QUERY_BYTES
                 );
                 if !message.is_empty() {

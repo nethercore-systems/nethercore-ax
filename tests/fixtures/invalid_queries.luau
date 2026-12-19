@@ -211,16 +211,17 @@ local batches = {
         q[9] = 1; reject("target_limit",{q,q})
         q[6][65] = nil
         q[9],q[10] = 64,"normal"
-        reject("budget",q)
+        local all = assert(ax.query(q))
+        assert(all[1][2] == 2 and all[64][2] == 65 and all[64][3][1] == -1)
         q[9],q[8] = 1,{2}
         local hits = ax.query(q)
         assert(hits[1][2] == 3 and hits[1][3][1] == -1 and hits[2] == nil)
         local group = {}
         for i=1,16 do group[i] = q end
         for i=1,64 do q[8][i] = 2 end
-        reject("budget",group)
         q[6] = {a}
-        assert(ax.query({q,q})[2][1][2] == 1)
+        local volley = assert(ax.query(group))
+        assert(volley[16][1][2] == 1 and hits[1][2] == 3 and all[1][2] == 2)
     end,
     function()
         local q = request()
@@ -242,9 +243,6 @@ return {
         batches[tick]()
         if tick == 15 then
             ax.finish_match({draw=true})
-        elseif tick == 11 then
-            -- The ten axial faces leave less than one more ray reservation.
-            reject("budget",request())
         else
             local hits, err = ax.query(request())
             assert(err == nil and hits[1][1] == 2 and hits[1][2] == 1 and hits[2] == nil)

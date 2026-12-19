@@ -93,12 +93,9 @@ local function update()
         local hits = ax.query(q)
         for i=1,16 do assert(hits[i][2] == i and hits[i][3][axis] == 1) end
         q[7],q[9] = 0,0
-        reject("budget")
+        assert(ax.query(q)[1] == nil)
         q[6],q[7],q[9] = {a},1,1
-        assert(check("contact")[2] == 9)
-        -- 8,448 + 1,728 leaves 2,112: one empty ray, not another ball.
-        assert(ax.query({"ray",2,{0,0},{1,0},1,{},1,{},1})[1] == nil)
-        reject("budget")
+        assert(check("contact")[2] == 9 and hits[16][2] == 16)
     elseif batch == 6 then
         -- Pinned f32 characterization, NOT real-arithmetic expectations (#459).
         q[5] = v(8192,0)

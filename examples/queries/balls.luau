@@ -66,10 +66,8 @@ local function update()
     else
         assert(overlap[1] == nil)
     end
-    if not crates or dim == 3 then
-        local partial,why = ax.query(sweep({a,b,c},{},3))
-        assert(partial == nil and why == "budget")
-    end
+    local again = ax.query(sweep({a,b,c},{},3))
+    assert(again[3][2] == hits[3][2])
     score += hits[1][2]
     tick += 1
     rows[tick] = {dim=dim,hits=hits,depth=if contact[1] then contact[1][1] else 0,exclude=excluded[1][2]}

@@ -14,20 +14,24 @@ For development, use a short AX header and a separately versioned, length-delimi
 
 ## Provisional machine targets
 
-These are experiment inputs, not measured capabilities or published compatibility guarantees.
+The [19 December working profile](https://github.com/nethercore-systems/nethercore-ax/issues/639) sets development budgets. Representative hardware measurements and the compatibility freeze remain open.
 
 | Resource | Target |
 |---|---|
-| Mutable simulation RAM | 2–4 MiB |
-| Decoded immutable assets | 128 MiB |
-| Graphics memory | 128 MiB |
+| Mutable Game memory | 8 MiB per Luau VM |
+| Load, init and observation | 10,000 work units each |
+| Update | 15,000 work units per tick, including each resimulated tick |
+| Draw | 25,000 work units per view |
+| Collision scratch | 1 MiB of reusable native storage. Result tables use the Game heap. |
+| Decoded immutable assets | 256 MiB approved, 128 MiB enforced until [#46](https://github.com/nethercore-systems/nethercore-ax/issues/46) lands |
+| Game graphics | 256 MiB approved, 128 MiB including display targets until #46 lands |
 | Simulation | Fixed 120 Hz; rendering independent, uncapped by simulation |
 | Prediction | 100–150 ms |
 | Players | 1–16 |
 | Resolution | Variable |
 | Platforms | Windows and Linux first; macOS later |
 
-Cartridges choose how to spend each pool. An asset count, texture size or actor quota is not a substitute for accounting. Necessary safety/host limits must have reasons; distinguish a format bound from a gameplay restriction. Track live/peak bytes and transient decode/upload bytes as well as resident assets. History is host overhead, not extra writable cart RAM: report it separately. No assumption that the two 128 MiB pools fit in one another.
+Cartridges choose how to spend each pool. Prefer direct accounting over object quotas. Document the reason for each host or format limit. Measure retained assets separately from peak decode and upload memory. Rollback history belongs to the host. The approved graphics profile excludes screen output, depth, HDR, swapchain and other resolution-dependent host costs. Device limits and safe allocation still apply. Preserve the scene and layout at equal aspect from 720p to 4K.
 
 ## Accepted architectural constraints
 
@@ -99,7 +103,7 @@ The [replay check](core-vm.md#replay-the-headless-pickup-duel) compares these ga
 
 ## Early qualification: M2.5
 
-[ADR 0026](adr/0026-reference-checkpoint-reuse.md) adopts one recycled checkpoint buffer in the reference benchmark. [ADR 0027](adr/0027-defer-hardware-qualification.md) lets implementation proceed at 120 Hz with 4 MiB of mutable simulation RAM and a separate 16 MiB compressed ROM cap. Neither decision establishes a supported machine.
+[ADR 0026](adr/0026-reference-checkpoint-reuse.md) adopts one recycled checkpoint buffer in the reference benchmark. [ADR 0027](adr/0027-defer-hardware-qualification.md) deferred hardware qualification at the original 4 MiB baseline. Compare the current 8 MiB profile against it at 120 Hz. The compressed ROM cap stays at 16 MiB.
 
 Use the [VM snapshot matrix](https://github.com/nethercore-systems/nethercore-ax/issues/8) and [full correction bursts](https://github.com/nethercore-systems/nethercore-ax/issues/12) for development measurements. When representative Windows/Linux machines or reproducible community runs are available, [#40](https://github.com/nethercore-systems/nethercore-ax/issues/40) measures headroom and the working profile for owner review. It blocks supported-hardware claims and the final compatibility decision, not independent implementation.
 

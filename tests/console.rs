@@ -1363,7 +1363,7 @@ fn admission_and_output_fail_closed() {
 
 #[test]
 fn collected_updates_or_terminal_fault() {
-    // Each call creates a different 1 MiB string plus its predecessors.
+    // Each call creates a different 2 MiB string plus its predecessors.
     // Six successful calls cannot fit without reclaiming the dead strings.
     let entry = r#"
         local n=0
@@ -1371,15 +1371,19 @@ fn collected_updates_or_terminal_fault() {
             n+=1
             if n==2 then ax.finish_match({scores={n,7}}) end
             local x=n..''
-            for i=1,20 do x=x..x end
+            for i=1,21 do x=x..x end
         end}
     "#;
     let c = Case::with_project("collection", PROJECT, entry);
     let ok = c.run("at", "6", "--neutral", 0);
     assert_eq!(ok["result"], score(2, 7));
+    assert_eq!(ok["limits"]["vm_heap_bytes"], 8 << 20);
+    assert_eq!(ok["limits"]["base_work"], 10_000);
+    assert_eq!(ok["limits"]["work_per_update"], 15_000);
+    assert_eq!(ok["limits"]["work_per_view"], 25_000);
     for (reason, body) in [
         ("memory_budget", "x=x..x"),
-        ("work_budget", "for i=1,10000 do end"),
+        ("work_budget", "for i=1,15000 do end"),
     ] {
         c.export(
             PROJECT,
