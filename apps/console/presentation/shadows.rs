@@ -3,6 +3,8 @@
 use super::*;
 use ax_graphics::{MeshBatch, ShadowMaps, ShadowViews};
 
+const PREFERRED_SIDE: u32 = 1024;
+
 pub(super) struct Targets<'a> {
     maps: ShadowMaps,
     side: u32,
@@ -67,6 +69,7 @@ impl<'a> Scene<'a> {
             return frame;
         }
 
+        let mut full_work = 0usize;
         let mut commands = plan.commands.as_slice();
         let (mut layers, mut bytes, mut uploads, mut scratch, mut passes) = (0, 0, 0, 0, 0);
         for (i, view) in plan.views.iter().enumerate() {
@@ -130,6 +133,15 @@ impl<'a> Scene<'a> {
                 view.lights.as_ref().unwrap(),
                 &view.local_lights,
                 bounds,
+                |clip| {
+                    // A finite matrix can still overflow on a submitted mesh.
+                    // Check every caster before sharing the map or charging it.
+                    let Some(work) = self.projection_work(plan, batch, clip, PREFERRED_SIDE) else {
+                        return false;
+                    };
+                    full_work = full_work.saturating_add(work);
+                    true
+                },
             );
             if v.projections().len() != view.shadows.iter().flatten().count() {
                 frame.fallback = Some("projection");
@@ -160,8 +172,13 @@ impl<'a> Scene<'a> {
 
         // Preserve the existing total raster guard. Only retry the optional
         // light views. Color, HUD, poses and cluster assignment stay fixed.
-        for side in [1024, 512, 256, 128] {
-            let Some(work) = self.shadow_work(plan, &frame, side) else {
+        for side in [PREFERRED_SIDE, 512, 256, 128] {
+            let work = if side == PREFERRED_SIDE {
+                full_work
+            } else {
+                self.reduced_work(plan, &frame, side)
+            };
+            if work > surface::MAX_TRIANGLE_PIXELS - plan.triangle_pixels {
                 frame.fallback = Some("frame_work");
                 continue;
             };
@@ -200,7 +217,35 @@ impl<'a> Scene<'a> {
         frame
     }
 
-    fn shadow_work(&self, plan: &PreparedViews<'_>, frame: &Frame<'_>, side: u32) -> Option<usize> {
+    fn projection_work(
+        &self,
+        plan: &PreparedViews<'_>,
+        batch: &[Command<'_>],
+        clip: Mat4,
+        side: u32,
+    ) -> Option<usize> {
+        let mut work = 0usize;
+        for cmd in batch {
+            let part = &self.assets[cmd.draw.asset];
+            let pose = &plan.palettes[cmd.palette_start..][..part.joints()];
+            let (area, _) = part
+                .part
+                .footprint
+                .project(
+                    clip,
+                    cmd.draw.offset.into(),
+                    glam::Mat3::from_cols_array(&cmd.draw.basis),
+                    pose,
+                    part.part.mesh.triangles(1),
+                    Some([side; 2]),
+                )
+                .ok()?;
+            work = work.saturating_add(area);
+        }
+        Some(work)
+    }
+
+    fn reduced_work(&self, plan: &PreparedViews<'_>, frame: &Frame<'_>, side: u32) -> usize {
         let mut work = 0usize;
         let mut commands = plan.commands.as_slice();
         for (view, projections) in plan.views.iter().zip(&frame.views) {
@@ -210,28 +255,16 @@ impl<'a> Scene<'a> {
                 continue;
             };
             for &clip in projections.projections() {
-                for cmd in batch {
-                    let part = &self.assets[cmd.draw.asset];
-                    let pose = &plan.palettes[cmd.palette_start..][..part.joints()];
-                    let (area, _) = part
-                        .part
-                        .footprint
-                        .project(
-                            clip,
-                            cmd.draw.offset.into(),
-                            glam::Mat3::from_cols_array(&cmd.draw.basis),
-                            pose,
-                            part.part.mesh.triangles(1),
-                            Some([side; 2]),
-                        )
-                        .ok()?;
-                    work = work.checked_add(area)?;
-                    if work > surface::MAX_TRIANGLE_PIXELS - plan.triangle_pixels {
-                        return None;
-                    }
+                // The same transforms already passed at full size.
+                let cost = self
+                    .projection_work(plan, batch, clip, side)
+                    .unwrap_or(usize::MAX);
+                work = work.saturating_add(cost);
+                if work > surface::MAX_TRIANGLE_PIXELS - plan.triangle_pixels {
+                    return work;
                 }
             }
         }
-        Some(work)
+        work
     }
 }

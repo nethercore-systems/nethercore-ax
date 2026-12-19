@@ -2737,22 +2737,28 @@ fn retained_installation() {
             // Seat two can request a lamp whose near plane underflows.
             // Its fallback must leave seat one's sun and both colors intact.
             lit.views[1].lights = Some(ax_graphics::Lights::direct(Vec3::Y));
-            lit.views[1].local_lights.push(ax_graphics::LocalLight::new(
-                Vec3::Y,
-                1e-35,
-                Vec3::ZERO,
-                -Vec3::Y,
-                0.,
-                0.5,
-            ));
-            scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
-            let reference = proof.artifacts.pop().unwrap();
-            lit.views[1].shadows[0] = Some(ax_graphics::ShadowLight::Spot(0));
-            scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
-            let isolated = proof.artifacts.pop().unwrap();
-            assert_eq!(isolated["frame"]["shadows"]["fallback"], "projection");
-            assert_eq!(isolated["frame"]["shadows"]["passes"], 1);
-            assert_eq!(isolated["sha256"], reference["sha256"]);
+            for (range, outer, x) in [(1e-35, 0.5, 0.), (3., 1e-19, 1e21)] {
+                // The second matrix is finite, but its product with the
+                // distant object overflows. Neither case is work pressure.
+                lit.views[1].meshes[0].offset[0] = x;
+                lit.views[1].local_lights = vec![ax_graphics::LocalLight::new(
+                    Vec3::Y,
+                    range,
+                    Vec3::ZERO,
+                    -Vec3::Y,
+                    0.,
+                    outer,
+                )];
+                lit.views[1].shadows[0] = None;
+                scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
+                let reference = proof.artifacts.pop().unwrap();
+                lit.views[1].shadows[0] = Some(ax_graphics::ShadowLight::Spot(0));
+                scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
+                let isolated = proof.artifacts.pop().unwrap();
+                assert_eq!(isolated["frame"]["shadows"]["fallback"], "projection");
+                assert_eq!(isolated["frame"]["shadows"]["passes"], 1);
+                assert_eq!(isolated["sha256"], reference["sha256"]);
+            }
             assert_eq!(b.usage(Temporary).live, 2 * View::RECORDING_BYTES);
             assert_eq!(b.usage(Pool::Display).live, 0);
         }

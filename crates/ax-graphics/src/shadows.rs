@@ -37,6 +37,7 @@ impl ShadowViews {
         lights: &Lights,
         locals: &[LocalLight],
         bounds: Option<[Vec3; 2]>,
+        mut accept: impl FnMut(Mat4) -> bool,
     ) -> Self {
         let mut out = Self {
             keys: [0; SHADOW_LIMIT],
@@ -81,7 +82,7 @@ impl ShadowViews {
                     )
                 }
             };
-            if !clip.is_finite() {
+            if !clip.is_finite() || !accept(clip) {
                 continue;
             }
             out.keys[out.count] = key as u32 + 1;
