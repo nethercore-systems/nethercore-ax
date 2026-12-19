@@ -458,17 +458,35 @@ fn skinned_attachment_after_unload() {
     ax_compile_worker();
     let c = Case::new("skinned-attachment");
     let dir = project(&c, "mesh.glb");
+    let (mut doc, data) = fixture();
+    doc["nodes"][1]["children"] = json!([6]);
+    doc["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"grip","translation":[0.125,0,0]}));
+    let piece = doc["meshes"][0].clone();
+    doc["meshes"].as_array_mut().unwrap().push(piece);
+    doc["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"mesh":1,"skin":0}));
+    doc["scenes"][0]["nodes"] = json!([0, 2, 7]);
+    source(&dir, "mesh.glb", doc, &data);
     fs::write(
         dir.join("main.luau"),
         r#"
 local rig = ax.nodes("pickup")
 local tip = rig.index.tip
-assert(rig.count == 5 and rig[tip].parent == rig.index.pivot)
+assert(rig.count == 6 and rig[tip].parent == rig.index.pivot)
+assert(rig[rig.index.grip].parent == tip)
 local function draw()
     local world = {1,0,0,0,1,0,0,0,1,3,0,0}
     local localPose = ax.sample_pose("pickup", "Turn & snap", 0.75)
     local a = ax.model("pickup", world, {pose=localPose})
     assert(a.tip == a[tip] and a.tip[10] > 2)
+    for j=1,3 do
+        assert(math.abs(a.grip[9+j] - (a.tip[9+j] + .125*a.tip[j])) < .000001)
+    end
     localPose[tip].translation[3] += 1
     local b = ax.model("pickup", world, {pose=localPose})
     assert(b.tip[12] == a.tip[12] + 1 and b.pivot[12] == a.pivot[12])
@@ -492,17 +510,27 @@ return {init=function() end, update=function() end, draw=draw}
         .unwrap();
     let rom = slot.installed().unwrap();
     let skin = rom.mesh().unwrap().skin.unwrap();
-    let mut reference = [[0.; 16]; 5];
+    let mut reference = [[0.; 16]; 6];
     skin.sample_clip(0, Some(0.75), &mut reference).unwrap();
     let resident = b.usage(Resident).live;
     let mut game = Game::from_rom(rom, &ctx, Delivery::Live).unwrap();
     assert_eq!(b.usage(Resident).live, resident);
     let mut view = game.draw(&[Some(1)]).unwrap().remove(0);
-    assert_eq!(view.meshes.len(), 2);
-    assert_eq!(view.meshes[1].motion, Motion::Joints { start: 5, count: 5 });
+    assert_eq!(view.meshes.len(), 4);
+    assert_eq!(view.joints.len(), 12);
+    for (i, draw) in view.meshes.iter().enumerate() {
+        assert_eq!(draw.asset, i % 2);
+        assert_eq!(
+            draw.motion,
+            Motion::Joints {
+                start: (i / 2 * 6) as _,
+                count: 6
+            }
+        );
+    }
     let before = view.joints.clone();
-    skin.apply_binds(&mut view.joints[..5]).unwrap();
-    assert_eq!(view.joints[..5], reference);
+    skin.apply_binds(&mut view.joints[..6]).unwrap();
+    assert_eq!(view.joints[..6], reference);
     slot.unload();
     assert!(b.usage(Resident).live > 0);
     assert_eq!(b.usage(PlannedGraphics).live, 0);
@@ -827,12 +855,35 @@ fn skinned_gltf_refusal_and_recovery() {
             assert_eq!(hash(&cart), ROM);
         }
         let primitive = &doc["meshes"][0]["primitives"][0];
+        let mut split = doc.clone();
+        split["meshes"][0]["primitives"] = json!([primitive, primitive]);
+        source(&dir, name, split.clone(), &data);
+        let multi = dir.join("split.axrom");
+        export(&dir, &multi);
+        let budgets = Budgets::new(32 << 20);
+        let mut slot = CartridgeSlot::new(&budgets);
+        slot.read_rom(fs::File::open(multi).unwrap(), None).unwrap();
+        let rom = slot.installed().unwrap();
+        let mut assets = rom.assets();
+        let rig = assets.next().unwrap();
+        assert!(assets.next().is_none());
+        assert_eq!(rig.parts.len(), 2);
+        for (i, part) in rig.parts.iter().enumerate() {
+            assert_eq!(part.skin_part, Some(i));
+            for (a, e) in measured(part, 1, Some(0.5))
+                .into_iter()
+                .zip(centers(1, 0.5))
+            {
+                assert!(a.distance(e) <= METRES);
+            }
+        }
+        split["meshes"][0]["primitives"][1]["attributes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("WEIGHTS_0");
+        source(&dir, name, split, &data);
+        reject("pair JOINTS_0 and WEIGHTS_0");
         for (pointer, value, reason) in [
-            (
-                "/meshes/0/primitives",
-                json!([primitive, primitive]),
-                "one primitive",
-            ),
             ("/nodes/0/skin", json!(1), "skin 0"),
             ("/skins/0/joints/0", json!(2), "duplicate joint"),
             ("/nodes/4/children", json!([2]), "cyclic"),

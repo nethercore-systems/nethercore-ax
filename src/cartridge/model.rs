@@ -1,4 +1,4 @@
-//! Parent-first rigid parts. Geometry stays in the ordinary mesh directory.
+//! One hierarchy per asset. Geometry stays in the ordinary mesh directory.
 //! Repeated node ranges share one upload. Keys use the skin sampler verbatim.
 use super::{
     scene,
@@ -36,6 +36,7 @@ impl Trs {
 
 pub(super) struct Source {
     pub nodes: Vec<Part>,
+    pub rig: Option<skin::Source>,
     pub clips: Vec<String>,
     // A zero owns its paint. Positive indices reference an earlier primitive.
     pub paints: Vec<u32>,
@@ -59,11 +60,29 @@ pub(super) fn word(n: usize) -> Result<[u8; 4]> {
 impl Source {
     pub fn encode(self, first: usize, parts: usize, out: &mut Vec<u8>) -> Result<()> {
         let start = out.len();
-        for n in [0, first, parts, self.nodes.len(), self.clips.len()] {
+        // Rigid assemblies have at least one node. A zero node count
+        // selects one shared skin, which owns its own parent/track rows.
+        let clips = self
+            .rig
+            .as_ref()
+            .and_then(|s| s.names.as_ref())
+            .map_or(self.clips.len(), Vec::len);
+        for n in [0, first, parts, self.nodes.len(), clips] {
             out.extend(word(n)?);
         }
         debug_assert_eq!(self.paints.len(), parts);
-        out.extend(self.paints.into_iter().flat_map(u32::to_le_bytes));
+        out.extend(self.paints.iter().copied().flat_map(u32::to_le_bytes));
+        if let Some(rig) = self.rig {
+            rig.encode(out, false)?;
+        } else {
+            self.encode_rigid(out)?;
+        }
+        let bytes = word(out.len() - start - 4)?;
+        out[start..start + 4].copy_from_slice(&bytes);
+        Model::read(&mut &out[start..])?.validate()
+    }
+
+    fn encode_rigid(self, out: &mut Vec<u8>) -> Result<()> {
         let mut durations = vec![0f32; self.clips.len()];
         for channel in self.nodes.iter().flat_map(|n| &n.channels) {
             let time = *channel.times.last().ok_or("empty animation channel")?;
@@ -99,9 +118,7 @@ impl Source {
             let bytes = word(out.len() - tracks - 4)?;
             out[tracks..tracks + 4].copy_from_slice(&bytes);
         }
-        let bytes = word(out.len() - start - 4)?;
-        out[start..start + 4].copy_from_slice(&bytes);
-        Model::read(&mut &out[start..])?.validate()
+        Ok(())
     }
 }
 
@@ -134,6 +151,7 @@ fn clip<'a>(bytes: &mut &'a [u8]) -> Result<(&'a str, f32)> {
 pub(crate) struct Model<'a> {
     pub first: usize,
     pub parts: usize,
+    pub rig: Option<skin::Skin<'a>>,
     pub node_count: usize,
     pub clip_count: usize,
     paints: &'a [u8],
@@ -239,21 +257,33 @@ impl<'a> Model<'a> {
         let node_count = number(&mut body)?;
         let clip_count = number(&mut body)?;
         let paints = take(&mut body, parts.checked_mul(4).ok_or("invalid model size")?)?;
+        if parts == 0 {
+            return Err("invalid model counts");
+        }
+        if node_count == 0 {
+            return Ok(Self {
+                first,
+                parts,
+                paints,
+                rig: Some(skin::Skin::read(body, None, clip_count)?),
+                node_count,
+                clip_count: 0,
+                clip_bytes: &[],
+                node_bytes: &[],
+            });
+        }
         let names = body;
         for _ in 0..clip_count {
             clip(&mut body)?;
         }
         // Each node has at least 60 bytes. Each clip needs at least one channel.
-        if parts == 0
-            || node_count == 0
-            || node_count > body.len() / 60
-            || clip_count > body.len() / 26
-        {
+        if node_count > body.len() / 60 || clip_count > body.len() / 26 {
             return Err("invalid model counts");
         }
         Ok(Self {
             first,
             parts,
+            rig: None,
             node_count,
             clip_count,
             paints,
@@ -278,6 +308,9 @@ impl<'a> Model<'a> {
     }
 
     pub(super) fn scratch(self) -> usize {
+        if self.rig.is_some() {
+            return skin::SCRATCH;
+        }
         self.node_count * (size_of::<Affine3A>() + size_of::<&str>())
             + self.parts * size_of::<usize>()
             + self.clip_count * size_of::<f32>()
@@ -291,6 +324,9 @@ impl<'a> Model<'a> {
             {
                 return Err("expected an earlier direct model material");
             }
+        }
+        if let Some(rig) = self.rig {
+            return rig.validate();
         }
         let mut bytes = self.node_bytes;
         let mut worlds = Vec::with_capacity(self.node_count);
@@ -433,13 +469,14 @@ pub struct Placement {
 impl<'a> MeshAsset<'a> {
     pub(super) fn new(parts: Vec<super::StaticMesh<'a>>, model: Option<Model<'_>>) -> Self {
         let id = parts[0].id;
-        let Some(m) = model else {
+        let Some(m) = model.filter(|m| m.rig.is_none()) else {
+            let count = parts.len();
             return Self {
-                is_model: false,
+                is_model: model.is_some(),
                 id,
                 parts,
                 groups: vec![Placement {
-                    parts: 0..1,
+                    parts: 0..count,
                     world: Affine3A::IDENTITY.to_cols_array(),
                 }],
             };

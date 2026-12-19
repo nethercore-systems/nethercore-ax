@@ -201,7 +201,7 @@ In Blender, give the moving objects, attachments and NLA tracks distinct names. 
 crane = "crane/mesh.glb"
 ```
 
-Use `[models]` to keep the pivot and hierarchy even for one object. A rigid glTF or GLB under `[meshes]` with several meshes, primitives, branches or node animations also becomes a model. A simple static chain under `[meshes]` keeps its baked transform. Choose IDs distinct from other [mesh, model and audio IDs](#play-samples-in-update). Skinned assets still use the [single skinned mesh path](#bind-a-motion) with one primitive. This version cannot combine an armature and rigid parts in one file.
+Use `[models]` to keep the pivot and hierarchy even for one object. A rigid glTF or GLB under `[meshes]` with several meshes, primitives, branches or node animations also becomes a model. A simple static chain under `[meshes]` keeps its baked transform. Choose IDs distinct from other [mesh, model and audio IDs](#play-samples-in-update). For an animated character, use [one skin across the weighted parts](#bind-a-motion). Keep rigid props separate and attach them in draw.
 
 ```luau
 -- Inside draw, using the track names from Winch.
@@ -232,13 +232,15 @@ local lamp = pose.Lamp
 
 ### Bind a motion
 
+Declare the character once in `[meshes]`. A body, coat and boots can use separate meshes or material primitives on one glTF skin. Each call draws every piece with the same pose. Use `ax.mesh("runner", world)` to draw at rest, even before you have any clips. Omit the material or pass `nil` to keep each part’s paint. Each part owns its image layers, so a whole-character replacement can specify color and surface factors only.
+
 For ordinary playback, use a unique Blender animation name and a clock in seconds. This keeps working when you retime the motion or edit a key. AX clamps the time to each channel. Keep the tick counter, looping and hit-stop in Game.
 
 ```luau
 ax.mesh("kite", world, nil, "Rise", seconds)
 ```
 
-Export and run `ax-devkit inspect rom game.axrom`. Look under `mesh` for one mesh or find its ID in `meshes`. Match rows in `clips.named`, `clips.bindings` and `clips.ids`.
+Export and run `ax-devkit inspect rom game.axrom`. Look under `mesh` for one mesh or find the first row for its ID in `meshes`. For a shared rig, `models.assets[id].skin` gives the one-based row with `joints` and `clips`. Match rows in `clips.named`, `clips.bindings` and `clips.ids`.
 
 * Names are exact and case-sensitive. Give each skinned action a nonblank name before export. Use an explicit key or ID for duplicate names.
 * To pin the motion across renames and reorders, use its binding. Flight's cyan kite uses `"@f0ab3e5df792f9ab91f5e07bbed848dc"`. Identical motions on the same rig share a binding. Editing targets, interpolation, times or values can change it. Inspect the new export and check the pose before updating the constant.
@@ -246,7 +248,7 @@ Export and run `ax-devkit inspect rom game.axrom`. Look under `mesh` for one mes
 
 ### Attach a mesh to a joint
 
-For an attachment, draw the character with `ax.model` in place of `ax.mesh`. This draws one skinned mesh and returns that instance's read-only joint world transforms. The character world is already included. Position the badge at the joint origin in Blender, or compose a local offset after the joint transform.
+For an attachment, draw the character with `ax.model` in place of `ax.mesh`. This draws the whole character and returns read-only world transforms for its joints and attachment nodes. Keep a named empty such as `KeyClip` under the pelvis in glTF. Its local offset follows the pelvis even though no vertex uses it. You can put a second empty under the first. Use `drawn.KeyClip` directly as the world transform of the prop, including on a second instance running at a different time.
 
 ```luau
 local joints = ax.model("courier", world, {clips = {Run = seconds}})
@@ -298,7 +300,7 @@ local function drawRunner(world, runSeconds, jumpTicks)
 end
 ```
 
-Call `drawRunner` in draw. The samples, world transforms and draw commands last for that view. Budget one unit per pose call, six per joint and, when sampling from the asset, one per joint per clip plus one per channel. Submitting this skin with `ax.model` also costs 27 units for its mesh row. Luau work and temporary tables share the normal draw and heap allowances. For a single clock or rest pose, skip the extra samples and use `ax.model` directly. Use `ax.mesh` when you need no attachments or edits. Keep hit windows and movement in update. Rollback replays update without drawing.
+Call `drawRunner` in draw. The samples, world transforms and draw commands last for that view. Budget one unit per pose call, six per joint and, when sampling from the asset, one per joint per clip plus one per channel. Submitting this skin with `ax.model` also costs 27 units for the first mesh row and four for each additional primitive. Count attachment nodes when budgeting joint work. Luau work and temporary tables share the normal draw and heap allowances. For a single clock or rest pose, skip the extra samples and use `ax.model` directly. Use `ax.mesh` when you need no attachments or edits. Keep hit windows and movement in update. Rollback replays update without drawing.
 
 ### Compatibility and fixtures
 

@@ -54,6 +54,8 @@ pub struct StaticMesh<'a> {
     pub id: &'a str,
     pub bounds: [[f32; 3]; 2],
     pub skin: Option<skin::Skin<'a>>,
+    /// Zero-based primitive index for draws sharing one skin palette.
+    pub skin_part: Option<usize>,
     pub images: Option<Images<'a>>,
     pub material: Option<ImportedMaterial>,
     /// Distance to the earlier primitive owning these layers, zero if unshared.
@@ -122,11 +124,39 @@ impl<'a> StaticMesh<'a> {
         self.data
     }
 
+    pub(super) fn link_rig(
+        mut self,
+        group: Option<super::model::Model<'a>>,
+        part: usize,
+    ) -> Result<Self, &'static str> {
+        let linked = matches!(self.stride, SKINNED | SKIN_SURFACE) && self.skin.is_none();
+        let rig = group.and_then(|m| m.rig);
+        if linked != rig.is_some() || (group.is_some() && self.skin.is_some()) {
+            return Err("skin and model primitive do not match");
+        }
+        if let Some(skin) = rig {
+            self.skin = Some(skin);
+            self.skin_part = Some(part);
+        }
+        Ok(self)
+    }
+
+    /// Later parts of a skinned placement use the palette of its first draw.
+    pub fn shares_pose(&self) -> bool {
+        self.skin_part.is_some_and(|part| part > 0)
+    }
+
+    pub(super) fn validate_weights(&self) -> Result<(), &'static str> {
+        if let Some(skin) = self.skin {
+            skin.validate_vertices(self.vertices().chunks_exact(self.stride))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn with_paint(mut self, owner: Self, back: usize) -> Result<Self, &'static str> {
         let material = owner.material.ok_or("invalid shared model material")?;
         if self.id != owner.id
             || !self.has_surface()
-            || self.skin.is_some()
             || self.images.is_some()
             || owner.images.is_none()
         {
@@ -199,10 +229,10 @@ impl<'a> StaticMesh<'a> {
             .ok_or("short mesh header")?;
         let stride = match header[..4] {
             [1, 0, 12, 0] => STATIC,
-            [2 | 6 | 8, 0, 44, 0] => SKINNED,
+            [2 | 6 | 8 | 11, 0, 44, 0] => SKINNED,
             [3 | 10, 0, 24, 0] => SMOOTH,
             [4 | 10, 0, 64, 0] => SURFACE,
-            [7 | 9 | 10, 0, 96, 0] => SKIN_SURFACE,
+            [7 | 9 | 10 | 11, 0, 96, 0] => SKIN_SURFACE,
             _ => return Err("unsupported mesh version or stride"),
         };
         let (name, data) = rest
@@ -223,14 +253,15 @@ impl<'a> StaticMesh<'a> {
             return Err("invalid mesh counts or length");
         }
         let (data, mut tail) = data.split_at(v * stride + i * 4);
-        let material = (header[0] == 10)
+        let shared = header[0] == 11;
+        let material = (header[0] == 10 || (shared && stride == SKIN_SURFACE))
             .then(|| ImportedMaterial::take(&mut tail))
             .transpose()?;
         let images = if let Some(m) = &material {
             let count = m.maps.into_iter().max().unwrap();
-            // A rigid model can supply local factors and borrow the mapped
+            // A model can supply local factors and borrow the mapped
             // pixels. Admission must resolve this reference before installation.
-            let borrowed = stride == SURFACE && tail.is_empty();
+            let borrowed = (stride == SURFACE || shared) && tail.is_empty();
             let images = (count != 0 && !borrowed)
                 .then(|| Images::take(&mut tail))
                 .transpose()?;
@@ -256,7 +287,7 @@ impl<'a> StaticMesh<'a> {
                 .filter(|i| i.layers == 3)
                 .map(|_| ImportedMaterial::THREE_MAPS)
         });
-        let skin = if matches!(stride, SKINNED | SKIN_SURFACE) {
+        let skin = if !shared && matches!(stride, SKINNED | SKIN_SURFACE) {
             Some(skin::Skin::layout(tail, header[0])?)
         } else if tail.is_empty() {
             None
@@ -269,6 +300,7 @@ impl<'a> StaticMesh<'a> {
             images,
             material,
             material_back: 0,
+            skin_part: None,
             bounds: [point(&header[12..]), point(&header[24..])],
             data,
             vertex_bytes: v * stride,
@@ -522,7 +554,8 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
         }
     }
     if let Some(skin) = mesh.skin {
-        skin.validate(mesh.vertices().chunks_exact(mesh.stride))?;
+        mesh.validate_weights()?;
+        skin.validate()?;
     }
     Ok(mesh.planned_graphics())
 }
@@ -564,7 +597,7 @@ pub(super) struct Source {
     #[serde(default, deserialize_with = "present")]
     pub normals: Option<Vec<[f32; 3]>>,
     #[serde(default, deserialize_with = "present")]
-    pub skin: Option<skin::Source>,
+    pub skin: Option<skin::Binding>,
     #[serde(default, deserialize_with = "present")]
     pub surface: Option<Surface>,
 }
@@ -629,29 +662,46 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
         return Err("expected one normal per vertex");
     }
     let (version, stride) = if let Some(skin) = &skin {
-        if skin.influences.len() != positions.len() {
+        if skin.influences().len() != positions.len() {
             return Err("expected influences for every vertex");
         }
-        if normals.is_some() {
-            if skin.names.is_none()
-                || surface
-                    .as_ref()
-                    .is_none_or(|s| material.is_none() && s.images.is_none())
-            {
-                return Err("use a textured glTF or GLB with named clips for skinned normals");
+        match skin {
+            skin::Binding::Shared { .. } => {
+                if normals.is_some() != surface.is_some() || surface.is_some() != material.is_some()
+                {
+                    return Err("expected a complete surface on a shaded skin part");
+                }
+                (
+                    11,
+                    if surface.is_some() {
+                        SKIN_SURFACE
+                    } else {
+                        SKINNED
+                    },
+                )
             }
-            let version = if skin.names.as_ref().is_some_and(|n| n.len() == 2) {
-                7
-            } else {
-                9
-            };
-            (version, SKIN_SURFACE)
-        } else {
-            let version = skin
-                .names
-                .as_ref()
-                .map_or(2, |n| if n.len() == 2 { 6 } else { 8 });
-            (version, SKINNED)
+            skin::Binding::Inline(skin) if normals.is_some() => {
+                if skin.names.is_none()
+                    || surface
+                        .as_ref()
+                        .is_none_or(|s| material.is_none() && s.images.is_none())
+                {
+                    return Err("use a textured glTF or GLB with named clips for skinned normals");
+                }
+                let version = if skin.names.as_ref().is_some_and(|n| n.len() == 2) {
+                    7
+                } else {
+                    9
+                };
+                (version, SKIN_SURFACE)
+            }
+            skin::Binding::Inline(skin) => {
+                let version = skin
+                    .names
+                    .as_ref()
+                    .map_or(2, |n| if n.len() == 2 { 6 } else { 8 });
+                (version, SKINNED)
+            }
         }
     } else if surface.is_some() {
         (4, SURFACE)
@@ -660,7 +710,11 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
     } else {
         (1, STATIC)
     };
-    let version = if material.is_some() { 10 } else { version };
+    let version = if material.is_some() && version != 11 {
+        10
+    } else {
+        version
+    };
     bytes.extend([version, 0, stride as u8, 0]);
     for count in [positions.len(), triangles.as_flattened().len()] {
         bytes.extend(
@@ -690,7 +744,7 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
             );
         }
         if let Some(skin) = &skin {
-            skin.vertex(i, &mut bytes)?;
+            skin.influences()[i].write(&mut bytes);
         }
     }
     bytes.extend(triangles.into_iter().flatten().flat_map(u32::to_le_bytes));
@@ -708,8 +762,8 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
             bytes.extend_from_slice(layer.as_flattened());
         }
     }
-    if let Some(skin) = skin {
-        skin.encode(&mut bytes, version)?;
+    if let Some(skin::Binding::Inline(skin)) = skin {
+        skin.encode(&mut bytes, version >= 8)?;
     }
     let upload = validate(&bytes)?;
     if let Some(options) = packing {
@@ -725,7 +779,7 @@ pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'sta
         Some(options) if !options.float => source
             .skin
             .as_ref()
-            .map_or(Some(0.), skin::Source::translation_bound),
+            .map_or(Some(0.), skin::Binding::translation_bound),
         _ => None,
     };
     let (mut bytes, upload) = prepare(id, source)?;
@@ -758,8 +812,10 @@ fn fit_triangle() -> Source {
     let mut s = json(include_str!("../../examples/pickup/pose.json")).unwrap();
     s.positions = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
     s.triangles = vec![[0, 1, 2]];
-    let skin = s.skin.as_mut().unwrap();
-    skin.influences = vec![vec![(0, 0.25), (1, 0.75)]; 3];
+    let Some(skin::Binding::Inline(skin)) = &mut s.skin else {
+        unreachable!()
+    };
+    skin.influences = vec![vec![(0, 0.25), (1, 0.75)].try_into().unwrap(); 3];
     skin.names = Some(vec!["first".into(), "second".into()]);
     skin.joints[0].channels[0].clip = 1;
     skin.joints[0].channels.rotate_left(1);
@@ -818,11 +874,10 @@ fn displayed_bounds_cost() {
         if unique {
             let faces = bytes / (3 * (SKINNED + 4));
             s.positions = s.positions.repeat(faces);
-            s.skin
-                .as_mut()
-                .unwrap()
-                .influences
-                .resize(3 * faces, vec![(0, 0.25), (1, 0.75)]);
+            let Some(skin::Binding::Inline(skin)) = &mut s.skin else {
+                unreachable!()
+            };
+            skin.influences.resize(3 * faces, skin.influences[0]);
             s.triangles = (0..faces as u32)
                 .map(|i| [3 * i, 3 * i + 1, 3 * i + 2])
                 .collect();

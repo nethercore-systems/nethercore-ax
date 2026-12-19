@@ -1,5 +1,6 @@
 //! One bounded authoring path. Never give a document URI to the filesystem.
 use super::{Diagnostic, Imported, artwork_file, mesh, mesh_json, read_artwork};
+use crate::cartridge::{model, skin};
 use glam::{DAffine3, DQuat, DVec3};
 use gltf::{
     Accessor,
@@ -261,11 +262,7 @@ impl Document {
                     .keys()
                     .any(|k| matches!(k, Valid(Joints(_) | Weights(_))))
             });
-        if skin && (self.meshes.len() != 1 || self.meshes[0].primitives.len() != 1 || retain) {
-            return Err(
-                "skinned assets currently need one mesh with one primitive in [meshes]".into(),
-            );
-        }
+
         let multi = !skin
             && (retain
                 || self.meshes.len() != 1
@@ -278,7 +275,30 @@ impl Document {
                         .as_ref()
                         .is_some_and(|c| c.len() > 1 || n.mesh.is_some())
                 }));
-        let mut model = multi.then(|| self.hierarchy(data)).transpose()?;
+        let mut inline = None;
+        let mut motion = None;
+        let mut palette = None;
+        let mut model = if skin {
+            let (rig, order) = self.rig(data)?;
+            palette = Some(order);
+            let count: usize = self.meshes.iter().map(|m| m.primitives.len()).sum();
+            if count == 1 && !self.animations.is_empty() {
+                inline = Some(rig);
+                None
+            } else {
+                motion = rig.translation_bound();
+                Some(model::Source {
+                    nodes: Vec::new(),
+                    clips: Vec::new(),
+                    paints: vec![0; count],
+                    rig: Some(rig),
+                })
+            }
+        } else if multi {
+            Some(self.hierarchy(data)?.0)
+        } else {
+            None
+        };
         let basis = if skin || multi {
             DAffine3::IDENTITY
         } else {
@@ -316,7 +336,24 @@ impl Document {
                 {
                     return Err("use two accessors and two bufferViews for a static mesh".into());
                 }
-                let mut source = self.geometry(data, p, &primitive, skin, basis, &mut remaining)?;
+                let locate = |why: String| {
+                    let name = name_suffix(raw.name.as_deref());
+                    format!("mesh {}{name} primitive {index}: {why}", mesh.index())
+                };
+                let mut source = self
+                    .geometry(data, p, &primitive, skin, basis, &mut remaining)
+                    .map_err(locate)?;
+                if let Some(order) = palette.as_deref() {
+                    let influences = self
+                        .influences(p, &primitive, data, source.positions.len(), order)
+                        .map_err(locate)?;
+                    source.skin = Some(if let Some(mut rig) = inline.take() {
+                        rig.influences = influences;
+                        skin::Binding::Inline(rig)
+                    } else {
+                        skin::Binding::Shared { influences, motion }
+                    });
+                }
                 if shaded {
                     let mut shared = false;
                     let mut default = material::Paint::default();
@@ -346,7 +383,8 @@ impl Document {
                         let material = default.defaults;
                         (&mut default, material)
                     };
-                    source.material = (material != inherited).then_some(material);
+                    source.material =
+                        (material != inherited || (skin && model.is_some())).then_some(material);
                     let images = paint.image_bytes();
                     // geometry charged positions and indices. Include the normals
                     // and any UV, tangent and color lanes before expanding them.
@@ -367,10 +405,7 @@ impl Document {
                         paint,
                         shared,
                     )
-                    .map_err(|why| {
-                        let name = name_suffix(raw.name.as_deref());
-                        format!("mesh {}{name} primitive {index}: {why}", mesh.index())
-                    })?;
+                    .map_err(locate)?;
                     if !multi && !skin && self.accessors.len() != p.attributes.len() + 1 {
                         return Err(
                             "use separate views for POSITION, NORMAL, each other accessor and embedded image".into()
@@ -416,7 +451,7 @@ impl Document {
         };
         self.check(&pos, Some(ArrayBuffer))?;
         // Shared accessors can expand many times even from a tiny document.
-        let bytes = pos.count() * 12 + idx.count() * 4;
+        let bytes = pos.count() * if skinned { 44 } else { 12 } + idx.count() * 4;
         *remaining = remaining
             .checked_sub(bytes)
             .ok_or("model exceeds resident budget")?;
@@ -431,17 +466,14 @@ impl Document {
             }
         }
         let reader = source.reader(|_| Some(data));
-        let skin = if skinned {
-            Some(self.rig(source, data, pos.count())?)
-        } else {
+        if !skinned {
             for p in &mut positions {
                 *p = basis
                     .transform_point3(DVec3::from(p.map(f64::from)))
                     .as_vec3()
                     .to_array();
             }
-            None
-        };
+        }
         let indices = reader.read_indices().ok_or("invalid indices")?.into_u32();
         let mut triangles = vec![[0; 3]; idx.count() / 3];
         let (mut min, mut max) = (u32::MAX, 0);
@@ -460,11 +492,11 @@ impl Document {
         }
         Ok(mesh::Source {
             material: None,
-            packing: skin.as_ref().map(|_| Default::default()),
+            packing: skinned.then(Default::default),
             positions,
             triangles,
             normals: None,
-            skin,
+            skin: None,
             surface: None,
         })
     }
