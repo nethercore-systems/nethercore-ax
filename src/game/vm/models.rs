@@ -472,7 +472,8 @@ struct Instance {
     world: [f32; 12],
     first: u32,
     count: u32,
-    hidden: u32,
+    hidden: u16,
+    no_cast: u16,
 }
 
 #[repr(C, packed)]
@@ -484,6 +485,7 @@ impl Instance {
         parent: Affine3A,
         local: Affine3A,
         hidden: bool,
+        no_cast: bool,
     ) -> Result<Self, &'static str> {
         let world = (parent * local).to_cols_array();
         if !scene::valid_world(&world) {
@@ -494,6 +496,7 @@ impl Instance {
             first: node.first,
             count: if hidden { 0 } else { node.count },
             hidden: hidden.into(),
+            no_cast: no_cast.into(),
         })
     }
 }
@@ -507,6 +510,9 @@ unsafe fn emit(
 ) {
     if part.count as usize > total - out.len() {
         unsafe { ffi::lua_error(l) };
+    }
+    if part.no_cast != 0 {
+        draw.surface.flags |= MeshDraw::NO_CAST;
     }
     draw.offset.copy_from_slice(&part.world[9..]);
     draw.basis.copy_from_slice(&part.world[..9]);
@@ -546,7 +552,7 @@ pub(super) unsafe fn append_rest(
                 Affine3A::from_cols_array(&world)
             });
             let local = Affine3A::from_cols_array(&node.local);
-            let part = match Instance::place(node, parent, local, false) {
+            let part = match Instance::place(node, parent, local, false, false) {
                 Ok(part) => part,
                 Err(detail) => {
                     text(l, detail);
@@ -575,7 +581,8 @@ pub(super) unsafe fn append(l: State, draw: MeshDraw, out: &mut Vec<MeshDraw>, t
 }
 
 // Arguments are the existing private mesh list, the root affine, numeric
-// clip clocks, numeric node overrides and an optional material row.
+// clip clocks, numeric node overrides, an optional material row and the
+// root shadow opt-out. Keep the latter independent of material work.
 unsafe fn expand(l: State) -> Result<(), &'static str> {
     unsafe {
         // The validated slice and its charge are pinned by Vm::models
@@ -607,17 +614,23 @@ unsafe fn expand(l: State) -> Result<(), &'static str> {
         };
         charge(l, "model", row + 1, work);
         let times = clip_times(l, clocks);
+        let root_no_cast = ffi::lua_toboolean(l, 6) != 0;
+        ffi::lua_pop(l, 1);
         // Slot 6 is rooted until the batch is installed. Luau does not
         // move buffers and admission requires each parent to precede its child.
         let parts = ffi::lua_newbuffer(l, node_count * size_of::<Instance>()).cast::<Instance>();
         ffi::lua_createtable(l, node_count as _, node_count as _); // 7: poses
         let source = model_bytes(l);
         for (index, node) in rest.iter().enumerate() {
-            let (parent, mut hidden) = if let Some(i) = node.parent() {
+            let (parent, mut hidden, mut no_cast) = if let Some(i) = node.parent() {
                 let parent = parts.add(i).read_unaligned();
-                (Affine3A::from_cols_array(&parent.world), parent.hidden != 0)
+                (
+                    Affine3A::from_cols_array(&parent.world),
+                    parent.hidden != 0,
+                    parent.no_cast != 0,
+                )
             } else {
-                (root, false)
+                (root, false, root_no_cast)
             };
             let local = if dynamic {
                 let row_data = node.node(source);
@@ -639,6 +652,9 @@ unsafe fn expand(l: State) -> Result<(), &'static str> {
                         ffi::lua_rawgeti(l, -1, 4);
                         hidden |= ffi::lua_toboolean(l, -1) != 0;
                         ffi::lua_pop(l, 1);
+                        ffi::lua_rawgeti(l, -1, 5);
+                        no_cast |= ffi::lua_toboolean(l, -1) != 0;
+                        ffi::lua_pop(l, 1);
                     }
                     ffi::lua_pop(l, 1);
                 }
@@ -646,7 +662,7 @@ unsafe fn expand(l: State) -> Result<(), &'static str> {
             } else {
                 Affine3A::from_cols_array(&node.local)
             };
-            let part = Instance::place(node, parent, local, hidden)?;
+            let part = Instance::place(node, parent, local, hidden, no_cast)?;
             if dynamic && part.count != 0 {
                 charge(l, "model", row + 1, part.count * View::MODEL_PART);
             }

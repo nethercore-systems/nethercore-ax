@@ -662,6 +662,12 @@ pub struct MeshBatch<'a> {
     count: u32,
 }
 
+impl MeshBatch<'_> {
+    pub fn instance_count(&self) -> usize {
+        self.count as usize
+    }
+}
+
 impl<'a> MeshStreams<'a> {
     pub fn upload<'m>(
         &mut self,
@@ -728,11 +734,21 @@ struct Layer<'a> {
 #[derive(Default)]
 pub struct MeshStats {
     pub draws: usize,
+    pub bind_groups: usize,
     pub pipeline_binds: usize,
     pub view_uploads: usize,
 }
 
-/// The color and depth passes consume identical geometry and instance runs.
+impl std::ops::AddAssign for MeshStats {
+    fn add_assign(&mut self, pass: Self) {
+        self.draws += pass.draws;
+        self.bind_groups += pass.bind_groups;
+        self.pipeline_binds += pass.pipeline_binds;
+        self.view_uploads += pass.view_uploads;
+    }
+}
+
+/// Color and depth share the uploaded geometry and instance buffers.
 #[must_use = "finish the pass to draw transparent layers"]
 pub struct MeshPass<'a> {
     pass: w::RenderPass<'a>,
@@ -896,6 +912,27 @@ impl<'a> MeshPass<'a> {
     }
 
     pub fn submit(&mut self, batch: &MeshBatch<'a>) {
+        self.submit_ranges(batch, std::iter::once(0..batch.count));
+    }
+
+    /// Reuse the color streams and one bind group for all casting spans.
+    pub fn submit_casters(
+        &mut self,
+        batch: &MeshBatch<'a>,
+        ranges: impl Iterator<Item = std::ops::Range<u32>>,
+    ) {
+        assert!(self.caster);
+        let mut ranges = ranges.peekable();
+        if ranges.peek().is_some() {
+            self.submit_ranges(batch, ranges);
+        }
+    }
+
+    fn submit_ranges(
+        &mut self,
+        batch: &MeshBatch<'a>,
+        ranges: impl Iterator<Item = std::ops::Range<u32>>,
+    ) {
         let MeshBatch {
             renderer,
             mesh,
@@ -967,6 +1004,7 @@ impl<'a> MeshPass<'a> {
             entries[count] = entry(1, poses.as_entire_binding());
             count += 1;
         }
+        self.stats.bind_groups += 1;
         let group = device.create_bind_group(&w::BindGroupDescriptor {
             label: Some("mesh view"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -983,7 +1021,7 @@ impl<'a> MeshPass<'a> {
                 group,
             });
         } else {
-            self.issue(pipeline, &group, batch);
+            self.issue(pipeline, &group, batch, ranges);
         }
     }
 
@@ -996,12 +1034,23 @@ impl<'a> MeshPass<'a> {
                 .then(a.order.cmp(&b.order))
         });
         for layer in layers {
-            self.issue(&layer.batch.renderer.blended, &layer.group, &layer.batch);
+            self.issue(
+                &layer.batch.renderer.blended,
+                &layer.group,
+                &layer.batch,
+                std::iter::once(0..layer.batch.count),
+            );
         }
         self.stats
     }
 
-    fn issue(&mut self, pipeline: &w::RenderPipeline, group: &w::BindGroup, batch: &MeshBatch<'_>) {
+    fn issue(
+        &mut self,
+        pipeline: &w::RenderPipeline,
+        group: &w::BindGroup,
+        batch: &MeshBatch<'_>,
+        ranges: impl Iterator<Item = std::ops::Range<u32>>,
+    ) {
         let MeshBatch {
             mesh,
             draws,
@@ -1022,8 +1071,11 @@ impl<'a> MeshPass<'a> {
         const { assert!(size_of::<Draw>() >= size_of::<Surface>()) };
         pass.set_vertex_buffer(2, surfaces.as_ref().unwrap_or(draws).slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), w::IndexFormat::Uint32);
-        pass.draw_indexed(0..mesh.count, 0, 0..batch.count);
-        self.stats.draws += 1;
+        for instances in ranges {
+            debug_assert!(instances.start < instances.end && instances.end <= batch.count);
+            pass.draw_indexed(0..mesh.count, 0, instances);
+            self.stats.draws += 1;
+        }
     }
 }
 

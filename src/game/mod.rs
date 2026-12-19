@@ -190,6 +190,20 @@ pub struct MeshDraw {
 }
 
 impl MeshDraw {
+    // Use a spare flag in the recording rather than widening every draw.
+    // This placement control never reaches the GPU material.
+    const NO_CAST: u32 = 32;
+
+    pub fn casts_shadow(&self) -> bool {
+        self.surface.flags & Self::NO_CAST == 0
+    }
+
+    pub fn color_surface(&self) -> ax_graphics::Surface {
+        let mut surface = self.surface;
+        surface.flags &= !Self::NO_CAST;
+        surface
+    }
+
     pub fn is_standard(&self) -> bool {
         self.rgb.is_none() || self.standard.is_some()
     }

@@ -44,6 +44,30 @@ impl Frame<'_> {
     }
 }
 
+/// The color planner may have reordered commands into shared batches.
+pub(super) fn submit<'a>(
+    pass: &mut MeshPass<'a>,
+    batches: &[MeshBatch<'a>],
+    mut commands: &[Command<'_>],
+) {
+    for batch in batches {
+        let (rows, rest) = commands.split_at(batch.instance_count());
+        commands = rest;
+        let mut start = 0;
+        let runs = rows.chunk_by(|a, b| a.draw.casts_shadow() == b.draw.casts_shadow());
+        pass.submit_casters(
+            batch,
+            runs.filter_map(|run| {
+                let end = start + run.len() as u32;
+                let range = start..end;
+                start = end;
+                run[0].draw.casts_shadow().then_some(range)
+            }),
+        );
+    }
+    debug_assert!(commands.is_empty());
+}
+
 impl<'a> Scene<'a> {
     pub(super) fn prepare_shadows<'f>(
         &self,
@@ -75,7 +99,7 @@ impl<'a> Scene<'a> {
         for (i, view) in plan.views.iter().enumerate() {
             let (batch, rest) = commands.split_at(view.meshes.len());
             commands = rest;
-            if batch.is_empty() || view.shadows[0].is_none() {
+            if view.shadows[0].is_none() || !batch.iter().any(|cmd| cmd.draw.casts_shadow()) {
                 continue;
             }
             // A split-screen camera or HUD change doesn't affect the light
@@ -107,8 +131,14 @@ impl<'a> Scene<'a> {
             for cmd in batch {
                 let part = &self.assets[cmd.draw.asset];
                 let n = part.joints();
-                if stride.replace(n) != Some(n) {
-                    uniforms += 1;
+                if cmd.draw.casts_shadow() {
+                    if stride.replace(n) != Some(n) {
+                        uniforms += 1;
+                    }
+                } else if !cmd.draw.is_standard() {
+                    // Unlit scenery that neither casts nor receives should
+                    // not change the light's fit or depth precision.
+                    continue;
                 }
                 if let Some([lo, hi]) = &mut bounds {
                     let pose = &plan.palettes[cmd.palette_start..][..n];
@@ -225,7 +255,7 @@ impl<'a> Scene<'a> {
         side: u32,
     ) -> Option<usize> {
         let mut work = 0usize;
-        for cmd in batch {
+        for cmd in batch.iter().filter(|c| c.draw.casts_shadow()) {
             let part = &self.assets[cmd.draw.asset];
             let pose = &plan.palettes[cmd.palette_start..][..part.joints()];
             let (area, _) = part

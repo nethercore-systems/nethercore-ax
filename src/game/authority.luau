@@ -139,6 +139,12 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
     local function position(v)
         return type(v) == "number" and math.abs(v) <= 3.4028234663852886e38
     end
+    -- CPU placement bit in MeshDraw, stripped before material upload.
+    local NO_CAST = 32
+    local function cast_flag(value)
+        assert(type(value) == "boolean", "expected boolean cast_shadow")
+        return if value then 0 else NO_CAST
+    end
     local function glow(value)
         assert(position(value) and value >= 0, "expected nonnegative glow")
         return value
@@ -532,10 +538,13 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             assert(data, "expected a model or skinned mesh ID")
             assert(type(world) == "table" and #world == 12, "expected affine model world")
             local clocks, overrides, strength, slot, time, pose, edits
+            local flags = 0
             if options ~= nil then
                 assert(type(options) == "table", "expected model options")
                 for kind, values in next, options do
-                    if kind == "glow" then
+                    if kind == "cast_shadow" then
+                        flags = cast_flag(values)
+                    elseif kind == "glow" then
                         strength = glow(values)
                     elseif kind == "materials" then
                         edits = material_controls(data, id, values)
@@ -566,18 +575,19 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                             if not index then error("Unknown node " .. name .. " on " .. id) end
                             assert(type(part) == "table", "expected local node controls")
                             for field, v in next, part do
-                                if field == "visible" then
-                                    assert(type(v) == "boolean", "expected boolean visibility")
+                                if field == "visible" or field == "cast_shadow" then
+                                    assert(type(v) == "boolean", "expected boolean visible or cast_shadow")
                                 else
                                     assert(field == "rotation" or field == "translation" or field == "scale", "unknown model node control")
                                     local n = if field == "rotation" then 4 else 3
                                     assert(type(v) == "table" and #v == n, "expected XYZ or XYZW")
                                 end
                             end
-                            overrides[index] = {part.translation, part.rotation, part.scale, part.visible == false}
+                            overrides[index] = {part.translation, part.rotation, part.scale,
+                                part.visible == false, part.cast_shadow == false}
                         end
                     else
-                        error("expected clips, nodes, pose, materials or glow in model options")
+                        error("expected clips, nodes, pose, materials, glow or cast_shadow in model options")
                     end
                 end
             end
@@ -585,6 +595,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 assert(not (pose and clocks), "use either pose or clips")
                 local matrices, joints = data.pose(data.nodes, world, slot, time, pose, meshes[0] + 1)
                 ax.mesh(id, world, if strength then {glow=strength} else nil)
+                meshes[#meshes][12] = flags
                 meshes[#meshes][27] = matrices
                 if edits then meshes[#meshes][-1] = edits end
                 meshes[-1] += data.nodes.count
@@ -598,16 +609,16 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 record("mesh", meshes[0] + 1, nil, nil)
                 surface = {[9] = 1, [10] = 1, [11] = strength, [17] = assets[id][1], [-1] = edits}
             end
-            return data.submit(meshes, world, clocks, overrides, surface)
+            return data.submit(meshes, world, clocks, overrides, surface, flags ~= 0)
         end,
-        mesh = function(x, y, z, rgb, clip, seconds)
+        mesh = function(x, y, z, rgb, clip, seconds, options)
             assert(meshes, "mesh requires draw")
             local named = type(x) == "string"
             local id, asset, world = defaultID, default, nil
             if named then
                 id, asset, world = x, assets[x], y
                 assert(asset and type(world) == "table" and #world == 12, "expected mesh ID and affine world")
-                x,y,z,rgb,clip,seconds = world[10],world[11],world[12],z,rgb,clip
+                x,y,z,rgb,clip,seconds,options = world[10],world[11],world[12],z,rgb,clip,seconds
             else
                 assert(assetCount <= 1, "specify a mesh ID")
             end
@@ -654,6 +665,16 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 surfaceFlags = if material.vertex_color then 1 else 0
                 if material.blend == "additive" then surfaceFlags += 16 end
                 baseMap, orm, normal = material.base_map or 0, material.orm or 0, material.normal or 0
+            end
+            if type(clip) == "table" and seconds == nil and options == nil then
+                options, clip = clip, nil
+            end
+            if options ~= nil then
+                assert(type(options) == "table", "expected mesh options")
+                for key, value in next, options do
+                    assert(key == "cast_shadow", "expected cast_shadow in mesh options")
+                    surfaceFlags += cast_flag(value)
+                end
             end
             -- An omitted material selects this asset's imported settings.
             assert((world or (position(x) and position(y) and position(z))) and (rgb == nil or integer(rgb, 0, 16777215)))

@@ -223,6 +223,8 @@ fn local_membership_is_frozen_and_only_visible_in_draw() {
         "ax.light('spot',{})",
         "ax.light('point',{position={0,0,1},range=1,shadows=true})",
         "ax.light('ambient',{shadows=true})",
+        "ax.mesh(0,0,0,nil,{cast_shadow=0})",
+        "ax.mesh(0,0,0,123,{cast_shadows=false})",
         "ax.light('directional',{toward={1,0,0},shadows=1})",
         "ax.light('spot',{position={0,0,0},direction={1,0,0},range=2,outer=math.pi/2,shadows=true})",
         "for i=1,5 do ax.light('spot',{position={0,0,0},direction={1,0,0},range=2,shadows=true}) end",
@@ -276,7 +278,8 @@ fn standard_material_copies_and_rejects_overrides() {
             ax.mesh(0,0,0,signal)
             signal.glow = 0
             local rgb = {0.5, 0.89, 6}
-            ax.mesh(0,0,0,{base=0, emission=rgb, blend="additive", vertex_color=true})
+            ax.mesh(0,0,0,{base=0, emission=rgb, blend="additive", vertex_color=true},
+                {cast_shadow=ax.view().slot==2})
             rgb[1] = 0
             if ax.view().slot == 1 then
                 local t = {3e150,0,4e150}
@@ -324,8 +327,10 @@ fn standard_material_copies_and_rejects_overrides() {
     assert_eq!((draws[2].rgb, draws[2].surface.glow), (None, 0.5));
     assert_eq!(draws[3].surface.emissive, [0.5, 0.89, 6.]);
     assert_eq!(draws[3].surface.glow, 0.);
+    assert!(!draws[3].casts_shadow());
+    assert!(views[1].meshes[3].casts_shadow());
     assert_eq!(
-        draws[3].surface.flags,
+        draws[3].color_surface().flags,
         ax_graphics::Surface::ADDITIVE | ax_graphics::Surface::VERTEX_COLOR
     );
     for invalid in [

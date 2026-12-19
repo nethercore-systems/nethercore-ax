@@ -236,7 +236,16 @@ Use `ax.light("ambient", {intensity = 0})` alone to see just emission and unlit 
 
 Set `shadows = true` on a directional light or spot to let walls block it. Shadows default to off. A shadowed spot needs `outer` strictly below π/2. Ambient and point lights do not take this option. The development profile supports four shadowed lights in total per view, enough for four torches. A fifth fails the draw.
 
-Submit the blockers in each view that needs their shadows, even if the camera cannot see them. Opaque faces and solid parts of a cutout cast shadows. On an alpha-blended face, only fully opaque samples cast. Additive surfaces never cast. Standard materials receive shadows, including blended surfaces. Unlit geometry casts but stays its original color. A shadow removes only its own light’s direct contribution. Ambient, emission and other lights still work.
+Submit the blockers in each view that needs their shadows, even if the camera cannot see them. Opaque faces and solid parts of a cutout cast shadows. On an alpha-blended face, only fully opaque samples cast. Additive surfaces never cast. Standard materials receive shadows, including blended surfaces. Unlit geometry casts by default and stays its original color. A shadow removes only its own light’s direct contribution. Ambient, emission and other lights still work.
+
+To keep a backdrop visible without blocking a light, pass `cast_shadow=false` on the placement. It applies to all lights in this view. Lit surfaces still receive shadows. For `ax.mesh`, pass the options after the material (use `nil` for imported surfaces) or after the clip and time when animating. For `ax.model`, set it on the whole placement or on a rigid subtree. A child cannot re-enable casting disabled by a parent.
+
+```luau
+ax.mesh("sky", world, 0x3388cc, {cast_shadow=false})
+ax.mesh("flag", pole, nil, "Wave", seconds, {cast_shadow=false})
+ax.model("horizon", farWorld, {cast_shadow=false})
+ax.model("stadium", world, {nodes={Skyline={cast_shadow=false}}})
+```
 
 For example, raise the cube in [Room](../examples/pickup/room.toml) from 0.5 to 2 metres and aim the directional light above at the floor. From the Top camera the shadow moves away from the cube even though its outline stays fixed. For finer shadows keep the lit world compact and choose a spot range close to the desired reach. See [shadow costs and fallback](render-measurements.md#shadows-61).
 
@@ -275,7 +284,7 @@ local lamp = pose.Lamp
 ```
 
 * `ax.nodes(id)` returns the same read-only hierarchy on every call for that ID. AX prepares the tables and name lookups during load, before the first module runs. Iterate from 1 to `nodes.count` in parent-first order. A node has `name`, a one-based `parent` or nil for a root, `primitives` and rest-local `translation`, `rotation`, `scale`. An unnamed static node has an empty name and no name lookup. An empty socket has zero primitives. Resolve names again after reimport.
-* `ax.model(id, world)` uses the rest pose. For both `ax.model` and `ax.mesh`, supply a finite column-major 3×3 basis followed by finite XYZ translation. The basis must be invertible, including after composition with each node. The optional third argument applies clip times in seconds, clamped per channel. Two active clips targeting the same property of one node cause a draw error. Controls in `nodes` replace the sampled local properties before parent composition. Supply XYZ translation in metres, a unit XYZW quaternion or positive XYZ scale. Set `visible=false` to hide the subtree. Controls last one call.
+* `ax.model(id, world)` uses the rest pose. For both `ax.model` and `ax.mesh`, supply a finite column-major 3×3 basis followed by finite XYZ translation. The basis must be invertible, including after composition with each node. The optional third argument applies clip times in seconds, clamped per channel. Two active clips targeting the same property of one node cause a draw error. Controls in `nodes` replace the sampled local properties before parent composition. Supply XYZ translation in metres, a unit XYZW quaternion or positive XYZ scale. Set `visible=false` to hide the subtree or [`cast_shadow=false`](#light-a-view) to keep it visible without casting shadows. Controls last one call.
 * To brighten all visible parts of one instance, add `glow = 0.36` alongside `clips` or `nodes` in the options table. Each part keeps its own [paint](#use-a-blender-material). A positive glow adds one shared 27-unit material row to the inspector estimate.
 * The returned read-only table contains world transforms by index and by node name, including hidden nodes. Use these for attachments during draw. Keep clocks and collision decisions in the simulation. `ax.mesh(id, world)` can also draw the whole model at rest. Omit the material to retain each part’s imported settings. An explicit color or material replaces them across the model. Image layer numbers are local to individual primitives.
 * Use an exact, unique track name from this model as a key in `clips`. For names with spaces, write `clips = {["Raise Arm"] = 0.5}`. Run `ax-devkit inspect rom game.axrom` and find `models.assets.crane.clips.named` for the names and durations. An unknown or ambiguous name fails in draw. Use just one key per motion.
