@@ -11,7 +11,7 @@ mod bitmap;
 mod pose;
 use ax_core::cartridge::{
     Rom, StaticMesh,
-    budget::{Pool, Reservation},
+    budget::{OwnedReservation, Pool, Reservation},
 };
 use ax_core::game::{MeshDraw, Motion, Screen, Viewports};
 use ax_core::input::MAX_SLOTS;
@@ -57,6 +57,8 @@ pub struct Recording {
     screen: Screen,
     pub(super) used_standard: bool,
     views: Vec<View>,
+    // Peer and confirmed-picture paths precharge their bounded histories.
+    charge: Option<OwnedReservation>,
     owner: Weak<AtomicBool>,
 }
 
@@ -86,17 +88,21 @@ impl Recording {
         game: &mut super::Game,
         seats: &[Option<u8>],
         screen: Screen,
+        budgets: &Budgets,
     ) -> Result<bool> {
         let tick = game.frame() - 1;
         if !self.views.is_empty() && self.tick == tick && self.screen == screen {
             return Ok(false);
         }
-        // Release the last drawing before filling the same reserved slot.
-        drop(std::mem::take(&mut self.views));
-        self.views = game.draw_at(seats, screen).map_err(|error| {
+        // A resize replaces the recording. Never charge or retain both.
+        self.views = Vec::new();
+        self.charge = None;
+        let (views, charge) = game.record_at(seats, screen, budgets).map_err(|error| {
             let failure = Failure::from(error);
             if tick < 0 { failure } else { failure.at(tick) }
         })?;
+        self.views = views;
+        self.charge = Some(charge);
         self.used_standard |= self.standard_draws() != 0;
         self.tick = tick;
         self.screen = screen;
@@ -122,9 +128,10 @@ impl Generation {
         game: &mut super::Game,
         seats: &[Option<u8>],
         screen: Screen,
+        budgets: &Budgets,
     ) -> Result<Recording> {
         let mut frame = self.pending();
-        frame.refresh(game, seats, screen)?;
+        frame.refresh(game, seats, screen, budgets)?;
         Ok(frame)
     }
 
@@ -139,6 +146,7 @@ impl Generation {
             screen: Screen::HEADLESS,
             used_standard: false,
             views,
+            charge: None,
             owner: Arc::downgrade(&self.0),
         }
     }
@@ -1716,7 +1724,7 @@ pub fn show(
         if asset.mesh().is_none()
             && let Some((game, seats)) = &mut host.preview
             && host.frames[0]
-                .refresh(game, seats, Screen::HEADLESS)
+                .refresh(game, seats, Screen::HEADLESS, budgets)
                 .is_ok()
         {
             check_mesh(asset, host.frames)?;
@@ -1960,7 +1968,7 @@ impl<'a> Host<'a> {
         if !size.contains(&0)
             && let Some((game, seats)) = &mut self.preview
         {
-            self.frames[0].refresh(game, seats, Screen::new(size))?;
+            self.frames[0].refresh(game, seats, Screen::new(size), self.budgets)?;
             check_mesh(asset, self.frames)?;
         }
         let (instance, surface) =
@@ -2160,11 +2168,11 @@ impl<'a> Host<'a> {
                     scale: scene.scale,
                 };
                 if let Some((game, seats)) = &mut self.preview {
-                    frame.refresh(game, seats, screen)?;
+                    frame.refresh(game, seats, screen, self.budgets)?;
                 }
                 #[cfg(windows)]
                 if let Some(offline) = &mut self.offline {
-                    frame.refresh(&mut offline.game, &offline.locals, screen)?;
+                    frame.refresh(&mut offline.game, &offline.locals, screen, self.budgets)?;
                 } else if let Some(peer) = &mut self.peer {
                     self.display.refresh(frame, peer, screen)?;
                 } else if self.local.is_some() && (frame.views.is_empty() || frame.screen != screen)
@@ -2287,7 +2295,7 @@ fn refresh(
         size,
         scale: scene.scale,
     };
-    if !screen.size.contains(&0) && current.refresh(game, slots, screen)? {
+    if !screen.size.contains(&0) && current.refresh(game, slots, screen, scene.budgets)? {
         window.set_title(&seats.title());
         window.request_redraw();
     }
@@ -2416,11 +2424,10 @@ fn surface_admission() {
     let mut game = super::pickup(&mut slot);
     let rom = slot.installed().unwrap();
     let seats = [Some(1), Some(2)];
-    let _recording = super::reserve_views(&b, seats.len() * CHECK_SIZES.len()).unwrap();
     let generation = Generation::default();
     let mut frames = CHECK_SIZES.map(|size| {
         generation
-            .draw(&mut game, &seats, Screen::new(size))
+            .draw(&mut game, &seats, Screen::new(size), &b)
             .unwrap()
     });
     struct Probe<'a>(Host<'a>, bool);

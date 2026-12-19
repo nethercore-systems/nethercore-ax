@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     ActionSchema, Checkpoint, Game, InputSession, MAX_STALLS, WINDOW, direct::PeerFrame,
-    local::Seats, local_history, reserve_views,
+    local::Seats, local_history,
 };
 use std::time::Duration;
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
@@ -74,7 +74,6 @@ pub fn play(
         crate::audio::Route::Live,
         None,
     )?;
-    let _charge = reserve_views(budgets, offline.locals.len())?;
     let mute = offline.sound.as_ref().and_then(crate::audio::Output::mute);
     install(events, asset, budgets, seats, Some(offline), None, mute)
 }

@@ -107,6 +107,7 @@ impl From<Fault> for Failure {
     fn from(error: Fault) -> Self {
         match error {
             Fault::Compiler => Self::host("compiler_stopped", "entry").phase("compile"),
+            Fault::RecordingMemory => Self::host("recording_memory", "graphics"),
             Fault::TargetSize => presentation::unsupported("target_size"),
             Fault::Callback(name) => Self::rom("missing_callback", name).phase("load"),
             Fault::Invalid(_) => Self::rom("invalid_source", "entry").phase("compile"),
@@ -234,17 +235,7 @@ fn local_history(
 }
 
 fn recorded_bytes(views: &Vec<View>) -> usize {
-    views.capacity() * size_of::<View>()
-        + views
-            .iter()
-            .map(|v| {
-                v.rects.capacity() * size_of::<[i32; 5]>()
-                    + v.local_lights.capacity() * size_of::<ax_graphics::LocalLight>()
-                    + v.meshes.capacity() * size_of::<ax_core::game::MeshDraw>()
-                    + v.joints.capacity() * size_of::<[f32; 16]>()
-                    + v.hud.capacity() * size_of::<ax_graphics::canvas::Quad>()
-            })
-            .sum::<usize>()
+    views.capacity() * size_of::<View>() + views.iter().map(View::payload_bytes).sum::<usize>()
 }
 
 fn reserve_views(budgets: &Budgets, count: usize) -> Result<Reservation<'_>> {
@@ -574,18 +565,11 @@ impl<'a> Run<'a> {
         };
         let capacity = screens.len() * (usize::from(graphics) + usize::from(check && ticks > 1));
         let generation = graphics.then(presentation::Generation::default);
-        let mut charges = Vec::with_capacity(capacity);
         let mut frames = Vec::with_capacity(capacity);
         let mut record = |game: &mut Game| {
             let generation = generation.as_ref().expect("graphics check");
             for &screen in screens {
-                // Only the current draw can still fill every seat's allowance.
-                // Retain earlier ticks and sizes at their actual capacities.
-                let mut charge = reserve_views(budgets, seats.len())?;
-                let frame = generation.draw(game, &seats, screen)?;
-                charge.shrink_to(frame.retained_bytes());
-                charges.push(charge);
-                frames.push(frame);
+                frames.push(generation.draw(game, &seats, screen, budgets)?);
             }
             Ok(())
         };
@@ -641,8 +625,7 @@ impl<'a> Run<'a> {
                 frames.sort_unstable_by_key(|frame| frame.order());
                 presentation::check_mesh(rom, &frames)?;
             } else {
-                // A live camera can refill its recording at every redraw.
-                charges.push(reserve_views(budgets, seats.len())?);
+                // Wait for the window's actual drawable size.
                 frames.push(generation.pending());
             }
             let graphics = if split {
@@ -719,7 +702,6 @@ impl<'a> Run<'a> {
                 report
             };
             drop(frames);
-            drop(charges);
             slot.unload();
             self.graphics = Some(graphics);
         }
@@ -1271,6 +1253,23 @@ fn draw_receipt_reserves_both_vectors() {
     drop(run);
     assert_eq!(budgets.usage(Pool::Temporary).live, 0);
     println!("receipt held {bytes} bytes through serialization, released to zero");
+
+    // The graphics path overlaps only one worst-case camera with the
+    // completed camera. Reject the second one cleanly and retry at exact fit.
+    let peak = actual + View::RECORDING_BYTES;
+    let pressure = budgets.reserve(Pool::Temporary, (32 << 20) - peak).unwrap();
+    let one = budgets.reserve(Pool::Temporary, 1).unwrap();
+    let generation = presentation::Generation::default();
+    let draw = |game: &mut Game| generation.draw(game, &seats, Screen::HEADLESS, &budgets);
+    assert_eq!(draw(&mut game).err().unwrap().reason, "recording_memory");
+    assert_eq!(budgets.remaining(Pool::Temporary), peak - 1);
+    drop(one);
+    let frame = draw(&mut game).unwrap();
+    drop(pressure);
+    assert_eq!(frame.retained_bytes(), payload);
+    assert_eq!(budgets.usage(Pool::Temporary).live, payload);
+    drop(frame);
+    assert_eq!(budgets.usage(Pool::Temporary).live, 0);
 }
 
 #[test]
