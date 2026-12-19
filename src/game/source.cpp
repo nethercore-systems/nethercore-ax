@@ -8,10 +8,13 @@ using namespace Luau;
 
 struct Policy : AstVisitor {
     unsigned line = 0;
+    const char* reason = nullptr;
 
-    bool reject(Location location) {
-        if (!line || location.begin.line + 1 < line)
+    bool reject(Location location, const char* message) {
+        if (!line || location.begin.line + 1 < line) {
             line = location.begin.line + 1;
+            reason = message;
+        }
         return false;
     }
 
@@ -28,14 +31,18 @@ struct Policy : AstVisitor {
         }
         return true;
     }
-    bool visit(AstStatForIn* node) override { return reject(node->location); }
-    bool visit(AstStatClass* node) override { return reject(node->location); }
-    bool visit(AstExprInterpString* node) override { return reject(node->location); }
+    static constexpr auto reservedClass = "Game reserves the name class";
+    static constexpr auto backticks = "Game does not support backtick strings. Use quoted strings";
+    bool visit(AstStatForIn* node) override {
+        return reject(node->location, "Game does not support generic for loops. For an array use for i = 1, count do and read items[i]");
+    }
+    bool visit(AstStatClass* node) override { return reject(node->location, reservedClass); }
+    bool visit(AstExprInterpString* node) override { return reject(node->location, backticks); }
     bool visit(AstExprUnary* node) override {
-        return node->op != AstExprUnary::Op::Len || reject(node->location);
+        return node->op != AstExprUnary::Op::Len || reject(node->location, "Game does not support #. Keep an explicit count");
     }
     bool arithmetic(AstExprBinary::Op op, Location location) {
-        return op != AstExprBinary::Op::Pow || reject(location);
+        return op != AstExprBinary::Op::Pow || reject(location, "Game does not support ^ or ^=");
     }
     bool visit(AstExprBinary* node) override { return arithmetic(node->op, node->location); }
     bool visit(AstStatCompoundAssign* node) override { return arithmetic(node->op, node->location); }
@@ -43,7 +50,8 @@ struct Policy : AstVisitor {
 } // namespace
 
 // Return 0 for admitted, positive for policy refusal, negative for parse failure.
-extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_t lines) noexcept {
+// A refusal points only to a static diagnostic, never a token or AST allocation.
+extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_t lines, const char** reason) noexcept {
     try {
         Allocator allocator;
         AstNameTable names(allocator);
@@ -59,11 +67,15 @@ extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_
                 comments[token.location.begin.line] = token.location.begin.column + 1;
             if (token.type == Lexeme::Name) {
                 std::string_view name(token.name);
-                if (name == "require" || name == "loadstring" || name == "loadfile" || name == "dofile" || name == "class")
-                    policy.reject(token.location);
+                if (name == "require" || name == "loadstring" || name == "loadfile" || name == "dofile")
+                    policy.reject(token.location, "Game reserves require, loadstring, loadfile and dofile. Use --@import for project modules");
+                if (name == "class")
+                    policy.reject(token.location, Policy::reservedClass);
             }
-            if (token.type == Lexeme::InterpStringSimple || token.type == Lexeme::Attribute || token.type == Lexeme::AttributeOpen)
-                policy.reject(token.location);
+            if (token.type == Lexeme::InterpStringSimple)
+                policy.reject(token.location, Policy::backticks);
+            if (token.type == Lexeme::Attribute || token.type == Lexeme::AttributeOpen)
+                policy.reject(token.location, "Game does not support attributes");
         }
         auto result = Parser::parse(text, size, names, allocator);
         if (!result.errors.empty())
@@ -76,9 +88,10 @@ extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_
             directive.remove_prefix(first);
             auto name = directive.substr(0, directive.find_first_of(" \t\r\n\v\f"));
             if (name == "optimize" || name == "native")
-                policy.reject(comment.location);
+                policy.reject(comment.location, "Game does not support --!optimize or --!native directives");
         }
         result.root->visit(&policy);
+        *reason = policy.reason;
         return int(policy.line);
     } catch (...) {
         return INT_MIN;

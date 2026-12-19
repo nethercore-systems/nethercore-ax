@@ -219,7 +219,7 @@ pub(super) fn game(policy: &Value) -> Game {
         if !refused
             || !rejection
                 .as_deref()
-                .is_some_and(|s| s.contains("unsupported Game syntax or runtime import"))
+                .is_some_and(|s| s.contains("main.luau:1: Game reserves") && s.contains(name))
         {
             panic!(
                 "{}",

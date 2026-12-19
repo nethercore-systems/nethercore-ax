@@ -2,39 +2,74 @@
 #[cfg(test)]
 mod corpus;
 
+use std::ffi::{CStr, c_char};
+use std::fmt;
+
 unsafe extern "C" {
-    fn ax_parse(text: *const u8, size: usize, comments: *mut u32, lines: usize) -> i32;
+    fn ax_parse(
+        text: *const u8,
+        size: usize,
+        comments: *mut u32,
+        lines: usize,
+        reason: *mut *const c_char,
+    ) -> i32;
+}
+
+#[derive(Debug)]
+pub(crate) enum Rejection {
+    Syntax(u32),
+    Policy(u32, &'static str),
+    Stopped,
+}
+
+impl fmt::Display for Rejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax(line) => write!(f, "{line}: invalid Game syntax"),
+            Self::Policy(line, why) => write!(f, "{line}: {why}"),
+            Self::Stopped => f.write_str("1: Game parser stopped"),
+        }
+    }
 }
 
 // Export needs real line comments even on failure: diagnose bad declarations
 // before their uses. Launch doesn't need to collect any locations.
-pub(crate) fn parse(source: &str, comments: &mut [u32]) -> i32 {
+pub(crate) fn parse(source: &str, comments: &mut [u32]) -> Result<(), Rejection> {
     if source.len() > i32::MAX as usize
         || crate::cartridge::check_text(source.as_bytes(), 0).is_err()
     {
-        return -1;
+        return Err(Rejection::Syntax(1));
     }
     if let Some(index) = source.lines().position(|line| line.contains('\r')) {
-        return -(index as i32 + 1);
+        return Err(Rejection::Syntax(index as u32 + 1));
     }
-    // SAFETY: ax_parse only borrows the input and writes within the supplied
-    // comment columns. It catches C++ exceptions and retains neither pointer.
-    unsafe {
+    let mut reason = std::ptr::null();
+    // SAFETY: ax_parse borrows these buffers only for the call, writes at
+    // most comments.len() columns and catches all C++ exceptions.
+    let status = unsafe {
         ax_parse(
             source.as_ptr(),
             source.len(),
             comments.as_mut_ptr(),
             comments.len(),
+            &mut reason,
         )
+    };
+    match status {
+        0 => Ok(()),
+        i32::MIN => Err(Rejection::Stopped),
+        n if n < 0 => Err(Rejection::Syntax(n.unsigned_abs())),
+        _ if reason.is_null() => Err(Rejection::Stopped),
+        n => {
+            // SAFETY: the visitor returns only static, NUL-terminated messages.
+            let why = unsafe { CStr::from_ptr(reason) }
+                .to_str()
+                .map_err(|_| Rejection::Stopped)?;
+            Err(Rejection::Policy(n as u32, why))
+        }
     }
 }
 
 pub fn check_source(source: &str) -> mlua::Result<()> {
-    match parse(source, &mut []) {
-        0 => Ok(()),
-        line => Err(mlua::Error::runtime(format!(
-            "{}: unsupported or invalid Game syntax",
-            line.unsigned_abs()
-        ))),
-    }
+    parse(source, &mut []).map_err(|e| mlua::Error::runtime(e.to_string()))
 }

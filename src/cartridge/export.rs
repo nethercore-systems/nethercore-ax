@@ -950,15 +950,52 @@ struct Declarations {
     fields: scene::Schema,
 }
 
+fn manifest_line(text: &str, span: Option<Range<usize>>) -> usize {
+    let at = span.map_or(0, |range| range.start);
+    1 + text.as_bytes()[..at]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+}
+
+// The document's asset lookup has one namespace. Use the parsed keys for
+// both locations, including quoted keys and the original root mesh form.
+fn check_asset_ids(
+    text: &str,
+    root: &toml_edit::Table,
+    mesh: Option<&str>,
+) -> Result<(), Diagnostic> {
+    let tables = ["meshes", "models", "trackers", "streams", "samples"]
+        .map(|kind| (kind, root.get(kind).and_then(Item::as_table)));
+    for (i, &(kind, table)) in tables.iter().enumerate() {
+        let Some(table) = table else { continue };
+        for (id, _) in table {
+            let error = |why: String| {
+                let here = manifest_line(text, table.key(id).and_then(|k| k.span()));
+                Diagnostic::located(kind, Some(id), "id", format!("ax.toml:{here}: {why}"))
+            };
+            check_id(id).map_err(|e| error(e.describe("asset", id)))?;
+            let (other, key) = if mesh == Some(id) {
+                (format!("mesh = {id:?}"), root.key("mesh"))
+            } else if let Some((prior, key)) = tables[..i]
+                .iter()
+                .find_map(|&(prior, t)| Some((prior, t?.key(id)?)))
+            {
+                (format!("[{prior}].{id}"), Some(key))
+            } else {
+                continue;
+            };
+            let there = manifest_line(text, key.and_then(|k| k.span()));
+            return Err(error(format!(
+                "[{kind}].{id} conflicts with {other} at ax.toml:{there}. Give each asset a distinct ID."
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
-    let detail = |span: Option<Range<usize>>, reason: &str| {
-        let at = span.map_or(0, |range| range.start);
-        let line = 1 + text.as_bytes()[..at]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count();
-        format!("ax.toml:{line}: {reason}")
-    };
+    let detail = |span, reason: &str| format!("ax.toml:{}: {reason}", manifest_line(text, span));
     let doc =
         Document::parse(text).map_err(|e| detail(e.span(), "invalid TOML or duplicate key"))?;
     let root = doc.as_table();
@@ -1013,6 +1050,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 .ok_or_else(|| field("mesh", "expected a 1-32 byte mesh ID, not a path"))
         })
         .transpose()?;
+    check_asset_ids(text, root, mesh_id.as_deref())?;
     let source = match root.get("mesh_source") {
         None => "mesh.json",
         Some(item) if mesh_id.is_some() && item.as_str() == Some(gltf::NAME) => gltf::NAME,
@@ -1053,11 +1091,11 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             let (folder, file) = value
                 .as_str()
                 .and_then(|s| s.split_once('/'))
-                .filter(|(dir, _)| valid_id(id) && file_stem(dir) && folders.insert(*dir))
+                .filter(|(dir, _)| file_stem(dir) && folders.insert(*dir))
                 .ok_or_else(|| {
                     field(
                         key,
-                        "use distinct IDs and project folders, e.g. id = 'folder/mesh.glb'",
+                        "use distinct project folders, e.g. id = 'folder/mesh.glb'",
                     )
                 })?;
             let source = match file {
@@ -1076,9 +1114,6 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         }
     }
     mesh.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-    if mesh.windows(2).any(|p| p[0].id == p[1].id) {
-        return Err(field("models", "mesh and model IDs must be distinct"));
-    }
     let mut atlases = Vec::new();
     if let Some(item) = root.get("atlases") {
         let invalid = || {
@@ -1125,12 +1160,6 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             .filter(|t| (1..=255).contains(&t.len()))
             .ok_or_else(|| field("trackers", "expected [trackers] with 1-255 module IDs"))?;
         for (id, value) in table {
-            if !valid_id(id) || ids.binary_search(&id).is_ok() {
-                return Err(field(
-                    "trackers",
-                    "use a valid tracker ID distinct from the mesh",
-                ));
-            }
             let name = value
                 .as_str()
                 .filter(|n| filename(n, &["mod", "s3m", "xm", "it"]))
@@ -1150,7 +1179,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             trackers.insert(id.to_owned(), name.to_owned());
         }
     }
-    let streams = streams::declarations(root.get("streams"), root.get("samples"), &ids, &trackers)?;
+    let streams = streams::declarations(root.get("streams"), root.get("samples"))?;
     let duration = root
         .get("duration_seconds")
         .map(|item| {

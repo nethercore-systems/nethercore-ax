@@ -1,4 +1,4 @@
-use super::{Diagnostic, document, trackers, valid_id};
+use super::{Diagnostic, document};
 use crate::cartridge::{
     opus::{self, STEP, Usage},
     qoa, samples,
@@ -41,8 +41,6 @@ pub(super) fn source_name(name: &str) -> bool {
 pub(super) fn declarations(
     streams: Option<&Item>,
     samples: Option<&Item>,
-    mesh: &[&str],
-    modules: &trackers::Inputs,
 ) -> Result<Inputs, Diagnostic> {
     let mut inputs = Inputs::new();
     for (section, item, effect) in [("streams", streams, false), ("samples", samples, true)] {
@@ -62,31 +60,6 @@ pub(super) fn declarations(
             })?;
         for (id, value) in table {
             let error = |field, why| Diagnostic::at(section, id, field, why);
-            if !valid_id(id) {
-                return Err(Diagnostic::located(
-                    section,
-                    Some(id),
-                    "id",
-                    if effect {
-                        "expected a valid, distinct sample ID"
-                    } else {
-                        "expected a valid, distinct stream ID"
-                    },
-                ));
-            }
-            if mesh.binary_search(&id).is_ok()
-                || modules.contains_key(id)
-                || inputs.contains_key(id)
-            {
-                return Err(error(
-                    "id",
-                    if effect {
-                        "sample ID already used by another asset"
-                    } else {
-                        "stream ID already used by a mesh or tracker"
-                    },
-                ));
-            }
             let row = value.as_inline_table();
             if let Some(row) = row {
                 for (field, _) in row {
