@@ -97,13 +97,50 @@ impl Screen {
             scale: Scale::Integer,
         }
     }
+}
 
-    /// Half-open strips partition every column, including odd target widths.
-    pub fn rect(self, count: usize, index: usize) -> [u32; 4] {
-        let [w, h] = self.size;
-        let edge = |i: usize| (i as u64 * u64::from(w) / count as u64) as u32;
-        let left = edge(index);
-        [left, 0, edge(index + 1) - left, h]
+/// One partition for Game dimensions, scene projection, HUD clipping and display.
+/// The slots fill the cells left to right, then top to bottom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Viewports {
+    pub count: usize,
+    columns: u32,
+    rows: u32,
+}
+
+impl Viewports {
+    pub fn new(count: usize, grid: bool) -> Self {
+        let n = count.max(1) as u32;
+        let columns = if grid { (n - 1).isqrt() + 1 } else { n };
+        Self {
+            count,
+            columns,
+            rows: n.div_ceil(columns),
+        }
+    }
+
+    pub fn for_views(views: &[View]) -> Self {
+        Self::new(views.len(), views.first().is_some_and(|v| v.grid))
+    }
+
+    pub fn fits(self, [w, h]: [u32; 2]) -> bool {
+        w >= self.columns && h >= self.rows
+    }
+
+    /// Largest cell, including odd final pixels. Reuse one attachment for all views.
+    pub fn extent(self, [w, h]: [u32; 2]) -> [u32; 2] {
+        [w.div_ceil(self.columns), h.div_ceil(self.rows)]
+    }
+
+    pub fn rect(self, [w, h]: [u32; 2], index: usize) -> [u32; 4] {
+        let span = |i: u32, size: u32, parts: u32| {
+            let edge = |j: u32| (u64::from(j) * u64::from(size) / u64::from(parts)) as u32;
+            (edge(i), edge(i + 1) - edge(i))
+        };
+        let i = index as u32;
+        let (left, width) = span(i % self.columns, w, self.columns);
+        let (top, height) = span(i / self.columns, h, self.rows);
+        [left, top, width, height]
     }
 }
 
@@ -149,6 +186,8 @@ pub struct View {
     pub slot: Option<u8>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub grid: bool,
     /// Filled rectangles in painter order: view-local x, y, width, height, RGB24.
     pub rects: Vec<[i32; 5]>,
     /// Translation in metres, linear RGB24 and optional seconds for the resolved clip.
@@ -388,7 +427,7 @@ impl Game {
             locals[i] = s;
         }
         let image = vm.save();
-        let mut views = Vec::with_capacity(slots.len());
+        let mut views: Vec<View> = Vec::with_capacity(slots.len());
         for (i, &slot) in slots.iter().enumerate() {
             let result = vm.draw(slot, locals, screen, i);
             vm.restore(&image).map_err(Fault::Host)?;
@@ -397,6 +436,11 @@ impl Game {
                 return Err(error);
             }
             let view = result?;
+            // Each draw starts from the same image. A seat-dependent choice
+            // would give different cameras ownership of the same pixels.
+            if views.first().is_some_and(|first| first.grid != view.grid) {
+                return Err(Fault::Guest("draw", None));
+            }
             let shared = view.shared;
             views.push(view);
             if shared {

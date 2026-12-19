@@ -10,7 +10,7 @@ mod diagnostic;
 mod hud;
 mod models;
 
-use super::{Context, Fault, Game, Motion, Outcome, OutcomeKind, Screen, Sound, View};
+use super::{Context, Fault, Game, Motion, Outcome, OutcomeKind, Screen, Sound, View, Viewports};
 use crate::{
     Sample,
     cartridge::scene::{Property, Scene},
@@ -465,16 +465,25 @@ impl Vm {
         index: usize,
     ) -> Result<View, Fault> {
         const RESULTS: usize = 8;
-        // Directional capacity, four screen inputs and at most one canvas transform (three results).
+        // Directional capacity, screen mapping and at most one canvas transform (three results).
         // List work shares the interpreter budget through record_draw.
         if screen.size.contains(&0) {
             return Err(Fault::TargetSize);
         }
-        // If fewer columns than seats are available, only a shared screen
-        // can fit. Let the game select it without exposing a zero aspect.
-        let shared_only = (screen.size[0] as usize) < locals.len();
-        let count = if shared_only { 1 } else { locals.len().max(1) };
-        let [_, _, width, height] = screen.rect(count, index);
+        // A narrow target may still fit a grid or a shared screen. Avoid
+        // exposing zero dimensions before Game has chosen its layout.
+        let split = Viewports::new(locals.len(), false);
+        let grid = Viewports::new(locals.len(), true);
+        let dimensions = |layout: Viewports| {
+            if layout.fits(screen.size) {
+                let [_, _, w, h] = layout.rect(screen.size, index);
+                [w, h]
+            } else {
+                screen.size
+            }
+        };
+        let [width, height] = dimensions(split);
+        let [grid_width, grid_height] = dimensions(grid);
         let mut available = View::RECORDING_BYTES - size_of::<View>();
         let mut camera = None;
         let mut lights = None;
@@ -484,6 +493,7 @@ impl Vm {
         let list = ptr::from_ref(&*self.hud);
         let mut canvas = None;
         let mut shared = false;
+        let mut tiled = false;
         let fixed = (RESULTS + 9 + 1 + 4 + 3 + locals.len()) as u32;
         if let Some(capture) = &self.diagnostics {
             capture.begin_view(index, fixed);
@@ -504,14 +514,16 @@ impl Vm {
             // survives this call, even if Luau aborts inside the wrapper.
             ffi::lua_pushlightuserdata(l, list.cast_mut().cast());
             ffi::lua_pushcclosure(l, record_draw, 1);
-            for value in [width, height, screen.size[0]] {
+            for value in [width, height, screen.size[0], grid_width, grid_height] {
                 ffi::lua_pushnumber(l, value.into());
             }
             ffi::lua_pushboolean(l, i32::from(screen.scale == Scale::Fit));
             ffi::lua_pushcfunction(l, canvas_transform);
             ffi::lua_pushinteger(l, ax_graphics::DIRECTIONAL_LIMIT as _);
-            guest_call(l, 10, RESULTS as _);
-            shared = ffi::lua_toboolean(l, -1) != 0;
+            guest_call(l, 12, RESULTS as _);
+            let layout = ffi::lua_tointeger(l, -1);
+            shared = layout == 1;
+            tiled = layout == 2;
             ffi::lua_pop(l, 1);
             let number = |i: usize| {
                 ffi::lua_rawgeti(l, -1, (i + 1) as _);
@@ -690,8 +702,9 @@ impl Vm {
             }
         });
         let hud = self.hud.take();
+        let layout = if tiled { grid } else { split };
         let painted = match painted {
-            Ok(()) if shared_only && !shared => Err(Fault::TargetSize),
+            Ok(()) if !shared && !layout.fits(screen.size) => Err(Fault::TargetSize),
             other => other,
         };
         if let Some(capture) = &self.diagnostics {
@@ -704,6 +717,7 @@ impl Vm {
             lights,
             slot: if shared { None } else { slot },
             shared,
+            grid: tiled,
             rects,
             meshes,
             joints,

@@ -12,7 +12,7 @@ fn split_views_cover_each_column_once() {
             let span = width.div_ceil(n);
             let mut edge = 0;
             for i in 0..count {
-                let [x, _, w, _] = Screen::new([width, 256]).rect(count, i);
+                let [x, _, w, _] = Viewports::new(count, false).rect([width, 256], i);
                 assert_eq!(x, edge);
                 assert!((width / n..=span).contains(&w));
                 assert!(x + span <= width);
@@ -23,51 +23,66 @@ fn split_views_cover_each_column_once() {
     }
 }
 
-// Distinct adjacent strips make a one-column leak visible. Read every
+// Distinct adjacent cells make a one-pixel leak visible. Read every
 // pixel on the GPU path used to present a reduced frame, including seams.
 fn split_edges(scene: &Scene<'_>) {
     let device = &scene.device;
-    let blit = Blit::strips(device, scene.format);
-    for (width, views) in [(1923u32, 2), (1919, 3), (1597, 4), (4095, 16)] {
-        let reduced = width.div_ceil(2);
-        let colors = |w| {
-            (0..w)
-                .map(|x| {
-                    let seat = ((x + 1) * views - 1) / w;
-                    if seat % 2 == 0 {
-                        [255u8, 0, 0, 255]
+    let blit = Blit::regions(device, scene.format);
+    for (width, height, views, cols, rows) in [
+        (1923u32, 1u32, 2, 2, 1),
+        (1919, 1, 3, 3, 1),
+        (1597, 1, 4, 4, 1),
+        (4095, 1, 16, 16, 1),
+        (641, 359, 3, 2, 2),
+        (639, 361, 4, 2, 2),
+        (707, 311, 16, 4, 4),
+    ] {
+        let display = [width, height];
+        let reduced = display.map(|v| v.div_ceil(2));
+        let layout = Viewports::new(views, rows > 1);
+        let colors = |[w, h]: [u32; 2]| {
+            (0..w * h)
+                .map(|i| {
+                    let col = ((i % w + 1) * cols - 1) / w;
+                    let row = ((i / w + 1) * rows - 1) / h;
+                    if row * cols + col >= views as u32 {
+                        [0, 0, 0, 255]
                     } else {
-                        [0, 255, 0, 255]
+                        [255 * (col % 2) as u8, 255 * (row % 2) as u8, 255, 255]
                     }
                 })
                 .collect::<Vec<_>>()
         };
         let input = texture(
             device,
-            [reduced, 1],
+            reduced,
             scene.format,
             U::TEXTURE_BINDING | U::COPY_DST,
         );
         let output = texture(
             device,
-            [width, 1],
+            display,
             scene.format,
             U::RENDER_ATTACHMENT | U::COPY_SRC,
         );
         scene.queue.write_texture(
             input.as_image_copy(),
             colors(reduced).as_flattened(),
-            Default::default(),
+            w::TexelCopyBufferLayout {
+                bytes_per_row: Some(reduced[0] * 4),
+                ..Default::default()
+            },
             input.size(),
         );
+        let pitch = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = device.create_buffer(&w::BufferDescriptor {
             label: None,
-            size: u64::from(width) * 4,
+            size: u64::from(pitch) * u64::from(height),
             usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let mut encoder = device.create_command_encoder(&Default::default());
-        let strips = strip_buffer(device, [width, 1], [reduced, 1], views as usize).unwrap();
+        let regions = region_buffer(device, display, reduced, layout).unwrap();
         let source = blit.source(device, &input.create_view(&Default::default()));
         {
             let out = output.create_view(&Default::default());
@@ -75,13 +90,16 @@ fn split_edges(scene: &Scene<'_>) {
                 color_attachments: &[Some(attachment(&out, w::Color::BLACK))],
                 ..Default::default()
             });
-            blit.draw_strips(&mut pass, &source, &strips);
+            blit.draw_regions(&mut pass, &source, &regions);
         }
         encoder.copy_texture_to_buffer(
             output.as_image_copy(),
             w::TexelCopyBufferInfo {
                 buffer: &buffer,
-                layout: Default::default(),
+                layout: w::TexelCopyBufferLayout {
+                    bytes_per_row: Some(pitch),
+                    ..Default::default()
+                },
             },
             output.size(),
         );
@@ -90,10 +108,13 @@ fn split_edges(scene: &Scene<'_>) {
         scene.drain().unwrap();
         map_ready(rx).unwrap();
         let bytes = buffer.get_mapped_range(..).unwrap();
-        for (x, (actual, expected)) in bytes.chunks_exact(4).zip(colors(width)).enumerate() {
-            assert_eq!(actual, expected, "width {width}, {views} views, x={x}");
+        let pixels = bytes
+            .chunks_exact(pitch as usize)
+            .flat_map(|row| row.chunks_exact(4).take(width as usize));
+        for (i, (actual, expected)) in pixels.zip(colors(display)).enumerate() {
+            assert_eq!(actual, expected, "{display:?}, {views} views, pixel {i}");
         }
-        println!("backing {reduced} -> {width}, {views} strips without leaks");
+        println!("backing {reduced:?} -> {display:?}, {views} views without leaks");
     }
 }
 

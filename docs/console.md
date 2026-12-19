@@ -281,9 +281,13 @@ Console tries native resolution first. If an interactive frame would exceed the 
 
 ## Local views
 
-The Console supplies the ordered player slots on this machine. In `draw`, choose the layout before recording the scene. A fighter can request one full screen with `ax.view("shared")`. A shooter can use `ax.view("split")` for a camera and HUD per local player. Existing `ax.view()` calls read the current view, initially slot-bound. A single player gets the full screen either way.
+The Console supplies the ordered player slots on this machine. In `draw`, choose a layout before the camera, lights, geometry or HUD. All local cameras must choose the same layout for this frame. `ax.view()` reads the current view, initially a single player's column.
 
-Use the returned view's `width` and `height` in drawable pixels and `aspect` (width divided by height). A shared view and a spectator use the full display. Split views divide at whole columns, so two players at 1001×607 get widths 500 and 501. A split needs at least one pixel column per local player. Narrower targets return `target_size` unless the game chooses a shared view. Recompute framing in each draw. Resizing or switching F10 may call draw again without advancing the game.
+* `ax.view("shared")` draws once for everyone on this machine, as in a fighting game.
+* `ax.view("split")` keeps the default side-by-side columns. Two local players at 1001×607 get widths 500 and 501.
+* `ax.view("grid")` places local players left to right, then top to bottom. Two players share one row. Three or four use a 2×2 grid. At 1280×720 each cell is 640×360. With local slots 1, 3 and 4, slot 4 is at bottom left and bottom right stays black. For larger groups, the number of columns is the square root of the local count rounded up. AX uses only as many rows as needed.
+
+Use the returned `width` and `height` in drawable pixels and `aspect` (width divided by height). A solo player or spectator gets the full display. Boundaries round down to whole pixels. A layout needs at least one pixel per row and column or returns `target_size`. Recompute framing in each draw. Resizing or switching F10 may call draw again without advancing the game.
 
 `ax-console draw` uses 1920×1080 by default. Add `--size 1001x607` after any `--local-slots` or `--spectator` and before `--out` to check other sizes without a GPU. Add `--fit` after the size for fractional scaling. Try the same options with `check-texture` to inspect actual pixels. [Room's guide](../examples/pickup/ROOM.txt) shows camera framing, corner anchors and the canvas mapping.
 
@@ -291,7 +295,7 @@ Use the returned view's `width` and `height` in drawable pixels and `aspect` (wi
 local function draw()
     local v = ax.view()
     -- Share the results screen. During play each local player sees their own hand.
-    v = ax.view(if v.sample.finished then "shared" else "split")
+    v = ax.view(if v.sample.finished then "shared" else "grid")
     for i = 1, ax.session().player_count do
         drawHand(i, v.slot == i)
     end
@@ -555,6 +559,23 @@ Windows 11 (build 26200): `cargo test --locked --release --bin ax-console local:
 Call `ax_core::game::init_compiler();` as the first statement of `main`, before parsing arguments, opening files or starting application services. The [Console](../apps/console/main.rs) already does this. It opts the executable into running its own bounded compiler children. In a child the call handles compilation and exits; only the parent continues into application startup. Keep the executable and its directory trusted and stable.
 
 Use `Game::start` for admitted source or `Game::from_rom` for a validated ROM. Without the bootstrap, both refuse compilation before spawning a process or starting a VM. A library that doesn't control `main` must leave setup to the executable, not register during a Game launch. Run `cargo test --locked -p ax-core --test game_embedding` for the [standalone host and unconfigured control](../tests/game_embedding.rs).
+
+## Check a HUD color
+
+Use these two calls in an otherwise empty `draw`, with no logical canvas. The first tints an opaque white texel. Both tints are packed **linear** `0xRRGGBBAA`. Frame checks compare the final **sRGB** bytes.
+
+```luau
+ax.sprite(1, 1, 1, 1, 1, 0, 0, 320, 240, 0xff766aff)
+ax.text(2, "P1", 8, 8, 0x102441ff)
+```
+
+Export and run `ax-console run game.axrom --session session.json --ticks 2 --neutral --frames hud.json --out colors` with this `hud.json`. The first pixel checks the background and the second checks the P, with one byte of tolerance per channel. Substituting [255, 118, 106, 255] for the first color produces `pixel_mismatch`.
+
+```json
+{"version":1,"profile":"vulkan","view":"slot:1","size":[320,240],"frames":[
+  {"at":"confirmed:1","pixels":[[25,25,[255,181,173,255],1],[8,8,[71,105,138,255],1]]}
+]}
+```
 
 ## Capture confirmed frames without a window
 
