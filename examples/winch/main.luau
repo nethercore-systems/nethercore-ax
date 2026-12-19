@@ -39,7 +39,9 @@ local function draw()
         local time = if carrying then s.tick else s.drops[seat]
         local offset = time - target[seat]
         local sweep = math.clamp(0.5 + offset / 360, 0, 1)
+        local color = colors[seat]
         local pose = ax.model(stand.mesh, stand.world, {
+            materials = {Ivory = {tint = color}},
             clips = {
                 SwingMotion = sweep, ReachMotion = 1 - math.abs(2 * sweep - 1),
                 LowerMotion = math.clamp(1 - math.abs(offset) / 100, 0, 1),
@@ -48,7 +50,6 @@ local function draw()
             nodes = {Freight = {visible = carrying}},
         })
         local p = pose[lamp]
-        local color = colors[seat]
         ax.mesh("lamp", {0.11,0,0, 0,0.11,0, 0,0,0.11, p[10],p[11],p[12]}, color)
 
         local x = if seat == 1 then 80 else 240

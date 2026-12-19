@@ -34,12 +34,19 @@ impl Trs {
     }
 }
 
+// Each part has at least one u32 in the directory. The resident budget
+// leaves the high bit of the part count free for the optional slot table.
+const MATERIALS: usize = 1 << 31;
+
 pub(super) struct Source {
     pub nodes: Vec<Part>,
     pub rig: Option<skin::Source>,
     pub clips: Vec<String>,
     // A zero owns its paint. Positive indices reference an earlier primitive.
     pub paints: Vec<u32>,
+    // Authored identity is independent of which part owns the texture.
+    pub materials: Vec<String>,
+    pub slots: Vec<u32>,
 }
 
 pub(super) struct Part {
@@ -67,11 +74,36 @@ impl Source {
             .as_ref()
             .and_then(|s| s.names.as_ref())
             .map_or(self.clips.len(), Vec::len);
-        for n in [0, first, parts, self.nodes.len(), clips] {
+        let tagged = if self.materials.is_empty() {
+            parts
+        } else {
+            parts | MATERIALS
+        };
+        for n in [0, first, tagged, self.nodes.len(), clips] {
             out.extend(word(n)?);
         }
         debug_assert_eq!(self.paints.len(), parts);
         out.extend(self.paints.iter().copied().flat_map(u32::to_le_bytes));
+        if !self.materials.is_empty() {
+            debug_assert_eq!(self.slots.len(), parts);
+            out.extend(word(self.materials.len())?);
+            // Keep glTF order for numeric slots. The second array gives a
+            // search order for exact labels, with ties in declaration order.
+            let mut end = 0;
+            for label in &self.materials {
+                end += label.len();
+                out.extend(word(end)?);
+            }
+            let mut sorted: Vec<_> = (0..self.materials.len()).collect();
+            sorted.sort_by_key(|&i| &self.materials[i]);
+            for i in sorted {
+                out.extend(word(i)?);
+            }
+            for label in &self.materials {
+                out.extend(label.as_bytes());
+            }
+            out.extend(self.slots.iter().copied().flat_map(u32::to_le_bytes));
+        }
         if let Some(rig) = self.rig {
             rig.encode(out, false)?;
         } else {
@@ -155,8 +187,107 @@ pub(crate) struct Model<'a> {
     pub node_count: usize,
     pub clip_count: usize,
     paints: &'a [u8],
+    pub materials: Materials<'a>,
     pub clip_bytes: &'a [u8],
     pub node_bytes: &'a [u8],
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Materials<'a> {
+    pub count: usize,
+    pub names: &'a [u8],
+    pub(super) slots: &'a [u8],
+}
+
+impl<'a> Materials<'a> {
+    fn read(bytes: &mut &'a [u8], parts: usize) -> Result<Self> {
+        let count = number(bytes)?;
+        if count == 0 || count > parts {
+            return Err("invalid model material count");
+        }
+        let start = *bytes;
+        let ends = take(bytes, count.checked_mul(4).ok_or("invalid material index")?)?;
+        let len = u32::from_le_bytes(*ends.last_chunk().unwrap()) as usize;
+        take(bytes, ends.len())?; // search order
+        take(bytes, len)?;
+        let names = &start[..start.len() - bytes.len()];
+        let slots = take(bytes, parts * 4)?;
+        Ok(Self {
+            count,
+            names,
+            slots,
+        })
+    }
+
+    fn validate(self) -> Result<()> {
+        if self.slots().any(|slot| slot > self.count) {
+            return Err("unknown model material slot");
+        }
+        let (ends, order, names) = Self::index(self.names, self.count);
+        let names = std::str::from_utf8(names).map_err(|_| "invalid UTF-8 in material name")?;
+        let mut prev = 0;
+        for &end in ends {
+            let end = u32::from_le_bytes(end) as usize;
+            if end < prev || !names.is_char_boundary(end) {
+                return Err("invalid material name range");
+            }
+            prev = end;
+        }
+        // Strict order by (name, slot) also proves this is a permutation.
+        let mut last = None;
+        for &slot in order {
+            let i = u32::from_le_bytes(slot) as usize;
+            if i >= self.count {
+                return Err("invalid material name index");
+            }
+            let item = (Self::label(ends, names.as_bytes(), i), i);
+            if last.is_some_and(|key| key >= item) {
+                return Err("unsorted material name index");
+            }
+            last = Some(item);
+        }
+        Ok(())
+    }
+
+    fn index(data: &[u8], count: usize) -> (&[[u8; 4]], &[[u8; 4]], &[u8]) {
+        let (ends, rest) = data.split_at(count * 4);
+        let (order, names) = rest.split_at(count * 4);
+        (ends.as_chunks().0, order.as_chunks().0, names)
+    }
+
+    fn label<'b>(ends: &[[u8; 4]], names: &'b [u8], i: usize) -> &'b [u8] {
+        let offset = |n: usize| u32::from_le_bytes(ends[n]) as usize;
+        &names[if i == 0 { 0 } else { offset(i - 1) }..offset(i)]
+    }
+
+    /// As for clip bindings, zero means that the name is ambiguous.
+    pub fn lookup(data: &[u8], count: usize, key: &[u8]) -> Option<u32> {
+        let (ends, order, names) = Self::index(data, count);
+        let at = |&slot: &[u8; 4]| Self::label(ends, names, u32::from_le_bytes(slot) as usize);
+        let i = order.partition_point(|slot| at(slot) < key);
+        let slot = order.get(i)?;
+        if at(slot) != key || std::str::from_utf8(key).ok()?.trim().is_empty() {
+            return None;
+        }
+        Some(if order.get(i + 1).is_some_and(|s| at(s) == key) {
+            0
+        } else {
+            u32::from_le_bytes(*slot) + 1
+        })
+    }
+
+    pub fn labels(self) -> impl ExactSizeIterator<Item = &'a str> {
+        let (ends, _, names) = Self::index(self.names, self.count);
+        (0..self.count).map(move |i| {
+            std::str::from_utf8(Self::label(ends, names, i)).expect("validated material name")
+        })
+    }
+
+    pub fn slots(self) -> impl ExactSizeIterator<Item = usize> + 'a {
+        self.slots
+            .chunks_exact(4)
+            .map(|v| u32::from_le_bytes(v.try_into().unwrap()) as usize)
+    }
 }
 
 pub(crate) struct Bindings<'a> {
@@ -253,18 +384,25 @@ impl<'a> Model<'a> {
     pub(crate) fn read(data: &mut &'a [u8]) -> Result<Self> {
         let mut body = block(data)?;
         let first = number(&mut body)?;
-        let parts = number(&mut body)?;
+        let tagged = number(&mut body)?;
+        let parts = tagged & !MATERIALS;
         let node_count = number(&mut body)?;
         let clip_count = number(&mut body)?;
         let paints = take(&mut body, parts.checked_mul(4).ok_or("invalid model size")?)?;
         if parts == 0 {
             return Err("invalid model counts");
         }
+        let materials = if tagged & MATERIALS != 0 {
+            Materials::read(&mut body, parts)?
+        } else {
+            Materials::default()
+        };
         if node_count == 0 {
             return Ok(Self {
                 first,
                 parts,
                 paints,
+                materials,
                 rig: Some(skin::Skin::read(body, None, clip_count)?),
                 node_count,
                 clip_count: 0,
@@ -287,6 +425,7 @@ impl<'a> Model<'a> {
             node_count,
             clip_count,
             paints,
+            materials,
             clip_bytes: &names[..names.len() - body.len()],
             node_bytes: body,
         })
@@ -317,6 +456,7 @@ impl<'a> Model<'a> {
     }
 
     pub(super) fn validate(self) -> Result<()> {
+        self.materials.validate()?;
         for i in 0..self.parts {
             if self
                 .paint(i)

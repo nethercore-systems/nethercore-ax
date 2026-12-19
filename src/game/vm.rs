@@ -31,7 +31,7 @@ pub(super) struct Vm {
     arena: Rc<Arena>,
     meter: Box<Meter>,
     hud: Box<hud::List>,
-    _models: Option<Rc<crate::cartridge::AssetBytes>>,
+    models: Option<Rc<crate::cartridge::AssetBytes>>,
     _skins: Option<Rc<crate::cartridge::AssetBytes>>,
     diagnostics: Option<Diagnostics>,
     #[cfg(test)]
@@ -81,7 +81,9 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
         }
         let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
         let (name, fields) = match CStr::from_ptr(kind).to_bytes() {
-            b"clip" => diagnostic::clip_fault(l),
+            b"clip" => diagnostic::lookup_fault(l, "clip"),
+            b"material" => diagnostic::lookup_fault(l, "material"),
+            b"modulate" => ("model", 2),
             b"rect" => ("rect", View::RECT_FIELDS),
             // Only an explicit RGB factor or emissive texture adds four
             // values. Imported defaults and numeric glow keep the short row.
@@ -224,7 +226,7 @@ impl Vm {
             arena,
             meter: Box::default(),
             hud: Box::default(),
-            _models: rom.and_then(|r| r.models.clone()),
+            models: rom.and_then(|r| r.models.clone()),
             _skins: rom
                 .filter(|_| !motions.is_empty())
                 .map(|r| Rc::clone(&r.mesh)),
@@ -288,11 +290,22 @@ impl Vm {
                 } else if let Some(skin) = mesh.skin {
                     let ((bindings, ids), &hierarchy) = keys.next().expect("prepared skin");
                     models::push_skin(l, skin, bindings, ids, hierarchy);
+                    if model.is_none() && mesh.material.is_some() {
+                        int_field(l, c"material_count", 1);
+                    }
                     ffi::lua_rawseti(l, -2, 3);
                     if let Some(model) = model {
                         ffi::lua_pushinteger(l, model.parts as _);
                         ffi::lua_rawseti(l, -2, 4);
                     }
+                }
+                if let Some(m) = model.filter(|m| m.materials.count > 0) {
+                    ffi::lua_rawgeti(l, -1, 3);
+                    models::push_materials(l, m);
+                    let table = rom.and_then(|r| r.models.as_deref()).expect("model table");
+                    int_field(l, c"material_count", m.materials.count as _);
+                    int_field(l, c"slot_offset", table.slot_offset(m.materials) as _);
+                    ffi::lua_pop(l, 1);
                 }
                 ffi::lua_rawset(l, -3);
                 count += 1;
@@ -515,6 +528,7 @@ impl Vm {
         let mut meshes = Vec::new();
         let mut joints = Vec::new();
         let list = ptr::from_ref(&*self.hud);
+        let directory = self.models.clone();
         let mut canvas = None;
         let mut shared = false;
         let mut tiled = false;
@@ -611,6 +625,7 @@ impl Vm {
                         basis: [0.; 9],
                         offset: [0.; 3],
                         rgb: None,
+                        factors: None,
                         motion: Motion::Rest,
                         standard: None,
                         surface: ax_graphics::Surface::default(),
@@ -696,6 +711,7 @@ impl Vm {
                     basis,
                     offset: [x, y, z],
                     rgb: color,
+                    factors: None,
                     motion,
                     standard: lit.then_some([rough, metal, spec]),
                     surface: ax_graphics::Surface {
@@ -707,6 +723,7 @@ impl Vm {
                         maps: [base, orm, normal, light[3]].map(|id| id as u32),
                     },
                 };
+                let start = meshes.len();
                 match ffi::lua_rawgeti(l, -1, 0) {
                     ffi::LUA_TBUFFER => models::append(l, draw, &mut meshes, total),
                     ffi::LUA_TNIL if meshes.len() < total => meshes.push(draw),
@@ -721,6 +738,32 @@ impl Vm {
                         }
                     }
                     _ => ffi::lua_error(l),
+                }
+                ffi::lua_pop(l, 1);
+                // Rigid ranges and skin placements now share the same primitive keys.
+                if ffi::lua_rawgeti(l, -1, -1) == ffi::LUA_TTABLE {
+                    let offset = (ffi::lua_rawgeti(l, -1, 0) == ffi::LUA_TNUMBER)
+                        .then(|| ffi::lua_tointeger(l, -1) as usize);
+                    ffi::lua_pop(l, 1);
+                    for part in &mut meshes[start..] {
+                        // A single inline skin has one implicit material slot.
+                        let slot = offset.map_or(1, |offset| {
+                            directory
+                                .as_ref()
+                                .expect("model table")
+                                .material_slot(offset, part.asset - draw.asset)
+                        });
+                        if slot == 0 {
+                            continue;
+                        }
+                        if ffi::lua_rawgeti(l, -1, slot as _) == ffi::LUA_TTABLE {
+                            part.factors = Some(super::MaterialFactors {
+                                tint: number(0) as u32,
+                                emission_scale: number(1),
+                            });
+                        }
+                        ffi::lua_pop(l, 1);
+                    }
                 }
                 ffi::lua_pop(l, 2);
             }

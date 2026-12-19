@@ -267,7 +267,18 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     assert_eq!(view[0].meshes.len(), 34);
     // Each independently posed crane is followed by its ordinary ax.mesh
     // attachment. Both start fully visible, with all four named clocks.
-    let work = &report["models"]["assets"]["crane"]["draw_work"];
+    let crane = &report["models"]["assets"]["crane"];
+    let work = &crane["draw_work"];
+    let finishes = &crane["materials"];
+    let first = crane["first"].as_u64().unwrap() as usize - 1;
+    let band = finishes["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|s| s == "Ivory")
+        .unwrap()
+        + 1;
+    assert_eq!(finishes["slots"].as_array().unwrap().len(), 16);
     assert_eq!(work["instances"], 16);
     let (a, b) = view[0].meshes.split_at(17);
     assert_eq!(a[16].rgb, Some(0x32efff));
@@ -275,7 +286,20 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     assert_ne!(a[16].offset, b[16].offset);
     assert!(a.iter().zip(b).all(|(a, b)| a.asset == b.asset));
     let draw = serde_json::to_value(diagnostics.draw_usage().unwrap()).unwrap();
-    assert_eq!(draw[0]["model"], 2 * work["with_clocks"].as_u64().unwrap());
+    for (parts, color) in [(a, 0x32efff), (b, 0xff9950)] {
+        let mut bands = 0;
+        for part in &parts[..16] {
+            let ivory = finishes["slots"][part.asset - first] == band;
+            assert_eq!(part.factors.map(|f| f.tint), ivory.then_some(color));
+            bands += usize::from(ivory);
+        }
+        assert_eq!(bands, 3);
+        assert!(parts[16].factors.is_none());
+    }
+    assert_eq!(
+        draw[0]["model"],
+        2 * (work["with_clocks"].as_u64().unwrap() + 3)
+    );
     assert!(view[0].work_units as u64 > draw[0]["model"].as_u64().unwrap());
     slot.unload();
     assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);

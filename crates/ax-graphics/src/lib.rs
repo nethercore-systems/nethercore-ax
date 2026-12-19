@@ -142,6 +142,13 @@ pub struct Material {
     specular: f32,
 }
 impl Material {
+    pub fn tinted(mut self, rgb: u32) -> Self {
+        for (channel, factor) in self.base.iter_mut().zip(Draw::rgb24(rgb)) {
+            *channel *= factor;
+        }
+        self
+    }
+
     pub fn new(base: [f32; 3], roughness: f32, metallic: f32) -> Option<Self> {
         Self::standard(base, roughness, metallic, 1.)
     }

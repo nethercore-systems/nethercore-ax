@@ -344,6 +344,36 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
         if not slot or slot == 0 then record("clip", id, key, slot, caller) end
         return slot
     end
+    -- Copy the two scalar factors now. The game can reuse its options for
+    -- another instance before the host reads this view's commands.
+    local function material_controls(data, id, values)
+        assert(type(values) == "table", "expected materials table")
+        local edits = {[0] = data.slot_offset}
+        for key, change in next, values do
+            local slot = if type(key) == "number" then key else data.material_name and data.material_name(key)
+            if not integer(slot, 1, data.material_count or 0) then
+                local ambiguous = slot == 0 and type(key) == "string"
+                record("material", id, key, if ambiguous then 0 else nil, 0)
+            end
+            if edits[slot] then record("material", id, key, slot, 0) end
+            assert(type(change) == "table", "expected material controls")
+            local tint, scale = 0xffffff, 1
+            for field, value in next, change do
+                if field == "tint" then
+                    assert(integer(value, 0, 0xffffff), "expected RGB24 tint")
+                    tint = value
+                elseif field == "emission_scale" then
+                    assert(type(value) == "number" and value >= 0 and value <= 1, "expected emission scale from 0 to 1")
+                    scale = value
+                else
+                    error("expected tint or emission_scale")
+                end
+            end
+            record("modulate", meshes[0] + 1)
+            edits[slot] = {tint, scale}
+        end
+        return if next(values) then edits else nil
+    end
     local ax
     ax = table.freeze({
         music = music,
@@ -470,18 +500,14 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             local data = assets[id] and assets[id][3]
             assert(data, "expected a model or skinned mesh ID")
             assert(type(world) == "table" and #world == 12, "expected affine model world")
-            local clocks, overrides, surface, slot, time, pose
+            local clocks, overrides, strength, slot, time, pose, edits
             if options ~= nil then
                 assert(type(options) == "table", "expected model options")
                 for kind, values in next, options do
                     if kind == "glow" then
-                        local strength = glow(values)
-                        if data.pose then
-                            surface = {glow=strength}
-                        elseif strength > 0 then
-                            record("mesh", meshes[0] + 1, nil, nil)
-                            surface = {[9] = 1, [10] = 1, [11] = strength}
-                        end
+                        strength = glow(values)
+                    elseif kind == "materials" then
+                        edits = material_controls(data, id, values)
                     elseif kind == "clips" then
                         assert(type(values) == "table", "expected clips table")
                         clocks = {}
@@ -520,20 +546,26 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                             overrides[index] = {part.translation, part.rotation, part.scale, part.visible == false}
                         end
                     else
-                        error("expected clips, nodes, pose or glow in model options")
+                        error("expected clips, nodes, pose, materials or glow in model options")
                     end
                 end
             end
             if data.pose then
                 assert(not (pose and clocks), "use either pose or clips")
                 local matrices, joints = data.pose(data.nodes, world, slot, time, pose, meshes[0] + 1)
-                ax.mesh(id, world, surface)
+                ax.mesh(id, world, if strength then {glow=strength} else nil)
                 meshes[#meshes][27] = matrices
+                if edits then meshes[#meshes][-1] = edits end
                 meshes[-1] += data.nodes.count
                 for name, index in next, data.nodes.index do
                     if index then joints[name] = joints[index] end
                 end
                 return table.freeze(joints)
+            end
+            local surface
+            if edits or (strength and strength > 0) then
+                record("mesh", meshes[0] + 1, nil, nil)
+                surface = {[9] = 1, [10] = 1, [11] = strength, [17] = assets[id][1], [-1] = edits}
             end
             return data.submit(meshes, world, clocks, overrides, surface, true)
         end,

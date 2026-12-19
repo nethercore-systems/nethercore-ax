@@ -88,6 +88,8 @@ impl Document {
                 rig: None,
                 clips,
                 paints: vec![0; first],
+                materials: Vec::new(),
+                slots: Vec::new(),
             },
             order,
         ))

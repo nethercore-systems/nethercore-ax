@@ -841,7 +841,11 @@ impl<'a> Scene<'a> {
                             Draw::unlit(offset, color)
                         }
                     } else {
-                        let (material, mut surface) = retained.part.mesh.material();
+                        let (mut material, mut surface) = retained.part.mesh.material();
+                        if let Some(factors) = draw.factors {
+                            material = material.tinted(factors.tint);
+                            surface.emissive = surface.emissive.map(|v| v * factors.emission_scale);
+                        }
                         surface.glow = s.glow;
                         surfaces.push(surface);
                         Draw::at(offset, material)

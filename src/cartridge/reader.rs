@@ -99,6 +99,19 @@ pub(crate) struct AssetBytes {
     _resident: super::budget::OwnedReservation,
 }
 
+impl AssetBytes {
+    // Keep just the offset in the private model catalog. The immutable ROM
+    // already contains a dense primitive-to-slot map for every placement.
+    pub(crate) fn slot_offset(&self, materials: model::Materials<'_>) -> usize {
+        materials.slots.as_ptr().addr() - self.bytes.as_ptr().addr()
+    }
+
+    pub(crate) fn material_slot(&self, offset: usize, part: usize) -> u32 {
+        let start = offset + part * 4;
+        u32::from_le_bytes(self.bytes[start..start + 4].try_into().unwrap())
+    }
+}
+
 /// Immutable compiler input, not proof of valid syntax or permission to execute.
 /// Retain compact declarations, borrowing one decoded mode at a time on demand.
 pub struct Rom<'a> {
