@@ -6,16 +6,10 @@ mod correction;
 #[path = "../../tests/support/link.rs"]
 mod link;
 mod matrix;
-use arena::{Arena, allocator};
+use arena::{Arena, Image, allocator};
 use ax_core::input::{Action, ActionKind, ActionSchema};
 use mlua::{chunk::Compiler, ffi};
-use std::{
-    ffi::CStr,
-    hint::black_box,
-    mem::MaybeUninit,
-    rc::{Rc, Weak},
-    time::Instant,
-};
+use std::{ffi::CStr, hint::black_box, rc::Rc, time::Instant};
 
 fn input_schema() -> ActionSchema {
     ActionSchema::new(&[Action {
@@ -29,16 +23,8 @@ const CAPACITY: usize = 2 << 20;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Snapshot {
-    owner: Weak<Arena>,
     seed: u16,
-    image: Box<[MaybeUninit<u8>]>,
-}
-impl Drop for Snapshot {
-    fn drop(&mut self) {
-        if let Some(arena) = self.owner.upgrade() {
-            arena.recycle_image(&mut self.image);
-        }
-    }
+    image: Image,
 }
 struct Game {
     l: *mut ffi::lua_State,
@@ -149,17 +135,16 @@ impl Game {
     fn save(&self) -> Snapshot {
         assert_eq!(unsafe { ffi::lua_gettop(self.l) }, 0);
         Snapshot {
-            owner: Rc::downgrade(&self.arena),
             seed: self.seed,
-            image: self.arena.snapshot(),
+            // ADR 0026 times full images, including unused space.
+            image: self.arena.snapshot(true),
         }
     }
     fn restore(&mut self, s: &Snapshot) -> Result<()> {
-        if self.seed != s.seed || Rc::as_ptr(&self.arena) != s.owner.as_ptr() {
+        assert_eq!(unsafe { ffi::lua_gettop(self.l) }, 0);
+        if self.seed != s.seed || !self.arena.restore(&s.image) {
             return Err("incompatible checkpoint".into());
         }
-        assert_eq!(unsafe { ffi::lua_gettop(self.l) }, 0);
-        self.arena.restore(&s.image);
         Ok(())
     }
 }
@@ -251,6 +236,7 @@ fn confirmed_duel() -> Result<()> {
 fn reuses_only_released_checkpoint_storage() -> Result<()> {
     let mut game = Game::start(19)?;
     let released = game.save();
+    assert_eq!(released.image.len(), CAPACITY);
     let released_ptr = released.image.as_ptr();
     let want = game.step(2)?;
     let retained = game.save();

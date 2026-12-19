@@ -16,34 +16,15 @@ use crate::{
     cartridge::scene::{Property, Scene},
     host::{Bindings, Meter, Stop},
 };
+pub(super) use arena::Image;
 use arena::{Arena, allocator};
 use ax_graphics::canvas::{Canvas, Quad, Scale};
 pub use diagnostic::Diagnostics;
 use diagnostic::guest_call;
 use mlua::ffi;
-use std::{
-    collections::BTreeMap,
-    ffi::CStr,
-    mem::MaybeUninit,
-    ptr,
-    rc::{Rc, Weak},
-    time::Instant,
-};
+use std::{collections::BTreeMap, ffi::CStr, ptr, rc::Rc, time::Instant};
 
 type State = *mut ffi::lua_State;
-
-pub(super) struct Image {
-    owner: Weak<Arena>,
-    bytes: Box<[MaybeUninit<u8>]>,
-}
-
-impl Drop for Image {
-    fn drop(&mut self) {
-        if let Some(arena) = self.owner.upgrade() {
-            arena.recycle_image(&mut self.bytes);
-        }
-    }
-}
 
 pub(super) struct Vm {
     l: State,
@@ -406,18 +387,15 @@ impl Vm {
     }
 
     pub(super) fn save(&self) -> Image {
-        Image {
-            owner: Rc::downgrade(&self.arena),
-            bytes: self.arena.snapshot(),
-        }
+        self.arena.snapshot(false)
     }
 
     pub(super) fn restore(&mut self, image: &Image) -> Result<(), String> {
-        if Rc::as_ptr(&self.arena) != image.owner.as_ptr() {
-            return Err("incompatible Game checkpoint".into());
+        if self.arena.restore(image) {
+            Ok(())
+        } else {
+            Err("incompatible Game checkpoint".into())
         }
-        self.arena.restore(&image.bytes);
-        Ok(())
     }
 
     // Raw field and optional array index only. Even interning a key and GC

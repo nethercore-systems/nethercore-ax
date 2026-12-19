@@ -246,7 +246,7 @@ Each view gets 10,000 work units for Luau and recording together. Allow 25 for f
 
 `limits.draw_breakdown` lists the last frame’s views in submission order. A shared screen has one entry. Add `fixed`, `luau` (including AX wrapper calls), `model`, `mesh`, `rect`, `light`, `sprite` and `text` to get the units charged. `remaining` is the balance. If recording stopped, the final entry has `complete=false`. Check the failed row in `detail` and the largest contributors in that entry. A row that needed more than the balance was never charged. Use the [graphics measurements](render-measurements.md) separately for CPU and GPU time.
 
-`Game::draw` saves one temporary 4 MiB image and restores it after each view, including errors. Draw-local changes, including captured values and RNG progress, do not persist even to the next view. Run `cargo test --locked --release -p ax-core --lib game::draw_tests -- --nocapture --test-threads=1` for rollback, effect isolation and cadence. A frame here covers both seats; maximum update burst excludes drawing.
+`Game::draw` saves one temporary image (up to 4 MiB) and restores it after each view, including errors. Draw-local changes, including captured values and RNG progress, do not persist even to the next view. Run `cargo test --locked --release -p ax-core --lib game::draw_tests -- --nocapture --test-threads=1` for rollback, effect isolation and cadence. A frame here covers both seats; maximum update burst excludes drawing.
 
 ### Load cost
 

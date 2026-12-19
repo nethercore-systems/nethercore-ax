@@ -5,6 +5,7 @@ use std::{
     ffi::c_void,
     mem::MaybeUninit,
     ptr,
+    rc::{Rc, Weak},
 };
 const ALIGN: usize = 16;
 #[repr(C)]
@@ -16,12 +17,40 @@ struct Block {
 const HEADER: usize = ALIGN; // Header and payload both start on a 16-byte boundary.
 const _: () = assert!(size_of::<Block>() <= HEADER);
 
+// The weak owner pins the instance identity without keeping a stopped VM alive.
+// A live image is always independent, including when several frames are held.
+pub(crate) struct Image {
+    owner: Weak<Arena>,
+    bytes: Vec<MaybeUninit<u8>>,
+}
+
+impl Image {
+    pub(super) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(super) fn as_ptr(&self) -> *const MaybeUninit<u8> {
+        self.bytes.as_ptr()
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        if let Some(arena) = self.owner.upgrade() {
+            let mut spare = arena.spare_image.borrow_mut();
+            if self.bytes.capacity() > spare.capacity() {
+                *spare = std::mem::take(&mut self.bytes);
+            }
+        }
+    }
+}
+
 pub(super) struct Arena {
     base: *mut u8,
     layout: Layout,
     pub(super) requested: Cell<u64>,
     pub(super) refused: Cell<bool>,
-    spare_image: RefCell<Option<Box<[MaybeUninit<u8>]>>>,
+    spare_image: RefCell<Vec<MaybeUninit<u8>>>,
 }
 impl Arena {
     pub(super) fn new(capacity: usize) -> Self {
@@ -45,7 +74,7 @@ impl Arena {
             layout,
             requested: Cell::new(0),
             refused: Cell::new(false),
-            spare_image: RefCell::new(None),
+            spare_image: RefCell::default(),
         }
     }
     unsafe fn header(&self, offset: usize) -> Block {
@@ -129,28 +158,59 @@ impl Arena {
             offset = next;
         }
     }
-    // Embedded pointers remain valid only in the originating VM, never across peers.
-    pub(super) fn snapshot(&self) -> Box<[MaybeUninit<u8>]> {
-        let source = unsafe {
-            std::slice::from_raw_parts(self.base.cast::<MaybeUninit<u8>>(), self.layout.size())
+    // Preserve every allocation, interior hole and allocator header. Only the
+    // final free block's payload is unused. Its header restores the full extent.
+    fn checkpoint_len(&self) -> usize {
+        let capacity = self.layout.size();
+        let mut offset = 0;
+        while offset < capacity {
+            // The first header is permanent. Every block spans an integral
+            // number of aligned units and includes its own header.
+            let block = unsafe { self.header(offset) };
+            let left = capacity - offset;
+            if block.size == left && block.free == 1 {
+                return offset + HEADER;
+            }
+            if block.size < HEADER || !block.size.is_multiple_of(ALIGN) || block.size >= left {
+                break;
+            }
+            offset += block.size;
+        }
+        capacity
+    }
+
+    pub(super) fn snapshot(self: &Rc<Self>, include_free_tail: bool) -> Image {
+        let capacity = self.layout.size();
+        let len = if include_free_tail {
+            capacity
+        } else {
+            self.checkpoint_len()
         };
-        if let Some(mut spare) = self.spare_image.borrow_mut().take() {
-            spare.copy_from_slice(source);
-            return spare;
+        let source =
+            unsafe { std::slice::from_raw_parts(self.base.cast::<MaybeUninit<u8>>(), len) };
+        let mut bytes = self.spare_image.take();
+        if bytes.capacity() < len {
+            bytes = Vec::with_capacity(len.next_power_of_two().min(capacity));
         }
-        source.into()
-    }
-    pub(super) fn recycle_image(&self, image: &mut Box<[MaybeUninit<u8>]>) {
-        let mut spare = self.spare_image.borrow_mut();
-        if spare.is_none() {
-            *spare = Some(std::mem::take(image));
+        bytes.clear();
+        bytes.extend_from_slice(source);
+        Image {
+            owner: Rc::downgrade(self),
+            bytes,
         }
     }
-    pub(super) fn restore(&self, bytes: &[MaybeUninit<u8>]) {
-        assert_eq!(bytes.len(), self.layout.size());
+
+    #[must_use]
+    pub(super) fn restore(&self, image: &Image) -> bool {
+        if !ptr::eq(self, image.owner.as_ptr()) {
+            return false;
+        }
+        // Only the saved state determines the copy extent. The live VM may
+        // have coalesced or split arbitrary blocks since this image was taken.
         unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.cast(), self.layout.size());
+            ptr::copy_nonoverlapping(image.as_ptr(), self.base.cast(), image.len());
         }
+        true
     }
 }
 impl Drop for Arena {
@@ -166,16 +226,58 @@ fn arena_exact_fit_after_restore() {
     // One live byte costs an aligned block. The next allocation must also
     // fit its header; restoring must recover precisely that free extent.
     let capacity = 4 << 20;
-    let arena = Arena::new(capacity);
+    let arena = Rc::new(Arena::new(capacity));
     let fit = capacity - 2 * HEADER - ALIGN;
     // No guest or aliases; probes never dereference or retain a freed pointer.
     assert!(!unsafe { arena.allocate(1) }.is_null());
-    let image = arena.snapshot();
+    let image = arena.snapshot(false);
+    assert_eq!(image.len(), 2 * HEADER + ALIGN);
     for bytes in [fit - 1, fit, fit + 1, fit] {
         let refused = unsafe { arena.allocate(bytes).is_null() };
         assert_eq!(refused, bytes > fit);
-        arena.restore(&image);
+        assert!(arena.restore(&image));
     }
+}
+
+#[test]
+fn restores_independent_images_across_holes_and_growth() {
+    let arena = Rc::new(Arena::new(256));
+    let empty = arena.snapshot(false);
+    assert_eq!(empty.len(), HEADER);
+    // No guest. Access only initialized marker bytes in the restored live blocks.
+    unsafe {
+        let first = arena.allocate(1);
+        let second = arena.allocate(1).cast::<u8>();
+        assert!(!first.is_null() && !second.is_null());
+        second.write(42);
+        arena.release(first);
+        let hole = arena.snapshot(false);
+        assert_eq!(hole.len(), 2 * (HEADER + ALIGN) + HEADER);
+
+        let end = arena.allocate(256 - hole.len()).cast::<u8>();
+        assert!(!end.is_null());
+        end.write(7);
+        second.write(11);
+        let full = arena.snapshot(false);
+        assert_eq!(full.len(), 256);
+
+        assert!(arena.restore(&empty));
+        assert!(!arena.allocate(256 - HEADER).is_null());
+        assert!(arena.restore(&hole));
+        assert_eq!(second.read(), 42);
+        assert_eq!(arena.allocate(1), first);
+        assert_eq!(arena.allocate(32), end.cast());
+        end.write(0);
+
+        assert!(arena.restore(&full));
+        assert_eq!((second.read(), end.read()), (11, 7));
+        assert!(arena.allocate(ALIGN + 1).is_null());
+        drop(full);
+        assert!(arena.restore(&empty));
+        assert_eq!(arena.snapshot(false).len(), HEADER);
+        assert_eq!(arena.snapshot(true).len(), 256);
+    }
+    assert!(!Arena::new(256).restore(&empty));
 }
 
 pub(super) unsafe extern "C" fn allocator(
