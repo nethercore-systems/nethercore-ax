@@ -526,7 +526,8 @@ pub fn select_device(
     }
     let timestamps = w::Features::TIMESTAMP_QUERY | w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
     // Each pass has one color target. Mesh reads palettes in the vertex
-    // stage and Canvas reads texels in the fragment stage. No pass uses
+    // stage and local lights in the fragment stage. Canvas reads texels
+    // in its own fragment stage. No pass uses
     // dynamic offsets or storage textures.
     // WebGPU's default counts can exclude a capable software adapter.
     let limits = w::Limits {

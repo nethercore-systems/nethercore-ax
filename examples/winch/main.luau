@@ -50,6 +50,19 @@ local function draw()
             nodes = {Freight = {visible = carrying}},
         })
         local p = pose[lamp]
+        -- Light the cargo during the high-score window. A good drop leaves a
+        -- brief flash on the hook, starting on the corrected press.
+        if carrying and math.abs(offset) <= 12 then
+            ax.light("spot", {
+                position = {p[10], p[11], p[12]+0.38}, direction = {0,-1,-0.6},
+                color = color, intensity = 1.35, range = 0.95, inner = 0.25, outer = 0.72,
+            })
+        elseif not carrying and s.score[seat] >= 88 and s.tick - time < 24 then
+            ax.light("point", {
+                position = {p[10], p[11]+0.1, p[12]}, color = color,
+                intensity = 0.35 * (1 - (s.tick-time)/24), range = 0.65,
+            })
+        end
         ax.mesh("lamp", {0.11,0,0, 0,0.11,0, 0,0,0.11, p[10],p[11],p[12]}, color)
 
         local x = if seat == 1 then 80 else 240

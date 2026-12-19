@@ -186,9 +186,28 @@ ax.light("directional", {toward = {3,4,4}, intensity = 3.9})
 
 The first call replaces all default lights for this view. Further calls add light. Every mesh in the view gets the same lighting, including meshes drawn before the calls. Submit lights again on the next draw. You can give each split-screen view a different setup.
 
-- `toward` points from the surface toward the light in world coordinates. Use any finite nonzero XYZ direction. Positive Y lights a floor from above.
-- `color` is linear RGB24, default white. `intensity` scales that color, default 1. Directionals supply direct light. Ambient supplies diffuse fill, reduced by occlusion and the metallic and specular shares. Full metal has no ambient diffuse contribution.
-- This development profile accepts intensity from 0 to 65,504 and up to four directionals per view. A fifth fails the draw. Use `ax.light("ambient", {intensity = 0})` alone to see just emission and unlit surfaces. Point lights, spots, shadows and environment reflections are still pending.
+- For a directional, `toward` points **toward the source** in world coordinates. Positive Y lights a floor from above.
+- For a point or spot, give the source's world `position` and a positive `range` in metres. A spot also needs a `direction` pointing **out along the beam**. AX normalizes either kind of direction. Supply a finite nonzero XYZ vector.
+- Measure `inner` and `outer` from the beam axis in radians. The light has full strength through the inner angle. It fades to zero at the outer angle. Defaults are 0 and π/4. Use 0 ≤ inner < outer ≤ π/2.
+- `color` is linear RGB24, default white. `intensity` scales that color, default 1, between 0 and 65,504. Ambient supplies diffuse fill, reduced by occlusion and the metallic and specular shares. Full metal has no ambient diffuse contribution.
+- A local light uses candela and inverse-square falloff with a smooth range cutoff. For an unobstructed surface facing the light, doubling the distance well inside the range gives about a quarter as much light. [Lighting math and costs](render-measurements.md#daylight-and-explicit-lights-45) include the near-source guard.
+
+For a flashlight and a switched fixture, submit the same lights in both cameras if both players should see them.
+
+```luau
+ax.light("ambient", {intensity = 0.08})
+ax.light("spot", {
+    position = {x, 1.5, z}, direction = {dx, -0.2, dz},
+    range = 9, intensity = 32, inner = 0.15, outer = 0.4,
+})
+if powered then
+    ax.light("point", {position = {2, 2.5, 0}, range = 3, color = 0xffaa56, intensity = 6})
+end
+```
+
+Use `ax.light("ambient", {intensity = 0})` alone to see just emission and unlit surfaces. Omitting the last explicit light entirely brings back daylight. **Lights currently shine through walls.** Shadows and environment reflections are pending.
+
+The development profile allows four directionals and 128 points and spots combined per view, subject to draw work. Exceeding either fails that draw. Keep ranges close to the surfaces you need. Overlapping wide lights can be expensive. [Winch](../examples/winch/main.luau) puts a spot on a moving crate during the scoring window and flashes a point at the hook after a good drop.
 
 ### Draw an intact Blender model
 

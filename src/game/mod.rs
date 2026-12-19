@@ -200,6 +200,8 @@ pub struct View {
     pub camera: Option<[f32; 9]>,
     #[serde(skip)]
     pub lights: Option<ax_graphics::Lights>,
+    #[serde(skip)]
+    pub local_lights: Vec<ax_graphics::LocalLight>,
     pub slot: Option<u8>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
@@ -225,6 +227,7 @@ impl View {
     const RECT_FIELDS: usize = 5;
     const MESH_FIELDS: usize = 26;
     const LIGHT_FIELDS: usize = 5;
+    const LOCAL_LIGHT_FIELDS: usize = 11;
     // A direct canvas command costs one native append, like a model part.
     // Its bounds are checked on the original call, without a Luau row.
     const HUD_QUAD: usize = 4;
@@ -244,6 +247,10 @@ impl View {
         let costs = [
             (size_of::<[i32; 5]>(), Self::RECT_FIELDS + 1),
             (size_of::<MeshDraw>(), Self::MESH_FIELDS + 1),
+            (
+                size_of::<ax_graphics::LocalLight>(),
+                Self::LOCAL_LIGHT_FIELDS + 1,
+            ),
             (size_of::<MeshDraw>(), Self::MODEL_PART as usize),
             (size_of::<[f32; 16]>(), 6),
             (size_of::<ax_graphics::canvas::Quad>(), Self::HUD_QUAD),
