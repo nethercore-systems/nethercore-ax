@@ -39,9 +39,10 @@ local batches = {
         local mixed = assert(ax.query({q,reach}))
         assert(mixed[1][1][1]==2 and mixed[2][1][1]==1)
         local balls = {{"ball",2,1,{2,0},1}}
-        reach[6],q[6],q[7] = balls,balls,0
-        reject("unsupported",{reach,q})
-        reject("unsupported",{q,reach})
+        local masked = {"ray",2,o,d,2,balls,0,{},1}
+        reach[6] = balls
+        reject("unsupported",{reach,masked})
+        reject("unsupported",{masked,reach})
         reject("unsupported",{{"sweep",2,o,1,d,q[6],1,{},1}})
         local group = {}
         for i=1,17 do group[i] = q end
