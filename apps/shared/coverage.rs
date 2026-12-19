@@ -250,7 +250,8 @@ impl<'a> Footprint<'a> {
         }
         // Only reject a bound wholly outside a clip plane. At the eye
         // keep full coverage and original submission order.
-        if Self::outside(center - radius, center + radius) {
+        let far_w = center.w + radius.w;
+        if far_w < 0. || center.x.abs() > far_w + radius.x || center.y.abs() > far_w + radius.y {
             return Ok((triangles, FULL));
         }
         let summary = &self.spans.sum;
