@@ -582,7 +582,7 @@ kind='marker'
         assert(project.undo(name, read().revision))
         local before = read()
         local errors = ''
-        local function bad(find, replacement, context, field, record, line)
+        local function bad(find, replacement, context, field, record, line, reason)
             local candidate, count = d.source:gsub(find, replacement, 1)
             assert(count == 1, find)
             local e = reject('invalid', project.edit(name, before.revision, candidate))
@@ -590,6 +590,7 @@ kind='marker'
             assert(x.source == d.source and not x.dirty and x.revision == before.revision)
             assert(e.record == record and e.field == field, e.detail)
             if line then assert(e.detail:find('ax.toml:' .. line .. ':', 1, true), e.detail) end
+            if reason then assert(e.detail:find(reason, 1, true), e.detail) end
             if e.context ~= context then errors ..= '\n' .. context .. ':' .. field .. ' got ' .. (e.context or '-') end
         end
         bad("parent='lane'", "parent='gone'", 'record', 'parent', 'east', 11)
@@ -597,9 +598,13 @@ kind='marker'
         bad("mesh='pickup'\nproperties", "mesh='gone'\nproperties", 'record', 'mesh', 'east')
         bad("mesh='west'", "mesh='gone'", 'properties', 'mesh', 'east')
         bad("mesh='pickup'", 'mesh=7', 'root', 'mesh')
+        bad('%[modes%]', "[samples]\n'pickup'='bell.wav'\n[modes]", 'samples', 'id', 'pickup', 5,
+            '[samples].pickup conflicts with mesh = "pickup" at ax.toml:3')
         bad('mesh=%[%[2%]%]', 'mesh=7', 'modes', 'mesh')
         bad('%[scene.fields%]', '[scene]\nmesh=7\n[scene.fields]', 'scene', 'mesh')
         bad("mesh='record'", 'mesh=7', 'fields', 'mesh', nil, 8)
+        bad("mesh='record'", "mesh={type='number',min=1}", 'fields', 'mesh', nil, 8, 'missing max')
+        bad("mesh='record'", "mesh={type='number',max=1}", 'fields', 'mesh', nil, 8, 'missing min')
         bad('%[scene.records.east%].-%[scene.records.lane%]', '[scene.records]\neast=7\n[scene.records.lane]', 'records', 'record', 'east')
         bad("parent='lane'", 'record=7', 'record', 'record', 'east')
         bad("parent='lane'", 'translation=[1e100,0,0]', 'records', 'transform', 'east')

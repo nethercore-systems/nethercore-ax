@@ -78,19 +78,14 @@ fn imports<'a>(
     }
     // Each factory body must be a complete chunk on its own. Compile the
     // actual joined program once, including its generated parameters.
-    if status == i32::MIN {
-        return Err(format!("{name}:1: Game parser stopped"));
-    }
-    if status > 0 {
-        return Err(format!(
-            "{name}:{status}: unsupported Game syntax or runtime import"
-        ));
-    }
-    if status < 0 {
-        // Ask the bounded compiler for its detailed syntax diagnostic.
-        let reason = game::validate_entry(source)
-            .err()
-            .unwrap_or_else(|| format!("{}: invalid Game syntax", status.unsigned_abs()));
+    if let Err(error) = status {
+        let reason = match error {
+            // Ask the bounded compiler for its detailed syntax diagnostic.
+            game::source::Rejection::Syntax(_) => game::validate_entry(source)
+                .err()
+                .unwrap_or_else(|| error.to_string()),
+            _ => error.to_string(),
+        };
         return Err(format!("{name}:{reason}"));
     }
     Ok(edges)

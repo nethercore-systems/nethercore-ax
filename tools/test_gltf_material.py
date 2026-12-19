@@ -470,6 +470,8 @@ class MaterialImport(unittest.TestCase):
             # paint and mask separately would leak the second row's colors.
             ('unrepresentable Linear emission', lambda d: d['samplers'][0].update(magFilter=9729, minFilter=9987)),
             ('transforms', lambda d: d.update(extensionsUsed=['KHR_texture_transform'])),
+            ('"KHR_materials_transmission" on material 0 "Glass"',
+             lambda d: d['materials'][0].update(name='Glass', extensions={'KHR_materials_transmission': {}})),
             ('image URI', lambda d: d['images'][0].update(uri='../image0.png')),
             ('image URI', lambda d: d['images'][0].update(uri='%2e%2e/image0.png')),
             ('image URI', lambda d: d['images'][0].update(uri='%2e%2e%5cimage0.png')),

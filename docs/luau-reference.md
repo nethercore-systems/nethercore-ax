@@ -56,6 +56,8 @@ Use `ax.sprite(id, sx, sy, sw, sh, x, y, w, h, rgba[, clip])` and `ax.text(font,
 
 Use UTF-8 Luau with LF or CRLF. Type annotations, generics, casts, methods, `continue`, conditionals, escaped and long strings, long comments and binary, hexadecimal and exponent literals work without new library grants. `--!strict` does not run a type checker. Numeric `for`, `//` and `//=` remain available.
 
+For an ordered array, keep a count and loop over its indices. With `local path = {1, 2, 3, 5, 6}` and `local total = 0`, use `for i = 1, 5 do total += path[i] end`. The result is 17.
+
 For a working multi-file Game, run `ax-devkit copy pulse duel`. The first line of [main.luau](../examples/pulse/main.luau), `--@import hit beam`, binds `hit` to the first value returned by [beam.luau](../examples/pulse/beam.luau). Put the module beside the entry and start it with `--@module game 1`. The first word after `--@import` names a local variable. Use an ASCII letter or underscore followed by letters, digits or underscores. Mixed case works, for example `--@import checkHit beam`. The second word names the module. Use a lowercase file stem without a path or extension. The development linker resolves [fixed imports](adr/0014-offline-modules.md) at export and each Game evaluates the module once at load. Give each directive its own comment line. Runtime `require` is unavailable. Run `ax-devkit test duel --scenario dodge` to exercise the imported hit test.
 
 Game reserves `require`, `loadfile`, `loadstring`, `dofile` and `class`. It rejects generic iteration, `#`, backticks, `^`, `^=`, attributes, `--!native` and `--!optimize`. These are admission restrictions, not Luau syntax errors. Export checks each reachable file and the single linked entry without running it. Reading a ROM checks framing and text; starting Game checks the entry again inside the bounded compiler worker. Supplied bytecode is not accepted.
@@ -79,7 +81,9 @@ For vectors, scalars and deltas, `i` is 1 or 2. With look and wheel declared as 
 
 ### Play samples in `update()`
 
-Declare effects in [`ax.toml`](console.md#check-the-game-mix) under `[samples]`. Give each event a numeric ID that you can reproduce on a corrected tick. Here a pilot keeps one motor running and can fire while moving.
+Declare effects in [`ax.toml`](console.md#check-the-game-mix) under `[samples]`. The root `mesh` value and the keys in `[meshes]`, `[models]`, `[samples]`, `[streams]` and `[trackers]` share one set of asset IDs. Name a model `bell` and its sound `bell_hit`, for example. Sprite atlases have separate numeric IDs.
+
+Give each playback event a numeric ID that you can reproduce on a corrected tick. Here a pilot keeps one motor running and can fire while moving.
 
 ```luau
 ax.listener({x, y, -20}, {1, 0, 0}, pilot)
@@ -142,6 +146,8 @@ Use `glow` alone in the mesh table. An RGB24 number or a regular material table 
 
 Keep **Normals** enabled. A solid color needs no images. For paint, connect a Base Color image and export UVs. Enable **Tangents** when using a normal map. Use the same image size, first UV set, Repeat and either Closest or Linear throughout a material. AX uses a single texture level. Enable **Backface Culling** for a front-only sheet or leave it off to light both faces. Run `ax-devkit inspect rom game.axrom` to check factors, side visibility, filtering, map order and clip IDs. The three `maps` entries are base, ORME and normal. Zero means absent. [Import limits and color rules](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318) apply.
 
+Use glTF `OPAQUE` for solid surfaces and `BLEND` for alpha blending. AX rejects `KHR_materials_transmission` on import. Alpha blending does not simulate light passing through glass.
+
 ### Light a view
 
 With no light calls, AX lights standard materials from above with a weaker light on the other side and a cool ambient fill. Omit the material to use the Blender surface, pass `{base = 0xff3850}` for a lit pink surface, or pass `0xff3850` for flat unlit pink. All three calls use the same `ax.mesh` geometry.
@@ -171,7 +177,7 @@ In Blender, give the moving objects, attachments and NLA tracks distinct names. 
 crane = "crane/mesh.glb"
 ```
 
-Use `[models]` to keep the pivot and hierarchy even for one object. A rigid glTF or GLB under `[meshes]` with several meshes, primitives, branches or node animations also becomes a model. A simple static chain under `[meshes]` keeps its baked transform. Both tables use the same ID space. Skinned assets still use the [single skinned mesh path](#bind-a-motion) with one primitive. This version cannot combine an armature and rigid parts in one file.
+Use `[models]` to keep the pivot and hierarchy even for one object. A rigid glTF or GLB under `[meshes]` with several meshes, primitives, branches or node animations also becomes a model. A simple static chain under `[meshes]` keeps its baked transform. Choose IDs distinct from other [mesh, model and audio IDs](#play-samples-in-update). Skinned assets still use the [single skinned mesh path](#bind-a-motion) with one primitive. This version cannot combine an armature and rigid parts in one file.
 
 ```luau
 -- Inside draw, using the track names from Winch.

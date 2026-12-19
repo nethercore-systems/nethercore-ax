@@ -108,7 +108,10 @@ fn grammar() {
         let source = format!(
             "{body}\nreturn {{init=function() end,update=function() end,draw=function() end}}"
         );
-        let parsed = parse(&source, &mut []) >= 0;
+        let parsed = matches!(
+            parse(&source, &mut []),
+            Ok(()) | Err(super::Rejection::Policy(..))
+        );
         let compiled = compiler().compile(&source).is_ok();
         let (admitted, ran) =
             match Game::start(&manifest, context.clone(), &source, Delivery::OfflineReplay) {

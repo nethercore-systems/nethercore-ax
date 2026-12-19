@@ -164,19 +164,18 @@ fn chunks(source: &str, probe: fn(&str, &mlua::chunk::Compiler)) -> Result<Chunk
         .compile(include_str!("authority.luau"))
         .map_err(|_| Fault::Compiler)?;
     probe(source, &compiler);
+    use super::source::Rejection;
     let status = super::source::parse(source, &mut []);
-    if status == i32::MIN {
-        return Err(Fault::Compiler);
-    }
-    if status > 0 {
-        return Err(Fault::Invalid(format!(
-            "{status}: unsupported Game syntax or runtime import"
-        )));
-    }
-    // The parser reports malformed text and bytecode with the same
-    // negative status. Only ask Luau for details about text.
-    if status < 0 && crate::cartridge::check_text(source.as_bytes(), 0).is_err() {
-        return Err(Fault::Invalid("1: expected Game text".into()));
+    match &status {
+        Err(Rejection::Stopped) => return Err(Fault::Compiler),
+        Err(e @ Rejection::Policy(..)) => return Err(Fault::Invalid(e.to_string())),
+        // Ask Luau for a detailed syntax error only for text.
+        Err(Rejection::Syntax(_))
+            if crate::cartridge::check_text(source.as_bytes(), 0).is_err() =>
+        {
+            return Err(Fault::Invalid("1: expected Game text".into()));
+        }
+        _ => {}
     }
     let guest = compiler.compile(source).map_err(|error| match error {
         mlua::Error::SyntaxError { message, .. } => Fault::Invalid(
@@ -188,11 +187,8 @@ fn chunks(source: &str, probe: fn(&str, &mlua::chunk::Compiler)) -> Result<Chunk
         ),
         _ => Fault::Compiler,
     })?;
-    if status < 0 {
-        return Err(Fault::Invalid(format!(
-            "{}: invalid Game syntax",
-            status.unsigned_abs()
-        )));
+    if let Err(error) = status {
+        return Err(Fault::Invalid(error.to_string()));
     }
     // Both chunks, a u32 wrapper length and the SHA-256 trailer.
     if 4 + wrapper.len() + guest.len() + 32 > Game::COMPILER_REPLY {

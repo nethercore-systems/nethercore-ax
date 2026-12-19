@@ -456,14 +456,22 @@ fn mixed_catalog() {
     assert_eq!(p.reload().unwrap_err().code, "limit");
     fs::write(dir.join("tone.opus"), TONE).unwrap();
     p.reload().unwrap();
-    for id in ["pickup", "song"] {
+    for (id, other) in [("pickup", "mesh = \"pickup\""), ("song", "[trackers].song")] {
         fs::write(
             &config,
             format!("{base}{id}={{source='tone.opus',usage='music'}}"),
         )
         .unwrap();
         assert!(build(dir).is_err());
-        assert!(export(dir, false).contains(&format!("{id}.\"id\"")));
+        let diagnostic = export(dir, false);
+        let here = base.lines().count() + 1;
+        let there = if id == "song" { here - 3 } else { 3 };
+        assert!(
+            diagnostic.contains(&format!(
+                "ax.toml:{here}: [streams].{id} conflicts with {other} at ax.toml:{there}."
+            )),
+            "{diagnostic}"
+        );
     }
     fs::remove_dir_all(dir).unwrap();
     let view = c.inspect();

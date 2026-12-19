@@ -264,7 +264,14 @@ fn linked_game_modules() {
                 ("return 1", "revision"),
                 ("--@module game 2\nerror('incompatible')", "revision"),
                 ("--@module game 1\n--@import x ../outside", "ID"),
-                ("--@module game 1\nreturn require('tool')", "syntax"),
+                (
+                    "--@module game 1\nreturn require('tool')",
+                    "counter.luau:2: Game reserves require",
+                ),
+                (
+                    "--@module game 1\r\nlocal path={1,2}\r\nfor _,i in path do end",
+                    "counter.luau:3: Game does not support generic for loops",
+                ),
                 ("--@module game 1\n--!native\nreturn 1", "counter.luau:2:"),
                 (
                     "--@module game 1\ntype A = typeof(`text`)",

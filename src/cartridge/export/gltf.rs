@@ -582,24 +582,56 @@ impl<'de> serde::de::Visitor<'de> for SourceVisitor {
     }
 }
 
+fn unsupported_extension(root: &Value, name: Option<&str>, required: bool) -> String {
+    let Some(name) = name else {
+        return "invalid glTF extension declaration".into();
+    };
+    let label = |s: &str| format!("{:?}", &s[..s.floor_char_boundary(80)]);
+    let kind = if required { "required " } else { "" };
+    let mut message = format!("unsupported {kind}extension {}", label(name));
+    if let Some((index, material)) = root["materials"].as_array().and_then(|materials| {
+        materials
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m["extensions"].get(name).is_some())
+    }) {
+        message.push_str(&format!(" on material {index}"));
+        if let Some(s) = material["name"].as_str() {
+            message.push(' ');
+            message.push_str(&label(s));
+        }
+    }
+    message.push_str(match name {
+        "KHR_materials_transmission" => {
+            ". AX supports opaque and alpha-blended surfaces. Glass transmission is unavailable."
+        }
+        "KHR_texture_transform" => ". Bake texture transforms into the mesh UVs.",
+        _ => ". Export core glTF 2.0.",
+    });
+    message
+}
+
 fn parse(text: &str) -> Result<Document, String> {
     let SourceValue(raw) = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if let Some(required) = raw.get("extensionsRequired") {
-        let name = required[0].as_str().unwrap_or("invalid declaration");
-        return Err(format!(
-            "unsupported required extension {:?}; export core glTF 2.0",
-            &name[..name.floor_char_boundary(80)]
-        ));
+        return Err(unsupported_extension(&raw, required[0].as_str(), true));
     }
     // gltf-json ignores extensions, accepts positional structs and narrows
     // indices/enums with `as u32` (4294967296 otherwise aliases index 0).
-    fn profile(v: &Value) -> Result<(), String> {
+    fn profile(root: &Value, v: &Value) -> Result<(), String> {
         match v {
             Value::Object(fields) => {
                 for (k, v) in fields {
                     match k.as_str() {
-                        "extensionsUsed" | "extensions" => {
-                            return Err("unsupported extensions or texture transforms".into());
+                        "extensionsUsed" => {
+                            return Err(unsupported_extension(root, v[0].as_str(), false));
+                        }
+                        "extensions" => {
+                            let name = v
+                                .as_object()
+                                .and_then(|m| m.keys().next())
+                                .map(String::as_str);
+                            return Err(unsupported_extension(root, name, false));
                         }
                         // gltf-json recognizes extras only on schema objects. Its
                         // contents are author data, never glTF fields or references.
@@ -652,7 +684,7 @@ fn parse(text: &str) -> Result<Document, String> {
                         }
                         _ => {}
                     }
-                    profile(v)?;
+                    profile(root, v)?;
                 }
             }
             Value::Array(items) => {
@@ -660,7 +692,7 @@ fn parse(text: &str) -> Result<Document, String> {
                     if item.is_array() {
                         return Err("expected named objects, no nulls".into());
                     }
-                    profile(item)?;
+                    profile(root, item)?;
                 }
             }
             Value::Null => return Err("expected named objects, no nulls".into()),
@@ -674,7 +706,7 @@ fn parse(text: &str) -> Result<Document, String> {
     if !raw.is_object() {
         return Err("expected named objects".into());
     }
-    profile(&raw)?;
+    profile(&raw, &raw)?;
     let mut ignored = None;
     let root: json::Root =
         serde_ignored::deserialize(&mut serde_json::Deserializer::from_str(text), |path| {

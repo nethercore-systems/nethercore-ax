@@ -88,27 +88,42 @@ pub(super) struct Field {
 
 pub(super) type Schema = BTreeMap<String, Field>;
 
-fn field(item: &Item) -> Option<Field> {
+fn field(item: &Item) -> Result<Field, &'static str> {
     let mut bounds = None;
     let tag = match item.as_str() {
         Some("number") => NUMBER,
         Some("string") => STRING,
         Some("record") => RECORD,
         _ => {
-            let t = item.as_table_like()?;
-            if t.len() != 3 || t.get("type")?.as_str()? != "number" {
-                return None;
+            let t = item
+                .as_table_like()
+                .filter(|t| t.get("type").and_then(Item::as_str) == Some("number"))
+                .ok_or("expected number, bounded number, string or record declaration")?;
+            let min = t
+                .get("min")
+                .ok_or("missing min. A bounded number needs both min and max")?;
+            let max = t
+                .get("max")
+                .ok_or("missing max. A bounded number needs both min and max")?;
+            if t.len() != 3 {
+                return Err("a bounded number accepts only type, min and max");
             }
-            let min = number(t.get("min")?.as_value()?)?;
-            let max = number(t.get("max")?.as_value()?)?;
+            let min = min
+                .as_value()
+                .and_then(number)
+                .ok_or("min must be a finite number")?;
+            let max = max
+                .as_value()
+                .and_then(number)
+                .ok_or("max must be a finite number")?;
             if min > max {
-                return None;
+                return Err("min must be less than or equal to max");
             }
             bounds = Some((min, max));
             NUMBER
         }
     };
-    Some(Field { tag, bounds })
+    Ok(Field { tag, bounds })
 }
 
 pub(super) fn encode(scene: &Item, mesh: &[&str]) -> Result<(Vec<u8>, Schema), Diagnostic> {
@@ -178,15 +193,8 @@ pub(super) fn encode(scene: &Item, mesh: &[&str]) -> Result<(Vec<u8>, Schema), D
                     "invalid property name",
                 ));
             }
-            let declaration = field(item).ok_or_else(|| {
-                Diagnostic::located(
-                    "fields",
-                    None,
-                    name,
-                    format!(
-                        "{name:?}: expected number, bounded number, string or record declaration"
-                    ),
-                )
+            let declaration = field(item).map_err(|why| {
+                Diagnostic::located("fields", None, name, format!("{name:?}: {why}"))
             })?;
             fields.insert(name.to_owned(), declaration);
         }
