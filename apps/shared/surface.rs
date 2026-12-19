@@ -13,6 +13,15 @@ use std::{borrow::Borrow, sync::Arc, time::Duration};
 use wgpu as w;
 use winit::{event_loop::ActiveEventLoop, window::Window};
 
+mod coverage;
+pub use coverage::Footprint;
+
+pub struct Uploaded<'a> {
+    pub renderer: MeshRenderer,
+    pub mesh: Mesh,
+    pub footprint: Footprint<'a>,
+}
+
 type Result<T> = std::result::Result<T, &'static str>;
 
 pub const MAX_TRIANGLE_PIXELS: usize = 1 << 30;
@@ -226,6 +235,7 @@ impl<'d, 'b> Staging<'d, 'b> {
 
 /// The directory borrows admitted streams only during installation.
 pub struct MeshUploads<'device, 'data, 'budget> {
+    budgets: &'budget Budgets,
     staging: Staging<'device, 'budget>,
     skin: Skinning,
     pub pipelines: MeshPipelines<'device>,
@@ -289,6 +299,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         let staging =
             Staging::new(device, queue, budgets, required, total).ok_or("mesh_staging")?;
         Ok(Self {
+            budgets,
             staging,
             skin,
             pipelines: MeshPipelines::new(device),
@@ -314,8 +325,11 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         &mut self,
         asset: &StaticMesh<'data>,
         index: usize,
-        previous: impl Fn(usize) -> &'m Mesh,
-    ) -> Result<(MeshRenderer, Mesh)> {
+        previous: impl Fn(usize) -> &'m Uploaded<'b>,
+    ) -> Result<Uploaded<'b>>
+    where
+        'b: 'm,
+    {
         let skin = if asset.skin.is_some() {
             self.skin
         } else {
@@ -324,22 +338,27 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         let bytes = asset.geometry();
         let split = asset.vertices().len();
         let first = self.directory.owner(Stream::Geometry(split, bytes));
+        let footprint = Footprint::new(
+            self.budgets,
+            asset,
+            (first != index).then(|| &previous(first).footprint),
+        )?;
         let (geometry, upload_bytes) = if first == index {
             let (vertices, indices) = bytes.split_at(split);
             self.mesh_uploads += 1;
             self.mesh_bytes += bytes.len();
             (Geometry::Upload(vertices, indices), bytes.len())
         } else {
-            (Geometry::Shared(previous(first)), 0)
+            (Geometry::Shared(&previous(first).mesh), 0)
         };
         let images = if asset.material_back != 0 {
-            Some(Layers::Shared(previous(index - asset.material_back)))
+            Some(Layers::Shared(&previous(index - asset.material_back).mesh))
         } else if let Some(i) = asset.images {
             let first = self
                 .directory
                 .owner(Stream::Layers(i.size, i.layers, i.pixels));
             if first != index {
-                Some(Layers::Shared(previous(first)))
+                Some(Layers::Shared(&previous(first).mesh))
             } else {
                 let [width, height] = i.size;
                 self.image_uploads += 1;
@@ -385,7 +404,11 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                 },
             ));
         }
-        Ok((renderer, mesh))
+        Ok(Uploaded {
+            renderer,
+            mesh,
+            footprint,
+        })
     }
 }
 

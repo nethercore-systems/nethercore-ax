@@ -13,7 +13,7 @@ use ax_core::{
     cartridge::budget::{Budgets, Pool, Reservation},
     host::{HostVm, charge_native},
 };
-use ax_graphics::{Blit, Draw, Material, Mesh, MeshPass, MeshRenderer, MeshView, Surface, Targets};
+use ax_graphics::{Blit, Draw, Material, MeshPass, MeshView, Surface, Targets};
 use ax_graphics::{
     attachment,
     canvas::{self, Bitmap, Canvas, Frame, Quad},
@@ -301,7 +301,7 @@ impl Fit {
 }
 
 struct Placement<'a> {
-    parts: Vec<(MeshRenderer, Mesh, Reservation<'a>)>,
+    parts: Vec<(surface::Uploaded<'a>, Reservation<'a>)>,
     groups: Vec<ax_core::cartridge::Placement>,
     count: usize,
     fit: Fit,
@@ -345,7 +345,7 @@ fn placement<'a>(
         count += group.parts.len();
     }
     let fit = Fit::new([lo.to_array(), hi.to_array()]);
-    let mut parts: Vec<(MeshRenderer, Mesh, Reservation<'a>)> =
+    let mut parts: Vec<(surface::Uploaded<'a>, Reservation<'a>)> =
         Vec::with_capacity(asset.parts.len());
     let mut uploads =
         surface::MeshUploads::new(device, queue, budgets, usage, skin, || asset.parts.iter())?;
@@ -353,8 +353,8 @@ fn placement<'a>(
         let charge = budgets
             .reserve(Pool::PlannedGraphics, mesh.planned_graphics())
             .map_err(|_| "Mesh exceeds graphics budget")?;
-        let (renderer, mesh) = uploads.upload(mesh, parts.len(), |i| &parts[i].1)?;
-        parts.push((renderer, mesh, charge));
+        let part = uploads.upload(mesh, parts.len(), |i| &parts[i].0)?;
+        parts.push((part, charge));
         Ok::<_, &'static str>(())
     });
     // On a refused replacement, retire queued writes before releasing
@@ -794,11 +794,11 @@ impl App {
         budgets: &Budgets,
         mut size: [u32; 2],
         buffers: usize,
-        triangles: usize,
+        fits: impl Fn([u32; 2]) -> bool,
     ) -> Option<([u32; 2], Reservation<'_>)> {
         while !size.contains(&0) {
             let pixels = size[0] as usize * size[1] as usize;
-            if surface::fits_frame(pixels, triangles, 0)
+            if fits(size)
                 && let Ok(charge) = budgets.reserve(
                     Pool::PlannedGraphics,
                     pixels * 12 + MeshPass::VIEW_BYTES + buffers,
@@ -893,7 +893,7 @@ impl App {
                         continue;
                     }
                     for part in group.parts.clone() {
-                        let (_, mesh, _) = &placement.parts[part];
+                        let mesh = &placement.parts[part].0.mesh;
                         indices.push((index, part));
                         triangles += mesh.triangles(1);
                         let origin = world.w_axis.truncate();
@@ -960,7 +960,30 @@ impl App {
                 return Ok(None);
             }
             let Some((size, charge)) =
-                Self::preview_target(budgets, [w as u32, h as u32], buffers, triangles)
+                Self::preview_target(budgets, [w as u32, h as u32], buffers, |size| {
+                    if surface::fits_frame(size[0] as usize * size[1] as usize, triangles, 0) {
+                        return true;
+                    }
+                    let mut remaining = surface::MAX_TRIANGLE_PIXELS;
+                    for (&(id, part), draw) in indices.iter().zip(&draws) {
+                        let part = &assets[id].parts[part].0;
+                        let Ok((cost, _)) = part.footprint.project(
+                            clip,
+                            draw.offset(),
+                            Mat3::from_cols_array(&draw.basis),
+                            pose,
+                            part.mesh.triangles(1),
+                            Some(size),
+                        ) else {
+                            return false;
+                        };
+                        if cost > remaining {
+                            return false;
+                        }
+                        remaining -= cost;
+                    }
+                    true
+                })
             else {
                 return Ok(None);
             };
@@ -979,16 +1002,16 @@ impl App {
             let mut start = 0;
             let mut pass = MeshPass::new(device, encoder, &target, mesh_view);
             for batch in indices.chunk_by(|&(a, i), &(b, j)| {
-                let left = &assets[a].parts[i];
-                let right = &assets[b].parts[j];
-                left.0 == right.0 && left.1.same_bindings(&right.1)
+                let left = &assets[a].parts[i].0;
+                let right = &assets[b].parts[j].0;
+                left.renderer == right.renderer && left.mesh.same_bindings(&right.mesh)
             }) {
                 let (id, part) = batch[0];
-                let (renderer, mesh, ..) = &assets[id].parts[part];
+                let part = &assets[id].parts[part].0;
                 let end = start + batch.len();
                 pass.draw(
-                    renderer,
-                    mesh,
+                    &part.renderer,
+                    &part.mesh,
                     (&draws[start..end], pose, &factors[start..end]),
                 );
                 start = end;

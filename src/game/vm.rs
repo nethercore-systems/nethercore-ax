@@ -140,13 +140,17 @@ unsafe fn draw_rows<T>(l: State, available: &mut usize, out: &mut Vec<T>) -> usi
     unsafe {
         ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
         let count = ffi::lua_objlen(l, -1);
-        if count > *available / size_of::<T>() {
-            ffi::lua_error(l);
-        }
-        *available -= count * size_of::<T>();
-        out.reserve_exact(count);
+        reserve_rows(l, available, out, count);
         count
     }
+}
+
+unsafe fn reserve_rows<T>(l: State, available: &mut usize, out: &mut Vec<T>, count: usize) {
+    if count > *available / size_of::<T>() {
+        unsafe { ffi::lua_error(l) };
+    }
+    *available -= count * size_of::<T>();
+    out.reserve_exact(count);
 }
 
 impl Vm {
@@ -524,8 +528,14 @@ impl Vm {
                 });
             }
             ffi::lua_pop(l, 1);
-            let count = draw_rows(l, &mut available, &mut meshes);
-            for i in 1..=count {
+            // Each regular row describes a single mesh. A model shares one
+            // material row across its contiguous buffer of posed nodes.
+            ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
+            ffi::lua_rawgeti(l, -1, 0);
+            let total = ffi::lua_tointeger(l, -1) as usize;
+            ffi::lua_pop(l, 1);
+            reserve_rows(l, &mut available, &mut meshes, total);
+            for i in 1..=ffi::lua_objlen(l, -1) {
                 ffi::lua_rawgeti(l, -1, i as _);
                 let mut seconds = None;
                 let mut lit = false;
@@ -545,7 +555,6 @@ impl Vm {
                     ffi::lua_pop(l, 1);
                     value
                 });
-                ffi::lua_pop(l, 1);
                 let [
                     x,
                     y,
@@ -566,7 +575,7 @@ impl Vm {
                     asset,
                     basis @ ..,
                 ] = values;
-                meshes.push(super::MeshDraw {
+                let draw = super::MeshDraw {
                     asset: asset as usize,
                     basis,
                     offset: [x, y, z],
@@ -581,7 +590,18 @@ impl Vm {
                         flags: tint as u32,
                         maps: [base, orme, normal].map(|id| id as u32),
                     },
-                });
+                };
+                if ffi::lua_rawgeti(l, -1, 0) != ffi::LUA_TNIL {
+                    models::append(l, draw, &mut meshes, total);
+                } else if meshes.len() < total {
+                    meshes.push(draw);
+                } else {
+                    ffi::lua_error(l);
+                }
+                ffi::lua_pop(l, 2);
+            }
+            if meshes.len() != total {
+                ffi::lua_error(l);
             }
             ffi::lua_pop(l, 1);
             let count = draw_rows(l, &mut available, &mut rects);
@@ -612,6 +632,7 @@ impl Vm {
             }
         }
         Ok(View {
+            work_units: Game::WORK_PER_CALL - self.meter.remaining(),
             camera,
             lights,
             slot: if shared { None } else { slot },

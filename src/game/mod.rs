@@ -130,6 +130,9 @@ impl MeshDraw {
 /// One frame-local recording. Spectators and shared screens have no seat.
 #[derive(Debug, PartialEq, serde::Serialize)]
 pub struct View {
+    /// Successful draw, including native submissions and Luau interrupts.
+    #[serde(skip)]
+    pub work_units: u32,
     /// Eye, target, signed vertical FOV (negative for ortho extent), near, far.
     #[serde(skip)]
     pub camera: Option<[f32; 9]>,
@@ -157,19 +160,28 @@ impl View {
     const LIGHT_FIELDS: usize = 5;
     const HUD_FIELDS: usize = 15;
 
-    /// Each copied row costs one lookup plus its fields. Reserve for the
+    // The parent pose now comes directly from the contiguous transform
+    // buffer. Publishing the child's Luau pose is the remaining table copy.
+    pub(crate) const MODEL_CHANNEL: u32 = 2;
+    pub(crate) const MODEL_PART: u32 = 4;
+    pub(crate) fn model_work(model: crate::cartridge::model::Model<'_>) -> u32 {
+        (model.node_count * 8 + model.clip_count + 1 + Self::MESH_FIELDS) as u32
+    }
+
+    /// Ordinary rows cost one lookup plus their fields. Reserve for the
     /// densest possible mix at the work limit, even across retained frames.
     pub const RECORDING_BYTES: usize = {
         let costs = [
-            (size_of::<[i32; 5]>(), Self::RECT_FIELDS),
-            (size_of::<MeshDraw>(), Self::MESH_FIELDS),
-            (size_of::<ax_graphics::canvas::Quad>(), Self::HUD_FIELDS),
+            (size_of::<[i32; 5]>(), Self::RECT_FIELDS + 1),
+            (size_of::<MeshDraw>(), Self::MESH_FIELDS + 1),
+            (size_of::<MeshDraw>(), Self::MODEL_PART as usize),
+            (size_of::<ax_graphics::canvas::Quad>(), Self::HUD_FIELDS + 1),
         ];
         let mut maximum = 0;
         let mut i = 0;
         while i < costs.len() {
-            let (bytes, fields) = costs[i];
-            let limit = bytes * Game::WORK_PER_CALL as usize / (1 + fields);
+            let (bytes, units) = costs[i];
+            let limit = bytes * Game::WORK_PER_CALL as usize / units;
             if limit > maximum {
                 maximum = limit;
             }

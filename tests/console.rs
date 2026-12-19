@@ -256,6 +256,16 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     let view = game.draw(&[Some(1), Some(2)]).unwrap();
     assert_eq!(view.len(), 1);
     assert_eq!(view[0].meshes.len(), 34);
+    // Each independently posed crane is followed by its ordinary ax.mesh
+    // attachment. Preserve that order when expanding the shared material.
+    let work = &report["models"]["assets"]["crane"]["draw_work"];
+    assert_eq!(work["instances"], 16);
+    let (a, b) = view[0].meshes.split_at(17);
+    assert_eq!(a[16].rgb, Some(0x32efff));
+    assert_eq!(b[16].rgb, Some(0xff9950));
+    assert_ne!(a[16].offset, b[16].offset);
+    assert!(a.iter().zip(b).all(|(a, b)| a.asset == b.asset));
+    assert!(view[0].work_units as u64 > 2 * work["with_clocks"].as_u64().unwrap());
     slot.unload();
     assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
     assert_eq!(

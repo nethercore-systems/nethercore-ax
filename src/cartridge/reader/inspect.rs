@@ -1,5 +1,6 @@
 //! DevKit diagnostics. Only copy declarations and costs, never guest text or media.
 use super::{Budgets, CartridgeSlot, Pool, Read, Rom, RomError, opus, tracker};
+use crate::game::{Game, View};
 use serde_json::{Value, json};
 
 /// Inspect one complete stream in a fresh admission domain. No session or Game.
@@ -52,16 +53,28 @@ pub fn inspect_mesh(
         let mut models = json!({});
         for m in rom.models() {
             let id = meshes[m.first]["id"].as_str().unwrap();
+            let mut instances = 0u64;
+            let mut channels = 0u64;
             let nodes: Vec<_> = m
                 .nodes()
                 .map(|n| {
+                    instances += n.count as u64;
+                    n.sample(|_| {
+                        channels += 1;
+                        Ok(None)
+                    })
+                    .expect("validated model channels");
                     json!({
                         "name":n.name, "parent":n.parent.map(|i|i+1), "local":n.local,
                         "first":n.first+1, "count":n.count
                     })
                 })
                 .collect();
-            models[id] = json!({"nodes":nodes, "first":m.first+1,"count":m.parts,
+            let rest = u64::from(View::model_work(m)) + instances * u64::from(View::MODEL_PART);
+            models[id] = json!({"nodes":nodes,
+                "draw_work":{"instances":instances, "channels":channels,
+                    "rest": rest, "with_clocks": rest + channels * u64::from(View::MODEL_CHANNEL),
+                    "view_budget":Game::WORK_PER_CALL}, "first":m.first+1,"count":m.parts,
                 "clips":{"named":m.clips().collect::<Vec<_>>(),"bindings":m.bindings().collect::<Vec<_>>()}});
         }
         report_models = Some(

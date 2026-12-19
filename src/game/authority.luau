@@ -392,7 +392,7 @@ return function(ctx, records, assets, assetCount, bank, query, env, guestChunk)
             local named = type(x) == "string"
             -- The named form takes the clip in argument four. The row charge
             -- returns a positional slot when the caller used a clip-N ID.
-            local row = record("mesh", #meshes + 1, if named then rgb else clip)
+            local row = record("mesh", meshes[0] + 1, if named then rgb else clip)
             local id, asset, world = defaultID, default, nil
             if named then
                 id, asset, world = x, assets[x], y
@@ -449,6 +449,7 @@ return function(ctx, records, assets, assetCount, bank, query, env, guestChunk)
                 asset[5].submit(meshes, world or {1,0,0,0,1,0,0,0,1,x,y,z}, nil, nil, entry)
             else
                 meshes[#meshes + 1] = entry
+                meshes[0] += 1
             end
         end,
         rect = function(x, y, w, h, rgb)
@@ -504,7 +505,8 @@ return function(ctx, records, assets, assetCount, bank, query, env, guestChunk)
             width = width, height = height, aspect = width / height, fit = fit,
         }
         freeze_tree(view)
-        rects, meshes, hud, rectLimit, record = {}, {}, {}, capacity, charge
+        -- Each model occupies one list entry but may emit many primitives.
+        rects, meshes, hud, rectLimit, record = {}, {[0]=0}, {}, capacity, charge
         draw()
         return rects, meshes, hud, canvasWidth, canvasHeight, camera, lights, view.shared
     end
