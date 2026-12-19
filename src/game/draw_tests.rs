@@ -221,6 +221,11 @@ fn local_membership_is_frozen_and_only_visible_in_draw() {
         "if ax.view().slot == 1 then ax.view('grid') end",
         "ax.light('ambient',{}); ax.view('shared')",
         "ax.light('spot',{})",
+        "ax.light('point',{position={0,0,1},range=1,shadows=true})",
+        "ax.light('ambient',{shadows=true})",
+        "ax.light('directional',{toward={1,0,0},shadows=1})",
+        "ax.light('spot',{position={0,0,0},direction={1,0,0},range=2,outer=math.pi/2,shadows=true})",
+        "for i=1,5 do ax.light('spot',{position={0,0,0},direction={1,0,0},range=2,shadows=true}) end",
         "ax.light('point',{position={0,0,1},range=0})",
         "ax.light('point',{position={0,0/0,1},range=1})",
         "ax.light('point',{position={0,0,1},range=1,outer=1})",
@@ -275,8 +280,8 @@ fn standard_material_copies_and_rejects_overrides() {
             rgb[1] = 0
             if ax.view().slot == 1 then
                 local t = {3e150,0,4e150}
-                ax.light("directional",{toward=t, intensity=3.5})
-                ax.light("spot",{position={1,2,3},direction=t,range=9})
+                ax.light("directional",{toward=t, intensity=3.5, shadows=true})
+                ax.light("spot",{position={1,2,3},direction=t,range=9,shadows=true})
                 t[1] = 0
             end
         end}
@@ -290,6 +295,12 @@ fn standard_material_copies_and_rejects_overrides() {
     );
     assert_eq!(views[1].lights, None);
     assert!(views[1].local_lights.is_empty());
+    use ax_graphics::ShadowLight::{Directional, Spot};
+    assert_eq!(
+        views[0].shadows,
+        [Some(Directional(0)), Some(Spot(0)), None, None]
+    );
+    assert!(views[1].shadows.iter().all(Option::is_none));
     assert_eq!(
         views[0].local_lights,
         [ax_graphics::LocalLight::new(

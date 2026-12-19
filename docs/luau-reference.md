@@ -181,7 +181,7 @@ For your own setup, choose the screen layout first. [Winch](../examples/winch/ma
 ```luau
 -- Inside draw, after ax.view("shared") or ax.view("split")
 ax.light("ambient", {color = 0xadc9ff, intensity = 0.18})
-ax.light("directional", {toward = {3,4,4}, intensity = 3.9})
+ax.light("directional", {toward = {3,4,4}, intensity = 3.9, shadows = true})
 ```
 
 The first call replaces all default lights for this view. Further calls add light. Every mesh in the view gets the same lighting, including meshes drawn before the calls. Submit lights again on the next draw. You can give each split-screen view a different setup.
@@ -198,14 +198,20 @@ For a flashlight and a switched fixture, submit the same lights in both cameras 
 ax.light("ambient", {intensity = 0.08})
 ax.light("spot", {
     position = {x, 1.5, z}, direction = {dx, -0.2, dz},
-    range = 9, intensity = 32, inner = 0.15, outer = 0.4,
+    range = 9, intensity = 32, inner = 0.15, outer = 0.4, shadows = true,
 })
 if powered then
     ax.light("point", {position = {2, 2.5, 0}, range = 3, color = 0xffaa56, intensity = 6})
 end
 ```
 
-Use `ax.light("ambient", {intensity = 0})` alone to see just emission and unlit surfaces. Omitting the last explicit light entirely brings back daylight. **Lights currently shine through walls.** Shadows and environment reflections are pending.
+Use `ax.light("ambient", {intensity = 0})` alone to see just emission and unlit surfaces. Omitting the last explicit light entirely brings back daylight. Environment reflections are pending.
+
+Set `shadows = true` on a directional light or spot to let walls block it. Shadows default to off. A shadowed spot needs `outer` strictly below π/2. Ambient and point lights do not take this option. The development profile supports four shadowed lights in total per view, enough for four torches. A fifth fails the draw.
+
+Submit the blockers in each view that needs their shadows, even if the camera cannot see them. Opaque faces and solid parts of a cutout cast shadows. On a blended face, only fully opaque samples cast. Standard materials receive shadows, including blended surfaces. Unlit geometry casts but stays its original color. A shadow removes only its own light’s direct contribution. Ambient, emission and other lights still work.
+
+For example, raise the cube in [Room](../examples/pickup/room.toml) from 0.5 to 2 metres and aim the directional light above at the floor. From the Top camera the shadow moves away from the cube even though its outline stays fixed. For finer shadows keep the lit world compact and choose a spot range close to the desired reach. See [shadow costs and fallback](render-measurements.md#shadows-61).
 
 The development profile allows four directionals and 128 points and spots combined per view, subject to draw work. Exceeding either fails that draw. Keep ranges close to the surfaces you need. Overlapping wide lights can be expensive. [Winch](../examples/winch/main.luau) puts a spot on a moving crate during the scoring window and flashes a point at the hook after a good drop.
 

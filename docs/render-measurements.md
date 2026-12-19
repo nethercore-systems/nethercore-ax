@@ -56,6 +56,14 @@ The CPU builds a 16 × 9 × 24 grid for each view with local lights and meshes. 
 
 In a `check-texture` receipt, `frame.clusters` reports total build time in nanoseconds and bytes uploaded. Per view, `local` counts submissions, `assignments` sums the candidate counts of all 3,456 cells and `peak` is the largest list. These counts include unoccupied cells. For the cost on visible surfaces check `mesh_pass_ns` on adapters with timestamp support. For a replay check, run `ax-devkit copy winch dock` and `ax-devkit test dock --scenario crates --capture`. Removing the beam fails tick 197. Removing the flash fails tick 198.
 
+### Shadows (#61)
+
+A directional uses an orthographic map fitted to the submitted geometry, including the current poses. Widely separated objects reduce detail, and changing bounds can move the sampling grid. A spot projects its outer cone from `range / 4096` to `range`. Objects closer to the bulb do not block it. Both use a depth comparison with linear filtering and slope bias. Very thin surfaces, grazing angles and extreme ranges can lose contact detail.
+
+Depth passes use the same indexed batches, instance buffers, joints, winding, base samples and [alpha rules](luau-reference.md#light-a-view) as color. Adjacent views with identical lights, meshes and joint overrides reuse the depth result. HUD and camera changes alone need no new maps. Projectors add 16 bytes per receiving view plus 64 per shadowed light to the light buffer. Each depth pass adds the same 240 bytes per view-uniform upload as color. `mesh_pipelines` counts forward variants and `shadow_pipelines` counts their depth variants.
+
+Check `graphics.last_frame.shadows` for requested projections across all views, actual depth passes after reuse, side length, depth storage, uploads, estimated triangle-pixels and any fallback. `mesh_passes`, `indexed_draws`, `triangle_pixels` and `mesh_pass_ns` include depth passes. Each provisional 1024² layer costs an estimated 4 MiB of host depth storage. The views take turns using one array. If the combined raster estimate or device allocation fails, try 512, 256 and 128. If none fits or the projections or uploads are unavailable, keep all lights without shadows. The requested color dimensions and simulation are unchanged. Compare captures at the same shadow setting and actual side length. Revisit the four-layer profile with hardware evidence in #35 and #38.
+
 ## pickup-direct-v1: one directional light (#19)
 
 Pass a table instead of RGB24 to opt a draw into standard shading, e.g.

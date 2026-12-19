@@ -1,0 +1,153 @@
+//! Directional and spot projections from the submitted lights. Independent
+//! of the viewer so two cameras looking at one scene agree on occlusion.
+use super::{DEPTH, DIRECTIONAL_LIMIT, Lights, LocalLight, Mat4, Vec3, w};
+use glam::camera::rh::{
+    proj::directx::{orthographic, perspective},
+    view::look_at_mat4,
+};
+
+// One independently aimed torch per player. A single vec4 maps the four
+// projected layers back to their source lights in the forward shader.
+pub const SHADOW_LIMIT: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowLight {
+    Directional(usize),
+    Spot(usize),
+}
+
+pub struct ShadowViews {
+    keys: [u32; SHADOW_LIMIT],
+    clips: [Mat4; SHADOW_LIMIT],
+    count: usize,
+}
+
+fn rotation(direction: Vec3) -> Mat4 {
+    let up = if direction.y.abs() > 0.99 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    look_at_mat4(Vec3::ZERO, direction, up)
+}
+
+impl ShadowViews {
+    pub fn new(
+        selections: &[Option<ShadowLight>; SHADOW_LIMIT],
+        lights: &Lights,
+        locals: &[LocalLight],
+        [lo, hi]: [Vec3; 2],
+    ) -> Option<Self> {
+        let mut out = Self {
+            keys: [0; SHADOW_LIMIT],
+            clips: [Mat4::IDENTITY; SHADOW_LIMIT],
+            count: 0,
+        };
+        for &source in selections.iter().flatten() {
+            let (key, clip) = match source {
+                ShadowLight::Directional(i) => {
+                    let view = rotation(-Vec3::from(lights.suns.get(i)?.toward));
+                    let center = lo * 0.5 + hi * 0.5;
+                    let extent = hi * 0.5 - lo * 0.5;
+                    // Enclose even off-camera casters. Give a planar level
+                    // some depth and keep edge samples inside the texture.
+                    let r = (view.abs().transform_vector3(extent) * 1.02).max(Vec3::splat(0.0001));
+                    if !r.is_finite() || !center.is_finite() {
+                        return None;
+                    }
+                    let projection = orthographic(-r.x, r.x, -r.y, r.y, 0., 2. * r.z);
+                    let translate = Mat4::from_translation(-Vec3::Z * r.z);
+                    (
+                        i,
+                        projection * translate * view * Mat4::from_translation(-center),
+                    )
+                }
+                ShadowLight::Spot(i) => {
+                    let (eye, direction, range, outer) = locals.get(i)?.beam();
+                    let near = range / 4096.;
+                    if !(near.is_normal() && outer > 0. && outer < std::f32::consts::FRAC_PI_2) {
+                        return None;
+                    }
+                    let projection = perspective(2. * outer, 1., near, range);
+                    (
+                        DIRECTIONAL_LIMIT + i,
+                        projection * rotation(direction) * Mat4::from_translation(-eye),
+                    )
+                }
+            };
+            if !clip.is_finite() {
+                return None;
+            }
+            out.keys[out.count] = key as u32 + 1;
+            out.clips[out.count] = clip;
+            out.count += 1;
+        }
+        Some(out)
+    }
+
+    pub fn projections(&self) -> &[Mat4] {
+        &self.clips[..self.count]
+    }
+
+    pub fn bytes(&self) -> usize {
+        size_of_val(&self.keys) + size_of_val(self.projections())
+    }
+
+    // Append to the existing read-only light buffer. One vec4 of one-based
+    // source IDs followed by four column vectors per requested light.
+    pub(super) fn append(&self, data: &mut Vec<[u32; 4]>) {
+        data.push(self.keys);
+        for clip in self.projections() {
+            data.extend(clip.to_cols_array_2d().map(bytemuck::cast::<_, [u32; 4]>));
+        }
+    }
+}
+
+/// Views reuse the same depth layers sequentially, like the HDR target.
+pub struct ShadowMaps {
+    pub(super) sample: w::TextureView,
+    pub(super) layers: Vec<w::TextureView>,
+}
+impl ShadowMaps {
+    pub fn texture(device: &w::Device, side: u32, count: u32) -> w::Texture {
+        device.create_texture(&w::TextureDescriptor {
+            label: Some("AX shadow depth"),
+            size: w::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: count,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: DEPTH,
+            usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+
+    pub(super) fn array(texture: &w::Texture) -> w::TextureView {
+        texture.create_view(&w::TextureViewDescriptor {
+            dimension: Some(w::TextureViewDimension::D2Array),
+            ..Default::default()
+        })
+    }
+
+    pub fn new(texture: w::Texture) -> Self {
+        let layers = (0..texture.depth_or_array_layers())
+            .map(|layer| {
+                texture.create_view(&w::TextureViewDescriptor {
+                    dimension: Some(w::TextureViewDimension::D2),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        Self {
+            sample: Self::array(&texture),
+            layers,
+        }
+    }
+}

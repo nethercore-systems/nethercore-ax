@@ -1,6 +1,7 @@
 //! The Console's mesh and bitmap sink. The VM has already returned value-only recordings;
 //! neither the window nor a readback owns a tick, a callback or a guest handle.
 mod capture;
+mod shadows;
 use super::surface::{self, Native};
 use super::{Budgets, Failure, Result, Value, View, files, json};
 pub(crate) use capture::Capture;
@@ -15,7 +16,8 @@ use ax_core::cartridge::{
 use ax_core::game::{MeshDraw, Motion, Screen, Viewports};
 use ax_core::input::MAX_SLOTS;
 use ax_graphics::{
-    Blit, Clusters, DEPTH, Draw, HDR, Material, MeshPass, MeshView, Surface, Targets, attachment,
+    Blit, Clusters, DEPTH, Draw, HDR, Material, MeshPass, MeshStreams, MeshView, Surface, Targets,
+    attachment,
     canvas::{self, Bitmap, Canvas, Scale},
     display::Display,
     texture,
@@ -406,6 +408,7 @@ struct Attachments<'a> {
     layout: Viewports,
     regions: Option<w::Buffer>,
     scene: Targets,
+    shadows: Option<shadows::Targets<'a>>,
     image: Option<w::Texture>,
     _memory: Reservation<'a>,
 }
@@ -636,6 +639,7 @@ impl<'a> Scene<'a> {
             "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
             "image_bytes":uploads.image_bytes, "image_staging":uploads.image_staging, "image_uploads":uploads.image_uploads,
             "mesh_assets":assets.len(), "mesh_pipelines":uploads.pipelines.variant_count(),
+            "shadow_pipelines":uploads.pipelines.variant_count(),
             "mesh_uploads":uploads.mesh_uploads, "mesh_bytes":uploads.mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
         if let Some(before) = before
             && let Some(pending) =
@@ -834,7 +838,7 @@ impl<'a> Scene<'a> {
     fn record_views(
         &self,
         encoder: &mut w::CommandEncoder,
-        (output, target): (&w::TextureView, &mut Targets),
+        (output, target, shadows): (&w::TextureView, &mut Targets, &shadows::Frame<'_>),
         plan: &PreparedViews<'_>,
         size: [u32; 2],
         mesh_queries: Option<&w::QuerySet>,
@@ -863,67 +867,96 @@ impl<'a> Scene<'a> {
                     .unwrap_or_else(|| ax_graphics::Lights::daylight(glam::Mat3::IDENTITY)),
                 lit: true,
             };
-            let mut pass = MeshPass::new(device, encoder, target, mesh_view);
-            if let Some(grid) = &plan.clusters[i] {
-                pass.local_lights(grid);
-            }
             let (visible_commands, rest) = commands.split_at(view.meshes.len());
             commands = rest;
-            for batch in visible_commands.chunk_by(|a, b| self.compatible(a, b)) {
-                let first = &self.assets[batch[0].draw.asset];
-                let mut draws = Vec::with_capacity(batch.len());
-                let mut surfaces = Vec::with_capacity(if extended { batch.len() } else { 0 });
-                let poses =
-                    &plan.palettes[batch[0].palette_start..][..first.joints() * batch.len()];
-                for command in batch {
-                    let draw = command.draw;
-                    let retained = &self.assets[draw.asset];
-                    let asset = &retained.asset;
-                    let offset = Vec3::from(draw.offset);
-                    let s = draw.surface;
-                    if !s.glow.is_finite() || s.glow < 0. {
-                        return Err(fault("material"));
-                    }
-                    let mut placed = if let Some(rgb) = draw.rgb {
-                        let color = Draw::rgb24(rgb);
-                        if extended {
-                            if !(0.0..=1.).contains(&s.opacity)
-                                || !(0.0..=1.).contains(&s.ao)
-                                || s.flags > Surface::VERTEX_COLOR
-                                || !s.emissive.into_iter().all(|v| v.is_finite() && v >= 0.)
-                                || s.maps
-                                    .into_iter()
-                                    .any(|id| id > asset.images.map_or(0, |i| i.layers))
-                            {
+            let mut streams = MeshStreams::default();
+            let mut batches =
+                visible_commands
+                    .chunk_by(|a, b| self.compatible(a, b))
+                    .map(|batch| {
+                        let first = &self.assets[batch[0].draw.asset];
+                        let mut draws = Vec::with_capacity(batch.len());
+                        let mut surfaces =
+                            Vec::with_capacity(if extended { batch.len() } else { 0 });
+                        let poses = &plan.palettes[batch[0].palette_start..]
+                            [..first.joints() * batch.len()];
+                        for command in batch {
+                            let draw = command.draw;
+                            let retained = &self.assets[draw.asset];
+                            let asset = &retained.asset;
+                            let offset = Vec3::from(draw.offset);
+                            let s = draw.surface;
+                            if !s.glow.is_finite() || s.glow < 0. {
                                 return Err(fault("material"));
                             }
-                            surfaces.push(s);
+                            let mut placed = if let Some(rgb) = draw.rgb {
+                                let color = Draw::rgb24(rgb);
+                                if extended {
+                                    if !(0.0..=1.).contains(&s.opacity)
+                                        || !(0.0..=1.).contains(&s.ao)
+                                        || s.flags > Surface::VERTEX_COLOR
+                                        || !s.emissive.into_iter().all(|v| v.is_finite() && v >= 0.)
+                                        || s.maps
+                                            .into_iter()
+                                            .any(|id| id > asset.images.map_or(0, |i| i.layers))
+                                    {
+                                        return Err(fault("material"));
+                                    }
+                                    surfaces.push(s);
+                                }
+                                if let Some([rough, metal, spec]) = draw.standard {
+                                    let material = Material::standard(color, rough, metal, spec)
+                                        .ok_or_else(|| fault("material"))?;
+                                    Draw::at(offset, material)
+                                } else {
+                                    Draw::unlit(offset, color)
+                                }
+                            } else {
+                                let (mut material, mut surface) = retained.part.mesh.material();
+                                if let Some(factors) = draw.factors {
+                                    material = material.tinted(factors.tint);
+                                    surface.emissive =
+                                        surface.emissive.map(|v| v * factors.emission_scale);
+                                }
+                                surface.glow = s.glow;
+                                surfaces.push(surface);
+                                Draw::at(offset, material)
+                            };
+                            placed.basis = draw.basis;
+                            draws.push(placed);
                         }
-                        if let Some([rough, metal, spec]) = draw.standard {
-                            let material = Material::standard(color, rough, metal, spec)
-                                .ok_or_else(|| fault("material"))?;
-                            Draw::at(offset, material)
-                        } else {
-                            Draw::unlit(offset, color)
-                        }
-                    } else {
-                        let (mut material, mut surface) = retained.part.mesh.material();
-                        if let Some(factors) = draw.factors {
-                            material = material.tinted(factors.tint);
-                            surface.emissive = surface.emissive.map(|v| v * factors.emission_scale);
-                        }
-                        surface.glow = s.glow;
-                        surfaces.push(surface);
-                        Draw::at(offset, material)
-                    };
-                    placed.basis = draw.basis;
-                    draws.push(placed);
+                        Ok(streams.upload(
+                            device,
+                            &first.part.renderer,
+                            &first.part.mesh,
+                            (&draws, poses, &surfaces),
+                        ))
+                    });
+            // Stream ordinary draws directly. Only retain GPU buffer handles
+            // when we need to replay the same batches from the lights.
+            let shadow = shadows.view(i);
+            let mut retained = Vec::new();
+            if let Some((maps, lights)) = shadow
+                && shadows.needs_depth(i)
+            {
+                retained.reserve_exact(visible_commands.len());
+                for batch in batches.by_ref() {
+                    retained.push(batch?);
                 }
-                pass.draw(
-                    &first.part.renderer,
-                    &first.part.mesh,
-                    (&draws, poses, &surfaces),
-                );
+                for (layer, &clip) in lights.projections().iter().enumerate() {
+                    let mut pass = MeshPass::shadow(device, encoder, maps, layer, clip);
+                    for batch in &retained {
+                        pass.submit(batch);
+                    }
+                    indexed += pass.draws;
+                    pipeline_binds += pass.pipeline_binds;
+                    view_uploads += pass.view_uploads;
+                }
+            }
+            let mut pass = MeshPass::new(device, encoder, target, mesh_view);
+            pass.lighting(plan.clusters[i].as_ref(), shadow);
+            for batch in retained.into_iter().map(Ok).chain(batches) {
+                pass.submit(&batch?);
             }
             indexed += pass.draws;
             pipeline_binds += pass.pipeline_binds;
@@ -1206,10 +1239,11 @@ impl<'a> Scene<'a> {
             size,
             display,
             palette_bytes,
-            surface::fits_frame(pixels, triangles, quads),
+            surface::fits_frame(pixels, triangles, quads)
+                && !views.iter().any(|v| v.shadows[0].is_some()),
             hud.covered_pixels,
         )?;
-        let mesh_plan_ns = begin.elapsed().as_nanos();
+        let mut mesh_plan_ns = begin.elapsed().as_nanos();
         if plan.triangle_pixels > surface::MAX_TRIANGLE_PIXELS {
             let (cost, asset) = plan
                 .commands
@@ -1278,6 +1312,7 @@ impl<'a> Scene<'a> {
                 layout,
                 regions: None,
                 scene,
+                shadows: None,
                 image,
                 _memory: memory,
             }
@@ -1296,6 +1331,9 @@ impl<'a> Scene<'a> {
             })
             .transpose()
             .map_err(unsupported)?;
+        let begin = Instant::now();
+        let shadows = self.prepare_shadows(&plan, &mut attachments.shadows);
+        mesh_plan_ns += begin.elapsed().as_nanos();
         let surface = if let Some((window, native)) = native {
             let Some(frame) = native
                 .acquire(window, display, self.budgets)
@@ -1331,7 +1369,7 @@ impl<'a> Scene<'a> {
         let begin = Instant::now();
         let (indexed, pipeline_binds, actual_uploads) = self.record_views(
             &mut encoder,
-            (&output_view, &mut attachments.scene),
+            (&output_view, &mut attachments.scene, &shadows),
             &plan,
             size,
             queries.as_ref().filter(|_| mesh_queries != 0),
@@ -1340,7 +1378,7 @@ impl<'a> Scene<'a> {
                 .filter(|_| hdr_bytes != 0)
                 .map(|b| (b, hdr_stride)),
         )?;
-        debug_assert_eq!(view_uploads, actual_uploads);
+        debug_assert_eq!(view_uploads + shadows.uploads, actual_uploads);
         let mesh_encode_ns = begin.elapsed().as_nanos();
         if let (Some((resident, graphics)), Some(upload)) = (charges, &mut upload) {
             self.bitmap = Some((
@@ -1437,10 +1475,14 @@ impl<'a> Scene<'a> {
         let mut metrics = json!({"tick":frame.tick, "predicted":frame.predicted, "presentation_ns":presentation_ns,
             "canvas_scale": if self.scale == Scale::Fit { "fit" } else { "integer" },
             "draw_work":views.iter().map(|v| v.work_units).collect::<Vec<_>>(),
-            "triangle_pixels":plan.triangle_pixels,"triangle_pixel_budget":surface::MAX_TRIANGLE_PIXELS,
+            "triangle_pixels":plan.triangle_pixels+shadows.work,"triangle_pixel_budget":surface::MAX_TRIANGLE_PIXELS,
             "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
-            "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count,"pipeline_binds":pipeline_binds,"view_uploads":actual_uploads,"indexed_draws":indexed,"bind_groups":indexed+count+batches+usize::from(batches != 0)+usize::from(divisor!=1),
-            "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":scene_bytes+hud.bytes()+hud.texel_bytes(),"charges":usage(self.budgets)});
+            "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes,"pipeline_binds":pipeline_binds,"view_uploads":actual_uploads,"indexed_draws":indexed,"bind_groups":indexed+count+batches+usize::from(batches != 0)+usize::from(divisor!=1),
+            "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":scene_bytes+shadows.bytes+hud.bytes()+hud.texel_bytes(),"charges":usage(self.budgets)});
+        if shadows.requested != 0 {
+            metrics["shadows"] = shadows.report();
+        }
+        drop(shadows);
         if proof.check && cluster_bytes != 0 {
             let usage = views
                 .iter()
@@ -2668,6 +2710,29 @@ fn retained_installation() {
             assert_eq!(padded["frame"]["hdr"]["bytes"], 2 * 256 * 2816);
             println!("aligned: {check}\npadded: {padded}");
             drop(_pressure);
+
+            // Allow the regular frame but no extra light buffer. The
+            // shadowed recording must remain playable and recover unchanged.
+            lit.views[0].lights = Some(ax_graphics::Lights::direct(Vec3::Y));
+            scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
+            let plain = proof.artifacts.pop().unwrap();
+            let bytes = plain["frame"]["charges"]["planned_graphics"]["live"]
+                .as_u64()
+                .unwrap() as usize;
+            lit.views[0].shadows[0] = Some(ax_graphics::ShadowLight::Directional(0));
+            let allowance = bytes - b.usage(PlannedGraphics).live;
+            let pressure = b
+                .reserve(PlannedGraphics, b.remaining(PlannedGraphics) - allowance)
+                .unwrap();
+            scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
+            let limited = proof.artifacts.pop().unwrap();
+            assert_eq!(limited["frame"]["shadows"]["fallback"], "frame_memory");
+            assert_eq!(limited["sha256"], plain["sha256"]);
+            drop(pressure);
+            scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
+            let restored = proof.artifacts.pop().unwrap();
+            assert_eq!(restored["frame"]["shadows"]["passes"], 1);
+            assert_eq!(restored["frame"]["shadows"]["side"], 1024);
             assert_eq!(b.usage(Temporary).live, 2 * View::RECORDING_BYTES);
             assert_eq!(b.usage(Pool::Display).live, 0);
         }

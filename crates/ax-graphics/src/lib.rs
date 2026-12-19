@@ -1,7 +1,9 @@
 //! Host-owned forward rendering and display composition. No cartridge GPU API.
 pub mod canvas;
 mod clusters;
+mod shadows;
 pub use clusters::{Clusters, LOCAL_LIGHT_LIMIT, LocalLight};
+pub use shadows::{SHADOW_LIMIT, ShadowLight, ShadowMaps, ShadowViews};
 pub mod display;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use glam::{Mat4, Vec3};
@@ -209,11 +211,12 @@ fn pipeline(
     device: &w::Device,
     shader: &w::ShaderModule,
     entries: (&str, &str),
-    target: w::ColorTargetState,
+    target: impl Into<Option<w::ColorTargetState>>,
     buffers: &[Option<w::VertexBufferLayout>],
     depth_stencil: Option<w::DepthStencilState>,
 ) -> w::RenderPipeline {
     let (vertex, fragment) = entries;
+    let targets = [target.into()];
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some(fragment),
         layout: None,
@@ -230,7 +233,7 @@ fn pipeline(
             module: shader,
             entry_point: Some(fragment),
             compilation_options: Default::default(),
-            targets: &[Some(target)],
+            targets: if targets[0].is_some() { &targets } else { &[] },
         }),
         multiview_mask: None,
         cache: None,
@@ -333,12 +336,13 @@ impl Lights {
         self.ambient = (Vec3::from(self.ambient) + color).to_array();
     }
 
-    pub fn add_directional(&mut self, toward: Vec3, radiance: Vec3) -> Option<()> {
-        let sun = self.suns.get_mut(self.count as usize)?;
+    pub fn add_directional(&mut self, toward: Vec3, radiance: Vec3) -> Option<usize> {
+        let index = self.count as usize;
+        let sun = self.suns.get_mut(index)?;
         sun.toward = toward.try_normalize()?.to_array();
         sun.radiance = radiance.to_array();
         self.count += 1;
-        Some(())
+        Some(index)
     }
 }
 
@@ -350,7 +354,8 @@ struct Frame {
     joints: u32,
     mode: u32,
     local_words: u32,
-    _pad: [u32; 2],
+    shadow_start: u32,
+    _pad: u32,
     lights: Lights,
 }
 
@@ -369,13 +374,18 @@ pub enum Skinning {
 }
 
 #[derive(Clone, PartialEq)]
-pub struct MeshRenderer(w::RenderPipeline);
+pub struct MeshRenderer {
+    forward: w::RenderPipeline,
+    caster: w::RenderPipeline,
+    unshadowed: w::TextureView,
+    compare: w::Sampler,
+}
 
 /// An installation's variants all use the same shader and target formats.
 /// The selected entry points and stride uniquely determine the vertex layout.
 pub struct MeshPipelines<'a> {
     device: &'a w::Device,
-    shader: Option<w::ShaderModule>,
+    shader: Option<(w::ShaderModule, w::TextureView, w::Sampler)>,
     variants: std::collections::BTreeMap<(&'static str, &'static str, u64), MeshRenderer>,
 }
 
@@ -494,9 +504,19 @@ impl<'a> MeshPipelines<'a> {
         attributes: &[w::VertexAttribute],
     ) -> MeshRenderer {
         let device = self.device;
-        let shader = self
-            .shader
-            .get_or_insert_with(|| device.create_shader_module(w::include_wgsl!("mesh.wgsl")));
+        let (shader, unshadowed, compare) = self.shader.get_or_insert_with(|| {
+            // All forward draws use one layout. One unsampled texel and
+            // one comparison sampler suffice for the entire installation.
+            let shader = device.create_shader_module(w::include_wgsl!("mesh.wgsl"));
+            let placeholder = ShadowMaps::array(&ShadowMaps::texture(device, 1, 1));
+            let compare = device.create_sampler(&w::SamplerDescriptor {
+                compare: Some(w::CompareFunction::LessEqual),
+                min_filter: w::FilterMode::Linear,
+                mag_filter: w::FilterMode::Linear,
+                ..Default::default()
+            });
+            (shader, placeholder, compare)
+        });
         let variant = self.variants.entry((entries.0, entries.1, array_stride));
         let create = || {
             let instance = w::vertex_attr_array![
@@ -506,44 +526,72 @@ impl<'a> MeshPipelines<'a> {
             // Read flags and the three emissive float bits as a single
             // attribute to stay within 16 locations even for a skinned mesh.
             let factors = w::vertex_attr_array![13=>Float32x4, 14=>Uint32x4, 15=>Uint32x4];
-            MeshRenderer(pipeline(
+            let target = w::ColorTargetState {
+                format: HDR,
+                blend: Some(w::BlendState {
+                    color: w::BlendState::ALPHA_BLENDING.color,
+                    alpha: w::BlendComponent::REPLACE,
+                }),
+                write_mask: w::ColorWrites::ALL,
+            };
+            let buffers = [
+                w::VertexBufferLayout {
+                    array_stride,
+                    step_mode: w::VertexStepMode::Vertex,
+                    attributes,
+                },
+                w::VertexBufferLayout {
+                    array_stride: size_of::<Draw>() as u64,
+                    step_mode: w::VertexStepMode::Instance,
+                    attributes: &instance,
+                },
+                w::VertexBufferLayout {
+                    array_stride: size_of::<Surface>() as u64,
+                    step_mode: w::VertexStepMode::Instance,
+                    attributes: &factors,
+                },
+            ]
+            .map(Some);
+            let mut depth = w::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(w::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            };
+            let forward = pipeline(
                 device,
                 shader,
                 entries,
-                w::ColorTargetState {
-                    format: HDR,
-                    blend: Some(w::BlendState {
-                        color: w::BlendState::ALPHA_BLENDING.color,
-                        alpha: w::BlendComponent::REPLACE,
-                    }),
-                    write_mask: w::ColorWrites::ALL,
-                },
-                &[
-                    w::VertexBufferLayout {
-                        array_stride,
-                        step_mode: w::VertexStepMode::Vertex,
-                        attributes,
-                    },
-                    w::VertexBufferLayout {
-                        array_stride: size_of::<Draw>() as u64,
-                        step_mode: w::VertexStepMode::Instance,
-                        attributes: &instance,
-                    },
-                    w::VertexBufferLayout {
-                        array_stride: size_of::<Surface>() as u64,
-                        step_mode: w::VertexStepMode::Instance,
-                        attributes: &factors,
-                    },
-                ]
-                .map(Some),
-                Some(w::DepthStencilState {
-                    format: DEPTH,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(w::CompareFunction::Less),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-            ))
+                target,
+                &buffers,
+                Some(depth.clone()),
+            );
+            depth.bias = w::DepthBiasState {
+                constant: 2,
+                slope_scale: 1.5,
+                clamp: 0.,
+            };
+            let cast = match entries.1 {
+                "fragment" => "cast_solid",
+                "mapped" => "cast_mapped",
+                "filtered" => "cast_filtered",
+                _ => unreachable!(),
+            };
+            let caster = pipeline(
+                device,
+                shader,
+                (entries.0, cast),
+                None,
+                &buffers,
+                Some(depth),
+            );
+            MeshRenderer {
+                forward,
+                caster,
+                unshadowed: unshadowed.clone(),
+                compare: compare.clone(),
+            }
         };
         variant.or_insert_with(create).clone()
     }
@@ -571,16 +619,86 @@ impl MeshRenderer {
     }
 }
 
-/// One forward pass per view. Only the instance data and its bindings
-/// change between batches. Clear the attachments once and discard depth at the end.
+/// Upload a run once, even when several lights and the viewer need it.
+/// Consecutive parts of one model share the exact same sampled palette.
+#[derive(Default)]
+pub struct MeshStreams<'a> {
+    palette: Option<(&'a [[f32; 16]], w::Buffer)>,
+}
+
+pub struct MeshBatch<'a> {
+    renderer: &'a MeshRenderer,
+    mesh: &'a Mesh,
+    draws: w::Buffer,
+    surfaces: Option<w::Buffer>,
+    palette: Option<w::Buffer>,
+    stride: u32,
+    count: u32,
+}
+
+impl<'a> MeshStreams<'a> {
+    pub fn upload<'m>(
+        &mut self,
+        device: &w::Device,
+        renderer: &'m MeshRenderer,
+        mesh: &'m Mesh,
+        (draws, palettes, surfaces): (&[Draw], &'a [[f32; 16]], &[Surface]),
+    ) -> MeshBatch<'m> {
+        debug_assert!(!draws.is_empty() && palettes.len().is_multiple_of(draws.len()));
+        debug_assert!(surfaces.is_empty() || surfaces.len() == draws.len());
+        let palette = (!palettes.is_empty()).then(|| {
+            if self
+                .palette
+                .as_ref()
+                .is_none_or(|(last, _)| !std::ptr::eq(*last, palettes))
+            {
+                self.palette = Some((
+                    palettes,
+                    buffer(
+                        device,
+                        "joint palettes",
+                        cast_slice(palettes),
+                        w::BufferUsages::STORAGE,
+                    ),
+                ));
+            }
+            self.palette.as_ref().unwrap().1.clone()
+        });
+        MeshBatch {
+            renderer,
+            mesh,
+            palette,
+            stride: (palettes.len() / draws.len()) as u32,
+            count: draws.len().try_into().unwrap(),
+            draws: buffer(
+                device,
+                "frame-local draws",
+                cast_slice(draws),
+                w::BufferUsages::VERTEX,
+            ),
+            surfaces: (!surfaces.is_empty()).then(|| {
+                buffer(
+                    device,
+                    "surface factors",
+                    cast_slice(surfaces),
+                    w::BufferUsages::VERTEX,
+                )
+            }),
+        }
+    }
+}
+
+/// The color and depth passes consume identical geometry and instance runs.
 pub struct MeshPass<'a> {
     pass: w::RenderPass<'a>,
     device: &'a w::Device,
-    pipeline: Option<&'a MeshRenderer>,
+    pipeline: Option<w::RenderPipeline>,
     frame: Frame,
     uniform: Option<w::Buffer>,
     clusters: Option<w::Buffer>,
-    palette: Option<(&'a [[f32; 16]], w::Buffer)>,
+    caster: bool,
+    maps: Option<&'a w::TextureView>,
+    streams: MeshStreams<'a>,
     pub draws: usize,
     pub pipeline_binds: usize,
     pub view_uploads: usize,
@@ -610,59 +728,130 @@ impl<'a> MeshPass<'a> {
         });
         let [w, h] = target.viewport;
         pass.set_viewport(0., 0., w as f32, h as f32, 0., 1.);
+        Self::begin(device, pass, view, false)
+    }
+
+    pub fn shadow(
+        device: &'a w::Device,
+        encoder: &'a mut w::CommandEncoder,
+        maps: &ShadowMaps,
+        layer: usize,
+        clip: Mat4,
+    ) -> Self {
+        let pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("AX shadow"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                view: &maps.layers[layer],
+                depth_ops: Some(w::Operations {
+                    load: w::LoadOp::Clear(1.0),
+                    store: w::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        Self::begin(
+            device,
+            pass,
+            MeshView {
+                clip,
+                eye: Vec3::ZERO,
+                lights: Lights::default(),
+                lit: true,
+            },
+            true,
+        )
+    }
+
+    fn begin(device: &'a w::Device, pass: w::RenderPass<'a>, view: MeshView, caster: bool) -> Self {
         let frame = Frame {
             clip: view.clip.to_cols_array(),
             eye: view.eye.to_array(),
             joints: 0,
             mode: u32::from(view.lit),
             local_words: 0,
-            _pad: [0; 2],
+            shadow_start: 0,
+            _pad: 0,
             lights: view.lights,
         };
         Self {
             pass,
             device,
-            pipeline: None,
             frame,
+            caster,
+            pipeline: None,
             uniform: None,
             clusters: None,
-            palette: None,
+            maps: None,
+            streams: MeshStreams::default(),
             draws: 0,
             pipeline_binds: 0,
             view_uploads: 0,
         }
     }
 
-    /// Upload once per view, independent of pipeline or palette switches.
-    pub fn local_lights(&mut self, clusters: &Clusters) {
+    /// Reuse the light buffer for the optional shadow transforms. The
+    /// directional-only path needs no cluster masks.
+    pub fn lighting(
+        &mut self,
+        clusters: Option<&Clusters>,
+        shadows: Option<(&'a ShadowMaps, &ShadowViews)>,
+    ) {
         debug_assert_eq!(self.draws, 0);
-        self.frame.local_words = clusters.words;
-        self.clusters = Some(buffer(
-            self.device,
-            "local lights and cluster masks",
-            cast_slice(&clusters.data),
-            w::BufferUsages::STORAGE,
-        ));
+        let lights = clusters.map_or(&[][..], |clusters| {
+            self.frame.local_words = clusters.words;
+            clusters.data.as_slice()
+        });
+        let mut combined;
+        let data = if let Some((maps, views)) = shadows {
+            self.maps = Some(&maps.sample);
+            self.frame.shadow_start = lights.len() as u32 + 1;
+            combined = Vec::with_capacity(lights.len() + views.bytes() / 16);
+            combined.extend_from_slice(lights);
+            views.append(&mut combined);
+            combined.as_slice()
+        } else {
+            lights
+        };
+        if !data.is_empty() {
+            self.clusters = Some(buffer(
+                self.device,
+                "light data",
+                cast_slice(data),
+                w::BufferUsages::STORAGE,
+            ));
+        }
     }
 
-    /// Palettes are contiguous per instance, in draw order. A change in
-    /// joint stride or surface mode is the only change to the view uniform.
     pub fn draw(
         &mut self,
-        renderer: &'a MeshRenderer,
+        renderer: &MeshRenderer,
         mesh: &Mesh,
         (draws, palettes, surfaces): (&[Draw], &'a [[f32; 16]], &[Surface]),
     ) {
-        if draws.is_empty() {
-            return;
+        if !draws.is_empty() {
+            let run = self
+                .streams
+                .upload(self.device, renderer, mesh, (draws, palettes, surfaces));
+            self.submit(&run);
         }
-        debug_assert!(palettes.len().is_multiple_of(draws.len()));
-        debug_assert!(surfaces.is_empty() || surfaces.len() == draws.len());
+    }
+
+    pub fn submit(&mut self, batch: &MeshBatch<'_>) {
+        let MeshBatch {
+            renderer,
+            mesh,
+            draws,
+            surfaces,
+            palette,
+            ..
+        } = batch;
         let device = self.device;
-        let stride = (palettes.len() / draws.len()) as u32;
+        let stride = batch.stride;
         let mode = if self.frame.mode == 0 {
             0
-        } else if surfaces.is_empty() {
+        } else if surfaces.is_none() {
             1
         } else {
             2
@@ -681,27 +870,31 @@ impl<'a> MeshPass<'a> {
                 w::BufferUsages::UNIFORM | w::BufferUsages::STORAGE,
             )
         });
-        let extra = (!surfaces.is_empty()).then(|| {
-            buffer(
-                device,
-                "surface factors",
-                cast_slice(surfaces),
-                w::BufferUsages::VERTEX,
-            )
-        });
         let entry = |binding, resource| w::BindGroupEntry { binding, resource };
-        let mut entries: [_; 6] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
-        // A daylight-only view never reads the storage binding. Alias the
-        // read-only uniform instead of allocating a dummy grid per pass.
-        entries[1] = entry(
-            5,
-            self.clusters
-                .as_ref()
-                .unwrap_or(uniform)
-                .as_entire_binding(),
-        );
-        let mut count = 2;
-        if let Some(images) = &mesh.images {
+        let mut entries: [_; 8] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
+        let mut count = 1;
+        let pipeline = if self.caster {
+            &renderer.caster
+        } else {
+            // Without lights alias the unread storage binding to the uniform.
+            entries[1] = entry(
+                5,
+                self.clusters
+                    .as_ref()
+                    .unwrap_or(uniform)
+                    .as_entire_binding(),
+            );
+            entries[2] = entry(
+                6,
+                w::BindingResource::TextureView(self.maps.unwrap_or(&renderer.unshadowed)),
+            );
+            entries[3] = entry(7, w::BindingResource::Sampler(&renderer.compare));
+            count = 4;
+            &renderer.forward
+        };
+        if let Some(images) = &mesh.images
+            && (!self.caster || mesh.filtered.is_none())
+        {
             entries[count] = entry(2, w::BindingResource::TextureView(images));
             count += 1;
         }
@@ -710,56 +903,34 @@ impl<'a> MeshPass<'a> {
             entries[count + 1] = entry(4, w::BindingResource::Sampler(sampler));
             count += 2;
         }
-        if !palettes.is_empty() {
-            // All parts borrow the same immutable palette for the pass lifetime.
-            if self
-                .palette
-                .as_ref()
-                .is_none_or(|(last, _)| !std::ptr::eq(*last, palettes))
-            {
-                self.palette = Some((
-                    palettes,
-                    buffer(
-                        device,
-                        "joint palettes",
-                        cast_slice(palettes),
-                        w::BufferUsages::STORAGE,
-                    ),
-                ));
-            }
-            let (_, poses) = self.palette.as_ref().unwrap();
+        if let Some(poses) = palette {
             entries[count] = entry(1, poses.as_entire_binding());
             count += 1;
         }
         let group = device.create_bind_group(&w::BindGroupDescriptor {
             label: Some("mesh view"),
-            layout: &renderer.0.get_bind_group_layout(0),
+            layout: &pipeline.get_bind_group_layout(0),
             entries: &entries[..count],
         });
-        let instances = buffer(
-            device,
-            "frame-local draws",
-            cast_slice(draws),
-            w::BufferUsages::VERTEX,
-        );
         let pass = &mut self.pass;
-        if self.pipeline != Some(renderer) {
-            pass.set_pipeline(&renderer.0);
-            self.pipeline = Some(renderer);
+        if self.pipeline.as_ref() != Some(pipeline) {
+            pass.set_pipeline(pipeline);
+            self.pipeline = Some(pipeline.clone());
             self.pipeline_binds += 1;
         }
         pass.set_bind_group(0, &group, &[]);
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-        pass.set_vertex_buffer(1, instances.slice(..));
+        pass.set_vertex_buffer(1, draws.slice(..));
         // The default mode ignores these attributes. Reuse the larger draw
         // stream to satisfy the vertex layout without uploading defaults.
         const { assert!(size_of::<Draw>() >= size_of::<Surface>()) };
-        pass.set_vertex_buffer(2, extra.as_ref().unwrap_or(&instances).slice(..));
+        pass.set_vertex_buffer(2, surfaces.as_ref().unwrap_or(draws).slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), w::IndexFormat::Uint32);
-        pass.draw_indexed(0..mesh.count, 0, 0..draws.len().try_into().unwrap());
+        pass.draw_indexed(0..mesh.count, 0, 0..batch.count);
         self.draws += 1;
     }
 }
+
 pub fn attachment(view: &w::TextureView, clear: w::Color) -> w::RenderPassColorAttachment<'_> {
     w::RenderPassColorAttachment {
         view,
@@ -780,7 +951,7 @@ impl Blit {
             device,
             &shader,
             ("vertex", if tone_map { "tonemap" } else { "display" }),
-            format.into(),
+            w::ColorTargetState::from(format),
             &[],
             None,
         ))
@@ -793,7 +964,7 @@ impl Blit {
             device,
             &shader,
             ("region", "display"),
-            format.into(),
+            w::ColorTargetState::from(format),
             &[Some(w::VertexBufferLayout {
                 array_stride: Self::REGION_BYTES as u64,
                 step_mode: w::VertexStepMode::Instance,

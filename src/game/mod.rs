@@ -202,6 +202,8 @@ pub struct View {
     pub lights: Option<ax_graphics::Lights>,
     #[serde(skip)]
     pub local_lights: Vec<ax_graphics::LocalLight>,
+    #[serde(skip)]
+    pub shadows: [Option<ax_graphics::ShadowLight>; ax_graphics::SHADOW_LIMIT],
     pub slot: Option<u8>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
