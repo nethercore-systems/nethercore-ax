@@ -31,14 +31,20 @@ fn contents(files: &[FileRecord]) -> [u8; 32] {
     h.finalize().into()
 }
 
+fn stamp(project: &Path, complete: bool) -> String {
+    let suffix = if complete { "" } else { ".partial" };
+    format!(
+        ".ax-{}{suffix}",
+        hash(project.as_os_str().as_encoded_bytes())
+    )
+}
+
 impl Run {
     pub(super) fn retain(&mut self, project: &Path, complete: bool) -> io::Result<()> {
         let Some(parent) = self.dir.parent() else {
             return Ok(());
         };
-        let marker = format!(".ax-{}", hash(project.as_os_str().as_encoded_bytes()));
-        let partial = format!("{marker}.partial");
-        let path = self.dir.join(if complete { &marker } else { &partial });
+        let path = self.dir.join(stamp(project, complete));
         if self.dir.canonicalize()? != self.dir {
             return Err(io::Error::other("test directory changed"));
         }
@@ -48,6 +54,15 @@ impl Run {
         lease.write_all(&layout(&path, &mut self.receipts, &mut self.files))?;
         lease.write_all(&contents(&self.files))?;
         self.lease = Some(lease);
+        if complete {
+            self.supersede(parent, project, true)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn supersede(&self, base: &Path, project: &Path, complete: bool) -> io::Result<()> {
+        let marker = stamp(project, complete);
+        let parent = base.join(".").canonicalize()?;
         let mut status = Ok(());
         for entry in fs::read_dir(parent)? {
             let entry = entry?;
@@ -61,14 +76,10 @@ impl Run {
             {
                 continue;
             }
-            // Preserve the last complete set on failure. Another attempt can
-            // still replace the old partial, even when the device stays down.
-            for stamp in std::iter::once(&partial).chain(complete.then_some(&marker)) {
-                if let Err(e) = retire(&entry.path(), stamp, &self.cancel)
-                    && e.kind() != io::ErrorKind::NotFound
-                {
-                    status = Err(e);
-                }
+            if let Err(e) = retire(&entry.path(), &marker, &self.cancel)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                status = Err(e);
             }
         }
         status

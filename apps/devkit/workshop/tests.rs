@@ -1940,6 +1940,51 @@ fn paired_frames() -> Result<()> {
     command(&mut app, "suite")?;
     command(&mut app, "stop")?;
     assert_eq!(report(&mut app)?, "Cancelled");
+    // Stop after Console has published audio, while the capture is in flight.
+    let pulse = root.join("pulse");
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "pulse")
+        .unwrap()
+        .copy(&pulse)?;
+    let mut bank = App::start(Some(&pulse))?;
+    for op in ["test", "nextCase", "nextCase", "frames", "case"] {
+        command(&mut bank, op)?;
+    }
+    let passed = report(&mut bank)?;
+    assert!(passed.contains("bank passed"), "{passed}");
+    let good = root.join(
+        passed
+            .lines()
+            .find_map(|s| s.strip_prefix("Folder: "))
+            .unwrap(),
+    );
+    let audio = Path::new("case-2/mix.wav");
+    let mut old = None;
+    for _ in 0..3 {
+        command(&mut bank, "case")?;
+        let start = Instant::now();
+        let pending = loop {
+            assert!(start.elapsed().as_secs() < 90);
+            if let Some(path) = fs::read_dir(root)?
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| *p != good && Some(p) != old.as_ref() && p.join(audio).is_file())
+            {
+                break path;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        command(&mut bank, "stop")?;
+        assert_eq!(report(&mut bank)?, "Cancelled");
+        assert!(good.join(audio).is_file());
+        if let Some(path) = old.replace(pending) {
+            assert!(!path.exists(), "previous cancelled capture survived");
+        }
+    }
+    command(&mut bank, "case")?;
+    assert!(report(&mut bank)?.contains("bank passed"));
+    assert!(!good.exists() && !old.unwrap().exists());
     fs::write(
         &frames,
         // An earlier passing assertion at the same coordinate must not mask this failure in Compare.

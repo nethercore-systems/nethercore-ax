@@ -481,11 +481,15 @@ impl Run {
         }
         let complete = checked.is_ok() && (result.is_ok() || self.failed.is_some());
         if let Err(e) = self.retain(&tests.root, complete) {
-            let warning = format!("Could not rotate test results: {e}");
-            self.summary.push_str(&format!("{warning}\n"));
-            eprintln!("{warning}");
+            self.warn(e);
         }
         checked.and(result)
+    }
+
+    fn warn(&mut self, e: io::Error) {
+        let warning = format!("Could not rotate test results: {e}");
+        self.summary.push_str(&format!("{warning}\n"));
+        eprintln!("{warning}");
     }
 
     fn verify(&self) -> Result<(), Error> {
@@ -517,6 +521,25 @@ impl Run {
             }
         }
         Ok(())
+    }
+
+    fn collect(&self, child: &mut Console, case: &str) -> Result<(ExitStatus, Vec<u8>), Error> {
+        let start = Instant::now();
+        loop {
+            self.check_cancel()?;
+            if let Some(status) = child.try_wait()? {
+                // Only a new report can describe this invocation.
+                let data = self
+                    .check_folder(&child.receipt)
+                    .and_then(|()| input(&self.dir, &child.receipt, launch::REPORT_LIMIT))
+                    .map_err(|_| child.no_receipt(status))?;
+                return Ok((status, data));
+            }
+            if start.elapsed() > Duration::from_secs(75) {
+                return Err(Error::Stage(format!("{case}: Console timed out")));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn check_cancel(&self) -> Result<(), Error> {
@@ -567,11 +590,17 @@ pub fn execute(
         previous.verify()?;
     }
     run.check_cancel()?;
+    // Retire a previous interruption while this launch can still be stopped
+    // without leaving new staging files. Keep complete results until verified.
+    if let Err(e) = run.supersede(base_dir, &tests.root, false) {
+        run.warn(e);
+    }
+    run.check_cancel()?;
     Job::stage_session(&dir, &tests.session)?;
     run.dir = dir
         .canonicalize()
         .map_err(|e| Error::Stage(format!("Cannot locate test folder: {e}")))?;
-    run.summary = format!("Folder: {folder}\n");
+    run.summary.push_str(&format!("Folder: {folder}\n"));
     let dir = run.dir.clone();
     let rom = hash(tests.build.bytes());
     tests
@@ -742,30 +771,35 @@ pub fn execute(
             // Recheck shared inputs and this case before Console opens them.
             run.verify_files(shared..start_case)?;
             run.check_cancel()?;
+            let stage = dir.join(&receipt);
+            if stage
+                .try_exists()
+                .map_err(|e| Error::Stage(e.to_string()))?
+            {
+                return Err(Error::Stage(format!("{receipt} already exists")));
+            }
             let mut child = spawn(&dir, &args, &receipt)?;
-            run.receipts.push(dir.join(&receipt));
-            let start = Instant::now();
-            let status = loop {
-                run.check_cancel()?;
-                if let Some(status) = child.try_wait()? {
-                    break status;
-                }
-                if start.elapsed() > Duration::from_secs(75) {
-                    return Err(Error::Stage(format!("{}: Console timed out", case.name)));
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            run.receipts.push(stage);
+            let response = run.collect(&mut child, &case.name);
+            // Reap Console before inspecting the fresh output it was writing.
+            let report_path = child.receipt.clone();
+            drop(child);
+            let remember = |run: &mut Run, items: Option<&[Value]>| {
+                media::remember_outputs(
+                    run,
+                    &receipt,
+                    items,
+                    case.mix.is_some(),
+                    media,
+                    pass != 1 && case.replay.is_some(),
+                );
             };
-            // A new report is a Console output. Missing or unreadable output
-            // cannot be fixed by restoring a file from an earlier run.
-            let data = run
-                .check_folder(&child.receipt)
-                .and_then(|()| input(&dir, &child.receipt, launch::REPORT_LIMIT))
-                .map_err(|_| child.no_receipt(status))?;
-            run.remember(&child.receipt, &data);
+            let (status, data) = response.inspect_err(|_| remember(run, None))?;
+            run.remember(&report_path, &data);
             let invalid = || {
                 Error::Stage(format!(
                     "invalid Console receipt: {}",
-                    Path::new(&folder).join(&child.receipt).display()
+                    Path::new(&folder).join(&report_path).display()
                 ))
             };
             let report: Value = serde_json::from_slice(&data).map_err(|_| invalid())?;
@@ -775,9 +809,7 @@ pub fn execute(
                 .cloned()
                 .ok_or_else(invalid)?;
             let completed = matches!(status.code(), Some(0 | 1));
-            if !completed {
-                media::remember_partial(run, &receipt, &artifacts, case.mix.is_some(), media);
-            }
+            remember(run, Some(&artifacts));
             if let Some(plan) = &case.mix
                 && completed
             {
@@ -854,7 +886,6 @@ pub fn execute(
                 }
                 if pass != 1 && completed {
                     let data = input(&dir, format!("{receipt}/run.axr"), 8 << 20)?;
-                    run.remember(format!("{receipt}/run.axr"), &data);
                     if Value::Array(artifacts)
                         != json!([{"role":"recording","path":"run.axr","bytes":data.len(),"sha256":hash(&data),"complete":true}])
                     {
@@ -904,7 +935,7 @@ pub fn execute(
                     } else {
                         &report["first_difference"]
                     },
-                    Path::new(&folder).join(&child.receipt).display()
+                    Path::new(&folder).join(&report_path).display()
                 );
                 if status.code() == Some(4)
                     && let Some(message) = game_fault(&report, &rom, tests.build.source_map())
