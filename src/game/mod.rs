@@ -107,6 +107,15 @@ impl Screen {
     }
 }
 
+/// A simple clip is sampled at presentation. An edited pose was already
+/// composed in draw, so it refers to a range of this view's joint matrices.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Motion {
+    Rest,
+    Clip(u8, f32),
+    Joints { start: u32, count: u32 },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshDraw {
     pub asset: usize,
@@ -114,8 +123,7 @@ pub struct MeshDraw {
     pub offset: [f32; 3],
     /// An omitted material uses the imported surface, resolved only at presentation.
     pub rgb: Option<u32>,
-    pub clip: u8,
-    pub seconds: Option<f32>,
+    pub motion: Motion,
     /// Perceptual roughness, metallic, dielectric specular; absent for unlit.
     pub standard: Option<[f32; 3]>,
     pub surface: ax_graphics::Surface,
@@ -147,6 +155,9 @@ pub struct View {
     /// The CPU draw receipt remains a rectangle-only projection.
     #[serde(skip)]
     pub meshes: Vec<MeshDraw>,
+    /// Model-space transforms before inverse binds, in submission order.
+    #[serde(skip)]
+    pub joints: Vec<[f32; 16]>,
     #[serde(skip)]
     pub canvas: Option<[u32; 2]>,
     #[serde(skip)]
@@ -178,6 +189,7 @@ impl View {
             (size_of::<[i32; 5]>(), Self::RECT_FIELDS + 1),
             (size_of::<MeshDraw>(), Self::MESH_FIELDS + 1),
             (size_of::<MeshDraw>(), Self::MODEL_PART as usize),
+            (size_of::<[f32; 16]>(), 6),
             (size_of::<ax_graphics::canvas::Quad>(), Self::HUD_QUAD),
         ];
         let mut maximum = 0;

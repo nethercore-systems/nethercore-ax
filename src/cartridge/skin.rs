@@ -1,12 +1,17 @@
 //! Validate borrowed records once; sample one selected clip directly from
 //! the admitted slices into the frame's palette, without a second rig allocation.
-use super::{scene, valid_id};
+use super::{
+    model::{self, Trs},
+    scene, valid_id,
+};
 use glam::{DQuat, DVec4, Mat4, Quat};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 type Result<T> = std::result::Result<T, &'static str>;
 const ROOT: u32 = u32::MAX;
+// The upper bit cannot occur in a joint count within the resident budget.
+const LABELED: u32 = 1 << 31;
 const STEP: u8 = 1;
 const LINEAR: u8 = 2;
 const CUBIC: u8 = 3;
@@ -34,6 +39,8 @@ pub(super) struct Source {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Joint {
+    #[serde(default)]
+    pub name: String,
     pub parent: Option<u32>,
     pub translation: [f32; 3],
     pub rotation: [f32; 4],
@@ -138,12 +145,23 @@ impl Source {
             out.push(self.clip.len() as u8);
             out.extend(self.clip.as_bytes());
         }
-        let count = |n| {
-            u32::try_from(n)
-                .map(u32::to_le_bytes)
-                .map_err(|_| "skin count exceeds u32")
-        };
-        out.extend(count(self.joints.len())?);
+        let count = u32::try_from(self.joints.len())
+            .ok()
+            .filter(|&n| n < LABELED)
+            .ok_or("invalid joint count")?;
+        if self.joints.iter().any(|j| !j.name.is_empty()) {
+            out.extend((count | LABELED).to_le_bytes());
+            let start = out.len();
+            out.extend([0; 4]);
+            for j in &self.joints {
+                out.extend(model::word(j.name.len())?);
+                out.extend(j.name.as_bytes());
+            }
+            let len = model::word(out.len() - start - 4)?;
+            out[start..start + 4].copy_from_slice(&len);
+        } else {
+            out.extend(count.to_le_bytes());
+        }
         for joint in &self.joints {
             out.extend(joint.inverse_bind.into_iter().flat_map(f32::to_le_bytes));
         }
@@ -342,7 +360,8 @@ pub(super) fn binding(hash: Sha256) -> String {
 #[derive(Clone, Copy)]
 pub struct Skin<'a> {
     pub clip: &'a str,
-    names: &'a [u8],
+    pub(crate) names: &'a [u8],
+    labels: &'a [u8],
     clips: usize,
     binds: &'a [u8],
     joints: &'a [u8],
@@ -378,13 +397,24 @@ impl<'a> Skin<'a> {
                 .ok_or("invalid clip ID")?;
             (id, &data[..0], 1)
         };
-        let count = word(take(&mut data, 4)?) as usize;
+        let tag = word(take(&mut data, 4)?);
+        let count = (tag & !LABELED) as usize;
         if count == 0 || count > data.len() / (64 + 44 + clips) {
             return Err("invalid joint count");
         }
+        let labels = if tag & LABELED == 0 {
+            &[][..]
+        } else {
+            let bytes = model::block(&mut data)?;
+            if count > bytes.len() / 4 {
+                return Err("missing joint names");
+            }
+            bytes
+        };
         Ok(Self {
             clip,
             names,
+            labels,
             clips,
             binds: take(&mut data, 64 * count)?,
             joints: data,
@@ -421,7 +451,25 @@ impl<'a> Skin<'a> {
                 return Err("expected finite nonsingular affine inverse bind");
             }
         }
-        self.walk(0, None, None)
+        let mut rows = self.rows();
+        let mut names = self.labels;
+        let mut durations = [-1f32; CLIP_SLOTS];
+        for i in 0..self.joint_count() {
+            if !self.labels.is_empty() {
+                model::name(&mut names)?;
+            }
+            rows.read(i, 0, None, Some(&mut durations))?;
+        }
+        if !names.is_empty() || !rows.data.is_empty() || durations[..self.clips].contains(&-1.) {
+            return Err("empty clip or trailing skin bytes");
+        }
+        if self
+            .named()
+            .is_some_and(|names| names.enumerate().any(|(i, (_, t))| durations[i] != t))
+        {
+            return Err("clip duration must match its final key");
+        }
+        Ok(())
     }
 
     pub fn clip_count(self) -> usize {
@@ -487,6 +535,40 @@ impl<'a> Skin<'a> {
         hashes.into_iter().map(binding)
     }
 
+    pub(crate) fn motions(self) -> model::Bindings<'a> {
+        let mut labels =
+            model::Bindings::labels(self.named().into_iter().flatten().map(|(n, _)| n));
+        // Source-order IDs win over display names with the same spelling.
+        labels.retain(|n, _| Self::position(n.as_bytes()).is_none());
+        let keys = if self.names.is_empty() {
+            vec![self.clip.to_owned()]
+        } else {
+            self.bindings().collect()
+        };
+        model::Bindings::new(keys, labels)
+    }
+
+    pub(crate) fn nodes(self) -> impl ExactSizeIterator<Item = (&'a str, Option<usize>, Trs)> {
+        let mut names = self.labels;
+        let mut rows = self.rows();
+        (0..self.joint_count()).map(move |i| {
+            let name = if self.labels.is_empty() {
+                ""
+            } else {
+                model::name(&mut names).expect("validated joint label")
+            };
+            let (parent, local) = rows.read(i, 0, None, None).expect("validated rest pose");
+            (name, parent, local)
+        })
+    }
+
+    pub(crate) fn rows(self) -> JointRows<'a> {
+        JointRows {
+            data: self.joints,
+            clips: self.clips,
+        }
+    }
+
     /// Model-space palette for a single instance. None selects the unanimated TRS.
     pub fn sample(self, seconds: Option<f32>, palette: &mut [[f32; 16]]) -> Result<()> {
         self.sample_clip(0, seconds, palette)
@@ -504,8 +586,20 @@ impl<'a> Skin<'a> {
         if seconds.is_some_and(|t| !t.is_finite()) || palette.len() != self.joint_count() {
             return Err("invalid pose time or palette size");
         }
-        self.walk(index, seconds, Some(palette))?;
-        // Keep model matrices intact until every descendant has consumed its parent.
+        let mut rows = self.rows();
+        for i in 0..palette.len() {
+            let (parent, local) = rows.read(i, index, seconds, None)?;
+            palette[i] = compose(parent.map(|p| palette[p]), local)?;
+        }
+        self.apply_binds(palette)
+    }
+
+    /// Apply inverse binds only after attachments and descendants have consumed
+    /// the unmodified model transforms.
+    pub fn apply_binds(self, palette: &mut [[f32; 16]]) -> Result<()> {
+        if palette.len() != self.joint_count() {
+            return Err("invalid palette size");
+        }
         for (model, bind) in palette.iter_mut().zip(self.binds.chunks_exact(64)) {
             let matrix = Mat4::from_cols_array(model) * Mat4::from_cols_array(&floats(bind));
             if !matrix.is_finite() {
@@ -515,77 +609,90 @@ impl<'a> Skin<'a> {
         }
         Ok(())
     }
+}
 
-    fn walk(
-        self,
+pub(crate) fn compose(parent: Option<[f32; 16]>, local: Trs) -> Result<[f32; 16]> {
+    let local = Mat4::from_scale_rotation_translation(
+        local.scale.into(),
+        Quat::from_array(local.rotation),
+        local.translation.into(),
+    );
+    let model = parent.map_or(local, |p| Mat4::from_cols_array(&p) * local);
+    if !model.is_finite() {
+        return Err("joint transform overflow");
+    }
+    Ok(model.to_cols_array())
+}
+
+// One forward cursor over immutable parent-first joints. Admission, ordinary
+// rendering and opt-in Luau poses read exactly the same sparse channels.
+pub(crate) struct JointRows<'a> {
+    pub data: &'a [u8],
+    pub clips: usize,
+}
+
+impl JointRows<'_> {
+    pub(crate) fn channels(&self) -> u32 {
+        self.data[44..44 + self.clips]
+            .iter()
+            .map(|&n| u32::from(n))
+            .sum()
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        i: usize,
         selected: usize,
         seconds: Option<f32>,
-        mut models: Option<&mut [[f32; 16]]>,
-    ) -> Result<()> {
-        let mut data = self.joints;
-        let mut durations = [-1f32; CLIP_SLOTS];
-        let clips = self.clips;
-        for i in 0..self.joint_count() {
-            let j = take(&mut data, 44 + clips)?;
-            let parent = word(j);
-            if (i == 0 && parent != ROOT) || (i != 0 && parent as usize >= i) {
-                return Err("expected one root and parent before child");
-            }
-            let mut trs = [vector(&j[4..], 0), vector(&j[16..], 1), vector(&j[32..], 2)];
-            for (k, &count) in j[44..].iter().enumerate() {
-                let mut seen = [false; 3];
-                for _ in 0..count {
-                    let track = Track::read(&mut data)?;
-                    let path = track.path as usize;
-                    if seen[path] {
-                        return Err("duplicate joint channel");
-                    }
-                    seen[path] = true;
-                    if models.is_none() {
-                        track.validate()?;
-                        durations[k] =
-                            durations[k].max(track.time(track.times.len() / 4 - 1) as f32);
-                    }
-                    if k == selected
-                        && let Some(t) = seconds
-                    {
-                        trs[path] = track.sample(t.into());
-                    }
+        mut validate: Option<&mut [f32]>,
+    ) -> Result<(Option<usize>, Trs)> {
+        let j = take(&mut self.data, 44 + self.clips)?;
+        let parent = word(j);
+        if (i == 0 && parent != ROOT) || (i != 0 && parent as usize >= i) {
+            return Err("expected one root and parent before child");
+        }
+        let mut trs = [vector(&j[4..], 0), vector(&j[16..], 1), vector(&j[32..], 2)];
+        for (k, &count) in j[44..].iter().enumerate() {
+            let mut seen = [false; 3];
+            for _ in 0..count {
+                let track = Track::read(&mut self.data)?;
+                let path = track.path as usize;
+                if seen[path] {
+                    return Err("duplicate joint channel");
                 }
-            }
-            if let Some(output) = models.as_deref_mut() {
-                let [t, r, s] = trs;
-                let rotation = r.try_normalize().ok_or("invalid sampled rotation")?;
-                let local = Mat4::from_scale_rotation_translation(
-                    s.truncate().as_vec3(),
-                    Quat::from_array(rotation.as_vec4().to_array()),
-                    t.truncate().as_vec3(),
-                );
-                let model = if i == 0 {
-                    local
-                } else {
-                    Mat4::from_cols_array(&output[parent as usize]) * local
-                };
-                if !model.is_finite() {
-                    return Err("joint transform overflow");
+                seen[path] = true;
+                if let Some(durations) = validate.as_deref_mut() {
+                    track.validate()?;
+                    durations[k] = durations[k].max(track.duration());
                 }
-                output[i] = model.to_cols_array();
-            } else {
-                for (path, v) in trs.into_iter().enumerate() {
-                    valid_value(v, path as u8)?;
+                if k == selected
+                    && let Some(t) = seconds
+                {
+                    trs[path] = track.sample(t.into());
                 }
             }
         }
-        if !data.is_empty() || models.is_none() && durations[..clips].contains(&-1.) {
-            return Err("empty clip or trailing skin bytes");
+        if validate.is_some() {
+            for (path, v) in trs.into_iter().enumerate() {
+                valid_value(v, path as u8)?;
+            }
         }
-        if models.is_none()
-            && self
-                .named()
-                .is_some_and(|names| names.enumerate().any(|(i, (_, t))| durations[i] != t))
-        {
-            return Err("clip duration must match its final key");
+        let [t, r, s] = trs;
+        let rotation = r.try_normalize().ok_or("invalid sampled rotation")?;
+        // A finite cubic tangent can overshoot the binary32 range. A local
+        // sample may go directly to Game without ever composing a matrix.
+        let translation = t.truncate().as_vec3();
+        let scale = s.truncate().as_vec3();
+        if !translation.is_finite() || !scale.is_finite() {
+            return Err("joint transform overflow");
         }
-        Ok(())
+        Ok((
+            (parent != ROOT).then_some(parent as usize),
+            Trs {
+                translation: translation.to_array(),
+                rotation: rotation.as_vec4().to_array(),
+                scale: scale.to_array(),
+            },
+        ))
     }
 }

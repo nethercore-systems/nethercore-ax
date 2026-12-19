@@ -88,6 +88,7 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `ax.record` | AX | Yes 9 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.rect` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.released` | AX | Yes 12 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
+`ax.sample_pose` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.session` | AX | Yes 9 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.sound` | AX | Yes 12 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.sprite` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10

@@ -92,6 +92,13 @@ pub(super) fn inflate(input: &[u8], output: &mut [u8]) -> Result<(), &'static st
     Ok(())
 }
 
+// A Game can outlive its installation. Its immutable clip bindings point
+// into these allocations, so retain the payload and its charge together.
+pub(crate) struct AssetBytes {
+    bytes: Vec<u8>,
+    _resident: super::budget::OwnedReservation,
+}
+
 /// Immutable compiler input, not proof of valid syntax or permission to execute.
 /// Retain compact declarations, borrowing one decoded mode at a time on demand.
 pub struct Rom<'a> {
@@ -107,8 +114,8 @@ pub struct Rom<'a> {
     _sample_directory: Reservation<'a>,
     module_info: Vec<(&'static str, usize, usize)>,
     manifest: Vec<u8>,
-    mesh: Vec<u8>,
-    pub(crate) models: Option<std::rc::Rc<model::Table>>,
+    pub(crate) mesh: std::rc::Rc<AssetBytes>,
+    pub(crate) models: Option<std::rc::Rc<AssetBytes>>,
     model_stored: usize,
     scene: Vec<u8>,
     trackers: Vec<u8>,
@@ -204,8 +211,13 @@ impl Rom<'_> {
     pub(crate) fn declarations(
         &self,
     ) -> impl Iterator<Item = (usize, mesh::StaticMesh<'_>, Option<model::Model<'_>>)> {
-        self.groups()
-            .map(|(i, model)| (i, raw_part(&self.mesh, self.first, &self.rest, i), model))
+        self.groups().map(|(i, model)| {
+            (
+                i,
+                raw_part(&self.mesh.bytes, self.first, &self.rest, i),
+                model,
+            )
+        })
     }
     /// One logical asset per declaration, with the rest-pose placements of its shared meshes.
     pub fn assets(&self) -> impl Iterator<Item = super::MeshAsset<'_>> {
@@ -222,11 +234,11 @@ impl Rom<'_> {
             .filter(|e| e.end != 0)
             .enumerate()
             .map(move |(index, e)| {
-                let mut part = raw_part(&self.mesh, self.first, &self.rest, index);
+                let mut part = raw_part(&self.mesh.bytes, self.first, &self.rest, index);
                 if let Some(owner) = (e.paint as usize).checked_sub(1) {
                     part = part
                         .with_paint(
-                            raw_part(&self.mesh, self.first, &self.rest, owner),
+                            raw_part(&self.mesh.bytes, self.first, &self.rest, owner),
                             index - owner,
                         )
                         .expect("validated shared material");
@@ -581,8 +593,9 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let raw = graphics(upload)?;
             let mut packed_upload = 0usize;
             let resident = budgets
-                .reserve(Pool::Resident, total - model_len)
+                .reserve(Pool::Resident, total - model_len - mesh_len)
                 .map_err(resident_error)?;
+            let mesh_charge = budgets.hold_resident(mesh_len).map_err(resident_error)?;
             bank.decode(samples, pcm_bytes).map_err(sample_error)?;
             drop(_sample_work);
             let models = if model_len != 0 {
@@ -617,7 +630,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 if (next..ids.len()).any(|i| i > 0 && ids[i - 1] == ids[i]) {
                     return Err(invalid(model_at, "duplicate mesh outside model"));
                 }
-                Some(std::rc::Rc::new(model::Table {
+                Some(std::rc::Rc::new(AssetBytes {
                     bytes: directory,
                     _resident: charge,
                 }))
@@ -756,7 +769,10 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 module_info,
                 models,
                 model_stored: tail.len(),
-                mesh,
+                mesh: std::rc::Rc::new(AssetBytes {
+                    bytes: mesh,
+                    _resident: mesh_charge,
+                }),
                 atlases,
                 scene,
                 scene_work,

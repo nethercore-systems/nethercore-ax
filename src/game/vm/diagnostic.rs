@@ -53,7 +53,7 @@ unsafe fn record(l: State, operation: Operation, cost: u32, remaining: u32) {
             && let Some(view) = capture.draws.borrow_mut().last_mut()
         {
             let units = match name {
-                "model" => &mut view.model,
+                "model" | "sample_pose" => &mut view.model,
                 "mesh" => &mut view.mesh,
                 "rect" => &mut view.rect,
                 "light" => &mut view.light,
@@ -96,11 +96,21 @@ pub(super) unsafe fn clip_fault(l: State) -> ! {
             } else {
                 "two clocks for clip"
             };
+            let caller = match ffi::lua_tointeger(l, 5) {
+                1 => "ax.mesh",
+                2 => "ax.sample_pose",
+                _ => "ax.model",
+            };
             let message = format!(
-                "ax.model: {reason} '{}' on '{}'. See clips.bindings in ax-devkit inspect rom.",
+                "{caller}: {reason} '{}' on '{}'. See clips.bindings in ax-devkit inspect rom.",
                 label(3),
                 label(2)
             );
+            // Standalone play keeps general guest errors private. This typed
+            // lookup failure can still point to the call while it is live.
+            if capture.limits_only {
+                location(l);
+            }
             capture.clip_fault.set(Some(message));
         }
         ffi::luaL_error(l, c"invalid model clip".as_ptr())
@@ -119,6 +129,7 @@ impl Charge {
                 let max = Game::DRAW_WORK;
                 let list = match call {
                     "sprite" | "text" => "HUD quad",
+                    "sample_pose" => "sample before mesh",
                     _ => call,
                 };
                 if remaining < cost {

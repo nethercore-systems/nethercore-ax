@@ -39,6 +39,11 @@ pub fn inspect_mesh(
                     "bindings": s.bindings().collect::<Vec<_>>()
                 }))
             });
+            if let Some(skin) = m.skin {
+                item["joints"] = Value::Array(skin.nodes().map(|(name, parent, local)| {
+                    json!({"name": name, "parent": parent.map(|p| p+1), "local": local})
+                }).collect());
+            }
             if entry.paint != 0 {
                 item["material_source"] = json!(entry.paint);
             }

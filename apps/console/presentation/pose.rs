@@ -325,9 +325,9 @@ fn packaged_cadence() {
                 .unwrap();
             for _ in 0..count {
                 let view = game.draw(&[None]).unwrap();
-                let time = view[0].meshes[1].seconds;
-                assert_eq!(time, Some((i + 1) as f32 / 4.));
-                skin.sample(time, &mut palette).unwrap();
+                let time = (i + 1) as f32 / 4.;
+                assert_eq!(view[0].meshes[1].motion, Motion::Clip(0, time));
+                skin.sample(Some(time), &mut palette).unwrap();
             }
         }
         let result = game.confirmed_result().unwrap();
@@ -384,7 +384,7 @@ fn palette_pressure() {
         println!("{pool:?} need={need} one short: {reason}");
         drop(one);
     }
-    frame.views[0].meshes[1].seconds = Some(f32::NAN);
+    frame.views[0].meshes[1].motion = Motion::Clip(0, f32::NAN);
     assert_eq!(
         scene
             .frame(&frame, [64, 64], None, &mut proof)
@@ -393,7 +393,7 @@ fn palette_pressure() {
         "pose_range"
     );
     assert_eq!(scene.submissions, 0);
-    frame.views[0].meshes[1].seconds = Some(0.75);
+    frame.views[0].meshes[1].motion = Motion::Clip(0, 0.75);
     scene.frame(&frame, [64, 64], None, &mut proof).unwrap();
     assert_eq!(scene.report["last_frame"]["palette_bytes"], 256);
     drop(pressure);

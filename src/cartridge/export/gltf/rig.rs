@@ -117,6 +117,7 @@ impl Document {
                 pending.extend(children.iter().rev().map(|&child| (child, Some(id))));
             }
             joints.push(Joint {
+                name: n.name.clone().unwrap_or_default(),
                 parent,
                 inverse_bind: binds[slot],
                 translation: n.translation.unwrap_or_default(),

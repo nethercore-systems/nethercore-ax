@@ -11,12 +11,21 @@ use ggrs::{GameStateCell, GgrsRequest::*, InputStatus};
 // View's public receipt deliberately projects only rectangles. Preserve painter
 // order and exact binary32 components (including the sign of zero) here.
 fn observe(view: &View, at: &str) -> Value {
-    let meshes: Vec<_> = view.meshes.iter().map(|m| {
-        let s = m.surface;
-        json!({"offset":m.offset.map(f32::to_bits), "rgb":m.rgb, "clip":m.clip,
-            "seconds":m.seconds.map(f32::to_bits), "standard":m.standard.map(|v| v.map(f32::to_bits)),
+    let meshes: Vec<_> = view
+        .meshes
+        .iter()
+        .map(|m| {
+            let s = m.surface;
+            let (clip, seconds) = match m.motion {
+                ax_core::game::Motion::Rest => (0, None),
+                ax_core::game::Motion::Clip(slot, t) => (slot, Some(t)),
+                ax_core::game::Motion::Joints { .. } => panic!("{at} unexpected edited pose"),
+            };
+            json!({"offset":m.offset.map(f32::to_bits), "rgb":m.rgb, "clip":clip,
+            "seconds":seconds.map(f32::to_bits), "standard":m.standard.map(|v| v.map(f32::to_bits)),
             "surface":[s.opacity.to_bits(),s.ao.to_bits(),s.emission.to_bits(),s.flags,s.maps]})
-    }).collect();
+        })
+        .collect();
     let mut bytes = vec![];
     let hud: Vec<_> = view
         .hud
