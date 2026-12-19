@@ -44,8 +44,13 @@ pub fn inspect_mesh(
                     json!({"name": name, "parent": parent.map(|p| p+1), "local": local})
                 }).collect());
             }
-            if entry.paint != 0 {
-                item["material_source"] = json!(entry.paint);
+            if let Some(owner) = (entry.paint as usize).checked_sub(1) {
+                let source = if m.material == rom.part(owner).material {
+                    "material_source"
+                } else {
+                    "layer_source"
+                };
+                item[source] = json!(entry.paint);
             }
             if let Some(material) = m.material {
                 item["material"] = json!(material);

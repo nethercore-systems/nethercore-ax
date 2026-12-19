@@ -141,6 +141,31 @@ fn raw_part<'a>(
     mesh::StaticMesh::layout(&bytes[start..end(index)]).expect("validated immutable mesh")
 }
 
+fn model_directory(mut data: &[u8]) -> impl Iterator<Item = model::Model<'_>> {
+    std::iter::from_fn(move || {
+        (!data.is_empty())
+            .then(|| model::Model::read(&mut data).expect("validated model directory"))
+    })
+}
+
+// The same contiguous ranges drive admission, the Game catalog and inspection.
+fn groups<'a>(
+    count: usize,
+    entries: impl Iterator<Item = model::Model<'a>>,
+) -> impl Iterator<Item = (usize, Option<model::Model<'a>>)> {
+    let mut entries = entries.peekable();
+    let mut index = 0;
+    std::iter::from_fn(move || {
+        if index == count {
+            return None;
+        }
+        let first = index;
+        let model = entries.next_if(|m| m.first == first);
+        index += model.map_or(1, |m| m.parts);
+        Some((first, model))
+    })
+}
+
 impl Rom<'_> {
     pub fn sample(&self, id: &str) -> Option<samples::Sample<'_>> {
         self.bank.index(id).map(|i| self.bank.get(i))
@@ -185,39 +210,22 @@ impl Rom<'_> {
         self.entries().map(|(m, _, _)| m)
     }
     pub(crate) fn models(&self) -> impl Iterator<Item = model::Model<'_>> {
-        let mut data = self.models.as_ref().map_or(&[][..], |m| m.bytes.as_slice());
-        std::iter::from_fn(move || {
-            (!data.is_empty())
-                .then(|| model::Model::read(&mut data).expect("validated model directory"))
-        })
+        model_directory(self.models.as_ref().map_or(&[][..], |m| m.bytes.as_slice()))
     }
-    // The first primitive owns the declaration's ID and material. Admission
-    // validates each contiguous range, including any shared paint within it.
     fn groups(&self) -> impl Iterator<Item = (usize, Option<model::Model<'_>>)> {
-        let mut models = self.models().peekable();
-        let count = usize::from(self.first.end != 0) + self.rest.len();
-        let mut index = 0;
-        std::iter::from_fn(move || {
-            if index == count {
-                return None;
-            }
-            let first = index;
-            let model = models.next_if(|m| m.first == first);
-            index += model.map_or(1, |m| m.parts);
-            Some((first, model))
-        })
+        groups(
+            usize::from(self.first.end != 0) + self.rest.len(),
+            self.models(),
+        )
+    }
+    fn part(&self, index: usize) -> mesh::StaticMesh<'_> {
+        raw_part(&self.mesh.bytes, self.first, &self.rest, index)
     }
     /// Game needs just the logical catalog, without walking each internal primitive.
     pub(crate) fn declarations(
         &self,
     ) -> impl Iterator<Item = (usize, mesh::StaticMesh<'_>, Option<model::Model<'_>>)> {
-        self.groups().map(|(i, model)| {
-            (
-                i,
-                raw_part(&self.mesh.bytes, self.first, &self.rest, i),
-                model,
-            )
-        })
+        self.groups().map(|(i, model)| (i, self.part(i), model))
     }
     /// One logical asset per declaration, with the rest-pose placements of its shared meshes.
     pub fn assets(&self) -> impl Iterator<Item = super::MeshAsset<'_>> {
@@ -234,13 +242,10 @@ impl Rom<'_> {
             .filter(|e| e.end != 0)
             .enumerate()
             .map(move |(index, e)| {
-                let mut part = raw_part(&self.mesh.bytes, self.first, &self.rest, index);
+                let mut part = self.part(index);
                 if let Some(owner) = (e.paint as usize).checked_sub(1) {
                     part = part
-                        .with_paint(
-                            raw_part(&self.mesh.bytes, self.first, &self.rest, owner),
-                            index - owner,
-                        )
+                        .with_paint(self.part(owner), index - owner)
                         .expect("validated shared material");
                 }
                 let len = e.end - start;
@@ -674,20 +679,21 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     rest.push(entry);
                 }
             }
-            let mut table = models.as_ref().map_or(&[][..], |m| m.bytes.as_slice());
-            while !table.is_empty() {
-                let m = model::Model::read(&mut table).expect("validated model");
-                for i in 0..m.parts {
-                    let index = m.first + i;
+            let table = models.as_ref().map_or(&[][..], |m| m.bytes.as_slice());
+            for (start, group) in groups(count, model_directory(table)) {
+                for i in 0..group.map_or(1, |m| m.parts) {
+                    let index = start + i;
                     let part = raw_part(&mesh, first, &rest, index);
-                    if part.skin.is_some() {
+                    if group.is_some() && part.skin.is_some() {
                         return Err(invalid(model_at, "skinned part in rigid model"));
                     }
-                    if let Some(owner) = m.paint(i) {
-                        let owner = m.first + owner;
+                    if let Some(owner) = group.and_then(|m| m.paint(i)) {
+                        let owner = start + owner;
                         part.with_paint(raw_part(&mesh, first, &rest, owner), index - owner)
                             .map_err(|e| invalid(model_at, e))?;
                         rest[index - 1].paint = (owner + 1) as u32;
+                    } else if part.missing_layers() {
+                        return Err(invalid(mesh_at, "missing material layers"));
                     }
                 }
             }

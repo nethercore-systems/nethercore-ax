@@ -460,6 +460,8 @@ impl Project {
                             crate::cartridge::StaticMesh::layout(&prepared.parts[owner])?,
                             i - owner,
                         )?;
+                    } else if part.missing_layers() {
+                        return Err("missing material layers".into());
                     }
                     parts.push(part);
                 }

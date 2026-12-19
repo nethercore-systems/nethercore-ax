@@ -251,7 +251,7 @@ impl Document {
         } else {
             (Vec::new(), 0)
         };
-        let mut referenced = vec![None; paints.len()];
+        let mut owners = vec![None; paints.len()];
         let mut remaining = super::IMPORT_WORKSPACE;
         let mut parts = Vec::new();
         for (mesh, raw) in self.inner.meshes().zip(&self.meshes) {
@@ -271,23 +271,33 @@ impl Document {
                 if shaded {
                     let mut shared = false;
                     let mut default = material::Paint::default();
-                    let paint = if let Some(m) = p.material {
-                        let owner = referenced
+                    let mut inherited = mesh::ImportedMaterial::THREE_MAPS;
+                    let (paint, material) = if let Some(m) = p.material {
+                        let binding = paints
                             .get_mut(m.value())
                             .ok_or("invalid primitive material")?;
-                        let paint = &mut paints[m.value()];
-                        let first = *owner.get_or_insert(parts.len());
+                        binding.used = true;
+                        let (id, material) = (binding.layer_source, binding.defaults);
+                        let paint = &mut paints[id];
                         if let Some(group) = &mut model
-                            && first != parts.len()
                             && paint.mapped()
                         {
-                            group.paints[parts.len()] = (first + 1) as u32;
-                            shared = true;
+                            // Primitive order, not material declaration order, determines
+                            // which draw contributes the only copy of these pixels.
+                            let (first, original) =
+                                *owners[id].get_or_insert((parts.len(), material));
+                            if first != parts.len() {
+                                group.paints[parts.len()] = (first + 1) as u32;
+                                inherited = original;
+                                shared = true;
+                            }
                         }
-                        paint
+                        (paint, material)
                     } else {
-                        &mut default
+                        let material = default.defaults;
+                        (&mut default, material)
                     };
+                    source.material = (material != inherited).then_some(material);
                     let images = paint.image_bytes();
                     // geometry charged positions and indices. Include the normals
                     // and any UV, tangent and color lanes before expanding them.
@@ -306,7 +316,7 @@ impl Document {
                 parts.push(source);
             }
         }
-        if referenced.contains(&None) {
+        if paints.iter().any(|paint| !paint.used) {
             return Err("remove unreferenced materials".into());
         }
         Ok((Imported { parts, model }, external))

@@ -459,6 +459,32 @@ class MaterialImport(unittest.TestCase):
         del parts[1]['indices']
         asset.write_bytes(json.dumps(doc).encode())
         self.assertEqual(export(exe, source, out, 'missing indices'), pair)
+        parts[1]['indices'] = parts[0]['indices']
+        # The first primitive owns the images, even when its material comes
+        # last in the glTF list and differs from the other finish.
+        finish = json.loads(original)['materials'][0]
+        finish['doubleSided'] = True
+        finish['pbrMetallicRoughness'].update(roughnessFactor=.125, metallicFactor=.25)
+        doc['materials'].append(finish)
+        parts[0]['material'] = 1
+        asset.write_bytes(json.dumps(doc).encode())
+        r = subprocess.run([exe, 'export', source, out], check=True, capture_output=True)
+        self.assertIn(b'planned_gpu=1168', r.stdout)  # two 560-byte parts and one 48-byte array
+        first, second = json.loads(subprocess.check_output([exe, 'inspect', 'rom', out]))['meshes']
+        self.assertEqual(second['layer_source'], 1)
+        self.assertNotIn('material_source', second)
+        self.assertEqual(first['material'], dict(second['material'], double_sided=True,
+                                                roughness=.125, metallic=.25))
+        self.assertEqual(first['decoded'] - second['decoded'], 12 + 48)
+        # A distinct baked mask must never alias the first layer set.
+        finish['emissiveFactor'] = [112/255]*3
+        asset.write_bytes(json.dumps(doc).encode())
+        r = subprocess.run([exe, 'export', source, out], check=True, capture_output=True)
+        self.assertIn(b'planned_gpu=1216', r.stdout)
+        first, second = json.loads(subprocess.check_output([exe, 'inspect', 'rom', out]))['meshes']
+        self.assertEqual(second['decoded'], 663)  # original implicit three-map material
+        self.assertEqual(first['decoded'], 663 + 25)
+        self.assertNotIn('layer_source', second)
         asset.write_bytes(original)
         self.assertEqual(export(exe, source, out), rom)
         for reason, mutate in [
