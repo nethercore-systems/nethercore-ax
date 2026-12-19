@@ -290,6 +290,8 @@ impl Game {
     pub const COMPILER_SECONDS: u64 = 1;
     pub const COMPILER_TIMEOUT: Duration = Duration::from_secs(5);
     pub const HEAP_BYTES: usize = 8 << 20;
+    /// One initial observation, then one row per update in the offline recording.
+    pub const MAX_WATCH_TICKS: u16 = u16::MAX;
     /// Base allowance for load, init and diagnostic observation.
     pub const BASE_WORK: u32 = 10_000;
     pub const UPDATE_WORK: u32 = 15_000;
@@ -675,7 +677,7 @@ impl Authority {
                         });
                     }
                     if !self.watches.is_empty() {
-                        if self.rows.len() > 4096 {
+                        if self.rows.len() > usize::from(Game::MAX_WATCH_TICKS) {
                             return Err("watch history full".into());
                         }
                         self.rows.push(vm.observe(&self.watches)?);

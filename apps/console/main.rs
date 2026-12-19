@@ -42,10 +42,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use launch::{MAX_TICKS, WINDOW};
-const MAX_STEPS: u32 = 8192;
-const MAX_UPDATES: usize = 8192;
+use launch::{LIVE_TICKS, SCRIPT_TICKS, WINDOW};
 const MAX_STALLS: u64 = 32;
+
+// Preserve the short-run allowance. Longer scripts get room for one complete
+// set of corrections, without changing the prediction window or stall guard.
+fn work_limit(ticks: u16) -> u32 {
+    (2 * u32::from(ticks)).max(8192)
+}
 
 type Result<T> = std::result::Result<T, Failure>;
 type Check<'a> = (
@@ -263,11 +267,14 @@ impl<'a> Run<'a> {
         if args.first() == Some(&"peer") {
             return direct::execute(self, args, dir, budgets);
         }
-        self.limits["attempts"] = json!(MAX_STEPS);
-        self.limits["updates"] = json!(MAX_UPDATES);
-        self.limits["consecutive_stalls"] = json!(MAX_STALLS);
         let usage = || Failure::input("usage", "arguments");
         let (args, audio_arg, route) = audio_options(args);
+        let split = matches!(
+            args,
+            ["window", _, "--session", _, "--ticks", _, "--split-kbm"]
+        );
+        let max_ticks = if split { LIVE_TICKS } else { SCRIPT_TICKS };
+        self.limits["ticks"] = json!(max_ticks);
         let mut recording = None;
         let (mode, path, session, ticks, rest) = match args {
             ["run", path, "--replay", file, options @ ..] => {
@@ -288,14 +295,16 @@ impl<'a> Run<'a> {
                 let ticks = count
                     .parse::<u16>()
                     .ok()
-                    .filter(|n| (1..=MAX_TICKS).contains(n))
+                    .filter(|n| (1..=max_ticks).contains(n))
                     .ok_or_else(|| Failure::input("tick_range", "ticks"))?;
                 (mode, path, session, ticks, rest)
             }
             _ => return Err(usage()),
         };
         self.requested = Some(ticks);
-        let split = *mode == "window" && rest == ["--split-kbm"];
+        self.limits["attempts"] = json!(work_limit(ticks));
+        self.limits["updates"] = json!(work_limit(ticks));
+        self.limits["consecutive_stalls"] = json!(MAX_STALLS);
         #[cfg(not(windows))]
         if split {
             return Err(Failure::new(6, "unsupported", "split_kbm", "inputs"));
@@ -472,8 +481,8 @@ impl<'a> Run<'a> {
         let samples = if split {
             Vec::new()
         } else {
-            let (samples, hash) = match recording.as_ref().and_then(|r| r.inputs.as_deref()) {
-                Some(bytes) => input::decode(bytes, &cart, source, slots, ticks)?,
+            let (samples, hash) = match recording.as_mut().and_then(|r| r.inputs.take()) {
+                Some((file, start)) => input::decode(&file[start..], &cart, source, slots, ticks)?,
                 None => input::samples(sample_file, &cart, source, slots, ticks)?,
             };
             self.identity["inputs_sha256"] = json!(hash);
@@ -787,6 +796,15 @@ impl<'a> Run<'a> {
         mut sound: Option<&mut audio::Output<'_>>,
     ) -> Result<()> {
         let origin = Instant::now();
+        let limit_per_run = work_limit(ticks);
+        let mut timeout = TIMEOUT;
+        if matches!(feed, Feed::Script { paced: true, .. }) {
+            // Keep the same watchdog slack when a scripted run waits for
+            // additional ticks on the presentation clock.
+            let extra = ticks.saturating_sub(LIVE_TICKS).div_ceil(TICK_HZ);
+            timeout += Duration::from_secs(u64::from(extra));
+            self.limits["timeout_seconds"] = json!(timeout.as_secs());
+        }
         let mut updates = 0;
         let mut stalled = 0;
         let fail = |reason, frame| Failure::host(reason, "game").phase("update").at(frame);
@@ -802,7 +820,7 @@ impl<'a> Run<'a> {
                 Feed::Script { paced: true, .. } => origin.elapsed(),
                 Feed::Script { paced: false, .. } => Duration::MAX,
             };
-            if origin.elapsed() >= TIMEOUT {
+            if origin.elapsed() >= timeout {
                 return Err(fail("watchdog", self.forward));
             }
             let before = self.work.stalls;
@@ -826,10 +844,10 @@ impl<'a> Run<'a> {
                             info: reason.into(),
                         })
                     };
-                    if origin.elapsed() >= TIMEOUT {
+                    if origin.elapsed() >= timeout {
                         return abort("watchdog");
                     }
-                    if self.attempts == MAX_STEPS {
+                    if self.attempts == limit_per_run {
                         return abort("attempt_limit");
                     }
                     self.attempts += 1;
@@ -863,7 +881,7 @@ impl<'a> Run<'a> {
                         .iter()
                         .filter(|r| matches!(r, GgrsRequest::AdvanceFrame { .. }))
                         .count();
-                    if updates > MAX_UPDATES {
+                    if updates > limit_per_run as usize {
                         return abort("update_limit");
                     }
                     Ok(batch)
@@ -929,9 +947,7 @@ impl<'a> Run<'a> {
 }
 
 fn tick_wait(frame: Frame, elapsed: Duration) -> Duration {
-    Duration::from_nanos(tick_deadline_ns(frame as u32))
-        .min(TIMEOUT)
-        .saturating_sub(elapsed)
+    Duration::from_nanos(tick_deadline_ns(frame as u32)).saturating_sub(elapsed)
 }
 
 #[test]
@@ -999,7 +1015,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
         } else {
             Diagnostics::limits_only()
         },
-        limits: json!({"ticks": MAX_TICKS,
+        limits: json!({"ticks": LIVE_TICKS,
             "vm_heap_bytes": Game::HEAP_BYTES, "base_work": Game::BASE_WORK,
             "work_per_update": Game::UPDATE_WORK, "work_per_view": Game::DRAW_WORK,
             "call_timeout_seconds": Game::WATCHDOG.as_secs(),
@@ -1146,7 +1162,7 @@ fn main() -> ExitCode {
             if let Some(detail) = e.detail
                 && (matches!(
                     e.reason,
-                    "publish_failed" | "adapter" | "software_adapter" | "device"
+                    "publish_failed" | "adapter" | "software_adapter" | "device" | "audio_memory"
                 ) || launch::replay_diagnostic(e.reason)
                     || e.reason == "work_budget" && matches!(e.phase, "draw" | "update"))
             {
@@ -1171,7 +1187,7 @@ fn main() -> ExitCode {
                 "tick_range" => {
                     let _ = writeln!(
                         err,
-                        "Use --ticks 1-{MAX_TICKS} at {TICK_HZ} Hz. For longer Windows play, open the ROM in the launcher."
+                        "Use --ticks 1-{SCRIPT_TICKS} for scripts or 1-{LIVE_TICKS} for live play at {TICK_HZ} Hz. For longer Windows play, open the ROM in the launcher."
                     );
                 }
                 _ => {}

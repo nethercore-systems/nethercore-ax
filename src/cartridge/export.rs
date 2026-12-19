@@ -476,6 +476,20 @@ pub fn read_input(path: &Path, label: impl fmt::Display, limit: usize) -> Result
     })
 }
 
+/// Same file checks and extra byte as read_input, without retaining the file.
+pub fn hash_input(
+    path: &Path,
+    label: impl fmt::Display,
+    limit: usize,
+) -> Result<(u64, sha2::digest::Output<Sha256>), String> {
+    with_input(path, label, |file| {
+        let bounded = file.take((limit as u64).saturating_add(1));
+        let mut hashed = crate::peer::Hashed(bounded, Sha256::new());
+        let len = io::copy(&mut hashed, &mut io::sink())?;
+        Ok((len, hashed.1.finalize()))
+    })
+}
+
 fn with_input<T>(
     path: &Path,
     label: impl fmt::Display,

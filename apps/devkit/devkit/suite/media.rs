@@ -49,14 +49,14 @@ pub(super) fn remember_outputs(
         remember("", "report.json", launch::REPORT_LIMIT);
     }
     if recording {
-        remember("recording", "run.axr", 8 << 20);
+        remember("recording", "run.axr", launch::RECORDING_BYTES);
     }
     if mix {
         remember("cues", "cues.tsv", launch::CUES * launch::CUE_BYTES);
         remember(
             "audio",
             "mix.wav",
-            44 + launch::MAX_TICKS as usize * launch::MIX_FRAMES * 4,
+            44 + launch::SCRIPT_TICKS as usize * launch::MIX_FRAMES * 4,
         );
     }
     if let Some(pictures) = pictures {
@@ -98,7 +98,7 @@ pub(super) fn check_mix(
     }
     let frames = mix["frames"]
         .as_u64()
-        .filter(|&n| n > 0 && n <= u64::from(launch::MAX_TICKS) * launch::MIX_FRAMES as u64)
+        .filter(|&n| n > 0 && n <= u64::from(launch::SCRIPT_TICKS) * launch::MIX_FRAMES as u64)
         .ok_or_else(invalid)? as usize;
     for (role, name, limit) in [
         ("cues", "cues.tsv", launch::CUES * launch::CUE_BYTES),

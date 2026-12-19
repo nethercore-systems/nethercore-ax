@@ -347,7 +347,7 @@ impl<'a> Launcher<'a> {
                 }
                 [digit @ b'0'..=b'9'] => {
                     let value = self.late.unwrap_or(0) * 10 + u16::from(*digit - b'0');
-                    if value < super::MAX_TICKS {
+                    if value < super::LIVE_TICKS {
                         self.late = Some(value);
                         self.message = ""
                     } else {
@@ -422,7 +422,7 @@ impl<'a> Launcher<'a> {
                         super::Pool::Temporary,
                         input::JSON_LIMIT
                             + 1
-                            + usize::from(super::MAX_TICKS)
+                            + usize::from(super::LIVE_TICKS)
                                 * (super::Sample::BYTE_LEN + size_of::<super::Sample>())
                             + 1,
                     )
@@ -555,7 +555,7 @@ fn read_recording(path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
         read(
             path,
             "bin",
-            usize::from(super::MAX_TICKS) * super::Sample::BYTE_LEN,
+            usize::from(super::LIVE_TICKS) * super::Sample::BYTE_LEN,
             "Cannot read the seat recording. Choose another file.",
         )?,
     ))

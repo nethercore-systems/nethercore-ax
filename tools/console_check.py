@@ -140,7 +140,7 @@ def check_help(exe, root, env, syntax, error):
         p = cli(exe, root, env, args)
         assert p.stdout.startswith(f'usage: {exe.stem} '.encode()), p
         assert all(part in p.stdout for part in syntax), p
-        for part in (b'--version', b'bare file names', b'cd stage', b'1-4096', b'120 Hz',
+        for part in (b'--version', b'bare file names', b'cd stage', b'1-4096', b'1-65535', b'120 Hz',
                      b'3600 ticks', b'30 seconds', b'Windows', b'--split-kbm',
                      b'declared actions', b'WASD', b'gamepads', b'right, left', b'ax-console game.axrom', b'F8',
                      b'software-vulkan', b'CPU Vulkan adapter', b'vulkaninfo'):
@@ -408,9 +408,13 @@ def check_distribution(bin_dir, root, env):
         refused = cli(console, stage, env, bad, 2)
         assert b'unsafe_path (session)' in refused.stderr and b'bare file name' in refused.stderr
         assert json.loads((stage / out / 'report.json').read_bytes())['reason'] == 'unsafe_path'
-    excess = command.replace('--ticks 1', '--ticks 36000').replace('first', 'excess')
+    whole = command.replace('--ticks 1', '--ticks 36000').replace('first', 'whole')
+    cli(console, stage, env, whole)
+    finished = json.loads((stage / 'whole/report.json').read_bytes())
+    assert finished['forward'] == 36000 and finished['last_confirmed'] == 35999
+    excess = command.replace('--ticks 1', '--ticks 65536').replace('first', 'excess')
     failure = cli(console, stage, env, excess, 2)
-    assert b'tick_range' in failure.stderr and b'1-4096' in failure.stderr and b'launcher' in failure.stderr
+    assert b'tick_range' in failure.stderr and b'1-65535' in failure.stderr and b'launcher' in failure.stderr
     run('try queries sensor')
     assert smoke('sensor')['result']['outcome']['values'] == {'1': 126, '2': 3}
     assert passed(run('test sensor').stdout, b'lanes')
@@ -634,6 +638,24 @@ def check_distribution(bin_dir, root, env):
                 (0, 0) if kind == 'straight' else (depth, stalls))
             trace = trace or result['trace_sha256']
             assert trace == result['trace_sha256'] and result['result'] == late['result']
+    # Start the same Pickup race after the old step and watch history ceilings.
+    lead = 8192
+    scenario['ticks'] += lead
+    scenario['changes'] = [[lead, scenario['held']]] + [[t + lead, v] for t, v in scenario['changes']]
+    scenario['held'] = [0, 0]
+    scenario['expect']['tick'] += lead
+    scenario['replay']['from'] += lead
+    for row in scenario['replay']['checks']:
+        row[0] += lead
+    spec.write_text(json.dumps(long))
+    prior = set(root.glob('ax-test-*'))
+    assert passed(run('test edited --scenario late').stdout, b'late')
+    stage, = set(root.glob('ax-test-*')) - prior
+    assert not previous.exists() and staged.is_dir()
+    previous = stage
+    final = json.loads((stage / 'replay-2/report.json').read_bytes())
+    assert final['max_depth'] == 17 and final['last_confirmed'] == lead + 198
+    assert final['result'] == dict(late['result'], tick=lead + 179)
     scenario['replay']['depth'] = 18
     spec.write_text(json.dumps(long))
     prior = set(root.glob('ax-test-*'))

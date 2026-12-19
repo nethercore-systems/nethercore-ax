@@ -152,7 +152,7 @@ pub fn samples(
     slots: usize,
     ticks: u16,
 ) -> Result<(Vec<Sample>, String)> {
-    // Both factors have already been admitted (16 slots, 4096 ticks).
+    // Both factors have already been admitted (16 slots and a u16 tick count).
     let stride = slots * Sample::BYTE_LEN;
     let length = stride * usize::from(ticks);
     let bytes = if let Some(name) = file {

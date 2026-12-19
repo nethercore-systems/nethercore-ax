@@ -207,6 +207,11 @@ pub fn open(
     let data = input(project, "tests.json", limits.input_bytes.min(INPUT_BYTES))?;
     let Object(mut suite): Object<Suite> =
         serde_json::from_slice(&data).map_err(|e| Error::Stage(format!("tests.json: {e}")))?;
+    if suite.version != 1 || !(1..=32).contains(&suite.scenarios.len()) {
+        return Err(Error::Stage(
+            "tests.json: use version 1 and 1–32 scenarios".into(),
+        ));
+    }
     let mut names = BTreeSet::new();
     let mut total = 0;
     for (index, Object(case)) in suite.scenarios.iter_mut().enumerate() {
@@ -215,8 +220,11 @@ pub fn open(
         if !names.insert(case.name.as_str()) {
             return Err(invalid(&format!("duplicate name: {}", case.name)));
         }
-        if !(1..=launch::MAX_TICKS).contains(&case.ticks) {
-            return Err(invalid(&format!("ticks must be 1–{}", launch::MAX_TICKS)));
+        if !(1..=launch::SCRIPT_TICKS).contains(&case.ticks) {
+            return Err(invalid(&format!(
+                "ticks must be 1–{}",
+                launch::SCRIPT_TICKS
+            )));
         }
         if !(1..=MAX_SLOTS).contains(&case.held.len())
             || case
@@ -290,12 +298,9 @@ pub fn open(
             }
         }
         total += usize::from(case.ticks) * case.held.len() * Sample::BYTE_LEN;
-    }
-    // Bound child launches and total expanded scripts, not the size of a game.
-    if suite.version != 1 || !(1..=32).contains(&names.len()) || total > 8 << 20 {
-        return Err(Error::Stage(
-            "tests.json: use version 1, 1–32 scenarios and at most 8 MiB of inputs".into(),
-        ));
+        if total > 64 << 20 {
+            return Err(invalid("expanded inputs exceed 64 MiB across this suite"));
+        }
     }
     if let Some(name) = selected {
         launch::identifier(name).map_err(|rule| Error::Stage(format!("--scenario: {rule}")))?;
@@ -513,9 +518,10 @@ impl Run {
             }
             self.check_cancel()?;
             self.check_folder(name)?;
-            let bytes = cartridge::export::read_input(&self.dir.join(name), name.display(), *len)
-                .map_err(Error::Stage)?;
-            if bytes.len() != *len || hash(&bytes) != *digest {
+            let (size, actual) =
+                cartridge::export::hash_input(&self.dir.join(name), name.display(), *len)
+                    .map_err(Error::Stage)?;
+            if size != *len as u64 || format!("{actual:x}") != *digest {
                 return Err(Error::Stage(format!(
                     "{} changed. Run tests again.",
                     name.display()
@@ -669,7 +675,7 @@ pub fn execute(
         let mut first = replay.and_then(|r| r.recorded.clone());
         let recording = format!("case-{index}.axr");
         let passes = if let (Some(original), Some(previous)) = (&first, replay) {
-            let data = input(&previous.dir, &recording, 8 << 20)?;
+            let data = input(&previous.dir, &recording, launch::RECORDING_BYTES)?;
             let item = match original["artifacts"].as_array().map(Vec::as_slice) {
                 Some([item]) if case.mix.is_none() => item,
                 Some([cues, mix, item])
@@ -887,7 +893,7 @@ pub fn execute(
                     first = Some(report.clone());
                 }
                 if pass != 1 && completed {
-                    let data = input(&dir, format!("{receipt}/run.axr"), 8 << 20)?;
+                    let data = input(&dir, format!("{receipt}/run.axr"), launch::RECORDING_BYTES)?;
                     if Value::Array(artifacts)
                         != json!([{"role":"recording","path":"run.axr","bytes":data.len(),"sha256":hash(&data),"complete":true}])
                     {
@@ -939,12 +945,18 @@ pub fn execute(
                     },
                     Path::new(&folder).join(&report_path).display()
                 );
-                if status.code() == Some(2)
+                let replay_error = status.code() == Some(2)
                     && report["exit"] == 2
                     && report["status"] == "invalid_input"
                     && report["reason"]
                         .as_str()
-                        .is_some_and(launch::replay_diagnostic)
+                        .is_some_and(launch::replay_diagnostic);
+                let capture_error = status.code() == Some(5)
+                    && report["exit"] == 5
+                    && report["status"] == "host_fault"
+                    && report["reason"] == "audio_memory"
+                    && case.mix.is_some();
+                if (replay_error || capture_error)
                     && let Some(message) = report["detail"].as_str()
                     && message.len() <= 3072
                     && message.bytes().all(|b| b == b' ' || b.is_ascii_graphic())

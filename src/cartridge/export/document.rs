@@ -162,13 +162,8 @@ impl Inputs {
             // Charge a streamed comparison once per 32 KiB, including the
             // first short block of each file. No source or pixels are retained.
             work.reserve(size.div_ceil(32))?;
-            let actual = super::with_input(&file, format_args!("{name}:1"), |input| {
-                use std::io::Read;
-                let mut hashed = crate::peer::Hashed(input.take(*size as u64 + 1), Sha256::new());
-                let len = std::io::copy(&mut hashed, &mut std::io::sink())?;
-                Ok((len, hashed.1.finalize()))
-            })
-            .map_err(|detail| Diagnostic::new("io", detail))?;
+            let actual = super::hash_input(&file, format_args!("{name}:1"), *size)
+                .map_err(|detail| Diagnostic::new("io", detail))?;
             if actual.0 != *size as u64 || actual.1[..] != expected[..] {
                 return Err(format!("{name} changed").into());
             }

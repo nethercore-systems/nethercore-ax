@@ -275,9 +275,9 @@ fn scheduled_pickup() {
     replay(&c, "short", "", 2);
     fs::File::create(c.cwd.join("run.axr"))
         .unwrap()
-        .set_len((8 << 20) + 1)
+        .set_len((54 << 20) + 1)
         .unwrap();
-    replay(&c, "oversize", "", 2);
+    assert_eq!(replay(&c, "oversize", "", 2)["reason"], "too_large");
     // A tape's unvalidated names must never reach inspection output.
     let mut bad = original
         .replacen(r#"["x",1]"#, r#"["bad\nname",1]"#, 1)

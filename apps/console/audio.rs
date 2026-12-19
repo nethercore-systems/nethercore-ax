@@ -53,7 +53,16 @@ impl<'a> Output<'a> {
             + plan.as_ref().map_or(0, Plan::bytes);
         let work = budgets
             .reserve(Pool::Temporary, bytes)
-            .map_err(|_| Failure::host("audio_memory", "audio"))?;
+            .map_err(|_| {
+                let failure = Failure::host("audio_memory", "audio");
+                if plan.is_some() {
+                    failure.detail(format!(
+                        "Mixing and capture need {bytes} bytes of temporary memory. Use a shorter audio interval within the same run."
+                    ))
+                } else {
+                    failure
+                }
+            })?;
         let device = if audible {
             // Confirmed audio can pause for a full prediction window. Use
             // the actual session setting for the remote reserve.
