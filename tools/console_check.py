@@ -582,6 +582,13 @@ def check_distribution(bin_dir, root, env):
 
     spec = root / 'edited/tests.json'
     saved = spec.read_bytes()
+    stale = json.loads(saved)
+    stale['scenarios'][2]['replay']['checks'][-1][0] = 4095
+    spec.write_text(json.dumps(stale))
+    prior = set(root.glob('ax-test-*'))
+    error = run('test edited --scenario late', 1).stderr
+    assert b'scenarios[2].replay.checks[5][0]' in error and b'0 through 182' in error
+    assert set(root.glob('ax-test-*')) == prior
     # Play the same match locally. Only the delivery schedule changes.
     local = json.loads(saved)
     plan = local['scenarios'][2]['replay']
@@ -673,6 +680,9 @@ def check_distribution(bin_dir, root, env):
             else:
                 assert not report['initialized'] and report['reason'] == 'identity_mismatch'
                 assert report['first_difference'] is None
+                expected = f"player_sha256 recorded {late['identity']['player_sha256']}, current {digest(exe.read_bytes())}"
+                assert expected in report['detail'] and report['detail'].encode() in p.stderr
+                assert 'rom_sha256' not in report['detail']
     stalled = json.loads(saved)
     stalled['scenarios'][2]['replay']['stalls'] = 32
     spec.write_text(json.dumps(stalled))

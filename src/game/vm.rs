@@ -438,33 +438,41 @@ impl Vm {
     pub(super) fn observe(
         &mut self,
         names: &[(String, Option<u8>)],
-    ) -> Result<Vec<Option<i32>>, Fault> {
+    ) -> Result<Vec<Result<i32, super::WatchError>>, Fault> {
+        use super::WatchError::*;
         let image = self.save();
         let mut row = Vec::with_capacity(names.len());
         let result = self.protected("observe", 2 + 3 * names.len() as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.cart".as_ptr());
             ffi::lua_rawgetfield(l, -1, c"sample".as_ptr());
+            let table = || match ffi::lua_type(l, -1) {
+                ffi::LUA_TTABLE => Ok(()),
+                ffi::LUA_TNIL => Err(Missing),
+                _ => Err(ExpectedTable),
+            };
+            if let Err(error) = table() {
+                row.resize(names.len(), Err(error));
+                return;
+            }
             for (key, index) in names {
                 ffi::lua_settop(l, 2);
-                if ffi::lua_type(l, -1) != ffi::LUA_TTABLE {
-                    row.push(None);
-                    continue;
-                }
                 ffi::lua_pushlstring(l, key.as_ptr().cast(), key.len());
                 ffi::lua_rawget(l, -2);
                 if let Some(i) = index {
-                    if ffi::lua_type(l, -1) != ffi::LUA_TTABLE {
-                        row.push(None);
+                    if let Err(error) = table() {
+                        row.push(Err(error));
                         continue;
                     }
                     ffi::lua_rawgeti(l, -1, (*i).into());
                 }
-                if ffi::lua_type(l, -1) == ffi::LUA_TNUMBER {
-                    let n = ffi::lua_tonumber(l, -1);
-                    row.push((f64::from(n as i32) == n).then_some(n as i32));
-                } else {
-                    row.push(None);
-                }
+                row.push(match ffi::lua_type(l, -1) {
+                    ffi::LUA_TNIL => Err(Missing),
+                    ffi::LUA_TNUMBER => {
+                        let n = ffi::lua_tonumber(l, -1);
+                        (f64::from(n as i32) == n).then_some(n as i32).ok_or(NotI32)
+                    }
+                    _ => Err(NotNumber),
+                });
             }
         });
         self.restore(&image).map_err(Fault::Host)?;

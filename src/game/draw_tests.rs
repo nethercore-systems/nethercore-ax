@@ -1094,11 +1094,11 @@ fn pickup_cadence() {
         );
         let rows = straight.confirmed_rows();
         assert_eq!(rows.len(), 721);
-        assert_eq!(rows[0], [0, -2, 2, 0, 0].map(Some));
-        assert_eq!(rows[1], [0, -1, 1, 0, 0].map(Some));
-        assert_eq!(rows[2], contact.map(Some));
-        assert_eq!(rows[3], [0, -2, 2, contact[3], contact[4]].map(Some));
-        assert_eq!(rows[720], final_row.map(Some));
+        assert_eq!(rows[0], [0, -2, 2, 0, 0].map(Ok));
+        assert_eq!(rows[1], [0, -1, 1, 0, 0].map(Ok));
+        assert_eq!(rows[2], contact.map(Ok));
+        assert_eq!(rows[3], [0, -2, 2, contact[3], contact[4]].map(Ok));
+        assert_eq!(rows[720], final_row.map(Ok));
         for (source, visible) in [(PICKUP, true), (no_draw.as_str(), false)] {
             let (mut game, mut supply) = run(source);
             let (mut frames, mut dispatches, mut catch_up, mut burst) = (0, 0, 0, Duration::ZERO);
