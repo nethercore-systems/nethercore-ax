@@ -325,14 +325,14 @@ impl Diagnostics {
                         Game::QUERY_BYTES
                     ),
                     Refusal::Field(row, "targets") if row > 1 => format!(
-                        "ax.query row {row}.targets must reuse the same table as row 1. Use ax.query_group to supply targets once"
+                        "last native ax.query row {row}.targets must reuse the same table as row 1. Use ax.query_group to supply targets once"
                     ),
                     Refusal::Field(row, field) => {
                         let at = format!("row {row}.{field}");
                         if message.contains(&at) {
                             String::new()
                         } else {
-                            format!("ax.query {at}")
+                            format!("last native ax.query {at}")
                         }
                     }
                 };

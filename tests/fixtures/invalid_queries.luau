@@ -47,6 +47,11 @@ local batches = {
         local pair = {dimension=2,targets={a},rays={r,other}}
         local hits,why,detail = ax.query_group(pair)
         assert(not hits and why=="invalid" and detail=="row 2.normal must be true or false")
+        local x,y = {},{}
+        r[x],r[y] = 1,2
+        hits,why,detail = ax.query_group(pair)
+        assert(not hits and why=="invalid" and detail=="unknown fields in row 1")
+        r[x],r[y] = nil,nil
         other.normal,other.exclude = false,{0}
         hits,why,detail = ax.query_group(pair)
         assert(not hits and why=="invalid" and detail=="row 2.exclude (invalid)")

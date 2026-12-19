@@ -257,18 +257,23 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
     end
     -- Translate named rows at the Game boundary. Geometry, filters and hit
     -- ordering still go through the same single native scan as ax.query.
+    local groupFields = {dimension=true, targets=true, rays=true, sweeps=true}
     local rayFields = {origin=true, direction=true, distance=true, mask=true, exclude=true, limit=true, normal=true}
     local sweepFields = {origin=true, body=true, motion=true, mask=true, exclude=true, limit=true}
     local function unknown_field(row, allowed)
-        local bad, count = nil, 0
+        -- Meter by the number of keys, never the position of a bad key in
+        -- hash order. No form has more than seven legal fields.
+        local bad, count, visited = nil, 0, 0
         for key in next, row do
+            visited += 1
+            if visited > 8 then return "unknown fields" end
             if not allowed[key] then
                 count += 1
-                if count > 1 then return "unknown fields" end
                 bad = key
             end
         end
         if count == 0 then return nil end
+        if count > 1 then return "unknown fields" end
         if type(bad) == "string" and #bad > 0 and #bad <= 32 then
             return "unknown field " .. bad
         end
@@ -281,20 +286,14 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
         if type(rows) ~= "table" or (rays and group.sweeps ~= nil) then
             return nil, "invalid", "supply either rays or sweeps"
         end
-        for key in next, group do
-            if key ~= "dimension" and key ~= "targets" and key ~= "rays" and key ~= "sweeps" then
-                return nil, "invalid", "unknown query group field"
-            end
-        end
-        -- Decide overflow before malformed indices, independent of hash order.
-        local count, valid = 0, true
-        for index in next, rows do
+        local extra = unknown_field(group, groupFields)
+        if extra then return nil, "invalid", extra .. " in query group" end
+        -- Requiring a table at each index 1..count also rules out stray keys.
+        local count = 0
+        for _ in next, rows do
             count += 1
             if count > 16 then return nil, "batch_limit", "at most 16 rows" end
-            local inRange = integer(index, 1, 16)
-            valid = valid and inRange
         end
-        if not valid then return nil, "invalid", "expected rows indexed from 1" end
         if count == 0 then return nil, "invalid", "expected at least one row" end
         local fields = if rays then rayFields else sweepFields
         local batch = table.create(count)
