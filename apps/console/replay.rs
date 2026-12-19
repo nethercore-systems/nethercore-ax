@@ -5,8 +5,8 @@ use ggrs::SessionState;
 use serde::Deserialize;
 use std::{cell::RefCell, path::Path, rc::Rc};
 
-const LIMIT: usize = 8 << 20;
-const HEADER: usize = 1 << 20;
+use launch::RECORDING_BYTES;
+const HEADER: usize = 10 << 20;
 
 #[derive(Default)]
 struct Link {
@@ -97,15 +97,21 @@ struct Header {
 
 pub struct Recording {
     header: Header,
-    pub inputs: Option<Vec<u8>>,
+    // Retain the original buffer only through admission. The input stream
+    // starts just after the header and can occupy nearly 44 MiB.
+    pub inputs: Option<(Vec<u8>, usize)>,
     inspect: Option<(usize, usize)>,
 }
 
-fn valid_work(work: &Value) -> bool {
+fn valid_work(work: &Value, ticks: u16) -> bool {
     work.as_object().is_some_and(|w| w.len() == 4)
         && ["restores", "max_depth", "resimulated", "stalls"]
             .iter()
-            .all(|k| work[*k].as_u64().is_some_and(|v| v <= u64::from(MAX_STEPS)))
+            .all(|k| {
+                work[*k]
+                    .as_u64()
+                    .is_some_and(|v| v <= u64::from(work_limit(ticks)))
+            })
 }
 
 use crate::launch::frames::boundary;
@@ -151,7 +157,7 @@ impl Header {
 
 impl Recording {
     pub fn read(file: &str, options: &[&str]) -> Result<Self> {
-        let bytes = files::bytes(file, "replay", LIMIT)?;
+        let bytes = files::bytes(file, "replay", RECORDING_BYTES)?;
         let end = bytes
             .iter()
             .take(HEADER + 1)
@@ -166,8 +172,8 @@ impl Recording {
         if h.version != 1
             || serde_json::to_vec(&h.result).unwrap().len() > 2048
             || !h.result.is_null() && h.result["tick"].as_u64().is_none_or(|t| t >= n as u64)
-            || !valid_work(&h.work)
-            || !(1..=MAX_TICKS).contains(&h.ticks)
+            || !valid_work(&h.work, h.ticks)
+            || !(1..=SCRIPT_TICKS).contains(&h.ticks)
             || h.session.len() > input::JSON_LIMIT
             || h.schema.len() > input::JSON_LIMIT
             || h.expect
@@ -175,7 +181,7 @@ impl Recording {
                 .is_some_and(|s| s.len() > input::JSON_LIMIT)
             || h.rows.len() != n + 1
             || h.rows.iter().any(|r| r.len() != h.plan.watches.len())
-            || !(n..=MAX_STEPS as usize).contains(&h.boundaries.len())
+            || !(n..=work_limit(h.ticks) as usize).contains(&h.boundaries.len())
             || h.boundaries.last() != Some(&(n as Frame, Some(n as Frame - 1)))
             || serde_json::to_vec(&h).unwrap() != bytes[..end]
         {
@@ -214,7 +220,7 @@ impl Recording {
         };
         Ok(Self {
             header: h,
-            inputs: Some(bytes[end + 1..].to_vec()),
+            inputs: Some((bytes, end + 1)),
             inspect,
         })
     }
@@ -289,7 +295,7 @@ impl Recording {
         let schedule = serde_json::to_vec(p).unwrap();
         if p.version != 1
             || schedule.len() > launch::REPLAY_PLAN_BYTES
-            || p.expected_work.as_ref().is_some_and(|w| !valid_work(w))
+            || p.expected_work.as_ref().is_some_and(|w| !valid_work(w, n))
             || match p.remote {
                 None => !p.arrivals.is_empty(),
                 Some(slot) => {
@@ -300,7 +306,7 @@ impl Recording {
                         || p.arrivals
                             .iter()
                             .enumerate()
-                            .any(|(t, &a)| a < t as u32 || a >= MAX_STEPS)
+                            .any(|(t, &a)| a < t as u32 || a >= work_limit(n))
                 }
             }
         {
@@ -366,8 +372,9 @@ impl Recording {
         dir: &Path,
     ) -> Result<()> {
         let h = &mut self.header;
+        let replay = h.identity.is_some();
         let boundaries = run.boundaries.take().ok_or_else(invalid)?;
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(game.confirmed_rows().len());
         let mut checks = h.plan.checks.iter().peekable();
         for (i, row) in game.confirmed_rows().iter().enumerate() {
             let row = row
@@ -391,8 +398,7 @@ impl Recording {
             }
             rows.push(row);
         }
-        let trace = serde_json::to_vec(&rows).unwrap();
-        run.trace_sha256 = Some(files::hash(&trace));
+        run.trace_sha256 = Some(files::hash(&serde_json::to_vec(&rows).unwrap()));
         if let Some((i, j)) = self.inspect {
             let (key, index) = &h.plan.watches[j];
             run.inspection = Some(
@@ -406,7 +412,7 @@ impl Recording {
                 || json!({"expected":expected,"actual":actual}),
             );
         };
-        if self.inputs.is_some() {
+        if replay {
             if let Some(i) = (0..boundaries.len().max(h.boundaries.len()))
                 .find(|&i| boundaries.get(i) != h.boundaries.get(i))
             {
@@ -430,26 +436,24 @@ impl Recording {
         }
         // Keep the author's assertion separate from what actually happened.
         let work = json!(run.work);
-        for expected in h
-            .plan
-            .expected_work
-            .iter()
-            .chain(self.inputs.is_some().then_some(&h.work))
-        {
+        for expected in h.plan.expected_work.iter().chain(replay.then_some(&h.work)) {
             if *expected != work {
                 difference(run.forward - 1, expected.clone(), work.clone());
             }
         }
-        if self.inputs.is_none() {
+        if !replay {
             h.identity = Some(serde_json::value::to_raw_value(&run.identity).unwrap());
             h.rows = rows;
             h.boundaries = boundaries;
             h.work = work;
             h.result = json!(run.result);
             let mut bytes = serde_json::to_vec(h).unwrap();
-            if bytes.len() > HEADER || bytes.len() + 1 + samples.len() * Sample::BYTE_LEN > LIMIT {
+            if bytes.len() > HEADER
+                || bytes.len() + 1 + samples.len() * Sample::BYTE_LEN > RECORDING_BYTES
+            {
                 return Err(Failure::host("recording_limit", "record"));
             }
+            bytes.reserve_exact(1 + samples.len() * Sample::BYTE_LEN);
             bytes.push(b'\n');
             for sample in samples {
                 bytes.extend(sample.to_le_bytes());

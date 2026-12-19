@@ -366,7 +366,7 @@ fn agreed_start_matches_local_console() {
             local["identity"]["rom_sha256"],
             format!("{:x}", Sha256::digest(rom))
         );
-        assert_eq!(local["limits"]["ticks"], 4096);
+        assert_eq!(local["limits"]["ticks"], 65535);
         assert_eq!(local["limits"]["attempts"], 8192);
         assert_eq!(local["limits"]["updates"], 8192);
         assert_eq!(local["limits"]["consecutive_stalls"], 32);

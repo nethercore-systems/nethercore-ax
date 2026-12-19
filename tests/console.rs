@@ -672,6 +672,9 @@ fn live_input_requires_an_explicit_window_and_exclusive_source() {
         assert_eq!(c.run(mode, "4", "--split-kbm", 2)["reason"], "usage");
     }
     c.command = "window";
+    let long = c.run("live-long", "4097", "--split-kbm --mute", 2);
+    assert_eq!(long["reason"], "tick_range");
+    assert_eq!(long["limits"]["ticks"], 4096);
     c.run("mixed", "4", "--split-kbm --neutral", 2);
     c.export(&PROJECT.replace("button", "vector"), ENTRY);
     assert_eq!(
@@ -1084,7 +1087,9 @@ fn ordinary_edit_changes_confirmed_play_not_the_console() {
     assert_eq!(changed["result"], score(2, 0));
     assert_eq!(changed["identity"]["player_sha256"], binary);
     assert_eq!(hash(CONSOLE), binary);
-    c.run("long", "4096", "--neutral", 0);
+    let long = c.run("long", "4097", "--neutral", 0);
+    assert_eq!(long["limits"]["attempts"], 8194);
+    assert_eq!(long["limits"]["updates"], 8194);
 }
 
 #[test]
@@ -1323,7 +1328,7 @@ fn admission_and_output_fail_closed() {
             .contains("exceeds")
     );
     c.put("game.axrom", good);
-    for n in ["0", "4097"] {
+    for n in ["0", "65536"] {
         c.run(n, n, "--neutral", 2);
     }
     for (name, from, to) in [

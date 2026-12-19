@@ -35,13 +35,18 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 
 pub const JSON_LIMIT: usize = 16 << 10;
 pub const AUDIO_PLAN_BYTES: usize = 16 << 10;
-pub const REPLAY_PLAN_BYTES: usize = 64 << 10;
+// A full script can add 65,535 arrival indices to the editable checks.
+// Allow 10 MiB for the header (eight i32s per tick and up to two attempts
+// per tick), then the complete 16-seat input stream, just under 44 MiB.
+pub const REPLAY_PLAN_BYTES: usize = 768 << 10;
+pub const RECORDING_BYTES: usize = 54 << 20;
 pub const CUES: usize = 16384;
 pub const CUE_BYTES: usize = 64;
 pub const MIX_RATE: u32 = 48_000;
 pub const MIX_FRAMES: usize = MIX_RATE as usize / TICK_HZ as usize;
 const _: () = assert!(MIX_RATE.is_multiple_of(TICK_HZ as u32));
-pub const MAX_TICKS: u16 = 4096;
+pub const LIVE_TICKS: u16 = 4096;
+pub const SCRIPT_TICKS: u16 = ax_core::game::Game::MAX_WATCH_TICKS;
 pub const PLAY_TICKS: u16 = 3600;
 pub const REPORT_LIMIT: usize = 64 << 10;
 
@@ -104,7 +109,8 @@ without ./ or subfolders. Give --out a new folder name for every run.
 Use regular files. Names start with an ASCII letter or digit and may include
 dots, underscores and hyphens (1-{IDENTIFIER_BYTES} bytes, no trailing dot or device name).
 
-Console --ticks accepts 1-{MAX_TICKS} at {TICK_HZ} Hz. DevKit play stops after {PLAY_TICKS} ticks
+Console --ticks accepts 1-{SCRIPT_TICKS} for scripted runs at {TICK_HZ} Hz.
+Live --split-kbm and default peer commands accept 1-{LIVE_TICKS}. DevKit play stops after {PLAY_TICKS} ticks
 ({} seconds of game time). Windows live play uses the declared actions
 and local seats. For a timed window on Windows, run this from stage
   ax-console window game.axrom --session session.json --ticks {PLAY_TICKS} --split-kbm --out live

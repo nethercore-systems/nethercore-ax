@@ -180,14 +180,14 @@ pub(super) fn prepare<'a>(
         let source = input::schema_bytes(schema, setup.schema())?;
         let ticks = u16::try_from(bytes.len() / Sample::BYTE_LEN)
             .ok()
-            .filter(|n| (1..=MAX_TICKS).contains(n))
+            .filter(|n| (1..=LIVE_TICKS).contains(n))
             .ok_or_else(|| Failure::input("recording_length", "inputs"))?;
         (
             ticks,
             input::decode(bytes, setup.schema(), &source, 1, ticks)?.0,
         )
     } else {
-        (MAX_TICKS, Vec::new())
+        (LIVE_TICKS, Vec::new())
     };
     if late.is_some_and(|t| t >= ticks - 1) {
         return Err(Failure::input("late_range", "inputs"));
@@ -337,7 +337,7 @@ pub(super) fn execute<'a>(
     let ticks = count
         .parse::<u16>()
         .ok()
-        .filter(|n| (1..=MAX_TICKS).contains(n))
+        .filter(|n| (1..=LIVE_TICKS).contains(n))
         .ok_or_else(usage)?;
     if graphics && usize::from(ticks) > PREFIX {
         return Err(Failure::input("texture_tick_range", "ticks"));
