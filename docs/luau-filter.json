@@ -124,6 +124,10 @@
       "rawget",
       "rawset",
       "select",
+      "string",
+      "string.len",
+      "table",
+      "table.clone",
       "type",
       "typeof"
     ],

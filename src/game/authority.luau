@@ -697,6 +697,12 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
     env.type, env.typeof = type, typeof
     env.rawget, env.rawset, env.rawequal = rawget, rawset, rawequal
     env.math, env.bit32 = numbers, bits
+    env.table = table.freeze({clone = table.clone})
+    env.string = table.freeze({len = string.len})
+    -- Primitive method lookup must use exactly the same grants as string.*.
+    local methods = getmetatable("")
+    methods.__index = env.string
+    table.freeze(methods)
     table.freeze(env)
     math.randomseed(ctx.seed)
     local cart = guestChunk()

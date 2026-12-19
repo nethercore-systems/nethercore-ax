@@ -164,53 +164,59 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
                 return Some(name);
             }
         }
-        let library = if game {
-            c"math"
+        let libraries: &[&CStr] = if game {
+            &[c"math", c"table", c"string"]
         } else if extra == Some(c"next") {
-            c"string"
+            &[c"string"]
         } else {
             return None;
         };
-        lua_rawgetfield(l, -2, library.as_ptr());
-        lua_rawgetfield(l, -2, library.as_ptr());
-        if lua_type(l, -1) != LUA_TTABLE || lua_type(l, -2) != LUA_TTABLE {
-            lua_pop(l, 2);
-            return Some(library);
-        }
-        let mut same = true;
-        lua_pushnil(l);
-        while lua_next(l, -2) != 0 {
-            // Numbers are pinned by value in access.rs. Only random has an
-            // integer conversion guard in the Game math table.
-            let guarded = game
-                && lua_type(l, -2) == LUA_TSTRING
-                && CStr::from_ptr(lua_tostring(l, -2)) == c"random";
-            if !(guarded || game && lua_type(l, -1) == LUA_TNUMBER) {
-                lua_pushvalue(l, -2);
-                lua_rawget(l, -5);
-                same &= lua_iscfunction(l, -1) != 0 && lua_rawequal(l, -1, -2) != 0;
+        for &library in libraries {
+            lua_rawgetfield(l, -2, library.as_ptr());
+            lua_rawgetfield(l, -2, library.as_ptr());
+            if lua_type(l, -1) != LUA_TTABLE || lua_type(l, -2) != LUA_TTABLE {
+                lua_pop(l, 2);
+                return Some(library);
+            }
+            let mut same = true;
+            lua_pushnil(l);
+            while lua_next(l, -2) != 0 {
+                // Numbers are pinned by value in access.rs. Only random has an
+                // integer conversion guard in the Game math table.
+                let guarded = game
+                    && library == c"math"
+                    && lua_type(l, -2) == LUA_TSTRING
+                    && CStr::from_ptr(lua_tostring(l, -2)) == c"random";
+                if !(guarded || library == c"math" && lua_type(l, -1) == LUA_TNUMBER) {
+                    lua_pushvalue(l, -2);
+                    lua_rawget(l, -5);
+                    same &= lua_iscfunction(l, -1) != 0 && lua_rawequal(l, -1, -2) != 0;
+                    lua_pop(l, 1);
+                }
                 lua_pop(l, 1);
             }
-            lua_pop(l, 1);
-        }
-        if !game {
-            // Document string methods must alias the guest table.
-            lua_pushliteral(l, c"");
-            if lua_getmetatable(l, -1) != 0 {
-                lua_rawgetfield(l, -1, c"__index".as_ptr());
-                let alias = lua_rawequal(l, -1, -4) != 0;
-                lua_pop(l, 2);
-                if !alias {
-                    lua_pop(l, 3);
-                    return Some(c"@meta.string.__index");
+            if library == c"string" {
+                // Both profiles must use the guest table for string methods.
+                lua_pushliteral(l, c"");
+                if lua_getmetatable(l, -1) != 0 {
+                    lua_rawgetfield(l, -1, c"__index".as_ptr());
+                    let alias = lua_rawequal(l, -1, -4) != 0;
+                    lua_pop(l, 2);
+                    if !alias {
+                        lua_pop(l, 3);
+                        return Some(c"@meta.string.__index");
+                    }
+                } else {
+                    same = false;
                 }
-            } else {
-                same = false;
+                lua_pop(l, 1);
             }
-            lua_pop(l, 1);
+            lua_pop(l, 2);
+            if !same {
+                return Some(library);
+            }
         }
-        lua_pop(l, 2);
-        (!same).then_some(library)
+        None
     }
 }
 
@@ -283,11 +289,18 @@ fn method_only_drift() {
 fn restore_replays_game_rng_not_document_state() {
     let mut game = draw_tests::start(
         r#"
-        assert(not editor_clock and not project and not string and not math.randomseed)
+        assert(not editor_clock and not project and not math.randomseed)
+        assert(not string.rep and not ("").rep and not table.clear)
+        local clone, len = table.clone, string.len
         assert(random_u16 == ax.random_u16)
         return {init=function() end, draw=function() end, update=function()
             local x='x'
             for i=1,19 do x=x..x end
+            local input = ax.input(1)
+            local copy = clone(input)
+            assert(copy.buttons == input.buttons)
+            copy.buttons = nil
+            assert(input.buttons and len(x) == 524288 and x:len() == len(x))
             ax.finish_match({scores={random_u16(), math.random(0,65535)}})
         end}
     "#,
@@ -754,10 +767,21 @@ fn aliases_and_cycles() {
 }
 
 #[test]
-fn numeric_operations_match_the_linked_interpreter() {
+fn game_operations_match_the_linked_interpreter() {
     // Run the same operations in an unmodified, freshly seeded upstream state
     // and at Game entry. Never derive expected results from the AX environment.
     let cases = r#"
+        local bytes = "Dü中\0X"
+        assert(bytes.len == string.len and bytes:len() == 8 and string.len(bytes) == 8)
+        assert(("\255\0\128"):len() == 3 and string.len("") == 0 and string.len(12345) == 5)
+        local part = {visible=true}
+        local original = {part, nil, part, lamp=part}
+        original.self = original
+        local copy = table.clone(original)
+        assert(copy ~= original and copy.self == original and copy.lamp == part)
+        assert(copy[1] == part and copy[2] == nil and copy[3] == part)
+        copy.lamp = {visible=false}
+        assert(original.lamp.visible and not copy.lamp.visible)
         local n = math.random()
         local a = math.random(37)
         local b = math.random(-100, 100)

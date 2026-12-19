@@ -277,6 +277,30 @@ fn decision(profile: &str, path: &str) -> Value {
             "value inspection and raw access preserve read-only tables",
             "docs/core-vm.md #341",
         ),
+        "table" if game => (
+            "modified",
+            "table",
+            "read-only subset of the pinned library",
+            "docs/core-vm.md #343",
+        ),
+        "table.clone" if game => (
+            "supported",
+            "table",
+            "writable shallow copy within the Game heap",
+            "docs/core-vm.md #343",
+        ),
+        "string" | "@meta.string" | "@meta.string.__index" if game => (
+            "modified",
+            "string",
+            "global and method lookup share one read-only subset",
+            "docs/core-vm.md #344",
+        ),
+        "string.len" | "@meta.string.__index.len" if game => (
+            "supported",
+            "string",
+            "native byte length",
+            "docs/core-vm.md #344",
+        ),
         "math" if game => (
             "modified",
             "math",
