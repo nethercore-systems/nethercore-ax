@@ -79,6 +79,14 @@ enum Target<'a> {
 }
 
 impl Query {
+    fn output_bytes(&self) -> usize {
+        match self {
+            Self::Ray { normal: false, .. } => 128,
+            Self::Ray { .. } => 256,
+            Self::Volume { .. } => 448,
+        }
+    }
+
     fn limit(&self) -> usize {
         match self {
             Self::Volume {
@@ -133,7 +141,13 @@ impl Query {
                 if n < 4 {
                     return Err(INVALID);
                 }
-                budget.scratch(n * size_of::<Vector>())?;
+                let bytes = n * size_of::<Vector>();
+                if let Some(base) = budget.group {
+                    // The group reuses the same point vector for every target.
+                    budget.scratch(0, base + bytes)?;
+                } else {
+                    budget.scratch(bytes, 0)?;
+                }
                 // One more XYZ vector per point beyond the fixed record.
                 budget.charge(8 * n as u32)?;
                 points.clear();
@@ -470,6 +484,10 @@ struct Budget<'a> {
     requests: usize,
     targets: Option<usize>,
     cost: u32,
+    refused: Option<usize>,
+    // Fixed workspace for a group. Single requests retain their original
+    // cumulative reservations, including each point list.
+    group: Option<usize>,
 }
 
 impl Budget<'_> {
@@ -480,15 +498,16 @@ impl Budget<'_> {
 
     fn reserve(&mut self, n: usize, bytes: usize, work: usize) -> Result<()> {
         self.targets = Some(n);
-        self.scratch(bytes)?;
+        self.scratch(bytes, self.group.unwrap_or(0))?;
         self.charge(work as u32)
     }
 
-    fn scratch(&self, bytes: usize) -> Result<()> {
-        self.meter
-            .reserve_query(bytes)
-            .then_some(())
-            .ok_or(c"budget")
+    fn scratch(&mut self, payload: usize, workspace: usize) -> Result<()> {
+        if let Err(bytes) = self.meter.reserve_query(payload, workspace) {
+            self.refused = Some(bytes);
+            return Err(c"budget");
+        }
+        Ok(())
     }
 }
 
@@ -507,7 +526,7 @@ unsafe fn cast(l: State, budget: &mut Budget) -> Result<()> {
             let count = sequence(l, SMALL, c"batch_limit")?;
             // Pay for the native entry once, then for each request header.
             budget.requests = count;
-            budget.charge((48 * count) as u32)?;
+            budget.charge((24 * count) as u32)?;
             return if count <= 4 {
                 group::<4>(l, budget, count)
             } else if count <= 8 {
@@ -537,15 +556,17 @@ unsafe fn cast(l: State, budget: &mut Budget) -> Result<()> {
         };
         let (bytes, work) = match query {
             // Preserve observable admission for the original requests.
-            Query::Ray { normal: false, .. } if slots <= SMALL => (1024 + 128 * n, 96 * n),
+            Query::Ray { normal: false, .. } if slots <= SMALL => {
+                (1024 + query.output_bytes() * n, 96 * n)
+            }
             Query::Volume {
                 source: Body::Ball(_),
                 ..
-            } => (1280 + 448 * n, 192 * n),
-            Query::Ray { normal, .. } => {
-                let output = results * if normal { 256 } else { 128 };
-                (64 * reserved + output, 64 * n + 32 * retained)
-            }
+            } => (1280 + query.output_bytes() * n, 192 * n),
+            Query::Ray { .. } => (
+                64 * reserved + results * query.output_bytes(),
+                64 * n + 32 * retained,
+            ),
             Query::Volume { op, .. } => {
                 let contact = if dim == 3 && op != Op::Overlap {
                     solids::SCRATCH_BYTES
@@ -553,7 +574,7 @@ unsafe fn cast(l: State, budget: &mut Budget) -> Result<()> {
                     0
                 };
                 (
-                    64 * reserved + contact + 448 * results,
+                    64 * reserved + contact + query.output_bytes() * results,
                     128 * n + 32 * retained,
                 )
             }
@@ -673,11 +694,10 @@ unsafe fn scan<const N: usize, const K: usize>(
     rows: &mut [Scan<K>],
     excluded: &[u32],
     budget: &mut Budget,
-    grouped: bool,
 ) -> Result<()> {
     let mut ids = [0; N];
     let mut points = Vec::new();
-    let mut scratch = solids::Scratch::new(budget, grouped);
+    let mut scratch = solids::Scratch::new(budget);
     unsafe {
         for i in 0..n {
             ffi::lua_rawgeti(l, -1, (i + 1) as _);
@@ -694,11 +714,11 @@ unsafe fn scan<const N: usize, const K: usize>(
             let first = &rows[0].req;
             // Price one decode, all filters and only the selected casts.
             // A posed box also rotates the ray into its local frame.
-            let (decode, ray) = if fields == 6 { (40, 7) } else { (24, 3) };
+            let (decode, ray) = if fields == 6 { (24, 4) } else { (16, 2) };
             let is_ray = matches!(first.query, Query::Ray { .. });
             let sweep = matches!(first.query, Query::Volume { op: Op::Sweep, .. });
-            let cast = if is_ray { ray } else { 24 };
-            scratch.charge_group(decode + 2 * rows.len() as u32)?;
+            let cast = if is_ray { ray } else { 16 };
+            scratch.charge_group(decode + rows.len() as u32)?;
             let target = first
                 .query
                 .target(l, first.dim, fields, &mut points, scratch.budget)?;
@@ -735,7 +755,7 @@ unsafe fn single<const N: usize, const K: usize>(
         ffi::lua_pop(l, 1);
         let mut row = Scan::<K>::new(req, 0..exclusions);
         ffi::lua_rawgeti(l, -1, 6);
-        scan::<N, K>(l, n, std::slice::from_mut(&mut row), &ids, budget, false)?;
+        scan::<N, K>(l, n, std::slice::from_mut(&mut row), &ids, budget)?;
         row.push(l);
     }
     Ok(())
@@ -775,22 +795,15 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
             ffi::lua_pop(l, 2);
         }
         let n = sequence(l, ARENA, c"target_limit")?;
-        let outputs = rows
-            .iter()
-            .map(|s| match s.req.query {
-                Query::Ray { normal: false, .. } => 128,
-                Query::Ray { .. } => 256,
-                Query::Volume { .. } => 448,
-            })
-            .sum::<usize>();
         let contacts = if !rays && first.dim == 3 {
             solids::SCRATCH_BYTES
         } else {
             0
         };
-        let bytes = (ARENA + total) * size_of::<u32>() + M * ROW + contacts + outputs;
+        budget.group = Some((ARENA + total) * size_of::<u32>() + M * ROW + contacts);
+        let outputs = rows.iter().map(|s| s.req.query.output_bytes()).sum();
         let bodies = if rays { 0 } else { 16 * count };
-        budget.reserve(n, bytes, bodies + 2 * total)?;
+        budget.reserve(n, outputs, bodies + 2 * total)?;
         // A driver usually excludes only itself. Pack all the lists into one
         // reservation, then release it before allocating any guest tables.
         let mut ids = vec![0; total];
@@ -802,7 +815,7 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
                 ffi::lua_pop(l, 2);
             }
         }
-        scan::<ARENA, 1>(l, n, rows, &ids, budget, true)?;
+        scan::<ARENA, 1>(l, n, rows, &ids, budget)?;
         drop(ids);
         ffi::lua_createtable(l, count as _, 0);
         for (i, row) in rows.iter_mut().enumerate() {
@@ -843,6 +856,8 @@ pub(crate) unsafe extern "C-unwind" fn query(l: State) -> i32 {
             requests: 1,
             targets: None,
             cost: 0,
+            refused: None,
+            group: None,
         };
         let result = cast(l, &mut budget);
         if ffi::lua_toboolean(l, 1) != 0 {
@@ -852,6 +867,7 @@ pub(crate) unsafe extern "C-unwind" fn query(l: State) -> i32 {
                 budget.targets,
                 budget.cost,
                 before,
+                budget.refused,
             );
         }
         if let Err(status) = result {

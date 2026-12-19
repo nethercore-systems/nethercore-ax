@@ -183,6 +183,13 @@ fn admission_and_recovery() {
         assert(hits[1][1][3][1] == -1 and hits[16][1][2] == 2 and hits[16][1][3] == nil)
         hits[1][1][2] = 0
         assert(hits[2][1][2] == 1 and hits[17] == nil)
+        -- Keep the first results alive. The scan fits again, but a third
+        -- set of results would exceed the update. A smaller retry fits.
+        local second = assert(ax.query(rays))
+        local third, reason = ax.query(rays)
+        assert(third == nil and reason == "budget")
+        assert(ax.query({rays[1], rays[2]})[2][1][2] == 1)
+        assert(hits[1][1][2] == 0 and second[1][1][2] == 1)
     "#;
     let ball_batch = r#"
         local t = {}
@@ -232,6 +239,12 @@ fn admission_and_recovery() {
             ),
         );
         let r = c.run(name, "2", "--neutral", exit);
+        if name == "grouped-rays" {
+            // 3328 shared + 2 * (15 * 256 + 128) retained + 2 * 256 retry.
+            assert_eq!(r["limits"]["query_scratch"]["peak"], 11_776);
+            assert_eq!(r["limits"]["query_scratch"]["budget"], 12_288);
+            assert!(r["limits"]["peak_update_work"].as_u64().unwrap() < 10_000);
+        }
         if exit == 4 {
             assert_eq!(r["reason"], "work_budget");
             assert_eq!(r["failed_tick"], 0);
@@ -246,6 +259,16 @@ fn admission_and_recovery() {
             }
         }
     }
+    c.export(
+        CART,
+        &format!("return {{init=function() end,draw=function() end,update=function() {grouped_rays} assert(ax.query(rays)) end}}"),
+    );
+    let refused = c.run("last-group", "2", "--neutral", 4);
+    assert_eq!(refused["reason"], "guest_error");
+    assert_eq!(
+        refused["detail"],
+        "last ax.query (requests 16, targets 2) refused 3968 scratch bytes, 11776 of 12288 used"
+    );
 }
 
 #[test]

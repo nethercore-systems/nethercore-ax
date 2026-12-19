@@ -228,6 +228,7 @@ impl Game {
     pub const COMPILER_TIMEOUT: Duration = Duration::from_secs(5);
     pub const HEAP_BYTES: usize = 4 << 20;
     pub const WORK_PER_CALL: u32 = crate::host::FIXTURE_WORK;
+    pub const QUERY_BYTES: usize = crate::host::QUERY_BYTES;
     pub const WATCHDOG: Duration = crate::host::FIXTURE_WATCHDOG;
 
     /// `entry` is admitted compiler input, not untrusted bytecode or a packaged ROM.

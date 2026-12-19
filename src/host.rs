@@ -33,6 +33,7 @@ pub(crate) const FIXTURE_WATCHDOG: Duration = Duration::from_secs(5);
 pub(crate) struct Meter {
     remaining: Cell<u32>,
     query_bytes: Cell<usize>,
+    query_workspace: Cell<usize>,
     deadline: Cell<Option<Instant>>,
     stopped: Cell<Option<Stop>>,
 }
@@ -41,7 +42,8 @@ impl Meter {
     pub(crate) fn begin(&self, work: u32, watchdog: Duration) -> Instant {
         let deadline = Instant::now() + watchdog;
         self.remaining.set(work);
-        self.query_bytes.set(QUERY_BYTES);
+        self.query_bytes.set(0);
+        self.query_workspace.set(0);
         self.deadline.set(Some(deadline));
         deadline
     }
@@ -50,14 +52,26 @@ impl Meter {
         self.deadline.set(None);
     }
 
-    // Cumulative payload reservations, not a peak-live allocator. Replay starts
-    // a fresh dispatch too. A refused batch leaves room for a smaller one.
-    pub(crate) fn reserve_query(&self, bytes: usize) -> bool {
-        let Some(left) = self.query_bytes.get().checked_sub(bytes) else {
-            return false;
-        };
-        self.query_bytes.set(left);
-        true
+    // Results can survive a call. Native group scans never overlap, so only
+    // growth of their workspace adds to the update's cumulative reservation.
+    pub(crate) fn reserve_query(
+        &self,
+        payload: usize,
+        workspace: usize,
+    ) -> std::result::Result<(), usize> {
+        let growth = workspace.saturating_sub(self.query_workspace.get());
+        let bytes = payload + growth;
+        if bytes > QUERY_BYTES - self.query_bytes.get() {
+            return Err(bytes);
+        }
+        self.query_workspace
+            .set(self.query_workspace.get() + growth);
+        self.query_bytes.set(self.query_bytes.get() + bytes);
+        Ok(())
+    }
+
+    pub(crate) fn query_used(&self) -> usize {
+        self.query_bytes.get()
     }
 
     pub(crate) fn interrupt(&self) -> std::result::Result<(), Stop> {
