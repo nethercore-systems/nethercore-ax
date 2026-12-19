@@ -187,7 +187,10 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orme: vec4f, direction: vec3f, fro
         let diffuse = (1-fresnel)*(1-m)*base/3.14159265;
         direct += sun.radiance*nl*(diffuse + distribution*visibility*fresnel);
     }
-    let emission = base * orme.a * f.emission;
+    // Imported ORME alpha includes the authored strength. Extra glow
+    // lights the paint even when this texel's original emission is zero.
+    let emission = select(base * orme.a * f.emission, base * (orme.a + f.emission),
+                          (f.flags & 8u) != 0u);
     let ao = f.ao * orme.r;
     let indirect_diffuse = frame.ambient * (1-f0) * (1-m) * base;
     return vec4f(min(direct + emission + ao * indirect_diffuse, vec3f(65504)), albedo.a);

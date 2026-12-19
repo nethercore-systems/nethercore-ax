@@ -389,16 +389,19 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         };
         if let Some(m) = asset.material {
             let [r, g, b, opacity] = m.base;
+            let mut flags = if m.double_sided {
+                Surface::DOUBLE_SIDED
+            } else {
+                Surface::FRONT_ONLY
+            };
+            if m.maps[1] != 0 {
+                flags |= Surface::BAKED_EMISSION;
+            }
             mesh.imported = Some((
                 Material::new([r, g, b], m.roughness, m.metallic).ok_or("mesh_material")?,
                 Surface {
                     opacity,
-                    emission: if m.maps[1] != 0 { 1. } else { 0. },
-                    flags: if m.double_sided {
-                        Surface::DOUBLE_SIDED
-                    } else {
-                        Surface::FRONT_ONLY
-                    },
+                    flags,
                     maps: m.maps,
                     ..Default::default()
                 },

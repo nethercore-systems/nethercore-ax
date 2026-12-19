@@ -119,6 +119,9 @@ impl Surface {
     pub const VERTEX_COLOR: u32 = 1;
     pub const FRONT_ONLY: u32 = 2;
     pub const DOUBLE_SIDED: u32 = 4;
+    /// The imported ORME alpha already includes the Blender emission factor.
+    /// Here emission adds a whole-surface glow instead of scaling this mask.
+    pub const BAKED_EMISSION: u32 = 8;
 }
 
 impl Default for Surface {

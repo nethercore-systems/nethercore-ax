@@ -242,7 +242,8 @@ unsafe fn charge(l: State, row: usize, cost: u32) {
 // Luau arena. No native owner or mutable pose can escape a failed draw.
 unsafe extern "C-unwind" fn submit(l: State) -> i32 {
     unsafe {
-        let publish = ffi::lua_isnil(l, 5) != 0;
+        let publish = ffi::lua_toboolean(l, 6) != 0;
+        ffi::lua_pop(l, 1);
         if let Err(detail) = expand(l, publish) {
             text(l, detail);
             ffi::lua_error(l);
@@ -286,7 +287,7 @@ pub(super) unsafe fn append(l: State, mut draw: MeshDraw, out: &mut Vec<MeshDraw
 }
 
 // Arguments are the existing private mesh list, the root affine, numeric
-// clip clocks, numeric node overrides and an optional ax.mesh material row.
+// clip clocks, numeric node overrides and an optional material row.
 unsafe fn expand(l: State, publish: bool) -> Result<(), &'static str> {
     unsafe {
         let [first, node_count, clip_count] =
@@ -365,7 +366,7 @@ unsafe fn expand(l: State, publish: bool) -> Result<(), &'static str> {
         }
         if row != before {
             ffi::lua_pushvalue(l, 6);
-            if !publish {
+            if ffi::lua_isnil(l, 5) == 0 {
                 ffi::lua_rawseti(l, 5, 0);
                 ffi::lua_pushvalue(l, 5);
             }

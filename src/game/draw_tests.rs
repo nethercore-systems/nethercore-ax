@@ -256,6 +256,9 @@ fn standard_material_copies_and_rejects_overrides() {
             m.base, m.roughness, m.metallic, m.specular = 255, 0, 0.5, 0
             ax.mesh(0,0,0,m)
             m.specular = 1
+            local signal = {glow = 0.5}
+            ax.mesh(0,0,0,signal)
+            signal.glow = 0
             if ax.view().slot == 1 then
                 local t = {3e150,0,4e150}
                 ax.light("directional",{toward=t, intensity=3.5})
@@ -265,7 +268,7 @@ fn standard_material_copies_and_rejects_overrides() {
     "#;
     let mut game = start(source, Delivery::Live);
     let views = game.draw(BOTH).unwrap();
-    assert_eq!(views[0].meshes.len(), 2);
+    assert_eq!(views[0].meshes.len(), 3);
     assert_eq!(
         views[0].lights,
         Some(ax_graphics::Lights::direct(glam::Vec3::new(3., 0., 4.)))
@@ -280,6 +283,7 @@ fn standard_material_copies_and_rejects_overrides() {
         (draws[1].rgb, draws[1].standard),
         (Some(255), Some([0., 0.5, 0.]))
     );
+    assert_eq!((draws[2].rgb, draws[2].surface.emission), (None, 0.5));
     for invalid in [
         "specular=0/0",
         "specular=1/0",
@@ -292,6 +296,9 @@ fn standard_material_copies_and_rejects_overrides() {
         "opacity=false",
         "emission=-1",
         "emission=1/0",
+        "glow=-1",
+        "glow=1/0",
+        "glow=1, base=0",
         "vertex_color=1",
         "base_map=1",
         "orme=0",
