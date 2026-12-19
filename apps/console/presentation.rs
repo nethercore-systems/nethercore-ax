@@ -12,7 +12,7 @@ use ax_core::cartridge::{
     Rom, StaticMesh,
     budget::{Pool, Reservation},
 };
-use ax_core::game::{MeshDraw, Motion, Screen};
+use ax_core::game::{MeshDraw, Motion, Screen, Viewports};
 use ax_core::input::MAX_SLOTS;
 use ax_graphics::{
     Blit, DEPTH, Draw, HDR, Material, MeshPass, MeshView, Surface, Targets, attachment,
@@ -352,24 +352,24 @@ enum Target {
 struct Attachments<'a> {
     size: [u32; 2],
     display: [u32; 2],
-    views: usize,
-    strips: Option<w::Buffer>,
+    layout: Viewports,
+    regions: Option<w::Buffer>,
     scene: Targets,
     image: Option<w::Texture>,
     _memory: Reservation<'a>,
 }
 
-fn strip_buffer(
+fn region_buffer(
     device: &w::Device,
     display: [u32; 2],
     size: [u32; 2],
-    views: usize,
+    layout: Viewports,
 ) -> Result<w::Buffer> {
-    const STRIDE: usize = size_of::<[f32; 4]>();
+    const STRIDE: usize = Blit::REGION_BYTES;
     let buffer = surface::allocate(device, || {
         device.create_buffer(&w::BufferDescriptor {
             label: Some("per-view display and source edges"),
-            size: (views * STRIDE) as u64,
+            size: (layout.count * STRIDE) as u64,
             usage: w::BufferUsages::VERTEX,
             mapped_at_creation: true,
         })
@@ -379,16 +379,21 @@ fn strip_buffer(
         let mut data = buffer
             .get_mapped_range_mut(..)
             .map_err(|_| unsupported("target_memory"))?;
-        for i in 0..views {
+        for i in 0..layout.count {
             let edges = |extent: [u32; 2]| {
-                let [x, _, w, _] = Screen::new(extent).rect(views, i);
-                [x, x + w].map(|v| v as f32 / extent[0] as f32)
+                let [x, y, w, h] = layout.rect(extent, i);
+                let [width, height] = extent.map(|v| v as f32);
+                [
+                    x as f32 / width,
+                    y as f32 / height,
+                    (x + w) as f32 / width,
+                    (y + h) as f32 / height,
+                ]
             };
-            let [left, right] = edges(display);
-            let [u, v] = edges(size);
-            let bytes = [left, right, u, v].map(f32::to_ne_bytes);
+            let values = [edges(display), edges(size)];
+            let bytes = values.map(|row| row.map(f32::to_ne_bytes));
             data.slice(i * STRIDE..(i + 1) * STRIDE)
-                .copy_from_slice(bytes.as_flattened());
+                .copy_from_slice(bytes.as_flattened().as_flattened());
         }
     }
     buffer.unmap();
@@ -643,11 +648,11 @@ impl<'a> Scene<'a> {
         let mut remaining = palettes.as_mut_slice();
         let mut commands: Vec<Command<'v>> =
             Vec::with_capacity(views.iter().map(|v| v.meshes.len()).sum());
-        let screen = Screen::new(size);
+        let layout = Viewports::for_views(views);
         let mut work = hud_pixels.saturating_mul(2);
         for (i, view) in views.iter().enumerate() {
-            let [_, _, width, height] = screen.rect(views.len(), i);
-            let [_, _, w, h] = Screen::new(display).rect(views.len(), i);
+            let [_, _, width, height] = layout.rect(size, i);
+            let [_, _, w, h] = layout.rect(display, i);
             cameras[i] = camera(view, w as f32 / h as f32)?;
             let start = commands.len();
             let bounds_size =
@@ -731,7 +736,7 @@ impl<'a> Scene<'a> {
             let mut poses = palettes.as_slice();
             work = hud_pixels.saturating_mul(2);
             for (i, view) in views.iter().enumerate() {
-                let [_, _, width, height] = screen.rect(views.len(), i);
+                let [_, _, width, height] = layout.rect(size, i);
                 let (batch, rest) = recorded.split_at_mut(view.meshes.len());
                 recorded = rest;
                 for command in batch {
@@ -765,7 +770,7 @@ impl<'a> Scene<'a> {
         encoder: &mut w::CommandEncoder,
         (output, target): (&w::TextureView, &mut Targets),
         plan: &PreparedViews<'_>,
-        size @ [width, height]: [u32; 2],
+        size: [u32; 2],
         mesh_queries: Option<&w::QuerySet>,
         hdr: Option<(&w::Buffer, u32)>,
     ) -> Result<(usize, usize, usize)> {
@@ -773,11 +778,12 @@ impl<'a> Scene<'a> {
         let views = plan.views;
         let mut palettes = plan.palettes.as_slice();
         let mut commands = plan.commands.as_slice();
-        let span = width.div_ceil(views.len() as u32);
+        let layout = Viewports::for_views(views);
+        let [span, rows] = layout.extent(size);
         let source = self.blit.source(device, &target.color);
         let (mut indexed, mut pipeline_binds, mut view_uploads) = (0, 0, 0);
         for (i, view) in views.iter().enumerate() {
-            let [left, _, visible, _] = Screen::new(size).rect(views.len(), i);
+            let [left, top, visible, height] = layout.rect(size, i);
             target.viewport = [visible, height];
             let (eye, clip) = plan.cameras[i];
             let extended = has_overrides(view);
@@ -861,7 +867,7 @@ impl<'a> Scene<'a> {
                     w::TexelCopyBufferInfo {
                         buffer,
                         layout: w::TexelCopyBufferLayout {
-                            offset: i as u64 * u64::from(height) * u64::from(stride),
+                            offset: i as u64 * u64::from(color.height()) * u64::from(stride),
                             bytes_per_row: Some(stride),
                             ..Default::default()
                         },
@@ -877,12 +883,12 @@ impl<'a> Scene<'a> {
                 color_attachments: &[Some(color)],
                 ..Default::default()
             });
-            // Blit one-to-one. Crop only the unused column of the widest scratch.
-            pass.set_scissor_rect(left, 0, visible, height);
+            // Blit one-to-one. Crop unused edges of the shared scratch.
+            pass.set_scissor_rect(left, top, visible, height);
             self.blit.draw(
                 &mut pass,
                 &source,
-                [left as f32, 0., span as f32, height as f32],
+                [left as f32, top as f32, span as f32, rows as f32],
             );
         }
         Ok((indexed, pipeline_binds, view_uploads))
@@ -925,7 +931,7 @@ impl<'a> Scene<'a> {
                     if matches!(
                         err.reason,
                         "frame_work" | "bitmap_staging" | "target_memory"
-                    ) && smaller[0] >= frame.views.len() as u32
+                    ) && Viewports::for_views(&frame.views).fits(smaller)
                         && smaller != display.map(|v| v.div_ceil(divisor))
                     {
                         fallback = Some(err.reason);
@@ -963,17 +969,17 @@ impl<'a> Scene<'a> {
         let views = &frame.views;
         let presentation_ns = self.origin.elapsed().as_nanos();
         let size @ [width, height] = display.map(|v| v.div_ceil(divisor));
-        let count = views.len();
+        let layout = Viewports::for_views(views);
+        let count = layout.count;
         if count == 0
             || count > MAX_SLOTS
-            || width < count as u32
-            || height == 0
+            || !layout.fits(size)
             || display[0].max(display[1]) > self.device.limits().max_texture_dimension_2d
         {
             return Err(unsupported("target_size"));
         }
-        let span = width.div_ceil(count as u32);
-        let pixels = span as usize * height as usize;
+        let [span, rows] = layout.extent(size);
+        let pixels = span as usize * rows as usize;
         let instances: usize = views.iter().map(|view| view.meshes.len()).sum();
         let quads: usize = views.iter().map(|v| v.hud.len()).sum();
         let mut triangles = 0usize;
@@ -998,9 +1004,9 @@ impl<'a> Scene<'a> {
             }
         }
         let canvas = |i: usize, view: &View| {
-            let view_rect = Screen::new(display).rect(count, i);
+            let view_rect = layout.rect(display, i);
             Canvas::scaled(view_rect, view.canvas, self.scale)
-                .on_target(view_rect, Screen::new(size).rect(count, i))
+                .on_target(view_rect, layout.rect(size, i))
         };
         let texels = views
             .iter()
@@ -1037,7 +1043,7 @@ impl<'a> Scene<'a> {
                 return Err(unsupported("hdr_copy"));
             }
             let pitch = (span * 8).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
-            (pitch, count * height as usize * pitch as usize)
+            (pitch, count * rows as usize * pitch as usize)
         } else {
             (0, 0)
         };
@@ -1160,14 +1166,14 @@ impl<'a> Scene<'a> {
         let reuse = self
             .attachments
             .take()
-            .filter(|a| keep && a.size == size && a.display == display && a.views == count);
+            .filter(|a| keep && a.size == size && a.display == display && a.layout == layout);
         let mut attachments = if let Some(a) = reuse {
             a
         } else {
-            let edges = usize::from(divisor != 1) * count * size_of::<[f32; 4]>();
+            let edges = usize::from(divisor != 1) * count * Blit::REGION_BYTES;
             let memory = display_bytes(pixels * 12 + usize::from(intermediate) * output + edges)?;
             let scene =
-                surface::targets(device, [span, height], hdr_bytes != 0).map_err(unsupported)?;
+                surface::targets(device, [span, rows], hdr_bytes != 0).map_err(unsupported)?;
             let image = intermediate
                 .then(|| {
                     let usage = if divisor == 1 {
@@ -1184,8 +1190,8 @@ impl<'a> Scene<'a> {
             Attachments {
                 size,
                 display,
-                views: count,
-                strips: None,
+                layout,
+                regions: None,
                 scene,
                 image,
                 _memory: memory,
@@ -1219,8 +1225,8 @@ impl<'a> Scene<'a> {
         // Unmapping an initialized wgpu buffer queues a staging copy.
         // Skip all such uploads when the surface isn't ready to present.
         let hud_data = surface::hud_upload(device, &hud).map_err(unsupported)?;
-        if divisor != 1 && attachments.strips.is_none() {
-            attachments.strips = Some(strip_buffer(device, display, size, count)?);
+        if divisor != 1 && attachments.regions.is_none() {
+            attachments.regions = Some(region_buffer(device, display, size, layout)?);
         }
         let image = attachments
             .image
@@ -1267,17 +1273,17 @@ impl<'a> Scene<'a> {
         let batches = self.bitmap.as_ref().map_or(0, |(bitmap, _, _)| {
             bitmap.draw(device, &mut encoder, &output_view, &hud_data)
         });
-        if let (Some(edges), Some((_, frame))) = (&attachments.strips, &surface) {
+        if let (Some(edges), Some((_, frame))) = (&attachments.regions, &surface) {
             let blit = self
                 .upscale
-                .get_or_insert_with(|| Blit::strips(device, self.format));
+                .get_or_insert_with(|| Blit::regions(device, self.format));
             let source = blit.source(device, &output_view);
             let view = frame.texture.create_view(&Default::default());
             let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 color_attachments: &[Some(attachment(&view, w::Color::BLACK))],
                 ..Default::default()
             });
-            blit.draw_strips(&mut pass, &source, edges);
+            blit.draw_regions(&mut pass, &source, edges);
         }
         let encode_ns = begin.elapsed().as_nanos();
         if let Some(buffer) = &readback {
@@ -1937,7 +1943,7 @@ impl<'a> Host<'a> {
         }
         let size: [u32; 2] = window.inner_size().into();
         let [width, height] = size;
-        let drawable = width >= self.frames[0].views.len().max(1) as u32 && height != 0;
+        let drawable = Viewports::for_views(&self.frames[0].views).fits(size);
         if width.max(height) > scene.device.limits().max_texture_dimension_2d {
             return Err(unsupported("surface_size"));
         }

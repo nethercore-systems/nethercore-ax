@@ -592,6 +592,34 @@ fn display_checks_require_a_valid_texture_size() {
 }
 
 #[test]
+fn grid_uses_local_seat_order_and_whole_pixels() {
+    let mut c = Case::with_project(
+        "grid",
+        &PROJECT.replace("[2, 1, 1]", "[4, 1, 1, 1, 1]"),
+        r#"return {init=function() end, update=function() end, draw=function()
+            local v = ax.view("grid")
+            assert(v == ax.view() and v.aspect == v.width / v.height)
+            ax.rect(0, 0, v.width, v.height, v.slot)
+        end}"#,
+    );
+    c.put("session.json", r#"{"version":1,"mode":"pickup-duel","player_count":4,"slots":[1,2,3,4],"teams":[1,2,3,4],"seed":2,"params":{},"starting_saves":[null,null,null,null]}"#);
+    c.command = "draw";
+    let args = "--neutral --local-slots 1,3,4 --size 641x359";
+    let report = c.run("odd", "1", args, 0);
+    let views = report["views"].as_array().unwrap();
+    assert_eq!(views.len(), 3);
+    for (v, (w, h, slot)) in views
+        .iter()
+        .zip([(320, 179, 1), (321, 179, 3), (320, 180, 4)])
+    {
+        assert_eq!(v["grid"], true);
+        assert_eq!(v["rects"][0], json!([0, 0, w, h, slot]));
+    }
+    c.run("tiny-grid", "1", "--neutral --size 2x2", 0);
+    c.invoke("tiny-row", "1", "--neutral --size 4x1", 6);
+}
+
+#[test]
 fn pickup_draws_in_the_requested_view_without_changing_the_match() {
     // Record doubled canvas offsets to distinguish half pixels from rounding.
     let game = ENTRY.replace(

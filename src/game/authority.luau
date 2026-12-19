@@ -156,7 +156,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
     end
 
     local inputs, first, view, layout, rects, meshes, rectLimit, record
-    local hud, canvasWidth, canvasHeight, screenWidth, canvasTransform
+    local hud, canvasWidth, canvasHeight, screenWidth, gridWidth, gridHeight, canvasTransform
     local function random_u16() return math.random(0, 65535) end
     local function input(slot)
         assert(inputs and integer(slot, 1, players), "input requires update and a valid slot")
@@ -351,18 +351,22 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
         record = function(id) return if records then records[id] else nil end,
         view = function(mode)
             if mode == nil then return view end
-            assert(view and (mode == "shared" or mode == "split"), "expected shared or split during draw")
+            assert(view and (mode == "shared" or mode == "split" or mode == "grid"),
+                "expected shared, split or grid during draw")
             assert(not layout or layout == mode, "choose one screen layout per draw")
+            if layout then return view end
             layout = mode
-            if mode == "shared" and view.slot then
-                assert(view.slot == view.local_slots[1] and not camera and not lights and not canvasWidth
-                    and #rects == 0 and hud == 0 and #meshes == 0,
-                    "choose a shared screen before drawing the first local view")
-                -- The sample and slot list were frozen at entry. Keep a
-                -- spectator distinct from a screen shared by local players.
+            if view.slot and mode ~= "split" then
+                assert(not camera and not lights and not canvasWidth and #rects == 0 and hud == 0 and #meshes == 0,
+                    "choose the screen layout before drawing")
                 local screen = table.clone(view)
-                screen.slot, screen.shared = nil, true
-                screen.width, screen.aspect = screenWidth, screenWidth / screen.height
+                if mode == "shared" then
+                    assert(view.slot == view.local_slots[1], "choose a shared screen on the first local view")
+                    screen.slot, screen.shared, screen.width = nil, true, screenWidth
+                else
+                    screen.width, screen.height = gridWidth, gridHeight
+                end
+                screen.aspect = screen.width / screen.height
                 view = table.freeze(screen)
             end
             return view
@@ -623,9 +627,9 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
         return result, audio
     end
     -- The host rolls back this whole call, including the freeze and closure cells.
-    local function paint(slot, locals, capacity, charge, width, height, fullWidth, fit, transform, maxSuns)
+    local function paint(slot, locals, capacity, charge, width, height, fullWidth, tileW, tileH, fit, transform, maxSuns)
         sunLimit = maxSuns
-        screenWidth, canvasTransform = fullWidth, transform
+        screenWidth, gridWidth, gridHeight, canvasTransform = fullWidth, tileW, tileH, transform
         view = {
             slot = slot, sample = cart.sample, local_slots = locals, local_count = #locals, shared = false,
             width = width, height = height, aspect = width / height, fit = fit,
@@ -634,7 +638,8 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
         -- Each model occupies one list entry but may emit many primitives.
         rects, meshes, hud, rectLimit, record = {}, {[0]=0, [-1]=0}, 0, capacity, charge
         draw()
-        return rects, meshes, hud, canvasWidth, canvasHeight, camera, lights, view.shared
+        local mode = if view.shared then 1 elseif slot and layout == "grid" then 2 else 0
+        return rects, meshes, hud, canvasWidth, canvasHeight, camera, lights, mode
     end
     -- Signal absent callbacks by type, never by matching guest error text.
     return init, update and tick, draw and paint, cart

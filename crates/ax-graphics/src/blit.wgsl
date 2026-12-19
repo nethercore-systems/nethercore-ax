@@ -5,11 +5,11 @@ struct Quad { @builtin(position) p:vec4f, @location(0) uv:vec2f }
 }
 // Each rectangle covers exactly one Game view. Use its own source edges
 // even when rounding puts the split at a different fraction of the image.
-@vertex fn strip(@builtin(vertex_index) i:u32, @location(0) edges:vec4f) -> Quad {
+@vertex fn region(@builtin(vertex_index) i:u32, @location(0) dst:vec4f, @location(1) src:vec4f) -> Quad {
     let corner = array<u32, 6>(0, 1, 2, 2, 1, 3)[i];
-    let ends = select(edges.xz, edges.yw, (corner & 1u) != 0u);
-    let y = f32(corner >> 1u);
-    return Quad(vec4f(ends.x*2-1, 1-2*y, 0, 1), vec2f(ends.y,y));
+    let upper = vec2<bool>((corner & 1u) != 0u, (corner & 2u) != 0u);
+    let p = select(dst.xy, dst.zw, upper);
+    return Quad(vec4f(p*vec2f(2,-2)+vec2f(-1,1), 0, 1), select(src.xy, src.zw, upper));
 }
 @group(0) @binding(0) var image:texture_2d<f32>;
 fn pixel(uv:vec2f) -> vec4f {
