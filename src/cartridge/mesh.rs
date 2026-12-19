@@ -123,20 +123,25 @@ impl<'a> StaticMesh<'a> {
     }
 
     pub(super) fn with_paint(mut self, owner: Self, back: usize) -> Result<Self, &'static str> {
+        let material = owner.material.ok_or("invalid shared model material")?;
         if self.id != owner.id
             || !self.has_surface()
             || self.skin.is_some()
             || self.images.is_some()
-            || self.material.is_some()
             || owner.images.is_none()
-            || owner.material.is_none()
         {
             return Err("invalid shared model material");
         }
-        self.material = owner.material;
+        if self.material.get_or_insert(material).maps != material.maps {
+            return Err("shared material layers do not match");
+        }
         self.images = owner.images;
         self.material_back = back;
         Ok(self)
+    }
+
+    pub(super) fn missing_layers(&self) -> bool {
+        self.images.is_none() && self.material.is_some_and(|m| m.maps != [0; 3])
     }
 
     pub fn planned_graphics(&self) -> usize {
@@ -223,7 +228,12 @@ impl<'a> StaticMesh<'a> {
             .transpose()?;
         let images = if let Some(m) = &material {
             let count = m.maps.into_iter().max().unwrap();
-            let images = (count != 0).then(|| Images::take(&mut tail)).transpose()?;
+            // A rigid model can supply local factors and borrow the mapped
+            // pixels. Admission must resolve this reference before installation.
+            let borrowed = stride == SURFACE && tail.is_empty();
+            let images = (count != 0 && !borrowed)
+                .then(|| Images::take(&mut tail))
+                .transpose()?;
             if images.is_some_and(|i| i.layers != count || stride == SMOOTH)
                 || (count == 0 && (stride == SURFACE || m.linear))
             {

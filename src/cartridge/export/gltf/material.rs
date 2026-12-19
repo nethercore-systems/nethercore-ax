@@ -71,8 +71,29 @@ fn linear_filter(s: &gltf::json::texture::Sampler) -> Result<bool, String> {
     ))
 }
 
+// Key the bytes we actually build. glTF can give two texture records the
+// same image. Surface factors other than those baked into ORME stay per draw.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct LayerKey {
+    color: Option<(usize, bool)>,
+    metal_rough: Option<usize>,
+    occlusion: Option<usize>,
+    normal: Option<usize>,
+    emission: Option<EmissionMask>,
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct EmissionMask {
+    image: Option<usize>,
+    base: [u64; 3],
+    factor: [u64; 3],
+    linear: bool,
+}
+
 pub(super) struct Paint {
     pub defaults: mesh::ImportedMaterial,
+    pub layer_source: usize,
+    pub used: bool,
     grid: Option<[u32; 2]>,
     layers: Vec<Vec<[u8; 4]>>,
 }
@@ -95,6 +116,8 @@ impl Default for Paint {
                 ..mesh::ImportedMaterial::THREE_MAPS
             },
             grid: None,
+            layer_source: 0,
+            used: false,
             layers: Vec::new(),
         }
     }
@@ -111,6 +134,7 @@ struct Maps<'a> {
     decoded: Vec<Vec<[u8; 4]>>,
     sizes: Vec<Option<[u32; 2]>>,
     factors: Vec<Emission>,
+    layers: std::collections::BTreeMap<LayerKey, usize>,
 }
 
 impl Document {
@@ -153,6 +177,7 @@ impl Document {
             sizes: vec![None; images.len()],
             decoded: vec![Vec::new(); images.len()],
             factors: factors.materials,
+            layers: Default::default(),
         };
         let mut paints = Vec::new();
         for i in 0..self.materials.len() {
@@ -344,15 +369,62 @@ impl Document {
             }
         }
         let orme = mr.is_some() || ao.is_some() || factor != [0.; 3];
-        let count = usize::from(base.is_some()) + usize::from(orme) + usize::from(normal.is_some());
-        if let Some([w, h]) = grid {
-            maps.remaining = maps
-                .remaining
-                .checked_sub(count * w as usize * h as usize * 4)
-                .ok_or("material layers exceed import budget")?;
+        let mut count = 0;
+        let slots = [base.is_some(), orme, normal.is_some()].map(|present| {
+            if !present {
+                return 0;
+            }
+            count += 1;
+            count as u32
+        });
+        let mut color = base_factor.map(|v| v as f32);
+        if opaque {
+            color[3] = 1.;
         }
-        let mut layers = Vec::with_capacity(count);
-        let mut maps = [0; 3];
+        let defaults = mesh::ImportedMaterial {
+            base: color,
+            metallic,
+            roughness,
+            maps: slots,
+            double_sided: material.double_sided,
+            linear: linear.unwrap_or(false) && count != 0,
+        };
+        let mut paint = Paint {
+            defaults,
+            grid,
+            layer_source: index,
+            ..Default::default()
+        };
+        if count == 0 {
+            return Ok(paint);
+        }
+        let key = LayerKey {
+            color: base.map(|id| (id, opaque)),
+            metal_rough: mr,
+            occlusion: ao,
+            normal,
+            emission: (factor != [0.; 3]).then(|| EmissionMask {
+                image: emission,
+                base: std::array::from_fn(|i| base_factor[i].to_bits()),
+                factor: factor.map(f64::to_bits),
+                linear: defaults.linear,
+            }),
+        };
+        paint.layer_source = *maps.layers.entry(key).or_insert(index);
+        if paint.layer_source != index {
+            return Ok(paint);
+        }
+        if let Some([w, h]) = grid {
+            let bytes = count * w as usize * h as usize * 4;
+            maps.remaining = maps.remaining.checked_sub(bytes).ok_or_else(|| {
+                format!(
+                    "material layers require {bytes} bytes, {} remain in the {}-byte import workspace",
+                    maps.remaining, super::super::IMPORT_WORKSPACE
+                )
+            })?;
+        }
+        let layers = &mut paint.layers;
+        layers.reserve_exact(count);
         if let Some(i) = base {
             let mut color = decoded[i].clone();
             if opaque {
@@ -361,7 +433,6 @@ impl Document {
                 }
             }
             layers.push(color);
-            maps[0] = layers.len() as u32;
         }
         // ORME is needed only for an actual material channel. No dummy
         // normal, albedo or metal image is required for uniform factors.
@@ -391,29 +462,11 @@ impl Document {
                 linear_emission(&decoded[id], base_factor, &mut orme)?;
             }
             layers.push(orme);
-            maps[1] = layers.len() as u32;
         }
         if let Some(i) = normal {
             layers.push(decoded[i].clone());
-            maps[2] = layers.len() as u32;
         }
-        let mut base = base_factor.map(|v| v as f32);
-        if opaque {
-            base[3] = 1.;
-        }
-        let defaults = mesh::ImportedMaterial {
-            base,
-            metallic,
-            roughness,
-            maps,
-            double_sided: material.double_sided,
-            linear: linear.unwrap_or(false) && !layers.is_empty(),
-        };
-        Ok(Paint {
-            defaults,
-            grid,
-            layers,
-        })
+        Ok(paint)
     }
 }
 
@@ -502,9 +555,6 @@ impl Document {
             return Err(
                 "missing TANGENT for normalTexture; enable Tangents in Blender's glTF mesh export",
             );
-        }
-        if !shared && paint.defaults != mesh::ImportedMaterial::THREE_MAPS {
-            source.material = Some(paint.defaults);
         }
         let a = attrs;
         let n = a[&Valid(Normals)];
