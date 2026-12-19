@@ -105,13 +105,7 @@ impl Capture {
         if self.frames.len() != self.len() {
             return Err(fault("missing_picture"));
         }
-        if rom.mesh().is_none()
-            && let Some(f) = self.frames.iter().find(|f| f.draws_mesh())
-        {
-            return Err(Failure::rom("missing_mesh", "mesh")
-                .phase("presentation")
-                .at(f.tick));
-        }
+        check_mesh(rom, &self.frames)?;
         run.view_charge
             .as_mut()
             .unwrap()

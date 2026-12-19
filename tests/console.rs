@@ -985,6 +985,7 @@ fn mesh_draw_without_an_asset_is_rejected_before_opening_devices() {
             serde_json::from_slice(&fs::read(c.cwd.join(mode).join("report.json")).unwrap())
                 .unwrap();
         assert_eq!(report["reason"], "missing_mesh");
+        assert_eq!(report["failed_tick"], if mode == "window" { 3 } else { 2 });
         assert_eq!(report["phase"], "presentation");
         assert_eq!(report["forward"], 4);
         assert!(report.get("graphics").is_none() && report["artifacts"] == json!([]));
