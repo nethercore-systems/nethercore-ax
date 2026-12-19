@@ -20,9 +20,9 @@ const STOPPED: i32 = 5;
 const DIAGNOSTIC_CHARS: usize = 200;
 
 #[cfg(target_os = "linux")]
-pub fn limit_worker(seconds: u64) -> Option<()> {
+pub fn limit_worker(seconds: u64, memory_bytes: usize) -> Option<()> {
     for (resource, limit) in [
-        (libc::RLIMIT_AS, Game::COMPILER_BYTES as libc::rlim_t),
+        (libc::RLIMIT_AS, memory_bytes as libc::rlim_t),
         (libc::RLIMIT_CPU, seconds as libc::rlim_t),
         (libc::RLIMIT_CORE, 0),
     ] {
@@ -39,7 +39,10 @@ pub fn limit_worker(seconds: u64) -> Option<()> {
 }
 
 #[cfg(windows)]
-pub fn limit_worker(seconds: u64) -> Option<std::os::windows::io::OwnedHandle> {
+pub fn limit_worker(
+    seconds: u64,
+    memory_bytes: usize,
+) -> Option<std::os::windows::io::OwnedHandle> {
     use std::{
         os::windows::io::{FromRawHandle, OwnedHandle},
         ptr,
@@ -51,7 +54,7 @@ pub fn limit_worker(seconds: u64) -> Option<std::os::windows::io::OwnedHandle> {
             PerJobUserTimeLimit: seconds as i64 * 10_000_000,
             ..Default::default()
         },
-        ProcessMemoryLimit: Game::COMPILER_BYTES,
+        ProcessMemoryLimit: memory_bytes,
         ..Default::default()
     };
     // One unnamed, non-inheritable job. Keep it open through both compiles.
@@ -73,7 +76,7 @@ pub fn limit_worker(seconds: u64) -> Option<std::os::windows::io::OwnedHandle> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn limit_worker(_: u64) -> Option<()> {
+pub fn limit_worker(_: u64, _: usize) -> Option<()> {
     None
 }
 
@@ -118,7 +121,7 @@ fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compil
         WORKER_ARGS.get_or_init(|| args);
         return;
     }
-    let Some(_limits) = limit_worker(Game::COMPILER_SECONDS) else {
+    let Some(_limits) = limit_worker(Game::COMPILER_SECONDS, Game::COMPILER_BYTES) else {
         process::exit(STOPPED);
     };
     let mut source = String::new();

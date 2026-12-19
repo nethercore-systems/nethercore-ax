@@ -547,7 +547,7 @@ fn editable_room() -> Result<()> {
             "{error}"
         );
         app.check("d.dirty and s.selected=='plinth' and s.mesh=='globe' and s.costs.globe:find('Compiled 426')")?;
-        fs::write(&globe, vec![b' '; SOURCES.media_bytes() + 1])?;
+        fs::File::create(&globe)?.set_len(SOURCES.artwork_budget() as u64 + 1)?;
     }
     fs::write(&globe, &saved)?;
     assert!(stage(&app)?.0.is_none());

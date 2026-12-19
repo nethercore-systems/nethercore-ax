@@ -1,7 +1,5 @@
 //! One bounded authoring path. Never give a document URI to the filesystem.
-use super::{
-    Diagnostic, Imported, MAX_PACKAGED_BYTES, mesh, mesh_file, mesh_json, read_bytes as binary,
-};
+use super::{Diagnostic, Imported, artwork_file, mesh, mesh_json, read_bytes as binary};
 use glam::{DAffine3, DQuat, DVec3};
 use gltf::{
     Accessor,
@@ -20,7 +18,6 @@ mod rig;
 
 pub(super) const NAME: &str = "mesh.gltf";
 pub(super) const GLB: &str = "mesh.glb";
-const MAX_JSON: usize = 1 << 20;
 const BUFFER: &str = "mesh.bin";
 
 struct Document {
@@ -504,16 +501,6 @@ fn packed_source(bytes: &[u8]) -> Result<gltf::Glb<'_>, String> {
     if 28 + glb.json.len() + bin.len() != bytes.len() {
         return Err("unsupported trailing chunks or bytes after BIN".into());
     }
-    for (kind, size, max) in [
-        ("JSON", glb.json.len(), MAX_JSON),
-        ("BIN", bin.len(), MAX_PACKAGED_BYTES),
-    ] {
-        if size > max {
-            return Err(format!(
-                "{kind} chunk exceeds {max} bytes ({size} bytes); reduce chunk size including padding"
-            ));
-        }
-    }
     Ok(glb)
 }
 
@@ -528,8 +515,7 @@ pub(super) fn load(
     let glb;
     let external;
     let (text, embedded) = if name == GLB {
-        let cap = limit.min(28 + MAX_JSON + MAX_PACKAGED_BYTES);
-        packed = mesh_file(root, GLB, "GLB", cap)?;
+        packed = artwork_file(root, GLB, "GLB", limit)?;
         glb = packed_source(&packed).map_err(|why| invalid(&why))?;
         let text = std::str::from_utf8(&glb.json).map_err(|_| invalid("expected UTF-8 JSON"))?;
         if !text.trim_end_matches(' ').ends_with('}') {
@@ -537,7 +523,7 @@ pub(super) fn load(
         }
         (text, glb.bin.as_deref())
     } else {
-        external = mesh_json(root, NAME, limit.min(MAX_JSON))?;
+        external = mesh_json(root, NAME, limit)?;
         (external.as_str(), None)
     };
     let doc = parse(text).map_err(|why| invalid(&why))?;
@@ -553,7 +539,13 @@ pub(super) fn load(
             ),
         ));
     }
-    let cap = limit.min(MAX_PACKAGED_BYTES);
+    // The container read includes the GLB framing and BIN. Sidecars
+    // must fit beside their JSON before opening the first binary file.
+    let cap = if embedded.is_some() {
+        limit
+    } else {
+        limit - text.len()
+    };
     if length > cap as u64 {
         return Err(Diagnostic::new(
             "limit",
@@ -596,7 +588,7 @@ pub(super) fn load(
         (sidecar.as_slice(), text.len() + length)
     };
     let (source, external) = doc
-        .prepare(text, data, root, limit, retain)
+        .prepare(text, data, root, limit - original, retain)
         .map_err(|e| Diagnostic::new(e.code, format!("{name}: {}", e.detail)))?;
     original += external;
     Ok((source, original))

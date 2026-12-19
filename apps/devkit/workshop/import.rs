@@ -2,7 +2,7 @@
 //! background VM thread. The event loop alone commits the validated result.
 use super::{App, Budgets, INPUT_BYTES, Pool, Reservation, Result, projects::Scratch};
 use ax_core::cartridge::{MAX_PACKAGED_BYTES, budget::CartridgeSlot, export::document::Inputs};
-use ax_core::game::{Game, limit_worker};
+use ax_core::game::limit_worker;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 #[path = "../../../src/cartridge/export/publication.rs"]
@@ -21,7 +21,9 @@ const DIAGNOSTIC: usize = 2048;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const REPLY: usize = LEDGER + DIAGNOSTIC;
 const STAGING: usize = MAX_PACKAGED_BYTES + REPLY;
-pub(super) const JOB: usize = STAGING + Game::COMPILER_BYTES;
+// The importer also holds source, decoded artwork and compression buffers.
+const WORKER_BYTES: usize = 384 << 20;
+pub(super) const JOB: usize = STAGING + WORKER_BYTES;
 const TOO_LARGE: &str =
     "Import report exceeds the staging budget. Reduce the asset list and refresh.";
 
@@ -41,7 +43,7 @@ struct Ledger {
 // ledger allowance for compiler rows, never a candidate for publication.
 // Never redirect arbitrary runtime stderr (including panics) into staging.
 pub(crate) fn worker(root: &Path, output: &Path, mut out: impl Write) -> Result<()> {
-    let limits = limit_worker(TIMEOUT.as_secs());
+    let limits = limit_worker(TIMEOUT.as_secs(), WORKER_BYTES);
     let result = if limits.is_some() {
         export(root, output, &mut out)
     } else {
@@ -176,7 +178,7 @@ impl<'a> Import<'a> {
             )
         };
         let staging = reserve(STAGING)?;
-        let worker = reserve(Game::COMPILER_BYTES)?;
+        let worker = reserve(WORKER_BYTES)?;
         let scratch = Scratch::new()?;
         let child = Command::new(executable)
             .current_dir(&scratch.0)
@@ -406,18 +408,13 @@ fn import_process() -> Result<()> {
     assert!(run().err().unwrap().to_string().contains(TOO_LARGE));
     assert_eq!(prior, app.state.get::<mlua::Table>("costs")?);
     std::fs::write(&manifest, &original)?;
-    let allowance = super::SOURCES.media_bytes()
-        - std::fs::metadata(root.join("block/mesh.json"))?.len() as usize;
-    bytes.resize(allowance + 1, b' ');
-    std::fs::write(&source, &bytes)?;
-    assert!(
-        run()
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("reduce source size")
-    );
-    std::fs::write(&source, &bytes[..allowance])?;
+    // Artwork no longer borrows the compressed recording allowance.
+    let allowance = super::SOURCES.media_bytes() + 1;
+    let saved_len = bytes.len() - 1;
+    std::fs::File::create(&source)?.set_len(super::SOURCES.artwork_budget() as u64 + 1)?;
+    let refusal = run().err().unwrap().to_string();
+    assert!(refusal.contains("reduce source size"), "{refusal}");
+    std::fs::write(&source, &bytes[..saved_len])?;
     assert_eq!(prior, app.state.get::<mlua::Table>("costs")?);
 
     // New scene changes the live document, not the worker's saved inputs.
@@ -449,6 +446,8 @@ fn import_process() -> Result<()> {
     reject_stale(false)?;
     discard(job)?;
 
+    bytes.resize(allowance, b' ');
+    std::fs::write(&source, &bytes)?;
     let retry = run()?;
     assert_eq!(commit(&retry)?.1, [240, 384]);
     let current = app.state.get::<mlua::Table>("costs")?;
@@ -658,7 +657,7 @@ fn import_process() -> Result<()> {
         app.click("back")?;
     }
     eprintln!(
-        "Import peaks: staging plus compiler {}, temporary {}, resident {}, graphics {}",
+        "Import peaks: staging plus worker {}, temporary {}, resident {}, graphics {}",
         jobs.usage(Pool::Temporary).peak,
         budgets.usage(Pool::Temporary).peak,
         budgets.usage(Pool::Resident).peak,
@@ -838,6 +837,9 @@ impl App {
         target.state.set("costs", data)?;
         target.state.set("importError", mlua::Nil)?;
         target.state.set("section", mlua::Nil)?;
+        if replacement.is_none() {
+            project.refresh_artwork(ledger.inputs);
+        }
         Ok((replacement, assets))
     }
 

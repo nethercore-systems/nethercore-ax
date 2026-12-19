@@ -736,14 +736,15 @@ fn gltf_packed_export_and_recovery() {
         ("\"byteLength\": 84", "\"byteLength\": 85", "byteLength"),
         ("\"byteLength\": 84", "\"byteLength\": 80", "padding"),
         ("\"byteLength\": 84", "\"byteLength\": 83", "bufferView"),
-        ("\"byteLength\": 84", "\"byteLength\": 16777217", "exceeds"),
+        ("\"byteLength\": 84", "\"byteLength\": 134217729", "exceeds"),
     ] {
         reject(&glb::pack(&text.replace(from, to), data), why);
     }
     let large = " ".repeat((1 << 20) - text.trim_end().len()) + text.trim_end();
     fs::write(&asset, glb::pack(&large, data)).unwrap();
     assert_eq!(build(&dir).unwrap().bytes(), good);
-    reject(&glb::pack(&(" ".to_owned() + &large), data), "exceeds");
+    fs::write(&asset, glb::pack(&(" ".to_owned() + &large), data)).unwrap();
+    assert_eq!(build(&dir).unwrap().bytes(), good);
     // Only the declared buffer, never its alignment bytes, is addressable.
     let padded_text = text.replace("\"byteLength\": 84", "\"byteLength\": 85");
     let mut padded = glb::pack(&padded_text, &[&data[..], &[42]].concat());
@@ -875,7 +876,7 @@ fn gltf_static_mesh_export_and_recovery() {
         ("\"byteOffset\": 60", "\"byteOffset\": 64", "bufferView"),
         ("\"byteOffset\": 60", "\"byteOffset\": 59", "alignment"),
         ("\"byteOffset\": 60", "\"byteOffset\": 56", "overlapping"),
-        ("\"byteLength\": 84", "\"byteLength\": 16777217", "exceeds"),
+        ("\"byteLength\": 84", "\"byteLength\": 134217729", "exceeds"),
     ] {
         fs::write(&asset, text.replacen(key, replacement, 1)).unwrap();
         reject(reason);
@@ -929,7 +930,10 @@ fn gltf_static_mesh_export_and_recovery() {
         fs::write(&asset, text.replace("mesh.bin", uri)).unwrap();
         reject("disallowed buffer URI");
     }
-    fs::write(&asset, " ".repeat((1 << 20) + 1)).unwrap();
+    File::create(&asset)
+        .unwrap()
+        .set_len((128 << 20) + 1)
+        .unwrap();
     reject("exceeds");
     fs::write(&asset, text).unwrap();
     fs::remove_file(&buffer).unwrap();

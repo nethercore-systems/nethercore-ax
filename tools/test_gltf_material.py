@@ -621,7 +621,7 @@ class MaterialImport(unittest.TestCase):
             reject('not a link')
             path.unlink()
             print('symlink refused')
-        remaining = (16<<20) - sum(p.stat().st_size for p in source.iterdir() if p.suffix in ('.png','.bin'))
+        remaining = (128<<20) - sum(p.stat().st_size for p in source.iterdir() if p.suffix in ('.gltf','.png','.bin'))
         with path.open('wb') as f:
             f.truncate(remaining)
         reject('PNG signature')
