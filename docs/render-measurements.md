@@ -60,7 +60,7 @@ In a `check-texture` receipt, `frame.clusters` reports total build time in nanos
 
 A directional uses an orthographic map fitted to the submitted geometry, including the current poses. Widely separated objects reduce detail, and changing bounds can move the sampling grid. A spot projects its outer cone from `range / 4096` to `range`. Objects closer to the bulb do not block it. Both use a depth comparison with linear filtering and slope bias. Very thin surfaces, grazing angles and extreme ranges can lose contact detail.
 
-Depth passes use the same indexed batches, instance buffers, joints, winding, base samples and [alpha rules](luau-reference.md#light-a-view) as color. Adjacent views with identical lights, meshes and joint overrides reuse the depth result. HUD and camera changes alone need no new maps. Projectors add 16 bytes per receiving view plus 64 per shadowed light to the light buffer. Each depth pass adds the same 240 bytes per view-uniform upload as color. `mesh_pipelines` counts forward variants and `shadow_pipelines` counts their depth variants.
+Depth passes use the same indexed batches, instance buffers, joints, winding, base samples and [alpha rules](luau-reference.md#light-a-view) as color. Adjacent views with identical lights, meshes and joint overrides reuse the depth result. HUD and camera changes alone need no new maps. Projectors add 16 bytes per receiving view plus 64 per shadowed light to the light buffer. Each depth pass adds the same 240 bytes per view-uniform upload as color. `mesh_pipelines`, `blend_pipelines` and `shadow_pipelines` count solid, blended and shadow variants respectively.
 
 Check `graphics.last_frame.shadows` for requested projections across all views, actual depth passes after reuse, side length, depth storage, uploads, estimated triangle-pixels and any fallback. `mesh_passes`, `indexed_draws`, `triangle_pixels` and `mesh_pass_ns` include depth passes. Each provisional 1024² layer costs an estimated 4 MiB of host depth storage. The views take turns using one array. If the combined raster estimate or device allocation fails, try 512, 256 and 128. If none fits or the extra uploads are unavailable, keep all lights without shadows. A light with an unrepresentable projection loses only its own shadow. The requested color dimensions and simulation are unchanged. Compare captures at the same shadow setting and actual side length. Revisit the four-layer profile with hardware evidence in #35 and #38.
 
@@ -157,10 +157,31 @@ Numeric `emission` alone brightens the evaluated paint by that factor.
 Emission accepts nonnegative finite binary32 values including values above one.
 Other scalar factors are finite in [0,1]. Dielectric F0 is `0.04 × specular`
 (default 1). AO scales only indirect diffuse, zero in this direct-only comparison.
-The HDR pass blends straight RGB over the previous color using evaluated
-opacity once and stores that opacity in A. Zero discards; other fragments
-use the existing less/write depth test, so submit translucent layers far to
-near. Display alpha is opaque. No automatic transparency sorting here.
+
+### Smoke and sparks
+
+The forward pass draws solids and cutouts first with strict less-than depth
+and depth writes. At upload, AX records whether each image layer and the
+vertex colors contain any alpha below one. A draw with a reduced opacity
+factor or a selected source of alpha uses the blended path unless masked.
+Fully solid inputs stay in the solid path. Additive draws always blend.
+
+AX sorts blended runs together from far to near within each camera. Compare
+the midpoint of the projected depth range of each primitive’s local box,
+or the union of its transformed joint boxes for a skin. Use view distance
+before perspective division or linear orthographic depth. Keep submission
+order for overlapping ties. Do not sort individual triangles. Intersections
+and large overlapping bounds can give approximate ordering. Blended draws
+test strictly in front of solid depth and leave depth unchanged.
+
+Supply straight color. The shader multiplies lit RGB including emission by
+the final opacity once. Zero opacity discards. The HDR target adds this RGB
+to the previous RGB multiplied by one minus the output alpha. The new alpha
+replaces the old one. It equals opacity for `blend="alpha"` (default) and
+zero for `blend="additive"`. Display alpha is opaque. For example, half-blue
+then half-red over green gives linear RGB (0.5, 0.25, 0.25). Put an additive
+spark of RGB (1, 0.5, 0.25) at opacity 0.5 between the two layers and expect
+(0.75, 0.375, 0.3125) in a scene capture.
 
 ### Authoring and packing
 

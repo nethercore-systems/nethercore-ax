@@ -276,7 +276,7 @@ fn standard_material_copies_and_rejects_overrides() {
             ax.mesh(0,0,0,signal)
             signal.glow = 0
             local rgb = {0.5, 0.89, 6}
-            ax.mesh(0,0,0,{base=0, emission=rgb})
+            ax.mesh(0,0,0,{base=0, emission=rgb, blend="additive", vertex_color=true})
             rgb[1] = 0
             if ax.view().slot == 1 then
                 local t = {3e150,0,4e150}
@@ -324,6 +324,10 @@ fn standard_material_copies_and_rejects_overrides() {
     assert_eq!((draws[2].rgb, draws[2].surface.glow), (None, 0.5));
     assert_eq!(draws[3].surface.emissive, [0.5, 0.89, 6.]);
     assert_eq!(draws[3].surface.glow, 0.);
+    assert_eq!(
+        draws[3].surface.flags,
+        ax_graphics::Surface::ADDITIVE | ax_graphics::Surface::VERTEX_COLOR
+    );
     for invalid in [
         "specular=0/0",
         "specular=1/0",
@@ -334,6 +338,8 @@ fn standard_material_copies_and_rejects_overrides() {
         "metal=1",
         "ao=1.1",
         "opacity=false",
+        "blend=true",
+        "blend='multiply'",
         "emission=-1",
         "emission=1/0",
         "glow=-1",

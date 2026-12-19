@@ -9,7 +9,7 @@ use ax_graphics::{
     display::Display,
 };
 use glam::{Mat4, Vec3};
-use std::{borrow::Borrow, sync::Arc, time::Duration};
+use std::{borrow::Borrow, rc::Rc, sync::Arc, time::Duration};
 use wgpu as w;
 use winit::{event_loop::ActiveEventLoop, window::Window};
 
@@ -20,6 +20,37 @@ pub struct Uploaded<'a> {
     pub renderer: MeshRenderer,
     pub mesh: Mesh,
     pub footprint: Footprint<'a>,
+    image_alpha: Option<Rc<LayerAlpha<'a>>>,
+}
+
+// A Game may use any one-based layer as base_map. Scan the pixels once,
+// when their owner uploads them. Finishes sharing the image share the answer.
+struct LayerAlpha<'a> {
+    layers: Vec<bool>,
+    _charge: Reservation<'a>,
+}
+
+impl Uploaded<'_> {
+    pub fn blend_depth(
+        &self,
+        surface: Surface,
+        clip: Mat4,
+        offset: Vec3,
+        basis: glam::Mat3,
+        pose: &[[f32; 16]],
+    ) -> Result<Option<f64>> {
+        let alpha = surface.opacity < 1.
+            || surface.flags & Surface::ADDITIVE != 0
+            || (self.footprint.vertex_alpha() && surface.flags & Surface::VERTEX_COLOR != 0)
+            || (surface.maps[0] != 0
+                && self.image_alpha.as_ref().is_some_and(|map| {
+                    map.layers.get(surface.maps[0] as usize - 1) == Some(&true)
+                }));
+        if !alpha || surface.flags & Surface::MASK != 0 {
+            return Ok(None);
+        }
+        self.footprint.depth(clip, offset, basis, pose).map(Some)
+    }
 }
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -402,16 +433,38 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         } else {
             (Geometry::Shared(&previous(first).mesh), 0)
         };
+        let mut image_alpha = None;
         let images = if asset.material_back != 0 {
-            Some(Layers::Shared(&previous(index - asset.material_back).mesh))
+            let owner = previous(index - asset.material_back);
+            image_alpha.clone_from(&owner.image_alpha);
+            Some(Layers::Shared(&owner.mesh))
         } else if let Some(i) = asset.images {
             let first = self
                 .directory
                 .owner(Stream::Layers(i.size, i.layers, i.pixels));
             if first != index {
-                Some(Layers::Shared(&previous(first).mesh))
+                let owner = previous(first);
+                image_alpha.clone_from(&owner.image_alpha);
+                Some(Layers::Shared(&owner.mesh))
             } else {
                 let [width, height] = i.size;
+                let layer_bytes = i.pixels.len() / i.layers as usize;
+                let charge = self
+                    .budgets
+                    .reserve(
+                        Pool::Resident,
+                        size_of::<LayerAlpha>() + 2 * size_of::<usize>() + i.layers as usize,
+                    )
+                    .map_err(|_| "mesh_resident")?;
+                let layers = i
+                    .pixels
+                    .chunks_exact(layer_bytes)
+                    .map(|p| p[3..].iter().step_by(4).any(|&a| a != 255))
+                    .collect();
+                image_alpha = Some(Rc::new(LayerAlpha {
+                    layers,
+                    _charge: charge,
+                }));
                 self.image_uploads += 1;
                 self.image_bytes += i.pixels.len();
                 let texture = self.pipelines.material_image(w::Extent3d {
@@ -468,6 +521,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
             renderer,
             mesh,
             footprint,
+            image_alpha,
         })
     }
 }

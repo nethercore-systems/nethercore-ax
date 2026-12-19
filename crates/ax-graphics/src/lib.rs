@@ -128,6 +128,7 @@ impl Surface {
     pub const FRONT_ONLY: u32 = 2;
     pub const DOUBLE_SIDED: u32 = 4;
     pub const MASK: u32 = 8;
+    pub const ADDITIVE: u32 = 16;
 }
 
 impl Default for Surface {
@@ -376,6 +377,7 @@ pub enum Skinning {
 #[derive(Clone, PartialEq)]
 pub struct MeshRenderer {
     forward: w::RenderPipeline,
+    blended: w::RenderPipeline,
     caster: w::RenderPipeline,
     unshadowed: w::TextureView,
     compare: w::Sampler,
@@ -528,10 +530,7 @@ impl<'a> MeshPipelines<'a> {
             let factors = w::vertex_attr_array![13=>Float32x4, 14=>Uint32x4, 15=>Uint32x4];
             let target = w::ColorTargetState {
                 format: HDR,
-                blend: Some(w::BlendState {
-                    color: w::BlendState::ALPHA_BLENDING.color,
-                    alpha: w::BlendComponent::REPLACE,
-                }),
+                blend: None,
                 write_mask: w::ColorWrites::ALL,
             };
             let buffers = [
@@ -563,9 +562,26 @@ impl<'a> MeshPipelines<'a> {
                 device,
                 shader,
                 entries,
-                target,
+                target.clone(),
                 &buffers,
                 Some(depth.clone()),
+            );
+            let blended = pipeline(
+                device,
+                shader,
+                entries,
+                w::ColorTargetState {
+                    blend: Some(w::BlendState {
+                        color: w::BlendState::PREMULTIPLIED_ALPHA_BLENDING.color,
+                        alpha: w::BlendComponent::REPLACE,
+                    }),
+                    ..target
+                },
+                &buffers,
+                Some(w::DepthStencilState {
+                    depth_write_enabled: Some(false),
+                    ..depth.clone()
+                }),
             );
             depth.bias = w::DepthBiasState {
                 constant: 2,
@@ -588,6 +604,7 @@ impl<'a> MeshPipelines<'a> {
             );
             MeshRenderer {
                 forward,
+                blended,
                 caster,
                 unshadowed: unshadowed.clone(),
                 compare: compare.clone(),
@@ -613,9 +630,9 @@ impl MeshRenderer {
         mesh: &Mesh,
         draws: &[Draw],
     ) -> usize {
-        let mut pass = MeshPass::new(device, encoder, target, view);
-        pass.draw(self, mesh, (draws, &[], &[]));
-        pass.draws
+        let mut pass = MeshPass::new(device, encoder, target, view, 0);
+        pass.draw(self, mesh, (draws, &[], &[]), None);
+        pass.finish().draws
     }
 }
 
@@ -626,7 +643,9 @@ pub struct MeshStreams<'a> {
     palette: Option<(&'a [[f32; 16]], w::Buffer)>,
 }
 
+#[derive(Clone)]
 pub struct MeshBatch<'a> {
+    blend_depth: Option<f64>,
     renderer: &'a MeshRenderer,
     mesh: &'a Mesh,
     draws: w::Buffer,
@@ -643,6 +662,7 @@ impl<'a> MeshStreams<'a> {
         renderer: &'m MeshRenderer,
         mesh: &'m Mesh,
         (draws, palettes, surfaces): (&[Draw], &'a [[f32; 16]], &[Surface]),
+        blend_depth: Option<f64>,
     ) -> MeshBatch<'m> {
         debug_assert!(!draws.is_empty() && palettes.len().is_multiple_of(draws.len()));
         debug_assert!(surfaces.is_empty() || surfaces.len() == draws.len());
@@ -665,6 +685,7 @@ impl<'a> MeshStreams<'a> {
             self.palette.as_ref().unwrap().1.clone()
         });
         MeshBatch {
+            blend_depth,
             renderer,
             mesh,
             palette,
@@ -688,7 +709,24 @@ impl<'a> MeshStreams<'a> {
     }
 }
 
+// Prepare bindings in upload order, even when a transparent part needs to
+// draw much later than the other parts sharing its animation palette.
+struct Layer<'a> {
+    depth: f64,
+    order: usize,
+    batch: MeshBatch<'a>,
+    group: w::BindGroup,
+}
+
+#[derive(Default)]
+pub struct MeshStats {
+    pub draws: usize,
+    pub pipeline_binds: usize,
+    pub view_uploads: usize,
+}
+
 /// The color and depth passes consume identical geometry and instance runs.
+#[must_use = "finish the pass to draw transparent layers"]
 pub struct MeshPass<'a> {
     pass: w::RenderPass<'a>,
     device: &'a w::Device,
@@ -699,19 +737,20 @@ pub struct MeshPass<'a> {
     caster: bool,
     maps: Option<&'a w::TextureView>,
     streams: MeshStreams<'a>,
-    pub draws: usize,
-    pub pipeline_binds: usize,
-    pub view_uploads: usize,
+    layers: Vec<Layer<'a>>,
+    stats: MeshStats,
 }
 
 impl<'a> MeshPass<'a> {
     pub const VIEW_BYTES: usize = size_of::<Frame>();
+    pub const LAYER_BYTES: usize = size_of::<Layer>();
 
     pub fn new(
         device: &'a w::Device,
         encoder: &'a mut w::CommandEncoder,
         target: &Targets,
         view: MeshView,
+        layers: usize,
     ) -> Self {
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("AX forward"),
@@ -728,7 +767,7 @@ impl<'a> MeshPass<'a> {
         });
         let [w, h] = target.viewport;
         pass.set_viewport(0., 0., w as f32, h as f32, 0., 1.);
-        Self::begin(device, pass, view, false)
+        Self::begin(device, pass, view, false, layers)
     }
 
     pub fn shadow(
@@ -761,10 +800,17 @@ impl<'a> MeshPass<'a> {
                 lit: true,
             },
             true,
+            0,
         )
     }
 
-    fn begin(device: &'a w::Device, pass: w::RenderPass<'a>, view: MeshView, caster: bool) -> Self {
+    fn begin(
+        device: &'a w::Device,
+        pass: w::RenderPass<'a>,
+        view: MeshView,
+        caster: bool,
+        layers: usize,
+    ) -> Self {
         let frame = Frame {
             clip: view.clip.to_cols_array(),
             eye: view.eye.to_array(),
@@ -785,9 +831,8 @@ impl<'a> MeshPass<'a> {
             clusters: None,
             maps: None,
             streams: MeshStreams::default(),
-            draws: 0,
-            pipeline_binds: 0,
-            view_uploads: 0,
+            layers: Vec::with_capacity(layers),
+            stats: MeshStats::default(),
         }
     }
 
@@ -798,7 +843,7 @@ impl<'a> MeshPass<'a> {
         clusters: Option<&Clusters>,
         shadows: Option<(&'a ShadowMaps, &ShadowViews)>,
     ) {
-        debug_assert_eq!(self.draws, 0);
+        debug_assert_eq!(self.stats.draws, 0);
         let lights = clusters.map_or(&[][..], |clusters| {
             self.frame.local_words = clusters.words;
             clusters.data.as_slice()
@@ -826,23 +871,27 @@ impl<'a> MeshPass<'a> {
 
     pub fn draw(
         &mut self,
-        renderer: &MeshRenderer,
-        mesh: &Mesh,
+        renderer: &'a MeshRenderer,
+        mesh: &'a Mesh,
         (draws, palettes, surfaces): (&[Draw], &'a [[f32; 16]], &[Surface]),
+        blend_depth: Option<f64>,
     ) {
         if !draws.is_empty() {
-            let run = self
-                .streams
-                .upload(self.device, renderer, mesh, (draws, palettes, surfaces));
+            let run = self.streams.upload(
+                self.device,
+                renderer,
+                mesh,
+                (draws, palettes, surfaces),
+                blend_depth,
+            );
             self.submit(&run);
         }
     }
 
-    pub fn submit(&mut self, batch: &MeshBatch<'_>) {
+    pub fn submit(&mut self, batch: &MeshBatch<'a>) {
         let MeshBatch {
             renderer,
             mesh,
-            draws,
             surfaces,
             palette,
             ..
@@ -862,7 +911,7 @@ impl<'a> MeshPass<'a> {
             self.uniform = None;
         }
         let uniform = self.uniform.get_or_insert_with(|| {
-            self.view_uploads += 1;
+            self.stats.view_uploads += 1;
             buffer(
                 device,
                 "view and light",
@@ -890,7 +939,11 @@ impl<'a> MeshPass<'a> {
             );
             entries[3] = entry(7, w::BindingResource::Sampler(&renderer.compare));
             count = 4;
-            &renderer.forward
+            if batch.blend_depth.is_some() {
+                &renderer.blended
+            } else {
+                &renderer.forward
+            }
         };
         if let Some(images) = &mesh.images
             && (!self.caster || mesh.filtered.is_none())
@@ -912,13 +965,49 @@ impl<'a> MeshPass<'a> {
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries[..count],
         });
+        if !self.caster
+            && let Some(depth) = batch.blend_depth
+        {
+            debug_assert!(self.layers.len() < self.layers.capacity());
+            self.layers.push(Layer {
+                depth,
+                order: self.layers.len(),
+                batch: batch.clone(),
+                group,
+            });
+        } else {
+            self.issue(pipeline, &group, batch);
+        }
+    }
+
+    pub fn finish(mut self) -> MeshStats {
+        let mut layers = std::mem::take(&mut self.layers);
+        layers.sort_unstable_by(|a, b| {
+            b.depth
+                .partial_cmp(&a.depth)
+                .expect("finite layer depth")
+                .then(a.order.cmp(&b.order))
+        });
+        for layer in layers {
+            self.issue(&layer.batch.renderer.blended, &layer.group, &layer.batch);
+        }
+        self.stats
+    }
+
+    fn issue(&mut self, pipeline: &w::RenderPipeline, group: &w::BindGroup, batch: &MeshBatch<'_>) {
+        let MeshBatch {
+            mesh,
+            draws,
+            surfaces,
+            ..
+        } = batch;
         let pass = &mut self.pass;
         if self.pipeline.as_ref() != Some(pipeline) {
             pass.set_pipeline(pipeline);
             self.pipeline = Some(pipeline.clone());
-            self.pipeline_binds += 1;
+            self.stats.pipeline_binds += 1;
         }
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(0, group, &[]);
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_vertex_buffer(1, draws.slice(..));
         // The default mode ignores these attributes. Reuse the larger draw
@@ -927,7 +1016,7 @@ impl<'a> MeshPass<'a> {
         pass.set_vertex_buffer(2, surfaces.as_ref().unwrap_or(draws).slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), w::IndexFormat::Uint32);
         pass.draw_indexed(0..mesh.count, 0, 0..batch.count);
-        self.draws += 1;
+        self.stats.draws += 1;
     }
 }
 
