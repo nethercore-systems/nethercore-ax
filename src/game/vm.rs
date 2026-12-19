@@ -172,7 +172,7 @@ impl Vm {
             .map(|m| (15 * m.node_count + m.clip_count) as u32)
             .sum::<u32>();
         let catalog_work = model_work
-            + rom.map_or(0, |r| r.samples().len() as u32)
+            + rom.map_or(0, |r| (r.samples().len() + 4 * r.stream_count()) as u32)
             + assets()
                 .map(|m| 3 + m.skin.map_or(0, |s| s.clip_count() as u32))
                 .sum::<u32>();
@@ -285,11 +285,23 @@ impl Vm {
                     ffi::lua_pushinteger(l, index as _);
                     ffi::lua_rawset(l, -3);
                 }
+                ffi::lua_createtable(l, 0, rom.map_or(0, |r| r.stream_count() as _));
+                for (index, (id, stream)) in rom.into_iter().flat_map(|r| r.streams()).enumerate() {
+                    ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
+                    ffi::lua_createtable(l, 3, 0);
+                    ffi::lua_pushinteger(l, (index + 1) as _);
+                    ffi::lua_rawseti(l, -2, 1);
+                    ffi::lua_pushnumber(l, stream.frames.into());
+                    ffi::lua_rawseti(l, -2, 2);
+                    ffi::lua_pushnumber(l, stream.loop_frames.map_or(0, |range| range.end).into());
+                    ffi::lua_rawseti(l, -2, 3);
+                    ffi::lua_rawset(l, -3);
+                }
                 ffi::lua_pushcfunction(l, crate::collision::game::query);
                 // The loader and authority share only the guest table, never trusted globals.
                 Bindings::Game.push(l);
                 load(l, c"game", &guest, ffi::lua_gettop(l));
-                guest_call(l, 8, 4);
+                guest_call(l, 9, 4);
                 ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.cart".as_ptr());
                 for (key, name) in [
                     (c"ax.draw", "draw"),

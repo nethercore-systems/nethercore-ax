@@ -131,7 +131,7 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, assets, assetCount, bank, query, env, guestChunk)
+return function(ctx, records, assets, assetCount, bank, tracks, query, env, guestChunk)
     local defaultID, default = next(assets)
     default = default or {0, 0}
     local function unknown_clip(mesh, clips)
@@ -185,12 +185,12 @@ return function(ctx, records, assets, assetCount, bank, query, env, guestChunk)
     end
     -- Capture values now. Game code can reuse or mutate its option tables
     -- before update returns. The host chooses a listener only after confirmation.
-    local has_audio = next(bank) ~= nil
+    local has_audio = next(bank) ~= nil or next(tracks) ~= nil
     local sounds, emitted
     local function emit(kind, id, row)
         if not sounds then sounds, emitted = {}, {} end
         if not emitted[kind] then emitted[kind] = {} end
-        assert(not emitted[kind][id], "duplicate sound, loop or listener ID in one update")
+        assert(not emitted[kind][id], "duplicate sound, loop, music or listener ID in one update")
         emitted[kind][id] = true
         sounds[#sounds+1] = row
     end
@@ -230,7 +230,43 @@ return function(ctx, records, assets, assetCount, bank, query, env, guestChunk)
         end
         emit(kind, id, {kind, id, asset, gain, pitch, pan, x,y,z, distance})
     end
+    -- Commands persist after confirmation. Omitting a command leaves playback alone.
+    local function music(id, name, options)
+        assert(inputs and integer(id, 0, 4294967295), "music requires update and a u32 ID")
+        local track = tracks[name]
+        assert(track, "unknown stream, check [streams] in ax.toml")
+        local gain, looping, seek, fade = 1, track[3] > 0, -1, 0
+        if options ~= nil then
+            assert(type(options) == "table", "expected music options")
+            for key, v in next, options do
+                if key == "gain" then
+                    assert(position(v) and v >= 0, "expected nonnegative gain")
+                    gain = v
+                elseif key == "loop" then
+                    assert(type(v) == "boolean", "expected a boolean loop flag")
+                    looping = v
+                elseif key == "seek" then
+                    assert(integer(v, 0, track[2]-1), "seek must be a frame within the trimmed stream")
+                    seek = v
+                elseif key == "fade" then
+                    assert(integer(v, 0, 4294967295), "expected fade duration in frames")
+                    fade = v
+                else
+                    error("unknown music option")
+                end
+            end
+        end
+        assert(not looping or track[3] == 0 or seek < track[3], "seek must precede the loop end")
+        emit(3, id, {3, id, track[1], gain, if looping then 1 else 0, seek, fade})
+    end
+    local function stop_music(id, fade)
+        assert(inputs and integer(id, 0, 4294967295), "stop_music requires update and a u32 ID")
+        assert(fade == nil or integer(fade, 0, 4294967295), "expected fade duration in frames")
+        emit(3, id, {3, id, 0, 0, 0, -1, fade or 0})
+    end
     local ax = table.freeze({
+        music = music,
+        stop_music = stop_music,
         sound = function(id, sample, options) voice(1, id, sample, options) end,
         loop = function(id, sample, options) voice(2, id, sample, options) end,
         listener = function(at, right, slot)

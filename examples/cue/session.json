@@ -1,0 +1,5 @@
+{
+  "version": 1, "mode": "duet", "player_count": 2,
+  "slots": [1,2], "teams": [1,2], "seed": 2,
+  "params": {}, "starting_saves": [null,null]
+}

@@ -2,6 +2,63 @@
 use super::*;
 use oxiarc_png::{BitDepth, ColorType, Decoder, SrgbRenderingIntent};
 
+// Console owns plan parsing and signal checks. Verify exactly the two files
+// it produced, then compare the selected ear across all runs on this host.
+pub(super) fn check_mix(
+    run: &mut Run,
+    receipt: &str,
+    plan: &[u8],
+    report: &Value,
+    items: &mut Vec<Value>,
+    first: Option<&Value>,
+) -> Result<(), Error> {
+    let invalid = || Error::Stage(format!("{receipt}: invalid Console audio receipt"));
+    let mix = &report["audio"];
+    if mix["complete"] != true
+        || mix["route"] != "capture"
+        || mix["plan_sha256"] != hash(plan)
+        || mix["sample_rate"] != launch::MIX_RATE
+    {
+        return Err(invalid());
+    }
+    let frames = mix["frames"]
+        .as_u64()
+        .filter(|&n| n > 0 && n <= u64::from(launch::MAX_TICKS) * launch::MIX_FRAMES as u64)
+        .ok_or_else(invalid)? as usize;
+    for (role, name, limit) in [
+        ("cues", "cues.tsv", launch::CUES * launch::CUE_BYTES),
+        ("audio", "mix.wav", 44 + frames * 4),
+    ] {
+        let i = items
+            .iter()
+            .position(|a| a["role"] == role)
+            .ok_or_else(invalid)?;
+        let item = items.swap_remove(i);
+        let path = Path::new(receipt).join(name);
+        run.check_folder(&path)?;
+        let bytes = input(&run.dir, &path, limit)?;
+        if item["path"] != name
+            || item["complete"] != true
+            || item["bytes"] != bytes.len()
+            || item["sha256"] != hash(&bytes)
+            || role == "audio" && bytes.len() != limit
+        {
+            return Err(invalid());
+        }
+        if let Some(original) = first
+            && !original["artifacts"]
+                .as_array()
+                .is_some_and(|a| a.contains(&item))
+        {
+            return Err(Error::Stage(format!(
+                "{receipt}/{name} differs from the corrected run. Set slot in the audio plan to compare the same listener."
+            )));
+        }
+        run.remember(path, &bytes);
+    }
+    Ok(())
+}
+
 // One snapshot for Workshop: the first failed landmark, otherwise the first checked one.
 pub struct Comparison {
     pub label: String,

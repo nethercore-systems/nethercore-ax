@@ -13,13 +13,13 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 // Room for a full correction plus one Console dispatch.
-const PEER_LEAD: u64 = 3;
 const BLOCKS: usize = ax_core::MAX_PREDICTION + 1 + 8;
 pub const BUFFER_BYTES: usize = (BLOCKS + 1) * size_of::<Block>();
 
 #[derive(Default)]
 struct Counters {
-    priming: AtomicBool,
+    queued: AtomicU64,
+    initial_lead: AtomicU64,
     muted: AtomicBool,
     ending: AtomicBool,
     drained: AtomicBool,
@@ -28,6 +28,7 @@ struct Counters {
     consumed: AtomicU64,
     callbacks: AtomicU64,
     underruns: AtomicU64,
+    first_gap: AtomicU64,
     failed: AtomicBool,
 }
 #[cfg(windows)]
@@ -43,8 +44,6 @@ pub struct Device {
     _stream: Stream,
     tx: SyncSender<Block>,
     counters: Arc<Counters>,
-    lead: u64,
-    queued: u64,
     peak: u64,
     dropped: u64,
     config: StreamConfig,
@@ -52,6 +51,7 @@ pub struct Device {
 
 struct Reader {
     rx: Receiver<Block>,
+    startup: Option<usize>,
     block: Block,
     at: usize,
     before: Stereo,
@@ -61,9 +61,15 @@ struct Reader {
 }
 
 impl Reader {
-    fn new(rx: Receiver<Block>, config: StreamConfig, counters: Arc<Counters>) -> Self {
+    fn new(
+        rx: Receiver<Block>,
+        config: StreamConfig,
+        counters: Arc<Counters>,
+        window: usize,
+    ) -> Self {
         Self {
             rx,
+            startup: Some(window),
             block: [[0.; 2]; FRAMES],
             at: FRAMES,
             before: [0.; 2],
@@ -80,9 +86,25 @@ impl Reader {
         self.counters
             .buffer_us
             .store((out.len() / channels) as u64 * 1_000_000 / rate, Relaxed);
-        if self.counters.priming.load(Relaxed) {
-            out.fill(T::EQUILIBRIUM);
-            return;
+        if let Some(window) = self.startup {
+            // Keep the correction reserve after the first hardware request.
+            // Even locally, the callback can beat the next whole AX tick.
+            let needed =
+                ((out.len() / channels) as u64 * u64::from(RATE)).div_ceil(rate * FRAMES as u64);
+            let queued = self.counters.queued.load(Relaxed);
+            if queued < (window as u64 + needed + 1).min(BLOCKS as u64)
+                && !self
+                    .counters
+                    .ending
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                out.fill(T::EQUILIBRIUM);
+                return;
+            }
+            self.counters
+                .initial_lead
+                .store(queued.saturating_sub(1), Relaxed);
+            self.startup = None;
         }
         let muted = self.counters.muted.load(Relaxed);
         let mut frames = out.chunks_exact_mut(channels);
@@ -98,8 +120,10 @@ impl Reader {
                             self.counters
                                 .drained
                                 .store(true, std::sync::atomic::Ordering::Release);
-                        } else if self.counters.consumed.load(Relaxed) > 0 {
-                            self.counters.underruns.fetch_add(1, Relaxed);
+                        } else if self.counters.underruns.fetch_add(1, Relaxed) == 0 {
+                            self.counters
+                                .first_gap
+                                .store(self.counters.consumed.load(Relaxed), Relaxed);
                         }
                         self.before = [0.; 2];
                         self.last = [0.; 2];
@@ -151,7 +175,7 @@ impl Device {
         Mute(self.counters.clone())
     }
 
-    pub fn open(network: bool) -> Option<Self> {
+    pub fn open(window: usize) -> Option<Self> {
         #[cfg(test)]
         crate::compile_tests::device_boundary();
         let output = cpal::default_host().default_output_device()?;
@@ -162,8 +186,7 @@ impl Device {
         }
         let (tx, rx) = sync_channel(BLOCKS);
         let counters = Arc::<Counters>::default();
-        counters.priming.store(network, Relaxed);
-        let reader = Reader::new(rx, config, counters.clone());
+        let reader = Reader::new(rx, config, counters.clone(), window);
         fn build<T: SizedSample + FromSample<f32>>(
             output: &cpal::Device,
             config: StreamConfig,
@@ -202,8 +225,6 @@ impl Device {
             _stream: stream,
             tx,
             counters,
-            lead: if network { PEER_LEAD } else { 0 },
-            queued: 0,
             peak: 0,
             dropped: 0,
             config,
@@ -215,13 +236,8 @@ impl Device {
             self.dropped += 1;
             return;
         }
-        self.queued += 1;
-        if self.queued == self.lead + 1 {
-            self.counters.priming.store(false, Relaxed);
-        }
-        self.peak = self
-            .peak
-            .max(self.queued - self.counters.consumed.load(Relaxed));
+        let queued = self.counters.queued.fetch_add(1, Relaxed) + 1;
+        self.peak = self.peak.max(queued - self.counters.consumed.load(Relaxed));
     }
 
     // Only an explicitly paced CLI playback waits for its tail. Interactive
@@ -230,7 +246,6 @@ impl Device {
         self.counters
             .ending
             .store(true, std::sync::atomic::Ordering::Release);
-        self.counters.priming.store(false, Relaxed);
         let deadline = Instant::now() + Duration::from_millis(500);
         while !self
             .counters
@@ -253,11 +268,13 @@ impl Device {
     pub fn receipt(&self) -> serde_json::Value {
         serde_json::json!({"rate":self.config.sample_rate,"channels":self.config.channels,
             "callbacks":self.counters.callbacks.load(Relaxed),"underruns":self.counters.underruns.load(Relaxed),
+            "first_underrun_after_ticks": std::num::NonZeroU64::new(self.counters.first_gap.load(Relaxed)),
+            "callback_us": self.counters.buffer_us.load(Relaxed),
             "dropped_ticks":self.dropped,"failed":self.counters.failed.load(Relaxed),
             "drained":self.counters.drained.load(Relaxed), "max_estimated_output_us": self.counters.max_output_us.load(Relaxed),
-            "initial_lead_ticks": self.lead.min(self.queued.saturating_sub(1)),
+            "initial_lead_ticks": self.counters.initial_lead.load(Relaxed),
             "consumed_ticks": self.counters.consumed.load(Relaxed),
-            "queued_ticks":self.queued,"peak_queued_ticks":self.peak,"capacity_ticks":BLOCKS})
+            "queued_ticks":self.counters.queued.load(Relaxed),"peak_queued_ticks":self.peak,"capacity_ticks":BLOCKS})
     }
 }
 
@@ -271,7 +288,7 @@ fn resampling_crosses_blocks_and_mute_consumes_in_place() {
         };
         let (tx, rx) = sync_channel(2);
         let counters = Arc::<Counters>::default();
-        let mut reader = Reader::new(rx, config, counters.clone());
+        let mut reader = Reader::new(rx, config, counters.clone(), 0);
         for n in 0..2 {
             tx.send(std::array::from_fn(|i| {
                 let v = (n * FRAMES + i + 1) as f32 / 1024.;
@@ -279,6 +296,14 @@ fn resampling_crosses_blocks_and_mute_consumes_in_place() {
             }))
             .unwrap();
         }
+        // With two ticks available, a 10 ms hardware request would
+        // consume part of the next tick's reserve at any of these rates.
+        counters.queued.store(2, Relaxed);
+        let mut wait = vec![1f32; 2 * sample_rate as usize / 100];
+        reader.render(&mut wait, config);
+        assert!(wait.iter().all(|&sample| sample == 0.));
+        assert_eq!(counters.consumed.load(Relaxed), 0);
+        assert_eq!(counters.underruns.load(Relaxed), 0);
         let mut at = 0;
         for (frames, muted) in [(263, false), (63, true), (376, false)] {
             counters.muted.store(muted, Relaxed);
@@ -301,5 +326,6 @@ fn resampling_crosses_blocks_and_mute_consumes_in_place() {
         assert_eq!(out[4095], 0);
         assert_eq!(counters.consumed.load(Relaxed), 2);
         assert_eq!(counters.underruns.load(Relaxed), 1);
+        assert_eq!(counters.first_gap.load(Relaxed), 2);
     }
 }

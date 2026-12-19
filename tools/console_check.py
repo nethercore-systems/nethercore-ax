@@ -180,19 +180,16 @@ def check_mixed(run, root, console, env):
     # Pulse's bank shot is predicted away for twelve ticks. Use one ear for
     # both rosters and require the same three starts and the same output.
     plan = (project / 'bank.toml').read_bytes()
-    (stage / 'bank.toml').write_bytes(plan)
+    assert (stage / 'audio-2.toml').read_bytes() == plan
     replay_cmd = 'run game.axrom --replay case-2.axr'
-    control = ('run game.axrom --session session.json --ticks 15 --input-schema schema.json '
-               '--inputs inputs-2.bin --expect expect-2.json --record straight-2.json')
-    for name, cmd in [('heard', replay_cmd), ('reference', control)]:
-        cli(console, stage, env, f'{cmd} --audio bank.toml --out {name}')
+    for name in ('case-2', 'replay-2', 'straight-2'):
         receipt = json.loads((stage / name / 'report.json').read_bytes())
         assert receipt['trace_sha256'] == json.loads((stage / 'case-2/report.json').read_bytes())['trace_sha256']
         assert receipt['audio']['starts'] == 3 and receipt['audio']['clipped'] == [0, 0]
-        assert receipt['audio']['mix']['max_confirmation_lag'] == (12 if name == 'heard' else 0)
+        assert receipt['audio']['mix']['max_confirmation_lag'] == (0 if name == 'straight-2' else 12)
     for leaf in ('mix.wav', 'cues.tsv'):
-        assert (stage / 'heard' / leaf).read_bytes() == (stage / 'reference' / leaf).read_bytes()
-    with wave.open(str(stage / 'heard/mix.wav'), 'rb') as w:
+        assert len({(stage / name / leaf).read_bytes() for name in ('case-2', 'replay-2', 'straight-2')}) == 1
+    with wave.open(str(stage / 'replay-2/mix.wav'), 'rb') as w:
         assert (w.getframerate(), w.getnchannels(), w.getsampwidth(), w.getnframes()) == (48000, 2, 2, 6000)
         assert w.readframes(400) == bytes(1600) and any(w.readframes(400))
     (stage / 'wrong.toml').write_bytes(plan.replace(b'201,"bank"', b'202,"bank"'))
@@ -345,6 +342,16 @@ def check_distribution(bin_dir, root, env):
                                 b'copy pulse duel', b'--scenario dodge', b'--@import hit beam'), 1)
     check_files(install, hashes)
     check_mixed(run, root, console, env)
+    run('copy cue band')
+    before = set(root.glob('ax-test-*'))
+    assert passed(run('test band --scenario encore').stdout, b'encore')
+    stage, = set(root.glob('ax-test-*')) - before
+    for name in ('case-0', 'replay-0', 'straight-0'):
+        music = json.loads((stage / name / 'report.json').read_bytes())['audio']['music']
+        assert (music['starts'], music['wraps'], music['peak_players'], music['errors']) == (2, 1, 1, 0)
+    plan = root / 'band/encore.toml'
+    plan.write_bytes(plan.read_bytes().replace(b'1355,11', b'1356,11'))
+    assert b'audio_mismatch' in run('test band', 1).stdout
     check_faults(run, root, console, env)
     run('copy pickup p')
     run('check p stage')

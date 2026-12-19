@@ -5,6 +5,14 @@ use crate::cartridge::{Rom, budget::OwnedReservation};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Sound {
+    Music {
+        id: u32,
+        stream: Option<usize>,
+        gain: f32,
+        looping: bool,
+        seek: Option<u32>,
+        fade: u32,
+    },
     Listener {
         slot: u8,
         position: [f32; 3],
@@ -34,6 +42,16 @@ impl Sound {
                 slot: slot as u8,
                 position: [x as f32, y as f32, z as f32],
                 right: [rx as f32, ry as f32, rz as f32],
+            }
+        } else if row[0] == 3. {
+            let [_, id, asset, gain, looping, seek, fade, ..] = row;
+            Self::Music {
+                id: id as u32,
+                stream: (asset as usize).checked_sub(1),
+                gain: gain as f32,
+                looping: looping != 0.,
+                seek: (seek >= 0.).then_some(seek as u32),
+                fade: fade as u32,
             }
         } else {
             let [kind, id, asset, gain, pitch, pan, x, y, z, distance] = row;
@@ -72,7 +90,7 @@ pub(super) struct Pending {
 impl Pending {
     pub fn new(rom: Option<&Rom<'_>>) -> Result<Self, Fault> {
         let work = rom
-            .filter(|r| r.samples().len() != 0)
+            .filter(|r| r.has_audio())
             .map(|r| {
                 r.budgets
                     .hold_temporary(WINDOW * Sound::PER_TICK * size_of::<Sound>())
