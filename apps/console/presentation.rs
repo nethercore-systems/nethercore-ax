@@ -1114,10 +1114,16 @@ impl<'a> Scene<'a> {
         let mut triangles = 0usize;
         let mut palette_bytes = 0usize;
         let mut view_uploads = 0;
+        let mut streams = 0;
+        let mut largest_stream = 0;
         if instances != 0 && self.assets.is_empty() {
             return Err(Failure::rom("missing_mesh", "mesh").phase("presentation"));
         }
         for view in views {
+            let bytes = view.meshes.len()
+                * (size_of::<Draw>() + usize::from(has_overrides(view)) * size_of::<Surface>());
+            streams += bytes;
+            largest_stream = largest_stream.max(bytes);
             let mut stride = None;
             for d in &view.meshes {
                 let retained = self
@@ -1201,22 +1207,13 @@ impl<'a> Scene<'a> {
         if palette_bytes > self.device.limits().max_storage_buffer_binding_size as usize {
             return Err(unsupported("palette_binding"));
         }
-        let surface_bytes: usize = views
-            .iter()
-            .filter(|v| has_overrides(v))
-            .map(|v| v.meshes.len() * size_of::<Surface>())
-            .sum();
         let cluster_bytes: usize = views
             .iter()
             .filter(|v| !v.meshes.is_empty())
             .map(|v| Clusters::bytes(v.local_lights.len()))
             .sum();
-        let scene_bytes = palette_bytes.saturating_add(
-            cluster_bytes
-                + view_uploads * MeshPass::VIEW_BYTES
-                + instances * size_of::<Draw>()
-                + surface_bytes,
-        );
+        let shared = palette_bytes + cluster_bytes + view_uploads * MeshPass::VIEW_BYTES;
+        let scene_bytes = shared + streams;
         let dynamic = scene_bytes + hud.planned_bytes();
         let reserve = |bytes| {
             self.budgets
@@ -1226,11 +1223,13 @@ impl<'a> Scene<'a> {
         let _graphics = reserve(dynamic)?;
         let _temp = self
             .budgets
-            // Include the ordered mesh commands through encoding. The HUD
-            // plan above already covers HUD commands, including skipped quads.
+            // All GPU staging lives through submission. record_views drops
+            // the CPU draw and surface arrays after uploading each batch,
+            // so the largest single view bounds those arrays. Keep every
+            // command, palette, cluster and uniform charged across views.
             .reserve(
                 Pool::Temporary,
-                scene_bytes + dynamic + instances * size_of::<Command<'_>>(),
+                shared + largest_stream + dynamic + instances * size_of::<Command<'_>>(),
             )
             .map_err(|_| unsupported("frame_staging"))?;
         // Admit the complete first upload before acquiring even a native target.
@@ -2465,18 +2464,26 @@ fn surface_admission() {
             assert_eq!(configured(host), None);
             assert_eq!(host.active.as_ref().unwrap().1.acquisitions, 0);
             drop(pressure);
+            // Both streams stay staged, but only one view's CPU array
+            // is live at a time. Refuse one byte short and retry exactly.
+            let staging = DRAWS
+                + 2 * MeshPass::VIEW_BYTES
+                + 2 * size_of::<Draw>()
+                + 4 * size_of::<Command<'_>>();
             let pressure = b
-                .reserve(Pool::Temporary, (32 << 20) - b.usage(Pool::Temporary).live)
+                .reserve(Pool::Temporary, b.remaining(Pool::Temporary) - staging)
                 .unwrap();
+            let one = b.reserve(Pool::Temporary, 1).unwrap();
             let error = host
                 .event(events, WindowEvent::RedrawRequested)
                 .unwrap_err();
             assert_eq!(error.reason, "frame_staging");
             assert_eq!(configured(host), None);
             assert_eq!(host.active.as_ref().unwrap().1.acquisitions, 0);
-            drop(pressure);
+            drop(one);
             assert_eq!(b.usage(PlannedGraphics).live, 108);
             host.event(events, WindowEvent::RedrawRequested).unwrap();
+            drop(pressure);
             assert_eq!(configured(host), Some(CHECK_SIZES[0]));
             let frame = &host.active.as_ref().unwrap().2.report["last_frame"];
             assert_eq!(frame["charges"]["planned_graphics"]["live"], 108 + DRAWS);
