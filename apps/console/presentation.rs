@@ -205,33 +205,63 @@ struct Command<'a> {
 impl Command<'_> {
     const REFINE_PIXELS: usize = 128 * 128;
 
-    // When a level surrounds the eye, its total depth span can make
-    // the cheap bound useless. Recheck the cost only, never draw order.
+    // A level surrounding the eye or a near-camera character can make
+    // the aggregate depth bound useless. Refine cost only, never order.
     fn refine(
         &mut self,
-        asset: &StaticMesh<'_>,
+        retained: &Retained<'_>,
+        pose: &[[f32; 16]],
         clip: Mat4,
         size: [u32; 2],
         remaining: &mut usize,
     ) -> Result<()> {
+        let asset = &retained.asset;
         let faces = asset.indices().len() / 3;
-        if asset.skin.is_some()
-            || faces > *remaining
-            || self.work <= faces.saturating_mul(Self::REFINE_PIXELS)
-        {
+        if faces > *remaining || self.work <= faces.saturating_mul(Self::REFINE_PIXELS) {
             return Ok(());
         }
         *remaining -= faces;
         let basis = glam::Mat3::from_cols_array(&self.draw.basis);
-        let mut sum = 0usize;
-        for triangle in asset.triangles() {
-            let [a, b, c] = triangle.map(Vec3::from);
-            let bounds = [a.min(b).min(c), a.max(b).max(c)].map(|p| p.to_array());
-            let (area, _) = surface::Footprint::from_bounds(bounds)
-                .project(clip, self.draw.offset.into(), basis, &[], 1, Some(size))
-                .map_err(unsupported)?;
-            sum = sum.saturating_add(area);
-        }
+        let origin = Vec3::from(self.draw.offset);
+        let (_, round) = retained
+            .part
+            .footprint
+            .bounds_and_error(clip, origin, basis, pose)
+            .map_err(unsupported)?;
+        let [width, height] = size;
+        let full = width as usize * height as usize;
+        let area = |face: [[f32; 3]; 3]| {
+            let [a, b, c] = face.map(|p| clip * (basis * Vec3::from(p) + origin).extend(1.));
+            let lo = a.min(b).min(c) - round;
+            let hi = a.max(b).max(c) + round;
+            if surface::Footprint::outside(lo, hi) {
+                return 1;
+            }
+            if lo.w <= 0. {
+                return full;
+            }
+            // Each visible coordinate is bounded by the projected corners
+            // including error in numerator and denominator (|x|, |y| ≤ 1).
+            let span = |i: usize, pixels: u32| {
+                let pad = round[i] + round.w;
+                let mut min = 1.0f32;
+                let mut max = -1.0f32;
+                for p in [a, b, c] {
+                    min = min.min((p[i] - pad) / p.w);
+                    max = max.max((p[i] + pad) / p.w);
+                }
+                ((max.min(1.) - min.max(-1.)) * 0.5 * pixels as f32).ceil() as usize + 2
+            };
+            span(0, width).min(width as usize) * span(1, height).min(height as usize)
+        };
+        let sum = if pose.is_empty() {
+            asset.triangles().map(area).fold(0, usize::saturating_add)
+        } else {
+            asset
+                .posed_triangles(pose)
+                .map(area)
+                .fold(0, usize::saturating_add)
+        };
         self.work = self.work.min(sum);
         Ok(())
     }
@@ -685,14 +715,19 @@ impl<'a> Scene<'a> {
         if work > surface::MAX_TRIANGLE_PIXELS {
             let mut remaining_faces = surface::MAX_TRIANGLE_PIXELS / Command::REFINE_PIXELS;
             let mut recorded = commands.as_mut_slice();
+            let mut poses = palettes.as_slice();
             work = hud_pixels.saturating_mul(2);
             for (i, view) in views.iter().enumerate() {
                 let [_, _, width, height] = screen.rect(views.len(), i);
                 let (batch, rest) = recorded.split_at_mut(view.meshes.len());
                 recorded = rest;
                 for command in batch {
+                    let retained = &self.assets[command.draw.asset];
+                    let (pose, tail) = poses.split_at(retained.joints());
+                    poses = tail;
                     command.refine(
-                        &self.assets[command.draw.asset].asset,
+                        retained,
+                        pose,
                         cameras[i].1,
                         [width, height],
                         &mut remaining_faces,

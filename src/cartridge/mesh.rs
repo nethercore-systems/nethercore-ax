@@ -28,6 +28,28 @@ pub(super) fn directory_bytes(count: usize) -> usize {
     count.saturating_sub(1) * size_of::<Entry>()
 }
 
+type SkinCorner = ([f32; 3], [u32; 4], [f32; 4]);
+
+fn skin_corner(row: &[u8]) -> SkinCorner {
+    let (joints, weights) = skin::influences(row);
+    (point(row), joints, weights)
+}
+
+fn weighted_point((point, joints, weights): SkinCorner, palette: &[[f32; 16]]) -> [f32; 3] {
+    let mut sum = Vec3::ZERO;
+    for (i, weight) in joints.into_iter().zip(weights) {
+        // The reader requires positive influences before padding.
+        if weight == 0. {
+            break;
+        }
+        let Some(matrix) = palette.get(i as usize) else {
+            return [f32::NAN; 3];
+        };
+        sum += Mat4::from_cols_array(matrix).transform_point3(point.into()) * weight;
+    }
+    sum.to_array()
+}
+
 pub struct StaticMesh<'a> {
     pub id: &'a str,
     pub bounds: [[f32; 3]; 2],
@@ -68,12 +90,31 @@ impl<'a> StaticMesh<'a> {
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
     }
 
+    fn face_rows(&self) -> impl Iterator<Item = [&[u8]; 3]> + '_ {
+        let mut rows = self.indices().map(|i| {
+            let start = i as usize * self.stride;
+            &self.vertices()[start..start + self.stride]
+        });
+        std::iter::from_fn(move || Some([rows.next()?, rows.next()?, rows.next()?]))
+    }
+
     /// Read admitted faces in index order with a direct lookup per corner.
     pub fn triangles(&self) -> impl Iterator<Item = [[f32; 3]; 3]> + '_ {
-        let mut points = self
-            .indices()
-            .map(|i| point(&self.vertices()[i as usize * self.stride..]));
-        std::iter::from_fn(move || Some([points.next()?, points.next()?, points.next()?]))
+        self.face_rows().map(|face| face.map(point))
+    }
+
+    /// Indexed skin corners in the same order and layout used by the vertex shader.
+    pub fn skinned_triangles(&self) -> impl Iterator<Item = [SkinCorner; 3]> + '_ {
+        self.skin
+            .into_iter()
+            .flat_map(|_| self.face_rows())
+            .map(|face| face.map(skin_corner))
+    }
+
+    /// The same indexed faces after applying one sampled skin palette.
+    pub fn posed_triangles(&self, palette: &[[f32; 16]]) -> impl Iterator<Item = [[f32; 3]; 3]> {
+        self.skinned_triangles()
+            .map(move |face| face.map(|p| weighted_point(p, palette)))
     }
 
     /// Contiguous LE vertex and index buffers, without metadata or animation.
@@ -140,18 +181,10 @@ impl<'a> StaticMesh<'a> {
             return bounds(rows.map(point));
         }
         bounds(rows.flat_map(|row| {
-            let p = Vec3::from(point(row));
-            let (indices, weights) = skin::influences(row);
-            poses.iter().map(move |palette| {
-                let mut sum = Vec3::ZERO;
-                for (i, weight) in indices.into_iter().zip(weights) {
-                    let Some(matrix) = palette.get(i as usize) else {
-                        return [f32::NAN; 3];
-                    };
-                    sum += Mat4::from_cols_array(matrix).transform_point3(p) * weight;
-                }
-                sum.to_array()
-            })
+            let corner = skin_corner(row);
+            poses
+                .iter()
+                .map(move |palette| weighted_point(corner, palette))
         }))
     }
 
