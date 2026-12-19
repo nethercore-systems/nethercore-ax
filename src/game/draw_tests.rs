@@ -221,6 +221,13 @@ fn local_membership_is_frozen_and_only_visible_in_draw() {
         "if ax.view().slot == 1 then ax.view('grid') end",
         "ax.light('ambient',{}); ax.view('shared')",
         "ax.light('spot',{})",
+        "ax.light('point',{position={0,0,1},range=0})",
+        "ax.light('point',{position={0,0/0,1},range=1})",
+        "ax.light('point',{position={0,0,1},range=1,outer=1})",
+        "ax.light('spot',{position={0,0,1},range=1,direction={0,0,0}})",
+        "ax.light('spot',{position={0,0,1},range=1,direction={0,-1,0},inner=1,outer=1})",
+        "ax.light('spot',{position={0,0,1},range=1,direction={0,-1,0},outer=1.58})",
+        "for i=1,129 do ax.light('point',{position={0,0,1},range=1}) end",
         "ax.light('ambient',{intensity=1/0})",
         "ax.light('ambient',{color=0.5})",
         "ax.light('directional',{toward={0,0,0}})",
@@ -269,6 +276,7 @@ fn standard_material_copies_and_rejects_overrides() {
             if ax.view().slot == 1 then
                 local t = {3e150,0,4e150}
                 ax.light("directional",{toward=t, intensity=3.5})
+                ax.light("spot",{position={1,2,3},direction=t,range=9})
                 t[1] = 0
             end
         end}
@@ -281,6 +289,18 @@ fn standard_material_copies_and_rejects_overrides() {
         Some(ax_graphics::Lights::direct(glam::Vec3::new(3., 0., 4.)))
     );
     assert_eq!(views[1].lights, None);
+    assert!(views[1].local_lights.is_empty());
+    assert_eq!(
+        views[0].local_lights,
+        [ax_graphics::LocalLight::new(
+            glam::Vec3::new(1., 2., 3.),
+            9.,
+            glam::Vec3::ONE,
+            glam::Vec3::new(0.75, 0., 1.),
+            0.,
+            std::f32::consts::FRAC_PI_4
+        )]
+    );
     let draws = &views[0].meshes;
     assert_eq!(
         (draws[0].rgb, draws[0].standard),

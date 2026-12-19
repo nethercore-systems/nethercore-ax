@@ -1,6 +1,6 @@
 struct Directional { toward: vec3f, radiance: vec3f }
 struct Frame {
-    clip: mat4x4f, eye: vec3f, joints: u32, mode: u32,
+    clip: mat4x4f, eye: vec3f, joints: u32, mode: u32, local_words: u32,
     ambient: vec3f, count: u32, suns: array<Directional, 4>,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -12,6 +12,8 @@ struct Factors {
 @group(0) @binding(2) var images: texture_2d_array<f32>;
 @group(0) @binding(3) var colors: texture_2d_array<f32>;
 @group(0) @binding(4) var linear_repeat: sampler;
+// Header, 16 columns, 9 rows, 24 depth slices, then three vec4s per light.
+@group(0) @binding(5) var<storage, read> grid: array<vec4u>;
 struct Instance {
     @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f, @location(6) specular: f32,
     @location(10) x: vec3f, @location(11) y: vec3f, @location(12) z: vec3f,
@@ -142,6 +144,51 @@ fn load_color(xy: vec2i, layer: u32) -> vec4f {
     }
     return shade(s, f, rgba, orm, direction, light, front);
 }
+const min_a2 = 0.08 * 0.08 * 0.08 * 0.08;
+struct Brdf {
+    n: vec3f, v: vec3f, nv: f32, base: vec3f, m: f32, a2: f32, f0: vec3f,
+}
+fn direct_light(b: Brdf, l: vec3f, radiance: vec3f) -> vec3f {
+    let n = b.n; let v = b.v; let nv = b.nv;
+    let base = b.base; let m = b.m; let a2 = b.a2; let f0 = b.f0;
+    let nl = clamp(dot(n,l), 0, 1);
+    if nl == 0 { return vec3f(0); }
+    let h = (l + v) * inverseSqrt(max(dot(l+v, l+v), 1e-10));
+    let nh = clamp(dot(n,h), 0, 1);
+    let vh = clamp(dot(v,h), 0, 1);
+    let tangent = cross(n,h);
+    // Use 1 − nh² after clamping, but avoid cancellation near the mirror peak.
+    let sin2 = select(1.0, dot(tangent,tangent), nh > 0.0);
+    let d = max(sin2 + nh*nh*a2, min_a2);
+    let distribution = a2 / (3.14159265*d*d);
+    let visibility = 0.5 / max(nl*sqrt(a2+(1-a2)*nv*nv) + nv*sqrt(a2+(1-a2)*nl*nl), 1e-6);
+    let fresnel = f0 + (1-f0)*pow(1-vh, 5);
+    let diffuse = (1-fresnel)*(1-m)*base/3.14159265;
+    return radiance*nl*(diffuse + distribution*visibility*fresnel);
+}
+fn local_light(b: Brdf, world: vec3f, index: u32) -> vec3f {
+    let offset = 50u + 3u * index;
+    let source = bitcast<vec4f>(grid[offset]);
+    let delta = source.xyz - world;
+    let d2 = dot(delta, delta);
+    if d2 == 0 || d2 >= source.w * source.w { return vec3f(0); }
+    let l = delta * inverseSqrt(d2);
+    let ratio2 = d2 / source.w / source.w;
+    var falloff = max(1.0 - ratio2 * ratio2, 0.0) / max(d2, 1e-6);
+    let power = bitcast<vec4f>(grid[offset+1u]);
+    if power.w >= 0.0 {
+        let cone = bitcast<vec4f>(grid[offset+2u]);
+        // Cosine interpolation via the squared chord from -L to the axis.
+        let chord = l + cone.xyz;
+        let angle = dot(chord, chord);
+        if angle >= power.w { return vec3f(0); }
+        if angle > cone.w {
+            let edge = (power.w - angle) / (power.w - cone.w);
+            falloff *= edge * edge;
+        }
+    }
+    return direct_light(b, l, power.rgb * falloff);
+}
 fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, light: vec3f, front: bool) -> vec4f {
     let albedo = vec4f(s.base_metal.rgb, f.opacity) * rgba * select(vec4f(1), s.color, (f.flags & 1u) != 0u);
     let base = albedo.rgb;
@@ -178,27 +225,29 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
 
     let variance = min(0.18, 0.5*(dot(dx,dx)+dot(dy,dy)));
     // Floor the filtered lobe, not the authored roughness. In alpha² units the floor is 0.08⁴.
-    const min_a2 = 0.08 * 0.08 * 0.08 * 0.08;
     let a2 = clamp(alpha*alpha + variance, min_a2, 1.0);
     let f0 = mix(vec3f(0.04 * s.specular), base, m);
+    let brdf = Brdf(n, v, nv, base, m, a2, f0);
     var direct = vec3f(0);
     for (var i = 0u; i < frame.count; i++) {
         let sun = frame.suns[i];
-        let l = sun.toward;
-        let nl = clamp(dot(n,l), 0, 1);
-        if nl == 0 { continue; }
-        let h = (l + v) * inverseSqrt(max(dot(l+v, l+v), 1e-10));
-        let nh = clamp(dot(n,h), 0, 1);
-        let vh = clamp(dot(v,h), 0, 1);
-        let tangent = cross(n,h);
-        // Use 1 − nh² after clamping, but avoid cancellation near the mirror peak.
-        let sin2 = select(1.0, dot(tangent,tangent), nh > 0.0);
-        let d = max(sin2 + nh*nh*a2, min_a2);
-        let distribution = a2 / (3.14159265*d*d);
-        let visibility = 0.5 / max(nl*sqrt(a2+(1-a2)*nv*nv) + nv*sqrt(a2+(1-a2)*nl*nl), 1e-6);
-        let fresnel = f0 + (1-f0)*pow(1-vh, 5);
-        let diffuse = (1-fresnel)*(1-m)*base/3.14159265;
-        direct += sun.radiance*nl*(diffuse + distribution*visibility*fresnel);
+        direct += direct_light(brdf, sun.toward, sun.radiance);
+    }
+    if frame.local_words != 0u {
+        let params = bitcast<vec4f>(grid[0]);
+        let xy = min(vec2u(s.clip.xy * params.xy), vec2u(15,8));
+        // Fragment position.w is the reciprocal of interpolated clip W.
+        let slice = select((-log2(s.clip.w) - params.w) * params.z, s.clip.z * 24.0, parallel);
+        let z = u32(clamp(slice, 0.0, 23.0));
+        let ids = grid[1u+xy.x] & grid[17u+xy.y] & grid[26u+z];
+        for (var word = 0u; word < frame.local_words; word++) {
+            var bits = ids[word];
+            while bits != 0u {
+                let index = word * 32u + firstTrailingBit(bits);
+                direct += local_light(brdf, s.world, index);
+                bits &= bits - 1u;
+            }
+        }
     }
     let emission = light + base * f.glow;
     let ao = f.ao * orm.r;

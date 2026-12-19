@@ -244,6 +244,7 @@ fn recorded_bytes(views: &Vec<View>) -> usize {
             .iter()
             .map(|v| {
                 v.rects.capacity() * size_of::<[i32; 5]>()
+                    + v.local_lights.capacity() * size_of::<ax_graphics::LocalLight>()
                     + v.meshes.capacity() * size_of::<ax_core::game::MeshDraw>()
                     + v.joints.capacity() * size_of::<[f32; 16]>()
                     + v.hud.capacity() * size_of::<ax_graphics::canvas::Quad>()

@@ -1,5 +1,7 @@
 //! Host-owned forward rendering and display composition. No cartridge GPU API.
 pub mod canvas;
+mod clusters;
+pub use clusters::{Clusters, LOCAL_LIGHT_LIMIT, LocalLight};
 pub mod display;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use glam::{Mat4, Vec3};
@@ -345,7 +347,8 @@ struct Frame {
     eye: [f32; 3],
     joints: u32,
     mode: u32,
-    _pad: [u32; 3],
+    local_words: u32,
+    _pad: [u32; 2],
     lights: Lights,
 }
 
@@ -574,6 +577,7 @@ pub struct MeshPass<'a> {
     pipeline: Option<&'a MeshRenderer>,
     frame: Frame,
     uniform: Option<w::Buffer>,
+    clusters: Option<w::Buffer>,
     palette: Option<(&'a [[f32; 16]], w::Buffer)>,
     pub draws: usize,
     pub pipeline_binds: usize,
@@ -609,7 +613,8 @@ impl<'a> MeshPass<'a> {
             eye: view.eye.to_array(),
             joints: 0,
             mode: u32::from(view.lit),
-            _pad: [0; 3],
+            local_words: 0,
+            _pad: [0; 2],
             lights: view.lights,
         };
         Self {
@@ -618,11 +623,24 @@ impl<'a> MeshPass<'a> {
             pipeline: None,
             frame,
             uniform: None,
+            clusters: None,
             palette: None,
             draws: 0,
             pipeline_binds: 0,
             view_uploads: 0,
         }
+    }
+
+    /// Upload once per view, independent of pipeline or palette switches.
+    pub fn local_lights(&mut self, clusters: &Clusters) {
+        debug_assert_eq!(self.draws, 0);
+        self.frame.local_words = clusters.words;
+        self.clusters = Some(buffer(
+            self.device,
+            "local lights and cluster masks",
+            cast_slice(&clusters.data),
+            w::BufferUsages::STORAGE,
+        ));
     }
 
     /// Palettes are contiguous per instance, in draw order. A change in
@@ -658,7 +676,7 @@ impl<'a> MeshPass<'a> {
                 device,
                 "view and light",
                 bytemuck::bytes_of(&self.frame),
-                w::BufferUsages::UNIFORM,
+                w::BufferUsages::UNIFORM | w::BufferUsages::STORAGE,
             )
         });
         let extra = (!surfaces.is_empty()).then(|| {
@@ -670,8 +688,17 @@ impl<'a> MeshPass<'a> {
             )
         });
         let entry = |binding, resource| w::BindGroupEntry { binding, resource };
-        let mut entries: [_; 5] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
-        let mut count = 1;
+        let mut entries: [_; 6] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
+        // A daylight-only view never reads the storage binding. Alias the
+        // read-only uniform instead of allocating a dummy grid per pass.
+        entries[1] = entry(
+            5,
+            self.clusters
+                .as_ref()
+                .unwrap_or(uniform)
+                .as_entire_binding(),
+        );
+        let mut count = 2;
         if let Some(images) = &mesh.images {
             entries[count] = entry(2, w::BindingResource::TextureView(images));
             count += 1;

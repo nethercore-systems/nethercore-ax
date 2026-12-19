@@ -89,7 +89,26 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
             // values. Imported defaults and numeric glow keep the short row.
             b"mesh" if ffi::lua_type(l, 3) == ffi::LUA_TTABLE => ("mesh", View::MESH_FIELDS + 4),
             b"mesh" => ("mesh", View::MESH_FIELDS),
-            b"light" => ("light", View::LIGHT_FIELDS),
+            kind @ (b"light" | b"local_light") => {
+                let count = ffi::lua_tointeger(l, 3) as usize;
+                let (fields, limit, name) = if kind == b"local_light" {
+                    (
+                        View::LOCAL_LIGHT_FIELDS,
+                        ax_graphics::LOCAL_LIGHT_LIMIT,
+                        "local",
+                    )
+                } else {
+                    (
+                        View::LIGHT_FIELDS,
+                        ax_graphics::DIRECTIONAL_LIMIT,
+                        "directional",
+                    )
+                };
+                if count > limit {
+                    diagnostic::light_limit(l, name, count, limit);
+                }
+                ("light", fields)
+            }
             b"sprite" => return hud::record(l, meter, "sprite"),
             b"text" => return hud::record(l, meter, "text"),
             _ => ffi::lua_error(l),
@@ -502,7 +521,7 @@ impl Vm {
         index: usize,
     ) -> Result<View, Fault> {
         const RESULTS: usize = 8;
-        // Directional capacity, screen mapping and at most one canvas transform (three results).
+        // Local light count, screen mapping and at most one canvas transform (three results).
         // List work shares the interpreter budget through record_draw.
         if screen.size.contains(&0) {
             return Err(Fault::TargetSize);
@@ -524,6 +543,7 @@ impl Vm {
         let mut available = View::RECORDING_BYTES - size_of::<View>();
         let mut camera = None;
         let mut lights = None;
+        let mut local_lights = Vec::new();
         let mut rects = Vec::new();
         let mut meshes = Vec::new();
         let mut joints = Vec::new();
@@ -557,8 +577,7 @@ impl Vm {
             }
             ffi::lua_pushboolean(l, i32::from(screen.scale == Scale::Fit));
             ffi::lua_pushcfunction(l, canvas_transform);
-            ffi::lua_pushinteger(l, ax_graphics::DIRECTIONAL_LIMIT as _);
-            guest_call(l, 12, RESULTS as _);
+            guest_call(l, 11, RESULTS as _);
             let layout = ffi::lua_tointeger(l, -1);
             shared = layout == 1;
             tiled = layout == 2;
@@ -570,20 +589,33 @@ impl Vm {
                 value
             };
             if ffi::lua_isnil(l, -1) == 0 {
-                // The host retains only the fixed-size per-view light set.
                 let lights = lights.insert(ax_graphics::Lights::default());
+                ffi::lua_rawgeti(l, -1, 0);
+                let count = ffi::lua_tointeger(l, -1) as usize;
+                ffi::lua_pop(l, 1);
+                reserve_rows(l, &mut available, &mut local_lights, count);
                 for i in 1..=ffi::lua_objlen(l, -1) {
                     ffi::lua_rawgeti(l, -1, i as _);
                     let [x, y, z, color, intensity]: [f32; View::LIGHT_FIELDS] =
                         std::array::from_fn(number);
-                    ffi::lua_pop(l, 1);
-                    let toward = glam::Vec3::new(x, y, z);
+                    let direction = glam::Vec3::new(x, y, z);
                     let rgb = glam::Vec3::from(ax_graphics::Draw::rgb24(color as u32)) * intensity;
-                    if toward == glam::Vec3::ZERO {
+                    if ffi::lua_objlen(l, -1) == View::LOCAL_LIGHT_FIELDS {
+                        let source = glam::Vec3::new(number(5), number(6), number(7));
+                        local_lights.push(ax_graphics::LocalLight::new(
+                            source,
+                            number(8),
+                            rgb,
+                            direction,
+                            number(9),
+                            number(10),
+                        ));
+                    } else if direction == glam::Vec3::ZERO {
                         lights.add_ambient(rgb);
-                    } else if lights.add_directional(toward, rgb).is_none() {
+                    } else if lights.add_directional(direction, rgb).is_none() {
                         ffi::lua_error(l);
                     }
+                    ffi::lua_pop(l, 1);
                 }
             }
             ffi::lua_pop(l, 1);
@@ -801,6 +833,7 @@ impl Vm {
             work_units: Game::DRAW_WORK - self.meter.remaining(),
             camera,
             lights,
+            local_lights,
             slot: if shared { None } else { slot },
             shared,
             grid: tiled,

@@ -134,7 +134,7 @@ end
 return function(ctx, records, assets, assetCount, bank, tracks, query, env, guestChunk)
     local defaultID, default = next(assets)
     default = default or {0, 0}
-    local camera, lights, sunLimit
+    local camera, lights
     local suns = 0
     local function position(v)
         return type(v) == "number" and math.abs(v) <= 3.4028234663852886e38
@@ -181,7 +181,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
     local function point(p)
         assert(type(p) == "table", "expected an audio position or direction")
         local x,y,z = p[1], p[2], p[3]
-        assert(position(x) and position(y) and position(z), "expected a finite audio vector")
+        assert(position(x) and position(y) and position(z), "expected a finite XYZ vector")
         return x,y,z
     end
     local function voice(kind, id, sample, options)
@@ -438,10 +438,14 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
         end,
         light = function(kind, options)
             assert(meshes, "light requires draw")
-            assert(kind == "ambient" or kind == "directional", "expected ambient or directional light")
+            local spatial = kind == "point" or kind == "spot"
+            assert(spatial or kind == "ambient" or kind == "directional",
+                "expected ambient, directional, point or spot light")
             assert(type(options) == "table", "expected light options")
             for key in next, options do
-                assert(key == "color" or key == "intensity" or (kind == "directional" and key == "toward"),
+                assert(key == "color" or key == "intensity" or (kind == "directional" and key == "toward")
+                    or (spatial and (key == "position" or key == "range"))
+                    or (kind == "spot" and (key == "direction" or key == "inner" or key == "outer")),
                     "unknown light option")
             end
             local color = if options.color == nil then 0xffffff else options.color
@@ -450,12 +454,10 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             assert(type(intensity) == "number" and intensity >= 0 and intensity <= 65504,
                 "expected light intensity in 0..65504")
             local x,y,z = 0,0,0
-            if kind == "directional" then
-                if suns >= sunLimit then
-                    error("ax.light: directional light " .. (suns + 1) .. " exceeds " .. sunLimit .. " per view")
-                end
-                local t = options.toward
-                assert(type(t) == "table", "supply toward = {x,y,z} pointing at the light")
+            if kind == "directional" or kind == "spot" then
+                local t = if kind == "spot" then options.direction else options.toward
+                assert(type(t) == "table", if kind == "spot" then "supply direction = {x,y,z} along the beam"
+                    else "supply toward = {x,y,z} pointing at the light")
                 x,y,z = t[1],t[2],t[3]
                 assert(type(x) == "number" and type(y) == "number" and type(z) == "number"
                     and math.isfinite(x) and math.isfinite(y) and math.isfinite(z),
@@ -464,11 +466,30 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 local scale = math.max(math.abs(x),math.abs(y),math.abs(z))
                 assert(scale > 0, "expected a nonzero light direction")
                 x,y,z = x/scale,y/scale,z/scale
-                suns += 1
             end
-            if not lights then lights = {} end
-            record("light", #lights + 1)
-            lights[#lights + 1] = {x,y,z,color,intensity}
+            if not lights then lights = {[0]=0} end
+            if spatial then
+                local p, range = options.position, options.range
+                assert(type(p) == "table", "supply position = {x,y,z} for the light")
+                local px,py,pz = point(p)
+                assert(position(range) and range >= 1.1754943508222875e-38,
+                    "expected a positive light range in metres")
+                local inner, outer = 0, 0
+                if kind == "spot" then
+                    inner = if options.inner == nil then 0 else options.inner
+                    outer = if options.outer == nil then math.pi/4 else options.outer
+                    assert(type(inner) == "number" and type(outer) == "number"
+                        and inner >= 0 and inner < outer and outer <= math.pi/2,
+                        "expected spot angles 0 <= inner < outer <= pi/2 radians")
+                end
+                lights[0] += 1
+                record("local_light", #lights + 1, lights[0])
+                lights[#lights + 1] = {x,y,z,color,intensity,px,py,pz,range,inner,outer}
+            else
+                if kind == "directional" then suns += 1 end
+                record("light", #lights + 1, suns)
+                lights[#lights + 1] = {x,y,z,color,intensity}
+            end
         end,
         camera = function(mode, eye, target, vertical, near, far)
             assert(meshes and not camera, "set one camera per draw")
@@ -686,8 +707,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
         return result, audio
     end
     -- The host rolls back this whole call, including the freeze and closure cells.
-    local function paint(slot, locals, capacity, charge, width, height, fullWidth, tileW, tileH, fit, transform, maxSuns)
-        sunLimit = maxSuns
+    local function paint(slot, locals, capacity, charge, width, height, fullWidth, tileW, tileH, fit, transform)
         screenWidth, gridWidth, gridHeight, canvasTransform = fullWidth, tileW, tileH, transform
         view = {
             slot = slot, sample = cart.sample, local_slots = locals, local_count = #locals, shared = false,

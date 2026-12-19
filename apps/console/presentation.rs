@@ -15,7 +15,7 @@ use ax_core::cartridge::{
 use ax_core::game::{MeshDraw, Motion, Screen, Viewports};
 use ax_core::input::MAX_SLOTS;
 use ax_graphics::{
-    Blit, DEPTH, Draw, HDR, Material, MeshPass, MeshView, Surface, Targets, attachment,
+    Blit, Clusters, DEPTH, Draw, HDR, Material, MeshPass, MeshView, Surface, Targets, attachment,
     canvas::{self, Bitmap, Canvas, Scale},
     display::Display,
     texture,
@@ -62,6 +62,8 @@ pub struct Recording {
 struct PreparedViews<'a> {
     views: &'a [View],
     cameras: [(Vec3, Mat4); MAX_SLOTS],
+    clusters: [Option<Clusters>; MAX_SLOTS],
+    cluster_build: Duration,
     palettes: Vec<[f32; 16]>,
     commands: Vec<Command<'a>>,
     triangle_pixels: usize,
@@ -648,6 +650,8 @@ impl<'a> Scene<'a> {
         hud_pixels: usize,
     ) -> Result<PreparedViews<'v>> {
         let mut cameras = [(Vec3::ZERO, Mat4::IDENTITY); MAX_SLOTS];
+        let mut clusters = std::array::from_fn(|_| None);
+        let mut cluster_build = Duration::ZERO;
         let mut palettes = vec![[0.; 16]; palette_bytes / 64];
         let mut cursor = 0;
         let mut commands: Vec<Command<'v>> =
@@ -658,6 +662,18 @@ impl<'a> Scene<'a> {
             let [_, _, width, height] = layout.rect(size, i);
             let [_, _, w, h] = layout.rect(display, i);
             cameras[i] = camera(view, w as f32 / h as f32)?;
+            if !view.meshes.is_empty() && !view.local_lights.is_empty() {
+                let [.., near, far] = view.camera.unwrap_or(DEFAULT_CAMERA);
+                let start = Instant::now();
+                clusters[i] = Some(Clusters::new(
+                    &view.local_lights,
+                    cameras[i].1,
+                    [width, height],
+                    near,
+                    far,
+                ));
+                cluster_build += start.elapsed();
+            }
             let start = commands.len();
             let bounds_size =
                 (!full_coverage_fits || view.meshes.len() > 2).then_some([width, height]);
@@ -760,6 +776,8 @@ impl<'a> Scene<'a> {
         Ok(PreparedViews {
             views,
             cameras,
+            clusters,
+            cluster_build,
             palettes,
             commands,
             triangle_pixels: work,
@@ -801,6 +819,9 @@ impl<'a> Scene<'a> {
                 lit: true,
             };
             let mut pass = MeshPass::new(device, encoder, target, mesh_view);
+            if let Some(grid) = &plan.clusters[i] {
+                pass.local_lights(grid);
+            }
             let (visible_commands, rest) = commands.split_at(view.meshes.len());
             commands = rest;
             for batch in visible_commands.chunk_by(|a, b| self.compatible(a, b)) {
@@ -1084,8 +1105,16 @@ impl<'a> Scene<'a> {
             .filter(|v| has_overrides(v))
             .map(|v| v.meshes.len() * size_of::<Surface>())
             .sum();
+        let cluster_bytes: usize = views
+            .iter()
+            .filter(|v| !v.meshes.is_empty())
+            .map(|v| Clusters::bytes(v.local_lights.len()))
+            .sum();
         let scene_bytes = palette_bytes.saturating_add(
-            view_uploads * MeshPass::VIEW_BYTES + instances * size_of::<Draw>() + surface_bytes,
+            cluster_bytes
+                + view_uploads * MeshPass::VIEW_BYTES
+                + instances * size_of::<Draw>()
+                + surface_bytes,
         );
         let dynamic = scene_bytes + hud.planned_bytes();
         let reserve = |bytes| {
@@ -1365,6 +1394,19 @@ impl<'a> Scene<'a> {
             "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
             "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count,"pipeline_binds":pipeline_binds,"view_uploads":actual_uploads,"indexed_draws":indexed,"bind_groups":indexed+count+batches+usize::from(batches != 0)+usize::from(divisor!=1),
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":scene_bytes+hud.bytes()+hud.texel_bytes(),"charges":usage(self.budgets)});
+        if proof.check && cluster_bytes != 0 {
+            let usage = views
+                .iter()
+                .enumerate()
+                .map(|(i, view)| {
+                    let (entries, peak) = plan.clusters[i]
+                        .as_ref()
+                        .map_or((0, 0), Clusters::occupancy);
+                    json!({"local":view.local_lights.len(), "assignments":entries, "peak":peak})
+                })
+                .collect::<Vec<_>>();
+            metrics["clusters"] = json!({"bytes":cluster_bytes, "build_ns":plan.cluster_build.as_nanos(), "views":usage});
+        }
         if quads != 0 {
             metrics["hud"] = json!({"batches":batches,"instance_bytes":hud.bytes(),"planned_bytes":hud.planned_bytes(),"texture_upload":install,
                 "texture_bytes":if self.bitmap.is_some() {canvas::TEXTURE_BYTES + self.atlases.iter().map(|a| a.pixels.len()).sum::<usize>()} else {0},

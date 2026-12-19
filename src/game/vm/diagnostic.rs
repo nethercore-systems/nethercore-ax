@@ -25,7 +25,7 @@ struct Capture {
     draws: RefCell<Vec<DrawWork>>,
     loaded: Cell<Option<(usize, u32, usize)>>,
     work: Cell<Option<Charge>>,
-    lookup_fault: Cell<Option<String>>,
+    draw_fault: Cell<Option<String>>,
     line: Cell<Option<u32>>,
     memory: Cell<bool>,
     last: Cell<Option<(Option<u32>, String)>>,
@@ -75,6 +75,25 @@ pub(super) unsafe fn draw_row(l: State, call: &'static str, row: i64, cost: u32,
     unsafe { record(l, Operation::Draw(call, row), cost, remaining) }
 }
 
+pub(super) unsafe fn light_limit(l: State, kind: &str, count: usize, limit: usize) -> ! {
+    unsafe {
+        if let Some(capture) = ffi::lua_getthreaddata(l).cast::<Capture>().as_ref() {
+            if capture.limits_only {
+                location(l);
+            }
+            capture.draw_fault.set(Some(format!(
+                "ax.light: {kind} light {count} exceeds {limit} per view{}",
+                if kind == "local" {
+                    " (points and spots combined)"
+                } else {
+                    ""
+                },
+            )));
+        }
+        ffi::luaL_error(l, c"too many lights".as_ptr())
+    }
+}
+
 // The trusted model wrapper reports the failed lookup directly. Standalone
 // Console must never surface an arbitrary guest exception as a diagnostic.
 pub(super) unsafe fn lookup_fault(l: State, kind: &str) -> ! {
@@ -121,7 +140,7 @@ pub(super) unsafe fn lookup_fault(l: State, kind: &str) -> ! {
             if capture.limits_only {
                 location(l);
             }
-            capture.lookup_fault.set(Some(message));
+            capture.draw_fault.set(Some(message));
         }
         ffi::luaL_error(l, c"invalid model binding".as_ptr())
     }
@@ -307,14 +326,14 @@ impl Diagnostics {
         }
         let line = self.0.line.take();
         let work = self.0.work.take();
-        let lookup_fault = self.0.lookup_fault.take();
+        let draw_fault = self.0.draw_fault.take();
         if stop == Some(Stop::Work) {
             self.0.last.set(work.map(|charge| (line, charge.message())));
             return;
         }
         self.0.last.set(None);
         if failed && stop.is_none() {
-            let mut message = if let Some(message) = lookup_fault {
+            let mut message = if let Some(message) = draw_fault {
                 message
             } else if self.0.limits_only {
                 String::new()
