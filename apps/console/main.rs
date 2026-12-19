@@ -52,12 +52,7 @@ fn work_limit(ticks: u16) -> u32 {
 }
 
 type Result<T> = std::result::Result<T, Failure>;
-type Check<'a> = (
-    &'a [Option<u8>],
-    &'a [Screen],
-    &'a presentation::Generation,
-    &'a mut Vec<presentation::Recording>,
-);
+type Check<'a> = &'a mut dyn FnMut(&mut Game) -> Result<()>;
 
 #[derive(Serialize, Debug)]
 struct Failure {
@@ -578,11 +573,22 @@ impl<'a> Run<'a> {
             std::slice::from_ref(&screen)
         };
         let capacity = screens.len() * (usize::from(graphics) + usize::from(check && ticks > 1));
-        let mut view_charge = graphics
-            .then(|| reserve_views(budgets, capacity * seats.len()))
-            .transpose()?;
-        let mut frames = Vec::with_capacity(capacity);
         let generation = graphics.then(presentation::Generation::default);
+        let mut charges = Vec::with_capacity(capacity);
+        let mut frames = Vec::with_capacity(capacity);
+        let mut record = |game: &mut Game| {
+            let generation = generation.as_ref().expect("graphics check");
+            for &screen in screens {
+                // Only the current draw can still fill every seat's allowance.
+                // Retain earlier ticks and sizes at their actual capacities.
+                let mut charge = reserve_views(budgets, seats.len())?;
+                let frame = generation.draw(game, &seats, screen)?;
+                charge.shrink_to(frame.retained_bytes());
+                charges.push(charge);
+                frames.push(frame);
+            }
+            Ok(())
+        };
         let listener = seats.first().copied().flatten();
         if !split {
             let plan = audio_arg
@@ -611,16 +617,16 @@ impl<'a> Run<'a> {
                     // Capture skips the waits while preserving the recording identity.
                     paced: paced && audio_arg.is_none(),
                 },
-                generation
-                    .as_ref()
-                    .filter(|_| check)
-                    .map(|g| (seats.as_slice(), screens, g, &mut frames)),
+                check.then_some(&mut record),
                 sound.as_mut(),
             )?;
             if let Some(output) = sound {
                 output.drain();
                 output.finish(dir, self)?;
             }
+        }
+        if check {
+            record(&mut game)?;
         }
         if let Some(capture) = self.pictures.take() {
             drop(images);
@@ -631,20 +637,12 @@ impl<'a> Run<'a> {
             self.draw_receipt(budgets, &mut game, &seats, screen)?;
         } else if let Some(generation) = generation {
             if check {
-                generation.draw(&mut game, &seats, screens, &mut frames)?;
                 // Both ticks at the first size precede the second size.
                 frames.sort_unstable_by_key(|frame| frame.order());
                 presentation::check_mesh(rom, &frames)?;
-                // Completed checks never draw again. Only their actual vector
-                // capacities overlap the readback, even for shared screens.
-                view_charge.as_mut().unwrap().shrink_to(
-                    frames
-                        .iter()
-                        .map(presentation::Recording::retained_bytes)
-                        .sum(),
-                );
             } else {
-                // A live camera needs the window's drawable, including at startup.
+                // A live camera can refill its recording at every redraw.
+                charges.push(reserve_views(budgets, seats.len())?);
                 frames.push(generation.pending());
             }
             let graphics = if split {
@@ -721,7 +719,7 @@ impl<'a> Run<'a> {
                 report
             };
             drop(frames);
-            drop(view_charge);
+            drop(charges);
             slot.unload();
             self.graphics = Some(graphics);
         }
@@ -913,9 +911,9 @@ impl<'a> Run<'a> {
             if ran > 0 {
                 stalled = 0;
                 if self.forward == i32::from(ticks) - 1
-                    && let Some((seats, screens, generation, frames)) = check.take()
+                    && let Some(record) = check.take()
                 {
-                    generation.draw(game, seats, screens, frames)?;
+                    record(game)?;
                 }
             }
             stalled += self.work.stalls - before;

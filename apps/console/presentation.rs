@@ -121,15 +121,11 @@ impl Generation {
         &self,
         game: &mut super::Game,
         seats: &[Option<u8>],
-        screens: &[Screen],
-        frames: &mut Vec<Recording>,
-    ) -> Result<()> {
-        for &screen in screens {
-            let mut frame = self.pending();
-            frame.refresh(game, seats, screen)?;
-            frames.push(frame);
-        }
-        Ok(())
+        screen: Screen,
+    ) -> Result<Recording> {
+        let mut frame = self.pending();
+        frame.refresh(game, seats, screen)?;
+        Ok(frame)
     }
 
     pub(super) fn pending(&self) -> Recording {
@@ -2422,15 +2418,11 @@ fn surface_admission() {
     let seats = [Some(1), Some(2)];
     let _recording = super::reserve_views(&b, seats.len() * CHECK_SIZES.len()).unwrap();
     let generation = Generation::default();
-    let mut frames = Vec::new();
-    generation
-        .draw(
-            &mut game,
-            &seats,
-            &CHECK_SIZES.map(Screen::new),
-            &mut frames,
-        )
-        .unwrap();
+    let mut frames = CHECK_SIZES.map(|size| {
+        generation
+            .draw(&mut game, &seats, Screen::new(size))
+            .unwrap()
+    });
     struct Probe<'a>(Host<'a>, bool);
     impl ApplicationHandler for Probe<'_> {
         fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
