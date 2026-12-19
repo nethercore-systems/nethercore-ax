@@ -21,7 +21,7 @@ use ax_graphics::{
     texture,
 };
 use glam::{
-    Mat4, Vec2, Vec3,
+    Mat4, Vec2, Vec3, Vec4,
     camera::rh::{
         proj::directx::{orthographic, perspective},
         view::look_at_mat4,
@@ -198,6 +198,73 @@ fn camera(view: &View, aspect: f32) -> Result<(Vec3, Mat4)> {
     Ok((eye, clip))
 }
 
+// Bound raster work only. The GPU still receives the original triangle.
+fn face_pixels([a, b, c]: [Vec4; 3], round: Vec4, [width, height]: [u32; 2]) -> usize {
+    let lo = a.min(b).min(c) - round;
+    let hi = a.max(b).max(c) + round;
+    if surface::Footprint::outside(lo, hi) {
+        return 1;
+    }
+    // Clip in homogeneous space before dividing by W. Move the near plane
+    // out by the transform error so we include every potentially visible point.
+    // One cut of a triangle leaves at most four corners.
+    let mut corners = [a, b, c, Vec4::ZERO];
+    let mut count = 3;
+    if lo.w <= 0. {
+        count = 0;
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            let inside = p.z >= -round.z;
+            if inside {
+                corners[count] = p;
+                count += 1;
+            }
+            if inside != (q.z >= -round.z) {
+                let (p, q) = (p.as_dvec4(), q.as_dvec4());
+                let t = (p.z + f64::from(round.z)) / (p.z - q.z);
+                corners[count] = p.lerp(q, t).as_vec4();
+                count += 1;
+            }
+        }
+        if corners[..count].iter().any(|p| p.w <= round.w) {
+            return width as usize * height as usize;
+        }
+    }
+    // With positive W the projected extrema occur at corners. Include
+    // error in numerator and denominator (|x|, |y| ≤ 1 for visible pixels).
+    let span = |i: usize, pixels: u32| {
+        let pad = round[i] + round.w;
+        let mut min = 1.0f32;
+        let mut max = -1.0f32;
+        for p in &corners[..count] {
+            min = min.min((p[i] - pad) / p.w);
+            max = max.max((p[i] + pad) / p.w);
+        }
+        let n = ((max.min(1.) - min.max(-1.)) * 0.5 * pixels as f32).ceil() as usize;
+        (n + 2).min(pixels as usize)
+    };
+    span(0, width) * span(1, height)
+}
+
+#[test]
+fn crossing_the_eye_charges_visible_extents() {
+    // Here w = z + 1, so the near plane is one unit from the eye.
+    let cost = |triangle| face_pixels(triangle, Vec4::splat(0.00001), [1920, 1080]);
+    let front = Vec4::new(0., 0., 1., 2.);
+    let behind = Vec4::new(0., 0., -2., -1.);
+    let x = 0.25 * Vec4::X;
+    let y = 0.25 * Vec4::Y;
+    // The two cut edges reach 1/12 of a clip unit on each axis.
+    let one = cost([front, behind + x, behind + y]);
+    assert!((80 * 45..=84 * 49).contains(&one));
+    let two = cost([front + x, front + y, behind]);
+    assert!((160 * 90..=164 * 94).contains(&two));
+    assert_eq!(
+        cost([front + 8. * x, front + 8. * y, behind - 16. * (x + y)]),
+        1920 * 1080
+    );
+    assert_eq!(cost([front, behind, Vec4::ZERO]), 1920 * 1080);
+}
+
 struct Command<'a> {
     draw: &'a MeshDraw,
     palette_start: usize,
@@ -231,31 +298,9 @@ impl Command<'_> {
             .footprint
             .bounds_and_error(clip, origin, basis, pose)
             .map_err(unsupported)?;
-        let [width, height] = size;
-        let full = width as usize * height as usize;
         let area = |face: [[f32; 3]; 3]| {
-            let [a, b, c] = face.map(|p| clip * (basis * Vec3::from(p) + origin).extend(1.));
-            let lo = a.min(b).min(c) - round;
-            let hi = a.max(b).max(c) + round;
-            if surface::Footprint::outside(lo, hi) {
-                return 1;
-            }
-            if lo.w <= 0. {
-                return full;
-            }
-            // Each visible coordinate is bounded by the projected corners
-            // including error in numerator and denominator (|x|, |y| ≤ 1).
-            let span = |i: usize, pixels: u32| {
-                let pad = round[i] + round.w;
-                let mut min = 1.0f32;
-                let mut max = -1.0f32;
-                for p in [a, b, c] {
-                    min = min.min((p[i] - pad) / p.w);
-                    max = max.max((p[i] + pad) / p.w);
-                }
-                ((max.min(1.) - min.max(-1.)) * 0.5 * pixels as f32).ceil() as usize + 2
-            };
-            span(0, width).min(width as usize) * span(1, height).min(height as usize)
+            let corners = face.map(|p| clip * (basis * Vec3::from(p) + origin).extend(1.));
+            face_pixels(corners, round, size)
         };
         let sum = if pose.is_empty() {
             asset.triangles().map(area).fold(0, usize::saturating_add)
@@ -930,7 +975,7 @@ impl<'a> Scene<'a> {
         proof: &mut Proof,
     ) -> Result<()> {
         if !frame.owner.ptr_eq(&Arc::downgrade(&self.generation.0)) {
-            return Err(fault("stale_recording"));
+            return Err(fault("stale_recording").at(frame.tick));
         }
         // Only interactive presentation may reduce resolution. The recorded
         // Game views, cameras and input geometry stay at the requested size.
@@ -940,7 +985,10 @@ impl<'a> Scene<'a> {
         let before = self.submissions;
         loop {
             let sink = native.as_mut().map(|(window, n)| (*window, &mut **n));
-            match self.render(frame, display, divisor, sink, proof) {
+            match self
+                .render(frame, display, divisor, sink, proof)
+                .map_err(|e| e.at(frame.tick))
+            {
                 Ok(()) => {
                     if self.submissions != before
                         && let Some(reason) = fallback
@@ -973,10 +1021,9 @@ impl<'a> Scene<'a> {
                         )
                     {
                         self.report["refused_resize"] = json!(display);
+                        self.report["refused_tick"] = json!(frame.tick);
                         self.report["resize_reason"] = json!(err.reason);
-                        if let Some(detail) = err.detail {
-                            self.report["refused_work"] = json!(detail);
-                        }
+                        self.report["refused_work"] = json!(err.detail);
                         return Ok(());
                     }
                     return Err(err);
@@ -1538,8 +1585,12 @@ pub enum Output<'a> {
 }
 
 pub(super) fn check_mesh(asset: &Rom<'_>, frames: &[Recording]) -> Result<()> {
-    if asset.mesh().is_none() && frames.iter().any(Recording::draws_mesh) {
-        return Err(Failure::rom("missing_mesh", "mesh").phase("presentation"));
+    if asset.mesh().is_none()
+        && let Some(frame) = frames.iter().find(|f| f.draws_mesh())
+    {
+        return Err(Failure::rom("missing_mesh", "mesh")
+            .phase("presentation")
+            .at(frame.tick));
     }
     Ok(())
 }
@@ -2419,6 +2470,7 @@ fn surface_admission() {
                 assert_eq!(native.acquisitions, i + 1);
                 assert_eq!(scene.submissions, (i + 1) as u64);
                 assert_eq!(scene.report["refused_resize"], json!(CHECK_SIZES[1]));
+                assert_eq!(scene.report["refused_tick"], host.frames[0].tick);
                 assert_eq!(scene.report["resize_reason"], "frame_memory");
                 drop(one);
                 host.event(events, WindowEvent::RedrawRequested).unwrap();
