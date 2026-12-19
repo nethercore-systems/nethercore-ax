@@ -177,12 +177,17 @@ impl<'a> Mixer<'a> {
                 sample: asset,
                 looping,
                 gain,
+                listener_gain,
                 pitch,
                 pan,
                 source,
             } = sound
             else {
                 continue;
+            };
+            let gain = match self.local {
+                Some(slot) => gain * listener_gain[usize::from(slot) - 1],
+                None => gain,
             };
             if looping && let Some(v) = self.voices.iter_mut().find(|v| v.looping && v.id == id) {
                 v.step = f64::from(v.sample.sample_rate) * pitch;
@@ -240,6 +245,7 @@ fn pulse_motor_survives_partitioned_pulls_and_a_full_mixer() {
         sample: motor,
         looping: true,
         gain: 0.5,
+        listener_gain: [1.; ax_core::input::MAX_SLOTS],
         pitch: 1.,
         pan: 0.,
         source: None,

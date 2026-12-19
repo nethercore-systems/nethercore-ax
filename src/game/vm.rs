@@ -794,13 +794,17 @@ impl Vm {
                 sounds.reserve_exact(count);
                 for i in 1..=count {
                     ffi::lua_rawgeti(l, -1, i as _);
-                    let values = std::array::from_fn(|field| {
+                    let slots = ffi::lua_objlen(l, -1).saturating_sub(Sound::FIELDS);
+                    if slots != 0 && meter.charge(slots as u32).is_err() {
+                        ffi::lua_pushnil(l);
+                        ffi::lua_error(l);
+                    }
+                    sounds.push(Sound::from_row(slots, |field| {
                         ffi::lua_rawgeti(l, -1, (field + 1) as _);
                         let value = ffi::lua_tonumber(l, -1);
                         ffi::lua_pop(l, 1);
                         value
-                    });
-                    sounds.push(Sound::from_row(values));
+                    }));
                     ffi::lua_pop(l, 1);
                 }
             }

@@ -189,12 +189,16 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
         local asset = bank[sample]
         assert(asset, "unknown sample, check [samples] in ax.toml")
         local gain, pitch, pan, x,y,z, distance = 1, 1, 0, 0,0,0, 0
+        local listenerGain
         if options ~= nil then
             assert(type(options) == "table", "expected sound options")
             for key, v in next, options do
                 if key == "gain" then
                     assert(position(v) and v >= 0, "expected nonnegative gain")
                     gain = v
+                elseif key == "listener_gain" then
+                    assert(type(v) == "table", "expected a table of gains by listener slot")
+                    listenerGain = v
                 elseif key == "pitch" then
                     assert(position(v) and v > 0, "expected positive pitch")
                     pitch = v
@@ -212,7 +216,17 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 end
             end
         end
-        emit(kind, id, {kind, id, asset, gain, pitch, pan, x,y,z, distance})
+        local row = {kind, id, asset, gain, pitch, pan, x,y,z, distance}
+        if listenerGain then
+            -- Copy the sparse Game table into a dense, slot-ordered tail.
+            for slot = 1, players do row[10+slot] = 1 end
+            for slot, factor in next, listenerGain do
+                assert(integer(slot, 1, players), "expected a player slot in listener_gain")
+                assert(position(factor) and factor >= 0 and factor <= 1, "expected listener_gain from 0 to 1")
+                row[10+slot] = factor
+            end
+        end
+        emit(kind, id, row)
     end
     -- Commands persist after confirmation. Omitting a command leaves playback alone.
     local function music(id, name, options)

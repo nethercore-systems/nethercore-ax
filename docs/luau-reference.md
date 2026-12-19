@@ -101,6 +101,17 @@ end
 
 Options are copied at the call. `gain` is a nonnegative multiplier, `pitch` a positive playback speed. Both default to 1. `pan` ranges from −1 (left) through 0 (unchanged) to +1 (right). A positioned source uses the direction along the listener’s right vector plus pan, clamped to that range. Center keeps both channels at full gain. A hard pan attenuates the opposite channel to silence. Beyond `distance` (positive, default 1), gain falls by the ratio of that distance to actual separation. `distance` requires `position`. A shot stays at its launch position. A loop can move.
 
+Use `listener_gain` on a sound or loop when listeners should hear the same source at different volumes. Pass a table keyed by player slot. Multipliers range from 0 (silent) to 1 (unchanged). Omitted slots and spectators use 1. The mixer applies the selected slot's multiplier to `gain` even when that player uses the common listener position. Emit one cue in `update()` with the decisions for all players.
+
+```luau
+-- The game has checked which side of the door player 2 is on.
+local levels = {[2] = if blocked then 0.25 else 1}
+if stepped then ax.sound(33, "step", {position=foot, listener_gain=levels}) end
+ax.loop(8, "fan", {position=vent, listener_gain=levels})
+```
+
+A shot keeps its launch gains. Change the gains on a loop each update to follow a moving door. A silent listener still hears the loop at the correct playback position when the sound returns.
+
 Only confirmed ticks reach the device. A correction replaces the entire predicted tick, including any cancelled shot or changed parameters. Pending network confirmation delays playback. A later update cannot retract an audible one-shot. Game code never reads the device, PCM or playback position. Try the two pilots in [Pulse](../examples/pulse/main.luau) and [check the bank shot](console.md#check-the-game-mix).
 
 ### Start a soundtrack in update

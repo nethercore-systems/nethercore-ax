@@ -204,9 +204,21 @@ def check_mixed(run, root, console, env):
     diff = json.loads((stage / 'excess/report.json').read_bytes())['first_difference']
     assert (diff['audio'], diff['channel'], diff['tick'], diff['frame']) == ('peak', 'right', 1, 403)
 
-    # y=56 occurs during the repeated update, after six forward updates.
+    # Muffle only the second pilot's ricochet. Keep one confirmed bank cue.
     entry = project / 'main.luau'
     source = entry.read_bytes()
+    entry.write_bytes(source.replace(b'gain=0.25}', b'gain=0.25, listener_gain={[2]=0.25}}'))
+    before = set(root.glob('ax-test-*'))
+    run('test duel --scenario bank')
+    changed, = set(root.glob('ax-test-*')) - before
+    for game in (stage, changed):
+        (game / 'second.toml').write_text('version=1\nstart=0\nend=15\nslot=2\n')
+        cli(console, game, env, f'{replay_cmd} --audio second.toml --out second')
+        assert (game / 'second/cues.tsv').read_bytes() == (stage / 'case-2/cues.tsv').read_bytes()
+    assert (stage / 'case-2/mix.wav').read_bytes() == (changed / 'case-2/mix.wav').read_bytes()
+    assert (stage / 'second/mix.wav').read_bytes() != (changed / 'second/mix.wav').read_bytes()
+
+    # y=56 occurs during the repeated update, after six forward updates.
     line = source.split(b'local length =', 1)[0].count(b'\n') + 1
     entry.write_bytes(source.replace(b'local length =',
         b'assert(i ~= 1 or s.y[i] ~= 56, "corrected drive")\n        local length ='))
