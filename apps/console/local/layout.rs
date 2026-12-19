@@ -134,7 +134,7 @@ impl Layout {
     }
 
     pub fn summary(&self, shared: bool) -> String {
-        let mut parts = vec!["P1".to_owned()];
+        let mut parts = Vec::new();
         if self.vectors > 0 {
             parts.push(direction_label(0));
         }
@@ -166,7 +166,7 @@ impl Layout {
             parts.push("| unbound buttons after 16".into());
         }
         if self.triggers {
-            parts.push("| pad triggers".into());
+            parts.push("pad triggers".into());
         }
         parts.join(" ")
     }
@@ -205,7 +205,7 @@ impl Layout {
                     ActionKind::Vector => {
                         format!("{}   Pad {} stick", direction_label(i), ["L", "R"][i])
                     }
-                    ActionKind::Delta => ["P1 mouse motion", "P1 mouse wheel"][i].into(),
+                    ActionKind::Delta => ["Mouse motion", "Mouse wheel"][i].into(),
                 };
                 format!("{name}   {controls}")
             })

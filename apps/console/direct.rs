@@ -192,12 +192,6 @@ pub(super) fn prepare<'a>(
     if late.is_some_and(|t| t >= ticks - 1) {
         return Err(Failure::input("late_range", "inputs"));
     }
-    if !matches!(
-        setup.schema().declarations(),
-        [(_, ax_core::input::ActionKind::Button)]
-    ) {
-        return Err(Failure::input("expected_one_button", "actions"));
-    }
     Ok(Round {
         installation: setup,
         ticks,

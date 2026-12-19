@@ -1582,15 +1582,7 @@ impl<'a> Host<'a> {
             attrs
                 .with_active(self.offline.is_some())
                 .with_title(if let Some(p) = &self.peer {
-                    let source = if p.samples.is_empty() {
-                        "F8: Enable Space"
-                    } else {
-                        "Recorded input"
-                    };
-                    format!(
-                        "Nethercore AX Console | Seat {} | {source} | Esc: Disconnect",
-                        p.slot
-                    )
+                    seats.peer_title(p.slot, !p.samples.is_empty())
                 } else {
                     seats.title()
                 })

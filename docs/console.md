@@ -512,7 +512,9 @@ Keyboard and mouse normally share player one. In a solo one-button game use Spac
 
 F8 assigns connected standard gamepads in Windows list order to seats without desktop controls first, then to the remaining players in order. For four-player twin-stick play with one keyboard, connect three pads. Games with scalar actions need a pad per player, starting with player one. The title shows current Windows pad numbers. If a pad disconnects, the others keep their seats. Press F8 to fill vacant seats again. On focus return or rejoin, release held controls and center the sticks before pressing again. Keyboard and mouse taps can report both edges in a single tick. Windows pad polling can miss changes between reads.
 
-The development session supports 1–16 slots. Hardware availability determines how many players can control a given game. Buttons above 16 have no live default. Mouse deltas belong to player one. The stick dead zone is 4096/32767 per axis, the trigger dead zone is 2048/65535. After calibration, a trigger button presses at 32768 and releases at 24575. Remapping, hardware qualification and Linux live play remain open. Private loopback still requires two seats with one button each.
+The development session supports 1–16 slots. Hardware availability determines how many players can control a given game. Buttons above 16 have no live default. Mouse deltas belong to player one. The stick dead zone is 4096/32767 per axis, the trigger dead zone is 2048/65535. After calibration, a trigger button presses at 32768 and releases at 24575. Remapping, hardware qualification and Linux live play remain open.
+
+For [private loopback](peer-input.md#host-and-join-on-windows-260), each Console owns one of two seats. In games with several actions, select **Controls** to see the bindings. In each window the keyboard, mouse and first joined pad all control that window's seat, even for seat two. With two to five buttons alone, the first mouse action uses left click in loopback and right click in shared Play. Focus one window at a time. For simultaneous control on one PC use **Play**.
 
 ## Record two local seats in a Windows window
 

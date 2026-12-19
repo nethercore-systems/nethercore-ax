@@ -462,26 +462,41 @@ fn peer_progress() {
 }
 #[test]
 fn every_redraw() {
-    let schema = ActionSchema::new(&[ax_core::input::Action {
-        name: "move",
-        kind: ax_core::input::ActionKind::Button,
-    }])
-    .unwrap();
-    for (count, recorded, late) in [
-        (4096, false, None),
-        (4096, true, Some(179)),
-        (4096, false, Some(179)),
-        (4096, true, Some(4094)),
-        (9, true, Some(7)),
-        (2, true, Some(0)),
-        (1, false, None),
+    use ax_core::input::{
+        Action,
+        ActionKind::{Button, Vector},
+    };
+    let actions = [
+        ("fire", Button),
+        ("guard", Button),
+        ("drive", Vector),
+        ("aim", Vector),
+    ]
+    .map(|(name, kind)| Action { name, kind });
+    for (count, recorded, late, multi) in [
+        (4096, false, None, false),
+        (4096, true, Some(179), false),
+        (4096, false, Some(179), false),
+        (4096, true, Some(4094), false),
+        (9, true, Some(7), false),
+        (2, true, Some(0), false),
+        (1, false, None, false),
+        (9, false, Some(7), true),
+        (9, true, Some(7), true),
     ] {
+        let schema = ActionSchema::new(if multi { &actions } else { &actions[..1] }).unwrap();
         let mut seats = Seats::<u8>::new(&schema, 1, 0).unwrap();
         seats.queue_sprint();
+        if multi {
+            seats.aim_and_guard(7);
+            let title = seats.peer_title(2, recorded);
+            assert!(title.contains("Seat 2") && !title.contains("P1"));
+            assert_eq!(title.contains("Arrows"), !recorded);
+        }
         let samples = vec![crate::Sample::default(); if recorded { count as usize } else { 0 }];
         let mut calls = 0;
         let mut peer = Peer {
-            slot: 1,
+            slot: if multi { 2 } else { 1 },
             schema: &schema,
             ticks: count,
             samples: &samples,
@@ -489,7 +504,12 @@ fn every_redraw() {
                 let PeerFrame::Tick(sample) = request else {
                     panic!("unexpected redraw")
                 };
-                if !recorded && calls < 7 {
+                if recorded {
+                    assert_eq!(*sample, crate::Sample::default());
+                } else if multi && calls == 7 {
+                    assert_eq!(sample.vectors, [[-32767, 0], [32767, 0]]);
+                    assert_eq!((sample.buttons.held, sample.buttons.pressed), (3, 2));
+                } else if calls < 7 {
                     let bytes = sample.to_le_bytes();
                     assert_eq!(
                         (bytes[8], bytes[16]),

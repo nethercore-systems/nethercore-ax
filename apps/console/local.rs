@@ -367,6 +367,15 @@ impl<Id: Copy + Eq> Seats<Id> {
         Ok(&self.samples[start..start + width])
     }
 
+    pub fn peer_title(&self, slot: u8, recorded: bool) -> String {
+        let source = if recorded {
+            "Recorded input".to_owned()
+        } else {
+            format!("F8: Enable input | {}", self.layout.summary(false))
+        };
+        format!("Nethercore AX Console | Seat {slot} | {source} | Esc: Disconnect")
+    }
+
     pub fn title(&self) -> String {
         let width = self.samplers.len();
         let last = self.samples.rchunks_exact(width).next();
@@ -392,7 +401,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             || self.pads.iter().any(Pad::joined)
             || self.pads_unavailable
         {
-            let mut title = format!("Nethercore AX Console | {controls}{join}");
+            let mut title = format!("Nethercore AX Console | {controls}{join}P1 ");
             title.push_str(&self.layout.summary(self.shared));
             for (i, pad) in self.pads.iter().enumerate() {
                 if pad.joined() {
