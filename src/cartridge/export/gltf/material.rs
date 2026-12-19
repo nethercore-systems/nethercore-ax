@@ -10,13 +10,36 @@ use gltf::{
         validation::Checked::Valid,
     },
 };
+use serde_json::value::RawValue;
 
 // Keep source tokens for the underflow diagnostic. A nonzero factor must
 // not silently turn into a black emitter during conversion.
 #[derive(serde::Deserialize)]
 struct Emission {
     #[serde(rename = "emissiveFactor")]
-    factor: Option<[Box<serde_json::value::RawValue>; 3]>,
+    factor: Option<[Box<RawValue>; 3]>,
+    #[serde(default)]
+    extensions: std::collections::BTreeMap<String, Strength>,
+}
+
+#[derive(serde::Deserialize)]
+struct Strength {
+    #[serde(rename = "emissiveStrength")]
+    value: Option<Box<RawValue>>,
+}
+
+fn emission_value(token: &RawValue, field: &str) -> Result<f64, String> {
+    let raw = token.get();
+    let value =
+        serde_json::from_str::<f64>(raw).map_err(|_| format!("{field} requires a number"))?;
+    // Exponent digits don't make an authored zero nonzero.
+    let significand = raw.split(['e', 'E']).next().unwrap();
+    if value == 0. && significand.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+        return Err(format!(
+            "{field} underflows binary64; use a representable value"
+        ));
+    }
+    Ok(value)
 }
 
 // The mesh owns only adjacent, regular PNG files. Decode escapes once before
@@ -157,10 +180,11 @@ impl Document {
             #[serde(default)]
             materials: Vec<Emission>,
         }
-        let factors = if self.raw["materials"]
-            .as_array()
-            .is_some_and(|list| list.iter().any(|m| m.get("emissiveFactor").is_some()))
-        {
+        let factors = if self.raw["materials"].as_array().is_some_and(|list| {
+            list.iter().any(|m| {
+                m.get("emissiveFactor").is_some() || m["extensions"].get(super::STRENGTH).is_some()
+            })
+        }) {
             serde_json::from_str::<Factors>(text)
                 .map_err(|_| "invalid emissiveFactor")?
                 .materials
@@ -352,28 +376,22 @@ impl Document {
         }
         let mut factor = [0.; 3];
         let decoded = &maps.decoded;
-        if let Some(tokens) = maps.factors.get(index).and_then(|e| e.factor.as_ref()) {
+        let light = maps.factors.get(index);
+        if let Some(tokens) = light.and_then(|e| e.factor.as_ref()) {
             for (value, token) in factor.iter_mut().zip(tokens) {
-                let raw = token.get();
-                *value = serde_json::from_str::<f64>(raw)
-                    .map_err(|_| "emissiveFactor must contain numbers")?;
+                *value = emission_value(token, "emissiveFactor")?;
                 if !(0.0..=1.).contains(value) {
                     return Err("emissiveFactor must be in [0,1]".into());
                 }
-                // Exponent digits don't make an authored zero nonzero.
-                let significand = raw.split(['e', 'E']).next().unwrap();
-                if *value == 0. && significand.bytes().any(|b| matches!(b, b'1'..=b'9')) {
-                    return Err(
-                        "emissiveFactor underflows binary64; use a representable value".into(),
-                    );
-                }
             }
         }
-        let strength = authored["extensions"][super::STRENGTH]
-            .get("emissiveStrength")
-            .map_or(Some(1.), |value| value.as_f64())
-            .filter(|x| *x >= 0.)
-            .ok_or("emissiveStrength must be a nonnegative number")?;
+        let strength = light
+            .and_then(|e| e.extensions.get(super::STRENGTH))
+            .and_then(|s| s.value.as_deref())
+            .map_or(Ok(1.), |token| emission_value(token, "emissiveStrength"))?;
+        if strength < 0. {
+            return Err("emissiveStrength must be a nonnegative number".into());
+        }
         let emissive = factor.map(|c| (c * strength) as f32);
         if emissive
             .into_iter()

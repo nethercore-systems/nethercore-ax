@@ -271,13 +271,24 @@ class MaterialImport(unittest.TestCase):
             self.assertEqual(second['material']['maps'], [1,0,0,0])
             self.assertEqual(second['material']['emissive'], [0,0,0])
             good = out.read_bytes()
+            # Envelope 9, empty audio, trackers, scene and atlases. Read the
+            # first v5 surface directly to catch lost tint or leaked alpha.
+            start = 20 + sum(struct.unpack_from('<II', good, 8))
+            self.assertEqual(struct.unpack_from('<5I', good, start), (0,0,0,0,2))
+            record = good[start+24:]
+            self.assertEqual(struct.unpack_from('<HBBI', record), (5,10,27,8))
+            rows = zlib.decompress(record[63:])
+            for i, (r,g,b,_) in enumerate(struct.iter_unpack('4B', colors)):
+                self.assertEqual(struct.unpack_from('<4H', rows, 27*i+19),
+                                 (r*257, g*257, b*257, 65535))
             for bad, reason in [(dict(normalized=False), 'COLOR_0'), (dict(count=7), 'COLOR_0')]:
                 asset.write_bytes(json.dumps(dict(doc, accessors=doc['accessors'][:-1]+[
                     dict(doc['accessors'][-1], **bad)])).encode())
                 self.assertEqual(export(DEVKIT,src,out,reason), good)
-            lit['extensions'][strength]['emissiveStrength'] = -1
-            asset.write_bytes(json.dumps(doc).encode())
-            self.assertEqual(export(DEVKIT,src,out,'emissiveStrength'), good)
+            lit['extensions'][strength]['emissiveStrength'] = 'level'
+            for token in ('-1', '1e-400', '-1e-400', '2e-150'):
+                asset.write_bytes(json.dumps(doc).replace('"level"', token).encode())
+                self.assertEqual(export(DEVKIT,src,out,'emissiveStrength'), good)
 
     def test_unused_accessor_extent(self):
         exe = DEVKIT
