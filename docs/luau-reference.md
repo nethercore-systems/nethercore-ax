@@ -20,7 +20,7 @@ parts.box_nw = {visible = false}
 ax.model("store", world, {nodes = parts})
 ```
 
-These are the only Game operations in `string` and `table`. A copy allocates space for all array and hash slots, including unused capacity. Prefer a small table of changes when the source is large.
+These are the only Game operations in `string` and `table`. A copy allocates space for all array and hash slots, including unused capacity. Clearing entries can leave capacity allocated. Prefer a small table of changes when the source is large.
 
 The read-only `math` table includes `abs`, `ceil`, `floor`, `round`, `min`, `max`, `clamp`, `sign`, `sqrt`, `modf`, `deg`, `rad`, `isfinite`, `isinf`, `isnan`, `pi`, `tau`, `sqrt2`, `e`, `phi`, `huge` and `nan`. Use numeric arguments. Powers and noise remain unavailable.
 
