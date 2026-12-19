@@ -11,7 +11,7 @@ use gltf::{
     },
 };
 
-type Result<T> = std::result::Result<T, &'static str>;
+type Result<T> = std::result::Result<T, String>;
 
 impl Document {
     pub(super) fn rig(
@@ -21,20 +21,21 @@ impl Document {
         vertices: usize,
     ) -> Result<skin::Source> {
         let [skin] = self.skins.as_slice() else {
-            return Err("export one skin");
+            return Err("export one skin".into());
         };
         let clips = self.animations.len();
         if !(1..=skin::CLIP_SLOTS).contains(&clips) {
-            return Err("expected named animations fitting the byte clip index");
+            return Err("expected named animations fitting the byte clip index".into());
         }
         let [scene] = self.scenes.as_slice() else {
-            return Err("export one scene");
+            return Err("export one scene".into());
         };
         let identity = |index: usize| -> Result<bool> {
             let raw = &self.raw["nodes"][index];
             Ok(numbers(raw.get("translation"), [0.; 3])? == [0.; 3]
                 && numbers(raw.get("scale"), [1.; 3])? == [1.; 3]
-                && numbers(raw.get("rotation"), [0., 0., 0., 1.])? == [0., 0., 0., 1.])
+                // Both signs represent identity. Never snap an actual turn.
+                && self.node_rotation(index)?.to_array()[..3] == [0.; 3])
         };
         // Blender parents the mesh and the root bone under an armature
         // object. Only an unanimated identity parent leaves both spaces intact.
@@ -44,7 +45,7 @@ impl Document {
                 .get(parent.value())
                 .ok_or("invalid armature node")?;
             if armature.mesh.is_some() || armature.skin.is_some() || !identity(parent.value())? {
-                return Err("use an identity armature parent for mesh and skeleton");
+                return Err("use an identity armature parent for mesh and skeleton".into());
             }
             (armature.children.as_deref().unwrap_or_default(), 1)
         } else {
@@ -52,7 +53,8 @@ impl Document {
         };
         let [a, b] = *roots else {
             return Err(
-                "use separate roots for mesh and skeleton, optionally under an identity armature",
+                "use separate roots for mesh and skeleton, optionally under an identity armature"
+                    .into(),
             );
         };
         let (mesh, root) = if self.nodes.get(a.value()).is_some_and(|n| n.mesh.is_some()) {
@@ -67,13 +69,14 @@ impl Document {
             || !identity(mesh.value())?
         {
             return Err(
-                "use one identity mesh node referencing mesh 0 and skin 0; transform the skeleton",
+                "use one identity mesh node referencing mesh 0 and skin 0; transform the skeleton"
+                    .into(),
             );
         }
         if skin.skeleton.is_some_and(|s| s != root)
             || skin.joints.len() + 1 + extra != self.nodes.len()
         {
-            return Err("include the skeleton root and every joint exactly once");
+            return Err("include the skeleton root and every joint exactly once".into());
         }
         let mut slots = vec![None; self.nodes.len()];
         for (i, &node) in skin.joints.iter().enumerate() {
@@ -83,14 +86,14 @@ impl Document {
                 .replace(i)
                 .is_some()
             {
-                return Err("duplicate joint node");
+                return Err("duplicate joint node".into());
             }
         }
         let mut binds = vec![glam::Mat4::IDENTITY.to_cols_array(); skin.joints.len()];
         if let Some(i) = skin.inverse_bind_matrices {
             let ibm = self.accessor(i)?;
             if ibm.count() != binds.len() || ibm.dimensions() != Mat4 || ibm.data_type() != F32 {
-                return Err("supply one FLOAT MAT4 inverse bind per skin joint");
+                return Err("supply one FLOAT MAT4 inverse bind per skin joint".into());
             }
             for (dst, row) in binds
                 .iter_mut()
@@ -111,7 +114,7 @@ impl Document {
             let n = &self.nodes[index.value()];
             let id = joints.len() as u32;
             if order[slot].replace(id).is_some() || n.mesh.is_some() || n.skin.is_some() {
-                return Err("cyclic, repeated or ambiguous joint node");
+                return Err("cyclic, repeated or ambiguous joint node".into());
             }
             if let Some(children) = &n.children {
                 pending.extend(children.iter().rev().map(|&child| (child, Some(id))));
@@ -121,13 +124,13 @@ impl Document {
                 parent,
                 inverse_bind: binds[slot],
                 translation: n.translation.unwrap_or_default(),
-                rotation: n.rotation.unwrap_or_default().0,
+                rotation: self.node_rotation(index.value())?.as_quat().to_array(),
                 scale: n.scale.unwrap_or([1.; 3]),
                 channels: Vec::new(),
             });
         }
         if joints.len() != order.len() {
-            return Err("unreachable skin joint");
+            return Err("unreachable skin joint".into());
         }
         let mut influences = vec![Vec::new(); vertices];
         let attr = &self.meshes[0].primitives[0].attributes;
@@ -141,7 +144,9 @@ impl Document {
                 continue;
             }
             let (Some(j), Some(w)) = (j, w) else {
-                return Err("pair JOINTS_0 and WEIGHTS_0, then optional JOINTS_1 and WEIGHTS_1");
+                return Err(
+                    "pair JOINTS_0 and WEIGHTS_0, then optional JOINTS_1 and WEIGHTS_1".into(),
+                );
             };
             let (j, w) = (self.accessor(*j)?, self.accessor(*w)?);
             if j.dimensions() != Vec4
@@ -151,7 +156,9 @@ impl Document {
                 || j.count() != vertices
                 || w.count() != vertices
             {
-                return Err("use VEC4 unsigned byte/short joints and FLOAT weights per vertex");
+                return Err(
+                    "use VEC4 unsigned byte/short joints and FLOAT weights per vertex".into(),
+                );
             }
             self.check(&j, Some(ArrayBuffer))?;
             let indices = reader.read_joints(set).ok_or("invalid joints")?.into_u16();
@@ -163,7 +170,8 @@ impl Document {
                     }
                     if row.len() == 4 {
                         return Err(
-                            "more than four nonzero skin influences; reduce weights at source",
+                            "more than four nonzero skin influences; reduce weights at source"
+                                .into(),
                         );
                     }
 
@@ -212,12 +220,15 @@ impl Document {
                     .get(binding.sampler.value())
                     .ok_or("invalid animation sampler index")?;
                 used[binding.sampler.value()] = true;
-                let mut track = self.track(&binding.target.path, sampler, data, remaining)?;
+                let node = binding.target.node.value();
+                let mut track = self
+                    .track(&binding.target.path, node, sampler, data, remaining)
+                    .map_err(|why| format!("animation {clip}: {why}"))?;
                 track.clip = clip;
-                accept(binding.target.node.value(), track)?;
+                accept(node, track)?;
             }
             if used.contains(&false) {
-                return Err("remove unreferenced animation samplers");
+                return Err("remove unreferenced animation samplers".into());
             }
         }
         Ok(self
@@ -227,9 +238,10 @@ impl Document {
             .collect())
     }
 
-    pub(super) fn track(
+    fn track(
         &self,
         path: &Checked<Property>,
+        node: usize,
         sampler: &Sampler,
         data: &[u8],
         remaining: &mut usize,
@@ -238,14 +250,16 @@ impl Document {
             Valid(Property::Translation) => ("translation", Vec3),
             Valid(Property::Scale) => ("scale", Vec3),
             Valid(Property::Rotation) => ("rotation", Vec4),
-            Valid(Property::MorphTargetWeights) => return Err("unsupported morph-weight channel"),
-            _ => return Err("target translation, rotation or scale"),
+            Valid(Property::MorphTargetWeights) => {
+                return Err("unsupported morph-weight channel".into());
+            }
+            _ => return Err("target translation, rotation or scale".into()),
         };
         let interpolation = match sampler.interpolation {
             Valid(Interpolation::Linear) => "LINEAR",
             Valid(Interpolation::Step) => "STEP",
             Valid(Interpolation::CubicSpline) => "CUBICSPLINE",
-            _ => return Err("unsupported interpolation"),
+            _ => return Err("unsupported interpolation".into()),
         };
         let (_, factor) = skin::interpolation(interpolation)?;
         let (input, output) = (
@@ -258,7 +272,9 @@ impl Document {
             || output.data_type() != F32
             || input.count().checked_mul(factor) != Some(output.count())
         {
-            return Err("use FLOAT SCALAR times and matching FLOAT TRS keys (cubic: in/value/out)");
+            return Err(
+                "use FLOAT SCALAR times and matching FLOAT TRS keys (cubic: in/value/out)".into(),
+            );
         }
         let times = self.rows::<f32>(input.clone(), data, None)?;
         let bytes = output
@@ -275,7 +291,7 @@ impl Document {
             (input.max(), times[times.len() - 1]),
         ] {
             if numbers(bound.as_ref(), [f64::NAN])?[0] as f32 != t {
-                return Err("animation time min/max must match first and last key");
+                return Err("animation time min/max must match first and last key".into());
             }
         }
         Ok(Channel {
@@ -289,8 +305,18 @@ impl Document {
                     .collect()
             } else {
                 self.rows::<[f32; 4]>(output, data, None)?
-                    .map(Vec::from)
-                    .collect()
+                    .enumerate()
+                    .map(|(i, row)| {
+                        // A cubic key is derivative, quaternion, derivative.
+                        if i % factor != factor / 2 {
+                            return Ok(Vec::from(row));
+                        }
+                        let q = self
+                            .rotation(node, row.map(f64::from))
+                            .map_err(|why| format!("key {}: {why}", i / factor))?;
+                        Ok(Vec::from(q.as_quat().to_array()))
+                    })
+                    .collect::<Result<_>>()?
             },
         })
     }
