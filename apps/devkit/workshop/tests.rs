@@ -1958,12 +1958,15 @@ fn paired_frames() -> Result<()> {
         assert!(failure.contains("initial: pixel_mismatch"), "{failure}");
         command(&mut app, "compare")?;
         let labels = app.labels([560, 540])?;
+        let image = app.tests.comparison.as_ref().unwrap();
+        let actual = image.samples[1];
+        // frames.json allows one step of green rounding. Report the exact captured color.
+        assert!(matches!(actual, [0, 187..=189, 0, 255]), "{actual:?}");
         assert!(
             labels.contains("Expected [0, 188, 188, 255]")
-                && labels.contains("Actual [0, 188, 0, 255]"),
+                && labels.contains(&format!("Actual {actual:?}")),
             "{labels}"
         );
-        let image = app.tests.comparison.as_ref().unwrap();
         if op == "case" {
             let size = [560, 540];
             let quads = app.dispatch("paint", "", [0.; 2], size)?;
