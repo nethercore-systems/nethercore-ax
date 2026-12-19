@@ -339,6 +339,12 @@ impl ImportedMaterial {
         linear: false,
     };
 
+    // GPUs can flush a subnormal cutoff to zero, accepting even fully
+    // transparent texels. Reject such materials before either preview or play.
+    pub(super) fn valid_cutoff(cutoff: f32) -> bool {
+        cutoff == 0. || (cutoff > 0. && cutoff.is_normal())
+    }
+
     // An emitter and a dark finish may use the same physical image set.
     fn layers(self) -> [u32; 4] {
         let mut layers = self.maps;
@@ -397,7 +403,7 @@ impl ImportedMaterial {
         let (alpha_cutoff, flags, rest) = if data[24] == Self::MASK {
             let (mask, rest) = rest.split_first_chunk::<5>().ok_or("short alpha cutoff")?;
             let cutoff = f32::from_le_bytes(mask[..4].try_into().unwrap());
-            if !cutoff.is_finite() || cutoff < 0. {
+            if !Self::valid_cutoff(cutoff) {
                 return Err("invalid alpha cutoff");
             }
             (Some(cutoff), mask[4], rest)

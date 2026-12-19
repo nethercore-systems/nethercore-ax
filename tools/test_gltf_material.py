@@ -680,7 +680,6 @@ class MaterialImport(unittest.TestCase):
             ('image URI', lambda d: d['images'][0].update(uri='%2e%2e%5cimage0.png')),
             ('image URI', lambda d: d['images'][0].update(uri='COM1.png')),
             ('missing TEXCOORD_0', lambda d: d['meshes'][0]['primitives'][0]['attributes'].pop('TEXCOORD_0')),
-            ('alphaCutoff', lambda d: d['materials'][0].update(alphaMode='MASK', alphaCutoff=-.1)),
             ('roughnessFactor', lambda d: d['materials'][0]['pbrMetallicRoughness'].update(roughnessFactor=2)),
             ('image reference', lambda d: d['textures'][2].update(source=99)),
             ('emissiveFactor', lambda d: d['materials'][0].update(emissiveFactor=[1.5]*3)),
@@ -692,7 +691,17 @@ class MaterialImport(unittest.TestCase):
             mutate(doc)
             asset.write_bytes(json.dumps(doc).encode())
             reject(reason)
+        # A driver can flush even representable subnormal cutoffs to zero.
+        # Only an actual zero should make a transparent face solid.
+        masked = json.loads(original)
+        masked['materials'][0].update(alphaMode='MASK', alphaCutoff='cutoff')
+        for token in (b'-0.1', b'1e-39', b'1e-60', b'-1e-400', b'null'):
+            asset.write_bytes(json.dumps(masked).encode().replace(b'"cutoff"', token))
+            reject('no nulls' if token == b'null' else 'alphaCutoff')
+        asset.write_bytes(json.dumps(masked).encode().replace(b'"cutoff"', b'0e-400'))
+        subprocess.run([exe, 'export', source, out], check=True, capture_output=True)
         asset.write_bytes(original)
+        self.assertEqual(export(exe, source, out), rom)
         valid_png = png(BASE)
         stream = valid_png[41:-16]
         def idat(data):
