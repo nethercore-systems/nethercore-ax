@@ -118,7 +118,7 @@ impl Paint {
         self.defaults.maps != [0; 4]
     }
 
-    pub(super) fn image_bytes(&self) -> usize {
+    fn image_bytes(&self) -> usize {
         self.layers.iter().map(|l| l.len() * 4).sum()
     }
 }
@@ -552,7 +552,7 @@ impl Document {
         data: &[u8],
         source: &mut mesh::Source,
         paint: &mut Paint,
-        shared: bool,
+        remaining: &mut usize,
     ) -> Result<(), String> {
         let attrs = &primitive.attributes;
         if !attrs.contains_key(&Valid(Normals)) {
@@ -564,12 +564,6 @@ impl Document {
         }
         if paint.grid.is_some() && !attrs.contains_key(&Valid(TexCoords(0))) {
             return Err("missing TEXCOORD_0; export the first UV map".into());
-        }
-        if paint.defaults.maps[2] != 0 && !attrs.contains_key(&Valid(Tangents)) {
-            return Err(
-                "missing TANGENT for normalTexture; enable Tangents in Blender's glTF mesh export"
-                    .into(),
-            );
         }
         let a = attrs;
         let n = a[&Valid(Normals)];
@@ -603,78 +597,108 @@ impl Document {
             }
             Ok(accessor)
         };
-        let normals = self.rows::<[f32; 3]>(attribute(n, Vec3)?, data, Some(ArrayBuffer))?;
-        let mut tangents = t
+        let count = source.positions.len();
+        let keep = paint.mapped() || source.skin.is_some() || color.is_some();
+        // Positions and indices are already charged. Unused UVs and tangents
+        // are still checked but do not need an array of their own.
+        let attributes = if keep { 52 } else { 12 };
+        *remaining = remaining
+            .checked_sub(paint.image_bytes() + count * attributes)
+            .ok_or("model surfaces exceed resident budget")?;
+        let mut ns: Vec<[f32; 3]> = self
+            .rows(attribute(n, Vec3)?, data, Some(ArrayBuffer))?
+            .collect();
+        let mut supplied = t
             .map(|id| self.rows::<[f32; 4]>(attribute(id, Vec4)?, data, Some(ArrayBuffer)))
             .transpose()?;
-        let coords = uv
-            .map(|id| self.rows::<[f32; 2]>(attribute(id, Vec2)?, data, Some(ArrayBuffer)))
-            .transpose()?;
-        let surface = paint.mapped() || source.skin.is_some() || color.is_some();
+        let size = if keep { count } else { 0 };
+        let mut texcoords = Vec::with_capacity(size);
+        if let Some(id) = uv {
+            for xy in self.rows::<[f32; 2]>(attribute(id, Vec2)?, data, Some(ArrayBuffer))? {
+                if !xy.into_iter().all(f32::is_finite) {
+                    return Err("use finite TEXCOORD_0".into());
+                }
+                if keep {
+                    texcoords.push(xy);
+                }
+            }
+        } else {
+            texcoords.resize(size, [0.; 2]);
+        }
+        let mut surface = mesh::Surface {
+            uv: texcoords,
+            tangents: vec![[0.; 4]; size],
+            colors: color
+                .map(|id| {
+                    self.colors(&input, id, data, count)
+                        .map_err(|why| format!("COLOR_0: {why}"))
+                })
+                .transpose()?,
+            images: None,
+        };
+        if paint.defaults.maps[2] != 0 && supplied.is_none() {
+            for (i, n) in ns.iter_mut().enumerate() {
+                *n = direction(*n, "NORMAL", i)?.as_vec3().to_array();
+            }
+            super::tangents::generate(source, &mut ns, &mut surface, remaining)?;
+        }
         let inverse_transpose = basis.inverse().transpose();
-        let mut ns = Vec::new();
-        let mut ts = Vec::new();
-        for (vertex, normal) in normals.enumerate() {
-            let n = direction(normal, "NORMAL", vertex)?;
+        for (vertex, normal) in ns.iter_mut().enumerate() {
+            let n = direction(*normal, "NORMAL", vertex)?;
             let transformed = (inverse_transpose * n).normalize();
-            ns.push(transformed.as_vec3().to_array());
-            if !surface && tangents.is_none() {
+            *normal = transformed.as_vec3().to_array();
+            let frame = supplied
+                .as_mut()
+                .and_then(Iterator::next)
+                .or_else(|| surface.tangents.get(vertex).copied());
+            let Some([x, y, z, sign]) = frame else {
+                continue;
+            };
+            if supplied.is_none() && sign == 0. {
+                // No normal map, or an unreferenced vertex retained for bounds.
+                surface.tangents[vertex] = transformed
+                    .any_orthonormal_vector()
+                    .as_vec3()
+                    .extend(1.)
+                    .to_array();
                 continue;
             }
-            let tangent = if let Some(rows) = &mut tangents {
-                let [x, y, z, sign] = rows.next().unwrap();
-                let t = direction([x, y, z], "TANGENT", vertex)?;
-                let dot = n.dot(t);
-                if dot.abs() > super::UNIT_TOLERANCE || sign.abs() != 1. {
-                    return Err(format!(
-                        "vertex {vertex}: expected orthogonal unit NORMAL and TANGENT with sign +/-1, got normalized dot {dot}, sign {sign} (tolerance {})",
-                        super::UNIT_TOLERANCE
-                    ));
-                }
+            let tangent = direction([x, y, z], "TANGENT", vertex)?;
+            let dot = n.dot(tangent);
+            if dot.abs() > super::UNIT_TOLERANCE || sign.abs() != 1. {
+                return Err(format!(
+                    "vertex {vertex}: expected orthogonal unit NORMAL and TANGENT with sign +/-1, got normalized dot {dot}, sign {sign} (tolerance {})",
+                    super::UNIT_TOLERANCE
+                ));
+            }
+            if keep {
                 // Remove source skew before a nonuniform scale can amplify it.
-                let t = basis * (t - n * dot);
-                (t - transformed * transformed.dot(t))
+                let tangent = basis * (tangent - n * dot);
+                surface.tangents[vertex] = (tangent - transformed * transformed.dot(tangent))
                     .normalize()
                     .as_vec3()
                     .extend(sign)
-            } else {
-                // The fixed surface row includes a frame. A normal map always
-                // requires the artist's actual UV tangents above.
-                transformed.any_orthonormal_vector().as_vec3().extend(1.)
-            };
-            if surface {
-                ts.push(tangent.to_array());
+                    .to_array();
             }
         }
-
         source.normals = Some(ns);
-        if surface {
-            // The first primitive owns the layers. Following primitives
-            // need only the grid for their UV error check.
-            let images = paint
-                .grid
-                .filter(|_| !shared && paint.mapped())
-                .map(|size| mesh::ImageSource {
-                    size,
-                    layers: std::mem::take(&mut paint.layers),
-                });
-            source.surface = Some(mesh::Surface {
-                uv: coords.map_or_else(|| vec![[0.; 2]; source.positions.len()], Iterator::collect),
-                tangents: ts,
-                colors: color
-                    .map(|id| {
-                        self.colors(&input, id, data, source.positions.len())
-                            .map_err(|why| format!("COLOR_0: {why}"))
-                    })
-                    .transpose()?,
-                images,
-            });
-        } else if coords.is_some_and(|mut uv| uv.any(|xy| !xy.into_iter().all(f32::is_finite))) {
-            return Err("use finite TEXCOORD_0".into());
-        }
         let mut packing = mesh::compact::Packing::default();
-        if shared {
-            packing.shared_grid = paint.grid;
+        if keep {
+            // The first primitive takes the layers. Following primitives need
+            // only the grid for their UV error check.
+            if paint.mapped() && paint.layers.is_empty() {
+                packing.shared_grid = paint.grid;
+            } else {
+                surface.images =
+                    paint
+                        .grid
+                        .filter(|_| paint.mapped())
+                        .map(|size| mesh::ImageSource {
+                            size,
+                            layers: std::mem::take(&mut paint.layers),
+                        });
+            }
+            source.surface = Some(surface);
         }
         source.packing = Some(packing);
         Ok(())

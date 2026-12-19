@@ -88,6 +88,14 @@ impl From<Source> for Binding {
 }
 
 impl Binding {
+    pub fn duplicate_vertex(&mut self, i: usize) {
+        let rows = match self {
+            Self::Inline(s) => &mut s.influences,
+            Self::Shared { influences, .. } => influences,
+        };
+        rows.push(rows[i]);
+    }
+
     pub fn influences(&self) -> &[Influences] {
         match self {
             Self::Inline(s) => &s.influences,

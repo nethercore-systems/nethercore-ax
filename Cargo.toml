@@ -40,6 +40,8 @@ harness = false
 
 [dependencies]
 ax-graphics = { path = "crates/ax-graphics" }
+# Match the glTF tangent basis at export using the same math on both hosts.
+bevy_mikktspace = { version = "=1.0.0", default-features = false }
 glam = "0.33"
 gltf = { version = "=1.4.1", default-features = false, features = ["utils", "names", "extras", "KHR_materials_emissive_strength"] }
 percent-encoding = "2"
