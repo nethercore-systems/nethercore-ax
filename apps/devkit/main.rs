@@ -223,7 +223,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Path::new(project),
             examples::leaf(dest.to_str().ok_or(USAGE)?)?,
             cmd == "play",
-            usize::MAX,
+            None,
         )?,
         _ => return Err(USAGE.into()),
     };

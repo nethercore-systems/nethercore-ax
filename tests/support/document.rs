@@ -82,8 +82,8 @@ fn gltf_input_limits_match_catalog_and_export() {
     open(total).unwrap();
     reject(
         total - 1,
-        "invalid",
-        "combined mesh sources require 65620 bytes; 65619 bytes remain in the import allowance; reduce source size",
+        "limit",
+        "buffers[0].byteLength 84 exceeds 83 bytes; reduce the buffer and update byteLength",
     );
     let original = build_with_limit(&dir, total).unwrap();
     reject(
@@ -95,8 +95,8 @@ fn gltf_input_limits_match_catalog_and_export() {
     fs::write(&asset, &padded).unwrap();
     reject(
         total,
-        "invalid",
-        "combined mesh sources require 65621 bytes; 65620 bytes remain in the import allowance; reduce source size",
+        "limit",
+        "buffers[0].byteLength 84 exceeds 83 bytes; reduce the buffer and update byteLength",
     );
     let cap = (1 << 20) + data.len();
     padded.resize(1 << 20, b' ');
@@ -111,7 +111,12 @@ fn gltf_input_limits_match_catalog_and_export() {
     reject(
         cap,
         "limit",
-        "input exceeds JSON allowance of 1048576 bytes (at least 1048577 bytes); reduce source size",
+        "buffers[0].byteLength 84 exceeds 83 bytes; reduce the buffer and update byteLength",
+    );
+    open(cap + 1).unwrap();
+    assert_eq!(
+        build_with_limit(&dir, cap + 1).unwrap().bytes(),
+        original.bytes()
     );
     fs::write(
         &asset,
@@ -148,6 +153,22 @@ fn gltf_input_limits_match_catalog_and_export() {
     bin.set_len(16_777_216).unwrap();
     open(cap).unwrap();
     build_with_limit(&dir, cap).unwrap();
+    bin.set_len(16_777_217).unwrap();
+    fs::write(
+        &asset,
+        text.replace(r#""byteLength": 84"#, r#""byteLength": 16777217"#),
+    )
+    .unwrap();
+    open(cap).unwrap();
+    assert_eq!(
+        build_with_limit(&dir, cap).unwrap().bytes(),
+        original.bytes()
+    );
+    fs::write(
+        &asset,
+        text.replace(r#""byteLength": 84"#, r#""byteLength": 16777216"#),
+    )
+    .unwrap();
     bin.set_len(16_777_215).unwrap();
     reject(
         cap,
@@ -213,6 +234,16 @@ fn catalog_console(source: &str) -> String {
         assert_eq!(hash(&cart), good);
         fs::remove_file(asset).unwrap();
     } else {
+        // A same-length replacement must invalidate a cached sidecar.
+        let mut other = *data;
+        other[0] ^= 1;
+        fs::write(dir.join("mesh.bin"), other).unwrap();
+        run(
+            &vm,
+            "local t,e=project.list(); assert(not t and e.code=='invalid' and e.detail:find('mesh.bin changed',1,true))",
+        );
+        fs::write(dir.join("mesh.bin"), data).unwrap();
+        run(&vm, "assert(project.list().assets.pickup == 'mesh.gltf')");
         fs::remove_file(dir.join("mesh.bin")).unwrap();
     }
     run(

@@ -547,7 +547,7 @@ fn editable_room() -> Result<()> {
             "{error}"
         );
         app.check("d.dirty and s.selected=='plinth' and s.mesh=='globe' and s.costs.globe:find('Compiled 426')")?;
-        fs::write(&globe, vec![b' '; SOURCES.media_bytes() + 1])?;
+        fs::File::create(&globe)?.set_len(SOURCES.artwork_budget() as u64 + 1)?;
     }
     fs::write(&globe, &saved)?;
     assert!(stage(&app)?.0.is_none());
@@ -1184,7 +1184,7 @@ fn project_input_status() -> Result<()> {
         app.state.get::<String>("source")?,
         fs::read_to_string(dir.join("main.luau"))?
     );
-    crate::devkit::Job::project(&dir, &root.join("retry"), false, INPUT_BYTES)?;
+    crate::devkit::Job::project(&dir, &root.join("retry"), false, Some(INPUT_BYTES.into()))?;
     Ok(())
 }
 
@@ -1465,7 +1465,7 @@ fn preview_input_limits() -> Result<()> {
     project.reload().map_err(|e| e.detail)?;
     let (path, grant) = project.preview_sources().map_err(|e| e.detail)?;
     let preview = root.join("preview");
-    let checked = Job::project(&path, &preview, false, grant)?;
+    let checked = Job::project(&path, &preview, false, Some(grant))?;
     let exported = Job::export(&path, &root.join("saved.axrom"))?;
     assert_eq!(checked.candidate.bytes(), exported.candidate.bytes());
 
@@ -1489,7 +1489,7 @@ fn preview_input_limits() -> Result<()> {
         };
         fs::write(dir.join("main.luau"), format!("{imports}return {{}}"))?;
         fs::write(dir.join(file), vec![b' '; limit + 1])?;
-        let error = Job::project(&dir, &stage, false, limit)
+        let error = Job::project(&dir, &stage, false, Some(limit.into()))
             .err()
             .unwrap()
             .to_string();

@@ -404,7 +404,7 @@ impl App {
                         )?
                     } else {
                         let (root, limit) = project?.preview_sources().map_err(|e| e.detail)?;
-                        Job::project(&root, &dir, op == "run", limit)?
+                        Job::project(&root, &dir, op == "run", Some(limit))?
                     };
                     job.publish()?.ok_or("Missing preview")?
                 };

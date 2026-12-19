@@ -381,7 +381,8 @@ fn catalog_checks_current_partitions_without_compressing() {
     assert_eq!(list(), "mesh.json");
     mesh["packing"]["partitions"] = serde_json::json!([0]);
     fs::write(&path, mesh.to_string()).unwrap();
-    let error = list();
+    assert_eq!(list(), "mesh.json changed. Refresh Assets.");
+    let error = Project::open(&root, limits).err().unwrap().detail;
     assert_eq!(error, "mesh.json: supply one partition per triangle");
     assert_eq!(build(&root).err().unwrap(), error);
     fs::write(&path, good).unwrap();

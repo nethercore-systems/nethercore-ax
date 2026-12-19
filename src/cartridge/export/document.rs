@@ -30,6 +30,11 @@ thread_local! {
     static READS: RefCell<Option<Reads>> = const { RefCell::new(None) };
 }
 
+// Earlier reads of the manifest, linked code and audio count against the job.
+pub(super) fn remaining_input() -> usize {
+    READS.with_borrow(|reads| reads.as_ref().map_or(INPUT_TOTAL, |job| job.remaining))
+}
+
 pub(super) fn observe(root: &Path, name: &str, bytes: &[u8]) -> Result<(), Diagnostic> {
     observe_input(root, name, bytes.len(), || Sha256::digest(bytes).into())
 }
@@ -42,10 +47,12 @@ pub(super) fn observe_input(
 ) -> Result<(), Diagnostic> {
     READS.with_borrow_mut(|reads| {
         if let Some(job) = reads {
-            job.remaining = job
-                .remaining
-                .checked_sub(size)
-                .ok_or("Import input budget exceeded. Reduce source size.")?;
+            job.remaining = job.remaining.checked_sub(size).ok_or_else(|| {
+                Diagnostic::new(
+                    "limit",
+                    format!("{name}: import input budget exceeded; reduce source size"),
+                )
+            })?;
             let path = root
                 .strip_prefix(&job.root)
                 .map_err(|_| "Invalid source folder")?
@@ -64,28 +71,52 @@ pub(super) fn observe_input(
     })
 }
 
+fn artwork(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|p| p.to_str()),
+        Some("mesh.json" | "mesh.gltf" | "mesh.glb" | "mesh.bin")
+    ) || path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+}
+
 impl Inputs {
-    pub fn compile(
-        root: &Path,
-        limit: impl Into<SourceLimits>,
-    ) -> Result<(super::Build, Self), String> {
-        READS.set(Some(Reads {
+    fn record<T, E>(root: &Path, read: impl FnOnce() -> Result<T, E>) -> Result<(T, Self), E> {
+        let prior = READS.replace(Some(Reads {
             root: root.to_owned(),
             inputs: Self::default(),
             remaining: INPUT_TOTAL,
         }));
-        let result = super::build_with_limit(root, limit);
-        let inputs = READS.take().unwrap().inputs;
+        let result = read();
+        let inputs = READS.replace(prior).unwrap().inputs;
         Ok((result?, inputs))
     }
 
+    pub fn compile(
+        root: &Path,
+        limit: impl Into<SourceLimits>,
+    ) -> Result<(super::Build, Self), String> {
+        Self::record(root, || super::build_with_limit(root, limit))
+    }
+
     pub fn verify(&self, root: &Path, limits: impl Into<SourceLimits>) -> Result<(), String> {
-        let limits = limits.into();
-        check_root(root).map_err(|e| e.detail)?;
         if !self.0.contains_key(Path::new(NAME)) {
             return Err("Missing project revision".into());
         }
+        self.verify_files(root, limits.into(), Work::default())
+            .map_err(|e| e.detail)
+    }
+
+    fn verify_files(
+        &self,
+        root: &Path,
+        limits: SourceLimits,
+        work: Work,
+    ) -> Result<(), Diagnostic> {
+        check_root(root)?;
         let mut remaining = INPUT_TOTAL;
+        let mut art = limits.artwork_budget();
         for (relative, (size, expected)) in &self.0 {
             if !relative
                 .components()
@@ -103,8 +134,9 @@ impl Inputs {
                 .is_err()
                 || parent.canonicalize().ok().as_deref() != Some(parent)
             {
-                return Err(format!(
-                    "{name}: project folder changed; restore the folder"
+                return Err(Diagnostic::new(
+                    "io",
+                    format!("{name}: project folder changed; restore the folder"),
                 ));
             }
             // Recheck exactly the observed length within the original grant.
@@ -112,22 +144,33 @@ impl Inputs {
                 limits.code_bytes
             } else if relative == Path::new(NAME) {
                 limits.input_bytes
+            } else if artwork(relative) {
+                let available = art;
+                art = art.saturating_sub(*size);
+                available
             } else if super::streams::source_name(&name) {
                 limits.media_bytes().max(limits.pcm_bytes)
             } else {
                 limits.media_bytes()
             };
             if *size > limit.min(remaining) {
-                return Err(format!("{name} exceeds the import allowance"));
+                return Err(Diagnostic::new(
+                    "limit",
+                    format!("{name} exceeds the import allowance"),
+                ));
             }
+            // Charge a streamed comparison once per 32 KiB, including the
+            // first short block of each file. No source or pixels are retained.
+            work.reserve(size.div_ceil(32))?;
             let actual = super::with_input(&file, format_args!("{name}:1"), |input| {
                 use std::io::Read;
                 let mut hashed = crate::peer::Hashed(input.take(*size as u64 + 1), Sha256::new());
                 let len = std::io::copy(&mut hashed, &mut std::io::sink())?;
                 Ok((len, hashed.1.finalize()))
-            })?;
+            })
+            .map_err(|detail| Diagnostic::new("io", detail))?;
             if actual.0 != *size as u64 || actual.1[..] != expected[..] {
-                return Err(format!("{name} changed"));
+                return Err(format!("{name} changed").into());
             }
             remaining -= size;
         }
@@ -170,6 +213,7 @@ struct Buffer {
     sources: SourceLimits,
     limits: Limits,
     declarations: Declarations,
+    artwork: Inputs,
     saved: Rc<str>,
     versions: VecDeque<Rc<str>>,
     cursor: usize,
@@ -214,8 +258,18 @@ impl Buffer {
         };
         let saved: Rc<str> = input(&root, NAME, limits)?.into();
         let declarations = encode_manifest(&saved)?;
+        // Record actual dependencies, including sidecars selected by glTF.
+        let ((), artwork) = Inputs::record(&root, || -> Result<_, Diagnostic> {
+            let mut remaining = sources.artwork_budget();
+            super::pack_atlases(&root, &declarations.atlases, &mut remaining, None)?;
+            for mesh in &declarations.mesh {
+                mesh.prepare(&root, &mut remaining)?;
+            }
+            Ok(())
+        })?;
         let buffer = Self {
             sources,
+            artwork,
             root,
             limits,
             declarations,
@@ -224,11 +278,23 @@ impl Buffer {
             cursor: 0,
             revision: revision()?,
         };
-        buffer.catalog(Work::default())?;
+        buffer.recordings(Work::default())?;
         Ok(buffer)
     }
 
     fn catalog(&self, work: Work) -> Result<(), Diagnostic> {
+        self.recordings(work)?;
+        self.artwork
+            .verify_files(&self.root, self.sources, work)
+            .map_err(|mut e| {
+                if e.code == "invalid" {
+                    e.detail.push_str(". Refresh Assets.");
+                }
+                e
+            })
+    }
+
+    fn recordings(&self, work: Work) -> Result<(), Diagnostic> {
         let mut limits = self.sources;
         if !self.declarations.streams.is_empty() {
             check_root(&self.root)?;
@@ -248,28 +314,7 @@ impl Buffer {
                 super::trackers::load(&self.root, id, name, limits.input_bytes)?;
             }
         }
-
-        // Bound buffered artwork by the remaining dispatch. On failure the
-        // importer may already have consumed the entire extension.
-        let extra = limits.extra_media.min(work.reserve(0)?);
-        let mut remaining = limits.input_bytes.saturating_add(extra);
-        let result = (|| {
-            if !self.declarations.atlases.is_empty() {
-                check_root(&self.root)?;
-                super::pack_atlases(&self.root, &self.declarations.atlases, &mut remaining, None)?;
-            }
-            for mesh in &self.declarations.mesh {
-                check_root(&self.root)?;
-                mesh.prepare(&self.root, &mut remaining)?;
-            }
-            Ok(())
-        })();
-        work.reserve(if result.is_ok() {
-            extra.saturating_sub(remaining)
-        } else {
-            extra
-        })?;
-        result
+        Ok(())
     }
 
     fn unchanged(&self) -> Result<(), Diagnostic> {
@@ -442,7 +487,7 @@ impl Project {
         mut visit: impl FnMut(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
     ) -> Result<Vec<T>, Diagnostic> {
         let b = self.0.borrow();
-        let mut remaining = b.sources.media_bytes();
+        let mut remaining = b.sources.artwork_budget();
         b.declarations
             .mesh
             .iter()
@@ -503,6 +548,7 @@ impl Project {
             root,
             SourceLimits {
                 extra_media,
+                artwork_bytes: limits.input_bytes.saturating_add(extra_media),
                 ..limits.input_bytes.into()
             },
             limits.history_bytes,
@@ -529,6 +575,12 @@ impl Project {
         let mut b = self.0.borrow_mut();
         *b = Buffer::load(b.root.clone(), b.sources, b.limits.history_bytes)?;
         Ok(())
+    }
+
+    /// Adopt a successful import's verified artwork without losing live edits.
+    pub fn refresh_artwork(&self, mut inputs: Inputs) {
+        inputs.0.retain(|path, _| artwork(path));
+        self.0.borrow_mut().artwork = inputs;
     }
 
     /// Host-only: preview saved inputs under the original grant, not the dirty buffer.

@@ -1,5 +1,5 @@
 //! Convert glTF palette indices and node targets to one parent-first skeleton.
-use super::{Document, MAX_PACKAGED_BYTES, numbers};
+use super::{Document, numbers};
 use crate::cartridge::skin::{self, Channel, Joint};
 use gltf::{
     Semantic::{Joints, Weights},
@@ -186,7 +186,7 @@ impl Document {
         }
         // The original pair already included two channel counts per joint outside
         // the key allowance. Charge only additional directory bytes against it.
-        let mut remaining = MAX_PACKAGED_BYTES
+        let mut remaining = super::super::IMPORT_WORKSPACE
             .checked_sub(joints.len() * clips.saturating_sub(2))
             .ok_or("expanded animation exceeds import allowance")?;
         let names = self.channels(data, &mut remaining, |node, track| {

@@ -263,9 +263,9 @@ It neither applies profiles nor follows EXIF. External PNG names resolve
 beside the glTF after one UTF-8 percent decode. Spaces in names are fine.
 Paths, reserved device names, leading dots or spaces, queries and fragments
 are refused. GLB uses one separate untargeted, unstrided view per image with
-`mimeType` `image/png`. Count external PNG bytes with mesh.bin against the
-16 MiB binary import allowance. Embedded bytes already count in BIN. Apply
-the host read limit per file. The 128 MiB import workspace includes cached
+`mimeType` `image/png`. Count external PNG bytes, mesh.bin and the JSON
+together against the [artwork allowance](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221).
+Embedded bytes already count in the GLB. The separate 128 MiB import workspace includes cached
 RGBA8 images, baked layers and the current decoder buffers. Filtered rows
 coexist first with joined IDAT data, then with RGBA8 output. A material's
 first primitive takes its layers and the rest share them. Workshop also
@@ -320,7 +320,7 @@ Development import profile:
 
 - Use an identity leaf referencing mesh 0 and skin 0 and the root of a joint-only tree. They can be separate scene roots or siblings under one unanimated identity armature. Use joint-local TRS, not matrices. One indexed CCW relief as above, with source-space POSITION bounds. Do not bake joint transforms into the vertices. Use metres, +Y up and +Z facing. The importer remaps nodes, palette slots and FLOAT MAT4 inverse binds together to parent-first order; omitted inverse binds mean identity.
 - Use dense views, unsigned byte or short VEC4 `JOINTS_0` and FLOAT VEC4 `WEIGHTS_0`. An optional matching `_1` pair is scanned too. Ignore zero weights before resolving indices. Require one to four distinct nonzero influences, positive and summing to one within 1e-6. Never truncate or renormalize.
-- The example has two named animations. Target a joint's translation, rotation or scale at most once per clip. Supply FLOAT SCALAR seconds with min/max and FLOAT VEC3 or XYZW VEC4 outputs; STEP, LINEAR (default) and CUBICSPLINE are sampled directly. Keep incoming/value/outgoing vectors for each cubic key. Reused samplers count each time against the tool's 16 MiB expanded key-data allowance. Materials accept `KHR_materials_emissive_strength` as in #320 below. No other extensions, morphs, inferred collision or key reduction.
+- The example has two named animations. Target a joint's translation, rotation or scale at most once per clip. Supply FLOAT SCALAR seconds with min/max and FLOAT VEC3 or XYZW VEC4 outputs; STEP, LINEAR (default) and CUBICSPLINE are sampled directly. Keep incoming/value/outgoing vectors for each cubic key. Reused samplers count each time against the tool's 128 MiB expanded animation workspace. Materials accept `KHR_materials_emissive_strength` as in #320 below. No other extensions, morphs, inferred collision or key reduction.
 
 The exporter checks consumed accessor layouts and samples, not general glTF validity. POSITION bounds must match the vertices, optional index bounds must match the indices, and animation input min/max must match the first and last times. It does not compare optional animation output bounds with the keys. In an untextured skin, an unused accessor can refer to a missing bufferView without affecting the ROM. Textured skins also check unused accessor references and extents. Both containers check all declared bufferViews for range and overlap.
 

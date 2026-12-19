@@ -524,17 +524,47 @@ fn read_bytes(project: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Diagn
     Ok(bytes)
 }
 
-fn mesh_file(project: &Path, name: &str, kind: &str, cap: usize) -> Result<Vec<u8>, Diagnostic> {
-    let bytes = read_bytes(project, name, cap)?;
-    if bytes.len() > cap {
-        return Err(Diagnostic::new(
+fn artwork_file(project: &Path, name: &str, kind: &str, cap: usize) -> Result<Vec<u8>, Diagnostic> {
+    read_artwork(project, name, 0..=cap, |_| {
+        Diagnostic::new(
             "limit",
             format!(
                 "{name}: input exceeds {kind} allowance of {cap} bytes (at least {} bytes); reduce source size",
-                bytes.len()
+                cap + 1
             ),
-        ));
-    }
+        )
+    })
+}
+
+fn read_artwork(
+    project: &Path,
+    name: &str,
+    sizes: std::ops::RangeInclusive<usize>,
+    wrong_size: impl FnOnce(usize) -> Diagnostic,
+) -> Result<Vec<u8>, Diagnostic> {
+    let path = source_path(project, name)?;
+    // Reject a known mismatch before buffering. Check again after reading
+    // in case the file changed between the metadata and the last byte.
+    let bytes = with_input(&path, format_args!("{name}:1"), |file| {
+        let bound = *sizes.end() as u64 + 1;
+        let len = file.metadata()?.len().min(bound) as usize;
+        if !sizes.contains(&len) {
+            return Ok(Err(len));
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len + 1)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        file.take(bound).read_to_end(&mut bytes)?;
+        Ok(if sizes.contains(&bytes.len()) {
+            Ok(bytes)
+        } else {
+            Err(bytes.len())
+        })
+    })
+    .map_err(|detail| Diagnostic::new("io", detail))?
+    .map_err(wrong_size)?;
+    document::observe(project, name, &bytes)?;
     Ok(bytes)
 }
 
@@ -544,7 +574,7 @@ fn utf8(name: &str, bytes: Vec<u8>) -> Result<String, Diagnostic> {
 }
 
 fn mesh_json(project: &Path, name: &str, cap: usize) -> Result<String, Diagnostic> {
-    utf8(name, mesh_file(project, name, "JSON", cap)?)
+    utf8(name, artwork_file(project, name, "JSON", cap)?)
 }
 
 fn limited_input(project: &Path, name: &str, limit: usize) -> Result<String, Diagnostic> {
@@ -569,13 +599,7 @@ fn pack_atlases(
 ) -> Result<usize, Diagnostic> {
     let mut total = 0;
     for (id, name) in inputs {
-        let bytes = read_bytes(project, name, (*remaining).min(MAX_PACKAGED_BYTES))?;
-        if bytes.len() > (*remaining).min(MAX_PACKAGED_BYTES) {
-            return Err(Diagnostic::new(
-                "limit",
-                format!("{name}: oversized atlas source"),
-            ));
-        }
+        let bytes = artwork_file(project, name, "atlas", *remaining)?;
         *remaining -= bytes.len();
         let mut grid = None;
         // Atlas pixels are stored raw in development envelopes 8 through 10.
@@ -623,6 +647,8 @@ pub struct SourceLimits {
     pub input_bytes: usize,
     pub code_bytes: usize,
     pub extra_media: usize,
+    /// Combined mesh, sidecar and atlas inputs, independent of buffered audio.
+    pub artwork_bytes: usize,
     /// Streaming PCM can be larger than the buffered media allowance.
     pub pcm_bytes: usize,
 }
@@ -633,12 +659,17 @@ impl From<usize> for SourceLimits {
             input_bytes,
             code_bytes: input_bytes,
             extra_media: 0,
+            artwork_bytes: input_bytes,
             pcm_bytes: input_bytes,
         }
     }
 }
 
 impl SourceLimits {
+    pub fn artwork_budget(self) -> usize {
+        self.artwork_bytes.min(document::INPUT_TOTAL)
+    }
+
     pub fn media_bytes(self) -> usize {
         self.input_bytes.saturating_add(self.extra_media)
     }
@@ -682,7 +713,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     )
     .map_err(|e| e.detail)?;
     let trackers = trackers::pack(project, trackers, limit, &mut modules)?;
-    let mut remaining = limits.media_bytes().min(document::INPUT_TOTAL);
+    let mut remaining = limits.artwork_budget().min(document::remaining_input());
     let mut sheets = Vec::new();
     let mut costs = Vec::new();
     let atlas_bytes = pack_atlases(

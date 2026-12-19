@@ -1,5 +1,5 @@
 //! Base color, ORM, normal and emissive layers. No runtime glTF state.
-use super::{DVec3, Diagnostic, Document, MAX_PACKAGED_BYTES, Path, mesh, mesh_file, numbers, png};
+use super::{DVec3, Diagnostic, Document, Path, artwork_file, mesh, numbers, png};
 use gltf::{
     Semantic::*,
     accessor::{DataType::F32, Dimensions::*},
@@ -251,10 +251,7 @@ impl Document {
             }
             (false, None, Some(uri), None | Some("image/png")) => {
                 let name = image_name(uri)?;
-                let cap = maps
-                    .limit
-                    .min(MAX_PACKAGED_BYTES - data.len() - maps.external);
-                file = mesh_file(maps.root, &name, "binary", cap)?;
+                file = artwork_file(maps.root, &name, "binary", maps.limit - maps.external)?;
                 maps.external += file.len();
                 file.as_slice()
             }
