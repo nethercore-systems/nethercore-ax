@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 const STATIC: usize = 12;
 const SMOOTH: usize = 24;
 const SKINNED: usize = 44;
-const SURFACE: usize = 64;
-const SKIN_SURFACE: usize = 96;
+pub(super) const SURFACE: usize = 64;
+pub(super) const SKIN_SURFACE: usize = 96;
 const HEADER: usize = 37;
 pub(super) const CHECKSUM: usize = 32;
 

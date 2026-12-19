@@ -16,6 +16,7 @@ mod hierarchy;
 mod material;
 pub(super) mod png;
 mod rig;
+mod tangents;
 
 pub(super) const NAME: &str = "mesh.gltf";
 pub(super) const GLB: &str = "mesh.glb";
@@ -308,7 +309,9 @@ impl Document {
             || !self.textures.is_empty()
             || !self.images.is_empty()
             || !self.samplers.is_empty();
-        if multi || skin && painted {
+        // A removed TANGENT attribute can leave a valid unused accessor.
+        // Check extents independently of the number of active vertex lanes.
+        if !skin || painted {
             for i in 0..self.accessors.len() {
                 self.accessor(Index::new(i as u32))
                     .and_then(|a| Self::extent(&a, self.view(&a)?, false))
@@ -341,7 +344,7 @@ impl Document {
                     format!("mesh {}{name} primitive {index}: {why}", mesh.index())
                 };
                 let mut source = self
-                    .geometry(data, p, &primitive, skin, basis, &mut remaining)
+                    .geometry(data, p, &primitive, skin, &mut remaining)
                     .map_err(locate)?;
                 if let Some(order) = palette.as_deref() {
                     let influences = self
@@ -355,7 +358,6 @@ impl Document {
                     });
                 }
                 if shaded {
-                    let mut shared = false;
                     let mut default = material::Paint::default();
                     let mut inherited = mesh::ImportedMaterial::THREE_MAPS;
                     let (paint, material) = if let Some(m) = p.material {
@@ -375,7 +377,6 @@ impl Document {
                             if first != parts.len() {
                                 group.paints[parts.len()] = (first + 1) as u32;
                                 inherited = original;
-                                shared = true;
                             }
                         }
                         (paint, material)
@@ -385,31 +386,23 @@ impl Document {
                     };
                     source.material =
                         (material != inherited || (skin && model.is_some())).then_some(material);
-                    let images = paint.image_bytes();
-                    // geometry charged positions and indices. Include the normals
-                    // and any UV, tangent and color lanes before expanding them.
-                    let attributes =
-                        if paint.mapped() || skin || p.attributes.contains_key(&Valid(Colors(0))) {
-                            52
-                        } else {
-                            12
-                        };
-                    remaining = remaining
-                        .checked_sub(images + source.positions.len() * attributes)
-                        .ok_or("model surfaces exceed resident budget")?;
                     self.surface(
                         (p, primitive),
                         basis.matrix3,
                         data,
                         &mut source,
                         paint,
-                        shared,
+                        &mut remaining,
                     )
                     .map_err(locate)?;
-                    if !multi && !skin && self.accessors.len() != p.attributes.len() + 1 {
-                        return Err(
-                            "use separate views for POSITION, NORMAL, each other accessor and embedded image".into()
-                        );
+                }
+                // Tangents are defined in mesh space, before baking a rigid node.
+                if !skin {
+                    for p in &mut source.positions {
+                        *p = basis
+                            .transform_point3(DVec3::from(p.map(f64::from)))
+                            .as_vec3()
+                            .to_array();
                     }
                 }
                 parts.push(source);
@@ -427,7 +420,6 @@ impl Document {
         primitive: &json::mesh::Primitive,
         source: &gltf::Primitive<'_>,
         skinned: bool,
-        basis: DAffine3,
         remaining: &mut usize,
     ) -> Result<mesh::Source, String> {
         let attr = &primitive.attributes;
@@ -455,8 +447,7 @@ impl Document {
         *remaining = remaining
             .checked_sub(bytes)
             .ok_or("model exceeds resident budget")?;
-        let mut positions: Vec<[f32; 3]> =
-            self.rows(pos.clone(), data, Some(ArrayBuffer))?.collect();
+        let positions: Vec<[f32; 3]> = self.rows(pos.clone(), data, Some(ArrayBuffer))?.collect();
         for (declared, actual) in [pos.min(), pos.max()]
             .into_iter()
             .zip(mesh::bounds(positions.iter().copied())?)
@@ -466,14 +457,6 @@ impl Document {
             }
         }
         let reader = source.reader(|_| Some(data));
-        if !skinned {
-            for p in &mut positions {
-                *p = basis
-                    .transform_point3(DVec3::from(p.map(f64::from)))
-                    .as_vec3()
-                    .to_array();
-            }
-        }
         let indices = reader.read_indices().ok_or("invalid indices")?.into_u32();
         let mut triangles = vec![[0; 3]; idx.count() / 3];
         let (mut min, mut max) = (u32::MAX, 0);
@@ -484,6 +467,9 @@ impl Document {
             min = min.min(index);
             max = max.max(index);
             *out = index;
+        }
+        if max as usize >= positions.len() {
+            return Err("mesh index out of range".into());
         }
         for (bound, n) in [(idx.min(), min), (idx.max(), max)] {
             if numbers(bound.as_ref(), [f64::from(n)])? != [f64::from(n)] {

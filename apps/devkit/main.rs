@@ -40,8 +40,9 @@ a-z, then use a-z, 0-9, _ or -. For example, use bank_n.
 
 Blender materials
   [meshes] in ax.toml can map sign to sign/mesh.gltf or sign/mesh.glb.
-  Export indexed triangles with normals. Include UVs for maps and
-  tangents for a normal map. Keep mesh.bin and PNGs beside mesh.gltf.
+  Export indexed triangles with normals and include UVs for maps.
+  For a normal map, AX uses exported tangents or generates missing ones
+  from the first UV set. Keep mesh.bin and PNGs beside mesh.gltf.
   Assets > Refresh reloads the material. In draw, ax.mesh(id, world)
   uses its colors, maps and culling. Add {glow = 0.36} as argument 3
   to brighten one painted instance. For a skinned mesh add a clip and seconds

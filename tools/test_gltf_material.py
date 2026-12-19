@@ -212,6 +212,53 @@ def decoded_static(record):
 
 
 class MaterialImport(unittest.TestCase):
+    def test_generated_tangents(self):
+        # The same two mirrored panels, first with authored frames and then
+        # with the two seam vertices shared. Check packed bytes, including
+        # per-vertex paint, skin weights, handedness and rigid node scale.
+        for skin in (False, True):
+            with self.subTest(skin=skin), tempfile.TemporaryDirectory() as folder:
+                src, out = Path(folder)/'p', Path(folder)/'glass.axrom'
+                doc = project(src, False, animated=skin)
+                prim = doc['meshes'][0]['primitives'][0]
+                attrs = prim['attributes']
+                views, acc = doc['bufferViews'], doc['accessors']
+                buf = bytearray((src/'mesh.bin').read_bytes())
+
+                def bake():
+                    (src/'mesh.bin').write_bytes(buf)
+                    (src/'mesh.gltf').write_text(json.dumps(doc))
+                    return export(DEVKIT, src, out, animated=skin)
+
+                # With V decreasing up the panel, glTF W is +1 on the left.
+                for i in range(8):
+                    struct.pack_into('<f', buf, views[3]['byteOffset']+16*i+12, 1 if i < 4 else -1)
+                attrs['COLOR_0'] = len(acc)
+                acc.append(dict(bufferView=len(views), componentType=5121, count=8, type='VEC4', normalized=True))
+                views.append(dict(buffer=0, byteOffset=len(buf), byteLength=32))
+                for red in [0,64,128,192,64,255,0,128]:
+                    buf.extend([red,255,127,255])
+                doc['buffers'][0]['byteLength'] = len(buf)
+                reference = bake()
+
+                # The attribute is absent even when its old accessor is still present.
+                del attrs['TANGENT']
+                for i in attrs.values():
+                    acc[i]['count'] = 6
+                    start, step = views[i]['byteOffset'], views[i]['byteLength']//8
+                    buf[start+4*step:start+6*step] = buf[start+5*step:start+7*step]
+                index = views[4]['byteOffset']
+                buf[index+6:index+12] = bytes([1,4,5,1,5,2])
+                self.assertEqual(bake(), reference)
+                buf[index] = 6
+                (src/'mesh.bin').write_bytes(buf)
+                self.assertEqual(export(DEVKIT, src, out, 'index out of range'), reference)
+                buf[index] = 0
+                start = views[2]['byteOffset']
+                buf[start:start+48] = bytes(48)
+                (src/'mesh.bin').write_bytes(buf)
+                self.assertEqual(export(DEVKIT, src, out, 'cannot derive TANGENT'), reference)
+
     def test_painted_skin(self):
         with tempfile.TemporaryDirectory() as folder:
             src, out = Path(folder)/'p', Path(folder)/'paint.axrom'
@@ -584,11 +631,11 @@ class MaterialImport(unittest.TestCase):
             ('image URI', lambda d: d['images'][0].update(uri='%2e%2e/image0.png')),
             ('image URI', lambda d: d['images'][0].update(uri='%2e%2e%5cimage0.png')),
             ('image URI', lambda d: d['images'][0].update(uri='COM1.png')),
-            ('missing TANGENT', lambda d: d['meshes'][0]['primitives'][0]['attributes'].pop('TANGENT')),
+            ('missing TEXCOORD_0', lambda d: d['meshes'][0]['primitives'][0]['attributes'].pop('TEXCOORD_0')),
             ('roughnessFactor', lambda d: d['materials'][0]['pbrMetallicRoughness'].update(roughnessFactor=2)),
             ('image reference', lambda d: d['textures'][2].update(source=99)),
             ('emissiveFactor', lambda d: d['materials'][0].update(emissiveFactor=[1.5]*3)),
-            ('vertex order', lambda d: d['accessors'][2].update(count=2**64-1)),
+            ('TEXCOORD_0: accessor count exceeds bufferView', lambda d: d['accessors'][2].update(count=2**64-1)),
             ('distinct', lambda d: d['meshes'][0]['primitives'][0]['attributes'].update(NORMAL=0)),
             ('attribute', lambda d: d['meshes'][0]['primitives'][0]['attributes'].update(TEXCOORD_00=2)),
         ]:
