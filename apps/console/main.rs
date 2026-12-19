@@ -1162,7 +1162,12 @@ fn main() -> ExitCode {
             if let Some(detail) = e.detail
                 && (matches!(
                     e.reason,
-                    "publish_failed" | "adapter" | "software_adapter" | "device" | "audio_memory"
+                    "publish_failed"
+                        | "adapter"
+                        | "software_adapter"
+                        | "device"
+                        | "audio_memory"
+                        | "invalid_capture"
                 ) || launch::replay_diagnostic(e.reason)
                     || e.reason == "work_budget" && matches!(e.phase, "draw" | "update"))
             {

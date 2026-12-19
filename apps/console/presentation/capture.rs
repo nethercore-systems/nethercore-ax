@@ -27,8 +27,10 @@ impl Capture {
         let bytes = files::bytes(file, "frames", REQUEST_LIMIT)?;
         let request: Request = input::parse(&bytes, "frames")?;
         let n = request.frames.len();
-        let (slot, selected) = request.selection(ticks, slots).ok_or_else(invalid)?;
-        let staging = request.padded_bytes();
+        let (slot, selected) = request
+            .selection(ticks, slots)
+            .map_err(|detail| invalid().detail(detail))?;
+        let (staging, png, output) = request.capture_bytes();
         if let Some((_, offset, len)) = &request.buffer
             && *offset + *len > rom.mesh().ok_or_else(invalid)?.indices().len() as u64 * 4
         {
@@ -38,8 +40,6 @@ impl Capture {
         // live alongside selected images, one draw/observe scratch and the VM.
         let pending = selected.iter().filter(|&&t| t >= 0).count();
         let scratch = Game::HEAP_BYTES;
-        let png = png_limit(request.size);
-        let output = n * (staging as usize + png);
         // Six bounded triples of host-generated names, camera, canvas, hashes
         // and sizes. Leave 32 KiB for CPU identity, result and graphics metrics.
         let receipt_bound = (32 << 10) + bytes.len() + n * 3072;

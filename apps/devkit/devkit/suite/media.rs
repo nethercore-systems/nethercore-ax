@@ -168,7 +168,7 @@ impl Pictures {
             serde_json::from_slice(&bytes).map_err(|e| Error::Stage(format!("{file}: {e}")))?;
         let (_, ticks) = request
             .selection(case.ticks, case.held.len())
-            .ok_or_else(|| Error::Stage(format!("{file}: invalid frame request")))?;
+            .map_err(|detail| Error::Stage(format!("{file}: {detail}")))?;
         if request.frames.iter().any(|p| p.0.pixels.is_empty()) {
             return Err(Error::Stage(format!(
                 "{file}: declare reference pixels for every frame"

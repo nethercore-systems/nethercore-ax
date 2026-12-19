@@ -79,7 +79,9 @@ impl Request {
         (self.size[0] * bpp).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
     }
 
-    pub fn padded_bytes(&self) -> u32 {
+    // Padded readback and PNG bound for one picture, then total output.
+    // Validate the axes, frame count and optional buffer range first.
+    pub fn capture_bytes(&self) -> (usize, usize, usize) {
         let h = self.size[1];
         let mut staging = self.stride(4) * h;
         if self.texture.is_some() {
@@ -88,10 +90,34 @@ impl Request {
         if let Some((_, _, len)) = self.buffer {
             staging += len as u32;
         }
-        staging
+        let padded = staging as usize;
+        let png = png_limit(self.size);
+        (padded, png, self.frames.len() * (padded + png))
     }
 
-    pub fn selection(&self, ticks: u16, slots: usize) -> Option<(Option<u8>, Vec<i32>)> {
+    pub fn selection(&self, ticks: u16, slots: usize) -> Result<(Option<u8>, Vec<i32>), String> {
+        let selected = self.validate(ticks, slots).ok_or("invalid frame request")?;
+        // The packed image is scratch. It is reused for the next readback.
+        const FRAME_MIB: usize = 24;
+        const OUTPUT_MIB: usize = 48;
+        let [w, h] = self.size;
+        let n = self.frames.len();
+        let (padded, png, output) = self.capture_bytes();
+        let frame = padded + png + (4 * w * h) as usize;
+        if frame > FRAME_MIB << 20 {
+            return Err(format!(
+                "{w}x{h} capture needs {frame} bytes per frame (limit {FRAME_MIB} MiB). Reduce the capture size or omit optional readbacks."
+            ));
+        }
+        if output > OUTPUT_MIB << 20 {
+            return Err(format!(
+                "{n} frames at {w}x{h} need up to {output} bytes of output (limit {OUTPUT_MIB} MiB total). Select fewer frames or reduce the capture size."
+            ));
+        }
+        Ok(selected)
+    }
+
+    fn validate(&self, ticks: u16, slots: usize) -> Option<(Option<u8>, Vec<i32>)> {
         let [w, h] = self.size;
         let n = self.frames.len();
         let slot = match self.view.as_str() {
@@ -120,11 +146,6 @@ impl Request {
                 || len % 4 != 0
                 || offset.checked_add(*len).is_none())
         {
-            return None;
-        }
-        // At most 4096 per axis and six pictures, including on 32-bit hosts.
-        let bytes = self.padded_bytes() as usize + png_limit(self.size);
-        if bytes + (4 * w * h) as usize > 24 << 20 || n * bytes > 48 << 20 {
             return None;
         }
         let mut selected = Vec::with_capacity(n);
