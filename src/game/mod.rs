@@ -60,6 +60,15 @@ impl From<Fault> for String {
     }
 }
 
+/// A copied observation may be replaced by a correction before confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchError {
+    Missing,
+    ExpectedTable,
+    NotNumber,
+    NotI32,
+}
+
 /// Host work is never rewound with a checkpoint.
 #[derive(Clone, Copy, Default, Debug, serde::Serialize)]
 pub struct Work {
@@ -255,7 +264,7 @@ struct Authority {
     sounds: audio::Pending,
     pictures: Vec<(Frame, Option<Image>)>,
     watches: Vec<(String, Option<u8>)>,
-    rows: Vec<Vec<Option<i32>>>,
+    rows: Vec<Vec<Result<i32, WatchError>>>,
     slots: usize,
     frame: Frame,
     confirmed: Frame,
@@ -384,7 +393,7 @@ impl Game {
         Ok(())
     }
 
-    pub fn confirmed_rows(&self) -> &[Vec<Option<i32>>] {
+    pub fn confirmed_rows(&self) -> &[Vec<Result<i32, WatchError>>] {
         let end = (self.state.confirmed + 2) as usize;
         &self.state.rows[..end.min(self.state.rows.len())]
     }

@@ -258,6 +258,8 @@ In `report.json`, `limits.load.model_nodes` counts prepared model nodes and skin
 
 `luau_bytes` measures Luau storage after module load and collection, before `init`. Allow extra room within `limits.vm_heap_bytes` for pages, allocator overhead, transient data and gameplay. A load failure can report setup work or heap pressure without a source line. For a large library, check exported node counts with `ax-devkit inspect rom game.axrom`. Retain empty nodes that serve as pivots or sockets.
 
+With `--neutral` or scripted inputs, `window` runs the simulation first and shows the final state until you close the window. Close it to finish writing the receipt. `--paced` spaces the updates at 120 Hz. It still shows one final state. Use `--split-kbm` on Windows for live play. To inspect a recorded correction, use [the replay commands](#reproduce-a-late-pickup-release).
+
 ## Window size and scaling
 
 Play starts in a resizable 16:9 window. On a 1920×1080 desktop the initial client area is 1600×900. On a larger desktop it can open at 1920×1080. Drag the edges to any aspect ratio or press **F11** for borderless fullscreen on the current monitor. Press F11 again to return.
@@ -422,8 +424,15 @@ Inside the printed test folder, use fresh output names:
 
     ax-console run game.axrom --session session.json --ticks 183 --input-schema schema.json --inputs inputs-2.bin --expect expect-2.json --record case-2.json --out recorded
     ax-console run game.axrom --replay case-2.axr --inspect confirmed:179 --watch score.2 --out contact
+    ax-console run game.axrom --replay case-2.axr --inspect confirmed:179 --watch x.2 --out position
     ax-console run game.axrom --replay case-2.axr --inspect initial --watch x.1 --out start
     ax-console run game.axrom --replay case-2.axr --out reproduced
+
+**Choosing a watch.** `--watch x.2` reads `sample.x[2]`. For a scalar such as `sample.tick`, use `--watch tick`. An unknown name lists the exact choices from this recording in the terminal and in `report.json` under `detail`. To add a field, include it in the game's `sample`, append a pair such as `["tick",null]` to `replay.watches` in `tests.json`, extend each check with the expected value and run the test again. A saved recording only knows the fields it recorded.
+
+**Sampling.** Every watched value must be a signed 32-bit integer after init and every update, even between the ticks selected in `checks`. Corrections replace predicted observations. If a confirmed observation fails, the error identifies the watch number, field and boundary. For a fractional position, expose a separate integer measurement such as millimetres. Check ticks start at zero and end at `ticks - 1`.
+
+**Sending a replay.** Keep the original ROM and exact Console executable. Before init, a mismatch reports the conflicting fields. Compare `player_sha256` with `ax-console --version`. Windows and Linux have different executables even from the same revision. To compare those builds, run the same project test on both and compare confirmed traces. Changes to Luau source bytes, including line endings, can change both `rules_sha256` and `rom_sha256`.
 
 Seed 2, 120 Hz, two seats, no saves. Both hold through tick 178 (x = 79,81). Withhold seat one's release at 179: held prediction would award it the tie. Stall at next tick 181; deliver 179–181 before attempt 182 (zero based). Restore before 179 and repeat two updates. Seat two wins 0:1 at 179. Release seat two at 180 so both buttons are up, press together at 181 to reset positions to 20,140 and scores to 0:0, then release. The confirmed finish remains. Expect 183 forward, 184 attempts, one stall, one restore, depth two. The scheduled replay and straight run must match every corrected row (`trace_sha256`); the latter has no rollback or stalls.
 

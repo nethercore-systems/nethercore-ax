@@ -119,6 +119,14 @@ fn scheduled_pickup() {
         missing["watches"] = json!([[key, null]]);
         let partial = record(key, WAIT, &missing, 2);
         assert_eq!(partial["reason"], "missing_integer_watch");
+        let why = if key == "absent" {
+            "missing"
+        } else {
+            "not a number"
+        };
+        let detail = partial["detail"].as_str().unwrap();
+        assert!(detail.contains(&format!("Watch 1 (sample.{key}) is {why} at init")));
+        assert_eq!(partial["failed_tick"], -1);
         assert_eq!(partial["partial"], true);
         assert_eq!(partial["result"], Value::Null);
         assert!(!c.cwd.join(key).join("run.axr").exists());
@@ -219,7 +227,14 @@ fn scheduled_pickup() {
             + 3;
         changed[pos] = b'!';
         c.put("run.axr", changed);
-        assert_eq!(replay(&c, key, "", 2)["reason"], "identity_mismatch");
+        let report = replay(&c, key, "", 2);
+        assert_eq!(report["reason"], "identity_mismatch");
+        assert!(
+            report["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{key} recorded invalid"))
+        );
     }
     let mut version = data.clone();
     let original = std::str::from_utf8(&data[..end]).unwrap();
@@ -263,12 +278,38 @@ fn scheduled_pickup() {
         .set_len((8 << 20) + 1)
         .unwrap();
     replay(&c, "oversize", "", 2);
+    // A tape's unvalidated names must never reach inspection output.
+    let mut bad = original
+        .replacen(r#"["x",1]"#, r#"["bad\nname",1]"#, 1)
+        .into_bytes();
+    bad.extend_from_slice(&data[end..]);
+    c.put("run.axr", bad);
+    let error = replay(&c, "badname", "--inspect initial --watch absent", 2);
+    assert_eq!(error["reason"], "invalid_schedule");
+    assert!(
+        error["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("watches[0][0]")
+    );
     c.put("run.axr", data);
     replay(&c, "past", "--inspect confirmed:4 --watch x.1", 2);
-    replay(&c, "eval", "--inspect confirmed:0 --watch x()", 2);
+    let error = replay(&c, "eval", "--inspect confirmed:0 --watch x()", 2);
+    assert_eq!(error["reason"], "unknown_watch");
+    let hint = error["detail"].as_str().unwrap();
+    assert!(hint.contains("x.1, x.2, score.1, score.2") && hint.contains("record again"));
     replay(&c, "recovered", "", 0);
     c.export(PROJECT, &ENTRY.replace("+= 1", "+= 2"));
-    replay(&c, "wrong-rom", "", 2);
+    let changed = replay(&c, "wrong-rom", "", 2);
+    let detail = changed["detail"].as_str().unwrap();
+    for key in ["rom_sha256", "rules_sha256"] {
+        assert!(detail.contains(&format!(
+            "{key} recorded {}, current {}",
+            late["identity"][key].as_str().unwrap(),
+            changed["identity"][key].as_str().unwrap()
+        )));
+    }
+    assert!(!detail.contains("player_sha256"));
     c.export(
         PROJECT,
         &ENTRY.replace(
@@ -299,6 +340,25 @@ fn scheduled_pickup() {
     assert_eq!(repeated["resimulated"], 0);
     assert_eq!(repeated["result"], Value::Null);
     assert!(!c.cwd.join("repeated/run.axr").exists());
+    // A fractional position in a predicted win is discarded on correction.
+    c.export(
+        PROJECT,
+        &ENTRY.replace(
+            "ax.finish_match({scores = score})",
+            "ax.finish_match({scores = score}) if slot == 1 then duel.x[1] += 0.5 end",
+        ),
+    );
+    let corrected = record("fraction-corrected", WAIT, &plan, 0);
+    assert_eq!(corrected["trace_sha256"], late["trace_sha256"]);
+    assert_eq!(corrected["max_depth"], 2);
+    let fraction = record("fraction", BOTH, &plan, 2);
+    assert_eq!(fraction["failed_tick"], 1);
+    assert!(
+        fraction["detail"]
+            .as_str()
+            .unwrap()
+            .contains("sample.x[1]) is not a signed 32-bit integer")
+    );
     c.export(PROJECT, ENTRY);
     replay(&c, "after-fault", "", 0);
 }

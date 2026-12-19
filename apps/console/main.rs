@@ -1078,13 +1078,17 @@ const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
   peer ROM --session FILE --ticks N SCRIPT --bind PORT [--late T] [--no-draw] --out NEW_DIR
 
 INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
-On Windows, window also accepts --split-kbm [--mute] for live input.
+With SCRIPT or --neutral, window shows the final state until you close it.
+--paced spaces the updates. Use window --split-kbm [--mute] on Windows for live play.
 AUDIO is --audio START..END or --audio PLAN.toml for mix.wav and cues.tsv,
 --mute to mix silently or --listen for paced playback on the default device.
 Try --audio 0..15 for the first 15 ticks. Audio capture never opens a device.
 For a soundtrack and a checked rematch, try ax-devkit copy cue band,
 then ax-devkit test band --scenario encore. Open case-0/mix.wav.
 Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
+--watch uses a recorded name (e.g. score.2). An unknown name lists the choices.
+To add one, update replay.watches and checks in tests.json and record again.
+Use the original Console executable and ROM for --replay.
 --frames selects offscreen Vulkan frames using a JSON request.
 --local-slots 1,3 previews this screen with slots 1 and 3 local. Supply every player's inputs.
 draw uses a 1920x1080 target by default without a GPU. Use --size WxH for a different size.
@@ -1143,7 +1147,8 @@ fn main() -> ExitCode {
                 && (matches!(
                     e.reason,
                     "publish_failed" | "adapter" | "software_adapter" | "device"
-                ) || e.reason == "work_budget" && matches!(e.phase, "draw" | "update"))
+                ) || launch::replay_diagnostic(e.reason)
+                    || e.reason == "work_budget" && matches!(e.phase, "draw" | "update"))
             {
                 let _ = writeln!(err, "{detail}");
             }

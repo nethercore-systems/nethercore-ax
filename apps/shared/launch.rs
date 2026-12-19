@@ -143,6 +143,67 @@ pub struct Plan {
     pub expected_work: Option<serde_json::Value>,
 }
 
+/// Diagnostics built from validated names and host data, shared with Workshop.
+pub fn replay_diagnostic(reason: &str) -> bool {
+    matches!(
+        reason,
+        "unknown_watch"
+            | "missing_integer_watch"
+            | "invalid_schedule"
+            | "identity_mismatch"
+            | "unknown_identity"
+    )
+}
+
+/// Validate the editable suite and the standalone plan with the same field paths.
+/// Only validated watch names may appear in diagnostics.
+pub fn check_observations(
+    watches: &[(String, Option<u8>)],
+    checks: &[(u16, Vec<i32>)],
+    ticks: u16,
+) -> Result<(), String> {
+    if !(1..=8).contains(&watches.len()) {
+        return Err("watches must contain 1-8 entries".into());
+    }
+    for (j, (key, index)) in watches.iter().enumerate() {
+        if !(1..=64).contains(&key.len())
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(format!(
+                "watches[{j}][0] needs 1-64 ASCII letters, digits or underscores"
+            ));
+        }
+        if *index == Some(0) {
+            return Err(format!("watches[{j}][1] must be null or 1-255"));
+        }
+        if watches[..j].contains(&watches[j]) {
+            return Err(format!("watches[{j}] duplicates an earlier watch"));
+        }
+    }
+    for (j, (tick, row)) in checks.iter().enumerate() {
+        if *tick >= ticks {
+            return Err(format!(
+                "checks[{j}][0] is {tick}. Use a tick from 0 through {}",
+                ticks.saturating_sub(1)
+            ));
+        }
+        if j != 0 && *tick <= checks[j - 1].0 {
+            return Err(format!(
+                "checks[{j}][0] must be later than tick {}",
+                checks[j - 1].0
+            ));
+        }
+        if row.len() != watches.len() {
+            return Err(format!(
+                "checks[{j}][1] needs one value per watch (expected {}, got {})",
+                watches.len(),
+                row.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Compare against independently reconstructed provenance, not a trace or a version label.
 pub fn compare_identity(
     expected: &serde_json::Value,

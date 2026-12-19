@@ -118,6 +118,37 @@ fn text(name: &str, field: &'static str) -> Result<String> {
         .map_err(|_| Failure::input("invalid_json", field))
 }
 
+impl Header {
+    fn watch_error(&self, tick: Frame, j: usize, error: ax_core::game::WatchError) -> Failure {
+        use ax_core::game::WatchError::*;
+        let (key, index) = &self.plan.watches[j];
+        let name = index.map_or_else(|| key.to_owned(), |i| format!("{key}[{i}]"));
+        let why = match error {
+            Missing => "is missing",
+            ExpectedTable => "needs a table for this lookup",
+            NotNumber => "is not a number",
+            NotI32 => "is not a signed 32-bit integer",
+        };
+        let at = if tick < 0 {
+            "init".into()
+        } else {
+            format!("tick {tick}")
+        };
+        Failure::input("missing_integer_watch", "watch")
+            .phase("observe")
+            .at(tick)
+            .detail(format!(
+                "Watch {} (sample.{name}) {why} at {at}. Watches need signed 32-bit integers after init and every update, even between checks.",
+                j + 1
+            ))
+    }
+
+    fn check_observations(&self) -> Result<()> {
+        launch::check_observations(&self.plan.watches, &self.plan.checks, self.ticks)
+            .map_err(|e| Failure::input("invalid_schedule", "schedule").detail(e))
+    }
+}
+
 impl Recording {
     pub fn read(file: &str, options: &[&str]) -> Result<Self> {
         let bytes = files::bytes(file, "replay", LIMIT)?;
@@ -128,7 +159,8 @@ impl Recording {
             .ok_or_else(invalid)?;
         let h: Header = input::parse(&bytes[..end], "replay")?;
         if h.identity.is_none() {
-            return Err(Failure::input("unknown_identity", "identity"));
+            return Err(Failure::input("unknown_identity", "identity")
+                .detail("This recording has no replay identity. Record again.".into()));
         }
         let n = usize::from(h.ticks);
         if h.version != 1
@@ -159,16 +191,23 @@ impl Recording {
             }
             prev = (forward, confirmed);
         }
+        h.check_observations()?;
         let inspect = match options {
             [] => None,
             ["--inspect", at, "--watch", name] => {
                 let row = (boundary(at, h.ticks).ok_or_else(invalid)? + 1) as usize;
-                let column = h
+                let names: Vec<_> = h
                     .plan
                     .watches
                     .iter()
-                    .position(|(key, i)| label(key, *i) == *name)
-                    .ok_or_else(|| Failure::input("unknown_watch", "watch"))?;
+                    .map(|(key, i)| label(key, *i))
+                    .collect();
+                let column = names.iter().position(|s| s == name).ok_or_else(|| {
+                    Failure::input("unknown_watch", "watch").detail(format!(
+                        "Recorded watches are {}. To inspect another value, add it to replay.watches, update the checks and record again.",
+                        names.join(", ")
+                    ))
+                })?;
                 Some((row, column))
             }
             _ => return Err(Failure::input("usage", "arguments")),
@@ -205,6 +244,7 @@ impl Recording {
             work: Value::Null,
             result: Value::Null,
         };
+        header.check_observations()?;
         Ok(Self {
             header,
             inputs: None,
@@ -250,17 +290,6 @@ impl Recording {
         if p.version != 1
             || schedule.len() > launch::REPLAY_PLAN_BYTES
             || p.expected_work.as_ref().is_some_and(|w| !valid_work(w))
-            || !(1..=8).contains(&p.watches.len())
-            || p.watches.iter().enumerate().any(|(j, (k, i))| {
-                !(1..=64).contains(&k.len())
-                    || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    || *i == Some(0)
-                    || p.watches[..j].contains(&p.watches[j])
-            })
-            || p.checks
-                .iter()
-                .any(|(t, row)| *t >= n || row.len() != p.watches.len())
-            || p.checks.windows(2).any(|w| w[0].0 >= w[1].0)
             || match p.remote {
                 None => !p.arrivals.is_empty(),
                 Some(slot) => {
@@ -283,14 +312,17 @@ impl Recording {
         if let Some(slot) = p.remote {
             id["roster"] = json!({"remote":slot});
         }
-        if let Some(recorded) = &self.header.identity
-            && recorded.get() != serde_json::to_string(id).unwrap()
-        {
-            // Decode only to distinguish missing or changed provenance. Even
-            // equivalent values in a noncanonical spelling must be refused.
-            let actual = serde_json::from_str(recorded.get()).map_err(|_| invalid())?;
-            launch::compare_identity(id, &actual).map_err(|r| Failure::input(r, "identity"))?;
-            return Err(invalid());
+        if let Some(recorded) = &self.header.identity {
+            let canonical = serde_json::to_string(id).unwrap();
+            if recorded.get() != canonical {
+                // Decode both sides the same way for diagnostics, including mesh decimals.
+                // Equivalent values in a noncanonical spelling must still be refused.
+                let current = serde_json::from_str(&canonical).unwrap();
+                let actual = serde_json::from_str(recorded.get()).map_err(|_| invalid())?;
+                launch::compare_identity(&current, &actual)
+                    .map_err(|r| identity_error(r, &current, &actual))?;
+                return Err(invalid());
+            }
         }
         let Some(slot) = p.remote else {
             return Ok(None);
@@ -341,12 +373,9 @@ impl Recording {
             let row = row
                 .iter()
                 .copied()
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| {
-                    Failure::input("missing_integer_watch", "watch")
-                        .phase("observe")
-                        .at(i as Frame - 1)
-                })?;
+                .enumerate()
+                .map(|(j, value)| value.map_err(|e| h.watch_error(i as Frame - 1, j, e)))
+                .collect::<Result<Vec<_>>>()?;
             let expected = checks
                 .next_if(|(t, _)| usize::from(*t) + 1 == i)
                 .map(|(_, r)| r);
@@ -432,6 +461,40 @@ impl Recording {
         Ok(())
     }
 }
+
+// Use only host-defined field names. A tape can supply arbitrary strings or objects.
+fn identity_error(reason: &'static str, current: &Value, recorded: &Value) -> Failure {
+    let mut fields = Vec::new();
+    for (key, now) in current.as_object().unwrap() {
+        let old = &recorded[key];
+        if old == now {
+            continue;
+        }
+        fields.push(if old.is_null() {
+            format!("{key} missing")
+        } else if key.ends_with("_sha256")
+            && let Some(hash) = now.as_str()
+        {
+            let was = old
+                .as_str()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .unwrap_or("invalid");
+            format!("{key} recorded {was}, current {hash}")
+        } else if (old.is_number() || old.is_boolean()) && (now.is_number() || now.is_boolean()) {
+            format!("{key} recorded {old}, current {now}")
+        } else {
+            format!("{key} differs")
+        });
+    }
+    if fields.is_empty() {
+        fields.push("unexpected recorded fields".into());
+    }
+    Failure::input(reason, "identity").detail(format!(
+        "Replay identity differs. {}. Use the original Console executable and ROM or record again.",
+        fields.join(". ")
+    ))
+}
+
 fn label(key: &str, index: Option<u8>) -> String {
     index.map_or_else(|| key.to_owned(), |i| format!("{key}.{i}"))
 }

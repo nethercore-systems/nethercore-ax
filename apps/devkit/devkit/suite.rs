@@ -245,6 +245,8 @@ pub fn open(
             if r.checks.is_empty() {
                 return Err(invalid("replay needs checks"));
             }
+            launch::check_observations(&r.watches, &r.checks, case.ticks)
+                .map_err(|e| Error::Stage(format!("tests.json: scenarios[{index}].replay.{e}")))?;
             if let Some(slot) = r.remote {
                 if case.held.len() == 1 {
                     return Err(invalid(
@@ -937,6 +939,18 @@ pub fn execute(
                     },
                     Path::new(&folder).join(&report_path).display()
                 );
+                if status.code() == Some(2)
+                    && report["exit"] == 2
+                    && report["status"] == "invalid_input"
+                    && report["reason"]
+                        .as_str()
+                        .is_some_and(launch::replay_diagnostic)
+                    && let Some(message) = report["detail"].as_str()
+                    && message.len() <= 3072
+                    && message.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+                {
+                    diagnostic.push_str(&format!("\n{message}"));
+                }
                 if status.code() == Some(4)
                     && let Some(message) = game_fault(&report, &rom, tests.build.source_map())
                 {
