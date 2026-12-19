@@ -293,7 +293,7 @@ impl Command<'_> {
         size: [u32; 2],
         remaining: &mut usize,
     ) -> Result<()> {
-        let asset = &retained.asset;
+        let asset = retained.asset();
         let faces = asset.indices().len() / 3;
         if faces > *remaining || self.work <= faces.saturating_mul(Self::REFINE_PIXELS) {
             return Ok(());
@@ -378,21 +378,26 @@ fn formats(output: w::TextureFormat, uses: impl Fn(w::TextureFormat) -> U) -> Re
     Ok(())
 }
 
-// The borrow keeps the ROM's existing planned graphics and resident guards live.
+// Allocate the installation once. Fill in the compact CPU views only after
+// the uploads have drained and the original storage can be reclaimed.
 struct Retained<'a> {
-    asset: StaticMesh<'a>,
+    asset: Option<StaticMesh<'a>>,
     part: surface::Uploaded<'a>,
 }
 
 impl Retained<'_> {
+    fn asset(&self) -> &StaticMesh<'_> {
+        self.asset.as_ref().expect("completed upload")
+    }
+
     fn joints(&self) -> usize {
-        self.asset.skin.map_or(0, |s| s.joint_count())
+        self.asset().skin.map_or(0, |s| s.joint_count())
     }
 
     fn compatible(&self, other: &Self) -> bool {
         // A shared pose spans separate material draws, even for aliased geometry.
-        self.asset.skin_part.is_none()
-            && other.asset.skin_part.is_none()
+        self.asset().skin_part.is_none()
+            && other.asset().skin_part.is_none()
             && self.part.renderer == other.part.renderer
             && self.joints() == other.joints()
             && self.part.mesh.same_bindings(&other.part.mesh)
@@ -613,7 +618,10 @@ impl<'a> Scene<'a> {
         };
         let begin = Instant::now();
         let decoded = rom.upload_bytes();
-        let mut parts = Vec::new();
+        let mut assets: Vec<Retained<'_>> = Vec::new();
+        assets
+            .try_reserve_exact(rom.mesh_count())
+            .map_err(|_| unsupported("mesh_staging"))?;
         let mut uploads = surface::MeshUploads::new(
             &device,
             &queue,
@@ -625,30 +633,33 @@ impl<'a> Scene<'a> {
         .map_err(unsupported)?;
         for asset in rom.meshes() {
             let part = uploads
-                .upload(&asset, parts.len(), |i| &parts[i])
+                .upload(&asset, assets.len(), |i| &assets[i].part)
                 .map_err(unsupported)?;
-            parts.push(part);
+            assets.push(Retained { part, asset: None });
         }
-        let count = rom.atlases().count();
+        let count = rom.atlases().len();
         let directory = budgets
             .reserve(
                 Pool::Resident,
                 count * (size_of::<canvas::AtlasInfo>() + size_of::<w::BindGroup>()),
             )
             .map_err(|_| unsupported("bitmap_resident"))?;
-        let mut sources = Vec::with_capacity(count);
+        let mut atlases = Vec::new();
+        atlases
+            .try_reserve_exact(count)
+            .map_err(|_| unsupported("bitmap_resident"))?;
         for atlas in rom.atlases() {
             let [w, h] = atlas.size;
             if w.max(h) > device.limits().max_texture_dimension_2d {
                 return Err(unsupported("atlas_dimensions"));
             }
-            sources.push(atlas);
+            atlases.push(atlas.info());
         }
         let blit = Blit::new(&device, format, true);
         let mut report = json!({"adapter": info.name,"device_type":format!("{:?}",info.device_type), "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
             "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
             "image_bytes":uploads.image_bytes, "image_staging":uploads.image_staging, "image_uploads":uploads.image_uploads,
-            "mesh_assets":parts.len(), "mesh_pipelines":uploads.pipelines.variant_count(), "blend_pipelines":uploads.pipelines.variant_count(),
+            "mesh_assets":assets.len(), "mesh_pipelines":uploads.pipelines.variant_count(), "blend_pipelines":uploads.pipelines.variant_count(),
             "shadow_pipelines":uploads.pipelines.variant_count(),
             "mesh_uploads":uploads.mesh_uploads, "mesh_bytes":uploads.mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
         if let Some(before) = before
@@ -660,7 +671,7 @@ impl<'a> Scene<'a> {
         let staging = uploads.submit();
         surface::drain(&device).map_err(fault)?;
         drop(staging);
-        let bitmap = if sources.is_empty() {
+        let bitmap = if atlases.is_empty() {
             None
         } else {
             let resident = budgets
@@ -669,24 +680,21 @@ impl<'a> Scene<'a> {
             let graphics = budgets
                 .reserve(Pool::PlannedGraphics, canvas::TEXTURE_BYTES)
                 .map_err(|_| unsupported("frame_memory"))?;
-            let bitmap = surface::Staging::for_bitmap(&device, &queue, budgets, &sources)
+            let bitmap = surface::Staging::for_bitmap(&device, &queue, budgets, rom.atlases())
                 .map_err(unsupported)?
-                .install_bitmap(format, &sources)
+                .install_bitmap(format, rom.atlases())
                 .map_err(fault)?;
             Some((bitmap, resident, graphics))
         };
         if generation.0.load(Ordering::Acquire) {
             return Err(fault("device_error"));
         }
-        let atlases = sources.into_iter().map(|a| a.info()).collect();
         rom.finish_upload();
         report["cpu_artwork"] =
             json!({"decoded":decoded,"retained":rom.upload_bytes(),"atlases_uploaded":count});
-        let assets = parts
-            .into_iter()
-            .zip(rom.meshes())
-            .map(|(part, asset)| Retained { asset, part })
-            .collect();
+        for (retained, asset) in assets.iter_mut().zip(rom.meshes()) {
+            retained.asset = Some(asset);
+        }
         let scene = Self {
             atlases,
             _atlas_directory: directory,
@@ -767,7 +775,7 @@ impl<'a> Scene<'a> {
                 (!full_coverage_fits || view.meshes.len() > 2).then_some([width, height]);
             for draw in &view.meshes {
                 let retained = &self.assets[draw.asset];
-                let asset = &retained.asset;
+                let asset = retained.asset();
                 if let Some(skin) = asset.skin.filter(|_| !asset.shares_pose()) {
                     let pose = &mut palettes[cursor..cursor + skin.joint_count()];
                     cursor += pose.len();
@@ -839,7 +847,7 @@ impl<'a> Scene<'a> {
                         }
                         // Solid draws always precede blended ones. Only an
                         // overlap within a group can constrain their order.
-                        if self.assets[prev.draw.asset].asset.skin.is_some()
+                        if self.assets[prev.draw.asset].asset().skin.is_some()
                             || (prev.blend_depth.is_some() == command.blend_depth.is_some()
                                 && prev.overlaps(&command))
                         {
@@ -1169,7 +1177,7 @@ impl<'a> Scene<'a> {
                 if stride.replace(joints) != Some(joints) {
                     view_uploads += 1;
                 }
-                if !retained.asset.shares_pose() {
+                if !retained.asset().shares_pose() {
                     palette_bytes += joints * 64;
                 }
             }
@@ -1279,7 +1287,7 @@ impl<'a> Scene<'a> {
             None
         };
         let mut upload = install
-            .then(|| surface::Staging::for_bitmap(&self.device, &self.queue, self.budgets, &[]))
+            .then(|| surface::Staging::for_bitmap(&self.device, &self.queue, self.budgets, []))
             .transpose()
             .map_err(unsupported)?;
         if staging as u64 > self.device.limits().max_buffer_size {
@@ -1316,7 +1324,7 @@ impl<'a> Scene<'a> {
                     let retained = &self.assets[id];
                     format!(
                         "mesh {} (primitive {id}, {} triangles)",
-                        retained.asset.id,
+                        retained.asset().id,
                         retained.part.mesh.triangles(1)
                     )
                 },
@@ -1440,7 +1448,7 @@ impl<'a> Scene<'a> {
         let mesh_encode_ns = begin.elapsed().as_nanos();
         if let (Some((resident, graphics)), Some(upload)) = (charges, &mut upload) {
             self.bitmap = Some((
-                upload.bitmap(self.format, &[]).map_err(fault)?,
+                upload.bitmap(self.format, []).map_err(fault)?,
                 resident,
                 graphics,
             ));

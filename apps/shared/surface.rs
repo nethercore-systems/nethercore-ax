@@ -222,11 +222,11 @@ impl<'d, 'b> Staging<'d, 'b> {
         })
     }
 
-    pub fn for_bitmap(
+    pub fn for_bitmap<'a>(
         device: &'d w::Device,
         queue: &'d w::Queue,
         budgets: &'b Budgets,
-        atlases: &[canvas::Atlas<'_>],
+        atlases: impl IntoIterator<Item = canvas::Atlas<'a>>,
     ) -> Result<Self> {
         let mut minimum = canvas::STAGING_BYTES;
         let mut total = minimum;
@@ -239,10 +239,10 @@ impl<'d, 'b> Staging<'d, 'b> {
         Self::new(device, queue, budgets, minimum, total).ok_or("bitmap_staging")
     }
 
-    pub fn bitmap(
+    pub fn bitmap<'a>(
         &mut self,
         format: w::TextureFormat,
-        atlases: &[canvas::Atlas<'_>],
+        atlases: impl IntoIterator<Item = canvas::Atlas<'a>, IntoIter: ExactSizeIterator>,
     ) -> Result<Bitmap> {
         Bitmap::upload(self.device, format, atlases, |image, pixels| {
             self.write_layers(image, pixels).map(drop)
@@ -250,10 +250,10 @@ impl<'d, 'b> Staging<'d, 'b> {
     }
 
     /// Standalone installations can outlive a skipped or deferred redraw.
-    pub fn install_bitmap(
+    pub fn install_bitmap<'a>(
         mut self,
         format: w::TextureFormat,
-        atlases: &[canvas::Atlas<'_>],
+        atlases: impl IntoIterator<Item = canvas::Atlas<'a>, IntoIter: ExactSizeIterator>,
     ) -> Result<Bitmap> {
         let bitmap = self.bitmap(format, atlases)?;
         self.queue.submit([]);

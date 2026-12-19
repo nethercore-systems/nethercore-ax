@@ -155,6 +155,7 @@ pub struct Artwork {
     pub(crate) skins: Option<std::rc::Rc<AssetBytes>>,
     pub(crate) models: Option<std::rc::Rc<ModelData>>,
     atlases: Vec<u8>,
+    atlas_count: usize,
     _graphics: Option<[super::budget::OwnedReservation; 2]>,
     _resident: super::budget::OwnedReservation,
 }
@@ -365,6 +366,7 @@ impl Artwork {
         }
         self.uploaded = true;
         self.atlases = Vec::new();
+        self.atlas_count = 0;
         self._resident
             .shrink_to(self.rest.capacity() * size_of::<mesh::Entry>());
         // A standalone skin may still have live pointers into the payload.
@@ -395,11 +397,12 @@ impl Artwork {
         storage.trim(out);
     }
 
-    pub fn atlases(&self) -> impl Iterator<Item = ax_graphics::canvas::Atlas<'_>> {
+    pub fn atlases(&self) -> impl ExactSizeIterator<Item = ax_graphics::canvas::Atlas<'_>> {
         let mut bytes = self.atlases.as_slice();
-        std::iter::from_fn(move || {
-            (!bytes.is_empty()).then(|| atlas(&mut bytes).expect("validated atlas"))
-        })
+        (0..self.atlas_count).map(move |_| atlas(&mut bytes).expect("validated atlas"))
+    }
+    pub fn mesh_count(&self) -> usize {
+        usize::from(self.first.end != 0) + self.rest.len()
     }
     pub fn mesh(&self) -> Option<mesh::StaticMesh<'_>> {
         self.meshes().next()
@@ -411,10 +414,7 @@ impl Artwork {
         model_directory(self.models.as_ref().map_or(&[][..], |m| m.bytes.as_slice()))
     }
     fn groups(&self) -> impl Iterator<Item = (usize, Option<model::Model<'_>>)> {
-        groups(
-            usize::from(self.first.end != 0) + self.rest.len(),
-            self.models(),
-        )
+        groups(self.mesh_count(), self.models())
     }
     fn part(&self, index: usize) -> mesh::StaticMesh<'_> {
         raw_part(&self.mesh.bytes, self.rigs(), self.first, &self.rest, index)
@@ -625,6 +625,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let mut mesh_len = 0usize;
             let mut upload = 0usize;
             let mut images = atlases;
+            let mut atlas_count = 0;
             let mut previous = 2;
             while !images.is_empty() {
                 let at = mesh_at - images.len();
@@ -634,6 +635,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     return Err(invalid(at, "reserved, duplicate or unordered atlas ID"));
                 }
                 previous = image.id;
+                atlas_count += 1;
                 upload += image.pixels.len();
             }
             for _ in 0..count {
@@ -1040,6 +1042,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                         _resident: mesh_charge,
                     }),
                     atlases,
+                    atlas_count,
                     _graphics: Some(graphics),
                     _resident: art_charge,
                 },

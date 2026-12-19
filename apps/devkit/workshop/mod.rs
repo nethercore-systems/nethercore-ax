@@ -418,9 +418,9 @@ impl<'a> Screen<'a> {
         let atlas = budgets
             .reserve(Pool::PlannedGraphics, canvas::TEXTURE_BYTES)
             .map_err(|_| "atlas memory")?;
-        let upload = surface::Staging::for_bitmap(&display.device, &display.queue, budgets, &[])
+        let upload = surface::Staging::for_bitmap(&display.device, &display.queue, budgets, [])
             .map_err(|_| "upload memory")?;
-        let bitmap = upload.install_bitmap(display.format(), &[])?;
+        let bitmap = upload.install_bitmap(display.format(), [])?;
         window.request_redraw();
         let blit = Blit::new(&display.device, display.format(), true);
         let mut screen = Self {
@@ -691,12 +691,7 @@ impl<'a> Screen<'a> {
                 let bytes = image.pixels.len() + 8;
                 let (Ok(memory), Ok(staging)) = (
                     budgets.reserve(Pool::PlannedGraphics, bytes + canvas::TEXTURE_BYTES),
-                    surface::Staging::for_bitmap(
-                        &display.device,
-                        &display.queue,
-                        budgets,
-                        &atlases,
-                    ),
+                    surface::Staging::for_bitmap(&display.device, &display.queue, budgets, atlases),
                 ) else {
                     self.app.state.set("comparing", false)?;
                     self.app.state.set(
@@ -706,7 +701,7 @@ impl<'a> Screen<'a> {
                     self.window.request_redraw();
                     return Ok(());
                 };
-                self.compare = Some((staging.install_bitmap(display.format(), &atlases)?, memory));
+                self.compare = Some((staging.install_bitmap(display.format(), atlases)?, memory));
             }
             image.draw(&mut ui, size, rect);
         } else {

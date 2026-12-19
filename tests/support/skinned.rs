@@ -553,7 +553,22 @@ return {init=function() end, update=function() end, draw=draw}
     let before = view.joints.clone();
     skin.apply_binds(&mut view.joints[..6]).unwrap();
     assert_eq!(view.joints[..6], reference);
-    slot.unload();
+    // The near-plane work check needs these exact weighted corners even
+    // after surface data is gone, for both inline and shared rigs.
+    let faces: Vec<_> = rom
+        .meshes()
+        .map(|m| m.posed_triangles(&reference).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(faces.len(), parts);
+    assert!(faces.iter().all(|part| !part.is_empty()));
+    let (_, mut art) = slot.take_media().unwrap();
+    art.finish_upload();
+    assert!(
+        art.meshes()
+            .map(|m| m.posed_triangles(&reference).collect::<Vec<_>>())
+            .eq(faces)
+    );
+    drop(art);
     let retained = b.usage(Resident).live;
     assert!(retained > 0);
     assert_eq!(b.usage(PlannedGraphics).live, 0);
