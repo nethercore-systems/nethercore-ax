@@ -314,6 +314,9 @@ impl<'a> StaticMesh<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct ImportedMaterial {
     pub base: [f32; 4],
+    /// glTF MASK compares the product of base, texture and vertex alpha.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alpha_cutoff: Option<f32>,
     pub roughness: f32,
     pub metallic: f32,
     pub maps: [u32; 4],
@@ -327,6 +330,7 @@ impl ImportedMaterial {
     // The original three-map profile needed no extra bytes.
     pub const THREE_MAPS: Self = Self {
         base: [1.; 4],
+        alpha_cutoff: None,
         roughness: 1.,
         metallic: 1.,
         maps: [1, 2, 3, 0],
@@ -334,6 +338,12 @@ impl ImportedMaterial {
         double_sided: false,
         linear: false,
     };
+
+    // GPUs can flush a subnormal cutoff to zero, accepting even fully
+    // transparent texels. Reject such materials before either preview or play.
+    pub(super) fn valid_cutoff(cutoff: f32) -> bool {
+        cutoff == 0. || (cutoff > 0. && cutoff.is_normal())
+    }
 
     // An emitter and a dark finish may use the same physical image set.
     fn layers(self) -> [u32; 4] {
@@ -349,6 +359,9 @@ impl ImportedMaterial {
     const EMISSIVE: u8 = 32;
     const EMISSIVE_IMAGE: u8 = 64;
     const REUSE_BASE: u8 = 128;
+    // A layer cannot be both separate and reused. This otherwise invalid
+    // byte introduces a cutoff followed by the ordinary flags and factors.
+    const MASK: u8 = Self::EMISSIVE_IMAGE | Self::REUSE_BASE;
 
     fn write(self, bytes: &mut Vec<u8>) {
         bytes.extend(
@@ -371,6 +384,10 @@ impl ImportedMaterial {
         if self.emissive != [0.; 3] {
             flags |= Self::EMISSIVE;
         }
+        if let Some(cutoff) = self.alpha_cutoff {
+            bytes.push(Self::MASK);
+            bytes.extend(cutoff.to_le_bytes());
+        }
         bytes.push(flags);
         if flags & Self::EMISSIVE != 0 {
             bytes.extend(self.emissive.into_iter().flat_map(f32::to_le_bytes));
@@ -383,7 +400,16 @@ impl ImportedMaterial {
             .ok_or("short mesh material")?;
         let values: [f32; 6] =
             std::array::from_fn(|i| f32::from_le_bytes(data[4 * i..][..4].try_into().unwrap()));
-        let flags = data[24];
+        let (alpha_cutoff, flags, rest) = if data[24] == Self::MASK {
+            let (mask, rest) = rest.split_first_chunk::<5>().ok_or("short alpha cutoff")?;
+            let cutoff = f32::from_le_bytes(mask[..4].try_into().unwrap());
+            if !Self::valid_cutoff(cutoff) {
+                return Err("invalid alpha cutoff");
+            }
+            (Some(cutoff), mask[4], rest)
+        } else {
+            (None, data[24], rest)
+        };
         if !values.into_iter().all(|v| (0.0..=1.).contains(&v))
             || flags & Self::REUSE_BASE != 0
                 && (flags & Self::EMISSIVE_IMAGE != 0 || flags & 1 == 0)
@@ -417,6 +443,7 @@ impl ImportedMaterial {
         Ok(Self {
             emissive,
             base: values[..4].try_into().unwrap(),
+            alpha_cutoff,
             roughness: values[4],
             metallic: values[5],
             maps,

@@ -12,10 +12,12 @@ use gltf::{
 };
 use serde_json::value::RawValue;
 
-// Keep source tokens for the underflow diagnostic. A nonzero factor must
-// not silently turn into a black emitter during conversion.
+// A nonzero token can underflow before the typed glTF reader sees it.
+// Losing it turns an emitter black or a transparent cutout solid.
 #[derive(serde::Deserialize)]
-struct Emission {
+struct SourceFactors {
+    #[serde(rename = "alphaCutoff")]
+    cutoff: Option<Box<RawValue>>,
     #[serde(rename = "emissiveFactor")]
     factor: Option<[Box<RawValue>; 3]>,
     #[serde(default)]
@@ -28,7 +30,7 @@ struct Strength {
     value: Option<Box<RawValue>>,
 }
 
-fn emission_value(token: &RawValue, field: &str) -> Result<f64, String> {
+fn source_number(token: &RawValue, field: &str) -> Result<f64, String> {
     let raw = token.get();
     let value =
         serde_json::from_str::<f64>(raw).map_err(|_| format!("{field} requires a number"))?;
@@ -148,7 +150,7 @@ struct Maps<'a> {
     samplers: Vec<bool>,
     decoded: Vec<Vec<[u8; 4]>>,
     sizes: Vec<Option<[u32; 2]>>,
-    factors: Vec<Emission>,
+    factors: Vec<SourceFactors>,
     layers: std::collections::BTreeMap<LayerKey, usize>,
 }
 
@@ -178,11 +180,13 @@ impl Document {
         #[derive(serde::Deserialize)]
         struct Factors {
             #[serde(default)]
-            materials: Vec<Emission>,
+            materials: Vec<SourceFactors>,
         }
         let factors = if self.raw["materials"].as_array().is_some_and(|list| {
             list.iter().any(|m| {
-                m.get("emissiveFactor").is_some() || m["extensions"].get(super::STRENGTH).is_some()
+                m.get("alphaCutoff").is_some()
+                    || m.get("emissiveFactor").is_some()
+                    || m["extensions"].get(super::STRENGTH).is_some()
             })
         }) {
             serde_json::from_str::<Factors>(text)
@@ -273,12 +277,6 @@ impl Document {
         let material = &self.materials[index];
         let p = &material.pbr_metallic_roughness;
         let authored = &self.raw["materials"][index];
-        if let Some(cutoff) = authored.get("alphaCutoff") {
-            return Err(format!(
-                "alphaCutoff {cutoff} is unsupported; use OPAQUE or BLEND without a cutoff"
-            )
-            .into());
-        }
         for (slot, field) in [("normalTexture", "scale"), ("occlusionTexture", "strength")] {
             if let Some(value) = authored[slot].get(field)
                 && value.as_f64() != Some(1.)
@@ -303,12 +301,25 @@ impl Document {
         };
         let roughness = scalar("roughnessFactor")?;
         let metallic = scalar("metallicFactor")?;
-        let opaque = match material.alpha_mode {
-            Valid(AlphaMode::Blend) => false,
-            Valid(AlphaMode::Opaque) => true,
+        let cutoff = material.alpha_cutoff.unwrap_or_default().0;
+        if authored.get("alphaCutoff").is_some() {
+            let token = maps
+                .factors
+                .get(index)
+                .and_then(|f| f.cutoff.as_deref())
+                .ok_or("alphaCutoff requires a number")?;
+            let source = source_number(token, "alphaCutoff")?;
+            if !mesh::ImportedMaterial::valid_cutoff(cutoff) || (source != 0. && cutoff == 0.) {
+                return Err("alphaCutoff must be zero or a positive normal f32".into());
+            }
+        }
+        let (opaque, alpha_cutoff) = match material.alpha_mode {
+            Valid(AlphaMode::Opaque) => (true, None),
+            Valid(AlphaMode::Blend) => (false, None),
+            Valid(AlphaMode::Mask) => (false, Some(cutoff)),
             _ => {
                 return Err(format!(
-                    "alphaMode {} is unsupported; use BLEND or OPAQUE",
+                    "alphaMode {} is unsupported; use OPAQUE, MASK or BLEND",
                     authored["alphaMode"]
                 )
                 .into());
@@ -373,19 +384,19 @@ impl Document {
         }
         let mut factor = [0.; 3];
         let decoded = &maps.decoded;
-        let light = maps.factors.get(index);
-        if let Some(tokens) = light.and_then(|e| e.factor.as_ref()) {
+        let factors = maps.factors.get(index);
+        if let Some(tokens) = factors.and_then(|e| e.factor.as_ref()) {
             for (value, token) in factor.iter_mut().zip(tokens) {
-                *value = emission_value(token, "emissiveFactor")?;
+                *value = source_number(token, "emissiveFactor")?;
                 if !(0.0..=1.).contains(value) {
                     return Err("emissiveFactor must be in [0,1]".into());
                 }
             }
         }
-        let strength = light
+        let strength = factors
             .and_then(|e| e.extensions.get(super::STRENGTH))
             .and_then(|s| s.value.as_deref())
-            .map_or(Ok(1.), |token| emission_value(token, "emissiveStrength"))?;
+            .map_or(Ok(1.), |token| source_number(token, "emissiveStrength"))?;
         if strength < 0. {
             return Err("emissiveStrength must be a nonnegative number".into());
         }
@@ -418,6 +429,7 @@ impl Document {
         }
         let defaults = mesh::ImportedMaterial {
             base: color,
+            alpha_cutoff,
             metallic,
             roughness,
             maps: slots,
@@ -684,6 +696,11 @@ impl Document {
         source.normals = Some(ns);
         let mut packing = mesh::compact::Packing::default();
         if keep {
+            if input.material().alpha_mode() == AlphaMode::Mask
+                && let Some(colors) = &surface.colors
+            {
+                packing.preserve_alpha(colors);
+            }
             // The first primitive takes the layers. Following primitives need
             // only the grid for their UV error check.
             if paint.mapped() && paint.layers.is_empty() {

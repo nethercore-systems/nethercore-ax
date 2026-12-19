@@ -449,10 +449,14 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
             if asset.has_surface() {
                 flags |= Surface::VERTEX_COLOR;
             }
+            if m.alpha_cutoff.is_some() {
+                flags |= Surface::MASK;
+            }
             mesh.imported = Some((
                 Material::new([r, g, b], m.roughness, m.metallic).ok_or("mesh_material")?,
                 Surface {
                     opacity,
+                    alpha_cutoff: m.alpha_cutoff.unwrap_or_default(),
                     flags,
                     maps: m.maps,
                     emissive: m.emissive,

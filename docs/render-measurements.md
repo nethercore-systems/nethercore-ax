@@ -189,7 +189,7 @@ only the transfers in flight. If they exceed available staging, submit and
 drain between transfers, splitting a large image along layer and row boundaries.
 Each geometry buffer pair and each aligned image row must fit individually.
 Check those costs and device dimensions before upload.
-Batches using extra factors, tint or maps add 44 bytes per instance to the 72-byte
+Batches using extra factors, tint or maps add 48 bytes per instance to the 72-byte
 draw and reserve CPU and upload copies. The vertex stage forwards factors and
 map IDs as flat attributes. On Mesa 21.2.6 Lavapipe, reading the normal map ID
 from fragment storage produced a false variance spike along triangle edges
@@ -244,7 +244,10 @@ The v5 packer preserves triangle order. Use one UV set without transforms.
 [Draw with the imported settings](luau-reference.md#use-a-blender-material).
 The base RGBA, metallic and roughness factors are linear in [0,1] and multiply
 the optional base color and metallic-roughness maps. `BLEND` uses straight
-opacity. `OPAQUE` ignores alpha. A two-sided back reverses the mapped normal.
+opacity. `OPAQUE` ignores alpha. For `MASK`, compare the filtered base
+alpha times factor and vertex alpha against the cutoff. Equality passes.
+A survivor writes opaque color and depth. A discarded fragment writes
+neither. A two-sided back reverses the mapped normal.
 A one-sided back contributes neither color nor depth. A reflection in the
 world transform reverses winding too. Use unit normal scale and AO strength.
 Optional occlusion supplies R. Absent AO, roughness and metallic samples use
