@@ -48,7 +48,14 @@ fn invalid() -> Failure {
 
 impl Plan {
     pub fn read(arg: &str, ticks: u16, slots: usize, run: &mut Run<'_>) -> Result<Self> {
-        let (plan, hash) = if let Some((start, end)) = arg.split_once("..") {
+        // Reserve the complete decimal range syntax, even on overflow.
+        // Dots elsewhere belong to the ordinary file-name checks.
+        let tick = |s: &str| {
+            let digits = s.strip_prefix('+').unwrap_or(s);
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        };
+        let range = arg.split_once("..").filter(|(a, b)| tick(a) && tick(b));
+        let (plan, hash) = if let Some((start, end)) = range {
             (
                 Self {
                     version: 1,
