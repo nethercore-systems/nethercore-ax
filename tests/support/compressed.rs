@@ -234,6 +234,30 @@ fn independent_decode() {
             ))
         });
     }
+
+    // A losslessly widened FLAC should produce the same Opus packets and ROM.
+    let wide = dir.join("wide.flac");
+    let status = Command::new("ffmpeg")
+        .current_dir(dir)
+        .args([
+            "-v",
+            "error",
+            "-xerror",
+            "-i",
+            "one.flac",
+            "-sample_fmt",
+            "s32",
+            "-bits_per_raw_sample",
+            "24",
+        ])
+        .arg(&wide)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let master = fs::read(wide).unwrap();
+    assert_eq!(((master[20] & 1) << 4) | (master[21] >> 4), 24 - 1);
+    fs::write(dir.join("one.flac"), master).unwrap();
+    assert_eq!(build(dir).unwrap().bytes(), cart.bytes());
 }
 
 #[test]

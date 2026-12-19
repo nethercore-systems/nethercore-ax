@@ -348,6 +348,50 @@ fn check_matrix(reference: bool) {
 }
 
 #[test]
+fn master_precision() {
+    use wav_io::header::{SampleFormat, WavHeader};
+
+    let c = Case::empty("master-precision");
+    let dir = &c.root;
+    project(
+        dir,
+        "a={source='take.wav',usage='music'}\n[samples]\nb='take.wav'",
+    );
+    let path = dir.join("take.wav");
+    // Odd length exercises the pad after the final 24-bit sample. Play
+    // the same recording as a resident effect and a streamed track.
+    let mut samples: Vec<_> = (0..5797)
+        .map(|i| f32::from(tone(i, 44100, 440)) / 32768.)
+        .collect();
+    let mut h = WavHeader::new_mono_i16_cd();
+    fs::write(&path, wav_io::write_to_bytes(&h, &samples).unwrap()).unwrap();
+    let reference = build(dir).unwrap();
+    h.bits_per_sample = 24;
+    let mut wide = wav_io::write_to_bytes(&h, &samples).unwrap();
+    // The extensible header used by FFmpeg for a mono 24-bit master.
+    wide[16..20].copy_from_slice(&40u32.to_le_bytes());
+    wide[20..22].copy_from_slice(&0xfffeu16.to_le_bytes());
+    wide.splice(
+        36..36,
+        *b"\x16\0\x18\0\x04\0\0\0\x01\0\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71",
+    );
+    let riff_len = (wide.len() - 8) as u32;
+    wide[4..8].copy_from_slice(&riff_len.to_le_bytes());
+    fs::write(&path, &wide).unwrap();
+    assert_eq!(build(dir).unwrap().bytes(), reference.bytes());
+    wide[44] = 3; // A 24-bit word cannot carry an IEEE float.
+    fs::write(&path, wide).unwrap();
+    assert!(build(dir).err().unwrap().contains("take.wav"));
+    h.bits_per_sample = 32;
+    h.sample_format = SampleFormat::Float;
+    fs::write(&path, wav_io::write_to_bytes(&h, &samples).unwrap()).unwrap();
+    assert_eq!(build(dir).unwrap().bytes(), reference.bytes());
+    *samples.last_mut().unwrap() = f32::NAN;
+    fs::write(&path, wav_io::write_to_bytes(&h, &samples).unwrap()).unwrap();
+    assert!(build(dir).err().unwrap().contains("nonfinite WAV sample"));
+}
+
+#[test]
 fn sample_bank() {
     let c = Case::empty("sample-bank");
     let dir = &c.root;
