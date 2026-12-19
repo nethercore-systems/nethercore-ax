@@ -64,6 +64,7 @@
       "ax.record",
       "ax.rect",
       "ax.released",
+      "ax.sample_pose",
       "ax.session",
       "ax.sound",
       "ax.sprite",
@@ -131,7 +132,7 @@
       "error"
     ]
   },
-  "membership_sha256": "142fb6d3513d6dbe11d4a42c5d01db6304b3f86dae1e515c3e8610efb199414e",
+  "membership_sha256": "3bb797c42198ce13ea8e9f5a614ea0ec0fe97929a16b6a2b709fa9ec5b5db317",
   "packages": {
     "libm": {
       "checksum": "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981",

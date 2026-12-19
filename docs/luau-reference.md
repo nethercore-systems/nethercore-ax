@@ -200,16 +200,73 @@ local lamp = pose.Lamp
 
 ### Bind a motion
 
-Export the project, then run `ax-devkit inspect rom game.axrom`. Find the mesh ID. Under `clips`, match the display label and duration in `named` to the same row in `bindings`. Copy that key into a Luau constant. Flight's cyan kite uses this one.
+For ordinary playback, use a unique Blender animation name and a clock in seconds. This keeps working when you retime the motion or edit a key. AX clamps the time to each channel. Keep the tick counter, looping and hit-stop in Game.
 
 ```luau
-local rise = "@f0ab3e5df792f9ab91f5e07bbed848dc"
-ax.mesh("kite", world, nil, rise, seconds)
+ax.mesh("kite", world, nil, "Rise", seconds)
 ```
 
-A binding follows the same channels through a rename, reorder or new animation. Duplicate labels are fine. Identical motions on the same rig share a key. Changing targets, interpolation, times or values can change the key. Inspect the new export and update the constant after checking the pose. An absent key fails in draw. Use DevKit Play or a test with `--capture` to see the line and available choices.
+Export and run `ax-devkit inspect rom game.axrom`. Look under `mesh` for one mesh or find its ID in `meshes`. Match rows in `clips.named`, `clips.bindings` and `clips.ids`.
 
-For deliberate source-order selection, `ids` lists `clip-0`, `clip-1` and so on. Display labels such as `Rise` can repeat and cannot select a motion. Older single-clip assets with no `named` rows keep their explicit ID.
+* Names are exact and case-sensitive. Blank or duplicate names need an explicit key or ID.
+* To pin the motion across renames and reorders, use its binding. Flight's cyan kite uses `"@f0ab3e5df792f9ab91f5e07bbed848dc"`. Identical motions on the same rig share a binding. Editing targets, interpolation, times or values can change it. Inspect the new export and check the pose before updating the constant.
+* `clip-0`, `clip-1` and so on select by source order. Older single-clip assets without `named` use their explicit ID. Avoid names that look like positional IDs or a binding (`@` and 32 hex digits). Those forms are reserved. Unknown, stale and ambiguous selections fail in draw.
+
+### Attach a mesh to a joint
+
+For an attachment, draw the character with `ax.model` in place of `ax.mesh`. This draws one skinned mesh and returns that instance's read-only joint world transforms. The character world is already included. Position the badge at the joint origin in Blender, or compose a local offset after the joint transform.
+
+```luau
+local joints = ax.model("courier", world, {clips = {Run = seconds}})
+ax.mesh("tag", joints.Badge)
+```
+
+Use `local rig = ax.nodes("courier")` to inspect the read-only rest hierarchy, prepared before Game runs. The ROM report lists the same `joints` in parent-first order. For `i` from 1 to `rig.count`, `rig[i]` has a name, parent index (nil at the root), zero primitives and local translation, rotation and scale. Resolve `rig.index.Badge` again after reimport. A repeated name maps to false, a missing or empty name to nil. In either case use the numeric index in the hierarchy and returned world pose. Re-export older ROMs to include Blender joint names.
+
+### Mix two animations
+
+`ax.sample_pose(id)` returns a fresh, editable array of rest-local joint transforms. Pass a motion and seconds for an animated sample. Sampling draws nothing. Supply the full array to `ax.model` with `pose` instead of `clips`. Each joint needs a finite XYZ translation in metres, unit XYZW rotation and XYZ scale. You can add `glow` to either call to `ax.model`. The `nodes` override option belongs to rigid assemblies.
+
+This example fades from running into a jump. It interpolates translation and scale, takes the shorter rotation path and normalizes the result. It edits the first sample. Each character can use its own clocks and weight.
+
+```luau
+local rig = ax.nodes("courier")
+
+local function fade(a, b, weight, count)
+    if weight == 0 then return a end
+    if weight == 1 then return b end
+    for i = 1, count do
+        local left, right = a[i], b[i]
+        for j = 1, 3 do
+            left.translation[j] += weight * (right.translation[j] - left.translation[j])
+            left.scale[j] += weight * (right.scale[j] - left.scale[j])
+        end
+        local q, r = left.rotation, right.rotation
+        local dot = 0
+        for j = 1, 4 do dot += q[j] * r[j] end
+        local sign = if dot < 0 then -1 else 1
+        local squared = 0
+        for j = 1, 4 do
+            q[j] += weight * (sign * r[j] - q[j])
+            squared += q[j] * q[j]
+        end
+        local length = math.sqrt(squared)
+        for j = 1, 4 do q[j] /= length end
+    end
+    return a
+end
+
+local function drawRunner(world, runSeconds, jumpTicks)
+    local run = ax.sample_pose("courier", "Run", runSeconds)
+    local spring = ax.sample_pose("courier", "Spring", jumpTicks / 120)
+    local weight = math.clamp(jumpTicks / 12, 0, 1)
+    local pose = fade(run, spring, weight, rig.count)
+    local joints = ax.model("courier", world, {pose = pose})
+    ax.mesh("tag", joints.Badge)
+end
+```
+
+Call `drawRunner` in draw. The samples, world transforms and draw commands last for that view. Budget one unit per pose call, six per joint and, when sampling from the asset, one per joint per clip plus one per channel. A submitted skin also uses a 27-unit mesh row. Luau work and temporary tables share the normal draw and heap allowances. For a single clock or rest pose, skip the extra samples and use `ax.model` directly. Use `ax.mesh` when you need no attachments or edits. Keep hit windows and movement in update. Rollback replays update without drawing.
 
 ### Compatibility and fixtures
 

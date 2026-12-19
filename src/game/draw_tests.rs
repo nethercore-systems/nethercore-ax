@@ -529,8 +529,7 @@ fn recording_is_bounded_and_only_available_in_draw() {
                         asset: 0,
                         basis: glam::Mat3::IDENTITY.to_cols_array(),
                         rgb: Some(0xffffff),
-                        clip: 0,
-                        seconds: None,
+                        motion: Motion::Rest,
                         standard: None,
                         surface: Default::default(),
                     };
@@ -647,8 +646,7 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
                 asset: 0,
                 basis: glam::Mat3::IDENTITY.to_cols_array(),
                 rgb: Some(tint),
-                clip: 0,
-                seconds: None,
+                motion: Motion::Rest,
                 standard: None,
                 surface: Default::default(),
             });
@@ -658,8 +656,7 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
             asset: 0,
             basis: glam::Mat3::IDENTITY.to_cols_array(),
             rgb: Some(0xff0000),
-            clip: 0,
-            seconds: None,
+            motion: Motion::Rest,
             standard: None,
             surface: Default::default(),
         });
@@ -668,8 +665,7 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
             asset: 0,
             basis: glam::Mat3::IDENTITY.to_cols_array(),
             rgb: Some(0xffffff),
-            clip: 0,
-            seconds: None,
+            motion: Motion::Rest,
             standard: Some([0.8, f32::from(w1 == 9), f32::from(w2 == 9)]),
             surface: ax_graphics::Surface {
                 emission: if w1 == 9 { 2. } else { 0. },

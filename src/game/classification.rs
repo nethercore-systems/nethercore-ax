@@ -357,7 +357,7 @@ fn decision(profile: &str, path: &str) -> Value {
                 | "ax.query" | "ax.query_group" | "ax.listener" | "ax.loop" | "ax.sound"
                 | "ax.music" | "ax.stop_music" => "update only",
                 "ax.camera" | "ax.canvas" | "ax.sprite" | "ax.text" | "ax.mesh" | "ax.model"
-                | "ax.rect" | "ax.is_local" | "ax.light" => "draw only",
+                | "ax.sample_pose" | "ax.rect" | "ax.is_local" | "ax.light" => "draw only",
                 "ax.view" => "nil outside draw",
                 _ => "read-only Game API and context",
             },
@@ -480,7 +480,7 @@ fn insert(rows: &mut Surface, path: &str, row: Value) -> Result<(), String> {
 
 pub(super) const RESERVED: [&str; 5] = ["require", "loadstring", "loadfile", "dofile", "class"];
 pub(super) const MEMBERSHIP: &str =
-    "142fb6d3513d6dbe11d4a42c5d01db6304b3f86dae1e515c3e8610efb199414e";
+    "3bb797c42198ce13ea8e9f5a614ea0ec0fe97929a16b6a2b709fa9ec5b5db317";
 pub(super) const PROFILES: [&str; 8] = [
     "Game",
     "Editor.off",
@@ -512,7 +512,7 @@ pub(super) fn expand(up: &Surface) -> (Value, Surface, Value) {
         .collect();
     for path in "ax project editor_clock random_u16
         ax.camera ax.canvas ax.finish_match ax.held ax.input ax.is_local ax.light ax.listener ax.loop ax.mesh ax.model ax.music ax.nodes ax.pressed ax.query ax.query_group ax.random_u16
-        ax.record ax.rect ax.released ax.session ax.sound ax.sprite ax.stop_music ax.text ax.view
+        ax.record ax.rect ax.released ax.sample_pose ax.session ax.sound ax.sprite ax.stop_music ax.text ax.view
         project.list project.read project.edit project.undo project.redo project.save"
         .split_whitespace()
     {

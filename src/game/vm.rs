@@ -10,7 +10,7 @@ mod diagnostic;
 mod hud;
 mod models;
 
-use super::{Context, Fault, Game, Outcome, OutcomeKind, Screen, Sound, View};
+use super::{Context, Fault, Game, Motion, Outcome, OutcomeKind, Screen, Sound, View};
 use crate::{
     Sample,
     cartridge::scene::{Property, Scene},
@@ -31,7 +31,8 @@ pub(super) struct Vm {
     arena: Rc<Arena>,
     meter: Box<Meter>,
     hud: Box<hud::List>,
-    _models: Option<Rc<crate::cartridge::model::Table>>,
+    _models: Option<Rc<crate::cartridge::AssetBytes>>,
+    _skins: Option<Rc<crate::cartridge::AssetBytes>>,
     diagnostics: Option<Diagnostics>,
     #[cfg(test)]
     pub(super) calls: Vec<&'static str>,
@@ -98,17 +99,6 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
         {
             ffi::luaL_error(l, c"invalid or singular mesh transform".as_ptr());
         }
-        // A mesh row can also carry a positional ID. Resolve its canonical
-        // zero-based byte here without another guest call or a per-rig map.
-        if ffi::lua_type(l, 3) == ffi::LUA_TSTRING {
-            let mut len = 0;
-            let p = ffi::lua_tolstring(l, 3, &mut len);
-            let id = std::slice::from_raw_parts(p.cast::<u8>(), len);
-            if let Some(index) = crate::cartridge::Skin::position(id) {
-                ffi::lua_pushinteger(l, i64::from(index) + 1);
-                return 1;
-            }
-        }
     }
     0
 }
@@ -170,7 +160,11 @@ impl Vm {
         let mut nodes = 0;
         let mut catalog_work = rom.map_or(0, |r| r.samples().len() + 4 * r.stream_count());
         for (_, mesh, model) in assets() {
-            catalog_work += 3 + mesh.skin.map_or(0, |s| s.clip_count());
+            catalog_work += 3;
+            if let Some(skin) = mesh.skin {
+                nodes += skin.joint_count();
+                catalog_work += skin.joint_count() + skin.clip_count();
+            }
             if let Some(model) = model {
                 nodes += model.node_count;
                 catalog_work += model.node_count + model.clip_count;
@@ -195,9 +189,16 @@ impl Vm {
             report_load(&fault);
             return Err(fault);
         }
-        let motions: Vec<_> = assets()
-            .filter_map(|(_, mesh, _)| mesh.skin)
-            .flat_map(|skin| skin.bindings())
+        let skins = || assets().filter_map(|(_, mesh, _)| mesh.skin);
+        let motions: Vec<_> = skins()
+            .map(|skin| {
+                let ids: Vec<_> = if skin.named().is_some() {
+                    skin.clip_ids().collect()
+                } else {
+                    vec![]
+                };
+                (skin.motions(), ids)
+            })
             .collect();
         let groups = || rom.into_iter().flat_map(|r| r.models());
         let bindings: Vec<_> = groups().map(|m| m.bindings()).collect();
@@ -212,6 +213,9 @@ impl Vm {
             meter: Box::default(),
             hud: Box::default(),
             _models: rom.and_then(|r| r.models.clone()),
+            _skins: rom
+                .filter(|_| !motions.is_empty())
+                .map(|r| Rc::clone(&r.mesh)),
             diagnostics: diagnostics.clone(),
             #[cfg(test)]
             calls: Vec::new(),
@@ -228,7 +232,8 @@ impl Vm {
                 capture.attach(l);
             }
         }
-        let hierarchies = models::prepare(&mut vm, groups(), nodes).inspect_err(report_load)?;
+        let hierarchies =
+            models::prepare(&mut vm, groups(), skins(), nodes).inspect_err(report_load)?;
         let mut missing = None;
         vm.run("load", load_work as u32, |l| unsafe {
             ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
@@ -254,8 +259,9 @@ impl Vm {
             }
             ffi::lua_createtable(l, 0, 0);
             let mut count = 0;
-            let mut keys = motions.iter();
-            let mut models = bindings.iter().zip(&hierarchies);
+            let (rigid, skinned) = hierarchies.split_at(bindings.len());
+            let mut keys = motions.iter().zip(skinned);
+            let mut models = bindings.iter().zip(rigid);
             for (index, mesh, model) in assets() {
                 ffi::lua_pushlstring(l, mesh.id.as_ptr().cast(), mesh.id.len());
                 ffi::lua_createtable(l, 3, 0);
@@ -266,19 +272,11 @@ impl Vm {
                 if let Some(model) = model {
                     let (keys, &hierarchy) = models.next().expect("prepared hierarchy");
                     models::push(l, model, keys, hierarchy);
-                    ffi::lua_rawseti(l, -2, 5);
+                    ffi::lua_rawseti(l, -2, 3);
                 } else if let Some(skin) = mesh.skin {
-                    if skin.named().is_none() {
-                        ffi::lua_pushlstring(l, skin.clip.as_ptr().cast(), skin.clip.len());
-                        ffi::lua_rawseti(l, -2, 4);
-                    } else {
-                        ffi::lua_createtable(l, skin.clip_count() as _, 0);
-                        for (i, id) in keys.by_ref().take(skin.clip_count()).enumerate() {
-                            ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
-                            ffi::lua_rawseti(l, -2, (i + 1) as _);
-                        }
-                        ffi::lua_rawseti(l, -2, 3);
-                    }
+                    let ((bindings, ids), &hierarchy) = keys.next().expect("prepared skin");
+                    models::push_skin(l, skin, bindings, ids, hierarchy);
+                    ffi::lua_rawseti(l, -2, 3);
                 }
                 ffi::lua_rawset(l, -3);
                 count += 1;
@@ -482,6 +480,7 @@ impl Vm {
         let mut lights = None;
         let mut rects = Vec::new();
         let mut meshes = Vec::new();
+        let mut joints = Vec::new();
         let list = ptr::from_ref(&*self.hud);
         let mut canvas = None;
         let mut shared = false;
@@ -564,6 +563,10 @@ impl Vm {
             let total = ffi::lua_tointeger(l, -1) as usize;
             ffi::lua_pop(l, 1);
             reserve_rows(l, &mut available, &mut meshes, total);
+            ffi::lua_rawgeti(l, -1, -1);
+            let joint_count = ffi::lua_tointeger(l, -1) as usize;
+            ffi::lua_pop(l, 1);
+            reserve_rows(l, &mut available, &mut joints, joint_count);
             for i in 1..=ffi::lua_objlen(l, -1) {
                 if ffi::lua_rawgeti(l, -1, i as _) == ffi::LUA_TBUFFER {
                     // append fills the asset and transform from each posed node.
@@ -572,8 +575,7 @@ impl Vm {
                         basis: [0.; 9],
                         offset: [0.; 3],
                         rgb: None,
-                        clip: 0,
-                        seconds: None,
+                        motion: Motion::Rest,
                         standard: None,
                         surface: ax_graphics::Surface::default(),
                     };
@@ -619,13 +621,36 @@ impl Vm {
                     asset,
                     basis @ ..,
                 ] = values;
+                let motion = if ffi::lua_rawgeti(l, -1, (View::MESH_FIELDS + 1) as _)
+                    == ffi::LUA_TBUFFER
+                {
+                    let mut bytes = 0;
+                    let p = ffi::lua_tobuffer(l, -1, &mut bytes).cast::<[f32; 16]>();
+                    let start = joints.len();
+                    let count = bytes / size_of::<[f32; 16]>();
+                    if !bytes.is_multiple_of(size_of::<[f32; 16]>()) || count > joint_count - start
+                    {
+                        ffi::lua_error(l);
+                    }
+                    for k in 0..count {
+                        joints.push(p.add(k).read_unaligned());
+                    }
+                    Motion::Joints {
+                        start: start as _,
+                        count: count as _,
+                    }
+                } else if let Some(t) = seconds {
+                    Motion::Clip(clip as u8, t)
+                } else {
+                    Motion::Rest
+                };
+                ffi::lua_pop(l, 1);
                 let draw = super::MeshDraw {
                     asset: asset as usize,
                     basis,
                     offset: [x, y, z],
                     rgb: color,
-                    clip: clip as u8,
-                    seconds,
+                    motion,
                     standard: lit.then_some([rough, metal, spec]),
                     surface: ax_graphics::Surface {
                         opacity,
@@ -644,7 +669,7 @@ impl Vm {
                 }
                 ffi::lua_pop(l, 2);
             }
-            if meshes.len() != total {
+            if meshes.len() != total || joints.len() != joint_count {
                 ffi::lua_error(l);
             }
             ffi::lua_pop(l, 1);
@@ -681,6 +706,7 @@ impl Vm {
             shared,
             rects,
             meshes,
+            joints,
             canvas,
             hud,
         })

@@ -180,7 +180,7 @@ const TIMES: [[f32; 6]; 2] = [
 ];
 const METRES: f64 = 0.000002;
 const PIXELS: f64 = 1.;
-const ROM: &str = "590ab8b7a3eb05f5bbcc95389a231504ff5e246907dec9eea5158e4895c15515";
+const ROM: &str = "120ca1db69b56bb0e9d884a901e1efb273e9af12bc3c0c510ea76b57e3199c37";
 
 fn centers(clip: usize, time: f64) -> [DVec2; 2] {
     let tip = DVec2::new(0.625, 0.125);
@@ -411,8 +411,15 @@ fn skinned_gltf_moved() {
             [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]
         );
         assert_eq!(b.usage(PlannedGraphics).live, 8 * 44 + 12 * 4);
-        // Header, geometry, two length/name/duration records, one shared rig and five tracks.
-        let decoded = 43 + 400 + (6 + 11 + 6 + 5) + 4 + 5 * (64 + 46) + (46 + 54 + 38 + 126 + 38);
+        // Header, geometry, two clocks, five named joints and five tracks.
+        let labels = ["base", "pivot", "tip", "counter", "spare"];
+        for (i, name) in labels.iter().enumerate() {
+            assert_eq!(&view["mesh"]["joints"][i]["name"], name);
+        }
+        assert_eq!(view["mesh"]["joints"][2]["parent"], 2);
+        let names = 4 + labels.iter().map(|n| 4 + n.len()).sum::<usize>();
+        let decoded =
+            43 + 400 + (6 + 11 + 6 + 5) + 4 + names + 5 * (64 + 46) + (46 + 54 + 38 + 126 + 38);
         assert_eq!(b.usage(Resident).live, 35 + GAME.len() + decoded);
         assert!(report.contains(&format!("resident={decoded} planned_gpu=400")));
         assert_eq!(b.usage(Temporary).live, 0);
@@ -446,6 +453,65 @@ fn offset(doc: &Value, view: usize) -> usize {
 }
 
 #[test]
+fn skinned_attachment_after_unload() {
+    use ax_core::game::{Context, Delivery, Game, Motion};
+    ax_compile_worker();
+    let c = Case::new("skinned-attachment");
+    let dir = project(&c, "mesh.glb");
+    fs::write(
+        dir.join("main.luau"),
+        r#"
+local rig = ax.nodes("pickup")
+local tip = rig.index.tip
+assert(rig.count == 5 and rig[tip].parent == rig.index.pivot)
+local function draw()
+    local world = {1,0,0,0,1,0,0,0,1,3,0,0}
+    local localPose = ax.sample_pose("pickup", "Turn & snap", 0.75)
+    local a = ax.model("pickup", world, {pose=localPose})
+    assert(a.tip == a[tip] and a.tip[10] > 2)
+    localPose[tip].translation[3] += 1
+    local b = ax.model("pickup", world, {pose=localPose})
+    assert(b.tip[12] == a.tip[12] + 1 and b.pivot[12] == a.pivot[12])
+end
+return {init=function() end, update=function() end, draw=draw}
+"#,
+    )
+    .unwrap();
+    let cart = c.cwd.join("game.axrom");
+    export(&dir, &cart);
+    let ctx = Context {
+        version: 1,
+        mode: "pickup-duel".into(),
+        teams: vec![Some(1), Some(2)],
+        seed: 7,
+        params: [("spawn_distance".into(), 2)].into(),
+    };
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(fs::File::open(cart).unwrap(), Some(&ctx))
+        .unwrap();
+    let rom = slot.installed().unwrap();
+    let skin = rom.mesh().unwrap().skin.unwrap();
+    let mut reference = [[0.; 16]; 5];
+    skin.sample_clip(0, Some(0.75), &mut reference).unwrap();
+    let resident = b.usage(Resident).live;
+    let mut game = Game::from_rom(rom, &ctx, Delivery::Live).unwrap();
+    assert_eq!(b.usage(Resident).live, resident);
+    let mut view = game.draw(&[Some(1)]).unwrap().remove(0);
+    assert_eq!(view.meshes.len(), 2);
+    assert_eq!(view.meshes[1].motion, Motion::Joints { start: 5, count: 5 });
+    let before = view.joints.clone();
+    skin.apply_binds(&mut view.joints[..5]).unwrap();
+    assert_eq!(view.joints[..5], reference);
+    slot.unload();
+    assert!(b.usage(Resident).live > 0);
+    assert_eq!(b.usage(PlannedGraphics).live, 0);
+    assert_eq!(game.draw(&[Some(1)]).unwrap()[0].joints, before);
+    drop(game);
+    assert_eq!(b.usage(Resident).live, 0);
+}
+
+#[test]
 fn skinned_gltf_admission() {
     let mut c = Case::new("rig-admission");
     let dir = project(&c, "mesh.glb");
@@ -457,13 +523,16 @@ fn skinned_gltf_admission() {
     slot.read_rom(&good[..], None).unwrap();
     let live = || [Resident, Temporary, PlannedGraphics].map(|p| b.usage(p).live);
     let charges = live();
-    let at = good.len() - 412;
+    let at = good.len() - c.inspect()["mesh"]["stored"].as_u64().unwrap() as usize;
     assert_eq!(&good[at..at + 4], &[5, 0, 6, 44]);
     let stream = at + 43 + 4;
     let body = decompress_to_vec_zlib(&good[stream..good.len() - 32]).unwrap();
-    // Repair both checksums so the reader must inspect the second clip.
+    // Repair both checksums so the reader must inspect clips and joint names.
     let second = 400 + 2 + "Turn & snap".len() + 4;
+    let names = second + 2 + "Slide".len() + 4 + 4;
     for (pos, byte, reason) in [
+        (names, 1, "missing joint names"),
+        (names + 8, 255, "UTF-8"),
         (second + 1, 255, "truncated"),
         (second + 2, 255, "clip name"),
         (second + 2 + "Slide".len(), 1, "duration"),

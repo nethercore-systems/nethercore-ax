@@ -34,11 +34,6 @@ impl Trs {
     }
 }
 
-pub(crate) struct Table {
-    pub(super) bytes: Vec<u8>,
-    pub(super) _resident: super::budget::OwnedReservation,
-}
-
 pub(super) struct Source {
     pub nodes: Vec<Part>,
     pub clips: Vec<String>,
@@ -55,7 +50,7 @@ pub(super) struct Part {
     pub channels: Vec<Channel>,
 }
 
-fn word(n: usize) -> Result<[u8; 4]> {
+pub(super) fn word(n: usize) -> Result<[u8; 4]> {
     Ok(u32::try_from(n)
         .map_err(|_| "model size exceeds u32")?
         .to_le_bytes())
@@ -122,12 +117,12 @@ fn number(bytes: &mut &[u8]) -> Result<usize> {
     Ok(u32::from_le_bytes(take(bytes, 4)?.try_into().unwrap()) as usize)
 }
 
-fn block<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8]> {
+pub(super) fn block<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8]> {
     let len = number(bytes)?;
     take(bytes, len)
 }
 
-fn name<'a>(bytes: &mut &'a [u8]) -> Result<&'a str> {
+pub(super) fn name<'a>(bytes: &mut &'a [u8]) -> Result<&'a str> {
     std::str::from_utf8(block(bytes)?).map_err(|_| "invalid UTF-8 in model")
 }
 
@@ -150,6 +145,35 @@ pub(crate) struct Bindings<'a> {
     pub keys: Vec<String>,
     /// One-based clip slot by name. Zero marks an ambiguous name.
     pub named: std::collections::BTreeMap<&'a str, u32>,
+}
+
+impl<'a> Bindings<'a> {
+    pub(super) fn labels(
+        names: impl Iterator<Item = &'a str>,
+    ) -> std::collections::BTreeMap<&'a str, u32> {
+        let mut labels = std::collections::BTreeMap::new();
+        for (i, name) in names.enumerate() {
+            labels
+                .entry(name)
+                .and_modify(|v| *v = 0)
+                .or_insert((i + 1) as u32);
+        }
+        labels
+    }
+
+    pub(super) fn new(
+        keys: Vec<String>,
+        mut named: std::collections::BTreeMap<&'a str, u32>,
+    ) -> Self {
+        // A stale explicit binding must never retarget by name.
+        named.retain(|name, _| {
+            !name.trim().is_empty()
+                && !name
+                    .strip_prefix('@')
+                    .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+        Self { keys, named }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -351,13 +375,7 @@ impl<'a> Model<'a> {
     /// Blender resampling. With ambiguous labels, pin the exact motion instead.
     /// The same decision also determines which labels can select a clock.
     pub fn bindings(self) -> Bindings<'a> {
-        let mut labels = std::collections::BTreeMap::new();
-        for (i, (name, _)) in self.clips().enumerate() {
-            labels
-                .entry(name)
-                .and_modify(|v| *v = 0)
-                .or_insert((i + 1) as u32);
-        }
+        let labels = Bindings::labels(self.clips().map(|(name, _)| name));
         let mut hashes: Vec<_> = self
             .clips()
             .map(|(name, _)| {
@@ -390,17 +408,10 @@ impl<'a> Model<'a> {
                 }
             }
         }
-        // Never let a stale binding retarget by name.
-        labels.retain(|name, _| {
-            !name.trim().is_empty()
-                && !name
-                    .strip_prefix('@')
-                    .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-        });
-        Bindings {
-            keys: hashes.into_iter().map(|(h, _)| skin::binding(h)).collect(),
-            named: labels,
-        }
+        Bindings::new(
+            hashes.into_iter().map(|(h, _)| skin::binding(h)).collect(),
+            labels,
+        )
     }
 }
 

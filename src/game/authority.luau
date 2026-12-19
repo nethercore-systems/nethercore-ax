@@ -134,13 +134,6 @@ end
 return function(ctx, records, assets, assetCount, bank, tracks, query, env, guestChunk)
     local defaultID, default = next(assets)
     default = default or {0, 0}
-    local function unknown_clip(mesh, clips)
-        local choices = {}
-        for i = 1, math.min(3, #clips) do
-            choices[i] = "clip-" .. (i - 1) .. " " .. clips[i]
-        end
-        error("Unknown clip on " .. mesh .. ". See clips.bindings in ax-devkit inspect rom. Try " .. table.concat(choices, ", "))
-    end
     local camera, lights, sunLimit
     local suns = 0
     local function position(v)
@@ -330,7 +323,13 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
         end
         return hits, nil
     end
-    local ax = table.freeze({
+    local function clip_slot(data, id, key, caller)
+        local slot = data.clips[key] or (data.named and data.named(key))
+        if not slot or slot == 0 then record("clip", id, key, slot, caller) end
+        return slot
+    end
+    local ax
+    ax = table.freeze({
         music = music,
         stop_music = stop_music,
         sound = function(id, sample, options) voice(1, id, sample, options) end,
@@ -431,22 +430,35 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             camera = {eye[1],eye[2],eye[3],target[1],target[2],target[3],if mode == "perspective" then vertical else -vertical,near,far}
         end,
         nodes = function(id)
-            local asset = assets[id]
-            assert(asset and asset[5], "expected a model ID, see [models] in ax.toml")
-            return asset[5].nodes
+            local data = assets[id] and assets[id][3]
+            assert(data, "expected a model or skinned mesh ID")
+            return data.nodes
+        end,
+        sample_pose = function(id, clip, seconds)
+            assert(meshes, "sample_pose requires draw")
+            local data = assets[id] and assets[id][3]
+            assert(data and data.pose, "expected a skinned mesh ID")
+            local slot
+            if clip ~= nil or seconds ~= nil then
+                slot = clip_slot(data, id, clip, 2)
+                assert(position(seconds), "expected finite clip seconds")
+            end
+            return data.pose(data.nodes, nil, slot, seconds, nil, meshes[0] + 1)
         end,
         model = function(id, world, options)
             assert(meshes, "model requires draw")
-            local data = assets[id] and assets[id][5]
-            assert(data, "expected a model ID, see [models] in ax.toml")
+            local data = assets[id] and assets[id][3]
+            assert(data, "expected a model or skinned mesh ID")
             assert(type(world) == "table" and #world == 12, "expected affine model world")
-            local clocks, overrides, surface
+            local clocks, overrides, surface, slot, time, pose
             if options ~= nil then
                 assert(type(options) == "table", "expected model options")
                 for kind, values in next, options do
                     if kind == "glow" then
                         local strength = glow(values)
-                        if strength > 0 then
+                        if data.pose then
+                            surface = {glow=strength}
+                        elseif strength > 0 then
                             record("mesh", meshes[0] + 1, nil, nil)
                             surface = {[9] = 1, [10] = 1, [11] = strength}
                         end
@@ -454,14 +466,21 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                         assert(type(values) == "table", "expected clips table")
                         clocks = {}
                         for key, seconds in next, values do
-                            local slot = data.clips[key] or (data.named and data.named(key))
-                            if not slot or slot == 0 or clocks[slot] ~= nil then
-                                record("clip", id, key, slot)
-                            end
+                            local index = clip_slot(data, id, key, 0)
+                            if clocks[index] ~= nil then record("clip", id, key, index, 0) end
                             assert(position(seconds), "expected finite model clip seconds")
-                            clocks[slot] = seconds
+                            if data.pose then
+                                assert(not slot, "use ax.sample_pose to mix skeletal clips")
+                                slot, time = index, seconds
+                            end
+                            clocks[index] = seconds
                         end
+                    elseif kind == "pose" then
+                        assert(data.pose and type(values) == "table" and #values == data.nodes.count,
+                            "expected one local transform per joint")
+                        pose = values
                     elseif kind == "nodes" then
+                        assert(not data.pose, "edit local joints with ax.sample_pose")
                         assert(type(values) == "table", "expected nodes table")
                         overrides = {}
                         for name, part in next, values do
@@ -481,17 +500,26 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                             overrides[index] = {part.translation, part.rotation, part.scale, part.visible == false}
                         end
                     else
-                        error("expected clips, nodes or glow in model options")
+                        error("expected clips, nodes, pose or glow in model options")
                     end
                 end
+            end
+            if data.pose then
+                assert(not (pose and clocks), "use either pose or clips")
+                local matrices, joints = data.pose(data.nodes, world, slot, time, pose, meshes[0] + 1)
+                ax.mesh(id, world, surface)
+                meshes[#meshes][27] = matrices
+                meshes[-1] += data.nodes.count
+                for name, index in next, data.nodes.index do
+                    if index then joints[name] = joints[index] end
+                end
+                return table.freeze(joints)
             end
             return data.submit(meshes, world, clocks, overrides, surface, true)
         end,
         mesh = function(x, y, z, rgb, clip, seconds)
             assert(meshes, "mesh requires draw")
             local named = type(x) == "string"
-            -- The named form takes the clip in argument four. The row charge
-            -- returns a positional slot when the caller used a clip-N ID.
             local id, asset, world = defaultID, default, nil
             if named then
                 id, asset, world = x, assets[x], y
@@ -500,8 +528,9 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             else
                 assert(assetCount <= 1, "specify a mesh ID")
             end
-            local row = record("mesh", meshes[0] + 1, clip, if asset[5] then nil else world)
-            local imageCount, clips = asset[2], asset[3]
+            local imageCount, data = asset[2], asset[3]
+            local submit = data and data.submit
+            record("mesh", meshes[0] + 1, nil, if submit then nil else world)
             local roughness, metallic, specular
             local opacity, ao, emission, tint = 1, 1, 0, 0
             local baseMap, orme, normal = 0, 0, 0
@@ -513,7 +542,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             elseif material then
                 for key, value in next, material do
                     if key == "base_map" or key == "orme" or key == "normal" then
-                        assert(not asset[5], "model parts own their image layers")
+                        assert(not submit, "model parts own their image layers")
                         assert(integer(value, 1, imageCount), "unknown mesh image")
                     elseif key == "vertex_color" then
                         assert(type(value) == "boolean")
@@ -534,20 +563,15 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             assert((world or (position(x) and position(y) and position(z))) and (rgb == nil or integer(rgb, 0, 16777215)))
             local index = 0
             if clip ~= nil or seconds ~= nil then
-                if clips then
-                    row = row or table.find(clips, clip)
-                    if not row or row > #clips then unknown_clip(id, clips) end
-                    index = row - 1
-                elseif not asset[4] or clip ~= asset[4] then
-                    error(if asset[4] then "Expected clip " .. asset[4] else "this mesh has no clips")
-                end
+                assert(data and data.pose, "this mesh has no clips")
+                index = clip_slot(data, id, clip, 1) - 1
                 assert(position(seconds), "expected finite clip seconds")
             end
             local entry = {x, y, z, rgb, seconds, roughness, metallic, specular,
                 opacity, ao, emission, tint, baseMap, orme, normal, index, asset[1],
                 1,0,0,0,1,0,0,0,1}
-            if asset[5] then
-                asset[5].submit(meshes, world or {1,0,0,0,1,0,0,0,1,x,y,z}, nil, nil, entry, false)
+            if submit then
+                submit(meshes, world or {1,0,0,0,1,0,0,0,1,x,y,z}, nil, nil, entry, false)
             else
                 if world then table.move(world, 1, 9, 18, entry) end
                 meshes[#meshes + 1] = entry
@@ -608,7 +632,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
         }
         freeze_tree(view)
         -- Each model occupies one list entry but may emit many primitives.
-        rects, meshes, hud, rectLimit, record = {}, {[0]=0}, 0, capacity, charge
+        rects, meshes, hud, rectLimit, record = {}, {[0]=0, [-1]=0}, 0, capacity, charge
         draw()
         return rects, meshes, hud, canvasWidth, canvasHeight, camera, lights, view.shared
     end

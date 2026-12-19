@@ -12,7 +12,7 @@ use ax_core::cartridge::{
     Rom, StaticMesh,
     budget::{Pool, Reservation},
 };
-use ax_core::game::{MeshDraw, Screen};
+use ax_core::game::{MeshDraw, Motion, Screen};
 use ax_core::input::MAX_SLOTS;
 use ax_graphics::{
     Blit, DEPTH, Draw, HDR, Material, MeshPass, MeshView, Surface, Targets, attachment,
@@ -658,8 +658,21 @@ impl<'a> Scene<'a> {
                 let pose: &[[f32; 16]] = if let Some(skin) = asset.skin {
                     let (pose, rest) = remaining.split_at_mut(skin.joint_count());
                     remaining = rest;
-                    skin.sample_clip(draw.clip.into(), draw.seconds, pose)
-                        .map_err(|_| unsupported("pose_range"))?;
+                    match draw.motion {
+                        Motion::Rest => skin.sample(None, pose),
+                        Motion::Clip(clip, t) => skin.sample_clip(clip.into(), Some(t), pose),
+                        Motion::Joints { start, count } => {
+                            let start = start as usize;
+                            let matrices = view
+                                .joints
+                                .get(start..start + count as usize)
+                                .filter(|m| m.len() == pose.len())
+                                .ok_or_else(|| unsupported("pose_range"))?;
+                            pose.copy_from_slice(matrices);
+                            skin.apply_binds(pose)
+                        }
+                    }
+                    .map_err(|_| unsupported("pose_range"))?;
                     pose
                 } else {
                     &[]
