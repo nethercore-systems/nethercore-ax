@@ -52,21 +52,17 @@ impl Meter {
         self.deadline.set(None);
     }
 
-    pub(crate) fn query_room(&self, workspace: usize) -> usize {
-        let growth = workspace.saturating_sub(self.query_workspace.get());
-        QUERY_BYTES.saturating_sub(self.query_bytes.get() + growth)
-    }
-
     // Results can survive a call. Native group scans never overlap, so only
     // growth of their workspace adds to the update's cumulative reservation.
     pub(crate) fn reserve_query(
         &self,
         payload: usize,
         workspace: usize,
+        keep_free: usize,
     ) -> std::result::Result<(), usize> {
         let growth = workspace.saturating_sub(self.query_workspace.get());
         let bytes = payload + growth;
-        if bytes > QUERY_BYTES - self.query_bytes.get() {
+        if bytes + keep_free > QUERY_BYTES - self.query_bytes.get() {
             return Err(bytes);
         }
         self.query_workspace

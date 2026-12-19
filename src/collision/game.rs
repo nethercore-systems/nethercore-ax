@@ -144,9 +144,9 @@ impl Query {
                     return Err(INVALID);
                 }
                 let bytes = n * size_of::<Vector>();
-                if let Some(base) = budget.group {
+                if let Some(group) = &budget.group {
                     // The group reuses the same point vector for every target.
-                    budget.scratch(0, base + bytes)?;
+                    budget.scratch(0, group.workspace + bytes)?;
                 } else {
                     budget.scratch(bytes, 0)?;
                 }
@@ -482,6 +482,12 @@ unsafe fn exclusions(l: State, max: usize) -> Result<usize> {
     }
 }
 
+struct Group {
+    workspace: usize,
+    reply: usize,
+    full_reply: usize,
+}
+
 // Count through the first refused charge so diagnostics include headers,
 // filters and any initial contacts, even on a failed tick.
 struct Budget<'a> {
@@ -490,9 +496,7 @@ struct Budget<'a> {
     targets: Option<usize>,
     cost: u32,
     refused: Option<usize>,
-    // Fixed workspace for a group. Single requests retain their original
-    // cumulative reservations, including each point list.
-    group: Option<usize>,
+    group: Option<Group>,
 }
 
 impl Budget<'_> {
@@ -503,13 +507,17 @@ impl Budget<'_> {
 
     fn reserve(&mut self, n: usize, bytes: usize, work: usize) -> Result<()> {
         self.targets = Some(n);
-        self.scratch(bytes, self.group.unwrap_or(0))?;
+        self.scratch(bytes, self.group.as_ref().map_or(0, |g| g.workspace))?;
         self.charge(work as u32)
     }
 
     fn scratch(&mut self, payload: usize, workspace: usize) -> Result<()> {
-        if let Err(bytes) = self.meter.reserve_query(payload, workspace) {
-            self.refused = Some(bytes);
+        // A group initially needs one empty list per row. Both a larger
+        // hull and the first hit in a row can make the reply impossible.
+        // Report the full request but commit no output until the scan ends.
+        let pending = self.group.as_ref().map_or(0, |g| g.reply);
+        if let Err(bytes) = self.meter.reserve_query(payload, workspace, pending) {
+            self.refused = Some(bytes + self.group.as_ref().map_or(0, |g| g.full_reply));
             return Err(c"budget");
         }
         Ok(())
@@ -639,6 +647,12 @@ impl<const K: usize> Scan<K> {
             return Err(INVALID);
         }
         if self.count < K {
+            if let Some(group) = &mut scratch.budget.group {
+                // Every group is nearest-only. Replacing this hit later
+                // cannot reduce its reserved output size.
+                group.reply += self.req.query.output_bytes() - RESULT_LIST;
+                scratch.budget.scratch(0, 0)?;
+            }
             self.hits[self.count] = hit;
             self.count += 1;
         } else if self.req.order(&hit, &self.hits[0]).is_lt() {
@@ -818,18 +832,13 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
         } else {
             0
         };
-        let workspace = (ARENA + total) * size_of::<u32>() + M * ROW + contacts;
-        budget.group = Some(workspace);
-        // If even empty lists cannot fit, refuse the full request now.
-        // Otherwise reserve only the scan and price the actual reply below.
-        let room = budget.meter.query_room(workspace);
-        let upfront = if count * RESULT_LIST > room {
-            rows.iter().map(|row| row.req.query.output_bytes()).sum()
-        } else {
-            0
-        };
+        budget.group = Some(Group {
+            workspace: (ARENA + total) * size_of::<u32>() + M * ROW + contacts,
+            reply: count * RESULT_LIST,
+            full_reply: rows.iter().map(|row| row.req.query.output_bytes()).sum(),
+        });
         let bodies = if rays { 0 } else { 16 * count };
-        budget.reserve(n, upfront, bodies + 2 * total)?;
+        budget.reserve(n, 0, bodies + 2 * total)?;
         // A driver usually excludes only itself. Pack all the lists into one
         // reservation, then release it before allocating any guest tables.
         let mut ids = vec![0; total];
@@ -843,17 +852,10 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
         }
         scan::<ARENA, 1>(l, n, rows, &ids, budget)?;
         drop(ids);
-        // Scan already holds the nearest hits in its reserved rows. Price the
-        // whole reply before allocating any Luau tables. A refusal spends no
-        // result bytes, so the caller can retry with a smaller group.
-        let outputs = rows
-            .iter()
-            .map(|row| match row.count {
-                0 => RESULT_LIST,
-                _ => row.req.query.output_bytes(),
-            })
-            .sum();
-        budget.scratch(outputs, 0)?;
+        // The reserved rows hold all nearest hits. Commit the whole reply
+        // before allocating any Luau tables.
+        let reply = budget.group.take().unwrap().reply;
+        budget.scratch(reply, 0)?;
         ffi::lua_createtable(l, count as _, 0);
         for (i, row) in rows.iter_mut().enumerate() {
             row.push(l);
