@@ -24,7 +24,7 @@ fn one_large_or_many_small_with_overlapping_staging() {
                 for _ in 0..count {
                     let _transcode = b.reserve(Temporary, 2 * MIB)?;
                     let _mips = b.reserve(Temporary, MIB)?;
-                    let bytes = black_box(134_217_728 / count);
+                    let bytes = black_box(256 * MIB / count);
                     assets.push((
                         b.reserve(Resident, bytes)?,
                         b.reserve(PlannedGraphics, bytes)?,
@@ -33,7 +33,7 @@ fn one_large_or_many_small_with_overlapping_staging() {
                 Ok::<_, Pool>(assets)
             })
             .unwrap();
-            assert_eq!(usage(&b).map(|u| u.live), [128 * MIB, 0, 128 * MIB]);
+            assert_eq!(usage(&b).map(|u| u.live), [256 * MIB, 0, 256 * MIB]);
             black_box(slot.installed().unwrap());
             slot.unload();
         }
@@ -43,7 +43,7 @@ fn one_large_or_many_small_with_overlapping_staging() {
             usage(&b)
         );
         assert_eq!(usage(&b).map(|u| u.live), [0; 3]);
-        assert_eq!(usage(&b).map(|u| u.peak), [128 * MIB, 3 * MIB, 128 * MIB]);
+        assert_eq!(usage(&b).map(|u| u.peak), [256 * MIB, 3 * MIB, 256 * MIB]);
     }
 }
 
@@ -51,9 +51,9 @@ fn one_large_or_many_small_with_overlapping_staging() {
 fn fitting_package_cannot_borrow_for_expansion_or_replace_on_failure() {
     let file = vec![0; MIB];
     for (pool, limit) in [
-        (Resident, 128 * MIB),
+        (Resident, 256 * MIB),
         (Temporary, 4 * MIB),
-        (PlannedGraphics, 128 * MIB),
+        (PlannedGraphics, 256 * MIB),
     ] {
         let b = Budgets::new(4 * MIB);
         let mut slot = CartridgeSlot::new(&b);

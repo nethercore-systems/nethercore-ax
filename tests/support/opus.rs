@@ -383,7 +383,7 @@ fn refusals_and_replacement() {
             .is_host_error()
     );
     drop(one);
-    let pressure = b.reserve(Pool::Resident, (128 << 20) - 2 * live).unwrap();
+    let pressure = b.reserve(Pool::Resident, (256 << 20) - 2 * live).unwrap();
     let one = b.reserve(Pool::Resident, 1).unwrap();
     assert!(
         slot.read_rom(good.as_slice(), None)

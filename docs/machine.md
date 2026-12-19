@@ -23,8 +23,8 @@ The [19 December working profile](https://github.com/nethercore-systems/netherco
 | Update | 15,000 work units per tick, including each resimulated tick |
 | Draw | 25,000 work units per view |
 | Collision scratch | 1 MiB of reusable native storage. Result tables use the Game heap. |
-| Decoded immutable assets | 256 MiB approved, 128 MiB enforced until [#46](https://github.com/nethercore-systems/nethercore-ax/issues/46) lands |
-| Game graphics | 256 MiB approved, 128 MiB including display targets until #46 lands |
+| Decoded immutable assets | 256 MiB |
+| Game graphics | 256 MiB |
 | Simulation | Fixed 120 Hz; rendering independent, uncapped by simulation |
 | Prediction | 100–150 ms |
 | Players | 1–16 |

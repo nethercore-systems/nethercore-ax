@@ -13,7 +13,7 @@ use ax_core::{
     cartridge::budget::{Budgets, Pool, Reservation},
     host::{HostVm, charge_native},
 };
-use ax_graphics::{Blit, Draw, Material, MeshPass, MeshView, Surface, Targets};
+use ax_graphics::{Blit, Draw, Material, MeshPass, MeshView, Surface};
 use ax_graphics::{
     attachment,
     canvas::{self, Bitmap, Canvas, Frame, Quad},
@@ -666,13 +666,6 @@ impl<'a> Screen<'a> {
             defer();
             return Ok(());
         }
-        let Ok(replacement) = (self.native.output.as_ref().map(|c| c.0) != Some(size))
-            .then(|| budgets.reserve(Pool::PlannedGraphics, width as usize * height as usize * 4))
-            .transpose()
-        else {
-            defer();
-            return Ok(());
-        };
         let picture = self
             .app
             .tests
@@ -684,14 +677,12 @@ impl<'a> Screen<'a> {
         let texels = canvas.texels(&quads)
             + picture.map_or(0, |(image, _)| Frame::texel_capacity(image.sprite(), size));
         let count = quads.len() + extra;
-        let Ok(_cpu) = budgets.reserve(
-            Pool::Temporary,
-            count * Frame::CPU_PER_QUAD + texels * size_of::<u32>(),
-        ) else {
+        let Ok((mut ui, _plan)) =
+            surface::hud_frame(&self.native.display.device, budgets, count, texels)
+        else {
             defer();
             return Ok(());
         };
-        let mut ui = Frame::with_texels(count, texels);
         ui.view(size, canvas, &quads);
         if let Some((image, rect)) = picture {
             let atlases = image.atlases();
@@ -721,7 +712,7 @@ impl<'a> Screen<'a> {
         } else {
             self.compare = None;
         }
-        let bytes = ui.bytes() + ui.texel_bytes();
+        let bytes = ui.planned_bytes();
         let (Ok(_gpu), Ok(_upload)) = (
             budgets.reserve(Pool::PlannedGraphics, bytes),
             budgets.reserve(Pool::Temporary, bytes),
@@ -729,7 +720,11 @@ impl<'a> Screen<'a> {
             defer();
             return Ok(());
         };
-        let Some(frame) = self.native.acquire(&self.window, size, replacement)? else {
+        let Some(frame) = self.native.acquire(&self.window, size, budgets)? else {
+            return Ok(());
+        };
+        let Ok(ui) = surface::hud_upload(&self.native.display.device, &ui) else {
+            defer();
             return Ok(());
         };
         let display = &self.native.display;
@@ -790,21 +785,20 @@ impl<'a> Screen<'a> {
 }
 
 impl App {
-    fn preview_target(
+    fn preview_target<T>(
         budgets: &Budgets,
         mut size: [u32; 2],
         buffers: usize,
-        fits: impl Fn([u32; 2]) -> bool,
-    ) -> Option<([u32; 2], Reservation<'_>)> {
+        try_make: impl Fn([u32; 2]) -> Option<T>,
+    ) -> Option<(T, [Reservation<'_>; 2])> {
+        let draw = budgets
+            .reserve(Pool::PlannedGraphics, MeshPass::VIEW_BYTES + buffers)
+            .ok()?;
         while !size.contains(&0) {
             let pixels = size[0] as usize * size[1] as usize;
-            if fits(size)
-                && let Ok(charge) = budgets.reserve(
-                    Pool::PlannedGraphics,
-                    pixels * 12 + MeshPass::VIEW_BYTES + buffers,
-                )
-            {
-                return Some((size, charge));
+            let display = budgets.reserve(Pool::Display, pixels * 12).ok()?;
+            if let Some(target) = try_make(size) {
+                return Some((target, [draw, display]));
             }
             size = size.map(|n| n / 2);
         }
@@ -819,7 +813,7 @@ impl App {
         (blit, assets, model): (&Blit, &[Placement<'_>], Option<&rom::Model<'_>>),
         [width, height]: [u32; 2],
         budgets: &'a Budgets,
-    ) -> Result<Option<Reservation<'a>>> {
+    ) -> Result<Option<[Reservation<'a>; 2]>> {
         let s = &self.state;
         let rect: [f32; 4] = s.get("view")?;
         let [x, y, w, h] = rect;
@@ -959,35 +953,31 @@ impl App {
             if draws.is_empty() {
                 return Ok(None);
             }
-            let Some((size, charge)) =
+            let Some((target, charge)) =
                 Self::preview_target(budgets, [w as u32, h as u32], buffers, |size| {
-                    if surface::fits_frame(size[0] as usize * size[1] as usize, triangles, 0) {
-                        return true;
-                    }
-                    let mut remaining = surface::MAX_TRIANGLE_PIXELS;
-                    for (&(id, part), draw) in indices.iter().zip(&draws) {
-                        let part = &assets[id].parts[part].0;
-                        let Ok((cost, _)) = part.footprint.project(
-                            clip,
-                            draw.offset(),
-                            Mat3::from_cols_array(&draw.basis),
-                            pose,
-                            part.mesh.triangles(1),
-                            Some(size),
-                        ) else {
-                            return false;
-                        };
-                        if cost > remaining {
-                            return false;
+                    if !surface::fits_frame(size[0] as usize * size[1] as usize, triangles, 0) {
+                        let mut remaining = surface::MAX_TRIANGLE_PIXELS;
+                        for (&(id, part), draw) in indices.iter().zip(&draws) {
+                            let part = &assets[id].parts[part].0;
+                            let (cost, _) = part
+                                .footprint
+                                .project(
+                                    clip,
+                                    draw.offset(),
+                                    Mat3::from_cols_array(&draw.basis),
+                                    pose,
+                                    part.mesh.triangles(1),
+                                    Some(size),
+                                )
+                                .ok()?;
+                            remaining = remaining.checked_sub(cost)?;
                         }
-                        remaining -= cost;
                     }
-                    true
+                    surface::targets(device, size, false).ok()
                 })
             else {
                 return Ok(None);
             };
-            let target = Targets::new(device, size);
             let mesh_view = MeshView {
                 clip,
                 eye: if overhead { Vec3::Y } else { Vec3::Z },

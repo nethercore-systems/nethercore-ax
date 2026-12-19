@@ -386,7 +386,7 @@ fn sample_bank() {
     let live = report.resident_bytes();
     assert_eq!(budgets.usage(Pool::Resident).live, live);
     let pressure = budgets
-        .reserve(Pool::Resident, (128 << 20) - 2 * live + 1)
+        .reserve(Pool::Resident, (256 << 20) - 2 * live + 1)
         .unwrap();
     assert!(
         slot.read_rom(bytes, None)

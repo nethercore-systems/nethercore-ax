@@ -342,7 +342,7 @@ fn failed_replacement_unwinds_and_retries_at_exact_fit() {
     let mut next = GOLDEN.to_vec();
     let separator = next.iter().position(|&byte| byte == b';').unwrap();
     next[separator] = b'\n';
-    let full = 128 << 20;
+    let full = 256 << 20;
     let assets = b.reserve(Resident, full - 168).unwrap();
     let scratch = b.reserve(Temporary, (32 << 20) - peak).unwrap();
     for (pool, expected) in [

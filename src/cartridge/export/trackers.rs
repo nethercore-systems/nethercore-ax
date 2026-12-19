@@ -1,6 +1,6 @@
 use super::{Diagnostic, read_bytes};
 use crate::cartridge::{
-    budget::{Budgets, Pool, RESIDENT_LIMIT},
+    budget::{Budgets, Pool},
     tracker,
 };
 use sha2::{Digest, Sha256};
@@ -15,7 +15,7 @@ pub(super) fn load(
     limit: usize,
 ) -> Result<(Vec<u8>, &'static str), Diagnostic> {
     let error = |why: &str| Diagnostic::at("trackers", id, name, why);
-    let limit = limit.min(RESIDENT_LIMIT);
+    let limit = limit.min(super::document::INPUT_TOTAL);
     let bytes = read_bytes(root, name, limit).map_err(|e| error(&e.detail))?;
     if bytes.len() > limit {
         let mut e = error("module exceeds input allowance; reduce embedded samples");

@@ -255,7 +255,8 @@ pub fn usage(b: &Budgets) -> Value {
         let u = b.usage(p);
         json!({"live":u.live,"peak":u.peak})
     };
-    json!({"resident":pool(Pool::Resident), "temporary":pool(Pool::Temporary), "planned_graphics":pool(Pool::PlannedGraphics)})
+    json!({"resident":pool(Pool::Resident), "temporary":pool(Pool::Temporary),
+        "planned_graphics":pool(Pool::PlannedGraphics), "display":pool(Pool::Display)})
 }
 
 // One completion per buffer. Polling is bounded by surface::drain; never
@@ -316,6 +317,54 @@ enum Target {
     Capture(capture::Request),
 }
 
+// Interactive frames reuse one color/depth pair and, when downsampling,
+// the intermediate output. Offscreen and readback targets are frame-local.
+struct Attachments<'a> {
+    size: [u32; 2],
+    display: [u32; 2],
+    views: usize,
+    strips: Option<w::Buffer>,
+    scene: Targets,
+    image: Option<w::Texture>,
+    _memory: Reservation<'a>,
+}
+
+fn strip_buffer(
+    device: &w::Device,
+    display: [u32; 2],
+    size: [u32; 2],
+    views: usize,
+) -> Result<w::Buffer> {
+    const STRIDE: usize = size_of::<[f32; 4]>();
+    let buffer = surface::allocate(device, || {
+        device.create_buffer(&w::BufferDescriptor {
+            label: Some("per-view display and source edges"),
+            size: (views * STRIDE) as u64,
+            usage: w::BufferUsages::VERTEX,
+            mapped_at_creation: true,
+        })
+    })
+    .map_err(unsupported)?;
+    {
+        let mut data = buffer
+            .get_mapped_range_mut(..)
+            .map_err(|_| unsupported("target_memory"))?;
+        for i in 0..views {
+            let edges = |extent: [u32; 2]| {
+                let [x, _, w, _] = Screen::new(extent).rect(views, i);
+                [x, x + w].map(|v| v as f32 / extent[0] as f32)
+            };
+            let [left, right] = edges(display);
+            let [u, v] = edges(size);
+            let bytes = [left, right, u, v].map(f32::to_ne_bytes);
+            data.slice(i * STRIDE..(i + 1) * STRIDE)
+                .copy_from_slice(bytes.as_flattened());
+        }
+    }
+    buffer.unmap();
+    Ok(buffer)
+}
+
 pub(super) struct Scene<'a> {
     generation: Generation,
     assets: Vec<Retained<'a>>,
@@ -326,6 +375,8 @@ pub(super) struct Scene<'a> {
     queue: w::Queue,
     bitmap: Option<(Bitmap, Reservation<'a>, Reservation<'a>)>,
     blit: Blit,
+    upscale: Option<Blit>,
+    attachments: Option<Attachments<'a>>,
     format: w::TextureFormat,
     hdr_copy: bool,
     display_only: bool,
@@ -521,6 +572,8 @@ impl<'a> Scene<'a> {
             display_only,
             scale: Scale::Integer,
             blit,
+            upscale: None,
+            attachments: None,
             format,
             report,
             submissions: 0,
@@ -550,6 +603,7 @@ impl<'a> Scene<'a> {
         &self,
         views: &'v [View],
         size: [u32; 2],
+        display: [u32; 2],
         palette_bytes: usize,
         full_coverage_fits: bool,
         hud_pixels: usize,
@@ -563,7 +617,8 @@ impl<'a> Scene<'a> {
         let mut work = hud_pixels.saturating_mul(2);
         for (i, view) in views.iter().enumerate() {
             let [_, _, width, height] = screen.rect(views.len(), i);
-            cameras[i] = camera(view, width as f32 / height as f32)?;
+            let [_, _, w, h] = Screen::new(display).rect(views.len(), i);
+            cameras[i] = camera(view, w as f32 / h as f32)?;
             let start = commands.len();
             let bounds_size =
                 (!full_coverage_fits || view.meshes.len() > 2).then_some([width, height]);
@@ -660,7 +715,7 @@ impl<'a> Scene<'a> {
     fn record_views(
         &self,
         encoder: &mut w::CommandEncoder,
-        output: &w::TextureView,
+        (output, target): (&w::TextureView, &mut Targets),
         plan: &PreparedViews<'_>,
         size @ [width, height]: [u32; 2],
         mesh_queries: Option<&w::QuerySet>,
@@ -671,7 +726,6 @@ impl<'a> Scene<'a> {
         let mut palettes = plan.palettes.as_slice();
         let mut commands = plan.commands.as_slice();
         let span = width.div_ceil(views.len() as u32);
-        let mut target = Targets::with_readback(device, [span, height], hdr.is_some());
         let source = self.blit.source(device, &target.color);
         let (mut indexed, mut pipeline_binds, mut view_uploads) = (0, 0, 0);
         for (i, view) in views.iter().enumerate() {
@@ -690,7 +744,7 @@ impl<'a> Scene<'a> {
                     .unwrap_or_else(|| ax_graphics::Lights::daylight(glam::Mat3::IDENTITY)),
                 lit: true,
             };
-            let mut pass = MeshPass::new(device, encoder, &target, mesh_view);
+            let mut pass = MeshPass::new(device, encoder, target, mesh_view);
             let (visible_commands, rest) = commands.split_at(view.meshes.len());
             commands = rest;
             for batch in visible_commands.chunk_by(|a, b| self.compatible(a, b)) {
@@ -789,22 +843,84 @@ impl<'a> Scene<'a> {
     fn frame(
         &mut self,
         frame: &Recording,
-        size: [u32; 2],
-        native: Option<(&Window, &mut Native<'a>)>,
+        display: [u32; 2],
+        mut native: Option<(&Window, &mut Native<'a>)>,
         proof: &mut Proof,
     ) -> Result<()> {
         if !frame.owner.ptr_eq(&Arc::downgrade(&self.generation.0)) {
             return Err(fault("stale_recording"));
         }
+        // Only interactive presentation may reduce resolution. The recorded
+        // Game views, cameras and input geometry stay at the requested size.
+        let interactive = native.is_some() && !proof.check;
+        let mut divisor = 1;
+        let mut fallback = None;
+        let before = self.submissions;
+        loop {
+            let sink = native.as_mut().map(|(window, n)| (*window, &mut **n));
+            match self.render(frame, display, divisor, sink, proof) {
+                Ok(()) => {
+                    if self.submissions != before
+                        && let Some(reason) = fallback
+                    {
+                        let last = &mut self.report["last_frame"];
+                        last["fallback_reason"] = json!(reason);
+                        self.report["last_fallback"] = json!({
+                            "submission": self.submissions, "tick": frame.tick, "reason": reason,
+                            "size": display, "render_size": last["render_size"],
+                        });
+                    }
+                    return Ok(());
+                }
+                Err(err) if interactive => {
+                    let smaller = display.map(|v| v.div_ceil(divisor * 2));
+                    if matches!(
+                        err.reason,
+                        "frame_work" | "bitmap_staging" | "target_memory"
+                    ) && smaller[0] >= frame.views.len() as u32
+                        && smaller != display.map(|v| v.div_ceil(divisor))
+                    {
+                        fallback = Some(err.reason);
+                        divisor *= 2;
+                        continue;
+                    }
+                    if before != 0
+                        && matches!(
+                            err.reason,
+                            "frame_memory" | "frame_work" | "bitmap_staging" | "target_memory"
+                        )
+                    {
+                        self.report["refused_resize"] = json!(display);
+                        self.report["resize_reason"] = json!(err.reason);
+                        if let Some(detail) = err.detail {
+                            self.report["refused_work"] = json!(detail);
+                        }
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn render(
+        &mut self,
+        frame: &Recording,
+        display: [u32; 2],
+        divisor: u32,
+        native: Option<(&Window, &mut Native<'a>)>,
+        proof: &mut Proof,
+    ) -> Result<()> {
         let views = &frame.views;
         let presentation_ns = self.origin.elapsed().as_nanos();
-        let [width, height] = size;
+        let size @ [width, height] = display.map(|v| v.div_ceil(divisor));
         let count = views.len();
         if count == 0
             || count > MAX_SLOTS
             || width < count as u32
             || height == 0
-            || width.max(height) > self.device.limits().max_texture_dimension_2d
+            || display[0].max(display[1]) > self.device.limits().max_texture_dimension_2d
         {
             return Err(unsupported("target_size"));
         }
@@ -834,21 +950,17 @@ impl<'a> Scene<'a> {
             }
         }
         let canvas = |i: usize, view: &View| {
-            Canvas::scaled(Screen::new(size).rect(count, i), view.canvas, self.scale)
+            let view_rect = Screen::new(display).rect(count, i);
+            Canvas::scaled(view_rect, view.canvas, self.scale)
+                .on_target(view_rect, Screen::new(size).rect(count, i))
         };
         let texels = views
             .iter()
             .enumerate()
             .map(|(i, v)| canvas(i, v).texels(&v.hud))
             .sum::<usize>();
-        let _plan = self
-            .budgets
-            .reserve(
-                Pool::Temporary,
-                quads * canvas::Frame::CPU_PER_QUAD + texels * size_of::<u32>(),
-            )
-            .map_err(|_| unsupported("frame_staging"))?;
-        let mut hud = canvas::Frame::with_texels(quads, texels);
+        let (mut hud, _plan) =
+            surface::hud_frame(&self.device, self.budgets, quads, texels).map_err(unsupported)?;
         for (i, view) in views.iter().enumerate() {
             hud.view_with_atlases(size, canvas(i, view), &view.hud, &self.atlases);
         }
@@ -912,57 +1024,30 @@ impl<'a> Scene<'a> {
         let scene_bytes = palette_bytes.saturating_add(
             view_uploads * MeshPass::VIEW_BYTES + instances * size_of::<Draw>() + surface_bytes,
         );
-        if hud.texel_bytes() > self.device.limits().max_storage_buffer_binding_size as usize {
-            return Err(unsupported("bitmap_staging"));
-        }
-        let dynamic = scene_bytes.saturating_add(hud.bytes() + hud.texel_bytes());
-        let reserve = |bytes| self.budgets.reserve(Pool::PlannedGraphics, bytes);
-        let current = native.as_ref().and_then(|(_, n)| n.output.as_ref());
-        let can_retry = native.is_some() && !proof.check && self.submissions != 0;
-        let refused = |report: &mut Value, reason| {
-            // A later interactive frame can retry on a resize, a scale
-            // change or the next draw. Initial frames and checks must fail.
-            if can_retry {
-                report["refused_resize"] = json!(size);
-                report["resize_reason"] = json!(reason);
-                Ok(())
-            } else {
-                Err(unsupported(reason))
-            }
+        let dynamic = scene_bytes + hud.planned_bytes();
+        let reserve = |bytes| {
+            self.budgets
+                .reserve(Pool::PlannedGraphics, bytes)
+                .map_err(|_| unsupported("frame_memory"))
         };
-        let Ok(_graphics) = reserve(dynamic.saturating_add(query_bytes)) else {
-            return refused(&mut self.report, "frame_memory");
-        };
-        // Keep the old output charged until configure replaces it. Reusing the
-        // same size (including an outdated surface) needs no second charge.
-        let retiring = current
-            .filter(|(old, _)| *old != size)
-            .map_or(0, |([w, h], _)| *w as usize * *h as usize * 4);
-        let Ok(replacement) = (current.map(|c| c.0) != Some(size))
-            .then(|| reserve(output))
-            .transpose()
-        else {
-            return refused(&mut self.report, "frame_memory");
-        };
+        let _graphics = reserve(dynamic)?;
         let _temp = self
             .budgets
             // Include the ordered mesh commands through encoding. The HUD
             // plan above already covers HUD commands, including skipped quads.
             .reserve(
                 Pool::Temporary,
-                staging + packing + scene_bytes + dynamic + instances * size_of::<Command<'_>>(),
+                scene_bytes + dynamic + instances * size_of::<Command<'_>>(),
             )
             .map_err(|_| unsupported("frame_staging"))?;
         // Admit the complete first upload before acquiring even a native target.
-        let install = hud.bytes() != 0 && self.bitmap.is_none();
+        let install = hud.planned_bytes() != 0 && self.bitmap.is_none();
         let charges = if install {
             let resident = self
                 .budgets
                 .reserve(Pool::Resident, canvas::TEXTURE_BYTES)
                 .map_err(|_| unsupported("bitmap_resident"))?;
-            let Ok(texture) = reserve(canvas::TEXTURE_BYTES) else {
-                return refused(&mut self.report, "frame_memory");
-            };
+            let texture = reserve(canvas::TEXTURE_BYTES)?;
             Some((resident, texture))
         } else {
             None
@@ -973,22 +1058,14 @@ impl<'a> Scene<'a> {
             })
             .transpose()
             .map_err(unsupported)?;
-        // The old output and new scene attachments never overlap. Admit
-        // both phases before touching the surface. Native::acquire retires
-        // the old charge before we allocate color and depth for this frame.
-        let scratch = pixels * 12;
-        let headroom = self.budgets.remaining(Pool::PlannedGraphics) + retiring;
-        if scratch > headroom {
-            let detail = format!(
-                "{width}x{height} needs {scratch} bytes of HDR and depth targets, {headroom} planned graphics bytes remain after output and assets"
-            );
-            self.report["refused_work"] = json!(detail);
-            return refused(&mut self.report, "frame_memory").map_err(|e| e.detail(detail));
+        if staging as u64 > self.device.limits().max_buffer_size {
+            return Err(unsupported("frame_staging"));
         }
         let begin = Instant::now();
         let plan = self.prepare_views(
             views,
             size,
+            display,
             palette_bytes,
             surface::fits_frame(pixels, triangles, quads),
             hud.covered_pixels,
@@ -1018,31 +1095,89 @@ impl<'a> Scene<'a> {
                 plan.triangle_pixels,
                 surface::MAX_TRIANGLE_PIXELS
             );
-            self.report["refused_work"] = json!(detail);
-            return refused(&mut self.report, "frame_work").map_err(|e| e.detail(detail));
+            return Err(unsupported("frame_work").detail(detail));
         }
+        let device = &self.device;
+        // Allocate before acquiring the surface. Rejected attempts release
+        // everything here without submitting, installing a HUD or ticking Game.
+        let keep = native.is_some() && !proof.check;
+        let intermediate = native.is_none() || divisor != 1;
+        let display_bytes = |bytes| {
+            self.budgets
+                .reserve(Pool::Display, bytes)
+                .map_err(|_| unsupported("target_size"))
+        };
+        let _capture = display_bytes(staging + packing + query_bytes)?;
+        // Drop incompatible attachments before allocating replacements.
+        let reuse = self
+            .attachments
+            .take()
+            .filter(|a| keep && a.size == size && a.display == display && a.views == count);
+        let mut attachments = if let Some(a) = reuse {
+            a
+        } else {
+            let edges = usize::from(divisor != 1) * count * size_of::<[f32; 4]>();
+            let memory = display_bytes(pixels * 12 + usize::from(intermediate) * output + edges)?;
+            let scene =
+                surface::targets(device, [span, height], hdr_bytes != 0).map_err(unsupported)?;
+            let image = intermediate
+                .then(|| {
+                    let usage = if divisor == 1 {
+                        U::COPY_SRC
+                    } else {
+                        U::TEXTURE_BINDING
+                    };
+                    surface::allocate(device, || {
+                        texture(device, size, self.format, U::RENDER_ATTACHMENT | usage)
+                    })
+                })
+                .transpose()
+                .map_err(unsupported)?;
+            Attachments {
+                size,
+                display,
+                views: count,
+                strips: None,
+                scene,
+                image,
+                _memory: memory,
+            }
+        };
+        let readback = proof
+            .check
+            .then(|| {
+                surface::allocate(device, || {
+                    device.create_buffer(&w::BufferDescriptor {
+                        label: None,
+                        size: staging as u64,
+                        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    })
+                })
+            })
+            .transpose()
+            .map_err(unsupported)?;
         let surface = if let Some((window, native)) = native {
-            let Some(frame) = native.acquire(window, size, replacement).map_err(fault)? else {
+            let Some(frame) = native
+                .acquire(window, display, self.budgets)
+                .map_err(fault)?
+            else {
                 return Ok(());
             };
             Some((window, frame))
         } else {
             None
         };
-        let _targets = reserve(scratch).map_err(|_| fault("frame_memory"))?;
-        let device = &self.device;
-        let owned;
-        let image = if let Some((_, frame)) = &surface {
-            &frame.texture
-        } else {
-            owned = texture(
-                device,
-                size,
-                self.format,
-                U::RENDER_ATTACHMENT | U::COPY_SRC,
-            );
-            &owned
-        };
+        // Unmapping an initialized wgpu buffer queues a staging copy.
+        // Skip all such uploads when the surface isn't ready to present.
+        let hud_data = surface::hud_upload(device, &hud).map_err(unsupported)?;
+        if divisor != 1 && attachments.strips.is_none() {
+            attachments.strips = Some(strip_buffer(device, display, size, count)?);
+        }
+        let image = attachments
+            .image
+            .as_ref()
+            .unwrap_or_else(|| &surface.as_ref().unwrap().1.texture);
         let output_view = image.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
         let queries = timed.then(|| {
@@ -1054,18 +1189,10 @@ impl<'a> Scene<'a> {
             encoder.write_timestamp(&set, 0);
             set
         });
-        let readback = proof.check.then(|| {
-            device.create_buffer(&w::BufferDescriptor {
-                label: None,
-                size: staging as u64,
-                usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            })
-        });
         let begin = Instant::now();
         let (indexed, pipeline_binds, actual_uploads) = self.record_views(
             &mut encoder,
-            &output_view,
+            (&output_view, &mut attachments.scene),
             &plan,
             size,
             queries.as_ref().filter(|_| mesh_queries != 0),
@@ -1090,8 +1217,20 @@ impl<'a> Scene<'a> {
         }
         let begin = Instant::now();
         let batches = self.bitmap.as_ref().map_or(0, |(bitmap, _, _)| {
-            bitmap.draw(device, &mut encoder, &output_view, &hud)
+            bitmap.draw(device, &mut encoder, &output_view, &hud_data)
         });
+        if let (Some(edges), Some((_, frame))) = (&attachments.strips, &surface) {
+            let blit = self
+                .upscale
+                .get_or_insert_with(|| Blit::strips(device, self.format));
+            let source = blit.source(device, &output_view);
+            let view = frame.texture.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                color_attachments: &[Some(attachment(&view, w::Color::BLACK))],
+                ..Default::default()
+            });
+            blit.draw_strips(&mut pass, &source, edges);
+        }
         let encode_ns = begin.elapsed().as_nanos();
         if let Some(buffer) = &readback {
             if let Some(set) = queries {
@@ -1161,10 +1300,10 @@ impl<'a> Scene<'a> {
             "draw_work":views.iter().map(|v| v.work_units).collect::<Vec<_>>(),
             "triangle_pixels":plan.triangle_pixels,"triangle_pixel_budget":surface::MAX_TRIANGLE_PIXELS,
             "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
-            "size":size,"views":count,"instances":instances,"mesh_passes":count,"pipeline_binds":pipeline_binds,"view_uploads":actual_uploads,"indexed_draws":indexed,"bind_groups":indexed+count+batches+usize::from(batches != 0),
-            "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":dynamic,"charges":usage(self.budgets)});
+            "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count,"pipeline_binds":pipeline_binds,"view_uploads":actual_uploads,"indexed_draws":indexed,"bind_groups":indexed+count+batches+usize::from(batches != 0)+usize::from(divisor!=1),
+            "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":scene_bytes+hud.bytes()+hud.texel_bytes(),"charges":usage(self.budgets)});
         if quads != 0 {
-            metrics["hud"] = json!({"batches":batches,"instance_bytes":hud.bytes(),"texture_upload":install,
+            metrics["hud"] = json!({"batches":batches,"instance_bytes":hud.bytes(),"planned_bytes":hud.planned_bytes(),"texture_upload":install,
                 "texture_bytes":if self.bitmap.is_some() {canvas::TEXTURE_BYTES + self.atlases.iter().map(|a| a.pixels.len()).sum::<usize>()} else {0},
                 "missing_sprite":hud.missing_sprite,"missing_font":hud.missing_font,"invalid_region":hud.invalid_region,
                 "encode_ns":encode_ns,"gpu_ns":null});
@@ -1246,6 +1385,9 @@ impl<'a> Scene<'a> {
             proof.artifacts.push(json!({"role":"mesh_check","path":name,"bytes":output,"sha256":format!("{:x}", hash.finalize()),"complete":true,"frame":metrics}));
             drop(data);
             buffer.unmap();
+        }
+        if keep {
+            self.attachments = Some(attachments);
         }
         self.report["last_frame"] = metrics;
         Ok(())
@@ -2074,12 +2216,9 @@ fn surface_admission() {
             let b = host.budgets;
             // Two view uniforms, each with two 18-float draws (including basis).
             const DRAWS: usize = 2 * (MeshPass::VIEW_BYTES + 2 * 18 * 4);
-            // Leave one byte less than scratch + output + dynamic draws.
+            // Leave one byte less than the game's dynamic draws.
             let pressure = b
-                .reserve(
-                    PlannedGraphics,
-                    (128 << 20) - 108 - 640 * 256 * 10 - DRAWS + 1,
-                )
+                .reserve(PlannedGraphics, b.remaining(PlannedGraphics) - DRAWS + 1)
                 .unwrap();
             // Exercise admission at the two exact sizes used by this check.
             host.proof.check = true;
@@ -2115,11 +2254,10 @@ fn surface_admission() {
             host.event(events, WindowEvent::RedrawRequested).unwrap();
             assert_eq!(configured(host), Some(CHECK_SIZES[0]));
             let frame = &host.active.as_ref().unwrap().2.report["last_frame"];
-            assert_eq!(
-                frame["charges"]["planned_graphics"]["live"],
-                108 + 640 * 256 * 10 + DRAWS
-            );
-            assert_eq!(b.usage(PlannedGraphics).live, 108 + 640 * 256 * 4);
+            assert_eq!(frame["charges"]["planned_graphics"]["live"], 108 + DRAWS);
+            assert_eq!(frame["charges"]["display"]["live"], 640 * 256 * 10);
+            assert_eq!(b.usage(PlannedGraphics).live, 108);
+            assert_eq!(b.usage(Pool::Display).live, 640 * 256 * 10);
             let window = host.active.as_ref().unwrap().0.clone();
             host.event(events, WindowEvent::Resized(window.inner_size()))
                 .unwrap();
@@ -2129,18 +2267,12 @@ fn surface_admission() {
             assert_eq!(window.inner_size(), size);
             // Resize, then force a same-size reconfiguration. Neither may
             // touch the surface under pressure; both must recover in place.
-            // On replacement the new output overlaps the old one. The
-            // larger peak is the new output + scratch after the swap.
-            for (i, extra) in [
-                768 * 320 * 10 + DRAWS - 640 * 256 * 4,
-                768 * 320 * 6 + DRAWS,
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            // At the exact game boundary, resize and reconfigure have
+            // the same cost even while both display images are live.
+            for (i, previous) in CHECK_SIZES.into_iter().enumerate() {
                 let live = b.usage(PlannedGraphics).live;
                 let pressure = b
-                    .reserve(PlannedGraphics, (128 << 20) - live - extra)
+                    .reserve(PlannedGraphics, b.remaining(PlannedGraphics) - DRAWS)
                     .unwrap();
                 host.event(events, WindowEvent::Resized(size)).unwrap();
                 assert!(host.resized);
@@ -2177,7 +2309,7 @@ fn surface_admission() {
                 let one = b.reserve(PlannedGraphics, 1).unwrap();
                 host.event(events, WindowEvent::RedrawRequested).unwrap();
                 let (_, native, scene) = host.active.as_ref().unwrap();
-                assert_eq!(configured(host), Some(CHECK_SIZES[i]));
+                assert_eq!(configured(host), Some(previous));
                 assert!(native.reconfigure);
                 assert_eq!(native.acquisitions, i + 1);
                 assert_eq!(scene.submissions, (i + 1) as u64);
@@ -2190,9 +2322,11 @@ fn surface_admission() {
                 assert_eq!(configured(host), Some(CHECK_SIZES[1]));
                 assert_eq!(native.acquisitions, i + 2);
                 assert_eq!(scene.submissions, (i + 2) as u64);
-                assert_eq!(b.usage(PlannedGraphics).live, 108 + 768 * 320 * 4);
+                assert_eq!(b.usage(PlannedGraphics).live, 108);
+                assert_eq!(b.usage(Pool::Display).live, 768 * 320 * 10);
+                assert_eq!(b.usage(Pool::Display).peak, 640 * 256 * 4 + 768 * 320 * 10);
                 println!(
-                    "retry {i}: old={live}, need={extra}, acquisitions={}, submissions={}, live={}",
+                    "retry {i}: old={live}, need={DRAWS}, acquisitions={}, submissions={}, live={}",
                     native.acquisitions,
                     scene.submissions,
                     b.usage(PlannedGraphics).live
@@ -2221,6 +2355,7 @@ fn surface_admission() {
     let scene = &probe.0.active.as_ref().unwrap().2;
     assert_eq!(scene.capture_work, [1, 0]);
     drop(probe);
+    assert_eq!(b.usage(Pool::Display).live, 0);
     assert_eq!(b.usage(PlannedGraphics).live, 108);
     slot.unload();
     assert_eq!(b.usage(PlannedGraphics).live, 0);
@@ -2301,7 +2436,9 @@ fn retained_installation() {
             assert_eq!(b.usage(Resident).live, resident);
             assert_eq!(b.usage(PlannedGraphics).live, 108);
             assert_eq!(b.usage(Temporary).live, 0);
-            let pressure = b.reserve(PlannedGraphics, (128 << 20) - 108).unwrap();
+            let pressure = b
+                .reserve(PlannedGraphics, b.remaining(PlannedGraphics))
+                .unwrap();
             assert_eq!(
                 scene
                     .frame(&recording, CHECK_SIZES[0], None, &mut proof)
@@ -2347,12 +2484,7 @@ fn retained_installation() {
                 "hdr_copy"
             );
             scene.hdr_copy = copy;
-            let pressure = b
-                .reserve(
-                    Temporary,
-                    (32 << 20) - b.usage(Temporary).live - 640 * 256 * 4 - 1024,
-                )
-                .unwrap();
+            let pressure = b.reserve(Temporary, b.remaining(Temporary)).unwrap();
             assert_eq!(
                 scene
                     .frame(&lit, CHECK_SIZES[0], None, &mut proof)
@@ -2362,6 +2494,11 @@ fn retained_installation() {
             );
             drop(pressure);
             assert_eq!(scene.submissions, 2);
+            // The original tight staging allowance now fits. Both HDR and
+            // display readback belong to the host, even with padded rows.
+            let _pressure = b
+                .reserve(Temporary, b.remaining(Temporary) - 640 * 256 * 4 - 1024)
+                .unwrap();
             scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
             let check = proof.artifacts.pop().unwrap();
             assert_eq!(check["frame"]["mesh_upload"], false);
@@ -2373,7 +2510,9 @@ fn retained_installation() {
             assert_eq!(padded["frame"]["hdr"]["stride"], 2816);
             assert_eq!(padded["frame"]["hdr"]["bytes"], 2 * 256 * 2816);
             println!("aligned: {check}\npadded: {padded}");
+            drop(_pressure);
             assert_eq!(b.usage(Temporary).live, 2 * View::RECORDING_BYTES);
+            assert_eq!(b.usage(Pool::Display).live, 0);
         }
         retired = Some((recording, Box::new(scene.generation.failure_callback())));
         if pass == "again" {
@@ -2410,7 +2549,7 @@ fn retained_installation() {
         drop(scene);
         drop(game);
         slot.unload();
-        for pool in [Resident, Temporary, PlannedGraphics] {
+        for pool in [Resident, Temporary, PlannedGraphics, Pool::Display] {
             assert_eq!(b.usage(pool).live, 0);
         }
         println!("{pass}: {}", usage(&b));

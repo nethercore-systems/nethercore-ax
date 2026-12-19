@@ -558,6 +558,9 @@ fn limited_input(project: &Path, name: &str, limit: usize) -> Result<String, Dia
     Ok(text)
 }
 
+// Import work stays bounded independently of installed cartridge capacity.
+const IMPORT_WORKSPACE: usize = 128 << 20;
+
 fn pack_atlases(
     project: &Path,
     inputs: &[(u32, String)],
@@ -576,7 +579,7 @@ fn pack_atlases(
         *remaining -= bytes.len();
         let mut grid = None;
         // Atlas pixels are stored raw in development envelopes 8 through 10.
-        let workspace = super::budget::RESIDENT_LIMIT - total;
+        let workspace = IMPORT_WORKSPACE - total;
         let pixels = gltf::png::decode(&bytes, &mut grid, workspace, MAX_PACKAGED_BYTES)
             .map_err(|e| format!("{name}: {e}"))?;
         let [w, h] = grid.unwrap();
@@ -679,7 +682,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     )
     .map_err(|e| e.detail)?;
     let trackers = trackers::pack(project, trackers, limit, &mut modules)?;
-    let mut remaining = limits.media_bytes().min(super::budget::RESIDENT_LIMIT);
+    let mut remaining = limits.media_bytes().min(document::INPUT_TOTAL);
     let mut sheets = Vec::new();
     let mut costs = Vec::new();
     let atlas_bytes = pack_atlases(

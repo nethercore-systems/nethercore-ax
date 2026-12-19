@@ -351,15 +351,12 @@ fn compact_mesh_refusal_and_recovery() {
             reject(bad, why);
         }
         for pool in [Temporary, Resident, PlannedGraphics] {
-            let capacity = if pool == Temporary { 32 } else { 128 } << 20;
             let cost = if pool == Temporary {
                 b.usage(pool).peak
             } else {
                 b.usage(pool).live
             };
-            let pressure = b
-                .reserve(pool, capacity - b.usage(pool).live - cost + 1)
-                .unwrap();
+            let pressure = b.reserve(pool, b.remaining(pool) - cost + 1).unwrap();
             let before = live();
             let err = slot.read_rom(&good[..], None).unwrap_err();
             assert!(err.to_string().contains("budget"));

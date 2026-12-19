@@ -4,14 +4,15 @@
 
 use std::{cell::Cell, ops::Deref, rc::Rc};
 
-pub(crate) const RESIDENT_LIMIT: usize = 128 << 20;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pool {
     Resident,
     Temporary,
     /// Estimated upload destination bytes, not measured device memory.
     PlannedGraphics,
+    /// Host display estimates, including target-sized staging. Device limits
+    /// and fallible allocation govern these bytes independently of the game.
+    Display,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,6 +26,7 @@ pub struct Budgets {
     resident: Rc<Cell<Usage>>,
     temporary: Rc<Cell<Usage>>,
     planned_graphics: Cell<Usage>,
+    display: Cell<Usage>,
     temporary_limit: usize,
 }
 
@@ -35,6 +37,7 @@ impl Budgets {
             resident: Rc::default(),
             temporary: Rc::default(),
             planned_graphics: Cell::default(),
+            display: Cell::default(),
             temporary_limit,
         }
     }
@@ -42,9 +45,10 @@ impl Budgets {
     fn ledger(&self, pool: Pool) -> (&Cell<Usage>, usize) {
         // Independent provisional machine targets, not a shared allowance.
         match pool {
-            Pool::Resident => (&self.resident, RESIDENT_LIMIT),
+            Pool::Resident => (&self.resident, 256 << 20),
             Pool::Temporary => (&self.temporary, self.temporary_limit),
-            Pool::PlannedGraphics => (&self.planned_graphics, 128 << 20),
+            Pool::PlannedGraphics => (&self.planned_graphics, 256 << 20),
+            Pool::Display => (&self.display, usize::MAX),
         }
     }
 

@@ -255,19 +255,25 @@ impl Targets {
     };
 
     pub fn new(device: &w::Device, size: [u32; 2]) -> Self {
-        Self::with_readback(device, size, false)
+        Self::from_textures(Self::textures(device, size, false))
     }
-    pub fn with_readback(device: &w::Device, size: [u32; 2], copy: bool) -> Self {
+    /// Let the host check allocation before creating views on either image.
+    pub fn textures(device: &w::Device, size: [u32; 2], copy: bool) -> [w::Texture; 2] {
         use w::TextureUsages as U;
         let mut usage = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING;
         if copy {
             usage |= U::COPY_SRC;
         }
+        [
+            texture(device, size, HDR, usage),
+            texture(device, size, DEPTH, U::RENDER_ATTACHMENT),
+        ]
+    }
+    pub fn from_textures([color, depth]: [w::Texture; 2]) -> Self {
         Self {
-            viewport: size,
-            color: texture(device, size, HDR, usage).create_view(&Default::default()),
-            depth: texture(device, size, DEPTH, U::RENDER_ATTACHMENT)
-                .create_view(&Default::default()),
+            viewport: [color.width(), color.height()],
+            color: color.create_view(&Default::default()),
+            depth: depth.create_view(&Default::default()),
         }
     }
 }
@@ -728,6 +734,31 @@ impl Blit {
             &[],
             None,
         ))
+    }
+    /// Per-instance display and source edges (left, right, in [0, 1]).
+    pub fn strips(device: &w::Device, format: w::TextureFormat) -> Self {
+        let shader = device.create_shader_module(w::include_wgsl!("blit.wgsl"));
+        Self(pipeline(
+            device,
+            &shader,
+            ("strip", "display"),
+            format.into(),
+            &[Some(w::VertexBufferLayout {
+                array_stride: size_of::<[f32; 4]>() as u64,
+                step_mode: w::VertexStepMode::Instance,
+                attributes: &w::vertex_attr_array![0 => Float32x4],
+            })],
+            None,
+        ))
+    }
+    pub fn draw_strips(&self, pass: &mut w::RenderPass, source: &w::BindGroup, edges: &w::Buffer) {
+        pass.set_pipeline(&self.0);
+        pass.set_bind_group(0, source, &[]);
+        pass.set_vertex_buffer(0, edges.slice(..));
+        pass.draw(
+            0..6,
+            0..(edges.size() / size_of::<[f32; 4]>() as u64) as u32,
+        );
     }
     pub fn source(&self, device: &w::Device, image: &w::TextureView) -> w::BindGroup {
         bind(device, &self.0, 0, w::BindingResource::TextureView(image))

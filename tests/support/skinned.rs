@@ -491,8 +491,7 @@ fn skinned_gltf_admission() {
         );
     }
     for p in [Resident, Temporary, PlannedGraphics] {
-        let cap = if p == Temporary { 32 } else { 128 } << 20;
-        let pressure = b.reserve(p, cap - b.usage(p).live).unwrap();
+        let pressure = b.reserve(p, b.remaining(p)).unwrap();
         let error = slot.read_rom(&good[..], None).unwrap_err();
         assert!(error.to_string().contains("budget"), "{error}");
         drop(pressure);

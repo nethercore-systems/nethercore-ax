@@ -111,7 +111,7 @@ fn admission_and_recovery() {
         assert_eq!(live(), installed);
     }
     for (pool, need) in [(Resident, installed[0]), (PlannedGraphics, 432)] {
-        let hold = b.reserve(pool, (128 << 20) - 2 * need).unwrap();
+        let hold = b.reserve(pool, (256 << 20) - 2 * need).unwrap();
         let one = b.reserve(pool, 1).unwrap();
         let before = live();
         assert!(
@@ -318,12 +318,7 @@ fn palette_pressure() {
     let live = || [Resident, PlannedGraphics, Temporary].map(|p| b.usage(p).live);
     let dynamic = MeshPass::VIEW_BYTES + 2 * (size_of::<Draw>() + 2 * 64);
     let costs = [
-        (
-            PlannedGraphics,
-            128 << 20,
-            64 * 64 * 16 + dynamic,
-            "frame_memory",
-        ),
+        (PlannedGraphics, 256 << 20, dynamic, "frame_memory"),
         // Two CPU command references and their coverage bounds live through encoding.
         (
             Temporary,

@@ -450,7 +450,7 @@ fn malformed_and_retry() {
     drop(scratch);
     let exact = b.reserve(Pool::Temporary, (32 << 20) - peak).unwrap();
     let pressure = b
-        .reserve(Pool::Resident, (128 << 20) - 2 * resident)
+        .reserve(Pool::Resident, (256 << 20) - 2 * resident)
         .unwrap();
     let one = b.reserve(Pool::Resident, 1).unwrap();
     assert!(

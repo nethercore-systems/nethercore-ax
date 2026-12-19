@@ -1,5 +1,5 @@
 //! Frame-local bitmap drawing on the host's display-referred sRGB output.
-use super::{attachment, bind, buffer, pipeline, texture};
+use super::{attachment, bind, pipeline, texture};
 use bytemuck::{Pod, Zeroable, cast_slice};
 use wgpu as w;
 
@@ -40,6 +40,7 @@ pub struct Canvas {
     logical: [i128; 2],
     step: i128,
     denominator: i128,
+    raster: Option<([u32; 4], [u32; 4])>,
 }
 
 impl Canvas {
@@ -62,12 +63,20 @@ impl Canvas {
             logical: [lw, lh],
             step: 2 * n,
             denominator: 2 * d,
+            raster: None,
         }
     }
 
     /// Exact target transform: (origin + logical * step) / denominator.
     pub fn transform(&self) -> ([i128; 2], i128, i128) {
         (self.origin, self.step, self.denominator)
+    }
+
+    /// Keep layout and pointer coordinates on the display. Map edges
+    /// within this view's exact backing strip before rounding to texels.
+    pub fn on_target(mut self, view: [u32; 4], target: [u32; 4]) -> Self {
+        self.raster = (view != target).then_some((view, target));
+        self
     }
 
     pub fn pointer(&self, pixel: [f64; 2]) -> Option<[f64; 2]> {
@@ -90,8 +99,13 @@ impl Canvas {
     // For nonnegative p/q, ceil(p/q - 1/2) = (p + q/2 - 1) div q (q even).
     fn edge(&self, axis: usize, value: i128, parts: i128) -> u32 {
         let v = value.clamp(0, self.logical[axis] * parts);
-        let p = self.origin[axis] * parts + v * self.step;
-        let q = self.denominator * parts;
+        let mut p = self.origin[axis] * parts + v * self.step;
+        let mut q = self.denominator * parts;
+        if let Some((view, target)) = self.raster {
+            let local = p - q * i128::from(view[axis]);
+            q *= i128::from(view[axis + 2]);
+            p = q * i128::from(target[axis]) + local * i128::from(target[axis + 2]);
+        }
         ((p + q / 2 - 1) / q) as u32
     }
 
@@ -99,15 +113,21 @@ impl Canvas {
         std::array::from_fn(|i| self.edge(i % 2, edges[i], 1))
     }
 
-    /// An expanded lookup never exceeds its projected destination, even
-    /// before scissoring. Short source axes use the inline instance cuts.
+    /// Count the visible rows and columns that need sample indices.
+    /// Short source axes use inline instance cuts.
     pub fn texels(&self, draws: &[Quad]) -> usize {
         draws
             .iter()
             .map(|q| {
                 let [x, y, w, h] = q.dst.map(i128::from);
-                let [l, t, r, b] = self.bounds([x, y, x + w, y + h]);
-                Frame::texel_capacity(q.image, [r.saturating_sub(l), b.saturating_sub(t)])
+                let [x0, y0, x1, y1] = self.bounds([x, y, x + w, y + h]);
+                let [l, t, r, b] = self.bounds(q.clip.map(i128::from));
+                let width = x1.min(r).saturating_sub(x0.max(l));
+                let height = y1.min(b).saturating_sub(y0.max(t));
+                if width == 0 || height == 0 {
+                    return 0;
+                }
+                Frame::texel_capacity(q.image, [width, height])
             })
             .sum()
     }
@@ -185,6 +205,7 @@ struct Batch {
 
 pub struct Frame {
     instances: Vec<Instance>,
+    planned: usize,
     texels: Vec<u32>,
     batches: Vec<Batch>,
     pub covered_pixels: usize,
@@ -193,12 +214,18 @@ pub struct Frame {
     pub invalid_region: usize,
 }
 
+/// A single upload for both lookup indices and quad instances.
+pub struct Uploaded<'a> {
+    frame: &'a Frame,
+    data: Option<w::Buffer>,
+}
+
 impl Frame {
     pub const CPU_PER_QUAD: usize = size_of::<Instance>() + size_of::<Batch>();
 
     /// Reserve for the total recorded count before filtering missing or clipped images.
     pub fn new(count: usize) -> Self {
-        Self::with_texels(count, 0)
+        Self::with_texels(count, 0).expect("bitmap allocation")
     }
 
     /// At most one index per target column or row beyond the inline cuts.
@@ -212,16 +239,27 @@ impl Frame {
         }
     }
 
-    pub fn with_texels(count: usize, texels: usize) -> Self {
-        Self {
-            instances: Vec::with_capacity(count),
-            texels: Vec::with_capacity(texels),
-            batches: Vec::with_capacity(count),
+    pub fn with_texels(count: usize, texels: usize) -> Option<Self> {
+        let mut frame = Self {
+            instances: Vec::new(),
+            planned: 0,
+            texels: Vec::new(),
+            batches: Vec::new(),
             covered_pixels: 0,
             missing_sprite: 0,
             missing_font: 0,
             invalid_region: 0,
-        }
+        };
+        frame.instances.try_reserve_exact(count).ok()?;
+        frame.texels.try_reserve_exact(texels).ok()?;
+        frame.batches.try_reserve_exact(count).ok()?;
+        Some(frame)
+    }
+
+    /// Valid game submissions before display-dependent clipping. A tiny
+    /// sprite can cover no sample centers until the user enlarges the window.
+    pub fn planned_bytes(&self) -> usize {
+        self.planned
     }
 
     pub fn bytes(&self) -> usize {
@@ -230,6 +268,44 @@ impl Frame {
 
     pub fn texel_bytes(&self) -> usize {
         size_of_val(self.texels.as_slice())
+    }
+
+    /// The host checks device memory before we map the buffer. Both
+    /// streams are aligned to four bytes and the lookup starts at zero.
+    pub fn upload(
+        &self,
+        allocate: impl FnOnce(w::BufferDescriptor<'_>) -> Result<w::Buffer, &'static str>,
+    ) -> Result<Uploaded<'_>, &'static str> {
+        let mut upload = Uploaded {
+            frame: self,
+            data: None,
+        };
+        if self.instances.is_empty() {
+            return Ok(upload);
+        }
+        let cut = self.texel_bytes();
+        let data = allocate(w::BufferDescriptor {
+            label: Some("bitmap indices and quads"),
+            size: (cut + self.bytes()) as u64,
+            usage: w::BufferUsages::VERTEX | w::BufferUsages::STORAGE,
+            mapped_at_creation: true,
+        })?;
+        {
+            let mut mapped = data
+                .get_mapped_range_mut(..)
+                .map_err(|_| "bitmap_staging")?;
+            if cut != 0 {
+                mapped
+                    .slice(..cut)
+                    .copy_from_slice(cast_slice(&self.texels));
+            }
+            mapped
+                .slice(cut..)
+                .copy_from_slice(cast_slice(&self.instances));
+        }
+        data.unmap();
+        upload.data = Some(data);
+        Ok(upload)
     }
 
     pub fn view(&mut self, [width, height]: [u32; 2], canvas: Canvas, draws: &[Quad]) {
@@ -281,6 +357,7 @@ impl Frame {
                     continue;
                 }
             };
+            self.planned += size_of::<Instance>();
             let clip @ [l, t, r, b] = canvas.bounds(q.clip.map(i128::from));
             let [x, y, w, h] = q.dst.map(i128::from);
             let [x0, y0, x1, y1] = canvas.bounds([x, y, x + w, y + h]);
@@ -401,32 +478,23 @@ impl Bitmap {
         device: &w::Device,
         encoder: &mut w::CommandEncoder,
         output: &w::TextureView,
-        frame: &Frame,
+        upload: &Uploaded<'_>,
     ) -> usize {
-        if frame.instances.is_empty() {
+        let Some(data) = &upload.data else {
             return 0;
-        }
-        let instances = buffer(
-            device,
-            "bitmap quads",
-            cast_slice(&frame.instances),
-            w::BufferUsages::VERTEX | w::BufferUsages::STORAGE,
-        );
-        // Inline-only frames never read group 1. Bind the existing buffer rather
-        // than allocating a placeholder or a separate pipeline for them.
-        let indices = (!frame.texels.is_empty()).then(|| {
-            buffer(
-                device,
-                "bitmap texels",
-                cast_slice(&frame.texels),
-                w::BufferUsages::STORAGE,
-            )
-        });
+        };
+        let frame = upload.frame;
+        let cut = frame.texel_bytes() as u64;
+        // Inline-only frames never read the lookup. Bind the same buffer.
         let lookup = bind(
             device,
             &self.pipeline,
             1,
-            indices.as_ref().unwrap_or(&instances).as_entire_binding(),
+            w::BindingResource::Buffer(w::BufferBinding {
+                buffer: data,
+                offset: 0,
+                size: w::BufferSize::new(cut),
+            }),
         );
         let mut color = attachment(output, w::Color::BLACK);
         color.ops.load = w::LoadOp::Load;
@@ -437,7 +505,7 @@ impl Bitmap {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(1, &lookup, &[]);
-        pass.set_vertex_buffer(0, instances.slice(..));
+        pass.set_vertex_buffer(0, data.slice(cut..));
         let mut start = 0;
         for batch in &frame.batches {
             let [l, t, r, b] = batch.clip;
@@ -463,7 +531,7 @@ fn labels_select_the_bundled_face_and_charge_visible_lookup_axes() {
         for side in [5, 8, 16] {
             let grid = Canvas::new([0, 0, side, side], Some([8, 8]));
             let limit = grid.texels(&[label]);
-            let mut frame = Frame::with_texels(1, limit);
+            let mut frame = Frame::with_texels(1, limit).unwrap();
             frame.view([side; 2], grid, &[label]);
             assert_eq!(frame.missing_font, 0);
             if ch == ' ' {
@@ -486,6 +554,31 @@ fn labels_select_the_bundled_face_and_charge_visible_lookup_axes() {
             }
         }
     }
+}
+
+#[test]
+fn reduced_target_preserves_the_display_clip_and_only_uploads_visible_axes() {
+    let label = Quad {
+        image: Image::Glyph(LABEL_FONT, 'A' as u32),
+        dst: [0, 0, 8, 8],
+        rgba: u32::MAX,
+        clip: [1, 2, 7, 5],
+    };
+    // An integer scale of three gives a 24×24 label at (7.5, 5.5).
+    // Its clipped edges at half resolution cover 9 columns and 4 rows.
+    let grid = Canvas::new([7, 4, 25, 27], Some([8, 8])).on_target([0, 0, 32, 32], [0, 0, 16, 16]);
+    assert_eq!(grid.texels(&[label]), 13);
+    let mut frame = Frame::with_texels(1, 13).unwrap();
+    frame.view([16, 16], grid, &[label]);
+    assert_eq!(frame.texels.len(), 13);
+    assert_eq!(frame.covered_pixels, 36);
+    assert_eq!(frame.batches[0].clip, [5, 6, 14, 10]);
+
+    // On a 1923-wide display the second player's first pixel is 961.
+    // Halving that coordinate in isolation would steal backing column 480.
+    let right = [961, 0, 962, 1080];
+    let grid = Canvas::new(right, None).on_target(right, [481, 0, 481, 540]);
+    assert_eq!(grid.bounds([0, 0, 962, 1080]), [481, 0, 962, 540]);
 }
 
 #[test]

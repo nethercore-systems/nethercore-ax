@@ -1,9 +1,6 @@
 //! Retain a Blender node forest as local transforms and references to primitives.
 use super::{Document, numbers};
-use crate::cartridge::{
-    budget::RESIDENT_LIMIT,
-    model::{Part, Source, Trs},
-};
+use crate::cartridge::model::{Part, Source, Trs};
 use glam::DQuat;
 
 impl Document {
@@ -70,7 +67,7 @@ impl Document {
                 "include every mesh and node in the scene; check for cyclic or unreachable nodes",
             );
         }
-        let mut remaining = RESIDENT_LIMIT;
+        let mut remaining = super::super::IMPORT_WORKSPACE;
         let clips = self.channels(data, &mut remaining, |node, track| {
             let index = order
                 .get(node)
