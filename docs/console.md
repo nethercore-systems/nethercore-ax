@@ -348,9 +348,25 @@ For a complete mismatch, choose **Replay failure**. Console replays the checked 
 
 From a writable folder with the paired applications on PATH, run `ax-devkit copy pickup race`, then `ax-devkit test race` or `ax-devkit test race --scenario tie`. For Queries use `ax-devkit copy queries sensor` and `ax-devkit test sensor --scenario lanes`. `check` remains a short smoke run. `test` exports once and prints a fresh test folder, the Console replay command for each selected case and its receipt. Run that command inside the folder with a fresh output name. Only Console executes the game. A changed reward in `race/main.luau` should fail `tie`; restore it and rerun the same command.
 
-[tests.json](../examples/pickup/round-tests.json) version 1 lists button names in bit order and 1–32 uniquely named scenarios. Use JSON objects with named fields for the suite, each scenario, score expectations and replays. Scenario names are case-sensitive labels, not filenames (`aux.run` is valid). Use 1–128 ASCII letters, digits, dots, underscores or hyphens; start with a letter or digit and do not end with a dot. Each scenario supplies 1–4096 ticks and one held mask per seat (pressed on the first tick). Expanded inputs are limited to 8 MiB per suite. Without `--capture`, tests stay CPU-only and do not record live input. An optional `audio` field names a [mix plan](#check-the-game-mix) for that scenario.
+[tests.json](../examples/pickup/round-tests.json) version 1 lists button names in bit order and 1–32 uniquely named scenarios. The whole editable file can use 256 KiB including whitespace in both Workshop and the CLI. Each generated Console replay plan has its own 64 KiB limit. The session and input schema still allow 16 KiB each. Use JSON objects with named fields for the suite, each scenario, score expectations and replays. Scenario names are case-sensitive labels, not filenames (`aux.run` is valid). Use 1–128 ASCII letters, digits, dots, underscores or hyphens; start with a letter or digit and do not end with a dot. Each scenario supplies 1–4096 ticks and one held mask per seat (pressed on the first tick). Expanded inputs are limited to 8 MiB per suite. Without `--capture`, tests stay CPU-only and do not record live input. An optional `audio` field names a [mix plan](#check-the-game-mix) for that scenario.
 
 To check the winner, set `expect` to the version 1 object with the session seed, zero-based first result tick and ordered seat scores. To test part of a longer game, supply a `replay` with watched values and checks, then omit `expect` or set it to `null`. The game must still be in progress after the last tick. An early finish fails at its first result tick. Every scenario needs a score expectation or replay checks.
+
+### Check a solo or local game
+
+In a scenario, keep `watches` and `checks` inside `replay` and leave out the delay fields. This works with one player or a whole local roster. This solo scenario checks a `sample.ticks` counter on the eighth update and a score of 8 at the same tick. It assumes seed 2 and a game that finishes on that update.
+
+```json
+{
+  "name":"counter", "ticks":9, "held":[0],
+  "expect":{"version":1,"seed":2,"tick":7,"scores":[8]},
+  "replay":{"watches":[["ticks",null]],"checks":[[7,[8]]]}
+}
+```
+
+In Workshop choose **Test**, select the case and choose **Run case**. On the CLI run `ax-devkit test PROJECT --scenario counter`. DevKit records the run and replays it with Console. A wrong value identifies the watch and first differing tick. For a CPU run, use the printed command with the staged ROM and `case-N.axr` to reproduce it. An explicit `"remote":null` also selects local play.
+
+### Check a delayed input
 
 Try `ax-devkit test race --scenario opening` in the [first duel](first-duel.md). Seat one starts a tick late. The 15-tick test corrects 12 updates and checks the players' positions at ticks 0, 3 and 14. Change 21 to 20 at tick 3 to see the first wrong position. Restore 21 and rerun.
 
@@ -407,7 +423,7 @@ Seed 2, 120 Hz, two seats, no saves. Both hold through tick 178 (x = 79,81). Wit
 
 For a negative control change the first value in the tick 181 check to 21 in `race/tests.json`. Rerun `test race --scenario late`: expect exit 1, `x.1` expected 21, actual 20. Copy only `game.axrom` and `case-2.axr` from that new test folder to an empty directory and repeat the last Console command there. Restore 20 and rerun the test. For faults or timeouts rerun the printed original command with its inputs; no unfinished recording is published.
 
-To add a case to another button project, use increasing `changes` pairs `[tick, held_masks]`; DevKit derives press/release edges. Optional `replay` names a one-based remote seat, first delayed tick `from`, expected restore `depth` and `stalls`.
+To add a case to another button project, use increasing `changes` pairs `[tick, held_masks]`; DevKit derives press/release edges. For delayed play use at least two players. Inside `replay`, name a one-based `remote` seat, first delayed tick `from`, positive restore `depth` and `stalls`. The other seats are local. `from` and `stalls` default to zero.
 
 To test longer delays, copy Pickup, keep the `late` inputs and checks and change its `ticks` to 199. At 120 Hz use `"depth":12,"stalls":0` for 100 ms or `"depth":17,"stalls":1` for 150 ms. Run `ax-devkit test p --scenario late` after each edit. Both must show seat two scoring at 179, reset at 181 and the same confirmed trace through tick 198. If the first delayed sample equals the prediction, the actual correction can be shorter. Console reports that mismatch.
 

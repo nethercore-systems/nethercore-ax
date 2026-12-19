@@ -78,6 +78,10 @@ impl<S: 'static> InputSession<S> {
             .with_num_players(roster.len())?
             .with_fps(usize::from(scheduler::TICK_HZ))?
             .with_input_delay(0)
+            // Both GGRS endpoints live in this process. Loading a cart or waiting
+            // for a real peer can outlast GGRS's default two seconds. Console
+            // owns the run deadline and the shorter network wait.
+            .with_disconnect_timeout(scheduler::RUN_TIMEOUT)
             .with_max_prediction_window(window);
         for (slot, &player) in roster.iter().enumerate() {
             builder = builder.add_player(player, slot)?;
@@ -133,9 +137,9 @@ impl<S: 'static> InputSession<S> {
         self.schema
             .validate_tick(schema, self.local.len(), samples)
             .map_err(|e| invalid(&e.to_string()))?;
-        if self.session.current_state() == SessionState::Synchronizing
-            && self.poll()? != SessionState::Running
-        {
+        // Startup can pause after synchronization. Collect a disconnect before
+        // GGRS can request a rollback to frame zero on its first advance.
+        if tick == 0 && self.poll()? != SessionState::Running {
             return Err(GgrsError::NotSynchronized);
         }
         if self.pending.is_empty() {

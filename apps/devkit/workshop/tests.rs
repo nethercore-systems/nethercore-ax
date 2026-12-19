@@ -1039,7 +1039,9 @@ fn test_selection() -> Result<()> {
     let mut app = App::start(Some(&dir))?;
     assert!(!app.state.get::<bool>("request")?);
     let path = dir.join("tests.json");
-    let data = fs::read(&path)?;
+    let mut data = fs::read(&path)?;
+    // The suite is an editable document, read at selection and again on run.
+    data.resize(INPUT_BYTES - 1, b' ');
     fs::remove_file(&path)?;
     app.click("test")?;
     for control in ["missing", "tests.json:"] {
@@ -1956,12 +1958,15 @@ fn paired_frames() -> Result<()> {
         assert!(failure.contains("initial: pixel_mismatch"), "{failure}");
         command(&mut app, "compare")?;
         let labels = app.labels([560, 540])?;
+        let image = app.tests.comparison.as_ref().unwrap();
+        let actual = image.samples[1];
+        // frames.json allows one step of green rounding. Report the exact captured color.
+        assert!(matches!(actual, [0, 187..=189, 0, 255]), "{actual:?}");
         assert!(
             labels.contains("Expected [0, 188, 188, 255]")
-                && labels.contains("Actual [0, 188, 0, 255]"),
+                && labels.contains(&format!("Actual {actual:?}")),
             "{labels}"
         );
-        let image = app.tests.comparison.as_ref().unwrap();
         if op == "case" {
             let size = [560, 540];
             let quads = app.dispatch("paint", "", [0.; 2], size)?;
@@ -2463,6 +2468,33 @@ fn paired_preview() -> Result<()> {
         "{text}"
     );
     assert!(a.point("replay").is_err());
+
+    // Watch the same opening locally. Replay a bad watch before repairing it.
+    let mut scenarios: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let plan = &mut scenarios["scenarios"][3]["replay"];
+    for field in ["remote", "from", "depth", "stalls"] {
+        plan.as_object_mut().unwrap().remove(field).unwrap();
+    }
+    let local = serde_json::to_vec(&scenarios)?;
+    scenarios["scenarios"][3]["replay"]["checks"][1][1][0] = 20.into();
+    let mut bad = serde_json::to_vec(&scenarios)?;
+    bad.resize(INPUT_BYTES, b' ');
+    fs::write(&path, bad)?;
+    command(&mut a, "reload")?;
+    command(&mut a, "prevCase")?;
+    for op in ["case", "replay"] {
+        command(&mut a, op)?;
+        let error = report(&mut a)?;
+        assert!(
+            error.contains("opening failed: tick 3") && error.contains("x.1"),
+            "{error}"
+        );
+    }
+    fs::write(path, local)?;
+    command(&mut a, "reload")?;
+    command(&mut a, "prevCase")?;
+    command(&mut a, "case")?;
+    assert!(report(&mut a)?.contains("opening passed"));
     command(&mut a, "suite")?;
     a.dispatch("close", "", [0.; 2], SIZE)?;
     assert!(a.state.get::<bool>("close")?);

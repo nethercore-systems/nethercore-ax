@@ -2,6 +2,8 @@
 use std::time::Duration;
 
 pub const TICK_HZ: u16 = 120;
+/// Wall-clock guard for a bounded Console run, independent of simulation time.
+pub const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// First elapsed nanosecond at which a zero-based Game frame is due.
 /// Round the full interval up, not each period. Even u32::MAX fits in u64 here.

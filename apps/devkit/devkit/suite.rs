@@ -44,7 +44,7 @@ struct Case {
     axes: Vec<(u16, u8, String, ValueAtTick)>,
     #[serde(skip)]
     inputs: Vec<u8>,
-    replay: Option<Object<Correction>>,
+    replay: Option<Object<Replay>>,
     frames: Option<String>,
     audio: Option<String>,
     #[serde(skip)]
@@ -163,10 +163,13 @@ impl Case {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Correction {
-    remote: u8,
+struct Replay {
+    remote: Option<u8>,
+    #[serde(default)]
     from: u16,
+    #[serde(default)]
     depth: u16,
+    #[serde(default)]
     stalls: u16,
     watches: Vec<(String, Option<u8>)>,
     checks: Vec<(u16, Vec<i32>)>,
@@ -199,7 +202,8 @@ pub fn open(
             .map_err(|e| Error::Stage(format!("Cannot open project: {e}")))?
     };
     let project = root.as_path();
-    let data = input(project, "tests.json", launch::JSON_LIMIT)?;
+    let limits = limit.unwrap_or_else(|| usize::MAX.into());
+    let data = input(project, "tests.json", limits.input_bytes.min(INPUT_BYTES))?;
     let Object(mut suite): Object<Suite> =
         serde_json::from_slice(&data).map_err(|e| Error::Stage(format!("tests.json: {e}")))?;
     let mut names = BTreeSet::new();
@@ -236,12 +240,29 @@ pub fn open(
         if case.expect.is_none() && case.replay.is_none() {
             return Err(invalid("supply expect or a mid-match replay with checks"));
         }
-        if case.replay.as_ref().is_some_and(|Object(r)| {
-            r.depth == 0 || r.checks.is_empty() || r.from.saturating_add(r.depth) >= case.ticks
-        }) {
-            return Err(invalid(
-                "replay needs checks, positive depth and from + depth below ticks",
-            ));
+        if let Some(Object(r)) = &case.replay {
+            if r.checks.is_empty() {
+                return Err(invalid("replay needs checks"));
+            }
+            if let Some(slot) = r.remote {
+                if case.held.len() == 1 {
+                    return Err(invalid(
+                        "replay.remote: solo play needs a local seat. Keep watches and checks. Omit remote, from, depth and stalls.",
+                    ));
+                }
+                if !(1..=case.held.len()).contains(&usize::from(slot)) {
+                    return Err(invalid("replay.remote must name a player slot"));
+                }
+                if r.depth == 0 || r.from.saturating_add(r.depth) >= case.ticks {
+                    return Err(invalid(
+                        "remote replay needs positive depth and from + depth below ticks",
+                    ));
+                }
+            } else if (r.from, r.depth, r.stalls) != (0, 0, 0) {
+                return Err(invalid(
+                    "local replay: omit from, depth and stalls. A delay needs a remote seat and at least two players.",
+                ));
+            }
         }
         let window = case.window();
         if window < *launch::REPLAY_WINDOWS.start() {
@@ -281,8 +302,7 @@ pub fn open(
             )));
         }
     }
-    let limit = limit.unwrap_or_else(|| usize::MAX.into());
-    let (build, sources) = Inputs::compile(project, limit).map_err(Error::Build)?;
+    let (build, sources) = Inputs::compile(project, limits).map_err(Error::Build)?;
     let declared = build
         .actions()
         .ok_or_else(|| Error::Stage("ax.toml: declare actions to run tests".into()))?;
@@ -315,7 +335,7 @@ pub fn open(
         build,
         sources,
         root,
-        limit,
+        limit: limits,
     })
 }
 
@@ -340,8 +360,15 @@ impl Tests {
         self.sources
             .verify(&self.root, self.limit)
             .map_err(|e| Error::Stage(format!("{e}. Reload tests.")))?;
-        for (name, expected) in [("tests.json", &self.spec), ("session.json", &self.session)] {
-            if input(&self.root, name, launch::JSON_LIMIT)? != *expected {
+        for (name, expected, cap) in [
+            (
+                "tests.json",
+                &self.spec,
+                self.limit.input_bytes.min(INPUT_BYTES),
+            ),
+            ("session.json", &self.session, launch::JSON_LIMIT),
+        ] {
+            if input(&self.root, name, cap)? != *expected {
                 return Err(Error::Stage(format!("{name} changed. Reload tests.")));
             }
         }
@@ -613,8 +640,14 @@ pub fn execute(
             write(&recording, &data)?;
             run.remember(&recording, &data);
             1..2
-        } else if case.replay.is_some() {
-            0..3
+        } else if let Some(Object(r)) = &case.replay {
+            // Local recording already uses straight inputs. Only delayed delivery
+            // or a second frame comparison needs another run after detached replay.
+            if r.remote.is_some() || pictures.is_some() {
+                0..3
+            } else {
+                0..2
+            }
         } else {
             0..1
         };
@@ -624,9 +657,9 @@ pub fn execute(
             let plan_file = format!("{receipt}.json");
             let mut args = base.to_vec();
             let mut schedule = None;
-            let late = pass != 2;
+            let straight = pass == 2;
             let work = match &case.replay {
-                Some(Object(r)) if late => ax_core::game::Work {
+                Some(Object(r)) if !straight && r.remote.is_some() => ax_core::game::Work {
                     restores: 1,
                     max_depth: r.depth.into(),
                     resimulated: r.depth.into(),
@@ -637,7 +670,7 @@ pub fn execute(
             if pass == 1 {
                 args = vec!["run", "game.axrom", "--replay", &recording];
             } else if let Some(Object(r)) = &case.replay {
-                let remote = (pass == 0).then_some(r.remote);
+                let remote = r.remote.filter(|_| !straight);
                 let mut arrivals = Vec::new();
                 if remote.is_some() {
                     let resume = r.from + r.depth;
@@ -659,6 +692,14 @@ pub fn execute(
                     checks: r.checks.clone(),
                 };
                 let data = serde_json::to_vec(&plan).unwrap();
+                if data.len() > launch::REPLAY_PLAN_BYTES {
+                    return Err(Error::Stage(format!(
+                        "tests.json: {}: replay plan is {} bytes, Console limit is {}. Reduce checks or split the scenario.",
+                        case.name,
+                        data.len(),
+                        launch::REPLAY_PLAN_BYTES
+                    )));
+                }
                 write(&plan_file, &data)?;
                 run.remember(&plan_file, &data);
                 schedule = Some(hash(&data));
@@ -775,15 +816,18 @@ pub fn execute(
                     .is_some_and(|s| s.len() == 64);
                 if let Some(original) = &first {
                     let mut wanted = original["identity"].clone();
-                    if !late {
+                    if straight {
                         wanted["roster"] = json!("local");
                         wanted["schedule_sha256"] = json!(schedule);
                     }
                     complete &= launch::compare_identity(&wanted, id).is_ok()
                         && original["trace_sha256"] == report["trace_sha256"];
                 } else {
-                    complete &= id["schedule_sha256"] == json!(schedule)
-                        && id["roster"] == json!({"remote":r.remote});
+                    let roster = match r.remote {
+                        Some(slot) => json!({"remote":slot}),
+                        None => json!("local"),
+                    };
+                    complete &= id["schedule_sha256"] == json!(schedule) && id["roster"] == roster;
                     first = Some(report.clone());
                 }
                 if pass != 1 && completed {

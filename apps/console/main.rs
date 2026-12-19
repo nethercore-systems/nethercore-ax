@@ -29,7 +29,7 @@ use ax_core::{
     game::{Checkpoint, Delivery, Diagnostics, Fault, Game, MatchResult, Screen, View, Work},
     host::Stop,
     input::ActionSchema,
-    scheduler::{TICK_HZ, tick_deadline_ns},
+    scheduler::{RUN_TIMEOUT as TIMEOUT, TICK_HZ, tick_deadline_ns},
 };
 use ggrs::{Frame, GgrsError, GgrsRequest, Message, NonBlockingSocket, PlayerType};
 use serde::Serialize;
@@ -46,7 +46,6 @@ use launch::{MAX_TICKS, WINDOW};
 const MAX_STEPS: u32 = 8192;
 const MAX_UPDATES: usize = 8192;
 const MAX_STALLS: u64 = 32;
-const TIMEOUT: Duration = Duration::from_secs(60);
 
 type Result<T> = std::result::Result<T, Failure>;
 type Check<'a> = (
