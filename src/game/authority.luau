@@ -135,7 +135,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
     local defaultID, default = next(assets)
     default = default or {0, 0}
     local camera, lights
-    local suns = 0
+    local suns, shadows = 0, 0
     local function position(v)
         return type(v) == "number" and math.abs(v) <= 3.4028234663852886e38
     end
@@ -444,6 +444,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             assert(type(options) == "table", "expected light options")
             for key in next, options do
                 assert(key == "color" or key == "intensity" or (kind == "directional" and key == "toward")
+                    or (key == "shadows" and (kind == "directional" or kind == "spot"))
                     or (spatial and (key == "position" or key == "range"))
                     or (kind == "spot" and (key == "direction" or key == "inner" or key == "outer")),
                     "unknown light option")
@@ -467,6 +468,14 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 assert(scale > 0, "expected a nonzero light direction")
                 x,y,z = x/scale,y/scale,z/scale
             end
+            local cast
+            if options.shadows ~= nil then
+                assert(type(options.shadows) == "boolean", "expected a boolean shadows option")
+                if options.shadows then
+                    shadows += 1
+                    cast = shadows
+                end
+            end
             if not lights then lights = {[0]=0} end
             if spatial then
                 local p, range = options.position, options.range
@@ -481,14 +490,15 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                     assert(type(inner) == "number" and type(outer) == "number"
                         and inner >= 0 and inner < outer and outer <= math.pi/2,
                         "expected spot angles 0 <= inner < outer <= pi/2 radians")
+                    assert(not cast or outer < math.pi/2, "shadowed spot requires outer < pi/2")
                 end
                 lights[0] += 1
-                record("local_light", #lights + 1, lights[0])
-                lights[#lights + 1] = {x,y,z,color,intensity,px,py,pz,range,inner,outer}
+                record("local_light", #lights + 1, lights[0], cast)
+                lights[#lights + 1] = {x,y,z,color,intensity,px,py,pz,range,inner,outer,cast}
             else
                 if kind == "directional" then suns += 1 end
-                record("light", #lights + 1, suns)
-                lights[#lights + 1] = {x,y,z,color,intensity}
+                record("light", #lights + 1, suns, cast)
+                lights[#lights + 1] = {x,y,z,color,intensity,cast}
             end
         end,
         camera = function(mode, eye, target, vertical, near, far)

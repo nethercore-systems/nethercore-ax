@@ -48,6 +48,16 @@ impl LocalLight {
         }
     }
 
+    pub(super) fn beam(&self) -> (Vec3, Vec3, f32, f32) {
+        let outer = 2. * (self.outer_chord2.sqrt() * 0.5).asin();
+        (
+            self.position.into(),
+            self.direction.into(),
+            self.range,
+            outer,
+        )
+    }
+
     fn sphere(&self) -> (Vec3, f32) {
         let source = Vec3::from(self.position);
         let cos = 1. - self.outer_chord2 * 0.5;

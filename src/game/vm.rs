@@ -107,7 +107,11 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
                 if count > limit {
                     diagnostic::light_limit(l, name, count, limit);
                 }
-                ("light", fields)
+                let shadows = ffi::lua_tointeger(l, 4) as usize;
+                if shadows > ax_graphics::SHADOW_LIMIT {
+                    diagnostic::light_limit(l, "shadowed", shadows, ax_graphics::SHADOW_LIMIT);
+                }
+                ("light", fields + usize::from(shadows != 0))
             }
             b"sprite" => return hud::record(l, meter, "sprite"),
             b"text" => return hud::record(l, meter, "text"),
@@ -544,6 +548,7 @@ impl Vm {
         let mut camera = None;
         let mut lights = None;
         let mut local_lights = Vec::new();
+        let mut shadows = [None; ax_graphics::SHADOW_LIMIT];
         let mut rects = Vec::new();
         let mut meshes = Vec::new();
         let mut joints = Vec::new();
@@ -600,7 +605,13 @@ impl Vm {
                         std::array::from_fn(number);
                     let direction = glam::Vec3::new(x, y, z);
                     let rgb = glam::Vec3::from(ax_graphics::Draw::rgb24(color as u32)) * intensity;
-                    if ffi::lua_objlen(l, -1) == View::LOCAL_LIGHT_FIELDS {
+                    let fields = ffi::lua_objlen(l, -1);
+                    if fields >= View::LOCAL_LIGHT_FIELDS {
+                        if fields > View::LOCAL_LIGHT_FIELDS {
+                            let layer = number(View::LOCAL_LIGHT_FIELDS) as usize - 1;
+                            shadows[layer] =
+                                Some(ax_graphics::ShadowLight::Spot(local_lights.len()));
+                        }
                         let source = glam::Vec3::new(number(5), number(6), number(7));
                         local_lights.push(ax_graphics::LocalLight::new(
                             source,
@@ -612,8 +623,14 @@ impl Vm {
                         ));
                     } else if direction == glam::Vec3::ZERO {
                         lights.add_ambient(rgb);
-                    } else if lights.add_directional(direction, rgb).is_none() {
-                        ffi::lua_error(l);
+                    } else {
+                        let Some(sun) = lights.add_directional(direction, rgb) else {
+                            ffi::lua_error(l);
+                        };
+                        if fields > View::LIGHT_FIELDS {
+                            let layer = number(View::LIGHT_FIELDS) as usize - 1;
+                            shadows[layer] = Some(ax_graphics::ShadowLight::Directional(sun));
+                        }
                     }
                     ffi::lua_pop(l, 1);
                 }
@@ -835,6 +852,7 @@ impl Vm {
             camera,
             lights,
             local_lights,
+            shadows,
             slot: if shared { None } else { slot },
             shared,
             grid: tiled,

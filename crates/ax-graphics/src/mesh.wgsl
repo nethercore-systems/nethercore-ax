@@ -1,6 +1,6 @@
 struct Directional { toward: vec3f, radiance: vec3f }
 struct Frame {
-    clip: mat4x4f, eye: vec3f, joints: u32, mode: u32, local_words: u32,
+    clip: mat4x4f, eye: vec3f, joints: u32, mode: u32, local_words: u32, shadow_start: u32,
     ambient: vec3f, count: u32, suns: array<Directional, 4>,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -14,6 +14,8 @@ struct Factors {
 @group(0) @binding(4) var linear_repeat: sampler;
 // Header, 16 columns, 9 rows, 24 depth slices, then three vec4s per light.
 @group(0) @binding(5) var<storage, read> grid: array<vec4u>;
+@group(0) @binding(6) var shadow_maps: texture_depth_2d_array;
+@group(0) @binding(7) var shadow_compare: sampler_comparison;
 struct Instance {
     @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f, @location(6) specular: f32,
     @location(10) x: vec3f, @location(11) y: vec3f, @location(12) z: vec3f,
@@ -108,15 +110,25 @@ fn load_color(xy: vec2i, layer: u32) -> vec4f {
     let rgb = select(pow((c.rgb+0.055)/1.055, vec3f(2.4)), c.rgb/12.92, c.rgb <= vec3f(0.04045));
     return vec4f(rgb, c.a);
 }
+fn texel(s: Surface) -> vec2i {
+    let size = textureDimensions(images);
+    return vec2i(min(vec2u(fract(s.uv)*vec2f(size)), size-1u));
+}
+fn nearest_base(f: Factors, xy: vec2i) -> vec4f {
+    if f.base != 0u { return load_color(xy, f.base); }
+    return vec4f(1);
+}
+fn filtered_base(f: Factors, uv: vec2f) -> vec4f {
+    if f.base != 0u { return textureSampleLevel(colors, linear_repeat, uv, f.base-1u, 0); }
+    return vec4f(1);
+}
 @fragment fn mapped(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let f = overrides(s);
-    let size = textureDimensions(images);
-    let xy = vec2i(min(vec2u(fract(s.uv)*vec2f(size)), size-1u));
-    var rgba = vec4f(1);
+    let xy = texel(s);
+    let rgba = nearest_base(f, xy);
     var orm = vec3f(1);
     var light = f.light;
     var direction = vec3f(0,0,1);
-    if f.base != 0u { rgba = load_color(xy, f.base); }
     if f.emissive != 0u {
         if f.emissive == f.base { light *= rgba.rgb; }
         else { light *= load_color(xy, f.emissive).rgb; }
@@ -129,11 +141,10 @@ fn load_color(xy: vec2i, layer: u32) -> vec4f {
 }
 @fragment fn filtered(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let f = overrides(s);
-    var rgba = vec4f(1);
+    let rgba = filtered_base(f, s.uv);
     var orm = vec3f(1);
     var light = f.light;
     var direction = vec3f(0,0,1);
-    if f.base != 0u { rgba = textureSampleLevel(colors, linear_repeat, s.uv, f.base-1u, 0); }
     if f.emissive != 0u {
         if f.emissive == f.base { light *= rgba.rgb; }
         else { light *= textureSampleLevel(colors, linear_repeat, s.uv, f.emissive-1u, 0).rgb; }
@@ -144,6 +155,46 @@ fn load_color(xy: vec2i, layer: u32) -> vec4f {
     }
     return shade(s, f, rgba, orm, direction, light, front);
 }
+
+fn coverage(s: Surface, f: Factors, sampled: f32, back: bool) -> f32 {
+    if back && (f.flags & 2u) != 0u { discard; }
+    if frame.mode == 0 || s.specular < 0 { return 1; }
+    let a = f.opacity * sampled * select(1., s.color.a, (f.flags & 1u) != 0u);
+    // glTF MASK includes equality, even at a zero cutoff.
+    return select(a, step(s.factors.w, a), (f.flags & 8u) != 0u);
+}
+
+// Use the color pass vertex entries and coverage, without any BRDF work.
+// A partially transparent sample receives light but casts no opaque shadow.
+fn cast_depth(s: Surface, f: Factors, alpha: f32, front: bool) {
+    if coverage(s, f, alpha, front == (s.orientation < 0)) < 1 { discard; }
+}
+@fragment fn cast_solid(s: Surface, @builtin(front_facing) front: bool) {
+    cast_depth(s, overrides(s), 1, front);
+}
+@fragment fn cast_mapped(s: Surface, @builtin(front_facing) front: bool) {
+    let f = overrides(s);
+    cast_depth(s, f, nearest_base(f, texel(s)).a, front);
+}
+@fragment fn cast_filtered(s: Surface, @builtin(front_facing) front: bool) {
+    let f = overrides(s);
+    cast_depth(s, f, filtered_base(f, s.uv).a, front);
+}
+
+fn visibility(world: vec3f, key: u32) -> f32 {
+    if frame.shadow_start == 0u { return 1; }
+    let match_key = grid[frame.shadow_start - 1u] == vec4u(key);
+    if !any(match_key) { return 1; }
+    let layer = dot(select(vec4u(0), vec4u(0,1,2,3), match_key), vec4u(1));
+    let at = frame.shadow_start + 4u * layer;
+    let project = mat4x4f(bitcast<vec4f>(grid[at]), bitcast<vec4f>(grid[at+1u]),
+                         bitcast<vec4f>(grid[at+2u]), bitcast<vec4f>(grid[at+3u]));
+    let clip = project * vec4f(world, 1);
+    if clip.w <= 0 || clip.z < 0 || clip.z > clip.w || any(abs(clip.xy) > clip.ww) { return 1; }
+    let uv = clip.xy / clip.w * vec2f(0.5,-0.5) + 0.5;
+    return textureSampleCompareLevel(shadow_maps, shadow_compare, uv, i32(layer), clip.z/clip.w);
+}
+
 const min_a2 = 0.08 * 0.08 * 0.08 * 0.08;
 struct Brdf {
     n: vec3f, v: vec3f, nv: f32, base: vec3f, m: f32, a2: f32, f0: vec3f,
@@ -187,11 +238,10 @@ fn local_light(b: Brdf, world: vec3f, index: u32) -> vec3f {
             falloff *= edge * edge;
         }
     }
-    return direct_light(b, l, power.rgb * falloff);
+    return visibility(world, 5u + index) * direct_light(b, l, power.rgb * falloff);
 }
 fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, light: vec3f, front: bool) -> vec4f {
-    let albedo = vec4f(s.base_metal.rgb, f.opacity) * rgba * select(vec4f(1), s.color, (f.flags & 1u) != 0u);
-    let base = albedo.rgb;
+    let base = s.base_metal.rgb * rgba.rgb * select(vec3f(1), s.color.rgb, (f.flags & 1u) != 0u);
     let m = s.base_metal.a * orm.b;
     // Position-only and posed reliefs use the deformed face, not a constant +Z.
     // Differentiate only first-order interpolants, before any divergent return.
@@ -212,10 +262,8 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     let back = front == (s.orientation < 0);
     unit = select(unit, -unit, back && (f.flags & 4u) != 0u);
     let dx = dpdxFine(unit); let dy = dpdyFine(unit);
-    if back && (f.flags & 2u) != 0u { discard; }
+    let opacity = coverage(s, f, rgba.a, back);
     if frame.mode == 0 || s.specular < 0 { return vec4f(s.base_metal.rgb, 1); }
-    // glTF MASK includes equality, even zero alpha at a zero cutoff.
-    let opacity = select(albedo.a, step(s.factors.w, albedo.a), (f.flags & 8u) != 0u);
     if opacity == 0 { discard; }
     let n = select(unit, face * inverseSqrt(max(dot(face,face), 1e-30)), length2 < 1e-12);
     // Orthographic rays are parallel even when the view rotates.
@@ -233,7 +281,7 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     var direct = vec3f(0);
     for (var i = 0u; i < frame.count; i++) {
         let sun = frame.suns[i];
-        direct += direct_light(brdf, sun.toward, sun.radiance);
+        direct += visibility(s.world, 1u + i) * direct_light(brdf, sun.toward, sun.radiance);
     }
     if frame.local_words != 0u {
         let params = bitcast<vec4f>(grid[0]);
