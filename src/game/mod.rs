@@ -231,7 +231,8 @@ pub struct View {
 }
 
 impl View {
-    const RECT_LIMIT: usize = 32; // The CPU receipt includes rectangles only.
+    /// Maximum number of rectangles retained in the CPU projection.
+    pub const RECT_LIMIT: usize = 32;
     const RECT_FIELDS: usize = 5;
     pub(crate) const MESH_FIELDS: usize = 26;
     const LIGHT_FIELDS: usize = 5;
