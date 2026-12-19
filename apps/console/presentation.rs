@@ -704,14 +704,15 @@ impl<'a> Scene<'a> {
                     let retained = &self.assets[draw.asset];
                     let asset = &retained.asset;
                     let offset = Vec3::from(draw.offset);
+                    let s = draw.surface;
+                    if !s.emission.is_finite() || s.emission < 0. {
+                        return Err(fault("material"));
+                    }
                     let mut placed = if let Some(rgb) = draw.rgb {
                         let color = Draw::rgb24(rgb);
                         if extended {
-                            let s = draw.surface;
                             if !(0.0..=1.).contains(&s.opacity)
                                 || !(0.0..=1.).contains(&s.ao)
-                                || !s.emission.is_finite()
-                                || s.emission < 0.
                                 || s.flags > Surface::VERTEX_COLOR
                                 || s.maps
                                     .into_iter()
@@ -729,7 +730,8 @@ impl<'a> Scene<'a> {
                             Draw::unlit(offset, color)
                         }
                     } else {
-                        let (material, surface) = retained.part.mesh.material();
+                        let (material, mut surface) = retained.part.mesh.material();
+                        surface.emission = s.emission;
                         surfaces.push(surface);
                         Draw::at(offset, material)
                     };

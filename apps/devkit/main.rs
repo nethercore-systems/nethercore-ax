@@ -42,9 +42,10 @@ Blender materials
   Export indexed triangles with normals. Include UVs for maps and
   tangents for a normal map. Keep mesh.bin and PNGs beside mesh.gltf.
   Assets > Refresh reloads the material. In draw, ax.mesh(id, world)
-  uses its colors, maps and culling. For animation add nil, binding and seconds.
-  In inspect rom, pair each clips.named label with its clips.bindings key.
-  Reordering changes clip-0, clip-1 etc. Display names are labels only.
+  uses its colors, maps and culling. Add {glow = 0.36} as argument 3
+  to brighten one painted instance. For a skinned mesh add a clip and seconds
+  after the material or nil. Find clips.named and clips.bindings in inspect rom.
+  Skinned clip-0, clip-1 etc. depend on order. Use bindings across reorders.
   ax-devkit copy flight race
   ax-devkit test race --scenario tie --capture
 
@@ -52,10 +53,10 @@ Intact Blender models
   ax-devkit copy winch dock
   ax-devkit test dock --capture
   [models] in ax.toml keeps the hierarchy, even for a single mesh.
-  In draw use ax.model(id, world) or pass {clips = {[key] = seconds},
-  nodes = {Freight = {visible = false}}} as argument 3. Return values
-  include pose.Lamp for attachments. ax.nodes(id) gives the rest pose.
-  Use models.assets.crane.clips.bindings in inspect rom for Winch.
+  In draw use ax.model(id, world) or pass {clips = {SwingMotion = seconds},
+  nodes = {Freight = {visible = false}}, glow = 0.36} as argument 3.
+  Use pose.Lamp for attachments and ax.nodes(id) for the rest hierarchy.
+  Use a unique track name or models.assets.crane.clips.bindings in inspect rom.
   Name each moving node. Keep skinned meshes under [meshes].
 
 Pack short effects and music in ax.toml

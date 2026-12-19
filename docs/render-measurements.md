@@ -34,7 +34,7 @@ The [regression](../tools/mesh_check.py) exports the ordinary pickup, moves only
 
 Oracle: two equal side-by-side views, eye (0,0,4) toward −Z, orthographic vertical extent 2 m, depth distances 0–8. At each pixel centre use `abs(x-cx)/0.5 + abs(y)/0.75 < 1`. At tick 0 the first instance (cx = −0.25, z = 1; cyan for slot 1, green for slot 2) covers the later red instance (cx = 0.25, z = 0) throughout the overlap: the mesh relief is only 0.25 m. At tick 1 contact removes only the first instance. Expect 1–0 on tick 1 throughout. Use linear clear (0.024, 0.031, 0.044), binary16 rounding, `c/(1+c)` and sRGB transfer. Allow one byte code per RGB channel for conversion, exact opaque alpha, no excluded pixels. Moving the first instance to z = −1 must reverse occlusion; lowering the top vertex to 0.375 must change upper coverage. Each must fail the unchanged reference and pass its own on both sinks and sizes.
 
-Each Game view records its commands before the renderer submits them. A model records an array of transforms and visible primitive ranges. Only the `ax.mesh` form adds a shared material row. Only `ax.model` publishes the pose to Luau. The host budgets for the densest possible recording per work unit. Once check or capture frames are complete, it retains only their actual vector capacities through readback.
+Each Game view records its commands before the renderer submits them. A model records an array of transforms and visible primitive ranges. The `ax.mesh` form and `ax.model` with positive glow add a shared material row. Only `ax.model` publishes the pose to Luau. The host budgets for the densest possible recording per work unit. Once check or capture frames are complete, it retains only their actual vector capacities through readback.
 
 The Console plans one mesh pass per view. Identical uploaded geometry and image layers can be shared across assets. Compatible commands use indexed instancing. In an A, B, A sequence the last A can join the first when its projected rectangle is disjoint from B. The planner preserves possible depth ties, pose order, view boundaries and HUD order. One render submission covers the frame. Large texture uploads can require separate copy submissions. The scratch color and depth pair is cleared per view. Budget 12 bytes per view pixel plus four per output pixel, uniforms, instances and any timestamp resolve. Staging and readback have separate charges. These estimates exclude driver overhead and swapchain depth.
 
@@ -245,6 +245,8 @@ grid and a single UNORM8 mask per texel that reproduces all three linear
 components at strength 1 within 1e−12 relative error, exact zero. With linear
 filtering keep either the effective base color or the emission mask constant.
 If both vary, use Closest to avoid tinting the glow between texels.
+
+[Per-instance glow](luau-reference.md#use-a-blender-material) adds evaluated albedo times strength to the imported emission. For imported ORME, alpha already contains the authored emission factor. The renderer flags that case and adds glow to the baked mask. Without ORME, only glow contributes emission. Ordinary replacement tables keep multiplying the mask by `emission`. All three cases use the same instance layout and pipeline.
 
 Within a material, all maps share dimensions, UVs and one repeat sampler. Use nearest or linear
 for both minification and magnification. With one level AX uses the

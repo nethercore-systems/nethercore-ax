@@ -146,6 +146,10 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
     local function position(v)
         return type(v) == "number" and math.abs(v) <= 3.4028234663852886e38
     end
+    local function glow(value)
+        assert(position(value) and value >= 0, "expected nonnegative glow")
+        return value
+    end
     freeze_tree(ctx)
     if records then freeze_tree(records) end
     local players = ctx.player_count
@@ -357,12 +361,18 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             local data = assets[id] and assets[id][5]
             assert(data, "expected a model ID, see [models] in ax.toml")
             assert(type(world) == "table" and #world == 12, "expected affine model world")
-            local clocks, overrides
+            local clocks, overrides, surface
             if options ~= nil then
                 assert(type(options) == "table", "expected model options")
                 for kind, values in next, options do
-                    assert(type(values) == "table", "expected clips or nodes table")
-                    if kind == "clips" then
+                    if kind == "glow" then
+                        local strength = glow(values)
+                        if strength > 0 then
+                            record("mesh", meshes[0] + 1, nil, nil)
+                            surface = {[9] = 1, [10] = 1, [11] = strength}
+                        end
+                    elseif kind == "clips" then
+                        assert(type(values) == "table", "expected clips table")
                         clocks = {}
                         for key, seconds in next, values do
                             local slot = data.clips[key] or (data.named and data.named(key))
@@ -373,6 +383,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                             clocks[slot] = seconds
                         end
                     elseif kind == "nodes" then
+                        assert(type(values) == "table", "expected nodes table")
                         overrides = {}
                         for name, part in next, values do
                             local index = data.nodes.index[name]
@@ -391,12 +402,11 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                             overrides[index] = {part.translation, part.rotation, part.scale, part.visible == false}
                         end
                     else
-                        error("expected clips or nodes in model options")
+                        error("expected clips, nodes or glow in model options")
                     end
                 end
             end
-            -- No material row. Use the model's own surfaces and return its pose.
-            return data.submit(meshes, world, clocks, overrides, nil)
+            return data.submit(meshes, world, clocks, overrides, surface, true)
         end,
         mesh = function(x, y, z, rgb, clip, seconds)
             assert(meshes, "mesh requires draw")
@@ -416,8 +426,12 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             local roughness, metallic, specular
             local opacity, ao, emission, tint = 1, 1, 0, 0
             local baseMap, orme, normal = 0, 0, 0
-            if type(rgb) == "table" then
-                local material = rgb
+            local material = type(rgb) == "table" and rgb
+            if material and material.glow ~= nil then
+                assert(next(material) == "glow" and next(material, "glow") == nil, "glow keeps imported materials")
+                emission = glow(material.glow)
+                rgb = nil
+            elseif material then
                 for key, value in next, material do
                     if key == "base_map" or key == "orme" or key == "normal" then
                         assert(not asset[5], "model parts own their image layers")
@@ -454,7 +468,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 opacity, ao, emission, tint, baseMap, orme, normal, index, asset[1],
                 1,0,0,0,1,0,0,0,1}
             if asset[5] then
-                asset[5].submit(meshes, world or {1,0,0,0,1,0,0,0,1,x,y,z}, nil, nil, entry)
+                asset[5].submit(meshes, world or {1,0,0,0,1,0,0,0,1,x,y,z}, nil, nil, entry, false)
             else
                 if world then table.move(world, 1, 9, 18, entry) end
                 meshes[#meshes + 1] = entry
