@@ -252,6 +252,18 @@ fn skinned_variable_clip_directory() {
         let budgets = Budgets::new(32 << 20);
         let mut slot = CartridgeSlot::new(&budgets);
         c.command = "draw";
+        // A character can reach the game before an artist makes its first clip.
+        doc.as_object_mut().unwrap().remove("animations");
+        source(&dir, name, doc.clone(), &data);
+        export(&dir, &cart);
+        slot.read_rom(fs::File::open(&cart).unwrap(), None).unwrap();
+        let skin = slot.installed().unwrap().mesh().unwrap().skin.unwrap();
+        assert_eq!(skin.clip_count(), 0);
+        assert!(skin.bindings().next().is_none());
+        skin.sample(None, &mut [[0.; 16]; 5]).unwrap();
+        assert!(skin.sample(Some(0.), &mut [[0.; 16]; 5]).is_err());
+        c.run("rest", "1", "--neutral", 0);
+
         for count in [1, 2, 3, 256] {
             // Reuse a single sampler for the identical intervening holds.
             let mut animations = vec![
