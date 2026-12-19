@@ -23,7 +23,7 @@ fn observe(view: &View, at: &str) -> Value {
             };
             json!({"offset":m.offset.map(f32::to_bits), "rgb":m.rgb, "clip":clip,
             "seconds":seconds.map(f32::to_bits), "standard":m.standard.map(|v| v.map(f32::to_bits)),
-            "surface":[s.opacity.to_bits(),s.ao.to_bits(),s.emission.to_bits(),s.flags,s.maps]})
+            "surface":[s.opacity.to_bits(),s.ao.to_bits(),s.glow.to_bits(),s.flags,s.maps,s.emissive.map(f32::to_bits)]})
         })
         .collect();
     let mut bytes = vec![];

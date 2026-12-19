@@ -122,12 +122,13 @@ fn lines(v: &Value) -> Vec<String> {
             };
             rows.push(format!("  Material {sides} / base {}", m["base"]));
             rows.push(format!(
-                "  Metal {} / roughness {}",
-                m["metallic"], m["roughness"]
+                "  Roughness {} / metal {}",
+                m["roughness"], m["metallic"]
             ));
+            rows.push(format!("  Emissive RGB {}", m["emissive"]));
             if !block["images"].is_null() {
                 rows.push(format!(
-                    "  Layers (base/ORME/normal) {} / {filter}",
+                    "  Layers (base/ORM/normal/emissive) {} / {filter}",
                     m["maps"]
                 ));
             }

@@ -142,9 +142,22 @@ ax.mesh("mine", world, {glow = if armed then 0.36 else 0})
 
 Use `{glow = strength}` inside `draw` to brighten one instance while keeping its imported paint, maps, authored emission, opacity and face settings. AX adds the painted color times this nonnegative, finite strength. Zero looks like omitting the argument. This affects the surface itself and casts no light on its neighbors. For a skinned mesh, put the clip and time after the glow table.
 
-Use `glow` alone in the mesh table. An RGB24 number or a regular material table such as `{emission = 0.36}` replaces the imported settings for that draw. The single-mesh form also accepts `ax.mesh(x, y, z)`. Without an imported material the default is white with roughness 0.8 and metallic 0. The original three-layer format defaults to base, ORME and normal in that order.
+Use `glow` alone to keep the imported finish. An RGB24 number or a regular material table replaces it. The single-mesh form also accepts `ax.mesh(x, y, z)`. Without an imported material the default is white with roughness 0.8 and metallic 0.
 
-Keep **Normals** enabled. A solid color needs no images. For paint, connect a Base Color image and export UVs. Enable **Tangents** when using a normal map. Small glTF rounding errors in normals, tangents and rotation values are corrected on import. For errors above 0.0001, use the reported vertex or node to locate the source. Use the same image size, first UV set, Repeat and either Closest or Linear throughout a material. AX uses a single texture level. Enable **Backface Culling** for a front-only sheet or leave it off to light both faces. Run `ax-devkit inspect rom game.axrom` to check factors, side visibility, filtering, map order and clip IDs. The three `maps` entries are base, ORME and normal. Zero means absent. Within a rigid model you can use the same image set on several finishes, for example matte paper and a glossy cover. When the baked pixels match, AX stores and uploads those layers once. In the inspector, `layer_source` identifies an earlier part supplying just the images and `material_source` supplies the entire finish. Each part shows its resolved settings. [Import limits and color rules](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318) apply.
+Keep **Normals** enabled. Export the first UV set with images and **Tangents** with a normal map. For errors above 0.0001 in a direction, tangent frame or rotation, check the reported vertex or node. Smaller rounding errors are corrected on import. Use the same image size, first UV set, Repeat and either Closest or Linear throughout a material. AX uses a single texture level. Enable **Backface Culling** for a front-only sheet or leave it off to light both faces.
+
+Run `ax-devkit inspect rom game.axrom` to check factors, sides, sampling, clips and the four `maps` entries. Zero means absent. A solid color needs no image.
+
+| Map in order | What it controls |
+| --- | --- |
+| Base color | sRGB paint and linear opacity. Linear vertex color (`COLOR_0`) multiplies the paint. Opaque materials ignore alpha. |
+| ORM | Red is occlusion, green is roughness, blue is metallic. |
+| Normal | Tangent-space surface direction. |
+| Emissive | sRGB light independent of the paint. Ignore alpha. |
+
+For a lit screen, connect the same image to Base Color and Emission or give the screen its own emissive image. AX keeps the linear emissive factor including `KHR_materials_emissive_strength`. The same image can appear twice in `maps` and occupy one layer. A tube can emit a constant color without any textures. To replace a finish in Game, use `{base=0, emission={0.7,0.93,1}}` for a light on black paint, or `{base_map=1, orm=2, normal=3, emissive_map=4, emission=0.5}` for four assigned layers with half-strength emission. See [material fields and defaults](render-measurements.md#pickup-material-v1-standard-slots-43).
+
+Within a rigid model several finishes can share images. `layer_source` names the earlier part supplying the images. `material_source` supplies the entire finish. The inspector shows each part’s resolved settings. See [import limits and color rules](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318).
 
 Use glTF `OPAQUE` for solid surfaces and `BLEND` for alpha blending. AX rejects `KHR_materials_transmission` on import. Alpha blending does not simulate light passing through glass.
 

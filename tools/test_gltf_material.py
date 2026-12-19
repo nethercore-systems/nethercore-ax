@@ -17,21 +17,21 @@ PICKUP = Path('examples/pickup')
 SUFFIX = '.exe' if sys.platform == 'win32' else ''
 TARGET = Path(os.environ.get('CARGO_TARGET_DIR', 'target')).resolve()
 DEVKIT = TARGET / 'debug' / ('ax-devkit' + SUFFIX)
-ROM = 'ede54da0d38fb182c2d4fe834266f31eed0374862bf1b1a0f003e5f54ecba43a'
-SKIN_ROM = 'cc60fea172abd7a9dba851e9197957944206a22d86793a0b50481ac80a5c2c3a'
-SKIN_EDIT = '5258b55c987181c7517627226f419ef0594bf8ae87a27ea0fbf17aa3c95e5372'
+ROM = '1c39769c9d6e987450f824b7f3a0618ad0e729139e1628b6b44689f347d3088e'
+SKIN_ROM = '4102121e59e8f253991c6f16bd403c607538ece749f2a8e778b3229a4029b482'
+SKIN_EDIT = '16ac8db8d3cdb86a881944067fa7e3e3f04fb7c9e95bc71dcaf5f51dae6c5ac2'
 MR = [(15, 144, 96, 13), (31, 168, 77, 17), (39, 108, 177, 51), (56, 199, 48, 77)]
 AO = [(48, 97, 55, 11), (99, 31, 66, 12), (172, 88, 44, 13), (224, 64, 92, 14)]
 EMIT = [(*c[:3], 37) for c in BASE[:2]] + [(0, 0, 0, 255)]*2
 DRAW = '''    draw = function()
-        ax.mesh(0, 0, 0, {base_map=1, orme=2, normal=3, roughness=1, metallic=1, emission=1})
+        ax.mesh(0, 0, 0, nil)
     end,
 }
 '''
 ANIMATED_DRAW = '''    draw = function()
         local v = ax.view()
         local turn = (v.slot == 2) ~= (v.sample.score[1] > 0)
-        ax.mesh(0, 0, 0, {base_map=1, orme=2, normal=3, roughness=1, metallic=1, emission=1}, if turn then "clip-1" else "clip-0", if turn then 2 else 1)
+        ax.mesh(0, 0, 0, nil, if turn then "clip-1" else "clip-0", if turn then 2 else 1)
     end,
 }
 '''
@@ -136,32 +136,33 @@ def project(source, packed, edited=False, *, green=None, animated=False, extra_c
     return doc
 
 
-def export(exe, source, out, error=None, *, animated=False):
+def export(exe, source, out, error=None, *, animated=False, dark=False):
     r = subprocess.run([exe, 'export', source, out], capture_output=True, text=True, timeout=30)
     if error:
         assert r.returncode == 1 and error in r.stderr and 'mesh.' in r.stderr, (error, r.stderr)
     else:
         assert r.returncode == 0, r.stderr
         original = sum(p.stat().st_size for p in source.iterdir() if p.suffix in ('.png','.bin','.glb','.gltf'))
-        resident, gpu = (1324,864) if animated else (663,608)
+        resident, gpu = (1378,880) if animated else (663,608) if dark else (716,624)
         assert f'original={original} compiled={resident} ' in r.stdout and f'resident={resident} planned_gpu={gpu}' in r.stdout, r.stdout
         print(r.stdout.splitlines()[2], digest(out.read_bytes()))
     return out.read_bytes()
 
 
 def decoded_skin(record):
-    assert struct.unpack_from('<HBBII6f', record) == (5,7,96,8,12,-.125,-.125,0,.125,.125,0)
+    assert struct.unpack_from('<HBBII6f', record) == (5,10,96,8,12,-.125,-.125,0,.125,.125,0)
     body = zlib.decompress(record[47:-32])
-    assert len(body) == struct.unpack_from('<I', record, 43)[0] == 1324-43
+    assert len(body) == struct.unpack_from('<I', record, 43)[0] == 1378-43
     m = mesh()
     for i,p in enumerate(m['positions']):
         row = struct.unpack_from('<16f4I4f', body, 96*i)
         assert row[:3] == p and math.dist(row[3:6], (0,.6,.8)) < 1e-7
         assert row[6:8] == m['surface']['uv'][i] and row[8:12] == m['surface']['tangents'][i]
         assert row[12:] == (1,1,1,1, 1,0,0,0, .5,.5,0,0)
-    assert struct.unpack_from('<15I', body, 768) == sum(m['triangles'], ())+(2,2,3)
+    assert struct.unpack_from('<12I', body, 768) == sum(m['triangles'], ())
+    assert material_header(body, 816) == 865
     # Parent first despite reversed source slots. Check every joint and key.
-    tail = struct.pack('<H5sfH4sfI', 5,b'Slide',2,4,b'Turn',4,2)
+    tail = struct.pack('<BH5sfH4sfI', 1,5,b'Slide',2,4,b'Turn',4,2)
     for x in (0,-.125):
         tail += struct.pack('<16f',1,0,0,0, 0,1,0,0, 0,0,1,0, x,0,0,1)
     tail += struct.pack('<I10fBB', 0xffffffff,0,0,0, 0,0,0,1, 1,1,1, 1,2)
@@ -170,8 +171,14 @@ def decoded_skin(record):
     tail += struct.pack('<BBI10f', 1,2,2, 0,4, 0,0,0,1, 0,0,1,0)
     tail += struct.pack('<I10fBB', 0,.125,0,0, 0,0,0,1, 1,1,1, 1,0)
     tail += struct.pack('<BBI8f', 0,2,2, 0,2, .125,0,0, -.625,0,0)
-    assert body[876:] == tail
-    return body[828:876]
+    assert body[929:] == tail
+    return body[865:929]
+
+
+def material_header(body, offset):
+    # Six unit factors, base/ORM/normal, linear emissive RGB and its own map.
+    assert struct.unpack_from('<6fB3f3I', body, offset) == (1,1,1,1,1,1,103,1,1,1,2,2,4)
+    return offset + 37 + 12
 
 
 def decoded(rom, edited=False, *, animated=False):
@@ -185,14 +192,14 @@ def decoded(rom, edited=False, *, animated=False):
     base = BASE.copy()
     if edited:
         base[2] = (214,37,83,128)
-    assert layers == base + [(48,144,96,255),(99,168,77,255),(172,108,177,0),(224,199,48,0)] + [NORMAL]*4
+    assert layers == base + [(48,144,96,255),(99,168,77,255),(172,108,177,255),(224,199,48,255)] + [NORMAL]*4 + [(*c[:3],255) for c in EMIT]
 
 
 def decoded_static(record):
-    assert struct.unpack_from('<HBBII6f', record) == (5,4,27,8,12,-.125,-.125,0,.125,.125,0)
+    assert struct.unpack_from('<HBBII6f', record) == (5,10,27,8,12,-.125,-.125,0,.125,.125,0)
     assert struct.unpack_from('<4f', record, 47) == (-1,0,-1,0)
     body = zlib.decompress(record[63:-32])
-    assert len(body) == struct.unpack_from('<I', record, 43)[0] == 300
+    assert len(body) == struct.unpack_from('<I', record, 43)[0] == 353
     m = mesh()
     for i in range(8):
         x,y,z,nx,ny,u,v,tx,ty,sign = struct.unpack_from('<3H2h2H2hB', body, i*27)
@@ -200,8 +207,8 @@ def decoded_static(record):
         assert (u/65535-1,v/65535-1) == m['surface']['uv'][i]
         assert nx == ty == 0 and abs(ny/32767-3/7) < 1/32767
         assert (tx,sign) == ((32767,1) if i<4 else (-32767,0))
-    assert struct.unpack_from('<12H3I', body, 216) == sum(m['triangles'], ())+(2,2,3)
-    return body[252:]
+    assert struct.unpack_from('<12H', body, 216) == sum(m['triangles'], ())
+    return body[material_header(body, 240):]
 
 
 class MaterialImport(unittest.TestCase):
@@ -223,9 +230,54 @@ class MaterialImport(unittest.TestCase):
             report = json.loads(subprocess.check_output([DEVKIT,'inspect','rom',out]))
             material = report['mesh']['material']
             self.assertEqual(material, dict(base=[.5,1,1,1], roughness=.75, metallic=0,
-                                            maps=[1,0,0], double_sided=True, linear=False))
+                                            maps=[1,0,0,0], emissive=[0,0,0], double_sided=True, linear=False))
             self.assertEqual(report['mesh']['images']['rgba8_bytes'], 16)
             self.assertEqual(report['mesh']['clips']['ids'], ['clip-0','clip-1'])
+
+    def test_painted_screen(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src, out = Path(folder)/'p', Path(folder)/'screen.axrom'
+            doc = project(src, False)
+            doc['images'] = doc['images'][:1]
+            doc['textures'] = doc['textures'][:1]
+            doc['samplers'] = [dict(magFilter=9729, minFilter=9729)]
+            strength = 'KHR_materials_emissive_strength'
+            doc['extensionsUsed'] = doc['extensionsRequired'] = [strength]
+            paint = dict(baseColorTexture=dict(index=0))
+            lit = dict(pbrMetallicRoughness=paint, emissiveTexture=dict(index=0),
+                       emissiveFactor=[.5,.89,1], extensions={strength:dict(emissiveStrength=6)})
+            doc['materials'] = [lit, dict(pbrMetallicRoughness=paint)]
+            parts = doc['meshes'][0]['primitives']
+            parts.append(dict(parts[0], material=1))
+            # The same base image serves two finishes. Linear vertex tint
+            # affects both surfaces, independent emission only the first.
+            path = src/'mesh.bin'
+            data = path.read_bytes()
+            colors = bytes([0,64,255,0, 128,192,0,255])*4
+            parts[0]['attributes']['COLOR_0'] = len(doc['accessors'])
+            doc['accessors'].append(dict(bufferView=len(doc['bufferViews']), count=8,
+                                         type='VEC4', componentType=5121, normalized=True))
+            doc['bufferViews'].append(dict(buffer=0, byteOffset=len(data), byteLength=len(colors)))
+            path.write_bytes(data+colors)
+            doc['buffers'][0]['byteLength'] += len(colors)
+            asset = src/'mesh.gltf'
+            asset.write_bytes(json.dumps(doc).encode())
+            subprocess.run([DEVKIT,'export',src,out], check=True, capture_output=True)
+            first, second = json.loads(subprocess.check_output([DEVKIT,'inspect','rom',out]))['meshes']
+            self.assertEqual(first['images']['rgba8_bytes'], 16)
+            self.assertEqual(first['material']['maps'], [1,0,0,1])
+            self.assertLess(math.dist(first['material']['emissive'], [3,5.34,6]), 1e-6)
+            self.assertEqual(second['layer_source'], 1)
+            self.assertEqual(second['material']['maps'], [1,0,0,0])
+            self.assertEqual(second['material']['emissive'], [0,0,0])
+            good = out.read_bytes()
+            for bad, reason in [(dict(normalized=False), 'COLOR_0'), (dict(count=7), 'COLOR_0')]:
+                asset.write_bytes(json.dumps(dict(doc, accessors=doc['accessors'][:-1]+[
+                    dict(doc['accessors'][-1], **bad)])).encode())
+                self.assertEqual(export(DEVKIT,src,out,reason), good)
+            lit['extensions'][strength]['emissiveStrength'] = -1
+            asset.write_bytes(json.dumps(doc).encode())
+            self.assertEqual(export(DEVKIT,src,out,'emissiveStrength'), good)
 
     def test_unused_accessor_extent(self):
         exe = DEVKIT
@@ -291,7 +343,8 @@ class MaterialImport(unittest.TestCase):
             at = 20+manifest+stored
             body = zlib.decompress(rom[at+47:-32])
             for pos, fmt, value in [(44,'<f',0), (64,'<I',2), (80,'<f',math.nan),
-                                    (816+8,'<I',2), (876+17,'<f',5)]:
+                                    (816+24,'B',231), (816+25,'<f',math.nan), (816+29,'<f',-1),
+                                    (853+8,'<I',2), (929+18,'<f',5)]:
                 bad = bytearray(body)
                 struct.pack_into(fmt,bad,pos,value)
                 record = rom[at:at+47]+zlib.compress(bad)
@@ -355,18 +408,18 @@ class MaterialImport(unittest.TestCase):
                 root = Path(folder)
                 out = root/'game.axrom'
                 project(root/'zero', packed, green=(1,0))
-                zero = export(exe, root/'zero', out)
-                project(root/'black', packed, green=(0,1e-323))
-                self.assertEqual(export(exe, root/'black', out), zero)
+                zero = export(exe, root/'zero', out, dark=True)
+                project(root/'black', packed, green=(1,'1e0'))
+                self.assertNotEqual(export(exe, root/'black', out), zero)  # green light on black paint
                 for token in ('0e-400', '-0.00E+23', '0.000e-324'):
                     project(root/token, packed, green=(1,token))
-                    self.assertEqual(export(exe, root/token, out), zero)
+                    self.assertEqual(export(exe, root/token, out, dark=True), zero)
                 project(root/'good', packed)
                 good = export(exe, root/'good', out)
                 self.assertNotEqual(good, zero)
                 name = 'mesh.glb' if packed else 'mesh.gltf'
-                error = f'{name}: material 0: unrepresentable emission at texel 0'
-                for green in [(255,1e-323), (1,1e-310), (1,1e-323), (1,'5e-324'), (1,'1e0')]:
+                error = f'{name}: material 0: emissiveFactor'
+                for green in [(255,1e-323), (1,1e-310), (1,1e-323), (1,'5e-324'), (0,1e-323)]:
                     source = root/str(green)
                     project(source, packed, green=green)
                     self.assertEqual(export(exe, source, out, error), good)
@@ -389,7 +442,7 @@ class MaterialImport(unittest.TestCase):
                 manifest, script = struct.unpack_from('<II', rom, 8)
                 pixels = decoded_static(rom[20+manifest+script:])
                 self.assertEqual(pixels[:4], bytes((*BASE[0][:3], 0)))
-                self.assertEqual(pixels[-16:], bytes(NORMAL)*4)
+                self.assertEqual(pixels[32:48], bytes(NORMAL)*4)
 
     def test_portable(self):
         exe = DEVKIT
@@ -452,8 +505,9 @@ class MaterialImport(unittest.TestCase):
         scaled = export(exe, source, out)
         manifest, script = struct.unpack_from('<II', scaled, 8)
         body = zlib.decompress(scaled[20+manifest+script+63:-32])
-        self.assertEqual(body[-29:-16:4], bytes([112,112,0,0]))
-        self.assertEqual(body[-45:-32:4], bytes([153,240,128,192]))
+        self.assertEqual(body[265:277], struct.pack('<3f', *([112/255]*3)))
+        self.assertEqual(body[-61:-48:4], bytes([153,240,128,192]))
+        self.assertEqual(body[-16:], b''.join(bytes((*c[:3], 255)) for c in EMIT))
         asset.write_bytes(original)
         self.assertEqual(export(exe, source, out), rom)
         # Two primitives can share the same five source maps, accessors and
@@ -467,7 +521,7 @@ class MaterialImport(unittest.TestCase):
         report = json.loads(subprocess.check_output([exe, 'inspect', 'rom', out]))
         self.assertEqual(report['models']['assets']['pickup']['count'], 2)
         first, second = report['meshes']
-        self.assertEqual(first['images']['rgba8_bytes'], 48)
+        self.assertEqual(first['images']['rgba8_bytes'], 64)
         self.assertEqual(second['material_source'], 1)
         self.assertEqual(first['material'], second['material'])
         del parts[1]['indices']
@@ -483,22 +537,23 @@ class MaterialImport(unittest.TestCase):
         parts[0]['material'] = 1
         asset.write_bytes(json.dumps(doc).encode())
         r = subprocess.run([exe, 'export', source, out], check=True, capture_output=True)
-        self.assertIn(b'planned_gpu=1168', r.stdout)  # two 560-byte parts and one 48-byte array
+        self.assertIn(b'planned_gpu=1184', r.stdout)  # two 560-byte parts and one 64-byte array
         first, second = json.loads(subprocess.check_output([exe, 'inspect', 'rom', out]))['meshes']
         self.assertEqual(second['layer_source'], 1)
         self.assertNotIn('material_source', second)
         self.assertEqual(first['material'], dict(second['material'], double_sided=True,
                                                 roughness=.125, metallic=.25))
-        self.assertEqual(first['decoded'] - second['decoded'], 12 + 48)
-        # A distinct baked mask must never alias the first layer set.
+        self.assertEqual(first['decoded'] - second['decoded'], 12 + 64)
+        # Different strengths still share all images. Preserve both factors.
         finish['emissiveFactor'] = [112/255]*3
         asset.write_bytes(json.dumps(doc).encode())
         r = subprocess.run([exe, 'export', source, out], check=True, capture_output=True)
-        self.assertIn(b'planned_gpu=1216', r.stdout)
+        self.assertIn(b'planned_gpu=1184', r.stdout)
         first, second = json.loads(subprocess.check_output([exe, 'inspect', 'rom', out]))['meshes']
-        self.assertEqual(second['decoded'], 663)  # original implicit three-map material
-        self.assertEqual(first['decoded'], 663 + 25)
-        self.assertNotIn('layer_source', second)
+        self.assertEqual(second['layer_source'], 1)
+        self.assertEqual(first['decoded'] - second['decoded'], 12 + 64)
+        self.assertAlmostEqual(first['material']['emissive'][0], 112/255)
+        self.assertEqual(second['material']['emissive'], [1,1,1])
         asset.write_bytes(original)
         self.assertEqual(export(exe, source, out), rom)
         for reason, mutate in [
@@ -506,9 +561,6 @@ class MaterialImport(unittest.TestCase):
             ('incompatible UVs', lambda d: d['materials'][0]['occlusionTexture'].update(texCoord=1)),
             ('sampler', lambda d: d['samplers'][0].update(wrapT=33071)),
             ('sampler', lambda d: d['samplers'][0].update(minFilter=9729)),
-            # The first row emits its albedo, the second is dark. Filtering
-            # paint and mask separately would leak the second row's colors.
-            ('unrepresentable Linear emission', lambda d: d['samplers'][0].update(magFilter=9729, minFilter=9987)),
             ('transforms', lambda d: d.update(extensionsUsed=['KHR_texture_transform'])),
             ('"KHR_materials_transmission" on material 0 "Glass"',
              lambda d: d['materials'][0].update(name='Glass', extensions={'KHR_materials_transmission': {}})),
@@ -519,7 +571,7 @@ class MaterialImport(unittest.TestCase):
             ('missing TANGENT', lambda d: d['meshes'][0]['primitives'][0]['attributes'].pop('TANGENT')),
             ('roughnessFactor', lambda d: d['materials'][0]['pbrMetallicRoughness'].update(roughnessFactor=2)),
             ('image reference', lambda d: d['textures'][2].update(source=99)),
-            ('unrepresentable emission', lambda d: d['materials'][0].update(emissiveFactor=[.5]*3)),
+            ('emissiveFactor', lambda d: d['materials'][0].update(emissiveFactor=[1.5]*3)),
             ('vertex order', lambda d: d['accessors'][2].update(count=2**64-1)),
             ('distinct', lambda d: d['meshes'][0]['primitives'][0]['attributes'].update(NORMAL=0)),
             ('attribute', lambda d: d['meshes'][0]['primitives'][0]['attributes'].update(TEXCOORD_00=2)),
@@ -543,8 +595,7 @@ class MaterialImport(unittest.TestCase):
             (0, png(BASE, (1,1)), 'zlib'), (0, png(BASE)[:-1], 'truncated'),
             (0, png(None, filtered=b'\5'+bytes(17)), 'row filter'),
             (0, png(BASE)+b'junk', 'IEND'),
-            (4, png(list(reversed(EMIT))), 'unrepresentable emission'),
-            (0, png([(0,0,0,0)] + BASE[1:]), 'unrepresentable emission'),
+            (4, png(EMIT, (1,4)), 'grids'),
         ]:
             path = source/f'image{i}.png'
             valid = path.read_bytes()
@@ -570,7 +621,7 @@ class MaterialImport(unittest.TestCase):
 
 
 def shade(i, side, edited, fault='', pose='bind'):
-    # Evaluate source RGB emission directly, without consulting the ORME conversion.
+    # Evaluate the two independent sRGB images in linear light.
     rgba = (214,37,83,128) if edited and i == 2 else BASE[i]
     base = [linear(c/255) for c in rgba[:3]]
     alpha = rgba[3]/255
@@ -647,7 +698,7 @@ def oracle(root, w, h, edited, *, animated=False, tick=0):
     assert set(witnesses) == set(faults), witnesses.keys()
     bgra = display_frame(root,w,h,tick,hdr)
     print('frozen', w,h,edited,digest(hdr),digest(bgra),list(witnesses),flush=True)
-    return w,h,tick,hdr,bgra,witnesses,[0,0,0,2]
+    return w,h,tick,hdr,bgra,witnesses,[0,0,0,0,2]
 
 
 def capture(root, animated=False):

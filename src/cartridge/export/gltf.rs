@@ -229,6 +229,25 @@ impl Document {
         Ok(())
     }
 
+    // The early extent check also covers unused accessors. On error only,
+    // identify the first affected vertex input when there is one.
+    fn accessor_error(&self, id: usize, why: &str) -> String {
+        for (mesh, object) in self.meshes.iter().enumerate() {
+            for (index, primitive) in object.primitives.iter().enumerate() {
+                if let Some((semantic, _)) =
+                    primitive.attributes.iter().find(|(_, i)| i.value() == id)
+                {
+                    let name = name_suffix(object.name.as_deref());
+                    return format!(
+                        "mesh {mesh}{name} primitive {index}: {}: {why}",
+                        semantic.to_string()
+                    );
+                }
+            }
+        }
+        why.to_owned()
+    }
+
     fn prepare(
         &self,
         text: &str,
@@ -274,8 +293,9 @@ impl Document {
             || !self.samplers.is_empty();
         if multi || skin && painted {
             for i in 0..self.accessors.len() {
-                let a = self.accessor(Index::new(i as u32))?;
-                Self::extent(&a, self.view(&a)?, false)?;
+                self.accessor(Index::new(i as u32))
+                    .and_then(|a| Self::extent(&a, self.view(&a)?, false))
+                    .map_err(|why| self.accessor_error(i, why))?;
             }
         }
         let (mut paints, external) = if painted {
@@ -291,7 +311,7 @@ impl Document {
                 let shaded = p.material.is_some()
                     || p.attributes
                         .keys()
-                        .any(|k| matches!(k, Valid(Normals | Tangents | TexCoords(_))));
+                        .any(|k| matches!(k, Valid(Normals | Tangents | TexCoords(_) | Colors(_))));
                 if !multi
                     && !skin
                     && !shaded
@@ -299,7 +319,7 @@ impl Document {
                 {
                     return Err("use two accessors and two bufferViews for a static mesh".into());
                 }
-                let mut source = self.geometry(data, p, primitive, skin, basis, &mut remaining)?;
+                let mut source = self.geometry(data, p, &primitive, skin, basis, &mut remaining)?;
                 if shaded {
                     let mut shared = false;
                     let mut default = material::Paint::default();
@@ -333,15 +353,27 @@ impl Document {
                     let images = paint.image_bytes();
                     // geometry charged positions and indices. Include the normals
                     // and any UV, tangent and color lanes before expanding them.
-                    let attributes = if paint.mapped() || skin { 52 } else { 12 };
+                    let attributes =
+                        if paint.mapped() || skin || p.attributes.contains_key(&Valid(Colors(0))) {
+                            52
+                        } else {
+                            12
+                        };
                     remaining = remaining
                         .checked_sub(images + source.positions.len() * attributes)
                         .ok_or("model surfaces exceed resident budget")?;
-                    self.surface(p, basis.matrix3, data, &mut source, paint, shared)
-                        .map_err(|why| {
-                            let name = name_suffix(raw.name.as_deref());
-                            format!("mesh {}{name} primitive {index}: {why}", mesh.index())
-                        })?;
+                    self.surface(
+                        (p, primitive),
+                        basis.matrix3,
+                        data,
+                        &mut source,
+                        paint,
+                        shared,
+                    )
+                    .map_err(|why| {
+                        let name = name_suffix(raw.name.as_deref());
+                        format!("mesh {}{name} primitive {index}: {why}", mesh.index())
+                    })?;
                     if !multi && !skin && self.accessors.len() != p.attributes.len() + 1 {
                         return Err(
                             "use separate views for POSITION, NORMAL, each other accessor and embedded image".into()
@@ -361,7 +393,7 @@ impl Document {
         &self,
         data: &[u8],
         primitive: &json::mesh::Primitive,
-        source: gltf::Primitive<'_>,
+        source: &gltf::Primitive<'_>,
         skinned: bool,
         basis: DAffine3,
         remaining: &mut usize,
@@ -403,7 +435,7 @@ impl Document {
         }
         let reader = source.reader(|_| Some(data));
         let skin = if skinned {
-            Some(self.rig(&source, data, pos.count())?)
+            Some(self.rig(source, data, pos.count())?)
         } else {
             for p in &mut positions {
                 *p = basis
@@ -652,10 +684,63 @@ fn unsupported_extension(root: &Value, name: Option<&str>, required: bool) -> St
     message
 }
 
+const STRENGTH: &str = "KHR_materials_emissive_strength";
+
 fn parse(text: &str) -> Result<Document, String> {
     let SourceValue(raw) = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    if let Some(required) = raw.get("extensionsRequired") {
-        return Err(unsupported_extension(&raw, required[0].as_str(), true));
+    for key in ["extensionsRequired", "extensionsUsed"] {
+        if let Some(list) = raw.get(key) {
+            let names = list
+                .as_array()
+                .ok_or("invalid glTF extension declaration")?;
+            for name in names {
+                if name.as_str() != Some(STRENGTH) {
+                    return Err(unsupported_extension(
+                        &raw,
+                        name.as_str(),
+                        key == "extensionsRequired",
+                    ));
+                }
+            }
+            if names.len() != 1 {
+                return Err("invalid glTF extension declaration".into());
+            }
+        }
+    }
+    if raw.get("extensionsRequired").is_some() && raw.get("extensionsUsed").is_none() {
+        return Err(format!("include {STRENGTH} in extensionsUsed"));
+    }
+    // Check the original names before gltf-json canonicalizes numeric suffixes.
+    for (mesh, object) in raw["meshes"].as_array().into_iter().flatten().enumerate() {
+        for (index, primitive) in object["primitives"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if let Some(attributes) = primitive["attributes"].as_object() {
+                for name in attributes.keys() {
+                    if !matches!(
+                        name.as_str(),
+                        "POSITION"
+                            | "NORMAL"
+                            | "TANGENT"
+                            | "TEXCOORD_0"
+                            | "COLOR_0"
+                            | "JOINTS_0"
+                            | "WEIGHTS_0"
+                            | "JOINTS_1"
+                            | "WEIGHTS_1"
+                    ) {
+                        return Err(format!(
+                            "mesh {mesh}{} primitive {index}: unsupported vertex attribute {}",
+                            name_suffix(object["name"].as_str()),
+                            label(name)
+                        ));
+                    }
+                }
+            }
+        }
     }
     // gltf-json ignores extensions, accepts positional structs and narrows
     // indices/enums with `as u32` (4294967296 otherwise aliases index 0).
@@ -664,16 +749,20 @@ fn parse(text: &str) -> Result<Document, String> {
             Value::Object(fields) => {
                 for (k, v) in fields {
                     match k.as_str() {
-                        "extensionsUsed" => {
-                            return Err(unsupported_extension(root, v[0].as_str(), false));
-                        }
                         "extensions" => {
-                            let name = v
-                                .as_object()
-                                .and_then(|m| m.keys().next())
-                                .map(String::as_str);
-                            return Err(unsupported_extension(root, name, false));
+                            let extensions = v.as_object().ok_or("invalid glTF extensions")?;
+                            for (name, value) in extensions {
+                                if name != STRENGTH {
+                                    return Err(unsupported_extension(root, Some(name), false));
+                                }
+                                if root.get("extensionsUsed").is_none() || !value.is_object() {
+                                    return Err(format!(
+                                        "declare {STRENGTH} in extensionsUsed and use a material extension object"
+                                    ));
+                                }
+                            }
                         }
+                        "emissiveStrength" if v.is_number() => continue,
                         // gltf-json recognizes extras only on schema objects. Its
                         // contents are author data, never glTF fields or references.
                         "extras" => continue,
@@ -681,24 +770,8 @@ fn parse(text: &str) -> Result<Document, String> {
                         | "minVersion" => {
                             return Err(format!("unsupported glTF field {k}"));
                         }
-                        // Upstream parses numeric suffixes, merging TEXCOORD_00 with TEXCOORD_0.
-                        "attributes" => {
-                            let attrs = v.as_object().ok_or("expected named objects")?;
-                            if attrs.keys().any(|key| {
-                                !matches!(
-                                    key.as_str(),
-                                    "POSITION"
-                                        | "NORMAL"
-                                        | "TANGENT"
-                                        | "TEXCOORD_0"
-                                        | "JOINTS_0"
-                                        | "WEIGHTS_0"
-                                        | "JOINTS_1"
-                                        | "WEIGHTS_1"
-                                )
-                            }) {
-                                return Err("unsupported vertex attribute".into());
-                            }
+                        "attributes" if !v.is_object() => {
+                            return Err("expected named objects".into());
                         }
                         "asset"
                         | "pbrMetallicRoughness"

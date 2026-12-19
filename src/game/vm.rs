@@ -83,6 +83,9 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
         let (name, fields) = match CStr::from_ptr(kind).to_bytes() {
             b"clip" => diagnostic::clip_fault(l),
             b"rect" => ("rect", View::RECT_FIELDS),
+            // Only an explicit RGB factor or emissive texture adds four
+            // values. Imported defaults and numeric glow keep the short row.
+            b"mesh" if ffi::lua_type(l, 3) == ffi::LUA_TTABLE => ("mesh", View::MESH_FIELDS + 4),
             b"mesh" => ("mesh", View::MESH_FIELDS),
             b"light" => ("light", View::LIGHT_FIELDS),
             b"sprite" => return hud::record(l, meter, "sprite"),
@@ -598,9 +601,19 @@ impl Vm {
                 let mut seconds = None;
                 let mut lit = false;
                 let mut color = None;
+                let mut light = [0.; 4];
                 let values: [f32; View::MESH_FIELDS] = std::array::from_fn(|j| {
-                    ffi::lua_rawgeti(l, -1, (j + 1) as _);
-                    let value = ffi::lua_tonumber(l, -1) as f32;
+                    let kind = ffi::lua_rawgeti(l, -1, (j + 1) as _);
+                    let value = if j == 10 && kind == ffi::LUA_TTABLE {
+                        for (k, component) in light.iter_mut().enumerate() {
+                            ffi::lua_rawgeti(l, -1, (k + 1) as _);
+                            *component = ffi::lua_tonumber(l, -1) as f32;
+                            ffi::lua_pop(l, 1);
+                        }
+                        0.
+                    } else {
+                        ffi::lua_tonumber(l, -1) as f32
+                    };
                     if j == 3 && ffi::lua_isnil(l, -1) == 0 {
                         color = Some(value as u32);
                     }
@@ -624,10 +637,10 @@ impl Vm {
                     spec,
                     opacity,
                     ao,
-                    emission,
+                    glow,
                     tint,
                     base,
-                    orme,
+                    orm,
                     normal,
                     clip,
                     asset,
@@ -667,9 +680,10 @@ impl Vm {
                     surface: ax_graphics::Surface {
                         opacity,
                         ao,
-                        emission,
+                        glow,
+                        emissive: [light[0], light[1], light[2]],
                         flags: tint as u32,
-                        maps: [base, orme, normal].map(|id| id as u32),
+                        maps: [base, orm, normal, light[3]].map(|id| id as u32),
                     },
                 };
                 if ffi::lua_rawgeti(l, -1, 0) != ffi::LUA_TNIL {

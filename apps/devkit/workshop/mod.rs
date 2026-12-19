@@ -894,7 +894,7 @@ impl App {
                             (
                                 Draw::at(origin, Material::new([1.; 3], 0.8, 0.).unwrap()),
                                 Surface {
-                                    maps: [layer, 0, 0],
+                                    maps: [layer, 0, 0, 0],
                                     ..Default::default()
                                 },
                             )

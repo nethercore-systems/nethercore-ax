@@ -534,10 +534,9 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             end
             local imageCount, data = asset[2], asset[3]
             local submit = data and data.submit
-            record("mesh", meshes[0] + 1, nil, if submit then nil else world)
             local roughness, metallic, specular
             local opacity, ao, emission, tint = 1, 1, 0, 0
-            local baseMap, orme, normal = 0, 0, 0
+            local baseMap, orm, normal = 0, 0, 0
             local material = type(rgb) == "table" and rgb
             if material and material.glow ~= nil then
                 assert(next(material) == "glow" and next(material, "glow") == nil, "glow keeps imported materials")
@@ -545,13 +544,19 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 rgb = nil
             elseif material then
                 for key, value in next, material do
-                    if key == "base_map" or key == "orme" or key == "normal" then
+                    if key == "base_map" or key == "orm" or key == "normal" or key == "emissive_map" then
                         assert(not submit, "model parts own their image layers")
                         assert(integer(value, 1, imageCount), "unknown mesh image")
                     elseif key == "vertex_color" then
                         assert(type(value) == "boolean")
                     elseif key == "emission" then
-                        assert(position(value) and value >= 0)
+                        if type(value) == "table" then
+                            assert(#value == 3, "expected linear emission RGB")
+                            for i in next, value do assert(integer(i, 1, 3), "expected linear emission RGB") end
+                            emission = {glow(value[1]), glow(value[2]), glow(value[3]), material.emissive_map or 0}
+                        else
+                            emission = glow(value)
+                        end
                     elseif key ~= "base" then
                         assert(key == "roughness" or key == "metallic" or key == "specular" or key == "opacity" or key == "ao")
                         assert(type(value) == "number" and value >= 0 and value <= 1)
@@ -559,9 +564,13 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 end
                 rgb = if material.base == nil then 16777215 else material.base
                 roughness, metallic, specular = material.roughness or 0.8, material.metallic or 0, material.specular or 1
-                opacity, ao, emission = material.opacity or 1, material.ao or 1, material.emission or 0
+                if material.emissive_map and type(emission) ~= "table" then
+                    local scale = material.emission or 1
+                    emission = {scale, scale, scale, material.emissive_map}
+                end
+                opacity, ao = material.opacity or 1, material.ao or 1
                 tint = if material.vertex_color then 1 else 0
-                baseMap, orme, normal = material.base_map or 0, material.orme or 0, material.normal or 0
+                baseMap, orm, normal = material.base_map or 0, material.orm or 0, material.normal or 0
             end
             -- An omitted material selects this asset's imported settings.
             assert((world or (position(x) and position(y) and position(z))) and (rgb == nil or integer(rgb, 0, 16777215)))
@@ -571,8 +580,9 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 index = clip_slot(data, id, clip, 1) - 1
                 assert(position(seconds), "expected finite clip seconds")
             end
+            record("mesh", meshes[0] + 1, emission, if submit then nil else world)
             local entry = {x, y, z, rgb, seconds, roughness, metallic, specular,
-                opacity, ao, emission, tint, baseMap, orme, normal, index, asset[1],
+                opacity, ao, emission, tint, baseMap, orm, normal, index, asset[1],
                 1,0,0,0,1,0,0,0,1}
             if submit then
                 submit(meshes, world or {1,0,0,0,1,0,0,0,1,x,y,z}, nil, nil, entry, false)
