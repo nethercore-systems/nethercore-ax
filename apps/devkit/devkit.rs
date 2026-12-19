@@ -42,7 +42,7 @@ fn game_fault(report: &serde_json::Value, rom: &str, map: &SourceMap) -> Option<
         || report["status"] != "guest_fault"
         || !matches!(
             report["reason"].as_str(),
-            Some("guest_error" | "work_budget")
+            Some("guest_error" | "work_budget" | "memory_budget")
         )
         || report["identity"]["rom_sha256"] != rom
     {
@@ -57,11 +57,14 @@ fn game_fault(report: &serde_json::Value, rom: &str, map: &SourceMap) -> Option<
         "update" | "draw" => format!("{phase} tick {}", report["failed_tick"].as_i64()?),
         _ => return None,
     };
-    let (file, line) = map.location(report["game_line"].as_u64()?.try_into().ok()?)?;
     let cause = report["detail"].as_str()?;
     if cause.is_empty() || cause.len() > 252 || cause.chars().any(char::is_control) {
         return None;
     }
+    if phase == "load" && report["game_line"].is_null() && report["reason"] != "guest_error" {
+        return Some(cause.to_owned());
+    }
+    let (file, line) = map.location(report["game_line"].as_u64()?.try_into().ok()?)?;
     Some(format!("{file}:{line}: {at}: {cause}"))
 }
 

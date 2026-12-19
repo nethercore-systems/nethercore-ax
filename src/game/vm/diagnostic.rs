@@ -1,12 +1,13 @@
 //! Retain one fault outside the checkpoint arena. Only paired developer
 //! runs inspect the guest stack or its error string.
-use super::{CStr, Game, Meter, Rc, State, Stop, ffi};
+use super::{CStr, Fault, Game, Meter, Rc, State, Stop, ffi};
 use std::cell::Cell;
 
 #[derive(Default)]
 struct Capture {
     limits_only: bool,
     update_peaks: Cell<(u32, usize)>,
+    loaded: Cell<Option<(usize, u32, usize)>>,
     work: Cell<Option<Charge>>,
     line: Cell<Option<u32>>,
     memory: Cell<bool>,
@@ -97,6 +98,45 @@ impl Diagnostics {
             limits_only: true,
             ..Default::default()
         }))
+    }
+
+    pub(super) unsafe fn loaded(&self, l: State, nodes: usize, meter: &Meter) {
+        // Called only after the successful module-load collection.
+        let bytes = unsafe {
+            1024 * ffi::lua_gc(l, ffi::LUA_GCCOUNT, 0) as usize
+                + ffi::lua_gc(l, ffi::LUA_GCCOUNTB, 0) as usize
+        };
+        self.0.loaded.set(Some((
+            nodes,
+            Game::WORK_PER_CALL - meter.remaining(),
+            bytes,
+        )));
+    }
+
+    /// Prepared nodes, charged module work and Luau bytes before init.
+    /// Excludes allocator overhead and transient peaks.
+    pub fn load_usage(&self) -> Option<(usize, u32, usize)> {
+        self.0.loaded.get()
+    }
+
+    /// Setup failures can precede the first Game instruction. Report only
+    /// measured sizes, in both standalone and paired runs.
+    pub(super) fn load_failure(&self, fault: &Fault, setup: usize, catalog: usize, nodes: usize) {
+        let max = Game::WORK_PER_CALL;
+        let cause = match fault {
+            Fault::Guest("load", Some(Stop::Work)) if setup > max as usize => format!(
+                "load needs {setup} setup units before Game code, including {catalog} for assets ({nodes} model nodes). Budget {max}"
+            ),
+            Fault::Guest("load", Some(Stop::Work)) => format!(
+                "load exhausted {max} work units. Setup used {setup}, including {catalog} for assets ({nodes} model nodes)"
+            ),
+            Fault::Guest("load", Some(Stop::Memory)) if nodes > 0 => format!(
+                "load could not fit in the {}-byte Game heap shared by the program and its data, including {nodes} model nodes",
+                Game::HEAP_BYTES
+            ),
+            _ => return,
+        };
+        self.0.last.set(Some((None, cause)));
     }
 
     pub(crate) unsafe fn query(

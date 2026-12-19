@@ -1,8 +1,11 @@
 //! Only the trusted paint wrapper receives the submit closure. Its pointer
 //! borrows immutable ROM bytes shared with the VM for the whole arena lifetime.
 use super::super::MeshDraw;
-use super::{Meter, State, View, diagnostic, ffi};
-use crate::cartridge::{model::Model, scene};
+use super::{Fault, Game, Meter, State, View, Vm, diagnostic, ffi};
+use crate::cartridge::{
+    model::{Model, Node},
+    scene,
+};
 use glam::Affine3A;
 
 unsafe fn text(l: State, value: &str) {
@@ -22,38 +25,81 @@ unsafe fn vector(l: State, values: &[f32]) {
     }
 }
 
+// The hierarchy is immutable from the first Game instruction. Build it in
+// bounded protected calls before initializing the game. A batch can span
+// several models or end inside one. Only registry roots cross a GC boundary.
+pub(super) fn prepare<'a>(
+    vm: &mut Vm,
+    models: impl Iterator<Item = Model<'a>>,
+    count: usize,
+) -> Result<Vec<i32>, Fault> {
+    const ROW: u32 = 14; // Ten TRS components, name, parent, primitive count and index.
+    const BATCH: usize = (Game::WORK_PER_CALL / ROW) as usize;
+    let mut tables = vec![];
+    let mut rows = models.flat_map(|m| {
+        m.nodes()
+            .enumerate()
+            .map(move |(i, node)| (m.node_count, i, node))
+    });
+    for start in (0..count).step_by(BATCH) {
+        let len = BATCH.min(count - start);
+        vm.run("load", ROW * len as u32, |l| unsafe {
+            ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
+            for (at, (size, index, node)) in rows.by_ref().take(len).enumerate() {
+                if index == 0 {
+                    ffi::lua_createtable(l, size as _, 2);
+                    super::int_field(l, c"count", size as _);
+                    tables.push(ffi::lua_ref(l, -1));
+                    ffi::lua_createtable(l, 0, size as _);
+                    ffi::lua_pushvalue(l, -1);
+                    ffi::lua_rawsetfield(l, -3, c"index".as_ptr());
+                } else if at == 0 {
+                    ffi::lua_rawgeti(l, ffi::LUA_REGISTRYINDEX, *tables.last().unwrap() as _);
+                    ffi::lua_rawgetfield(l, -1, c"index".as_ptr());
+                }
+                if !node.name.is_empty() {
+                    text(l, node.name);
+                    ffi::lua_pushinteger(l, (index + 1) as _);
+                    ffi::lua_rawset(l, -3);
+                }
+                push_node(l, node);
+                ffi::lua_rawseti(l, -3, (index + 1) as _);
+                if index + 1 == size {
+                    ffi::lua_setreadonly(l, -1, 1);
+                    ffi::lua_setreadonly(l, -2, 1);
+                    ffi::lua_pop(l, 2);
+                }
+            }
+        })?;
+    }
+    Ok(tables)
+}
+
+unsafe fn push_node(l: State, node: Node<'_>) {
+    unsafe {
+        ffi::lua_createtable(l, 0, 6);
+        text(l, node.name);
+        ffi::lua_rawsetfield(l, -2, c"name".as_ptr());
+        if let Some(parent) = node.parent {
+            super::int_field(l, c"parent", (parent + 1) as _);
+        }
+        super::int_field(l, c"primitives", node.count as _);
+        vector(l, &node.local.translation);
+        ffi::lua_rawsetfield(l, -2, c"translation".as_ptr());
+        vector(l, &node.local.rotation);
+        ffi::lua_rawsetfield(l, -2, c"rotation".as_ptr());
+        vector(l, &node.local.scale);
+        ffi::lua_rawsetfield(l, -2, c"scale".as_ptr());
+        ffi::lua_setreadonly(l, -1, 1);
+    }
+}
+
 // Scope slot maps to this asset. Only the frozen hierarchy is handed to Game.
-pub(super) unsafe fn push(l: State, m: Model<'_>, keys: &[String]) {
+pub(super) unsafe fn push(l: State, m: Model<'_>, keys: &[String], hierarchy: i32) {
     unsafe {
         ffi::lua_createtable(l, 0, 3);
-        ffi::lua_createtable(l, m.node_count as _, 2);
-        super::int_field(l, c"count", m.node_count as _);
-        ffi::lua_createtable(l, 0, m.node_count as _);
-        for (index, node) in m.nodes().enumerate() {
-            if !node.name.is_empty() {
-                text(l, node.name);
-                ffi::lua_pushinteger(l, (index + 1) as _);
-                ffi::lua_rawset(l, -3);
-            }
-            ffi::lua_createtable(l, 0, 6);
-            text(l, node.name);
-            ffi::lua_rawsetfield(l, -2, c"name".as_ptr());
-            if let Some(parent) = node.parent {
-                super::int_field(l, c"parent", (parent + 1) as _);
-            }
-            super::int_field(l, c"primitives", node.count as _);
-            vector(l, &node.local.translation);
-            ffi::lua_rawsetfield(l, -2, c"translation".as_ptr());
-            vector(l, &node.local.rotation);
-            ffi::lua_rawsetfield(l, -2, c"rotation".as_ptr());
-            vector(l, &node.local.scale);
-            ffi::lua_rawsetfield(l, -2, c"scale".as_ptr());
-            ffi::lua_setreadonly(l, -1, 1);
-            ffi::lua_rawseti(l, -3, (index + 1) as _);
-        }
-        ffi::lua_setreadonly(l, -1, 1);
-        ffi::lua_rawsetfield(l, -2, c"index".as_ptr());
-        ffi::lua_setreadonly(l, -1, 1);
+        ffi::lua_rawgeti(l, ffi::LUA_REGISTRYINDEX, hierarchy as _);
+        ffi::lua_unref(l, hierarchy);
         ffi::lua_rawsetfield(l, -2, c"nodes".as_ptr());
         ffi::lua_createtable(l, 0, keys.len() as _);
         for (i, key) in keys.iter().enumerate() {

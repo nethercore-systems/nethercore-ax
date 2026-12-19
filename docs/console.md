@@ -246,6 +246,12 @@ Each view gets 10,000 work units for Luau and recording together. Allow 25 for f
 
 `Game::draw` saves one temporary 4 MiB image and restores it after each view, including errors. Draw-local changes, including captured values and RNG progress, do not persist even to the next view. Run `cargo test --locked --release -p ax-core --lib game::draw_tests -- --nocapture --test-threads=1` for rollback, effect isolation and cadence. A frame here covers both seats; maximum update burst excludes drawing.
 
+### Load cost
+
+In `report.json`, `limits.load.model_nodes` counts all prepared model nodes, including invisible parts and sockets. `module_work` includes module execution and setup for the session, scene and assets. Count three units per mesh or model declaration, one per model node scanned for bindings, one per clip, one per sample and four per music stream. The [read-only hierarchy tables](core-vm.md) are built in separately metered batches before the module runs. Selecting a new model during a correction never constructs those tables.
+
+`luau_bytes` measures Luau storage after module load and collection, before `init`. Allow extra room within `limits.vm_heap_bytes` for pages, allocator overhead, transient data and gameplay. A load failure can report setup work or heap pressure without a source line. For a large library, check exported node counts with `ax-devkit inspect rom game.axrom`. Retain empty nodes that serve as pivots or sockets.
+
 ## Window size and scaling
 
 Play starts in a resizable 16:9 window. On a 1920×1080 desktop the initial client area is 1600×900. On a larger desktop it can open at 1920×1080. Drag the edges to any aspect ratio or press **F11** for borderless fullscreen on the current monitor. Press F11 again to return.
