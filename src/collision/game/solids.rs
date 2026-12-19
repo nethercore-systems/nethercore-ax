@@ -28,14 +28,12 @@ pub(super) fn pose3(center: [f32; 3], q: [f32; 4]) -> Result<Pose3> {
     if scale == 0.0 {
         return Err(INVALID);
     }
-    let r = Rotation::from_array(q.map(|x| x / scale + 0.0)).normalize();
-    if q.into_iter()
-        .zip(r.to_array())
-        .any(|(x, u)| x != 0.0 && !u.is_normal())
-    {
+    let r = Rotation::from_array(q.map(|x| x / scale)).normalize();
+    if !r.is_finite() {
         return Err(INVALID);
     }
-    Ok(Pose3::from_parts(Vec3::from_array(center), r))
+    let rotation = Rotation::from_array(r.to_array().map(super::flush_tiny));
+    Ok(Pose3::from_parts(Vec3::from_array(center), rotation))
 }
 
 impl Body {

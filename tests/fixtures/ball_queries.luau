@@ -219,6 +219,20 @@ local function update()
                 local other = check("ray")
                 assert(hit[1] == other[1])
                 for j=1,3 do assert(hit[3][j] == other[3][j]) end
+
+                -- A settling chassis must still find the floor on the last turn.
+                local body = {"box",{1.07,0.825,1.42},{0,-1.92593e-34,0,1}}
+                local floor = {"box",55,1,{-24,-0.5,-16},{24,0,16}}
+                q = {"sweep",3,{8.768186,4.825,10.012356},body,{0,-5,0},{floor},1,{},1}
+                local ground = check("sweep")
+                assert(ground[1] == 0.7999999523162842 and ground[2] == 55)
+                assert(ground[3][2] < -0.99 and 1/ground[3][3] == math.huge)
+                body[3] = {1e-130,-1e-40,0,-1}
+                local flat = check("sweep")
+                body[3] = {0,0,0,1}
+                assert(flat[1] == check("sweep")[1])
+                body[3] = {0,0,0,1e-40}
+                reject("invalid")
             end
         end
     end

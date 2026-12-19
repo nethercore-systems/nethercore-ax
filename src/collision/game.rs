@@ -39,13 +39,20 @@ struct Hit {
     geometry: Geometry,
 }
 
+// Only rotations and returned vectors may lose tiny components. Geometry
+// inputs and the metric that orders hits keep their strict range checks.
+fn flush_tiny(x: f32) -> f32 {
+    if x.abs() < f32::MIN_POSITIVE { 0.0 } else { x }
+}
+
 impl Hit {
     fn contact<const D: usize>(&mut self, vectors: [[f32; D]; 3]) {
+        let vectors = vectors.map(|v| v.map(flush_tiny));
         if vectors[0] != [0.0; D] {
             self.geometry = Geometry::Contact(vectors.map(|v| {
                 let mut xyz = [0.0; 3];
                 xyz[..D].copy_from_slice(&v);
-                xyz.map(|x| x + 0.0)
+                xyz
             }));
         }
     }
@@ -131,7 +138,7 @@ impl Query {
             let p = vector(l, 4, dim)?;
             if let Kind::Hull = kind {
                 let q = if fields == 6 {
-                    components(l, 6, 4)?
+                    quaternion(l, 6)?
                 } else {
                     [0.0, 0.0, 0.0, 1.0]
                 };
@@ -218,8 +225,11 @@ impl Query {
                     return Err(INVALID);
                 }
                 hit.metric = distance + 0.0;
-                if *normal && face != [0.0; 3] {
-                    hit.geometry = Geometry::Normal(face.map(|x| x + 0.0));
+                if *normal {
+                    let face = face.map(flush_tiny);
+                    if face != [0.0; 3] {
+                        hit.geometry = Geometry::Normal(face);
+                    }
                 }
                 Ok(Some(hit))
             }
@@ -248,7 +258,7 @@ unsafe fn posed(l: State, center: [f32; 3], start: usize, dim: usize) -> Result<
         if dim == 2 {
             Ok(Body::rect(center, half, component(number(l, start + 1)?)?))
         } else {
-            Body::cuboid(center, half, components(l, start + 1, 4)?)
+            Body::cuboid(center, half, quaternion(l, start + 1)?)
         }
     }
 }
@@ -370,10 +380,24 @@ fn component(n: f64) -> Result<f32> {
 }
 
 unsafe fn vector(l: State, index: usize, dim: usize) -> Result<[f32; 3]> {
-    unsafe { components(l, index, dim) }
+    unsafe { components(l, index, dim, component) }
 }
 
-unsafe fn components<const N: usize>(l: State, index: usize, dim: usize) -> Result<[f32; N]> {
+unsafe fn quaternion(l: State, index: usize) -> Result<[f32; 4]> {
+    unsafe {
+        components(l, index, 4, |n| {
+            let x = flush_tiny(n as f32);
+            valid(x).then_some(x).ok_or(INVALID)
+        })
+    }
+}
+
+unsafe fn components<const N: usize>(
+    l: State,
+    index: usize,
+    dim: usize,
+    convert: impl Fn(f64) -> Result<f32>,
+) -> Result<[f32; N]> {
     unsafe {
         ffi::lua_rawgeti(l, -1, index as _);
         debug_assert!(dim <= N);
@@ -382,7 +406,7 @@ unsafe fn components<const N: usize>(l: State, index: usize, dim: usize) -> Resu
             if ffi::lua_type(l, -1) != ffi::LUA_TNUMBER {
                 return Err(INVALID);
             }
-            v[i] = component(ffi::lua_tonumber(l, -1))?;
+            v[i] = convert(ffi::lua_tonumber(l, -1))?;
             Ok(())
         })?;
         if count != dim {
