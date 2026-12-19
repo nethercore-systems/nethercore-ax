@@ -184,22 +184,35 @@ impl Rom<'_> {
                 .then(|| model::Model::read(&mut data).expect("validated model directory"))
         })
     }
+    // The first primitive owns the declaration's ID and material. Admission
+    // validates each contiguous range, including any shared paint within it.
+    fn groups(&self) -> impl Iterator<Item = (usize, Option<model::Model<'_>>)> {
+        let mut models = self.models().peekable();
+        let count = usize::from(self.first.end != 0) + self.rest.len();
+        let mut index = 0;
+        std::iter::from_fn(move || {
+            if index == count {
+                return None;
+            }
+            let first = index;
+            let model = models.next_if(|m| m.first == first);
+            index += model.map_or(1, |m| m.parts);
+            Some((first, model))
+        })
+    }
+    /// Game needs just the logical catalog, without walking each internal primitive.
+    pub(crate) fn declarations(
+        &self,
+    ) -> impl Iterator<Item = (usize, mesh::StaticMesh<'_>, Option<model::Model<'_>>)> {
+        self.groups()
+            .map(|(i, model)| (i, raw_part(&self.mesh, self.first, &self.rest, i), model))
+    }
     /// One logical asset per declaration, with the rest-pose placements of its shared meshes.
     pub fn assets(&self) -> impl Iterator<Item = super::MeshAsset<'_>> {
-        let mut models = self.models().peekable();
-        let mut meshes = self.meshes().enumerate();
-        std::iter::from_fn(move || {
-            let (i, head) = meshes.next()?;
-            let model = models.next_if(|m| m.first == i);
-            let parts = std::iter::once(head)
-                .chain(
-                    meshes
-                        .by_ref()
-                        .take(model.map_or(0, |m| m.parts - 1))
-                        .map(|(_, m)| m),
-                )
-                .collect();
-            Some(super::MeshAsset::new(parts, model))
+        let mut meshes = self.meshes();
+        self.groups().map(move |(_, model)| {
+            let parts = meshes.by_ref().take(model.map_or(1, |m| m.parts)).collect();
+            super::MeshAsset::new(parts, model)
         })
     }
     fn entries(&self) -> impl Iterator<Item = (mesh::StaticMesh<'_>, mesh::Entry, usize)> {

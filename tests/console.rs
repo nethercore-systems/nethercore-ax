@@ -227,14 +227,16 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     ax_compile_worker();
     let c = Case::empty("winch");
     fs::create_dir(&c.cwd).unwrap();
-    for args in [["copy", "winch", "dock"], ["export", "dock", "game.axrom"]] {
+    let devkit = |args: [&str; 3]| {
         let out = Command::new(DEVKIT)
             .current_dir(&c.cwd)
             .args(args)
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
-    }
+    };
+    devkit(["copy", "winch", "dock"]);
+    devkit(["export", "dock", "game.axrom"]);
     let report = c.inspect();
     let context = Context {
         version: 1,
@@ -275,6 +277,44 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     assert_eq!(game.draw(&[Some(1), Some(2)]).unwrap(), view);
     drop(game);
     assert_eq!(budgets.usage(Pool::Resident).live, 0);
+
+    // Use the same game with more selectable assets. A preparation batch
+    // ends partway through a crane. Read every Lamp socket before play.
+    let dock = c.cwd.join("dock");
+    let manifest = dock.join("ax.toml");
+    let mut declarations = String::new();
+    for i in 2..=40 {
+        fs::create_dir(dock.join(format!("bay{i}"))).unwrap();
+        fs::copy(
+            dock.join("crane/mesh.glb"),
+            dock.join(format!("bay{i}/mesh.glb")),
+        )
+        .unwrap();
+        declarations.push_str(&format!("bay{i}='bay{i}/mesh.glb'\n"));
+    }
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        manifest,
+        text.replace("[meshes]", &format!("{declarations}\n[meshes]")),
+    )
+    .unwrap();
+    let entry = dock.join("main.luau");
+    let check = r#"for i=2,40 do
+        local n = ax.nodes("bay"..i)
+        assert(n[n.index.Lamp].parent == n.index.Lower)
+    end
+"#;
+    fs::write(
+        &entry,
+        check.to_owned() + &fs::read_to_string(&entry).unwrap(),
+    )
+    .unwrap();
+    fs::copy(dock.join("session.json"), c.cwd.join("session.json")).unwrap();
+    fs::remove_file(c.cwd.join("game.axrom")).unwrap();
+    devkit(["export", "dock", "game.axrom"]);
+    let loaded = &c.run("roster", "1", "--neutral", 0)["limits"]["load"];
+    assert_eq!(loaded["model_nodes"], 720);
+    assert!(loaded["luau_bytes"].as_u64().unwrap() > 0);
 }
 
 #[test]
@@ -825,6 +865,7 @@ fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
     let r = c.run("heavy", "1", "--neutral", 4);
     assert_eq!(r["phase"], "load");
     assert_eq!(r["reason"], "work_budget");
+    assert!(r["detail"].as_str().unwrap().contains("before Game code"));
     c.export(project, entry);
     assert_eq!(first, c.run("retry", "4", "--neutral", 0));
 }

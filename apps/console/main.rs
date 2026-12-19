@@ -1020,11 +1020,17 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
         run.execute(args, dir, &budgets)
     };
     if let Err(failure) = &mut result
-        && matches!(failure.reason, "guest_error" | "work_budget")
+        && matches!(
+            failure.reason,
+            "guest_error" | "work_budget" | "memory_budget"
+        )
         && let Some((line, cause)) = run.diagnostics.take()
     {
         failure.game_line = line;
         failure.detail.get_or_insert(cause);
+    }
+    if let Some((nodes, work, bytes)) = run.diagnostics.load_usage() {
+        run.limits["load"] = json!({"model_nodes":nodes, "module_work":work, "luau_bytes":bytes});
     }
     let (work, scratch) = run.diagnostics.update_peaks();
     if work != 0 {

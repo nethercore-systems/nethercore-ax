@@ -166,27 +166,42 @@ impl Vm {
         rom: Option<&crate::cartridge::Rom<'_>>,
         diagnostics: Option<Diagnostics>,
     ) -> Result<Self, Fault> {
-        let assets = || rom.into_iter().flat_map(|r| r.meshes());
-        let groups = || rom.into_iter().flat_map(|r| r.models());
-        let model_work = groups()
-            .map(|m| (15 * m.node_count + m.clip_count) as u32)
-            .sum::<u32>();
-        let catalog_work = model_work
-            + rom.map_or(0, |r| (r.samples().len() + 4 * r.stream_count()) as u32)
-            + assets()
-                .map(|m| 3 + m.skin.map_or(0, |s| s.clip_count() as u32))
-                .sum::<u32>();
+        let assets = || rom.into_iter().flat_map(|r| r.declarations());
+        // Count logical declarations, clip keys and the binding scan.
+        // Prepare the immutable rows and name index before Game starts.
+        let mut nodes = 0;
+        let mut catalog_work = rom.map_or(0, |r| r.samples().len() + 4 * r.stream_count());
+        for (_, mesh, model) in assets() {
+            catalog_work += 3 + mesh.skin.map_or(0, |s| s.clip_count());
+            if let Some(model) = model {
+                nodes += model.node_count;
+                catalog_work += model.node_count + model.clip_count;
+            }
+        }
         let (wrapper, guest) = super::compile::compile(source)?;
         // Prepare immutable presentation metadata outside the guest. The
         // existing catalog grant bounds total keys before allocation. Each
         // channel contributes once, within the admitted ROM's resident bytes.
-        if catalog_work > Game::WORK_PER_CALL {
-            return Err(Fault::Guest("load", Some(Stop::Work)));
+        let load_work = context.teams.len() * 2
+            + context.params.len()
+            + scene.map_or(0, |s| s.work as usize)
+            + catalog_work
+            + 1;
+        let report_load = |fault: &Fault| {
+            if let Some(capture) = &diagnostics {
+                capture.load_failure(fault, load_work, catalog_work, nodes);
+            }
+        };
+        if load_work > Game::WORK_PER_CALL as usize {
+            let fault = Fault::Guest("load", Some(Stop::Work));
+            report_load(&fault);
+            return Err(fault);
         }
         let motions: Vec<_> = assets()
-            .filter_map(|m| m.skin)
+            .filter_map(|(_, mesh, _)| mesh.skin)
             .flat_map(|skin| skin.bindings())
             .collect();
+        let groups = || rom.into_iter().flat_map(|r| r.models());
         let bindings: Vec<Vec<_>> = groups().map(|m| m.bindings().collect()).collect();
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
@@ -198,7 +213,7 @@ impl Vm {
             arena,
             meter: Box::default(),
             _models: rom.and_then(|r| r.models.clone()),
-            diagnostics,
+            diagnostics: diagnostics.clone(),
             #[cfg(test)]
             calls: Vec::new(),
             #[cfg(test)]
@@ -214,109 +229,103 @@ impl Vm {
                 capture.attach(l);
             }
         }
+        let hierarchies = models::prepare(&mut vm, groups(), nodes).inspect_err(report_load)?;
         let mut missing = None;
-        vm.run(
-            "load",
-            (context.teams.len() * 2 + context.params.len()) as u32
-                + scene.map_or(0, |s| s.work)
-                + catalog_work
-                + 1,
-            |l| unsafe {
-                ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
-                diagnostic::install(l);
-                for open in [
-                    ffi::luaopen_base as ffi::lua_CFunction,
-                    ffi::luaopen_bit32,
-                    ffi::luaopen_math,
-                    ffi::luaopen_table,
-                    ffi::luaopen_utf8,
-                ] {
-                    ffi::lua_pushcfunction(l, open);
-                    ffi::lua_call(l, 0, 0);
-                }
-                angles::install(l);
-                load(l, c"authority", &wrapper, 0);
-                ffi::lua_call(l, 0, 1);
-                push_context(l, context);
-                if let Some(scene) = scene {
-                    push_scene(l, scene);
-                } else {
-                    ffi::lua_pushnil(l);
-                }
-                ffi::lua_createtable(l, 0, 0);
-                let mut count = 0;
-                let mut keys = motions.iter();
-                let mut models = groups().zip(&bindings).peekable();
-                let mut skip = 0;
-                for (index, mesh) in assets().enumerate() {
-                    if index < skip {
-                        continue;
-                    }
-                    ffi::lua_pushlstring(l, mesh.id.as_ptr().cast(), mesh.id.len());
-                    ffi::lua_createtable(l, 3, 0);
-                    ffi::lua_pushnumber(l, index as f64);
-                    ffi::lua_rawseti(l, -2, 1);
-                    ffi::lua_pushnumber(l, f64::from(mesh.images.map_or(0, |i| i.layers)));
-                    ffi::lua_rawseti(l, -2, 2);
-                    if let Some((model, keys)) = models.next_if(|(m, _)| m.first == index) {
-                        skip = index + model.parts;
-                        models::push(l, model, keys);
-                        ffi::lua_rawseti(l, -2, 5);
-                    } else if let Some(skin) = mesh.skin {
-                        if skin.named().is_none() {
-                            ffi::lua_pushlstring(l, skin.clip.as_ptr().cast(), skin.clip.len());
-                            ffi::lua_rawseti(l, -2, 4);
-                        } else {
-                            ffi::lua_createtable(l, skin.clip_count() as _, 0);
-                            for (i, id) in keys.by_ref().take(skin.clip_count()).enumerate() {
-                                ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
-                                ffi::lua_rawseti(l, -2, (i + 1) as _);
-                            }
-                            ffi::lua_rawseti(l, -2, 3);
+        vm.run("load", load_work as u32, |l| unsafe {
+            ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
+            diagnostic::install(l);
+            for open in [
+                ffi::luaopen_base as ffi::lua_CFunction,
+                ffi::luaopen_bit32,
+                ffi::luaopen_math,
+                ffi::luaopen_table,
+                ffi::luaopen_utf8,
+            ] {
+                ffi::lua_pushcfunction(l, open);
+                ffi::lua_call(l, 0, 0);
+            }
+            angles::install(l);
+            load(l, c"authority", &wrapper, 0);
+            ffi::lua_call(l, 0, 1);
+            push_context(l, context);
+            if let Some(scene) = scene {
+                push_scene(l, scene);
+            } else {
+                ffi::lua_pushnil(l);
+            }
+            ffi::lua_createtable(l, 0, 0);
+            let mut count = 0;
+            let mut keys = motions.iter();
+            let mut models = bindings.iter().zip(&hierarchies);
+            for (index, mesh, model) in assets() {
+                ffi::lua_pushlstring(l, mesh.id.as_ptr().cast(), mesh.id.len());
+                ffi::lua_createtable(l, 3, 0);
+                ffi::lua_pushnumber(l, index as f64);
+                ffi::lua_rawseti(l, -2, 1);
+                ffi::lua_pushnumber(l, f64::from(mesh.images.map_or(0, |i| i.layers)));
+                ffi::lua_rawseti(l, -2, 2);
+                if let Some(model) = model {
+                    let (keys, &hierarchy) = models.next().expect("prepared hierarchy");
+                    models::push(l, model, keys, hierarchy);
+                    ffi::lua_rawseti(l, -2, 5);
+                } else if let Some(skin) = mesh.skin {
+                    if skin.named().is_none() {
+                        ffi::lua_pushlstring(l, skin.clip.as_ptr().cast(), skin.clip.len());
+                        ffi::lua_rawseti(l, -2, 4);
+                    } else {
+                        ffi::lua_createtable(l, skin.clip_count() as _, 0);
+                        for (i, id) in keys.by_ref().take(skin.clip_count()).enumerate() {
+                            ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
+                            ffi::lua_rawseti(l, -2, (i + 1) as _);
                         }
+                        ffi::lua_rawseti(l, -2, 3);
                     }
-                    ffi::lua_rawset(l, -3);
-                    count += 1;
                 }
-                ffi::lua_pushinteger(l, count);
-                ffi::lua_createtable(l, 0, rom.map_or(0, |r| r.samples().len() as _));
-                for (index, sample) in rom.into_iter().flat_map(|r| r.samples()).enumerate() {
-                    ffi::lua_pushlstring(l, sample.id.as_ptr().cast(), sample.id.len());
-                    ffi::lua_pushinteger(l, index as _);
-                    ffi::lua_rawset(l, -3);
+                ffi::lua_rawset(l, -3);
+                count += 1;
+            }
+            ffi::lua_pushinteger(l, count);
+            ffi::lua_createtable(l, 0, rom.map_or(0, |r| r.samples().len() as _));
+            for (index, sample) in rom.into_iter().flat_map(|r| r.samples()).enumerate() {
+                ffi::lua_pushlstring(l, sample.id.as_ptr().cast(), sample.id.len());
+                ffi::lua_pushinteger(l, index as _);
+                ffi::lua_rawset(l, -3);
+            }
+            ffi::lua_createtable(l, 0, rom.map_or(0, |r| r.stream_count() as _));
+            for (index, (id, stream)) in rom.into_iter().flat_map(|r| r.streams()).enumerate() {
+                ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
+                ffi::lua_createtable(l, 3, 0);
+                ffi::lua_pushinteger(l, (index + 1) as _);
+                ffi::lua_rawseti(l, -2, 1);
+                ffi::lua_pushnumber(l, stream.frames.into());
+                ffi::lua_rawseti(l, -2, 2);
+                ffi::lua_pushnumber(l, stream.loop_frames.map_or(0, |range| range.end).into());
+                ffi::lua_rawseti(l, -2, 3);
+                ffi::lua_rawset(l, -3);
+            }
+            ffi::lua_pushcfunction(l, crate::collision::game::query);
+            // The loader and authority share only the guest table, never trusted globals.
+            Bindings::Game.push(l);
+            load(l, c"game", &guest, ffi::lua_gettop(l));
+            guest_call(l, 9, 4);
+            ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.cart".as_ptr());
+            for (key, name) in [
+                (c"ax.draw", "draw"),
+                (c"ax.update", "update"),
+                (c"ax.init", "init"),
+            ] {
+                if ffi::lua_type(l, -1) != ffi::LUA_TFUNCTION {
+                    missing = Some(name);
                 }
-                ffi::lua_createtable(l, 0, rom.map_or(0, |r| r.stream_count() as _));
-                for (index, (id, stream)) in rom.into_iter().flat_map(|r| r.streams()).enumerate() {
-                    ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
-                    ffi::lua_createtable(l, 3, 0);
-                    ffi::lua_pushinteger(l, (index + 1) as _);
-                    ffi::lua_rawseti(l, -2, 1);
-                    ffi::lua_pushnumber(l, stream.frames.into());
-                    ffi::lua_rawseti(l, -2, 2);
-                    ffi::lua_pushnumber(l, stream.loop_frames.map_or(0, |range| range.end).into());
-                    ffi::lua_rawseti(l, -2, 3);
-                    ffi::lua_rawset(l, -3);
-                }
-                ffi::lua_pushcfunction(l, crate::collision::game::query);
-                // The loader and authority share only the guest table, never trusted globals.
-                Bindings::Game.push(l);
-                load(l, c"game", &guest, ffi::lua_gettop(l));
-                guest_call(l, 9, 4);
-                ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.cart".as_ptr());
-                for (key, name) in [
-                    (c"ax.draw", "draw"),
-                    (c"ax.update", "update"),
-                    (c"ax.init", "init"),
-                ] {
-                    if ffi::lua_type(l, -1) != ffi::LUA_TFUNCTION {
-                        missing = Some(name);
-                    }
-                    ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, key.as_ptr());
-                }
-            },
-        )?;
+                ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, key.as_ptr());
+            }
+        })
+        .inspect_err(report_load)?;
         if let Some(name) = missing {
             return Err(Fault::Callback(name));
+        }
+        if let Some(capture) = &diagnostics {
+            unsafe { capture.loaded(l, nodes, &vm.meter) };
         }
         vm.run("init", 1, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.init".as_ptr());
@@ -356,17 +365,18 @@ impl Vm {
         #[cfg(test)]
         self.calls.push(phase);
         self.meter.end();
-        // Guest text never supplies reason codes or overrides a latched stop.
+        // luau_load can turn a real allocator refusal into a generic runtime
+        // error. Preserve its cause without interpreting guest error text.
+        let refused = self.arena.refused.take();
         let memory = self
             .diagnostics
             .as_ref()
             .is_some_and(Diagnostics::take_memory);
+        let oom = status == ffi::LUA_ERRMEM || memory || (status != ffi::LUA_OK && refused);
         let stop = if Instant::now() >= deadline {
             Some(Stop::HostTimeout)
         } else {
-            self.meter
-                .take_stop()
-                .or((status == ffi::LUA_ERRMEM || memory).then_some(Stop::Memory))
+            self.meter.take_stop().or(oom.then_some(Stop::Memory))
         };
         if let Some(capture) = &self.diagnostics {
             unsafe { capture.finish(self.l, status == ffi::LUA_ERRRUN, stop, phase, &self.meter) };

@@ -20,6 +20,7 @@ pub(super) struct Arena {
     base: *mut u8,
     layout: Layout,
     pub(super) requested: Cell<u64>,
+    pub(super) refused: Cell<bool>,
     spare_image: RefCell<Option<Box<[MaybeUninit<u8>]>>>,
 }
 impl Arena {
@@ -43,6 +44,7 @@ impl Arena {
             base,
             layout,
             requested: Cell::new(0),
+            refused: Cell::new(false),
             spare_image: RefCell::new(None),
         }
     }
@@ -190,15 +192,16 @@ pub(super) unsafe extern "C" fn allocator(
     arena
         .requested
         .set(arena.requested.get() + new.saturating_sub(if p.is_null() { 0 } else { old }) as u64);
-    if p.is_null() {
-        return unsafe { arena.allocate(new) };
-    }
-    let offset = p as usize - arena.base as usize - HEADER;
-    if new <= unsafe { arena.header(offset) }.size - HEADER {
-        return p;
+    if !p.is_null() {
+        let offset = p as usize - arena.base as usize - HEADER;
+        if new <= unsafe { arena.header(offset) }.size - HEADER {
+            return p;
+        }
     }
     let replacement = unsafe { arena.allocate(new) };
-    if !replacement.is_null() {
+    if replacement.is_null() {
+        arena.refused.set(true);
+    } else if !p.is_null() {
         unsafe {
             ptr::copy_nonoverlapping(p.cast::<u8>(), replacement.cast::<u8>(), old.min(new));
             arena.release(p);
