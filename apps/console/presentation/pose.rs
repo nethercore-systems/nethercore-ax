@@ -143,7 +143,8 @@ fn weighted_coverage_bounds_the_posed_faces() {
     let mut slot = CartridgeSlot::new(&budgets);
     slot.read_rom(rom.bytes(), None).unwrap();
     let asset = slot.installed().unwrap().mesh().unwrap();
-    let bounds = surface::Footprint::new(&budgets, &asset, None).unwrap();
+    let bounds =
+        surface::Footprint::new(&budgets, &asset, ax_graphics::Skinning::Animated, None).unwrap();
     let mut clip = Mat4::IDENTITY;
     clip.x_axis.w = 0.4;
     let mut pose = [[0.; 16]; 2];

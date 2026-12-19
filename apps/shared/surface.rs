@@ -391,6 +391,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         let footprint = Footprint::new(
             self.budgets,
             asset,
+            skin,
             (first != index).then(|| &previous(first).footprint),
         )?;
         let (geometry, upload_bytes) = if first == index {

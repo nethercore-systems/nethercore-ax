@@ -161,10 +161,15 @@ impl<'a> Footprint<'a> {
     pub fn new(
         budgets: &'a Budgets,
         asset: &StaticMesh<'_>,
+        skin: ax_graphics::Skinning,
         shared: Option<&Self>,
     ) -> Result<Self> {
         let vertices = asset.positions().len();
-        let joints = asset.skin.map_or(0, |skin| skin.joint_count());
+        // Project previews read the original positions, even on a rig.
+        let joints = match skin {
+            ax_graphics::Skinning::Animated => asset.skin.ok_or("pose_range")?.joint_count(),
+            ax_graphics::Skinning::Static | ax_graphics::Skinning::BindPose => 0,
+        };
         let spans = if let Some(spans) = shared
             .map(|s| &s.spans)
             .filter(|s| s.vertices == vertices && s.joints() == joints)
