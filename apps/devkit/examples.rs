@@ -277,6 +277,36 @@ pub const EXAMPLES: &[Example] = &[
             DUEL_SESSION,
         ],
     },
+    Example {
+        name: "cue",
+        capability: "Soundtrack",
+        description: "Cue Desk. Press F8 with both controls released. Tap Space or right mouse as the square crosses white. Tap after the last beat to play again. Test encore for a late note across the music loop.",
+        window: cfg!(windows),
+        files: &[
+            ("ax.toml", include_bytes!("../../examples/cue/ax.toml")),
+            ("main.luau", include_bytes!("../../examples/cue/main.luau")),
+            (
+                "session.json",
+                include_bytes!("../../examples/cue/session.json"),
+            ),
+            (
+                "tests.json",
+                include_bytes!("../../examples/cue/tests.json"),
+            ),
+            (
+                "encore.toml",
+                include_bytes!("../../examples/cue/encore.toml"),
+            ),
+            (
+                "title.wav",
+                include_bytes!("../../tests/fixtures/media-kit/title-loop.wav"),
+            ),
+            (
+                "coin.wav",
+                include_bytes!("../../tests/fixtures/media-kit/pickup.wav"),
+            ),
+        ],
+    },
 ];
 
 pub fn leaf(name: &str) -> Result<&Path, String> {

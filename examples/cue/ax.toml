@@ -1,0 +1,12 @@
+contract = 1
+entry = "main.luau"
+actions = [["tap", "button"]]
+
+[modes]
+duet = [[2,1,1]]
+
+[samples]
+coin = "coin.wav"
+
+[streams]
+title = {source="title.wav", usage="music", loop=[0,542119]}

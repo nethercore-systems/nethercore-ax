@@ -46,6 +46,9 @@ struct Case {
     inputs: Vec<u8>,
     replay: Option<Object<Correction>>,
     frames: Option<String>,
+    audio: Option<String>,
+    #[serde(skip)]
+    mix: Option<Vec<u8>>,
     #[serde(skip)]
     pictures: Option<Result<media::Pictures, Error>>,
     expect: Option<Object<launch::Expect>>,
@@ -250,6 +253,12 @@ pub fn open(
                 launch::REPLAY_WINDOWS.end()
             )));
         }
+        if let Some(file) = &case.audio {
+            launch::leaf(file).map_err(invalid)?;
+            if limit.is_some() || selected.is_none_or(|name| name == case.name) {
+                case.mix = Some(input(project, file, launch::AUDIO_PLAN_BYTES)?);
+            }
+        }
         if let Some(file) = &case.frames {
             launch::leaf(file).map_err(invalid)?;
             if limit.is_some() || capture && selected.is_none_or(|name| name == case.name) {
@@ -384,11 +393,17 @@ pub fn run(
 impl Run {
     pub fn verify_inputs(&self, tests: &Tests) -> Result<(), Error> {
         tests.verify()?;
-        if self.capture {
-            for Object(case) in &tests.suite.scenarios {
-                if self.selection.as_ref().is_none_or(|n| *n == case.name) {
-                    case.pictures()?.verify(&tests.root)?;
-                }
+        for Object(case) in &tests.suite.scenarios {
+            if self.selection.as_ref().is_some_and(|n| *n != case.name) {
+                continue;
+            }
+            if self.capture {
+                case.pictures()?.verify(&tests.root)?;
+            }
+            if let Some(file) = &case.audio
+                && case.mix.as_ref() != Some(&input(&tests.root, file, launch::AUDIO_PLAN_BYTES)?)
+            {
+                return Err(Error::Stage(format!("{file} changed. Reload tests.")));
             }
         }
         Ok(())
@@ -549,6 +564,11 @@ pub fn execute(
         write(&expect, &expected)?;
         run.remember(&inputs, bytes);
         run.remember(&expect, &expected);
+        let audio = format!("audio-{index}.toml");
+        if let Some(plan) = &case.mix {
+            write(&audio, plan)?;
+            run.remember(&audio, plan);
+        }
         let frames = format!("frames-{index}.json");
         let pictures = run.capture.then(|| case.pictures()).transpose()?;
         if let Some(p) = pictures {
@@ -574,10 +594,18 @@ pub fn execute(
         let recording = format!("case-{index}.axr");
         let passes = if let (Some(original), Some(previous)) = (&first, replay) {
             let data = input(&previous.dir, &recording, 8 << 20)?;
-            let Some([item]) = original["artifacts"].as_array().map(Vec::as_slice) else {
-                return Err(Error::Stage(
-                    "Missing or ambiguous recording. Run tests again.".into(),
-                ));
+            let item = match original["artifacts"].as_array().map(Vec::as_slice) {
+                Some([item]) if case.mix.is_none() => item,
+                Some([cues, mix, item])
+                    if case.mix.is_some() && cues["role"] == "cues" && mix["role"] == "audio" =>
+                {
+                    item
+                }
+                _ => {
+                    return Err(Error::Stage(
+                        "Missing or ambiguous recording. Run tests again.".into(),
+                    ));
+                }
             };
             if item["role"] != "recording" || item["sha256"] != hash(&data) {
                 return Err(Error::Stage("Recording changed. Run tests again.".into()));
@@ -641,6 +669,9 @@ pub fn execute(
             if media.is_some() {
                 args.extend(["--frames", &frames]);
             }
+            if case.mix.is_some() {
+                args.extend(["--audio", &audio]);
+            }
             writeln!(
                 out,
                 "{}: ax-console {} --out rerun-{receipt}",
@@ -684,6 +715,11 @@ pub fn execute(
                 .cloned()
                 .ok_or_else(invalid)?;
             let completed = matches!(status.code(), Some(0 | 1));
+            if let Some(plan) = &case.mix
+                && completed
+            {
+                media::check_mix(run, &receipt, plan, &report, &mut artifacts, first.as_ref())?;
+            }
             if let Some(p) = media
                 && completed
             {
@@ -762,7 +798,12 @@ pub fn execute(
                         write(&recording, &data)?;
                         run.remember(&recording, &data);
                         if !run.capture {
-                            writeln!(out, "Reproduce: ax-console run game.axrom --replay {recording} --out reproduce-{index}").map_err(output)?;
+                            let mix = if case.mix.is_some() {
+                                format!(" --audio {audio}")
+                            } else {
+                                String::new()
+                            };
+                            writeln!(out, "Reproduce: ax-console run game.axrom --replay {recording}{mix} --out reproduce-{index}").map_err(output)?;
                         }
                     }
                 } else {

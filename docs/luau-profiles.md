@@ -79,6 +79,7 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `ax.loop` | AX | Yes 12 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.mesh` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.model` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
+`ax.music` | AX | Yes 12 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.nodes` | AX | Yes 9 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.pressed` | AX | Yes 12 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.query` | AX | Yes 12 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
@@ -89,6 +90,7 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `ax.session` | AX | Yes 9 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.sound` | AX | Yes 12 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.sprite` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
+`ax.stop_music` | AX | Yes 12 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.text` | AX | Yes 11 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `ax.view` | AX | Yes 14 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10 | No 10
 `bit32` | upstream | Mod 15 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3 | Pending 3

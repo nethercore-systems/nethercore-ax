@@ -5,7 +5,8 @@ use std::ops::Range;
 
 type Check<T> = Result<T, &'static str>;
 pub(super) const SCRATCH: usize = 255 * (32 + 4) + size_of::<Sha256>() + 256;
-pub(super) const STEP: u32 = 960;
+/// Frames per encoded packet on the 48 kHz playback timeline.
+pub const STEP: u32 = 960;
 
 pub(super) fn packet(data: &[u8], channels: u8) -> Check<()> {
     // RFC 6716 table 2: one nonempty 20 ms frame, no channel switching.
@@ -35,7 +36,7 @@ pub enum Usage {
     Ambience,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Stream<'a> {
     pub usage: Usage,
     pub loop_frames: Option<Range<u32>>,
@@ -92,11 +93,11 @@ fn row<'a>(bytes: &mut &'a [u8]) -> Check<(&'a str, usize, Usage, Range<u32>)> {
     ))
 }
 
-pub(super) fn payload<'a>(bytes: &mut &'a [u8]) -> Check<&'a [u8]> {
+fn payload<'a>(bytes: &mut &'a [u8]) -> Check<&'a [u8]> {
     let len = word(take(bytes, 4)?) as usize;
     take(bytes, len)
 }
-pub(super) fn view(mut bytes: &[u8], usage: Usage, range: Range<u32>) -> Check<Stream<'_>> {
+fn view(mut bytes: &[u8], usage: Usage, range: Range<u32>) -> Check<Stream<'_>> {
     let header = take(&mut bytes, 11)?;
     let count = word(&header[7..]);
     let size = count
@@ -128,19 +129,40 @@ pub(super) fn directory<'a>(
     Ok(())
 }
 
-pub(super) fn lookup<'a>(mut bytes: &'a [u8], name: &str) -> Option<Stream<'a>> {
-    let mut found = None;
-    directory(&mut bytes, |id, index, usage, range, _| {
-        if id == name {
-            found = Some((index, usage, range));
+pub(super) struct Entry<'a> {
+    pub id: &'a str,
+    pub stream: Stream<'a>,
+    pub alias: Option<&'a str>,
+    pub stored: usize,
+}
+
+// The validated directory precedes the payloads, in first-use order. Keep only
+// borrowed slices while walking it. Aliases can set their own usage and loop.
+pub(super) fn entries(mut bytes: &[u8]) -> impl ExactSizeIterator<Item = Entry<'_>> {
+    let (count, mut rows) = bytes.split_first().map_or((0, &[][..]), |(&n, b)| (n, b));
+    if count != 0 {
+        directory(&mut bytes, |_, _, _, _, _| {}).expect("validated stream directory");
+    }
+    let mut owners = [None; 255];
+    (0..count).map(move |_| {
+        let start = rows.len();
+        let (id, index, usage, range) = row(&mut rows).expect("validated stream row");
+        let mut stored = start - rows.len();
+        let (body, alias) = if let Some((owner, body)) = owners[index] {
+            (body, Some(owner))
+        } else {
+            let body = payload(&mut bytes).expect("validated stream payload");
+            stored += 4 + body.len();
+            owners[index] = Some((id, body));
+            (body, None)
+        };
+        Entry {
+            id,
+            alias,
+            stored,
+            stream: view(body, usage, range).expect("validated Opus index"),
         }
     })
-    .ok()?;
-    let (index, usage, range) = found?;
-    for _ in 0..index {
-        payload(&mut bytes).ok()?;
-    }
-    view(payload(&mut bytes).ok()?, usage, range).ok()
 }
 
 pub(super) fn validate(block: &[u8], mesh: &[&str], trackers: &[u8]) -> Check<()> {

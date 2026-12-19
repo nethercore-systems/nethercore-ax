@@ -1,0 +1,29 @@
+# The encore scenario checks these landmarks and writes case-0/mix.wav.
+version = 1
+start = 0
+end = 1555
+slot = 1
+cues = [[0,1,"title",true], [85,11,"coin",false], [169,12,"coin",false],
+        [1355,11,"coin",false], [1540,1,"title",true]]
+
+# One new note crosses the loop seam. No new music start there.
+[[peaks]]
+start = 540000
+end = 546000
+every = 400
+left = [0.005,1.0]
+right = [0.005,1.0]
+
+# The first round ends and the next hasn't started.
+[[peaks]]
+start = 610000
+end = 616000
+left = [0.0,0.0]
+right = [0.0,0.0]
+
+[[peaks]]
+start = 616000
+end = 622000
+every = 400
+left = [0.01,1.0]
+right = [0.01,1.0]

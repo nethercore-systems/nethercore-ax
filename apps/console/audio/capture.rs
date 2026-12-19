@@ -5,9 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{fmt::Write, path::Path};
 
-const PLAN_BYTES: usize = 16 << 10;
-const CUES: usize = 16384;
-const CUE_BYTES: usize = 64;
+use crate::launch::{AUDIO_PLAN_BYTES as PLAN_BYTES, CUE_BYTES, CUES};
 type Cue<'a> = (u16, u32, &'a str, bool);
 
 #[derive(Deserialize, Default)]

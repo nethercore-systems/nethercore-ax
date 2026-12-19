@@ -1,15 +1,13 @@
 //! One stereo mix for every output. Only confirmed tick records reach here.
+use super::music::Music;
 use ax_core::{
     cartridge::{Rom, Sample},
     game::{AudioTick, Sound},
-    scheduler::TICK_HZ,
 };
 use glam::DVec3;
 use serde::Serialize;
 
-pub const RATE: u32 = 48_000;
-pub const FRAMES: usize = RATE as usize / TICK_HZ as usize;
-const _: () = assert!(RATE.is_multiple_of(TICK_HZ as u32));
+pub use crate::launch::{MIX_FRAMES as FRAMES, MIX_RATE as RATE};
 pub type Stereo = [f32; 2];
 pub type Block = [Stereo; FRAMES];
 
@@ -137,6 +135,7 @@ pub struct Mixer<'a> {
     rom: &'a Rom<'a>,
     local: Option<u8>,
     voices: Vec<Voice<'a>>,
+    pub music: Music<'a>,
     pub stats: Stats,
 }
 
@@ -148,6 +147,7 @@ impl<'a> Mixer<'a> {
             rom,
             local,
             voices: Vec::with_capacity(VOICES),
+            music: Music::new(rom),
             stats: Stats::default(),
         }
     }
@@ -165,6 +165,13 @@ impl<'a> Mixer<'a> {
                 })
         });
         for &sound in tick.sounds {
+            if let Sound::Music { id, looping, .. } = sound {
+                if let Some(name) = self.music.command(sound) {
+                    self.stats.starts += 1;
+                    started(id, name, looping);
+                }
+                continue;
+            }
             let Sound::Voice {
                 id,
                 sample: asset,
@@ -213,6 +220,7 @@ impl<'a> Mixer<'a> {
     pub fn pull(&mut self, out: &mut [Stereo]) {
         out.fill([0.; 2]);
         self.voices.retain_mut(|v| v.mix(out));
+        self.music.pull(out);
     }
 }
 

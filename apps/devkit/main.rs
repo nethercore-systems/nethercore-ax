@@ -69,7 +69,11 @@ Pack short effects and music in ax.toml
   engine needs one second of sound. In update(), use ax.sound(1, 'fire')
   once per shot and ax.loop(2, 'engine', {gain=0.3, pitch=1.2}) each tick
   while driving. See Pulse for ax.listener and an example bank.toml.
-  Games play samples. Streams currently support packaging and inspection.
+  In update call ax.music(1, 'harbour', {loop=true, gain=0.5}) once,
+  then ax.stop_music(1) at round end. Seek and fade use 48 kHz frames.
+  Try ax-devkit copy cue band, then ax-devkit test band --scenario encore.
+  The scenario names encore.toml in its audio field. Hear case-0/mix.wav
+  in the new test folder and check case-0/cues.tsv for playback starts.
 
 Test two sticks and two buttons with rollback
   ax-devkit copy pulse duel

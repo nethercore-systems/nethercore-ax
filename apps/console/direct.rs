@@ -513,7 +513,7 @@ fn play<'a>(
         #[cfg(not(windows))]
         let local: Option<u8> = None;
         let route = if local.is_some() {
-            crate::audio::Route::Network
+            crate::audio::Route::Network(WINDOW)
         } else {
             crate::audio::Route::Silent
         };

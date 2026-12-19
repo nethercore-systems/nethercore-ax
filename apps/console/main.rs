@@ -583,7 +583,9 @@ impl<'a> Run<'a> {
                 budgets,
                 listener,
                 match route {
-                    Some(audio::Route::Live) if self.sender.is_some() => audio::Route::Network,
+                    Some(audio::Route::Live) if self.sender.is_some() => {
+                        audio::Route::Network(window)
+                    }
                     _ => route.unwrap_or(audio::Route::Silent),
                 },
                 plan,
@@ -1070,6 +1072,8 @@ On Windows, window also accepts --split-kbm [--mute] for live input.
 AUDIO is --audio START..END or --audio PLAN.toml for mix.wav and cues.tsv,
 --mute to mix silently or --listen for paced playback on the default device.
 Try --audio 0..15 for the first 15 ticks. Audio capture never opens a device.
+For a soundtrack and a checked rematch, try ax-devkit copy cue band,
+then ax-devkit test band --scenario encore. Open case-0/mix.wav.
 Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
 --frames selects offscreen Vulkan frames using a JSON request.
 --local-slots 1,3 previews this screen with slots 1 and 3 local. Supply every player's inputs.

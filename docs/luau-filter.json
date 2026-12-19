@@ -55,6 +55,7 @@
       "ax.loop",
       "ax.mesh",
       "ax.model",
+      "ax.music",
       "ax.nodes",
       "ax.pressed",
       "ax.query",
@@ -65,6 +66,7 @@
       "ax.session",
       "ax.sound",
       "ax.sprite",
+      "ax.stop_music",
       "ax.text",
       "ax.view",
       "bit32",
@@ -128,7 +130,7 @@
       "error"
     ]
   },
-  "membership_sha256": "483e21e3bb9d197a7d081827e1cffe59cf874c5349d4c99f25e3f73d6d29861f",
+  "membership_sha256": "aae2f971dc1fc31f0308da046608db3dceda279ca0e24f49e7530d99b002e071",
   "packages": {
     "libm": {
       "checksum": "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981",

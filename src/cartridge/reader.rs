@@ -146,7 +146,17 @@ impl Rom<'_> {
         self.bank.samples()
     }
     pub fn stream(&self, id: &str) -> Option<opus::Stream<'_>> {
-        opus::lookup(&self.streams, id)
+        self.streams().find(|(name, _)| *name == id).map(|(_, s)| s)
+    }
+    /// Immutable Game catalog in stream ordinal order. Packets and indexes stay in the ROM.
+    pub fn streams(&self) -> impl ExactSizeIterator<Item = (&str, opus::Stream<'_>)> {
+        opus::entries(&self.streams).map(|entry| (entry.id, entry.stream))
+    }
+    pub fn stream_count(&self) -> usize {
+        self.streams.first().copied().unwrap_or_default().into()
+    }
+    pub fn has_audio(&self) -> bool {
+        !self.streams.is_empty() || self.samples().len() != 0
     }
     /// Borrow the original self-contained module; no playback or file lookup.
     pub fn tracker(&self, id: &str) -> Option<&[u8]> {
