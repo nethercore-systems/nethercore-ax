@@ -7,6 +7,7 @@ mod arena;
 #[path = "baseline.rs"]
 mod baseline;
 mod diagnostic;
+mod hud;
 mod models;
 
 use super::{Context, Fault, Game, Outcome, OutcomeKind, Screen, Sound, View};
@@ -16,7 +17,7 @@ use crate::{
     host::{Bindings, Meter, Stop},
 };
 use arena::{Arena, allocator};
-use ax_graphics::canvas::{Canvas, Image as HudImage, Quad, Scale};
+use ax_graphics::canvas::{Canvas, Quad, Scale};
 pub use diagnostic::Diagnostics;
 use diagnostic::guest_call;
 use mlua::ffi;
@@ -48,6 +49,7 @@ pub(super) struct Vm {
     l: State,
     arena: Rc<Arena>,
     meter: Box<Meter>,
+    hud: Box<hud::List>,
     _models: Option<Rc<crate::cartridge::model::Table>>,
     diagnostics: Option<Diagnostics>,
     #[cfg(test)]
@@ -75,6 +77,18 @@ unsafe extern "C-unwind" fn interrupt(l: State, gc: i32) {
     }
 }
 
+unsafe fn charge_draw(l: State, meter: &Meter, name: &'static str, row: i64, cost: u32) {
+    unsafe {
+        // Keep the last attempted row too. The interpreter can exhaust the
+        // shared allowance between two successful native charges.
+        diagnostic::draw_row(l, name, row, cost, meter.remaining());
+        if meter.charge(cost).is_err() {
+            ffi::lua_pushnil(l);
+            ffi::lua_error(l);
+        }
+    }
+}
+
 // Only the trusted paint wrapper holds this callback. Charge each row
 // before it enters the private list, while the original caller is live.
 unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
@@ -83,22 +97,24 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
         if kind.is_null() {
             ffi::lua_error(l);
         }
+        let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
         let (name, fields) = match CStr::from_ptr(kind).to_bytes() {
             b"rect" => ("rect", View::RECT_FIELDS),
             b"mesh" => ("mesh", View::MESH_FIELDS),
             b"light" => ("light", View::LIGHT_FIELDS),
-            b"sprite" => ("sprite", View::HUD_FIELDS),
-            b"text" => ("text", View::HUD_FIELDS),
+            b"sprite" => return hud::record(l, meter, "sprite"),
+            b"text" => return hud::record(l, meter, "text"),
             _ => ffi::lua_error(l),
         };
-        let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
-        let cost = fields as u32 + 1;
-        // Keep the last attempted row too. The interpreter can exhaust the
-        // shared allowance between two successful native charges.
-        diagnostic::draw_row(l, name, ffi::lua_tointeger(l, 2), cost, meter.remaining());
-        if meter.charge(cost).is_err() {
-            ffi::lua_pushnil(l);
-            ffi::lua_error(l);
+        charge_draw(l, meter, name, ffi::lua_tointeger(l, 2), fields as u32 + 1);
+        // Only ordinary named meshes pass an affine here. Translation-only
+        // calls have an identity basis. Models validate each composed node
+        // in submit, before expanding its primitives.
+        if name == "mesh"
+            && ffi::lua_isnil(l, 4) == 0
+            && !crate::cartridge::scene::valid_world(&models::read_transform(l, 4))
+        {
+            ffi::luaL_error(l, c"invalid or singular mesh transform".as_ptr());
         }
         // A mesh row can also carry a positional ID. Resolve its canonical
         // zero-based byte here without another guest call or a per-rig map.
@@ -212,6 +228,7 @@ impl Vm {
             l,
             arena,
             meter: Box::default(),
+            hud: Box::default(),
             _models: rom.and_then(|r| r.models.clone()),
             diagnostics: diagnostics.clone(),
             #[cfg(test)]
@@ -466,11 +483,14 @@ impl Vm {
         let mut lights = None;
         let mut rects = Vec::new();
         let mut meshes = Vec::new();
-        let mut hud = Vec::new();
+        let list = ptr::from_ref(&*self.hud);
         let mut canvas = None;
         let mut shared = false;
         let fixed = (RESULTS + 9 + 1 + 4 + 3 + locals.len()) as u32;
-        self.run("draw", fixed, |l| unsafe {
+        if let Some(capture) = &self.diagnostics {
+            capture.begin_view(index, fixed);
+        }
+        let painted = self.run("draw", fixed, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.draw".as_ptr());
             match slot {
                 Some(s) => ffi::lua_pushinteger(l, s.into()),
@@ -482,7 +502,10 @@ impl Vm {
                 ffi::lua_rawseti(l, -2, (i + 1) as _);
             }
             ffi::lua_pushinteger(l, View::RECT_LIMIT as _);
-            ffi::lua_pushcfunction(l, record_draw);
+            // The owner is boxed for the entire VM lifetime. No stack borrow
+            // survives this call, even if Luau aborts inside the wrapper.
+            ffi::lua_pushlightuserdata(l, list.cast_mut().cast());
+            ffi::lua_pushcclosure(l, record_draw, 1);
             for value in [width, height, screen.size[0]] {
                 ffi::lua_pushnumber(l, value.into());
             }
@@ -527,29 +550,14 @@ impl Vm {
                 ]);
             }
             ffi::lua_pop(l, 2);
-            let count = draw_rows(l, &mut available, &mut hud);
-            for i in 1..=count {
-                ffi::lua_rawgeti(l, -1, i as _);
-                let values: [i64; View::HUD_FIELDS] = std::array::from_fn(|j| {
-                    ffi::lua_rawgeti(l, -1, (j + 1) as _);
-                    let n = ffi::lua_tonumber(l, -1) as i64;
-                    ffi::lua_pop(l, 1);
-                    n
-                });
-                ffi::lua_pop(l, 1);
-                let [id, code, sx, sy, sw, sh, x, y, w, h, rgba, l, t, r, b] = values;
-                hud.push(Quad {
-                    image: if code < 0 {
-                        HudImage::Sprite(id as u32, [sx, sy, sw, sh].map(|n| n as u32))
-                    } else {
-                        HudImage::Glyph(id as u32, code as u32)
-                    },
-                    dst: [x, y, w, h].map(|n| n as i32),
-                    rgba: rgba as u32,
-                    clip: [l, t, r, b].map(|n| n as i32),
-                });
-            }
+            let count = ffi::lua_tointeger(l, -1) as usize;
             ffi::lua_pop(l, 1);
+            let list = &*list;
+            let (len, capacity) = list.usage();
+            if count != len || capacity > available / size_of::<Quad>() {
+                ffi::lua_error(l);
+            }
+            available -= capacity * size_of::<Quad>();
             // Each regular row describes a single mesh. A model shares one
             // material row across its contiguous buffer of posed nodes.
             ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
@@ -641,18 +649,16 @@ impl Vm {
                 ffi::lua_pop(l, 1);
                 rects.push(rect);
             }
-        })?;
-        if shared_only && !shared {
-            return Err(Fault::TargetSize);
+        });
+        let hud = self.hud.take();
+        let painted = match painted {
+            Ok(()) if shared_only && !shared => Err(Fault::TargetSize),
+            other => other,
+        };
+        if let Some(capture) = &self.diagnostics {
+            capture.finish_view(self.meter.remaining(), painted.is_ok());
         }
-        for draw in &meshes {
-            let mut world = [0.; 12];
-            world[..9].copy_from_slice(&draw.basis);
-            world[9..].copy_from_slice(&draw.offset);
-            if !crate::cartridge::scene::valid_world(&world) {
-                return Err(Fault::Guest("draw", None));
-            }
-        }
+        painted?;
         Ok(View {
             work_units: Game::WORK_PER_CALL - self.meter.remaining(),
             camera,

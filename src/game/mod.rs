@@ -158,24 +158,26 @@ impl View {
     const RECT_FIELDS: usize = 5;
     const MESH_FIELDS: usize = 26;
     const LIGHT_FIELDS: usize = 5;
-    const HUD_FIELDS: usize = 15;
+    // A direct canvas command costs one native append, like a model part.
+    // Its bounds are checked on the original call, without a Luau row.
+    const HUD_QUAD: usize = 4;
 
     // The parent pose now comes directly from the contiguous transform
     // buffer. Publishing the child's Luau pose is the remaining table copy.
-    pub(crate) const MODEL_CHANNEL: u32 = 2;
+    pub(crate) const MODEL_CHANNEL: u32 = 1;
     pub(crate) const MODEL_PART: u32 = 4;
     pub(crate) fn model_work(model: crate::cartridge::model::Model<'_>) -> u32 {
         (model.node_count * 8 + model.clip_count + 1 + Self::MESH_FIELDS) as u32
     }
 
-    /// Ordinary rows cost one lookup plus their fields. Reserve for the
-    /// densest possible mix at the work limit, even across retained frames.
+    /// Reserve for the densest possible mix at the work limit, even
+    /// across retained frames. Check actual native capacity on submission.
     pub const RECORDING_BYTES: usize = {
         let costs = [
             (size_of::<[i32; 5]>(), Self::RECT_FIELDS + 1),
             (size_of::<MeshDraw>(), Self::MESH_FIELDS + 1),
             (size_of::<MeshDraw>(), Self::MODEL_PART as usize),
-            (size_of::<ax_graphics::canvas::Quad>(), Self::HUD_FIELDS + 1),
+            (size_of::<ax_graphics::canvas::Quad>(), Self::HUD_QUAD),
         ];
         let mut maximum = 0;
         let mut i = 0;

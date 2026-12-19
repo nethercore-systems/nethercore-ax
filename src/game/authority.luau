@@ -160,19 +160,6 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
 
     local inputs, first, view, layout, rects, meshes, rectLimit, record
     local hud, canvasWidth, canvasHeight, screenWidth, canvasTransform
-    local function coordinate(n) return integer(n, -2147483648, 2147483647) end
-    local function style(id, x, y, rgba, clip)
-        assert(hud, "HUD requires draw")
-        assert(integer(id, 0, 4294967295) and integer(rgba, 0, 4294967295))
-        assert(coordinate(x) and coordinate(y))
-        local l, t, r, b = 0, 0, 2147483647, 2147483647
-        if clip ~= nil then
-            assert(type(clip) == "table")
-            l, t, r, b = clip[1], clip[2], clip[3], clip[4]
-            assert(coordinate(l) and coordinate(t) and coordinate(r) and coordinate(b))
-        end
-        return l, t, r, b
-    end
     local function random_u16() return math.random(0, 65535) end
     local function input(slot)
         assert(inputs and integer(slot, 1, players), "input requires update and a valid slot")
@@ -287,7 +274,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             layout = mode
             if mode == "shared" and view.slot then
                 assert(view.slot == view.local_slots[1] and not camera and not lights and not canvasWidth
-                    and #rects == 0 and #hud == 0 and #meshes == 0,
+                    and #rects == 0 and hud == 0 and #meshes == 0,
                     "choose a shared screen before drawing the first local view")
                 -- The sample and slot list were frozen at entry. Keep a
                 -- spectator distinct from a screen shared by local players.
@@ -303,31 +290,19 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             return table.find(view.local_slots, slot) ~= nil
         end,
         canvas = function(w, h)
-            assert(hud and #hud == 0 and not canvasWidth)
+            assert(hud and hud == 0 and not canvasWidth)
             assert(integer(w, 1, 2147483647) and integer(h, 1, 2147483647))
             canvasWidth, canvasHeight = w, h
             local x, y, scale = canvasTransform(view.width, view.height, w, h, view.fit)
             return table.freeze({x=x, y=y, scale=scale, width=w*scale, height=h*scale})
         end,
         sprite = function(id, sx, sy, sw, sh, x, y, w, h, rgba, clip)
-            assert(integer(sx, 0, 2147483647) and integer(sy, 0, 2147483647))
-            assert(integer(sw, 1, 2147483647) and integer(sh, 1, 2147483647))
-            assert(integer(w, 1, 2147483647) and integer(h, 1, 2147483647))
-            local l, t, r, b = style(id, x, y, rgba, clip)
-            record("sprite", #hud + 1)
-            hud[#hud + 1] = {id, -1, sx, sy, sw, sh, x, y, w, h, rgba, l, t, r, b}
+            assert(hud, "HUD requires draw")
+            hud = record("sprite", id, sx, sy, sw, sh, x, y, w, h, rgba, clip)
         end,
         text = function(font, s, x, y, rgba, clip)
             assert(hud and type(s) == "string", "text requires draw and a string")
-            if #s == 0 then return end
-            local l, t, r, b = style(font, x, y, rgba, clip)
-            local w, h = if font == 2 then 8 else 6, if font == 2 then 8 else 10
-            for _, code in utf8.codes(s) do
-                assert(x <= 2147483647, "text exceeds coordinate range")
-                record("text", #hud + 1)
-                hud[#hud + 1] = {font, code, 0, 0, 0, 0, x, y, w, h, rgba, l, t, r, b}
-                x += 8
-            end
+            if #s > 0 then hud = record("text", font, s, x, y, rgba, clip) end
         end,
         light = function(kind, options)
             assert(meshes, "light requires draw")
@@ -382,7 +357,6 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             local data = assets[id] and assets[id][5]
             assert(data, "expected a model ID, see [models] in ax.toml")
             assert(type(world) == "table" and #world == 12, "expected affine model world")
-            for i = 1, 12 do assert(position(world[i]), "expected finite model world") end
             local clocks, overrides
             if options ~= nil then
                 assert(type(options) == "table", "expected model options")
@@ -410,7 +384,6 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                                     assert(field == "rotation" or field == "translation" or field == "scale", "unknown model node control")
                                     local n = if field == "rotation" then 4 else 3
                                     assert(type(v) == "table" and #v == n, "expected XYZ or XYZW")
-                                    for i = 1, n do assert(position(v[i]), "expected finite local control") end
                                 end
                             end
                             overrides[index] = {part.translation, part.rotation, part.scale, part.visible == false}
@@ -428,17 +401,15 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             local named = type(x) == "string"
             -- The named form takes the clip in argument four. The row charge
             -- returns a positional slot when the caller used a clip-N ID.
-            local row = record("mesh", meshes[0] + 1, if named then rgb else clip)
             local id, asset, world = defaultID, default, nil
             if named then
                 id, asset, world = x, assets[x], y
                 assert(asset and type(world) == "table" and #world == 12, "expected mesh ID and affine world")
-                -- Validate the basis here. Both forms check translation below.
-                for i = 1, 9 do assert(position(world[i])) end
                 x,y,z,rgb,clip,seconds = world[10],world[11],world[12],z,rgb,clip
             else
                 assert(assetCount <= 1, "specify a mesh ID")
             end
+            local row = record("mesh", meshes[0] + 1, clip, if asset[5] then nil else world)
             local imageCount, clips = asset[2], asset[3]
             local roughness, metallic, specular
             local opacity, ao, emission, tint = 1, 1, 0, 0
@@ -465,7 +436,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 baseMap, orme, normal = material.base_map or 0, material.orme or 0, material.normal or 0
             end
             -- An omitted material selects this asset's imported settings.
-            assert(position(x) and position(y) and position(z) and (rgb == nil or integer(rgb, 0, 16777215)))
+            assert((world or (position(x) and position(y) and position(z))) and (rgb == nil or integer(rgb, 0, 16777215)))
             local index = 0
             if clip ~= nil or seconds ~= nil then
                 if clips then
@@ -542,7 +513,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
         }
         freeze_tree(view)
         -- Each model occupies one list entry but may emit many primitives.
-        rects, meshes, hud, rectLimit, record = {}, {[0]=0}, {}, capacity, charge
+        rects, meshes, hud, rectLimit, record = {}, {[0]=0}, 0, capacity, charge
         draw()
         return rects, meshes, hud, canvasWidth, canvasHeight, camera, lights, view.shared
     end

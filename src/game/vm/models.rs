@@ -1,7 +1,7 @@
 //! Only the trusted paint wrapper receives the submit closure. Its pointer
 //! borrows immutable ROM bytes shared with the VM for the whole arena lifetime.
 use super::super::MeshDraw;
-use super::{Fault, Game, Meter, State, View, Vm, diagnostic, ffi};
+use super::{Fault, Game, Meter, State, View, Vm, charge_draw, ffi};
 use crate::cartridge::{
     model::{Model, Node},
     scene,
@@ -115,21 +115,48 @@ pub(super) unsafe fn push(l: State, m: Model<'_>, keys: &[String], hierarchy: i3
     }
 }
 
-unsafe fn read<const N: usize>(l: State, index: i32) -> [f32; N] {
+pub(super) unsafe fn read_transform<const N: usize>(l: State, index: i32) -> [f32; N] {
     unsafe {
         std::array::from_fn(|i| {
             ffi::lua_rawgeti(l, index, (i + 1) as _);
-            let v = ffi::lua_tonumber(l, -1) as f32;
+            ffi::luaL_checktype(l, -1, ffi::LUA_TNUMBER);
+            let v = ffi::lua_tonumber(l, -1);
+            if !(-f64::from(f32::MAX)..=f64::from(f32::MAX)).contains(&v) {
+                ffi::luaL_error(l, c"expected a finite transform".as_ptr());
+            }
             ffi::lua_pop(l, 1);
-            v
+            v as f32
         })
+    }
+}
+
+// Read the clock for each clip once. A single NLA track can drive hundreds
+// of channels. Slot 3 roots this scratch in the Game heap until submit
+// returns. Only finite times pass the wrapper, so NaN means inactive.
+unsafe fn clip_times(l: State, count: usize) -> Option<*const f64> {
+    unsafe {
+        if ffi::lua_isnil(l, 3) != 0 || count == 0 {
+            return None;
+        }
+        let times = ffi::lua_newbuffer(l, count * size_of::<f64>()).cast::<f64>();
+        for i in 0..count {
+            let time = if ffi::lua_rawgeti(l, 3, (i + 1) as _) == ffi::LUA_TNIL {
+                f64::NAN
+            } else {
+                ffi::lua_tonumber(l, -1)
+            };
+            ffi::lua_pop(l, 1);
+            times.add(i).write_unaligned(time);
+        }
+        ffi::lua_replace(l, 3);
+        Some(times)
     }
 }
 
 unsafe fn override_vector<const N: usize>(l: State, slot: i32, dest: &mut [f32; N]) {
     unsafe {
         if ffi::lua_rawgeti(l, -1, slot.into()) != ffi::LUA_TNIL {
-            *dest = read(l, -1);
+            *dest = read_transform(l, -1);
         }
         ffi::lua_pop(l, 1);
     }
@@ -138,11 +165,7 @@ unsafe fn override_vector<const N: usize>(l: State, slot: i32, dest: &mut [f32; 
 unsafe fn charge(l: State, row: usize, cost: u32) {
     unsafe {
         let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
-        diagnostic::draw_row(l, "model", row as _, cost, meter.remaining());
-        if meter.charge(cost).is_err() {
-            ffi::lua_pushnil(l);
-            ffi::lua_error(l);
-        }
+        charge_draw(l, meter, "model", row as _, cost);
     }
 }
 
@@ -202,12 +225,13 @@ pub(super) unsafe fn append(l: State, mut draw: MeshDraw, out: &mut Vec<MeshDraw
 // clip clocks, numeric node overrides and the ordinary material row.
 unsafe fn expand(l: State, m: Model<'_>) -> Result<(), &'static str> {
     unsafe {
-        let root = Affine3A::from_cols_array(&read(l, 2));
+        let root = Affine3A::from_cols_array(&read_transform(l, 2));
         ffi::lua_rawgeti(l, 1, 0);
         let before = ffi::lua_tointeger(l, -1) as usize;
         ffi::lua_pop(l, 1);
         let mut row = before;
         charge(l, row + 1, View::model_work(m));
+        let times = clip_times(l, m.clip_count);
         // Slot 6 is rooted until the batch is installed. Luau does not
         // move buffers and admission requires each parent to precede its child.
         let parts = ffi::lua_newbuffer(l, m.node_count * size_of::<Instance>()).cast::<Instance>();
@@ -219,19 +243,15 @@ unsafe fn expand(l: State, m: Model<'_>) -> Result<(), &'static str> {
             } else {
                 (root, false)
             };
-            let mut local = if ffi::lua_isnil(l, 3) != 0 {
-                node.local
-            } else {
+            let mut local = if let Some(times) = times {
                 node.sample(|i| {
                     charge(l, row + 1, View::MODEL_CHANNEL);
-                    let time = if ffi::lua_rawgeti(l, 3, (i + 1) as _) == ffi::LUA_TNIL {
-                        None
-                    } else {
-                        Some(ffi::lua_tonumber(l, -1))
-                    };
-                    ffi::lua_pop(l, 1);
-                    Ok(time)
+                    // Model admission checks every channel's clip index.
+                    let t = times.add(i).read_unaligned();
+                    Ok(t.is_finite().then_some(t))
                 })?
+            } else {
+                node.local
             };
             if ffi::lua_isnil(l, 4) == 0 {
                 if ffi::lua_rawgeti(l, 4, (index + 1) as _) != ffi::LUA_TNIL {
