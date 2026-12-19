@@ -6,8 +6,8 @@ struct Frame {
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> palettes: array<mat4x4f>;
 struct Factors {
-    opacity: f32, ao: f32, emission: f32, flags: u32,
-    base: u32, orme: u32, normal: u32,
+    opacity: f32, ao: f32, glow: f32, flags: u32,
+    base: u32, orm: u32, normal: u32, emissive: u32, light: vec3f,
 }
 @group(0) @binding(2) var images: texture_2d_array<f32>;
 @group(0) @binding(3) var colors: texture_2d_array<f32>;
@@ -15,7 +15,7 @@ struct Factors {
 struct Instance {
     @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f, @location(6) specular: f32,
     @location(10) x: vec3f, @location(11) y: vec3f, @location(12) z: vec3f,
-    @location(13) factors: vec3f, @location(14) flags_maps: vec4u,
+    @location(13) factors: vec3f, @location(14) maps: vec4u, @location(15) flags_emissive: vec4u,
 }
 fn matrix(b: Instance) -> mat3x3f { return mat3x3f(b.x,b.y,b.z); }
 struct Surface {
@@ -25,14 +25,15 @@ struct Surface {
     @location(3) @interpolate(flat) roughness: f32,
     @location(4) @interpolate(flat) specular: f32,
     @location(5) @interpolate(flat) factors: vec3f,
-    @location(10) @interpolate(flat) flags_maps: vec4u,
+    @location(10) @interpolate(flat) maps: vec4u,
+    @location(11) @interpolate(flat) flags_emissive: vec4u,
     @location(6) uv: vec2f, @location(7) tangent: vec4f, @location(8) color: vec4f,
     @location(9) @interpolate(flat) orientation: f32,
 }
 fn transform(p: vec3f, n: vec3f, d: Instance) -> Surface {
     let world = p + d.offset_rough.xyz;
     return Surface(frame.clip * vec4f(world, 1), world, n, d.base_metal, d.offset_rough.w, d.specular,
-                   d.factors, d.flags_maps, vec2f(0), vec4f(0), vec4f(1), 1);
+                   d.factors, d.maps, d.flags_emissive, vec2f(0), vec4f(0), vec4f(1), 1);
 }
 @vertex fn vertex(d: Instance, @location(0) p: vec3f, @location(1) n: vec3f) -> Surface {
     return shaded(matrix(d)*p, matrix(d), n, vec4f(0), vec2f(0), vec4f(1), d);
@@ -87,52 +88,64 @@ fn overrides(s: Surface) -> Factors {
     // Quad helpers need the same normal map across triangle edges.
     // Flat instance inputs avoid a per-fragment storage read for these lanes.
     if frame.mode == 2 {
-        return Factors(s.factors.x, s.factors.y, s.factors.z, s.flags_maps.x,
-                       s.flags_maps.y, s.flags_maps.z, s.flags_maps.w);
+        return Factors(s.factors.x, s.factors.y, s.factors.z, s.flags_emissive.x,
+                       s.maps.x, s.maps.y, s.maps.z, s.maps.w, bitcast<vec3f>(s.flags_emissive.yzw));
     }
-    return Factors(1, 1, 0, 0u, 0u, 0u, 0u);
+    return Factors(1, 1, 0, 0u, 0u, 0u, 0u, 0u, vec3f(0));
 }
 @fragment fn fragment(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    return shade(s, overrides(s), vec4f(1), vec4f(1), vec3f(0,0,1), front);
+    let f = overrides(s);
+    return shade(s, f, vec4f(1), vec3f(1), vec3f(0,0,1), f.light, front);
 }
 fn normal_map(c: vec3f) -> vec3f {
     // Reserve exact zero in the two lateral lanes for conventional flat maps.
     return vec3f(select(2*c.xy-1, vec2f(0), round(255*c.xy) == vec2f(128)), 2*c.z-1);
+}
+fn load_color(xy: vec2i, layer: u32) -> vec4f {
+    let c = textureLoad(images, xy, layer-1u, 0);
+    let rgb = select(pow((c.rgb+0.055)/1.055, vec3f(2.4)), c.rgb/12.92, c.rgb <= vec3f(0.04045));
+    return vec4f(rgb, c.a);
 }
 @fragment fn mapped(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let f = overrides(s);
     let size = textureDimensions(images);
     let xy = vec2i(min(vec2u(fract(s.uv)*vec2f(size)), size-1u));
     var rgba = vec4f(1);
-    var orme = vec4f(1);
+    var orm = vec3f(1);
+    var light = f.light;
     var direction = vec3f(0,0,1);
-    if f.base != 0u {
-        let c = textureLoad(images, xy, f.base-1u, 0);
-        let rgb = select(pow((c.rgb+0.055)/1.055, vec3f(2.4)), c.rgb/12.92, c.rgb <= vec3f(0.04045));
-        rgba = vec4f(rgb, c.a);
+    if f.base != 0u { rgba = load_color(xy, f.base); }
+    if f.emissive != 0u {
+        if f.emissive == f.base { light *= rgba.rgb; }
+        else { light *= load_color(xy, f.emissive).rgb; }
     }
-    if f.orme != 0u { orme = textureLoad(images, xy, f.orme-1u, 0); }
+    if f.orm != 0u { orm = textureLoad(images, xy, f.orm-1u, 0).rgb; }
     if f.normal != 0u {
         direction = normal_map(textureLoad(images, xy, f.normal-1u, 0).rgb);
     }
-    return shade(s, f, rgba, orme, direction, front);
+    return shade(s, f, rgba, orm, direction, light, front);
 }
 @fragment fn filtered(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let f = overrides(s);
     var rgba = vec4f(1);
-    var orme = vec4f(1);
+    var orm = vec3f(1);
+    var light = f.light;
     var direction = vec3f(0,0,1);
     if f.base != 0u { rgba = textureSampleLevel(colors, linear_repeat, s.uv, f.base-1u, 0); }
-    if f.orme != 0u { orme = textureSampleLevel(images, linear_repeat, s.uv, f.orme-1u, 0); }
+    if f.emissive != 0u {
+        if f.emissive == f.base { light *= rgba.rgb; }
+        else { light *= textureSampleLevel(colors, linear_repeat, s.uv, f.emissive-1u, 0).rgb; }
+    }
+    if f.orm != 0u { orm = textureSampleLevel(images, linear_repeat, s.uv, f.orm-1u, 0).rgb; }
     if f.normal != 0u {
         direction = normal_map(textureSampleLevel(images, linear_repeat, s.uv, f.normal-1u, 0).rgb);
     }
-    return shade(s, f, rgba, orme, direction, front);
+    return shade(s, f, rgba, orm, direction, light, front);
 }
-fn shade(s: Surface, f: Factors, rgba: vec4f, orme: vec4f, direction: vec3f, front: bool) -> vec4f {
+fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, light: vec3f, front: bool) -> vec4f {
     let albedo = vec4f(s.base_metal.rgb, f.opacity) * rgba * select(vec4f(1), s.color, (f.flags & 1u) != 0u);
     let base = albedo.rgb;
-    let m = s.base_metal.a * orme.b;
+    let m = s.base_metal.a * orm.b;
     // Position-only and posed reliefs use the deformed face, not a constant +Z.
     // Differentiate only first-order interpolants, before any divergent return.
     let face = cross(dpdy(s.world), dpdx(s.world));
@@ -160,7 +173,7 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orme: vec4f, direction: vec3f, fro
     let parallel = all(vec3f(frame.clip[0].w, frame.clip[1].w, frame.clip[2].w) == vec3f(0));
     let v = normalize(select(frame.eye - s.world, -transpose(frame.clip)[2].xyz, parallel));
     let nv = max(dot(n,v), 0.0001);
-    let roughness = s.roughness * orme.g;
+    let roughness = s.roughness * orm.g;
     let alpha = roughness * roughness;
 
     let variance = min(0.18, 0.5*(dot(dx,dx)+dot(dy,dy)));
@@ -187,11 +200,8 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orme: vec4f, direction: vec3f, fro
         let diffuse = (1-fresnel)*(1-m)*base/3.14159265;
         direct += sun.radiance*nl*(diffuse + distribution*visibility*fresnel);
     }
-    // Imported ORME alpha includes the authored strength. Extra glow
-    // lights the paint even when this texel's original emission is zero.
-    let emission = select(base * orme.a * f.emission, base * (orme.a + f.emission),
-                          (f.flags & 8u) != 0u);
-    let ao = f.ao * orme.r;
+    let emission = light + base * f.glow;
+    let ao = f.ao * orm.r;
     let indirect_diffuse = frame.ambient * (1-f0) * (1-m) * base;
     return vec4f(min(direct + emission + ao * indirect_diffuse, vec3f(65504)), albedo.a);
 }

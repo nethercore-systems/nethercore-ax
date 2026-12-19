@@ -813,7 +813,7 @@ impl<'a> Scene<'a> {
                     let asset = &retained.asset;
                     let offset = Vec3::from(draw.offset);
                     let s = draw.surface;
-                    if !s.emission.is_finite() || s.emission < 0. {
+                    if !s.glow.is_finite() || s.glow < 0. {
                         return Err(fault("material"));
                     }
                     let mut placed = if let Some(rgb) = draw.rgb {
@@ -822,6 +822,7 @@ impl<'a> Scene<'a> {
                             if !(0.0..=1.).contains(&s.opacity)
                                 || !(0.0..=1.).contains(&s.ao)
                                 || s.flags > Surface::VERTEX_COLOR
+                                || !s.emissive.into_iter().all(|v| v.is_finite() && v >= 0.)
                                 || s.maps
                                     .into_iter()
                                     .any(|id| id > asset.images.map_or(0, |i| i.layers))
@@ -839,7 +840,7 @@ impl<'a> Scene<'a> {
                         }
                     } else {
                         let (material, mut surface) = retained.part.mesh.material();
-                        surface.emission = s.emission;
+                        surface.glow = s.glow;
                         surfaces.push(surface);
                         Draw::at(offset, material)
                     };
@@ -1387,7 +1388,7 @@ impl<'a> Scene<'a> {
                 let name = format!("frame-{}.rgba16f", self.submissions);
                 files::publish_bytes(proof.dir, &name, hdr).map_err(|_| fault("frame_write"))?;
                 metrics["standard_draws"] = json!(standard);
-                let mut samples = [0usize; 4];
+                let mut samples = [0usize; 5];
                 for draw in views
                     .iter()
                     .flat_map(|v| &v.meshes)

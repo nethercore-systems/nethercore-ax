@@ -110,18 +110,18 @@ impl Mesh {
 pub struct Surface {
     pub opacity: f32,
     pub ao: f32,
-    pub emission: f32,
+    /// Extra light proportional to the painted surface, controlled by Game.
+    pub glow: f32,
+    pub maps: [u32; 4],
     pub flags: u32,
-    pub maps: [u32; 3],
+    /// Authored linear light, independent of base color and vertex tint.
+    pub emissive: [f32; 3],
 }
 
 impl Surface {
     pub const VERTEX_COLOR: u32 = 1;
     pub const FRONT_ONLY: u32 = 2;
     pub const DOUBLE_SIDED: u32 = 4;
-    /// The imported ORME alpha already includes the Blender emission factor.
-    /// Here emission adds a whole-surface glow instead of scaling this mask.
-    pub const BAKED_EMISSION: u32 = 8;
 }
 
 impl Default for Surface {
@@ -491,7 +491,9 @@ impl<'a> MeshPipelines<'a> {
                 2=>Float32x4, 3=>Float32x4, 6=>Float32,
                 10=>Float32x3, 11=>Float32x3, 12=>Float32x3
             ];
-            let factors = w::vertex_attr_array![13=>Float32x3, 14=>Uint32x4];
+            // Read flags and the three emissive float bits as a single
+            // attribute to stay within 16 locations even for a skinned mesh.
+            let factors = w::vertex_attr_array![13=>Float32x3, 14=>Uint32x4, 15=>Uint32x4];
             MeshRenderer(pipeline(
                 device,
                 shader,

@@ -358,7 +358,7 @@ scale = [6, 4, 1]
                 b, green, r = pixels[k:k+3]
                 assert (b > green > r + 30) == (case == 'scale'), (case, n, b, green, r)
             if edit == mapped:
-                assert f['draws_by_map_count'] == [0, 16, 0, 0]
+                assert f['draws_by_map_count'] == [0, 16, 0, 0, 0]
                 # In both views split must match shared on both blocks and black on the globe.
                 for control, points in [('shared', [(68, 150), (236, 155), (404, 155), (572, 150)]),
                                         ('black', [(160, 124), (480, 124)])]:

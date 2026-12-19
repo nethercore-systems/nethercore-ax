@@ -445,8 +445,9 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
             } else {
                 Surface::FRONT_ONLY
             };
-            if m.maps[1] != 0 {
-                flags |= Surface::BAKED_EMISSION;
+            // An unpainted surface has white rows, the identity multiplier.
+            if asset.has_surface() {
+                flags |= Surface::VERTEX_COLOR;
             }
             mesh.imported = Some((
                 Material::new([r, g, b], m.roughness, m.metallic).ok_or("mesh_material")?,
@@ -454,6 +455,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                     opacity,
                     flags,
                     maps: m.maps,
+                    emissive: m.emissive,
                     ..Default::default()
                 },
             ));

@@ -16,13 +16,14 @@ Use Trowbridge–Reitz GGX, height-correlated Smith GGX visibility, Schlick Fres
 
 | Optional slot | Interpretation | When omitted |
 | --- | --- | --- |
-| Base color RGBA | Decode RGB from sRGB; A is linear opacity. Multiply in linear space by base RGB and opacity factors and, when enabled, vertex RGB and A. | White RGB and alpha 1; missing/disabled vertex color is also white. |
-| Material ORME | Linear R = AO, G = perceptual roughness, B = metallic, A = emission mask. Each multiplies its factor. | Multiplicative identity in each channel; no physical white texture need be allocated. |
-| Normal | Linear tangent-space direction. Transform using the handed tangent basis; never sRGB-decode. | Use the geometric/interpolated surface normal; a flat tangent normal points along local +Z. |
+| Base color RGBA | Decode RGB from sRGB. Multiply linear RGB and straight alpha by the base factors and interpolated linear vertex color. Opaque surfaces ignore alpha. | White RGBA. Missing vertex color is also white. |
+| Material ORM | Linear R = occlusion, G = perceptual roughness, B = metallic. Each multiplies its factor. Ignore A. | One per channel. |
+| Normal | Linear tangent-space direction in the handed tangent basis. | Geometric or interpolated surface normal. |
+| Emissive RGB | Decode RGB from sRGB and multiply by the linear emissive factor and strength. Ignore A. | White sample. The emissive factor defaults to zero. |
 
-Constant defaults: white base, opacity 1, AO 1, roughness 0.8, metallic 0, dielectric specular intensity 1, emission strength 0. A metal map with a zero factor remains nonmetallic; use a factor of 1 for an unscaled authored channel. Standard emission is evaluated linear base RGB × mask × strength. Surface code may instead return arbitrary HDR RGB. Baked AO modulates indirect diffuse, not direct light or emission; any indirect-specular approximation must be separately justified. No specular map, clearcoat, anisotropy, subsurface scattering or transmission in the launch material.
+Owner decision for [#657](https://github.com/nethercore-systems/nethercore-ax/issues/657) and [#660](https://github.com/nethercore-systems/nethercore-ax/issues/660). Follow [glTF metallic-roughness and emission](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#materials). Black paint can emit colored light. Vertex tint affects the base alone. Add emission once, independently of lighting and AO. Baked AO modulates indirect diffuse. A game may add base-colored glow at draw time.
 
-glTF is interchange, not the AX payload. Preserve conventional ORM ordering. Combine AO with roughness/metallic only when UVs, transforms and sampling agree or when explicitly baked. An independent multicolor emissive image cannot generally be encoded by an albedo-colored mask. Preserve it by a faithful conversion or a supported programmable material; otherwise give a source-specific diagnostic. Never silently tint it, discard it or use opacity for it.
+Game material tables default to white base, opacity 1, AO 1, roughness 0.8, metallic 0 and dielectric specular 1. Imported materials follow glTF defaults, including roughness and metallic 1. Combine occlusion with roughness and metallic when the UVs, transforms and sampling agree. A shared base and emissive image can use one layer. Optional specular maps remain tracked in [#61](https://github.com/nethercore-systems/nethercore-ax/issues/61).
 
 ## Permanent shader domains
 

@@ -132,7 +132,7 @@ impl<'a> StaticMesh<'a> {
         {
             return Err("invalid shared model material");
         }
-        if self.material.get_or_insert(material).maps != material.maps {
+        if self.material.get_or_insert(material).layers() != material.layers() {
             return Err("shared material layers do not match");
         }
         self.images = owner.images;
@@ -141,7 +141,7 @@ impl<'a> StaticMesh<'a> {
     }
 
     pub(super) fn missing_layers(&self) -> bool {
-        self.images.is_none() && self.material.is_some_and(|m| m.maps != [0; 3])
+        self.images.is_none() && self.material.is_some_and(|m| m.maps != [0; 4])
     }
 
     pub fn planned_graphics(&self) -> usize {
@@ -235,7 +235,7 @@ impl<'a> StaticMesh<'a> {
                 .then(|| Images::take(&mut tail))
                 .transpose()?;
             if images.is_some_and(|i| i.layers != count || stride == SMOOTH)
-                || (count == 0 && (stride == SURFACE || m.linear))
+                || (count == 0 && m.linear)
             {
                 return Err("material does not match mesh layers");
             }
@@ -249,7 +249,7 @@ impl<'a> StaticMesh<'a> {
         } else {
             None
         };
-        // The original three-layer profile has an implicit base / ORME / normal
+        // The three-layer profile has an implicit base / ORM / normal
         // material. A Game can always supply an explicit replacement.
         let material = material.or_else(|| {
             images
@@ -278,13 +278,15 @@ impl<'a> StaticMesh<'a> {
 }
 
 /// Linear glTF factors. Absent channels have no layer and cost no texels.
-/// Layer IDs are one-based in base, ORME, normal order.
+/// One-based layers in base, occlusion/roughness/metallic, normal, emissive order.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct ImportedMaterial {
     pub base: [f32; 4],
     pub roughness: f32,
     pub metallic: f32,
-    pub maps: [u32; 3],
+    pub maps: [u32; 4],
+    /// Linear RGB including KHR_materials_emissive_strength.
+    pub emissive: [f32; 3],
     pub double_sided: bool,
     pub linear: bool,
 }
@@ -295,10 +297,26 @@ impl ImportedMaterial {
         base: [1.; 4],
         roughness: 1.,
         metallic: 1.,
-        maps: [1, 2, 3],
+        maps: [1, 2, 3, 0],
+        emissive: [0.; 3],
         double_sided: false,
         linear: false,
     };
+
+    // An emitter and a dark finish may use the same physical image set.
+    fn layers(self) -> [u32; 4] {
+        let mut layers = self.maps;
+        if layers[3] == layers[0] {
+            layers[3] = 0;
+        }
+        layers
+    }
+
+    // Keep ordinary surfaces at 25 bytes. The fourth map may reuse the
+    // base image (its alpha is immaterial to emission) or follow the others.
+    const EMISSIVE: u8 = 32;
+    const EMISSIVE_IMAGE: u8 = 64;
+    const REUSE_BASE: u8 = 128;
 
     fn write(self, bytes: &mut Vec<u8>) {
         bytes.extend(
@@ -308,10 +326,23 @@ impl ImportedMaterial {
                 .flat_map(f32::to_le_bytes),
         );
         let mut flags = (u8::from(self.double_sided) << 3) | (u8::from(self.linear) << 4);
-        for (bit, id) in self.maps.into_iter().enumerate() {
-            flags |= u8::from(id != 0) << bit;
+        for (bit, id) in self.maps[..3].iter().enumerate() {
+            flags |= u8::from(*id != 0) << bit;
+        }
+        if self.maps[3] != 0 {
+            flags |= if self.maps[3] == self.maps[0] {
+                Self::REUSE_BASE
+            } else {
+                Self::EMISSIVE_IMAGE
+            };
+        }
+        if self.emissive != [0.; 3] {
+            flags |= Self::EMISSIVE;
         }
         bytes.push(flags);
+        if flags & Self::EMISSIVE != 0 {
+            bytes.extend(self.emissive.into_iter().flat_map(f32::to_le_bytes));
+        }
     }
 
     fn take(bytes: &mut &[u8]) -> Result<Self, &'static str> {
@@ -321,11 +352,14 @@ impl ImportedMaterial {
         let values: [f32; 6] =
             std::array::from_fn(|i| f32::from_le_bytes(data[4 * i..][..4].try_into().unwrap()));
         let flags = data[24];
-        if flags & !31 != 0 || !values.into_iter().all(|v| (0.0..=1.).contains(&v)) {
+        if !values.into_iter().all(|v| (0.0..=1.).contains(&v))
+            || flags & Self::REUSE_BASE != 0
+                && (flags & Self::EMISSIVE_IMAGE != 0 || flags & 1 == 0)
+        {
             return Err("invalid mesh material");
         }
         let mut layer = 0;
-        let maps = [1, 2, 4].map(|slot| {
+        let mut maps = [1, 2, 4, Self::EMISSIVE_IMAGE].map(|slot| {
             if flags & slot == 0 {
                 0
             } else {
@@ -333,8 +367,23 @@ impl ImportedMaterial {
                 layer
             }
         });
+        if flags & Self::REUSE_BASE != 0 {
+            maps[3] = maps[0];
+        }
         *bytes = rest;
+        let mut emissive = [0.; 3];
+        if flags & Self::EMISSIVE != 0 {
+            let (rgb, tail) = rest
+                .split_first_chunk::<12>()
+                .ok_or("short emissive factor")?;
+            emissive = point(rgb);
+            if !emissive.into_iter().all(|v| v.is_finite() && v >= 0.) {
+                return Err("invalid emissive factor");
+            }
+            *bytes = tail;
+        }
         Ok(Self {
+            emissive,
             base: values[..4].try_into().unwrap(),
             roughness: values[4],
             metallic: values[5],

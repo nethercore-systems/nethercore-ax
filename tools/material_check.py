@@ -8,12 +8,12 @@ import subprocess
 import sys
 
 from pickup_support import digest, pickup_trace, release_pair, run_pickup, write_pickup_inputs
-from render_support import BASE, CLEAR, NORMAL, ORME, SIZES, TINT, WHITE, brdf, close, display_frame, linear, mesh, verify
+from render_support import BASE, CLEAR, EMISSIVE, NORMAL, ORM, SIZES, TINT, WHITE, brdf, close, display_frame, linear, mesh, verify
 
 
 def swatches(slot, tick, mapped, pixel, side, fault=''):
     def shade(rgba=WHITE, packed=WHITE, normal=False, tint=False, warm=False, opacity=1,
-              rough=.8, metal=0, spec=1, strength=0, ao=1):
+              rough=.8, metal=0, spec=1, strength=0, ao=1, emitter=False):
         rgb = [(v/255 if fault == 'linear-base' else linear(v/255)) for v in rgba[:3]]
         a = rgba[3]/255
         if fault == 'gamma-alpha':
@@ -28,7 +28,14 @@ def swatches(slot, tick, mapped, pixel, side, fault=''):
         a *= opacity
         if not a:
             return CLEAR
-        r,g,b,e = [linear(v/255) if fault == 'gamma-'+c else v/255 for c,v in zip('rgba',packed)]
+        r,g,b = [linear(v/255) if fault == 'gamma-'+c else v/255 for c,v in zip('rgb',packed)]
+        light = rgb
+        if emitter:
+            light = [v/255 if fault == 'linear-emissive' else linear(v/255) for v in EMISSIVE[:3]]
+            if fault == 'paint-light':
+                light = [x*y for x,y in zip(light,rgb)]
+            if fault == 'emissive-alpha':
+                light = [x*EMISSIVE[3]/255 for x in light]
         n = (0,.6,.8)
         if normal and fault != 'no-normal':
             x,y,z = [2*(linear(v/255) if fault == 'gamma-normal' else v/255)-1 for v in NORMAL[:3]]
@@ -41,17 +48,17 @@ def swatches(slot, tick, mapped, pixel, side, fault=''):
         direct = brdf(n, 0, (rgb,rough*g,metal*b,spec), fault)
         # There is no incident indirect diffuse yet. AO must not darken either term.
         return tuple((d*(ao*r if fault == 'ao-direct' else 1) +
-                      c*e*strength*(ao*r if fault == 'ao-emission' else 1))*a + background*(1-a)
-                     for d,c,background in zip(direct,rgb,CLEAR)) + (a,)
+                      c*strength*(ao*r if fault == 'ao-emission' else 1))*a + background*(1-a)
+                     for d,c,background in zip(direct,light,CLEAR)) + (a,)
     colors = [shade(), shade(metal=1), shade(spec=slot), shade(strength=2), shade(opacity=.5), shade(tint=True)]
     if mapped:
         base = BASE[pixel]
-        ao, rough, metal, mask = [(48,255,255,255), (255,144,255,255), (255,255,96,255), (255,255,255,112)]
+        ao, rough, metal = [(48,255,255,255), (255,144,255,255), (255,255,96,255)]
         colors += [shade(), shade(base), shade(base,tint=True), shade(base,tint=True,opacity=.5,warm=True),
                    shade(), shade(normal=True), shade(packed=ao,strength=2), shade(packed=ao,ao=0,strength=2),
-                   shade(packed=rough,rough=.75), shade(), shade(packed=metal,metal=1), shade(packed=mask,strength=2),
-                   shade(WHITE,ORME,metal=.6,strength=2,spec=slot), shade(base,ORME,metal=.6,strength=2,spec=slot),
-                   shade(base,ORME,True,True,True,.75,metal=.6,strength=2,spec=slot), CLEAR, shade(metal=1), (0,1,1,1),
+                   shade(packed=rough,rough=.75), shade(), shade(packed=metal,metal=1), shade(emitter=True,strength=2),
+                   shade(WHITE,ORM,emitter=True,metal=.6,strength=2,spec=slot), shade(base,ORM,emitter=True,metal=.6,strength=2,spec=slot),
+                   shade(base,ORM,True,True,True,.75,emitter=True,metal=.6,strength=2,spec=slot), CLEAR, shade(metal=1), (0,1,1,1),
                    shade(base,strength=1 if tick else 3), shade(base if tick else WHITE,strength=1), shade(base,strength=1)]
     return colors
 
@@ -59,7 +66,7 @@ def swatches(slot, tick, mapped, pixel, side, fault=''):
 def oracle(root, w, h, tick, mapped):
     span, tile = w//2, h//8
     hdr = bytearray(struct.pack('<4e', *CLEAR)*(w*h))
-    faults = 'linear-base gamma-alpha no-tint no-vertex-alpha gamma-g gamma-b gamma-a no-normal gamma-normal no-sign no-mirror ao-direct ao-emission fixed-specular'.split()
+    faults = 'linear-base gamma-alpha no-tint no-vertex-alpha gamma-g gamma-b linear-emissive paint-light emissive-alpha no-normal gamma-normal no-sign no-mirror ao-direct ao-emission fixed-specular'.split()
     witnesses = {}
     for slot in range(2):
         for side in (1,-1):
@@ -95,8 +102,8 @@ def oracle(root, w, h, tick, mapped):
     # Each nonoverlapping tile covers exactly tile² samples, no hidden fragments.
     counts = [0]*6
     if mapped:
-        counts += [3,1,1,1,1,1, 1,1,1,1,1,1, 1,2,3,0,1, 1,1,1]
-    histogram = [2*counts.count(i) for i in range(4)]
+        counts += [3,1,1,1,1,1, 1,1,1,1,1,1, 2,3,4,0,1, 1,1,1]
+    histogram = [2*counts.count(i) for i in range(5)]
     print(w,tick,'reject',list(witnesses),'draws',histogram,'logical loads',2*sum(counts)*tile**2,flush=True)
     return (w,h,tick,hdr,bgra,witnesses,histogram)
 

@@ -123,7 +123,7 @@ excludes them. Use individual observations, not tail or hardware claims.
 ## pickup-material-v1: standard slots (#43)
 
 Use the same `ax.mesh` table and [direct light](#pickup-direct-v1-one-directional-light-19).
-`{}` works without images or a shader. For example, `{base_map=1, orme=2,
+`{}` works without images or a shader. For example, `{base_map=1, orm=2,
 normal=3, metallic=1, vertex_color=true}` uses the first three images in
 `mesh.json`. Each field is optional. IDs are positive one-based integers, not
 GPU handles. An unknown ID fails the draw. Change a field before another call
@@ -134,13 +134,15 @@ neighbors sharing a table. Numeric RGB24 remains unlit.
 | Input | Evaluation in linear light |
 |---|---|
 | `base_map` | Decode only RGB from sRGB. Multiply by linear RGB24 `base` (white). Multiply straight linear A by `opacity` (1). If `vertex_color=true`, multiply both by interpolated linear vertex RGBA. Missing or disabled color is white. |
-| `orme` | Linear R × `ao` (1), G × perceptual `roughness` (0.8), B × `metallic` (0), A × `emission` (0). Missing multipliers are one. Set `metallic=1` to use B as authored, or omit the map for scalar metal. |
-| `normal` | Linear tangent-space RGB, not a color. Map UNORM to −1…1, taking byte 128 as exact zero in X/Y. Ignore A. Flat `[128,128,255,255]` and omission preserve the smooth normal. |
+| `orm` | Linear R × `ao` (1), G × perceptual `roughness` (0.8), B × `metallic` (0). Ignore A. Missing multipliers are one. Use `metallic=1` to keep the authored B channel. |
+| `normal` | Linear tangent-space RGB. Map UNORM to −1…1, taking byte 128 as exact zero in X/Y. Ignore A. Flat `[128,128,255,255]` and omission preserve the smooth normal. |
+| `emissive_map` | Decode RGB from sRGB and multiply by `emission` (white with this map). Ignore A. A number scales all three channels. An RGB table scales them separately. |
 
-Scalar factors are finite in [0,1] except nonnegative binary32 emission
-strength, which may exceed one. Dielectric F0 is `0.04 × specular` (default
-specular 1), not a texture. Add evaluated albedo × emission mask × strength
-once outside lighting. AO scales only indirect diffuse, zero in this direct-only comparison.
+Without an emissive map, `emission={r,g,b}` gives constant linear light.
+Numeric `emission` alone brightens the evaluated paint by that factor.
+Emission accepts nonnegative finite binary32 values including values above one.
+Other scalar factors are finite in [0,1]. Dielectric F0 is `0.04 × specular`
+(default 1). AO scales only indirect diffuse, zero in this direct-only comparison.
 The HDR pass blends straight RGB over the previous color using evaluated
 opacity once and stores that opacity in A. Zero discards; other fragments
 use the existing less/write depth test, so submit translucent layers far to
@@ -165,17 +167,10 @@ level zero, no implicit transforms. Bake any common transform into UVs and
 recompute tangents for the final basis. Reuse a layer ID rather than duplicating
 pixels. This is a reference source, not automatic image or glTF import (#24).
 
-For conversion, glTF metallic-roughness supplies G/B; occlusion has its own
-R reference. Pack together only when UV sets, transforms, grids and samplers
-agree with the destination. Otherwise explicitly bake to a common domain
-within agreed error or diagnose the material and incompatible inputs. Neutral
-missing channels use 255. A glTF emissive RGB result after decoding and factors
-must equal evaluated albedo times a nonnegative scalar at every sample,
-including vertex tint. Black albedo cannot emit a nonblack result. Choose a
-common strength and encode the ratio divided by strength in ORME.A; verify
-after quantization. Independent colors that fail this test need an explicitly
-approved faithful bake or a source/material-specific refusal. Never tint,
-drop or store them in opacity.
+glTF metallic-roughness supplies G/B. Occlusion supplies R. Pack them together
+when grids, UVs and samplers agree. Missing channels use 255. Keep emissive
+RGB separate from these data channels. A shared base and emissive image
+needs only one layer and one sample. Decode before multiplying either factor.
 
 `surface-v4` keeps the mesh header, indices, winding and checksum; version 4,
 stride 64: XYZ, normal, UV, tangent and RGBA as little-endian binary32. An
@@ -188,7 +183,7 @@ only the transfers in flight. If they exceed available staging, submit and
 drain between transfers, splitting a large image along layer and row boundaries.
 Each geometry buffer pair and each aligned image row must fit individually.
 Check those costs and device dimensions before upload.
-Batches using extra factors, tint or maps add 28 bytes per instance to the 72-byte
+Batches using extra factors, tint or maps add 44 bytes per instance to the 72-byte
 draw and reserve CPU and upload copies. The vertex stage forwards factors and
 map IDs as flat attributes. On Mesa 21.2.6 Lavapipe, reading the normal map ID
 from fragment storage produced a false variance spike along triangle edges
@@ -216,13 +211,12 @@ Compare the moved image-free and mapped ROMs with drawing off, CPU drawing,
 Vulkan and DX12 window and texture checks. Require a single retained upload,
 same-device replay, matching gameplay, zero live charges after unload and
 refusal of an invalid reference. A 33 MiB padded array must upload within
-32 MiB of temporary space. `draws_by_map_count`
-counts standard instances using 0/1/2/3 loads per covered fragment. Each
-nonoverlapping square covers `(height/8)²` pixels; verify actual coverage
-and exclude the discarded unmapped squares. The image-free case uses zero
-image bytes and loads. Nine 2×2 layers use 144 bytes and 4,608 staging bytes;
-the mapped workload needs 49,152 / 76,800 logical loads per frame at the two
-sizes. These are not hardware counters, helper lanes or cache traffic.
+32 MiB of temporary space. `draws_by_map_count` groups standard draws by
+the number of assigned map slots (zero through four). Shared images still
+occupy both slots. Each visible square covers `(height/8)²` pixels.
+The image-free case uses zero image bytes. Nine 2×2 layers use 144 bytes
+and 4,608 staging bytes. This workload uses 55,296 and 86,400 logical
+samples at the two sizes. Hardware traffic depends on the device.
 
 ## pickup-import-v1: static glTF and GLB (#318)
 
@@ -233,8 +227,10 @@ Give each its own view without bounds. Supply unit orthogonal directions and
 split mirrored seams. The [importer](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221)
 corrects rounding up to 0.0001 in direction length and normalized absolute dot product.
 AX projects T off N before baking scale, uses inverse transpose for N, reprojects the
-transformed T, keeps W and leaves UVs untouched. No vertex tint, extra UVs, extensions or
-texture transforms. The v5 packer preserves triangle order.
+transformed T, keeps W and leaves UVs untouched. Optional `COLOR_0` is a
+linear VEC3 or VEC4 per vertex in [0,1], stored as FLOAT or normalized
+unsigned bytes or shorts. RGB implies alpha 1. Respect four-byte vertex alignment.
+The v5 packer preserves triangle order. Use one UV set without transforms.
 
 [Draw with the imported settings](luau-reference.md#use-a-blender-material).
 The base RGBA, metallic and roughness factors are linear in [0,1] and multiply
@@ -243,21 +239,21 @@ opacity. `OPAQUE` ignores alpha. A two-sided back reverses the mapped normal.
 A one-sided back contributes neither color nor depth. A reflection in the
 world transform reverses winding too. Use unit normal scale and AO strength.
 Optional occlusion supplies R. Absent AO, roughness and metallic samples use
-255. Emissive RGB is sRGB times linear `emissiveFactor` after decoding
-(white without a map, zero factor by default). Nonzero emission needs a texture
-grid and a single UNORM8 mask per texel that reproduces all three linear
-components at strength 1 within 1e−12 relative error, exact zero. With linear
-filtering keep either the effective base color or the emission mask constant.
-If both vary, use Closest to avoid tinting the glow between texels.
+255. Decode emissive RGB from sRGB, ignoring alpha, then multiply by
+linear `emissiveFactor` (default black) and
+[`KHR_materials_emissive_strength`](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_emissive_strength)
+(default one). Without a map the factor needs no texture. Pure black paint
+can carry a bright sign. Neither vertex color nor AO changes its light.
 
-[Per-instance glow](luau-reference.md#use-a-blender-material) adds evaluated albedo times strength to the imported emission. For imported ORME, alpha already contains the authored emission factor. The renderer flags that case and adds glow to the baked mask. Without ORME, only glow contributes emission. Ordinary replacement tables keep multiplying the mask by `emission`. All three cases use the same instance layout and pipeline.
+[Per-instance glow](luau-reference.md#use-a-blender-material) adds evaluated paint
+times strength to imported emission. A replacement table supplies its own factors.
 
 Within a material, all maps share dimensions, UVs and one repeat sampler. Use nearest or linear
 for both minification and magnification. With one level AX uses the
 [glTF fallback](https://github.com/KhronosGroup/glTF/blob/main/specification/2.0/Specification.adoc#samplers)
 for mip filters. 9984 and 9986 use nearest, 9985 and 9987 use linear.
-Omitted filters default to linear. Base RGB is decoded from sRGB before
-filtering. Alpha, ORME and normal samples are linear. No unused images,
+Omitted filters default to linear. Base and emissive RGB decode from sRGB before
+filtering. Alpha, ORM and normal samples are linear. No unused images,
 textures or samplers.
 
 Use noninterlaced 8-bit RGB or RGBA PNG. Before consecutive IDAT chunks,
@@ -324,7 +320,7 @@ Development import profile:
 
 - Use an identity leaf referencing mesh 0 and skin 0 and the root of a joint-only tree. They can be separate scene roots or siblings under one unanimated identity armature. Use joint-local TRS, not matrices. One indexed CCW relief as above, with source-space POSITION bounds. Do not bake joint transforms into the vertices. Use metres, +Y up and +Z facing. The importer remaps nodes, palette slots and FLOAT MAT4 inverse binds together to parent-first order; omitted inverse binds mean identity.
 - Use dense views, unsigned byte or short VEC4 `JOINTS_0` and FLOAT VEC4 `WEIGHTS_0`. An optional matching `_1` pair is scanned too. Ignore zero weights before resolving indices. Require one to four distinct nonzero influences, positive and summing to one within 1e-6. Never truncate or renormalize.
-- The example has two named animations. Target a joint's translation, rotation or scale at most once per clip. Supply FLOAT SCALAR seconds with min/max and FLOAT VEC3 or XYZW VEC4 outputs; STEP, LINEAR (default) and CUBICSPLINE are sampled directly. Keep incoming/value/outgoing vectors for each cubic key. Reused samplers count each time against the tool's 16 MiB expanded key-data allowance. For materials see #320 below. No morphs, extensions, inferred collision or key reduction.
+- The example has two named animations. Target a joint's translation, rotation or scale at most once per clip. Supply FLOAT SCALAR seconds with min/max and FLOAT VEC3 or XYZW VEC4 outputs; STEP, LINEAR (default) and CUBICSPLINE are sampled directly. Keep incoming/value/outgoing vectors for each cubic key. Reused samplers count each time against the tool's 16 MiB expanded key-data allowance. Materials accept `KHR_materials_emissive_strength` as in #320 below. No other extensions, morphs, inferred collision or key reduction.
 
 The exporter checks consumed accessor layouts and samples, not general glTF validity. POSITION bounds must match the vertices, optional index bounds must match the indices, and animation input min/max must match the first and last times. It does not compare optional animation output bounds with the keys. In an untextured skin, an unused accessor can refer to a missing bufferView without affecting the ROM. Textured skins also check unused accessor references and extents. Both containers check all declared bufferViews for range and overlap.
 
@@ -374,7 +370,7 @@ The [reference entry and independent oracle](../apps/console/presentation/bitmap
 
 A shared screen uses the whole target. Split screens use vertical strips with edges at `floor(i × width / views)`. Mesh passes reuse a scratch target as wide as the widest strip. A scissor trims the spare column for narrower strips. HUD canvases use each strip's exact bounds.
 
-Each view has 25,000 work units shared with Luau execution. Draw reserves 25 for its fixed results, camera, light capacity and display mapping plus one per local slot, then charges 6 per rectangle or light, 27 per direct mesh row (see [model costs](luau-reference.md#draw-an-intact-blender-model)), 4 per sprite or text scalar, including spaces, clipped quads and missing handles. The CPU receipt still allows 32 rectangles. Each quad counts as two triangles for frame admission. One display pass follows tone mapping, with linear premultiplied source-over in submission order. Only consecutive matching texture and scissor runs merge. The first valid HUD submission charges the three textures once (25,952 bytes each in resident and planned graphics, 107 aligned upload rows temporary); the scene holds them until teardown. The frame plan reserves CPU capacity per quad. The upload packs the 4-byte indices for visible sample columns and rows before the 52-byte instances. Charge one instance for each valid submission before rounding or scissoring, even when a tiny sprite covers no pixels. `hud.planned_bytes` reports that charge and `hud.instance_bytes` the visible upload. Display accounting covers the indices on the CPU, in staging and on the GPU, plus any padded readback and PNG packing. The separate admission check refuses one byte short in each pool before submission, then retries at capacity.
+Each view has 25,000 work units shared with Luau execution. Draw reserves 25 for its fixed results, camera, light capacity and display mapping plus one per local slot, then charges 6 per rectangle or light, 27 per direct mesh row (31 for an explicit RGB `emission` or `emissive_map`, see [model costs](luau-reference.md#draw-an-intact-blender-model)), 4 per sprite or text scalar, including spaces, clipped quads and missing handles. The CPU receipt still allows 32 rectangles. Each quad counts as two triangles for frame admission. One display pass follows tone mapping, with linear premultiplied source-over in submission order. Only consecutive matching texture and scissor runs merge. The first valid HUD submission charges the three textures once (25,952 bytes each in resident and planned graphics, 107 aligned upload rows temporary); the scene holds them until teardown. The frame plan reserves CPU capacity per quad. The upload packs the 4-byte indices for visible sample columns and rows before the 52-byte instances. Charge one instance for each valid submission before rounding or scissoring, even when a tiny sprite covers no pixels. `hud.planned_bytes` reports that charge and `hud.instance_bytes` the visible upload. Display accounting covers the indices on the CPU, in staging and on the GPU, plus any padded readback and PNG packing. The separate admission check refuses one byte short in each pool before submission, then retries at capacity.
 
 Compare every top-down BGRA8 sRGB pixel in `frame-1.raw` (640×480, 2× with 60-pixel bars) and `frame-2.raw` (240×135, 0.75×) with the corresponding `expected-WIDTH.rgba` after channel swap. Allow ±1 display code for RGB conversion and rounding, exact opaque alpha. Swapping blue and green or removing the text clip must each fail the base reference at both sizes and pass its own. `report.json` records actual batch and byte counts. `hud.encode_ns` times CPU encoding of the HUD and any fallback upscale after preparing its upload. `hud.gpu_ns` covers the same passes between GPU timestamps, or is null when unavailable. One observation per size, no warmup, first upload then retained reuse; not a performance threshold.
 

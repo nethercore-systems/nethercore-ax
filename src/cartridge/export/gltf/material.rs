@@ -1,4 +1,4 @@
-//! Up to three ordinary surface layers per material, no runtime glTF state.
+//! Base color, ORM, normal and emissive layers. No runtime glTF state.
 use super::{DVec3, Diagnostic, Document, MAX_PACKAGED_BYTES, Path, mesh, mesh_file, numbers, png};
 use gltf::{
     Semantic::*,
@@ -10,13 +10,36 @@ use gltf::{
         validation::Checked::Valid,
     },
 };
+use serde_json::value::RawValue;
 
-// gltf stores f32 factors. The mask contract distinguishes 112/255 from its
-// f32 rounding and authored zero from a nonzero token below binary64.
+// Keep source tokens for the underflow diagnostic. A nonzero factor must
+// not silently turn into a black emitter during conversion.
 #[derive(serde::Deserialize)]
 struct Emission {
     #[serde(rename = "emissiveFactor")]
-    factor: Option<[Box<serde_json::value::RawValue>; 3]>,
+    factor: Option<[Box<RawValue>; 3]>,
+    #[serde(default)]
+    extensions: std::collections::BTreeMap<String, Strength>,
+}
+
+#[derive(serde::Deserialize)]
+struct Strength {
+    #[serde(rename = "emissiveStrength")]
+    value: Option<Box<RawValue>>,
+}
+
+fn emission_value(token: &RawValue, field: &str) -> Result<f64, String> {
+    let raw = token.get();
+    let value =
+        serde_json::from_str::<f64>(raw).map_err(|_| format!("{field} requires a number"))?;
+    // Exponent digits don't make an authored zero nonzero.
+    let significand = raw.split(['e', 'E']).next().unwrap();
+    if value == 0. && significand.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+        return Err(format!(
+            "{field} underflows binary64; use a representable value"
+        ));
+    }
+    Ok(value)
 }
 
 // The mesh owns only adjacent, regular PNG files. Decode escapes once before
@@ -72,22 +95,14 @@ fn linear_filter(s: &gltf::json::texture::Sampler) -> Result<bool, String> {
 }
 
 // Key the bytes we actually build. glTF can give two texture records the
-// same image. Surface factors other than those baked into ORME stay per draw.
+// same image. Only opacity mode changes the pixels. Factors stay per draw.
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct LayerKey {
     color: Option<(usize, bool)>,
     metal_rough: Option<usize>,
     occlusion: Option<usize>,
     normal: Option<usize>,
-    emission: Option<EmissionMask>,
-}
-
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
-struct EmissionMask {
-    image: Option<usize>,
-    base: [u64; 3],
-    factor: [u64; 3],
-    linear: bool,
+    emission: Option<usize>,
 }
 
 pub(super) struct Paint {
@@ -100,7 +115,7 @@ pub(super) struct Paint {
 
 impl Paint {
     pub(super) fn mapped(&self) -> bool {
-        self.defaults.maps != [0; 3]
+        self.defaults.maps != [0; 4]
     }
 
     pub(super) fn image_bytes(&self) -> usize {
@@ -112,7 +127,7 @@ impl Default for Paint {
     fn default() -> Self {
         Self {
             defaults: mesh::ImportedMaterial {
-                maps: [0; 3],
+                maps: [0; 4],
                 ..mesh::ImportedMaterial::THREE_MAPS
             },
             grid: None,
@@ -165,7 +180,17 @@ impl Document {
             #[serde(default)]
             materials: Vec<Emission>,
         }
-        let factors: Factors = serde_json::from_str(text).map_err(|_| "invalid emissiveFactor")?;
+        let factors = if self.raw["materials"].as_array().is_some_and(|list| {
+            list.iter().any(|m| {
+                m.get("emissiveFactor").is_some() || m["extensions"].get(super::STRENGTH).is_some()
+            })
+        }) {
+            serde_json::from_str::<Factors>(text)
+                .map_err(|_| "invalid emissiveFactor")?
+                .materials
+        } else {
+            Vec::new()
+        };
         let mut maps = Maps {
             root,
             data,
@@ -176,7 +201,7 @@ impl Document {
             samplers: vec![false; self.samplers.len()],
             sizes: vec![None; images.len()],
             decoded: vec![Vec::new(); images.len()],
-            factors: factors.materials,
+            factors,
             layers: Default::default(),
         };
         let mut paints = Vec::new();
@@ -351,32 +376,45 @@ impl Document {
         }
         let mut factor = [0.; 3];
         let decoded = &maps.decoded;
-        if let Some(tokens) = &maps.factors[index].factor {
+        let light = maps.factors.get(index);
+        if let Some(tokens) = light.and_then(|e| e.factor.as_ref()) {
             for (value, token) in factor.iter_mut().zip(tokens) {
-                let raw = token.get();
-                *value = serde_json::from_str::<f64>(raw)
-                    .map_err(|_| "emissiveFactor must contain numbers")?;
+                *value = emission_value(token, "emissiveFactor")?;
                 if !(0.0..=1.).contains(value) {
                     return Err("emissiveFactor must be in [0,1]".into());
                 }
-                // Exponent digits don't make an authored zero nonzero.
-                let significand = raw.split(['e', 'E']).next().unwrap();
-                if *value == 0. && significand.bytes().any(|b| matches!(b, b'1'..=b'9')) {
-                    return Err(
-                        "emissiveFactor underflows binary64; use a representable value".into(),
-                    );
-                }
             }
         }
-        let orme = mr.is_some() || ao.is_some() || factor != [0.; 3];
+        let strength = light
+            .and_then(|e| e.extensions.get(super::STRENGTH))
+            .and_then(|s| s.value.as_deref())
+            .map_or(Ok(1.), |token| emission_value(token, "emissiveStrength"))?;
+        if strength < 0. {
+            return Err("emissiveStrength must be a nonnegative number".into());
+        }
+        let emissive = factor.map(|c| (c * strength) as f32);
+        if emissive
+            .into_iter()
+            .zip(factor)
+            .any(|(value, c)| !value.is_finite() || value == 0. && c != 0. && strength != 0.)
+        {
+            return Err("emissiveFactor times emissiveStrength must fit a finite linear f32 without underflow".into());
+        }
+        let emission = emission.filter(|_| emissive != [0.; 3]);
+        let separate = emission.filter(|id| Some(*id) != base);
+        let orm = mr.is_some() || ao.is_some();
         let mut count = 0;
-        let slots = [base.is_some(), orme, normal.is_some()].map(|present| {
-            if !present {
-                return 0;
-            }
-            count += 1;
-            count as u32
-        });
+        let mut slots =
+            [base.is_some(), orm, normal.is_some(), separate.is_some()].map(|present| {
+                if !present {
+                    return 0;
+                }
+                count += 1;
+                count as u32
+            });
+        if emission.is_some() && emission == base {
+            slots[3] = slots[0];
+        }
         let mut color = base_factor.map(|v| v as f32);
         if opaque {
             color[3] = 1.;
@@ -386,6 +424,7 @@ impl Document {
             metallic,
             roughness,
             maps: slots,
+            emissive,
             double_sided: material.double_sided,
             linear: linear.unwrap_or(false) && count != 0,
         };
@@ -403,12 +442,7 @@ impl Document {
             metal_rough: mr,
             occlusion: ao,
             normal,
-            emission: (factor != [0.; 3]).then(|| EmissionMask {
-                image: emission,
-                base: std::array::from_fn(|i| base_factor[i].to_bits()),
-                factor: factor.map(f64::to_bits),
-                linear: defaults.linear,
-            }),
+            emission: separate,
         };
         paint.layer_source = *maps.layers.entry(key).or_insert(index);
         if paint.layer_source != index {
@@ -434,104 +468,28 @@ impl Document {
             }
             layers.push(color);
         }
-        // ORME is needed only for an actual material channel. No dummy
-        // normal, albedo or metal image is required for uniform factors.
-        if orme {
-            let Some([w, h]) = grid else {
-                return Err(
-                    "nonzero emissiveFactor without a texture grid; use the Game emission factor"
-                        .into(),
-                );
-            };
+        if orm {
+            let [w, h] = grid.ok_or("missing ORM image dimensions")?;
             let count = w as usize * h as usize;
-            let mut orme = mr.map_or_else(|| vec![[255; 4]; count], |id| decoded[id].clone());
-            for (i, texel) in orme.iter_mut().enumerate() {
-                let pixel = |id: Option<usize>| id.map_or([255; 4], |j| decoded[j][i]);
-                texel[0] = pixel(ao)[0];
-                texel[3] =
-                    mask(pixel(base), base_factor, pixel(emission), factor).ok_or_else(|| {
-                        format!(
-                            "unrepresentable emission at texel {i}; use albedo times a UNORM8 mask"
-                        )
-                    })?;
+            let mut pixels = mr.map_or_else(|| vec![[255; 4]; count], |id| decoded[id].clone());
+            for (i, pixel) in pixels.iter_mut().enumerate() {
+                pixel[0] = ao.map_or(255, |id| decoded[id][i][0]);
+                pixel[3] = 255;
             }
-            if linear == Some(true)
-                && factor != [0.; 3]
-                && let Some(id) = base
-            {
-                linear_emission(&decoded[id], base_factor, &mut orme)?;
-            }
-            layers.push(orme);
+            layers.push(pixels);
         }
         if let Some(i) = normal {
             layers.push(decoded[i].clone());
         }
+        if let Some(i) = separate {
+            let mut pixels = decoded[i].clone();
+            for pixel in &mut pixels {
+                pixel[3] = 255;
+            }
+            layers.push(pixels);
+        }
         Ok(paint)
     }
-}
-
-// Filtering base and mask independently must preserve the filtered product.
-// A constant base or a constant mask commutes with bilinear interpolation.
-fn linear_emission(
-    base: &[[u8; 4]],
-    factor: [f64; 4],
-    orme: &mut [[u8; 4]],
-) -> Result<(), &'static str> {
-    let rgb = |c: &[u8; 4]| [0, 1, 2].map(|i| if factor[i] == 0. { 0 } else { c[i] });
-    let first = rgb(&base[0]);
-    if base.iter().all(|c| rgb(c) == first) {
-        return Ok(());
-    }
-    // Black paint does not determine its mask. Match its neighbours to
-    // preserve proportional emission along the transition out of black.
-    let mut masks = base
-        .iter()
-        .zip(orme.iter())
-        .filter_map(|(c, m)| (rgb(c) != [0; 3]).then_some(m[3]));
-    if let Some(value) = masks.next() {
-        if masks.any(|v| v != value) {
-            return Err(
-                "unrepresentable Linear emission with varying base color and emission mask; use Closest or a constant mask",
-            );
-        }
-        for pixel in orme {
-            pixel[3] = value;
-        }
-    }
-    Ok(())
-}
-
-// Fixed draw strength 1. Compare *all* linear components after quantization,
-// including zero albedo. Never infer a ratio from opacity or normal-map alpha.
-fn mask(base: [u8; 4], base_factor: [f64; 4], emission: [u8; 4], factor: [f64; 3]) -> Option<u8> {
-    fn linear(code: u8) -> f64 {
-        let x = f64::from(code) / 255.;
-        if x <= 0.04045 {
-            x / 12.92
-        } else {
-            ((x + 0.055) / 1.055).powf(2.4)
-        }
-    }
-    if factor == [0.; 3] {
-        return Some(0);
-    }
-    let mut mask = None;
-    for i in 0..3 {
-        let a = linear(base[i]) * base_factor[i];
-        let e = linear(emission[i]) * factor[i];
-        // A positive product that underflowed cannot be encoded as a zero mask.
-        if e == 0. && emission[i] != 0 && factor[i] > 0. {
-            return None;
-        }
-        if a == 0. && e == 0. {
-            continue;
-        }
-        let m = *mask.get_or_insert_with(|| (255. * e / a).round() as u8);
-        if (a * (f64::from(m) / 255.) - e).abs() > e * 1e-12 {
-            return None;
-        }
-    }
-    Some(mask.unwrap_or(0))
 }
 
 fn direction(value: [f32; 3], kind: &str, vertex: usize) -> Result<DVec3, String> {
@@ -547,9 +505,52 @@ fn direction(value: [f32; 3], kind: &str, vertex: usize) -> Result<DVec3, String
 }
 
 impl Document {
+    // Check the layout before using gltf’s normalized conversion and implicit RGB alpha.
+    fn colors(
+        &self,
+        primitive: &gltf::Primitive<'_>,
+        id: gltf::json::Index<gltf::json::Accessor>,
+        data: &[u8],
+        count: usize,
+    ) -> Result<Vec<[f32; 4]>, String> {
+        use gltf::accessor::DataType::{U8, U16};
+        let a = self.accessor(id)?;
+        let view = self.view(&a)?;
+        if !matches!(
+            (a.data_type(), a.normalized()),
+            (F32, false) | (U8 | U16, true)
+        ) || !matches!(a.dimensions(), Vec3 | Vec4)
+            || a.count() != count
+            || view.target.is_some_and(|t| t != Valid(ArrayBuffer))
+            || view.byte_stride.is_none() && !a.size().is_multiple_of(4)
+        {
+            return Err(
+                "expected one aligned FLOAT or normalized U8/U16 VEC3 or VEC4 per vertex".into(),
+            );
+        }
+        Self::extent(&a, view, true)?;
+        let opaque = primitive.material().alpha_mode() == AlphaMode::Opaque;
+        let rows = primitive
+            .reader(|_| Some(data))
+            .read_colors(0)
+            .ok_or("invalid accessor data")?;
+        rows.into_rgba_f32()
+            .enumerate()
+            .map(|(i, mut c)| {
+                if !c.into_iter().all(|x| (0.0..=1.0).contains(&x)) {
+                    return Err(format!("vertex {i} color {c:?} must be in [0,1]"));
+                }
+                if opaque {
+                    c[3] = 1.;
+                }
+                Ok(c)
+            })
+            .collect()
+    }
+
     pub(super) fn surface(
         &self,
-        primitive: &gltf::json::mesh::Primitive,
+        (primitive, input): (&gltf::json::mesh::Primitive, gltf::Primitive<'_>),
         basis: glam::DMat3,
         data: &[u8],
         source: &mut mesh::Source,
@@ -558,7 +559,11 @@ impl Document {
     ) -> Result<(), String> {
         let attrs = &primitive.attributes;
         if !attrs.contains_key(&Valid(Normals)) {
-            return Err("missing NORMAL; export mesh normals".into());
+            return Err(if attrs.contains_key(&Valid(Colors(0))) {
+                "COLOR_0: missing NORMAL; export mesh normals".into()
+            } else {
+                "missing NORMAL; export mesh normals".into()
+            });
         }
         if paint.grid.is_some() && !attrs.contains_key(&Valid(TexCoords(0))) {
             return Err("missing TEXCOORD_0; export the first UV map".into());
@@ -573,16 +578,18 @@ impl Document {
         let n = a[&Valid(Normals)];
         let t = a.get(&Valid(Tangents)).copied();
         let uv = a.get(&Valid(TexCoords(0))).copied();
+        let color = a.get(&Valid(Colors(0))).copied();
         let mut ids = vec![a[&Valid(Positions)], primitive.indices.unwrap(), n];
         ids.extend(t);
         ids.extend(uv);
+        ids.extend(color);
         ids.sort_unstable_by_key(|i| i.value());
         if ids.windows(2).any(|pair| pair[0] == pair[1])
             || a.iter()
                 .any(|(k, id)| matches!(k, Valid(Joints(_) | Weights(_))) && ids.contains(id))
         {
             return Err(
-                "use distinct accessors for POSITION, NORMAL, TANGENT, TEXCOORD_0, skin and indices".into(),
+                "use distinct accessors for POSITION, NORMAL, TANGENT, TEXCOORD_0, COLOR_0, skin and indices".into(),
             );
         }
         let attribute = |id, kind| {
@@ -606,7 +613,7 @@ impl Document {
         let coords = uv
             .map(|id| self.rows::<[f32; 2]>(attribute(id, Vec2)?, data, Some(ArrayBuffer)))
             .transpose()?;
-        let surface = paint.mapped() || source.skin.is_some();
+        let surface = paint.mapped() || source.skin.is_some() || color.is_some();
         let inverse_transpose = basis.inverse().transpose();
         let mut ns = Vec::new();
         let mut ts = Vec::new();
@@ -657,7 +664,12 @@ impl Document {
             source.surface = Some(mesh::Surface {
                 uv: coords.map_or_else(|| vec![[0.; 2]; source.positions.len()], Iterator::collect),
                 tangents: ts,
-                colors: None,
+                colors: color
+                    .map(|id| {
+                        self.colors(&input, id, data, source.positions.len())
+                            .map_err(|why| format!("COLOR_0: {why}"))
+                    })
+                    .transpose()?,
                 images,
             });
         } else if coords.is_some_and(|mut uv| uv.any(|xy| !xy.into_iter().all(f32::is_finite))) {

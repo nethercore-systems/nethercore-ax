@@ -852,7 +852,12 @@ fn gltf_static_mesh_export_and_recovery() {
         (
             "\"POSITION\": 1",
             r#""POSITION":1,"COLOR_0":1"#,
-            "attribute",
+            "COLOR_0: missing NORMAL",
+        ),
+        (
+            "\"POSITION\": 1",
+            r#""POSITION":1,"COLOR_1":1"#,
+            "mesh 0 primitive 0: unsupported vertex attribute \"COLOR_1\"",
         ),
         ("\"count\": 12", r#""count":0"#, "count"),
         (

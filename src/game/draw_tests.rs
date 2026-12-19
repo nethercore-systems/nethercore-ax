@@ -263,6 +263,9 @@ fn standard_material_copies_and_rejects_overrides() {
             local signal = {glow = 0.5}
             ax.mesh(0,0,0,signal)
             signal.glow = 0
+            local rgb = {0.5, 0.89, 6}
+            ax.mesh(0,0,0,{base=0, emission=rgb})
+            rgb[1] = 0
             if ax.view().slot == 1 then
                 local t = {3e150,0,4e150}
                 ax.light("directional",{toward=t, intensity=3.5})
@@ -272,7 +275,7 @@ fn standard_material_copies_and_rejects_overrides() {
     "#;
     let mut game = start(source, Delivery::Live);
     let views = game.draw(BOTH).unwrap();
-    assert_eq!(views[0].meshes.len(), 3);
+    assert_eq!(views[0].meshes.len(), 4);
     assert_eq!(
         views[0].lights,
         Some(ax_graphics::Lights::direct(glam::Vec3::new(3., 0., 4.)))
@@ -287,7 +290,9 @@ fn standard_material_copies_and_rejects_overrides() {
         (draws[1].rgb, draws[1].standard),
         (Some(255), Some([0., 0.5, 0.]))
     );
-    assert_eq!((draws[2].rgb, draws[2].surface.emission), (None, 0.5));
+    assert_eq!((draws[2].rgb, draws[2].surface.glow), (None, 0.5));
+    assert_eq!(draws[3].surface.emissive, [0.5, 0.89, 6.]);
+    assert_eq!(draws[3].surface.glow, 0.);
     for invalid in [
         "specular=0/0",
         "specular=1/0",
@@ -305,7 +310,12 @@ fn standard_material_copies_and_rejects_overrides() {
         "glow=1, base=0",
         "vertex_color=1",
         "base_map=1",
-        "orme=0",
+        "orm=0",
+        "emissive_map=1",
+        "emission={1,1}",
+        "emission={-1,0,0}",
+        "emission={1,0/0,1}",
+        "emission={1,2,3,4}",
         "normal=0.5",
     ] {
         let mut bad = start(
@@ -672,7 +682,7 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
             motion: Motion::Rest,
             standard: Some([0.8, f32::from(w1 == 9), f32::from(w2 == 9)]),
             surface: ax_graphics::Surface {
-                emission: if w1 == 9 { 2. } else { 0. },
+                glow: if w1 == 9 { 2. } else { 0. },
                 opacity: if w2 == 9 { 0.5 } else { 1. },
                 ..Default::default()
             },

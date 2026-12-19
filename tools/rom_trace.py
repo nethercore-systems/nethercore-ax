@@ -55,10 +55,11 @@ def draw_channels(at, draw, slot):
         if type(mesh[field]) is not int:
             raise ValueError(f'{at} meshes {field}: expected integer')
     surface = mesh['surface']
-    if not isinstance(surface, list) or len(surface) != 5:
-        raise ValueError(f'{at} meshes surface: expected four factors and maps')
+    if not isinstance(surface, list) or len(surface) != 6:
+        raise ValueError(f'{at} meshes surface: expected four factors, maps and emissive RGB')
     integers(at + ' meshes surface', surface[:4], 4)
-    integers(at + ' meshes surface maps', surface[4], 3)
+    integers(at + ' meshes surface maps', surface[4], 4)
+    integers(at + ' meshes surface emissive', surface[5], 3)
 
     # This entry emits one sprite then three glyphs, including U+0000.
     for i, quad in enumerate(draw['hud']):
@@ -197,6 +198,7 @@ def controls(trace):
         ('hud[0] destination', lambda d: d['hud'][0][1].pop()),
         ('hud[0] clip', lambda d: d['hud'][0][3].pop()),
         ('meshes surface maps', lambda d: d['meshes'][0]['surface'][4].clear()),
+        ('meshes surface emissive', lambda d: d['meshes'][0]['surface'][5].clear()),
         ('rects[0]', lambda d: d['rects'][0].clear()),
     ):
         bad = deepcopy(trace)
