@@ -512,6 +512,40 @@ return {init=function() end, update=function() end, draw=draw}
 }
 
 #[test]
+fn skinned_sample_rejects_spline_overflow_before_submission() {
+    let mut c = Case::new("skin-overflow");
+    let dir = project(&c, "mesh.glb");
+    let (mut doc, mut data) = fixture();
+    // A 16-second interval multiplies the outgoing x tangent by two at
+    // its midpoint. Both authored translations and tangents are finite.
+    let last = offset(&doc, 12) + 2 * 4;
+    data[last..last + 4].copy_from_slice(&16.5f32.to_le_bytes());
+    doc["accessors"][12]["max"] = json!([16.5]);
+    let tangent = offset(&doc, 13) + 5 * 12;
+    data[tangent..tangent + 4].copy_from_slice(&3e38f32.to_le_bytes());
+    source(&dir, "mesh.glb", doc, &data);
+    fs::write(
+        dir.join("main.luau"),
+        r#"local n = 0
+return {init=function() end, update=function() n += 1 end, draw=function()
+    ax.sample_pose("pickup", "Slide", 0.5)
+    ax.sample_pose("pickup", "Slide", 16.5)
+    if n == 2 then ax.sample_pose("pickup", "Slide", 8.5) end
+end}"#,
+    )
+    .unwrap();
+    export(&dir, &c.cwd.join("game.axrom"));
+    c.command = "draw";
+    c.run("endpoints", "1", "--neutral", 0);
+    c.invoke("midpoint", "2", "--neutral", 4);
+    let report: Value =
+        serde_json::from_slice(&fs::read(c.cwd.join("midpoint/report.json")).unwrap()).unwrap();
+    assert_eq!(report["phase"], "draw");
+    assert_eq!(report["reason"], "guest_error");
+    assert_eq!(report["last_confirmed"], 1);
+}
+
+#[test]
 fn skinned_gltf_admission() {
     let mut c = Case::new("rig-admission");
     let dir = project(&c, "mesh.glb");

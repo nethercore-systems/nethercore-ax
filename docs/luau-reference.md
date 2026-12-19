@@ -208,7 +208,7 @@ ax.mesh("kite", world, nil, "Rise", seconds)
 
 Export and run `ax-devkit inspect rom game.axrom`. Look under `mesh` for one mesh or find its ID in `meshes`. Match rows in `clips.named`, `clips.bindings` and `clips.ids`.
 
-* Names are exact and case-sensitive. Blank or duplicate names need an explicit key or ID.
+* Names are exact and case-sensitive. Give each skinned action a nonblank name before export. Use an explicit key or ID for duplicate names.
 * To pin the motion across renames and reorders, use its binding. Flight's cyan kite uses `"@f0ab3e5df792f9ab91f5e07bbed848dc"`. Identical motions on the same rig share a binding. Editing targets, interpolation, times or values can change it. Inspect the new export and check the pose before updating the constant.
 * `clip-0`, `clip-1` and so on select by source order. Older single-clip assets without `named` use their explicit ID. Avoid names that look like positional IDs or a binding (`@` and 32 hex digits). Those forms are reserved. Unknown, stale and ambiguous selections fail in draw.
 

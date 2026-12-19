@@ -679,12 +679,19 @@ impl JointRows<'_> {
         }
         let [t, r, s] = trs;
         let rotation = r.try_normalize().ok_or("invalid sampled rotation")?;
+        // A finite cubic tangent can overshoot the binary32 range. A local
+        // sample may go directly to Game without ever composing a matrix.
+        let translation = t.truncate().as_vec3();
+        let scale = s.truncate().as_vec3();
+        if !translation.is_finite() || !scale.is_finite() {
+            return Err("joint transform overflow");
+        }
         Ok((
             (parent != ROOT).then_some(parent as usize),
             Trs {
-                translation: t.truncate().as_vec3().to_array(),
+                translation: translation.to_array(),
                 rotation: rotation.as_vec4().to_array(),
-                scale: s.truncate().as_vec3().to_array(),
+                scale: scale.to_array(),
             },
         ))
     }
