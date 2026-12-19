@@ -163,6 +163,10 @@ pub struct Draw {
     pub basis: [f32; 9],
 }
 impl Draw {
+    pub fn offset(&self) -> Vec3 {
+        Vec3::from_slice(&self.offset_rough)
+    }
+
     pub fn rgb24(rgb: u32) -> [f32; 3] {
         [16, 8, 0].map(|shift| ((rgb >> shift) & 255u32) as f32 / 255.)
     }

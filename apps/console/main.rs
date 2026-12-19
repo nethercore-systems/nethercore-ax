@@ -235,6 +235,18 @@ fn local_history(
     .map_err(|_| Failure::host("session_failed", "game"))
 }
 
+fn recorded_bytes(views: &Vec<View>) -> usize {
+    views.capacity() * size_of::<View>()
+        + views
+            .iter()
+            .map(|v| {
+                v.rects.capacity() * size_of::<[i32; 5]>()
+                    + v.meshes.capacity() * size_of::<ax_core::game::MeshDraw>()
+                    + v.hud.capacity() * size_of::<ax_graphics::canvas::Quad>()
+            })
+            .sum::<usize>()
+}
+
 fn reserve_views(budgets: &Budgets, count: usize) -> Result<Reservation<'_>> {
     budgets
         .reserve(Pool::Temporary, count * View::RECORDING_BYTES)
@@ -556,7 +568,7 @@ impl<'a> Run<'a> {
             std::slice::from_ref(&screen)
         };
         let capacity = screens.len() * (usize::from(graphics) + usize::from(check && ticks > 1));
-        let view_charge = graphics
+        let mut view_charge = graphics
             .then(|| reserve_views(budgets, capacity * seats.len()))
             .transpose()?;
         let mut frames = Vec::with_capacity(capacity);
@@ -611,6 +623,14 @@ impl<'a> Run<'a> {
                 // Both ticks at the first size precede the second size.
                 frames.sort_unstable_by_key(|frame| frame.order());
                 presentation::check_mesh(rom, &frames)?;
+                // Completed checks never draw again. Only their actual vector
+                // capacities overlap the readback, even for shared screens.
+                view_charge.as_mut().unwrap().shrink_to(
+                    frames
+                        .iter()
+                        .map(presentation::Recording::retained_bytes)
+                        .sum(),
+                );
             } else {
                 // A live camera needs the window's drawable, including at startup.
                 frames.push(generation.pending());
@@ -748,7 +768,9 @@ impl<'a> Run<'a> {
         screen: Screen,
     ) -> Result<()> {
         let charge = reserve_views(budgets, seats.len())?;
-        self.views = Some(game.draw_at(seats, screen)?);
+        let views = game.draw_at(seats, screen)?;
+        self.limits["draw_work"] = json!(views.iter().map(|v| v.work_units).collect::<Vec<_>>());
+        self.views = Some(views);
         self.view_charge = Some(charge);
         Ok(())
     }
@@ -762,25 +784,25 @@ impl<'a> Run<'a> {
         mut check: Option<Check<'_>>,
         mut sound: Option<&mut audio::Output<'_>>,
     ) -> Result<()> {
-        let paced = !matches!(feed, Feed::Script { paced: false, .. });
         let origin = Instant::now();
         let mut updates = 0;
         let mut stalled = 0;
         let fail = |reason, frame| Failure::host(reason, "game").phase("update").at(frame);
         while self.forward < i32::from(ticks) {
-            #[cfg(windows)]
-            if let Feed::Desktop(desktop, _, slots) = &mut feed {
-                if self.paired && pipe_bytes(&std::io::stdin()).is_none() {
-                    return Err(Failure::host("window_closed", "window"));
+            let due = match &mut feed {
+                #[cfg(windows)]
+                Feed::Desktop(desktop, _, slots) => {
+                    if self.paired && pipe_bytes(&std::io::stdin()).is_none() {
+                        return Err(Failure::host("window_closed", "window"));
+                    }
+                    desktop.pump(game, slots)?
                 }
-                desktop.pump(game, origin, slots)?;
-            }
-            let elapsed = origin.elapsed();
-            if elapsed >= TIMEOUT {
+                Feed::Script { paced: true, .. } => origin.elapsed(),
+                Feed::Script { paced: false, .. } => Duration::MAX,
+            };
+            if origin.elapsed() >= TIMEOUT {
                 return Err(fail("watchdog", self.forward));
             }
-            // Make the entire unpaced budget due, independently of the watchdog.
-            let due = if paced { elapsed } else { Duration::MAX };
             let before = self.work.stalls;
             let mut limit = None;
             // Split only the last two updates for the bounded graphics regression.
@@ -898,7 +920,7 @@ impl<'a> Run<'a> {
         // Paint that final boundary even for a one-tick play or a late resize.
         #[cfg(windows)]
         if let Feed::Desktop(desktop, _, slots) = &mut feed {
-            desktop.pump(game, origin, slots)?;
+            desktop.pump(game, slots)?;
         }
         Ok(())
     }
@@ -1190,15 +1212,7 @@ fn draw_receipt_reserves_both_vectors() {
         .unwrap();
     drop(pressure);
     let views = run.views.as_ref().unwrap();
-    let payload = views.capacity() * size_of::<View>()
-        + views
-            .iter()
-            .map(|v| {
-                v.rects.capacity() * size_of::<[i32; 5]>()
-                    + v.meshes.capacity() * size_of::<ax_core::game::MeshDraw>()
-                    + v.hud.capacity() * size_of::<ax_graphics::canvas::Quad>()
-            })
-            .sum::<usize>();
+    let payload = recorded_bytes(views);
     // Reserve the worst case before drawing. Pickup actually records five
     // rectangles and two meshes per seat, with no unused HUD allocation.
     let actual =

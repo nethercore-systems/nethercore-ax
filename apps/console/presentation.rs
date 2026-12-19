@@ -15,14 +15,13 @@ use ax_core::cartridge::{
 use ax_core::game::{MeshDraw, Screen};
 use ax_core::input::MAX_SLOTS;
 use ax_graphics::{
-    Blit, DEPTH, Draw, HDR, Material, Mesh, MeshPass, MeshRenderer, MeshView, Surface, Targets,
-    attachment,
+    Blit, DEPTH, Draw, HDR, Material, MeshPass, MeshView, Surface, Targets, attachment,
     canvas::{self, Bitmap, Canvas, Scale},
     display::Display,
     texture,
 };
 use glam::{
-    Mat4, Vec2, Vec3, Vec4Swizzles,
+    Mat4, Vec2, Vec3,
     camera::rh::{
         proj::directx::{orthographic, perspective},
         view::look_at_mat4,
@@ -65,10 +64,14 @@ struct PreparedViews<'a> {
     cameras: [(Vec3, Mat4); MAX_SLOTS],
     palettes: Vec<[f32; 16]>,
     commands: Vec<Command<'a>>,
-    exceeds_work: bool,
+    triangle_pixels: usize,
 }
 
 impl Recording {
+    pub(super) fn retained_bytes(&self) -> usize {
+        super::recorded_bytes(&self.views)
+    }
+
     pub(super) fn order(&self) -> ([u32; 2], i32) {
         (self.screen.size, self.tick)
     }
@@ -195,75 +198,49 @@ fn camera(view: &View, aspect: f32) -> Result<(Vec3, Mat4)> {
 
 struct Command<'a> {
     draw: &'a MeshDraw,
-    coverage: Coverage,
+    coverage: [Vec2; 2],
+    work: usize,
 }
 
-struct Coverage {
-    min: Vec2,
-    max: Vec2,
-}
+impl Command<'_> {
+    const REFINE_PIXELS: usize = 128 * 128;
 
-impl Coverage {
-    const FULL: Self = Self {
-        min: Vec2::NEG_ONE,
-        max: Vec2::ONE,
-    };
+    // When a level surrounds the eye, its total depth span can make
+    // the cheap bound useless. Recheck the cost only, never draw order.
+    fn refine(
+        &mut self,
+        asset: &StaticMesh<'_>,
+        clip: Mat4,
+        size: [u32; 2],
+        remaining: &mut usize,
+    ) -> Result<()> {
+        let faces = asset.indices().len() / 3;
+        if asset.skin.is_some()
+            || faces > *remaining
+            || self.work <= faces.saturating_mul(Self::REFINE_PIXELS)
+        {
+            return Ok(());
+        }
+        *remaining -= faces;
+        let basis = glam::Mat3::from_cols_array(&self.draw.basis);
+        let mut sum = 0usize;
+        for triangle in asset.triangles() {
+            let [a, b, c] = triangle.map(Vec3::from);
+            let bounds = [a.min(b).min(c), a.max(b).max(c)].map(|p| p.to_array());
+            let (area, _) = surface::Footprint::from_bounds(bounds)
+                .project(clip, self.draw.offset.into(), basis, &[], 1, Some(size))
+                .map_err(unsupported)?;
+            sum = sum.saturating_add(area);
+        }
+        self.work = self.work.min(sum);
+        Ok(())
+    }
 
     fn overlaps(&self, other: &Self) -> bool {
-        self.min.cmple(other.max).all() && other.min.cmple(self.max).all()
+        let [lo, hi] = self.coverage;
+        let [a, b] = other.coverage;
+        lo.cmple(b).all() && a.cmple(hi).all()
     }
-}
-
-// Bound a draw using the same affine basis and posed bounds as the
-// vertex pass. For visible NDC x in [-1,1], (w + dw) x = X + dX, so
-// |w x - X| <= |dX| + |dw|. This also bounds triangles crossing a clip plane.
-fn projected_coverage(
-    clip: Mat4,
-    draw: &MeshDraw,
-    bounds: [[f32; 3]; 2],
-    size: Option<[u32; 2]>,
-) -> Result<(usize, Coverage)> {
-    let [lo, hi] = bounds.map(Vec3::from);
-    let offset = Vec3::from(draw.offset);
-    let world = glam::Mat3::from_cols_array(&draw.basis).abs() * lo.abs().max(hi.abs());
-    let magnitude = clip.abs() * (world + offset.abs()).extend(1.);
-    if !magnitude.is_finite() {
-        return Err(unsupported("transform_range"));
-    }
-    let Some([width, height]) = size else {
-        return Ok((0, Coverage::FULL)); // No work refinement or reordering needed.
-    };
-    let center = clip * offset.extend(1.);
-    // Include rounding of the two matrix products and translation even
-    // under cancellation. Fall back to the full view at the eye.
-    let radius =
-        clip.abs() * world.extend(0.) + magnitude.max(glam::Vec4::ONE) * (32. * f32::EPSILON);
-    if !radius.is_finite() || !center.is_finite() {
-        return Ok((width as usize * height as usize, Coverage::FULL));
-    }
-    // Reject a whole bound only if it lies outside one clip plane. In
-    // particular a light beside or behind the eye can have w close to zero.
-    let far_w = center.w + radius.w;
-    if far_w < 0. || center.x.abs() > far_w + radius.x || center.y.abs() > far_w + radius.y {
-        return Ok((1, Coverage::FULL));
-    }
-    if center.w <= radius.w {
-        return Ok((width as usize * height as usize, Coverage::FULL));
-    }
-    let span = |n: u32, r: f32| {
-        let pixels = n as f32 * ((r + radius.w) / center.w);
-        (pixels.ceil() + 2.).min(n as f32) as usize
-    };
-    // Include two pixels per edge for raster rounding. In particular, never
-    // move one draw across another on the strength of a subpixel gap.
-    let xy = center.xy();
-    let extent = radius.xy() + radius.w;
-    let pad = Vec2::new(4. / width as f32, 4. / height as f32);
-    let coverage = Coverage {
-        min: ((xy - extent) / center.w - pad).clamp(Vec2::NEG_ONE, Vec2::ONE),
-        max: ((xy + extent) / center.w + pad).clamp(Vec2::NEG_ONE, Vec2::ONE),
-    };
-    Ok((span(width, radius.x) * span(height, radius.y), coverage))
 }
 
 pub(super) fn unsupported(reason: &'static str) -> Failure {
@@ -317,8 +294,7 @@ fn formats(output: w::TextureFormat, uses: impl Fn(w::TextureFormat) -> U) -> Re
 // The borrow keeps the ROM's existing planned graphics and resident guards live.
 struct Retained<'a> {
     asset: StaticMesh<'a>,
-    renderer: MeshRenderer,
-    mesh: Mesh,
+    part: surface::Uploaded<'a>,
 }
 
 impl Retained<'_> {
@@ -327,9 +303,9 @@ impl Retained<'_> {
     }
 
     fn compatible(&self, other: &Self) -> bool {
-        self.renderer == other.renderer
+        self.part.renderer == other.part.renderer
             && self.joints() == other.joints()
-            && self.mesh.same_bindings(&other.mesh)
+            && self.part.mesh.same_bindings(&other.part.mesh)
     }
 }
 
@@ -498,14 +474,10 @@ impl<'a> Scene<'a> {
         )
         .map_err(unsupported)?;
         for asset in rom.meshes() {
-            let (renderer, mesh) = uploads
-                .upload(&asset, assets.len(), |i| &assets[i].mesh)
+            let part = uploads
+                .upload(&asset, assets.len(), |i| &assets[i].part)
                 .map_err(unsupported)?;
-            assets.push(Retained {
-                asset,
-                renderer,
-                mesh,
-            });
+            assets.push(Retained { asset, part });
         }
         let count = rom.atlases().count();
         let directory = budgets
@@ -598,21 +570,43 @@ impl<'a> Scene<'a> {
             for draw in &view.meshes {
                 let retained = &self.assets[draw.asset];
                 let asset = &retained.asset;
-                let mut bounds = asset.bounds;
-                if let Some(skin) = asset.skin {
+                let pose: &[[f32; 16]] = if let Some(skin) = asset.skin {
                     let (pose, rest) = remaining.split_at_mut(skin.joint_count());
                     remaining = rest;
                     skin.sample_clip(draw.clip.into(), draw.seconds, pose)
                         .map_err(|_| unsupported("pose_range"))?;
-                    bounds = surface::pose_bounds(bounds, pose).map_err(unsupported)?;
-                }
-                let (area, coverage) = projected_coverage(cameras[i].1, draw, bounds, bounds_size)?;
-                work = work.saturating_add(retained.mesh.triangles(1).saturating_mul(area));
+                    pose
+                } else {
+                    &[]
+                };
+                let triangles = retained.part.mesh.triangles(1);
+                let (estimate, coverage) = retained
+                    .part
+                    .footprint
+                    .project(
+                        cameras[i].1,
+                        draw.offset.into(),
+                        glam::Mat3::from_cols_array(&draw.basis),
+                        pose,
+                        triangles,
+                        bounds_size,
+                    )
+                    .map_err(unsupported)?;
+                let cost = if bounds_size.is_some() {
+                    estimate
+                } else {
+                    triangles.saturating_mul(width as usize * height as usize)
+                };
+                work = work.saturating_add(cost);
 
                 // Join the most recent compatible run only if every crossed
                 // draw is disjoint. Never cross a pose (palette order), a
                 // view boundary, or a potential depth tie.
-                let command = Command { draw, coverage };
+                let command = Command {
+                    draw,
+                    coverage,
+                    work: cost,
+                };
                 let mut slot = commands.len();
                 if asset.skin.is_none() {
                     for j in (start..commands.len()).rev() {
@@ -622,7 +616,7 @@ impl<'a> Scene<'a> {
                             break;
                         }
                         if self.assets[prev.draw.asset].asset.skin.is_some()
-                            || prev.coverage.overlaps(&command.coverage)
+                            || prev.overlaps(&command)
                         {
                             break;
                         }
@@ -631,12 +625,33 @@ impl<'a> Scene<'a> {
                 commands.insert(slot, command);
             }
         }
+        // Spend CPU only on would-be refusals. Recheck at most 65,536
+        // faces across all views, prioritizing high cost per face.
+        if work > surface::MAX_TRIANGLE_PIXELS {
+            let mut remaining_faces = surface::MAX_TRIANGLE_PIXELS / Command::REFINE_PIXELS;
+            let mut recorded = commands.as_mut_slice();
+            work = hud_pixels.saturating_mul(2);
+            for (i, view) in views.iter().enumerate() {
+                let [_, _, width, height] = screen.rect(views.len(), i);
+                let (batch, rest) = recorded.split_at_mut(view.meshes.len());
+                recorded = rest;
+                for command in batch {
+                    command.refine(
+                        &self.assets[command.draw.asset].asset,
+                        cameras[i].1,
+                        [width, height],
+                        &mut remaining_faces,
+                    )?;
+                    work = work.saturating_add(command.work);
+                }
+            }
+        }
         Ok(PreparedViews {
             views,
             cameras,
             palettes,
             commands,
-            exceeds_work: work > surface::MAX_TRIANGLE_PIXELS,
+            triangle_pixels: work,
         })
     }
 
@@ -714,14 +729,18 @@ impl<'a> Scene<'a> {
                             Draw::unlit(offset, color)
                         }
                     } else {
-                        let (material, surface) = retained.mesh.material();
+                        let (material, surface) = retained.part.mesh.material();
                         surfaces.push(surface);
                         Draw::at(offset, material)
                     };
                     placed.basis = draw.basis;
                     draws.push(placed);
                 }
-                pass.draw(&first.renderer, &first.mesh, (&draws, poses, &surfaces));
+                pass.draw(
+                    &first.part.renderer,
+                    &first.part.mesh,
+                    (&draws, poses, &surfaces),
+                );
             }
             indexed += pass.draws;
             pipeline_binds += pass.pipeline_binds;
@@ -804,7 +823,7 @@ impl<'a> Scene<'a> {
                     .assets
                     .get(d.asset)
                     .ok_or_else(|| fault("unknown_mesh"))?;
-                triangles = triangles.saturating_add(retained.mesh.triangles(1));
+                triangles = triangles.saturating_add(retained.part.mesh.triangles(1));
                 let joints = retained.joints();
                 if stride.replace(joints) != Some(joints) {
                     view_uploads += 1;
@@ -956,8 +975,13 @@ impl<'a> Scene<'a> {
         // both phases before touching the surface. Native::acquire retires
         // the old charge before we allocate color and depth for this frame.
         let scratch = pixels * 12;
-        if scratch.saturating_sub(retiring) > self.budgets.remaining(Pool::PlannedGraphics) {
-            return refused(&mut self.report, "frame_memory");
+        let headroom = self.budgets.remaining(Pool::PlannedGraphics) + retiring;
+        if scratch > headroom {
+            let detail = format!(
+                "{width}x{height} needs {scratch} bytes of HDR and depth targets, {headroom} planned graphics bytes remain after output and assets"
+            );
+            self.report["refused_work"] = json!(detail);
+            return refused(&mut self.report, "frame_memory").map_err(|e| e.detail(detail));
         }
         let begin = Instant::now();
         let plan = self.prepare_views(
@@ -968,8 +992,32 @@ impl<'a> Scene<'a> {
             hud.covered_pixels,
         )?;
         let mesh_plan_ns = begin.elapsed().as_nanos();
-        if plan.exceeds_work {
-            return refused(&mut self.report, "frame_work");
+        if plan.triangle_pixels > surface::MAX_TRIANGLE_PIXELS {
+            let (cost, asset) = plan
+                .commands
+                .iter()
+                .map(|c| (c.work, Some(c.draw.asset)))
+                .chain([(hud.covered_pixels.saturating_mul(2), None)])
+                .max()
+                .unwrap();
+            let source = asset.map_or_else(
+                || "HUD".to_owned(),
+                |id| {
+                    let retained = &self.assets[id];
+                    format!(
+                        "mesh {} (primitive {id}, {} triangles)",
+                        retained.asset.id,
+                        retained.part.mesh.triangles(1)
+                    )
+                },
+            );
+            let detail = format!(
+                "estimated {} triangle-pixels exceeds {} at {width}x{height}, largest contribution {source} uses {cost}",
+                plan.triangle_pixels,
+                surface::MAX_TRIANGLE_PIXELS
+            );
+            self.report["refused_work"] = json!(detail);
+            return refused(&mut self.report, "frame_work").map_err(|e| e.detail(detail));
         }
         let surface = if let Some((window, native)) = native {
             let Some(frame) = native.acquire(window, size, replacement).map_err(fault)? else {
@@ -1064,7 +1112,7 @@ impl<'a> Scene<'a> {
             if let Some((_, offset, len)) = indices {
                 let mesh = self.assets.first().ok_or_else(|| fault("indices"))?;
                 encoder.copy_buffer_to_buffer(
-                    mesh.mesh.index_buffer(),
+                    mesh.part.mesh.index_buffer(),
                     *offset,
                     buffer,
                     (hdr_bytes + padded) as u64,
@@ -1108,6 +1156,8 @@ impl<'a> Scene<'a> {
         let mesh_upload = self.submissions == 1 && !self.assets.is_empty();
         let mut metrics = json!({"tick":frame.tick, "predicted":frame.predicted, "presentation_ns":presentation_ns,
             "canvas_scale": if self.scale == Scale::Fit { "fit" } else { "integer" },
+            "draw_work":views.iter().map(|v| v.work_units).collect::<Vec<_>>(),
+            "triangle_pixels":plan.triangle_pixels,"triangle_pixel_budget":surface::MAX_TRIANGLE_PIXELS,
             "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
             "size":size,"views":count,"instances":instances,"mesh_passes":count,"pipeline_binds":pipeline_binds,"view_uploads":actual_uploads,"indexed_draws":indexed,"bind_groups":indexed+count+batches+usize::from(batches != 0),
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":dynamic,"charges":usage(self.budgets)});
@@ -1149,7 +1199,7 @@ impl<'a> Scene<'a> {
                     .filter(|d| d.is_standard())
                 {
                     let surface = if draw.rgb.is_none() {
-                        self.assets[draw.asset].mesh.material().1
+                        self.assets[draw.asset].part.mesh.material().1
                     } else {
                         draw.surface
                     };
@@ -1571,11 +1621,13 @@ impl<'a> Host<'a> {
         let native = Native::new(display.ok_or_else(|| fault("surface"))?);
         self.active = Some((window, native, scene));
         #[cfg(windows)]
-        if (self.offline.is_some() || self.peer.is_some())
-            && let Some((origin, _)) = &mut self.local
-        {
+        if let Some((origin, _)) = &mut self.local {
+            // Start input and simulation together, after creating the window
+            // and uploading the scene. Startup is never overdue gameplay.
             *origin = Instant::now();
-            events.set_control_flow(ControlFlow::Poll);
+            if self.offline.is_some() || self.peer.is_some() {
+                events.set_control_flow(ControlFlow::Poll);
+            }
         }
         Ok(())
     }
@@ -1939,16 +1991,10 @@ impl<'a> Desktop<'a> {
         self.host.frames[0].used_standard
     }
 
-    pub fn pump(
-        &mut self,
-        game: &mut super::Game,
-        origin: Instant,
-        slots: &[Option<u8>],
-    ) -> Result<()> {
+    pub fn pump(&mut self, game: &mut super::Game, slots: &[Option<u8>]) -> Result<Duration> {
         use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
         let host = &mut self.host;
         let local = host.local.as_mut().unwrap();
-        local.0 = origin;
         if let Some((window, _, scene)) = &host.active {
             refresh(&mut host.frames[0], game, scene, window, &local.1, slots)?;
         }
@@ -1961,7 +2007,13 @@ impl<'a> Desktop<'a> {
                 .take()
                 .unwrap_or_else(|| fault("window_closed")));
         }
-        self.seats().poll_pads(origin.elapsed().as_nanos() as u64)
+        if host.active.is_none() {
+            return Ok(Duration::ZERO);
+        }
+        let (origin, seats) = host.local.as_mut().unwrap();
+        let elapsed = origin.elapsed();
+        seats.poll_pads(elapsed.as_nanos() as u64)?;
+        Ok(elapsed)
     }
 
     pub fn finish(mut self) -> Result<(Value, super::local::Seats)> {

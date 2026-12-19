@@ -112,6 +112,10 @@ impl Capture {
                 .phase("presentation")
                 .at(f.tick));
         }
+        run.view_charge
+            .as_mut()
+            .unwrap()
+            .shrink_to(self.frames.iter().map(Recording::retained_bytes).sum());
         let receipt = run.capture.as_mut().unwrap();
         let renderer = if self.frames.iter().any(|f| f.standard_draws() > 0) {
             "standard_mesh"

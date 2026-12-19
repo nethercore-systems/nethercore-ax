@@ -106,11 +106,20 @@ pub struct Charge<L: Deref<Target = Cell<Usage>>> {
 pub type Reservation<'a> = Charge<&'a Cell<Usage>>;
 pub(crate) type OwnedReservation = Charge<Rc<Cell<Usage>>>;
 
+impl<L: Deref<Target = Cell<Usage>>> Charge<L> {
+    /// Release unused headroom once the payload can no longer grow.
+    pub fn shrink_to(&mut self, bytes: usize) {
+        assert!(bytes <= self.bytes);
+        let mut usage = self.ledger.get();
+        usage.live -= self.bytes - bytes;
+        self.ledger.set(usage);
+        self.bytes = bytes;
+    }
+}
+
 impl<L: Deref<Target = Cell<Usage>>> Drop for Charge<L> {
     fn drop(&mut self) {
-        let mut usage = self.ledger.get();
-        usage.live -= self.bytes;
-        self.ledger.set(usage);
+        self.shrink_to(0);
     }
 }
 

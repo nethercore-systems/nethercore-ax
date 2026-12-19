@@ -68,6 +68,14 @@ impl<'a> StaticMesh<'a> {
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
     }
 
+    /// Read admitted faces in index order with a direct lookup per corner.
+    pub fn triangles(&self) -> impl Iterator<Item = [[f32; 3]; 3]> + '_ {
+        let mut points = self
+            .indices()
+            .map(|i| point(&self.vertices()[i as usize * self.stride..]));
+        std::iter::from_fn(move || Some([points.next()?, points.next()?, points.next()?]))
+    }
+
     /// Contiguous LE vertex and index buffers, without metadata or animation.
     pub fn geometry(&self) -> &'a [u8] {
         self.data
