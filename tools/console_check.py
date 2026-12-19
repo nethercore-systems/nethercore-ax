@@ -742,6 +742,10 @@ def check_distribution(bin_dir, root, env):
     assert request == Path('examples/pickup/frames.json').read_bytes()
     frames.write_bytes(b'{}')
     assert b'frames.json:' in run('test edited --capture --scenario late', 1).stderr
+    for size, cost, limit in [([3840,2160], b'99600496', b'24 MiB'), ([1920,1080], b'99932496', b'48 MiB')]:
+        frames.write_text(json.dumps(dict(json.loads(request), size=size)))
+        msg = run('test edited --capture --scenario late', 1).stderr
+        assert b'frames.json:' in msg and cost in msg and limit in msg
     assert passed(run('test edited --scenario late').stdout, b'late')
     frames.write_bytes(request)
     entry = root / 'edited/main.luau'

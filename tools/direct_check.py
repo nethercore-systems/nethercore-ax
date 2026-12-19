@@ -319,16 +319,20 @@ def capture(root, console, exporter, profile='software-vulkan'):
 
     for i, invalid in enumerate([dict(texture='unknown'), dict(buffer=['vertices',4,8]),
                                  dict(buffer=['indices',4,3]), dict(buffer=['indices',65536,4]),
-                                 dict(buffer=['indices',0,65540]), dict(view='slot:3'), dict(size=[4096,4096]),
+                                 dict(buffer=['indices',0,65540]), dict(view='slot:3'),
                                  dict(frames=[dict(at='confirmed:4')]), dict(frames=frames*2),
                                  dict(buffer=['indices', 2**64 - 4, 8]), dict(size=[0,256]),
                                  dict(frames=frames[::-1]), dict(frames=[frames[0]]*2),
                                  dict(frames=[dict(at='initial', pixels=[[w,0,[0,0,0,0],0]])]),
                                  dict(frames=[dict(at='confirmed:00')]), dict(profile='other'),
-                                 dict(size=[1024,768]), dict(frames=[]), dict(frames=[['initial',[]]]),
+                                 dict(frames=[]), dict(frames=[['initial',[]]]),
                                  dict(frames=[dict(at='initial',pixels=[[1,1,[0,0,0,0],0]]*33)]),
                                  dict(frames=[dict(at='initial'+' '*4096)])]):
         assert not run(f'invalid-{i}', 2, spec=dict(request, **invalid))['initialized']
+    for width, height, limit in [(4096,4096,'24 MiB'), (1024,768,'48 MiB')]:
+        refusal = run(f'oversize-{width}', 2, spec=dict(request, size=[width,height]))
+        assert not refusal['initialized'] and refusal['reason'] == 'invalid_capture'
+        assert limit in refusal['detail'] and f'{width}x{height}' in refusal['detail']
     # The default camera spans two metres vertically. At x=±.25 the centres
     # project to x=137.5 and 182.5. CPU rectangle commands are not visible.
     def pixel(x, rgb):
