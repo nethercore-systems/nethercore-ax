@@ -80,6 +80,7 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
         }
         let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
         let (name, fields) = match CStr::from_ptr(kind).to_bytes() {
+            b"clip" => diagnostic::clip_fault(l),
             b"rect" => ("rect", View::RECT_FIELDS),
             b"mesh" => ("mesh", View::MESH_FIELDS),
             b"light" => ("light", View::LIGHT_FIELDS),
@@ -199,7 +200,7 @@ impl Vm {
             .flat_map(|skin| skin.bindings())
             .collect();
         let groups = || rom.into_iter().flat_map(|r| r.models());
-        let bindings: Vec<Vec<_>> = groups().map(|m| m.bindings().collect()).collect();
+        let bindings: Vec<_> = groups().map(|m| m.bindings()).collect();
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
         if l.is_null() {
@@ -332,7 +333,25 @@ impl Vm {
         Ok(vm)
     }
 
-    fn run<F: FnMut(State)>(
+    // Load, init and update keep their changes. Collect at the successful
+    // boundary, still inside the protected call and watchdog.
+    fn run(
+        &mut self,
+        phase: &'static str,
+        native_units: u32,
+        mut work: impl FnMut(State),
+    ) -> Result<(), Fault> {
+        self.protected(phase, native_units, |l| unsafe {
+            work(l);
+            ffi::lua_settop(l, 0);
+            ffi::lua_gc(l, ffi::LUA_GCCOLLECT, 0);
+            ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
+        })
+    }
+
+    // Draw and observe use this directly. Restoring the checkpoint discards
+    // the entire call, including its garbage, without sweeping the live game.
+    fn protected<F: FnMut(State)>(
         &mut self,
         phase: &'static str,
         native_units: u32,
@@ -343,9 +362,6 @@ impl Vm {
                 let work = &mut *ffi::lua_tolightuserdata(l, 1).cast::<F>();
                 ffi::lua_settop(l, 0);
                 work(l);
-                ffi::lua_settop(l, 0);
-                ffi::lua_gc(l, ffi::LUA_GCCOLLECT, 0);
-                ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
             }
             0
         }
@@ -398,15 +414,15 @@ impl Vm {
         }
     }
 
-    // Raw field and optional array index only. Even interning a key and GC
-    // are rolled back, as for draw. Never call a cart accessor or metamethod.
+    // Raw field and optional array index only. Even interning a key is
+    // rolled back, as for draw. Never call a cart accessor or metamethod.
     pub(super) fn observe(
         &mut self,
         names: &[(String, Option<u8>)],
     ) -> Result<Vec<Option<i32>>, Fault> {
         let image = self.save();
         let mut row = Vec::with_capacity(names.len());
-        let result = self.run("observe", 2 + 3 * names.len() as u32, |l| unsafe {
+        let result = self.protected("observe", 2 + 3 * names.len() as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.cart".as_ptr());
             ffi::lua_rawgetfield(l, -1, c"sample".as_ptr());
             for (key, index) in names {
@@ -468,7 +484,7 @@ impl Vm {
         if let Some(capture) = &self.diagnostics {
             capture.begin_view(index, fixed);
         }
-        let painted = self.run("draw", fixed, |l| unsafe {
+        let painted = self.protected("draw", fixed, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.draw".as_ptr());
             match slot {
                 Some(s) => ffi::lua_pushinteger(l, s.into()),
@@ -536,15 +552,30 @@ impl Vm {
                 ffi::lua_error(l);
             }
             available -= capacity * size_of::<Quad>();
-            // Each regular row describes a single mesh. A model shares one
-            // material row across its contiguous buffer of posed nodes.
+            // ax.model records the pose buffer directly. ax.mesh records
+            // one material row for a single primitive or a whole model.
             ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
             ffi::lua_rawgeti(l, -1, 0);
             let total = ffi::lua_tointeger(l, -1) as usize;
             ffi::lua_pop(l, 1);
             reserve_rows(l, &mut available, &mut meshes, total);
             for i in 1..=ffi::lua_objlen(l, -1) {
-                ffi::lua_rawgeti(l, -1, i as _);
+                if ffi::lua_rawgeti(l, -1, i as _) == ffi::LUA_TBUFFER {
+                    // append fills the asset and transform from each posed node.
+                    let imported = super::MeshDraw {
+                        asset: 0,
+                        basis: [0.; 9],
+                        offset: [0.; 3],
+                        rgb: None,
+                        clip: 0,
+                        seconds: None,
+                        standard: None,
+                        surface: ax_graphics::Surface::default(),
+                    };
+                    models::append(l, imported, &mut meshes, total);
+                    ffi::lua_pop(l, 1);
+                    continue;
+                }
                 let mut seconds = None;
                 let mut lit = false;
                 let mut color = None;

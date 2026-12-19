@@ -365,8 +365,10 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                     if kind == "clips" then
                         clocks = {}
                         for key, seconds in next, values do
-                            local slot = data.clips[key]
-                            if not slot then error("Unknown clip on " .. id .. ". Use models.assets." .. id .. ".clips.bindings from ax-devkit inspect rom") end
+                            local slot = data.clips[key] or (data.named and data.named(key))
+                            if not slot or slot == 0 or clocks[slot] ~= nil then
+                                record("clip", id, key, slot)
+                            end
                             assert(position(seconds), "expected finite model clip seconds")
                             clocks[slot] = seconds
                         end
@@ -393,8 +395,8 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                     end
                 end
             end
-            -- Use the same row as ax.mesh with an omitted material.
-            return data.submit(meshes, world, clocks, overrides, {[9] = 1, [10] = 1})
+            -- No material row. Use the model's own surfaces and return its pose.
+            return data.submit(meshes, world, clocks, overrides, nil)
         end,
         mesh = function(x, y, z, rgb, clip, seconds)
             assert(meshes, "mesh requires draw")
@@ -451,10 +453,10 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
             local entry = {x, y, z, rgb, seconds, roughness, metallic, specular,
                 opacity, ao, emission, tint, baseMap, orme, normal, index, asset[1],
                 1,0,0,0,1,0,0,0,1}
-            if world then table.move(world, 1, 9, 18, entry) end
             if asset[5] then
                 asset[5].submit(meshes, world or {1,0,0,0,1,0,0,0,1,x,y,z}, nil, nil, entry)
             else
+                if world then table.move(world, 1, 9, 18, entry) end
                 meshes[#meshes + 1] = entry
                 meshes[0] += 1
             end

@@ -70,12 +70,15 @@ pub fn inspect_mesh(
                     })
                 })
                 .collect();
-            let rest = u64::from(View::model_work(m)) + instances * u64::from(View::MODEL_PART);
+            let work = |clocks| {
+                u64::from(View::model_work(m.node_count, true, clocks))
+                    + instances * u64::from(View::MODEL_PART)
+            };
             models[id] = json!({"nodes":nodes,
                 "draw_work":{"instances":instances, "channels":channels,
-                    "rest": rest, "with_clocks": rest + channels * u64::from(View::MODEL_CHANNEL),
+                    "rest": work(0), "with_clocks": work(m.clip_count) + channels * u64::from(View::MODEL_CHANNEL),
                     "view_budget":Game::WORK_PER_CALL}, "first":m.first+1,"count":m.parts,
-                "clips":{"named":m.clips().collect::<Vec<_>>(),"bindings":m.bindings().collect::<Vec<_>>()}});
+                "clips":{"named":m.clips().collect::<Vec<_>>(),"bindings":m.bindings().keys}});
         }
         report_models = Some(
             json!({"stored":rom.model_stored,"decoded":table.bytes.len(),"compression":"zlib","assets":models}),

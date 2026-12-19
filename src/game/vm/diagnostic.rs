@@ -24,6 +24,7 @@ struct Capture {
     draws: RefCell<Vec<DrawWork>>,
     loaded: Cell<Option<(usize, u32, usize)>>,
     work: Cell<Option<Charge>>,
+    clip_fault: Cell<Option<String>>,
     line: Cell<Option<u32>>,
     memory: Cell<bool>,
     last: Cell<Option<(Option<u32>, String)>>,
@@ -71,6 +72,38 @@ unsafe fn record(l: State, operation: Operation, cost: u32, remaining: u32) {
 
 pub(super) unsafe fn draw_row(l: State, call: &'static str, row: i64, cost: u32, remaining: u32) {
     unsafe { record(l, Operation::Draw(call, row), cost, remaining) }
+}
+
+// The trusted model wrapper reports the failed lookup directly. Standalone
+// Console must never surface an arbitrary guest exception as a diagnostic.
+pub(super) unsafe fn clip_fault(l: State) -> ! {
+    unsafe {
+        if let Some(capture) = ffi::lua_getthreaddata(l).cast::<Capture>().as_ref() {
+            let label = |index| {
+                if ffi::lua_type(l, index) != ffi::LUA_TSTRING {
+                    return "<non-string>".to_owned();
+                }
+                let mut len = 0;
+                let p = ffi::lua_tolstring(l, index, &mut len);
+                let bytes = std::slice::from_raw_parts(p.cast(), len.min(56));
+                cause(bytes, len > bytes.len())
+            };
+            let reason = if ffi::lua_isnil(l, 4) != 0 {
+                "unknown clip"
+            } else if ffi::lua_tointeger(l, 4) == 0 {
+                "ambiguous clip"
+            } else {
+                "two clocks for clip"
+            };
+            let message = format!(
+                "ax.model: {reason} '{}' on '{}'. See clips.bindings in ax-devkit inspect rom.",
+                label(3),
+                label(2)
+            );
+            capture.clip_fault.set(Some(message));
+        }
+        ffi::luaL_error(l, c"invalid model clip".as_ptr())
+    }
 }
 
 impl Charge {
@@ -253,13 +286,16 @@ impl Diagnostics {
         }
         let line = self.0.line.take();
         let work = self.0.work.take();
+        let clip_fault = self.0.clip_fault.take();
         if stop == Some(Stop::Work) {
             self.0.last.set(work.map(|charge| (line, charge.message())));
             return;
         }
         self.0.last.set(None);
         if failed && stop.is_none() {
-            let mut message = if self.0.limits_only {
+            let mut message = if let Some(message) = clip_fault {
+                message
+            } else if self.0.limits_only {
                 String::new()
             } else {
                 // Inspect only a raw string. No tostring, metamethod or guest code.
