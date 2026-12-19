@@ -162,6 +162,13 @@ pub enum Motion {
     Joints { start: u32, count: u32 },
 }
 
+/// Per-instance multipliers on the imported base and emission.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaterialFactors {
+    pub tint: u32,
+    pub emission_scale: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshDraw {
     pub asset: usize,
@@ -169,6 +176,7 @@ pub struct MeshDraw {
     pub offset: [f32; 3],
     /// An omitted material uses the imported surface, resolved only at presentation.
     pub rgb: Option<u32>,
+    pub factors: Option<MaterialFactors>,
     pub motion: Motion,
     /// Perceptual roughness, metallic, dielectric specular; absent for unlit.
     pub standard: Option<[f32; 3]>,

@@ -213,6 +213,7 @@ local pose = ax.model(crane.mesh, crane.world, {
         SwingMotion=0.4, ReachMotion=0.15,
         LowerMotion=0.5, ReelMotion=0.25,
     },
+    materials = {Ivory = {tint = 0x32efff}},
     nodes = {
         Freight = {visible=false},
         Cab = {rotation={0,0,0,1}},
@@ -229,6 +230,27 @@ local lamp = pose.Lamp
 * To pin the motion to its targets, use the corresponding `bindings` entry as the key. A unique name plus the targeted node names and properties keeps this binding stable through reorder and resampling. Renames or retargeting can invalidate it. Blank or repeated labels require a binding based on exact motion data and may need rebinding after export. AX reserves `@` followed by 32 hexadecimal digits for bindings.
 * Before play, look at `models.assets.crane.draw_work` in the same report. `rest` and `with_clocks` estimate the native cost of one fully visible `ax.model` call. Multiply by the number on screen, including repeated instances. Leave room for Luau, other objects and HUD work in the [per-view budget](render-measurements.md). A model costs one unit per submission, six per node and four per visible primitive. Supplying `clips` adds one per clip slot and per channel visited. At rest, `ax.mesh` pays for a material row and the same submission and primitive costs, with three per node because it returns no pose. The row costs 27 units, or 31 when you supply an RGB `emission` or `emissive_map`. Imported emission and per-instance `glow` stay at 27.
 * Run `ax-console draw game.axrom --session session.json --ticks 2 --neutral --out cost` and check `limits.draw_work` in `cost/report.json` for actual usage per view. [Read the breakdown](console.md#local-views) in `limits.draw_breakdown` to see which calls used that allowance, even when a view failed. For a large library, also check [`limits.load`](console.md#load-cost) before adding more models. With `check-texture`, compare `graphics.last_frame.draw_work`, `instances`, `indexed_draws` and `triangle_pixels`. The renderer shares geometry and image uploads and groups compatible draws automatically.
+
+### Switch a display or tint a uniform
+
+Use `materials` in `ax.model` for a rigid model or character. For a single rigid object, declare it under `[models]` to keep the material names. Each control lasts for this placement in this view. Make the gameplay decision in `update`. In `draw`, read the corresponding sample and submit the assembled model.
+
+```luau
+local state = ax.view().sample
+ax.model("register", world, {
+    materials = {Display = {emission_scale = if state.power then 1 else 0}},
+})
+ax.model("clerk", otherWorld, {
+    clips = {Walk = seconds},
+    materials = {TeamColor = {tint = 0x32efff}},
+})
+```
+
+* `emission_scale` is a dimmer from 0 to 1. Zero removes self-light while leaving the paint visible under external light. One keeps the full imported emissive color, texture and strength. Author the brightest setting in glTF. Any additive `glow` still applies to the whole instance.
+* `tint` multiplies just the linear base RGB by the three bytes of `0xRRGGBB` divided by 255. White leaves the paint unchanged. Opacity, authored emission, roughness, metalness, normal map and face settings stay intact. Winch tints all three parts using the Ivory finish while each crane keeps its own color.
+* In `ax-devkit inspect rom game.axrom`, find `models.assets.register.materials`. The `names` list follows glTF material order. The `slots` list gives the one-based material number for each primitive, or 0 for no assigned material. Several slots can share one physical image. Give every part using the same material the same adjustment with one entry.
+* Use an exact, unique name or its one-based number, for example `materials = {[2] = {emission_scale = 0.5}}`. Use numbers for missing or repeated names. Check numbers after re-export. An animated skin with one unnamed imported finish uses slot 1 directly. Older cartridges need re-export to include names. Unknown slots, ambiguous names and setting a slot twice fail in draw.
+* Each selected material adds three native work units plus Luau work. On a rigid model the first material control or positive glow adds a single shared 27-unit mesh row. Skins already submit that row.
 
 ### Bind a motion
 

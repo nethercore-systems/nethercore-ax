@@ -25,7 +25,7 @@ struct Capture {
     draws: RefCell<Vec<DrawWork>>,
     loaded: Cell<Option<(usize, u32, usize)>>,
     work: Cell<Option<Charge>>,
-    clip_fault: Cell<Option<String>>,
+    lookup_fault: Cell<Option<String>>,
     line: Cell<Option<u32>>,
     memory: Cell<bool>,
     last: Cell<Option<(Option<u32>, String)>>,
@@ -77,10 +77,13 @@ pub(super) unsafe fn draw_row(l: State, call: &'static str, row: i64, cost: u32,
 
 // The trusted model wrapper reports the failed lookup directly. Standalone
 // Console must never surface an arbitrary guest exception as a diagnostic.
-pub(super) unsafe fn clip_fault(l: State) -> ! {
+pub(super) unsafe fn lookup_fault(l: State, kind: &str) -> ! {
     unsafe {
         if let Some(capture) = ffi::lua_getthreaddata(l).cast::<Capture>().as_ref() {
             let label = |index| {
+                if kind == "material" && ffi::lua_type(l, index) == ffi::LUA_TNUMBER {
+                    return ffi::lua_tonumber(l, index).to_string();
+                }
                 if ffi::lua_type(l, index) != ffi::LUA_TSTRING {
                     return "<non-string>".to_owned();
                 }
@@ -90,19 +93,26 @@ pub(super) unsafe fn clip_fault(l: State) -> ! {
                 cause(bytes, len > bytes.len())
             };
             let reason = if ffi::lua_isnil(l, 4) != 0 {
-                "unknown clip"
+                "unknown"
             } else if ffi::lua_tointeger(l, 4) == 0 {
-                "ambiguous clip"
+                "ambiguous"
+            } else if kind == "material" {
+                "two controls for"
             } else {
-                "two clocks for clip"
+                "two clocks for"
             };
             let caller = match ffi::lua_tointeger(l, 5) {
                 1 => "ax.mesh",
                 2 => "ax.sample_pose",
                 _ => "ax.model",
             };
+            let path = if kind == "clip" {
+                "clips.bindings"
+            } else {
+                "materials.names"
+            };
             let message = format!(
-                "{caller}: {reason} '{}' on '{}'. See clips.bindings in ax-devkit inspect rom.",
+                "{caller}: {reason} {kind} '{}' on '{}'. See {path} in ax-devkit inspect rom.",
                 label(3),
                 label(2)
             );
@@ -111,9 +121,9 @@ pub(super) unsafe fn clip_fault(l: State) -> ! {
             if capture.limits_only {
                 location(l);
             }
-            capture.clip_fault.set(Some(message));
+            capture.lookup_fault.set(Some(message));
         }
-        ffi::luaL_error(l, c"invalid model clip".as_ptr())
+        ffi::luaL_error(l, c"invalid model binding".as_ptr())
     }
 }
 
@@ -297,14 +307,14 @@ impl Diagnostics {
         }
         let line = self.0.line.take();
         let work = self.0.work.take();
-        let clip_fault = self.0.clip_fault.take();
+        let lookup_fault = self.0.lookup_fault.take();
         if stop == Some(Stop::Work) {
             self.0.last.set(work.map(|charge| (line, charge.message())));
             return;
         }
         self.0.last.set(None);
         if failed && stop.is_none() {
-            let mut message = if let Some(message) = clip_fault {
+            let mut message = if let Some(message) = lookup_fault {
                 message
             } else if self.0.limits_only {
                 String::new()

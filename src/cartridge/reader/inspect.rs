@@ -66,8 +66,15 @@ pub fn inspect_mesh(
         let mut models = json!({});
         for m in rom.models() {
             let id = meshes[m.first]["id"].as_str().unwrap();
+            models[id] = json!({"first":m.first+1, "count":m.parts});
+            if m.materials.count > 0 {
+                models[id]["materials"] = json!({
+                    "names": m.materials.labels().collect::<Vec<_>>(),
+                    "slots": m.materials.slots().collect::<Vec<_>>(),
+                });
+            }
             if m.rig.is_some() {
-                models[id] = json!({"first":m.first+1,"count":m.parts,"skin":m.first+1});
+                models[id]["skin"] = json!(m.first + 1);
                 continue;
             }
             let mut instances = 0u64;
@@ -91,11 +98,12 @@ pub fn inspect_mesh(
                 u64::from(View::model_work(m.node_count, true, clocks))
                     + instances * u64::from(View::MODEL_PART)
             };
-            models[id] = json!({"nodes":nodes,
-                "draw_work":{"instances":instances, "channels":channels,
+            models[id]["nodes"] = json!(nodes);
+            models[id]["draw_work"] = json!({"instances":instances, "channels":channels,
                     "rest": work(0), "with_clocks": work(m.clip_count) + channels * u64::from(View::MODEL_CHANNEL),
-                    "view_budget":Game::DRAW_WORK}, "first":m.first+1,"count":m.parts,
-                "clips":{"named":m.clips().collect::<Vec<_>>(),"bindings":m.bindings().keys}});
+                    "view_budget":Game::DRAW_WORK});
+            models[id]["clips"] =
+                json!({"named":m.clips().collect::<Vec<_>>(),"bindings":m.bindings().keys});
         }
         report_models = Some(
             json!({"stored":rom.model_stored,"decoded":table.bytes.len(),"compression":"zlib","assets":models}),

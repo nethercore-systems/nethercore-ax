@@ -283,7 +283,12 @@ impl Document {
             let (rig, order) = self.rig(data)?;
             palette = Some(order);
             let count: usize = self.meshes.iter().map(|m| m.primitives.len()).sum();
-            if count == 1 && !self.animations.is_empty() {
+            // A lone unnamed finish is always slot 1. It needs no directory.
+            let named = self
+                .materials
+                .iter()
+                .any(|m| m.name.as_ref().is_some_and(|n| !n.is_empty()));
+            if count == 1 && !self.animations.is_empty() && !named {
                 inline = Some(rig);
                 None
             } else {
@@ -292,6 +297,8 @@ impl Document {
                     nodes: Vec::new(),
                     clips: Vec::new(),
                     paints: vec![0; count],
+                    materials: Vec::new(),
+                    slots: Vec::new(),
                     rig: Some(rig),
                 })
             }
@@ -323,11 +330,25 @@ impl Document {
         } else {
             (Vec::new(), 0)
         };
+        if let Some(group) = &mut model {
+            group.materials = self
+                .materials
+                .iter()
+                .map(|m| m.name.clone().unwrap_or_default())
+                .collect();
+        }
         let mut owners = vec![None; paints.len()];
         let mut remaining = super::IMPORT_WORKSPACE;
         let mut parts = Vec::new();
         for (mesh, raw) in self.inner.meshes().zip(&self.meshes) {
             for (index, (primitive, p)) in mesh.primitives().zip(&raw.primitives).enumerate() {
+                if let Some(group) = &mut model
+                    && !group.materials.is_empty()
+                {
+                    group
+                        .slots
+                        .push(p.material.map_or(0, |m| m.value() as u32 + 1));
+                }
                 let shaded = p.material.is_some()
                     || p.attributes
                         .keys()

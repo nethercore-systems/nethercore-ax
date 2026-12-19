@@ -285,6 +285,9 @@ class MaterialImport(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             src, out = Path(folder)/'p', Path(folder)/'screen.axrom'
             doc = project(src, False)
+            script = src/'main.luau'
+            script.write_bytes(script.read_bytes().replace(b'ax.mesh(0, 0, 0, nil)',
+                b'ax.model("pickup", {1,0,0,0,1,0,0,0,1,0,0,0}, {materials={Display={emission_scale=0}}})'))
             doc['images'] = doc['images'][:1]
             doc['textures'] = doc['textures'][:1]
             doc['samplers'] = [dict(magFilter=9729, minFilter=9729)]
@@ -293,7 +296,7 @@ class MaterialImport(unittest.TestCase):
             paint = dict(baseColorTexture=dict(index=0))
             lit = dict(pbrMetallicRoughness=paint, emissiveTexture=dict(index=0),
                        emissiveFactor=[.5,.89,1], extensions={strength:dict(emissiveStrength=6)})
-            doc['materials'] = [lit, dict(pbrMetallicRoughness=paint)]
+            doc['materials'] = [dict(lit, name='Display'), dict(pbrMetallicRoughness=paint, name='Housing')]
             parts = doc['meshes'][0]['primitives']
             parts.append(dict(parts[0], material=1))
             # The same base image serves two finishes. Linear vertex tint
@@ -310,7 +313,13 @@ class MaterialImport(unittest.TestCase):
             asset = src/'mesh.gltf'
             asset.write_bytes(json.dumps(doc).encode())
             subprocess.run([DEVKIT,'export',src,out], check=True, capture_output=True)
-            first, second = json.loads(subprocess.check_output([DEVKIT,'inspect','rom',out]))['meshes']
+            report = json.loads(subprocess.check_output([DEVKIT,'inspect','rom',out]))
+            self.assertEqual(report['models']['assets']['pickup']['materials'],
+                             dict(names=['Display','Housing'], slots=[1,2]))
+            console = DEVKIT.with_name('ax-console'+SUFFIX)
+            write_pickup_inputs(out.parent)
+            run_pickup(console, out.parent, mode='draw', out='blackout', cart='screen')
+            first, second = report['meshes']
             self.assertEqual(first['images']['rgba8_bytes'], 16)
             self.assertEqual(first['material']['maps'], [1,0,0,1])
             self.assertLess(math.dist(first['material']['emissive'], [3,5.34,6]), 1e-6)
@@ -328,6 +337,20 @@ class MaterialImport(unittest.TestCase):
             for i, (r,g,b,_) in enumerate(struct.iter_unpack('4B', colors)):
                 self.assertEqual(struct.unpack_from('<4H', rows, 27*i+19),
                                  (r*257, g*257, b*257, 65535))
+            # Validate the name ranges, search order and primitive slots
+            # before loading any callbacks that read the immutable index.
+            at = start+20
+            for _ in parts:
+                at += 4+struct.unpack_from('<I', good, at)[0]
+            table = zlib.decompress(good[at+4:-32])
+            self.assertEqual(table[48:62], b'DisplayHousing')
+            for pos, value in [(32,15), (44,0), (62,3)]:
+                bad = bytearray(table)
+                struct.pack_into('<I', bad, pos, value)
+                section = good[at:at+4]+zlib.compress(bad)
+                (out.parent/'bad.axrom').write_bytes(good[:at]+section+bytes.fromhex(digest(section)))
+                error = run_pickup(console, out.parent, mode='draw', out=f'bad-{pos}', cart='bad', code=3)
+                self.assertEqual(error['reason'], 'admission')
             for bad, reason in [(dict(normalized=False), 'COLOR_0'), (dict(count=7), 'COLOR_0')]:
                 asset.write_bytes(json.dumps(dict(doc, accessors=doc['accessors'][:-1]+[
                     dict(doc['accessors'][-1], **bad)])).encode())

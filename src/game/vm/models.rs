@@ -4,7 +4,7 @@ use super::super::MeshDraw;
 use super::{Fault, Game, Meter, State, View, Vm, charge_draw, ffi};
 use crate::cartridge::{
     Skin,
-    model::{Bindings, Model, Node, Trs},
+    model::{Bindings, Materials, Model, Node, Trs},
     scene, skin,
 };
 use glam::{Affine3A, Mat4};
@@ -135,6 +135,14 @@ unsafe extern "C-unwind" fn named(l: State) -> i32 {
         let key = ffi::lua_tolstring(l, 1, &mut len);
         let name = std::slice::from_raw_parts(key.cast::<u8>(), len);
         let bytes = model_bytes(l);
+        if ffi::lua_type(l, ffi::lua_upvalueindex(3)) == ffi::LUA_TNUMBER {
+            let count = ffi::lua_tointeger(l, ffi::lua_upvalueindex(3)) as usize;
+            let Some(slot) = Materials::lookup(bytes, count, name) else {
+                return 0;
+            };
+            ffi::lua_pushinteger(l, slot as _);
+            return 1;
+        }
         let index = ffi::lua_tobuffer(l, ffi::lua_upvalueindex(3), &mut len);
         let labels = std::slice::from_raw_parts(index.cast::<Label>(), len / size_of::<Label>());
         let Ok(at) = labels
@@ -156,11 +164,22 @@ unsafe fn push_bytes(l: State, bytes: &[u8]) {
 
 unsafe fn model_bytes<'a>(l: State) -> &'a [u8] {
     unsafe {
-        // Backed by Vm::_models or Vm::_skins. The pair of upvalues
+        // Backed by Vm::models or Vm::_skins. The pair of upvalues
         // stays private and immutable through every checkpoint and restore.
         let start = ffi::lua_tolightuserdata(l, ffi::lua_upvalueindex(1));
         let len = ffi::lua_tointeger(l, ffi::lua_upvalueindex(2)) as usize;
         std::slice::from_raw_parts(start.cast::<u8>(), len)
+    }
+}
+
+// Material indices are already sorted by the exporter. Both maps stay
+// in the pinned model directory, outside the rollback arena.
+pub(super) unsafe fn push_materials(l: State, m: Model<'_>) {
+    unsafe {
+        push_bytes(l, m.materials.names);
+        ffi::lua_pushinteger(l, m.materials.count as _);
+        ffi::lua_pushcclosure(l, named, 3);
+        ffi::lua_rawsetfield(l, -2, c"material_name".as_ptr());
     }
 }
 
