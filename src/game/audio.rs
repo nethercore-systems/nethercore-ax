@@ -23,6 +23,7 @@ pub enum Sound {
         sample: usize,
         looping: bool,
         gain: f32,
+        listener_gain: [f32; crate::input::MAX_SLOTS],
         pitch: f64,
         pan: f32,
         source: Option<([f32; 3], f64)>,
@@ -35,7 +36,8 @@ impl Sound {
     pub(super) const FIELDS: usize = 10;
     const PER_TICK: usize = Game::UPDATE_WORK as usize / (Self::FIELDS + 1);
 
-    pub(super) fn from_row(row: [f64; Self::FIELDS]) -> Self {
+    pub(super) fn from_row(slots: usize, read: impl Fn(usize) -> f64) -> Self {
+        let row: [f64; Self::FIELDS] = std::array::from_fn(&read);
         if row[0] == 0. {
             let [_, slot, x, y, z, rx, ry, rz, ..] = row;
             Self::Listener {
@@ -55,11 +57,16 @@ impl Sound {
             }
         } else {
             let [kind, id, asset, gain, pitch, pan, x, y, z, distance] = row;
+            let mut listener_gain = [1.; crate::input::MAX_SLOTS];
+            for (i, factor) in listener_gain.iter_mut().take(slots).enumerate() {
+                *factor = read(Self::FIELDS + i) as f32;
+            }
             Self::Voice {
                 id: id as u32,
                 sample: asset as usize,
                 looping: kind == 2.,
                 gain: gain as f32,
+                listener_gain,
                 pitch,
                 pan: pan as f32,
                 source: (distance > 0.).then_some(([x as f32, y as f32, z as f32], distance)),
