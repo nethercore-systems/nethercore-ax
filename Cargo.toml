@@ -54,7 +54,7 @@ serde = { version = "1", features = ["derive"] }
 serde_ignored = "0.1"
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
-hmac = "0.12"
+hmac = "0.13"
 mlua = { version = "=0.12.3", features = ["luau"] }
 libm = "=0.2.16"
 bitcode = "=0.6.9"
