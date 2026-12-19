@@ -135,6 +135,52 @@ fn admission_and_recovery() {
 }
 
 #[test]
+fn weighted_coverage_bounds_the_posed_faces() {
+    let mut mesh = source();
+    mesh["skin"]["influences"][8] = json!([[0, 0.25], [1, 0.75]]);
+    let rom = package(&mesh, include_str!("../../../examples/pickup/main.luau")).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(rom.bytes(), None).unwrap();
+    let asset = slot.installed().unwrap().mesh().unwrap();
+    let bounds =
+        surface::Footprint::new(&budgets, &asset, ax_graphics::Skinning::Animated, None).unwrap();
+    let mut clip = Mat4::IDENTITY;
+    clip.x_axis.w = 0.4;
+    let mut pose = [[0.; 16]; 2];
+    for time in [None, Some(0.75), Some(2.25)] {
+        asset.skin.unwrap().sample(time, &mut pose).unwrap();
+        let (work, _) = bounds
+            .project(
+                clip,
+                Vec3::ZERO,
+                glam::Mat3::IDENTITY,
+                &pose,
+                3,
+                Some([1920, 1080]),
+            )
+            .unwrap();
+        let mut direct = 0.;
+        for face in asset.skinned_triangles() {
+            let [a, b, c] = face.map(|(point, joints, weights)| {
+                let mut p = Vec3::ZERO;
+                for (j, w) in joints.into_iter().zip(weights) {
+                    p +=
+                        Mat4::from_cols_array(&pose[j as usize]).transform_point3(point.into()) * w;
+                }
+                clip.project_point3(p)
+            });
+            let span = a.max(b).max(c) - a.min(b).min(c);
+            direct += ((span.x * 960.).ceil() + 2.) * ((span.y * 540.).ceil() + 2.);
+        }
+        assert!(
+            direct as usize <= work && work < 1920 * 1080,
+            "{time:?} {direct} {work}"
+        );
+    }
+}
+
+#[test]
 fn authored_times_and_bind() {
     let entry = include_str!("../../../examples/pickup/main.luau");
     let b = Budgets::new(32 << 20);

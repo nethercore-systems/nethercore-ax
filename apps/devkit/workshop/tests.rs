@@ -3761,20 +3761,21 @@ fn placed_viewport() -> Result<()> {
         .allowed_usages;
     let dir = materials("viewport")?;
     let app = App::start(Some(&dir))?;
+    let bind = |m: ax_core::cartridge::MeshAsset<'_>| {
+        placement(
+            &device,
+            &queue,
+            usage,
+            &budgets,
+            &m,
+            ax_graphics::Skinning::BindPose,
+        )
+    };
     let assets = app
         .project
         .as_ref()
         .unwrap()
-        .visit_meshes(|m| {
-            placement(
-                &device,
-                &queue,
-                usage,
-                &budgets,
-                &m,
-                ax_graphics::Skinning::BindPose,
-            )
-        })
+        .visit_meshes(bind)
         .map_err(|e| e.detail)?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let blit = Blit::new(&device, format, true);
@@ -3786,7 +3787,7 @@ fn placed_viewport() -> Result<()> {
                        model: Option<&rom::Model<'_>>|
      -> Result<[[u8; 4]; 2]> {
         let room = assets.len() == 2;
-        if model.is_none() && !room {
+        if model.is_none() && !room && !app.state.get::<bool>("assets")? {
             app.click("node:lane")?;
         }
         app.dispatch("resize", "", [0.; 2], size)?;
@@ -3848,8 +3849,14 @@ fn placed_viewport() -> Result<()> {
         // Sample above each label, inside the upper half of each diamond.
 
         let [left, top, span, h]: [u32; 4] = app.state.get("view")?;
+        assert_eq!(
+            budgets.usage(Pool::Display).live,
+            span as usize * h as usize * 12
+        );
         let center = left + span / 2;
-        let points = if app.state.get::<bool>("assets")? && app.state.get::<f32>("angle")? != 0.25 {
+        let points = if model.is_none() && !room && app.state.get::<bool>("assets")? {
+            [(center, top + h / 2), (center + h / 2, top + h / 2)]
+        } else if app.state.get::<bool>("assets")? && app.state.get::<f32>("angle")? != 0.25 {
             // At zoom 1.3 the cube covers the corner but the globe cannot
             // reach it. Only the rotated cube reaches the second point.
             [
@@ -3960,16 +3967,7 @@ fn placed_viewport() -> Result<()> {
         .project
         .as_ref()
         .unwrap()
-        .visit_meshes(|m| {
-            placement(
-                &device,
-                &queue,
-                usage,
-                &budgets,
-                &m,
-                ax_graphics::Skinning::BindPose,
-            )
-        })
+        .visit_meshes(bind)
         .map_err(|e| e.detail)?;
     let sample = |app: &App| sample_view(app, &props, SIZE, None);
     let identity = |state: &str| -> Result<()> {
@@ -4047,16 +4045,7 @@ fn placed_viewport() -> Result<()> {
             .project
             .as_ref()
             .unwrap()
-            .visit_meshes(|m| {
-                placement(
-                    &device,
-                    &queue,
-                    usage,
-                    &budgets,
-                    &m,
-                    ax_graphics::Skinning::BindPose,
-                )
-            })
+            .visit_meshes(bind)
             .map_err(|e| e.detail)?;
         app.click("assets")?;
         app.click("nextMesh")?;
@@ -4167,6 +4156,24 @@ fn placed_viewport() -> Result<()> {
         ("packed", packed.to_string()),
     ] {
         fs::write(dir.join("mesh.json"), data)?;
+        if case == "dense" {
+            let project = App::start(Some(&dir))?;
+            let props = project
+                .project
+                .as_ref()
+                .unwrap()
+                .visit_meshes(bind)
+                .map_err(|e| e.detail)?;
+            let size = [1280, 900];
+            project.click_at("assets", size)?;
+            let pixels = sample_view(&project, &props, size, None)?;
+            // Force the projected estimate for the unanimated project preview.
+            let [_, _, w, h]: [u32; 4] = project.state.get("view")?;
+            let faces = props[0].parts[0].0.mesh.triangles(1);
+            assert!(!surface::fits_frame(w as usize * h as usize, faces, 0));
+            println!("Dense project bind preview {w}x{h} {pixels:?}");
+            assert_ne!(pixels[0], pixels[1]);
+        }
         crate::devkit::Job::export(&dir, &path)?.publish()?;
         let loaded = viewer.preview(Some(&path), |m| {
             if matches!(case, "offset" | "layers") {
