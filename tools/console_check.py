@@ -434,6 +434,8 @@ def check_distribution(bin_dir, root, env):
     spec.write_text(json.dumps(dict(suite_data, scenarios=cases), sort_keys=True))
     whole = run('test sensor').stdout
     stage, = set(root.glob('ax-test-*')) - before
+    # Keep the full inputs for the direct Console checks after the individual cases.
+    stage = stage.rename(root / 'saved-sensor-suite')
     for i, name in enumerate(labels):
         assert passed(whole, name.encode())
         selected = run(f'test sensor --scenario {name}').stdout
@@ -470,6 +472,7 @@ def check_distribution(bin_dir, root, env):
     failed, = set(root.glob('ax-test-*')) - before
     assert failed.name.encode() in p.stderr and not (failed / 'inputs-0.bin').exists()
     assert passed(run('test sensor').stdout, b'lanes')
+    assert not failed.exists()
     run('copy room catalog')
     catalog = root / 'catalog'
     with wave.open(str(catalog / 'note.wav'), 'wb') as note:
