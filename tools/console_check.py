@@ -218,6 +218,12 @@ def check_mixed(run, root, console, env):
     assert (stage / 'case-2/mix.wav').read_bytes() == (changed / 'case-2/mix.wav').read_bytes()
     assert (stage / 'second/mix.wav').read_bytes() != (changed / 'second/mix.wav').read_bytes()
 
+    # A partial run keeps the last complete recording. A completed mismatch
+    # replaces both. The two earlier sets have explicit Console outputs.
+    before = set(root.glob('ax-test-*'))
+    run('test duel --scenario bank')
+    good, = set(root.glob('ax-test-*')) - before
+
     # y=56 occurs during the repeated update, after six forward updates.
     line = source.split(b'local length =', 1)[0].count(b'\n') + 1
     entry.write_bytes(source.replace(b'local length =',
@@ -229,6 +235,7 @@ def check_mixed(run, root, console, env):
     fault = json.loads((failed / 'case-1/report.json').read_bytes())
     assert (fault['failed_tick'], fault['forward'], fault['restores']) == (4, 6, 1)
     assert not (failed / 'case-1/run.axr').exists()
+    assert (good / 'case-2/mix.wav').is_file()
     entry.write_bytes(source)
 
     # The two sticks have independent effects on the outcome.
@@ -238,6 +245,8 @@ def check_mixed(run, root, console, env):
         next(row for row in axes if row[:3] == [tick, 1, action])[3] = value
         spec.write_text(json.dumps(suite))
         assert watch in run('test duel --scenario dodge', 1).stdout
+        assert not good.exists() and not failed.exists()
+        assert (stage / 'second/mix.wav').is_file() and (changed / 'second/mix.wav').is_file()
 
     before = set(root.glob('ax-test-*'))
     for row, rule in [([0, 1, 'drive', [0, 0]], b'duplicate'), ([2, 1, 'drive', [0, 0]], b'chronological'),

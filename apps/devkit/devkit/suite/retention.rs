@@ -2,10 +2,16 @@
 //! replacement. A stamp is a fingerprint, never a list of paths to delete.
 use super::*;
 
-fn layout(marker: &Path, files: &mut [FileRecord]) -> [u8; 32] {
+fn layout(marker: &Path, folders: &mut [PathBuf], files: &mut [FileRecord]) -> [u8; 32] {
+    folders.sort_unstable();
     files.sort_unstable();
     let mut h = Sha256::new();
     h.update(marker.as_os_str().as_encoded_bytes());
+    // A failed Console publication can leave a known, empty case directory.
+    for folder in folders {
+        h.update([0]);
+        h.update(folder.as_os_str().as_encoded_bytes());
+    }
     for (name, len, _) in files {
         for part in name.iter() {
             h.update([0]);
@@ -31,18 +37,17 @@ impl Run {
             return Ok(());
         };
         let marker = format!(".ax-{}", hash(project.as_os_str().as_encoded_bytes()));
-        let path = self.dir.join(&marker);
+        let partial = format!("{marker}.partial");
+        let path = self.dir.join(if complete { &marker } else { &partial });
         if self.dir.canonicalize()? != self.dir {
             return Err(io::Error::other("test directory changed"));
         }
         let mut lease = fs::File::create_new(&path)?;
         lease.try_lock()?;
-        lease.write_all(&layout(&path, &mut self.files))?;
+        self.receipts.retain(|p| p.is_dir());
+        lease.write_all(&layout(&path, &mut self.receipts, &mut self.files))?;
         lease.write_all(&contents(&self.files))?;
         self.lease = Some(lease);
-        if !complete {
-            return Ok(());
-        }
         let mut status = Ok(());
         for entry in fs::read_dir(parent)? {
             let entry = entry?;
@@ -50,14 +55,20 @@ impl Run {
             let Some(id) = name.to_str().and_then(|n| n.strip_prefix("ax-test-")) else {
                 continue;
             };
-            if id.len() == 16
-                && id.bytes().all(|b| b.is_ascii_hexdigit())
-                && entry.path() != self.dir
-                && let Err(e) = retire(&entry.path(), &marker, &self.cancel)
-                && e.kind() != io::ErrorKind::NotFound
+            if id.len() != 16
+                || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                || entry.path() == self.dir
             {
-                // One locked file must not prevent all later runs from retiring.
-                status = Err(e);
+                continue;
+            }
+            // Preserve the last complete set on failure. Another attempt can
+            // still replace the old partial, even when the device stays down.
+            for stamp in std::iter::once(&partial).chain(complete.then_some(&marker)) {
+                if let Err(e) = retire(&entry.path(), stamp, &self.cancel)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    status = Err(e);
+                }
             }
         }
         status
@@ -84,7 +95,6 @@ fn retire(dir: &Path, marker: &str, cancel: &AtomicBool) -> io::Result<()> {
     let mut files = Vec::new();
     let mut i = 0;
     while i < folders.len() {
-        let before = files.len();
         for entry in fs::read_dir(&folders[i])? {
             let entry = entry?;
             let p = entry.path();
@@ -104,13 +114,10 @@ fn retire(dir: &Path, marker: &str, cancel: &AtomicBool) -> io::Result<()> {
                 return Ok(());
             }
         }
-        if files.len() == before {
-            return Ok(());
-        }
         i += 1;
     }
     // Check the file set and sizes before reading potentially large captures.
-    if layout(&path, &mut files) != expected[..32] {
+    if layout(&path, &mut folders[1..], &mut files) != expected[..32] {
         return Ok(());
     }
     for (name, _, digest) in &mut files {

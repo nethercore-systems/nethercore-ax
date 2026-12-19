@@ -389,11 +389,11 @@ pub struct Run {
     pub summary: String,
     pub failed: Option<String>,
     dir: PathBuf,
+    receipts: Vec<PathBuf>,
     files: Vec<FileRecord>,
     recorded: Option<Value>,
     // Keep the directory live while Workshop offers Replay failure.
     lease: Option<fs::File>,
-    reported: bool,
     console: String,
 }
 
@@ -479,7 +479,7 @@ impl Run {
         } else {
             self.failed = None;
         }
-        let complete = checked.is_ok() && (result.is_ok() || self.reported);
+        let complete = checked.is_ok() && (result.is_ok() || self.failed.is_some());
         if let Err(e) = self.retain(&tests.root, complete) {
             let warning = format!("Could not rotate test results: {e}");
             self.summary.push_str(&format!("{warning}\n"));
@@ -743,6 +743,7 @@ pub fn execute(
             run.verify_files(shared..start_case)?;
             run.check_cancel()?;
             let mut child = spawn(&dir, &args, &receipt)?;
+            run.receipts.push(dir.join(&receipt));
             let start = Instant::now();
             let status = loop {
                 run.check_cancel()?;
@@ -774,6 +775,9 @@ pub fn execute(
                 .cloned()
                 .ok_or_else(invalid)?;
             let completed = matches!(status.code(), Some(0 | 1));
+            if !completed {
+                media::remember_partial(run, &receipt, &artifacts, case.mix.is_some(), media);
+            }
             if let Some(plan) = &case.mix
                 && completed
             {
@@ -923,7 +927,6 @@ pub fn execute(
                     diagnostic.push_str(&format!("\n{hint}"));
                 }
                 run.summary.insert_str(0, &format!("{diagnostic}\n"));
-                run.reported = true;
                 if status.code() == Some(1)
                     && report["exit"] == 1
                     && report["status"] == "mismatch"

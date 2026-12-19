@@ -2,6 +2,57 @@
 use super::*;
 use oxiarc_png::{BitDepth, ColorType, Decoder, SrgbRenderingIntent};
 
+// A later failure (for example, no GPU) can follow successful audio or
+// frame publication. Keep only requested names. Run::verify checks the
+// actual bytes and digest before any of these files can be retired.
+pub(super) fn remember_partial(
+    run: &mut Run,
+    receipt: &str,
+    items: &[Value],
+    mix: bool,
+    pictures: Option<&Pictures>,
+) {
+    let mut remember = |role: &str, name: &str, limit: usize| {
+        if let Some(item) = items
+            .iter()
+            .find(|a| a["role"] == role && a["path"] == name)
+            && item["complete"] == true
+            && let Some(len) = item["bytes"].as_u64().filter(|&n| n <= limit as u64)
+            && let Some(digest) = item["sha256"].as_str().filter(|s| s.len() == 64)
+        {
+            run.files.push((
+                Path::new(receipt).join(name),
+                len as usize,
+                digest.to_owned(),
+            ));
+        }
+    };
+    if mix {
+        remember("cues", "cues.tsv", launch::CUES * launch::CUE_BYTES);
+        remember(
+            "audio",
+            "mix.wav",
+            44 + launch::MAX_TICKS as usize * launch::MIX_FRAMES * 4,
+        );
+    }
+    if let Some(pictures) = pictures {
+        let request = &pictures.request;
+        for i in 1..=pictures.ticks.len() {
+            remember("frame", &format!("frame-{i}.png"), png_limit(request.size));
+            if request.texture.is_some() {
+                remember(
+                    "scene",
+                    &format!("frame-{i}.rgba16f"),
+                    (request.stride(8) * request.size[1]) as usize,
+                );
+            }
+            if let Some((_, _, len)) = request.buffer {
+                remember("indices", &format!("frame-{i}.indices"), len as usize);
+            }
+        }
+    }
+}
+
 // Console owns plan parsing and signal checks. Verify exactly the two files
 // it produced, then compare the selected ear across all runs on this host.
 pub(super) fn check_mix(

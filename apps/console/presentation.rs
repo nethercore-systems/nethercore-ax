@@ -2438,8 +2438,8 @@ fn retained_installation() {
     let b = Budgets::new(32 << 20);
     let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
     let mut slot = CartridgeSlot::new(&b);
-    let root = std::env::temp_dir().join(format!("ax-retained-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let mut hashes = vec![];
     let mut retired: Option<(Recording, Box<dyn Fn()>)> = None;
     for pass in ["installed", "reloaded", "again"] {
@@ -2619,5 +2619,4 @@ fn retained_installation() {
         "before rejection / after rejection / fresh load: {}",
         hashes[0]
     );
-    println!("retained frames: {}", root.display());
 }
