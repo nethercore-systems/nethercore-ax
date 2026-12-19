@@ -1,12 +1,27 @@
 //! Retain one fault outside the checkpoint arena. Only paired developer
 //! runs inspect the guest stack or its error string.
 use super::{CStr, Fault, Game, Meter, Rc, State, Stop, ffi};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+
+#[derive(Clone, Default, serde::Serialize)]
+struct DrawWork {
+    fixed: u32,
+    luau: u32,
+    model: u32,
+    mesh: u32,
+    rect: u32,
+    light: u32,
+    sprite: u32,
+    text: u32,
+    remaining: u32,
+    complete: bool,
+}
 
 #[derive(Default)]
 struct Capture {
     limits_only: bool,
     update_peaks: Cell<(u32, usize)>,
+    draws: RefCell<Vec<DrawWork>>,
     loaded: Cell<Option<(usize, u32, usize)>>,
     work: Cell<Option<Charge>>,
     line: Cell<Option<u32>>,
@@ -31,6 +46,21 @@ struct Charge {
 
 unsafe fn record(l: State, operation: Operation, cost: u32, remaining: u32) {
     if let Some(capture) = unsafe { ffi::lua_getthreaddata(l).cast::<Capture>().as_ref() } {
+        if let Operation::Draw(name, _) = operation
+            && cost <= remaining
+            && let Some(view) = capture.draws.borrow_mut().last_mut()
+        {
+            let units = match name {
+                "model" => &mut view.model,
+                "mesh" => &mut view.mesh,
+                "rect" => &mut view.rect,
+                "light" => &mut view.light,
+                "sprite" => &mut view.sprite,
+                "text" => &mut view.text,
+                _ => unreachable!("unknown AX drawing operation"),
+            };
+            *units += cost;
+        }
         capture.work.set(Some(Charge {
             operation,
             cost,
@@ -117,6 +147,31 @@ impl Diagnostics {
     /// Excludes allocator overhead and transient peaks.
     pub fn load_usage(&self) -> Option<(usize, u32, usize)> {
         self.0.loaded.get()
+    }
+
+    pub(super) fn begin_view(&self, index: usize, fixed: u32) {
+        let mut draws = self.0.draws.borrow_mut();
+        draws.truncate(index);
+        draws.push(DrawWork {
+            fixed,
+            ..Default::default()
+        });
+    }
+
+    pub(super) fn finish_view(&self, remaining: u32, complete: bool) {
+        let mut draws = self.0.draws.borrow_mut();
+        let v = draws.last_mut().unwrap();
+        v.remaining = remaining;
+        v.complete = complete;
+        let native = v.fixed + v.model + v.mesh + v.rect + v.light + v.sprite + v.text;
+        v.luau = (Game::WORK_PER_CALL - remaining).saturating_sub(native);
+    }
+
+    /// Latest frame in submission order, including a refused view. The
+    /// attempted row in a refusal is not charged when it does not fit.
+    pub fn draw_usage(&self) -> Option<impl serde::Serialize> {
+        let draws = self.0.draws.borrow();
+        (!draws.is_empty()).then(|| draws.clone())
     }
 
     /// Setup failures can precede the first Game instruction. Report only

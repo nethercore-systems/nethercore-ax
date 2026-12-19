@@ -1032,6 +1032,9 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
     if let Some((nodes, work, bytes)) = run.diagnostics.load_usage() {
         run.limits["load"] = json!({"model_nodes":nodes, "module_work":work, "luau_bytes":bytes});
     }
+    if let Some(costs) = run.diagnostics.draw_usage() {
+        run.limits["draw_breakdown"] = json!(costs);
+    }
     let (work, scratch) = run.diagnostics.update_peaks();
     if work != 0 {
         run.limits["peak_update_work"] = json!(work);

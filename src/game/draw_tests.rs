@@ -129,8 +129,9 @@ fn draw_reserves_fixed_results_then_charges_each_recording() {
         Delivery::Live,
     );
     // Eight paint results, nine camera fields, five view inputs and three
-    // fit values precede the 1,568 row units and Luau interrupts.
-    for (available, expected_calls) in [(25, 1), (24, 0), (1_593, 1), (1_592, 1)] {
+    // fit values precede the records and Luau interrupts.
+    let records = 25 + 32 * (6 + 27 + 4);
+    for (available, expected_calls) in [(25, 1), (24, 0), (records, 1), (records - 1, 1)] {
         game.vm.as_mut().unwrap().spent = Game::WORK_PER_CALL - available;
         assert!(matches!(
             game.draw(&[None]),
@@ -372,6 +373,12 @@ fn draw_effects_are_discarded_even_on_error() {
         "ax.canvas(0,180)",
         "ax.canvas(320,180); ax.canvas(640,360)",
         "ax.sprite(1,0,0,0,1,0,0,1,1,0)",
+        "ax.sprite(1,0,0,1,1,0,0,1.5,1,0)",
+        "ax.sprite(1,-1,0,1,1,0,0,1,1,0)",
+        "ax.text('1','8',0,0,0)",
+        "ax.text(1,'8',0,0,4294967296)",
+        "ax.text(1,'8',0,0,0,{1,2,3})",
+        r"ax.text(2,'A\255',0,0,0)",
         "ax.text(1,'8',0,0,0,{1,2,3,0/0})",
         "ax.text(2,'AB',2147483647,0,0)",
         "for i=1,32 do ax.rect(i,0,1,1,1) end",
@@ -452,7 +459,7 @@ fn a_full_scene_can_share_work_with_labels_and_recover_after_a_long_line() {
             if ax.view().slot==2 then ax.text(2,'{}',0,0,0) end
         end}}
         "#,
-            " ".repeat(1000)
+            " ".repeat(Game::WORK_PER_CALL as usize / View::HUD_QUAD)
         ),
         Delivery::Live,
     );
