@@ -348,7 +348,11 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     local b = ax.model("bay40", w, {glow=0.25, nodes={
         Crane={cast_shadow=false}, Freight={cast_shadow=true},
     }})
-    for i=1,12 do assert(a.Lamp[i] == b.Lamp[i]) end
+    local rest = ax.model("bay40", w, {visible=false})
+    local hidden = ax.model("bay40", w, {visible=false, glow=1, nodes={Lamp={visible=true}}})
+    for i=1,12 do
+        assert(a.Lamp[i] == b.Lamp[i] and a.Lamp[i] == hidden.Lamp[i] and a.Lamp[i] == rest.Lamp[i])
+    end
     ax.canvas(320, 180)"#;
     fs::write(
         &entry,

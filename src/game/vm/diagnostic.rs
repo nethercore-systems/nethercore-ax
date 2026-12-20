@@ -116,9 +116,9 @@ pub(super) unsafe fn light_limit(l: State, kind: &str, count: usize, limit: usiz
     }
 }
 
-// The trusted model wrapper reports the failed lookup directly. Standalone
+// The trusted model wrapper reports the rejected control directly. Standalone
 // Console must never surface an arbitrary guest exception as a diagnostic.
-pub(super) unsafe fn lookup_fault(l: State, kind: &str) -> ! {
+pub(super) unsafe fn model_fault(l: State, kind: &str) -> ! {
     unsafe {
         if let Some(capture) = ffi::lua_getthreaddata(l).cast::<Capture>().as_ref() {
             let label = |index| {
@@ -133,32 +133,44 @@ pub(super) unsafe fn lookup_fault(l: State, kind: &str) -> ! {
                 let bytes = std::slice::from_raw_parts(p.cast(), len.min(56));
                 cause(bytes, len > bytes.len())
             };
-            let reason = if ffi::lua_isnil(l, 4) != 0 {
-                "unknown"
-            } else if ffi::lua_tointeger(l, 4) == 0 {
-                "ambiguous"
-            } else if kind == "material" {
-                "two controls for"
-            } else {
-                "two clocks for"
+            let message = match kind {
+                "visible" => format!(
+                    "ax.model expects a boolean 'visible' option on '{}'.",
+                    label(2)
+                ),
+                "skinned_nodes" => format!(
+                    "ax.model rejects 'nodes' on skin '{}'. Use visible=false to hide the body or ax.sample_pose to edit joints.",
+                    label(2)
+                ),
+                _ => {
+                    let reason = if ffi::lua_isnil(l, 4) != 0 {
+                        "unknown"
+                    } else if ffi::lua_tointeger(l, 4) == 0 {
+                        "ambiguous"
+                    } else if kind == "material" {
+                        "two controls for"
+                    } else {
+                        "two clocks for"
+                    };
+                    let caller = match ffi::lua_tointeger(l, 5) {
+                        1 => "ax.mesh",
+                        2 => "ax.sample_pose",
+                        _ => "ax.model",
+                    };
+                    let path = if kind == "clip" {
+                        "clips.bindings"
+                    } else {
+                        "materials.names"
+                    };
+                    format!(
+                        "{caller}: {reason} {kind} '{}' on '{}'. See {path} in ax-devkit inspect rom.",
+                        label(3),
+                        label(2)
+                    )
+                }
             };
-            let caller = match ffi::lua_tointeger(l, 5) {
-                1 => "ax.mesh",
-                2 => "ax.sample_pose",
-                _ => "ax.model",
-            };
-            let path = if kind == "clip" {
-                "clips.bindings"
-            } else {
-                "materials.names"
-            };
-            let message = format!(
-                "{caller}: {reason} {kind} '{}' on '{}'. See {path} in ax-devkit inspect rom.",
-                label(3),
-                label(2)
-            );
             // Standalone play keeps general guest errors private. This typed
-            // lookup failure can still point to the call while it is live.
+            // model failure can still point to the call while it is live.
             if capture.limits_only {
                 location(l);
             }

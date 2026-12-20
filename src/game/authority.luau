@@ -558,11 +558,14 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
             assert(data, "expected a model or skinned mesh ID")
             assert(type(world) == "table" and #world == 12, "expected affine model world")
             local clocks, overrides, strength, slot, time, pose, edits
-            local flags = 0
+            local flags, hidden = 0, false
             if options ~= nil then
                 assert(type(options) == "table", "expected model options")
                 for kind, values in next, options do
-                    if kind == "cast_shadow" then
+                    if kind == "visible" then
+                        if type(values) ~= "boolean" then record("visible", id) end
+                        hidden = not values
+                    elseif kind == "cast_shadow" then
                         flags = cast_flag(values)
                     elseif kind == "glow" then
                         strength = glow(values)
@@ -586,7 +589,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
                             "expected one local transform per joint")
                         pose = values
                     elseif kind == "nodes" then
-                        assert(not data.pose, "edit local joints with ax.sample_pose")
+                        if data.pose then record("skinned_nodes", id) end
                         assert(type(values) == "table", "expected nodes table")
                         overrides = {}
                         for name, part in next, values do
@@ -607,29 +610,31 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
                                 part.visible == false, part.cast_shadow == false}
                         end
                     else
-                        error("expected clips, nodes, pose, materials, glow or cast_shadow in model options")
+                        error("expected clips, nodes, pose, materials, glow, visible or cast_shadow in model options")
                     end
                 end
             end
             if data.pose then
                 assert(not (pose and clocks), "use either pose or clips")
                 local matrices, joints = data.pose(data.nodes, world, slot, time, pose, meshes[0] + 1)
-                ax.mesh(id, world, if strength then {glow=strength} else nil)
-                meshes[#meshes][12] = flags
-                meshes[#meshes][27] = matrices
-                if edits then meshes[#meshes][-1] = edits end
-                meshes[-1] += data.nodes.count
+                if not hidden then
+                    ax.mesh(id, world, if strength then {glow=strength} else nil)
+                    meshes[#meshes][12] = flags
+                    meshes[#meshes][27] = matrices
+                    if edits then meshes[#meshes][-1] = edits end
+                    meshes[-1] += data.nodes.count
+                end
                 for name, index in next, data.nodes.index do
                     if index then joints[name] = joints[index] end
                 end
                 return table.freeze(joints)
             end
             local surface
-            if edits or (strength and strength > 0) then
+            if not hidden and (edits or (strength and strength > 0)) then
                 record("mesh", meshes[0] + 1, nil, nil)
                 surface = {[9] = 1, [10] = 1, [11] = strength, [17] = assets[id][1], [-1] = edits}
             end
-            return data.submit(meshes, world, clocks, overrides, surface, flags ~= 0)
+            return data.submit(meshes, world, clocks, overrides, surface, flags ~= 0, hidden)
         end,
         mesh = function(x, y, z, rgb, clip, seconds, options)
             assert(meshes, "mesh requires draw")
