@@ -1,5 +1,6 @@
 //! Two production Consoles. Each receives only its own action stream. The parent
-//! distributes ephemeral tickets, never gameplay traffic or a predicted result.
+//! distributes ephemeral tickets. The paced delay test also holds unopened
+//! packets in order. Only the Consoles run Game or determine a result.
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

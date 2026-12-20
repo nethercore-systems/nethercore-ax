@@ -1968,7 +1968,8 @@ impl PeerDisplay {
         let request = super::direct::PeerFrame::Redraw {
             correction: self.correction.is_some(),
         };
-        let (previous, next, _) = (peer.step)(request, screen)?;
+        let (previous, next, _) =
+            (peer.step)(request, screen)?.ok_or_else(|| fault("incomplete_presentation"))?;
         if let Some(frame) = &mut self.correction {
             frame.views = vec![previous.ok_or_else(|| fault("incomplete_presentation"))?];
             frame.screen = screen;
@@ -2158,7 +2159,12 @@ impl<'a> Host<'a> {
                 events.set_control_flow(ControlFlow::WaitUntil(due));
                 return Ok(());
             }
-            let batch = peer.advance(tick, origin.elapsed(), seats, screen)?;
+            let Some(batch) = peer.advance(tick, origin.elapsed(), seats, screen)? else {
+                events.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(1),
+                ));
+                return Ok(());
+            };
             let redraw = self
                 .display
                 .record(&scene.generation, current, screen, batch)?;

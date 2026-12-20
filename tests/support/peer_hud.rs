@@ -122,6 +122,72 @@ fn edited() -> String {
 }
 
 #[test]
+fn paced_release() {
+    // Contact at tick 17. Neither Console sees the other seat until it has
+    // sent tick 18. This reaches the prediction limit without a timed sleep.
+    let dir = round(6, &edited());
+    let root = dir.path();
+    let straight = play(root, 20, true, false, false, &[]);
+    let mut pair = ["release.bin", "hold.bin"].map(|seat| {
+        Console::with_options(
+            root,
+            &format!("paced-{seat}"),
+            0,
+            "duel.json",
+            seat,
+            (20, None),
+            &["--paced"],
+        )
+    });
+    let key = ticket();
+    let sockets = [0, 1].map(|i| {
+        let socket = UdpSocket::bind((LOCAL, 0)).unwrap();
+        socket.connect((LOCAL, pair[i].port())).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(6)))
+            .unwrap();
+        pair[i].provision(
+            i as u8,
+            i as u8 + 1,
+            socket.local_addr().unwrap().port(),
+            &key,
+        );
+        socket
+    });
+    // Offer, Ready, the withheld inputs, last input, Done. Forward only
+    // exact opaque datagrams between these two private loopback endpoints.
+    for count in [1, 1, 19, 1, 1] {
+        let mut held = Vec::new();
+        for _ in 0..count {
+            for i in [0, 1] {
+                let mut bytes = [0; 512];
+                let n = sockets[i].recv(&mut bytes).unwrap();
+                held.push((&sockets[1 - i], bytes[..n].to_vec()));
+            }
+        }
+        for (to, bytes) in held {
+            assert_eq!(to.send(&bytes).unwrap(), bytes.len());
+        }
+    }
+    for (console, reference) in pair.iter_mut().zip(straight) {
+        let r = console.finish(0);
+        assert_eq!(r["last_confirmed"], 19);
+        assert_eq!(r["max_depth"], 18);
+        assert_eq!(r["peer"]["peak_unconfirmed"], 18);
+        assert_eq!(r["result"], reference["result"]);
+        for field in [
+            "publications",
+            "hud_trace",
+            "trace_sha256",
+            "sent_bytes",
+            "received_bytes",
+        ] {
+            assert_eq!(r["peer"][field], reference["peer"][field], "{field}");
+        }
+    }
+}
+
+#[test]
 fn confirmed_round() {
     let entry = edited();
     let root = round(60, &entry);

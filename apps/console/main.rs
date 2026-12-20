@@ -11,6 +11,7 @@ mod input;
 #[path = "../shared/launch.rs"]
 mod launch;
 mod launcher;
+mod link;
 #[cfg(windows)]
 mod local;
 mod presentation;
@@ -1069,7 +1070,7 @@ const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
   window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
   check-window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
   check-texture ROM --session FILE --ticks N INPUT [--paced] [--spectator | --local-slots LIST] [--size WxH] [--fit] --out NEW_DIR
-  peer ROM --session FILE --ticks N SCRIPT --bind PORT [--late T] [--no-draw] --out NEW_DIR
+  peer ROM --session FILE --ticks N SCRIPT --bind PORT [--paced | --late T] [--no-draw] --out NEW_DIR
 
 INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
 With SCRIPT or --neutral, window shows the final state until you close it.

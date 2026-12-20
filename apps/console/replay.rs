@@ -3,35 +3,14 @@
 use super::*;
 use ggrs::SessionState;
 use serde::Deserialize;
-use std::{cell::RefCell, path::Path, rc::Rc};
+use std::path::Path;
 
 use launch::RECORDING_BYTES;
 const HEADER: usize = 10 << 20;
 
-#[derive(Default)]
-struct Link {
-    inbox: [Vec<(u8, Message)>; 2],
-    overflow: bool,
-}
-struct Port(u8, Rc<RefCell<Link>>);
-impl NonBlockingSocket<u8> for Port {
-    fn send_to(&mut self, msg: &Message, to: &u8) {
-        let mut link = self.1.borrow_mut();
-        let q = &mut link.inbox[usize::from(*to)];
-        if q.len() == 256 {
-            link.overflow = true;
-        } else {
-            q.push((self.0, msg.clone()));
-        }
-    }
-    fn receive_all_messages(&mut self) -> Vec<(u8, Message)> {
-        std::mem::take(&mut self.1.borrow_mut().inbox[usize::from(self.0)])
-    }
-}
-
 pub struct Sender {
     session: InputSession<()>,
-    link: Rc<RefCell<Link>>,
+    link: link::Link,
     seat: usize,
     arrivals: Vec<u32>,
 }
@@ -50,7 +29,7 @@ impl Sender {
         };
         let mut tick = self.session.tick();
         while self.arrivals.get(tick as usize) == Some(&attempt) {
-            if tick > frame || self.link.borrow().overflow {
+            if tick > frame || self.link.overflow() {
                 return Err(invalid());
             }
             let sample = samples[tick as usize * slots + self.seat];
@@ -70,7 +49,7 @@ impl Sender {
         let mut row = samples[i..i + slots].to_vec();
         row.remove(self.seat);
         let batch = receiver.step(frame, source, &row)?;
-        if self.link.borrow().overflow {
+        if self.link.overflow() {
             return Err(invalid());
         }
         Ok(batch)
@@ -334,24 +313,23 @@ impl Recording {
             return Ok(None);
         };
         let seat = usize::from(slot - 1);
-        let link = Rc::<RefCell<Link>>::default();
+        let link = link::Link::new(256);
         let mut roster = vec![PlayerType::Local; slots];
         roster[seat] = PlayerType::Remote(1);
         let failed = |_| Failure::host("session_failed", "schedule");
         let mut receiver =
-            InputSession::new(&roster, window, source.clone(), Port(0, link.clone()))
-                .map_err(failed)?;
+            InputSession::new(&roster, window, source.clone(), link.port(0)).map_err(failed)?;
         roster.fill(PlayerType::Remote(0));
         roster[seat] = PlayerType::Local;
-        let mut session = InputSession::new(&roster, window, source.clone(), Port(1, link.clone()))
-            .map_err(failed)?;
+        let mut session =
+            InputSession::new(&roster, window, source.clone(), link.port(1)).map_err(failed)?;
         let start = Instant::now();
         while (
             receiver.poll().map_err(failed)?,
             session.poll().map_err(failed)?,
         ) != (SessionState::Running, SessionState::Running)
         {
-            if start.elapsed() >= Duration::from_secs(5) || link.borrow().overflow {
+            if start.elapsed() >= Duration::from_secs(5) || link.overflow() {
                 return Err(Failure::host("sync_timeout", "schedule"));
             }
         }

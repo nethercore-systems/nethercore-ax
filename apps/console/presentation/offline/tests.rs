@@ -372,11 +372,11 @@ fn peer_progress() {
                 assert!(matches!(request, PeerFrame::Redraw { correction: true }));
                 let (tick, saved) = live.game.confirmed_picture(Some(1), screen)?.unwrap();
                 assert_eq!(tick, live.game.frame() - 2);
-                return Ok((
+                return Ok(Some((
                     Some(saved),
                     live.game.draw_at(&[Some(1)], screen)?.pop(),
                     false,
-                ));
+                )));
             };
             let tick = live.game.frame();
             let previous = if matches!(tick, 13 | 17) {
@@ -393,11 +393,11 @@ fn peer_progress() {
                 },
                 |_| {},
             )?;
-            Ok((
+            Ok(Some((
                 previous,
                 live.game.draw_at(&[Some(1)], screen)?.pop(),
                 matches!(tick, 12 | 16),
-            ))
+            )))
         }),
     };
     let mut elapsed = Duration::ZERO;
@@ -405,6 +405,7 @@ fn peer_progress() {
         if !display.required {
             let batch = peer
                 .advance(current.tick + 1, elapsed, &mut seats, screen)
+                .unwrap()
                 .unwrap();
             if display
                 .record(&scene.generation, &mut current, screen, batch)
@@ -552,6 +553,7 @@ fn every_redraw() {
         }
         let samples = vec![crate::Sample::default(); if recorded { count as usize } else { 0 }];
         let mut calls = 0;
+        let mut waits = 0;
         let mut peer = Peer {
             slot: if multi { 2 } else { 1 },
             schema: &schema,
@@ -573,9 +575,15 @@ fn every_redraw() {
                         [(0, 0), (0, 0), (1, 0), (0, 1), (1, 0), (0, 1), (1, 0)][calls as usize]
                     );
                 }
+                // Stall on the first press mid-burst, then retry once more
+                // on the next pump. Both retries must see the same edge.
+                if multi && !recorded && calls == 2 && waits < 2 {
+                    waits += 1;
+                    return Ok(None);
+                }
                 let predicted = Some(calls) == late;
                 calls += 1;
-                Ok((None, None, predicted))
+                Ok(Some((None, None, predicted)))
             }),
         };
         let mut tick = 0;
@@ -586,9 +594,14 @@ fn every_redraw() {
             let start = tick;
             elapsed =
                 elapsed.max(offset + Duration::from_nanos(crate::tick_deadline_ns(tick as u32)));
-            let (frame, step, draw) = peer
+            let Some((frame, step, draw)) = peer
                 .advance(tick, elapsed - offset, &mut seats, Screen::HEADLESS)
-                .unwrap();
+                .unwrap()
+            else {
+                assert_eq!(tick, 2);
+                elapsed += Duration::from_millis(1);
+                continue;
+            };
             let pause = step.2 && !peer.samples.is_empty();
             assert_eq!(step.2, Some(frame) == late);
             if late.is_some_and(|t| start <= t) {
@@ -618,14 +631,15 @@ fn every_redraw() {
         }
         drop(peer);
         assert_eq!(calls, tick);
+        assert_eq!(waits, if multi && !recorded { 2 } else { 0 });
         println!(
             "ticks={count} recorded={recorded} late={late:?} redraws={redraws} elapsed={elapsed:?}"
         );
         assert!(elapsed < crate::TIMEOUT);
     }
 }
-// Two hosts rendezvous for each input. Charge every requested redraw before
-// that host can exchange again. Not a native timing measurement.
+// Recorded-delivery pacing. Charge each redraw before that host can
+// exchange again. This does not model real-time prediction or GPU timings.
 #[test]
 fn paired_redraw() {
     let ms = Duration::from_millis;
