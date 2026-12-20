@@ -350,10 +350,20 @@ impl Command<'_> {
 }
 
 pub(super) fn unsupported(reason: &'static str) -> Failure {
+    if reason == "gpu_wait" {
+        return fault(reason);
+    }
     Failure::new(6, "unsupported", reason, "graphics").phase("presentation")
 }
 fn fault(reason: &'static str) -> Failure {
-    Failure::host(reason, "graphics").phase("presentation")
+    let error = Failure::host(reason, "graphics").phase("presentation");
+    if reason == "gpu_wait" {
+        return error.detail(format!(
+            "GPU wait failed. Limit {} s per wait.",
+            surface::GPU_WAIT.as_secs()
+        ));
+    }
+    error
 }
 
 pub fn usage(b: &Budgets) -> Value {
@@ -811,7 +821,26 @@ impl<'a> Scene<'a> {
     }
 
     fn drain(&self) -> Result<()> {
-        surface::drain(&self.device).map_err(fault)?;
+        let start = Instant::now();
+        surface::drain(&self.device).map_err(|reason| {
+            let field = |key: &str| self.report[key].as_str().unwrap_or("unknown");
+            // Only a bounded printable device name goes to the CLI and Workshop.
+            let adapter: String = field("adapter")
+                .chars()
+                .take(96)
+                .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                .collect();
+            Failure::host(reason, "graphics")
+                .phase("presentation")
+                .detail(format!(
+                    "GPU wait failed after {} ms (limit {} s per wait) on {} {} adapter {}.",
+                    start.elapsed().as_millis(),
+                    surface::GPU_WAIT.as_secs(),
+                    field("backend"),
+                    field("device_type"),
+                    adapter
+                ))
+        })?;
         if self.generation.0.load(Ordering::Acquire) {
             return Err(fault("device_error"));
         }

@@ -1152,7 +1152,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
         limits: json!({"ticks": LIVE_TICKS,
             "vm_heap_bytes": Game::HEAP_BYTES, "base_work": Game::BASE_WORK,
             "work_per_update": Game::UPDATE_WORK, "work_per_view": Game::DRAW_WORK,
-            "call_timeout_seconds": Game::WATCHDOG.as_secs(),
+            "call_timeout_seconds": Game::WATCHDOG.as_secs(), "gpu_wait_seconds": surface::GPU_WAIT.as_secs(),
             "rom_bytes": MAX_PACKAGED_BYTES, "compiler_input_bytes": Game::COMPILER_INPUT,
             "compiler_process_bytes": Game::COMPILER_BYTES, "compiler_cpu_seconds": Game::COMPILER_SECONDS,
             "compiler_timeout_seconds": Game::COMPILER_TIMEOUT.as_secs(), "compiler_reply_bytes": Game::COMPILER_REPLY,
@@ -1308,6 +1308,8 @@ fn main() -> ExitCode {
                         | "adapter"
                         | "software_adapter"
                         | "device"
+                        | "too_large"
+                        | "gpu_wait"
                         | "audio_memory"
                         | "tracker_decode"
                         | "invalid_capture"

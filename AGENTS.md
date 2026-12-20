@@ -14,6 +14,8 @@ Trace all callers before assigning work. Give writer and reviewer the same decis
 
 Follow [ADR 0008](docs/adr/0008-luau-first-applications.md) and [ADR 0029](docs/adr/0029-production-applications.md): Luau application behavior, documented services, justified native capabilities, host-selected grants, isolated Console preview, extensions off until authorized. No editor prerequisite for headless play or compilation. Within approved scope, fix demonstrated defects and arbitrary restrictions from prior work without asking again. A ticket, ADR or golden that encodes the mistake can be corrected with the implementation. Show the failure, update the contract and check real callers. Preserve explicit owner decisions. Ask before changing product scope, replacing core architecture, breaking a supported workflow or changing a deliberate permanent limit.
 
+Keep authoring responsive. Use shared host safeguards for files and memory. Isolate expensive work so it can fail or be cancelled without losing the last good project. Avoid feature-specific quotas on source files, tools and scripts. Playable previews and finished cartridges must obey the same Console rules.
+
 ## Prove it and ship it
 
 Exercise the real workflow early. Run affected checks and a failing control. Keep regression coverage, budget and performance checks, and human gates. Run private diagnostics in automatically cleaned temporary directories and reuse build outputs across revisions. Keep captures only for an explicit handoff or review. Change expected results only for the behavior being corrected. Use [change-specific evidence](docs/design-philosophy.md#change-specific-evidence) for gameplay, presentation, design and retirement.

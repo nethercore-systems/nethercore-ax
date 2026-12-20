@@ -1,9 +1,11 @@
 //! Optional `run` sink. Keep the recording identity CPU-only: the same .axr
 //! replays without a GPU, and a picture request cannot change the input plan.
 use super::*;
-use crate::launch::frames::REQUEST_LIMIT;
 pub(super) use crate::launch::frames::{Request, png_limit};
-use crate::{Game, Run, input, launch::Object};
+use crate::{
+    Game, Run, input,
+    launch::{INPUT_BYTES, Object},
+};
 pub(crate) struct Capture<'a> {
     budgets: &'a Budgets,
     request: Request,
@@ -26,7 +28,7 @@ impl<'a> Capture<'a> {
         budgets: &'a Budgets,
         run: &mut Run<'_>,
     ) -> Result<Self> {
-        let bytes = files::bytes(file, "frames", REQUEST_LIMIT)?;
+        let bytes = files::bytes(file, "frames", INPUT_BYTES)?;
         let request: Request = input::parse(&bytes, "frames")?;
         let n = request.frames.len();
         let (slot, selected) = request
@@ -50,11 +52,13 @@ impl<'a> Capture<'a> {
         let scratch = Game::HEAP_BYTES;
         // Six bounded triples of host-generated names, camera, canvas, hashes
         // and sizes. Leave 32 KiB for CPU identity, result and graphics metrics.
-        let receipt_bound = (32 << 10) + bytes.len() + n * 3072;
+        // The receipt embeds the parsed request. Only its hash depends on source formatting.
+        let compact = serde_json::to_vec(&request).map_err(|_| invalid())?;
+        let receipt_bound = (32 << 10) + compact.len() + n * 3072;
         if receipt_bound > files::REPORT_LIMIT {
             return Err(invalid());
         }
-        run.limits["frames"] = json!({"pictures":Game::MAX_PICTURES,"request_bytes":REQUEST_LIMIT,
+        run.limits["frames"] = json!({"pictures":Game::MAX_PICTURES,"request_bytes":INPUT_BYTES,
             "report_bound":receipt_bound,"pending_bytes":pending*scratch,
             "restore_bytes":scratch,"padded_bytes_each":staging,"png_bytes_each":png,"output_bound":output});
         run.capture = Some(json!({"request":request,"sha256":files::hash(&bytes),
@@ -184,6 +188,12 @@ impl<'a> Capture<'a> {
 }
 
 pub(super) fn failure(mut error: Failure, tick: i32, resources: &str) -> Failure {
+    if error.reason == "gpu_wait"
+        && let Some(detail) = &mut error.detail
+    {
+        detail.push(' ');
+        detail.push_str(resources);
+    }
     error.detail.get_or_insert_with(|| resources.to_owned());
     error.at(tick)
 }

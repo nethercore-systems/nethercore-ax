@@ -19,7 +19,7 @@ use std::{
 
 use launch::{
     Object,
-    frames::{REQUEST_LIMIT, Request, png_limit},
+    frames::{Request, png_limit},
 };
 mod media;
 mod retention;
@@ -204,7 +204,8 @@ pub fn open(
     };
     let project = root.as_path();
     let limits = limit.unwrap_or_else(|| usize::MAX.into());
-    let data = input(project, "tests.json", limits.input_bytes.min(INPUT_BYTES))?;
+    let document_bytes = limits.input_bytes.min(INPUT_BYTES);
+    let data = input(project, "tests.json", document_bytes)?;
     let Object(mut suite): Object<Suite> =
         serde_json::from_slice(&data).map_err(|e| Error::Stage(format!("tests.json: {e}")))?;
     if suite.version != 1 || !(1..=32).contains(&suite.scenarios.len()) {
@@ -288,13 +289,13 @@ pub fn open(
         if let Some(file) = &case.audio {
             launch::leaf(file).map_err(invalid)?;
             if limit.is_some() || selected.is_none_or(|name| name == case.name) {
-                case.mix = Some(input(project, file, launch::AUDIO_PLAN_BYTES)?);
+                case.mix = Some(input(project, file, document_bytes)?);
             }
         }
         if let Some(file) = &case.frames {
             launch::leaf(file).map_err(invalid)?;
             if limit.is_some() || capture && selected.is_none_or(|name| name == case.name) {
-                case.pictures = Some(media::Pictures::read(project, file, case));
+                case.pictures = Some(media::Pictures::read(project, file, case, document_bytes));
             }
         }
         total += usize::from(case.ticks) * case.held.len() * Sample::BYTE_LEN;
@@ -432,15 +433,16 @@ pub fn run(
 impl Run {
     pub fn verify_inputs(&self, tests: &Tests) -> Result<(), Error> {
         tests.verify()?;
+        let document_bytes = tests.limit.input_bytes.min(INPUT_BYTES);
         for Object(case) in &tests.suite.scenarios {
             if self.selection.as_ref().is_some_and(|n| *n != case.name) {
                 continue;
             }
             if self.capture {
-                case.pictures()?.verify(&tests.root)?;
+                case.pictures()?.verify(&tests.root, document_bytes)?;
             }
             if let Some(file) = &case.audio
-                && case.mix.as_ref() != Some(&input(&tests.root, file, launch::AUDIO_PLAN_BYTES)?)
+                && case.mix.as_ref() != Some(&input(&tests.root, file, document_bytes)?)
             {
                 return Err(Error::Stage(format!("{file} changed. Reload tests.")));
             }
@@ -954,8 +956,8 @@ pub fn execute(
                 let capture_error = status.code() == Some(5)
                     && report["exit"] == 5
                     && report["status"] == "host_fault"
-                    && report["reason"] == "audio_memory"
-                    && case.mix.is_some();
+                    && ((report["reason"] == "audio_memory" && case.mix.is_some())
+                        || (report["reason"] == "gpu_wait" && media.is_some()));
                 if (replay_error || capture_error)
                     && let Some(message) = report["detail"].as_str()
                     && message.len() <= 3072

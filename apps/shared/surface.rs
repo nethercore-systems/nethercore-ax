@@ -634,11 +634,13 @@ pub fn select_device(
     Ok((adapter, device, queue))
 }
 
+pub const GPU_WAIT: Duration = Duration::from_secs(5);
+
 pub fn drain(device: &w::Device) -> Result<()> {
     device
         .poll(w::PollType::Wait {
             submission_index: None,
-            timeout: Some(Duration::from_secs(5)),
+            timeout: Some(GPU_WAIT),
         })
         .map_err(|_| "gpu_wait")?;
     Ok(())

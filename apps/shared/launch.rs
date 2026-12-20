@@ -34,7 +34,8 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 }
 
 pub const JSON_LIMIT: usize = 16 << 10;
-pub const AUDIO_PLAN_BYTES: usize = 16 << 10;
+/// Editable test suites, picture requests and mix plans share the Workshop file allowance.
+pub const INPUT_BYTES: usize = 256 << 10;
 // A full script can add 65,535 arrival indices to the editable checks.
 // Allow 10 MiB for the header (eight i32s per tick and up to two attempts
 // per tick), then the complete 16-seat input stream, just under 44 MiB.
@@ -304,6 +305,14 @@ pub fn attach_cli(uses_stdout: bool) {
             }
         }
     }
+}
+
+/// Bounded reads stop at limit + 1. A short read or a changed file may give only a lower bound.
+pub fn input_size(metadata: io::Result<fs::Metadata>, read: usize) -> String {
+    metadata
+        .ok()
+        .filter(|m| regular(m) && m.len() >= read as u64)
+        .map_or_else(|| format!("at least {read}"), |m| m.len().to_string())
 }
 
 pub fn regular(meta: &fs::Metadata) -> bool {
