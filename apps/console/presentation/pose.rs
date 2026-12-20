@@ -84,17 +84,20 @@ fn admission_and_recovery() {
     let installed = [good.report().resident_bytes(), 432, 0];
     assert_eq!(live(), installed);
     let start = good.bytes().len() - good.report().meshes[0].stored;
-    let vertex = 37 + "pickup".len();
-    let skin = vertex + 9 * 44 + 9 * 4;
+    let stream = start + 37 + "pickup".len() + 4;
+    let body = miniz_oxide::inflate::decompress_to_vec_zlib(
+        &good.bytes()[stream..good.bytes().len() - 32],
+    )
+    .unwrap();
+    let skin = 9 * 16 + 9 * 2;
     let binds = skin + 1 + "lift".len() + 4;
     let root = binds + 2 * 64;
     let keys = root + 45 + 2;
     for (at, word, cause) in [
-        (12, f32::NAN.to_bits(), "bounds"),
-        (vertex + 9 * 44, 9, "mesh index"),
-        (vertex + 12, u32::MAX, "index"),
-        (vertex + 28, f32::NAN.to_bits(), "weight"),
-        (vertex + 28, 0, "sum"),
+        (9 * 16, 9, "mesh index"),
+        (6, u32::MAX, "index"),
+        (10, u32::MAX, "weight"),
+        (10, 0, "weight"),
         (binds - 4, u32::MAX, "count"),
         (binds + 60, 0, "inverse bind"),
         (root, 0, "parent"),
@@ -102,10 +105,11 @@ fn admission_and_recovery() {
         (keys + 4, f32::INFINITY.to_bits(), "times"),
         (keys + 12, f32::NAN.to_bits(), "finite"),
     ] {
-        let mut bad = good.bytes().to_vec();
-        bad[start + at..start + at + 4].copy_from_slice(&word.to_le_bytes());
-        let (data, hash) = bad[start..].split_last_chunk_mut::<32>().unwrap();
-        hash.copy_from_slice(&Sha256::digest(data));
+        let mut raw = body.clone();
+        raw[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        let mut bad = good.bytes()[..stream].to_vec();
+        bad.extend(miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1));
+        bad.extend(Sha256::digest(&bad[start..]));
         let message = slot.read_rom(&bad[..], None).unwrap_err().to_string();
         assert!(message.contains(cause), "{at}: {message}");
         assert_eq!(live(), installed);
@@ -203,9 +207,13 @@ fn authored_times_and_bind() {
         (Some(99.), 0.133, 0.482),
     ] {
         skin.sample(time, &mut palette).unwrap();
-        let p = Mat4::from_cols_array(&palette[1])
-            .transform_point3(asset.positions().nth(3).unwrap().into());
+        let pose = Mat4::from_cols_array(&palette[1]);
+        let authored = Vec3::new(0.34, -0.19, 0.);
+        let p = pose.transform_point3(authored);
         assert!(p.distance(Vec3::new(x, y, 0.)) < 1e-6, "{time:?} {p}");
+        // Only the vertex is quantized. Keep the animation oracle at full precision.
+        let packed = pose.transform_point3(asset.positions().nth(3).unwrap().into());
+        assert!(packed.distance(p) < 0.000012, "{time:?} {packed}");
     }
     assert!(skin.sample(Some(f32::NAN), &mut palette).is_err());
     assert!(skin.sample(None, &mut palette[..1]).is_err());
