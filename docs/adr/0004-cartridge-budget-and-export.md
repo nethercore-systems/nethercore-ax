@@ -271,6 +271,8 @@ A nonempty [sky declaration](../luau-reference.md#light-a-scene-with-a-sky) adds
 
 Each block has a positive `u32` directory byte length, the directory, one level-1 zlib stream and SHA-256 over the preceding block bytes. In ascending asset ID order store one byte of ID length, the ID and a little-endian `u16` face side per sky. All names share the mesh and audio namespace. From each power-of-two side derive the [complete mip chain](../render-measurements.md#sky-lighting-44). Store tight RGBA8 sRGB rows by sky, then level from largest to 4 × 4, then face in +X, −X, +Y, −Y, +Z, −Z order. Alpha is unused.
 
+Read each sky face path once. Charge source bytes to the first sky using that path and list the six paths in face order for every ID. Report the compiled mip bytes per sky and the stored block as shared because the cubes compress together.
+
 Check the digest, directory, aggregate resident and planned graphics bytes before inflation. Require exactly the derived output length with no trailing stream data. The directory stays resident for restarts. Release pixel storage after a successful upload and drain. Distribute the [assetc-ibl notice](../assetc-ibl-LICENSE.txt) with the exporter.
 
 ## Export a script project

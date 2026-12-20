@@ -256,13 +256,23 @@ impl Report {
             let s = &self.skies;
             writeln!(
                 f,
-                "skies srgb8-ggx original={} compiled={} stored={} resident={} planned_gpu={}",
+                "skies srgb8-ggx original={} compiled={} stored={} resident={} planned_gpu={} sources=first-use compression=shared-zlib",
                 s.original,
                 s.pixels,
                 s.stored,
                 s.directory + s.pixels,
                 s.pixels
             )?;
+            for sky in &s.assets {
+                writeln!(
+                    f,
+                    "sky id={} original={} compiled={} stored=shared faces={}",
+                    sky.id,
+                    sky.original,
+                    sky.compiled,
+                    sky.faces.join(",")
+                )?;
+            }
         }
         if self.model_bytes != 0 {
             writeln!(
@@ -326,10 +336,14 @@ impl Report {
                 f,
                 "\nmodels: remove unused tracks or simplify animation keys"
             )?;
-        } else if size > MAX_PACKAGED_BYTES && self.skies.stored == largest {
+        } else if size > MAX_PACKAGED_BYTES
+            && self.skies.stored == largest
+            && let Some(sky) = self.skies.assets.iter().max_by_key(|s| s.compiled)
+        {
             write!(
                 f,
-                "\nax.toml [skies]: reduce face dimensions or remove unused skies"
+                "\nax.toml [skies.{}]: reduce face dimensions of the largest compiled sky or remove unused skies",
+                sky.id
             )?;
         } else if size > MAX_PACKAGED_BYTES && self.atlas_bytes == largest {
             write!(

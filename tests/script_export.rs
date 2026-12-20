@@ -130,10 +130,26 @@ fn sky_only_cartridge_releases_pixels_after_upload_and_can_be_reloaded() {
         image.write_image_data(&[30 * i as u8; 8 * 8 * 3]).unwrap();
         image.finish().unwrap();
     }
+    let pixels = 6 * (8 * 8 + 4 * 4) * 4;
+    // Reuse one face within a second sky. The first sky owns the source
+    // bytes, but every cube still needs its full set of compiled levels.
+    let mut shared = format!("{config}\n[skies.noon]\n");
+    let mut limits = ax_core::cartridge::export::SourceLimits::from(usize::MAX);
+    limits.artwork_bytes = 0;
+    for name in faces {
+        shared.push_str(&format!("{name} = 'px.png'\n"));
+        limits.artwork_bytes += fs::read(dir.join(format!("{name}.png"))).unwrap().len();
+    }
+    fs::write(dir.join("ax.toml"), shared).unwrap();
+    let both = ax_core::cartridge::export::build_with_limit(&dir, limits).unwrap();
+    assert_eq!(both.report().skies.original, limits.artwork_bytes);
+    assert_eq!(both.report().skies.pixels, pixels * 2);
+    assert!(both.to_string().contains(&format!(
+        "sky id=noon original=0 compiled={pixels} stored=shared"
+    )));
     fs::write(dir.join("ax.toml"), config).unwrap();
     let build = build(&dir).unwrap();
     fs::remove_dir_all(dir).unwrap();
-    let pixels = 6 * (8 * 8 + 4 * 4) * 4;
     assert_eq!(build.report().planned_graphics(), pixels);
     let b = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&b);
