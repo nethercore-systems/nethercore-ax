@@ -148,9 +148,13 @@ local batches = {
         q[7] = 1; assert(ax.query(q)[1] == nil)
         local small = 1
         for i=1,130 do small /= 2 end
-        bad(3,{small,0}); bad(5,small)
-        q = request(); q[4] = {1,small*small}
+        bad(5,small)
+        q = request(); q[3] = {small,0}; q[4] = {1,small*small}
         assert(ax.query(q)[1][1]==2)
+        q[6] = {{"box",1,1,{3,-small},{1,1},small}}
+        assert(ax.query(q)[1][1]==2)
+        q[6] = {{"box",1,1,{0,0},{small,1}}}
+        reject("invalid",q)
     end,
     function()
         for dim=2,3 do

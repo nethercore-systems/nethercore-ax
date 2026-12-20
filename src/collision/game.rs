@@ -3,7 +3,7 @@
 mod balls;
 mod hull;
 mod solids;
-use super::{flush_tiny, parry_boxes::BoxRay, valid};
+use super::{flush_tiny, parry_boxes::BoxRay};
 use crate::host::Meter;
 use balls::{Ball, Op};
 use hull::Hull;
@@ -356,24 +356,22 @@ fn unsigned(n: f64) -> Result<u32> {
 }
 
 fn component(n: f64) -> Result<f32> {
-    let x = n as f32;
-    (valid(x) && (n == 0.0 || x != 0.0))
-        .then_some(x + 0.0)
-        .ok_or(INVALID)
+    let x = flush_tiny(n as f32);
+    (x.abs() <= 1_048_576.0).then_some(x).ok_or(INVALID)
+}
+
+// A distance cap or a required zero must not change meaning on conversion.
+fn strict_component(n: f64) -> Result<f32> {
+    let x = component(n)?;
+    (n == 0.0 || x != 0.0).then_some(x).ok_or(INVALID)
 }
 
 unsafe fn vector(l: State, index: usize, dim: usize) -> Result<[f32; 3]> {
     unsafe { components(l, index, dim, component) }
 }
 
-// Aim, motion and rotation can settle one axis at a time.
-fn axis_component(n: f64) -> Result<f32> {
-    let x = flush_tiny(n as f32);
-    valid(x).then_some(x).ok_or(INVALID)
-}
-
 unsafe fn quaternion(l: State, index: usize) -> Result<[f32; 4]> {
-    unsafe { components(l, index, 4, axis_component) }
+    unsafe { components(l, index, 4, component) }
 }
 
 unsafe fn components<const N: usize>(
@@ -452,9 +450,9 @@ unsafe fn request(l: State, header: &mut Budget<'_>) -> Result<Request> {
                 return header.field("normal", Err(INVALID));
             }
             let convert = if op == Op::Sweep {
-                axis_component
-            } else {
                 component
+            } else {
+                strict_component
             };
             let motion = header.field("motion", components(l, 5, dim, convert))?;
             if op != Op::Sweep && motion != [0.0; 3] {
@@ -479,8 +477,8 @@ unsafe fn request(l: State, header: &mut Budget<'_>) -> Result<Request> {
                     tag(l, 10, |name| (name == b"normal").then_some(())),
                 )?;
             }
-            let direction = header.field("direction", components(l, 4, dim, axis_component))?;
-            let limit = header.field("distance", number(l, 5).and_then(component))?;
+            let direction = header.field("direction", vector(l, 4, dim))?;
+            let limit = header.field("distance", number(l, 5).and_then(strict_component))?;
             if limit < 0.0 {
                 return header.field("distance", Err(INVALID));
             }
