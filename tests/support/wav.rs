@@ -192,11 +192,14 @@ fn tagged_master() {
     padded[4..8].copy_from_slice(&((original.len() + 2) as u32).to_le_bytes());
     fs::write(&path, &padded).unwrap();
     catalog.reload().unwrap();
-    let (cart, reads) = Inputs::compile(dir, limits).unwrap();
+    let (cart, mut reads) = Inputs::compile(dir, limits).unwrap();
     assert_eq!(plain.bytes(), cart.bytes());
     assert_eq!(cart.report().streams.assets[0].original, padded.len());
     reads.verify(dir, limits).unwrap();
-    for at in [44, 58, padded.len() - 1] {
+    reads.verify_for_refresh(dir, limits).unwrap();
+    // A changed channel count can also invalidate the header. Both callers
+    // should still identify the file that changed while the worker ran.
+    for at in [22, 44, 58, padded.len() - 1] {
         padded[at] ^= 1;
         fs::write(&path, &padded).unwrap();
         assert!(
@@ -205,6 +208,8 @@ fn tagged_master() {
                 .unwrap_err()
                 .contains("theme.wav changed")
         );
+        let message = reads.verify_for_refresh(dir, limits).unwrap_err();
+        assert!(message.contains("theme.wav changed"), "{message}");
         padded[at] ^= 1;
     }
     for bad in [*b"data\x02\0\0\0", *b"LIST\xff\xff\xff\xff"] {

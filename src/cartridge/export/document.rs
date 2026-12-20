@@ -301,10 +301,13 @@ impl Inputs {
                     format!("{name} exceeds the import allowance"),
                 ));
             }
+            // Header reuse is optional. The full comparison below owns the
+            // publication decision and names the changed file even if its
+            // replacement is no longer a valid recording.
             if READS.with_borrow(Option::is_some)
                 && super::streams::source_name(&name)
-                && let Some(headers) =
-                    super::streams::wav_headers(root, &name, limits, Work::default())?
+                && let Ok(Some(headers)) =
+                    super::streams::wav_headers(root, &name, limits, Work::default())
             {
                 observe_headers(&name, headers);
             }
