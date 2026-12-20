@@ -317,18 +317,30 @@ def capture(root, console, exporter, profile='software-vulkan'):
     assert missing['capture']['effective'] == [] and missing['reason'] == 'adapter'
     assert profile in missing['detail'] and 'vulkaninfo' in missing['detail']
 
-    for i, invalid in enumerate([dict(texture='unknown'), dict(buffer=['vertices',4,8]),
-                                 dict(buffer=['indices',4,3]), dict(buffer=['indices',65536,4]),
-                                 dict(buffer=['indices',0,65540]), dict(view='slot:3'),
-                                 dict(frames=[dict(at='confirmed:4')]), dict(frames=frames*2),
-                                 dict(buffer=['indices', 2**64 - 4, 8]), dict(size=[0,256]),
-                                 dict(frames=frames[::-1]), dict(frames=[frames[0]]*2),
-                                 dict(frames=[dict(at='initial', pixels=[[w,0,[0,0,0,0],0]])]),
-                                 dict(frames=[dict(at='confirmed:00')]), dict(profile='other'),
-                                 dict(frames=[]), dict(frames=[['initial',[]]]),
-                                 dict(frames=[dict(at='initial',pixels=[[1,1,[0,0,0,0],0]]*33)]),
-                                 dict(frames=[dict(at='initial'+' '*4096)])]):
-        assert not run(f'invalid-{i}', 2, spec=dict(request, **invalid))['initialized']
+    for i, (invalid, detail) in enumerate([
+            (dict(texture='unknown'), 'texture'),
+            (dict(buffer=['vertices',4,8]), 'indices'),
+            (dict(buffer=['indices',4,3]), 'length 3'),
+            (dict(buffer=['indices',65536,4]), 'offset 65536'),
+            (dict(buffer=['indices',0,65540]), 'length 65540'),
+            (dict(view='slot:3'), 'view'),
+            (dict(frames=[dict(at='confirmed:4')]), '0 to 3'),
+            (dict(frames=frames*2), '10 frames. Select 1 to 6'),
+            (dict(buffer=['indices', 2**64 - 4, 8]), 'buffer offset'),
+            (dict(size=[0,256]), '0x256'),
+            (dict(frames=frames[::-1]), 'Frame 2'),
+            (dict(frames=[frames[0]]*2), 'Frame 2'),
+            (dict(frames=[dict(at='initial', pixels=[[w,0,[0,0,0,0],0]])]), 'pixel 1'),
+            (dict(frames=[dict(at='confirmed:00')]), 'unpadded'),
+            (dict(profile='other'), 'profile'),
+            (dict(frames=[]), '0 frames'),
+            (dict(frames=[dict(at='initial',pixels=[[1,1,[0,0,0,0],0]]*33)]), '33 pixels')]):
+        refusal = run(f'invalid-{i}', 2, spec=dict(request, **invalid))
+        assert not refusal['initialized'] and refusal['reason'] == 'invalid_capture'
+        assert detail in refusal['detail']
+    for reason, bad in [('invalid_json', [['initial',[]]]), ('too_large', [dict(at='initial'+' '*4096)])]:
+        refusal = run(reason, 2, spec=dict(request, frames=bad))
+        assert not refusal['initialized'] and refusal['reason'] == reason
     for width, height, limit in [(4096,4096,'24 MiB'), (1024,768,'48 MiB')]:
         refusal = run(f'oversize-{width}', 2, spec=dict(request, size=[width,height]))
         assert not refusal['initialized'] and refusal['reason'] == 'invalid_capture'

@@ -33,10 +33,16 @@ impl<'a> Capture<'a> {
             .selection(ticks, slots)
             .map_err(|detail| invalid().detail(detail))?;
         let (staging, png, output) = request.capture_bytes();
-        if let Some((_, offset, len)) = &request.buffer
-            && *offset + *len > rom.mesh().ok_or_else(invalid)?.indices().len() as u64 * 4
-        {
-            return Err(invalid());
+        if let Some((_, offset, len)) = &request.buffer {
+            let mesh = rom.mesh().ok_or_else(|| {
+                invalid().detail("This ROM has no mesh. Omit the indices buffer.".into())
+            })?;
+            let available = mesh.indices().len() as u64 * 4;
+            if *offset + *len > available {
+                return Err(invalid().detail(format!(
+                    "Requested indices buffer offset {offset} and length {len}. The first mesh has {available} bytes available."
+                )));
+            }
         }
         // Separate VM image budget (not cartridge pools): rollback history stays
         // live alongside selected images, one draw/observe scratch and the VM.
