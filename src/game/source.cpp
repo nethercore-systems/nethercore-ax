@@ -42,7 +42,8 @@ struct Policy : AstVisitor {
         return node->op != AstExprUnary::Op::Len || reject(node->location, "Game does not support #. Keep an explicit count for arrays or use string.len for bytes");
     }
     bool arithmetic(AstExprBinary::Op op, Location location) {
-        return op != AstExprBinary::Op::Pow || reject(location, "Game does not support ^ or ^=");
+        return op != AstExprBinary::Op::Pow || reject(location,
+            "Game does not support ^ or ^=. For bit flags use bit32.lshift(1, n) with n from 0 to 31. See Game.md for numbers and masks.");
     }
     bool visit(AstExprBinary* node) override { return arithmetic(node->op, node->location); }
     bool visit(AstStatCompoundAssign* node) override { return arithmetic(node->op, node->location); }

@@ -40,6 +40,8 @@ local dx, dy = math.cos(heading), math.sin(heading)
 
 `math.random()`, `math.random(upper)` and `math.random(lower, upper)` draw from the same session-seeded stream as `ax.random_u16()`. The first form draws a real. The others draw integers in inclusive ranges starting at 1 or the specified lower bound. Use numeric bounds that truncate to signed 32-bit integers. An empty interval or the entire signed range fails. Only the host can seed the stream. Calls made while drawing are discarded.
 
+Use `bit32.lshift(1, seat - 1)` for a flag per seat. The first three seats give `1`, `2` and `4`. Combine flags with `seen = bit32.bor(seen, flag)` so seeing the same player twice keeps the same bit set. Shift a single bit by 0 through 31. For a square, use `x * x`. Game rejects `^` and `^=` even for integer powers.
+
 Use `bit32` for 32-bit masks, shifts, rotations, field operations, bit counts and byte swaps. For example, `bit32.btest(ax.input(slot).buttons.held[1], 0x05)` in `update()` checks whether button 1 or 3 is down. Pass numbers, including signed values. Word arguments must lie in [−2⁶³, 2⁶³), shifts and rotations strictly between −2³¹ and 2³¹. Fractions truncate toward zero. A field starts at bit 0–31 with positive width and must fit in the word. Invalid arguments stop the call. [Numeric checks and build scope](core-vm.md#game-numeric-libraries) apply to this development build.
 
 ## Game

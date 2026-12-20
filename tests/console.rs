@@ -598,6 +598,12 @@ fn staged_examples_use_portable_projects_and_fresh_outputs() {
     assert_eq!(hash(&entry), bad);
     assert!(cli("play private-workspace two", false).contains("main.luau:2:"));
     assert!(!c.root.join("two").exists());
+    c.put("main.luau", round.replace("reward = 1", "reward = 2^0"));
+    let hint = cli("check private-workspace two", false);
+    assert!(
+        hint.contains("main.luau:2:") && hint.contains("bit32.lshift") && hint.contains("Game.md")
+    );
+    assert!(!c.root.join("two").exists());
     c.put("main.luau", round.replace("reward = 1", "reward = 2"));
     cli("check private-workspace one", false);
     cli("check private-workspace two", true);
