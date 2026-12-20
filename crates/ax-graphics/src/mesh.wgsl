@@ -307,7 +307,10 @@ fn direct_light(b: Brdf, l: vec3f, radiance: vec3f) -> vec3f {
 fn local_light(b: Brdf, s: Surface, index: u32) -> vec3f {
     let offset = 50u + 3u * index;
     let source = bitcast<vec4f>(grid[offset]);
-    let delta = (source.xyz - s.offset_sign.xyz) - s.point;
+    // Keep the two large translations in the same subtraction. With
+    // plain subtraction RTX Vulkan can round offset + point first,
+    // enough to shadow a 55 mm block with its own front face.
+    let delta = fma(vec3f(-1), s.point, source.xyz - s.offset_sign.xyz);
     let d2 = dot(delta, delta);
     if d2 == 0 || d2 >= source.w * source.w { return vec3f(0); }
     let l = delta * inverseSqrt(d2);
