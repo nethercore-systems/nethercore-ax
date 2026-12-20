@@ -126,9 +126,11 @@
       "rawset",
       "select",
       "string",
+      "string.format",
       "string.len",
       "table",
       "table.clone",
+      "tostring",
       "type",
       "typeof"
     ],

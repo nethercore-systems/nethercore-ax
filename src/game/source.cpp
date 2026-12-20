@@ -33,7 +33,6 @@ struct Policy : AstVisitor {
         return true;
     }
     static constexpr auto reservedClass = "Game reserves the name class";
-    static constexpr auto backticks = "Game does not support backtick strings. Use quoted strings";
     // Luau's inext increments a signed int. Keep the generator and its
     // initial index inside the loop. Only the exact callee may read ipairs.
     // A loop variable's typeof annotation can itself contain another loop.
@@ -57,7 +56,6 @@ struct Policy : AstVisitor {
         return true;
     }
     bool visit(AstStatClass* node) override { return reject(node->location, reservedClass); }
-    bool visit(AstExprInterpString* node) override { return reject(node->location, backticks); }
     bool visit(AstExprUnary* node) override {
         return node->op != AstExprUnary::Op::Len || reject(node->location, "Game does not support #. Use ipairs for ordered arrays, an explicit count for gaps or string.len for bytes");
     }
@@ -77,8 +75,7 @@ extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_
         Allocator allocator;
         AstNameTable names(allocator);
         Policy policy;
-        // The AST erases some spellings (including backticks without substitutions)
-        // and doesn't visit every binding or attribute. Use upstream tokens for those.
+        // The AST doesn't visit every binding or attribute. Use upstream tokens for those.
         Lexer lexer(text, size, names);
         for (;;) {
             const Lexeme& token = lexer.next(false, true);
@@ -93,8 +90,6 @@ extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_
                 if (name == "class")
                     policy.reject(token.location, Policy::reservedClass);
             }
-            if (token.type == Lexeme::InterpStringSimple)
-                policy.reject(token.location, Policy::backticks);
             if (token.type == Lexeme::Attribute || token.type == Lexeme::AttributeOpen)
                 policy.reject(token.location, "Game does not support attributes");
         }

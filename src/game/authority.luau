@@ -15,9 +15,55 @@ end
 -- Luau 748 converts words through a signed 64-bit cast and positions through
 -- a signed int. Check the cast domain before calling the original functions.
 -- In particular, an INT_MIN displacement can be negated by the shift helpers.
-local function word(v)
-    assert(type(v) == "number" and v >= -0x8000000000000000 and v < 0x8000000000000000)
+local function word(v, message)
+    assert(type(v) == "number" and v >= -0x8000000000000000 and v < 0x8000000000000000, message)
     return v
+end
+
+-- Luau also formats object addresses. Keep its scalar conversion, including
+-- the same number spelling used by concatenation.
+local function printable(v)
+    local kind = type(v)
+    return kind == "string" or kind == "number" or kind == "boolean" or kind == "nil"
+end
+
+local function scalar_text(...)
+    assert(printable(...), "tostring expects a number, string, boolean or nil")
+    return tostring(...)
+end
+
+local function format(pattern, ...)
+    assert(type(pattern) == "string", "string.format expects a format string")
+    local values, i = {...}, 0
+    -- Visit each conversion once. Luau checks widths and precision, formats
+    -- the arguments and preserves literal bytes, including embedded NUL.
+    for form, code in string.gmatch(pattern, "%%([-+ #.0-9]*)(.?)") do
+        if code == "%" and form == "" then continue end
+        i += 1
+        local v = values[i]
+        if code == "*" then
+            assert(form == "" and printable(v), "string.format %* expects a scalar")
+        elseif code == "d" or code == "i" then
+            assert(not string.find(form, "#", 1, true), "string.format cannot use # with %d or %i")
+            word(v, "string.format %d and %i expect a number in the signed 64-bit range")
+        elseif code == "o" or code == "u" or code == "x" or code == "X" then
+            assert(not string.find(form, if code == "u" then "[+ #]" else "[+ ]"),
+                "string.format cannot use these flags with an unsigned number")
+            assert(type(v) == "number" and v >= -0x8000000000000000 and v < 18446744073709551616,
+                "string.format unsigned conversions expect a number from -2^63 up to but excluding 2^64")
+        elseif code == "s" or code == "c" then
+            assert(not string.find(form, "[+ #]") and not string.find(form, "^%-*0"),
+                "string.format accepts only the - flag for %s and %c")
+            if code == "c" then
+                assert(not string.find(form, ".", 1, true), "string.format %c cannot use precision")
+                assert(type(v) == "number" and v >= -2147483648 and v < 2147483648,
+                    "string.format %c expects a number in the signed 32-bit range")
+            end
+        elseif code ~= "q" then
+            error("string.format supports integers, characters, strings and %* for scalars")
+        end
+    end
+    return string.format(pattern, ...)
 end
 
 local function unary(op)
@@ -759,7 +805,8 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
     env.rawget, env.rawset, env.rawequal = rawget, rawset, rawequal
     env.math, env.bit32 = numbers, bits
     env.table = table.freeze({clone = table.clone})
-    env.string = table.freeze({len = string.len})
+    env.tostring = scalar_text
+    env.string = table.freeze({len = string.len, format = format})
     -- Primitive method lookup must use exactly the same grants as string.*.
     local methods = getmetatable("")
     methods.__index = env.string

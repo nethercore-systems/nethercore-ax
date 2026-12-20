@@ -30,6 +30,7 @@ local text = [==[require('absent')
 --@import fake missing]==] -- trailing comment isn't an import
 assert(text == "require('absent')\n--@module editor 1\n--@import fake missing")
 local points = if (counter.value :: number) == 4 then 3_0e-1 else 0
+assert(`{counter.value} at 100%: {points}` == string.format("%d at 100%%: %d", 4, points))
 "#;
     let entry = format!(
         "{prefix}{}",
@@ -274,11 +275,11 @@ fn linked_game_modules() {
                 ),
                 ("--@module game 1\n--!native\nreturn 1", "counter.luau:2:"),
                 (
-                    "--@module game 1\ntype A = typeof(`text`)",
+                    "--@module game 1\ntype A = typeof(`{ipairs}`)",
                     "counter.luau:2:",
                 ),
                 (
-                    "--@module game 1\ntype A = typeof(`id {1}`)",
+                    "--@module game 1\ntype A = typeof(`id {2^3}`)",
                     "counter.luau:2:",
                 ),
                 (

@@ -307,6 +307,18 @@ fn decision(profile: &str, path: &str) -> Value {
             "native byte length",
             "docs/core-vm.md #344",
         ),
+        "tostring" if game => (
+            "modified",
+            "formatting",
+            "native scalar text without object identity",
+            "docs/core-vm.md #344",
+        ),
+        "string.format" | "@meta.string.__index.format" if game => (
+            "modified",
+            "formatting",
+            "checked integer, text and scalar formats",
+            "docs/core-vm.md #344",
+        ),
         "math" if game => (
             "modified",
             "math",

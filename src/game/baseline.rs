@@ -197,12 +197,20 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
             let mut same = true;
             lua_pushnil(l);
             while lua_next(l, -2) != 0 {
-                // Numbers are pinned by value in access.rs. Only random has an
-                // integer conversion guard in the Game math table.
+                // Numbers are pinned by value in access.rs. Game guards
+                // conversion domains before calling these two native functions.
                 let guarded = game
-                    && library == c"math"
                     && lua_type(l, -2) == LUA_TSTRING
-                    && CStr::from_ptr(lua_tostring(l, -2)) == c"random";
+                    && matches!(
+                        (
+                            library.to_bytes(),
+                            CStr::from_ptr(lua_tostring(l, -2)).to_bytes()
+                        ),
+                        (b"math", b"random") | (b"string", b"format")
+                    );
+                if guarded {
+                    same &= lua_type(l, -1) == LUA_TFUNCTION && lua_iscfunction(l, -1) == 0;
+                }
                 if !(guarded || library == c"math" && lua_type(l, -1) == LUA_TNUMBER) {
                     lua_pushvalue(l, -2);
                     lua_rawget(l, -5);
@@ -307,7 +315,7 @@ fn restore_replays_game_rng_not_document_state() {
         r#"
         assert(not editor_clock and not project and not math.randomseed)
         assert(not string.rep and not ("").rep and not table.clear)
-        local clone, len = table.clone, string.len
+        local clone, len, fmt, label = table.clone, string.len, ("").format, tostring
         assert(random_u16 == ax.random_u16)
         return {init=function() end, draw=function() end, update=function()
             local x='x'
@@ -317,7 +325,10 @@ fn restore_replays_game_rng_not_document_state() {
             assert(copy.buttons == input.buttons)
             copy.buttons = nil
             assert(input.buttons and len(x) == 524288 and x:len() == len(x))
-            ax.finish_match({scores={random_u16(), math.random(0,65535)}})
+            local a, b = random_u16(), math.random(0,65535)
+            assert(fmt("%d:%d", a, b) == label(a)..":"..label(b))
+            assert(fmt("%s", x) == x)
+            ax.finish_match({scores={a, b}})
         end}
     "#,
         Delivery::OfflineReplay,
@@ -790,6 +801,13 @@ fn game_operations_match_the_linked_interpreter() {
         local bytes = "Dü中\0X"
         assert(bytes.len == string.len and bytes:len() == 8 and string.len(bytes) == 8)
         assert(("\255\0\128"):len() == 3 and string.len("") == 0 and string.len(12345) == 5)
+        local label, fmt = tostring, ("").format
+        assert(label(18) == "18" and label(-0.25) == "-0.25")
+        assert(label(nil) == "nil" and label(false) == "false" and label(bytes) == bytes)
+        assert(fmt == string.format and fmt("bell%d", 18) == "bell18")
+        assert(("%02i:%02d • %s %%"):format(3, 7.9, bytes) == "03:07 • " .. bytes .. " %")
+        assert(fmt("%* %* %* %#x %08X", true, nil, 0.125, 42, 65535) == "true nil 0.125 0x2a 0000FFFF")
+        assert(fmt("%c%u/%o\0%d", 0, -1, 8, -0x8000000000000000) == "\00018446744073709551615/10\0-9223372036854775808")
         local part = {visible=true}
         local original = {part, nil, part, lamp=part}
         original.self = original
@@ -861,7 +879,10 @@ fn game_operations_match_the_linked_interpreter() {
         local bits = bit32.replace(bit32.lrotate(-2.9, 33), 0, 4, 9)
     "#;
     let native = raw(&format!(
-        "math.randomseed(2)\n{cases}\nreturn {{probe={{n=n,a=a,b=b,bits=bits,next=math.random(0,65535)}}}}"
+        "math.randomseed(2)\n{cases}\n\
+         local t,u = {{}},{{}}\n\
+         assert(tostring(t) ~= tostring(u) and string.format('%*', t) == tostring(t))\n\
+         return {{probe={{n=n,a=a,b=b,bits=bits,next=math.random(0,65535)}}}}"
     ));
     let value = |k: &str| native[&format!("probe.{k}")]["value"].as_str().unwrap();
     let source = format!(
