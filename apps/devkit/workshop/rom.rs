@@ -126,6 +126,19 @@ fn lines(v: &Value) -> Vec<String> {
                 m["roughness"], m["metallic"]
             ));
             rows.push(format!("  Emissive RGB {}", m["emissive"]));
+            if let Some(scale) = m.get("normal_scale") {
+                rows.push(format!("  Normal scale {scale}"));
+            }
+            if let Some(strength) = m.get("occlusion_strength") {
+                rows.push(format!("  Occlusion strength {strength}"));
+            }
+            if let Some(s) = m.get("specular") {
+                rows.push(format!(
+                    "  Specular RGB {} / layer {}",
+                    s["color"], s["color_map"]
+                ));
+                rows.push(format!("  Strength {} / layer {}", s["factor"], s["map"]));
+            }
             if let Some(t) = m.get("transmission") {
                 rows.push(format!(
                     "  Transmission {} / layer {}",

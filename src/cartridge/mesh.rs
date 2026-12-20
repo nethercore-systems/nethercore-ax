@@ -234,8 +234,8 @@ impl<'a> StaticMesh<'a> {
 
     pub fn planned_graphics(&self) -> usize {
         self.data.len()
-            + if self.material.is_some_and(|m| !m.uv.is_identity()) {
-                TextureTransforms::GPU_BYTES
+            + if self.material.is_some_and(|m| m.needs_uniform()) {
+                size_of::<ax_graphics::MaterialUniform>()
             } else {
                 0
             }
@@ -389,6 +389,32 @@ pub struct Transmission {
     pub map: u32,
 }
 
+/// Dielectric reflectance. Color uses sRGB texture RGB, strength uses linear alpha.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct Specular {
+    pub color: [f32; 3],
+    pub factor: f32,
+    pub color_map: u32,
+    pub map: u32,
+}
+
+impl Specular {
+    pub const DEFAULT: Self = Self {
+        color: [1.; 3],
+        factor: 1.,
+        color_map: 0,
+        map: 0,
+    };
+
+    fn last_layer(self) -> u32 {
+        self.color_map.max(self.map)
+    }
+}
+
+fn unit_factor(value: &f32) -> bool {
+    *value == 1.
+}
+
 /// Linear glTF factors. Absent channels have no layer and cost no texels.
 /// One-based layers in base, occlusion/roughness/metallic, normal, emissive order.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
@@ -402,6 +428,12 @@ pub struct ImportedMaterial {
     pub alpha_cutoff: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transmission: Option<Transmission>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub specular: Option<Specular>,
+    #[serde(skip_serializing_if = "unit_factor")]
+    pub normal_scale: f32,
+    #[serde(skip_serializing_if = "unit_factor")]
+    pub occlusion_strength: f32,
     pub roughness: f32,
     pub metallic: f32,
     pub maps: [u32; 4],
@@ -423,6 +455,9 @@ impl ImportedMaterial {
         unlit: false,
         alpha_cutoff: None,
         transmission: None,
+        specular: None,
+        normal_scale: 1.,
+        occlusion_strength: 1.,
         roughness: 1.,
         metallic: 1.,
         maps: [1, 2, 3, 0],
@@ -439,27 +474,55 @@ impl ImportedMaterial {
         cutoff == 0. || (cutoff > 0. && cutoff.is_normal())
     }
 
-    pub(super) fn layer_count(self) -> u32 {
+    fn scaled_maps(&self) -> bool {
+        self.normal_scale != 1. || self.occlusion_strength != 1.
+    }
+
+    pub fn needs_uniform(&self) -> bool {
+        self.specular.is_some() || self.scaled_maps() || !self.uv.is_identity()
+    }
+
+    pub fn uniform(&self) -> Option<ax_graphics::MaterialUniform> {
+        self.needs_uniform().then(|| {
+            let s = self.specular.unwrap_or(Specular::DEFAULT);
+            let [r, g, b] = s.color;
+            ax_graphics::MaterialUniform {
+                uv: self.uv.rows(),
+                specular: [r, g, b, s.factor],
+                specular_maps: [s.color_map, s.map],
+                normal_scale: self.normal_scale,
+                occlusion_strength: self.occlusion_strength,
+            }
+        })
+    }
+
+    pub(super) fn layer_count(&self) -> u32 {
         self.maps
             .into_iter()
             .max()
             .unwrap()
             .max(self.transmission.map_or(0, |t| t.map))
+            .max(self.specular.map_or(0, Specular::last_layer))
     }
 
     // Sharing depends on physical layers. Emission can sample base, and
     // transmission can sample any layer already carrying the right red.
-    fn layers(self) -> [u32; 5] {
+    fn layers(&self) -> [u32; 6] {
         let [base, orm, normal, emission] = self.maps;
-        let extra = self
-            .transmission
-            .filter(|t| t.map > self.maps.into_iter().max().unwrap());
+        let last = self.maps.into_iter().max().unwrap();
+        let glass = self.transmission.map_or(0, |t| t.map);
+        let specular = self.specular.map_or(0, Specular::last_layer);
         [
             base,
             orm,
             normal,
             if emission == base { 0 } else { emission },
-            extra.map_or(0, |t| t.map),
+            if glass > last { glass } else { 0 },
+            if specular > last.max(glass) {
+                specular
+            } else {
+                0
+            },
         ]
     }
 
@@ -476,6 +539,8 @@ impl ImportedMaterial {
     const UNLIT: u8 = Self::MASK | 2;
     const MIXED_FILTER: u8 = Self::MASK | 3;
     const TRANSFORMS: u8 = Self::MASK | 4;
+    const SPECULAR: u8 = Self::MASK | 5;
+    const MAP_FACTORS: u8 = Self::MASK | 6;
 
     fn write(self, bytes: &mut Vec<u8>) {
         bytes.extend(
@@ -509,6 +574,21 @@ impl ImportedMaterial {
             bytes.push(Self::MASK);
             bytes.extend(cutoff.to_le_bytes());
         }
+        if let Some(s) = self.specular {
+            bytes.push(Self::SPECULAR);
+            bytes.extend(
+                s.color
+                    .into_iter()
+                    .chain([s.factor])
+                    .flat_map(f32::to_le_bytes),
+            );
+            bytes.extend([s.color_map as u8, s.map as u8]);
+        }
+        if self.scaled_maps() {
+            bytes.push(Self::MAP_FACTORS);
+            bytes.extend(self.normal_scale.to_le_bytes());
+            bytes.extend(self.occlusion_strength.to_le_bytes());
+        }
         if !self.uv.is_identity() {
             bytes.push(Self::TRANSFORMS);
             self.uv.write(bytes);
@@ -523,58 +603,83 @@ impl ImportedMaterial {
     }
 
     fn take(bytes: &mut &[u8]) -> Result<Self, &'static str> {
-        let (data, rest) = bytes
-            .split_first_chunk::<25>()
+        let (data, mut tail) = bytes
+            .split_first_chunk::<24>()
             .ok_or("short mesh material")?;
         let values: [f32; 6] =
             std::array::from_fn(|i| f32::from_le_bytes(data[4 * i..][..4].try_into().unwrap()));
-        let unlit = data[24] == Self::UNLIT;
-        let (transmission, marker, rest) = if data[24] == Self::TRANSMISSION {
-            let (glass, rest) = rest.split_first_chunk::<6>().ok_or("short transmission")?;
+        // Optional prefixes have a fixed order. A duplicate or a misplaced
+        // marker will be rejected as an impossible pair of emission flags.
+        let unlit = tail.first() == Some(&Self::UNLIT);
+        let transmission = if unlit {
+            tail = &tail[1..];
+            None
+        } else if let Some(data) = tail.strip_prefix(&[Self::TRANSMISSION]) {
+            let (glass, rest) = data.split_first_chunk::<5>().ok_or("short transmission")?;
+            tail = rest;
             let factor = f32::from_le_bytes(glass[..4].try_into().unwrap());
             if !factor.is_normal() || !(0.0..=1.).contains(&factor) {
                 return Err("invalid transmission factor");
             }
-            (
-                Some(Transmission {
-                    factor,
-                    map: glass[4].into(),
-                }),
-                glass[5],
-                rest,
-            )
-        } else if unlit {
-            let (&marker, rest) = rest.split_first().ok_or("short unlit material")?;
-            (None, marker, rest)
+            Some(Transmission {
+                factor,
+                map: glass[4].into(),
+            })
         } else {
-            (None, data[24], rest)
+            None
         };
-        let (alpha_cutoff, flags, rest) = if marker == Self::MASK {
-            let (mask, rest) = rest.split_first_chunk::<5>().ok_or("short alpha cutoff")?;
-            let cutoff = f32::from_le_bytes(mask[..4].try_into().unwrap());
+        let alpha_cutoff = if let Some(data) = tail.strip_prefix(&[Self::MASK]) {
+            let (mask, rest) = data.split_first_chunk().ok_or("short alpha cutoff")?;
+            tail = rest;
+            let cutoff = f32::from_le_bytes(*mask);
             if !Self::valid_cutoff(cutoff) {
                 return Err("invalid alpha cutoff");
             }
-            (Some(cutoff), mask[4], rest)
+            Some(cutoff)
         } else {
-            (None, marker, rest)
+            None
         };
+        let specular = if let Some(data) = tail.strip_prefix(&[Self::SPECULAR]) {
+            let (s, rest) = data
+                .split_first_chunk::<18>()
+                .ok_or("short specular material")?;
+            tail = rest;
+            let color = point(s);
+            let factor = f32::from_le_bytes(s[12..16].try_into().unwrap());
+            if !color.into_iter().all(|v| v.is_finite() && v >= 0.) || !(0.0..=1.).contains(&factor)
+            {
+                return Err("invalid specular factors");
+            }
+            Some(Specular {
+                color,
+                factor,
+                color_map: s[16].into(),
+                map: s[17].into(),
+            })
+        } else {
+            None
+        };
+        let (normal_scale, occlusion_strength) =
+            if let Some(data) = tail.strip_prefix(&[Self::MAP_FACTORS]) {
+                let (factors, rest) = data.split_first_chunk::<8>().ok_or("short map factors")?;
+                tail = rest;
+                (
+                    f32::from_le_bytes(factors[..4].try_into().unwrap()),
+                    f32::from_le_bytes(factors[4..].try_into().unwrap()),
+                )
+            } else {
+                (1., 1.)
+            };
         let mut uv = TextureTransforms::IDENTITY;
-        let (flags, rest) = if flags == Self::TRANSFORMS {
-            let mut tail = rest;
+        if let Some(data) = tail.strip_prefix(&[Self::TRANSFORMS]) {
+            tail = data;
             uv = TextureTransforms::take(&mut tail)?;
-            let (&flags, rest) = tail.split_first().ok_or("short material flags")?;
-            (flags, rest)
-        } else {
-            (flags, rest)
-        };
-        let mixed = flags == Self::MIXED_FILTER;
-        let (flags, rest) = if mixed {
-            let (&flags, rest) = rest.split_first().ok_or("short material filter")?;
-            (flags, rest)
-        } else {
-            (flags, rest)
-        };
+        }
+        let mixed = tail.first() == Some(&Self::MIXED_FILTER);
+        if mixed {
+            tail = &tail[1..];
+        }
+        let (&flags, rest) = tail.split_first().ok_or("short material flags")?;
         if !values.into_iter().all(|v| (0.0..=1.).contains(&v))
             || unlit && flags & !(1 | 8 | 16) != 0
             || flags & Self::REUSE_BASE != 0
@@ -594,8 +699,19 @@ impl ImportedMaterial {
         if flags & Self::REUSE_BASE != 0 {
             maps[3] = maps[0];
         }
+        if !normal_scale.is_finite()
+            || (normal_scale != 1. && maps[2] == 0)
+            || !(0.0..=1.).contains(&occlusion_strength)
+            || (occlusion_strength != 1. && maps[1] == 0)
+        {
+            return Err("invalid map factors");
+        }
         if transmission.is_some_and(|t| t.map > layer + 1) {
             return Err("invalid transmission layer");
+        }
+        let last = layer.max(transmission.map_or(0, |t| t.map));
+        if specular.is_some_and(|s| unlit || s.last_layer() > last + 1) {
+            return Err("invalid specular layer");
         }
         let present = [
             maps[0],
@@ -604,6 +720,8 @@ impl ImportedMaterial {
             maps[3],
             transmission.map_or(0, |t| t.map),
             maps[1],
+            specular.map_or(0, |s| s.color_map),
+            specular.map_or(0, |s| s.map),
         ];
         if present
             .into_iter()
@@ -630,6 +748,9 @@ impl ImportedMaterial {
             unlit,
             alpha_cutoff,
             transmission,
+            specular,
+            normal_scale,
+            occlusion_strength,
             roughness: values[4],
             metallic: values[5],
             maps,

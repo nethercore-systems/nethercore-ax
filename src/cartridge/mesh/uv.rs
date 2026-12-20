@@ -28,27 +28,24 @@ impl TextureTransform {
     }
 }
 
-// In map order, followed by transmission and the independently sampled
-// occlusion channel. The identity record adds no bytes.
+// Base, metallic-roughness, normal, emission, transmission, occlusion,
+// specular color and strength. Identity placement adds no bytes.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
-pub struct TextureTransforms(pub [TextureTransform; 6]);
+pub struct TextureTransforms(pub [TextureTransform; 8]);
 
 impl TextureTransforms {
-    pub const IDENTITY: Self = Self([TextureTransform::IDENTITY; 6]);
-    pub(super) const GPU_BYTES: usize = size_of::<[[[f32; 4]; 2]; 6]>();
+    pub const IDENTITY: Self = Self([TextureTransform::IDENTITY; 8]);
 
     pub fn is_identity(&self) -> bool {
         self == &Self::IDENTITY
     }
 
     /// Two uniform rows per logical slot, prepared once for the installation.
-    pub fn rows(&self) -> Option<[[[f32; 4]; 2]; 6]> {
-        (!self.is_identity()).then(|| {
-            self.0.map(|t| {
-                let m = t.affine();
-                let (x, y) = (m.matrix2.x_axis, m.matrix2.y_axis);
-                [[x.x, y.x, t.offset[0], 0.], [x.y, y.y, t.offset[1], 0.]]
-            })
+    pub(super) fn rows(&self) -> [[[f32; 4]; 2]; 8] {
+        self.0.map(|t| {
+            let m = t.affine();
+            let (x, y) = (m.matrix2.x_axis, m.matrix2.y_axis);
+            [[x.x, y.x, t.offset[0], 0.], [x.y, y.y, t.offset[1], 0.]]
         })
     }
 
@@ -71,7 +68,7 @@ impl TextureTransforms {
 
     pub(super) fn take(bytes: &mut &[u8]) -> Result<Self, &'static str> {
         let (&mask, tail) = bytes.split_first().ok_or("short texture transforms")?;
-        if mask == 0 || mask >= 64 {
+        if mask == 0 {
             return Err("invalid texture transform mask");
         }
         *bytes = tail;
