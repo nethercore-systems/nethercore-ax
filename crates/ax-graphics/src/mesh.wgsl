@@ -30,16 +30,14 @@ struct MaterialUniform {
 }
 @group(0) @binding(11) var<uniform> material: MaterialUniform;
 struct Settings {
-    specular: vec4f, maps: vec2u, has_specular: bool,
+    specular: vec4f, maps: vec2u,
     normal_scale: f32, occlusion_strength: f32,
 }
-const default_settings = Settings(vec4f(1), vec2u(0), false, 1, 1);
+const default_settings = Settings(vec4f(1), vec2u(0), 1, 1);
 
 fn settings(s: Surface) -> Settings {
     if (s.flags_emissive.x & 32u) == 0u { return default_settings; }
-    let value = material.specular;
-    let maps = material.specular_maps;
-    return Settings(value, maps, any(value != vec4f(1)) || any(maps != vec2u(0)),
+    return Settings(material.specular, material.specular_maps,
                     material.normal_scale, material.occlusion_strength);
 }
 
@@ -74,20 +72,17 @@ struct SkyVertex { @builtin(position) clip: vec4f, @location(0) ray: vec3f }
     return vec4f(environment(s.ray, 0.0), 1);
 }
 
-// RGB reflects at the material's metallic mix. W carries the strongest
-// dielectric channel, used for diffuse and transmitted energy by glTF specular.
-struct Fresnel { f0: vec4f, f90: vec4f, supplied: bool }
-fn remainder(f: Fresnel, reflected: vec4f) -> vec3f {
-    return 1 - select(reflected.rgb, vec3f(reflected.w), f.supplied);
-}
+// AX mixes dielectric and metallic reflectance. Only the dielectric
+// contribution uses its peak channel to attenuate the underlying paint.
+struct Fresnel { f0: vec3f, attenuation: vec3f, f90: f32 }
 
 // Analytic split-sum BRDF fit (Karis, Physically Based Shading on Mobile).
-fn reflected_fraction(f: Fresnel, rough: f32, nv: f32) -> vec4f {
+fn reflected_fraction(f0: vec3f, f90: f32, rough: f32, nv: f32) -> vec3f {
     let edge = min((1.0 - rough) * (1.0 - rough), exp2(-9.28 * nv));
     let grazing = 1.04 * (edge * (1.0 - rough) + 0.0425 - 0.0275 * rough);
     let scale = 1.04 - 0.572 * rough - grazing;
     let bias = grazing + 0.022 * rough - 0.04;
-    return max(vec4f(0), f.f0 * scale + f.f90 * bias);
+    return max(vec3f(0), f0 * scale + f90 * bias);
 }
 
 struct Instance {
@@ -291,7 +286,9 @@ fn mapped_surface(s: Surface, front: bool, nearest: bool, p: Coordinates, author
         // tangent basis cancels the common divisor for large magnitudes.
         let scale = authored_maps.normal_scale;
         let divisor = max(1.0, abs(scale));
-        if scale != 0.0 { direction = decoded * vec3f(scale / divisor, scale / divisor, 1 / divisor); }
+        let mapped = decoded * vec3f(scale / divisor, scale / divisor, 1 / divisor);
+        // A flat texel stays flat even if its rescaled Z underflows.
+        if scale != 0.0 && dot(mapped, mapped) > 0.0 { direction = mapped; }
     }
     var spec = authored_maps;
     let ids = spec.maps;
@@ -375,9 +372,11 @@ fn direct_light(b: Brdf, l: vec3f, radiance: vec3f) -> vec3f {
     let d = max(sin2 + nh*nh*a2, min_a2);
     let distribution = a2 / (3.14159265*d*d);
     let visibility = 0.5 / max(nl*sqrt(a2+(1-a2)*nv*nv) + nv*sqrt(a2+(1-a2)*nl*nl), 1e-6);
-    let fresnel = f.f0 + (f.f90-f.f0)*pow(1-vh, 5);
-    let diffuse = remainder(f, fresnel)*(1-m)*base/3.14159265;
-    return radiance*nl*(diffuse + distribution*visibility*fresnel.rgb);
+    let edge = pow(1-vh, 5);
+    let fresnel = f.f0 + (f.f90-f.f0)*edge;
+    let reflected = f.attenuation + (f.f90-f.attenuation)*edge;
+    let diffuse = (1-reflected)*(1-m)*base/3.14159265;
+    return radiance*nl*(diffuse + distribution*visibility*fresnel);
 }
 fn local_light(b: Brdf, s: Surface, index: u32) -> vec3f {
     let offset = 50u + 3u * index;
@@ -482,7 +481,7 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     let dielectric = min(vec3f(1), 0.04 * s.specular * spec.specular.rgb) * strength;
     let f0 = mix(dielectric, base, m);
     let maximum = max(max(dielectric.r, dielectric.g), dielectric.b);
-    let fresnel = Fresnel(vec4f(f0, maximum), vec4f(vec3f(mix(strength, 1.0, m)), strength), spec.has_specular);
+    let fresnel = Fresnel(f0, mix(vec3f(maximum), base, m), mix(strength, 1.0, m));
     // Transmission replaces diffuse light, leaving the GGX reflection intact.
     let diffuse = base * (1-weight);
     let brdf = Brdf(n, v, nv, diffuse, m, a2, fresnel);
@@ -518,13 +517,13 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
         irradiance += environment(n, last);
         let filtered = sqrt(sqrt(a2));
         let radiance = environment(reflect(-v, n), filtered * last);
-        reflection = radiance * reflected_fraction(fresnel, filtered, nv).rgb;
+        reflection = radiance * reflected_fraction(fresnel.f0, fresnel.f90, filtered, nv);
     }
-    let indirect_diffuse = irradiance * remainder(fresnel, fresnel.f0) * (1-m) * diffuse;
+    let indirect_diffuse = irradiance * (1 - fresnel.attenuation) * (1-m) * diffuse;
     var transmitted = vec3f(0);
     if weight > 0 && m < 1 {
-        let reflected = reflected_fraction(fresnel, sqrt(sqrt(a2)), nv);
-        transmitted = behind(s.clip.xy, alpha) * base * remainder(fresnel, reflected) * (1-m) * weight;
+        let reflected = reflected_fraction(fresnel.attenuation, fresnel.f90, sqrt(sqrt(a2)), nv);
+        transmitted = behind(s.clip.xy, alpha) * base * (1 - reflected) * (1-m) * weight;
     }
     // One premultiplied blend equation. Additive light has no coverage.
     let radiance = min(direct + emission + reflection + ao * indirect_diffuse + transmitted, vec3f(65504));

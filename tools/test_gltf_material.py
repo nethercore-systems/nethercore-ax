@@ -1016,6 +1016,7 @@ def cutout_cells(root, console, exporter):
     # Sharing a layer with base color still makes five assigned texture slots.
     glass = 'KHR_materials_transmission'
     doc['extensionsUsed'] = [glass]
+    (source/'image2.png').write_bytes(png([(128,128,255,255)]*4))
     doc['materials'][0]['extensions'] = {glass:dict(transmissionFactor=1, transmissionTexture=dict(index=0))}
     (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
     subprocess.run([exporter,'export',source,root/'game.axrom'],check=True)
@@ -1038,6 +1039,20 @@ def cutout_cells(root, console, exporter):
     for old,new in zip(report['artifacts'],coated['artifacts'],strict=True):
         assert new['frame']['draws_by_map_count'] == [0,0,0,0,0,0,0,2]
         assert old['frame']['hdr']['sha256'] != new['frame']['hdr']['sha256']
+
+    # Neither a white specular map on partly metallic paint nor an
+    # extreme scale on a flat normal may change the original lighting.
+    (source/'white.png').write_bytes(png([(255,255,255,255)]*4))
+    doc['images'].append(dict(uri='white.png'))
+    doc['textures'].append(dict(source=5, sampler=0))
+    doc['materials'][0]['extensions'][spec] = dict(
+        specularColorTexture=dict(index=5), specularTexture=dict(index=5))
+    doc['materials'][0]['normalTexture']['scale'] = 1e25
+    (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
+    subprocess.run([exporter,'export',source,root/'game.axrom'],check=True)
+    neutral = run_pickup(console,root,mode='check-texture',out='neutral',backend='Vulkan')
+    for old,new in zip(report['artifacts'],neutral['artifacts'],strict=True):
+        assert old['frame']['hdr']['sha256'] == new['frame']['hdr']['sha256']
 
     # Same white flare, behind cyan glass for seat one and in front for seat two.
     for key in ('samplers', 'textures', 'images'):
