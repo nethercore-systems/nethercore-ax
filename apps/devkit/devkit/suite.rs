@@ -13,7 +13,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     time::{Duration, Instant},
 };
@@ -47,10 +47,6 @@ struct Case {
     replay: Option<Object<Replay>>,
     frames: Option<String>,
     audio: Option<String>,
-    #[serde(skip)]
-    mix: Option<Vec<u8>>,
-    #[serde(skip)]
-    pictures: Option<Result<media::Pictures, Error>>,
     expect: Option<Object<launch::Expect>>,
 }
 
@@ -97,6 +93,12 @@ impl Delay {
 }
 
 impl Case {
+    fn plans(&self, capture: bool) -> impl Iterator<Item = &String> {
+        self.audio
+            .iter()
+            .chain(self.frames.iter().filter(move |_| capture))
+    }
+
     fn window(&self) -> usize {
         let Some(Object(r)) = &self.replay else {
             return launch::WINDOW;
@@ -269,6 +271,7 @@ pub struct Tests {
     suite: Suite,
     schema: Vec<u8>,
     spec: (usize, String),
+    plans: BTreeMap<String, Result<String, String>>,
     session: Vec<u8>,
     build: Build,
     sources: Inputs,
@@ -295,7 +298,7 @@ pub fn open(
     let document_bytes = limits.input_bytes.min(INPUT_BYTES);
     let suite_bytes = cartridge::export::import_memory().unwrap_or(INPUT_BYTES);
     let data = input(project, "tests.json", suite_bytes)?;
-    let Object(mut suite): Object<Suite> =
+    let Object(suite): Object<Suite> =
         serde_json::from_slice(&data).map_err(|e| Error::Stage(format!("tests.json: {e}")))?;
     let spec = (data.len(), hash(&data));
     drop(data);
@@ -305,7 +308,8 @@ pub fn open(
         ));
     }
     let mut names = BTreeSet::new();
-    for (index, Object(case)) in suite.scenarios.iter_mut().enumerate() {
+    let mut plans = BTreeMap::new();
+    for (index, Object(case)) in suite.scenarios.iter().enumerate() {
         let invalid = |rule: &str| Error::Stage(format!("tests.json: scenarios[{index}]: {rule}"));
         launch::identifier(&case.name).map_err(|rule| invalid(&format!("name: {rule}")))?;
         if !names.insert(case.name.as_str()) {
@@ -376,16 +380,24 @@ pub fn open(
                 launch::REPLAY_WINDOWS.end()
             )));
         }
-        if let Some(file) = &case.audio {
+        for file in case.plans(true) {
             launch::leaf(file).map_err(invalid)?;
-            if limit.is_some() || selected.is_none_or(|name| name == case.name) {
-                case.mix = Some(input(project, file, document_bytes)?);
-            }
         }
-        if let Some(file) = &case.frames {
-            launch::leaf(file).map_err(invalid)?;
-            if limit.is_some() || capture && selected.is_none_or(|name| name == case.name) {
-                case.pictures = Some(media::Pictures::read(project, file, case, document_bytes));
+        // Workshop can select any saved case and toggle pictures after
+        // opening. Pin each distinct document once, without retaining its
+        // bytes or making a picture error block CPU-only play.
+        if limit.is_some() || selected.is_none_or(|name| name == case.name) {
+            for file in case.plans(capture || limit.is_some()) {
+                let plan = plans.entry(file.clone()).or_insert_with(|| {
+                    input(project, file, document_bytes)
+                        .map(|bytes| hash(&bytes))
+                        .map_err(|e| e.to_string())
+                });
+                if case.audio.as_ref() == Some(file)
+                    && let Err(reason) = plan
+                {
+                    return Err(Error::Stage(reason.clone()));
+                }
             }
         }
     }
@@ -425,6 +437,7 @@ pub fn open(
         suite,
         schema,
         spec,
+        plans,
         session: input(project, "session.json", launch::JSON_LIMIT)?,
         build,
         sources,
@@ -434,6 +447,20 @@ pub fn open(
 }
 
 impl Tests {
+    fn plan(&self, file: &str) -> Result<Vec<u8>, Error> {
+        let expected = self
+            .plans
+            .get(file)
+            .ok_or_else(|| Error::Stage(format!("{file} missing. Reload tests.")))?
+            .as_ref()
+            .map_err(|reason| Error::Stage(reason.clone()))?;
+        let bytes = input(&self.root, file, self.limit.input_bytes.min(INPUT_BYTES))?;
+        if &hash(&bytes) != expected {
+            return Err(Error::Stage(format!("{file} changed. Reload tests.")));
+        }
+        Ok(bytes)
+    }
+
     pub fn matches_envelope(&self, report: &Value, window: usize) -> bool {
         report["version"] == 1
             && report["phase"] == "complete"
@@ -513,24 +540,17 @@ pub fn run(
 }
 
 impl Run {
-    fn captures(&self, case: &Case) -> bool {
-        self.capture && case.frames.is_some()
-    }
-
     pub fn verify_inputs(&self, tests: &Tests) -> Result<(), Error> {
         tests.verify()?;
-        let document_bytes = tests.limit.input_bytes.min(INPUT_BYTES);
+        let mut seen = BTreeSet::new();
         for Object(case) in &tests.suite.scenarios {
             if self.selection.as_ref().is_some_and(|n| *n != case.name) {
                 continue;
             }
-            if self.captures(case) {
-                case.pictures()?.verify(&tests.root, document_bytes)?;
-            }
-            if let Some(file) = &case.audio
-                && case.mix.as_ref() != Some(&input(&tests.root, file, document_bytes)?)
-            {
-                return Err(Error::Stage(format!("{file} changed. Reload tests.")));
+            for file in case.plans(self.capture) {
+                if seen.insert(file) {
+                    tests.plan(file)?;
+                }
             }
         }
         Ok(())
@@ -813,13 +833,26 @@ pub fn execute(
         run.remember(&inputs, bytes);
         run.remember(&expect, &expected);
         let audio = format!("audio-{index}.toml");
-        if let Some(plan) = &case.mix {
+        let mix = case
+            .audio
+            .as_deref()
+            .map(|file| tests.plan(file))
+            .transpose()?;
+        if let Some(plan) = &mix {
             write(&audio, plan)?;
             run.remember(&audio, plan);
         }
         let frames = format!("frames-{index}.json");
-        let pictures = run.captures(case).then(|| case.pictures()).transpose()?;
-        if let Some(p) = pictures {
+        let pictures = case
+            .frames
+            .as_deref()
+            .filter(|_| run.capture)
+            .map(|file| {
+                media::Pictures::parse(file, tests.plan(file)?, case)
+                    .map_err(|e| Error::Stage(format!("{}: {e}", case.name)))
+            })
+            .transpose()?;
+        if let Some(p) = &pictures {
             write(&frames, &p.bytes)?;
             run.remember(&frames, &p.bytes);
         }
@@ -864,9 +897,9 @@ pub fn execute(
         let passes = if let (Some(original), Some(previous)) = (&first, replay) {
             let data = input(&previous.dir, &recording, launch::RECORDING_BYTES)?;
             let item = match original["artifacts"].as_array().map(Vec::as_slice) {
-                Some([item]) if case.mix.is_none() => item,
-                Some([cues, mix, item])
-                    if case.mix.is_some() && cues["role"] == "cues" && mix["role"] == "audio" =>
+                Some([item]) if mix.is_none() => item,
+                Some([cues, wave, item])
+                    if mix.is_some() && cues["role"] == "cues" && wave["role"] == "audio" =>
                 {
                     item
                 }
@@ -925,12 +958,12 @@ pub fn execute(
             }
             // Compare corrected and straight pictures. Replaying the trace
             // here needs no third set of images.
-            let media = pictures.filter(|_| pass != Pass::Replay);
+            let media = pictures.as_ref().filter(|_| pass != Pass::Replay);
             let media_start = args.len();
             if media.is_some() {
                 args.extend(["--frames", &frames]);
             }
-            if case.mix.is_some() {
+            if mix.is_some() {
                 args.extend(["--audio", &audio]);
             }
             writeln!(
@@ -958,7 +991,7 @@ pub fn execute(
             let report_path = child.receipt.clone();
             drop(child);
             let remember = |run: &mut Run, items: Option<&[Value]>| {
-                media::remember_outputs(run, &receipt, items, case.mix.is_some(), media, record);
+                media::remember_outputs(run, &receipt, items, mix.is_some(), media, record);
             };
             let (status, data) = response.inspect_err(|_| remember(run, None))?;
             run.remember(&report_path, &data);
@@ -976,7 +1009,7 @@ pub fn execute(
                 .ok_or_else(invalid)?;
             let completed = matches!(status.code(), Some(0 | 1));
             remember(run, Some(&artifacts));
-            if let Some(plan) = &case.mix
+            if let Some(plan) = &mix
                 && completed
             {
                 media::check_mix(run, &receipt, plan, &report, &mut artifacts, first.as_ref())?;
@@ -1141,7 +1174,7 @@ pub fn execute(
                 let capture_error = status.code() == Some(5)
                     && report["exit"] == 5
                     && report["status"] == "host_fault"
-                    && ((report["reason"] == "audio_memory" && case.mix.is_some())
+                    && ((report["reason"] == "audio_memory" && mix.is_some())
                         || (report["reason"] == "gpu_wait" && media.is_some()));
                 if (replay_error || capture_error)
                     && let Some(message) = report["detail"].as_str()
