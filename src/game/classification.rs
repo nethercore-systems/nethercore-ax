@@ -277,6 +277,12 @@ fn decision(profile: &str, path: &str) -> Value {
             "value inspection and raw access preserve read-only tables",
             "docs/core-vm.md #341",
         ),
+        "ipairs" if game => (
+            "modified",
+            "table",
+            "native ordered prefix in direct for loops only",
+            "docs/core-vm.md #343",
+        ),
         "table" if game => (
             "modified",
             "table",

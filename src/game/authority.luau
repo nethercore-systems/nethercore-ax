@@ -752,7 +752,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
         random_u16 = random_u16,
     })
     env.ax, env.random_u16 = ax, random_u16
-    env.type, env.typeof = type, typeof
+    env.type, env.typeof, env.ipairs = type, typeof, ipairs
     env.rawget, env.rawset, env.rawequal = rawget, rawset, rawequal
     env.math, env.bit32 = numbers, bits
     env.table = table.freeze({clone = table.clone})

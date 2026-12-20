@@ -181,6 +181,13 @@ pub(super) fn reads(profile: &str, policy: &Value) -> String {
         {
             continue;
         }
+        if profile == "Game" && path == "ipairs" {
+            // The native generator is available only to a direct array loop.
+            source.push_str(
+                "for i, v in ipairs({true}) do assert(i == 1 and v, 'ipairs'); checked += 1 end\n",
+            );
+            continue;
+        }
         let op = if want.contains_key(path) { "~=" } else { "==" };
         let eq = if path == "math.nan" && want.contains_key(path) {
             "~="
