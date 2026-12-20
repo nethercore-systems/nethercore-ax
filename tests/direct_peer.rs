@@ -226,7 +226,7 @@ fn prepare_inputs() -> TempDir {
 
 fn pair(
     root: &Path,
-    ports: &mut [u16; 2],
+    ports: [u16; 2],
     name: &str,
     swap: bool,
     late: bool,
@@ -261,16 +261,15 @@ fn pair(
 fn finish_pair(
     mut a: Console,
     mut b: Console,
-    ports: &mut [u16; 2],
+    requested: [u16; 2],
     swap: bool,
     exit: i32,
 ) -> [Value; 2] {
     assert_ne!(a.child.id(), b.child.id());
-    let bound = [a.port(), b.port()];
-    if ports[0] != 0 {
-        assert_eq!(*ports, bound);
+    let ports = [a.port(), b.port()];
+    if requested != [0, 0] {
+        assert_eq!(ports, requested);
     }
-    *ports = bound;
     let key = ticket();
     let slot = 1 + u8::from(swap);
     a.provision(0, slot, ports[1], &key);
@@ -339,7 +338,6 @@ fn agreed_start_matches_local_console() {
     );
     let mut padded = format!("{pickup}\n--");
     padded.push_str(&"x".repeat(65_536 - padded.len()));
-    let mut ports = [0, 0];
     let mut confirmed = None;
     for (name, entry, exit) in [
         ("draw", missing, 3),
@@ -372,12 +370,11 @@ fn agreed_start_matches_local_console() {
         assert_eq!(local["limits"]["updates"], 8192);
         assert_eq!(local["limits"]["consecutive_stalls"], 32);
         assert!(local["limits"].get("sync_timeout_seconds").is_none());
-        let launch = |id, port| {
+        let launch = |id| {
             let out = format!("{name}-{id}");
-            Console::launch(root, &out, port, "duel.json", "idle", false)
+            Console::launch(root, &out, 0, "duel.json", "idle", false)
         };
-        let (a, b) = (launch('a', ports[0]), launch('b', ports[1]));
-        for r in finish_pair(a, b, &mut ports, false, exit) {
+        for r in finish_pair(launch('a'), launch('b'), [0, 0], false, exit) {
             peer_limits(&r, "rects", 4096);
             assert_eq!(r["peer"]["agreed"], true);
             assert_eq!(r["identity"]["rom_sha256"], local["identity"]["rom_sha256"]);
@@ -487,12 +484,11 @@ fn check_failed_update(publish: bool) {
 fn direct_peer() {
     let receipts = prepare();
     let root = receipts.path();
-    let mut ports = [0, 0];
     let mut reference = None;
     for swap in [false, true] {
         for late in [false, true] {
             let name = format!("swap-{swap}-late-{late}");
-            for r in pair(root, &mut ports, &name, swap, late, "wait", "duel.json") {
+            for r in pair(root, [0, 0], &name, swap, late, "wait", "duel.json") {
                 let peer = &r["peer"];
                 assert_eq!(r["identity"]["hz"], 120);
                 let correction = late && peer["slot"] == 2;
@@ -549,19 +545,6 @@ fn direct_peer() {
             }
         }
     }
-    for r in pair(
-        root,
-        &mut ports,
-        "unchanged",
-        false,
-        true,
-        "move",
-        "duel.json",
-    ) {
-        assert_eq!(r["restores"], 0);
-        assert_eq!(r["result"]["outcome"]["values"], json!({"1":1,"2":0}));
-        assert_eq!(r["peer"]["publications"], 1);
-    }
     for (fault, reason) in [
         ("tamper", "peer_authentication"),
         ("phase", "peer_authentication"),
@@ -574,29 +557,33 @@ fn direct_peer() {
         ("invalid-sample", "peer_packet"),
         ("bad-offer", "peer_authentication"),
         ("bad-ready", "peer_authentication"),
-        ("unreachable", "peer_timeout"),
     ] {
-        refusal(root, ports, fault, reason);
+        refusal(root, fault, reason);
     }
-    contexts(root, &mut ports);
-    for port in ports {
-        UdpSocket::bind((LOCAL, port)).unwrap();
+    // Only restart checks reuse addresses. An unrelated session can take
+    // either ephemeral port as soon as the previous sockets close.
+    let ports = refusal(root, "unreachable", "peer_timeout");
+    for r in pair(root, ports, "unchanged", false, true, "move", "duel.json") {
+        assert_eq!(r["restores"], 0);
+        assert_eq!(r["result"]["outcome"]["values"], json!({"1":1,"2":0}));
+        assert_eq!(r["peer"]["publications"], 1);
     }
+    contexts(root);
 }
 
 // Independent endpoint for negative controls only. Verify outgoing records
 // and sign the opposite direction with the disposable test key.
-fn refusal(root: &Path, ports: [u16; 2], fault: &str, reason: &str) {
-    let socket = UdpSocket::bind((LOCAL, ports[1])).unwrap();
-    socket.connect((LOCAL, ports[0])).unwrap();
+fn refusal(root: &Path, fault: &str, reason: &str) -> [u16; 2] {
+    let socket = UdpSocket::bind((LOCAL, 0)).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(8)))
         .unwrap();
     socket
         .set_write_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    let mut console = Console::launch(root, fault, ports[0], "duel.json", "move", true);
-    assert_eq!(console.port(), ports[0]);
+    let mut console = Console::launch(root, fault, 0, "duel.json", "move", true);
+    let ports = [console.port(), socket.local_addr().unwrap().port()];
+    socket.connect((LOCAL, ports[0])).unwrap();
     let key = ticket();
     console.provision(0, 2, ports[1], &key);
     let mut agreement = [0; 32];
@@ -679,9 +666,10 @@ fn refusal(root: &Path, ports: [u16; 2], fault: &str, reason: &str) {
             [0, 0, 0, 1, 0]
         );
     }
+    ports
 }
 
-fn contexts(root: &Path, ports: &mut [u16; 2]) {
+fn contexts(root: &Path) {
     // Probe the actual guest binding, not just the host hash. A second legal
     // mode lets both offers pass local admission even on disagreement.
     let source = root.join("probe");
@@ -727,7 +715,7 @@ fn contexts(root: &Path, ports: &mut [u16; 2]) {
             serde_json::from_slice(&fs::read(root.join("duel.json")).unwrap()).unwrap();
         changed[field] = value;
         fs::write(root.join(field), changed.to_string()).unwrap();
-        for r in pair(root, ports, field, false, false, "wait", field) {
+        for r in pair(root, [0, 0], field, false, false, "wait", field) {
             assert_eq!(r["field"], field);
             assert_eq!(r["reason"], "incompatible_context");
             assert_eq!(r["peer"]["agreed"], false);
@@ -740,7 +728,7 @@ fn contexts(root: &Path, ports: &mut [u16; 2]) {
     for swap in [false, true] {
         for r in pair(
             root,
-            ports,
+            [0, 0],
             &format!("init-{swap}"),
             swap,
             swap,
@@ -779,9 +767,9 @@ fn contexts(root: &Path, ports: &mut [u16; 2]) {
         .unwrap()
         .publish(&loss.join("pickup.axrom"))
         .unwrap();
-    let mut a = Console::launch(&loss, "exit", ports[0], "duel.json", "wait", true);
-    let mut b = Console::launch(&loss, "disconnect", ports[1], "duel.json", "move", true);
-    assert_eq!([a.port(), b.port()], *ports);
+    let mut a = Console::launch(&loss, "exit", 0, "duel.json", "wait", true);
+    let mut b = Console::launch(&loss, "disconnect", 0, "duel.json", "move", true);
+    let ports = [a.port(), b.port()];
     let key = ticket();
     a.provision(0, 1, ports[1], &key);
     b.provision(1, 2, ports[0], &key);
@@ -806,5 +794,8 @@ fn contexts(root: &Path, ports: &mut [u16; 2]) {
     );
     for r in pair(root, ports, "recovered", false, true, "wait", "duel.json") {
         assert_eq!(r["last_confirmed"], 3);
+    }
+    for port in ports {
+        UdpSocket::bind((LOCAL, port)).unwrap();
     }
 }

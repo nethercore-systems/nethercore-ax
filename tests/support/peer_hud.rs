@@ -68,7 +68,7 @@ fn play(
             options,
         )
     };
-    let reports = finish_pair(launch('a', !swap), launch('b', swap), &mut [0, 0], swap, 0);
+    let reports = finish_pair(launch('a', !swap), launch('b', swap), [0, 0], swap, 0);
     for r in &reports {
         let peer = &r["peer"];
         assert_eq!(r["forward"], ticks);
