@@ -295,7 +295,7 @@ The Console supplies the ordered player slots on this machine. In `draw`, choose
 
 Use the returned `width` and `height` in drawable pixels and `aspect` (width divided by height). A solo player or spectator gets the full display. Boundaries round down to whole pixels. A layout needs at least one pixel per row and column or returns `target_size`. Recompute framing in each draw. Resizing or switching F10 may call draw again without advancing the game.
 
-Keep the Console command and ROM first, and `--out NEW_DIR` last. Other options can appear in any order. For example, `ax-console draw game.axrom --session session.json --local-slots 1 --ticks 2 --neutral --size 960x540 --out solo` shows just the first player's view.
+To check just the first player's view, try `ax-console draw game.axrom --session session.json --local-slots 1 --ticks 2 --neutral --size 960x540 --out solo`. You can also put `--local-slots 1` after `--neutral`.
 
 `ax-console draw` uses 1920×1080 by default. Add `--size 1001x607` to check other sizes without a GPU. Add `--fit` for fractional scaling. Try the same options with `check-texture` to inspect actual pixels. [Room's guide](../examples/pickup/ROOM.txt) shows camera framing, corner anchors and the canvas mapping.
 
@@ -661,7 +661,7 @@ The [request](../examples/frames/frames.json) draws slot 2 at 324×256. `picture
 
 ## Inputs and receipt v1
 
-Use the argument order above, choosing either `--neutral` or both script options. Only `window` on Windows also accepts `--split-kbm` instead; it is already paced. Use regular files in the working directory and a new output directory name. Names start with an ASCII letter or digit, then ASCII letters, digits, dots, underscores or hyphens (128 bytes total; no final dot or device names). No symlinks, reparse points, path components or concurrent changes to the directory. Windows inherits its permissions. Linux needs `/proc/self/exe` to identify the running binary.
+Start with the command and ROM. Put named options in any order, then finish with `--out NEW_DIR`. For a scripted session, choose either `--neutral` or both `--input-schema` and `--inputs`. Only `window` on Windows also accepts `--split-kbm` for live input. It is already paced. Use regular files in the working directory and a new output directory name. Names start with an ASCII letter or digit, then ASCII letters, digits, dots, underscores or hyphens (128 bytes total; no final dot or device names). No symlinks, reparse points, path components or concurrent changes to the directory. Windows inherits its permissions. Linux needs `/proc/self/exe` to identify the running binary.
 
 - The [project](../examples/pickup/ax.toml) declares actions in [manifest schema 2](adr/0004-cartridge-budget-and-export.md#export-a-script-project). Every script declares its own ordered names and kinds in JSON v1. Both must match exactly before any sample decode or guest execution. Neutral generates zeros. Supply exactly `ticks × player_count × 44` bytes for a script.
 - Session v1 requires every field shown. Use 1–16 ordered slots numbered from 1, a declared mode/layout, all null teams or assigned team IDs (1–255), a 0–65535 seed, up to 32 integer parameters (signed 32-bit, valid AX IDs), and one null save per seat. Each JSON file is limited to 16 KiB.
