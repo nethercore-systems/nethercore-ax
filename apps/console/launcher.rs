@@ -113,7 +113,7 @@ pub struct Launcher<'a> {
     setup: Option<(Context, Table)>,
     pub message: &'static str,
     // Console 0 hosts. Other IDs identify the window the host invited.
-    owner: u8,
+    pub(super) owner: u8,
     pub waiting: bool,
     #[cfg(windows)]
     pub close: bool,
