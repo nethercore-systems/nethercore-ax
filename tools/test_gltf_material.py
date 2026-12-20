@@ -769,6 +769,24 @@ class MaterialImport(unittest.TestCase):
         for part in (first, second):
             self.assertTrue(part['material']['linear'])
             self.assertFalse(part['material']['min_linear'])
+        # Only the borrower moves its paint and AO. Its selected UV set
+        # overrides the fallback index. The two finishes still share pixels.
+        uv = 'KHR_texture_transform'
+        doc['extensionsUsed'] = doc['extensionsRequired'] = [uv]
+        borrower = doc['materials'][0]
+        borrower['pbrMetallicRoughness']['baseColorTexture'].update(texCoord=1,
+            extensions={uv:dict(texCoord=0, rotation=.25, scale=[-1,1])})
+        borrower['occlusionTexture']['extensions'] = {uv:dict(offset=[.5,0])}
+        asset.write_bytes(json.dumps(doc).encode())
+        r = subprocess.run([exe, 'export', source, out], check=True, capture_output=True)
+        self.assertIn(b'planned_gpu=1376', r.stdout)
+        first, second = json.loads(subprocess.check_output([exe, 'inspect', 'rom', out]))['meshes']
+        self.assertNotIn('uv', first['material'])
+        self.assertEqual(second['layer_source'], 1)
+        base, mr, _, _, _, ao = second['material']['uv']
+        self.assertEqual(base, dict(offset=[0,0], rotation=.25, scale=[-1,1]))
+        self.assertEqual(mr['offset'], [0,0])
+        self.assertEqual(ao['offset'], [.5,0])
         asset.write_bytes(original)
         self.assertEqual(export(exe, source, out), rom)
         for reason, mutate in [
@@ -777,7 +795,8 @@ class MaterialImport(unittest.TestCase):
             ('sampler', lambda d: d['samplers'][0].update(wrapT=33071)),
             ('sampler', lambda d: d['textures'][2].pop('sampler')),
             ('sampler', lambda d: d['samplers'][0].update(minFilter=9727)),
-            ('transforms', lambda d: d.update(extensionsUsed=['KHR_texture_transform'])),
+            ('declare KHR_texture_transform', lambda d: d['materials'][0]['normalTexture'].update(
+                extensions={'KHR_texture_transform': dict(scale=[2,1])})),
             ('"KHR_materials_volume" on material 0 "Glass"',
              lambda d: d['materials'][0].update(name='Glass', extensions={'KHR_materials_volume': {}})),
             ('image URI', lambda d: d['images'][0].update(uri='../image0.png')),
@@ -1046,6 +1065,24 @@ def capture(root, animated=False):
                     baseline = trace
                 assert trace == baseline
             frames = verify(play/mode,result,cases[edited],'Vulkan',False,True,imported=True,animated=animated)
+            if not edited and not packed:
+                # Swap only the occlusion columns and shift that map back by
+                # half a repeat. The original HDR oracle still applies, even
+                # though metallic and roughness occupy the same uploaded layer.
+                doc = json.loads((source/'mesh.gltf').read_bytes())
+                uv = 'KHR_texture_transform'
+                doc['extensionsUsed'] = [uv]
+                doc['materials'][0]['occlusionTexture']['extensions'] = {uv:dict(offset=[.5,0])}
+                (source/'image3.png').write_bytes(png([AO[i ^ 1] for i in range(4)]))
+                (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
+                subprocess.run([exporter,'export',source,out],check=True)
+                shifted = root/'shifted'
+                shifted.mkdir()
+                out.rename(shifted/'game.axrom')
+                write_pickup_inputs(shifted)
+                check = run_pickup(console,shifted,mode=mode,out=mode,backend='Vulkan')
+                assert verify(shifted/mode,check,cases[False],'Vulkan',False,True,
+                              imported=True,animated=animated,transformed=True) == frames
             if animated:
                 # Each seat actually draws the opposite clip on the next tick.
                 # The two projected squares must have disjoint coverage in both views.

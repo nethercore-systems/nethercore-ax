@@ -379,12 +379,13 @@ impl Document {
                 if shaded {
                     let mut default = material::Paint::default();
                     let mut inherited = mesh::ImportedMaterial::THREE_MAPS;
-                    let (paint, material) = if let Some(m) = p.material {
+                    let (paint, material, uv_set) = if let Some(m) = p.material {
                         let binding = paints
                             .get_mut(m.value())
                             .ok_or("invalid primitive material")?;
                         binding.used = true;
-                        let (id, material) = (binding.layer_source, binding.defaults);
+                        let (id, material, uv_set) =
+                            (binding.layer_source, binding.defaults, binding.uv_set);
                         let paint = &mut paints[id];
                         if let Some(group) = &mut model
                             && paint.mapped()
@@ -398,10 +399,10 @@ impl Document {
                                 inherited = original;
                             }
                         }
-                        (paint, material)
+                        (paint, material, uv_set)
                     } else {
                         let material = default.defaults;
-                        (&mut default, material)
+                        (&mut default, material, 0)
                     };
                     // A part with no normals needs its own unlit tag even
                     // when its pixels and factors match the first part.
@@ -414,7 +415,7 @@ impl Document {
                         basis.matrix3,
                         data,
                         &mut source,
-                        paint,
+                        (paint, &material, uv_set),
                         &mut remaining,
                     )
                     .map_err(locate)?;
@@ -713,16 +714,14 @@ fn unsupported_extension(root: &Value, name: Option<&str>, required: bool) -> St
         message.push_str(&format!(" on material {index}"));
         message.push_str(&name_suffix(material["name"].as_str()));
     }
-    message.push_str(match name {
-        "KHR_texture_transform" => ". Bake texture transforms into the mesh UVs.",
-        _ => ". Export core glTF 2.0.",
-    });
+    message.push_str(". Export core glTF 2.0.");
     message
 }
 
 const STRENGTH: &str = "KHR_materials_emissive_strength";
 const TRANSMISSION: &str = "KHR_materials_transmission";
 const UNLIT: &str = "KHR_materials_unlit";
+const UV: &str = "KHR_texture_transform";
 
 fn declared(root: &Value, name: &str) -> bool {
     root["extensionsUsed"]
@@ -739,7 +738,7 @@ fn parse(text: &str) -> Result<Document, String> {
             .filter(|a| !a.is_empty())
             .ok_or("invalid glTF extension declaration")?;
         for (i, value) in names.iter().enumerate() {
-            let Some(name @ (STRENGTH | TRANSMISSION | UNLIT)) = value.as_str() else {
+            let Some(name @ (STRENGTH | TRANSMISSION | UNLIT | UV)) = value.as_str() else {
                 return Err(unsupported_extension(
                     &raw,
                     value.as_str(),
@@ -764,12 +763,17 @@ fn parse(text: &str) -> Result<Document, String> {
         {
             if let Some(attributes) = primitive["attributes"].as_object() {
                 for name in attributes.keys() {
+                    if name
+                        .strip_prefix("TEXCOORD_")
+                        .is_some_and(|n| n.parse::<u32>().is_ok_and(|i| i.to_string() == n))
+                    {
+                        continue;
+                    }
                     if !matches!(
                         name.as_str(),
                         "POSITION"
                             | "NORMAL"
                             | "TANGENT"
-                            | "TEXCOORD_0"
                             | "COLOR_0"
                             | "JOINTS_0"
                             | "WEIGHTS_0"
@@ -788,21 +792,34 @@ fn parse(text: &str) -> Result<Document, String> {
     }
     // gltf-json ignores extensions, accepts positional structs and narrows
     // indices/enums with `as u32` (4294967296 otherwise aliases index 0).
-    fn profile(root: &Value, v: &Value, material: bool) -> Result<(), String> {
+    fn profile(root: &Value, v: &Value, site: &str) -> Result<(), String> {
         match v {
             Value::Object(fields) => {
-                let top = std::ptr::eq(v, root);
                 for (k, v) in fields {
                     match k.as_str() {
                         "extensions" => {
                             let extensions = v.as_object().ok_or("invalid glTF extensions")?;
                             for (name, value) in extensions {
-                                if !matches!(name.as_str(), STRENGTH | TRANSMISSION | UNLIT) {
-                                    return Err(unsupported_extension(root, Some(name), false));
-                                }
-                                if !material || !declared(root, name) || !value.is_object() {
+                                let placement = match name.as_str() {
+                                    STRENGTH | TRANSMISSION | UNLIT if site == "materials" => true,
+                                    UV => matches!(
+                                        site,
+                                        "baseColorTexture"
+                                            | "metallicRoughnessTexture"
+                                            | "normalTexture"
+                                            | "occlusionTexture"
+                                            | "emissiveTexture"
+                                            | "transmissionTexture"
+                                    ),
+                                    STRENGTH | TRANSMISSION | UNLIT => false,
+                                    _ => {
+                                        return Err(unsupported_extension(root, Some(name), false));
+                                    }
+                                };
+                                if !placement || !declared(root, name) || !value.is_object() {
+                                    let target = if name == UV { "texture" } else { "material" };
                                     return Err(format!(
-                                        "declare {name} in extensionsUsed and use a material extension object"
+                                        "declare {name} in extensionsUsed and use a {target} extension object"
                                     ));
                                 }
                             }
@@ -844,7 +861,7 @@ fn parse(text: &str) -> Result<Document, String> {
                         }
                         _ => {}
                     }
-                    profile(root, v, top && k == "materials")?;
+                    profile(root, v, k)?;
                 }
             }
             Value::Array(items) => {
@@ -852,7 +869,7 @@ fn parse(text: &str) -> Result<Document, String> {
                     if item.is_array() {
                         return Err("expected named objects, no nulls".into());
                     }
-                    profile(root, item, material)?;
+                    profile(root, item, site)?;
                 }
             }
             Value::Null => return Err("expected named objects, no nulls".into()),
@@ -866,7 +883,7 @@ fn parse(text: &str) -> Result<Document, String> {
     if !raw.is_object() {
         return Err("expected named objects".into());
     }
-    profile(&raw, &raw, false)?;
+    profile(&raw, &raw, "")?;
     let mut ignored = None;
     let root: json::Root =
         serde_ignored::deserialize(&mut serde_json::Deserializer::from_str(text), |path| {

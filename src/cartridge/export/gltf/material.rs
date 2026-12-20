@@ -92,6 +92,39 @@ fn linear_filters(s: &gltf::json::texture::Sampler) -> Result<[bool; 2], String>
     ])
 }
 
+// gltf-json exposes the typed extension for texture::Info but not the
+// separate normal and occlusion types. Decode all slots with its same schema.
+fn coordinates(
+    info: &serde_json::Value,
+    set: u32,
+) -> Result<(u32, mesh::TextureTransform), String> {
+    let Some(value) = info["extensions"].get(super::UV) else {
+        return Ok((set, mesh::TextureTransform::IDENTITY));
+    };
+    let mut unknown = None;
+    let t: gltf::json::extensions::texture::TextureTransform =
+        serde_ignored::deserialize(value, |path| unknown = Some(path.to_string()))
+            .map_err(|_| "invalid KHR_texture_transform")?;
+    if let Some(name) = unknown {
+        return Err(format!("unsupported KHR_texture_transform field {name}"));
+    }
+    let m = mesh::TextureTransform {
+        offset: t.offset.0,
+        scale: t.scale.0,
+        rotation: t.rotation.0,
+    };
+    if !m
+        .offset
+        .into_iter()
+        .chain(m.scale)
+        .chain([m.rotation])
+        .all(f32::is_finite)
+    {
+        return Err("nonfinite KHR_texture_transform".into());
+    }
+    Ok((t.tex_coord.unwrap_or(set), m))
+}
+
 // Key the bytes we actually build. glTF can give two texture records the
 // same image. Only opacity mode changes the pixels. Factors stay per draw.
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
@@ -106,6 +139,7 @@ struct LayerKey {
 
 pub(super) struct Paint {
     pub defaults: mesh::ImportedMaterial,
+    pub uv_set: u32,
     pub layer_source: usize,
     pub used: bool,
     grid: Option<[u32; 2]>,
@@ -130,6 +164,7 @@ impl Default for Paint {
                 ..mesh::ImportedMaterial::THREE_MAPS
             },
             grid: None,
+            uv_set: 0,
             layer_source: 0,
             used: false,
             layers: Vec::new(),
@@ -323,68 +358,86 @@ impl Document {
         let (textures, samplers) = (&self.textures, &self.samplers);
         let mut linear = None;
         let mut grid = None;
-        let mut resolve =
-            |index: usize, uv: u32, used: bool| -> Result<Option<usize>, Diagnostic> {
-                let t = textures.get(index).ok_or("invalid texture reference")?;
-                let sampler = if let Some(id) = t.sampler {
-                    let s = samplers
-                        .get(id.value())
-                        .ok_or("invalid sampler reference")?;
-                    maps.samplers[id.value()] = true;
-                    Some(s)
-                } else {
-                    None
-                };
-                maps.textures[index] = true;
-                let image = t.source.value();
-                if image >= self.images.len() {
-                    return Err("invalid image reference".into());
-                }
-                // Unlit materials may carry fallback lighting maps. Validate the
-                // files but only the base image participates in the AX surface.
-                if !used {
-                    self.image(maps, image, &mut None)?;
-                    return Ok(None);
-                }
-                if uv != 0 {
-                    return Err("incompatible UVs; use TEXCOORD_0 for all maps".into());
-                }
-                let filter = sampler.map_or(Ok([true; 2]), linear_filters)?;
-                if linear.replace(filter).is_some_and(|old| old != filter) {
-                    return Err(format!(
-                        "incompatible sampler for texture {index}; use one sampler per material"
-                    )
-                    .into());
-                }
-                self.image(maps, image, &mut grid)?;
-                Ok(Some(image))
+        let mut uv_set = None;
+        let mut transforms = mesh::TextureTransforms::IDENTITY;
+        let infos = [
+            &raw["baseColorTexture"],
+            &raw["metallicRoughnessTexture"],
+            &authored["normalTexture"],
+            &authored["emissiveTexture"],
+            &authored["extensions"][super::TRANSMISSION]["transmissionTexture"],
+            &authored["occlusionTexture"],
+        ];
+        let mut resolve = |slot: usize,
+                           index: usize,
+                           set: u32,
+                           used: bool|
+         -> Result<Option<usize>, Diagnostic> {
+            let t = textures.get(index).ok_or("invalid texture reference")?;
+            let sampler = if let Some(id) = t.sampler {
+                let s = samplers
+                    .get(id.value())
+                    .ok_or("invalid sampler reference")?;
+                maps.samplers[id.value()] = true;
+                Some(s)
+            } else {
+                None
             };
+            maps.textures[index] = true;
+            let image = t.source.value();
+            if image >= self.images.len() {
+                return Err("invalid image reference".into());
+            }
+            // Unlit materials may carry fallback lighting maps. Validate the
+            // files but only the base image participates in the AX surface.
+            let (uv, transform) = coordinates(infos[slot], set)?;
+            if !used {
+                self.image(maps, image, &mut None)?;
+                return Ok(None);
+            }
+            if let Some(first) = uv_set.replace(uv)
+                && first != uv
+            {
+                return Err(format!("incompatible UVs: TEXCOORD_{first} and TEXCOORD_{uv}; use one UV set per material").into());
+            }
+            transforms.0[slot] = transform;
+            let filter = sampler.map_or(Ok([true; 2]), linear_filters)?;
+            if linear.replace(filter).is_some_and(|old| old != filter) {
+                return Err(format!(
+                    "incompatible sampler for texture {index}; use one sampler per material"
+                )
+                .into());
+            }
+            self.image(maps, image, &mut grid)?;
+            Ok(Some(image))
+        };
         let base = p
             .base_color_texture
             .as_ref()
-            .map_or(Ok(None), |m| resolve(m.index.value(), m.tex_coord, true))?;
+            .map_or(Ok(None), |m| resolve(0, m.index.value(), m.tex_coord, true))?;
         let mr = p
             .metallic_roughness_texture
             .as_ref()
-            .map_or(Ok(None), |m| resolve(m.index.value(), m.tex_coord, !unlit))?;
-        let normal = material
-            .normal_texture
-            .as_ref()
-            .map_or(Ok(None), |m| resolve(m.index.value(), m.tex_coord, !unlit))?;
-        let ao = material
-            .occlusion_texture
-            .as_ref()
-            .map_or(Ok(None), |m| resolve(m.index.value(), m.tex_coord, !unlit))?;
-        let emission = material
-            .emissive_texture
-            .as_ref()
-            .map_or(Ok(None), |m| resolve(m.index.value(), m.tex_coord, !unlit))?;
+            .map_or(Ok(None), |m| {
+                resolve(1, m.index.value(), m.tex_coord, !unlit)
+            })?;
+        let normal = material.normal_texture.as_ref().map_or(Ok(None), |m| {
+            resolve(2, m.index.value(), m.tex_coord, !unlit)
+        })?;
+        let ao = material.occlusion_texture.as_ref().map_or(Ok(None), |m| {
+            resolve(5, m.index.value(), m.tex_coord, !unlit)
+        })?;
+        let emission = material.emissive_texture.as_ref().map_or(Ok(None), |m| {
+            resolve(3, m.index.value(), m.tex_coord, !unlit)
+        })?;
         let glass = material
             .extensions
             .as_ref()
             .and_then(|e| e.transmission.as_ref())
             .and_then(|t| t.transmission_texture.as_ref())
-            .map_or(Ok(None), |m| resolve(m.index.value(), m.tex_coord, !unlit))?;
+            .map_or(Ok(None), |m| {
+                resolve(4, m.index.value(), m.tex_coord, !unlit)
+            })?;
         let mut factor = [0.; 3];
         let decoded = &maps.decoded;
         let factors = maps.factors.get(index).filter(|_| !unlit);
@@ -457,6 +510,20 @@ impl Document {
             color[3] = 1.;
         }
         let [mag, min] = linear.filter(|_| count != 0).unwrap_or_default();
+        // Omitted emitters and glass have no texture. An ORM channel with
+        // no source is a constant, so sample at its neighbour's coordinates.
+        if emission.is_none() {
+            transforms.0[3] = mesh::TextureTransform::IDENTITY;
+        }
+        if transmission.is_none() {
+            transforms.0[4] = mesh::TextureTransform::IDENTITY;
+        }
+        if mr.is_none() {
+            transforms.0[1] = transforms.0[5];
+        }
+        if ao.is_none() {
+            transforms.0[5] = transforms.0[1];
+        }
         let defaults = mesh::ImportedMaterial {
             base: color,
             unlit,
@@ -469,9 +536,11 @@ impl Document {
             double_sided: material.double_sided,
             linear: mag,
             min_linear: (mag != min).then_some(min),
+            uv: transforms,
         };
         let mut paint = Paint {
             defaults,
+            uv_set: uv_set.unwrap_or(0),
             grid,
             layer_source: index,
             ..Default::default()
@@ -612,24 +681,26 @@ impl Document {
         basis: glam::DMat3,
         data: &[u8],
         source: &mut mesh::Source,
-        paint: &mut Paint,
+        (paint, material, set): (&mut Paint, &mesh::ImportedMaterial, u32),
         remaining: &mut usize,
     ) -> Result<(), String> {
         let attrs = &primitive.attributes;
         let n = attrs.get(&Valid(Normals)).copied();
-        if n.is_none() && !source.material.is_some_and(|m| m.unlit) {
+        if n.is_none() && !material.unlit {
             return Err(if attrs.contains_key(&Valid(Colors(0))) {
                 "COLOR_0: missing NORMAL; export mesh normals".into()
             } else {
                 "missing NORMAL; export mesh normals".into()
             });
         }
-        if paint.grid.is_some() && !attrs.contains_key(&Valid(TexCoords(0))) {
-            return Err("missing TEXCOORD_0; export the first UV map".into());
+        let uv = attrs.get(&Valid(TexCoords(set))).copied();
+        if paint.grid.is_some() && uv.is_none() {
+            return Err(format!(
+                "missing TEXCOORD_{set}; export the selected UV map"
+            ));
         }
         let a = attrs;
         let t = a.get(&Valid(Tangents)).copied();
-        let uv = a.get(&Valid(TexCoords(0))).copied();
         let color = a.get(&Valid(Colors(0))).copied();
         let mut ids = vec![a[&Valid(Positions)], primitive.indices.unwrap()];
         ids.extend(n);
@@ -641,9 +712,9 @@ impl Document {
             || a.iter()
                 .any(|(k, id)| matches!(k, Valid(Joints(_) | Weights(_))) && ids.contains(id))
         {
-            return Err(
-                "use distinct accessors for POSITION, NORMAL, TANGENT, TEXCOORD_0, COLOR_0, skin and indices".into(),
-            );
+            return Err(format!(
+                "use distinct accessors for POSITION, NORMAL, TANGENT, TEXCOORD_{set}, COLOR_0, skin and indices"
+            ));
         }
         let attribute = |id, kind| {
             let accessor = self.accessor(id)?;
@@ -651,7 +722,7 @@ impl Document {
                 || accessor.dimensions() != kind
                 || accessor.count() != source.positions.len()
             {
-                return Err("use dense FLOAT NORMAL, TANGENT and TEXCOORD_0 in vertex order");
+                return Err("use dense FLOAT NORMAL, TANGENT and UVs in vertex order");
             }
             Ok(accessor)
         };
@@ -677,7 +748,7 @@ impl Document {
         if let Some(id) = uv {
             for xy in self.rows::<[f32; 2]>(attribute(id, Vec2)?, data, Some(ArrayBuffer))? {
                 if !xy.into_iter().all(f32::is_finite) {
-                    return Err("use finite TEXCOORD_0".into());
+                    return Err(format!("use finite TEXCOORD_{set}"));
                 }
                 if keep {
                     texcoords.push(xy);
@@ -697,13 +768,14 @@ impl Document {
                 .transpose()?,
             images: None,
         };
-        if paint.defaults.maps[2] != 0 && supplied.is_none() {
+        // The image owner and the first draw need not be the same finish.
+        if material.maps[2] != 0 && supplied.is_none() {
             for (i, n) in ns.iter_mut().enumerate() {
                 *n = direction(DVec3::from_array(n.map(f64::from)), "NORMAL", i)?
                     .as_vec3()
                     .to_array();
             }
-            super::tangents::generate(source, &mut ns, &mut surface, remaining)?;
+            super::tangents::generate(source, &mut ns, &mut surface, material.uv.0[2], remaining)?;
         }
         let inverse_transpose = basis.inverse().transpose();
         for (vertex, normal) in ns.iter_mut().enumerate() {
@@ -768,7 +840,7 @@ impl Document {
             // The first primitive takes the layers. Following primitives need
             // only the grid for their UV error check.
             if paint.mapped() && paint.layers.is_empty() {
-                packing.shared_grid = paint.grid;
+                packing.shared_grid = paint.grid.map(|size| (size, !material.uv.is_identity()));
             } else {
                 surface.images =
                     paint

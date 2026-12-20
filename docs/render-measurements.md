@@ -285,7 +285,7 @@ samples at the two sizes. Hardware traffic depends on the device.
 
 Select `mesh.gltf` or `mesh.glb` as in [ADR 0004](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221).
 Assign materials per indexed primitive. [Intact models](luau-reference.md#draw-an-intact-blender-model) can reference several meshes and materials. Export dense FLOAT `NORMAL` VEC3 for lit materials
-and `TEXCOORD_0` VEC2 for any active map. Interleaved vertex attributes share a
+and the selected `TEXCOORD_n` VEC2 for any active map. Interleaved vertex attributes share a
 `bufferView` with a `byteStride`. Optional direction and UV bounds are ignored.
 For a normal map, DevKit uses the supplied `TANGENT` VEC4 or generates
 [MikkTSpace](https://docs.rs/bevy_mikktspace/1.0.0/bevy_mikktspace/) frames
@@ -297,7 +297,13 @@ It projects T off N before baking scale, uses inverse transpose for N, reproject
 transformed T, keeps W and leaves UVs untouched. Optional `COLOR_0` is a
 linear VEC3 or VEC4 per vertex in [0,1], stored as FLOAT or normalized
 unsigned bytes or shorts. RGB implies alpha 1. Respect four-byte vertex alignment.
-The v5 packer preserves triangle order. Use one UV set without transforms.
+The v5 packer preserves triangle order. Select one UV set per material, using
+the extension's `texCoord` in preference to the texture's. For each map,
+scale UV, rotate about (0, 0) in radians, then add the offset. Transform
+gradients without the offset so minification still follows the image.
+Generated tangent frames use the normal map's transformed coordinates.
+Keep the original selected UVs for Game overrides. A transformed surface
+can use compact vertices only when those UVs round-trip exactly.
 
 [Draw with the imported settings](luau-reference.md#use-a-blender-material).
 The base RGBA, metallic and roughness factors are linear in [0,1] and multiply

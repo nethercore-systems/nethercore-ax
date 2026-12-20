@@ -393,6 +393,13 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
             required = required.max(minimum);
             total = total.saturating_add(bytes);
         }
+        let transformed = assets()
+            .filter(|a| a.borrow().material.is_some_and(|m| !m.uv.is_identity()))
+            .count();
+        if transformed != 0 {
+            required += size_of::<ax_graphics::TextureRows>();
+            total += transformed * size_of::<ax_graphics::TextureRows>();
+        }
         let staging =
             Staging::new(device, queue, budgets, required, total).ok_or("mesh_staging")?;
         Ok(Self {
@@ -498,7 +505,9 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         } else {
             None
         };
-        self.staging.stage(upload_bytes)?;
+        let transforms = asset.material.and_then(|m| m.uv.rows());
+        self.staging
+            .stage(upload_bytes + transforms.as_ref().map_or(0, size_of_val))?;
         let (renderer, mut mesh) = if asset.has_surface() {
             self.pipelines.surface(
                 geometry,
@@ -506,6 +515,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                 asset
                     .material
                     .map_or([false; 2], |m| [m.linear, m.min_linear.unwrap_or(m.linear)]),
+                transforms.as_ref(),
                 skin,
             )
         } else if asset.has_normals() {
@@ -529,6 +539,9 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
             }
             if m.unlit {
                 flags |= Surface::UNLIT;
+            }
+            if transforms.is_some() {
+                flags |= Surface::TRANSFORM_UV;
             }
             let mut surface = Surface {
                 opacity,

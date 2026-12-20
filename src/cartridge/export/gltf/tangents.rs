@@ -19,6 +19,7 @@ struct Faces<'a> {
     source: &'a mesh::Source,
     normals: &'a [[f32; 3]],
     uv: &'a [[f32; 2]],
+    transform: glam::Affine2,
     corners: Vec<[[f32; 4]; 3]>,
 }
 
@@ -36,7 +37,10 @@ impl Geometry<Math> for Faces<'_> {
         self.normals[self.source.triangles[f][v] as usize]
     }
     fn tex_coord(&self, f: usize, v: usize) -> [f32; 2] {
-        self.uv[self.source.triangles[f][v] as usize]
+        let uv = self.uv[self.source.triangles[f][v] as usize];
+        // Translation cancels in tangent differences. Adding a large atlas
+        // offset here could round neighbouring UVs to the same point.
+        self.transform.transform_vector2(uv.into()).to_array()
     }
     fn set_tangent(&mut self, frame: Option<TangentSpace>, f: usize, v: usize) {
         if let Some(frame) = frame {
@@ -52,6 +56,7 @@ pub(super) fn generate(
     source: &mut mesh::Source,
     normals: &mut Vec<[f32; 3]>,
     surface: &mut mesh::Surface,
+    transform: mesh::TextureTransform,
     remaining: &mut usize,
 ) -> Result<(), String> {
     // Estimate transient space for the pinned generator's topology, groups,
@@ -68,6 +73,7 @@ pub(super) fn generate(
         source,
         normals,
         uv: &surface.uv,
+        transform: transform.affine(),
         corners: vec![[[0.; 4]; 3]; source.triangles.len()],
     };
     bevy_mikktspace::generate_tangents(&mut faces)
@@ -80,7 +86,7 @@ pub(super) fn generate(
         for (index, frame) in source.triangles[f].iter_mut().zip(corners) {
             if frame[3] == 0. {
                 return Err(format!(
-                    "triangle {f}: cannot derive TANGENT for normalTexture; check TEXCOORD_0 for collapsed UVs or supply TANGENT"
+                    "triangle {f}: cannot derive TANGENT for normalTexture; check the normal map for collapsed UVs or supply TANGENT"
                 ));
             }
             let i = *index as usize;

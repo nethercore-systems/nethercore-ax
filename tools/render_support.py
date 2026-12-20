@@ -115,7 +115,7 @@ def display_frame(root, w, h, tick, hdr):
     return bgra
 
 
-def verify(folder, report, cases, backend, window, mapped, *, imported=False, animated=False):
+def verify(folder, report, cases, backend, window, mapped, *, imported=False, animated=False, transformed=False):
     g = report['graphics']
     print(folder.name, {k:g[k] for k in ('adapter','backend','driver','driver_info','mesh_bytes','image_bytes','image_staging','upload_charges','unloaded')})
     assert g['backend'] == backend and g['format'] == 'Bgra8UnormSrgb'
@@ -124,8 +124,10 @@ def verify(folder, report, cases, backend, window, mapped, *, imported=False, an
     assert g['mesh_uploads'] == 1 and g['mesh_bytes'] == 8*(96 if animated else 64)+12*4
     layers = 4 if imported else 9 if mapped else 0
     assert g['image_bytes'] == layers*16 and g['image_staging'] == layers*2*256
-    assert g['upload_charges']['planned_graphics']['live'] == g['mesh_bytes']+g['image_bytes']
-    assert g['upload_charges']['temporary']['live'] >= g['mesh_bytes']+g['image_staging']
+    uniform = 6*32 if transformed else 0
+    assert g.get('material_bytes',0) == uniform
+    assert g['upload_charges']['planned_graphics']['live'] == g['mesh_bytes']+g['image_bytes']+uniform
+    assert g['upload_charges']['temporary']['live'] >= g['mesh_bytes']+g['image_staging']+uniform
     assert all(p['live'] == 0 for p in g['unloaded'].values())
     images = []
     for i,(item,case) in enumerate(zip(report['artifacts'], cases*(2 if window else 1),strict=True)):
