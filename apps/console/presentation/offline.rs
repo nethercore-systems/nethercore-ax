@@ -3,8 +3,10 @@ use super::{
     Artwork, Budgets, EventLoop, Failure, Generation, Host, Instant, Path, Proof, Result, Screen,
 };
 use crate::{
-    ActionSchema, Checkpoint, Game, InputSession, MAX_STALLS, WINDOW, direct::PeerFrame,
-    local::Seats, local_history,
+    ActionSchema, Checkpoint, Game, InputSession, MAX_STALLS, WINDOW,
+    direct::{PeerFrame, Picture},
+    local::Seats,
+    local_history,
 };
 use std::time::Duration;
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
@@ -79,12 +81,12 @@ pub fn play(
     install(events, &mut art, budgets, seats, Some(offline), None, mute)
 }
 
-pub(super) type Views = (Option<crate::View>, Option<crate::View>, bool);
+pub(super) type Views = (Option<Picture>, Option<Picture>, bool);
 // The actual displayed tick can be the last one again after correction.
 type Step<'a> = dyn FnMut(PeerFrame<'_>, Screen) -> Result<Option<(i32, Views)>> + 'a;
 
 pub(crate) struct Peer<'a> {
-    pub slot: u8,
+    pub slots: &'a [u8],
     pub schema: &'a ActionSchema,
     pub end_frame: Option<i32>,
     pub samples: &'a [crate::Sample],
@@ -129,9 +131,11 @@ impl Peer<'_> {
         let mut latest = None;
         loop {
             let sample = if self.samples.is_empty() {
-                &seats.row(tick).map_err(|_| super::fault("local_input"))?[0]
+                seats.row(tick).map_err(|_| super::fault("local_input"))?
             } else {
-                &self.samples[tick as usize]
+                let width = self.slots.len();
+                let start = tick as usize * width;
+                &self.samples[start..start + width]
             };
             let Some((shown, step)) = (self.step)(PeerFrame::Tick(sample), screen)? else {
                 return Ok(latest);
@@ -162,7 +166,7 @@ pub(crate) fn peer(
     peer: Peer<'_>,
     mute: Option<crate::audio::Mute>,
 ) -> Result<()> {
-    let seats = Seats::new(peer.schema, 1, 0)?;
+    let seats = Seats::new(peer.schema, peer.slots.len(), 0)?;
     install(events, asset, budgets, seats, None, Some(peer), mute).map(|_| ())
 }
 

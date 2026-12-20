@@ -38,6 +38,20 @@ const MAX_PENDING: usize = 4096;
 #[path = "local_tests.rs"]
 mod tests;
 
+pub fn seat_names(slots: &[u8]) -> String {
+    match slots {
+        [slot] => format!("Seat {slot}"),
+        _ => format!(
+            "Seats {}",
+            slots
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 pub struct Seats<Id = DeviceId> {
     layout: Layout,
     pads: Vec<Pad>,
@@ -367,13 +381,34 @@ impl<Id: Copy + Eq> Seats<Id> {
         Ok(&self.samples[start..start + width])
     }
 
-    pub fn peer_title(&self, slot: u8, recorded: bool) -> String {
-        let source = if recorded {
-            "Recorded input".to_owned()
+    pub fn peer_title(&self, slots: &[u8], recorded: bool) -> String {
+        let mut title = format!("Nethercore AX Console | {} | ", seat_names(slots));
+        if recorded {
+            title.push_str("Recorded input");
         } else {
-            format!("F8: Enable input | {}", self.layout.summary(false))
-        };
-        format!("Nethercore AX Console | Seat {slot} | {source} | Esc: Disconnect")
+            title.push_str("F8: Enable input | ");
+            title.push_str(
+                &self
+                    .layout
+                    .summary(self.shared, slots.get(1).copied().unwrap_or(2)),
+            );
+            self.pad_status(&mut title, |i| slots[i]);
+        }
+        title.push_str(" | Esc: Disconnect");
+        title
+    }
+
+    fn pad_status(&self, title: &mut String, slot: impl Fn(usize) -> u8) {
+        for (i, pad) in self.pads.iter().enumerate() {
+            if pad.joined() {
+                title.push_str(&format!(" | P{} pad {}", slot(i), pad.number));
+            } else if i >= self.layout.desktop_seats() {
+                title.push_str(&format!(" | P{} needs pad (F8)", slot(i)));
+            }
+        }
+        if self.pads_unavailable {
+            title.push_str(" | Controller service unavailable");
+        }
     }
 
     pub fn title(&self) -> String {
@@ -402,17 +437,8 @@ impl<Id: Copy + Eq> Seats<Id> {
             || self.pads_unavailable
         {
             let mut title = format!("Nethercore AX Console | {controls}{join}P1 ");
-            title.push_str(&self.layout.summary(self.shared));
-            for (i, pad) in self.pads.iter().enumerate() {
-                if pad.joined() {
-                    title.push_str(&format!(" | P{} pad {}", i + 1, pad.number));
-                } else if i >= self.layout.desktop_seats() {
-                    title.push_str(&format!(" | P{} needs pad (F8)", i + 1));
-                }
-            }
-            if self.pads_unavailable {
-                title.push_str(" | Controller service unavailable");
-            }
+            title.push_str(&self.layout.summary(self.shared, 2));
+            self.pad_status(&mut title, |i| (i + 1) as u8);
             return title;
         }
         if width == 1 {

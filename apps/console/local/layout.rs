@@ -133,7 +133,7 @@ impl Layout {
         }
     }
 
-    pub fn summary(&self, shared: bool) -> String {
+    pub fn summary(&self, shared: bool, second: u8) -> String {
         let mut parts = Vec::new();
         if self.vectors > 0 {
             parts.push(direction_label(0));
@@ -152,15 +152,12 @@ impl Layout {
             );
         }
         if self.mouse_enabled() {
-            parts.push(
-                match (self.single, self.split, shared) {
-                    (true, true, true) => "and right mouse (F2)",
-                    (true, true, false) => "| P2 right mouse (F2)",
-                    (_, true, _) => "| P2 mouse",
-                    _ => "mouse",
-                }
-                .into(),
-            );
+            parts.push(match (self.single, self.split, shared) {
+                (true, true, true) => "and right mouse (F2)".into(),
+                (true, true, false) => format!("| P{second} right mouse (F2)"),
+                (_, true, _) => format!("| P{second} mouse"),
+                _ => "mouse".into(),
+            });
         }
         if self.buttons > KEYS.len() {
             parts.push("| unbound buttons after 16".into());

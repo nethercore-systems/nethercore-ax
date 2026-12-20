@@ -242,6 +242,67 @@ fn peer_actions() {
     assert_eq!(budgets.usage(Pool::Resident).live, 0);
 }
 #[test]
+fn choose_nonconsecutive_seats_before_inviting() {
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("friends.axrom");
+    build(Path::new("examples/pickup"))
+        .unwrap()
+        .publish(&rom)
+        .unwrap();
+    let path = dir.path().join("session.json");
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    let click = |menu: &mut Launcher<'_>, x, y| {
+        for e in ["down", "up"] {
+            menu.action(e, [x, y], |_| unreachable!()).unwrap();
+        }
+    };
+    for n in [3, 4, 16] {
+        let session = serde_json::json!({"version":1, "mode":"race", "player_count":n,
+            "slots":(1..=n).collect::<Vec<_>>(), "teams":vec![();n],
+            "starting_saves":vec![();n],"seed":2,"params":{}});
+        fs::write(&path, session.to_string()).unwrap();
+        for invited in [false, true] {
+            menu.invited = invited;
+            menu.select(rom.clone()).unwrap();
+            menu.session(&path).unwrap();
+            menu.dispatch("reset", [-1.; 2]).unwrap();
+            let old = menu.seat;
+            click(&mut menu, 32., 143.);
+            assert!(!menu.paint(&budgets).unwrap().0.is_empty());
+            click(&mut menu, 32., 55.);
+            menu.action("Escape", [-1.; 2], |_| unreachable!()).unwrap();
+            assert_eq!(menu.seat, old);
+            click(&mut menu, 32., 143.);
+            click(&mut menu, 32., 55.);
+            let last = if n == 16 { 16 } else { 3 };
+            click(
+                &mut menu,
+                if n == 16 { 260. } else { 32. },
+                if n == 16 { 188. } else { 77. },
+            );
+            click(&mut menu, 32., 213.);
+            assert_eq!(menu.seat, old ^ 2 ^ (1 << (last - 1)));
+            let labels: Vec<String> = menu
+                .dispatch("paint", [-1.; 2])
+                .unwrap()
+                .1
+                .unwrap()
+                .sequence_values::<Table>()
+                .map(|row| row.unwrap().get(5).unwrap())
+                .collect();
+            assert!(labels.iter().any(|row| row.starts_with("Seats here: ")));
+            assert!(labels.iter().any(|row| row.starts_with(if invited {
+                "Join"
+            } else {
+                "Host -"
+            })));
+        }
+    }
+}
+
+#[test]
 fn peer_schema_message() {
     let budgets = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();
@@ -279,11 +340,17 @@ fn peer_schema_message() {
     let dir = std::env::temp_dir().join(format!("peer-schema-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let file = dir.join("seat.bin");
-    assert!(read_recording(&file).unwrap_err().contains("schema.json"));
+    assert!(
+        read_recording(&file, &budgets, 1)
+            .err()
+            .unwrap()
+            .contains("schema.json")
+    );
     fs::write(dir.join("schema.json"), good).unwrap();
     assert!(
-        read_recording(&file)
-            .unwrap_err()
+        read_recording(&file, &budgets, 1)
+            .err()
+            .unwrap()
             .contains("seat recording")
     );
     for bytes in [
@@ -292,7 +359,7 @@ fn peer_schema_message() {
         vec![0; crate::Sample::BYTE_LEN],
     ] {
         fs::write(&file, &bytes).unwrap();
-        let (json, recording) = read_recording(&file).unwrap();
+        let (json, recording, _hold) = read_recording(&file, &budgets, 1).unwrap();
         let source = input::schema_bytes(&json, &schema).unwrap();
         let decoded = input::decode(&recording, &schema, &source, 1, 1);
         if bytes == [0; crate::Sample::BYTE_LEN] {

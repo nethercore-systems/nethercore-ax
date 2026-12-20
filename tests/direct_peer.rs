@@ -281,6 +281,78 @@ fn finish_pair(
     reports
 }
 
+#[test]
+fn two_local_seats_correct_together_and_must_cover_the_roster() {
+    let receipts = prepare_inputs();
+    let root = receipts.path();
+    fs::write(
+        root.join("ax.toml"),
+        "contract=1\nentry='main.luau'\nactions=[['move','button']]\n[modes]\nrace=[[3]]",
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.luau"),
+        r#"
+        local tick, steps = 0, {0,0,0}
+        return {init=function() end, draw=function() end, update=function()
+            tick += 1
+            for i=1,3 do if ax.held(i,1) then steps[i]+=1 end end
+            if tick == 4 then ax.finish_match({scores=steps}) end
+        end}
+    "#,
+    )
+    .unwrap();
+    ax_core::cartridge::export::build(root)
+        .unwrap()
+        .publish(&root.join("pickup.axrom"))
+        .unwrap();
+    let context = json!({"version":1,"mode":"race","player_count":3,"slots":[1,2,3],
+        "teams":[null,null,null],"seed":2,"params":{},"starting_saves":[null,null,null]});
+    fs::write(root.join("duel.json"), context.to_string()).unwrap();
+
+    let mut row = Vec::new();
+    let read = |name| fs::read(root.join(name)).unwrap();
+    for (one, three) in read("release")
+        .chunks_exact(44)
+        .zip(read("wait").chunks_exact(44))
+    {
+        row.extend_from_slice(one);
+        row.extend_from_slice(three);
+    }
+    fs::write(root.join("both"), row).unwrap();
+    let launch = |slots: &str, input: &str, name: &str, late| {
+        Console::with_options(
+            root,
+            name,
+            0,
+            "duel.json",
+            input,
+            (4, late),
+            &["--local-slots", slots],
+        )
+    };
+    for (slots, late, exit) in [("1,2", None, 2), ("1,3", None, 0), ("3,1", Some(1), 0)] {
+        let name = slots.replace(',', "");
+        let a = launch(slots, "both", &format!("a-{name}"), late);
+        let b = launch("2", "move", &format!("b-{name}"), late);
+        let [a, b] = finish_pair(a, b, [0, 0], false, [exit; 2]);
+        for r in [&a, &b] {
+            if exit != 0 {
+                assert_eq!(r["reason"], "incompatible_setup");
+                assert_eq!(r["initialized"], false);
+            } else {
+                assert_eq!(r["result"]["outcome"]["values"], json!({"1":1,"2":3,"3":2}));
+                assert_eq!(r["peer"]["publications"], 1);
+                assert_eq!(r["identity"]["owners"], json!([[1, 0], [2, 1], [3, 0]]));
+            }
+        }
+        if late.is_some() {
+            assert_eq!(b["restores"], 1);
+            assert_eq!(a["identity"]["local_slots"], json!([1, 3]));
+        }
+    }
+}
+
 fn peer_limits(r: &Value, presentation: &str, ticks: u16) {
     assert_eq!(r["version"], 1);
     let limits = &r["limits"];

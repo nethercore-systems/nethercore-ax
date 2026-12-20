@@ -116,7 +116,8 @@ pub struct Launcher<'a> {
     pub waiting: bool,
     #[cfg(windows)]
     pub close: bool,
-    seat: u8,
+    // Bit i selects Game slot i+1. Two-player Host retains the 1 / 2 toggle.
+    seat: u16,
     recording: Option<PathBuf>,
     late: Option<u16>,
     pub(super) report: Vec<String>,
@@ -209,7 +210,7 @@ impl<'a> Launcher<'a> {
                     info.set("desktop", layout.desktop_seats())?;
                     info.set("actions", layout.legend())?;
                     // Only a split desktop changes bindings when one Console owns one seat.
-                    if ctx.teams.len() == 2 && !layout.single && layout.desktop_seats() == 2 {
+                    if !layout.single && layout.desktop_seats() == 2 {
                         info.set(
                             "peer",
                             super::local::Layout::new(&layout.schema, 1).legend(),
@@ -219,6 +220,16 @@ impl<'a> Launcher<'a> {
                 Ok(info)
             })
             .map_err(|_| "Cannot show session controls.")?;
+        let slots = ctx.teams.len();
+        if slots != self.slots() {
+            let lower = ((1u32 << slots.div_ceil(2)) - 1) as u16;
+            self.seat = if self.invited && slots > 2 {
+                ((1u32 << slots) - 1) as u16 ^ lower
+            } else {
+                lower
+            };
+            self.recording = None;
+        }
         self.setup = Some((ctx, setup));
         self.message = "";
         Ok(())
@@ -282,7 +293,19 @@ impl<'a> Launcher<'a> {
         let (request, _) = self.dispatch(event, point)?;
         let selection = match request {
             Value::Nil => return Ok(false),
-            Value::Integer(i) => {
+            Value::Integer(i) if self.slots() > 2 => {
+                let mask = u16::try_from(i).map_err(|_| SystemFailure)?;
+                if mask == 0 || u32::from(mask) >= (1u32 << self.slots()) - 1 {
+                    return Err(SystemFailure);
+                }
+                if self.seat != mask {
+                    self.seat = mask;
+                    self.recording = None;
+                    self.message = "";
+                }
+                return Ok(false);
+            }
+            Value::Integer(i) if self.selected.is_none() => {
                 let index = (i as usize).checked_sub(1).ok_or(SystemFailure)?;
                 let path = self.recent.get(index).ok_or(SystemFailure)?.clone();
                 self.select(path).inspect_err(|_| {
@@ -304,7 +327,7 @@ impl<'a> Launcher<'a> {
                 #[cfg(windows)]
                 b"host" | b"join"
                     if !self.waiting
-                        && self.slots() == 2
+                        && self.slots() >= 2
                         && self.selected.is_some()
                         && (s.as_bytes().as_ref() == b"join") == self.invited =>
                 {
@@ -326,7 +349,7 @@ impl<'a> Launcher<'a> {
                     self.cancel("");
                     Ok(())
                 }
-                b"seat" if !self.invited => {
+                b"seat" if !self.invited && self.slots() == 2 => {
                     self.seat = 3 - self.seat;
                     return Ok(false);
                 }
@@ -399,7 +422,11 @@ impl<'a> Launcher<'a> {
         if !self.waiting {
             return false;
         }
-        match self.invitation.poll(self.seat, self.invited) {
+        let first = [
+            self.seat.trailing_zeros() as u8 + 1,
+            self.seat.trailing_ones() as u8 + 1,
+        ];
+        match self.invitation.poll(first, self.invited) {
             Ok(Some(wire)) => {
                 self.waiting = false;
                 self.connection = Some(wire);
@@ -418,17 +445,15 @@ impl<'a> Launcher<'a> {
     // installation and decoded rows through agreement, never reopen on Ready.
     fn prepare(&mut self) -> Result<()> {
         let budgets = self.budgets;
+        let locals = (self.slots() > 2).then(|| {
+            (1..=self.slots() as u8)
+                .filter(|slot| self.seat & (1 << (slot - 1)) != 0)
+                .collect::<Vec<_>>()
+        });
+        let width = locals.as_ref().map_or(1, Vec::len);
         let (recording, charge) = if let Some(path) = &self.recording {
-            // Bound the read, then charge only these rows during ROM load.
-            let mut hold = budgets
-                .reserve(
-                    super::Pool::Temporary,
-                    input::JSON_LIMIT + RECORDING_BYTES + 2,
-                )
-                .map_err(|_| "Not enough memory for the recording.")?;
-            let (schema, bytes) = read_recording(path)?;
+            let (schema, bytes, hold) = read_recording(path, budgets, width)?;
             let decoded = bytes.len() / super::Sample::BYTE_LEN * size_of::<super::Sample>();
-            hold.shrink_to(schema.len() + bytes.len());
             let rows = budgets
                 .reserve(super::Pool::Temporary, decoded)
                 .map_err(|_| "Not enough memory for the recording.")?;
@@ -447,6 +472,7 @@ impl<'a> Launcher<'a> {
                 .map(|(s, b, _)| (s.as_slice(), b.as_slice())),
             self.late,
             self.digest,
+            locals,
         )
         .map_err(|e| peer_message(&e))?;
         self.pending = Some((round, charge));
@@ -554,23 +580,30 @@ fn peer_message(e: &super::Failure) -> &'static str {
 #[cfg(windows)]
 const RECORDING_BYTES: usize = super::SCRIPT_TICKS as usize * super::Sample::BYTE_LEN;
 #[cfg(windows)]
-fn read_recording(path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
-    let read = |p: &Path, ext, limit, message| {
-        let file = file(p, ext).map_err(|_| message)?;
-        super::files::bounded(file, "inputs", limit).map_err(|_| message)
-    };
-    Ok((
-        read(
-            &path.with_file_name("schema.json"),
-            "json",
-            input::JSON_LIMIT,
-            "Check schema.json beside the seat recording.",
-        )?,
-        read(
-            path,
-            "bin",
-            RECORDING_BYTES,
-            "Cannot read the seat recording. Choose another file.",
-        )?,
-    ))
+fn read_recording<'a>(
+    path: &Path,
+    budgets: &'a Budgets,
+    width: usize,
+) -> Result<(Vec<u8>, Vec<u8>, Reservation<'a>)> {
+    let error = "Cannot read the seat recording. Choose another file.";
+    let missing = "Check schema.json beside the seat recording.";
+    let schema = file(&path.with_file_name("schema.json"), "json").map_err(|_| missing)?;
+    let input = file(path, "bin").map_err(|_| error)?;
+    // Reserve for this file, not 65,535 ticks for every possible local seat.
+    let length = input.metadata().map_err(|_| error)?.len();
+    if length > (width * RECORDING_BYTES) as u64 {
+        return Err(error);
+    }
+    let limit = length as usize;
+    let mut hold = budgets
+        .reserve(super::Pool::Temporary, input::JSON_LIMIT + limit + 2)
+        .map_err(|_| "Not enough memory for the recording.")?;
+    let schema =
+        super::files::bounded(schema, "input_schema", input::JSON_LIMIT).map_err(|_| missing)?;
+    let bytes = super::files::bounded(input, "inputs", limit).map_err(|_| error)?;
+    if bytes.len() != limit {
+        return Err(error);
+    }
+    hold.shrink_to(schema.len() + bytes.len());
+    Ok((schema, bytes, hold))
 }

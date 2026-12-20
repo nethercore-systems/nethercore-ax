@@ -513,22 +513,9 @@ impl<'a> Run<'a> {
         } else if let Some(list) = preview {
             // Preview one Console's layout with the whole recorded input row.
             // Do not change who supplies inputs or the replay identity.
-            let mut seats = Vec::new();
-            for word in list.split(',') {
-                let id = word
-                    .parse::<u8>()
-                    .ok()
-                    .filter(|&id| {
-                        (1..=slots as u8).contains(&id)
-                            && !word.starts_with(['+', '0'])
-                            && !seats.contains(&Some(id))
-                    })
-                    .ok_or_else(|| Failure::input("local_slots", "views"))?;
-                seats.push(Some(id));
-            }
-            seats.sort_unstable();
+            let seats = input::local_slots(list, slots)?;
             self.identity["local_slots"] = json!(seats);
-            seats
+            seats.into_iter().map(Some).collect()
         } else {
             history.local_slots().map(Some).collect()
         };
@@ -1057,7 +1044,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
             input + audio
         }
         ["draw" | "check-texture", ..] => 16,
-        ["peer", ..] => 15,
+        ["peer", ..] => 15 + 2 * usize::from(args.contains(&"--local-slots")),
         ["window", ..] => 13 + usize::from(args.contains(&"--mute")),
         _ => 13,
     };
@@ -1150,7 +1137,7 @@ const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
   window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
   check-window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
   check-texture ROM --session FILE --ticks N INPUT [--paced] [--spectator | --local-slots LIST] [--size WxH] [--fit] --out NEW_DIR
-  peer ROM --session FILE --ticks N SCRIPT --bind PORT [--paced | --late T] [--no-draw] --out NEW_DIR
+  peer ROM --session FILE --ticks N SCRIPT --bind PORT [--local-slots LIST] [--paced | --late T] [--no-draw] --out NEW_DIR
 
 Keep COMMAND and ROM first and --out NEW_DIR last. Other options can go in any order.
 INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
@@ -1167,7 +1154,8 @@ Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
 To add one, update replay.watches and checks in tests.json and record again.
 Use the original Console executable and ROM for --replay.
 --frames selects offscreen Vulkan frames using a JSON request.
---local-slots 1,3 previews this screen with slots 1 and 3 local. Supply every player's inputs.
+draw and check-texture --local-slots 1,3 preview this screen. Supply every player's inputs.
+peer --local-slots 1,3 sends only seats 1 and 3. Supply those two inputs per tick, in order.
 draw uses a 1920x1080 target by default without a GPU. Use --size WxH for a different size.
 check-texture --size checks final display pixels at that size. --fit allows fractional canvas scaling.
 Peer requires a provisioned loopback session.";

@@ -145,6 +145,25 @@ pub fn schema_bytes(bytes: &[u8], cart: &ActionSchema) -> Result<ActionSchema> {
     Ok(schema)
 }
 
+/// Compact device and input rows always follow ascending Game slot order.
+pub fn local_slots(list: &str, slots: usize) -> Result<Vec<u8>> {
+    let mut seats = Vec::new();
+    for word in list.split(',') {
+        let id = word
+            .parse::<u8>()
+            .ok()
+            .filter(|&id| {
+                (1..=slots).contains(&usize::from(id))
+                    && !word.starts_with(['+', '0'])
+                    && !seats.contains(&id)
+            })
+            .ok_or_else(|| Failure::input("local_slots", "views"))?;
+        seats.push(id);
+    }
+    seats.sort_unstable();
+    Ok(seats)
+}
+
 pub fn samples(
     file: Option<&str>,
     cart: &ActionSchema,
