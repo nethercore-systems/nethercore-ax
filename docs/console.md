@@ -280,7 +280,7 @@ The Console supplies the ordered player slots on this machine. In `draw`, choose
 * `ax.view("split")` keeps the default side-by-side columns. Two local players at 1001×607 get widths 500 and 501.
 * `ax.view("grid")` places local players left to right, then top to bottom. Two players share one row. Three or four use a 2×2 grid. At 1280×720 each cell is 640×360. With local slots 1, 3 and 4, slot 4 is at bottom left and bottom right stays black. For larger groups, the number of columns is the square root of the local count rounded up. AX uses only as many rows as needed.
 
-Use the returned `width` and `height` in drawable pixels and `aspect` (width divided by height). A solo player or spectator gets the full display. Boundaries round down to whole pixels. A layout needs at least one pixel per row and column or returns `target_size`. Recompute framing in each draw. Resizing or switching F10 may call draw again without advancing the game.
+Use the returned `width` and `height` in drawable pixels and `aspect` (width divided by height). A solo player or spectator gets the full display. Boundaries round down to whole pixels. A layout needs at least one pixel per row and column or returns `target_size`. Recompute framing in each draw. Resizing or switching F10 may call draw again without advancing the game. For [a player label](luau-reference.md#follow-a-world-point-with-a-label), `ax.project({x,y,z})` returns pixels in this camera’s view.
 
 To check just the first player's view, try `ax-console draw game.axrom --session session.json --local-slots 1 --ticks 2 --neutral --size 960x540 --out solo`. You can also put `--local-slots 1` after `--neutral`.
 

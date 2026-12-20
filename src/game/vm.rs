@@ -120,6 +120,7 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
                 }
                 ("light", fields + usize::from(shadows != 0))
             }
+            b"project" => return hud::record(l, meter, "project"),
             b"canvas" => return hud::record(l, meter, "canvas"),
             b"sprite" => return hud::record(l, meter, "sprite"),
             b"text" => return hud::record(l, meter, "text"),

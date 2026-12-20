@@ -164,6 +164,14 @@ fn the_game_can_share_a_screen_without_changing_local_input_or_state() {
         local function draw()
             local v = ax.view(if ax.view().sample.together then "shared" else "split")
             assert(v == ax.view())
+            local x,y = ax.project({0,0,0})
+            assert(x == v.width/2 and y == v.height/2)
+            local center = v.slot or 3
+            ax.camera("orthographic", {center,0,4}, {center,0,0}, 4, 1, 8)
+            x,y = ax.project({center,1,0})
+            assert(x == v.width/2 and y == v.height/4)
+            assert(ax.project({center,2,0}) == x)
+            assert(ax.project({center,-2,0}) == nil)
             local seats = v.local_slots
             local mask = (if ax.is_local(1) then 1 else 0) + (if ax.is_local(2) then 2 else 0)
             ax.rect(v.slot or 0, seats[1] or 0, 1+v.local_count, 1, mask)
@@ -212,6 +220,7 @@ fn local_membership_is_frozen_and_only_visible_in_draw() {
     for bad in [
         "ax.view().local_slots[1] = 2",
         "ax.view().width = 2",
+        "ax.project({0,0/0,1})",
         "ax.canvas(160, 128).scale = 0",
         "ax.is_local(3)",
         "ax.view('other')",
@@ -624,6 +633,7 @@ fn recording_is_bounded_and_only_available_in_draw() {
     for call in [
         "ax.rect(0,0,1,1,0)",
         "ax.is_local(1)",
+        "ax.project({0,0,0})",
         "ax.view('shared')",
         "ax.light('ambient',{})",
     ] {
