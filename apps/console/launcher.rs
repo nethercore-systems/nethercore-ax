@@ -112,12 +112,12 @@ pub struct Launcher<'a> {
     digest: [u8; 32],
     setup: Option<(Context, Table)>,
     pub message: &'static str,
-    invited: bool,
+    // Console 0 hosts. Other IDs identify the window the host invited.
+    owner: u8,
     pub waiting: bool,
     #[cfg(windows)]
     pub close: bool,
-    // Bit i selects Game slot i+1. Two-player Host retains the 1 / 2 toggle.
-    seat: u16,
+    owners: Vec<u8>,
     recording: Option<PathBuf>,
     late: Option<u16>,
     pub(super) report: Vec<String>,
@@ -133,6 +133,8 @@ pub struct Launcher<'a> {
 impl<'a> Launcher<'a> {
     pub fn new(budgets: &'a Budgets) -> Result<Self> {
         let (vm, handler) = HostVm::system(SOURCE).map_err(|_| "system")?;
+        #[cfg(windows)]
+        let (owner, invitation) = super::direct::Invitation::guest().unwrap_or_default();
         Ok(Self {
             handler,
             vm,
@@ -143,18 +145,18 @@ impl<'a> Launcher<'a> {
             setup: None,
             message: "",
             #[cfg(windows)]
-            invited: super::direct::Invitation::invited(),
+            owner,
             #[cfg(not(windows))]
-            invited: false,
+            owner: 0,
             waiting: false,
             #[cfg(windows)]
             close: false,
-            seat: 1,
+            owners: vec![],
             recording: None,
             late: None,
             report: vec![],
             #[cfg(windows)]
-            invitation: Default::default(),
+            invitation,
             #[cfg(windows)]
             budgets,
             #[cfg(windows)]
@@ -170,7 +172,7 @@ impl<'a> Launcher<'a> {
         self.setup = None;
         self.message = message;
         self.report.clear();
-        self.seat = 1;
+        self.owners.clear();
         self.recording = None;
         self.late = None;
     }
@@ -206,6 +208,7 @@ impl<'a> Launcher<'a> {
                 info.set("name", format!("{}  Seed {}", ctx.mode, ctx.seed))?;
                 #[cfg(windows)]
                 {
+                    info.set("inviteSlots", self.invitation.roster.len())?;
                     info.set("single", layout.single)?;
                     info.set("desktop", layout.desktop_seats())?;
                     info.set("actions", layout.legend())?;
@@ -222,12 +225,13 @@ impl<'a> Launcher<'a> {
             .map_err(|_| "Cannot show session controls.")?;
         let slots = ctx.teams.len();
         if slots != self.slots() {
-            let lower = ((1u32 << slots.div_ceil(2)) - 1) as u16;
-            self.seat = if self.invited && slots > 2 {
-                ((1u32 << slots) - 1) as u16 ^ lower
-            } else {
-                lower
-            };
+            self.owners = (0..slots)
+                .map(|i| u8::from(i >= slots.div_ceil(2)))
+                .collect();
+            #[cfg(windows)]
+            if self.invitation.roster.len() == slots {
+                self.owners.clone_from(&self.invitation.roster);
+            }
             self.recording = None;
         }
         self.setup = Some((ctx, setup));
@@ -254,9 +258,9 @@ impl<'a> Launcher<'a> {
                     self.slots(),
                     self.message,
                     cfg!(windows),
-                    self.invited,
+                    self.owner,
                     self.waiting,
-                    self.seat,
+                    self.owners.clone(),
                     self.recording.as_deref().map(label),
                     self.late,
                     self.report.clone(),
@@ -277,7 +281,7 @@ impl<'a> Launcher<'a> {
         pick: impl FnOnce(Choice) -> Result<Option<PathBuf>>,
     ) -> Result<bool, SystemFailure> {
         #[cfg(windows)]
-        if self.invited && !self.waiting && !super::direct::Invitation::invited() {
+        if self.owner != 0 && !self.waiting && !super::direct::Invitation::connected() {
             self.cancel("Host disconnected. Start a new session.");
             self.dispatch("reset", [-1.; 2])?;
             return Ok(false);
@@ -293,13 +297,18 @@ impl<'a> Launcher<'a> {
         let (request, _) = self.dispatch(event, point)?;
         let selection = match request {
             Value::Nil => return Ok(false),
-            Value::Integer(i) if self.slots() > 2 => {
-                let mask = u16::try_from(i).map_err(|_| SystemFailure)?;
-                if mask == 0 || u32::from(mask) >= (1u32 << self.slots()) - 1 {
+            Value::Table(seats) if self.slots() > 2 => {
+                let owners = self
+                    .vm
+                    .run(|_| seats.sequence_values().collect::<mlua::Result<Vec<u8>>>())
+                    .map_err(|_| SystemFailure)?;
+                if !super::direct::valid_owners(&owners, self.slots())
+                    || (self.owner != 0 && owners.iter().max() != self.owners.iter().max())
+                {
                     return Err(SystemFailure);
                 }
-                if self.seat != mask {
-                    self.seat = mask;
+                if self.owners != owners {
+                    self.owners = owners;
                     self.recording = None;
                     self.message = "";
                 }
@@ -329,7 +338,7 @@ impl<'a> Launcher<'a> {
                     if !self.waiting
                         && self.slots() >= 2
                         && self.selected.is_some()
-                        && (s.as_bytes().as_ref() == b"join") == self.invited =>
+                        && (s.as_bytes().as_ref() == b"join") == (self.owner != 0) =>
                 {
                     if let Err(message) = self.prepare() {
                         self.message = message;
@@ -340,17 +349,17 @@ impl<'a> Launcher<'a> {
                     Ok(())
                 }
                 #[cfg(windows)]
-                b"close" if self.waiting && self.invited => {
+                b"close" if self.waiting && self.owner != 0 => {
                     self.stop_waiting("");
                     Ok(())
                 }
                 #[cfg(windows)]
-                b"cancel" if self.waiting && !self.invited => {
+                b"cancel" if self.waiting && self.owner == 0 => {
                     self.cancel("");
                     Ok(())
                 }
-                b"seat" if !self.invited && self.slots() == 2 => {
-                    self.seat = 3 - self.seat;
+                b"seat" if self.owner == 0 && self.slots() == 2 => {
+                    self.owners.swap(0, 1);
                     return Ok(false);
                 }
                 b"input" => {
@@ -404,14 +413,14 @@ impl<'a> Launcher<'a> {
         // The waiting child has published a port on process-owned stdout.
         // Only leaving this launcher closes both pipes, including a racing
         // ticket. Never close borrowed stdio or stop a child from the host.
-        self.close = self.invited;
+        self.close = self.owner != 0;
         self.cancel(message);
     }
     #[cfg(windows)]
     fn cancel(&mut self, message: &'static str) {
         self.waiting = false;
         self.invitation = Default::default();
-        self.invited = false;
+        self.owner = 0;
         self.connection = None;
         self.pending = None;
         self.message = message;
@@ -422,11 +431,7 @@ impl<'a> Launcher<'a> {
         if !self.waiting {
             return false;
         }
-        let first = [
-            self.seat.trailing_zeros() as u8 + 1,
-            self.seat.trailing_ones() as u8 + 1,
-        ];
-        match self.invitation.poll(first, self.invited) {
+        match self.invitation.poll(&self.owners, self.owner) {
             Ok(Some(wire)) => {
                 self.waiting = false;
                 self.connection = Some(wire);
@@ -445,12 +450,16 @@ impl<'a> Launcher<'a> {
     // installation and decoded rows through agreement, never reopen on Ready.
     fn prepare(&mut self) -> Result<()> {
         let budgets = self.budgets;
-        let locals = (self.slots() > 2).then(|| {
-            (1..=self.slots() as u8)
-                .filter(|slot| self.seat & (1 << (slot - 1)) != 0)
-                .collect::<Vec<_>>()
+        if self.owner != 0
+            && !self.invitation.roster.is_empty()
+            && self.invitation.roster.len() != self.slots()
+        {
+            return Err("Choose a session with the same player count as Host.");
+        }
+        let seats = (self.slots() > 2).then_some((self.owners.as_slice(), self.owner));
+        let width = seats.map_or(1, |(ids, owner)| {
+            ids.iter().filter(|&&id| id == owner).count()
         });
-        let width = locals.as_ref().map_or(1, Vec::len);
         let (recording, charge) = if let Some(path) = &self.recording {
             let (schema, bytes, hold) = read_recording(path, budgets, width)?;
             let decoded = bytes.len() / super::Sample::BYTE_LEN * size_of::<super::Sample>();
@@ -472,7 +481,7 @@ impl<'a> Launcher<'a> {
                 .map(|(s, b, _)| (s.as_slice(), b.as_slice())),
             self.late,
             self.digest,
-            locals,
+            seats,
         )
         .map_err(|e| peer_message(&e))?;
         self.pending = Some((round, charge));

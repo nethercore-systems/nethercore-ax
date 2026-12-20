@@ -1,17 +1,16 @@
 -- Bundled System application. Only the host resolves file and transport requests.
 local state = {}
-return function(event, x, y, names, selected, setup, slots, message, windows, invited, waiting, seat, input, late, report)
+return function(event, x, y, names, selected, setup, slots, message, windows, owner, waiting, owners, input, late, report)
     local rows = {n=0}
     local function line(id, text, top)
         widgets.row(rows, id, text, 12, top, 456, 20, 468, 270)
     end
     if event == 'reset' then state = {} end
-    local function here(mask, slot)
-        return mask // 2^(slot-1) % 2 == 1
-    end
-    local localCount, localSeats = 0, ''
+    local invited = owner ~= 0
+    local consoles, localCount, localSeats = 0, 0, ''
     for i = 1, slots do
-        if here(seat, i) then
+        if owners[i] >= consoles then consoles = owners[i] + 1 end
+        if owners[i] == owner then
             localSeats ..= (if localCount == 0 then '' else ',')..i
             localCount += 1
         end
@@ -41,22 +40,31 @@ return function(event, x, y, names, selected, setup, slots, message, windows, in
         line('back', 'Return to cartridges', 218)
     elseif waiting then
         if invited then
-            line(nil, 'Waiting for host. This window closes on timeout.', 80)
+            line(nil, if consoles > 2 then 'Waiting for everyone to join. Seats '..localSeats else 'Waiting for host. This window closes on timeout.', 80)
             line('close', 'Cancel and close this Console', 110)
         else
-            line(nil, 'Select Join in the second Console.', 80)
+            line(nil, if consoles > 2 then 'Select Join in each of the other '..(consoles-1)..' Consoles.' else 'Select Join in the second Console.', 80)
             line('cancel', 'Cancel', 110)
         end
     elseif state.party then
-        line(nil, 'Choose seats here. Leave the others for the other window.', 4)
+        if invited then
+            line(nil, 'This is Console '..(owner+1)..' of '..consoles..'. Match the host layout.', 4)
+        else
+            line('count', 'Consoles: '..state.count..'    Select to change and reset seats', 4)
+        end
+        local used = {}
         for i = 1, slots do
-            local side = if here(state.party, i) then 'Here' else 'Other window'
+            local id = state.party[i]
+            used[id] = true
+            local side = 'Console '..(id+1)..(if id == owner then ' (here)' else '')
             widgets.row(rows, i, 'Seat '..i..'   '..side, 12+(i-1)//8*228, 26+(i-1)%8*22, 224, 20, 468, 270)
         end
-        if state.party == 0 or state.party == 2^slots-1 then
-            line(nil, 'Each Console needs at least one seat.', 204)
-        else
+        local valid = true
+        for i = 0, state.count-1 do if not used[i] then valid = false end end
+        if valid then
             line('apply', 'Apply seats    Esc cancels', 204)
+        else
+            line(nil, 'Each Console needs at least one seat.', 204)
         end
     elseif state.guide then
         local peer = state.guide == 'peer'
@@ -85,17 +93,20 @@ return function(event, x, y, names, selected, setup, slots, message, windows, in
             line(nil, 'Select the session JSON supplied with this game.', 48)
         end
         line('session', 'Choose session file...', 70)
-        if slots >= 2 then
+        if invited and setup and setup.inviteSlots > 0 and setup.inviteSlots ~= slots then
+            line(nil, 'To join, choose the '..setup.inviteSlots..'-player session.', 116)
+        elseif slots >= 2 then
             if setup.single then
                 line(nil, if localCount > 1 then 'F8 join    Space, right mouse, pads    Esc Disconnect' else 'Loopback    F8 Enable Space    Esc Disconnect', 94)
             else
                 line('controls', 'Controls...   Loopback: F8 Enable  Esc Disconnect', 94)
             end
-            line(if invited then 'join' else 'host', if invited then 'Join' else 'Host - open second Console', 116)
+            local host = if consoles > 2 then 'Host - open '..(consoles-1)..' more Consoles' else 'Host - open second Console'
+            line(if invited then 'join' else 'host', if invited then 'Join as Console '..(owner+1)..' of '..consoles else host, 116)
             if slots > 2 then
                 line('party', 'Seats here: '..localSeats, 138)
             elseif not invited then
-                line('seat', 'Host seat: '..seat, 138)
+                line('seat', 'Host seat: '..localSeats, 138)
             end
             line('input', if input then 'Clear: '..input else 'Choose seat recording...', 160)
             line('late', 'Delay tick: '..(late or 'Off')..'    Enter digits / Backspace', 182)
@@ -104,7 +115,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, in
         end
         line('back', 'Back to cartridges', 204)
     else
-        line(nil, if invited then 'Join - Local cartridges' else 'Local cartridges', 12)
+        line(nil, if invited then 'Join as Console '..(owner+1)..' - Local cartridges' else 'Local cartridges', 12)
         line('open', 'Open cartridge...', 40)
         for i = 1, #names do line(i, names[i], 44 + i*24) end
     end
@@ -132,14 +143,18 @@ return function(event, x, y, names, selected, setup, slots, message, windows, in
         state.page = if next > #report then 1 else next
         return nil
     end
-    if action == 'party' then state = {party=seat} return nil end
+    if action == 'party' then state = {party=owners, count=consoles} return nil end
     if state.party and action then
         if action == 'apply' then
-            local mask = state.party
+            local seats = state.party
             state = {focus='party'}
-            return mask
+            return seats
+        elseif action == 'count' then
+            state.count = if state.count == slots then 2 else state.count+1
+            for i = 1, slots do state.party[i] = (i-1)*state.count // slots end
+        else
+            state.party[action] = (state.party[action]+1) % state.count
         end
-        state.party += (if here(state.party, action) then -1 else 1) * 2^(action-1)
         return nil
     end
     if action == 'controls' or action == 'switch' then

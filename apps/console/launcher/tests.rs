@@ -190,7 +190,10 @@ fn peer_actions() {
     for event in ["Down", "Enter", "Down", "Down", "1", "7", "9"] {
         assert!(!key(&mut menu, event));
     }
-    assert_eq!((menu.seat, menu.late), (2, Some(179)));
+    assert_eq!(
+        (menu.owners.as_slice(), menu.late),
+        (&[1, 0][..], Some(179))
+    );
     assert!(!menu.paint(&budgets).unwrap().0.is_empty());
     for _ in 0..3 {
         key(&mut menu, "Backspace");
@@ -198,7 +201,7 @@ fn peer_actions() {
     assert_eq!(menu.late, None);
     // The same bundled handler exposes Join only in the invited role.
     // Inspect requests, never launch another test executable or open a window.
-    menu.invited = true;
+    menu.owner = 1;
     let action = |event, y| menu.dispatch(event, [32., y]).unwrap().0;
     action("reset", 0.);
     action("Down", 0.);
@@ -219,11 +222,11 @@ fn peer_actions() {
         Ok(false)
     })
     .unwrap();
-    assert!(menu.invited && !menu.waiting && !menu.close);
+    assert!(menu.owner != 0 && !menu.waiting && !menu.close);
     // A solo setup leaves only local play in either role.
     menu.setup.as_mut().unwrap().0.teams.truncate(1);
     for invited in [true, false] {
-        menu.invited = invited;
+        menu.owner = u8::from(invited);
         menu.dispatch("reset", [-1.; 2]).unwrap();
         menu.dispatch("down", [32., 126.]).unwrap();
         assert!(menu.dispatch("up", [32., 126.]).unwrap().0.is_nil());
@@ -233,12 +236,12 @@ fn peer_actions() {
     menu.session(Path::new("examples/pickup/session.json"))
         .unwrap();
     menu.waiting = true;
-    menu.invited = false;
+    menu.owner = 0;
     assert!(!key(&mut menu, "Escape"));
-    assert!(!menu.invited && !menu.waiting && menu.connection.is_none());
+    assert!(menu.owner == 0 && !menu.waiting && menu.connection.is_none());
     key(&mut menu, "Escape");
     assert!(menu.selected.is_none() && menu.setup.is_none() && !menu.waiting);
-    assert_eq!(menu.seat, 1);
+    assert!(menu.owners.is_empty());
     assert_eq!(budgets.usage(Pool::Resident).live, 0);
 }
 #[test]
@@ -264,16 +267,16 @@ fn choose_nonconsecutive_seats_before_inviting() {
             "starting_saves":vec![();n],"seed":2,"params":{}});
         fs::write(&path, session.to_string()).unwrap();
         for invited in [false, true] {
-            menu.invited = invited;
+            menu.owner = u8::from(invited);
             menu.select(rom.clone()).unwrap();
             menu.session(&path).unwrap();
             menu.dispatch("reset", [-1.; 2]).unwrap();
-            let old = menu.seat;
+            let mut old = menu.owners.clone();
             click(&mut menu, 32., 143.);
             assert!(!menu.paint(&budgets).unwrap().0.is_empty());
             click(&mut menu, 32., 55.);
             menu.action("Escape", [-1.; 2], |_| unreachable!()).unwrap();
-            assert_eq!(menu.seat, old);
+            assert_eq!(menu.owners, old);
             click(&mut menu, 32., 143.);
             click(&mut menu, 32., 55.);
             let last = if n == 16 { 16 } else { 3 };
@@ -283,7 +286,9 @@ fn choose_nonconsecutive_seats_before_inviting() {
                 if n == 16 { 188. } else { 77. },
             );
             click(&mut menu, 32., 213.);
-            assert_eq!(menu.seat, old ^ 2 ^ (1 << (last - 1)));
+            old[1] ^= 1;
+            old[last - 1] ^= 1;
+            assert_eq!(menu.owners, old);
             let labels: Vec<String> = menu
                 .dispatch("paint", [-1.; 2])
                 .unwrap()
@@ -298,6 +303,24 @@ fn choose_nonconsecutive_seats_before_inviting() {
             } else {
                 "Host -"
             })));
+            if n == 4 && !invited {
+                click(&mut menu, 32., 143.);
+                click(&mut menu, 32., 12.);
+                click(&mut menu, 32., 213.);
+                assert_eq!(menu.owners, [0, 0, 1, 2]);
+                // The third Console can correct a wrong player count without
+                // publishing a port or re-entering the host's seat selection.
+                menu.owner = 2;
+                menu.invitation.roster = menu.owners.clone();
+                menu.session(Path::new("examples/pickup/session.json"))
+                    .unwrap();
+                click(&mut menu, 32., 126.);
+                assert!(!menu.waiting && menu.pending.is_none());
+                menu.session(&path).unwrap();
+                assert_eq!(menu.owners, [0, 0, 1, 2]);
+                assert_eq!(crate::direct::local_seats(&menu.owners, menu.owner), [4]);
+                menu.cancel("");
+            }
         }
     }
 }
@@ -378,7 +401,7 @@ fn peer_cancel_owner() {
     let budgets = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();
     for invited in [false, true] {
-        menu.invited = invited;
+        menu.owner = u8::from(invited);
         menu.waiting = true;
         assert_eq!(
             menu.dispatch("Escape", [-1.; 2])
@@ -397,7 +420,7 @@ fn peer_cancel_owner() {
         menu.event("down", [32., 120.], |_| unreachable!()).unwrap();
         menu.event("up", [32., 120.], |_| unreachable!()).unwrap();
         assert_eq!(menu.close, invited);
-        assert!(!menu.waiting && !menu.invited && menu.connection.is_none());
+        assert!(!menu.waiting && menu.owner == 0 && menu.connection.is_none());
     }
 }
 #[test]
@@ -430,11 +453,11 @@ fn multi_action_peer() {
                 );
             }
         };
-        menu.invited = invited;
+        menu.owner = u8::from(invited);
         click(&mut menu, 126.);
-        assert!(menu.waiting && menu.pending.is_some() && menu.invited == invited);
+        assert!(menu.waiting && menu.pending.is_some() && (menu.owner != 0) == invited);
         menu.cancel("");
-        menu.invited = invited;
+        menu.owner = u8::from(invited);
         click(&mut menu, 103.);
         let rows = menu.dispatch("paint", [-1.; 2]).unwrap().1.unwrap();
         let labels: Vec<_> = rows
@@ -457,7 +480,7 @@ fn multi_action_peer() {
         }
         assert_eq!(menu.late, Some(35_996));
         click(&mut menu, 126.);
-        assert!(menu.waiting && menu.pending.is_some() && menu.invited == invited);
+        assert!(menu.waiting && menu.pending.is_some() && (menu.owner != 0) == invited);
         assert_eq!(
             budgets.usage(Pool::Temporary).live,
             36_000 * size_of::<crate::Sample>()
@@ -505,7 +528,7 @@ fn retry_before_publication() {
     .unwrap();
     let mut menu = Launcher::new(&budgets).unwrap();
     for invited in [false, true] {
-        menu.invited = invited;
+        menu.owner = u8::from(invited);
         menu.select(cart.clone()).unwrap();
         let click = |menu: &mut Launcher<'_>, y, file: Option<&Path>| {
             for e in ["down", "up"] {
@@ -515,7 +538,7 @@ fn retry_before_publication() {
                         .unwrap()
                 );
             }
-            assert_eq!(menu.invited, invited);
+            assert_eq!(menu.owner != 0, invited);
             assert!(!menu.close);
             if !menu.waiting {
                 assert!(menu.pending.is_none() && !menu.poll());
@@ -536,7 +559,7 @@ fn retry_before_publication() {
         fs::write(&cart, &original).unwrap();
         if !invited {
             click(&mut menu, 148., None);
-            assert_eq!(menu.seat, 2);
+            assert_eq!(menu.owners, [1, 0]);
         }
         let schema = root.join("schema.json");
         let recording = root.join("move.bin");
@@ -564,7 +587,7 @@ fn retry_before_publication() {
         // Retry with a following row. Freeze the admitted bytes, not paths.
         fs::write(&recording, [0; 2 * crate::Sample::BYTE_LEN]).unwrap();
         click(&mut menu, 126., None);
-        assert!(menu.waiting && menu.pending.is_some() && menu.invited == invited);
+        assert!(menu.waiting && menu.pending.is_some() && (menu.owner != 0) == invited);
         assert!(budgets.usage(Pool::Temporary).live > 0 && menu.slot.installed().is_none());
         fs::remove_file(&recording).unwrap();
         fs::write(&cart, changed.bytes()).unwrap();
