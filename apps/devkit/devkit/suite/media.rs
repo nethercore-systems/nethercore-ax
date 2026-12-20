@@ -133,13 +133,13 @@ pub(super) fn check_mix(
     Ok(())
 }
 
-// One snapshot for Workshop: the first failed landmark, otherwise the first checked one.
+// Prefer the first failure, then a checked landmark, then an unannotated picture.
 pub struct Comparison {
     pub case_index: usize,
     pub label: String,
     pub size: [u32; 2],
     pub pixels: Vec<u8>,
-    pub samples: [[u8; 4]; 2],
+    pub samples: Option<[[u8; 4]; 2]>,
 }
 
 pub(super) struct Pictures {
@@ -152,14 +152,9 @@ impl Pictures {
     pub(super) fn parse(file: &str, bytes: Vec<u8>, case: &Case) -> Result<Self, Error> {
         let Object(request): Object<Request> =
             serde_json::from_slice(&bytes).map_err(|e| Error::Stage(format!("{file}: {e}")))?;
-        let (_, ticks) = request
+        let (_, ticks, _) = request
             .selection(case.ticks, case.held.len())
             .map_err(|detail| Error::Stage(format!("{file}: {detail}")))?;
-        if request.frames.iter().any(|p| p.0.pixels.is_empty()) {
-            return Err(Error::Stage(format!(
-                "{file}: declare reference pixels for every frame"
-            )));
-        }
         Ok(Self {
             bytes,
             request,
@@ -272,24 +267,34 @@ impl Pictures {
             let rgba = decode(&png, request.size).ok_or_else(invalid)?;
             if difference.is_none() {
                 difference = request.difference(i, tick, &rgba);
-                if run.comparison.is_none() || difference.is_some() {
-                    let pixels = &request.frames[i].0.pixels;
-                    let &(x, y, expected, _) = pixels
-                        .iter()
-                        .find(|(x, y, expected, _)| {
-                            difference.as_ref().is_some_and(|d| {
+                let pixels = &request.frames[i].0.pixels;
+                if difference.is_some()
+                    || run
+                        .comparison
+                        .as_ref()
+                        .is_none_or(|image| image.samples.is_none() && !pixels.is_empty())
+                {
+                    let mut label = format!("{receipt} / {at} / {}", request.view);
+                    let sample = difference
+                        .as_ref()
+                        .and_then(|d| {
+                            pixels.iter().find(|(x, y, expected, _)| {
                                 d["xy"] == json!([x, y]) && d["expected"] == json!(expected)
                             })
                         })
-                        .unwrap_or(&pixels[0]);
-                    let offset = ((y * w + x) * 4) as usize;
-                    let actual = rgba[offset..offset + 4].try_into().unwrap();
+                        .or_else(|| pixels.first());
+                    let samples = sample.map(|&(x, y, expected, _)| {
+                        label.push_str(&format!(" / ({x}, {y})"));
+                        let offset = ((y * w + x) * 4) as usize;
+                        let actual = rgba[offset..offset + 4].try_into().unwrap();
+                        [expected, actual]
+                    });
                     run.comparison = Some(Comparison {
                         case_index,
-                        label: format!("{receipt} / {at} / {} / ({x}, {y})", request.view),
+                        label,
                         size: request.size,
                         pixels: rgba,
-                        samples: [expected, actual],
+                        samples,
                     });
                 }
             }

@@ -52,7 +52,7 @@ return function(ui,s,examples,refreshAssets)
                     row('prevCase','Previous case',8,48,128,28)
                     row('nextCase','Next case',140,48,96,28)
                     row('frames',s.frames and 'Frames: on' or 'Frames: off',240,48,112,28,s.frames)
-                    if s.sample then row('compare',s.comparing and 'Report' or 'Compare',356,48,96,28,s.comparing) end
+                    if s.sample then row('compare',s.comparing and 'Report' or (s.sample.expected and 'Compare' or 'View'),356,48,96,28,s.comparing) end
                     row(false,s.index..' / '..#s.cases,456,48,width-464,28)
                     local name = s.cases[s.index]
                     top = 80
@@ -140,9 +140,14 @@ return function(ui,s,examples,refreshAssets)
         if testing and s.sample and s.comparing then
             local sample=s.sample
             row(false,sample.label,8,top,width-16,24)
-            row(false,sample.expected,8,top+28,264,24)
-            row(false,sample.actual,280,top+28,width-288,24)
-            local y=top+94
+            local y=top+56
+            if sample.expected then
+                row(false,sample.expected,8,top+28,264,24)
+                row(false,sample.actual,280,top+28,width-288,24)
+                y=top+94
+            else
+                row(false,'Captured without reference pixels',8,top+28,width-16,24)
+            end
             local w,h=sample.width,sample.height
             if w>width-16 then w,h=width-16,(width-16)*h//w end
             if h>height-40-y then w,h=(height-40-y)*w//h,height-40-y end

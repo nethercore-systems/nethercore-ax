@@ -1030,48 +1030,42 @@ fn selected_draws_restore_current_even_after_an_error() {
     let schema = schema();
     let mut history =
         InputSession::new(&[Local; 2], 3, schema.clone(), Port(0, Default::default())).unwrap();
-    assert!(game.request_pictures(&[0, 0]).is_err());
-    game.request_pictures(&[0, 1, 2]).unwrap();
-    assert!(
-        game.confirmed_picture(None, Screen::HEADLESS)
-            .unwrap()
-            .is_none()
-    );
+    let mut cells = Vec::new();
     game.dispatch(
         Duration::MAX,
         4,
-        |f| history.step(f, &schema, &wait(f)),
+        |f| {
+            let step = history.step(f, &schema, &wait(f))?;
+            for request in &step.0 {
+                if let GgrsRequest::SaveGameState { cell, frame } = request
+                    && *frame > 0
+                {
+                    cells.push(cell.clone());
+                }
+            }
+            Ok(step)
+        },
         |_| panic!("offline publication"),
     )
     .unwrap();
     assert_eq!(take_calls(&mut game), ["update"; 4]);
     let current = game.draw(BOTH).unwrap();
-    let (tick, first) = game
-        .confirmed_picture(Some(2), Screen::HEADLESS)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (tick, first.slot, first.meshes[0].rgb),
-        (0, Some(2), Some(65280))
-    );
+    let budgets = Budgets::new(32 << 20);
+    let draw = |game: &mut Game, index: usize, tick, slot| {
+        let checkpoint = cells[index].data().unwrap();
+        game.record_confirmed_at(tick, &checkpoint, &[slot], Screen::HEADLESS, &budgets)
+            .map(|(mut views, _)| views.remove(0))
+    };
+    assert!(draw(&mut game, 1, 0, None).is_err());
+    let first = draw(&mut game, 0, 0, Some(2)).unwrap();
+    assert_eq!((first.slot, first.meshes[0].rgb), (Some(2), Some(65280)));
     assert!(matches!(
-        game.confirmed_picture(None, Screen::HEADLESS),
+        draw(&mut game, 1, 1, None),
         Err(Fault::Guest("draw", _))
     ));
     assert_eq!(game.draw(BOTH).unwrap(), current);
-    let (tick, reset) = game
-        .confirmed_picture(None, Screen::HEADLESS)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (tick, reset.slot, reset.meshes[0].rgb),
-        (2, None, Some(65535))
-    );
-    assert!(
-        game.confirmed_picture(None, Screen::HEADLESS)
-            .unwrap()
-            .is_none()
-    );
+    let reset = draw(&mut game, 2, 2, None).unwrap();
+    assert_eq!((reset.slot, reset.meshes[0].rgb), (None, Some(65535)));
     assert_eq!(game.draw(BOTH).unwrap(), current);
 }
 

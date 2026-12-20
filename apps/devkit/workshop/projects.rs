@@ -101,7 +101,15 @@ impl suite::Comparison {
     pub(super) fn sprite(&self) -> canvas::Image {
         canvas::Image::Sprite(3, [0, 0, self.size[0], self.size[1]])
     }
-    pub(super) fn atlases(&self) -> [canvas::Atlas<'_>; 2] {
+    pub(super) fn quad_count(&self) -> usize {
+        if self.samples.is_some() { 3 } else { 1 }
+    }
+
+    fn layer_count(&self) -> usize {
+        1 + usize::from(self.samples.is_some())
+    }
+
+    fn layers(&self) -> [canvas::Atlas<'_>; 2] {
         [
             canvas::Atlas {
                 id: 3,
@@ -111,10 +119,15 @@ impl suite::Comparison {
             canvas::Atlas {
                 id: 4,
                 size: [2, 1],
-                pixels: self.samples.as_flattened(),
+                pixels: self.samples.as_ref().map_or(&[], |s| s.as_flattened()),
             },
         ]
     }
+
+    pub(super) fn atlases(&self) -> impl ExactSizeIterator<Item = canvas::Atlas<'_>> + Clone {
+        self.layers().into_iter().take(self.layer_count())
+    }
+
     pub(super) fn draw(&self, ui: &mut canvas::Frame, size @ [w, h]: [u32; 2], rect: [i32; 4]) {
         let quad = |image, dst| canvas::Quad {
             image,
@@ -128,11 +141,12 @@ impl suite::Comparison {
                 [x, rect[1] - 38, 264, 32],
             )
         };
+        let quads = [quad(self.sprite(), rect), sample(0, 8), sample(1, 280)];
         ui.view_with_atlases(
             size,
             canvas::Canvas::new([0, 0, w, h], None),
-            &[quad(self.sprite(), rect), sample(0, 8), sample(1, 280)],
-            &self.atlases().map(|atlas| atlas.info()),
+            &quads[..self.quad_count()],
+            &self.layers().map(|atlas| atlas.info())[..self.layer_count()],
         );
     }
 }
@@ -294,7 +308,6 @@ impl App {
         if (result.is_ok() || run.failed.is_some())
             && let Some(image) = run.comparison.take()
         {
-            let [expected, actual] = image.samples;
             let [width, height] = image.size;
             state.set(
                 "sample",
@@ -302,8 +315,10 @@ impl App {
                     let sample = lua.create_table()?;
                     sample.set("caseIndex", image.case_index + 1)?;
                     sample.set("label", image.label.as_str())?;
-                    sample.set("expected", format!("Expected {expected:?}"))?;
-                    sample.set("actual", format!("Actual {actual:?}"))?;
+                    if let Some([expected, actual]) = image.samples {
+                        sample.set("expected", format!("Expected {expected:?}"))?;
+                        sample.set("actual", format!("Actual {actual:?}"))?;
+                    }
                     sample.set("width", width)?;
                     sample.set("height", height)?;
                     Ok(sample)

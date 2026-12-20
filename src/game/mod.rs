@@ -365,7 +365,6 @@ pub enum Delivery {
 
 struct Authority {
     sounds: audio::Pending,
-    pictures: Vec<(Frame, Option<Image>)>,
     watches: Vec<(String, Option<u8>)>,
     rows: Vec<Vec<Result<i32, WatchError>>>,
     slots: usize,
@@ -468,7 +467,6 @@ impl Game {
             clock: FixedClock::default(),
             state: Authority {
                 sounds: audio::Pending::new(rom)?,
-                pictures: Vec::new(),
                 watches: Vec::new(),
                 rows: Vec::new(),
                 slots: context.teams.len(),
@@ -572,8 +570,11 @@ impl Game {
         screen: Screen,
         budgets: &Budgets,
     ) -> Result<(Vec<View>, OwnedReservation), Fault> {
-        let image = self.confirmed_image(tick, checkpoint)?;
-        self.record_image(slots, screen, budgets, Some(image))
+        // GGRS reuses its history cells. Only the exact confirmed boundary is safe.
+        if tick < 0 || tick > self.state.confirmed || checkpoint.frame != tick + 1 {
+            return Err("expected confirmed boundary".into());
+        }
+        self.record_image(slots, screen, budgets, Some(&checkpoint.image))
     }
 
     fn record_image(
@@ -655,83 +656,6 @@ impl Game {
             }
         }
         Ok(views)
-    }
-
-    /// A delayed packet can confirm several past ticks at once. A GGRS cell
-    /// is reusable, so check the exact post-update boundary before drawing.
-    pub fn draw_confirmed_for(
-        &mut self,
-        tick: Frame,
-        checkpoint: &Checkpoint,
-        slot: Option<u8>,
-        screen: Screen,
-    ) -> Result<View, Fault> {
-        if slot.is_some_and(|s| !(1..=self.state.slots).contains(&usize::from(s))) {
-            return Err("expected confirmed boundary".into());
-        }
-        let image = self.confirmed_image(tick, checkpoint)?;
-        self.draw_image(image, slot, screen)
-    }
-
-    fn confirmed_image<'a>(
-        &self,
-        tick: Frame,
-        checkpoint: &'a Checkpoint,
-    ) -> Result<&'a Image, Fault> {
-        if tick < 0 || tick > self.state.confirmed || checkpoint.frame != tick + 1 {
-            return Err("expected confirmed boundary".into());
-        }
-        Ok(&checkpoint.image)
-    }
-
-    /// Select bounded post-update images before stepping. Initial is a normal draw.
-    pub fn request_pictures(&mut self, ticks: &[Frame]) -> Result<(), Fault> {
-        if self.delivery != Delivery::OfflineReplay
-            || self.frame() != 0
-            || !self.state.pictures.is_empty()
-            || ticks.len() > Self::MAX_PICTURES
-            || ticks.first().is_some_and(|&t| t < 0)
-            || !ticks.windows(2).all(|w| w[0] < w[1])
-        {
-            return Err("invalid picture selection".into());
-        }
-        self.state.pictures = ticks.iter().rev().map(|&t| (t, None)).collect();
-        Ok(())
-    }
-
-    pub const MAX_PICTURES: usize = 6;
-
-    /// Drain only after a successful dispatch, including a confirmation-only batch.
-    pub fn confirmed_picture(
-        &mut self,
-        slot: Option<u8>,
-        screen: Screen,
-    ) -> Result<Option<(Frame, View)>, Fault> {
-        if slot.is_some_and(|s| !(1..=self.state.slots).contains(&usize::from(s))) {
-            return Err("invalid local view".into());
-        }
-        let Some((tick, image)) = self
-            .state
-            .pictures
-            .pop_if(|(t, _)| *t <= self.state.confirmed)
-        else {
-            return Ok(None);
-        };
-        Ok(Some((
-            tick,
-            self.draw_image(&image.ok_or("missing picture")?, slot, screen)?,
-        )))
-    }
-
-    fn draw_image(
-        &mut self,
-        image: &Image,
-        slot: Option<u8>,
-        screen: Screen,
-    ) -> Result<View, Fault> {
-        Ok(self
-            .draw_views(&[slot], screen, None, Some(image))?
-            .remove(0))
     }
 
     /// Supply one `InputSession::step` batch per due forward tick. Live results leave
@@ -846,9 +770,6 @@ impl Authority {
                     self.work.max_depth = self.work.max_depth.max(self.frame - frame);
                     self.frame = frame;
                     self.rows.truncate(frame as usize + 1);
-                    for (_, image) in self.pictures.iter_mut().take_while(|(t, _)| *t >= frame) {
-                        *image = None;
-                    }
                     self.inputs = snapshot.inputs.clone();
                     self.candidate = snapshot.candidate.clone();
                 }
@@ -882,11 +803,6 @@ impl Authority {
                             return Err("watch history full".into());
                         }
                         self.rows.push(vm.observe(&self.watches)?);
-                    }
-                    if let Some((_, image)) =
-                        self.pictures.iter_mut().find(|(t, _)| *t == self.frame)
-                    {
-                        *image = Some(vm.save());
                     }
                     self.work.resimulated += u64::from(self.frame < forward);
                     self.frame = next;

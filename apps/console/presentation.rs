@@ -68,6 +68,7 @@ struct PreparedViews<'a> {
 }
 
 impl Recording {
+    #[cfg(test)]
     pub(super) fn retained_bytes(&self) -> usize {
         super::recorded_bytes(&self.views)
     }

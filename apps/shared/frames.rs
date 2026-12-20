@@ -1,6 +1,5 @@
 //! The Console checks rendered pixels; DevKit checks the published PNG against the same request.
-use super::Object;
-use ax_core::game::Game;
+use super::{Object, REPORT_LIMIT};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -90,10 +89,14 @@ impl Request {
         }
         let padded = staging as usize;
         let png = png_limit(self.size);
-        (padded, png, self.frames.len() * (padded + png))
+        (padded, png, self.frames.len().saturating_mul(padded + png))
     }
 
-    pub fn selection(&self, ticks: u16, slots: usize) -> Result<(Option<u8>, Vec<i32>), String> {
+    pub fn selection(
+        &self,
+        ticks: u16,
+        slots: usize,
+    ) -> Result<(Option<u8>, Vec<i32>, usize), String> {
         let [w, h] = self.size;
         let n = self.frames.len();
         if self.version != 1 {
@@ -102,11 +105,8 @@ impl Request {
                 self.version
             ));
         }
-        if !(1..=Game::MAX_PICTURES).contains(&n) {
-            return Err(format!(
-                "Requested {n} frames. Select 1 to {} per request.",
-                Game::MAX_PICTURES
-            ));
+        if n == 0 {
+            return Err("Requested 0 frames. Select at least one frame.".into());
         }
         if !matches!(self.profile.as_str(), "software-vulkan" | "vulkan") {
             return Err("Set profile to vulkan or software-vulkan.".into());
@@ -157,12 +157,6 @@ impl Request {
                     "Frame {frame} must come after frame {i}. Select distinct frames in time order."
                 ));
             }
-            let samples = picture.pixels.len();
-            if samples > 32 {
-                return Err(format!(
-                    "Frame {frame} requests {samples} pixels. Check at most 32 per frame."
-                ));
-            }
             for (j, &(x, y, _, _)) in picture.pixels.iter().enumerate() {
                 if x >= w || y >= h {
                     return Err(format!(
@@ -189,7 +183,19 @@ impl Request {
                 "{n} frames at {w}x{h} need up to {output} bytes of output (limit {OUTPUT_MIB} MiB total). Select fewer frames or reduce the capture size."
             ));
         }
-        Ok((slot, selected))
+        // The report embeds the compact request. Allow 1 KiB per published
+        // artifact for names, camera, canvas, hashes and sizes, and 32 KiB
+        // for the CPU identity, result and graphics metrics.
+        let compact = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        let per_frame =
+            1 + usize::from(self.texture.is_some()) + usize::from(self.buffer.is_some());
+        let report_bound = (32 << 10) + compact.len() + n * per_frame * 1024;
+        if report_bound > REPORT_LIMIT {
+            return Err(format!(
+                "{n} frames need up to {report_bound} bytes in the {REPORT_LIMIT}-byte report. Select fewer frames, readbacks or pixel checks."
+            ));
+        }
+        Ok((slot, selected, report_bound))
     }
 
     pub fn difference(&self, index: usize, tick: i32, rgba: &[u8]) -> Option<Value> {

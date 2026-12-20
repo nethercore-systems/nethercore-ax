@@ -2037,6 +2037,34 @@ fn paired_frames() -> Result<()> {
     command(&mut bank, "case")?;
     assert!(report(&mut bank)?.contains("bank passed"));
     assert!(!good.exists() && !old.unwrap().exists());
+    // Inspect a first take across the entire 12-update correction, before
+    // choosing any reference colors. Only the screenshot needs an atlas.
+    let path = pulse.join("frames.json");
+    let original = fs::read(&path)?;
+    let mut plan: serde_json::Value = serde_json::from_slice(&original)?;
+    plan["frames"] = (0..15)
+        .map(|t| serde_json::json!({"at":format!("confirmed:{t}")}))
+        .collect();
+    fs::write(&path, serde_json::to_vec(&plan)?)?;
+    command(&mut bank, "reload")?;
+    command(&mut bank, "suite")?;
+    let passed = report(&mut bank)?;
+    assert!(
+        passed.contains("Captured 15 frames for bank (0 with reference pixels)."),
+        "{passed}"
+    );
+    command(&mut bank, "compare")?;
+    let labels = bank.labels(SIZE)?;
+    assert!(
+        labels.contains("Captured without reference pixels") && !labels.contains("Expected ["),
+        "{labels}"
+    );
+    let shot = bank.tests.comparison.as_ref().unwrap();
+    assert!(shot.samples.is_none());
+    assert_eq!(shot.atlases().len(), 1);
+    command(&mut bank, "compare")?;
+    fs::write(&path, original)?;
+
     // The last case fails after the successful bank capture. It has no pictures.
     let spec = pulse.join("tests.json");
     let mut suite: serde_json::Value = serde_json::from_slice(&fs::read(&spec)?)?;
@@ -2078,7 +2106,8 @@ fn paired_frames() -> Result<()> {
         command(&mut app, "compare")?;
         let labels = app.labels([560, 540])?;
         let image = app.tests.comparison.as_ref().unwrap();
-        let actual = image.samples[1];
+        let samples = image.samples.unwrap();
+        let actual = samples[1];
         // frames.json allows one step of green rounding. Report the exact captured color.
         assert!(matches!(actual, [0, 187..=189, 0, 255]), "{actual:?}");
         assert!(
@@ -2106,11 +2135,11 @@ fn paired_frames() -> Result<()> {
             );
             let atlases = image.atlases();
             let budgets = Budgets::new(canvas::STAGING_BYTES);
-            let upload = surface::Staging::for_bitmap(&device, &queue, &budgets, atlases)?;
+            let upload = surface::Staging::for_bitmap(&device, &queue, &budgets, atlases.clone())?;
             let bitmap = upload.install_bitmap(format, atlases)?;
             for (points, expected) in [
-                ([(16, y - 16), (288, y - 16)], image.samples),
-                ([(x + 226, y + 128), (288, y - 16)], [image.samples[1]; 2]),
+                ([(16, y - 16), (288, y - 16)], samples),
+                ([(x + 226, y + 128), (288, y - 16)], [actual; 2]),
             ] {
                 let mut encoder = device.create_command_encoder(&Default::default());
                 assert!(
