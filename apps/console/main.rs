@@ -1137,7 +1137,9 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
             input + audio
         }
         ["draw" | "check-texture", ..] => 16,
-        ["peer", ..] => 15 + 2 * usize::from(args.contains(&"--local-slots")),
+        ["peer", ..] => {
+            15 + 2 * usize::from(args.contains(&"--local-slots") || args.contains(&"--owners"))
+        }
         ["window", ..] => {
             13 + 2 * usize::from(args.contains(&"--expect"))
                 + usize::from(args.contains(&"--mute"))
@@ -1260,9 +1262,10 @@ Use --split-kbm without --paced. F10 toggles canvas scaling and F11 toggles full
         ("check-window", &[" ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR"],
          "INPUT is --neutral or --input-schema FILE --inputs FILE."),
         ("check-texture", &[VIEW_ARGS], VIEW_HELP),
-        ("peer", &[" ROM --session FILE --ticks N SCRIPT --bind PORT [--local-slots LIST] [--paced | --late T] [--no-draw | --check-slow | --check-texture] --out NEW_DIR"],
+        ("peer", &[" ROM --session FILE --ticks N SCRIPT --bind PORT [--local-slots LIST | --owners LIST] [--paced | --late T] [--no-draw | --check-slow | --check-texture] --out NEW_DIR"],
          "Requires a provisioned loopback session. SCRIPT is --input-schema FILE --inputs FILE.
-Supply only local seats in ascending order each tick."),
+Supply only local seats in ascending order each tick. For three or more Consoles
+give every Console the same owner per slot, e.g. --owners 0,0,1,2."),
     ],
     guide: "
 Keep COMMAND and ROM first and --out NEW_DIR last. Other options can go in any order.

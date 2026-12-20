@@ -1,4 +1,4 @@
-//! One private loopback datagram per direction per phase or input tick. No retry queue:
+//! One connected loopback socket per other owner, in peer order. No retry queue:
 //! a missing, unexpected or invalid record terminates this development run.
 use super::{Failure, Instant, Result, TIMEOUT, files};
 use ax_core::{
@@ -30,17 +30,23 @@ pub enum Phase {
     Done,
 }
 
-pub struct Wire {
+struct Connection {
     socket: UdpSocket,
     key: Hmac<Sha256>,
+    remote: Endpoint,
+}
+
+pub struct Wire {
+    links: Vec<Connection>,
     pub local: Endpoint,
-    pub remote: Endpoint,
     pub slot: u8,
     pub sent: usize,
     pub received: usize,
     pub started: Instant,
     pub(super) timeout: Option<Duration>,
     agreement: [u8; 32],
+    // Reuse one datagram for every owner and tick. The extra byte detects truncation.
+    incoming: [u8; TAG + MAX_PAYLOAD + 1],
 }
 
 pub(super) fn timeout() -> Failure {
@@ -53,12 +59,12 @@ fn lost(_: io::Error) -> Failure {
 
 // Bootstrap is a trusted parent pipe, not a CLI secret, file or network
 // message. On timeout the one-shot Console exits; the reader owns no socket.
-fn ticket() -> Result<[u8; 44]> {
+fn tickets(count: usize) -> Result<Vec<[u8; 44]>> {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::Builder::new()
         .spawn(move || {
-            let mut bytes = [0; 44];
-            if io::stdin().read_exact(&mut bytes).is_ok() {
+            let mut bytes = vec![[0; 44]; count];
+            if io::stdin().read_exact(bytes.as_flattened_mut()).is_ok() {
                 let _ = tx.send(bytes);
             }
         })
@@ -68,47 +74,86 @@ fn ticket() -> Result<[u8; 44]> {
 }
 
 impl Wire {
-    pub fn open(dir: &Path, port: u16) -> Result<Self> {
+    pub fn open(dir: &Path, port: u16, count: usize) -> Result<Self> {
         #[cfg(test)]
         crate::compile_tests::device_boundary();
         let started = Instant::now();
-        let socket = UdpSocket::bind((LOCAL, port)).map_err(lost)?;
-        let port = socket.local_addr().map_err(lost)?.port();
-        files::publish_bytes(dir, "bound", &port.to_le_bytes()).map_err(lost)?;
-        let bytes = ticket();
+        let mut sockets = Vec::with_capacity(count);
+        let mut ports = Vec::with_capacity(2 * count);
+        for i in 0..count {
+            let socket = UdpSocket::bind((LOCAL, if i == 0 { port } else { 0 })).map_err(lost)?;
+            ports.extend(socket.local_addr().map_err(lost)?.port().to_le_bytes());
+            sockets.push(socket);
+        }
+        files::publish_bytes(dir, "bound", &ports).map_err(lost)?;
+        let bytes = tickets(count);
         std::fs::remove_file(dir.join("bound")).map_err(lost)?;
-        Self::connect(socket, bytes?, started)
+        Self::from_tickets(sockets, bytes?, started)
     }
 
+    #[cfg(windows)]
     fn connect(socket: UdpSocket, bytes: [u8; 44], started: Instant) -> Result<Self> {
-        let port = socket.local_addr().map_err(lost)?.port();
-        let peer = bytes[0];
-        let slot = bytes[1];
-        let other = u16::from_le_bytes([bytes[2], bytes[3]]);
-        if peer > 1 || !(1..=MAX_SLOTS as u8).contains(&slot) || other == port || other == 0 {
-            return Err(Failure::input("invalid_ticket", "peer"));
+        Self::from_tickets(vec![socket], vec![bytes], started)
+    }
+
+    fn from_tickets(
+        sockets: Vec<UdpSocket>,
+        tickets: Vec<[u8; 44]>,
+        started: Instant,
+    ) -> Result<Self> {
+        let invalid = || Failure::input("invalid_ticket", "peer");
+        let first = tickets.first().ok_or_else(invalid)?;
+        let peer = first[0];
+        let slot = first[1];
+        if sockets.len() != tickets.len()
+            || tickets.len() >= MAX_SLOTS
+            || usize::from(peer) > tickets.len()
+            || !(1..=MAX_SLOTS as u8).contains(&slot)
+        {
+            return Err(invalid());
         }
-        let session = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
-        socket.connect((LOCAL, other)).map_err(lost)?;
+        let session = u64::from_le_bytes(first[4..12].try_into().unwrap());
+        let mut links = Vec::with_capacity(tickets.len());
+        for (i, (socket, bytes)) in sockets.into_iter().zip(&tickets).enumerate() {
+            let other = u16::from_le_bytes([bytes[2], bytes[3]]);
+            if bytes[..2] != first[..2]
+                || bytes[4..12] != first[4..12]
+                || other == 0
+                || other == socket.local_addr().map_err(lost)?.port()
+            {
+                return Err(invalid());
+            }
+            socket.connect((LOCAL, other)).map_err(lost)?;
+            // Skip our own ID. The parent supplies one pairwise ticket per link.
+            let remote = i as u8 + u8::from(i >= usize::from(peer));
+            links.push(Connection {
+                socket,
+                key: Hmac::new_from_slice(&bytes[12..]).expect("32-byte session key"),
+                remote: Endpoint {
+                    session,
+                    peer: remote,
+                },
+            });
+        }
         Ok(Self {
-            socket,
-            key: Hmac::new_from_slice(&bytes[12..]).expect("32-byte session key"),
+            links,
             local: Endpoint { session, peer },
-            remote: Endpoint {
-                session,
-                peer: 1 - peer,
-            },
             slot,
             sent: 0,
             received: 0,
             started,
             timeout: Some(TIMEOUT),
             agreement: [0; 32],
+            incoming: [0; TAG + MAX_PAYLOAD + 1],
         })
     }
 
-    fn mac(&self, from: Endpoint, phase: Phase, payload: &[u8]) -> Hmac<Sha256> {
-        let mut mac = self.key.clone();
+    pub fn remotes(&self) -> impl Iterator<Item = Endpoint> + '_ {
+        self.links.iter().map(|link| link.remote)
+    }
+
+    fn mac(&self, link: &Connection, from: Endpoint, phase: Phase, payload: &[u8]) -> Hmac<Sha256> {
+        let mut mac = link.key.clone();
         mac.update(b"AX.direct.1");
         mac.update(&from.session.to_le_bytes());
         mac.update(&[from.peer, phase as u8]);
@@ -119,77 +164,100 @@ impl Wire {
 
     pub fn ready(&mut self, agreement: [u8; 32]) -> Result<()> {
         self.agreement = agreement;
-        self.exchange(Phase::Ready, &[], 0).map(|_| ())
+        self.exchange(Phase::Ready, &[]).map(|_| ())
     }
 
-    fn remaining(&self) -> Result<Duration> {
-        let Some(limit) = self.timeout else {
-            // Live play ends on exit or a lost peer. Every exchange and
-            // missing input still has its own deadline.
-            return Ok(WAIT);
-        };
-        limit
-            .checked_sub(self.started.elapsed())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(timeout)
+    // Every blocking send and receive in a round shares one wait. Paced
+    // inputs are nonblocking and track the missing row across polls instead.
+    fn remaining(&self, wait: Option<Instant>) -> Result<Duration> {
+        let left = wait.map_or(WAIT, |at| WAIT.saturating_sub(at.elapsed()));
+        let left = self.timeout.map_or(left, |limit| {
+            left.min(limit.saturating_sub(self.started.elapsed()))
+        });
+        if left.is_zero() {
+            return Err(timeout());
+        }
+        Ok(left)
     }
 
-    pub fn exchange(&mut self, phase: Phase, payload: &[u8], expected: usize) -> Result<Vec<u8>> {
-        self.socket
-            .set_write_timeout(Some(self.remaining()?.min(WAIT)))
-            .map_err(lost)?;
-        self.send(phase, payload)?;
-        self.socket
-            .set_read_timeout(Some(self.remaining()?.min(WAIT)))
-            .map_err(lost)?;
-        self.receive(phase, expected)?.ok_or_else(timeout)
+    pub fn exchange(&mut self, phase: Phase, payload: &[u8]) -> Result<Vec<(Endpoint, Vec<u8>)>> {
+        let started = Instant::now();
+        self.send(phase, payload, Some(started))?;
+        (0..self.links.len())
+            .map(|i| {
+                let data = self
+                    .receive(i, phase, payload.len(), Some(started))?
+                    .ok_or_else(timeout)?
+                    .to_vec();
+                Ok((self.links[i].remote, data))
+            })
+            .collect()
     }
 
     pub fn nonblocking(&self, enabled: bool) -> Result<()> {
-        self.socket.set_nonblocking(enabled).map_err(lost)
-    }
-
-    pub fn send(&mut self, phase: Phase, payload: &[u8]) -> Result<()> {
-        self.remaining()?;
-        if payload.len() > MAX_PAYLOAD {
-            return Err(Failure::input("peer_length", "peer"));
+        for link in &self.links {
+            link.socket.set_nonblocking(enabled).map_err(lost)?;
         }
-        let tag = self.mac(self.local, phase, payload).finalize().into_bytes();
-        let mut buf = [0; TAG + MAX_PAYLOAD];
-        let size = TAG + payload.len();
-        buf[..TAG].copy_from_slice(&tag);
-        buf[TAG..size].copy_from_slice(payload);
-        if self.socket.send(&buf[..size]).map_err(lost)? != size {
-            return Err(Failure::host("short_send", "peer"));
-        }
-        self.sent += size;
         Ok(())
     }
 
-    pub fn receive(&mut self, phase: Phase, len: usize) -> Result<Option<Vec<u8>>> {
-        self.remaining()?;
+    pub fn send(&mut self, phase: Phase, payload: &[u8], wait: Option<Instant>) -> Result<()> {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(Failure::input("peer_length", "peer"));
+        }
+        let mut buf = [0; TAG + MAX_PAYLOAD];
+        let size = TAG + payload.len();
+        buf[TAG..size].copy_from_slice(payload);
+        for link in &self.links {
+            let tag = self
+                .mac(link, self.local, phase, payload)
+                .finalize()
+                .into_bytes();
+            buf[..TAG].copy_from_slice(&tag);
+            let left = self.remaining(wait)?;
+            if wait.is_some() {
+                link.socket.set_write_timeout(Some(left)).map_err(lost)?;
+            }
+            if link.socket.send(&buf[..size]).map_err(lost)? != size {
+                return Err(Failure::host("short_send", "peer"));
+            }
+            self.sent += size;
+        }
+        Ok(())
+    }
+
+    pub fn receive(
+        &mut self,
+        i: usize,
+        phase: Phase,
+        len: usize,
+        wait: Option<Instant>,
+    ) -> Result<Option<&[u8]>> {
+        let left = self.remaining(wait)?;
         if len > MAX_PAYLOAD {
             return Err(Failure::input("peer_length", "peer"));
         }
+        let link = &self.links[i];
+        if wait.is_some() {
+            link.socket.set_read_timeout(Some(left)).map_err(lost)?;
+        }
         let size = TAG + len;
-        // One extra byte detects truncation on systems that return a prefix.
-        let mut buf = [0; TAG + MAX_PAYLOAD + 1];
-        let n = match self.socket.recv(&mut buf[..=size]) {
+        let n = match link.socket.recv(&mut self.incoming[..=size]) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
             Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(timeout()),
             Err(e) => return Err(lost(e)),
         };
         self.received += n;
-        self.remaining()?;
+        self.remaining(wait)?;
         if n != size {
             return Err(Failure::input("peer_length", "peer"));
         }
-        let (tag, data) = buf[..n].split_at(TAG);
-        self.mac(self.remote, phase, data)
+        let (tag, data) = self.incoming[..n].split_at(TAG);
+        self.mac(link, link.remote, phase, data)
             .verify_slice(tag)
             .map_err(|_| Failure::input("peer_authentication", "peer"))?;
-        Ok(Some(data.to_vec()))
+        Ok(Some(data))
     }
 }
 

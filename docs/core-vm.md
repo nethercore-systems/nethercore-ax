@@ -179,7 +179,7 @@ This trusted fixture runs `draw()` in a separate VM with the agreed context and 
 
 `cargo run --locked --release --example rollback -- correction` runs the [two-seat duel](../examples/duel/main.luau) through production Game with local inputs. Expect one confirmed slot 1 result at tick 1 across six ticks. This is the straight control, not a late delivery.
 
-`cargo test --locked --release -p ax-core --lib game::draw_tests::correction -- --nocapture` delays the [pickup duel](../fixtures/duel/duel.luau) inputs on an in-memory GGRS link. Compare each confirmed prefix against a separate straight Game. Delays of 6, 9, 12 and 18 ticks replay 6, 9, 12 and 17 updates: the last request stalls once before resuming. The tests also check a retracted finish, an unchanged prediction and offline results. For two Console processes use the [private loopback check](peer-input.md#two-consoles-on-private-loopback-223).
+`cargo test --locked --release -p ax-core --lib game::draw_tests::correction -- --nocapture` delays the [pickup duel](../fixtures/duel/duel.luau) inputs on an in-memory GGRS link. Compare each confirmed prefix against a separate straight Game. Delays of 6, 9, 12 and 18 ticks replay 6, 9, 12 and 17 updates: the last request stalls once before resuming. The tests also check a retracted finish, an unchanged prediction and offline results. For two Console processes use the [private loopback check](peer-input.md#consoles-on-private-loopback-223).
 
 ## Restore a live Luau tick boundary
 
