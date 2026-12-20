@@ -34,6 +34,7 @@ pub struct Wire {
     pub sent: usize,
     pub received: usize,
     pub started: Instant,
+    pub(super) timeout: Option<Duration>,
     agreement: [u8; 32],
 }
 
@@ -105,6 +106,7 @@ impl Wire {
             sent: 0,
             received: 0,
             started,
+            timeout: Some(TIMEOUT),
             agreement: [0; 32],
         })
     }
@@ -125,7 +127,12 @@ impl Wire {
     }
 
     fn remaining(&self) -> Result<Duration> {
-        TIMEOUT
+        let Some(limit) = self.timeout else {
+            // Live play ends on exit or a lost peer. Every exchange and
+            // missing input still has its own deadline.
+            return Ok(WAIT);
+        };
+        limit
             .checked_sub(self.started.elapsed())
             .filter(|d| !d.is_zero())
             .ok_or_else(timeout)

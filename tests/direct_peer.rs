@@ -255,7 +255,7 @@ fn pair(
         late,
     );
     let exit = if session == "duel.json" { 0 } else { 2 };
-    finish_pair(a, b, ports, swap, exit)
+    finish_pair(a, b, ports, swap, [exit; 2])
 }
 
 fn finish_pair(
@@ -263,7 +263,7 @@ fn finish_pair(
     mut b: Console,
     requested: [u16; 2],
     swap: bool,
-    exit: i32,
+    exit: [i32; 2],
 ) -> [Value; 2] {
     assert_ne!(a.child.id(), b.child.id());
     let ports = [a.port(), b.port()];
@@ -274,7 +274,7 @@ fn finish_pair(
     let slot = 1 + u8::from(swap);
     a.provision(0, slot, ports[1], &key);
     b.provision(1, 3 - slot, ports[0], &key);
-    let reports = [a.finish(exit), b.finish(exit)];
+    let reports = [a.finish(exit[0]), b.finish(exit[1])];
     for (report, seat) in reports.iter().zip([slot, 3 - slot]) {
         assert_eq!(report["peer"]["slot"], seat);
     }
@@ -299,13 +299,27 @@ fn peer_limits(r: &Value, presentation: &str, ticks: u16) {
 fn peer_limits_before_admission() {
     let receipts = receipt_root();
     let root = receipts.path();
+    let attempt = |ticks: &str, flag: &str, exit| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-console"));
+        cmd.args(["peer", "missing", "--session", "missing", "--ticks", ticks])
+            .args(["--input-schema", "missing", "--inputs", "missing"])
+            .args(["--bind", "0", flag]);
+        Console::spawn(root, &format!("peer{flag}-{ticks}"), &mut cmd).finish(exit)
+    };
+    for ticks in ["0", "65536"] {
+        assert_eq!(attempt(ticks, "--paced", 2)["reason"], "usage");
+    }
+    for (ticks, timeout) in [(4096, 60), (4097, 61), (36_000, 326), (65_535, 572)] {
+        let r = attempt(&ticks.to_string(), "--paced", 5);
+        assert_eq!(r["reason"], "read_failed");
+        assert_eq!(r["requested"], ticks);
+        assert_eq!(r["limits"]["ticks"], u16::MAX);
+        assert_eq!(r["limits"]["timeout_seconds"], timeout);
+        assert_eq!(r["limits"]["wait_timeout_seconds"], 5);
+    }
     for (flag, sink) in [("--check-slow", "slow"), ("--check-texture", "texture")] {
         for (ticks, exit, reason) in [("8", 5, "read_failed"), ("9", 2, "texture_tick_range")] {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-console"));
-            cmd.args(["peer", "missing", "--session", "missing", "--ticks", ticks])
-                .args(["--input-schema", "missing", "--inputs", "missing"])
-                .args(["--bind", "0", flag]);
-            let r = Console::spawn(root, &format!("{sink}-{ticks}"), &mut cmd).finish(exit);
+            let r = attempt(ticks, flag, exit);
             assert_eq!(r["reason"], reason);
             peer_limits(&r, sink, 8);
             assert!(r["identity"].get("rom_sha256").is_none());
@@ -374,8 +388,8 @@ fn agreed_start_matches_local_console() {
             let out = format!("{name}-{id}");
             Console::launch(root, &out, 0, "duel.json", "idle", false)
         };
-        for r in finish_pair(launch('a'), launch('b'), [0, 0], false, exit) {
-            peer_limits(&r, "rects", 4096);
+        for r in finish_pair(launch('a'), launch('b'), [0, 0], false, [exit; 2]) {
+            peer_limits(&r, "rects", u16::MAX);
             assert_eq!(r["peer"]["agreed"], true);
             assert_eq!(r["identity"]["rom_sha256"], local["identity"]["rom_sha256"]);
             for field in ["status", "reason", "field", "phase"] {
@@ -653,6 +667,7 @@ fn refusal(root: &Path, fault: &str, reason: &str) -> [u16; 2] {
     assert_eq!(report["peer"]["publications"], 0);
     assert_eq!(report["result"], Value::Null);
     if matches!(fault, "unreachable" | "bad-offer" | "bad-ready") {
+        assert_eq!(report["phase"], "admission");
         assert_eq!(report["initialized"], false);
         assert_eq!(report["peer"]["agreed"], false);
         assert_eq!(report["peer"]["queue_peak"], 0);
@@ -783,6 +798,7 @@ fn contexts(root: &Path) {
         report["reason"].as_str(),
         Some("peer_io" | "peer_timeout")
     ));
+    assert_eq!(report["phase"], "play");
     assert_eq!(report["failed_tick"], 1);
     assert_eq!(report["forward"], 2);
     assert_eq!(report["last_confirmed"], 0);

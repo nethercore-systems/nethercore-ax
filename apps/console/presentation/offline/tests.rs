@@ -365,7 +365,7 @@ fn peer_progress() {
     let mut peer = Peer {
         slot: 1,
         schema: &schema,
-        ticks: 18,
+        end_frame: Some(18),
         samples: &[],
         step: Box::new(|request, screen| {
             let PeerFrame::Tick(sample) = request else {
@@ -407,7 +407,7 @@ fn peer_progress() {
         }),
     };
     let mut elapsed = Duration::ZERO;
-    while !display.finished(&current, peer.ticks) {
+    while !display.finished(&current, peer.end_frame) {
         if !display.required {
             let batch = peer
                 .advance(current.tick + 1, elapsed, &mut seats, screen)
@@ -437,7 +437,7 @@ fn peer_progress() {
                     assert_eq!(display.correction.as_ref().unwrap().screen, screen);
                 }
                 assert!(!display.redraw_allowed([640, 256], Some(false)));
-                assert!(!display.finished(&current, peer.ticks));
+                assert!(!display.finished(&current, peer.end_frame));
                 assert_eq!(
                     display
                         .submit(&mut scene, &current, now, |_, _| unreachable!())
@@ -516,7 +516,7 @@ fn peer_progress() {
         )
         .unwrap_err();
     assert_eq!(err.reason, "presentation_timeout");
-    assert!(!display.finished(&current, peer.ticks));
+    assert!(!display.finished(&current, peer.end_frame));
     // Capture numbers include the initial frame and may vary with yields.
     let pixels = |tick| {
         let index = ticks.iter().position(|&(t, _)| t >= tick).unwrap() + 1;
@@ -538,6 +538,7 @@ fn every_redraw() {
     ]
     .map(|(name, kind)| Action { name, kind });
     for (count, recorded, late, multi) in [
+        (65_544, false, None, false),
         (4096, false, None, false),
         (4096, true, Some(179), false),
         (4096, false, Some(179), false),
@@ -563,7 +564,7 @@ fn every_redraw() {
         let mut peer = Peer {
             slot: if multi { 2 } else { 1 },
             schema: &schema,
-            ticks: count,
+            end_frame: (recorded || late.is_some()).then_some(count),
             samples: &samples,
             step: Box::new(|request, _| {
                 let PeerFrame::Tick(sample) = request else {
@@ -597,7 +598,7 @@ fn every_redraw() {
         let mut redraws = 0;
         let mut replacements = 0;
         let mut offset = Duration::ZERO;
-        while tick < i32::from(count) {
+        while tick < count {
             let start = tick;
             elapsed =
                 elapsed.max(offset + Duration::from_nanos(crate::tick_deadline_ns(tick as u32)));
@@ -621,11 +622,14 @@ fn every_redraw() {
                 assert!(frame <= late.unwrap());
             }
             tick = frame + 1;
+            if peer.end_frame.is_none() {
+                assert!(draw != Paint::Required);
+            }
             if draw != Paint::Yield {
                 redraws += 1;
                 elapsed += Duration::from_millis(16 + redraws % 2);
             } else {
-                assert!(!step.2 && tick < i32::from(count));
+                assert!(!step.2 && peer.end_frame.is_none_or(|end| tick < end));
             }
             assert!((1..=8).contains(&(tick - start)));
             assert_eq!(pause, recorded && Some(tick - 1) == late);
@@ -649,7 +653,11 @@ fn every_redraw() {
         println!(
             "ticks={count} recorded={recorded} late={late:?} redraws={redraws} elapsed={elapsed:?}"
         );
-        assert!(elapsed < crate::TIMEOUT);
+        if count <= i32::from(crate::LIVE_TICKS) {
+            assert!(elapsed < crate::TIMEOUT);
+        } else {
+            assert!(tick > i32::from(u16::MAX) && elapsed > crate::TIMEOUT);
+        }
     }
 }
 // Recorded-delivery pacing. Charge each redraw before that host can

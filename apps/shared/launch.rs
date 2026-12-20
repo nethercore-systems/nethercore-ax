@@ -109,8 +109,8 @@ without ./ or subfolders. Give --out a new folder name for every run.
 Use regular files. Names start with an ASCII letter or digit and may include
 dots, underscores and hyphens (1-{IDENTIFIER_BYTES} bytes, no trailing dot or device name).
 
-Console --ticks accepts 1-{SCRIPT_TICKS} for scripted runs at {TICK_HZ} Hz.
-Live --split-kbm and default peer commands accept 1-{LIVE_TICKS}. DevKit play stops after {PLAY_TICKS} ticks
+Console --ticks accepts 1-{SCRIPT_TICKS} for scripted runs and peer recordings at {TICK_HZ} Hz.
+Timed --split-kbm accepts 1-{LIVE_TICKS}. DevKit play stops after {PLAY_TICKS} ticks
 ({} seconds of game time). Windows live play uses the declared actions
 and local seats. For a timed window on Windows, run this from stage
   ax-console window game.axrom --session session.json --ticks {PLAY_TICKS} --split-kbm --out live

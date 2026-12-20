@@ -52,6 +52,13 @@ fn work_limit(ticks: u16) -> u32 {
     (2 * u32::from(ticks)).max(8192)
 }
 
+// Allow the extra time on the presentation clock without extending the
+// per-input wait or the watchdog for short runs.
+fn timed_run_timeout(ticks: u16) -> Duration {
+    let extra = ticks.saturating_sub(LIVE_TICKS).div_ceil(TICK_HZ);
+    TIMEOUT + Duration::from_secs(u64::from(extra))
+}
+
 type Result<T> = std::result::Result<T, Failure>;
 type Check<'a> = &'a mut dyn FnMut(&mut Game) -> Result<()>;
 
@@ -790,10 +797,7 @@ impl<'a> Run<'a> {
         let limit_per_run = work_limit(ticks);
         let mut timeout = TIMEOUT;
         if matches!(feed, Feed::Script { paced: true, .. }) {
-            // Keep the same watchdog slack when a scripted run waits for
-            // additional ticks on the presentation clock.
-            let extra = ticks.saturating_sub(LIVE_TICKS).div_ceil(TICK_HZ);
-            timeout += Duration::from_secs(u64::from(extra));
+            timeout = timed_run_timeout(ticks);
             self.limits["timeout_seconds"] = json!(timeout.as_secs());
         }
         let mut updates = 0;
