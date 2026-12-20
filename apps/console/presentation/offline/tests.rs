@@ -373,9 +373,12 @@ fn peer_progress() {
                 let (tick, saved) = live.game.confirmed_picture(Some(1), screen)?.unwrap();
                 assert_eq!(tick, live.game.frame() - 2);
                 return Ok(Some((
-                    Some(saved),
-                    live.game.draw_at(&[Some(1)], screen)?.pop(),
-                    false,
+                    tick + 1,
+                    (
+                        Some(saved),
+                        live.game.draw_at(&[Some(1)], screen)?.pop(),
+                        false,
+                    ),
                 )));
             };
             let tick = live.game.frame();
@@ -394,9 +397,12 @@ fn peer_progress() {
                 |_| {},
             )?;
             Ok(Some((
-                previous,
-                live.game.draw_at(&[Some(1)], screen)?.pop(),
-                matches!(tick, 12 | 16),
+                tick,
+                (
+                    previous,
+                    live.game.draw_at(&[Some(1)], screen)?.pop(),
+                    matches!(tick, 12 | 16),
+                ),
             )))
         }),
     };
@@ -575,20 +581,21 @@ fn every_redraw() {
                         [(0, 0), (0, 0), (1, 0), (0, 1), (1, 0), (0, 1), (1, 0)][calls as usize]
                     );
                 }
-                // Stall on the first press mid-burst, then retry once more
-                // on the next pump. Both retries must see the same edge.
-                if multi && !recorded && calls == 2 && waits < 2 {
+                // Split delivery. Wait on the first press mid-burst, correct
+                // the previous picture, then wait again with the same edge.
+                if multi && !recorded && calls == 2 && waits < 3 {
                     waits += 1;
-                    return Ok(None);
+                    return Ok((waits == 2).then_some((calls - 1, (None, None, false))));
                 }
-                let predicted = Some(calls) == late;
+                let frame = calls;
                 calls += 1;
-                Ok(Some((None, None, predicted)))
+                Ok(Some((frame, (None, None, Some(frame) == late))))
             }),
         };
         let mut tick = 0;
         let mut elapsed = Duration::from_millis(730);
         let mut redraws = 0;
+        let mut replacements = 0;
         let mut offset = Duration::ZERO;
         while tick < i32::from(count) {
             let start = tick;
@@ -602,6 +609,12 @@ fn every_redraw() {
                 elapsed += Duration::from_millis(1);
                 continue;
             };
+            if frame < start {
+                assert_eq!((frame, start), (1, 2));
+                assert!(draw == Paint::Request && !step.2);
+                replacements += 1;
+                continue;
+            }
             let pause = step.2 && !peer.samples.is_empty();
             assert_eq!(step.2, Some(frame) == late);
             if late.is_some_and(|t| start <= t) {
@@ -631,7 +644,8 @@ fn every_redraw() {
         }
         drop(peer);
         assert_eq!(calls, tick);
-        assert_eq!(waits, if multi && !recorded { 2 } else { 0 });
+        assert_eq!(replacements, usize::from(multi && !recorded));
+        assert_eq!(waits, 3 * replacements);
         println!(
             "ticks={count} recorded={recorded} late={late:?} redraws={redraws} elapsed={elapsed:?}"
         );

@@ -80,8 +80,8 @@ pub fn play(
 }
 
 pub(super) type Views = (Option<crate::View>, Option<crate::View>, bool);
-// None yields to the window while the same local tick waits for input.
-type Step<'a> = dyn FnMut(PeerFrame<'_>, Screen) -> Result<Option<Views>> + 'a;
+// The actual displayed tick can be the last one again after correction.
+type Step<'a> = dyn FnMut(PeerFrame<'_>, Screen) -> Result<Option<(i32, Views)>> + 'a;
 
 pub(crate) struct Peer<'a> {
     pub slot: u8,
@@ -133,9 +133,13 @@ impl Peer<'_> {
             } else {
                 &self.samples[tick as usize]
             };
-            let Some(step) = (self.step)(PeerFrame::Tick(sample), screen)? else {
+            let Some((shown, step)) = (self.step)(PeerFrame::Tick(sample), screen)? else {
                 return Ok(latest);
             };
+            if shown != tick {
+                debug_assert_eq!(shown, tick - 1);
+                return Ok(Some((shown, step, Paint::Request)));
+            }
             let last = tick + 1 == i32::from(self.ticks);
             if let Some(draw) = redraw(
                 tick,

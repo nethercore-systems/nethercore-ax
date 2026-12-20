@@ -640,9 +640,8 @@ fn play<'a>(
                         None
                     };
                     return Ok(Some((
-                        previous,
-                        game.draw_at(&[local], screen)?.pop(),
-                        false,
+                        game.frame() - 1,
+                        (previous, game.draw_at(&[local], screen)?.pop(), false),
                     )));
                 }
             };
@@ -677,6 +676,7 @@ fn play<'a>(
             let start = Instant::now();
             let first = run.last_confirmed.map_or(0, |t| t + 1);
             run.attempts += 1;
+            let restores = run.work.restores;
             let dispatch = game.dispatch_audio(
                 Duration::MAX,
                 1,
@@ -746,9 +746,15 @@ fn play<'a>(
                 deliver(history.tick())?;
             }
             if run.forward == tick {
-                return Ok(None);
+                // The first real row can correct the entire startup window
+                // without freeing the next tick. Replace the discarded view,
+                // but keep the already sent local sample for that tick.
+                if local.is_none() || run.work.restores == restores {
+                    return Ok(None);
+                }
+            } else {
+                inputs.sent = None;
             }
-            inputs.sent = None;
             let mut current = None;
             if let Some(slot) = local {
                 if after {
@@ -756,7 +762,7 @@ fn play<'a>(
                 }
                 current = Some(game.draw_at(&[Some(slot)], screen)?.remove(0));
             }
-            Ok(Some((previous, current, predict)))
+            Ok(Some((run.forward - 1, (previous, current, predict))))
         };
         #[cfg(windows)]
         if let Some(events) = window {

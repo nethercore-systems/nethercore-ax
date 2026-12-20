@@ -1968,8 +1968,9 @@ impl PeerDisplay {
         let request = super::direct::PeerFrame::Redraw {
             correction: self.correction.is_some(),
         };
-        let (previous, next, _) =
+        let (tick, (previous, next, _)) =
             (peer.step)(request, screen)?.ok_or_else(|| fault("incomplete_presentation"))?;
+        debug_assert_eq!(tick, current.tick);
         if let Some(frame) = &mut self.correction {
             frame.views = vec![previous.ok_or_else(|| fault("incomplete_presentation"))?];
             frame.screen = screen;
