@@ -1981,7 +1981,12 @@ fn paired_frames() -> Result<()> {
         assert!(passed.contains(&format!("{case} passed")), "{passed}");
     }
     command(&mut bank, "compare")?;
-    bank.check("s.comparing and s.index==3 and s.cases[s.index]=='bank'")?;
+    let labels = bank.labels(SIZE)?;
+    assert!(labels.lines().any(|line| line == "bank"), "{labels}");
+    assert!(
+        labels.contains("3 / 4") && labels.contains("Expected ["),
+        "{labels}"
+    );
     command(&mut bank, "compare")?;
     let good = root.join(
         passed
