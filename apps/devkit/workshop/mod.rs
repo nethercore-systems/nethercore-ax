@@ -993,7 +993,7 @@ impl App {
                                     Some(size),
                                 )
                                 .ok()?;
-                            remaining = remaining.checked_sub(cost)?;
+                            remaining = remaining.checked_sub(cost.visible)?;
                         }
                     }
                     surface::targets(device, size, false, glass).ok()

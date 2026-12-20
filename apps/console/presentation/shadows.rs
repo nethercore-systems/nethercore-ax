@@ -129,7 +129,7 @@ impl<'a> Scene<'a> {
                     uniforms += 1;
                 }
                 if let Some([lo, hi]) = &mut bounds {
-                    let pose = &plan.palettes[cmd.palette_start..][..n];
+                    let pose = cmd.pose(&plan.palettes, n);
                     let basis = glam::Mat3::from_cols_array(&cmd.draw.basis);
                     let offset = Vec3::from(cmd.draw.offset);
                     let Ok(([a, b], _)) =
@@ -257,7 +257,7 @@ impl<'a> Scene<'a> {
         let mut work = 0usize;
         for cmd in batch.iter().filter(|c| c.draw.casts_shadow()) {
             let part = &self.assets[cmd.draw.asset];
-            let pose = &plan.palettes[cmd.palette_start..][..part.joints()];
+            let pose = cmd.pose(&plan.palettes, part.joints());
             let (area, _) = part
                 .part
                 .footprint
@@ -270,7 +270,7 @@ impl<'a> Scene<'a> {
                     Some([side; 2]),
                 )
                 .ok()?;
-            work = work.saturating_add(area);
+            work = work.saturating_add(area.visible);
         }
         Some(work)
     }

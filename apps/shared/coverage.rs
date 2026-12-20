@@ -11,6 +11,45 @@ pub struct Footprint<'a> {
     spans: Rc<Spans<'a>>,
 }
 
+// The whole-mesh estimate prioritizes the limited per-face checks.
+// Only the part surviving clipping counts against the frame.
+#[derive(Debug, PartialEq)]
+pub struct Work {
+    pub whole: usize,
+    pub visible: usize,
+}
+
+impl Work {
+    fn both(pixels: usize) -> Self {
+        Self {
+            whole: pixels,
+            visible: pixels,
+        }
+    }
+
+    fn by_depth(w: f64, clipped_w: f64, estimate: impl Fn(f64) -> f64) -> Self {
+        let pixels = |depth| {
+            if depth <= 0. {
+                return usize::MAX;
+            }
+            let sum = estimate(depth);
+            if sum.is_finite() {
+                // Round outwards, including accumulation over the admitted index stream.
+                (sum * 1.000001).ceil() as usize
+            } else {
+                usize::MAX
+            }
+        };
+        let whole = pixels(w);
+        let visible = if clipped_w > w {
+            whole.min(pixels(clipped_w))
+        } else {
+            whole
+        };
+        Self { whole, visible }
+    }
+}
+
 struct Spans<'a> {
     vertices: usize,
     vertex_alpha: bool,
@@ -122,7 +161,7 @@ fn skin_work(
     clipped_w: f64,
     faces: usize,
     [width, height]: [u32; 2],
-) -> f64 {
+) -> Work {
     let offset = projection.w_axis;
     projection.w_axis = DVec4::ZERO;
     let mut lo = DVec4::INFINITY;
@@ -147,21 +186,19 @@ fn skin_work(
     let lo = lo + offset - round.as_dvec4();
     let hi = hi + offset + round.as_dvec4();
     if Footprint::outside(lo.as_vec4(), hi.as_vec4()) {
-        return faces as f64;
+        return Work::both((faces as f64 * 1.000001).ceil() as usize);
     }
-    let min_w = lo.w.max(clipped_w);
-    if min_w <= 0. {
-        return f64::INFINITY;
-    }
-    // For visible points, w1 |x1-x2| ≤ |ΔX| + |Δw|. Bound the L2
-    // norm of those pixel spans across all faces, adding rounding at
-    // both ends plus ceil and raster padding. Cauchy bounds total area.
-    let axis = |i: usize, pixels: u32, sq: f64| {
-        let scale = f64::from(pixels) * 0.5 / min_w;
-        let pad = 3. + 2. * scale * (f64::from(round[i]) + f64::from(round.w));
-        sq.sqrt() * scale + pad * (faces as f64).sqrt()
-    };
-    axis(0, width, xx) * axis(1, height, yy)
+    Work::by_depth(lo.w, clipped_w, |min_w| {
+        // For visible points, w1 |x1-x2| ≤ |ΔX| + |Δw|. Bound the L2
+        // norm of those pixel spans across all faces, adding rounding at
+        // both ends plus ceil and raster padding. Cauchy bounds total area.
+        let axis = |i: usize, pixels: u32, sq: f64| {
+            let scale = f64::from(pixels) * 0.5 / min_w;
+            let pad = 3. + 2. * scale * (f64::from(round[i]) + f64::from(round.w));
+            sq.sqrt() * scale + pad * (faces as f64).sqrt()
+        };
+        axis(0, width, xx) * axis(1, height, yy)
+    })
 }
 
 impl<'a> Footprint<'a> {
@@ -296,10 +333,10 @@ impl<'a> Footprint<'a> {
         pose: &[[f32; 16]],
         triangles: usize,
         size: Option<[u32; 2]>,
-    ) -> Result<(usize, Coverage)> {
+    ) -> Result<(Work, Coverage)> {
         let ([lo, hi], round) = self.bounds_and_error(clip, origin, basis, pose)?;
         let Some([width, height]) = size else {
-            return Ok((0, FULL)); // The caller already charged the entire view.
+            return Ok((Work::both(0), FULL)); // The caller already charged the entire view.
         };
         // A Blender object's pivot can be metres from all its vertices.
         // Bound around the geometry while allowing for transform cancellation.
@@ -309,10 +346,11 @@ impl<'a> Footprint<'a> {
         let radius = clip.abs() * (basis.abs() * extent).extend(0.) + round;
         let full = (width as usize * height as usize).saturating_mul(triangles);
         if !radius.is_finite() || !center.is_finite() {
-            return Ok((full, FULL));
+            return Ok((Work::both(full), FULL));
         }
-        if center.w + radius.w < 0. {
-            return Ok((triangles, FULL));
+        let far_w = center.w + radius.w;
+        if far_w < 0. || center.x.abs() > far_w + radius.x || center.y.abs() > far_w + radius.y {
+            return Ok((Work::both(triangles), FULL));
         }
         // Test the combined clip planes in object space. Near the eye
         // the extrema of X (or Y) and W can be on opposite sides of the
@@ -322,14 +360,12 @@ impl<'a> Footprint<'a> {
         let linear = clip.as_dmat4() * world;
         let plane_span = |plane: DVec4| plane.truncate().abs().dot(extent.as_dvec3());
         let w = linear.row(3);
-        for axis in [0, 1] {
+        let outside = [0, 1].into_iter().any(|axis| {
             let margin = f64::from(center.w) + f64::from(round.w) + f64::from(round[axis]);
             let x = f64::from(center[axis]);
             let row = linear.row(axis);
-            if margin - x + plane_span(w - row) < 0. || margin + x + plane_span(w + row) < 0. {
-                return Ok((triangles, FULL));
-            }
-        }
+            margin - x + plane_span(w - row) < 0. || margin + x + plane_span(w + row) < 0.
+        });
         // Any point that survives near clipping has Z >= 0 and hence
         // W >= W-Z. Bound W-Z directly, even when part of the mesh is
         // behind the eye. This also holds for posed bounds and shadows.
@@ -338,22 +374,7 @@ impl<'a> Footprint<'a> {
             - plane_span(w - linear.row(2))
             - f64::from(round.w)
             - f64::from(round.z);
-        let summary = &self.spans.sum;
-        let mut work = full;
-        if let Summary::Skin(joints) = summary {
-            let sum = skin_work(
-                joints,
-                pose,
-                linear,
-                round,
-                clipped_w,
-                triangles,
-                [width, height],
-            );
-            if sum.is_finite() {
-                work = work.min((sum * 1.000001).ceil() as usize);
-            }
-        }
+        let mut cap = full;
         let coverage = if center.w > radius.w {
             // For visible x in [-1,1], |w x - X| <= |dX| + |dw|. This bound
             // covers the whole mesh. Only it can justify reordering commands.
@@ -362,7 +383,7 @@ impl<'a> Footprint<'a> {
                 (pixels.ceil() + 2.).min(n as f32) as usize
             };
             let area = span(width, radius.x) * span(height, radius.y);
-            work = work.min(area.saturating_mul(triangles));
+            cap = cap.min(area.saturating_mul(triangles));
             let xy = center.xy();
             let screen_extent = radius.xy() + radius.w;
             let pad = Vec2::new(4. / width as f32, 4. / height as f32);
@@ -374,34 +395,46 @@ impl<'a> Footprint<'a> {
             FULL
         };
 
-        if let Summary::Rigid(sum) = summary {
-            // For any two visible points on a clipped triangle,
-            // w1 |x1-x2| = |ΔX - x2 Δw| ≤ |ΔX| + max|x| |Δw|.
-            // Bound each difference by the absolute transform applied
-            // to q.xyz plus rounding at both endpoints. Add one pixel
-            // for ceil and two for raster rounding on each axis.
-            // Compose before taking magnitudes. Opposing rotations commonly
-            // cancel in a level assembled from nested Blender nodes.
-            let min_w = (f64::from(center.w) - plane_span(w) - f64::from(round.w))
-                .max(f64::from(center.w) - f64::from(radius.w))
-                .max(clipped_w);
-            if min_w <= 0. {
-                return Ok((work, coverage));
+        let mut work = match &self.spans.sum {
+            Summary::Skin(joints) => skin_work(
+                joints,
+                pose,
+                linear,
+                round,
+                clipped_w,
+                triangles,
+                [width, height],
+            ),
+            Summary::Rigid(sum) => {
+                // For any two visible points on a clipped triangle,
+                // w1 |x1-x2| = |ΔX - x2 Δw| ≤ |ΔX| + max|x| |Δw|.
+                // Bound each difference by the absolute transform applied
+                // to q.xyz plus rounding at both endpoints. Add one pixel
+                // for ceil and two for raster rounding on each axis.
+                // Compose before taking magnitudes. Opposing rotations commonly
+                // cancel in a level assembled from nested Blender nodes.
+                let whole_w = if center.w > radius.w {
+                    (f64::from(center.w) - plane_span(w) - f64::from(round.w))
+                        .max(f64::from(center.w) - f64::from(radius.w))
+                } else {
+                    0.
+                };
+                Work::by_depth(whole_w, clipped_w, |min_w| {
+                    let linear = linear.abs();
+                    let limit = coverage[0].abs().max(coverage[1].abs());
+                    let axis = |i: usize, n: u32| -> DVec4 {
+                        let scale = f64::from(n) * 0.5 / min_w;
+                        let delta = (linear.row(i) + linear.row(3) * f64::from(limit[i]))
+                            .truncate()
+                            * scale;
+                        delta.extend(3. + 2. * scale * (f64::from(round[i]) + f64::from(round.w)))
+                    };
+                    axis(0, width).dot(*sum * axis(1, height))
+                })
             }
-            let linear = linear.abs();
-            let limit = coverage[0].abs().max(coverage[1].abs());
-            let axis = |i: usize, n: u32| -> DVec4 {
-                let scale = f64::from(n) * 0.5 / min_w;
-                let delta =
-                    (linear.row(i) + linear.row(3) * f64::from(limit[i])).truncate() * scale;
-                delta.extend(3. + 2. * scale * (f64::from(round[i]) + f64::from(round.w)))
-            };
-            let sum = axis(0, width).dot(*sum * axis(1, height));
-            if sum.is_finite() {
-                // Round outwards, including accumulation over the admitted index stream.
-                work = work.min((sum * 1.000001).ceil() as usize);
-            }
-        }
+        };
+        work.whole = work.whole.min(cap);
+        work.visible = work.visible.min(if outside { triangles } else { cap });
         Ok((work, coverage))
     }
 }
@@ -488,7 +521,7 @@ fn projected_rigid_work_bounds_each_face_even_with_a_distant_pivot() {
             let extent = a.max(b).max(c) - a.min(b).min(c);
             direct += ((extent.x * 960.).ceil() + 2.) * ((extent.y * 540.).ceil() + 2.);
         }
-        assert!(work >= direct as usize && work < 1920 * 1080);
+        assert!(work.visible >= direct as usize && work.visible < 1920 * 1080);
     }
     // The bottom of this box is closest to the screen edge. Its top
     // crosses the eye, so projecting X, Y and W separately loses the gap.
@@ -501,9 +534,19 @@ fn projected_rigid_work_bounds_each_face_even_with_a_distant_pivot() {
             .project(clip, position, tilted, &[], 32, Some(size))
             .unwrap()
     };
-    assert_eq!(project(-0.55), (32, FULL));
+    assert_eq!(
+        project(-0.55),
+        (
+            Work {
+                whole: 32 * 1920 * 1080,
+                visible: 32
+            },
+            FULL
+        )
+    );
     let (work, order) = project(-0.45);
-    assert!(work > 32 && work < 32 * 1920 * 1080);
+    assert_eq!(work.whole, 32 * 1920 * 1080);
+    assert!(work.visible > 32 && work.visible < work.whole);
     assert_eq!(order, FULL);
 
     let mut eye = Mat4::IDENTITY;
@@ -513,6 +556,6 @@ fn projected_rigid_work_bounds_each_face_even_with_a_distant_pivot() {
         rigid
             .project(eye, offset, basis, &[], 32, Some(size))
             .unwrap(),
-        (32 * 1920 * 1080, FULL)
+        (Work::both(32 * 1920 * 1080), FULL)
     );
 }

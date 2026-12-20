@@ -160,6 +160,7 @@ fn weighted_coverage_bounds_the_posed_faces() {
                 Some([1920, 1080]),
             )
             .unwrap();
+        let work = work.visible;
         let mut direct = 0.;
         for face in asset.skinned_triangles() {
             let [a, b, c] = face.map(|(point, joints, weights)| {
