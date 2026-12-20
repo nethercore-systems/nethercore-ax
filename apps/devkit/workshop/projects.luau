@@ -160,14 +160,32 @@ return function(ui,s,examples,refreshAssets)
             elseif s.section=='samples' then src=samples end
         end
         if (src or s.romLine) and not s.running and not s.showMesh then
+            local entry = s.panel=='source' and src
+            local length = entry and entry.bytes or src and #src or 0
+            -- A generated line can span the whole file. Reuse this page on cursor and paint events.
+            if entry and (entry.line~=line or entry.column~=column or entry.width~=columns) then
+                entry.line,entry.column,entry.width,entry.rows = line,column,columns,{}
+            end
             local more = false
             local report = s.romLine and s.romLine(nextLine-1)
-            while (report or (src and pos<=#src)) and top+24 <= height-76 and nextLine-line < 24 do
-                local text = report or src
-                local eol = report and #text+1 or text:find('\n',pos,true) or #text+1
-                local last = if text:sub(eol-1,eol-1)=='\r' then eol-2 else eol-1
-                local label = text:sub(pos+column,if last<pos+column+columns then last else pos+column+columns-1):gsub('[\128-\255]','?')
-                if last-pos+1 > column+columns then
+            while (report or pos<=length) and top+24 <= height-76 and nextLine-line < 24 do
+                local label,eol,right
+                if entry then
+                    local saved = entry.rows[nextLine]
+                    if not saved then
+                        saved = {entry.row(pos,column,columns)}
+                        entry.rows[nextLine] = saved
+                    end
+                    label,eol,right = saved[1],saved[2],saved[3]
+                else
+                    local text = report or src
+                    eol = report and #text+1 or text:find('\n',pos,true) or #text+1
+                    local last = if text:sub(eol-1,eol-1)=='\r' then eol-2 else eol-1
+                    label = text:sub(pos+column,if last<pos+column+columns then last else pos+column+columns-1)
+                    right = last-pos+1 > column+columns
+                end
+                label = label:gsub('[\128-\255]','?')
+                if right then
                     if wrap then
                         -- Keep ledger fields together when they fit on a fresh line.
                         if inspecting then label=label:match('^.* ') or label end
@@ -180,7 +198,7 @@ return function(ui,s,examples,refreshAssets)
             end
             if not s.typing then
                 if #pages>0 then row('prev','Previous',8,height-72,86,28) end
-                if report or (src and pos<=#src) then row('next','Next',98,height-72,64,28) end
+                if report or pos<=length then row('next','Next',98,height-72,64,28) end
                 if column>0 then row('left','Left',166,height-72,60,28) end
                 if more then row('right','Right',230,height-72,60,28) end
             end

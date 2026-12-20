@@ -264,6 +264,7 @@ impl App {
         visit: impl FnOnce(&MeshAsset<'_>),
     ) -> Result<()> {
         self.rom = None;
+        self.entry = None;
         let s = &self.state;
         for key in [
             "capture", "confirm", "request", "example", "source", "romLine", "model", "pose",

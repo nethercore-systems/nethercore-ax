@@ -1,6 +1,6 @@
 //! Retain one fault outside the checkpoint arena. Only paired developer
 //! runs inspect the guest stack or its error string.
-use super::{CStr, Fault, Game, Meter, Rc, State, Stop, ffi};
+use super::{CStr, Fault, Game, Meter, Rc, State, Stop, arena::LoadHeap, ffi};
 use crate::collision::game::Refusal;
 use std::cell::{Cell, RefCell};
 
@@ -24,6 +24,7 @@ struct Capture {
     update_peaks: Cell<(u32, usize)>,
     draws: RefCell<Vec<DrawWork>>,
     loaded: Cell<Option<(usize, u32, usize)>>,
+    load_heap: Cell<Option<LoadHeap>>,
     work: Cell<Option<Charge>>,
     draw_fault: Cell<Option<String>>,
     line: Cell<Option<u32>>,
@@ -239,7 +240,8 @@ impl Diagnostics {
         }))
     }
 
-    pub(super) unsafe fn loaded(&self, l: State, nodes: usize, meter: &Meter) {
+    pub(super) unsafe fn loaded(&self, l: State, nodes: usize, meter: &Meter, heap: LoadHeap) {
+        self.0.load_heap.set(Some(heap));
         // Called only after the successful module-load collection.
         let bytes = unsafe {
             1024 * ffi::lua_gc(l, ffi::LUA_GCCOUNT, 0) as usize
@@ -254,6 +256,12 @@ impl Diagnostics {
     /// Excludes allocator overhead and transient peaks.
     pub fn load_usage(&self) -> Option<(usize, u32, usize)> {
         self.0.loaded.get()
+    }
+
+    /// Peak arena occupancy before init, including allocator overhead and
+    /// transient blocks. Also available when load fails before collection.
+    pub fn load_heap(&self) -> Option<impl serde::Serialize> {
+        self.0.load_heap.get()
     }
 
     pub(super) fn begin_view(&self, index: usize, fixed: u32) {
@@ -283,7 +291,16 @@ impl Diagnostics {
 
     /// Setup failures can precede the first Game instruction. Report only
     /// measured sizes, in both standalone and paired runs.
-    pub(super) fn load_failure(&self, fault: &Fault, setup: usize, catalog: usize, nodes: usize) {
+    pub(super) fn load_failure(
+        &self,
+        fault: &Fault,
+        setup: usize,
+        catalog: usize,
+        nodes: usize,
+        heap: Option<LoadHeap>,
+    ) {
+        self.0.loaded.set(None);
+        self.0.load_heap.set(heap);
         let max = Game::BASE_WORK;
         let cause = match fault {
             Fault::Guest("load", Some(Stop::Work)) if setup > max as usize => format!(
@@ -292,10 +309,27 @@ impl Diagnostics {
             Fault::Guest("load", Some(Stop::Work)) => format!(
                 "load exhausted {max} work units. Setup used {setup}, including {catalog} for assets ({nodes} model nodes)"
             ),
-            Fault::Guest("load", Some(Stop::Memory)) if nodes > 0 => format!(
-                "load could not fit in the {}-byte Game heap shared by the program and its data, including {nodes} model nodes",
-                Game::HEAP_BYTES
-            ),
+            Fault::Guest("load", Some(Stop::Memory)) => {
+                let mut detail = String::from("Game heap full during load.");
+                if let Some(heap) = heap {
+                    if let Some(r) = heap.refusal {
+                        detail.push_str(&format!(
+                            " Requested {} bytes with {} free.",
+                            r.requested_bytes,
+                            Game::HEAP_BYTES - r.used_bytes
+                        ));
+                    }
+                    detail.push_str(&format!(
+                        " Peak {} of {} bytes.",
+                        heap.heap_peak_bytes,
+                        Game::HEAP_BYTES
+                    ));
+                }
+                if nodes > 0 {
+                    detail.push_str(&format!(" {nodes} model nodes share this heap."));
+                }
+                detail
+            }
             _ => return,
         };
         self.0.last.set(Some((None, cause)));

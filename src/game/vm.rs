@@ -230,14 +230,14 @@ impl Vm {
             + scene.map_or(0, |s| s.work as usize)
             + catalog_work
             + 1;
-        let report_load = |fault: &Fault| {
+        let report_load = |fault: &Fault, heap| {
             if let Some(capture) = &diagnostics {
-                capture.load_failure(fault, load_work, catalog_work, nodes);
+                capture.load_failure(fault, load_work, catalog_work, nodes, heap);
             }
         };
         if load_work > Game::BASE_WORK as usize {
             let fault = Fault::Guest("load", Some(Stop::Work));
-            report_load(&fault);
+            report_load(&fault, None);
             return Err(fault);
         }
         let skins = || assets().filter_map(|(_, mesh, _)| mesh.skin);
@@ -258,13 +258,19 @@ impl Vm {
         };
         let bindings: Vec<_> = groups().map(|m| m.bindings()).collect();
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
+        if diagnostics.is_some() {
+            arena.loading.set(Some(Default::default()));
+        }
+        let report_load = |fault: &Fault| report_load(fault, arena.loading.take());
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
         if l.is_null() {
-            return Err(Fault::Guest("load", Some(Stop::Memory)));
+            let fault = Fault::Guest("load", Some(Stop::Memory));
+            report_load(&fault);
+            return Err(fault);
         }
         let mut vm = Self {
             l,
-            arena,
+            arena: arena.clone(),
             meter: Box::default(),
             hud: Box::default(),
             models: rom.and_then(|r| r.models.clone()),
@@ -423,7 +429,7 @@ impl Vm {
             return Err(Fault::Callback(name));
         }
         if let Some(capture) = &diagnostics {
-            unsafe { capture.loaded(l, nodes, &vm.meter) };
+            unsafe { capture.loaded(l, nodes, &vm.meter, arena.loading.take().unwrap()) };
         }
         vm.run("init", 1, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.init".as_ptr());

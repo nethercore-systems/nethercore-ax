@@ -364,7 +364,9 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     devkit(["export", "dock", "game.axrom"]);
     let loaded = &c.run("roster", "1", "--neutral", 0)["limits"]["load"];
     assert_eq!(loaded["model_nodes"], 720);
-    assert!(loaded["luau_bytes"].as_u64().unwrap() > 0);
+    let luau = loaded["luau_bytes"].as_u64().unwrap();
+    assert!(luau > 0 && loaded["heap_peak_bytes"].as_u64().unwrap() > luau);
+    assert!(loaded.get("refusal").is_none());
     slot.read_rom(
         fs::File::open(c.cwd.join("game.axrom")).unwrap(),
         Some(&context),
@@ -1513,6 +1515,27 @@ fn collected_updates_or_terminal_fault() {
     assert_eq!(ok["limits"]["base_work"], 10_000);
     assert_eq!(ok["limits"]["work_per_update"], 15_000);
     assert_eq!(ok["limits"]["work_per_view"], 25_000);
+    // The same pressure before init has no post-collection measurement.
+    c.export(
+        PROJECT,
+        &format!("local x='x' for i=1,24 do x=x..x end\n{entry}"),
+    );
+    let failed = c.run("load-heap", "6", "--neutral", 4);
+    assert_eq!(failed["phase"], "load");
+    assert_eq!(failed["reason"], "memory_budget");
+    let load = &failed["limits"]["load"];
+    let peak = load["heap_peak_bytes"].as_u64().unwrap();
+    let used = load["refusal"]["used_bytes"].as_u64().unwrap();
+    let request = load["refusal"]["requested_bytes"].as_u64().unwrap();
+    assert!(used > 0 && used <= peak && peak <= 8 << 20);
+    assert!(
+        request > 0
+            && failed["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&request.to_string())
+    );
+    assert!(load.get("luau_bytes").is_none());
     for (reason, body) in [
         ("memory_budget", "x=x..x"),
         ("work_budget", "for i=1,15000 do end"),
@@ -1527,6 +1550,7 @@ fn collected_updates_or_terminal_fault() {
         let r = c.run(reason, "6", "--neutral", 4);
         assert_eq!(r["reason"], reason);
         assert_eq!(r["phase"], "update");
+        assert!(r["limits"]["load"].get("refusal").is_none());
         assert_eq!(r["failed_tick"], 1);
         assert_eq!(r["forward"], 1);
         assert_eq!(r["last_confirmed"], 0);

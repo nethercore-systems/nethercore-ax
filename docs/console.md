@@ -60,7 +60,7 @@ Contributors: [verify a fresh installation](#check-the-distribution) without cop
 ## Export from Workshop on Windows
 
 1. Open DevKit from a private writable folder. Drop the project folder or `ax.toml` on the window. For an editable example, open **Examples**, choose **Local play** (Pickup), then **Duplicate**. Enter a new folder name. Tab and Shift+Tab move between actions; Enter activates one.
-2. In **Scene**, save changes first. For a Luau edit, save `main.luau` in your IDE and reopen **Source** to check it. **Run saved** launches a separate Console; stop it before exporting.
+2. In **Scene**, save changes first. For a Luau edit, save `main.luau` in your IDE and reopen **Source** to read it. Workshop keeps the saved snapshot on the host and shows a page at a time. **Check** runs the saved project for 14 ticks with neutral inputs. **Run saved** launches a separate Console. Stop it before exporting.
 3. Choose **Export** in **Scene** or **Assets**. Wait for any asset refresh to finish or cancel it. Enter a file name such as `race.axrom` in DevKit’s working folder (the same name rules as Duplicate, including the extension in the 128 bytes). Press Enter. If the file exists, check the full name and choose **Replace**. Escape cancels before publication. A completed replacement cannot be undone.
 4. Check the byte count and compiler report. Only a successful export publishes a ROM. On failure, correct the reported source or choose another destination and retry. For a changed `ax.toml`, reopen the project first. No session or project files are bundled beside the ROM.
 5. Move only `race.axrom` to the player. Open it with Console and select a matching session. For Pickup, export an untouched copy, then change `local reward = 1` to `local reward = 2` in the duplicate and export under a second name. Compare the winner’s points in both ROMs with the same session and controls.
@@ -256,7 +256,9 @@ Each view gets 25,000 work units (`limits.work_per_view`) for Luau and recording
 
 In `report.json`, `limits.load.model_nodes` counts prepared model nodes and skin joints, including invisible parts and sockets. `module_work` includes module execution and setup for the session, scene and assets. Count three units per mesh or model declaration, one per model node or skin joint scanned for bindings, one per clip, one per sample and four per music stream. The [read-only hierarchy tables](core-vm.md) are built in separately metered batches before the module runs. Selecting a new model during a correction never constructs those tables.
 
-`luau_bytes` measures Luau storage after module load and collection, before `init`. Allow extra room within `limits.vm_heap_bytes` for pages, allocator overhead, transient data and gameplay. A load failure can report setup work or heap pressure without a source line. For a large library, check exported node counts with `ax-devkit inspect rom game.axrom`. Retain empty nodes that serve as pivots or sockets.
+Compare `limits.load.heap_peak_bytes` with `limits.vm_heap_bytes` to see how close loading came to filling the Game heap. The peak includes aligned blocks, allocator headers and temporary allocations while building the module and model tables. `luau_bytes` counts only Luau storage left after successful load and collection, before `init`. Both measurements stop before gameplay.
+
+If the allocator refuses a load, `limits.load.refusal.used_bytes` records occupancy at the refusal and `requested_bytes` gives the size of the request. The allocator needs a contiguous block with space for its header and padding. This request can be a Luau page shared by many small values. For large libraries, check tables built at module scope and the exported node counts in `ax-devkit inspect rom game.axrom`. Retain empty nodes that serve as pivots or sockets.
 
 ## Watch a recording
 
