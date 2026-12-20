@@ -380,7 +380,7 @@ def check_distribution(bin_dir, root, env):
 
     check_help(console, root, env, (b'run ', b'--session', b'--ticks', b'--out', b'--replay', b'--frames', b'--audio'), 2)
     check_help(kit, root, env, (b'examples', b'export PROJECT_DIR', b'test PROJECT_DIR', b'--capture',
-                                b'copy pulse duel', b'--scenario dodge', b'--@import hit beam'), 1)
+                                b'copy pulse duel', b'--scenario dodge', b'--@import hit beam', b'ax-game.d.luau'), 1)
     check_files(install, hashes)
     check_mixed(run, root, console, env)
     run('copy cue band')
@@ -583,6 +583,11 @@ def check_distribution(bin_dir, root, env):
             assert row in report.splitlines() and row in project.splitlines(), (row, report, project)
     run('copy pickup original')
     run('copy pickup edited')
+    # The offline editor input must match the kit and never enter a cartridge.
+    types = run('types').stdout
+    assert types == (Path(__file__).resolve().parents[1] / 'docs/ax-game.d.luau').read_bytes()
+    (root / 'edited/ax-game.d.luau').write_bytes(types)
+    run('export edited with-types.axrom')
     prior = set(root.glob('ax-test-*'))
     suite = run('test original').stdout
     staged, = set(root.glob('ax-test-*')) - prior
@@ -594,6 +599,7 @@ def check_distribution(bin_dir, root, env):
     print('late', late['identity'], late['trace_sha256'])
     assert late['identity']['player_sha256'] == hashes[console.name]
     assert late['identity']['rom_sha256'] == digest((staged / 'game.axrom').read_bytes())
+    assert (root / 'with-types.axrom').read_bytes() == (staged / 'game.axrom').read_bytes()
     for tick, x in [(181, 20), (178, 79), (179, 79)]:
         name = f'seek-{tick}'
         p = sp.run([console, 'run', 'game.axrom', '--replay', 'case-2.axr', '--inspect',

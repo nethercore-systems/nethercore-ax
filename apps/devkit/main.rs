@@ -24,6 +24,7 @@ const USAGE: &str = "usage: ax-devkit [COMMAND]
   -h, --help                    Show this help
   --version                     Show runtime and executable SHA-256
   examples                      List projects and controls
+  types                         Print Game editor definitions (ax-game.d.luau)
   copy NAME NEW_DIR             Copy editable sources
   try NAME NEW_DIR              Copy, build and run (windowed examples need Windows)
   export PROJECT_DIR OUTPUT.axrom
@@ -195,6 +196,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 capture,
                 &mut out,
             )?);
+        }
+        [cmd] if cmd == "types" => {
+            return Ok(out.write_all(include_bytes!("../../docs/ax-game.d.luau"))?);
         }
         [cmd] if cmd == "examples" => {
             for example in EXAMPLES {

@@ -16,6 +16,8 @@ use access::{completed, diff, probe};
 mod classification;
 #[path = "reference.rs"]
 mod reference;
+#[path = "signatures.rs"]
+mod signatures;
 
 type Surface = BTreeMap<String, Value>;
 
@@ -36,6 +38,13 @@ unsafe fn walk(l: State, path: &str, ancestors: &mut Vec<usize>, rows: &mut Surf
         let kind = CStr::from_ptr(lua_typename(l, ty)).to_str().unwrap();
         let mut row = json!({"kind":kind});
         match ty {
+            LUA_TFUNCTION if path.starts_with("ax.") || path == "random_u16" => {
+                // Luau accepts a negative stack index for a rooted closure.
+                // This observes the wrapper installed in the guest, not its source.
+                let mut info: lua_Debug = std::mem::zeroed();
+                assert_ne!(lua_getinfo(l, -1, c"a".as_ptr(), &mut info), 0, "{path}");
+                row["signature"] = json!({"parameters":info.nparams,"variadic":info.isvararg != 0});
+            }
             LUA_TFUNCTION => row["signature"] = json!("unknown"),
             LUA_TBOOLEAN => row["value"] = json!(lua_toboolean(l, -1) != 0),
             LUA_TNUMBER => row["value"] = json!(number(lua_tonumber(l, -1))),

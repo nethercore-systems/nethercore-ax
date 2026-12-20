@@ -69,7 +69,11 @@ fn expected(profile: &str, rules: &Value) -> Result<Surface, Value> {
             Some("table") => {
                 json!({"kind":"table","readonly":!(doc && matches!(path.as_str(), "$" | "@meta.string"))})
             }
-            Some("function") => json!({"kind":"function","signature":"unknown"}),
+            Some("function") => {
+                let signature = super::signatures::find(path)
+                    .map_or_else(|| json!("unknown"), |call| call.signature());
+                json!({"kind":"function","signature":signature})
+            }
             Some("number") => {
                 let value = match path.as_str() {
                     "math.pi" => std::f64::consts::PI,
@@ -239,21 +243,21 @@ pub(super) fn game(policy: &Value) -> Game {
             );
         }
     }
-    let (before, after) = include_str!("../../tests/fixtures/access.luau")
-        .split_once("ticks += 1")
-        .unwrap();
-    // Preserve the ordinary fixture's score checks and return one receipt per update.
+    // Inspect the installed environment before calling any Game API. A removed
+    // binding must name the missing path, even when the real access test uses
+    // it at startup. The Console runs that project unchanged in profile_access.
     let source = format!(
-        r#"local receipts = {{}}
-        {before}{}
-        ticks += 1
-        receipts[ticks] = checked
-        local submit = finish
-        local function finish(result)
-            assert(result.scores[1] == 2 and result.scores[2] == 3)
-            submit({{scores = receipts}})
-        end
-        {after}"#,
+        r#"local ticks, receipts = 0, {{}}
+        return {{
+            init = function() end,
+            update = function()
+                {}
+                ticks += 1
+                receipts[ticks] = checked
+                if ticks == 2 then ax.finish_match({{scores = receipts}}) end
+            end,
+            draw = function() end,
+        }}"#,
         reads("Game", policy)
     );
     fs::write(entry, source).unwrap();
@@ -277,13 +281,37 @@ pub(super) fn game(policy: &Value) -> Game {
     probe(
         "Game",
         "init",
-        "session, RNG alias and select checks pass",
+        "initialized guest environment",
         Game::from_rom(slot.installed().unwrap(), &ctx, Delivery::OfflineReplay),
     )
 }
 
 #[test]
 fn drift() {
+    let game = expected(
+        "Game",
+        &json!({"ax.input":{"decision":"supported","kind":"function"}}),
+    )
+    .unwrap();
+    for (name, change) in [
+        ("ax.input", None),
+        ("ax.unregistered", Some(game["ax.input"].clone())),
+        (
+            "ax.input",
+            Some(json!({"kind":"function","signature":{"parameters":2,"variadic":false}})),
+        ),
+    ] {
+        let mut actual = game.clone();
+        actual.remove(name);
+        if let Some(row) = change {
+            actual.insert(name.into(), row);
+        }
+        let error = compare("Game", &game, &actual).unwrap_err();
+        assert_eq!(error["path"], name);
+        assert_eq!(error["profile"], "Game");
+        println!("{error}");
+    }
+
     let profile = "Document.read";
     let method = "@meta.string.__index.sub";
     let function = json!({"decision":"pending qualification","kind":"function"});

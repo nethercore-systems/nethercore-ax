@@ -1,0 +1,139 @@
+-- Generated for external Game tooling by baseline::reference::regenerate.
+-- Do not import or execute this file.
+export type AXSession = {
+    version: number, mode: string, seed: number, player_count: number,
+    slots: {number}, teams: {number?}, params: {[string]: number},
+}
+export type AXInput = {
+    buttons: {held: {number}, pressed: {number}, released: {number}},
+    vectors: {{number}}, scalars: {number}, deltas: {{number}},
+    held: number, pressed: number, released: number, axis: number, motion: {number},
+}
+-- Separate team and individual forms. An optional flag on each union member
+-- rejects legal {scores={1,2}} literals in luau-lsp 1.71.0.
+export type AXOutcome = {draw: true}
+    | {winners: {number}} | {winners: {number}, teams: true}
+    | {scores: {number}} | {scores: {number}, teams: true}
+    | {ranks: {number}} | {ranks: {number}, teams: true}
+export type AXView = {
+    slot: number?, sample: any, local_slots: {number}, local_count: number,
+    shared: boolean, width: number, height: number, aspect: number, fit: boolean,
+}
+export type AXCanvas = {x: number, y: number, width: number, height: number, scale: number}
+export type AXVoice = {
+    gain: number?, pitch: number?, pan: number?, listener_gain: {[number]: number}?,
+    position: {number}?, distance: number?,
+}
+export type AXMusic = {gain: number?, loop: boolean?, seek: number?, fade: number?}
+
+-- Affine matrices use three column vectors followed by XYZ translation.
+export type AXAffine = {number}
+export type AXRecord = {
+    id: string, kind: string, mesh: string?, world: AXAffine,
+    properties: {[string]: number | string},
+}
+export type AXJoint = {translation: {number}, rotation: {number}, scale: {number}}
+export type AXNode = AXJoint & {name: string, parent: number?, primitives: number}
+export type AXNodes = {count: number, index: {[string]: number | false}, [number]: AXNode}
+export type AXWorlds = {[number | string]: AXAffine}
+export type AXLocal = {
+    translation: {number}?, rotation: {number}?, scale: {number}?,
+    visible: boolean?, cast_shadow: boolean?,
+}
+export type AXFinish = {tint: number?, emission_scale: number?}
+export type AXModel = {
+    clips: {[string]: number}?, nodes: {[string]: AXLocal}?, pose: {AXJoint}?,
+    materials: {[string | number]: AXFinish}?, glow: number?, visible: boolean?, cast_shadow: boolean?,
+}
+export type AXMaterial = number | {glow: number} | AXPaint
+export type AXPaint = {
+    base: number?, roughness: number?, metallic: number?, specular: number?,
+    opacity: number?, ao: number?, vertex_color: boolean?, blend: ("alpha" | "additive")?,
+    emission: (number | {number})?, emissive_map: number?, base_map: number?, orm: number?, normal: number?,
+}
+export type AXMeshOptions = {source: {number}?, cast_shadow: boolean?}
+export type AXAmbient = {color: number?, intensity: number?}
+export type AXDirectional = AXAmbient & {toward: {number}, shadows: boolean?}
+export type AXPoint = AXAmbient & {position: {number}, range: number}
+export type AXSpot = AXPoint & {direction: {number}, inner: number?, outer: number?, shadows: boolean?}
+export type AXSky = AXAmbient & {id: string, yaw: number?}
+
+-- Compact positional queries have heterogeneous rows. Use named groups for typed access.
+export type AXQueryError = "invalid" | "unsupported" | "target_limit" | "exclusion_limit"
+    | "hit_limit" | "batch_limit" | "target_set" | "budget"
+export type AXCast = {origin: {number}, mask: number, exclude: {number}, limit: number}
+export type AXRay = AXCast & {direction: {number}, distance: number, normal: boolean}
+export type AXSweep = AXCast & {body: {any}, motion: {number}}
+export type AXGroup = {dimension: number, targets: {{any}}}
+    & ({rows: {AXRay | AXSweep}} | {rays: {AXRay}} | {sweeps: {AXSweep}})
+export type AXHit = {id: number, distance: number, normal: {number}?}
+    | {id: number, fraction: number, normal: {number}, source_point: {number}, target_point: {number}}
+
+declare ax: {
+    --- Any phase. Read the frozen match settings. `local count = ax.session().player_count`
+    session: () -> AXSession,
+    --- Any phase. Draw 0 through 65535 from the seeded stream. Draw callbacks discard advances. `local coin = ax.random_u16() % 2`
+    random_u16: () -> number,
+    --- Any phase. Look up a placed record. Missing IDs return nil. `local door = ax.record("west")`
+    record: (id: string) -> AXRecord?,
+    --- Any phase. Read a frozen model or skin hierarchy by index. Ambiguous names map to false. `local n = ax.nodes("crane").count`
+    nodes: (id: string) -> AXNodes,
+    --- Update only. Read the frozen sample for slot 1 through player_count. `local word = ax.input(1).buttons.held[1]`
+    input: (slot: number) -> AXInput,
+    --- Update only. Check button 1 through 64. `local jump = ax.held(1, 2)`
+    held: (slot: number, index: number) -> boolean,
+    --- Update only. Check a rising edge on button 1 through 64. `local fire = ax.pressed(1, 1)`
+    pressed: (slot: number, index: number) -> boolean,
+    --- Update only. Check a falling edge on button 1 through 64. `local drop = ax.released(1, 2)`
+    released: (slot: number, index: number) -> boolean,
+    --- Update only. Submit one outcome form with valid player or team IDs. The first result stands. `ax.finish_match({scores={2,1}})`
+    finish_match: (payload: AXOutcome) -> (),
+    --- Update only. Pass a compact request or batch. Check for nil and a reason. `local hits, why = ax.query({"ray",2,{0,0},{1,0},5,boxes,1,{},1})`
+    query: (request: {any}) -> ({{any}}?, AXQueryError?),
+    --- Update only. Use one list of nearest casts. A miss is false. Refusal returns nil, reason and detail. `local hits, why, detail = ax.query_group({dimension=3, targets=walls, rows=casts})`
+    query_group: (group: AXGroup) -> ({AXHit | false}?, AXQueryError?, string?),
+    --- Update only. Emit a declared sample once. Use distinct sound IDs this tick. `ax.sound(3, "bell", {gain=0.5})`
+    sound: (id: number, sample: string, options: AXVoice?) -> (),
+    --- Update only. Renew a looping sample by ID each tick. Omit it to stop. `ax.loop(8, "motor", {pitch=1.2})`
+    loop: (id: number, sample: string, options: AXVoice?) -> (),
+    --- Update only. Place a common or per-slot listener with a nonzero right vector. `ax.listener({0,0,0}, {1,0,0}, 1)`
+    listener: (position: {number}, right: {number}, slot: number?) -> (),
+    --- Update only. Start or change a declared stream or tracker. Seek in frames or module orders. `ax.music(1, "theme", {loop=true})`
+    music: (id: number, name: string, options: AXMusic?) -> (),
+    --- Update only. Stop music by ID, optionally fading over a nonnegative number of frames. `ax.stop_music(1, 4800)`
+    stop_music: (id: number, fade: number?) -> (),
+    --- No-argument view returns nil outside draw. Read the current camera. Choose one layout before drawing. `local screen = ax.view("shared")`
+    view: (() -> AXView?)
+        & ((layout: "shared" | "split" | "grid") -> AXView),
+    --- Draw only. Check whether a valid match slot is on this Console. `local here = ax.is_local(2)`
+    is_local: (slot: number) -> boolean,
+    --- Draw only. Set positive logical dimensions once before the HUD. `local fit = ax.canvas(320, 180)`
+    canvas: (width: number, height: number) -> AXCanvas,
+    --- Draw only. Record a positive-size opaque RGB24 rectangle. `ax.rect(4, 8, 24, 3, 0xff6600)`
+    rect: (x: number, y: number, width: number, height: number, rgb: number) -> (),
+    --- Draw only. Draw an atlas region with linear RGBA tint. Clip edges are left, top, right, bottom. `ax.sprite(1, 0, 0, 8, 8, 4, 4, 16, 16, 0xffffffff)`
+    sprite: (id: number, sx: number, sy: number, sw: number, sh: number, x: number, y: number, width: number, height: number, rgba: number, clip: {number}?) -> (),
+    --- Draw only. Draw text with linear RGBA tint and optional clip edges. `ax.text(2, "Ready", 6, 4, 0xffffffff)`
+    text: (font: number, text: string, x: number, y: number, rgba: number, clip: {number}?) -> (),
+    --- Draw only. Set one nonvertical camera. Give a vertical angle in radians or vertical span, then 0 < near < far. `ax.camera("perspective", {0,2,4}, {0,0,0}, 1, 0.1, 100)`
+    camera: (mode: "perspective" | "orthographic", eye: {number}, target: {number}, vertical: number, near: number, far: number) -> (),
+    --- Draw only. Use a matching options table such as AXPoint. Only directional and spot lights cast shadows. `ax.light("point", lamp)`
+    light: ((kind: "ambient", options: AXAmbient) -> ())
+        & ((kind: "directional", options: AXDirectional) -> ())
+        & ((kind: "point", options: AXPoint) -> ())
+        & ((kind: "spot", options: AXSpot) -> ())
+        & ((kind: "sky", options: AXSky) -> ()),
+    --- Draw only. Use a declared ID and affine transform. XYZ shorthand needs at most one mesh. `ax.mesh("kite", world, nil, "Rise", seconds)`
+    mesh: ((id: string, world: AXAffine, material: AXMaterial?, options: AXMeshOptions?) -> ())
+        & ((id: string, world: AXAffine, material: AXMaterial?, clip: string, seconds: number, options: AXMeshOptions?) -> ())
+        & ((x: number, y: number, z: number, material: AXMaterial?, options: AXMeshOptions?) -> ())
+        & ((x: number, y: number, z: number, material: AXMaterial?, clip: string, seconds: number, options: AXMeshOptions?) -> ()),
+    --- Draw only. Place a model and read world transforms by index or unique name. Use nodes for rigid models, pose for skins. `local joints = ax.model("pilot", world, {pose=pose})`
+    model: (id: string, world: AXAffine, options: AXModel?) -> AXWorlds,
+    --- Draw only. Return an editable local skin pose. Omit both clip and time for rest. `local pose = ax.sample_pose("pilot", "Run", t)`
+    sample_pose: ((id: string) -> {AXJoint})
+        & ((id: string, clip: string, seconds: number) -> {AXJoint}),
+}
+
+--- Alias of ax.random_u16. `local roll = random_u16()`
+declare random_u16: () -> number
