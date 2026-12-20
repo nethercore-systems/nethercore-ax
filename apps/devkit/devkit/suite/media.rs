@@ -126,7 +126,7 @@ pub(super) fn check_mix(
                 .is_some_and(|a| a.contains(&item))
         {
             return Err(Error::Stage(format!(
-                "{receipt}/{name} differs from the corrected run. Set slot in the audio plan to compare the same listener."
+                "{receipt}/{name} differs from the first run. Set slot in the audio plan to compare the same listener."
             )));
         }
     }
@@ -143,28 +143,13 @@ pub struct Comparison {
 }
 
 pub(super) struct Pictures {
-    file: String,
     pub(super) bytes: Vec<u8>,
     pub(super) request: Request,
     ticks: Vec<i32>,
 }
 
-impl Case {
-    pub(super) fn pictures(&self) -> Result<&Pictures, Error> {
-        match &self.pictures {
-            Some(Ok(p)) => Ok(p),
-            Some(Err(e)) => Err(Error::Stage(format!("{}: {e}", self.name))),
-            None => Err(Error::Stage(format!(
-                "{}: capture unsupported without a frames request in tests.json",
-                self.name
-            ))),
-        }
-    }
-}
-
 impl Pictures {
-    pub(super) fn read(root: &Path, file: &str, case: &Case, limit: usize) -> Result<Self, Error> {
-        let bytes = input(root, file, limit)?;
+    pub(super) fn parse(file: &str, bytes: Vec<u8>, case: &Case) -> Result<Self, Error> {
         let Object(request): Object<Request> =
             serde_json::from_slice(&bytes).map_err(|e| Error::Stage(format!("{file}: {e}")))?;
         let (_, ticks) = request
@@ -176,21 +161,10 @@ impl Pictures {
             )));
         }
         Ok(Self {
-            file: file.into(),
             bytes,
             request,
             ticks,
         })
-    }
-
-    pub(super) fn verify(&self, root: &Path, limit: usize) -> Result<(), Error> {
-        if input(root, &self.file, limit)? != self.bytes {
-            return Err(Error::Stage(format!(
-                "{} changed. Reload tests.",
-                self.file
-            )));
-        }
-        Ok(())
     }
 
     pub(super) fn check(

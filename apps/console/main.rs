@@ -163,6 +163,8 @@ struct Run<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     trace_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    confirmed_inputs_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     replay_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     peer: Option<direct::Receipt>,
@@ -548,7 +550,7 @@ impl<'a> Run<'a> {
                 self.identity["local_slots"] = json!(seats);
             }
             seats.into_iter().map(Some).collect()
-        } else if playback {
+        } else if recording.is_some() {
             // A scheduled remote input changes delivery only. All players
             // are still present on the default replay screen.
             (1..=slots as u8).map(Some).collect()
@@ -586,6 +588,9 @@ impl<'a> Run<'a> {
             Some(self.diagnostics.clone()),
         )?;
         self.initialized = true;
+        if run || playback {
+            game.trace_inputs()?;
+        }
         if let Some(rec) = &recording {
             rec.watch(&mut game)?;
         }
@@ -782,6 +787,9 @@ impl<'a> Run<'a> {
             self.graphics = Some(graphics);
         }
         self.result = game.confirmed_result().cloned();
+        self.confirmed_inputs_sha256 = game
+            .confirmed_inputs_sha256()
+            .map(|bytes| files::hex(&bytes));
         if let Some(rec) = recording {
             rec.finish(self, &game, &samples, dir)?;
         }

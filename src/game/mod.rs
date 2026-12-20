@@ -334,7 +334,7 @@ struct Authority {
     frame: Frame,
     confirmed: Frame,
     work: Work,
-    // Peer receipts follow the same checkpoints as the updates. Restoring one
+    // Input receipts follow the same checkpoints as the updates. Restoring one
     // discards all subsequently predicted samples without a second input ring.
     inputs: Option<Sha256>,
     candidate: Option<MatchResult>,
@@ -451,7 +451,7 @@ impl Game {
         if self.delivery != Delivery::OfflineReplay
             || self.frame() != 0
             || !self.state.rows.is_empty()
-            || !(1..=8).contains(&names.len())
+            || names.is_empty()
             || names
                 .iter()
                 .any(|(key, i)| !(1..=64).contains(&key.len()) || *i == Some(0))
@@ -464,13 +464,17 @@ impl Game {
         Ok(())
     }
 
-    pub(crate) fn trace_peer_inputs(&mut self) {
-        debug_assert_eq!(self.frame(), 0);
+    /// Start a host-side input receipt before the first update.
+    pub fn trace_inputs(&mut self) -> Result<(), Fault> {
+        if self.frame() != 0 {
+            return Err("input trace must start before play".into());
+        }
         self.state.inputs = Some(Sha256::new());
+        Ok(())
     }
 
     /// Canonical tick-major samples consumed by Game, only at a fully
-    /// confirmed peer boundary. Includes every seat, independent of locality.
+    /// confirmed boundary. Includes every seat, independent of locality.
     pub fn confirmed_inputs_sha256(&self) -> Option<[u8; 32]> {
         if self.state.frame != self.state.confirmed + 1 {
             return None;

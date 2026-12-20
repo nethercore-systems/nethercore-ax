@@ -34,12 +34,13 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 }
 
 pub const JSON_LIMIT: usize = 16 << 10;
-/// Editable test suites, picture requests and mix plans share the Workshop file allowance.
+/// Picture requests and mix plans share the Workshop file allowance.
 pub const INPUT_BYTES: usize = 256 << 10;
 // A full script can add 65,535 arrival indices to the editable checks.
-// Allow 10 MiB for the header (eight i32s per tick and up to two attempts
-// per tick), then the complete 16-seat input stream, just under 44 MiB.
+// The header covers watches and attempt boundaries. The complete 16-seat
+// input stream occupies just under 44 MiB.
 pub const REPLAY_PLAN_BYTES: usize = 768 << 10;
+pub const RECORDING_HEADER: usize = 10 << 20;
 pub const RECORDING_BYTES: usize = 54 << 20;
 pub const CUES: usize = 16384;
 pub const CUE_BYTES: usize = 64;
@@ -214,9 +215,15 @@ pub fn check_observations(
     checks: &[(u16, Vec<i32>)],
     ticks: u16,
 ) -> Result<(), String> {
-    if !(1..=8).contains(&watches.len()) {
-        return Err("watches must contain 1-8 entries".into());
+    if watches.is_empty() && !checks.is_empty() {
+        return Err("checks need at least one watch".into());
     }
+    // Even a single digit plus its separator takes two bytes per value in
+    // every recorded row, including init. Reject impossible histories early.
+    if watches.len() > RECORDING_HEADER / 2 / (usize::from(ticks) + 1) {
+        return Err("watch history cannot fit in the recording header".into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
     for (j, (key, index)) in watches.iter().enumerate() {
         if !(1..=64).contains(&key.len())
             || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -228,7 +235,7 @@ pub fn check_observations(
         if *index == Some(0) {
             return Err(format!("watches[{j}][1] must be null or 1-255"));
         }
-        if watches[..j].contains(&watches[j]) {
+        if !seen.insert(&watches[j]) {
             return Err(format!("watches[{j}] duplicates an earlier watch"));
         }
     }

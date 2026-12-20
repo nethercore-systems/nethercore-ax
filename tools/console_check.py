@@ -606,6 +606,18 @@ def check_distribution(bin_dir, root, env):
     staged, = set(root.glob('ax-test-*')) - prior
     assert passed(suite, b'tie') and passed(suite, b'second')
     assert passed(suite, b'late') and passed(suite, b'opening')
+    # Ordinary scenarios exercise a real correction without a replay block.
+    assert suite.count(b'rollback verified') == 4
+    for i in (0, 1):
+        local, corrected = [json.loads((staged / f'{tag}-{i}/report.json').read_bytes())
+                            for tag in ('case', 'corrected')]
+        assert local['restores'] == 0 and corrected['restores'] == 1
+        assert corrected['resimulated'] == corrected['max_depth'] == 2
+        assert local['result'] == corrected['result']
+        inputs = digest((staged / f'inputs-{i}.bin').read_bytes())
+        assert inputs == local['confirmed_inputs_sha256'] == corrected['confirmed_inputs_sha256']
+    # An explicit correction already does this work.
+    assert not (staged / 'corrected-2').exists()
     late = json.loads((staged / 'case-2/report.json').read_bytes())
     assert (late['restores'], late['max_depth'], late['resimulated'], late['stalls']) == (1, 2, 2, 1)
     assert (staged / 'inputs-2.bin').read_bytes() == recording([(179, 3), (1, 2), (1, 0), (1, 3), (1, 0)])
@@ -638,7 +650,10 @@ def check_distribution(bin_dir, root, env):
     plan = local['scenarios'][2]['replay']
     for key in ('remote', 'from', 'depth', 'stalls'):
         del plan[key]
-    spec.write_bytes(json.dumps(local).encode().ljust(256 << 10))
+    # Other long holds count for source validation, never for selected input staging.
+    local['scenarios'].extend(dict(local['scenarios'][0], name=f'other-{i}', ticks=65535)
+                              for i in range(29))
+    spec.write_bytes(json.dumps(local).encode().ljust((256 << 10) + 1))
     prior = set(root.glob('ax-test-*'))
     assert passed(run('test edited --scenario late').stdout, b'late')
     local_run, = set(root.glob('ax-test-*')) - prior
@@ -646,8 +661,19 @@ def check_distribution(bin_dir, root, env):
         result = json.loads((local_run / f'{tag}-2/report.json').read_bytes())
         assert result['identity']['roster'] == 'local' and result['restores'] == 0
         assert result['trace_sha256'] == late['trace_sha256']
-    spec.write_bytes(spec.read_bytes() + b' ')
-    assert b'tests.json: 262145 bytes, limit 262144' in run('test edited', 1).stderr
+    corrected = json.loads((local_run / 'corrected-2/report.json').read_bytes())
+    assert corrected['restores'] == corrected['resimulated'] == 1
+    assert corrected['trace_sha256'] == late['trace_sha256']
+    assert len(list(local_run.glob('inputs-*.bin'))) == 1
+    # A final-tick change cannot arrive late without inventing another update.
+    last = dict(name='last', ticks=2, held=[0, 0], changes=[[1, [1, 1]]],
+                replay=dict(watches=[['pickup', None]], checks=[[1, [80]]]))
+    spec.write_text(json.dumps(dict(local, scenarios=[last])))
+    output = run('test edited').stdout
+    assert b'rollback not exercised' in output and b'rollback verified' not in output
+    last.update(held=[0], changes=[])
+    spec.write_text(json.dumps(dict(local, scenarios=[last])))
+    assert b'session.json player_count is 2' in run('test edited', 1).stderr
     # The opening must still be in play. Extending that assertion past
     # the actual finish must fail even if all watched positions match.
     unfinished = json.loads(saved)

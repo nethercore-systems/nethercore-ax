@@ -5,8 +5,7 @@ use ggrs::SessionState;
 use serde::Deserialize;
 use std::path::Path;
 
-use launch::RECORDING_BYTES;
-const HEADER: usize = 10 << 20;
+use launch::{RECORDING_BYTES, RECORDING_HEADER as HEADER};
 
 // Index the GGRS cells by post-update tick. A correction replaces each
 // affected save before we read it. These are handles, never extra VM copies.
@@ -197,7 +196,7 @@ impl Recording {
             || h.expect
                 .as_ref()
                 .is_some_and(|s| s.len() > input::JSON_LIMIT)
-            || h.rows.len() != n + 1
+            || h.rows.len() != if h.plan.watches.is_empty() { 0 } else { n + 1 }
             || h.rows.iter().any(|r| r.len() != h.plan.watches.len())
             || !(n..=work_limit(h.ticks) as usize).contains(&h.boundaries.len())
             || h.boundaries.last() != Some(&(n as Frame, Some(n as Frame - 1)))
@@ -290,8 +289,10 @@ impl Recording {
         self.header.expect.as_deref().map(str::as_bytes)
     }
     pub fn watch(&self, game: &mut Game) -> Result<()> {
-        game.watch(self.header.plan.watches.clone())
-            .map_err(Into::into)
+        if !self.header.plan.watches.is_empty() {
+            game.watch(self.header.plan.watches.clone())?;
+        }
+        Ok(())
     }
     pub fn window(&self) -> Result<usize> {
         let window = self.header.plan.prediction_window.unwrap_or(WINDOW);
@@ -414,7 +415,9 @@ impl Recording {
             }
             rows.push(row);
         }
-        run.trace_sha256 = Some(files::hash(&serde_json::to_vec(&rows).unwrap()));
+        if !rows.is_empty() {
+            run.trace_sha256 = Some(files::hash(&serde_json::to_vec(&rows).unwrap()));
+        }
         if let Some((i, j)) = self.inspect {
             let (key, index) = &h.plan.watches[j];
             run.inspection = Some(
