@@ -822,6 +822,39 @@ def oracle(root, w, h, edited, *, animated=False, tick=0):
     return w,h,tick,hdr,bgra,witnesses,[0,0,0,0,2]
 
 
+def cutout_cells(root, console, exporter):
+    # The two seats select different alphas from the same sheet. The light
+    # projection is identical, but the shadow map cannot be reused.
+    source = root/'cards'
+    doc = project(source, False)
+    doc['materials'][0].update(alphaMode='MASK', alphaCutoff=.75)
+    script = source/'main.luau'
+    draw = '''ax.light("directional", {toward={0,0,1}, shadows=true})
+        local cell = {ax.view().slot-1, 0, 1, 1}
+        ax.mesh(0, 0, 0, nil, {source=cell})
+        cell[1] = 0'''
+    script.write_text(script.read_text().replace('ax.mesh(0, 0, 0, nil)',draw))
+    write_pickup_inputs(root)
+    for sampler in (9728,9729):
+        doc['samplers'] = [dict(minFilter=sampler, magFilter=sampler)]
+        (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
+        subprocess.run([exporter,'export',source,root/'game.axrom'],check=True)
+        name = 'cells-'+str(sampler)
+        report = run_pickup(console,root,mode='check-texture',out=name,backend='Vulkan')
+        assert len(report['artifacts']) == 2*len(SIZES)
+        for item in report['artifacts']:
+            frame = item['frame']
+            assert frame['shadows']['passes'] == 2
+            w,h = frame['size']
+            raw = (root/name/item['path']).read_bytes()
+            # Slot 1 is empty. The whole slot-2 card survives the cutout.
+            clear = raw[:4]
+            for y in range(h):
+                row = raw[y*w*4:(y+1)*w*4]
+                assert row[:w*2] == clear*(w//2)
+            assert sum(raw[i:i+4] != clear for i in range(0,len(raw),4)) == (h//8)**2
+
+
 def capture(root, animated=False):
     if not __debug__:
         raise RuntimeError('enable assertions')
@@ -884,6 +917,8 @@ def capture(root, animated=False):
                         expected = changes(left,right)
                         assert expected and changes(old,new) == expected
                 print(label,'exact edit footprint and unchanged references passed')
+    if not animated:
+        cutout_cells(root,console,exporter)
 
 
 if __name__ == '__main__':

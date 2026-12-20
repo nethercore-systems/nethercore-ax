@@ -872,7 +872,7 @@ impl App {
                 assets
             };
             let layer = if model.is_some() {
-                s.get::<u32>("layer")?
+                s.get::<u16>("layer")?
             } else {
                 0
             };

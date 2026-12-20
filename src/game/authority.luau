@@ -145,6 +145,16 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
         assert(type(value) == "boolean", "expected boolean cast_shadow")
         return if value then 0 else NO_CAST
     end
+    local function valid_source(rect, width, height)
+        if type(rect) ~= "table" or #rect ~= 4 then return false end
+        for i in next, rect do
+            if not integer(i, 1, 4) then return false end
+        end
+        local x, y, w, h = rect[1], rect[2], rect[3], rect[4]
+        return integer(x, 0, 65535) and integer(y, 0, 65535)
+            and integer(w, 1, 65535) and integer(h, 1, 65535)
+            and x+w <= width and y+h <= height
+    end
     local function glow(value)
         assert(position(value) and value >= 0, "expected nonnegative glow")
         return value
@@ -645,8 +655,8 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
             elseif material then
                 for key, value in next, material do
                     if key == "base_map" or key == "orm" or key == "normal" or key == "emissive_map" then
-                        assert(not rest and (asset[4] or 1) == 1, "model parts own their image layers")
-                        assert(integer(value, 1, imageCount), "unknown mesh image")
+                        assert((asset[4] or 1) == 1, "model parts own their image layers")
+                        assert(integer(value, 1, imageCount) and value <= 65535, "unknown mesh image")
                     elseif key == "vertex_color" then
                         assert(type(value) == "boolean")
                     elseif key == "blend" then
@@ -679,11 +689,21 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
             if type(clip) == "table" and seconds == nil and options == nil then
                 options, clip = clip, nil
             end
+            local source
             if options ~= nil then
                 assert(type(options) == "table", "expected mesh options")
                 for key, value in next, options do
-                    assert(key == "cast_shadow", "expected cast_shadow in mesh options")
-                    surfaceFlags += cast_flag(value)
+                    if key == "cast_shadow" then
+                        surfaceFlags += cast_flag(value)
+                    elseif key == "source" then
+                        local mapped = (rgb == nil and asset[7]) or baseMap > 0 or orm > 0
+                            or normal > 0 or (material and material.emissive_map)
+                        if not mapped or (asset[4] or 1) ~= 1 then record("source") end
+                        if not valid_source(value, asset[5], asset[6]) then record("source", asset[5], asset[6]) end
+                        source = value
+                    else
+                        error("expected source or cast_shadow in mesh options")
+                    end
                 end
             end
             -- An omitted material selects this asset's imported settings.
@@ -694,11 +714,13 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
                 index = clip_slot(data, id, clip, 1) - 1
                 assert(position(seconds), "expected finite clip seconds")
             end
-            record("mesh", meshes[0] + 1, emission, world, rest or asset[4])
+            record("mesh", meshes[0] + 1, emission, world, rest or asset[4], source)
             local entry = {x, y, z, rgb, seconds, roughness, metallic, specular,
                 opacity, ao, emission, surfaceFlags, baseMap, orm, normal, index, asset[1],
                 1,0,0,0,1,0,0,0,1}
             if world then table.move(world, 1, 9, 18, entry) end
+            -- Slot 27 holds an optional joint buffer on model submissions.
+            if source then table.move(source, 1, 4, 28, entry) end
             meshes[#meshes + 1] = entry
             if rest or asset[4] then entry[0] = rest or asset[4] end
             if rest and rest.parents > (meshes.parents or 0) then meshes.parents = rest.parents end

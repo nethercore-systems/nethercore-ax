@@ -81,14 +81,19 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
         }
         let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
         let (name, fields) = match CStr::from_ptr(kind).to_bytes() {
+            b"source" => diagnostic::source_fault(l),
             b"clip" => diagnostic::lookup_fault(l, "clip"),
             b"material" => diagnostic::lookup_fault(l, "material"),
             b"modulate" => ("model", 2),
             b"rect" => ("rect", View::RECT_FIELDS),
-            // Only an explicit RGB factor or emissive texture adds four
-            // values. Imported defaults and numeric glow keep the short row.
-            b"mesh" if ffi::lua_type(l, 3) == ffi::LUA_TTABLE => ("mesh", View::MESH_FIELDS + 4),
-            b"mesh" => ("mesh", View::MESH_FIELDS),
+            b"mesh" => {
+                // Independent optional lanes for emission and the source rectangle.
+                let extra = [3, 6]
+                    .into_iter()
+                    .filter(|&i| ffi::lua_type(l, i) == ffi::LUA_TTABLE)
+                    .count();
+                ("mesh", View::MESH_FIELDS + 4 * extra)
+            }
             kind @ (b"light" | b"local_light") => {
                 let count = ffi::lua_tointeger(l, 3) as usize;
                 let (fields, limit, name) = if kind == b"local_light" {
@@ -315,11 +320,19 @@ impl Vm {
                 .map_or(&[][..], |table| table.rest.as_slice());
             for (index, mesh, model) in assets() {
                 ffi::lua_pushlstring(l, mesh.id.as_ptr().cast(), mesh.id.len());
-                ffi::lua_createtable(l, 4, 0);
+                ffi::lua_createtable(l, if mesh.images.is_some() { 7 } else { 4 }, 0);
                 ffi::lua_pushnumber(l, index as f64);
                 ffi::lua_rawseti(l, -2, 1);
                 ffi::lua_pushnumber(l, f64::from(mesh.images.map_or(0, |i| i.layers)));
                 ffi::lua_rawseti(l, -2, 2);
+                if let Some(images) = mesh.images {
+                    for (i, side) in images.size.into_iter().enumerate() {
+                        ffi::lua_pushnumber(l, f64::from(side));
+                        ffi::lua_rawseti(l, -2, (5 + i) as _);
+                    }
+                    ffi::lua_pushboolean(l, mesh.material.is_some() as _);
+                    ffi::lua_rawseti(l, -2, 7);
+                }
                 if let Some(model) = model.filter(|m| m.rig.is_none()) {
                     let (keys, &hierarchy) = models.next().expect("prepared hierarchy");
                     models::push(l, model, rest, start, keys, hierarchy);
@@ -332,10 +345,12 @@ impl Vm {
                         int_field(l, c"material_count", 1);
                     }
                     ffi::lua_rawseti(l, -2, 3);
-                    if let Some(model) = model {
-                        ffi::lua_pushinteger(l, model.parts as _);
-                        ffi::lua_rawseti(l, -2, 4);
-                    }
+                }
+                // One primitive can be placed repeatedly in a rigid hierarchy.
+                // Its image IDs still have just one meaning.
+                if let Some(model) = model {
+                    ffi::lua_pushinteger(l, model.parts as _);
+                    ffi::lua_rawseti(l, -2, 4);
                 }
                 if let Some(m) = model.filter(|m| m.materials.count > 0) {
                     ffi::lua_rawgeti(l, -1, 3);
@@ -807,6 +822,15 @@ impl Vm {
                     Motion::Rest
                 };
                 ffi::lua_pop(l, 1);
+                let mut source = [0; 4];
+                for (i, value) in source.iter_mut().enumerate() {
+                    let kind = ffi::lua_rawgeti(l, -1, (View::MESH_FIELDS + 2 + i) as _);
+                    *value = ffi::lua_tointeger(l, -1) as u16;
+                    ffi::lua_pop(l, 1);
+                    if kind == ffi::LUA_TNIL {
+                        break;
+                    }
+                }
                 let draw = super::MeshDraw {
                     asset: asset as usize,
                     basis,
@@ -821,7 +845,8 @@ impl Vm {
                         glow,
                         emissive: [light[0], light[1], light[2]],
                         flags: flags as u32,
-                        maps: [base, orm, normal, light[3]].map(|id| id as u32),
+                        maps: [base, orm, normal, light[3]].map(|id| id as u16),
+                        source,
                         ..Default::default()
                     },
                 };

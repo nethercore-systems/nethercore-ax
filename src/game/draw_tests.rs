@@ -224,6 +224,7 @@ fn local_membership_is_frozen_and_only_visible_in_draw() {
         "ax.light('point',{position={0,0,1},range=1,shadows=true})",
         "ax.light('ambient',{shadows=true})",
         "ax.mesh(0,0,0,nil,{cast_shadow=0})",
+        "ax.mesh(0,0,0,nil,{source={0,0,1,1}})",
         "ax.mesh(0,0,0,123,{cast_shadows=false})",
         "ax.light('directional',{toward={1,0,0},shadows=1})",
         "ax.light('spot',{position={0,0,0},direction={1,0,0},range=2,outer=math.pi/2,shadows=true})",

@@ -1039,9 +1039,9 @@ impl<'a> Scene<'a> {
                                         || s.flags & !(Surface::VERTEX_COLOR | Surface::ADDITIVE)
                                             != 0
                                         || !s.emissive.into_iter().all(|v| v.is_finite() && v >= 0.)
-                                        || s.maps
-                                            .into_iter()
-                                            .any(|id| id > retained.part.mesh.image_layers())
+                                        || s.maps.into_iter().any(|id| {
+                                            u32::from(id) > retained.part.mesh.image_layers()
+                                        })
                                     {
                                         return Err(fault("material"));
                                     }
@@ -1062,6 +1062,7 @@ impl<'a> Scene<'a> {
                                         surface.emissive.map(|v| v * factors.emission_scale);
                                 }
                                 surface.glow = s.glow;
+                                surface.source = s.source;
                                 surfaces.push(surface);
                                 Draw::at(offset, material)
                             };
