@@ -1,6 +1,8 @@
 -- One-shot button sprint. No reset or exit callback.
 assert(io == nil and os == nil and document == nil)
-assert(ax.launch == nil and ax.open == nil and ax.project == nil and ax.system == nil)
+assert(ax.launch == nil and ax.open == nil and ax.system == nil)
+-- World projection is a draw function. The project file service stays private.
+assert(type(ax.project) == "function" and project == nil)
 local race = {}
 local players = ax.session().player_count
 return {
