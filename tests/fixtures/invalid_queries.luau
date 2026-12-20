@@ -26,7 +26,9 @@ local batches = {
         bad(7,4294967296); bad(7,-1); bad(9,0.5)
         local q = request(); q[9] = 65; reject("hit_limit",q)
         q = request(); q[10] = "bogus"; reject("unsupported",q)
-        q = request(); q[4] = {1048576,2e-38}; reject("invalid",q)
+        bad(4,{1e-40,-1e-130})
+        q = request(); q[4] = {1048576,2e-38}
+        assert(ax.query(q)[1][1]==2)
         q[2] = 4; reject("unsupported",q)
         q = request(); q[4] = {0,0}; q[6] = {}; reject("invalid",q)
         q = request()
@@ -49,7 +51,7 @@ local batches = {
         reject("batch_limit",group)
         q[9] = 2; reject("unsupported",{q})
 
-        local r = {origin=o,direction=d,distance=2,mask=1,exclude={},limit=1,normal=true}
+        local r = {origin=o,direction={1,-9.871031767461413e-178},distance=2,mask=1,exclude={},limit=1,normal=true}
         local other = {origin=o,direction=d,distance=2,mask=1,exclude={1},limit=1}
         local pair = {dimension=2,targets={a},rays={r,other}}
         local hits,why,detail = ax.query_group(pair)
@@ -68,7 +70,7 @@ local batches = {
         other.exclude = {}
         hits = assert(ax.query_group(pair))
         assert(hits[2].id==1 and hits[2].normal==nil)
-        pair.rows = {{origin=o,body=reach[4],motion=d,mask=1,exclude={},limit=1},r}
+        pair.rows = {{origin=o,body=reach[4],motion={1,1e-40},mask=1,exclude={},limit=1},r}
         hits,why = ax.query_group(pair)
         assert(not hits and why=="invalid")
         pair.rays = nil
@@ -146,7 +148,13 @@ local batches = {
         q[7] = 1; assert(ax.query(q)[1] == nil)
         local small = 1
         for i=1,130 do small /= 2 end
-        bad(3,{small,0}); bad(4,{1,small*small})
+        bad(5,small)
+        q = request(); q[3] = {small,0}; q[4] = {1,small*small}
+        assert(ax.query(q)[1][1]==2)
+        q[6] = {{"box",1,1,{3,-small},{1,1},small}}
+        assert(ax.query(q)[1][1]==2)
+        q[6] = {{"box",1,1,{0,0},{small,1}}}
+        reject("invalid",q)
     end,
     function()
         for dim=2,3 do

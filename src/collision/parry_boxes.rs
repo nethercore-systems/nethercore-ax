@@ -22,16 +22,7 @@ impl BoxRay {
         }
         let [x, y, z] = direction.map(f64::from);
         let length = (x * x + y * y + z * z).sqrt();
-        let unit = direction.map(|x| (f64::from(x) / length) as f32);
-        // Parry's slab cast reciprocates each nonzero component. Reject a
-        // nonzero component lost to underflow or rounded to a subnormal.
-        if direction
-            .into_iter()
-            .zip(unit)
-            .any(|(input, normalized)| input != 0.0 && !normalized.is_normal())
-        {
-            return None;
-        }
+        let unit = direction.map(|x| super::flush_tiny((f64::from(x) / length) as f32));
         Some(if dimension == 2 {
             Self::D2(Ray2::new(
                 Vec2::new(origin[0], origin[1]),
