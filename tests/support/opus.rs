@@ -615,4 +615,45 @@ fn ceiling() {
             }
         });
     }
+
+    // A high-bitrate recording can still dominate the download. Use real
+    // stereo packets and a noise loop longer than the compression window.
+    use ::opus::{Application, Bitrate, Channels, Encoder};
+    let mut encoder = Encoder::new(48000, Channels::Stereo, Application::Audio).unwrap();
+    encoder.set_bitrate(Bitrate::Bits(480_000)).unwrap();
+    encoder.set_complexity(0).unwrap();
+    let mut seed = 12345u32;
+    let mut noise = Vec::new();
+    for _ in 0..2048 {
+        let pcm: [i16; 1920] = std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as i16
+        });
+        noise.push(encoder.encode_vec(&pcm, 1276).unwrap());
+    }
+    let music = packets(PAIR);
+    let audio = noise
+        .iter()
+        .map(Vec::as_slice)
+        .cycle()
+        .take(18_432)
+        .collect::<Vec<_>>();
+    fs::write(
+        dir.join("tone.opus"),
+        wrap(&music[0], &music[1], &audio, audio.len() as u64 * 960),
+    )
+    .unwrap();
+    project(dir, VOICE);
+    let cart = build(dir).unwrap();
+    assert!(cart.bytes().len() > MAX_PACKAGED_BYTES);
+    let over = cart.bytes().len() - MAX_PACKAGED_BYTES;
+    assert!(
+        cart.report()
+            .to_string()
+            .contains(&format!("over={over}\ntone.opus: shorten"))
+    );
+    let dest = dir.join("game.axrom");
+    let last = hash(&dest);
+    assert!(cart.publish(&dest).is_err());
+    assert_eq!(hash(&dest), last);
 }
