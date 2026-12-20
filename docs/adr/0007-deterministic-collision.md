@@ -14,7 +14,9 @@ Support circles/spheres, rectangles/boxes and capsules in 2D/3D; convex polygons
 
 ## Numerical and ordering contract
 
-**Owner decision, 19 December 2026 ([#631](https://github.com/nethercore-systems/nethercore-ax/issues/631#issuecomment-7861190510)).** Round subnormal components of collision quaternions to positive zero after conversion and after normalization. Apply the same rule to returned normals and contact points. Reject rotations that collapse to zero. Keep other geometry inputs, ray direction normalization, metric validation, ordering and nonfinite checks unchanged. See the [numeric profile](../collision-queries.md#results-and-validation).
+**Owner decision, 19 December 2026 ([#631](https://github.com/nethercore-systems/nethercore-ax/issues/631#issuecomment-7861190510)).** Round subnormal components of collision quaternions to positive zero after conversion and after normalization. Apply the same rule to returned normals and contact points. Reject rotations that collapse to zero. Reject invalid geometry and nonfinite values. Preserve metric validation and ordering.
+
+[Settled aim (#737)](https://github.com/nethercore-systems/nethercore-ax/issues/737). Apply the same rounding to ray directions on conversion and after normalization, and to sweep displacement on conversion. A ray still needs a nonzero direction after conversion. A sweep that settles to zero keeps its start-overlap behavior. See the [numeric profile](../collision-queries.md#results-and-validation).
 
 **Owner decision, 20 December 2026 ([#17](https://github.com/nethercore-systems/nethercore-ax/issues/17#issuecomment-7883446459)).** For linear box sweeps against boxes in 2D and 3D, use Parry's swept and stationary axis-aligned bounds before the detailed query. Disjoint bounds mean a miss even if a direct binary32 cast would round to a hit. Touching bounds still require Parry's detailed test. Compute bounds from the submitted poses within the scan and validate every target. Keep the same result rule for single, grouped and exhaustive calls.
 
