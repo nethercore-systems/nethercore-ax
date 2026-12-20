@@ -1973,14 +1973,16 @@ fn paired_frames() -> Result<()> {
         .unwrap()
         .copy(&pulse)?;
     let mut bank = App::start(Some(&pulse))?;
-    for op in ["test", "nextCase", "nextCase", "frames", "suite"] {
+    for op in ["test", "frames", "suite"] {
         command(&mut bank, op)?;
     }
     let passed = report(&mut bank)?;
     for case in ["guard", "dodge", "bank", "crossfire"] {
         assert!(passed.contains(&format!("{case} passed")), "{passed}");
     }
-    assert!(bank.tests.comparison.is_some());
+    command(&mut bank, "compare")?;
+    bank.check("s.comparing and s.index==3 and s.cases[s.index]=='bank'")?;
+    command(&mut bank, "compare")?;
     let good = root.join(
         passed
             .lines()

@@ -846,7 +846,14 @@ pub fn execute(
             if let Some(p) = media
                 && completed
             {
-                p.check(run, &receipt, &report, &mut artifacts, first.as_ref())?;
+                p.check(
+                    run,
+                    index,
+                    &receipt,
+                    &report,
+                    &mut artifacts,
+                    first.as_ref(),
+                )?;
             }
             let mut complete = tests.matches_envelope(&report, window)
                 && (media.is_some()

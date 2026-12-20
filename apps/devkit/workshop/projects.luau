@@ -253,6 +253,7 @@ return function(ui,s,examples,refreshAssets)
         if testing then
             if a=='compare' then
                 s.comparing=not s.comparing
+                if s.comparing then s.index=s.sample.caseIndex end
                 reset()
                 return
             end

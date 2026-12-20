@@ -395,7 +395,7 @@ In `Game/frames.json` change the initial green `[0, 188, 0, 255]` to cyan `[0, 1
 
 To add checks to another project, set `"frames": "frames.json"` on each captured [scenario](../examples/frames/tests.json). Name a regular file directly in the project with a portable filename. Use the [Console request](#capture-confirmed-frames-without-a-window) and provide at least one independent pixel assertion per frame. A scenario can also include a [mix plan](#check-the-game-mix).
 
-With **Frames on** or `--capture`, the suite runs every scenario and checks pictures wherever a scenario declares them. For example, `ax-devkit test studio --capture` on a Room copy runs `tie` and `second` without images, then checks `finish` with images. Capture fails if none of the selected scenarios declare pictures. Missing files, unavailable adapters, invalid or incomplete results and unsupported checks still fail. Use **Reload** after edits.
+With **Frames on** or `--capture`, the suite runs every scenario and checks pictures wherever a scenario declares them. For example, `ax-devkit test studio --capture` on a Room copy runs `tie` and `second` without images, then checks `finish` with images. **Compare** selects the scenario that produced the picture. Capture fails if none of the selected scenarios declare pictures. Missing files, unavailable adapters, invalid or incomplete results and unsupported checks still fail. Use **Reload** after edits.
 
 ### Reproduce a late Pickup release
 
