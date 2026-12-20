@@ -8,6 +8,7 @@ fn main() {
         "Cargo.lock",
         "src",
         "crates/ax-graphics",
+        "crates/ax-tracker",
         "examples",
         "apps",
     ] {

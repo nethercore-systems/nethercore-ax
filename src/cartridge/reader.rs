@@ -136,12 +136,24 @@ impl ModelData {
     }
 }
 
+/// Asset ordinal shared by the Game catalog and the confirmed mixer.
+pub enum Track<'a> {
+    Stream(opus::Stream<'a>),
+    Module {
+        index: usize,
+        format: &'static str,
+        bytes: &'a [u8],
+        orders: u32,
+    },
+}
+
 /// Immutable data used by the mixer. Playback can borrow this while the
 /// renderer consumes the upload buffers from the same installation.
 pub struct SoundBank<'a> {
     bank: samples::Bank,
     _sample_directory: Reservation<'a>,
     trackers: Vec<u8>,
+    module_info: Vec<(&'static str, usize, usize)>,
     streams: Vec<u8>,
     _resident: Reservation<'a>,
 }
@@ -171,7 +183,6 @@ pub struct Rom<'a> {
     tracker_stored: usize,
     stream_stored: usize,
     sample_stored: usize,
-    module_info: Vec<(&'static str, usize, usize)>,
     manifest: Vec<u8>,
     model_stored: usize,
     scene: Vec<u8>,
@@ -255,12 +266,35 @@ impl SoundBank<'_> {
     pub fn stream_count(&self) -> usize {
         self.streams.first().copied().unwrap_or_default().into()
     }
+    pub fn music_count(&self) -> usize {
+        self.stream_count() + usize::from(self.trackers.first().copied().unwrap_or_default())
+    }
+    pub fn music(&self) -> impl Iterator<Item = (&str, Track<'_>)> {
+        self.streams()
+            .map(|(name, stream)| (name, Track::Stream(stream)))
+            .chain(
+                tracker::entries(&self.trackers).map(|(name, index, bytes)| {
+                    let format = self.module_info[index].0;
+                    (
+                        name,
+                        Track::Module {
+                            index,
+                            format,
+                            bytes,
+                            orders: tracker::orders_len(format, bytes),
+                        },
+                    )
+                }),
+            )
+    }
     pub fn has_audio(&self) -> bool {
-        !self.streams.is_empty() || self.samples().len() != 0
+        self.music_count() != 0 || self.samples().len() != 0
     }
     /// Borrow the original self-contained module; no playback or file lookup.
     pub fn tracker(&self, id: &str) -> Option<&[u8]> {
-        tracker::lookup(&self.trackers, id)
+        tracker::entries(&self.trackers)
+            .find(|(name, _, _)| *name == id)
+            .map(|(_, _, b)| b)
     }
 }
 
@@ -966,21 +1000,15 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     .try_reserve_exact(tracker_len)
                     .map_err(|_| ALLOCATION)?;
                 modules.resize(tracker_len, 0);
-                // Host diagnostics only, bounded by the validated u8 directory.
-                if session.is_none() {
-                    module_info
-                        .try_reserve_exact(usize::from(trackers[0]))
-                        .map_err(|_| ALLOCATION)?;
-                }
+                // Playback and inspection share one descriptor per native payload.
+                module_info
+                    .try_reserve_exact(usize::from(trackers[0]))
+                    .map_err(|_| ALLOCATION)?;
                 tracker::scan(
                     trackers,
                     mesh_id,
                     Some(&mut modules),
-                    |kind, stored, decoded| {
-                        if session.is_none() {
-                            module_info.push((kind, stored, decoded));
-                        }
-                    },
+                    |kind, stored, decoded| module_info.push((kind, stored, decoded)),
                 )
                 .map_err(|e| invalid(tracker_at, e))?;
             }
@@ -1013,7 +1041,6 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 tracker_stored: trackers.len(),
                 stream_stored,
                 sample_stored: samples.len(),
-                module_info,
                 model_stored: tail.len(),
                 scene,
                 scene_work,
@@ -1028,6 +1055,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     bank,
                     _sample_directory: sample_directory,
                     trackers: modules,
+                    module_info,
                     streams,
                     _resident: audio_charge,
                 },

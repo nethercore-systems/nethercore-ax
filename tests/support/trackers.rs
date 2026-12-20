@@ -171,6 +171,87 @@ fn native_trackers() {
     }
 }
 
+// The four different scores, order changes and upstream reference procedure
+// live in tests/fixtures/trackers. Exercise a moved ROM without other audio.
+#[test]
+fn play_the_score_and_jump_to_its_second_order() {
+    for (source, playing, seek) in [
+        (
+            "lantern.mod",
+            "31bcc2e2062db257fcb2bcf5b6e742187ab892b0215492083710f6addfd90e37",
+            "dd25f1fc966900fd51a9991fd304c5179b62639a2a1ab91bb8c1503e8b304a86",
+        ),
+        (
+            "signal.s3m",
+            "5ac232453bba0fef6cef9f0612d8339f295f73990a66caee17c014a7bfb590c7",
+            "4dd29f84cbae171a806b8b591c9571bbf30f01d41bff50e9871f5854b95bfd00",
+        ),
+        (
+            "riverside.xm",
+            "40a959152766a2ebe0aaae29f5aae00010df66214807f460b908883cc169ca98",
+            "fb285ffec05b412923313c007142591b80fa620edc0c3643e625780d29f28754",
+        ),
+        (
+            "all-clear.it",
+            "4a14478e42bee8e469c9487635bcdf96321cd5da500669269dbee20e20ddf3b9",
+            "40bd4114fc60234b27fe8e28a836a81aaef3039e4d211476f7279b04a4d8aee0",
+        ),
+    ] {
+        let c = Case::empty(source);
+        fs::create_dir(&c.cwd).unwrap();
+        c.put("session.json", SESSION);
+        let dir = c.root.join("source");
+        fs::create_dir(&dir).unwrap();
+        fs::copy(
+            Path::new("tests/fixtures/trackers").join(source),
+            dir.join(source),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ax.toml"),
+            format!("{CONFIG}[trackers]\nscore='{source}'\n"),
+        )
+        .unwrap();
+        // A persistent request every update must not retrigger the intro.
+        for (name, command, expected) in [
+            ("loop", "ax.music(1, 'score', {loop=true})", playing),
+            (
+                "jump",
+                "if not duel.started then ax.music(1, 'score', {seek=1}) duel.started=true end",
+                seek,
+            ),
+        ] {
+            let entry = ENTRY.replace(
+                "update = function()",
+                &format!("update = function()\n{command}"),
+            );
+            fs::write(dir.join("main.luau"), entry).unwrap();
+            export(&dir, true);
+            fs::rename(dir.join("game.axrom"), c.cwd.join("game.axrom")).unwrap();
+            c.invoke(name, "900", "--neutral --audio 0..900", 0);
+            let take = c.cwd.join(name);
+            let wav = fs::read(take.join("mix.wav")).unwrap();
+            let pcm = &wav[44..];
+            assert_eq!(pcm.len(), 360000 * 4);
+            let frames = if name == "loop" { 360000 } else { 153600 };
+            assert_eq!(
+                format!("{:x}", Sha256::digest(&pcm[..frames * 4])),
+                expected,
+                "{source} {name}"
+            );
+            assert!(pcm[frames * 4..].iter().all(|&v| v == 0));
+            let report: Value =
+                serde_json::from_slice(&fs::read(take.join("report.json")).unwrap()).unwrap();
+            let music = &report["audio"]["music"];
+            assert_eq!(music["starts"], 1);
+            assert_eq!(music["wraps"], u32::from(name == "loop"));
+            assert_eq!(music["seeks"], u32::from(name == "jump"));
+            assert_eq!(music["errors"], 0);
+            assert_eq!(music["refused"], 0);
+        }
+    }
+}
+
 // Reframe a single module independently, so a valid digest and a valid zlib
 // stream cannot mask a missing reader-side structural check.
 fn replace_block(rom: &[u8], data: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {

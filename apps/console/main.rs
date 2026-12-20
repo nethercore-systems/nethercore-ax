@@ -1146,6 +1146,7 @@ fn main() -> ExitCode {
                         | "software_adapter"
                         | "device"
                         | "audio_memory"
+                        | "tracker_decode"
                         | "invalid_capture"
                 ) || launch::replay_diagnostic(e.reason)
                     || e.reason == "work_budget" && matches!(e.phase, "draw" | "update"))

@@ -183,7 +183,7 @@ fn trackers(rom: &Rom<'_>) -> Value {
         let mut owners = Vec::new();
         tracker::directory(&mut rom.audio.trackers.as_slice(), |id, index| {
             let i = usize::from(index);
-            let (format, stored, decoded) = rom.module_info[i];
+            let (format, stored, decoded) = rom.audio.module_info[i];
             assets[id] = if let Some(owner) = owners.get(i) {
                 json!({"format":format, "alias":owner})
             } else {

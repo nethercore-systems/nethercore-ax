@@ -24,6 +24,12 @@ fn end(data: &[u8]) -> Check {
     }
 }
 
+fn row<'a>(data: &mut &'a [u8]) -> Check<(&'a str, u8)> {
+    let n = byte(data)?;
+    let id = std::str::from_utf8(take(data, n.into())?).map_err(|_| "invalid tracker ID")?;
+    Ok((id, byte(data)?))
+}
+
 // IDs in byte order, indices assigned at first use. The resident copy keeps
 // the directory and length-prefixed native bytes, never a second alias copy.
 pub(super) fn directory<'a>(data: &mut &'a [u8], mut visit: impl FnMut(&'a str, u8)) -> Check<u8> {
@@ -31,9 +37,7 @@ pub(super) fn directory<'a>(data: &mut &'a [u8], mut visit: impl FnMut(&'a str, 
     let mut previous = "";
     let mut unique = 0;
     for _ in 0..count {
-        let n = byte(data)?;
-        let id = std::str::from_utf8(take(data, n.into())?).map_err(|_| "invalid tracker ID")?;
-        let index = byte(data)?;
+        let (id, index) = row(data)?;
         if !valid_id(id) || id <= previous || index > unique {
             return Err("invalid tracker directory");
         }
@@ -52,20 +56,35 @@ pub(super) fn contains(mut block: &[u8], name: &str) -> bool {
     directory(&mut block, |id, _| found |= id == name).is_ok() && found
 }
 
-pub(super) fn lookup<'a>(mut data: &'a [u8], name: &str) -> Option<&'a [u8]> {
-    let mut target = None;
-    directory(&mut data, |id, i| {
-        if id == name {
-            target = Some(i)
+// Borrow the validated native slices once per catalog, including aliases.
+pub(super) fn entries(mut data: &[u8]) -> impl ExactSizeIterator<Item = (&str, usize, &[u8])> {
+    let (count, mut rows) = data.split_first().map_or((0, &[][..]), |(&n, b)| (n, b));
+    let mut payloads: Payloads = [&[]; 255];
+    if count != 0 {
+        let unique = directory(&mut data, |_, _| {}).expect("validated tracker directory");
+        for body in &mut payloads[..usize::from(unique)] {
+            let n = long(take(&mut data, 4).unwrap(), 0);
+            *body = take(&mut data, n).unwrap();
         }
-    })
-    .ok()?;
-    let mut sample = &[][..];
-    for _ in 0..=target? {
-        let n = long(take(&mut data, 4).ok()?, 0);
-        sample = take(&mut data, n).ok()?;
     }
-    Some(sample)
+    (0..count).map(move |_| {
+        let (id, index) = row(&mut rows).expect("validated tracker row");
+        (id, usize::from(index), payloads[usize::from(index)])
+    })
+}
+
+// Only admitted orders can reach Game. A terminal marker is not a position.
+pub(super) fn orders_len(kind: &str, data: &[u8]) -> u32 {
+    match kind {
+        "MOD" => u32::from(data[950]),
+        "XM" => word(data, 64) as u32,
+        "IT" | "S3M" => {
+            let start = if kind == "IT" { 192 } else { 96 };
+            let orders = &data[start..start + word(data, 32)];
+            orders.strip_suffix(&[255]).unwrap_or(orders).len() as u32
+        }
+        _ => unreachable!("validated tracker type"),
+    }
 }
 
 // Digest and block, plus IT's per-channel mask and field history. The reader

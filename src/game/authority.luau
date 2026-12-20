@@ -238,7 +238,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
     local function music(id, name, options)
         assert(inputs and integer(id, 0, 4294967295), "music requires update and a u32 ID")
         local track = tracks[name]
-        assert(track, "unknown stream, check [streams] in ax.toml")
+        assert(track, "unknown music, check [streams] or [trackers] in ax.toml")
         local gain, looping, seek, fade = 1, track[3] > 0, -1, 0
         if options ~= nil then
             assert(type(options) == "table", "expected music options")
@@ -250,7 +250,8 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                     assert(type(v) == "boolean", "expected a boolean loop flag")
                     looping = v
                 elseif key == "seek" then
-                    assert(integer(v, 0, track[2]-1), "seek must be a frame within the trimmed stream")
+                    assert(integer(v, 0, track[2]-1), if track[3] < 0 then
+                        "seek must be an order within the module" else "seek must be a frame within the trimmed stream")
                     seek = v
                 elseif key == "fade" then
                     assert(integer(v, 0, 4294967295), "expected fade duration in frames")
@@ -260,7 +261,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 end
             end
         end
-        assert(not looping or track[3] == 0 or seek < track[3], "seek must precede the loop end")
+        assert(not looping or track[3] <= 0 or seek < track[3], "seek must precede the loop end")
         emit(3, id, {3, id, track[1], gain, if looping then 1 else 0, seek, fade})
     end
     local function stop_music(id, fade)

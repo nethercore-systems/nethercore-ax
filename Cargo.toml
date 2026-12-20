@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = [".", "crates/ax-graphics", "fixtures/material-inspector"]
+members = [".", "crates/ax-graphics", "crates/ax-tracker", "fixtures/material-inspector"]
 
 # The sandboxed compiler has the same CPU deadline in development and release.
 # Optimize the pinned Luau dependency while keeping its debug assertions.
@@ -40,6 +40,7 @@ harness = false
 
 [dependencies]
 ax-graphics = { path = "crates/ax-graphics" }
+ax-tracker = { path = "crates/ax-tracker" }
 # Match the glTF tangent basis at export using the same math on both hosts.
 bevy_mikktspace = { version = "=1.0.0", default-features = false }
 glam = "0.33"
