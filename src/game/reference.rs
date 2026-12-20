@@ -2,12 +2,13 @@
 use super::{
     Value,
     classification::{PROFILES, RESERVED},
-    generate, json,
+    generate, json, signatures,
 };
 use std::{fmt::Write, fs};
 
 const REFERENCE: &str = "docs/luau-profiles.md";
 const FILTER: &str = "docs/luau-filter.json";
+const GAME: &str = "docs/ax-game.d.luau";
 
 fn render(matrix: &Value) -> (String, String) {
     let build = &matrix["build"];
@@ -23,7 +24,7 @@ fn render(matrix: &Value) -> (String, String) {
     writeln!(text, "\nVector width {}, Game O{}, Editor/document O{}. [Package checksums and filters](luau-filter.json). The local inventory records target, flags and test configuration.\n", build["vector_width"], build["compiler"]["Game_and_probe"]["optimization"], build["compiler"]["Editor_and_document"]["optimization"]).unwrap();
     writeln!(text, "Editor columns: clock off, allowed but unrequested, requested and granted. A refused request stops startup. Document columns: Read, Edit, EditAndSave; dropping the lease revokes captured operations. System: {}. Trusted duel helpers are not Game grants.\n", matrix["System"].as_str().unwrap()).unwrap();
     text.push_str("**Yes** = supported; **Mod** = modified; **No** = intentionally denied; **Bound** = callable but operation denied; **Pending** = unqualified and absent; **Observed** = present but unqualified; **Syntax** = reserved in Game. `$` is the environment, `@meta` a lookup route and `@runtime` an upstream example, not a guest name or syntax verdict. CLI/embedding rows are negative controls, not linked standard globals.\n\n");
-    text.push_str("Use `allow[profile]` for exact qualified-name suggestions only, not authorization. Check each member separately. No inferred signatures, type overrides or method completion; tools may still show builtins such as `print` and `math`. Use matching upstream types only where independently verified.\n\n");
+    text.push_str("Use `allow[profile]` for exact qualified-name suggestions only, not authorization. Check each member separately. For AX signatures in Game, use the [editor definitions](ax-game.d.luau) and [setup](luau-reference.md#game-editor-setup). Tools may still show builtins such as `print` and `math`.\n\n");
     writeln!(
         text,
         "Numbers refer to the [decision notes](#decision-notes). Game reserves `class` even when the runtime feature is off.\n\nPath | Origin | {}\n---|---{}",
@@ -90,6 +91,7 @@ fn regenerate() {
     let (reference, filter) = render(&serde_json::from_slice(&generate()).unwrap());
     fs::write(REFERENCE, reference).unwrap();
     fs::write(FILTER, filter).unwrap();
+    fs::write(GAME, signatures::declarations()).unwrap();
 }
 
 pub(super) fn check(first: &[u8], second: &[u8]) {
@@ -102,6 +104,11 @@ pub(super) fn check(first: &[u8], second: &[u8]) {
             "stale {path}: run baseline::reference::regenerate"
         );
     }
+    signatures::check(
+        &fs::read_to_string(GAME)
+            .expect("missing Game definitions, run baseline::reference::regenerate"),
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
     let paths: Vec<_> = output
         .0
         .lines()

@@ -33,7 +33,7 @@ Move-Item mine moved
 
 `try` copies, builds and runs the project. For the 30-second [race](#race-for-one-pickup), focus the window with the pointer inside and both controls up. Press F8, then hold Space or the right mouse button to win one point. Release both, press together, then release to restart. For a nonvisual CPU example, use `try queries sensor` as the argument list. Look for scores 126 and 3 after 14 neutral ticks in `sensor/receipt/report.json`.
 
-`copy` only writes the editable project: `ax.toml`, [round.luau](../examples/pickup/round.luau) as `main.luau`, `mesh.json` and [session.json](../examples/pickup/session.json). In your external editor change `local reward = 1` to `local reward = 2` in `moved/main.luau`, save and run:
+The editable project includes `ax.toml`, [round.luau](../examples/pickup/round.luau) as `main.luau`, `mesh.json` and [session.json](../examples/pickup/session.json). For [editor completion and diagnostics](luau-reference.md#game-editor-setup), get the matching Game definitions with `ax-devkit types`. In your editor change `local reward = 1` to `local reward = 2` in `moved/main.luau`, save and run the following commands.
 
 ```powershell
 Start-Process .\ax-devkit.exe -ArgumentList 'play moved edited' -Wait -PassThru

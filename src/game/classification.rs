@@ -1,5 +1,5 @@
 //! Reviewed membership and decisions, independent of which globals a host installs.
-use super::{Surface, Value, json};
+use super::{Surface, Value, json, signatures};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -376,21 +376,13 @@ fn decision(profile: &str, path: &str) -> Value {
         "ax.random_u16" | "random_u16" if game => (
             "modified",
             "random",
-            "host-seeded integer draw only",
+            signatures::find(path).unwrap().phase,
             "src/game/authority.luau",
         ),
         _ if family == "ax" && game => (
             "supported",
             "Game API",
-            match path {
-                "ax.input" | "ax.held" | "ax.pressed" | "ax.released" | "ax.finish_match"
-                | "ax.query" | "ax.query_group" | "ax.listener" | "ax.loop" | "ax.sound"
-                | "ax.music" | "ax.stop_music" => "update only",
-                "ax.camera" | "ax.canvas" | "ax.sprite" | "ax.text" | "ax.mesh" | "ax.model"
-                | "ax.sample_pose" | "ax.rect" | "ax.is_local" | "ax.light" => "draw only",
-                "ax.view" => "nil outside draw",
-                _ => "read-only Game API and context",
-            },
+            signatures::find(path).map_or("read-only Game API and context", |call| call.phase),
             "src/game/authority.luau",
         ),
         _ if matches!(family, "ax" | "random_u16") || (family == "project" && !doc) => (
@@ -541,10 +533,9 @@ pub(super) fn expand(up: &Surface) -> (Value, Surface, Value) {
         .map(|(k, v)| (k.as_str(), v["kind"].as_str().unwrap()))
         .collect();
     for path in "ax project editor_clock random_u16
-        ax.camera ax.canvas ax.finish_match ax.held ax.input ax.is_local ax.light ax.listener ax.loop ax.mesh ax.model ax.music ax.nodes ax.pressed ax.query ax.query_group ax.random_u16
-        ax.record ax.rect ax.released ax.sample_pose ax.session ax.sound ax.sprite ax.stop_music ax.text ax.view
         project.list project.read project.edit project.undo project.redo project.save"
         .split_whitespace()
+        .chain(signatures::GAME.iter().map(|call| call.path))
     {
         let kind = if matches!(path, "ax" | "project") {
             "table"

@@ -66,6 +66,45 @@ Sprites and text use view-local pixels unless you call `local c = ax.canvas(w, h
 
 Use `ax.sprite(id, sx, sy, sw, sh, x, y, w, h, rgba[, clip])` and `ax.text(font, string, x, y, rgba[, clip])` with a packed `0xRRGGBBAA` tint. Red, green and blue are **linear** multipliers on the decoded sprite or glyph. Alpha is straight opacity. Each byte runs from 0 to 255. Use `0xffffffff` to keep the source colors and opacity. On opaque white, `0xff766aff` gives about [255, 181, 173, 255] in an sRGB capture. See [check a HUD color](console.md#check-a-hud-color). The CPU rectangle recorder `ax.rect` takes opaque RGB24.
 
+### Game editor setup
+
+Use `ax-devkit types` from the same kit as your Console. It prints the [Game declarations](ax-game.d.luau) with a signature, callback restrictions and a short example for every `ax` call and the global `random_u16` alias. This file is editor input only. Leave it out of `ax.toml`, imports and game code. Replace it when changing kits. To identify the exact pair, run `ax-devkit --version` and `ax-console --version` and compare their executable hashes with your kit.
+
+With both applications on PATH, run `ax-devkit copy pickup race` and enter `race`. On Windows PowerShell pipe the copy command to `Out-Host` to wait for it. Save the declarations without a byte order mark. These commands replace an existing definitions file.
+
+- PowerShell (including Windows PowerShell 5.1) — `ax-devkit types | Set-Content -Encoding ascii ax-game.d.luau`
+- Bash — `ax-devkit types > ax-game.d.luau`
+
+For a terminal check with [luau-lsp 1.71.0](https://github.com/JohnnyMorganz/luau-lsp/releases/tag/1.71.0) on PATH, run `luau-lsp analyze --platform=standard --definitions=@AX=ax-game.d.luau main.luau`. No editor, language server or project setup is required to export, test or play.
+
+**Try completion in Neovim 0.13.0.** Start `nvim --clean main.luau` in the project directory. Run the following as one editor command. It starts the standard Luau server for this buffer without running any project code or plugins.
+
+```vim
+:lua vim.lsp.start({name="luau-lsp",cmd={"luau-lsp","lsp","--stdio","--definitions=@AX="..vim.fn.fnamemodify("ax-game.d.luau",":p")},root_dir=vim.fn.getcwd(),settings={["luau-lsp"]={platform={type="standard"},sourcemap={enabled=false}}}})
+```
+
+1. In `update`, type `ax.` and press **Ctrl-X Ctrl-O**. Try `ax.input(1).buttons.` the same way to find `held`, `pressed` and `released`. Use **K** on `input` to see the slot, `AXInput` result and update restriction. Undo the edits.
+2. For a diagnostic, open a new buffer with `:new help-check.luau` and repeat the command above. Enter the two lines below without saving. Expect an error on line 2 at column 8. Correct `inpt` to `input`. The diagnostic clears.
+3. Restart the editor and server when changing definitions. To check the difference, start without the `"--definitions=@AX="..vim.fn.fnamemodify(...)` argument. AX completions disappear and `ax` becomes an unknown global. Restart with the full command to restore them. In the parent directory run `ax-devkit test race --scenario late` with the matching Console.
+
+```luau
+--!strict
+return ax.inpt(1).buttons.held[1]
+```
+
+Use the checking mode appropriate for your source. Nonstrict inference can miss member errors. In strict code, luau-lsp 1.71.0 can reject a valid partial options table inside an overload. Name its type to check the fields directly. For `ax.query_group` use `AXRays`, `AXSweeps` or `AXRows` for mixed casts. Check for a miss or missing contact points before reading them. For lights and paint in `draw`, try these declarations.
+
+```luau
+local lamp: AXPoint = {position={0,3,0}, range=8}
+ax.light("point", lamp)
+local paint: AXPaint = {roughness=0.35, metallic=0.8}
+ax.mesh("bell", world, paint)
+```
+
+**Scope and errors.** Game definitions describe AX calls. They exclude [Editor](#editor-and-authoring), [System](#system) and fixture globals. Upstream suggestions can include unavailable builtins. Check [profile availability](luau-profiles.md) and run your game. A source import alias, sample contents, asset IDs, compact positional rows, array lengths and numeric ranges depend on the project. Static types cannot enforce frozen values, callback timing, device grants or budgets.
+
+Unless a return is shown, a command returns no values. Using the wrong callback or an invalid argument normally stops that callback with a Game error. `ax.view()` returns nil outside draw. A missing `ax.record("west")` returns nil. `ax.query` and `ax.query_group` report ordinary refusals with nil and a [reason](collision-queries.md#results-and-validation). In a group a miss is false. Get the first failure and its tick from the Console report.
+
 ### Game source
 
 Use UTF-8 Luau with LF or CRLF. Type annotations, generics, casts, methods, `continue`, conditionals, escaped and long strings, long comments and binary, hexadecimal and exponent literals work without new library grants. `--!strict` does not run a type checker. Numeric `for`, `//` and `//=` remain available.
