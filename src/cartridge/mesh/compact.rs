@@ -134,7 +134,7 @@ fn qualifies(original: &[u8], decoded: &[u8], motion: f64, texels: f64) -> bool 
         [12, 32].into_iter().all(|i| {
             let a = vec(&original[i..]);
             let b = vec(&decoded[i..]);
-            a.dot(b) > 0. && a.cross(b).length() <= 0.00017453 * a.dot(b)
+            a == b || a.dot(b) > 0. && a.cross(b).length() <= 0.00017453 * a.dot(b)
         }) && (delta(24) * delta(24) + delta(28) * delta(28)).sqrt() * texels <= 0.125
             && delta(44) == 0.
             && [48, 52, 56, 60].into_iter().all(|i| delta(i) <= 0.000008)
@@ -454,9 +454,16 @@ fn fold(x: f64, y: f64) -> f64 {
     (1. - y.abs()) * if x < 0. { -1. } else { 1. }
 }
 
+const ABSENT_NORMAL: [i16; 2] = [i16::MIN; 2];
+
 fn oct(v: &[u8]) -> [i16; 2] {
     let [x, y, z] = point(v).map(f64::from);
     let l = x.abs() + y.abs() + z.abs();
+    // Both codes are outside the encoded unit octahedron. Only an unlit
+    // primitive without NORMAL can use the zero vector (checked on decode).
+    if l == 0. {
+        return ABSENT_NORMAL;
+    }
     let (x, y) = (x / l, y / l);
     let xy = if z < 0. {
         [fold(x, y), fold(y, x)]
@@ -467,7 +474,11 @@ fn oct(v: &[u8]) -> [i16; 2] {
 }
 
 fn direction(b: &[u8]) -> Result<DVec3> {
-    let [x, y] = [short(b), short(&b[2..])].map(|q| f64::from(q as i16) / 32767.);
+    let codes = [short(b) as i16, short(&b[2..]) as i16];
+    if codes == ABSENT_NORMAL {
+        return Ok(DVec3::ZERO);
+    }
+    let [x, y] = codes.map(|q| f64::from(q) / 32767.);
     if x.abs().max(y.abs()) > 1. {
         return Err("invalid octahedral component");
     }
@@ -566,7 +577,7 @@ fn unpack_vertex(row: &[u8], ranges: &[Range; 5]) -> Result<[u8; SURFACE]> {
     } else {
         let n = direction(&row[6..])?;
         let t = direction(&row[14..])?;
-        if n.dot(t).abs() > 0.0002 || row[18] > 1 {
+        if t == DVec3::ZERO || n.dot(t).abs() > 0.0002 || row[18] > 1 {
             return Err("invalid packed tangent");
         }
         let t = (t - n * n.dot(t)).normalize();

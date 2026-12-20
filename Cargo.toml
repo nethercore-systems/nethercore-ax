@@ -46,7 +46,7 @@ assetc-ibl = "=0.9.0"
 # Match the glTF tangent basis at export using the same math on both hosts.
 bevy_mikktspace = { version = "=1.0.0", default-features = false }
 glam = "0.33"
-gltf = { version = "=1.4.1", default-features = false, features = ["utils", "names", "extras", "KHR_materials_emissive_strength", "KHR_materials_transmission"] }
+gltf = { version = "=1.4.1", default-features = false, features = ["utils", "names", "extras", "KHR_materials_emissive_strength", "KHR_materials_transmission", "KHR_materials_unlit"] }
 percent-encoding = "2"
 pollster = "1.0"
 wgpu = { version = "31", default-features = false }

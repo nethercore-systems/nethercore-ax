@@ -403,8 +403,12 @@ impl Document {
                         let material = default.defaults;
                         (&mut default, material)
                     };
-                    source.material =
-                        (material != inherited || (skin && model.is_some())).then_some(material);
+                    // A part with no normals needs its own unlit tag even
+                    // when its pixels and factors match the first part.
+                    source.material = (material != inherited
+                        || (skin && model.is_some())
+                        || (material.unlit && !p.attributes.contains_key(&Valid(Normals))))
+                    .then_some(material);
                     self.surface(
                         (p, primitive),
                         basis.matrix3,
@@ -718,6 +722,7 @@ fn unsupported_extension(root: &Value, name: Option<&str>, required: bool) -> St
 
 const STRENGTH: &str = "KHR_materials_emissive_strength";
 const TRANSMISSION: &str = "KHR_materials_transmission";
+const UNLIT: &str = "KHR_materials_unlit";
 
 fn declared(root: &Value, name: &str) -> bool {
     root["extensionsUsed"]
@@ -734,7 +739,7 @@ fn parse(text: &str) -> Result<Document, String> {
             .filter(|a| !a.is_empty())
             .ok_or("invalid glTF extension declaration")?;
         for (i, value) in names.iter().enumerate() {
-            let Some(name @ (STRENGTH | TRANSMISSION)) = value.as_str() else {
+            let Some(name @ (STRENGTH | TRANSMISSION | UNLIT)) = value.as_str() else {
                 return Err(unsupported_extension(
                     &raw,
                     value.as_str(),
@@ -792,7 +797,7 @@ fn parse(text: &str) -> Result<Document, String> {
                         "extensions" => {
                             let extensions = v.as_object().ok_or("invalid glTF extensions")?;
                             for (name, value) in extensions {
-                                if !matches!(name.as_str(), STRENGTH | TRANSMISSION) {
+                                if !matches!(name.as_str(), STRENGTH | TRANSMISSION | UNLIT) {
                                     return Err(unsupported_extension(root, Some(name), false));
                                 }
                                 if !material || !declared(root, name) || !value.is_object() {

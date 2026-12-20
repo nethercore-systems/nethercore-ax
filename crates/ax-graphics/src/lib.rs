@@ -140,6 +140,7 @@ impl Surface {
     pub const DOUBLE_SIDED: u32 = 4;
     pub const MASK: u32 = 8;
     pub const ADDITIVE: u32 = 16;
+    pub const UNLIT: u32 = 64;
 
     // Low byte is the mode, then a one-based layer, then a UNORM16
     // transmission weight. Keep the instance stride and all 16 locations.

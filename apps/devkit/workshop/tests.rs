@@ -4090,6 +4090,27 @@ fn placed_viewport() -> Result<()> {
         inspector.click("model")?;
         let [cargo, base] = sample_view(&inspector, &[], SIZE, Some(&model))?;
         assert!(cargo[0] > cargo[2].saturating_add(60) && base[2] > base[0].saturating_add(50));
+        drop(model);
+
+        // Mark only the hanging cargo unlit. Its original linear color
+        // (.99, .08, .055) must match Console after tone mapping and sRGB.
+        let source = winch.join("crane/mesh.glb");
+        let bytes = fs::read(&source)?;
+        let mut glb = gltf::Glb::from_slice(&bytes)?;
+        let mut doc: serde_json::Value = serde_json::from_slice(&glb.json)?;
+        assert_eq!(doc["materials"][5]["name"], "Cargo");
+        doc["extensionsUsed"] = serde_json::json!(["KHR_materials_unlit"]);
+        doc["materials"][5]["extensions"] = serde_json::json!({"KHR_materials_unlit": {}});
+        glb.json = serde_json::to_vec(&doc)?.into();
+        fs::write(source, glb.to_vec()?)?;
+        crate::devkit::Job::export(&winch, &path)?.publish()?;
+        let model = inspector.preview(Some(&path), load)?.unwrap();
+        inspector.click("model")?;
+        let [unlit, crane] = sample_view(&inspector, &[], SIZE, Some(&model))?;
+        assert_eq!(crane, base);
+        for (channel, expected) in unlit.into_iter().zip([187, 77, 65, 255]) {
+            assert!(channel.abs_diff(expected) <= 1, "{unlit:?}");
+        }
     }
     let mut samples = Vec::new();
     for path in room_roms(&detached.0)? {

@@ -271,10 +271,15 @@ impl Document {
 
     fn convert(&self, index: usize, maps: &mut Maps<'_>) -> Result<Paint, Diagnostic> {
         let material = &self.materials[index];
+        let unlit = material
+            .extensions
+            .as_ref()
+            .is_some_and(|e| e.unlit.is_some());
         let p = &material.pbr_metallic_roughness;
         let authored = &self.raw["materials"][index];
         for (slot, field) in [("normalTexture", "scale"), ("occlusionTexture", "strength")] {
-            if let Some(value) = authored[slot].get(field)
+            if !unlit
+                && let Some(value) = authored[slot].get(field)
                 && value.as_f64() != Some(1.)
             {
                 return Err(format!("{slot} {field} {value}; use 1").into());
@@ -323,74 +328,71 @@ impl Document {
         };
         let (textures, samplers) = (&self.textures, &self.samplers);
         let mut linear = None;
-        let mut resolve = |index: usize, uv: u32| -> Result<usize, String> {
-            if uv != 0 {
-                return Err("incompatible UVs; use TEXCOORD_0 for all maps".into());
-            }
-            let t = textures.get(index).ok_or("invalid texture reference")?;
-            let filter = if let Some(id) = t.sampler {
-                let s = samplers
-                    .get(id.value())
-                    .ok_or("invalid sampler reference")?;
-                maps.samplers[id.value()] = true;
-                linear_filter(s)?
-            } else {
-                true
-            };
-            if linear.replace(filter).is_some_and(|old| old != filter) {
-                return Err(format!(
+        let mut grid = None;
+        let mut resolve =
+            |index: usize, uv: u32, used: bool| -> Result<Option<usize>, Diagnostic> {
+                let t = textures.get(index).ok_or("invalid texture reference")?;
+                let sampler = if let Some(id) = t.sampler {
+                    let s = samplers
+                        .get(id.value())
+                        .ok_or("invalid sampler reference")?;
+                    maps.samplers[id.value()] = true;
+                    Some(s)
+                } else {
+                    None
+                };
+                maps.textures[index] = true;
+                let image = t.source.value();
+                if image >= self.images.len() {
+                    return Err("invalid image reference".into());
+                }
+                // Unlit materials may carry fallback lighting maps. Validate the
+                // files but only the base image participates in the AX surface.
+                if !used {
+                    self.image(maps, image, &mut None)?;
+                    return Ok(None);
+                }
+                if uv != 0 {
+                    return Err("incompatible UVs; use TEXCOORD_0 for all maps".into());
+                }
+                let filter = sampler.map_or(Ok(true), linear_filter)?;
+                if linear.replace(filter).is_some_and(|old| old != filter) {
+                    return Err(format!(
                     "incompatible sampler for texture {index}; use one filter across the material"
-                ));
-            }
-            maps.textures[index] = true;
-            let image = t.source.value();
-            if image >= self.images.len() {
-                return Err("invalid image reference".into());
-            }
-            Ok(image)
-        };
+                ).into());
+                }
+                self.image(maps, image, &mut grid)?;
+                Ok(Some(image))
+            };
         let base = p
             .base_color_texture
             .as_ref()
-            .map(|m| resolve(m.index.value(), m.tex_coord))
-            .transpose()?;
+            .map_or(Ok(None), |m| resolve(m.index.value(), m.tex_coord, true))?;
         let mr = p
             .metallic_roughness_texture
             .as_ref()
-            .map(|m| resolve(m.index.value(), m.tex_coord))
-            .transpose()?;
+            .map_or(Ok(None), |m| resolve(m.index.value(), m.tex_coord, !unlit))?;
         let normal = material
             .normal_texture
             .as_ref()
-            .map(|m| resolve(m.index.value(), m.tex_coord))
-            .transpose()?;
+            .map_or(Ok(None), |m| resolve(m.index.value(), m.tex_coord, !unlit))?;
         let ao = material
             .occlusion_texture
             .as_ref()
-            .map(|m| resolve(m.index.value(), m.tex_coord))
-            .transpose()?;
+            .map_or(Ok(None), |m| resolve(m.index.value(), m.tex_coord, !unlit))?;
         let emission = material
             .emissive_texture
             .as_ref()
-            .map(|m| resolve(m.index.value(), m.tex_coord))
-            .transpose()?;
+            .map_or(Ok(None), |m| resolve(m.index.value(), m.tex_coord, !unlit))?;
         let glass = material
             .extensions
             .as_ref()
             .and_then(|e| e.transmission.as_ref())
             .and_then(|t| t.transmission_texture.as_ref())
-            .map(|m| resolve(m.index.value(), m.tex_coord))
-            .transpose()?;
-        let mut grid = None;
-        for i in [base, mr, normal, ao, emission, glass]
-            .into_iter()
-            .flatten()
-        {
-            self.image(maps, i, &mut grid)?;
-        }
+            .map_or(Ok(None), |m| resolve(m.index.value(), m.tex_coord, !unlit))?;
         let mut factor = [0.; 3];
         let decoded = &maps.decoded;
-        let factors = maps.factors.get(index);
+        let factors = maps.factors.get(index).filter(|_| !unlit);
         if let Some(tokens) = factors.and_then(|e| e.factor.as_ref()) {
             for (value, token) in factor.iter_mut().zip(tokens) {
                 *value = source_number(token, "emissiveFactor")?;
@@ -461,6 +463,7 @@ impl Document {
         }
         let defaults = mesh::ImportedMaterial {
             base: color,
+            unlit,
             alpha_cutoff,
             transmission,
             metallic,
@@ -616,7 +619,8 @@ impl Document {
         remaining: &mut usize,
     ) -> Result<(), String> {
         let attrs = &primitive.attributes;
-        if !attrs.contains_key(&Valid(Normals)) {
+        let n = attrs.get(&Valid(Normals)).copied();
+        if n.is_none() && !source.material.is_some_and(|m| m.unlit) {
             return Err(if attrs.contains_key(&Valid(Colors(0))) {
                 "COLOR_0: missing NORMAL; export mesh normals".into()
             } else {
@@ -627,11 +631,11 @@ impl Document {
             return Err("missing TEXCOORD_0; export the first UV map".into());
         }
         let a = attrs;
-        let n = a[&Valid(Normals)];
         let t = a.get(&Valid(Tangents)).copied();
         let uv = a.get(&Valid(TexCoords(0))).copied();
         let color = a.get(&Valid(Colors(0))).copied();
-        let mut ids = vec![a[&Valid(Positions)], primitive.indices.unwrap(), n];
+        let mut ids = vec![a[&Valid(Positions)], primitive.indices.unwrap()];
+        ids.extend(n);
         ids.extend(t);
         ids.extend(uv);
         ids.extend(color);
@@ -662,9 +666,12 @@ impl Document {
         *remaining = remaining
             .checked_sub(paint.image_bytes() + count * attributes)
             .ok_or("model surfaces exceed resident budget")?;
-        let mut ns: Vec<[f32; 3]> = self
-            .rows(attribute(n, Vec3)?, data, Some(ArrayBuffer))?
-            .collect();
+        let mut ns: Vec<[f32; 3]> = if let Some(id) = n {
+            self.rows(attribute(id, Vec3)?, data, Some(ArrayBuffer))?
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut supplied = t
             .map(|id| self.rows::<[f32; 4]>(attribute(id, Vec4)?, data, Some(ArrayBuffer)))
             .transpose()?;
@@ -745,6 +752,13 @@ impl Document {
                 .extend(sign)
                 .to_array();
             }
+        }
+        if n.is_none() {
+            // Zero selects the deformed face normal if Game later replaces
+            // this unlit material with a lit one. No frame can be authored
+            // without normals, so ignore TANGENT as specified by glTF.
+            ns.resize(count, [0.; 3]);
+            surface.tangents.fill([1., 0., 0., 1.]);
         }
         source.normals = Some(ns);
         let mut packing = mesh::compact::Packing::default();
