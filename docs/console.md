@@ -256,7 +256,9 @@ Each view gets 25,000 work units (`limits.work_per_view`) for Luau and recording
 
 In `report.json`, `limits.load.model_nodes` counts prepared model nodes and skin joints, including invisible parts and sockets. `module_work` includes module execution and setup for the session, scene and assets. Count three units per mesh or model declaration, one per model node or skin joint scanned for bindings, one per clip, one per sample and four per music stream. The [read-only hierarchy tables](core-vm.md) are built in separately metered batches before the module runs. Selecting a new model during a correction never constructs those tables.
 
-`luau_bytes` measures Luau storage after module load and collection, before `init`. Allow extra room within `limits.vm_heap_bytes` for pages, allocator overhead, transient data and gameplay. A load failure can report setup work or heap pressure without a source line. For a large library, check exported node counts with `ax-devkit inspect rom game.axrom`. Retain empty nodes that serve as pivots or sockets.
+Compare `limits.load.heap_peak_bytes` with `limits.vm_heap_bytes` to see how close loading came to filling the Game heap. The peak includes aligned blocks, allocator headers and temporary allocations while building the module and model tables. `luau_bytes` counts only Luau storage left after successful load and collection, before `init`. Both measurements stop before gameplay.
+
+If the allocator refuses a load, `limits.load.refusal.used_bytes` records occupancy at the refusal and `requested_bytes` gives the size of the request. The allocator needs a contiguous block with space for its header and padding. This request can be a Luau page shared by many small values. For large libraries, check tables built at module scope and the exported node counts in `ax-devkit inspect rom game.axrom`. Retain empty nodes that serve as pivots or sockets.
 
 ## Watch a recording
 

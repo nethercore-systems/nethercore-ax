@@ -45,9 +45,28 @@ impl Drop for Image {
     }
 }
 
+// Observe only the loading interval. These counts never affect placement,
+// survive into gameplay or need checkpoint/restore bookkeeping.
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub(super) struct LoadHeap {
+    #[serde(skip)]
+    live: usize,
+    pub heap_peak_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<Allocation>,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+pub(super) struct Allocation {
+    pub used_bytes: usize,
+    pub requested_bytes: usize,
+}
+
 pub(super) struct Arena {
     base: *mut u8,
     layout: Layout,
+    pub(super) loading: Cell<Option<LoadHeap>>,
+    #[cfg(test)]
     pub(super) requested: Cell<u64>,
     pub(super) refused: Cell<bool>,
     spare_image: RefCell<Vec<MaybeUninit<u8>>>,
@@ -72,6 +91,8 @@ impl Arena {
         Self {
             base,
             layout,
+            loading: Cell::default(),
+            #[cfg(test)]
             requested: Cell::new(0),
             refused: Cell::new(false),
             spare_image: RefCell::default(),
@@ -104,6 +125,11 @@ impl Arena {
                 } else {
                     block.size
                 };
+                if let Some(mut heap) = self.loading.get() {
+                    heap.live += used;
+                    heap.heap_peak_bytes = heap.heap_peak_bytes.max(heap.live);
+                    self.loading.set(Some(heap));
+                }
                 unsafe {
                     self.put(
                         offset,
@@ -135,6 +161,10 @@ impl Arena {
         let offset = p as usize - self.base as usize - HEADER;
         unsafe {
             let mut b = self.header(offset);
+            if let Some(mut heap) = self.loading.get() {
+                heap.live -= b.size;
+                self.loading.set(Some(heap));
+            }
             b.free = 1;
             self.put(offset, b);
         }
@@ -291,6 +321,7 @@ pub(super) unsafe extern "C" fn allocator(
         unsafe { arena.release(p) };
         return ptr::null_mut();
     }
+    #[cfg(test)]
     arena
         .requested
         .set(arena.requested.get() + new.saturating_sub(if p.is_null() { 0 } else { old }) as u64);
@@ -303,6 +334,13 @@ pub(super) unsafe extern "C" fn allocator(
     let replacement = unsafe { arena.allocate(new) };
     if replacement.is_null() {
         arena.refused.set(true);
+        if let Some(mut heap) = arena.loading.get() {
+            heap.refusal = Some(Allocation {
+                used_bytes: heap.live,
+                requested_bytes: new,
+            });
+            arena.loading.set(Some(heap));
+        }
     } else if !p.is_null() {
         unsafe {
             ptr::copy_nonoverlapping(p.cast::<u8>(), replacement.cast::<u8>(), old.min(new));

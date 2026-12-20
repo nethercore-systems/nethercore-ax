@@ -1180,8 +1180,14 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
         failure.game_line = line;
         failure.detail.get_or_insert(cause);
     }
-    if let Some((nodes, work, bytes)) = run.diagnostics.load_usage() {
-        run.limits["load"] = json!({"model_nodes":nodes, "module_work":work, "luau_bytes":bytes});
+    if let Some(heap) = run.diagnostics.load_heap() {
+        let mut load = json!(heap);
+        if let Some((nodes, work, bytes)) = run.diagnostics.load_usage() {
+            load["model_nodes"] = json!(nodes);
+            load["module_work"] = json!(work);
+            load["luau_bytes"] = json!(bytes);
+        }
+        run.limits["load"] = load;
     }
     if let Some(costs) = run.diagnostics.draw_usage() {
         run.limits["draw_breakdown"] = json!(costs);
@@ -1314,6 +1320,9 @@ fn main() -> ExitCode {
                         | "tracker_decode"
                         | "invalid_capture"
                 ) || launch::replay_diagnostic(e.reason)
+                    || e.reason == "memory_budget"
+                        && e.phase == "load"
+                        && matches!(args.as_slice(), [.., flag, _] if flag == "--out")
                     || e.reason == "work_budget" && matches!(e.phase, "draw" | "update"))
             {
                 let _ = writeln!(err, "{detail}");
