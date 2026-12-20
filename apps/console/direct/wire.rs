@@ -74,10 +74,9 @@ fn tickets(count: usize) -> Result<Vec<[u8; 44]>> {
 }
 
 impl Wire {
-    pub fn open(dir: &Path, port: u16, count: usize) -> Result<Self> {
+    fn bind(port: u16, count: usize) -> Result<(Vec<UdpSocket>, Vec<u8>)> {
         #[cfg(test)]
         crate::compile_tests::device_boundary();
-        let started = Instant::now();
         let mut sockets = Vec::with_capacity(count);
         let mut ports = Vec::with_capacity(2 * count);
         for i in 0..count {
@@ -85,15 +84,16 @@ impl Wire {
             ports.extend(socket.local_addr().map_err(lost)?.port().to_le_bytes());
             sockets.push(socket);
         }
+        Ok((sockets, ports))
+    }
+
+    pub fn open(dir: &Path, port: u16, count: usize) -> Result<Self> {
+        let started = Instant::now();
+        let (sockets, ports) = Self::bind(port, count)?;
         files::publish_bytes(dir, "bound", &ports).map_err(lost)?;
         let bytes = tickets(count);
         std::fs::remove_file(dir.join("bound")).map_err(lost)?;
         Self::from_tickets(sockets, bytes?, started)
-    }
-
-    #[cfg(windows)]
-    fn connect(socket: UdpSocket, bytes: [u8; 44], started: Instant) -> Result<Self> {
-        Self::from_tickets(vec![socket], vec![bytes], started)
     }
 
     fn from_tickets(

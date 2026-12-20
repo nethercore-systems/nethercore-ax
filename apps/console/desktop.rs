@@ -28,6 +28,16 @@ fn canvas([w, h]: [u32; 2]) -> Canvas {
     Canvas::new([0, 0, w.max(1), h.max(1)], Some([480, 270]))
 }
 
+fn title(menu: &Launcher<'_>) -> String {
+    if let Some(result) = menu.report.first() {
+        format!("Nethercore AX Console — {result}")
+    } else if menu.owner != 0 {
+        format!("Nethercore AX Console {} — Join", menu.owner + 1)
+    } else {
+        "Nethercore AX Console — Local cartridges".into()
+    }
+}
+
 struct Idle<'a> {
     window: Arc<Window>,
     bitmap: Bitmap,
@@ -44,9 +54,10 @@ impl<'a> Idle<'a> {
         events: &ActiveEventLoop,
         errors: EventLoopProxy<()>,
         budgets: &'a Budgets,
+        menu: &Launcher<'_>,
     ) -> Result<Self> {
         let attrs = Window::default_attributes()
-            .with_title("Nethercore AX Console — Local cartridges")
+            .with_title(title(menu))
             .with_inner_size(LogicalSize::new(960, 540))
             .with_min_inner_size(LogicalSize::new(480, 270));
         let window = Arc::new(events.create_window(attrs).map_err(|_| "window")?);
@@ -153,7 +164,7 @@ struct Desktop<'a> {
 impl ApplicationHandler for Desktop<'_> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.idle.is_none() && !events.exiting() {
-            match Idle::open(events, self.errors.clone(), self.budgets) {
+            match Idle::open(events, self.errors.clone(), self.budgets, &self.menu) {
                 Ok(idle) => self.idle = Some(idle),
                 Err(e) => {
                     self.result = Err(e);
@@ -247,6 +258,7 @@ impl ApplicationHandler for Desktop<'_> {
         let point = canvas(idle.window.inner_size().into())
             .pointer(idle.pointer)
             .unwrap_or([-1.; 2]);
+        let caption = (self.menu.owner, self.menu.report.is_empty());
         match self
             .menu
             .event(action, point, |session| pick(&idle.window, session))
@@ -262,6 +274,9 @@ impl ApplicationHandler for Desktop<'_> {
             #[cfg(windows)]
             Ok(false) if self.menu.close => return events.exit(),
             Ok(false) => (),
+        }
+        if caption != (self.menu.owner, self.menu.report.is_empty()) {
+            idle.window.set_title(&title(&self.menu));
         }
         idle.window.request_redraw();
     }

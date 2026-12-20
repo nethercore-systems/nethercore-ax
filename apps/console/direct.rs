@@ -197,9 +197,10 @@ pub(super) fn prepare<'a>(
     recording: Option<(&[u8], &[u8])>,
     late: Option<u16>,
     digest: [u8; 32],
-    locals: Option<Vec<u8>>,
+    seats: Option<(&[u8], u8)>,
 ) -> Result<Round<'a>> {
     let setup = load(budgets, file, context)?;
+    let locals = seats.map(|(ids, owner)| local_seats(ids, owner));
     if setup.rom_sha256() != digest {
         return Err(Failure::input("changed_rom", "rom"));
     }
@@ -224,7 +225,7 @@ pub(super) fn prepare<'a>(
     }
     Ok(Round {
         installation: setup,
-        owners: None,
+        owners: seats.map(|(ids, _)| ids.to_vec()),
         locals,
         ticks,
         late,
@@ -428,15 +429,27 @@ fn seat_owners(list: &str, count: usize) -> Result<Vec<u8>> {
         .split(',')
         .map(|v| v.parse::<u8>().map_err(|_| invalid()))
         .collect::<Result<_>>()?;
-    let last = owners.iter().copied().max().ok_or_else(invalid)?;
-    if owners.len() != count
-        || last == 0
-        || usize::from(last) >= count
-        || !(0..=last).all(|peer| owners.contains(&peer))
-    {
+    if !valid_owners(&owners, count) {
         return Err(invalid());
     }
     Ok(owners)
+}
+
+pub(super) fn valid_owners(owners: &[u8], count: usize) -> bool {
+    let Some(&last) = owners.iter().max() else {
+        return false;
+    };
+    owners.len() == count
+        && last > 0
+        && usize::from(last) < count
+        && (0..=last).all(|peer| owners.contains(&peer))
+}
+
+pub(super) fn local_seats(ids: &[u8], owner: u8) -> Vec<u8> {
+    ids.iter()
+        .enumerate()
+        .filter_map(|(i, &id)| (id == owner).then_some(i as u8 + 1))
+        .collect()
 }
 
 pub(super) fn execute<'a>(
@@ -525,12 +538,7 @@ pub(super) fn execute<'a>(
         remotes,
     )?;
     if let Some(ids) = &owners {
-        locals = Some(
-            ids.iter()
-                .enumerate()
-                .filter_map(|(i, &id)| (id == wire.local.peer).then_some(i as u8 + 1))
-                .collect(),
-        );
+        locals = Some(local_seats(ids, wire.local.peer));
     }
     let installation = load(budgets, files::open(path, "rom")?, &context)?;
     let source = input::script_schema(schema, installation.schema())?;
