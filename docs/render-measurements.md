@@ -231,7 +231,7 @@ recompute tangents for the final basis. Reuse a layer ID rather than duplicating
 pixels. This is a reference source, not automatic image or glTF import (#24).
 
 glTF metallic-roughness supplies G/B. Occlusion supplies R. Pack them together
-when grids, UVs and samplers agree. Missing channels use 255. Keep emissive
+when dimensions match. Otherwise keep a separate occlusion layer. Missing channels use 255. Keep emissive
 RGB separate from these data channels. A shared base and emissive image
 needs only one layer and one sample. Decode before multiplying either factor.
 
@@ -278,6 +278,7 @@ refusal of an invalid reference. A 33 MiB padded array must upload within
 the number of assigned map slots. Count each slot even when several sample
 the same image. The usual five bins cover zero through four slots. A frame
 using all four plus a transmission map appends a sixth bin for those draws.
+Separate occlusion, specular color and specular strength can raise the slot count to eight.
 Each visible square covers `(height/8)²` pixels.
 The image-free case uses zero image bytes and one solid and one blended draw per seat. In the mapped case the last square shows the [spark between two wisps](#smoke-and-sparks). The solid backing joins the other opaque tiles. The two extra depths bring the total to four indexed draws per seat. Nine 2×2 layers use 144 bytes
 and 4,608 staging bytes. This workload uses 55,296 and 86,400 logical
@@ -343,7 +344,11 @@ affect the imported finish. AX checks fallback image references and files
 but excludes those lighting maps from the cartridge. Game glow still adds
 light proportional to the paint. Both modes share the final display transform.
 
-Within a material, all active maps share dimensions, UVs and one repeat sampler.
+Within a material, all active maps share one UV set and one repeat sampler.
+Keep native image dimensions. Equal grids use one texture array. Mixed sizes
+use a texture per stored layer. Charge the sum of their actual RGBA8 bytes
+and stage each with its own aligned row pitch. An explicit source rectangle
+uses the same pixel coordinates in each selected image.
 Choose nearest or linear separately for close-ups and distant surfaces. Different
 materials may share the same images while keeping their own filters. Inspect
 `material.linear` for magnification. Minification uses that setting unless

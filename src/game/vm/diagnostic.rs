@@ -84,12 +84,26 @@ pub(super) unsafe fn source_fault(l: State) -> ! {
             if capture.limits_only {
                 location(l);
             }
-            capture.draw_fault.set(Some(if ffi::lua_gettop(l) == 3 {
-                format!(
-                    "ax.mesh source needs {{x,y,width,height}} in whole pixels inside {}x{}",
-                    ffi::lua_tonumber(l, 2),
-                    ffi::lua_tonumber(l, 3)
-                )
+            let top = ffi::lua_gettop(l);
+            capture.draw_fault.set(Some(if top >= 3 {
+                let size = |i| {
+                    format!(
+                        "{}x{}",
+                        ffi::lua_tonumber(l, i),
+                        ffi::lua_tonumber(l, i + 1)
+                    )
+                };
+                let mut detail = format!(
+                    "ax.mesh source needs {{x,y,width,height}} in whole pixels inside {}",
+                    size(2)
+                );
+                if top > 3 {
+                    detail.push_str(" for the selected maps. Image layers");
+                    for i in (4..top).step_by(2) {
+                        detail.push_str(&format!(" {}={}", (i - 2) / 2, size(i)));
+                    }
+                }
+                detail
             } else {
                 "ax.mesh source requires a single mapped primitive".into()
             }));

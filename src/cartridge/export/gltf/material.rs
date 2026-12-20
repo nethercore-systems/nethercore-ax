@@ -127,15 +127,58 @@ fn coordinates(
 
 // Key the bytes we actually build. glTF can give two texture records the
 // same image. Only opacity mode changes the pixels. Factors stay per draw.
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
-struct LayerKey {
-    color: Option<(usize, bool)>,
-    metal_rough: Option<usize>,
-    occlusion: Option<usize>,
-    normal: Option<usize>,
-    emission: Option<usize>,
-    transmission: Option<usize>,
-    specular: [Option<usize>; 2],
+// The layer plan is also the sharing key. Pair channels only on a common
+// texel grid, without changing resolution or filtering at export.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Layer {
+    Base(usize, bool),
+    Orm(Option<usize>, Option<usize>),
+    Normal(usize),
+    Emissive(usize),
+    Occlusion(usize),
+    Transmission(usize),
+    Specular(Option<usize>, Option<usize>),
+}
+
+impl Layer {
+    fn source(self) -> usize {
+        match self {
+            Self::Base(i, _)
+            | Self::Normal(i)
+            | Self::Emissive(i)
+            | Self::Occlusion(i)
+            | Self::Transmission(i) => i,
+            Self::Orm(a, b) | Self::Specular(a, b) => a.or(b).expect("mapped channel"),
+        }
+    }
+
+    fn build(self, images: &[Vec<[u8; 4]>]) -> Result<Vec<[u8; 4]>, Diagnostic> {
+        let len = images[self.source()].len();
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(len)
+            .map_err(|_| "not enough memory for material layer")?;
+        pixels.extend((0..len).map(|i| {
+            let pixel = |id: usize| images[id][i];
+            match self {
+                Self::Base(id, false) | Self::Normal(id) => pixel(id),
+                Self::Base(id, true) | Self::Emissive(id) => {
+                    let [r, g, b, _] = pixel(id);
+                    [r, g, b, 255]
+                }
+                Self::Orm(mr, ao) => {
+                    let [_, rough, metal, _] = mr.map_or([255; 4], pixel);
+                    [ao.map_or(255, |id| pixel(id)[0]), rough, metal, 255]
+                }
+                Self::Occlusion(id) | Self::Transmission(id) => [pixel(id)[0], 0, 0, 255],
+                Self::Specular(tint, strength) => {
+                    let [r, g, b, _] = tint.map_or([255; 4], pixel);
+                    [r, g, b, strength.map_or(255, |id| pixel(id)[3])]
+                }
+            }
+        }));
+        Ok(pixels)
+    }
 }
 
 pub(super) struct Paint {
@@ -143,7 +186,7 @@ pub(super) struct Paint {
     pub uv_set: u32,
     pub layer_source: usize,
     pub used: bool,
-    grid: Option<[u32; 2]>,
+    sizes: Vec<[u32; 2]>,
     layers: Vec<Vec<[u8; 4]>>,
 }
 
@@ -164,7 +207,7 @@ impl Default for Paint {
                 maps: [0; 4],
                 ..mesh::ImportedMaterial::THREE_MAPS
             },
-            grid: None,
+            sizes: Vec::new(),
             uv_set: 0,
             layer_source: 0,
             used: false,
@@ -185,7 +228,7 @@ struct Maps<'a> {
     opaque: Vec<Option<bool>>,
     sizes: Vec<Option<[u32; 2]>>,
     factors: Vec<SourceFactors>,
-    layers: std::collections::BTreeMap<LayerKey, usize>,
+    layers: std::collections::BTreeMap<Vec<Layer>, usize>,
 }
 
 impl Document {
@@ -245,16 +288,9 @@ impl Document {
         Ok((paints, maps.external))
     }
 
-    // Resolve images from the consuming material. A shared image decodes once
-    // but participates in the grid check of every material.
-    fn image(
-        &self,
-        maps: &mut Maps<'_>,
-        i: usize,
-        grid: &mut Option<[u32; 2]>,
-    ) -> Result<(), Diagnostic> {
-        if let Some(size) = maps.sizes[i] {
-            png::validate_grid(size, grid).map_err(|why| format!("image {i}: {why}"))?;
+    // A shared image decodes once at its own native size.
+    fn image(&self, maps: &mut Maps<'_>, i: usize) -> Result<(), Diagnostic> {
+        if maps.sizes[i].is_some() {
             return Ok(());
         }
         let image = &self.images[i];
@@ -293,11 +329,15 @@ impl Document {
                 );
             }
         };
-        let decoded = png::decode(bytes, grid, maps.remaining, super::super::RESIDENT_BYTES)
-            .map_err(|why| format!("image {i}: {why}"))?;
+        let decoded = png::decode(
+            bytes,
+            &mut maps.sizes[i],
+            maps.remaining,
+            super::super::RESIDENT_BYTES,
+        )
+        .map_err(|why| format!("image {i}: {why}"))?;
         maps.remaining -= decoded.len() * 4;
         maps.decoded[i] = decoded;
-        maps.sizes[i] = *grid;
         Ok(())
     }
 
@@ -368,7 +408,6 @@ impl Document {
         };
         let (textures, samplers) = (&self.textures, &self.samplers);
         let mut linear = None;
-        let mut grid = None;
         let mut uv_set = None;
         let mut transforms = mesh::TextureTransforms::IDENTITY;
         let spec = &authored["extensions"][super::SPECULAR];
@@ -406,7 +445,7 @@ impl Document {
             // files but only the base image participates in the AX surface.
             let (uv, transform) = coordinates(infos[slot], set)?;
             if !used {
-                self.image(maps, image, &mut None)?;
+                self.image(maps, image)?;
                 return Ok(None);
             }
             if let Some(first) = uv_set.replace(uv)
@@ -422,7 +461,7 @@ impl Document {
                 )
                 .into());
             }
-            self.image(maps, image, &mut grid)?;
+            self.image(maps, image)?;
             Ok(Some(image))
         };
         let base = p
@@ -494,19 +533,27 @@ impl Document {
         }
         let emission = emission.filter(|_| emissive != [0.; 3]);
         let separate = emission.filter(|id| Some(*id) != base);
-        let orm = mr.is_some() || ao.is_some();
-        let mut count = 0;
-        let mut slots =
-            [base.is_some(), orm, normal.is_some(), separate.is_some()].map(|present| {
-                if !present {
-                    return 0;
-                }
-                count += 1;
-                count as u32
-            });
+        let different = |a: Option<usize>, b: Option<usize>| {
+            a.zip(b)
+                .is_some_and(|(a, b)| maps.sizes[a] != maps.sizes[b])
+        };
+        let split_ao = different(mr, ao);
+        let mut layers = Vec::new();
+        let mut add = |layer: Layer| {
+            layers.push(layer);
+            layers.len() as u32
+        };
+        let mut slots = [
+            base.map(|id| Layer::Base(id, opaque)),
+            (mr.is_some() || ao.is_some()).then_some(Layer::Orm(mr, ao.filter(|_| !split_ao))),
+            normal.map(Layer::Normal),
+            separate.map(Layer::Emissive),
+        ]
+        .map(|layer| layer.map_or(0, &mut add));
         if emission.is_some() && emission == base {
             slots[3] = slots[0];
         }
+        let occlusion_map = ao.filter(|_| split_ao).map(|id| add(Layer::Occlusion(id)));
         let source = factors
             .and_then(|e| e.extensions.get(super::TRANSMISSION))
             .and_then(|s| s.transmission.as_deref())
@@ -516,17 +563,16 @@ impl Document {
         }
         // All stored layers have a linear view. ORM red comes from occlusion,
         // not the metallic-roughness image. Never overwrite another map's alpha.
-        let mut extra = None;
         let transmission = (source != 0.).then(|| {
             let map = glass.map_or(0, |id| {
-                for (image, slot) in [base, ao, normal, emission].into_iter().zip(slots) {
+                let mut red = slots;
+                red[1] = occlusion_map.unwrap_or(slots[1]);
+                for (image, slot) in [base, ao, normal, emission].into_iter().zip(red) {
                     if image == Some(id) {
                         return slot;
                     }
                 }
-                extra = Some(id);
-                count += 1;
-                count as u32
+                add(Layer::Transmission(id))
             });
             mesh::Transmission {
                 factor: source as f32,
@@ -536,7 +582,6 @@ impl Document {
         // A layer may supply tint (RGB), strength (A), or both. OPAQUE
         // paint and emission discard source alpha, so matching the source
         // image alone does not prove that the strength survived.
-        let mut packed = [None; 2];
         let specular = if let Some(s) = specular.filter(|_| !unlit) {
             let factor = s.specular_factor.0;
             let color = s.specular_color_factor.0;
@@ -549,7 +594,7 @@ impl Document {
             if !color.into_iter().all(|c| c.is_finite() && c >= 0.) {
                 return Err("specularColorFactor requires finite nonnegative RGB".into());
             }
-            let color_map = tint.map_or(0, |i| {
+            let mut color_map = tint.map_or(0, |i| {
                 for (source, slot) in [base, mr.filter(|_| mr == ao), normal, emission]
                     .into_iter()
                     .zip(slots)
@@ -558,10 +603,9 @@ impl Document {
                         return slot;
                     }
                 }
-                packed[0] = Some(i);
-                count as u32 + 1
+                0
             });
-            let map = reflection.map_or(0, |i| {
+            let mut map = reflection.map_or(0, |i| {
                 if normal == Some(i) {
                     return slots[2];
                 }
@@ -573,10 +617,22 @@ impl Document {
                 {
                     return if base == Some(i) { slots[0] } else { slots[3] };
                 }
-                packed[1] = Some(i);
-                count as u32 + 1
+                0
             });
-            count += usize::from(packed != [None; 2]);
+            let tint = tint.filter(|_| color_map == 0);
+            let strength = reflection.filter(|_| map == 0);
+            if different(tint, strength) {
+                color_map = add(Layer::Specular(tint, None));
+                map = add(Layer::Specular(None, strength));
+            } else if tint.is_some() || strength.is_some() {
+                let slot = add(Layer::Specular(tint, strength));
+                if tint.is_some() {
+                    color_map = slot;
+                }
+                if strength.is_some() {
+                    map = slot;
+                }
+            }
             let s = mesh::Specular {
                 color,
                 factor,
@@ -591,7 +647,7 @@ impl Document {
         if opaque {
             color[3] = 1.;
         }
-        let [mag, min] = linear.filter(|_| count != 0).unwrap_or_default();
+        let [mag, min] = linear.filter(|_| !layers.is_empty()).unwrap_or_default();
         // Omitted emitters and glass have no texture. An ORM channel with
         // no source is a constant, so sample at its neighbour's coordinates.
         if emission.is_none() {
@@ -614,6 +670,7 @@ impl Document {
             specular,
             normal_scale,
             occlusion_strength,
+            occlusion_map,
             metallic,
             roughness,
             maps: slots,
@@ -626,90 +683,38 @@ impl Document {
         let mut paint = Paint {
             defaults,
             uv_set: uv_set.unwrap_or(0),
-            grid,
+            sizes: layers
+                .iter()
+                .map(|layer| maps.sizes[layer.source()].expect("resolved image"))
+                .collect(),
             layer_source: index,
             ..Default::default()
         };
-        if count == 0 {
+        if layers.is_empty() {
             return Ok(paint);
         }
-        let key = LayerKey {
-            color: base.map(|id| (id, opaque)),
-            metal_rough: mr,
-            occlusion: ao,
-            normal,
-            emission: separate,
-            transmission: extra,
-            specular: packed,
-        };
-        paint.layer_source = *maps.layers.entry(key).or_insert(index);
-        if paint.layer_source != index {
+        let entry = maps.layers.entry(layers);
+        if let std::collections::btree_map::Entry::Occupied(owner) = entry {
+            paint.layer_source = *owner.get();
             return Ok(paint);
         }
-        let [w, h] = grid.ok_or("missing material image dimensions")?;
-        let pixels = w as usize * h as usize;
-        let bytes = count * pixels * 4;
+        let bytes = entry
+            .key()
+            .iter()
+            .map(|layer| decoded[layer.source()].len() * 4)
+            .sum();
         maps.remaining = maps.remaining.checked_sub(bytes).ok_or_else(|| {
             format!(
                 "material layers require {bytes} bytes, {} available for import",
                 maps.remaining
             )
         })?;
-        let copy = |id: Option<usize>| -> Result<Vec<[u8; 4]>, Diagnostic> {
-            let mut layer = Vec::new();
-            layer
-                .try_reserve_exact(pixels)
-                .map_err(|_| "not enough memory for material layer")?;
-            if let Some(i) = id {
-                layer.extend_from_slice(&decoded[i]);
-            } else {
-                layer.resize(pixels, [255; 4]);
-            }
-            Ok(layer)
-        };
-        let layers = &mut paint.layers;
-        layers.reserve_exact(count);
-        if let Some(i) = base {
-            let mut color = copy(Some(i))?;
-            if opaque {
-                for c in &mut color {
-                    c[3] = 255;
-                }
-            }
-            layers.push(color);
-        }
-        if orm {
-            let mut pixels = copy(mr)?;
-            for (i, pixel) in pixels.iter_mut().enumerate() {
-                pixel[0] = ao.map_or(255, |id| decoded[id][i][0]);
-                pixel[3] = 255;
-            }
-            layers.push(pixels);
-        }
-        if let Some(i) = normal {
-            layers.push(copy(Some(i))?);
-        }
-        if let Some(i) = separate {
-            let mut pixels = copy(Some(i))?;
-            for pixel in &mut pixels {
-                pixel[3] = 255;
-            }
-            layers.push(pixels);
-        }
-        if let Some(i) = extra {
-            let mut pixels = copy(Some(i))?;
-            for pixel in &mut pixels {
-                *pixel = [pixel[0], 0, 0, 255];
-            }
-            layers.push(pixels);
-        }
-        if packed != [None; 2] {
-            let mut pixels = copy(packed[0])?;
-            for (i, pixel) in pixels.iter_mut().enumerate() {
-                pixel[3] = packed[1].map_or(255, |id| decoded[id][i][3]);
-            }
-            layers.push(pixels);
-        }
+        paint.layers = entry
+            .key()
+            .iter()
+            .map(|layer| layer.build(decoded))
+            .collect::<Result<_, _>>()?;
+        entry.or_insert(index);
         Ok(paint)
     }
 }
@@ -787,7 +792,7 @@ impl Document {
             });
         }
         let uv = attrs.get(&Valid(TexCoords(set))).copied();
-        if paint.grid.is_some() && uv.is_none() {
+        if paint.mapped() && uv.is_none() {
             return Err(format!(
                 "missing TEXCOORD_{set}; export the selected UV map"
             ));
@@ -930,19 +935,22 @@ impl Document {
             {
                 packing.preserve_alpha(colors);
             }
-            // The first primitive takes the layers. Following primitives need
-            // only the grid for their UV error check.
-            if paint.mapped() && paint.layers.is_empty() {
-                packing.shared_grid = paint.grid.map(|size| (size, !material.uv.is_identity()));
-            } else {
-                surface.images =
-                    paint
-                        .grid
-                        .filter(|_| paint.mapped())
-                        .map(|size| mesh::ImageSource {
-                            size,
-                            layers: std::mem::take(&mut paint.layers),
-                        });
+            // Repeated primitives still need the grid for UV packing.
+            if let Some(&size) = paint.sizes.first() {
+                let mixed = paint.sizes.iter().any(|&s| s != size);
+                if paint.layers.is_empty() {
+                    packing.shared_grid = Some((size, !material.uv.is_identity()));
+                } else {
+                    surface.images = Some(mesh::ImageSource {
+                        size,
+                        layer_sizes: if mixed {
+                            paint.sizes.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        layers: std::mem::take(&mut paint.layers),
+                    });
+                }
             }
             source.surface = Some(surface);
         }

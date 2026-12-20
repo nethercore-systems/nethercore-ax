@@ -350,6 +350,19 @@ class MaterialImport(unittest.TestCase):
             self.assertEqual(mesh['material']['occlusion_strength'], .5)
             self.assertEqual(mesh['material']['specular'],
                              dict(factor=.25,color=[2,1,.5],color_map=1,map=6))
+            # Same pixel count, different dimensions. Neither AO with MR nor
+            # tint with strength can share a texel grid on this animated skin.
+            paint[spec]['specularColorTexture'] = dict(index=3)
+            (src/'image2.png').write_bytes(png(None, size=(4,1), filtered=b'\0'+bytes(NORMAL)*4))
+            (src/'image3.png').write_bytes(png(None, size=(1,4),
+                filtered=b''.join(b'\0'+bytes(pixel) for pixel in AO)))
+            mesh = inspect()
+            self.assertEqual(mesh['images']['layer_sizes'], [[2,2],[2,2],[4,1],[2,2]]+[[1,4],[2,2]]*2)
+            self.assertEqual(mesh['images']['rgba8_bytes'], 8*16)
+            self.assertEqual(mesh['material']['occlusion_map'], 5)
+            self.assertEqual(mesh['material']['transmission']['map'], 6)
+            self.assertEqual(mesh['material']['specular'],
+                             dict(factor=.25,color=[2,1,.5],color_map=7,map=8))
             good = out.read_bytes()
             for key, value in [('specularFactor',1.1),('specularColorFactor',[0,-1,1])]:
                 paint[spec][key] = value
@@ -873,11 +886,11 @@ class MaterialImport(unittest.TestCase):
             (0, valid_png[:33]+chunk(b'ABCD', b'art')+valid_png[33:], 'PNG chunk ABCD'),
             # Neither declared grid matches the four compressed pixels.
             (0, png(BASE, (1024,1024)), 'zlib'), (0, png(BASE, (4096,4096)), 'zlib'),
-            (3, png(AO, (1,4)), 'grids'), (0, png(BASE, (2**32-1,2**32-1)), 'oversized'),
+            (3, png(AO, (1,4)), 'zlib'), (0, png(BASE, (2**32-1,2**32-1)), 'oversized'),
             (0, png(BASE, (1,1)), 'zlib'), (0, png(BASE)[:-1], 'truncated'),
             (0, png(None, filtered=b'\5'+bytes(17)), 'row filter'),
             (0, png(BASE)+b'junk', 'IEND'),
-            (4, png(EMIT, (1,4)), 'grids'),
+            (4, png(EMIT, (1,4)), 'zlib'),
         ]:
             path = source/f'image{i}.png'
             valid = path.read_bytes()

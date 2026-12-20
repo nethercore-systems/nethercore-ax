@@ -15,7 +15,8 @@ pub(crate) mod skin;
 mod sky;
 mod tracker;
 pub use mesh::{
-    ImportedMaterial, Specular, StaticMesh, TextureTransform, TextureTransforms, Transmission,
+    Images, ImportedMaterial, Specular, StaticMesh, TextureTransform, TextureTransforms,
+    Transmission,
 };
 pub use model::{MeshAsset, Placement};
 pub use reader::{Artwork, Rom, RomError, SoundBank, Track, inspect_mesh};

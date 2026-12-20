@@ -753,7 +753,21 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
                         local mapped = (rgb == nil and asset[7]) or baseMap > 0 or orm > 0
                             or normal > 0 or (material and material.emissive_map)
                         if not mapped or (asset[4] or 1) ~= 1 then record("source") end
-                        if not valid_source(value, asset[5], asset[6]) then record("source", asset[5], asset[6]) end
+                        local w, h = asset[5], asset[6]
+                        if asset[8] and rgb ~= nil then
+                            -- A Game finish can select any subset of the maps.
+                            w, h = math.huge, math.huge
+                            for name, layer in next, material do
+                                if name == "base_map" or name == "orm" or name == "normal" or name == "emissive_map" then
+                                    local at = 8 + (layer - 1) * 2
+                                    w, h = math.min(w, asset[at]), math.min(h, asset[at + 1])
+                                end
+                            end
+                        end
+                        if not valid_source(value, w, h) then
+                            if asset[8] then record("source", w, h, table.unpack(asset, 8, 7+imageCount*2)) end
+                            record("source", w, h)
+                        end
                         source = value
                     else
                         error("expected source or cast_shadow in mesh options")

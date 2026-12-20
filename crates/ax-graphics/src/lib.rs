@@ -8,6 +8,7 @@ pub use shadows::{SHADOW_LIMIT, ShadowLight, ShadowMaps, ShadowProjection, Shado
 pub mod display;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use glam::{Mat4, Vec3};
+use std::sync::Arc;
 use wgpu::{self as w, util::DeviceExt};
 
 pub const HDR: w::TextureFormat = w::TextureFormat::Rgba16Float;
@@ -52,21 +53,44 @@ pub struct Mesh {
     pub imported: Option<(Material, Surface)>,
 }
 
-// Retain the logical slot count with the binding. The host releases the
+// Retain map selections with the binding. The host releases the
 // source material and pixels once the installation is ready.
 #[derive(PartialEq)]
 struct MaterialBinding {
     buffer: w::Buffer,
-    slots: usize,
+    specular: [u32; 2],
 }
 
 // The sampler belongs to the finish. Two draws can instance together
 // only when both texture views and the sampling rules agree.
 #[derive(PartialEq)]
 struct SurfaceImages {
+    // One array for equal sizes or one single-layer view per native grid.
+    views: Arc<[ImageViews]>,
+    sampler: w::Sampler,
+    filtered: bool,
+}
+
+#[derive(PartialEq)]
+struct ImageViews {
     data: w::TextureView,
     color: w::TextureView,
-    sampler: w::Sampler,
+}
+
+impl ImageViews {
+    fn new(image: w::Texture) -> Self {
+        let view = |format| {
+            image.create_view(&w::TextureViewDescriptor {
+                dimension: Some(w::TextureViewDimension::D2Array),
+                format,
+                ..Default::default()
+            })
+        };
+        Self {
+            data: view(None),
+            color: view(Some(w::TextureFormat::Rgba8UnormSrgb)),
+        }
+    }
 }
 
 /// Raw vertex and index data can be shared independently of materials.
@@ -76,7 +100,7 @@ pub enum Geometry<'a> {
 }
 
 pub enum Layers<'a> {
-    Uploaded(w::Texture),
+    Uploaded(Vec<w::Texture>),
     Shared(&'a Mesh),
 }
 
@@ -87,13 +111,38 @@ impl Mesh {
     }
     /// The bound array includes layers shared from another finish.
     pub fn assigned_maps(&self) -> usize {
-        self.material().1.assigned_maps() + self.uniform.as_ref().map_or(0, |u| u.slots)
+        self.material().1.assigned_maps()
+            + self.uniform.as_ref().map_or(0, |u| {
+                u.specular.into_iter().filter(|&layer| layer != 0).count()
+            })
     }
 
     pub fn image_layers(&self) -> u32 {
-        self.images
-            .as_ref()
-            .map_or(0, |views| views.data.texture().depth_or_array_layers())
+        self.images.as_ref().map_or(0, |images| {
+            if images.views.len() == 1 {
+                images.views[0].data.texture().depth_or_array_layers()
+            } else {
+                images.views.len() as u32
+            }
+        })
+    }
+
+    // Equal grids can select any layer per instance. Different grids need a
+    // binding change only when a draw selects another physical texture.
+    pub fn texture_indices(&self, surface: Surface) -> [u8; 6] {
+        if self.images.as_ref().is_none_or(|i| i.views.len() == 1) {
+            return [0; 6];
+        }
+        let [base, orm, normal, emissive] = surface.maps.map(|id| id as u8);
+        [
+            base,
+            orm,
+            normal,
+            emissive,
+            surface.glass(),
+            surface.occlusion(),
+        ]
+        .map(|id| id.saturating_sub(1))
     }
 
     pub fn triangles(&self, instances: usize) -> usize {
@@ -166,16 +215,27 @@ impl Surface {
     pub const AUTHORED: u32 = 32;
     pub const UNLIT: u32 = 64;
 
-    // Low byte is the mode, then a one-based layer, then a UNORM16
-    // transmission weight. Keep the instance stride and all 16 locations.
-    pub fn set_transmission(&mut self, factor: f32, map: u8) {
-        self.flags =
-            (self.flags & 255) | (u32::from(map) << 8) | (((factor * 65535.).round() as u32) << 16);
+    // Low byte is the mode, then two material layer IDs (at most eight),
+    // then the UNORM16 transmission weight. No extra vertex location.
+    pub fn set_extra_maps(&mut self, transmission: f32, glass: u32, occlusion: u32) {
+        self.flags = (self.flags & 255)
+            | (glass << 8)
+            | (occlusion << 12)
+            | (((transmission * 65535.).round() as u32) << 16);
+    }
+
+    fn glass(self) -> u8 {
+        ((self.flags >> 8) & 15) as u8
+    }
+    fn occlusion(self) -> u8 {
+        ((self.flags >> 12) & 15) as u8
     }
 
     /// Logical texture slots, including transmission even on a shared layer.
     pub fn assigned_maps(self) -> usize {
-        self.maps.into_iter().filter(|&id| id != 0).count() + usize::from(self.flags & 0xff00 != 0)
+        self.maps.into_iter().filter(|&id| id != 0).count()
+            + usize::from(self.glass() != 0)
+            + usize::from(self.occlusion() != 0)
     }
 
     pub fn transmits(self) -> bool {
@@ -576,7 +636,7 @@ impl<'a> MeshPipelines<'a> {
             .clone();
         MaterialBinding {
             buffer,
-            slots: data.specular_maps.into_iter().filter(|&i| i != 0).count(),
+            specular: data.specular_maps,
         }
     }
 
@@ -643,21 +703,11 @@ impl<'a> MeshPipelines<'a> {
         let mut mesh = Mesh::buffers(device, geometry);
         mesh.uniform = material.map(|m| self.uniform(m));
         mesh.images = images.map(|source| {
-            let (data, color) = match source {
+            let views = match source {
                 Layers::Shared(m) => {
-                    let shared = m.images.as_ref().expect("shared image layers");
-                    (shared.data.clone(), shared.color.clone())
+                    Arc::clone(&m.images.as_ref().expect("shared image layers").views)
                 }
-                Layers::Uploaded(image) => {
-                    let view = |format| {
-                        image.create_view(&w::TextureViewDescriptor {
-                            dimension: Some(w::TextureViewDimension::D2Array),
-                            format,
-                            ..Default::default()
-                        })
-                    };
-                    (view(None), view(Some(w::TextureFormat::Rgba8UnormSrgb)))
-                }
+                Layers::Uploaded(textures) => textures.into_iter().map(ImageViews::new).collect(),
             };
             let sampler = self.samplers.entry(linear).or_insert_with(|| {
                 let [mag_filter, min_filter] = linear.map(|smooth| {
@@ -676,8 +726,8 @@ impl<'a> MeshPipelines<'a> {
                 })
             });
             SurfaceImages {
-                data,
-                color,
+                views,
+                filtered: linear != [false; 2],
                 sampler: sampler.clone(),
             }
         });
@@ -832,6 +882,7 @@ pub struct MeshOrder {
     pub depth: f64,
     pub blended: bool,
     pub transmission: bool,
+    pub texture_indices: [u8; 6],
 }
 
 impl MeshOrder {
@@ -1260,7 +1311,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         self.prepare_uniform();
         let uniform = self.uniform.as_ref().unwrap();
         let entry = |binding, resource| w::BindGroupEntry { binding, resource };
-        let mut entries: [_; 12] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
+        let mut entries: [_; 18] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
         let mut count = 1;
         let pipeline = if self.caster {
             &renderer.caster
@@ -1295,10 +1346,34 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             batch.color_pipeline()
         };
         if let Some(images) = &mesh.images {
-            entries[count] = entry(2, w::BindingResource::TextureView(&images.data));
-            entries[count + 1] = entry(3, w::BindingResource::TextureView(&images.color));
-            entries[count + 2] = entry(4, w::BindingResource::Sampler(&images.sampler));
-            count += 3;
+            entries[count] = entry(4, w::BindingResource::Sampler(&images.sampler));
+            count += 1;
+            let mut bind = |binding, index: u8, color: bool| {
+                let view = &images.views[index as usize];
+                let texture = if color && images.filtered {
+                    &view.color
+                } else {
+                    &view.data
+                };
+                entries[count] = entry(binding, w::BindingResource::TextureView(texture));
+                count += 1;
+            };
+            let [base, orm, normal, emission, glass, occlusion] = batch.order.texture_indices;
+            bind(2, base, true);
+            bind(3, orm, false);
+            bind(12, glass, false);
+            if !self.caster {
+                bind(13, normal, false);
+                bind(14, emission, true);
+                bind(15, occlusion, false);
+                let [tint, strength] = mesh
+                    .uniform
+                    .as_ref()
+                    .filter(|_| images.views.len() > 1)
+                    .map_or([0; 2], |u| u.specular.map(|id| id.saturating_sub(1) as u8));
+                bind(16, tint, true);
+                bind(17, strength, false);
+            }
         }
         // The untextured shadow path only needs geometry and coverage.
         if let Some(data) = &mesh.uniform

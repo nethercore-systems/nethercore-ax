@@ -310,13 +310,32 @@ impl Vm {
                 .map_or(&[][..], |table| table.rest.as_slice());
             for (index, mesh, model) in assets() {
                 ffi::lua_pushlstring(l, mesh.id.as_ptr().cast(), mesh.id.len());
-                ffi::lua_createtable(l, if mesh.images.is_some() { 7 } else { 4 }, 0);
+                let fields = mesh.images.map_or(4, |images| {
+                    if images.mixed_sizes() {
+                        7 + 2 * images.layers as i32
+                    } else {
+                        7
+                    }
+                });
+                ffi::lua_createtable(l, fields, 0);
                 ffi::lua_pushnumber(l, index as f64);
                 ffi::lua_rawseti(l, -2, 1);
                 ffi::lua_pushnumber(l, f64::from(mesh.images.map_or(0, |i| i.layers)));
                 ffi::lua_rawseti(l, -2, 2);
                 if let Some(images) = mesh.images {
-                    for (i, side) in images.size.into_iter().enumerate() {
+                    // Slots 5 and 6 bound a source rectangle for the imported
+                    // finish. A replacement may select just the larger maps.
+                    let mut common = images.size;
+                    if images.mixed_sizes() {
+                        for (layer, size) in images.sizes().enumerate() {
+                            for (i, side) in size.into_iter().enumerate() {
+                                common[i] = common[i].min(side);
+                                ffi::lua_pushnumber(l, f64::from(side));
+                                ffi::lua_rawseti(l, -2, (8 + layer * 2 + i) as _);
+                            }
+                        }
+                    }
+                    for (i, side) in common.into_iter().enumerate() {
                         ffi::lua_pushnumber(l, f64::from(side));
                         ffi::lua_rawseti(l, -2, (5 + i) as _);
                     }
