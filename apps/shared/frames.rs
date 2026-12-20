@@ -96,12 +96,89 @@ impl Request {
     }
 
     pub fn selection(&self, ticks: u16, slots: usize) -> Result<(Option<u8>, Vec<i32>), String> {
-        let selected = self.validate(ticks, slots).ok_or("invalid frame request")?;
+        let [w, h] = self.size;
+        let n = self.frames.len();
+        if self.version != 1 {
+            return Err(format!(
+                "Frame request version {} is unsupported. Use version 1.",
+                self.version
+            ));
+        }
+        if !(1..=Game::MAX_PICTURES).contains(&n) {
+            return Err(format!(
+                "Requested {n} frames. Select 1 to {} per request.",
+                Game::MAX_PICTURES
+            ));
+        }
+        if !matches!(self.profile.as_str(), "software-vulkan" | "vulkan") {
+            return Err("Set profile to vulkan or software-vulkan.".into());
+        }
+        let slot = match self.view.as_str() {
+            "spectator" => None,
+            s => Some(
+                s.strip_prefix("slot:")
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .filter(|&i| (1..=slots).contains(&usize::from(i)) && s == format!("slot:{i}"))
+                    .ok_or_else(|| {
+                        format!("Set view to spectator or slot:N with N from 1 to {slots}.")
+                    })?,
+            ),
+        };
+        if w.min(h) == 0 || w.max(h) > 4096 {
+            return Err(format!(
+                "Requested size {w}x{h}. Use 1 to 4096 pixels per axis."
+            ));
+        }
+        if self.texture.as_deref().is_some_and(|s| s != "scene") {
+            return Err("Set texture to scene or omit it.".into());
+        }
+        if let Some((name, offset, len)) = &self.buffer {
+            if name != "indices" {
+                return Err("Only the indices buffer is available.".into());
+            }
+            if !(1..=65536).contains(len)
+                || offset % 4 != 0
+                || len % 4 != 0
+                || offset.checked_add(*len).is_none()
+            {
+                return Err(format!(
+                    "Invalid buffer offset {offset} and length {len}. Use multiples of 4 bytes, length 4 to 65536, within the first mesh's indices."
+                ));
+            }
+        }
+        let mut selected = Vec::with_capacity(n);
+        for (i, Object(picture)) in self.frames.iter().enumerate() {
+            let frame = i + 1;
+            let tick = boundary(&picture.at, ticks)
+                .filter(|&t| t < 0 || picture.at == format!("confirmed:{t}"))
+                .ok_or_else(|| {
+                    format!("Frame {frame} needs `at` set to initial or confirmed:T with an unpadded tick from 0 to {}.", ticks.saturating_sub(1))
+                })?;
+            if selected.last().is_some_and(|&t| t >= tick) {
+                return Err(format!(
+                    "Frame {frame} must come after frame {i}. Select distinct frames in time order."
+                ));
+            }
+            let samples = picture.pixels.len();
+            if samples > 32 {
+                return Err(format!(
+                    "Frame {frame} requests {samples} pixels. Check at most 32 per frame."
+                ));
+            }
+            for (j, &(x, y, _, _)) in picture.pixels.iter().enumerate() {
+                if x >= w || y >= h {
+                    return Err(format!(
+                        "Frame {frame} pixel {} at ({x},{y}) is outside {w}x{h}. Coordinates start at (0,0).",
+                        j + 1
+                    ));
+                }
+            }
+            selected.push(tick);
+        }
+
         // The packed image is scratch. It is reused for the next readback.
         const FRAME_MIB: usize = 24;
         const OUTPUT_MIB: usize = 48;
-        let [w, h] = self.size;
-        let n = self.frames.len();
         let (padded, png, output) = self.capture_bytes();
         let frame = padded + png + (4 * w * h) as usize;
         if frame > FRAME_MIB << 20 {
@@ -114,54 +191,9 @@ impl Request {
                 "{n} frames at {w}x{h} need up to {output} bytes of output (limit {OUTPUT_MIB} MiB total). Select fewer frames or reduce the capture size."
             ));
         }
-        Ok(selected)
+        Ok((slot, selected))
     }
 
-    fn validate(&self, ticks: u16, slots: usize) -> Option<(Option<u8>, Vec<i32>)> {
-        let [w, h] = self.size;
-        let n = self.frames.len();
-        let slot = match self.view.as_str() {
-            "spectator" => None,
-            s => Some(
-                s.strip_prefix("slot:")
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .filter(|&i| {
-                        (1..=slots).contains(&usize::from(i)) && s == format!("slot:{i}")
-                    })?,
-            ),
-        };
-        if self.version != 1
-            || !matches!(self.profile.as_str(), "software-vulkan" | "vulkan")
-            || !(1..=Game::MAX_PICTURES).contains(&n)
-            || w.min(h) == 0
-            || w.max(h) > 4096
-            || self.texture.as_deref().is_some_and(|s| s != "scene")
-        {
-            return None;
-        }
-        if let Some((name, offset, len)) = &self.buffer
-            && (name != "indices"
-                || !(1..=65536).contains(len)
-                || offset % 4 != 0
-                || len % 4 != 0
-                || offset.checked_add(*len).is_none())
-        {
-            return None;
-        }
-        let mut selected = Vec::with_capacity(n);
-        for Object(picture) in &self.frames {
-            let tick = boundary(&picture.at, ticks)?;
-            if tick >= 0 && picture.at != format!("confirmed:{tick}")
-                || selected.last().is_some_and(|&t| t >= tick)
-                || picture.pixels.len() > 32
-                || picture.pixels.iter().any(|&(x, y, _, _)| x >= w || y >= h)
-            {
-                return None;
-            }
-            selected.push(tick);
-        }
-        Some((slot, selected))
-    }
     pub fn difference(&self, index: usize, tick: i32, rgba: &[u8]) -> Option<Value> {
         let Object(picture) = &self.frames[index];
         let w = self.size[0];
