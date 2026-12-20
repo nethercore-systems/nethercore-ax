@@ -1,4 +1,5 @@
 """Portable pickup import. CPU qualification in CI; explicit Console capture only."""
+from compression import zstd
 import json
 import math
 import os
@@ -17,9 +18,9 @@ PICKUP = Path('examples/pickup')
 SUFFIX = '.exe' if sys.platform == 'win32' else ''
 TARGET = Path(os.environ.get('CARGO_TARGET_DIR', 'target')).resolve()
 DEVKIT = TARGET / 'debug' / ('ax-devkit' + SUFFIX)
-ROM = '74d0d20de29999e34907ca02f9c5a13888bb744898b8e814802cfaafbc8a2d13'
-SKIN_ROM = '2f4c26d2f141f04ad65d9da15c15da92cc22aaef935880af516b64d0b4d84a4c'
-SKIN_EDIT = 'e19c7a8908f537fd03b2bdf94865339d087f33d1101bc68a41ecab2b0c4d7519'
+ROM = '6e2bfc000824d428af002032a7859760b6d60cd0a6a17905b8ed59831760c6ec'
+SKIN_ROM = 'e95030380c5ba2e82f01ce9275216e73140c72aeeb0cc51001994bc5936bb074'
+SKIN_EDIT = '1a47745b7a971f9e97c8d4b5caa5c703f9cf361cba0b7c520b3f91424cbcf437'
 MR = [(15, 144, 96, 13), (31, 168, 77, 17), (39, 108, 177, 51), (56, 199, 48, 77)]
 AO = [(48, 97, 55, 11), (99, 31, 66, 12), (172, 88, 44, 13), (224, 64, 92, 14)]
 EMIT = [(*c[:3], 37) for c in BASE[:2]] + [(0, 0, 0, 255)]*2
@@ -149,11 +150,15 @@ def export(exe, source, out, error=None, *, animated=False, dark=False):
     return out.read_bytes()
 
 
+def frame(data):
+    return zstd.compress(data, options={zstd.CompressionParameter.checksum_flag: 1})
+
+
 def geometry(record, skin):
     stride = 26 if skin else 16
     assert struct.unpack_from('<HBBII6f', record) == (12,10,stride,8,12,-.125,-.125,0,.125,.125,0)
     assert struct.unpack_from('<4f', record, 47) == (-1,0,-1,0)
-    body = zlib.decompress(record[63:-32])
+    body = zstd.decompress(record[63:-32])
     assert len(body) == struct.unpack_from('<I', record, 43)[0] == (751 if skin else 265)
     m = mesh()
     for i in range(8):
@@ -435,7 +440,7 @@ class MaterialImport(unittest.TestCase):
             def check_tint(rom, opaque):
                 record = rom[start+24:]
                 self.assertEqual(struct.unpack_from('<HBBI', record), (12,0x8a,24,8))
-                rows = zlib.decompress(record[63:])
+                rows = zstd.ZstdDecompressor().decompress(record[63:])
                 for i, (r,g,b,a) in enumerate(struct.iter_unpack('4B', colors)):
                     self.assertEqual(struct.unpack_from('<4H', rows, 24*i+16),
                                      (r*257, g*257, b*257, 65535 if opaque else a*257))
@@ -462,7 +467,7 @@ class MaterialImport(unittest.TestCase):
             subprocess.run([DEVKIT,'export',src,gate], check=True, capture_output=True)
             parts_report = json.loads(subprocess.check_output([DEVKIT,'inspect','rom',gate]))['meshes']
             self.assertEqual(parts_report[0]['packing'], 'compact-surface-v12')
-            rows = zlib.decompress(gate.read_bytes()[start+24+63:])
+            rows = zstd.ZstdDecompressor().decompress(gate.read_bytes()[start+24+63:])
             self.assertEqual(struct.unpack_from('<H', rows, 22)[0],32768)
             path.write_bytes(data+colors)
             # Validate the name ranges, search order and primitive slots
@@ -470,12 +475,12 @@ class MaterialImport(unittest.TestCase):
             at = start+20
             for _ in parts:
                 at += 4+struct.unpack_from('<I', good, at)[0]
-            table = zlib.decompress(good[at+4:-32])
+            table = zstd.decompress(good[at+4:-32])
             self.assertEqual(table[48:62], b'DisplayHousing')
             for pos, value in [(32,15), (44,0), (62,3)]:
                 bad = bytearray(table)
                 struct.pack_into('<I', bad, pos, value)
-                section = good[at:at+4]+zlib.compress(bad)
+                section = good[at:at+4]+frame(bad)
                 (out.parent/'bad.axrom').write_bytes(good[:at]+section+bytes.fromhex(digest(section)))
                 error = run_pickup(console, out.parent, mode='draw', out=f'bad-{pos}', cart='bad', code=3)
                 self.assertEqual(error['reason'], 'admission')
@@ -550,7 +555,7 @@ class MaterialImport(unittest.TestCase):
             # Recompute both checksums: admission must check each region itself.
             manifest, stored = struct.unpack_from('<II',rom,8)
             at = 20+manifest+stored
-            body = zlib.decompress(rom[at+63:-32])
+            body = zstd.decompress(rom[at+63:-32])
             # Mirrored seam, invalid joint, decreasing cumulative weight,
             # damaged factors, image count and animation duration.
             for pos, fmt, value in [(14,'<H',0), (16,'B',2), (22,'<H',1),
@@ -558,7 +563,7 @@ class MaterialImport(unittest.TestCase):
                                     (269+8,'<I',2), (345+18,'<f',5)]:
                 bad = bytearray(body)
                 struct.pack_into(fmt,bad,pos,value)
-                record = rom[at:at+63]+zlib.compress(bad)
+                record = rom[at:at+63]+frame(bad)
                 (play/'bad.axrom').write_bytes(rom[:at]+record+bytes.fromhex(digest(record)))
                 error = run_pickup(console, play, mode='run', out=f'bad-{pos}', cart='bad', code=3)
                 self.assertEqual(error['reason'],'admission')
@@ -744,7 +749,7 @@ class MaterialImport(unittest.TestCase):
         asset.write_bytes(json.dumps(doc).encode())
         scaled = export(exe, source, out)
         manifest, script = struct.unpack_from('<II', scaled, 8)
-        body = zlib.decompress(scaled[20+manifest+script+63:-32])
+        body = zstd.decompress(scaled[20+manifest+script+63:-32])
         self.assertEqual(body[177:189], struct.pack('<3f', *([112/255]*3)))
         self.assertEqual(body[-61:-48:4], bytes([153,240,128,192]))
         self.assertEqual(body[-16:], b''.join(bytes((*c[:3], 255)) for c in EMIT))

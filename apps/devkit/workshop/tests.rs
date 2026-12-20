@@ -451,9 +451,9 @@ fn editable_room() -> Result<()> {
     app.click("ledger")?;
     let outdated = "Last import / Outdated sizes in bytes";
     let current = "Saved project / Bytes";
-    // Detaching the globe removes its five-byte scene reference but leaves
-    // the packaged mesh intact. Replacing that mesh saves another 44 bytes.
-    let new = old - 5;
+    // Check the actual compressed scene change independently of the ledger.
+    let new = ax_core::cartridge::export::build(&root)?.bytes().len();
+    assert_ne!(new, old);
     let check = |heading: &str, bytes: usize, scene: &str| -> Result<()> {
         let total = format!("final={bytes} remaining={}", (16 << 20) - bytes);
         let text = app.labels(SIZE)?;
@@ -500,7 +500,7 @@ fn editable_room() -> Result<()> {
     stage(&app)?;
     check(
         current,
-        new - (187 - 143),
+        ax_core::cartridge::export::build(&root)?.bytes().len(),
         "globe/mesh.json id=globe encoding=compact-static-v12 original=285",
     )?;
     fs::write(&path, original)?;
@@ -733,7 +733,7 @@ fn moved_pickup(root: &Path) -> Result<(std::path::PathBuf, usize)> {
     let mesh = report.meshes.first().unwrap();
     assert_eq!(
         (mesh.stored, mesh.resident, mesh.planned_graphics),
-        (118, 151, 108)
+        (135, 151, 108)
     );
     assert!(job.publish()?.is_none());
     fs::rename(output, &path)?;
@@ -785,12 +785,12 @@ fn moved_room() -> Result<()> {
     let labels = app.labels(SIZE)?;
     assert_eq!(
         labels
-            .matches("mesh block / zlib   stored 143   decoded 282")
+            .matches("mesh block / zstd   stored 149   decoded 282")
             .count(),
         1
     );
     assert!(
-        labels.contains("mesh globe / zlib   stored 187   decoded 426"),
+        labels.contains("mesh globe / zstd   stored 194   decoded 426"),
         "{labels}"
     );
     let small = [560, 540];
@@ -819,7 +819,7 @@ fn moved_room() -> Result<()> {
     assert_eq!(app.preview(Some(&path), geometry)?.unwrap(), block);
     assert!(
         app.labels(SIZE)?
-            .contains("mesh globe / zlib   stored 202   decoded 462")
+            .contains("mesh globe / zstd   stored 210   decoded 462")
     );
     app.click("model")?;
     app.click("nextMesh")?;
@@ -849,7 +849,7 @@ fn moved_rom() -> Result<()> {
             "pickup-duel",
             "Seats 2   Teams [1,1]",
             "move / button",
-            "stored 118   decoded 151",
+            "stored 135   decoded 151",
             "planned GPU 108",
             &format!("Packaged {size}"),
         ] {
@@ -1112,6 +1112,18 @@ fn atlas_open_status() -> Result<()> {
             ),
         )?;
         sheet("last.png", w, h)?;
+        if id == 7 {
+            // These five sheets exceed the download ceiling before compression.
+            App::start(Some(&cold))?;
+            let build = ax_core::cartridge::export::build(&cold)?;
+            assert!(build.report().packed_bytes() > 16 << 20);
+            assert!(build.bytes().len() < 16 << 20);
+            let budgets = Budgets::new(32 << 20);
+            let mut slot = ax_core::cartridge::budget::CartridgeSlot::new(&budgets);
+            slot.read_rom(build.bytes(), None)?;
+            assert_eq!(slot.installed().unwrap().atlases().count(), 5);
+            continue;
+        }
         // Screen::load reports the failed open on the previous app, not a new ledger.
         let message = App::start(Some(&cold))
             .err()

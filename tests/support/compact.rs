@@ -5,7 +5,6 @@ use ax_core::cartridge::budget::{Budgets, CartridgeSlot, Pool::*};
 use ax_core::cartridge::{StaticMesh, export::build};
 use compact_fixture::fixture;
 use glam::DVec3;
-use miniz_oxide::{deflate::compress_to_vec_zlib, inflate::decompress_to_vec_zlib};
 use std::io::Write;
 
 fn word(b: &[u8]) -> usize {
@@ -13,7 +12,7 @@ fn word(b: &[u8]) -> usize {
 }
 
 fn section(rom: &[u8]) -> usize {
-    assert_eq!(&rom[..12], b"AXCR\x03\0\x02\0\x23\0\0\0");
+    assert_eq!(&rom[..12], b"AXZ1\x03\0\x02\0\x23\0\0\0");
     assert_eq!(
         &rom[16..51],
         b"\x01\0\x01\0\0\0\0\0\0\x0bpickup-duel\x02\x02\0\x02\x02\x01\x01\x01\x04move\0"
@@ -241,13 +240,13 @@ fn check_moved_mesh(measure: bool) {
             // Fixed complete-package parity checks on both CI hosts, plus
             // independently specified wire landmarks (no AX decoder).
             let digest = if skin {
-                "c9d8dcb117a0f78187fcfa48f9b1df2953935b79c5a5145d23533b1b2efddae5"
+                "37e33fe983724521387e134a98335546ab17c6d7df1ef60dcf78983d9063a99b"
             } else {
-                "7fea346ed2add0e1176090a7c349a4c17ed55bb90ead350a2f6ab6ca1e83a465"
+                "d1152f4019c39feab0bdbeaf1878200dea3cc0c538b3e7c7a41458e28d5a884d"
             };
             assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest);
             let start = if skin { 47 } else { 63 };
-            let body = decompress_to_vec_zlib(&record[start..record.len() - 32]).unwrap();
+            let body = zstd::stream::decode_all(&record[start..record.len() - 32]).unwrap();
             assert_eq!(body.len(), word(&record[43..]));
             let indices = usize::from(stride) * view.positions().len();
             assert_eq!(
@@ -306,7 +305,7 @@ fn compact_mesh_refusal_and_recovery() {
         let at = section(&good);
         let end = good.len() - 32;
         let stream = at + if skin { 47 } else { 63 };
-        let body = decompress_to_vec_zlib(&good[stream..end]).unwrap();
+        let body = zstd::stream::decode_all(&good[stream..end]).unwrap();
         let indices = if skin { 42 * 16 } else { 44 * 24 };
         slot.read_rom(&good[..], None).unwrap();
         let prior = slot
@@ -332,7 +331,7 @@ fn compact_mesh_refusal_and_recovery() {
             (24, (-2f32).to_bits(), "bounds"),
             (43, 1, "length"),
             (43, u32::MAX, "budget"),
-            (43, body.len() as u32 + 1, "zlib"),
+            (43, body.len() as u32 + 1, "Zstd"),
         ] {
             let mut bad = good[..end].to_vec();
             bad[at + offset..][..4].copy_from_slice(&value.to_le_bytes());
@@ -341,8 +340,8 @@ fn compact_mesh_refusal_and_recovery() {
         let mut stride = good[..end].to_vec();
         stride[at + 3] += 1;
         reject(stride, "stride");
-        reject(good[..end - 1].to_vec(), "zlib");
-        reject([&good[..end], &[0]].concat(), "zlib");
+        reject(good[..end - 1].to_vec(), "Zstd");
+        reject([&good[..end], &[0]].concat(), "Zstd");
         if !skin {
             let mut bad = good[..end].to_vec();
             bad[at + 47..][..4].copy_from_slice(&f32::INFINITY.to_le_bytes());
@@ -362,7 +361,7 @@ fn compact_mesh_refusal_and_recovery() {
             let mut changed = body.clone();
             changed[i] = v;
             let mut bad = good[..stream].to_vec();
-            bad.extend(compress_to_vec_zlib(&changed, 1));
+            bad.extend(frame::encode(&changed, 1));
             reject(bad, why);
         }
         for pool in [Temporary, Resident, PlannedGraphics] {

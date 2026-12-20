@@ -459,7 +459,7 @@ impl fmt::Display for StreamReport {
             index += a.index;
             write!(
                 f,
-                "opus {} id={} source_bytes={source} compiled_bytes={compiled} original={} packets={} index={} loop=8 stored={}",
+                "opus {} id={} source_bytes={source} compiled_bytes={compiled} original={} packets={} index={} loop=8 packed={} stored=shared",
                 a.name,
                 a.id,
                 a.original,
@@ -477,7 +477,7 @@ impl fmt::Display for StreamReport {
             writeln!(
                 f,
                 "streams original={original} packets={packets} index={index} loops={loops} metadata={} stored={} resident={} admission_scratch={}",
-                self.stored - packets - index - loops,
+                self.resident + 32 - packets - index - loops,
                 self.stored,
                 self.resident,
                 opus::SCRATCH
@@ -696,8 +696,13 @@ pub(super) fn process(
         if count > 0 {
             v[5..5 + directory].copy_from_slice(&music.directory);
         }
-        report.stored = seal(v);
-        report.resident = report.stored.saturating_sub(32);
+        if !v.is_empty() {
+            let packed = std::mem::take(v);
+            report.resident = packed.len() - 4;
+            v.extend([0; 4]);
+            super::super::codec::encode(v, &[&packed[4..]])?;
+            report.stored = seal(v);
+        }
         samples.stored = seal(s);
         samples.resident = samples::directory_bytes(samples.assets.len()) + samples.pcm_bytes;
     }

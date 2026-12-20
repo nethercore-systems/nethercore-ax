@@ -99,19 +99,19 @@ fn native_trackers() {
     let expected = [
         (
             "083ab83f00a81c326b5679c43c090e779516361f794aad846f135268ef5a9fac",
-            "cf0d22bd4e47fc59ec68f8f380d299c2bb5f013a66b00dabede1431dd615dfa4",
+            "5c53f1075deccdd966e6afd99fd3ab38ea8b25f6cf858e9bf976c3e663c039b4",
         ),
         (
             "cbf1c54595981117442da19662830a651b58ee7088d1805ce4d6245cc10c7191",
-            "72e01d39bdd94897ac592fe52375bab003c32609c664c1e91b84793c7c8a349a",
+            "ae2cda27c50d8a5f5252e3c1ff1c12ac3644fe3e71de1264dbdbb092d5e9070a",
         ),
         (
             "53d355b39b735aa8dd0cbb7a9b8ed0413a4e01b1b0eb1fb5edf00cfc881ee0c9",
-            "491535978a0b053657595725e84b9bde14b8b05290f57dadc521b80257f6dbfa",
+            "535b8c6dcc8052052d22ed9e208809a71889eb9588a20c281063e228e73bc1ac",
         ),
         (
             "6abd525bb2eb6fa0bef170461ea283e57fd584e9f85d97bea9c3df1066f08acb",
-            "165820571bfb61ec479f20fd89b82d463c6cc5fdb835385634a499da784eb56f",
+            "f9fe733cc16045414d54d28990b9be3129e1b8152ddb9a39dbe0306f760e0fb3",
         ),
     ];
     for ((ext, data), (raw, packed)) in fixtures().into_iter().zip(expected) {
@@ -267,13 +267,13 @@ fn play_the_score_and_jump_to_its_second_order() {
     }
 }
 
-// Reframe a single module independently, so a valid digest and a valid zlib
+// Reframe a single module independently, so a valid digest and a valid Zstd
 // stream cannot mask a missing reader-side structural check.
 fn replace_block(rom: &[u8], data: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let word = |at| u32::from_le_bytes(rom[at..at + 4].try_into().unwrap()) as usize;
     let mut result = rom[..20 + word(8) + word(12)].to_vec();
     result[4] = 5;
-    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(data, 1);
+    let compressed = frame::encode(data, 9);
     let mut block = b"\x01\x05theme\x00".to_vec();
     block.extend((data.len() as u32).to_le_bytes());
     block.extend((compressed.len() as u32).to_le_bytes());
@@ -401,8 +401,8 @@ fn review_canonical_payloads() {
             block.splice(..8, *b"\x02\x01a\0\x01b\0");
             if let Some(data) = second {
                 block[6] = 1;
-                // Different zlib encodings must not disguise equal native bytes.
-                let compressed = miniz_oxide::deflate::compress_to_vec_zlib(data, 0);
+                // Different Zstd encodings must not disguise equal native bytes.
+                let compressed = frame::encode(data, 0);
                 assert_ne!(&block[15..], compressed);
                 block.extend((data.len() as u32).to_le_bytes());
                 block.extend((compressed.len() as u32).to_le_bytes());
@@ -591,11 +591,11 @@ fn aliases_and_catalog() {
     let first = build(dir).unwrap();
     let report = first.report();
     assert_eq!(report.trackers.resident, 10 + 9 + song.len());
-    assert_eq!(report.trackers.stored, 10 + 8 + 67 + 32);
+    assert_eq!(report.trackers.stored, 10 + 8 + 52 + 32);
     assert!(
         report
             .to_string()
-            .contains("trackers original=4280 compiled=2140 stored=117 metadata=50 resident=2159")
+            .contains("trackers original=4280 compiled=2140 stored=102 metadata=50 resident=2159")
     );
     assert_eq!(report.to_string().matches("alias=a").count(), 2);
     assert_eq!(
@@ -671,12 +671,30 @@ fn aliases_and_catalog() {
 #[test]
 fn tracker_ceiling() {
     let c = Case::empty("tracker-limit");
-    let dir = &c.root;
+    check_ceiling(&c.root, "", |_| {});
+}
+
+// The tracker directory carries an uncompressed ID. Vary only its length to
+// hit three adjacent final sizes, even when the soundtrack compresses well.
+pub(super) fn check_ceiling(dir: &Path, audio: &str, check: impl Fn(&ax_core::cartridge::Rom<'_>)) {
     fs::write(dir.join("main.luau"), ENTRY).unwrap();
+    fs::write(dir.join("ax.toml"), format!("{CONFIG}{audio}")).unwrap();
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    let base = build(dir).unwrap();
+    if !audio.is_empty() {
+        assert!(base.report().packed_bytes() > MAX_PACKAGED_BYTES);
+        assert!(base.bytes().len() < MAX_PACKAGED_BYTES);
+        slot.read_rom(base.bytes(), None).unwrap();
+        check(slot.installed().unwrap());
+    }
+    let overhead = base.bytes().len();
+    drop(base);
     let mut song = fixtures()[3].1.clone();
     song.truncate(358);
     let mut seed = 12345u32;
-    let n = MAX_PACKAGED_BYTES - 16556;
+    // Leave space for directory, Zstd block headers, and a short mode-neutral ID.
+    let n = MAX_PACKAGED_BYTES - overhead - 820;
     song[250..254].copy_from_slice(&(n as u32).to_le_bytes());
     for _ in 0..n {
         seed ^= seed << 13;
@@ -685,19 +703,21 @@ fn tracker_ceiling() {
         song.push(seed as u8);
     }
     fs::write(dir.join("song.it"), &song).unwrap();
-    let b = Budgets::new(32 << 20);
-    let mut slot = CartridgeSlot::new(&b);
     let output = dir.join("game.axrom");
     let mut last = String::new();
-    // Vary only ID metadata around the complete compressed file ceiling.
-    for (extra, size) in [(12, 16_777_215), (13, MAX_PACKAGED_BYTES), (14, 16_777_217)] {
-        let id = format!("theme{}", "x".repeat(extra));
+    let export = |id: &str| {
         fs::write(
             dir.join("ax.toml"),
-            format!("{CONFIG}[trackers]\n{id}='song.it'"),
+            format!("{CONFIG}{audio}\n[trackers]\n{id}='song.it'"),
         )
         .unwrap();
-        let candidate = build(dir).unwrap();
+        build(dir).unwrap()
+    };
+    let len = MAX_PACKAGED_BYTES + 1 - export("t").bytes().len();
+    assert!((2..=31).contains(&len), "boundary ID length {len}");
+    for size in MAX_PACKAGED_BYTES - 1..=MAX_PACKAGED_BYTES + 1 {
+        let id = "t".repeat(len + size - MAX_PACKAGED_BYTES);
+        let candidate = export(&id);
         let report = candidate.report();
         println!("{report}");
         assert_eq!(candidate.bytes().len(), size);
@@ -708,6 +728,7 @@ fn tracker_ceiling() {
             slot.read_rom(fs::File::open(&output).unwrap(), None)
                 .unwrap();
             assert_eq!(slot.installed().unwrap().tracker(&id).unwrap(), song);
+            check(slot.installed().unwrap());
             last = hash(&output);
         } else {
             assert!(
@@ -720,6 +741,7 @@ fn tracker_ceiling() {
             assert!(slot.read_rom(candidate.bytes(), None).is_err());
             slot.read_rom(fs::File::open(&output).unwrap(), None)
                 .unwrap();
+            check(slot.installed().unwrap());
         }
     }
 }

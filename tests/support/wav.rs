@@ -47,11 +47,11 @@ fn moved_wav() {
     for (hz, expected) in [
         (
             440,
-            "0343b823cc3cb2bab3125994f7a80c15e9c9c8e5827c57bd2a247de124cdd3c3",
+            "307054e17f3ffcd85cba15baf876eb645dc0b443a2878b6440ca75a738d0eccf",
         ),
         (
             880,
-            "78fb92b50870573143c7b16f664700c9aab941f3d306ca47345fca9ff66caaf2",
+            "5e39175cf4c27b7f28dae4ee31eb47a2129bca933666ab7b07357ea130731ab0",
         ),
     ] {
         fs::create_dir(&dir).unwrap();
@@ -64,7 +64,10 @@ fn moved_wav() {
         let elapsed = start.elapsed();
         let rom = hash(&path);
         assert_eq!(rom, expected);
-        assert!(report.contains("streams original=179241 packets=10921 index=264 loops=16 metadata=79 stored=11280 resident=11248"));
+        let stored = fs::metadata(&path).unwrap().len() as usize
+            - frame::script_end(&fs::read(&path).unwrap())
+            - 12;
+        assert!(report.contains(&format!("streams original=179241 packets=10921 index=264 loops=16 metadata=79 stored={stored} resident=11248")));
         println!(
             "{hz} Hz source={} ROM={rom} CLI={elapsed:?}\n{report}",
             hash(dir.join("theme.wav"))
@@ -117,8 +120,8 @@ fn settings_and_recovery() {
     assert!(assets[1].packets > assets[0].packets);
     assert_eq!(assets[1].original, 0);
     assert_eq!(
-        cart.report().streams.stored,
-        33 + assets
+        cart.report().streams.resident,
+        1 + assets
             .iter()
             .map(|a| 11 + a.id.len() + a.packets + a.index + if a.alias.is_none() { 15 } else { 0 })
             .sum::<usize>()
@@ -445,26 +448,15 @@ fn sample_bank() {
     );
     drop(pressure);
     // Mutate a valid export and repair the checksum to reach the structural reader.
-    let sample = bytes.windows(4).position(|w| w == b"qoaf").unwrap();
-    let start = sample - 4 - 14 - 5;
+    let start = frame::script_end(bytes) + 4;
+    let sample = start + 5 + 14 + 4;
     let end = start + effects.stored - 32;
-    let alias = sample + effects.assets[0].compiled;
-    for (at, bad) in [
-        (start, 2),
-        (start + 1, 255),
-        (sample - 4, 1),
-        (sample, 0),
-        (sample + 4, 255),
-        (sample + 8, 3),
-        (sample + 9, 255),
-        (sample + 12, 0),
-        (sample + 14, 0),
-        (alias - 1, 1),
-        (alias + 2, 2),
-        (alias + 13, 1),
-    ] {
-        let mut damaged = bytes.to_vec();
-        damaged[at] = bad;
+    let alias = start + 5 + effects.assets[0].stored;
+    let raw = zstd::stream::decode_all(&bytes[sample..alias]).unwrap();
+    assert_eq!(raw.len(), effects.assets[0].compiled);
+    let mut reject = |mut damaged: Vec<u8>, at| {
+        let end = damaged.len() - (bytes.len() - end);
+        damaged[start - 4..start].copy_from_slice(&((end - start + 32) as u32).to_le_bytes());
         let digest = Sha256::digest(&damaged[start..end]);
         damaged[end..end + 32].copy_from_slice(&digest);
         assert!(slot.read_rom(damaged.as_slice(), None).is_err(), "{at}");
@@ -474,6 +466,32 @@ fn sample_bank() {
         );
         assert_eq!(budgets.usage(Pool::Resident).live, live);
         assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+    };
+    // Corrupt bank metadata separately from the QOA bytes inside the frame.
+    for (at, bad) in [
+        (start, 2),
+        (start + 1, 255),
+        (sample - 4, 1),
+        (alias + 2, 2),
+        (alias + 13, 1),
+    ] {
+        let mut damaged = bytes.to_vec();
+        damaged[at] = bad;
+        reject(damaged, at);
+    }
+    for (at, bad) in [
+        (0, 0),
+        (4, 255),
+        (8, 3),
+        (9, 255),
+        (12, 0),
+        (14, 0),
+        (raw.len() - 1, 1),
+    ] {
+        let mut damaged = bytes.to_vec();
+        assert_ne!(raw[at], bad);
+        frame::edit(&mut damaged, sample, |qoa| qoa[at] = bad);
+        reject(damaged, at);
     }
     slot.read_rom(bytes, None).unwrap();
     slot.unload();
@@ -501,9 +519,12 @@ fn qoa_landmarks() {
             ),
         );
         let cart = build(dir).unwrap();
-        let offset = cart.bytes().windows(4).position(|w| w == b"qoaf").unwrap();
-        let size = cart.report().samples.assets[0].compiled;
-        fs::write(&qoa, &cart.bytes()[offset..offset + size]).unwrap();
+        let fx = &cart.report().samples.assets[0];
+        let start = frame::script_end(cart.bytes()) + 4 + 5;
+        let offset = start + 13 + fx.id.len() + 4;
+        let data = zstd::stream::decode_all(&cart.bytes()[offset..start + fx.stored]).unwrap();
+        assert_eq!(data.len(), fx.compiled);
+        fs::write(&qoa, data).unwrap();
         let output = std::process::Command::new("ffmpeg")
             .args(["-v", "error", "-nostdin", "-i"])
             .arg(&qoa)

@@ -1,9 +1,9 @@
 //! Effect directory and per-ID receipts. Aliases point at their first owner,
 //! so a different loop neither re-encodes nor retains a second sample.
 use super::{Input, MEMORY, wav::Wave};
-use crate::cartridge::{MAX_PACKAGED_BYTES, qoa, samples};
+use crate::cartridge::{budget::RESIDENT_BYTES, codec, qoa, samples};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, io::Write};
 
 #[derive(Debug, Default)]
 pub struct SampleReport {
@@ -12,6 +12,7 @@ pub struct SampleReport {
     pub resident: usize,
     pub decode_work_bytes: usize,
     pub pcm_bytes: usize,
+    pub(in crate::cartridge::export) payload_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -67,7 +68,7 @@ impl fmt::Display for SampleReport {
         writeln!(
             f,
             "samples original={original} compiled={compiled} metadata={} stored={} pcm16={} resident={} admission_scratch={}",
-            self.stored - compiled,
+            self.stored - self.payload_bytes,
             self.stored,
             self.pcm_bytes,
             self.resident,
@@ -116,50 +117,56 @@ impl<'a> Effects<'a> {
         };
         let key = (input.name.as_str(), spec.rate, spec.channels);
         let index = self.report.assets.len();
-        let mut bytes = Vec::new();
-        let owner = if let Some(&owner) = self.recipes.get(&key) {
-            owner
-        } else {
-            // QOA is fixed-rate and stored verbatim. Check the chosen output
-            // before spending time on an effect that cannot fit even by itself.
-            if spec.encoded_len() > MAX_PACKAGED_BYTES {
-                return Err(
-                    "QOA alone exceeds the 16 MiB cartridge. Use [streams], reduce sample_rate or choose mono",
-                );
-            }
-            if spec.encoded_len() > available {
-                return Err(MEMORY);
-            }
-            bytes = wave.sample(spec)?;
-            digest = wave.finish()?;
-            let owner = *self
-                .unique
-                .entry(Sha256::digest(&bytes).into())
-                .or_insert(index);
-            self.recipes.insert(key, owner);
-            owner
-        };
         let row = 1 + id.len() + 4 + 8;
-        let added = row + if owner == index { 4 + bytes.len() } else { 0 };
-        if bytes.capacity() + added > available {
+        if row > available {
             return Err(MEMORY);
         }
-        v.try_reserve(added).map_err(|_| MEMORY)?;
         let at = v.len();
+        v.try_reserve(row).map_err(|_| MEMORY)?;
         v.push(id.len() as u8);
         v.extend(id.as_bytes());
-        v.extend((owner as u32).to_le_bytes());
+        let owner_at = v.len();
+        v.extend([0; 4]);
         v.extend(input.range.start.to_le_bytes());
         v.extend(input.range.end.to_le_bytes());
         let mut compiled = 0;
         let mut pcm_bytes = 0;
-        if owner == index {
-            compiled = bytes.len();
-            pcm_bytes = spec.pcm_len() * 2;
-            v.extend((compiled as u32).to_le_bytes());
-            v.extend(bytes);
-            self.report.pcm_bytes += pcm_bytes;
-        }
+        let owner = if let Some(&owner) = self.recipes.get(&key) {
+            owner
+        } else {
+            if spec.pcm_len() > RESIDENT_BYTES / 2 {
+                return Err(
+                    "sample exceeds decoded resident budget. Use [streams], reduce sample_rate or choose mono",
+                );
+            }
+            if row + 4 + zstd::zstd_safe::compress_bound(spec.encoded_len()) > available {
+                return Err(MEMORY);
+            }
+            let size_at = v.len();
+            v.extend([0; 4]);
+            let mut sink = codec::encoder(v, spec.encoded_len())?;
+            let mut hash = Sha256::new();
+            wave.sample(spec, |frame| {
+                hash.update(frame);
+                sink.write_all(frame).map_err(|_| codec::ENCODE)
+            })?;
+            sink.finish().map_err(|_| codec::ENCODE)?;
+            digest = wave.finish()?;
+            let owner = *self.unique.entry(hash.finalize().into()).or_insert(index);
+            self.recipes.insert(key, owner);
+            if owner == index {
+                let size = v.len() - size_at - 4;
+                v[size_at..size_at + 4].copy_from_slice(&(size as u32).to_le_bytes());
+                self.report.payload_bytes += size;
+                compiled = spec.encoded_len();
+                pcm_bytes = spec.pcm_len() * 2;
+                self.report.pcm_bytes += pcm_bytes;
+            } else {
+                v.truncate(size_at);
+            }
+            owner
+        };
+        v[owner_at..owner_at + 4].copy_from_slice(&(owner as u32).to_le_bytes());
         self.report.assets.push(SampleCost {
             id: id.to_owned(),
             name: input.name.clone(),

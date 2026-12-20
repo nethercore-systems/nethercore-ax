@@ -1,4 +1,4 @@
-//! Mesh-v12: one bounded zlib stream. Installed meshes use the ordinary float layouts.
+//! Mesh-v12: one bounded Zstd frame. Installed meshes use the ordinary float layouts.
 use super::{HEADER, SKIN_SURFACE, SKINNED, SMOOTH, STATIC, SURFACE, StaticMesh, point, valid_id};
 use glam::DVec3;
 use sha2::{Digest, Sha256};
@@ -118,10 +118,6 @@ fn compress(
     tail: &[u8],
     uv: &[Range],
 ) -> Result<Vec<u8>> {
-    use miniz_oxide::deflate::core::{
-        CompressorOxide, TDEFLFlush, TDEFLStatus, compress_to_output,
-    };
-
     #[cfg(test)]
     COMPRESSIONS.set(COMPRESSIONS.get() + 1);
     let mut bytes = header.to_vec();
@@ -137,25 +133,8 @@ fn compress(
         bytes.extend(r.0.to_le_bytes());
         bytes.extend(r.1.to_le_bytes());
     }
-    // Feed unchanged image and skin data directly from the float record.
-    // The Vec convenience API also allocates half the input size up front.
-    let mut encoder = CompressorOxide::default();
-    encoder.set_format_and_level(miniz_oxide::DataFormat::Zlib, 1);
-    let mut write = |data: &[u8]| {
-        bytes.extend_from_slice(data);
-        true
-    };
-    if !body.is_empty()
-        && compress_to_output(&mut encoder, body, TDEFLFlush::None, &mut write)
-            != (TDEFLStatus::Okay, body.len())
-    {
-        return Err("mesh compression failed");
-    }
-    if compress_to_output(&mut encoder, tail, TDEFLFlush::Finish, write)
-        != (TDEFLStatus::Done, tail.len())
-    {
-        return Err("mesh compression failed");
-    }
+    // Keep image and skin data in the caller's allocation.
+    super::super::codec::encode(&mut bytes, &[body, tail])?;
     bytes.extend(Sha256::digest(&bytes));
     Ok(bytes)
 }
@@ -566,6 +545,10 @@ pub(crate) struct Record<'a> {
 pub(crate) const SCRATCH: usize = size_of::<Record>() + SKIN_SURFACE + size_of::<[DVec3; 4]>();
 
 impl<'a> Record<'a> {
+    pub fn packed_len(&self, stored: usize) -> usize {
+        stored - self.stream.len() + self.expanded
+    }
+
     pub fn geometry_bytes(&self) -> usize {
         // parse has already checked the full resident size.
         self.vertices * self.target + self.indices * 4
@@ -681,7 +664,7 @@ impl<'a> Record<'a> {
         let (header, body) = bytes.split_at_mut(self.header.len());
         header.copy_from_slice(self.header);
         header[..4].copy_from_slice(&[self.header[2] & !COLOR, 0, self.target as u8, 0]);
-        super::super::reader::inflate(self.stream, &mut body[..self.expanded])?;
+        super::super::codec::decode(self.stream, &mut body[..self.expanded])?;
         if self.target == self.stride {
             return Ok(());
         }

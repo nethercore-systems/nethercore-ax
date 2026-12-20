@@ -11,10 +11,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Independently specified schema-1 records and the standard zlib "hello" vector.
-const V2: &[u8] = b"AXCR\x02\0\x01\0\x11\0\0\0\x0d\0\0\0\
+#[path = "support/frame.rs"]
+mod frame;
+
+// Independent schema-1 record and Python compression.zstd "hello" vector.
+const V2: &[u8] = b"AXZ1\x02\0\x01\0\x11\0\0\0\x12\0\0\0\
     \x01\0\x01\0\0\0\0\0\0\x04duel\x01\x02\0\
-    \x05\0\0\0\x78\x9c\xcb\x48\xcd\xc9\xc9\x07\x00\x06\x2c\x02\x15";
+    \x05\0\0\0\x28\xb5\x2f\xfd\x24\x05\x29\x00\x00\x68\x65\x6c\x6c\x6f\xa3\x6d\x9f\x88";
 
 #[test]
 fn compressed_admission_is_exact_and_recoverable() {
@@ -25,7 +28,7 @@ fn compressed_admission_is_exact_and_recoverable() {
     assert_eq!(b.usage(Resident).live, 22);
     let peak = b.usage(Temporary).peak;
     println!("compressed admission temporary peak {peak}");
-    assert!(peak >= 16_777_217 + size_of::<miniz_oxide::inflate::core::DecompressorOxide>());
+    assert!(peak >= 16_777_217 + zstd::zstd_safe::DCtx::create().sizeof());
     let scratch = b.reserve(Temporary, (32 << 20) - peak).unwrap();
     let assets = b.reserve(Resident, (256 << 20) - 44).unwrap();
     for pool in [Temporary, Resident] {
@@ -48,19 +51,41 @@ fn compressed_admission_is_exact_and_recoverable() {
     }
     for (at, value) in [
         (4, 3),
-        (12, 12),
-        (12, 14),
+        (12, 17),
+        (12, 19),
         (25, 255),
         (33, 0),
         (33, 4),
         (33, 6),
         (37, 0),
-        (49, 0),
+        (41, 0x20),
+        (54, 0),
     ] {
         let mut bad = V2.to_vec();
         bad[at] = value;
         assert!(slot.read_rom(&bad[..], None).is_err(), "{at}");
     }
+    // Valid Zstd streams still need both the frame checksum and content size.
+    let mut unknown = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+    unknown.include_checksum(true).unwrap();
+    std::io::Write::write_all(&mut unknown, b"hello").unwrap();
+    for frame in [
+        zstd::bulk::compress(b"hello", 1).unwrap(),
+        unknown.finish().unwrap(),
+    ] {
+        let mut cart = V2[..37].to_vec();
+        cart[12] = frame.len() as u8;
+        cart.extend(frame);
+        assert!(slot.read_rom(cart.as_slice(), None).is_err());
+    }
+    let mut old = V2.to_vec();
+    old[..4].copy_from_slice(b"AXCR");
+    assert!(
+        slot.read_rom(old.as_slice(), None)
+            .unwrap_err()
+            .to_string()
+            .contains("Re-export")
+    );
     for extra in [&b"x"[..], &V2[37..]] {
         let mut bad = V2.to_vec();
         bad.extend(extra);
@@ -69,7 +94,7 @@ fn compressed_admission_is_exact_and_recoverable() {
     }
     for source in [&b"\xff"[..], b"\x09\x03duel", b" \x1bLua", b"x\0"] {
         let mut bad = V2[..37].to_vec();
-        bad.extend(miniz_oxide::deflate::compress_to_vec_zlib(source, 1));
+        bad.extend(frame::encode(source, 1));
         bad[12] = (bad.len() - 37) as u8;
         bad[33] = source.len() as u8;
         assert!(slot.read_rom(&bad[..], None).is_err());
@@ -225,7 +250,7 @@ fn devkit_matches_direct_build_and_failed_publication() {
     let atlas = build(&dir).unwrap();
     let full = cli(&dir, &output, true);
     assert_eq!(full, format!("{atlas}\n"));
-    let row = format!("atlas riders.png id=3 original={original} compiled=512 stored=524\n");
+    let row = format!("atlas riders.png id=3 original={original} compiled=512 stored=shared\n");
     assert!(full.contains(&row));
     assert_eq!(full.replace(&row, ""), format!("{}\n", atlas.report()));
 
@@ -269,11 +294,10 @@ fn devkit_matches_direct_build_and_failed_publication() {
 
 #[test]
 fn independent_writer_bytes() {
-    // Fixed DEFLATE payload from `printf 'return 7' | gzip -n` (strip 10 + 8),
-    // zlib fast header and Adler A=760, B=3813. No AX or miniz encoder as oracle.
-    let expected = b"AXCR\x02\0\x01\0\x11\0\0\0\x10\0\0\0\
+    // Independent Zstd frame generated with Python compression.zstd and checksum_flag=1.
+    let expected = b"AXZ1\x02\0\x01\0\x11\0\0\0\x15\0\0\0\
         \x01\0\x01\0\0\0\0\0\0\x04duel\x01\x02\0\
-        \x08\0\0\0\x78\x01\x2b\x4a\x2d\x29\x2d\xca\x53\x30\x07\x00\x0e\xe5\x02\xf8";
+        \x08\0\0\0\x28\xb5\x2f\xfd\x24\x08\x41\x00\x00\x72\x65\x74\x75\x72\x6e\x20\x37\xef\x52\xf4\x66";
     let dir = project("identity");
     fs::write(dir.join("main.luau"), "return 7").unwrap();
     let output = dir.join("game.axrom");
@@ -283,7 +307,7 @@ fn independent_writer_bytes() {
     assert!(report.contains("main.luau: remove unused text"));
     // Independent known output for both declaration orders, not just equality
     // between two local builds. Same source, different manifest and duration.
-    let prefix = b"AXCR\x02\0\x01\0\x1d\0\0\0\x10\0\0\0\
+    let prefix = b"AXZ1\x02\0\x01\0\x1d\0\0\0\x15\0\0\0\
         \x01\0\x02\0\x01\x78\x56\x34\x12\x01a\x01\x01\0\
         \x05teams\x03\x02\0\x03\0\x03\x02\x01\x02";
     for modes in [
@@ -312,17 +336,18 @@ fn inclusive_finished_file_sizes() {
     let mut source = format!("{ENTRY}--");
     let mut good = Vec::new();
     let mut seed = 12345u32;
-    for _ in 0..22_249_366 {
+    for _ in 0..22_364_119 {
         seed ^= seed << 13;
         seed ^= seed >> 17;
         seed ^= seed << 5;
         source.push(char::from(b'0' + (seed & 63) as u8));
     }
     fs::write(dir.join("main.luau"), &source).unwrap();
+    const EXACT: &str = "duel-123456789012";
     for (id, n) in [
-        ("duel-123456789", 16_777_215usize),
-        ("duel-1234567890", 16_777_216),
-        ("duel-12345678901", 16_777_217),
+        ("duel-12345678901", 16_777_215usize),
+        (EXACT, 16_777_216),
+        ("duel-1234567890123", 16_777_217),
     ] {
         let config = PROJECT.replace("duel", id);
         fs::write(dir.join("ax.toml"), &config).unwrap();
@@ -374,11 +399,11 @@ fn inclusive_finished_file_sizes() {
         }
     }
     // Add the actual mesh to the exact-fit script. Its checksum counts too.
-    let config = PROJECT.replace("duel", "duel-1234567890");
+    let config = PROJECT.replace("duel", EXACT);
     fs::write(dir.join("ax.toml"), format!("mesh='pickup'\n{config}")).unwrap();
     fs::copy("examples/pickup/mesh.json", dir.join("mesh.json")).unwrap();
     let report = cli(&dir, &output, false);
-    assert!(report.contains("encoding=compact-static-v12") && report.contains("over=118"));
+    assert!(report.contains("encoding=compact-static-v12") && report.contains("over=135"));
     assert_eq!(fs::read(&output).unwrap(), good);
     fs::remove_dir_all(dir).unwrap();
 }
@@ -390,8 +415,8 @@ fn editable_duel_and_reordered_declarations() {
     let report = cli(Path::new("examples/duel"), &output, true);
     println!("{report}");
     let first = fs::read(&output).unwrap();
-    assert_eq!(first.len(), 243);
-    assert!(report.contains("final=243 remaining=16776973"));
+    assert_eq!(first.len(), 246);
+    assert!(report.contains("final=246 remaining=16776970"));
     let budgets = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&budgets);
     slot.read_rom(File::open(&output).unwrap(), None).unwrap();
@@ -531,13 +556,15 @@ fn records_validate_before_publish_and_resident_allocation() {
     slot.read_rom(good.as_slice(), None).unwrap();
     let admission = start.elapsed();
     let word = |at| u32::from_le_bytes(good[at..at + 4].try_into().unwrap()) as usize;
-    let len_at = 20 + word(8) + word(12);
+    let len_at = frame::script_end(&good);
     let len = word(len_at);
     let at = len_at + 4;
-    assert_eq!(good.len(), at + len + 118);
-    let resident = entry.len() + 35 + len + 151;
+    assert_eq!(good.len(), at + len + 135);
+    let scene = zstd::stream::decode_all(&good[at..at + len]).unwrap();
+    let raw = scene.len();
+    let resident = entry.len() + 35 + raw + 151;
     assert!(report.contains(&format!(
-        "scene ax.toml compiled={len} stored={len} resident={len}"
+        "scene ax.toml compiled={raw} stored={len} resident={raw}"
     )));
     assert!(report.contains(&format!("container=24 resident={resident} upload=108")));
     let live = || [Resident, PlannedGraphics, Temporary].map(|p| budgets.usage(p).live);
@@ -554,7 +581,9 @@ fn records_validate_before_publish_and_resident_allocation() {
             err.contains(cause) && err.len() < 120,
             "{err}, expected {cause}"
         );
-        assert_eq!(budgets.usage(Resident), baseline);
+        // A compressed scene needs its own destination to validate. No
+        // other resident payloads should be acquired on this failing path.
+        assert!(budgets.usage(Resident).peak <= baseline.live + raw);
         assert_eq!(live(), [resident, 108, 0]);
         assert_eq!(slot.installed().unwrap().source(), entry);
     };
@@ -564,12 +593,12 @@ fn records_validate_before_publish_and_resident_allocation() {
     reject(&bad, "scene length");
     let directory =
         b"\x01\x03\x04east\x04lane\x04west\x03\x06amount\x01\x0bpickup type\x02\x05start\x03";
-    assert!(good[at..].starts_with(directory));
+    assert!(scene.starts_with(directory));
     let east = directory.len();
     let basis = east + b"\x01\x06pickup".len();
     let props = basis + 48;
     let lane = props + 1 + 10 + 3 + "healthpack".len();
-    assert_eq!(&good[at + lane..at + lane + 2], &[2, 0]);
+    assert_eq!(&scene[lane..lane + 2], &[2, 0]);
     for (offset, replacement, cause) in [
         (1, &[255][..], "count"),
         (2, &[255], "scene"),
@@ -589,7 +618,9 @@ fn records_validate_before_publish_and_resident_allocation() {
         (lane + 53, &[3], "unknown scene record"),
     ] {
         let mut bad = good.clone();
-        bad[at + offset..at + offset + replacement.len()].copy_from_slice(replacement);
+        frame::edit(&mut bad, at, |raw| {
+            raw[offset..offset + replacement.len()].copy_from_slice(replacement)
+        });
         reject(&bad, cause);
     }
     for (pool, free) in [
@@ -735,7 +766,7 @@ fn gltf_packed_export_and_recovery() {
     let export = start.elapsed();
     let good = fs::read(&output).unwrap();
     assert!(report.contains(&format!(
-        "mesh mesh.glb id=pickup encoding=compact-static-v12 original={} compiled=151 stored=118 resident=151 planned_gpu=108",
+        "mesh mesh.glb id=pickup encoding=compact-static-v12 original={} compiled=151 stored=135 resident=151 planned_gpu=108",
         packed.len()
     )));
     let budgets = Budgets::new(32 << 20);
@@ -858,7 +889,7 @@ fn gltf_static_mesh_export_and_recovery() {
     let export = start.elapsed();
     let good = fs::read(&output).unwrap();
     assert!(report.contains(&format!(
-        "mesh mesh.gltf id=pickup encoding=compact-static-v12 original={} compiled=151 stored=118 resident=151 planned_gpu=108",
+        "mesh mesh.gltf id=pickup encoding=compact-static-v12 original={} compiled=151 stored=135 resident=151 planned_gpu=108",
         text.len() + data.len()
     )));
     let budgets = Budgets::new(32 << 20);
@@ -987,17 +1018,14 @@ fn gltf_static_mesh_export_and_recovery() {
     drop(groups);
     // Reseal the directory so the ownership checks run past the checksum.
     let at = pair.bytes().len() - pair.report().model_stored;
-    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(
-        &pair.bytes()[at + 4..pair.bytes().len() - 32],
-    )
-    .unwrap();
+    let raw = zstd::stream::decode_all(&pair.bytes()[at + 4..pair.bytes().len() - 32]).unwrap();
     let live = || [Resident, Temporary, PlannedGraphics].map(|p| budgets.usage(p).live);
     let before = live();
     for (offset, word) in [(4, 1u32), (8, 0), (20, 1), (24, 1), (24, 3)] {
         let mut dir = raw.clone();
         dir[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
         let mut cart = pair.bytes()[..at + 4].to_vec();
-        cart.extend(miniz_oxide::deflate::compress_to_vec_zlib(&dir, 1));
+        cart.extend(frame::encode(&dir, 1));
         cart.extend(Sha256::digest(&cart[at..]));
         assert!(slot.read_rom(cart.as_slice(), None).is_err());
         assert_eq!(before, live());
@@ -1307,9 +1335,9 @@ fn static_mesh_clean_exports_and_recovery() {
     let view = rom.mesh().unwrap();
     assert_pickup_geometry(&view);
     let c = u32::from_le_bytes(good[12..16].try_into().unwrap()) as usize;
-    assert_eq!(good.len(), 20 + 35 + c + 118);
+    assert_eq!(good.len(), 20 + 35 + c + 135);
     assert!(report.contains(&format!(
-        "mesh mesh.json id=pickup encoding=compact-static-v12 original={} compiled=151 stored=118 resident=151 planned_gpu=108",
+        "mesh mesh.json id=pickup encoding=compact-static-v12 original={} compiled=151 stored=135 resident=151 planned_gpu=108",
         mesh.len()
     )));
     let resident = source.len() + 35 + 151;
@@ -1406,8 +1434,7 @@ fn surface_mesh_charges_and_recovers() {
         .to_vec();
     assert_eq!(&original[48..64], &1f32.to_le_bytes().repeat(4));
     let stream = at + 38 + 4 + 16;
-    let body =
-        miniz_oxide::inflate::decompress_to_vec_zlib(&good[stream..good.len() - 32]).unwrap();
+    let body = zstd::stream::decode_all(&good[stream..good.len() - 32]).unwrap();
     let images = 3 * 16 + 3 * 2;
     for (offset, value) in [
         (images, 0u32),
@@ -1419,7 +1446,7 @@ fn surface_mesh_charges_and_recovers() {
         let mut bad = good[..stream].to_vec();
         let mut raw = body.clone();
         raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-        bad.extend(miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1));
+        bad.extend(frame::encode(&raw, 1));
         bad.extend(Sha256::digest(&bad[at..]));
         let err = slot.read_rom(&bad[..], None).unwrap_err();
         assert!(!err.to_string().contains("checksum"));
@@ -1470,7 +1497,7 @@ fn static_mesh_winding_survives_cancellation() {
     let output = dir.join("game.axrom");
     cli(&dir, &output, true);
     let good = fs::read(&output).unwrap();
-    let at = good.len() - 118;
+    let at = frame::script_end(&good);
     let budgets = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&budgets);
     slot.read_rom(good.as_slice(), None).unwrap();
@@ -1519,7 +1546,7 @@ fn static_mesh_winding_survives_cancellation() {
                     .collect();
                 body.extend(indices.into_iter().flat_map(u32::to_le_bytes));
                 rom.extend((body.len() as u32).to_le_bytes());
-                rom.extend(miniz_oxide::deflate::compress_to_vec_zlib(&body, 1));
+                rom.extend(frame::encode(&body, 1));
                 rom.extend(Sha256::digest(&rom[at..]));
                 let admission = slot.read_rom(rom.as_slice(), None);
                 let report = cli(&dir, &output, valid);
@@ -1604,8 +1631,7 @@ fn static_mesh_preflight_before_reservations() {
     }
     // A malformed header never allocates. Invalid decoded indices and
     // false extrema can only be checked once the vertex stream is available.
-    let body =
-        miniz_oxide::inflate::decompress_to_vec_zlib(&good[at + 47..good.len() - 32]).unwrap();
+    let body = zstd::stream::decode_all(&good[at + 47..good.len() - 32]).unwrap();
     assert_eq!(body.len(), 5 * 6 + 12 * 2);
     for (offset, value, why) in [
         (2, 0u16, "bounds"),
@@ -1618,7 +1644,7 @@ fn static_mesh_preflight_before_reservations() {
         let mut raw = body.clone();
         raw[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
         let mut bad = good[..at + 47].to_vec();
-        bad.extend(miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1));
+        bad.extend(frame::encode(&raw, 1));
         bad.extend(Sha256::digest(&bad[at..]));
         let error = slot.read_rom(&bad[..], None).unwrap_err();
         assert!(error.to_string().contains(why), "{error}");
@@ -1632,7 +1658,7 @@ fn static_mesh_preflight_before_reservations() {
         slot.read_rom(corrupt_script.as_slice(), None)
             .unwrap_err()
             .to_string()
-            .contains("zlib")
+            .contains("Zstd")
     );
     assert_eq!(b.usage(PlannedGraphics).peak, 216);
     assert_eq!(b.usage(PlannedGraphics).live, 108);

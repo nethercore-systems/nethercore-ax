@@ -2,6 +2,7 @@
 //! The encoder analyzes each scale using the very same predictor as the decoder.
 const SLICE: usize = 20;
 const FRAME: usize = SLICE * 256;
+pub(super) const MAX_FRAME_BYTES: usize = 8 + 2 * (16 + 8 * 256);
 const INVALID: &str = "invalid or truncated static QOA sample";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -165,8 +166,9 @@ fn clamp(x: i32) -> i16 {
 
 pub(super) fn encode(
     format: Format,
+    mut emit: impl FnMut(&[u8]) -> Result<(), &'static str>,
     mut read: impl FnMut(&mut [i16]) -> Result<(), &'static str>,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<(), &'static str> {
     let Format {
         channels, frames, ..
     } = format;
@@ -177,17 +179,18 @@ pub(super) fn encode(
     }; 2];
     let mut bytes = Vec::new();
     let mut left = frames as usize;
-    let size = format.encoded_len();
     bytes
-        .try_reserve_exact(size)
+        .try_reserve_exact(MAX_FRAME_BYTES)
         .map_err(|_| "cannot allocate QOA output")?;
     bytes.extend(b"qoaf");
     bytes.extend(frames.to_be_bytes());
+    emit(&bytes)?;
     let mut scratch = [0i16; FRAME * 2];
     while left > 0 {
         let n = left.min(FRAME);
         let block = &mut scratch[..n * channels];
         read(block)?;
+        bytes.clear();
         bytes.extend(format.format_word().to_be_bytes());
         bytes.extend((n as u16).to_be_bytes());
         bytes.extend((format.frame_size(n) as u16).to_be_bytes());
@@ -199,21 +202,25 @@ pub(super) fn encode(
                 bytes.extend(state.encode(&slice[channel..], channels).to_be_bytes());
             }
         }
+        emit(&bytes)?;
         left -= n;
     }
-    debug_assert_eq!(bytes.len(), size);
-    Ok(bytes)
+    Ok(())
 }
 
 // Check the complete slice before admission. The second pass decodes into
 // already charged storage. No file access, allocation or codec work at playback.
 pub(super) fn read(
-    mut data: &[u8],
+    mut data: impl std::io::Read,
+    remaining_pcm: usize,
     mut output: Option<&mut [i16]>,
 ) -> Result<Format, &'static str> {
-    let header = data.split_off(..8).ok_or(INVALID)?;
+    let mut header = [0; 8];
+    data.read_exact(&mut header).map_err(|_| INVALID)?;
     let frames = u32::from_be_bytes(header[4..].try_into().unwrap());
-    let desc = u32::from_be_bytes(*data.first_chunk::<4>().ok_or(INVALID)?);
+    let mut buf = [0; MAX_FRAME_BYTES];
+    data.read_exact(&mut buf[..4]).map_err(|_| INVALID)?;
+    let desc = u32::from_be_bytes(buf[..4].try_into().unwrap());
     let spec = Format {
         channels: (desc >> 24) as u8,
         rate: desc & 0x00ff_ffff,
@@ -227,12 +234,17 @@ pub(super) fn read(
     {
         return Err(INVALID);
     }
+    if spec.pcm_len() > remaining_pcm {
+        return Err("sample exceeds remaining resident budget");
+    }
     let channels = spec.channels as usize;
     let mut left = frames as usize;
     while left > 0 {
         let n = left.min(FRAME);
         let size = spec.frame_size(n);
-        let block = data.split_off(..size).ok_or(INVALID)?;
+        let block = &mut buf[..size];
+        let offset = if left == frames as usize { 4 } else { 0 };
+        data.read_exact(&mut block[offset..]).map_err(|_| INVALID)?;
         if block[..4] != desc.to_be_bytes()
             || block[4..6] != (n as u16).to_be_bytes()
             || block[6..8] != (size as u16).to_be_bytes()
@@ -264,7 +276,7 @@ pub(super) fn read(
         }
         left -= n;
     }
-    if !data.is_empty() {
+    if !matches!(data.read(&mut [0]), Ok(0)) {
         return Err(INVALID);
     }
     Ok(spec)

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+from random import Random
 import shutil
 import struct
 import subprocess as sp
@@ -538,7 +539,8 @@ def check_distribution(bin_dir, root, env):
     assert ledger['sizes']['globe'].startswith(f"Source {(catalog / 'globe/mesh.json').stat().st_size}   Compiled 426")
     run('export catalog ordinary.axrom')
     assert (root / 'ordinary.axrom').read_bytes() == (root / 'staged.axrom').read_bytes()
-    # Uncompressed RGBA8 dominates this mixed cart. One row decides admission.
+    # The five sheets decode to 16 MiB plus directory bytes. Zstd makes
+    # them fit. With less compressible art one row still decides admission.
     run('copy room atlas')
     atlas = root / 'atlas'
     run('export atlas plain.axrom')
@@ -549,32 +551,31 @@ def check_distribution(bin_dir, root, env):
         for i, rows in heights.items():
             (atlas / f'sheet{i}.png').write_bytes(png(None, (1024, rows), filtered=bytes(4097 * rows)))
             manifest.write(f'{i}="sheet{i}.png"\n')
-    run('export atlas kept.axrom')
-    kept = (root / 'kept.axrom').read_bytes()
-    # Room's own size is pinned by editable_room. Check the block header
-    # and each RGBA8 sheet against the actual size of the bare cartridge.
-    assert len(kept) == room + 4 + 4 * (12 + 1024 * 960 * 4)
-    with (atlas / 'ax.toml').open('a') as manifest:
         manifest.write('7="last.png"\n')
-    for width, height, code in [(1024, 256, 1), (65536, 1, 1), (1023, 256, 1), (1023, 255, 0)]:
-        pixels = bytes((4 * width + 1) * height)
-        (atlas / 'last.png').write_bytes(png(None, (width, height), filtered=pixels))
+    image = atlas / 'last.png'
+    kept = None
+    for width, height, code in [(1024, 256, 0), (65536, 1, 1), (2048, 2048, 1), (2048, 2047, 0)]:
+        rng = Random(7)
+        pixels = (b''.join(b'\0' + rng.randbytes(4 * width) for _ in range(height))
+                  if width == 2048 else bytes((4 * width + 1) * height))
+        image.write_bytes(png(None, (width, height), filtered=pixels))
         ordinary = run('export atlas kept.axrom', code)
         staged = run('export atlas staged.axrom --workshop', code).stdout
         if code:
-            assert (root / 'kept.axrom').read_bytes() == kept
-        if width >= 1024:  # Atlas guard, not a finished cartridge.
+            assert kept == (root / 'kept.axrom').read_bytes() == (root / 'staged.axrom').read_bytes()
+        if width == 65536:
             assert not ordinary.stdout and ordinary.stderr == b'ax-devkit: ' + staged + b'\n', ordinary
             assert b'final=' not in staged and staged.startswith(b'7: reduce atlas dimensions.\n')
-            if width == 1024:
-                assert b'atlas block=16777276 over=60' in staged, staged
-            else:
-                assert b'65536x1' in staged and b'over=' not in staged, staged
+            assert b'65536x1' in staged and b'over=' not in staged, staged
             report = project = staged
         else:
             report = ordinary.stdout
             project = staged if code else json.loads(staged)['report'].encode()
-            final = len(kept) + 12 + width * height * 4
+            block = next(line for line in report.splitlines() if line.startswith(b'atlases rgba8 '))
+            stored = int(block.split()[2].split(b'=')[1])
+            decoded = 5 * 12 + (1024 * sum(heights.values()) + width * height) * 4
+            assert f'resident={decoded} planned_gpu={decoded - 60}'.encode() in block
+            final = room + 4 + stored
             remaining = (16 << 20) - final
             balance = f'over={-remaining}' if code else f'remaining={remaining}'
             total = f'final={final} {balance}'.encode()
@@ -583,13 +584,15 @@ def check_distribution(bin_dir, root, env):
                 assert remaining < 0 and b'reduce atlas dimensions' in project
                 assert b'reduce atlas dimensions' in report, report
             else:
-                assert remaining >= 0 and (root / 'kept.axrom').stat().st_size == final
-                assert (root / 'kept.axrom').read_bytes() != kept
-        for i in range(7 if width >= 1024 else 3, 8):
+                kept = (root / 'kept.axrom').read_bytes()
+                assert remaining >= 0 and len(kept) == final and kept == (root / 'staged.axrom').read_bytes()
+                info = json.loads(run('inspect rom kept.axrom').stdout)['atlas_block']
+                assert (info['stored'], info['decoded']) == (stored, decoded)
+        for i in range(7 if width == 65536 else 3, 8):
             name = f'sheet{i}.png' if i < 7 else 'last.png'
             original = (atlas / name).stat().st_size
             compiled = 1024 * heights[i] * 4 if i < 7 else width * height * 4
-            row = f'atlas {name} id={i} original={original} compiled={compiled} stored={compiled + 12}'.encode()
+            row = f'atlas {name} id={i} original={original} compiled={compiled} stored=shared'.encode()
             assert row in report.splitlines() and row in project.splitlines(), (row, report, project)
     run('copy pickup original')
     run('copy pickup edited')

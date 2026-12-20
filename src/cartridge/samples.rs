@@ -5,7 +5,8 @@ use sha2::{Digest, Sha256};
 use std::ops::Range;
 
 pub(super) const VERSION: u8 = 1;
-pub(super) const SCRATCH: usize = size_of::<Sha256>() + 2 * 32;
+pub(super) const SCRATCH: usize =
+    size_of::<Sha256>() + 2 * 32 + qoa::MAX_FRAME_BYTES + super::codec::STREAM_SCRATCH;
 const INVALID: &str = "invalid sample directory";
 const ALLOC: &str = "cannot allocate sample bank";
 type Check<T> = Result<T, &'static str>;
@@ -116,6 +117,7 @@ impl Bank {
     pub fn plan(
         bytes: &[u8],
         n: usize,
+        max_pcm: usize,
         meshes: &[&str],
         mut streams: &[u8],
         mut trackers: &[u8],
@@ -144,7 +146,7 @@ impl Bank {
                 let bytes_len = word(&mut rows)? as usize;
                 let at = bytes.len() - 32 - rows.len();
                 let body = rows.split_off(..bytes_len).ok_or(INVALID)?;
-                let format = qoa::read(body, None)?;
+                let format = qoa::read(super::codec::stream(body)?, max_pcm - len, None)?;
                 let start = len as u32;
                 len = len.checked_add(format.pcm_len()).ok_or(INVALID)?;
                 Entry {
@@ -203,7 +205,8 @@ impl Bank {
             }
             let start = e.start as usize;
             qoa::read(
-                &bytes[e.encoded.start as usize..e.encoded.end as usize],
+                super::codec::stream(&bytes[e.encoded.start as usize..e.encoded.end as usize])?,
+                e.format.pcm_len(),
                 Some(&mut self.pcm[start..start + e.format.pcm_len()]),
             )?;
         }

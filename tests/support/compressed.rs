@@ -124,7 +124,9 @@ fn moved_pack() {
         println!("ROM={rom} CLI={elapsed:?}\n{report}");
         assert!(report.contains("alias=ogg"));
         assert!(report.contains("source_decode_pcm16_bound=679764"));
-        assert!(report.contains("streams original=79596 packets=30909 index=768 loops=32 metadata=106 stored=31815 resident=31783"));
+        let bytes = fs::read(&path).unwrap();
+        let stored = bytes.len() - frame::script_end(&bytes) - 12;
+        assert!(report.contains(&format!("streams original=79596 packets=30909 index=768 loops=32 metadata=106 stored={stored} resident=31783")));
         assert_eq!(export(&dir, true), report);
         assert_eq!(hash(&path), rom);
         let moved = c.cwd.join("game.axrom");

@@ -336,12 +336,16 @@ impl Wave {
         })
     }
 
-    pub(super) fn sample(&mut self, fmt: qoa::Format) -> Result<Vec<u8>, &'static str> {
+    pub(super) fn sample(
+        &mut self,
+        fmt: qoa::Format,
+        emit: impl FnMut(&[u8]) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
         let ch = fmt.channels as usize;
         let (rate, frames) = (self.rate as usize, self.frames as usize);
         let mut next = self.reader(ch == 1)?;
         if rate == fmt.rate as usize {
-            return qoa::encode(fmt, |pcm| {
+            return qoa::encode(fmt, emit, |pcm| {
                 for frame in pcm.chunks_exact_mut(ch) {
                     for (v, x) in frame.iter_mut().zip(next()?) {
                         *v = x as i16;
@@ -350,7 +354,7 @@ impl Wave {
                 Ok(())
             });
         }
-        convert_rate(fmt, rate, frames, next)
+        convert_rate(fmt, rate, frames, next, emit)
     }
 
     pub(super) fn convert(
@@ -433,7 +437,8 @@ fn convert_rate(
     rate: usize,
     frames: usize,
     mut next: impl FnMut() -> Result<[i32; 2], &'static str>,
-) -> Result<Vec<u8>, &'static str> {
+    emit: impl FnMut(&[u8]) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     use rubato::{
         Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType,
         WindowFunction, audioadapter_buffers::direct::InterleavedSlice,
@@ -469,7 +474,7 @@ fn convert_rate(
     let mut output = vec![0.; resampler.output_frames_max() * channels];
     let mut pending = 0..0;
     let mut pos = 0;
-    qoa::encode(fmt, |pcm| {
+    qoa::encode(fmt, emit, |pcm| {
         for frame in pcm.chunks_exact_mut(channels) {
             while pending.is_empty() {
                 for values in input.chunks_exact_mut(channels) {

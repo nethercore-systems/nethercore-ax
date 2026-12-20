@@ -1,10 +1,27 @@
 //! Offline PNG subset: dense 8-bit RGB(A). The consuming channel defines its transfer function.
-use crate::cartridge::reader::inflate;
+use miniz_oxide::inflate::{
+    TINFLStatus,
+    core::{DecompressorOxide, decompress, inflate_flags::*},
+};
 use oxiarc_png::{
     BytesPerPixel, RowFilter,
     chunk::{ChunkIter, IDAT, IEND, IHDR, acTL, chunk_crc, fcTL, fdAT, tRNS},
     filter::unfilter,
 };
+
+fn inflate(input: &[u8], output: &mut [u8]) -> Result<(), &'static str> {
+    let decoded = decompress(
+        &mut DecompressorOxide::new(),
+        input,
+        output,
+        0,
+        TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    );
+    if decoded != (TINFLStatus::Done, input.len(), output.len()) {
+        return Err("invalid zlib stream or length");
+    }
+    Ok(())
+}
 
 fn word(b: &[u8]) -> u32 {
     u32::from_be_bytes(b[..4].try_into().unwrap())

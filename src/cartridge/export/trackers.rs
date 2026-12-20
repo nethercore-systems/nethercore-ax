@@ -118,7 +118,8 @@ pub(super) fn pack(
                     .reserve(Pool::Resident, original)
                     .map_err(|_| format!("{id}: module residency exceeded; reduce samples"))?;
                 let index = unique.len() as u8;
-                let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&data, 1);
+                let mut compressed = Vec::new();
+                super::super::codec::encode(&mut compressed, &[&data])?;
                 compiled = original;
                 stored = compressed.len();
                 streams.extend((original as u32).to_le_bytes());

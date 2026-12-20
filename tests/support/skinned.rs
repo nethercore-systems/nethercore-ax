@@ -3,7 +3,6 @@ use super::*;
 use ax_core::cartridge::budget::{Budgets, CartridgeSlot, Pool::*};
 use ax_core::cartridge::export::document::{Limits, Project};
 use glam::{DVec2, Mat4, Vec3};
-use miniz_oxide::{deflate::compress_to_vec_zlib, inflate::decompress_to_vec_zlib};
 use std::io::Write;
 
 const GAME: &str = r#"local n = 0
@@ -180,7 +179,7 @@ const TIMES: [[f32; 6]; 2] = [
 ];
 const METRES: f64 = 0.000002;
 const PIXELS: f64 = 1.;
-const ROM: &str = "01791dbd69e8804e7a7b67ea461531eac3e875d8003d9dde9b0486c37bc60a57";
+const ROM: &str = "f5de603a0751ad1d8eea953034f17218be418db0445e8525ac1fa1561b3a0f48";
 
 fn centers(clip: usize, time: f64) -> [DVec2; 2] {
     // Independent panel centers on the 16-bit position grid. The inner
@@ -388,7 +387,7 @@ fn skinned_gltf_moved() {
         fs::rename(cart, c.cwd.join("game.axrom")).unwrap();
         fs::remove_dir_all(dir).unwrap();
         let view = c.inspect();
-        assert_eq!(view["mesh"]["compression"], "zlib");
+        assert_eq!(view["mesh"]["compression"], "zstd");
         assert_eq!(view["mesh"]["clips"]["ids"], json!(["clip-0", "clip-1"]));
         assert_eq!(
             view["mesh"]["clips"]["named"],
@@ -647,7 +646,7 @@ fn skinned_gltf_admission() {
     let at = good.len() - c.inspect()["mesh"]["stored"].as_u64().unwrap() as usize;
     assert_eq!(&good[at..at + 4], &[12, 0, 6, 16]);
     let stream = at + 43 + 4;
-    let body = decompress_to_vec_zlib(&good[stream..good.len() - 32]).unwrap();
+    let body = zstd::stream::decode_all(&good[stream..good.len() - 32]).unwrap();
     // Repair both checksums so the reader must inspect clips and joint names.
     let second = 8 * 16 + 12 * 2 + 2 + "Turn & snap".len() + 4;
     let names = second + 2 + "Slide".len() + 4 + 4;
@@ -661,7 +660,7 @@ fn skinned_gltf_admission() {
         let mut bad = body.clone();
         bad[pos] = byte;
         let mut bytes = good[..stream].to_vec();
-        bytes.extend(compress_to_vec_zlib(&bad, 1));
+        bytes.extend(frame::encode(&bad, 1));
         bytes.extend(Sha256::digest(&bytes[at..]));
         let error = slot.read_rom(&bytes[..], None).unwrap_err();
         assert!(error.to_string().contains(reason), "{error}");

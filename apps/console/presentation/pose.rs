@@ -85,10 +85,7 @@ fn admission_and_recovery() {
     assert_eq!(live(), installed);
     let start = good.bytes().len() - good.report().meshes[0].stored;
     let stream = start + 37 + "pickup".len() + 4;
-    let body = miniz_oxide::inflate::decompress_to_vec_zlib(
-        &good.bytes()[stream..good.bytes().len() - 32],
-    )
-    .unwrap();
+    let body = zstd::stream::decode_all(&good.bytes()[stream..good.bytes().len() - 32]).unwrap();
     let skin = 9 * 16 + 9 * 2;
     let binds = skin + 1 + "lift".len() + 4;
     let root = binds + 2 * 64;
@@ -108,7 +105,9 @@ fn admission_and_recovery() {
         let mut raw = body.clone();
         raw[at..at + 4].copy_from_slice(&word.to_le_bytes());
         let mut bad = good.bytes()[..stream].to_vec();
-        bad.extend(miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1));
+        let mut encoder = zstd::bulk::Compressor::new(1).unwrap();
+        encoder.include_checksum(true).unwrap();
+        bad.extend(encoder.compress(&raw).unwrap());
         bad.extend(Sha256::digest(&bad[start..]));
         let message = slot.read_rom(&bad[..], None).unwrap_err().to_string();
         assert!(message.contains(cause), "{at}: {message}");
