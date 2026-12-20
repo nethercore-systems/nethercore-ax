@@ -491,19 +491,31 @@ impl Document {
         if paint.layer_source != index {
             return Ok(paint);
         }
-        if let Some([w, h]) = grid {
-            let bytes = count * w as usize * h as usize * 4;
-            maps.remaining = maps.remaining.checked_sub(bytes).ok_or_else(|| {
-                format!(
-                    "material layers require {bytes} bytes, {} available for import",
-                    maps.remaining
-                )
-            })?;
-        }
+        let [w, h] = grid.ok_or("missing material image dimensions")?;
+        let pixels = w as usize * h as usize;
+        let bytes = count * pixels * 4;
+        maps.remaining = maps.remaining.checked_sub(bytes).ok_or_else(|| {
+            format!(
+                "material layers require {bytes} bytes, {} available for import",
+                maps.remaining
+            )
+        })?;
+        let copy = |id: Option<usize>| -> Result<Vec<[u8; 4]>, Diagnostic> {
+            let mut layer = Vec::new();
+            layer
+                .try_reserve_exact(pixels)
+                .map_err(|_| "not enough memory for material layer")?;
+            if let Some(i) = id {
+                layer.extend_from_slice(&decoded[i]);
+            } else {
+                layer.resize(pixels, [255; 4]);
+            }
+            Ok(layer)
+        };
         let layers = &mut paint.layers;
         layers.reserve_exact(count);
         if let Some(i) = base {
-            let mut color = decoded[i].clone();
+            let mut color = copy(Some(i))?;
             if opaque {
                 for c in &mut color {
                     c[3] = 255;
@@ -512,9 +524,7 @@ impl Document {
             layers.push(color);
         }
         if orm {
-            let [w, h] = grid.ok_or("missing ORM image dimensions")?;
-            let count = w as usize * h as usize;
-            let mut pixels = mr.map_or_else(|| vec![[255; 4]; count], |id| decoded[id].clone());
+            let mut pixels = copy(mr)?;
             for (i, pixel) in pixels.iter_mut().enumerate() {
                 pixel[0] = ao.map_or(255, |id| decoded[id][i][0]);
                 pixel[3] = 255;
@@ -522,17 +532,21 @@ impl Document {
             layers.push(pixels);
         }
         if let Some(i) = normal {
-            layers.push(decoded[i].clone());
+            layers.push(copy(Some(i))?);
         }
         if let Some(i) = separate {
-            let mut pixels = decoded[i].clone();
+            let mut pixels = copy(Some(i))?;
             for pixel in &mut pixels {
                 pixel[3] = 255;
             }
             layers.push(pixels);
         }
         if let Some(i) = extra {
-            layers.push(decoded[i].iter().map(|p| [p[0], 0, 0, 255]).collect());
+            let mut pixels = copy(Some(i))?;
+            for pixel in &mut pixels {
+                *pixel = [pixel[0], 0, 0, 255];
+            }
+            layers.push(pixels);
         }
         Ok(paint)
     }

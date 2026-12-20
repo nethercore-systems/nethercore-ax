@@ -6,19 +6,43 @@
 pub fn import_memory() -> Option<usize> {
     let bytes = available()? / 2;
     #[cfg(target_os = "linux")]
-    let bytes = {
-        // Do not try to raise a lower address-space limit inherited by a worker.
-        let mut inherited = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: the output points to a live rlimit with the platform layout.
-        if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut inherited) } != 0 {
-            return None;
-        }
-        bytes.min(inherited.rlim_cur)
-    };
+    let bytes = bytes.min(address_limit()?);
     Some(bytes.min(isize::MAX as u64 - 1) as usize)
+}
+
+// The worker's ceiling applies to the entire process. In a constrained
+// process the executable, shared libraries and prior assets already occupy
+// some of that address space before we start preparing the next asset.
+pub(super) fn workspace() -> usize {
+    let bytes = import_memory().unwrap_or(128 << 20);
+    #[cfg(target_os = "linux")]
+    if let Some(limit) = address_limit().filter(|&n| n != libc::RLIM_INFINITY) {
+        let mapped = proc_bytes("/proc/self/status", "VmSize:").unwrap_or(limit);
+        return bytes.min(limit.saturating_sub(mapped) as usize);
+    }
+    bytes
+}
+
+#[cfg(target_os = "linux")]
+fn address_limit() -> Option<u64> {
+    let mut inherited = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the output points to a live rlimit with the platform layout.
+    (unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut inherited) } == 0).then_some(inherited.rlim_cur)
+}
+
+#[cfg(target_os = "linux")]
+fn proc_bytes(path: &str, key: &str) -> Option<u64> {
+    let info = std::fs::read_to_string(path).ok()?;
+    info.lines()
+        .find_map(|s| s.strip_prefix(key))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
 }
 
 #[cfg(windows)]
@@ -41,14 +65,7 @@ fn available() -> Option<u64> {
 fn available() -> Option<u64> {
     use std::{fs::read_to_string, path::Path};
 
-    let info = read_to_string("/proc/meminfo").ok()?;
-    let kib = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
-    let mut free = kib
-        .split_whitespace()
-        .next()?
-        .parse::<u64>()
-        .ok()?
-        .checked_mul(1024)?;
+    let mut free = proc_bytes("/proc/meminfo", "MemAvailable:")?;
     // In containers /proc/meminfo can describe the host. Respect finite
     // cgroup v2 ceilings on the current group and its visible parents.
     let base = Path::new("/sys/fs/cgroup");

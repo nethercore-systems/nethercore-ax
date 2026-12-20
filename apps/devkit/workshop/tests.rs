@@ -2825,6 +2825,63 @@ fn dirty_resize() -> Result<()> {
 }
 
 #[test]
+fn recording_changed_during_edit() -> Result<()> {
+    let src = format!("{START}\n[streams]\nvoice={{source='line.opus',usage='dialogue'}}\n");
+    let dir = variant("changing-voice", &src)?;
+    let path = dir.join("line.opus");
+    let original = include_bytes!("../../../tests/fixtures/opus/tone.opus");
+    fs::write(&path, original)?;
+    let app = App::start(Some(&dir))?;
+    app.enter("field:target", "9")?;
+    // A replacement can exceed an entire dispatch if the editor buffers it again.
+    fs::File::create(&path)?.set_len(12 << 20)?;
+    app.click("save")?;
+    app.click("undo")?;
+    app.check("d.dirty and r.training.properties.target==9 and s.message:find('Refresh')")?;
+    assert_eq!(fs::read_to_string(dir.join("ax.toml"))?, src);
+    fs::remove_file(&path)?;
+    app.vm.run(|lua| {
+        lua.load(
+            r#"
+        local t, e = project.list()
+        assert(not t and e.context == 'streams' and e.record == 'voice' and e.field == 'line.opus')
+    "#,
+        )
+        .exec()
+    })?;
+    fs::write(&path, original)?;
+    app.click("undo")?;
+    app.check("not d.dirty and r.training.properties.target==5")?;
+    app.click("redo")?;
+    app.click("save")?;
+    App::start(Some(&dir))?.check("not d.dirty and r.training.properties.target==9")?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn changed_during_cli_export() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("room");
+    copy_room(&root)?;
+    let out = scratch.0.join("room.axrom");
+    let source = root.join("main.luau");
+    let code = fs::read(&source)?;
+    fs::write(&out, b"prior")?;
+    let job = crate::devkit::Job::export(&root, &out)?;
+    let mut changed = code.clone();
+    changed[0] ^= 1;
+    fs::write(&source, changed)?;
+    let error = job.publish().err().expect("stale CLI export accepted");
+    assert!(error.to_string().contains("main.luau changed"), "{error}");
+    assert_eq!(fs::read(&out)?, b"prior");
+    fs::write(&source, code)?;
+    crate::devkit::Job::export(&root, &out)?.publish()?;
+    assert_ne!(fs::read(out)?, b"prior");
+    Ok(())
+}
+
+#[test]
 fn recover_dirty_editor() -> Result<()> {
     let dir = variant("recover", START)?;
     let mut app = App::start(Some(&dir))?;

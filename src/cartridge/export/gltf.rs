@@ -1,5 +1,5 @@
 //! One bounded authoring path. Never give a document URI to the filesystem.
-use super::{Diagnostic, Imported, artwork_file, mesh, mesh_json, read_artwork};
+use super::{Diagnostic, Imported, artwork_file, mesh, mesh_json, read_sized};
 use crate::cartridge::{model, skin};
 use glam::{DAffine3, DQuat, DVec3};
 use gltf::{
@@ -610,16 +610,22 @@ pub(super) fn load(
                 "disallowed buffer URI; use mesh.bin beside the glTF",
             ));
         }
-        sidecar = read_artwork(root, BUFFER, length..=length, |observed| {
-            let why = if observed < length {
-                format!("truncated ({observed} bytes)")
-            } else {
-                format!("oversized (at least {observed} bytes)")
-            };
-            invalid(&format!(
-                "{BUFFER} {why}; restore the matching file: buffers[0].byteLength requires exactly {length} bytes"
-            ))
-        })?;
+        sidecar = read_sized(
+            root,
+            BUFFER,
+            length..=length,
+            Default::default(),
+            |observed| {
+                let why = if observed < length {
+                    format!("truncated ({observed} bytes)")
+                } else {
+                    format!("oversized (at least {observed} bytes)")
+                };
+                invalid(&format!(
+                    "{BUFFER} {why}; restore the matching file: buffers[0].byteLength requires exactly {length} bytes"
+                ))
+            },
+        )?;
         (sidecar.as_slice(), text.len() + length)
     };
     let (source, external) = doc

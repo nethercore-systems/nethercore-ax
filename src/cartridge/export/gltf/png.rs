@@ -102,11 +102,15 @@ pub(in crate::cartridge::export) fn decode(
     if filtered + join.max(pixels * 4) > workspace {
         return Err("PNG rows and pixels exceed import workspace".into());
     }
-    let mut raw = vec![0; filtered];
+    let allocation = "not enough memory for PNG pixels";
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(filtered).map_err(|_| allocation)?;
+    raw.resize(filtered, 0);
     if join == 0 {
         inflate(first, &mut raw)?;
     } else {
-        let mut stream = Vec::with_capacity(join);
+        let mut stream = Vec::new();
+        stream.try_reserve_exact(join).map_err(|_| allocation)?;
         for chunk in ChunkIter::new(bytes) {
             if let (IDAT, data) = chunk.map_err(|_| "truncated PNG chunk")? {
                 stream.extend_from_slice(data);
@@ -114,7 +118,8 @@ pub(in crate::cartridge::export) fn decode(
         }
         inflate(&stream, &mut raw)?;
     }
-    let mut result = Vec::with_capacity(pixels);
+    let mut result = Vec::new();
+    result.try_reserve_exact(pixels).map_err(|_| allocation)?;
     let mut previous: &[u8] = &[];
     for row in raw.chunks_exact_mut(stride) {
         let filter = RowFilter::from_u8(row[0]).map_err(|_| "invalid PNG row filter")?;

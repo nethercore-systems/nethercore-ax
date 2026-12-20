@@ -61,9 +61,8 @@ pub(crate) fn worker(root: &Path, output: &Path, mut out: impl Write) -> Result<
 }
 
 pub(super) fn export(root: &Path, output: &Path, mut out: impl Write) -> Result<()> {
-    let (build, inputs) = Inputs::compile(root, super::SOURCES)?;
-    let job = crate::devkit::Job::compiled(build, output);
-    let build = &job.candidate;
+    let root = root.canonicalize()?;
+    let (build, inputs) = Inputs::compile(&root, super::SOURCES)?;
     let report = build.report();
 
     let mut bytes = vec![0; LEDGER];
@@ -97,22 +96,19 @@ pub(super) fn export(root: &Path, output: &Path, mut out: impl Write) -> Result<
             ),
         );
     }
-    serde_json::to_writer(
-        &mut reply,
-        &Ledger {
-            digest: Sha256::digest(build.bytes()).into(),
-            inputs,
-            report: project,
-            streams: report.streams.to_string(),
-            samples: report.samples.to_string(),
-            trackers: report.trackers.to_string(),
-            total: report.final_bytes,
-            sizes,
-        },
-    )
-    .map_err(|_| TOO_LARGE)?;
+    let ledger = Ledger {
+        digest: Sha256::digest(build.bytes()).into(),
+        inputs,
+        report: project,
+        streams: report.streams.to_string(),
+        samples: report.samples.to_string(),
+        trackers: report.trackers.to_string(),
+        total: report.final_bytes,
+        sizes,
+    };
+    serde_json::to_writer(&mut reply, &ledger).map_err(|_| TOO_LARGE)?;
     let len = reply.position() as usize;
-    job.publish()?;
+    build.publish_after(output, || ledger.inputs.verify(&root, super::SOURCES))?;
     out.write_all(&bytes[..len])?;
     Ok(())
 }

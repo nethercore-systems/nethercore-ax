@@ -135,23 +135,20 @@ pub fn open_inspected(dir: &Path, path: &Path, digest: &[u8; 32]) -> Result<Cons
 pub struct Job<'a> {
     pub candidate: Build,
     output: PathBuf,
+    sources: Option<(PathBuf, Inputs)>,
     play: Option<(&'a Path, bool)>,
 }
 
 impl<'a> Job<'a> {
     pub fn export(project: &Path, output: &Path) -> Result<Self, Error> {
-        Ok(Self::compiled(
-            build(project).map_err(Error::Build)?,
-            output,
-        ))
-    }
-
-    pub(crate) fn compiled(candidate: Build, output: &Path) -> Self {
-        Self {
+        let root = project.canonicalize().map_err(Error::Open)?;
+        let (candidate, inputs) = Inputs::compile(&root, usize::MAX).map_err(Error::Build)?;
+        Ok(Self {
             candidate,
             output: output.to_owned(),
+            sources: Some((root, inputs)),
             play: None,
-        }
+        })
     }
 
     pub fn example(
@@ -195,13 +192,17 @@ impl<'a> Job<'a> {
         Ok(Self {
             candidate,
             output: dir.join("game.axrom"),
+            sources: None,
             play: Some((dir, window)),
         })
     }
 
     pub fn publish(self) -> Result<Option<Console>, Error> {
         self.candidate
-            .publish(&self.output)
+            .publish_after(&self.output, || match self.sources {
+                Some((root, inputs)) => inputs.verify(&root, usize::MAX),
+                None => Ok(()),
+            })
             .map_err(Error::Publish)?;
         self.play
             .map(|(dir, window)| {

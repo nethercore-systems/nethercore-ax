@@ -23,6 +23,7 @@ pub mod document;
 mod gltf;
 mod memory;
 pub use memory::import_memory;
+use memory::workspace;
 mod modules;
 pub use modules::SourceMap;
 mod publication;
@@ -464,6 +465,15 @@ impl Build {
     /// The caller chooses the destination, never the manifest. Stage beside it so
     /// a single rename commits the result; never delete the previous ROM first.
     pub fn publish(&self, output: &Path) -> Result<(), String> {
+        self.publish_after(output, || Ok(()))
+    }
+
+    /// Recheck a live source project after staging and before the atomic rename.
+    pub fn publish_after(
+        &self,
+        output: &Path,
+        verify: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         check_packaged_size(&self.bytes).map_err(|e| e.to_string())?;
         // Check a fresh installation before opening the output.
         let budgets = Budgets::new(0);
@@ -474,7 +484,7 @@ impl Build {
             .reserve(Pool::PlannedGraphics, self.report.planned_graphics())
             .map_err(|_| "planned graphics budget exceeded; simplify the mesh")?;
         publication::output_file(output)?;
-        publication::replace(output, &self.bytes, true, |s| s, || Ok(()))
+        publication::replace(output, &self.bytes, true, |s| s, verify)
     }
 }
 
@@ -513,17 +523,14 @@ fn source_folder(root: &Path, relative: &Path) -> Result<PathBuf, &'static str> 
 /// Read at most limit + 1 bytes so callers can reject oversized inputs.
 /// Use a logical label, never the host path, in Workshop and CLI diagnostics.
 pub fn read_input(path: &Path, label: impl fmt::Display, limit: usize) -> Result<Vec<u8>, String> {
-    with_input(path, label, |file| {
-        buffer_input(file, limit, document::Work::default())
-    })
+    with_input(path, label, |file| buffer_input(file, limit))
 }
 
 // Allocate for the open file, never for the grant. A short read or growth
 // within the grant is a changed input, not an invitation to keep buffering.
-fn buffer_input(file: File, limit: usize, work: document::Work) -> io::Result<Vec<u8>> {
+fn buffer_input(file: File, limit: usize) -> io::Result<Vec<u8>> {
     let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
     let size = len.min(limit.saturating_add(1));
-    work.reserve(size).map_err(io::Error::other)?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(size.saturating_add(1))
@@ -591,23 +598,8 @@ fn source_path(project: &Path, name: &str) -> Result<PathBuf, Diagnostic> {
     Ok(folder.join(path.file_name().ok_or("Invalid source path")?))
 }
 
-fn read_granted(
-    project: &Path,
-    name: &str,
-    limit: usize,
-    work: document::Work,
-) -> Result<Vec<u8>, Diagnostic> {
-    let file = source_path(project, name)?;
-    let bytes = with_input(&file, format_args!("{name}:1"), |f| {
-        buffer_input(f, limit, work)
-    })
-    .map_err(|detail| Diagnostic::new("io", detail))?;
-    document::observe(project, name, &bytes)?;
-    Ok(bytes)
-}
-
 fn artwork_file(project: &Path, name: &str, kind: &str, cap: usize) -> Result<Vec<u8>, Diagnostic> {
-    read_artwork(project, name, 0..=cap, |_| {
+    read_sized(project, name, 0..=cap, Default::default(), |_| {
         Diagnostic::new(
             "limit",
             format!(
@@ -618,10 +610,11 @@ fn artwork_file(project: &Path, name: &str, kind: &str, cap: usize) -> Result<Ve
     })
 }
 
-fn read_artwork(
+fn read_sized(
     project: &Path,
     name: &str,
     sizes: std::ops::RangeInclusive<usize>,
+    work: document::Work,
     wrong_size: impl FnOnce(usize) -> Diagnostic,
 ) -> Result<Vec<u8>, Diagnostic> {
     let path = source_path(project, name)?;
@@ -633,7 +626,8 @@ fn read_artwork(
         if !sizes.contains(&len) {
             return Ok(Err(len));
         }
-        let bytes = buffer_input(file, len, document::Work::default())?;
+        work.reserve(len).map_err(io::Error::other)?;
+        let bytes = buffer_input(file, len)?;
         if bytes.len() != len {
             return Err(io::Error::other("file changed during import"));
         }
@@ -655,22 +649,10 @@ fn mesh_json(project: &Path, name: &str, cap: usize) -> Result<String, Diagnosti
 }
 
 fn limited_input(project: &Path, name: &str, limit: usize) -> Result<String, Diagnostic> {
-    let text = utf8(
-        name,
-        read_granted(project, name, limit, document::Work::default())?,
-    )?;
-    if text.len() > limit {
-        return Err(Diagnostic::new(
-            "limit",
-            format!("{name}: input exceeds host allowance"),
-        ));
-    }
-    Ok(text)
-}
-
-// Hosts without memory telemetry retain the former conservative fallback.
-fn workspace() -> usize {
-    import_memory().unwrap_or(128 << 20)
+    let bytes = read_sized(project, name, 0..=limit, Default::default(), |_| {
+        Diagnostic::new("limit", format!("{name}: input exceeds host allowance"))
+    })?;
+    utf8(name, bytes)
 }
 
 fn pack_atlases(

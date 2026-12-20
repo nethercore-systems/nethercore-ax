@@ -3,7 +3,7 @@
 use super::{
     Declarations, Diagnostic, SourceLimits, encode_manifest, limited_input, publication::replace,
 };
-use crate::host::{Bindings, HostVm, Profile, charge_native};
+use crate::host::{Bindings, HostVm, Meter, Profile, charge_native};
 use mlua::{Lua, Table, Value};
 use std::{
     cell::RefCell,
@@ -289,15 +289,21 @@ fn revision() -> Result<String, Diagnostic> {
 // Reserve work where validation actually reads a source. A path can change
 // from PCM to a buffered format between two Editor calls.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Work<'a>(Option<&'a Lua>);
+pub(super) struct Work<'a>(Option<(&'a Meter, u32)>);
 
 impl Work<'_> {
     pub(super) fn reserve(self, bytes: usize) -> Result<(), &'static str> {
-        let Some(lua) = self.0 else {
+        let Some((meter, reply)) = self.0 else {
             return Ok(());
         };
+        // Checking a replacement file is optional in this dispatch. Leave
+        // room to read the revised document, or defer to the import worker
+        // before a charge would stop the VM and discard the active gesture.
         let units = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX);
-        charge_native(lua, units).map_err(|_| "VM work budget exhausted")
+        if units >= meter.remaining().saturating_sub(reply) {
+            return Err("Refresh Assets to check changed recordings");
+        }
+        meter.charge(units).map_err(|_| "VM work budget exhausted")
     }
 }
 
@@ -382,14 +388,18 @@ impl Buffer {
         check_root(&self.root)?;
         let mut current = BTreeMap::new();
         let mut audio_changed = false;
-        for relative in self
+        let streams = self
             .declarations
             .streams
-            .values()
-            .map(|s| Path::new(&s.name))
-            .chain(self.declarations.trackers.values().map(Path::new))
-            .chain(self.dependencies.files.keys().map(PathBuf::as_path))
-        {
+            .iter()
+            .map(|(id, s)| (Path::new(&s.name), Some((s.section(), id))));
+        let trackers = self
+            .declarations
+            .trackers
+            .iter()
+            .map(|(id, name)| (Path::new(name), Some(("trackers", id))));
+        let art = self.dependencies.files.keys().map(|p| (p.as_path(), None));
+        for (relative, audio) in streams.chain(trackers).chain(art) {
             if current.contains_key(relative) {
                 continue;
             }
@@ -398,9 +408,15 @@ impl Buffer {
                 .to_str()
                 .ok_or("Invalid source name")?
                 .replace(std::path::MAIN_SEPARATOR, "/");
-            let path = super::source_path(&self.root, &name)?;
-            let state = super::with_input(&path, format_args!("{name}:1"), |f| Ok(version(&f)))
-                .map_err(|e| Diagnostic::new("io", e))?;
+            let state = super::source_path(&self.root, &name)
+                .and_then(|path| {
+                    super::with_input(&path, format_args!("{name}:1"), |f| Ok(version(&f)))
+                        .map_err(|e| Diagnostic::new("io", e))
+                })
+                .map_err(|e| match audio {
+                    Some((section, id)) => Diagnostic::at(section, id, &name, &e.detail),
+                    None => e,
+                })?;
             let changed =
                 state.is_none() || state.as_ref() != self.dependencies.versions.get(relative);
             if let Some(v) = state {
@@ -408,12 +424,14 @@ impl Buffer {
             }
             if let Some((size, digest)) = self.dependencies.files.get(relative) {
                 if saving || changed {
-                    verify_content(&path, &name, *size, digest).map_err(|mut e| {
-                        if e.code == "invalid" {
-                            e.detail.push_str(". Refresh Assets.");
-                        }
-                        e
-                    })?;
+                    verify_content(&self.root.join(relative), &name, *size, digest).map_err(
+                        |mut e| {
+                            if e.code == "invalid" {
+                                e.detail.push_str(". Refresh Assets.");
+                            }
+                            e
+                        },
+                    )?;
                 }
             } else {
                 audio_changed |= changed;
@@ -770,7 +788,9 @@ impl Project {
                                 (b.declarations.streams.len() + b.declarations.trackers.len())
                                     as u32,
                             )?;
-                            let work = Work(Some(lua));
+                            let meter = lua.app_data_ref::<Rc<Meter>>().expect("active dispatch");
+                            let reply = if op == "list" { 0 } else { b.limits.units() };
+                            let work = Work(Some((&meter, reply)));
                             let check = if op == "list" {
                                 b.catalog(work, false)
                             } else {

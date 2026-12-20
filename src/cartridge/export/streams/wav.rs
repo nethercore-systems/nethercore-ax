@@ -199,6 +199,13 @@ impl Pcm {
 }
 
 impl Wave {
+    pub(super) fn storage(&self) -> usize {
+        match &self.samples {
+            Samples::Wav(_) => 0,
+            Samples::Decoded(samples) => size_of_val(&**samples),
+        }
+    }
+
     pub(super) fn decoded(samples: Box<[i16]>, rate: u32, channels: usize) -> Self {
         Self {
             frames: (samples.len() / channels) as u32,
@@ -342,7 +349,7 @@ impl Wave {
         kbps: i32,
         mono: bool,
         work: &mut usize,
-        encode: bool,
+        available: Option<usize>,
     ) -> Result<Recording, &'static str> {
         let (input_frames, rate) = (self.frames, self.rate);
         let channels = if self.stereo && !mono {
@@ -364,9 +371,9 @@ impl Wave {
             frames,
             ..Recording::default()
         };
-        if !encode {
-            return Ok(out);
-        } // Catalog checks the plan, never runs the codec.
+        let Some(available) = available else {
+            return Ok(out); // Catalog checks the plan, never runs the codec.
+        };
         let mut enc = Encoder::new(48000, channels, Application::LowDelay).map_err(|_| ENCODE)?;
         enc.set_force_channels(Some(channels)).map_err(|_| ENCODE)?;
         enc.set_complexity(10).map_err(|_| ENCODE)?;
@@ -407,8 +414,7 @@ impl Wave {
             }
             let len = enc.encode(pcm, &mut packet).map_err(|_| ENCODE)?;
             opus::packet(&packet[..len], out.channels)?;
-            out.offsets.extend((out.packets.len() as u32).to_le_bytes());
-            out.packets.extend_from_slice(&packet[..len]);
+            out.push(&packet[..len], available)?;
         }
         out.offsets.extend((out.packets.len() as u32).to_le_bytes());
         Ok(out)

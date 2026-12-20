@@ -16,12 +16,18 @@ pub(super) fn load(
     work: Work,
 ) -> Result<(Vec<u8>, &'static str), Diagnostic> {
     let error = |why: &str| Diagnostic::at("trackers", id, name, why);
-    let bytes = super::read_granted(root, name, limit, work).map_err(|e| error(&e.detail))?;
-    if bytes.len() > limit {
+    let bytes = super::read_sized(root, name, 0..=limit, work, |_| {
         let mut e = error("module exceeds input allowance; reduce embedded samples");
         e.code = "limit";
-        return Err(e);
-    }
+        e
+    })
+    .map_err(|e| {
+        if e.code == "limit" {
+            e
+        } else {
+            error(&e.detail)
+        }
+    })?;
     let format = tracker::validate(&bytes).map_err(error)?;
     Ok((bytes, format))
 }
