@@ -353,6 +353,12 @@ To check the winner, set `expect` to the version 1 object with the session seed,
 
 ### Check a solo or local game
 
+For a solo mode, put `training = [[1]]` under `[modes]` in `ax.toml`. Inspection shows an empty list of team sizes for this layout. The session still needs one team entry and one starting save per seat. Use `null` for each unteamed seat. This is a complete `session.json` for that mode.
+
+```json
+{"version":1,"mode":"training","player_count":1,"slots":[1],"teams":[null],"seed":2,"params":{},"starting_saves":[null]}
+```
+
 In a scenario, keep `watches` and `checks` inside `replay` and leave out the delay fields. This works with one player or a whole local roster. This solo scenario checks a `sample.ticks` counter on the eighth update and a score of 8 at the same tick. It assumes seed 2 and a game that finishes on that update.
 
 ```json

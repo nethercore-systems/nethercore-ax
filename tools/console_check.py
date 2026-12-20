@@ -434,10 +434,12 @@ def check_distribution(bin_dir, root, env):
     command = 'run game.axrom --session session.json --ticks 1 --neutral --out first'
     run(['export', 'p', 'stage/Dusk ROAD.axrom'])
     assert (stage / 'Dusk ROAD.axrom').read_bytes() == (stage / 'game.axrom').read_bytes()
+    session_data = json.loads((stage / 'session.json').read_bytes())
+    (stage / 'empty.json').write_text(json.dumps(dict(session_data, teams=[])))
     for mode, caps in [('run', ['cpu_game']), ('draw', ['cpu_game', 'draw_rects'])]:
         for bad in (True, False):
             out = mode + ('-bad' if bad else '-ok')
-            session = 'schema.json' if bad else 'session.json'
+            session = 'empty.json' if bad else 'session.json'
             cli(console, stage, env, [mode, 'Dusk ROAD.axrom', '--session', session, '--ticks', '1',
                                       '--neutral', '--out', out], 2 if bad else 0)
             receipt = stage / out / 'report.json'
@@ -450,7 +452,8 @@ def check_distribution(bin_dir, root, env):
             assert r['forward'] == (0 if bad else 1)
             assert bool(r.get('views')) == (mode == 'draw' and not bad)
             if bad:
-                assert r['field'] == 'session' and r['result'] is None
+                assert (r['reason'], r['field']) == ('invalid_roster', 'session.teams')
+                assert 'Expected 2, got 0.' in r['detail'] and r['result'] is None
     cli(console, stage, env, command)
     assert (stage / 'first/report.json').read_bytes() == (stage / 'run-ok/report.json').read_bytes()
     for index, (name, rule) in enumerate([('NuL .axrom', b'reserved device'), (' leading.axrom', b'start with'),
@@ -493,7 +496,7 @@ def check_distribution(bin_dir, root, env):
             token = f'"{key}":'
             spec.write_text(json.dumps(suite_data).replace(token, f'"{field}": [], {token}'))
             assert field.encode() in run('test sensor', 1).stderr
-    for name, rule in [('', b'128'), ('x' * 129, b'128'), ('a/b', b'ASCII'), ('lanes', b'duplicate')]:
+    for name, rule in [('', b'128'), ('x' * 129, b'128'), ('a/b', b'ASCII'), ('a b', b'ASCII'), ('lanes', b'duplicate')]:
         spec.write_text(json.dumps(dict(suite_data, scenarios=[case, dict(case, name=name)])))
         error = run('test sensor --scenario lanes', 1).stderr
         assert b'scenarios[1]' in error and rule in error

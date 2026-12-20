@@ -1363,6 +1363,8 @@ fn main() -> ExitCode {
                         | "audio_memory"
                         | "tracker_decode"
                         | "invalid_capture"
+                        | "invalid_roster"
+                        | "unsafe_path"
                 ) || launch::replay_diagnostic(e.reason)
                     || e.reason == "memory_budget"
                         && e.phase == "load"
