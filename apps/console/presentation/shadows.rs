@@ -1,7 +1,7 @@
 //! Optional per-view light projections. The color view is admitted first.
 //! Reduce shadow detail under pressure without dropping lights or redrawing Game.
 use super::*;
-use ax_graphics::{MeshBatch, ShadowMaps, ShadowViews};
+use ax_graphics::{MeshBatch, ShadowMaps, ShadowProjection, ShadowViews};
 
 const PREFERRED_SIDE: u32 = 1024;
 
@@ -121,17 +121,12 @@ impl<'a> Scene<'a> {
                 .flatten()
                 .any(|s| matches!(s, ax_graphics::ShadowLight::Directional(_)))
                 .then_some([Vec3::INFINITY, Vec3::NEG_INFINITY]);
-            for cmd in batch {
+            // Parallel rays outside the caster footprint have nothing to hit.
+            for cmd in batch.iter().filter(|c| c.draw.casts_shadow()) {
                 let part = &self.assets[cmd.draw.asset];
                 let n = part.joints();
-                if cmd.draw.casts_shadow() {
-                    if stride.replace(n) != Some(n) {
-                        uniforms += 1;
-                    }
-                } else if !cmd.draw.is_standard() {
-                    // Unlit scenery that neither casts nor receives should
-                    // not change the light's fit or depth precision.
-                    continue;
+                if stride.replace(n) != Some(n) {
+                    uniforms += 1;
                 }
                 if let Some([lo, hi]) = &mut bounds {
                     let pose = &plan.palettes[cmd.palette_start..][..n];
@@ -168,8 +163,9 @@ impl<'a> Scene<'a> {
                 Some(_) => Depth::ProjectionsChanged,
             };
             if frame.needs_depth(i) {
-                v.retain(|clip| {
-                    let Some(work) = self.projection_work(plan, batch, clip, PREFERRED_SIDE) else {
+                v.retain(|projection| {
+                    let Some(work) = self.projection_work(plan, batch, projection, PREFERRED_SIDE)
+                    else {
                         return false;
                     };
                     full_work = full_work.saturating_add(work);
@@ -255,7 +251,7 @@ impl<'a> Scene<'a> {
         &self,
         plan: &PreparedViews<'_>,
         batch: &[Command<'_>],
-        clip: Mat4,
+        projection: ShadowProjection,
         side: u32,
     ) -> Option<usize> {
         let mut work = 0usize;
@@ -266,8 +262,8 @@ impl<'a> Scene<'a> {
                 .part
                 .footprint
                 .project(
-                    clip,
-                    cmd.draw.offset.into(),
+                    projection.clip,
+                    Vec3::from(cmd.draw.offset) - projection.origin,
                     glam::Mat3::from_cols_array(&cmd.draw.basis),
                     pose,
                     part.part.mesh.triangles(1),
@@ -291,10 +287,10 @@ impl<'a> Scene<'a> {
             let Some(projections) = &frame.views[i] else {
                 continue;
             };
-            for &clip in projections.projections() {
+            for &projection in projections.projections() {
                 // The same transforms already passed at full size.
                 let cost = self
-                    .projection_work(plan, batch, clip, side)
+                    .projection_work(plan, batch, projection, side)
                     .unwrap_or(usize::MAX);
                 work = work.saturating_add(cost);
                 if work > surface::MAX_TRIANGLE_PIXELS - plan.triangle_pixels {

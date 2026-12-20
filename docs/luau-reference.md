@@ -313,7 +313,7 @@ ax.model("horizon", farWorld, {cast_shadow=false})
 ax.model("stadium", world, {nodes={Skyline={cast_shadow=false}}})
 ```
 
-For example, raise the cube in [Room](../examples/pickup/room.toml) from 0.5 to 2 metres and aim the directional light above at the floor. From the Top camera the shadow moves away from the cube even though its outline stays fixed. For finer shadows keep the lit world compact and choose a spot range close to the desired reach. See [shadow costs and fallback](render-measurements.md#shadows-61).
+For example, raise the cube in [Room](../examples/pickup/room.toml) from 0.5 to 2 metres and aim the directional light above at the floor. From the Top camera the shadow moves away from the cube even though its outline stays fixed. Directional shadow detail depends on how far apart the casters are. Set `cast_shadow=false` on distant scenery that should only receive shadows. Choose a spot range close to the desired reach. See [shadow costs and fallback](render-measurements.md#shadows-61).
 
 The development profile allows four directionals and 128 points and spots combined per view, subject to draw work. Exceeding either fails that draw. Keep ranges close to the surfaces you need. Overlapping wide lights can be expensive. [Winch](../examples/winch/main.luau) puts a spot on a moving crate during the scoring window and flashes a point at the hook after a good drop.
 
