@@ -73,6 +73,8 @@ For [thin glass](0003-rendering-and-shader-contract.md), write `0xc1`, a positiv
 
 For [unlit](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_unlit), write `0xc2` before the optional cutoff and ordinary flags. Only base color, sidedness and filtering flags apply. Omit all lighting maps. If the primitive has no normals, store the unlit tag locally and use zero normals throughout. A lit replacement then uses the deformed face direction.
 
+If magnification and minification differ, write `0xc3` immediately before the ordinary flag byte, after any cutoff. Bit 4 then selects linear magnification and minification uses the opposite filter. Otherwise bit 4 sets both. The image owner and each borrower specify their own filters.
+
 A mapped rigid part borrowing from an [earlier layer owner](#envelope-9-for-rigid-models) may end after its own material. No layers means no image header or filter bit. Named skins include the count byte even for two clips. Three-map unit, front-only, nearest surfaces without emission, cutout or transmission can omit the material record.
 
 - `float-v5`: strides 24, 44, 64 or 96, original binary32 rows and `u32` indices. [Target 7](../render-measurements.md#pickup-skin-v1-textured-animation-320) uses only stride 96: a 64-byte surface row followed by four `u32` indices and four binary32 weights. After the triangle indices require the surface image header and exactly three RGBA8 layers, then the complete target 6 skin. Validate both parts before graphics admission. Neither lossy layout carries all these attributes.

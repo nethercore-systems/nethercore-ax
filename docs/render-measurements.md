@@ -323,19 +323,22 @@ affect the imported finish. AX checks fallback image references and files
 but excludes those lighting maps from the cartridge. Game glow still adds
 light proportional to the paint. Both modes share the final display transform.
 
-Within a material, all active maps share dimensions, UVs and one repeat sampler. Use nearest or linear
-for both minification and magnification. With one level AX uses the
+Within a material, all active maps share dimensions, UVs and one repeat sampler.
+Choose nearest or linear separately for close-ups and distant surfaces. Different
+materials may share the same images while keeping their own filters. Inspect
+`material.linear` for magnification. Minification uses that setting unless
+`material.min_linear` is present. With one level AX uses the
 [glTF fallback](https://github.com/KhronosGroup/glTF/blob/main/specification/2.0/Specification.adoc#samplers)
 for mip filters. 9984 and 9986 use nearest, 9985 and 9987 use linear.
 Omitted filters default to linear. Base and emissive RGB decode from sRGB before
 filtering. Alpha, ORM and normal samples are linear. No unused images,
 textures or samplers.
 
-Use noninterlaced 8-bit RGB or RGBA PNG. Before consecutive IDAT chunks,
-AX accepts one each of cICP, cHRM, gAMA, sRGB, iCCP, eXIf, oFFs and pHYs.
-Sky faces, atlas sheets and material images can also carry repeated
-tEXt, iTXt and zTXt before or after the IDAT run. AX checks chunk framing
-and CRCs and skips the text without decompressing or storing it.
+Use noninterlaced 8-bit RGB or RGBA PNG for sky faces, atlas sheets and
+material images. AX checks chunk framing, CRCs and consecutive IDAT chunks.
+It skips ancillary metadata, including timestamps and compressed text, without
+unpacking or storing it. Use an alpha channel for transparency. AX rejects
+`tRNS`, animated PNG chunks and unsupported critical chunks.
 The consuming slot defines transfer and orientation.
 It neither applies profiles nor follows EXIF. External PNG names resolve
 beside the glTF after one UTF-8 percent decode. Spaces in names are fine.

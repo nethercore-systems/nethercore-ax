@@ -292,6 +292,7 @@ class MaterialImport(unittest.TestCase):
                 mat.update(extensions={unlit:{}}, alphaMode='MASK', doubleSided=True)
                 mat['normalTexture']['scale'] = .5
                 doc['textures'][2].pop('sampler')
+                doc['samplers'][0].update(minFilter=9985)  # nearest up close, linear at distance
                 del doc['meshes'][0]['primitives'][0]['attributes']['NORMAL']
                 path = src/'mesh.gltf'
                 path.write_text(json.dumps(doc))
@@ -299,7 +300,7 @@ class MaterialImport(unittest.TestCase):
                 mesh = json.loads(subprocess.check_output([DEVKIT,'inspect','rom',out]))['mesh']
                 self.assertEqual(mesh['images']['rgba8_bytes'], 16)
                 self.assertEqual(mesh['material'], dict(base=[1]*4, unlit=True, roughness=1, metallic=1,
-                    maps=[1,0,0,0], emissive=[0]*3, double_sided=True, linear=False, alpha_cutoff=.5))
+                    maps=[1,0,0,0], emissive=[0]*3, double_sided=True, linear=False, min_linear=True, alpha_cutoff=.5))
                 good = out.read_bytes()
                 mat['normalTexture']['index'] = len(doc['textures'])
                 path.write_text(json.dumps(doc))
@@ -759,13 +760,23 @@ class MaterialImport(unittest.TestCase):
         self.assertEqual(first['decoded'] - second['decoded'], 12 + 64)
         self.assertAlmostEqual(first['material']['emissive'][0], 112/255)
         self.assertEqual(second['material']['emissive'], [1,1,1])
+        # NormalTangentTest uses linear magnification with nearest at a distance.
+        doc['samplers'][0].update(magFilter=9729, minFilter=9986)
+        asset.write_bytes(json.dumps(doc).encode())
+        subprocess.run([exe, 'export', source, out], check=True, capture_output=True)
+        first, second = json.loads(subprocess.check_output([exe, 'inspect', 'rom', out]))['meshes']
+        self.assertEqual(second['layer_source'], 1)
+        for part in (first, second):
+            self.assertTrue(part['material']['linear'])
+            self.assertFalse(part['material']['min_linear'])
         asset.write_bytes(original)
         self.assertEqual(export(exe, source, out), rom)
         for reason, mutate in [
             ('EXT_missing', lambda d: d.update(extensionsRequired=['EXT_missing'])),
             ('incompatible UVs', lambda d: d['materials'][0]['occlusionTexture'].update(texCoord=1)),
             ('sampler', lambda d: d['samplers'][0].update(wrapT=33071)),
-            ('sampler', lambda d: d['samplers'][0].update(minFilter=9729)),
+            ('sampler', lambda d: d['textures'][2].pop('sampler')),
+            ('sampler', lambda d: d['samplers'][0].update(minFilter=9727)),
             ('transforms', lambda d: d.update(extensionsUsed=['KHR_texture_transform'])),
             ('"KHR_materials_volume" on material 0 "Glass"',
              lambda d: d['materials'][0].update(name='Glass', extensions={'KHR_materials_volume': {}})),
@@ -803,7 +814,8 @@ class MaterialImport(unittest.TestCase):
         label = chunk(b'iTXt', b'Label\0\0\0en\0\0Wet paint')
         path = source/'image0.png'
         saved = path.read_bytes()
-        path.write_bytes(saved[:33]+note+note+saved[33:-12]+compressed+label+saved[-12:])
+        stamp = chunk(b'tIME', struct.pack('>H5B', 2024, 11, 4, 6, 2, 0))
+        path.write_bytes(saved[:33]+note+note+chunk(b'axPr', b'art')+saved[33:-12]+stamp+compressed+label+saved[-12:])
         self.assertEqual(export(exe, source, out), rom)
         path.write_bytes(saved)
         interrupted = chunk(b'IDAT', stream[:1])+note+chunk(b'IDAT', stream[1:])
@@ -815,6 +827,8 @@ class MaterialImport(unittest.TestCase):
             (0, valid_png[:33]+interrupted+valid_png[-12:], 'tEXt interrupts consecutive IDAT'),
             (0, valid_png[:33]+bad_crc+valid_png[33:], 'bad PNG CRC in tEXt'),
             (0, valid_png[:33]+chunk(b'tRNS', bytes(6))+valid_png[33:], 'PNG chunk tRNS'),
+            (0, valid_png[:33]+chunk(b'acTL', bytes(8))+valid_png[33:], 'PNG chunk acTL'),
+            (0, valid_png[:33]+chunk(b'ABCD', b'art')+valid_png[33:], 'PNG chunk ABCD'),
             # Neither declared grid matches the four compressed pixels.
             (0, png(BASE, (1024,1024)), 'zlib'), (0, png(BASE, (4096,4096)), 'zlib'),
             (3, png(AO, (1,4)), 'grids'), (0, png(BASE, (2**32-1,2**32-1)), 'oversized'),

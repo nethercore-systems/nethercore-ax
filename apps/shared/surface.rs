@@ -503,7 +503,9 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
             self.pipelines.surface(
                 geometry,
                 images,
-                asset.material.is_some_and(|m| m.linear),
+                asset
+                    .material
+                    .map_or([false; 2], |m| [m.linear, m.min_linear.unwrap_or(m.linear)]),
                 skin,
             )
         } else if asset.has_normals() {

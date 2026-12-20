@@ -47,9 +47,17 @@ pub struct Mesh {
     vertices: w::Buffer,
     indices: w::Buffer,
     count: u32,
-    images: Option<w::TextureView>,
-    filtered: Option<(w::TextureView, w::Sampler)>,
+    images: Option<SurfaceImages>,
     pub imported: Option<(Material, Surface)>,
+}
+
+// The sampler belongs to the finish. Two draws can instance together
+// only when both texture views and the sampling rules agree.
+#[derive(PartialEq)]
+struct SurfaceImages {
+    data: w::TextureView,
+    color: w::TextureView,
+    sampler: w::Sampler,
 }
 
 /// Raw vertex and index data can be shared independently of materials.
@@ -72,7 +80,7 @@ impl Mesh {
     pub fn image_layers(&self) -> u32 {
         self.images
             .as_ref()
-            .map_or(0, |view| view.texture().depth_or_array_layers())
+            .map_or(0, |views| views.data.texture().depth_or_array_layers())
     }
 
     pub fn triangles(&self, instances: usize) -> usize {
@@ -111,7 +119,6 @@ impl Mesh {
             indices,
             count,
             images: None,
-            filtered: None,
             imported: None,
         }
     }
@@ -502,6 +509,7 @@ fn program(device: &w::Device) -> (w::ShaderModule, ForwardBindings) {
 pub struct MeshPipelines<'a> {
     device: &'a w::Device,
     shader: Option<(w::ShaderModule, ForwardBindings)>,
+    samplers: std::collections::BTreeMap<[bool; 2], w::Sampler>,
     variants: std::collections::BTreeMap<(&'static str, &'static str, u64), MeshRenderer>,
 }
 
@@ -510,6 +518,7 @@ impl<'a> MeshPipelines<'a> {
         Self {
             device,
             shader: None,
+            samplers: Default::default(),
             variants: Default::default(),
         }
     }
@@ -562,48 +571,56 @@ impl<'a> MeshPipelines<'a> {
         &mut self,
         geometry: Geometry<'_>,
         images: Option<Layers<'_>>,
-        linear: bool,
+        linear: [bool; 2],
         skin: Skinning,
     ) -> (MeshRenderer, Mesh) {
         let device = self.device;
         let mut mesh = Mesh::buffers(device, geometry);
-        mesh.images = images.map(|source| match source {
-            Layers::Shared(m) => {
-                if linear {
-                    mesh.filtered.clone_from(&m.filtered);
+        mesh.images = images.map(|source| {
+            let (data, color) = match source {
+                Layers::Shared(m) => {
+                    let shared = m.images.as_ref().expect("shared image layers");
+                    (shared.data.clone(), shared.color.clone())
                 }
-                m.images.clone().expect("shared image layers")
-            }
-            Layers::Uploaded(image) => image.create_view(&w::TextureViewDescriptor {
-                dimension: Some(w::TextureViewDimension::D2Array),
-                ..Default::default()
-            }),
-        });
-        let fragment = if let Some(view) = &mesh.images {
-            if linear {
-                // Hardware filters base RGB in linear space. The data maps
-                // read the same allocation through the original UNORM view.
-                mesh.filtered.get_or_insert_with(|| {
-                    let color = view.texture().create_view(&w::TextureViewDescriptor {
-                        dimension: Some(w::TextureViewDimension::D2Array),
-                        format: Some(w::TextureFormat::Rgba8UnormSrgb),
-                        ..Default::default()
-                    });
-                    let sampler = device.create_sampler(&w::SamplerDescriptor {
-                        address_mode_u: w::AddressMode::Repeat,
-                        address_mode_v: w::AddressMode::Repeat,
-                        mag_filter: w::FilterMode::Linear,
-                        min_filter: w::FilterMode::Linear,
-                        ..Default::default()
-                    });
-                    (color, sampler)
+                Layers::Uploaded(image) => {
+                    let view = |format| {
+                        image.create_view(&w::TextureViewDescriptor {
+                            dimension: Some(w::TextureViewDimension::D2Array),
+                            format,
+                            ..Default::default()
+                        })
+                    };
+                    (view(None), view(Some(w::TextureFormat::Rgba8UnormSrgb)))
+                }
+            };
+            let sampler = self.samplers.entry(linear).or_insert_with(|| {
+                let [mag_filter, min_filter] = linear.map(|smooth| {
+                    if smooth {
+                        w::FilterMode::Linear
+                    } else {
+                        w::FilterMode::Nearest
+                    }
                 });
-                "filtered"
-            } else {
-                "mapped"
+                device.create_sampler(&w::SamplerDescriptor {
+                    address_mode_u: w::AddressMode::Repeat,
+                    address_mode_v: w::AddressMode::Repeat,
+                    mag_filter,
+                    min_filter,
+                    ..Default::default()
+                })
+            });
+            SurfaceImages {
+                data,
+                color,
+                sampler: sampler.clone(),
             }
-        } else {
+        });
+        let fragment = if mesh.images.is_none() {
             "fragment"
+        } else if linear == [false; 2] {
+            "nearest"
+        } else {
+            "mapped"
         };
         let attributes = w::vertex_attr_array![0=>Float32x3,1=>Float32x3,7=>Float32x2,8=>Float32x4,9=>Float32x4,4=>Uint32x4,5=>Float32x4];
         let renderer = match skin {
@@ -692,8 +709,7 @@ impl<'a> MeshPipelines<'a> {
             };
             let cast = match entries.1 {
                 "fragment" => "cast_solid",
-                "mapped" => "cast_mapped",
-                "filtered" => "cast_filtered",
+                "nearest" | "mapped" => "cast_mapped",
                 _ => unreachable!(),
             };
             let caster = pipeline(
@@ -1207,13 +1223,10 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             batch.color_pipeline()
         };
         if let Some(images) = &mesh.images {
-            entries[count] = entry(2, w::BindingResource::TextureView(images));
-            count += 1;
-        }
-        if let Some((color, sampler)) = &mesh.filtered {
-            entries[count] = entry(3, w::BindingResource::TextureView(color));
-            entries[count + 1] = entry(4, w::BindingResource::Sampler(sampler));
-            count += 2;
+            entries[count] = entry(2, w::BindingResource::TextureView(&images.data));
+            entries[count + 1] = entry(3, w::BindingResource::TextureView(&images.color));
+            entries[count + 2] = entry(4, w::BindingResource::Sampler(&images.sampler));
+            count += 3;
         }
         if let Some(poses) = palette {
             entries[count] = entry(1, poses.as_entire_binding());

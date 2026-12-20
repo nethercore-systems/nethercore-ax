@@ -2,7 +2,7 @@
 use crate::cartridge::reader::inflate;
 use oxiarc_png::{
     BytesPerPixel, RowFilter,
-    chunk::{ChunkIter, IDAT, IEND, IHDR, chunk_crc, iTXt, tEXt, zTXt},
+    chunk::{ChunkIter, IDAT, IEND, IHDR, acTL, chunk_crc, fcTL, fdAT, tRNS},
     filter::unfilter,
 };
 
@@ -65,7 +65,6 @@ pub(in crate::cartridge::export) fn decode(
     let mut first = None;
     let mut compressed = 0;
     let mut after_data = None;
-    let mut seen = Vec::new();
     loop {
         match next()? {
             (IDAT, data, _) => {
@@ -76,15 +75,17 @@ pub(in crate::cartridge::export) fn decode(
                 compressed += data.len();
             }
             (IEND, [], end) if end == bytes.len() => break,
-            // Text may repeat on either side of the IDAT run. Like colour
-            // profiles, it is never interpreted or decompressed.
-            (tag, _, _) if [tEXt, iTXt, zTXt].contains(&tag) => {
+            // Ancillary metadata does not affect our raw texels. Skip it
+            // without decompressing it. Transparency and animation would
+            // change the result, so require explicit RGBA and one frame.
+            (tag, _, _)
+                if tag.is_valid()
+                    && tag.0[0].is_ascii_lowercase()
+                    && ![tRNS, acTL, fcTL, fdAT].contains(&tag) =>
+            {
                 if first.is_some() {
                     after_data.get_or_insert(tag);
                 }
-            }
-            (tag, data, _) if first.is_none() && !seen.contains(&tag) && metadata(&tag.0, data) => {
-                seen.push(tag);
             }
             (tag, _, _) => {
                 return Err(format!(
@@ -132,20 +133,4 @@ pub(in crate::cartridge::export) fn decode(
         );
     }
     Ok(result)
-}
-
-fn metadata(tag: &[u8; 4], data: &[u8]) -> bool {
-    match tag {
-        b"cICP" => data.len() == 4,
-        b"cHRM" => data.len() == 32,
-        b"gAMA" => data.len() == 4 && word(data) > 0,
-        b"sRGB" => matches!(data, [0..=3]),
-        b"pHYs" | b"oFFs" => data.len() == 9 && data[8] <= 1,
-        b"iCCP" => data
-            .iter()
-            .position(|&x| x == 0)
-            .is_some_and(|n| (1..=79).contains(&n) && data.len() > n + 2 && data[n + 1] == 0),
-        b"eXIf" => data.starts_with(b"MM\0*") || data.starts_with(b"II*\0"),
-        _ => false,
-    }
 }
