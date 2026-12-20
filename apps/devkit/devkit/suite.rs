@@ -431,6 +431,10 @@ pub fn run(
 }
 
 impl Run {
+    fn captures(&self, case: &Case) -> bool {
+        self.capture && case.frames.is_some()
+    }
+
     pub fn verify_inputs(&self, tests: &Tests) -> Result<(), Error> {
         tests.verify()?;
         let document_bytes = tests.limit.input_bytes.min(INPUT_BYTES);
@@ -438,7 +442,7 @@ impl Run {
             if self.selection.as_ref().is_some_and(|n| *n != case.name) {
                 continue;
             }
-            if self.capture {
+            if self.captures(case) {
                 case.pictures()?.verify(&tests.root, document_bytes)?;
             }
             if let Some(file) = &case.audio
@@ -575,6 +579,18 @@ pub fn execute(
     run.verify_inputs(tests)?;
     run.check_cancel()?;
     let suite = &tests.suite;
+    // Replay follows the failing case, even when another case requested pictures.
+    if run.capture
+        && replay.is_none()
+        && !suite.scenarios.iter().any(|Object(case)| {
+            case.frames.is_some() && selected.is_none_or(|name| name == case.name)
+        })
+    {
+        return Err(Error::Stage(
+            "Capture unsupported. Select a scenario with frames in tests.json or turn capture off."
+                .into(),
+        ));
+    }
     let schema = &tests.schema;
     let path = executable()?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -654,7 +670,7 @@ pub fn execute(
             run.remember(&audio, plan);
         }
         let frames = format!("frames-{index}.json");
-        let pictures = run.capture.then(|| case.pictures()).transpose()?;
+        let pictures = run.captures(case).then(|| case.pictures()).transpose()?;
         if let Some(p) = pictures {
             write(&frames, &p.bytes)?;
             run.remember(&frames, &p.bytes);
@@ -830,7 +846,14 @@ pub fn execute(
             if let Some(p) = media
                 && completed
             {
-                p.check(run, &receipt, &report, &mut artifacts, first.as_ref())?;
+                p.check(
+                    run,
+                    index,
+                    &receipt,
+                    &report,
+                    &mut artifacts,
+                    first.as_ref(),
+                )?;
             }
             let mut complete = tests.matches_envelope(&report, window)
                 && (media.is_some()
@@ -997,7 +1020,11 @@ pub fn execute(
                 {
                     run.console = console;
                     run.failed = Some(case.name.clone());
-                    if pass != 2 && !run.capture {
+                    if report["first_difference"]["view"].is_null() {
+                        // A passing picture from an earlier case cannot explain this failure.
+                        run.comparison = None;
+                    }
+                    if pass != 2 && pictures.is_none() {
                         run.recorded = first;
                     }
                 }

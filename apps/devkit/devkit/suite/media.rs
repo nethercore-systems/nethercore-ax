@@ -135,6 +135,7 @@ pub(super) fn check_mix(
 
 // One snapshot for Workshop: the first failed landmark, otherwise the first checked one.
 pub struct Comparison {
+    pub case_index: usize,
     pub label: String,
     pub size: [u32; 2],
     pub pixels: Vec<u8>,
@@ -195,6 +196,7 @@ impl Pictures {
     pub(super) fn check(
         &self,
         run: &mut Run,
+        case_index: usize,
         receipt: &str,
         report: &Value,
         items: &mut Vec<Value>,
@@ -309,6 +311,7 @@ impl Pictures {
                     let offset = ((y * w + x) * 4) as usize;
                     let actual = rgba[offset..offset + 4].try_into().unwrap();
                     run.comparison = Some(Comparison {
+                        case_index,
                         label: format!("{receipt} / {at} / {} / ({x}, {y})", request.view),
                         size: request.size,
                         pixels: rgba,

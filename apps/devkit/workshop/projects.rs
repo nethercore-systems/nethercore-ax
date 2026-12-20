@@ -300,6 +300,7 @@ impl App {
                 "sample",
                 self.vm.run(|lua| {
                     let sample = lua.create_table()?;
+                    sample.set("caseIndex", image.case_index + 1)?;
                     sample.set("label", image.label.as_str())?;
                     sample.set("expected", format!("Expected {expected:?}"))?;
                     sample.set("actual", format!("Actual {actual:?}"))?;

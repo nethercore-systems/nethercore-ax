@@ -59,8 +59,8 @@ const USAGE: launch::Usage = launch::Usage {
         (
             "test",
             &[" PROJECT_DIR [--scenario NAME] [--capture]"],
-            "Run the saved suite or choose one scenario. Add --capture for its requested frames.
-Try ax-devkit test study --scenario finish --capture after ax-devkit copy room study.
+            "Run the saved suite or choose one scenario. Add --capture to check all declared frames.
+Try ax-devkit test study --capture after ax-devkit copy room study.
 Rename the test folder to keep it across runs.",
         ),
         (

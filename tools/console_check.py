@@ -773,11 +773,13 @@ def check_distribution(bin_dir, root, env):
         assert b'scenario not found' in run(f'test {project} --scenario {name}', 1).stderr
         spec.write_bytes(saved)
         assert passed(run(f'test {project} --scenario {name}').stdout, name.encode())
-    assert b'unsupported' in run('test original --capture', 1).stderr
+    for request in ('test original --scenario tie --capture', 'test sensor --capture'):
+        assert b'unsupported' in run(request, 1).stderr
     frames = root / 'edited/frames.json'
     request = frames.read_bytes()
     assert request == Path('examples/pickup/frames.json').read_bytes()
     frames.write_bytes(b'{}')
+    assert b'frames.json:' in run('test edited --capture', 1).stderr
     assert b'frames.json:' in run('test edited --capture --scenario late', 1).stderr
     seven = [dict(at=f'confirmed:{t}', pixels=[[0,0,[0,0,0,255],0]]) for t in range(7)]
     frames.write_text(json.dumps(dict(json.loads(request), frames=seven)))

@@ -393,7 +393,9 @@ In Workshop open that folder, choose **Test**, switch **Frames: off** to **Frame
 
 In `Game/frames.json` change the initial green `[0, 188, 0, 255]` to cyan `[0, 188, 188, 255]`. **Reload** and run again. Expect a mismatch at `initial`, `slot:2`, (226,128), blue delta 188. Choose **Replay failure**, or run the printed `--record … --frames …` command inside the test folder with a fresh output name. Frame reproduction repeats the saved input plan, not a replay override. Restore green, reload and rerun. No command rewrites the reference.
 
-To add checks to another project, set `"frames": "frames.json"` on each captured [scenario](../examples/frames/tests.json). Name a regular file directly in the project with a portable filename. Use the [Console request](#capture-confirmed-frames-without-a-window) and provide at least one independent pixel assertion per frame. Every selected case needs a request when capture is on. Missing files, unavailable adapters, invalid or incomplete results and unsupported checks fail. Use **Reload** after edits. A scenario can also include a [mix plan](#check-the-game-mix).
+To add checks to another project, set `"frames": "frames.json"` on each captured [scenario](../examples/frames/tests.json). Name a regular file directly in the project with a portable filename. Use the [Console request](#capture-confirmed-frames-without-a-window) and provide at least one independent pixel assertion per frame. A scenario can also include a [mix plan](#check-the-game-mix).
+
+With **Frames on** or `--capture`, the suite runs every scenario and checks pictures wherever a scenario declares them. For example, `ax-devkit test studio --capture` on a Room copy runs `tie` and `second` without images, then checks `finish` with images. **Compare** selects the scenario that produced the picture. Capture fails if none of the selected scenarios declare pictures. Missing files, unavailable adapters, invalid or incomplete results and unsupported checks still fail. Use **Reload** after edits.
 
 ### Reproduce a late Pickup release
 
