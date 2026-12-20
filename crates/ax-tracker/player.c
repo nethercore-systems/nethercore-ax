@@ -28,13 +28,18 @@ static LOCAL Block *live;
 static LOCAL size_t remaining;
 static LOCAL int exhausted;
 
-void *ax_xmp_malloc(size_t n) {
-    Block *b;
+static int charge(size_t n) {
     if (remaining < sizeof(Block) || n > remaining - sizeof(Block)) {
         exhausted = 1;
-        return NULL;
+        return 0;
     }
     remaining -= sizeof(Block) + n;
+    return 1;
+}
+
+void *ax_xmp_malloc(size_t n) {
+    Block *b;
+    if (!charge(n)) return NULL;
     b = malloc(sizeof(Block) + n);
     if (!b) {
         exhausted = 1;
@@ -69,10 +74,14 @@ void *ax_xmp_calloc(size_t n, size_t size) {
 }
 
 void *ax_xmp_realloc(void *p, size_t n) {
-    void *next = ax_xmp_malloc(n);
+    void *next;
+    size_t capacity = p ? ((Block *)p - 1)->data.bytes : 0;
+    // Keep the original storage while the loader resizes related arrays.
+    // Charge every request even if it can reuse the existing block.
+    if (p && n <= capacity) return charge(n) ? p : NULL;
+    next = ax_xmp_malloc(n);
     if (p && next) {
-        size_t old = ((Block *)p - 1)->data.bytes;
-        memcpy(next, p, n < old ? n : old);
+        memcpy(next, p, capacity);
         ax_xmp_free(p);
     }
     return next;
