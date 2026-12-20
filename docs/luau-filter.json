@@ -112,6 +112,7 @@
       "math.nan",
       "math.phi",
       "math.pi",
+      "math.pow",
       "math.rad",
       "math.random",
       "math.round",

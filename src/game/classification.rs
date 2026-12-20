@@ -339,13 +339,13 @@ fn decision(profile: &str, path: &str) -> Value {
             )
         }
         "math.sin" | "math.cos" | "math.tan" | "math.asin" | "math.acos" | "math.atan"
-        | "math.atan2"
+        | "math.atan2" | "math.pow"
             if game =>
         {
             (
                 "modified",
                 "math",
-                "Luau arguments with a shared scalar libm for angles",
+                "Luau arguments with a shared scalar libm for angles and powers",
                 "docs/core-vm.md #342",
             )
         }

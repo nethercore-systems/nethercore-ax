@@ -609,7 +609,11 @@ fn staged_examples_use_portable_projects_and_fresh_outputs() {
     c.put("main.luau", round.replace("reward = 1", "reward = 2^0"));
     let hint = cli("check private-workspace two", false);
     assert!(
-        hint.contains("main.luau:2:") && hint.contains("bit32.lshift") && hint.contains("Game.md")
+        hint.contains("main.luau:2:")
+            && hint.contains("x * x")
+            && hint.contains("math.pow(x, n)")
+            && hint.contains("bit32.lshift")
+            && hint.contains("Game.md")
     );
     assert!(!c.root.join("two").exists());
     c.put("main.luau", round.replace("reward = 1", "reward = 2"));
@@ -1631,6 +1635,8 @@ fn profile_access() {
         ("builtin", "local n = math.sinh(-1)"),
         ("angle-type", "math.sin({})"),
         ("angle-arity", "math.atan2(1)"),
+        ("power-arity", "math.pow(2)"),
+        ("power-type", "math.pow(2,{})"),
         ("angle-frozen", "rawset(math, 'cos', error)"),
         ("remainder-type", "local n = 1 % {}"),
         ("reseed", "math.randomseed(1)"),

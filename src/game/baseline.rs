@@ -864,6 +864,11 @@ fn game_operations_match_the_linked_interpreter() {
         assert(math.acos(1) == 0 and math.atan(math.huge) == math.pi / 2)
         assert(math.isnan(math.asin(2)) and math.isnan(math.acos(-2)))
         assert(math.isnan(math.tan(math.huge)) and math.isnan(math.atan2(math.nan, 1)))
+        assert(math.pow("2", -3, 0) == .125 and math.pow(9, .5) == 3)
+        assert(math.pow(-2, 3) == -8 and math.isnan(math.pow(-2, .5)))
+        assert(1 / math.pow(-0.0, 3) == -math.huge and math.pow(-0.0, -2) == math.huge)
+        assert(math.pow(2, -1074) == least and math.pow(2, 1024) == math.huge)
+        assert(math.pow(math.nan, 0) == 1 and math.isnan(math.pow(math.nan, 1)))
         assert(math.floor(9007199254740992 + 1) == 9007199254740992)
         assert(bit32.band() == 0xffffffff and bit32.bor() == 0 and bit32.bxor() == 0)
         assert(bit32.btest() and not bit32.btest(7,2,4))
@@ -898,7 +903,7 @@ fn game_operations_match_the_linked_interpreter() {
 }
 
 #[test]
-fn game_angles_keep_the_same_branch_on_both_hosts() {
+fn game_math_keeps_the_same_branch_on_both_hosts() {
     // One differing input per operation on the unmodified Luau builds (#342),
     // then a large range reduction. Keep expectations independent of the host.
     draw_tests::start(
@@ -914,6 +919,10 @@ fn game_angles_keep_the_same_branch_on_both_hosts() {
         assert(math.atan(-7.9990234375) == -1.446426306403684)
         assert(math.atan2(-7.5693359375, -3.6171875) == -2.016586831711046)
         assert(sin(1.7976931348623157e308) == 0.004961954789184062)
+        -- Native pow rounds the first square differently on Windows and the second on Linux.
+        local pow = math.pow
+        local a, b = -0.4543970439667102, 0.3618774029684835
+        assert(pow(a, 2) == a * a and math.pow(b, 2) == b * b)
         return {init=function() end, update=function() end, draw=function() end}
         "#,
         Delivery::OfflineReplay,
