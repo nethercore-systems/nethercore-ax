@@ -210,14 +210,13 @@ fn private_tickets() {
         assert_eq!([a.slot, b.slot], first);
         assert_eq!(a.links[0].remote, b.local);
         assert_eq!(a.local, b.links[0].remote);
-        assert_eq!(
-            a.links[0].socket.peer_addr().unwrap(),
-            b.links[0].socket.local_addr().unwrap()
-        );
-        assert_eq!(
-            b.links[0].socket.peer_addr().unwrap(),
-            a.links[0].socket.local_addr().unwrap()
-        );
+        let (Socket::Loopback(host), Socket::Loopback(join)) =
+            (&a.links[0].socket, &b.links[0].socket)
+        else {
+            panic!("desktop invitations must stay on loopback");
+        };
+        assert_eq!(host.peer_addr().unwrap(), join.local_addr().unwrap());
+        assert_eq!(join.peer_addr().unwrap(), host.local_addr().unwrap());
         assert_ne!(last, Some(a.local.session));
         last = Some(a.local.session);
     }
