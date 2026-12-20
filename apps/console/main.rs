@@ -249,10 +249,12 @@ fn local_history(
     .map_err(|_| Failure::host("session_failed", "game"))
 }
 
+#[cfg(test)]
 fn recorded_bytes(views: &Vec<View>) -> usize {
     views.capacity() * size_of::<View>() + views.iter().map(View::payload_bytes).sum::<usize>()
 }
 
+#[cfg(test)]
 fn reserve_views(budgets: &Budgets, count: usize) -> Result<OwnedReservation> {
     budgets
         .hold_temporary(count * View::RECORDING_BYTES)
@@ -562,22 +564,18 @@ impl<'a> Run<'a> {
         } else {
             Delivery::OfflineReplay
         };
-        // VM images are independent of cartridge and GPU pools. Reserve the
-        // pending copies and the transient restore separately alongside history.
-        let memory = Budgets::new((Game::MAX_PICTURES + 1) * Game::HEAP_BYTES);
-        let images = if let Some(file) = frames_file {
-            let capture = presentation::Capture::read(file, ticks, slots, rom, budgets, self)?;
-            let reserve = |n| {
+        // Confirmed pictures borrow rollback history. Only the current VM
+        // image needs separate restore space, outside the audio and GPU pools.
+        let memory = Budgets::new(Game::HEAP_BYTES);
+        let restore = if let Some(file) = frames_file {
+            self.pictures = Some(presentation::Capture::read(
+                file, ticks, slots, rom, budgets, self,
+            )?);
+            Some(
                 memory
-                    .reserve(Pool::Temporary, n)
-                    .map_err(|_| Failure::input("capture_memory", "frames"))
-            };
-            let images = (
-                reserve(capture.pending_bytes())?,
-                reserve(Game::HEAP_BYTES)?,
-            );
-            self.pictures = Some(capture);
-            Some(images)
+                    .reserve(Pool::Temporary, Game::HEAP_BYTES)
+                    .map_err(|_| Failure::input("capture_memory", "frames"))?,
+            )
         } else {
             None
         };
@@ -663,7 +661,7 @@ impl<'a> Run<'a> {
             record(&mut game)?;
         }
         if let Some(capture) = self.pictures.take() {
-            drop(images);
+            drop(restore);
             let (_, mut art) = slot.take_media().unwrap();
             capture.show(&mut art, budgets, dir, self)?;
         } else if *mode == "draw" {
@@ -863,6 +861,7 @@ impl<'a> Run<'a> {
         let limit_per_run = work_limit(ticks);
         let mut timeout = TIMEOUT;
         let playback = matches!(render, Some(Render::Playback(..)));
+        let keep_history = playback || self.pictures.is_some();
         let mut saved = replay::Boundaries::default();
         if playback || matches!(feed, Feed::Script { paced: true, .. }) {
             timeout = timed_run_timeout(ticks);
@@ -940,7 +939,7 @@ impl<'a> Run<'a> {
                             history.step(frame, source, desktop.seats().row(frame)?)?
                         }
                     };
-                    if playback {
+                    if keep_history {
                         saved.remember(first, &batch.0);
                     }
                     updates += batch
@@ -969,7 +968,7 @@ impl<'a> Run<'a> {
             }
             let ran = dispatch.map_err(|e| Failure::from(e).phase("update").at(game.frame()))?;
             if let Some(capture) = &mut self.pictures {
-                capture.drain(game)?;
+                capture.drain(game, &saved)?;
             }
             if let Some(rows) = &mut self.boundaries
                 && rows.len() < self.attempts as usize

@@ -838,10 +838,10 @@ def check_distribution(bin_dir, root, env):
     frames.write_bytes(b'{}')
     assert b'frames.json:' in run('test edited --capture', 1).stderr
     assert b'frames.json:' in run('test edited --capture --scenario late', 1).stderr
-    seven = [dict(at=f'confirmed:{t}', pixels=[[0,0,[0,0,0,255],0]]) for t in range(7)]
-    frames.write_text(json.dumps(dict(json.loads(request), frames=seven)))
+    sequence = [dict(at=f'confirmed:{t}', pixels=[]) for t in range(32)]
+    frames.write_text(json.dumps(dict(json.loads(request), frames=sequence)))
     msg = run('test edited --capture --scenario late', 1).stderr
-    assert b'frames.json:' in msg and b'7 frames' in msg and b'1 to 6' in msg
+    assert b'frames.json:' in msg and b'32 frames' in msg and b'65536-byte report' in msg
     for size, cost, limit in [([3840,2160], b'99600496', b'24 MiB'), ([1920,1080], b'99932496', b'48 MiB')]:
         frames.write_text(json.dumps(dict(json.loads(request), size=size)))
         msg = run('test edited --capture --scenario late', 1).stderr

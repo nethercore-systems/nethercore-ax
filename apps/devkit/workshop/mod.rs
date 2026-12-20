@@ -677,7 +677,7 @@ impl<'a> Screen<'a> {
             .comparison
             .as_ref()
             .zip(self.app.state.get::<Option<[i32; 4]>>("frameBox")?);
-        let extra = if picture.is_some() { 3 } else { 0 };
+        let extra = picture.map_or(0, |(image, _)| image.quad_count());
         let canvas = Canvas::new([0, 0, width, height], None);
         let texels = canvas.texels(&quads)
             + picture.map_or(0, |(image, _)| Frame::texel_capacity(image.sprite(), size));
@@ -690,13 +690,18 @@ impl<'a> Screen<'a> {
         };
         ui.view(size, canvas, &quads);
         if let Some((image, rect)) = picture {
-            let atlases = image.atlases();
             if self.compare.is_none() {
                 let display = &self.native.display;
-                let bytes = image.pixels.len() + 8;
+                let atlases = image.atlases();
+                let bytes = atlases.clone().map(|a| a.pixels.len()).sum::<usize>();
                 let (Ok(memory), Ok(staging)) = (
                     budgets.reserve(Pool::PlannedGraphics, bytes + canvas::TEXTURE_BYTES),
-                    surface::Staging::for_bitmap(&display.device, &display.queue, budgets, atlases),
+                    surface::Staging::for_bitmap(
+                        &display.device,
+                        &display.queue,
+                        budgets,
+                        atlases.clone(),
+                    ),
                 ) else {
                     self.app.state.set("comparing", false)?;
                     self.app.state.set(

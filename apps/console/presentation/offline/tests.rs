@@ -333,7 +333,7 @@ fn peer_progress() {
     current
         .refresh(&mut live.game, &[Some(1)], screen, &budgets)
         .unwrap();
-    live.game.request_pictures(&[12, 16]).unwrap();
+    let mut saved = crate::replay::Boundaries::default();
     let mut display = super::super::PeerDisplay {
         required: true,
         ..Default::default()
@@ -370,17 +370,12 @@ fn peer_progress() {
         step: Box::new(|request, screen| {
             let PeerFrame::Tick(sample) = request else {
                 assert!(matches!(request, PeerFrame::Redraw { correction: true }));
-                let (tick, saved) = live.game.confirmed_picture(Some(1), screen)?.unwrap();
-                assert_eq!(tick, live.game.frame() - 2);
+                let tick = live.game.frame() - 2;
+                let previous = saved.record(&mut live.game, tick, &[Some(1)], screen, &budgets)?;
                 return Ok(Some((
                     tick + 1,
                     (
-                        Some((
-                            vec![saved],
-                            budgets
-                                .hold_temporary(crate::View::RECORDING_BYTES)
-                                .unwrap(),
-                        )),
+                        Some(previous),
                         Some(live.game.record_at(&[Some(1)], screen, &budgets)?),
                         false,
                     ),
@@ -396,8 +391,13 @@ fn peer_progress() {
                 Duration::MAX,
                 1,
                 |f| {
-                    live.history
-                        .step(f, &live.schema, &[sample[0], crate::Sample::default()])
+                    let step = live.history.step(
+                        f,
+                        &live.schema,
+                        &[sample[0], crate::Sample::default()],
+                    )?;
+                    saved.remember(0, &step.0);
+                    Ok(step)
                 },
                 |_| {},
             )?;

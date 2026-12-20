@@ -31,7 +31,7 @@ impl<'a> Capture<'a> {
         let bytes = files::bytes(file, "frames", INPUT_BYTES)?;
         let request: Request = input::parse(&bytes, "frames")?;
         let n = request.frames.len();
-        let (slot, selected) = request
+        let (slot, selected, report_bound) = request
             .selection(ticks, slots)
             .map_err(|detail| invalid().detail(detail))?;
         let (staging, png, output) = request.capture_bytes();
@@ -46,21 +46,9 @@ impl<'a> Capture<'a> {
                 )));
             }
         }
-        // Separate VM image budget (not cartridge pools): rollback history stays
-        // live alongside selected images, one draw/observe scratch and the VM.
-        let pending = selected.iter().filter(|&&t| t >= 0).count();
-        let scratch = Game::HEAP_BYTES;
-        // Six bounded triples of host-generated names, camera, canvas, hashes
-        // and sizes. Leave 32 KiB for CPU identity, result and graphics metrics.
-        // The receipt embeds the parsed request. Only its hash depends on source formatting.
-        let compact = serde_json::to_vec(&request).map_err(|_| invalid())?;
-        let receipt_bound = (32 << 10) + compact.len() + n * 3072;
-        if receipt_bound > files::REPORT_LIMIT {
-            return Err(invalid());
-        }
-        run.limits["frames"] = json!({"pictures":Game::MAX_PICTURES,"request_bytes":INPUT_BYTES,
-            "report_bound":receipt_bound,"pending_bytes":pending*scratch,
-            "restore_bytes":scratch,"padded_bytes_each":staging,"png_bytes_each":png,"output_bound":output});
+        run.limits["frames"] = json!({"selected":n,"request_bytes":INPUT_BYTES,
+            "report_bound":report_bound,"pending_bytes":0,
+            "restore_bytes":Game::HEAP_BYTES,"padded_bytes_each":staging,"png_bytes_each":png,"output_bound":output});
         run.capture = Some(json!({"request":request,"sha256":files::hash(&bytes),
             "required":request.required(),"effective":[],"completed":0}));
         Ok(Self {
@@ -71,14 +59,6 @@ impl<'a> Capture<'a> {
             generation: Generation::default(),
             frames: Vec::with_capacity(n),
         })
-    }
-
-    pub(crate) fn pending_bytes(&self) -> usize {
-        (self.len() - usize::from(self.ticks[0] == -1)) * Game::HEAP_BYTES
-    }
-
-    fn len(&self) -> usize {
-        self.ticks.len()
     }
 
     pub(crate) fn start(&mut self, game: &mut Game) -> Result<()> {
@@ -94,11 +74,14 @@ impl<'a> Capture<'a> {
                 .map_err(|e| e.at(-1))?;
             self.frames.push(frame);
         }
-        game.request_pictures(&self.ticks[self.frames.len()..])?;
         Ok(())
     }
 
-    pub(crate) fn drain(&mut self, game: &mut Game) -> Result<()> {
+    pub(crate) fn drain(
+        &mut self,
+        game: &mut Game,
+        saved: &crate::replay::Boundaries,
+    ) -> Result<()> {
         while let Some(&tick) = self.ticks.get(self.frames.len()) {
             if game
                 .last_confirmed()
@@ -106,18 +89,15 @@ impl<'a> Capture<'a> {
             {
                 break;
             }
-            let mut charge = crate::reserve_views(self.budgets, 1).map_err(|e| e.at(tick))?;
-            let (actual, view) = game
-                .confirmed_picture(self.slot, Screen::new(self.request.size))
-                .map_err(|e| Failure::from(e).at(tick))?
-                .ok_or_else(|| fault("missing_picture").at(tick))?;
-            if actual != tick {
-                return Err(fault("picture_order").at(tick));
-            }
-            let mut frame = self.generation.record(tick, vec![view]);
-            charge.shrink_to(frame.retained_bytes());
-            frame.charge = Some(charge);
-            self.frames.push(frame);
+            let screen = Screen::new(self.request.size);
+            let (views, charge) = saved
+                .record(game, tick, &[self.slot], screen, self.budgets)
+                .map_err(|e| e.at(tick))?;
+            self.frames.push(Recording {
+                screen,
+                charge: Some(charge),
+                ..self.generation.record(tick, views)
+            });
         }
         Ok(())
     }
@@ -129,7 +109,7 @@ impl<'a> Capture<'a> {
         dir: &Path,
         run: &mut Run<'_>,
     ) -> Result<()> {
-        if self.frames.len() != self.len() {
+        if self.frames.len() != self.ticks.len() {
             return Err(fault("missing_picture"));
         }
         check_mesh(rom, &self.frames)?;

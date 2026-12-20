@@ -1250,6 +1250,21 @@ pub fn execute(
         writeln!(out, "{}: {rollback}", case.name).map_err(output)?;
         run.summary
             .push_str(&format!("{} passed\n{rollback}\n", case.name));
+        if let Some(pictures) = &pictures
+            && !matches!(passes[0], Some(Pass::Replay))
+        {
+            let frames = &pictures.request.frames;
+            let checked = frames.iter().filter(|p| !p.0.pixels.is_empty()).count();
+            let count = frames.len();
+            let unit = if count == 1 { "frame" } else { "frames" };
+            let summary = format!(
+                "Captured {count} {unit} for {} ({checked} with reference pixels).",
+                case.name
+            );
+            writeln!(out, "{summary}").map_err(output)?;
+            run.summary.push_str(&summary);
+            run.summary.push('\n');
+        }
     }
     Ok(())
 }
