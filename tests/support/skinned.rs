@@ -510,6 +510,13 @@ local function draw()
     localPose[tip].translation[3] += 1
     local b = ax.model("pickup", world, {pose=localPose})
     assert(b.tip[12] == a.tip[12] + 1 and b.pivot[12] == a.pivot[12])
+    -- Hidden copies keep the socket, without adding meshes or skin palettes.
+    local clip = ax.model("pickup", world, {visible=false, clips={["Turn & snap"]=0.75}})
+    local edited = ax.model("pickup", world, {visible=false, pose=localPose, glow=1})
+    assert(edited.grip == edited[rig.index.grip])
+    for i=1,12 do
+        assert(a.grip[i] == clip.grip[i] and b.grip[i] == edited.grip[i])
+    end
 end
 return {init=function() end, update=function() end, draw=draw}
 "#,

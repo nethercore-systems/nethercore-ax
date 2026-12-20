@@ -582,7 +582,7 @@ pub(super) unsafe fn append(l: State, draw: MeshDraw, out: &mut Vec<MeshDraw>, t
 
 // Arguments are the existing private mesh list, the root affine, numeric
 // clip clocks, numeric node overrides, an optional material row and the
-// root shadow opt-out. Keep the latter independent of material work.
+// root shadow and visibility controls, independent of material work.
 unsafe fn expand(l: State) -> Result<(), &'static str> {
     unsafe {
         // The validated slice and its charge are pinned by Vm::models
@@ -606,16 +606,19 @@ unsafe fn expand(l: State) -> Result<(), &'static str> {
             0
         };
         let controls = ffi::lua_isnil(l, 4) == 0;
+        let root_no_cast = ffi::lua_toboolean(l, 6) != 0;
+        let root_hidden = ffi::lua_toboolean(l, 7) != 0;
+        ffi::lua_pop(l, 2);
         let dynamic = clocks != 0 || controls;
         let work = if dynamic {
             View::model_work(node_count, clocks)
+        } else if root_hidden {
+            View::rest_work(node_count, 0, true).min(u32::MAX as u64) as u32
         } else {
             ffi::lua_tointeger(l, ffi::lua_upvalueindex(6)) as u32
         };
         charge(l, "model", row + 1, work);
         let times = clip_times(l, clocks);
-        let root_no_cast = ffi::lua_toboolean(l, 6) != 0;
-        ffi::lua_pop(l, 1);
         // Slot 6 is rooted until the batch is installed. Luau does not
         // move buffers and admission requires each parent to precede its child.
         let parts = ffi::lua_newbuffer(l, node_count * size_of::<Instance>()).cast::<Instance>();
@@ -630,7 +633,7 @@ unsafe fn expand(l: State) -> Result<(), &'static str> {
                     parent.no_cast != 0,
                 )
             } else {
-                (root, false, root_no_cast)
+                (root, root_hidden, root_no_cast)
             };
             let local = if dynamic {
                 let row_data = node.node(source);

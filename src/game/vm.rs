@@ -82,8 +82,10 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
         let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
         let (name, fields) = match CStr::from_ptr(kind).to_bytes() {
             b"source" => diagnostic::source_fault(l),
-            b"clip" => diagnostic::lookup_fault(l, "clip"),
-            b"material" => diagnostic::lookup_fault(l, "material"),
+            b"clip" => diagnostic::model_fault(l, "clip"),
+            b"material" => diagnostic::model_fault(l, "material"),
+            b"visible" => diagnostic::model_fault(l, "visible"),
+            b"skinned_nodes" => diagnostic::model_fault(l, "skinned_nodes"),
             b"modulate" => ("model", 2),
             b"rect" => ("rect", View::RECT_FIELDS),
             b"mesh" => {
