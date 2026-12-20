@@ -1179,8 +1179,8 @@ fn project_input_status() -> Result<()> {
     app.click_at("source", [560, 540])?;
     app.serve(root)?;
     assert_eq!(
-        app.state.get::<String>("source")?,
-        fs::read_to_string(dir.join("main.luau"))?
+        app.entry.as_deref().unwrap(),
+        &fs::read_to_string(dir.join("main.luau"))?
     );
     crate::devkit::Job::project(&dir, &root.join("retry"), false, Some(INPUT_BYTES.into()))?;
     Ok(())
@@ -1326,7 +1326,7 @@ fn edited_pickup(root: &Path) -> Result<App> {
     let mut copy = App::start(Some(&dir))?;
     copy.click("source")?;
     copy.serve(root)?;
-    assert_eq!(copy.state.get::<String>("source")?, original);
+    assert_eq!(copy.entry.as_deref().unwrap(), original);
     let changed = original.replace("local reward = 1", "local reward = 2");
     fs::write(&entry, &changed)?; // External editor, not a Workshop grant.
     app.enter("copy", "mine")?;
@@ -1340,7 +1340,7 @@ fn edited_pickup(root: &Path) -> Result<App> {
     let mut fresh = App::start(Some(&dir))?;
     fresh.click("source")?;
     fresh.serve(root)?;
-    assert_eq!(fresh.state.get::<String>("source")?, changed);
+    assert_eq!(fresh.entry.as_deref().unwrap(), &changed);
     Ok(fresh)
 }
 
@@ -1451,14 +1451,38 @@ fn preview_input_limits() -> Result<()> {
     let error = Job::example(pickup, &dir, limit).err().unwrap();
     assert_eq!(error.to_string(), "main.luau: input exceeds host allowance");
 
-    // Saved preview and export agree even when the viewer cannot fit the entry.
+    // A generated source can exceed the whole Editor heap. Only visible rows belong there.
     let main = dir.join("main.luau");
-    let mut source = fs::read(&main)?;
-    source.extend(std::iter::repeat_n(b' ', INPUT_BYTES));
-    fs::write(main, source)?;
+    let mut source = b"-- first".to_vec();
+    source.resize(145, b' ');
+    source.extend_from_slice(b"right");
+    source.resize(3 << 20, b' ');
+    source.extend_from_slice(b"\r\n-- second\n\n");
+    source.extend_from_slice(&fs::read(&main)?);
+    fs::write(&main, &source)?;
     let mut app = App::start(Some(&dir))?;
-    app.state.set("request", "source")?;
-    assert!(app.serve(root).unwrap_err().to_string().contains("viewer"));
+    app.click("source")?;
+    app.serve(root)?;
+    let page = app.labels(SIZE)?;
+    assert!(
+        page.contains("Check") && page.contains("1  -- first") && page.contains("2  -- second")
+    );
+    fs::write(&main, "-- external edit")?;
+    app.click("right")?;
+    assert!(app.labels(SIZE)?.contains("  right"));
+    app.click("left")?;
+    assert_eq!(page, app.labels(SIZE)?);
+    app.click("next")?;
+    assert_ne!(page, app.labels(SIZE)?);
+    app.click("prev")?;
+    assert_eq!(page, app.labels(SIZE)?);
+    app.click("back")?;
+    app.serve(root)?;
+    assert!(app.entry.is_none());
+    app.click("source")?;
+    app.serve(root)?;
+    assert!(app.labels(SIZE)?.contains("-- external edit"));
+    fs::write(&main, source)?;
     let project = app.project.as_ref().unwrap();
     project.reload().map_err(|e| e.detail)?;
     let (path, grant) = project.preview_sources().map_err(|e| e.detail)?;

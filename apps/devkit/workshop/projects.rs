@@ -11,6 +11,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -366,6 +367,9 @@ impl App {
     }
 
     pub(super) fn serve(&mut self, base: &Path) -> Result<Option<PathBuf>> {
+        if self.entry.is_some() && !self.state.get::<bool>("source")? {
+            self.entry = None;
+        }
         let Some(op) = self.state.get::<Option<String>>("request")? else {
             return Ok(None);
         };
@@ -419,14 +423,34 @@ impl App {
                 return Ok(Some(path));
             }
             "source" => {
-                let text = project?.entry().map_err(|e| {
-                    if e.code == "limit" {
-                        "Too large for the source viewer. Open main.luau in your editor. Run uses the saved file.".to_owned()
-                    } else {
-                        e.detail
-                    }
+                // Like the ROM inspector, keep the snapshot outside the Editor heap.
+                // Closing the panel releases it without waiting for Luau collection.
+                let text = Rc::new(project?.entry().map_err(|e| e.detail)?);
+                let source = Rc::downgrade(&text);
+                self.vm.run(|lua| {
+                    let file = lua.create_table()?;
+                    file.set("bytes", text.len())?;
+                    let row = lua.create_function(
+                        move |lua, (pos, column, width): (usize, usize, usize)| {
+                            super::charge_native(lua, 1)?;
+                            let text = source
+                                .upgrade()
+                                .ok_or_else(|| mlua::Error::runtime("Source closed"))?;
+                            let rest = text
+                                .get(pos.saturating_sub(1)..)
+                                .ok_or_else(|| mlua::Error::runtime("Invalid source offset"))?;
+                            let line = rest.split_once('\n').map_or(rest, |(line, _)| line);
+                            let end = pos + line.len();
+                            let line = line.strip_suffix('\r').unwrap_or(line).as_bytes();
+                            let remaining = line.get(column..).unwrap_or_default();
+                            let visible = &remaining[..width.min(remaining.len())];
+                            Ok((lua.create_string(visible)?, end, remaining.len() > width))
+                        },
+                    )?;
+                    file.set("row", row)?;
+                    self.state.set("source", file)
                 })?;
-                self.state.set("source", text)?;
+                self.entry = Some(text);
                 self.state.set("panel", op)?;
                 self.state.set("focus", "back")?;
             }

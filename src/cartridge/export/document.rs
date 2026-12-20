@@ -840,7 +840,8 @@ impl Project {
 
     pub fn entry(&self) -> Result<String, Diagnostic> {
         let b = self.0.borrow();
-        input(&b.root, "main.luau", b.limits)
+        check_root(&b.root)?;
+        limited_input(&b.root, "main.luau", b.sources.bounded().code_bytes)
     }
 
     /// Workshop can browse bundled sources before a project is granted.

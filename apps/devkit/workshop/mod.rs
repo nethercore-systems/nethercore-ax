@@ -40,6 +40,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct App {
     destination: Option<import::Destination>,
     rom: Option<rom::Inspection>,
+    entry: Option<Rc<String>>,
     play: Option<projects::Preview>,
     tests: projects::Panel,
     handler: Function,
@@ -211,6 +212,7 @@ impl App {
             tests: Default::default(),
             destination: None,
             rom: None,
+            entry: None,
             handler,
             vm,
             _lease: lease,
