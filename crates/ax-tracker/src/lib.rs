@@ -113,3 +113,35 @@ impl Drop for Player {
         unsafe { xmp_free_context(self.ctx) }
     }
 }
+
+#[test]
+fn denied_player_start_releases_native_allocations() {
+    unsafe extern "C" {
+        fn ax_xmp_live_bytes() -> usize;
+    }
+    // SAFETY: read-only walk of this thread's outstanding native blocks.
+    let live = || unsafe { ax_xmp_live_bytes() };
+    let open = |limit| {
+        Player::open(
+            include_bytes!("../../../tests/fixtures/trackers/lantern.mod"),
+            "MOD",
+            limit,
+        )
+    };
+    assert_eq!(live(), 0);
+    let (mut first, cost) = open(1 << 20).unwrap();
+    let before = live();
+    assert!(before > 0 && before <= cost);
+    for limit in [0, cost / 2, cost - 1] {
+        assert!(matches!(open(limit), Err(Error::Memory)));
+        assert_eq!(live(), before, "after native open with {limit} bytes");
+    }
+    let (mut second, _) = open(cost).unwrap();
+    assert_eq!(live(), 2 * before);
+    assert_eq!(first.read(400, false).unwrap().0.len(), 800);
+    drop(first);
+    assert_eq!(live(), before);
+    assert_eq!(second.read(400, false).unwrap().0.len(), 800);
+    drop(second);
+    assert_eq!(live(), 0);
+}

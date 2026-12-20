@@ -179,19 +179,14 @@ pub fn inspect_mesh(
 
 fn trackers(rom: &Rom<'_>) -> Value {
     let mut assets = json!({});
-    if !rom.audio.trackers.is_empty() {
-        let mut owners = Vec::new();
-        tracker::directory(&mut rom.audio.trackers.as_slice(), |id, index| {
-            let i = usize::from(index);
-            let (format, stored, decoded) = rom.audio.module_info[i];
-            assets[id] = if let Some(owner) = owners.get(i) {
-                json!({"format":format, "alias":owner})
-            } else {
-                owners.push(id);
-                json!({"format":format, "stored":stored, "decoded":decoded})
-            };
-        })
-        .expect("validated tracker directory");
+    let mut owners = Vec::new();
+    for t in tracker::entries(&rom.audio.trackers) {
+        assets[t.id] = if let Some(owner) = owners.get(t.index) {
+            json!({"format":t.format, "alias":owner})
+        } else {
+            owners.push(t.id);
+            json!({"format":t.format, "stored":t.stored, "decoded":t.bytes.len()})
+        };
     }
     json!({"stored":rom.tracker_stored, "resident":rom.audio.trackers.len(), "compression":"zlib", "assets":assets})
 }

@@ -161,7 +161,7 @@ fn native_trackers() {
         assert_eq!(b.usage(Pool::Resident).live, 0);
         assert_eq!(
             b.usage(Pool::Resident).peak,
-            ENTRY.len() + 33 + 12 + data.len()
+            ENTRY.len() + 33 + 8 + 9 + data.len()
         );
         assert_eq!(b.usage(Pool::Temporary).live, 0);
         assert_eq!(b.usage(Pool::PlannedGraphics).peak, 0);
@@ -403,7 +403,7 @@ fn review_canonical_payloads() {
     let mut slot = CartridgeSlot::new(&b);
     slot.read_rom(shared.as_slice(), None).unwrap();
     let shared_cost = b.usage(Pool::Resident).live;
-    assert_eq!(shared_cost, ENTRY.len() + 33 + 7 + 4 + it.len());
+    assert_eq!(shared_cost, ENTRY.len() + 33 + 7 + 9 + it.len());
     let result = slot.read_rom(duplicate.as_slice(), None);
     println!(
         "shared={shared_cost} duplicate={result:?} live={}",
@@ -419,7 +419,7 @@ fn review_canonical_payloads() {
     assert_eq!(slot.installed().unwrap().tracker("b").unwrap(), it);
     assert_eq!(b.usage(Pool::Temporary).live, 0);
     slot.read_rom(distinct.as_slice(), None).unwrap();
-    assert_eq!(b.usage(Pool::Resident).live, shared_cost + 4 + it.len());
+    assert_eq!(b.usage(Pool::Resident).live, shared_cost + 9 + it.len());
     assert_eq!(slot.installed().unwrap().tracker("b").unwrap(), edited);
     assert_eq!(slot.installed().unwrap().tracker("a").unwrap(), it);
     slot.unload();
@@ -571,12 +571,12 @@ fn aliases_and_catalog() {
     config("a='a.mod'\nb='b.mod'\nc='a.mod'");
     let first = build(dir).unwrap();
     let report = first.report();
-    assert_eq!(report.trackers.resident, 10 + 4 + song.len());
+    assert_eq!(report.trackers.resident, 10 + 9 + song.len());
     assert_eq!(report.trackers.stored, 10 + 8 + 67 + 32);
     assert!(
         report
             .to_string()
-            .contains("trackers original=4280 compiled=2140 stored=117 metadata=50 resident=2154")
+            .contains("trackers original=4280 compiled=2140 stored=117 metadata=50 resident=2159")
     );
     assert_eq!(report.to_string().matches("alias=a").count(), 2);
     assert_eq!(
@@ -639,7 +639,7 @@ fn aliases_and_catalog() {
     assert_eq!(rom.tracker("absent"), None);
     assert_eq!(
         b.usage(Pool::Resident).live,
-        report.resident_bytes() + 4 + song.len()
+        report.resident_bytes() + 9 + song.len()
     );
     config("pickup='a.mod'");
     assert!(build(dir).is_err());

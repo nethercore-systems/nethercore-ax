@@ -56,20 +56,40 @@ pub(super) fn contains(mut block: &[u8], name: &str) -> bool {
     directory(&mut block, |id, _| found |= id == name).is_ok() && found
 }
 
+// Keep the two validated length words and one format byte with each native
+// payload. Playback and inspection need no parallel metadata allocation.
+pub(super) const HEADER: usize = 9;
+
+pub(super) struct Entry<'a> {
+    pub id: &'a str,
+    pub index: usize,
+    pub format: &'static str,
+    pub stored: usize,
+    pub bytes: &'a [u8],
+}
+
 // Borrow the validated native slices once per catalog, including aliases.
-pub(super) fn entries(mut data: &[u8]) -> impl ExactSizeIterator<Item = (&str, usize, &[u8])> {
+pub(super) fn entries(mut data: &[u8]) -> impl ExactSizeIterator<Item = Entry<'_>> {
     let (count, mut rows) = data.split_first().map_or((0, &[][..]), |(&n, b)| (n, b));
     let mut payloads: Payloads = [&[]; 255];
     if count != 0 {
         let unique = directory(&mut data, |_, _| {}).expect("validated tracker directory");
         for body in &mut payloads[..usize::from(unique)] {
-            let n = long(take(&mut data, 4).unwrap(), 0);
+            let n = HEADER + long(data, 0);
             *body = take(&mut data, n).unwrap();
         }
     }
     (0..count).map(move |_| {
         let (id, index) = row(&mut rows).expect("validated tracker row");
-        (id, usize::from(index), payloads[usize::from(index)])
+        let index = usize::from(index);
+        let body = payloads[index];
+        Entry {
+            id,
+            index,
+            format: FORMATS[usize::from(body[8])].0,
+            stored: long(body, 4),
+            bytes: &body[HEADER..],
+        }
     })
 }
 
@@ -94,12 +114,7 @@ pub(super) const SCRATCH: usize = size_of::<Sha256>() + 64 + 64 * 2 + size_of::<
 
 /// First pass checks all framing without expansion. Second pass writes directly
 /// into the reserved installation and checks each native slice independently.
-pub(super) fn scan(
-    block: &[u8],
-    mesh: &[&str],
-    mut output: Option<&mut [u8]>,
-    mut describe: impl FnMut(&'static str, usize, usize),
-) -> Check<usize> {
+pub(super) fn scan(block: &[u8], mesh: &[&str], mut output: Option<&mut [u8]>) -> Check<usize> {
     let (mut data, digest) = block
         .split_last_chunk::<32>()
         .ok_or("missing tracker digest")?;
@@ -129,14 +144,15 @@ pub(super) fn scan(
             return Err("empty tracker stream");
         }
         total = total
-            .checked_add(4)
+            .checked_add(HEADER)
             .and_then(|v| v.checked_add(n))
             .ok_or("tracker size overflow")?;
         if let Some(out) = &mut output {
-            out.split_off_mut(..4).unwrap().copy_from_slice(&h[..4]);
+            let header = out.split_off_mut(..HEADER).unwrap();
+            header[..8].copy_from_slice(h);
             let native = out.split_off_mut(..n).unwrap();
             inflate(input, native)?;
-            describe(validate(native)?, input.len(), native.len());
+            header[8] = identify(native)? as u8;
             *payload = native;
         }
     }
@@ -152,18 +168,25 @@ pub(super) fn scan(
     Ok(total)
 }
 
+type Format = (&'static str, usize, &'static [u8], fn(&[u8]) -> Check);
+const FORMATS: [Format; 4] = [
+    ("IT", 0, b"IMPM", it),
+    ("XM", 0, b"Extended Module: ", xm),
+    ("S3M", 44, b"SCRM", s3m),
+    ("MOD", 1080, b"M.K.", protracker),
+];
+
 pub(super) fn validate(data: &[u8]) -> Check<&'static str> {
+    identify(data).map(|i| FORMATS[i].0)
+}
+
+fn identify(data: &[u8]) -> Check<usize> {
     // Signatures can fall in another format's title or sample bytes.
     let mut error = None;
-    for (matches, format, check) in [
-        (data.starts_with(b"IMPM"), "IT", it as fn(&[u8]) -> Check),
-        (data.starts_with(b"Extended Module: "), "XM", xm),
-        (data.get(44..48) == Some(b"SCRM"), "S3M", s3m),
-        (data.get(1080..1084) == Some(b"M.K."), "MOD", protracker),
-    ] {
-        if matches {
+    for (i, &(_, at, magic, check)) in FORMATS.iter().enumerate() {
+        if data.get(at..at + magic.len()) == Some(magic) {
             match check(data) {
-                Ok(()) => return Ok(format),
+                Ok(()) => return Ok(i),
                 Err(reason) => {
                     error.get_or_insert(reason);
                 }

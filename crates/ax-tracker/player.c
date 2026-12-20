@@ -3,6 +3,7 @@
 #undef malloc
 #undef calloc
 #undef realloc
+#undef free
 
 // libxmp-lite loads synchronously. Charge every allocation through player
 // start, including freed scratch and the full new size of each realloc.
@@ -12,37 +13,82 @@
 #else
 #define LOCAL _Thread_local
 #endif
+// Players are thread-bound. Link the library's allocations so a failed
+// open can release unfinished work even before xmp_end_player is valid.
+typedef union Block Block;
+union Block {
+    long double align; /* Widest scalar used by the lite sources. */
+    struct {
+        Block *next;
+        Block **link;
+        size_t bytes;
+    } data;
+};
+static LOCAL Block *live;
 static LOCAL size_t remaining;
 static LOCAL int exhausted;
 
-static int debit(size_t bytes) {
-    if (bytes > remaining) {
+void *ax_xmp_malloc(size_t n) {
+    Block *b;
+    if (remaining < sizeof(Block) || n > remaining - sizeof(Block)) {
         exhausted = 1;
-        return 0;
+        return NULL;
     }
-    remaining -= bytes;
-    return 1;
+    remaining -= sizeof(Block) + n;
+    b = malloc(sizeof(Block) + n);
+    if (!b) {
+        exhausted = 1;
+        return NULL;
+    }
+    b->data.bytes = n;
+    b->data.link = &live;
+    b->data.next = live;
+    if (live) live->data.link = &b->data.next;
+    live = b;
+    return b + 1;
 }
 
-void *ax_xmp_malloc(size_t n) {
-    return debit(n) ? malloc(n) : NULL;
+void ax_xmp_free(void *p) {
+    if (p) {
+        Block *b = (Block *)p - 1;
+        *b->data.link = b->data.next;
+        if (b->data.next) b->data.next->data.link = b->data.link;
+        free(b);
+    }
 }
 
 void *ax_xmp_calloc(size_t n, size_t size) {
+    void *p;
     if (size && n > remaining / size) {
         exhausted = 1;
         return NULL;
     }
-    return debit(n * size) ? calloc(n, size) : NULL;
+    p = ax_xmp_malloc(n * size);
+    if (p) memset(p, 0, n * size);
+    return p;
 }
 
 void *ax_xmp_realloc(void *p, size_t n) {
-    return debit(n) ? realloc(p, n) : NULL;
+    void *next = ax_xmp_malloc(n);
+    if (p && next) {
+        size_t old = ((Block *)p - 1)->data.bytes;
+        memcpy(next, p, n < old ? n : old);
+        ax_xmp_free(p);
+    }
+    return next;
+}
+
+size_t ax_xmp_live_bytes(void) {
+    size_t bytes = 0;
+    Block *b;
+    for (b = live; b; b = b->data.next) bytes += sizeof(Block) + b->data.bytes;
+    return bytes;
 }
 
 xmp_context ax_xmp_open(const void *bytes, long length, const char *format,
                         size_t *budget, int *error) {
     struct xmp_test_info test;
+    Block *before = live;
     xmp_context ctx = NULL;
     remaining = *budget;
     exhausted = 0;
@@ -56,8 +102,11 @@ xmp_context ax_xmp_open(const void *bytes, long length, const char *format,
         *error = 2;
     }
     if (exhausted) *error = 3;
-    if (*error && ctx) {
-        xmp_free_context(ctx);
+    if (*error) {
+        if (ctx) xmp_free_context(ctx);
+        // The player can fail after creating the mixer but before entering
+        // PLAYING. libxmp cannot end that player. Release this open's tail.
+        while (live != before) ax_xmp_free(live + 1);
         ctx = NULL;
     }
     *budget -= remaining;

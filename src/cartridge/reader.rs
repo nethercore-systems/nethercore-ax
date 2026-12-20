@@ -153,7 +153,6 @@ pub struct SoundBank<'a> {
     bank: samples::Bank,
     _sample_directory: Reservation<'a>,
     trackers: Vec<u8>,
-    module_info: Vec<(&'static str, usize, usize)>,
     streams: Vec<u8>,
     _resident: Reservation<'a>,
 }
@@ -272,20 +271,17 @@ impl SoundBank<'_> {
     pub fn music(&self) -> impl Iterator<Item = (&str, Track<'_>)> {
         self.streams()
             .map(|(name, stream)| (name, Track::Stream(stream)))
-            .chain(
-                tracker::entries(&self.trackers).map(|(name, index, bytes)| {
-                    let format = self.module_info[index].0;
-                    (
-                        name,
-                        Track::Module {
-                            index,
-                            format,
-                            bytes,
-                            orders: tracker::orders_len(format, bytes),
-                        },
-                    )
-                }),
-            )
+            .chain(tracker::entries(&self.trackers).map(|t| {
+                (
+                    t.id,
+                    Track::Module {
+                        index: t.index,
+                        format: t.format,
+                        bytes: t.bytes,
+                        orders: tracker::orders_len(t.format, t.bytes),
+                    },
+                )
+            }))
     }
     pub fn has_audio(&self) -> bool {
         self.music_count() != 0 || self.samples().len() != 0
@@ -293,8 +289,8 @@ impl SoundBank<'_> {
     /// Borrow the original self-contained module; no playback or file lookup.
     pub fn tracker(&self, id: &str) -> Option<&[u8]> {
         tracker::entries(&self.trackers)
-            .find(|(name, _, _)| *name == id)
-            .map(|(_, _, b)| b)
+            .find(|t| t.id == id)
+            .map(|t| t.bytes)
     }
 }
 
@@ -758,8 +754,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 let _work = budgets
                     .reserve(Pool::Temporary, tracker::SCRATCH)
                     .map_err(temporary)?;
-                tracker::scan(trackers, mesh_id, None, |_, _, _| {})
-                    .map_err(|e| invalid(tracker_at, e))?
+                tracker::scan(trackers, mesh_id, None).map_err(|e| invalid(tracker_at, e))?
             } else {
                 0
             };
@@ -991,7 +986,6 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let streams = copy(streams)?;
             let atlases = copy(atlases)?;
             let mut modules = Vec::new();
-            let mut module_info = Vec::new();
             if tracker_len != 0 {
                 let _work = budgets
                     .reserve(Pool::Temporary, tracker::SCRATCH)
@@ -1000,17 +994,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     .try_reserve_exact(tracker_len)
                     .map_err(|_| ALLOCATION)?;
                 modules.resize(tracker_len, 0);
-                // Playback and inspection share one descriptor per native payload.
-                module_info
-                    .try_reserve_exact(usize::from(trackers[0]))
-                    .map_err(|_| ALLOCATION)?;
-                tracker::scan(
-                    trackers,
-                    mesh_id,
-                    Some(&mut modules),
-                    |kind, stored, decoded| module_info.push((kind, stored, decoded)),
-                )
-                .map_err(|e| invalid(tracker_at, e))?;
+                tracker::scan(trackers, mesh_id, Some(&mut modules))
+                    .map_err(|e| invalid(tracker_at, e))?;
             }
             let mut text = Vec::new();
             text.try_reserve_exact(len).map_err(|_| ALLOCATION)?;
@@ -1055,7 +1040,6 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     bank,
                     _sample_directory: sample_directory,
                     trackers: modules,
-                    module_info,
                     streams,
                     _resident: audio_charge,
                 },
