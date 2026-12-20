@@ -20,6 +20,12 @@ struct Factors {
 @group(0) @binding(8) var sky: texture_cube<f32>;
 @group(0) @binding(9) var sky_sampler: sampler;
 @group(0) @binding(10) var backdrop: texture_2d<f32>;
+struct UvTransform { u: vec4f, v: vec4f }
+struct TextureTransforms {
+    base: UvTransform, orm: UvTransform, normal: UvTransform,
+    emissive: UvTransform, glass: UvTransform, occlusion: UvTransform,
+}
+@group(0) @binding(11) var<uniform> transforms: TextureTransforms;
 
 // Rotate the world ray into the space of the selected cube. A positive
 // world yaw turns a feature on +Z toward +X.
@@ -176,6 +182,31 @@ fn sampling(s: Surface) -> Sampling {
     let uv = image_uv(s, textureDimensions(images));
     return Sampling(uv, dpdx(uv), dpdy(uv));
 }
+struct Coordinates {
+    base: Sampling, orm: Sampling, normal: Sampling,
+    emissive: Sampling, glass: Sampling, occlusion: Sampling,
+    shared_color: bool, shared_orm: bool,
+}
+fn common_uv(p: Sampling) -> Coordinates {
+    return Coordinates(p, p, p, p, p, p, true, true);
+}
+fn same_uv(a: UvTransform, b: UvTransform) -> bool {
+    return all(a.u == b.u) && all(a.v == b.v);
+}
+fn remap(p: Sampling, m: UvTransform) -> Sampling {
+    let linear = transpose(mat2x2f(m.u.xy, m.v.xy));
+    return Sampling(linear * p.uv + vec2f(m.u.z, m.v.z), linear * p.dx, linear * p.dy);
+}
+fn authored(s: Surface) -> Coordinates {
+    let p = sampling(s);
+    // Game replacement finishes and pixel rectangles select their own UVs.
+    if (s.flags_emissive.x & 32u) == 0u || s.maps.w != 0u { return common_uv(p); }
+    return Coordinates(remap(p, transforms.base), remap(p, transforms.orm),
+                       remap(p, transforms.normal), remap(p, transforms.emissive),
+                       remap(p, transforms.glass), remap(p, transforms.occlusion),
+                       same_uv(transforms.base, transforms.emissive),
+                       same_uv(transforms.orm, transforms.occlusion));
+}
 fn sample_layer(tex: texture_2d_array<f32>, layer: u32, p: Sampling) -> vec4f {
     return textureSampleGrad(tex, repeat_sampler, p.uv, layer-1u, p.dx, p.dy);
 }
@@ -197,27 +228,35 @@ fn transmission_sample(f: Factors, p: Sampling) -> f32 {
     return transmission(f) * sample_layer(images, layer, p).r;
 }
 @fragment fn nearest(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    return mapped_surface(s, front, true);
+    return mapped_surface(s, front, true, common_uv(sampling(s)));
 }
 @fragment fn mapped(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    return mapped_surface(s, front, false);
+    return mapped_surface(s, front, false, common_uv(sampling(s)));
 }
-fn mapped_surface(s: Surface, front: bool, nearest: bool) -> vec4f {
+@fragment fn nearest_uv(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return mapped_surface(s, front, true, authored(s));
+}
+@fragment fn mapped_uv(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return mapped_surface(s, front, false, authored(s));
+}
+fn mapped_surface(s: Surface, front: bool, nearest: bool, p: Coordinates) -> vec4f {
     let f = overrides(s);
-    let p = sampling(s);
-    let rgba = base_sample(f, p, nearest);
+    let rgba = base_sample(f, p.base, nearest);
     var orm = vec3f(1);
     var light = f.light;
     var direction = vec3f(0,0,1);
     if f.emissive != 0u {
-        if f.emissive == f.base { light *= rgba.rgb; }
-        else { light *= sample_color(f.emissive, p, nearest).rgb; }
+        if f.emissive == f.base && p.shared_color { light *= rgba.rgb; }
+        else { light *= sample_color(f.emissive, p.emissive, nearest).rgb; }
     }
-    if f.orm != 0u { orm = sample_layer(images, f.orm, p).rgb; }
+    if f.orm != 0u {
+        orm = sample_layer(images, f.orm, p.orm).rgb;
+        if !p.shared_orm { orm.r = sample_layer(images, f.orm, p.occlusion).r; }
+    }
     if f.normal != 0u {
-        direction = normal_map(sample_layer(images, f.normal, p).rgb);
+        direction = normal_map(sample_layer(images, f.normal, p.normal).rgb);
     }
-    return shade(s, f, rgba, orm, direction, light, transmission_sample(f, p), front);
+    return shade(s, f, rgba, orm, direction, light, transmission_sample(f, p.glass), front);
 }
 
 fn coverage(s: Surface, f: Factors, sampled: f32, back: bool) -> f32 {
@@ -239,12 +278,17 @@ fn cast_depth(s: Surface, f: Factors, alpha: f32, through: f32, front: bool) {
     cast_depth(s, f, 1, transmission(f) * (1-s.base_metal.a), front);
 }
 @fragment fn cast_mapped(s: Surface, @builtin(front_facing) front: bool) {
+    cast_maps(s, front, common_uv(sampling(s)));
+}
+@fragment fn cast_uv(s: Surface, @builtin(front_facing) front: bool) {
+    cast_maps(s, front, authored(s));
+}
+fn cast_maps(s: Surface, front: bool, p: Coordinates) {
     let f = overrides(s);
-    let p = sampling(s);
-    let weight = transmission_sample(f, p);
+    let weight = transmission_sample(f, p.glass);
     var metal = s.base_metal.a;
-    if weight > 0 && f.orm != 0u { metal *= sample_layer(images, f.orm, p).b; }
-    cast_depth(s, f, base_sample(f, p, false).a, weight * (1-metal), front);
+    if weight > 0 && f.orm != 0u { metal *= sample_layer(images, f.orm, p.orm).b; }
+    cast_depth(s, f, base_sample(f, p.base, false).a, weight * (1-metal), front);
 }
 
 fn visibility(position: vec3f, key: u32) -> f32 {

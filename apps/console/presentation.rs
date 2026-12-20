@@ -752,6 +752,9 @@ impl<'a> Scene<'a> {
             "mesh_assets":assets.len(), "mesh_pipelines":uploads.pipelines.variant_count(), "blend_pipelines":uploads.pipelines.variant_count(),
             "shadow_pipelines":uploads.pipelines.variant_count(),
             "mesh_uploads":uploads.mesh_uploads, "mesh_bytes":uploads.mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
+        if uploads.pipelines.material_bytes() != 0 {
+            report["material_bytes"] = json!(uploads.pipelines.material_bytes());
+        }
         if sky_count != 0 {
             report["skies"] = json!({"uploads":sky_count,"bytes":sky_bytes,"staging":sky_staging});
         }

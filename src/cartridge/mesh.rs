@@ -1,5 +1,6 @@
 //! Development meshes. Packed records expand to these same immutable views.
 pub(super) mod compact;
+mod uv;
 use super::{
     budget::{Budgets, Pool},
     skin, valid_id,
@@ -7,6 +8,7 @@ use super::{
 use glam::{Mat4, Vec3};
 use robust::{Coord, orient2d};
 use sha2::{Digest, Sha256};
+pub use uv::{TextureTransform, TextureTransforms};
 
 const STATIC: usize = 12;
 const SMOOTH: usize = 24;
@@ -232,6 +234,11 @@ impl<'a> StaticMesh<'a> {
 
     pub fn planned_graphics(&self) -> usize {
         self.data.len()
+            + if self.material.is_some_and(|m| !m.uv.is_identity()) {
+                TextureTransforms::GPU_BYTES
+            } else {
+                0
+            }
             + self
                 .images
                 .filter(|_| self.material_back == 0)
@@ -405,6 +412,8 @@ pub struct ImportedMaterial {
     pub linear: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_linear: Option<bool>,
+    #[serde(skip_serializing_if = "TextureTransforms::is_identity")]
+    pub uv: TextureTransforms,
 }
 
 impl ImportedMaterial {
@@ -421,6 +430,7 @@ impl ImportedMaterial {
         double_sided: false,
         linear: false,
         min_linear: None,
+        uv: TextureTransforms::IDENTITY,
     };
 
     // GPUs can flush a subnormal cutoff to zero, accepting even fully
@@ -465,6 +475,7 @@ impl ImportedMaterial {
     const TRANSMISSION: u8 = Self::MASK | 1;
     const UNLIT: u8 = Self::MASK | 2;
     const MIXED_FILTER: u8 = Self::MASK | 3;
+    const TRANSFORMS: u8 = Self::MASK | 4;
 
     fn write(self, bytes: &mut Vec<u8>) {
         bytes.extend(
@@ -497,6 +508,10 @@ impl ImportedMaterial {
         if let Some(cutoff) = self.alpha_cutoff {
             bytes.push(Self::MASK);
             bytes.extend(cutoff.to_le_bytes());
+        }
+        if !self.uv.is_identity() {
+            bytes.push(Self::TRANSFORMS);
+            self.uv.write(bytes);
         }
         if self.min_linear.is_some_and(|min| min != self.linear) {
             bytes.push(Self::MIXED_FILTER);
@@ -544,6 +559,15 @@ impl ImportedMaterial {
         } else {
             (None, marker, rest)
         };
+        let mut uv = TextureTransforms::IDENTITY;
+        let (flags, rest) = if flags == Self::TRANSFORMS {
+            let mut tail = rest;
+            uv = TextureTransforms::take(&mut tail)?;
+            let (&flags, rest) = tail.split_first().ok_or("short material flags")?;
+            (flags, rest)
+        } else {
+            (flags, rest)
+        };
         let mixed = flags == Self::MIXED_FILTER;
         let (flags, rest) = if mixed {
             let (&flags, rest) = rest.split_first().ok_or("short material filter")?;
@@ -573,6 +597,21 @@ impl ImportedMaterial {
         if transmission.is_some_and(|t| t.map > layer + 1) {
             return Err("invalid transmission layer");
         }
+        let present = [
+            maps[0],
+            maps[1],
+            maps[2],
+            maps[3],
+            transmission.map_or(0, |t| t.map),
+            maps[1],
+        ];
+        if present
+            .into_iter()
+            .zip(uv.0)
+            .any(|(layer, t)| layer == 0 && t != TextureTransform::IDENTITY)
+        {
+            return Err("texture transform without map");
+        }
         *bytes = rest;
         let mut emissive = [0.; 3];
         if flags & Self::EMISSIVE != 0 {
@@ -597,6 +636,7 @@ impl ImportedMaterial {
             double_sided: flags & 8 != 0,
             linear: flags & 16 != 0,
             min_linear: mixed.then_some(flags & 16 == 0),
+            uv,
         })
     }
 }

@@ -12,7 +12,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Packing {
     #[serde(skip)]
-    pub(crate) shared_grid: Option<[u32; 2]>,
+    pub(crate) shared_grid: Option<([u32; 2], bool)>,
     independent: bool,
     pub(super) float: bool,
     partitions: Vec<u32>,
@@ -205,9 +205,11 @@ fn candidate(
     body: &[u8],
     mesh: &StaticMesh<'_>,
     motion: f64,
-    shared: Option<[u32; 2]>,
+    shared: Option<([u32; 2], bool)>,
 ) -> Option<Vec<u8>> {
-    let grid = mesh.images.map(|i| i.size).or(shared);
+    let grid = mesh.images.map(|i| i.size).or(shared.map(|(size, _)| size));
+    let transformed =
+        mesh.material.is_some_and(|m| !m.uv.is_identity()) || shared.is_some_and(|(_, t)| t);
     let mut ranges = [Range::default(); 5];
     for (i, r) in ranges[..3].iter_mut().enumerate() {
         *r = Range(mesh.bounds[0][i], mesh.bounds[1][i]);
@@ -235,6 +237,11 @@ fn candidate(
         let start = packed.len();
         pack_vertex(row, &ranges, &mut packed)?;
         let decoded = unpack_vertex(&packed[start..], &ranges).ok()?;
+        // The ordinary cell and crossing checks assume the original grid.
+        // A different affine map can amplify even a tiny coordinate error.
+        if transformed && row[24..32] != decoded[24..32] {
+            return None;
+        }
         if !qualifies(row, &decoded, motion, f64::from(texels)) {
             return None;
         }
@@ -323,7 +330,11 @@ pub(super) fn prepare(raw: &[u8], options: &Packing) -> Result<(Vec<u8>, usize)>
     Ok((bytes, upload))
 }
 
-pub(super) fn encode(bytes: &[u8], motion: Option<f64>, grid: Option<[u32; 2]>) -> Result<Vec<u8>> {
+pub(super) fn encode(
+    bytes: &[u8],
+    motion: Option<f64>,
+    grid: Option<([u32; 2], bool)>,
+) -> Result<Vec<u8>> {
     let mesh = StaticMesh::layout(bytes)?;
     let (header, body) = bytes.split_at(HEADER + mesh.id.len());
     let mut selected = compress(header, mesh.stride, &[], body, &[])?;

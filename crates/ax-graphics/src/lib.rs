@@ -55,6 +55,7 @@ pub struct Mesh {
 // only when both texture views and the sampling rules agree.
 #[derive(PartialEq)]
 struct SurfaceImages {
+    transforms: Option<w::Buffer>,
     data: w::TextureView,
     color: w::TextureView,
     sampler: w::Sampler,
@@ -147,6 +148,7 @@ impl Surface {
     pub const DOUBLE_SIDED: u32 = 4;
     pub const MASK: u32 = 8;
     pub const ADDITIVE: u32 = 16;
+    pub const TRANSFORM_UV: u32 = 32;
     pub const UNLIT: u32 = 64;
 
     // Low byte is the mode, then a one-based layer, then a UNORM16
@@ -504,12 +506,16 @@ fn program(device: &w::Device) -> (w::ShaderModule, ForwardBindings) {
     )
 }
 
+/// One affine row pair per texture. Aligned for the fragment uniform.
+pub type TextureRows = [[[f32; 4]; 2]; 6];
+
 /// An installation's variants all use the same shader and target formats.
 /// The selected entry points and stride uniquely determine the vertex layout.
 pub struct MeshPipelines<'a> {
     device: &'a w::Device,
     shader: Option<(w::ShaderModule, ForwardBindings)>,
     samplers: std::collections::BTreeMap<[bool; 2], w::Sampler>,
+    transforms: std::collections::BTreeMap<[[[u32; 4]; 2]; 6], w::Buffer>,
     variants: std::collections::BTreeMap<(&'static str, &'static str, u64), MeshRenderer>,
 }
 
@@ -519,12 +525,17 @@ impl<'a> MeshPipelines<'a> {
             device,
             shader: None,
             samplers: Default::default(),
+            transforms: Default::default(),
             variants: Default::default(),
         }
     }
 
     pub fn variant_count(&self) -> usize {
         self.variants.len()
+    }
+
+    pub fn material_bytes(&self) -> usize {
+        self.transforms.len() * size_of::<TextureRows>()
     }
 
     /// XYZ or XYZ followed by four joint indices and weights.
@@ -572,6 +583,7 @@ impl<'a> MeshPipelines<'a> {
         geometry: Geometry<'_>,
         images: Option<Layers<'_>>,
         linear: [bool; 2],
+        transforms: Option<&TextureRows>,
         skin: Skinning,
     ) -> (MeshRenderer, Mesh) {
         let device = self.device;
@@ -609,18 +621,36 @@ impl<'a> MeshPipelines<'a> {
                     ..Default::default()
                 })
             });
+            let transforms = transforms.map(|rows| {
+                self.transforms
+                    .entry(bytemuck::cast(*rows))
+                    .or_insert_with(|| {
+                        buffer(
+                            device,
+                            "texture transforms",
+                            bytemuck::bytes_of(rows),
+                            w::BufferUsages::UNIFORM,
+                        )
+                    })
+                    .clone()
+            });
             SurfaceImages {
+                transforms,
                 data,
                 color,
                 sampler: sampler.clone(),
             }
         });
-        let fragment = if mesh.images.is_none() {
-            "fragment"
-        } else if linear == [false; 2] {
-            "nearest"
-        } else {
-            "mapped"
+        let fragment = match (
+            mesh.images.is_some(),
+            transforms.is_some(),
+            linear == [false; 2],
+        ) {
+            (false, _, _) => "fragment",
+            (true, false, true) => "nearest",
+            (true, false, false) => "mapped",
+            (true, true, true) => "nearest_uv",
+            (true, true, false) => "mapped_uv",
         };
         let attributes = w::vertex_attr_array![0=>Float32x3,1=>Float32x3,7=>Float32x2,8=>Float32x4,9=>Float32x4,4=>Uint32x4,5=>Float32x4];
         let renderer = match skin {
@@ -710,6 +740,7 @@ impl<'a> MeshPipelines<'a> {
             let cast = match entries.1 {
                 "fragment" => "cast_solid",
                 "nearest" | "mapped" => "cast_mapped",
+                "nearest_uv" | "mapped_uv" => "cast_uv",
                 _ => unreachable!(),
             };
             let caster = pipeline(
@@ -1188,7 +1219,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         self.prepare_uniform();
         let uniform = self.uniform.as_ref().unwrap();
         let entry = |binding, resource| w::BindGroupEntry { binding, resource };
-        let mut entries: [_; 11] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
+        let mut entries: [_; 12] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
         let mut count = 1;
         let pipeline = if self.caster {
             &renderer.caster
@@ -1227,6 +1258,10 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             entries[count + 1] = entry(3, w::BindingResource::TextureView(&images.color));
             entries[count + 2] = entry(4, w::BindingResource::Sampler(&images.sampler));
             count += 3;
+            if let Some(uv) = &images.transforms {
+                entries[count] = entry(11, uv.as_entire_binding());
+                count += 1;
+            }
         }
         if let Some(poses) = palette {
             entries[count] = entry(1, poses.as_entire_binding());
