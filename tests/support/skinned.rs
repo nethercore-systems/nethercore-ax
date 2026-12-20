@@ -180,11 +180,15 @@ const TIMES: [[f32; 6]; 2] = [
 ];
 const METRES: f64 = 0.000002;
 const PIXELS: f64 = 1.;
-const ROM: &str = "120ca1db69b56bb0e9d884a901e1efb273e9af12bc3c0c510ea76b57e3199c37";
+const ROM: &str = "01791dbd69e8804e7a7b67ea461531eac3e875d8003d9dde9b0486c37bc60a57";
 
 fn centers(clip: usize, time: f64) -> [DVec2; 2] {
-    let tip = DVec2::new(0.625, 0.125);
-    let patch = DVec2::new(-0.375, -0.5);
+    // Independent panel centers on the 16-bit position grid. The inner
+    // edges are 1/9 and 1/6 of the X and Y spans from the outer edges.
+    // Both Y midpoints round upwards, so the upper panel is one unit shorter.
+    let half = |y| DVec2::new(1.125 * 7282., 0.75 * y) / (2. * 65535.);
+    let tip = DVec2::new(0.6875, 0.1875) - half(10922.);
+    let patch = DVec2::new(-0.4375, -0.5625) + half(10923.);
     if clip == 1 {
         let t = time.min(2.5);
         let dx = if t <= 0.5 {
@@ -641,11 +645,11 @@ fn skinned_gltf_admission() {
     let live = || [Resident, Temporary, PlannedGraphics].map(|p| b.usage(p).live);
     let charges = live();
     let at = good.len() - c.inspect()["mesh"]["stored"].as_u64().unwrap() as usize;
-    assert_eq!(&good[at..at + 4], &[5, 0, 6, 44]);
+    assert_eq!(&good[at..at + 4], &[12, 0, 6, 16]);
     let stream = at + 43 + 4;
     let body = decompress_to_vec_zlib(&good[stream..good.len() - 32]).unwrap();
     // Repair both checksums so the reader must inspect clips and joint names.
-    let second = 400 + 2 + "Turn & snap".len() + 4;
+    let second = 8 * 16 + 12 * 2 + 2 + "Turn & snap".len() + 4;
     let names = second + 2 + "Slide".len() + 4 + 4;
     for (pos, byte, reason) in [
         (names, 1, "missing joint names"),

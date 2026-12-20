@@ -663,7 +663,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             } else {
                 usize::from(mesh.is_some())
             };
-            type Part<'a> = (&'a [u8], Option<mesh::compact::Record<'a>>, usize);
+            type Part<'a> = (mesh::compact::Record<'a>, usize, usize);
             let _directory = budgets
                 .reserve(
                     Pool::Temporary,
@@ -705,30 +705,13 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     std::mem::take(&mut tail)
                 };
                 let _work = budgets
-                    .reserve(Pool::Temporary, mesh::SCRATCH)
+                    .reserve(Pool::Temporary, mesh::SCRATCH + mesh::compact::SCRATCH)
                     .map_err(temporary)?;
                 let (payload, digest) = section
                     .split_last_chunk::<{ mesh::CHECKSUM }>()
                     .ok_or(invalid(at, "truncated mesh"))?;
-                let (id, packed) = if payload.starts_with(&[5, 0]) {
-                    let _work = budgets
-                        .reserve(Pool::Temporary, mesh::compact::SCRATCH)
-                        .map_err(temporary)?;
-                    let record =
-                        mesh::compact::Record::parse(payload).map_err(|e| invalid(at, e))?;
-                    (record.id, Some(record))
-                } else {
-                    let cost = mesh::validate(payload).map_err(|cause| invalid(at, cause))?;
-                    upload = upload
-                        .checked_add(cost)
-                        .ok_or(invalid(at, "graphics overflow"))?;
-                    (
-                        mesh::StaticMesh::layout(payload)
-                            .expect("validated mesh")
-                            .id,
-                        None,
-                    )
-                };
+                let record = mesh::compact::Record::parse(payload).map_err(|e| invalid(at, e))?;
+                let id = record.id;
                 if Sha256::digest(payload)[..] != *digest {
                     return Err(invalid(at, "mesh checksum mismatch"));
                 }
@@ -739,11 +722,13 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     return Err(invalid(at, "duplicate or unordered mesh ID"));
                 }
                 ids.push(id);
-                let size = packed.as_ref().map_or(payload.len(), |p| p.resident);
+                upload = upload
+                    .checked_add(record.geometry_bytes())
+                    .ok_or(invalid(at, "graphics overflow"))?;
                 mesh_len = mesh_len
-                    .checked_add(size)
+                    .checked_add(record.resident)
                     .ok_or(invalid(at, "mesh length overflow"))?;
-                parts.push((payload, packed, at));
+                parts.push((record, section.len(), at));
             }
             let model_at = bytes.len() - tail.len();
             let (model_stream, model_len) = if envelope == 9 || (envelope >= 10 && !tail.is_empty())
@@ -872,9 +857,9 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     )
                 })
             };
-            // Raw costs are known before allocation. Packed costs require validated output.
-            let raw = graphics(upload)?;
-            let mut packed_upload = 0usize;
+            // Geometry size is known before allocation. Material data follows the vertices.
+            let base_upload = graphics(upload)?;
+            let mut material_upload = 0usize;
             let audio_len = tracker_len + streams.len() + pcm_bytes;
             let art_len =
                 atlases.len() + mesh::directory_bytes(count) + sky.directory.len() + sky.pixels;
@@ -947,31 +932,26 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 .map_err(|_| ALLOCATION)?;
             let mut mesh = Vec::new();
             mesh.try_reserve_exact(mesh_len).map_err(|_| ALLOCATION)?;
-            for (payload, packed, at) in parts {
-                let packing = if let Some(record) = packed {
-                    let _work = budgets
-                        .reserve(Pool::Temporary, mesh::SCRATCH + mesh::compact::SCRATCH)
-                        .map_err(temporary)?;
-                    let start = mesh.len();
-                    mesh.resize(start + record.resident, 0);
-                    record
-                        .decode(&mut mesh[start..])
-                        .map_err(|e| invalid(at, e))?;
-                    let cost = mesh::validate(&mesh[start..]).map_err(|e| invalid(at, e))?;
-                    packed_upload = packed_upload
-                        .checked_add(cost)
-                        .ok_or(invalid(at, "graphics overflow"))?;
-                    Some(record.encoding())
-                } else {
-                    mesh.extend_from_slice(payload);
-                    None
-                };
+            for (record, stored, at) in parts {
+                let _work = budgets
+                    .reserve(Pool::Temporary, mesh::SCRATCH + mesh::compact::SCRATCH)
+                    .map_err(temporary)?;
+                let start = mesh.len();
+                mesh.resize(start + record.resident, 0);
+                record
+                    .decode(&mut mesh[start..])
+                    .map_err(|e| invalid(at, e))?;
+                let cost = mesh::validate_geometry(&mesh[start..], record.quantized())
+                    .map_err(|e| invalid(at, e))?;
+                material_upload = material_upload
+                    .checked_add(cost - record.geometry_bytes())
+                    .ok_or(invalid(at, "graphics overflow"))?;
                 let entry = mesh::Entry {
                     end: mesh.len() as u32,
                     skin_end: 0,
-                    stored: (payload.len() + mesh::CHECKSUM) as u32,
+                    stored: stored as u32,
                     paint: 0,
-                    packing,
+                    packing: record.encoding(),
                 };
                 if first.end == 0 {
                     first = entry;
@@ -1007,7 +987,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     }
                 }
             }
-            let graphics = [raw, graphics(packed_upload)?];
+            let graphics = [base_upload, graphics(material_upload)?];
             let copy = |bytes: &[u8]| {
                 let mut owned = Vec::new();
                 owned

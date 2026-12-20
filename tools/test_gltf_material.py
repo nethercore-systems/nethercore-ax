@@ -17,9 +17,9 @@ PICKUP = Path('examples/pickup')
 SUFFIX = '.exe' if sys.platform == 'win32' else ''
 TARGET = Path(os.environ.get('CARGO_TARGET_DIR', 'target')).resolve()
 DEVKIT = TARGET / 'debug' / ('ax-devkit' + SUFFIX)
-ROM = '1c39769c9d6e987450f824b7f3a0618ad0e729139e1628b6b44689f347d3088e'
-SKIN_ROM = '4102121e59e8f253991c6f16bd403c607538ece749f2a8e778b3229a4029b482'
-SKIN_EDIT = '16ac8db8d3cdb86a881944067fa7e3e3f04fb7c9e95bc71dcaf5f51dae6c5ac2'
+ROM = '74d0d20de29999e34907ca02f9c5a13888bb744898b8e814802cfaafbc8a2d13'
+SKIN_ROM = '2f4c26d2f141f04ad65d9da15c15da92cc22aaef935880af516b64d0b4d84a4c'
+SKIN_EDIT = 'e19c7a8908f537fd03b2bdf94865339d087f33d1101bc68a41ecab2b0c4d7519'
 MR = [(15, 144, 96, 13), (31, 168, 77, 17), (39, 108, 177, 51), (56, 199, 48, 77)]
 AO = [(48, 97, 55, 11), (99, 31, 66, 12), (172, 88, 44, 13), (224, 64, 92, 14)]
 EMIT = [(*c[:3], 37) for c in BASE[:2]] + [(0, 0, 0, 255)]*2
@@ -149,18 +149,28 @@ def export(exe, source, out, error=None, *, animated=False, dark=False):
     return out.read_bytes()
 
 
-def decoded_skin(record):
-    assert struct.unpack_from('<HBBII6f', record) == (5,10,96,8,12,-.125,-.125,0,.125,.125,0)
-    body = zlib.decompress(record[47:-32])
-    assert len(body) == struct.unpack_from('<I', record, 43)[0] == 1378-43
+def geometry(record, skin):
+    stride = 26 if skin else 16
+    assert struct.unpack_from('<HBBII6f', record) == (12,10,stride,8,12,-.125,-.125,0,.125,.125,0)
+    assert struct.unpack_from('<4f', record, 47) == (-1,0,-1,0)
+    body = zlib.decompress(record[63:-32])
+    assert len(body) == struct.unpack_from('<I', record, 43)[0] == (751 if skin else 265)
     m = mesh()
-    for i,p in enumerate(m['positions']):
-        row = struct.unpack_from('<16f4I4f', body, 96*i)
-        assert row[:3] == p and math.dist(row[3:6], (0,.6,.8)) < 1e-7
-        assert row[6:8] == m['surface']['uv'][i] and row[8:12] == m['surface']['tangents'][i]
-        assert row[12:] == (1,1,1,1, 1,0,0,0, .5,.5,0,0)
-    assert struct.unpack_from('<12I', body, 768) == sum(m['triangles'], ())
-    assert material_header(body, 816) == 865
+    for i in range(8):
+        x,y,z,nx,ny,u,v,t = struct.unpack_from('<3H2h3H', body, i*stride)
+        assert math.dist((x/65535*.25-.125,y/65535*.25-.125,z), m['positions'][i]) <= .00005
+        assert (u/65535-1,v/65535-1) == m['surface']['uv'][i]
+        assert nx == 0 and abs(ny/32767-3/7) < 1/32767
+        # +X with negative sign on the left, -X with positive sign on the right.
+        assert t == (0x8000 if i<4 else 0x4000)
+        if skin:
+            assert struct.unpack_from('<4B3H', body, i*stride+16) == (1,0,0,0,16384,32768,32768)
+    assert struct.unpack_from('<12H', body, 8*stride) == sum(m['triangles'], ())
+    return body[material_header(body, 8*stride+24):]
+
+
+def decoded_skin(record):
+    body = geometry(record, True)
     # Parent first despite reversed source slots. Check every joint and key.
     tail = struct.pack('<BH5sfH4sfI', 1,5,b'Slide',2,4,b'Turn',4,2)
     for x in (0,-.125):
@@ -171,8 +181,8 @@ def decoded_skin(record):
     tail += struct.pack('<BBI10f', 1,2,2, 0,4, 0,0,0,1, 0,0,1,0)
     tail += struct.pack('<I10fBB', 0,.125,0,0, 0,0,0,1, 1,1,1, 1,0)
     tail += struct.pack('<BBI8f', 0,2,2, 0,2, .125,0,0, -.625,0,0)
-    assert body[929:] == tail
-    return body[865:929]
+    assert body[64:] == tail
+    return body[:64]
 
 
 def material_header(body, offset):
@@ -182,33 +192,17 @@ def material_header(body, offset):
 
 
 def decoded(rom, edited=False, *, animated=False):
-    # Independent v5 wire landmarks, not the exporter's unpacker.
+    # Independent v12 wire landmarks, not the exporter's unpacker.
     manifest, script = struct.unpack_from('<II', rom, 8)
     record = rom[20+manifest+script:]
     assert digest(record[:-32]) == record[-32:].hex()
     assert record[36:43] == b'\x06pickup'
-    pixels = decoded_skin(record) if animated else decoded_static(record)
+    pixels = decoded_skin(record) if animated else geometry(record, False)
     layers = list(struct.iter_unpack('4B', pixels))
     base = BASE.copy()
     if edited:
         base[2] = (214,37,83,128)
     assert layers == base + [(48,144,96,255),(99,168,77,255),(172,108,177,255),(224,199,48,255)] + [NORMAL]*4 + [(*c[:3],255) for c in EMIT]
-
-
-def decoded_static(record):
-    assert struct.unpack_from('<HBBII6f', record) == (5,10,27,8,12,-.125,-.125,0,.125,.125,0)
-    assert struct.unpack_from('<4f', record, 47) == (-1,0,-1,0)
-    body = zlib.decompress(record[63:-32])
-    assert len(body) == struct.unpack_from('<I', record, 43)[0] == 353
-    m = mesh()
-    for i in range(8):
-        x,y,z,nx,ny,u,v,tx,ty,sign = struct.unpack_from('<3H2h2H2hB', body, i*27)
-        assert math.dist((x/65535*.25-.125,y/65535*.25-.125,z), m['positions'][i]) <= .00005
-        assert (u/65535-1,v/65535-1) == m['surface']['uv'][i]
-        assert nx == ty == 0 and abs(ny/32767-3/7) < 1/32767
-        assert (tx,sign) == ((32767,1) if i<4 else (-32767,0))
-    assert struct.unpack_from('<12H', body, 216) == sum(m['triangles'], ())
-    return body[material_header(body, 240):]
 
 
 class MaterialImport(unittest.TestCase):
@@ -435,15 +429,15 @@ class MaterialImport(unittest.TestCase):
             self.assertEqual(second['material']['emissive'], [0,0,0])
             good = out.read_bytes()
             # Envelope 9, empty audio, trackers, scene and atlases. Read the
-            # first v5 surface directly to catch lost tint or leaked alpha.
+            # first v12 surface directly to catch lost tint or leaked alpha.
             start = 20 + sum(struct.unpack_from('<II', good, 8))
             self.assertEqual(struct.unpack_from('<5I', good, start), (0,0,0,0,2))
             def check_tint(rom, opaque):
                 record = rom[start+24:]
-                self.assertEqual(struct.unpack_from('<HBBI', record), (5,10,27,8))
+                self.assertEqual(struct.unpack_from('<HBBI', record), (12,0x8a,24,8))
                 rows = zlib.decompress(record[63:])
                 for i, (r,g,b,a) in enumerate(struct.iter_unpack('4B', colors)):
-                    self.assertEqual(struct.unpack_from('<4H', rows, 27*i+19),
+                    self.assertEqual(struct.unpack_from('<4H', rows, 24*i+16),
                                      (r*257, g*257, b*257, 65535 if opaque else a*257))
             check_tint(good, True)
             # Different cutoffs keep a single image and the original vertex alpha.
@@ -467,7 +461,9 @@ class MaterialImport(unittest.TestCase):
             path.write_bytes(data+rgba)
             subprocess.run([DEVKIT,'export',src,gate], check=True, capture_output=True)
             parts_report = json.loads(subprocess.check_output([DEVKIT,'inspect','rom',gate]))['meshes']
-            self.assertEqual(parts_report[0]['packing'], 'float-v5')
+            self.assertEqual(parts_report[0]['packing'], 'compact-surface-v12')
+            rows = zlib.decompress(gate.read_bytes()[start+24+63:])
+            self.assertEqual(struct.unpack_from('<H', rows, 22)[0],32768)
             path.write_bytes(data+colors)
             # Validate the name ranges, search order and primitive slots
             # before loading any callbacks that read the immutable index.
@@ -554,13 +550,15 @@ class MaterialImport(unittest.TestCase):
             # Recompute both checksums: admission must check each region itself.
             manifest, stored = struct.unpack_from('<II',rom,8)
             at = 20+manifest+stored
-            body = zlib.decompress(rom[at+47:-32])
-            for pos, fmt, value in [(44,'<f',0), (64,'<I',2), (80,'<f',math.nan),
-                                    (816+24,'B',231), (816+25,'<f',math.nan), (816+29,'<f',-1),
-                                    (853+8,'<I',2), (929+18,'<f',5)]:
+            body = zlib.decompress(rom[at+63:-32])
+            # Mirrored seam, invalid joint, decreasing cumulative weight,
+            # damaged factors, image count and animation duration.
+            for pos, fmt, value in [(14,'<H',0), (16,'B',2), (22,'<H',1),
+                                    (232+24,'B',231), (232+25,'<f',math.nan), (232+29,'<f',-1),
+                                    (269+8,'<I',2), (345+18,'<f',5)]:
                 bad = bytearray(body)
                 struct.pack_into(fmt,bad,pos,value)
-                record = rom[at:at+47]+zlib.compress(bad)
+                record = rom[at:at+63]+zlib.compress(bad)
                 (play/'bad.axrom').write_bytes(rom[:at]+record+bytes.fromhex(digest(record)))
                 error = run_pickup(console, play, mode='run', out=f'bad-{pos}', cart='bad', code=3)
                 self.assertEqual(error['reason'],'admission')
@@ -658,7 +656,7 @@ class MaterialImport(unittest.TestCase):
                     reference = rom
                 self.assertEqual(rom, reference)
                 manifest, script = struct.unpack_from('<II', rom, 8)
-                pixels = decoded_static(rom[20+manifest+script:])
+                pixels = geometry(rom[20+manifest+script:], False)
                 self.assertEqual(pixels[:4], bytes((*BASE[0][:3], 0)))
                 self.assertEqual(pixels[32:48], bytes(NORMAL)*4)
 
@@ -747,7 +745,7 @@ class MaterialImport(unittest.TestCase):
         scaled = export(exe, source, out)
         manifest, script = struct.unpack_from('<II', scaled, 8)
         body = zlib.decompress(scaled[20+manifest+script+63:-32])
-        self.assertEqual(body[265:277], struct.pack('<3f', *([112/255]*3)))
+        self.assertEqual(body[177:189], struct.pack('<3f', *([112/255]*3)))
         self.assertEqual(body[-61:-48:4], bytes([153,240,128,192]))
         self.assertEqual(body[-16:], b''.join(bytes((*c[:3], 255)) for c in EMIT))
         asset.write_bytes(original)

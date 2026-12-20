@@ -928,33 +928,23 @@ impl Document {
             surface.tangents.fill([1., 0., 0., 1.]);
         }
         source.normals = Some(ns);
-        let mut packing = mesh::compact::Packing::default();
         if keep {
-            if input.material().alpha_mode() == AlphaMode::Mask
-                && let Some(colors) = &surface.colors
+            if let Some(&size) = paint.sizes.first()
+                && !paint.layers.is_empty()
             {
-                packing.preserve_alpha(colors);
-            }
-            // Repeated primitives still need the grid for UV packing.
-            if let Some(&size) = paint.sizes.first() {
                 let mixed = paint.sizes.iter().any(|&s| s != size);
-                if paint.layers.is_empty() {
-                    packing.shared_grid = Some((size, !material.uv.is_identity()));
-                } else {
-                    surface.images = Some(mesh::ImageSource {
-                        size,
-                        layer_sizes: if mixed {
-                            paint.sizes.clone()
-                        } else {
-                            Vec::new()
-                        },
-                        layers: std::mem::take(&mut paint.layers),
-                    });
-                }
+                surface.images = Some(mesh::ImageSource {
+                    size,
+                    layer_sizes: if mixed {
+                        paint.sizes.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    layers: std::mem::take(&mut paint.layers),
+                });
             }
             source.surface = Some(surface);
         }
-        source.packing = Some(packing);
         Ok(())
     }
 }

@@ -75,10 +75,7 @@ pub(super) fn interpolation(name: &str) -> Result<(u8, usize)> {
 #[serde(from = "Source")]
 pub(super) enum Binding {
     Inline(Source),
-    Shared {
-        influences: Vec<Influences>,
-        motion: Option<f64>,
-    },
+    Shared(Vec<Influences>),
 }
 
 impl From<Source> for Binding {
@@ -91,7 +88,7 @@ impl Binding {
     pub fn duplicate_vertex(&mut self, i: usize) {
         let rows = match self {
             Self::Inline(s) => &mut s.influences,
-            Self::Shared { influences, .. } => influences,
+            Self::Shared(influences) => influences,
         };
         rows.push(rows[i]);
     }
@@ -99,14 +96,7 @@ impl Binding {
     pub fn influences(&self) -> &[Influences] {
         match self {
             Self::Inline(s) => &s.influences,
-            Self::Shared { influences, .. } => influences,
-        }
-    }
-
-    pub fn translation_bound(&self) -> Option<f64> {
-        match self {
-            Self::Inline(s) => s.translation_bound(),
-            Self::Shared { motion, .. } => *motion,
+            Self::Shared(influences) => influences,
         }
     }
 }
@@ -174,36 +164,6 @@ impl Influences {
 }
 
 impl Source {
-    // Bound the shared binary32 palette, including bind and interior samples.
-    // STEP/linear translations stay in the key hull before rounding. Allow
-    // one full epsilon for the f64 lerp and cast, then one per parent add.
-    // Summing all joints covers every parent chain without a second walk.
-    pub(super) fn translation_bound(&self) -> Option<f64> {
-        let up = 1. + f64::from(f32::EPSILON);
-        let length = |v: &[f32]| v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
-        let mut bound = 0.;
-        for j in &self.joints {
-            if j.rotation != [0., 0., 0., 1.]
-                || j.scale != [1.; 3]
-                || j.inverse_bind != Mat4::IDENTITY.to_cols_array()
-            {
-                return None;
-            }
-            let mut offset = length(&j.translation);
-            for c in &j.channels {
-                if c.path != "translation" || !matches!(c.interpolation.as_str(), "LINEAR" | "STEP")
-                {
-                    return None;
-                }
-                for v in &c.values {
-                    offset = offset.max(length(v));
-                }
-            }
-            bound = (bound + offset * up) * up;
-        }
-        Some(bound)
-    }
-
     pub fn encode(self, out: &mut Vec<u8>, store_count: bool) -> Result<()> {
         let clips = self.names.as_ref().map_or(1, Vec::len);
         if let Some(names) = &self.names {

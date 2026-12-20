@@ -7,7 +7,7 @@ use super::{
 };
 use glam::{Mat4, Vec3};
 use robust::{Coord, orient2d};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 pub use uv::{TextureTransform, TextureTransforms};
 
 const STATIC: usize = 12;
@@ -25,7 +25,7 @@ pub(super) struct Entry {
     pub skin_end: u32,
     pub stored: u32,
     pub paint: u32,
-    pub packing: Option<&'static str>,
+    pub packing: &'static str,
 }
 
 /// After upload only indexed positions (and skin weights) are needed for
@@ -901,18 +901,20 @@ pub(super) const SCRATCH: usize = size_of::<StaticMesh>()
     + size_of::<Sha256>()
     + CHECKSUM;
 
-// Each projection gives the sign of one normal component, without first
-// rounding edge differences. Neither winding is privileged.
-fn orientation(face: [[f32; 3]; 3]) -> [std::cmp::Ordering; 3] {
-    [(0, 1), (1, 2), (2, 0)].map(|(x, y)| {
+// Check the source before quantization. Three distinct corners may round
+// onto the same line in a render-only record.
+pub(super) fn degenerate(face: [[f32; 3]; 3]) -> bool {
+    [(0, 1), (1, 2), (2, 0)].into_iter().all(|(x, y)| {
         let [a, b, c] = face.map(|p| Coord { x: p[x], y: p[y] });
-        orient2d(a, b, c)
-            .partial_cmp(&0.)
-            .expect("finite binary32 positions")
+        orient2d(a, b, c) == 0.
     })
 }
 
 pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
+    validate_geometry(bytes, false)
+}
+
+pub(super) fn validate_geometry(bytes: &[u8], quantized: bool) -> Result<usize, &'static str> {
     let mesh = StaticMesh::layout(bytes)?;
     if mesh.bounds != bounds(mesh.positions())? {
         return Err("invalid mesh bounds");
@@ -921,8 +923,8 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
     while indices.len() != 0 {
         let mut face = [[0.; 3]; 3];
         let mut handedness = None;
-        for p in &mut face {
-            let index = indices.next().unwrap() as usize;
+        let corners: [usize; 3] = std::array::from_fn(|_| indices.next().unwrap() as usize);
+        for (p, index) in face.iter_mut().zip(corners) {
             if index >= mesh.positions().len() {
                 return Err("mesh index out of range");
             }
@@ -938,7 +940,8 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
             }
             *p = point(vertex);
         }
-        if orientation(face) == [std::cmp::Ordering::Equal; 3] {
+        let [a, b, c] = corners;
+        if a == b || a == c || b == c || (!quantized && degenerate(face)) {
             return Err("degenerate mesh face");
         }
     }
@@ -992,17 +995,17 @@ fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
 
 // A positional struct would let [true] authorize triangle reordering. Require
 // a map, then let Packing's derive check field names, duplicates and types.
-fn packing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<compact::Packing>, D::Error> {
+fn packing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<compact::Packing, D::Error> {
     struct Named;
     impl<'de> serde::de::Visitor<'de> for Named {
-        type Value = Option<compact::Packing>;
+        type Value = compact::Packing;
 
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("a packing object")
         }
 
         fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-            present(serde::de::value::MapAccessDeserializer::new(map))
+            serde::Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(map))
         }
     }
     d.deserialize_map(Named)
@@ -1014,7 +1017,7 @@ pub(super) struct Source {
     #[serde(skip)]
     pub material: Option<ImportedMaterial>,
     #[serde(default, deserialize_with = "packing")]
-    pub packing: Option<compact::Packing>,
+    pub packing: compact::Packing,
     pub positions: Vec<[f32; 3]>,
     pub triangles: Vec<[u32; 3]>,
     #[serde(default, deserialize_with = "present")]
@@ -1054,7 +1057,7 @@ pub(super) fn json(source: &str) -> Result<Source, String> {
 }
 
 // Validate the exact float layout used by the reader, including any remap.
-// Catalog requests stop here, before compression, lossy trials and checksums.
+// Catalog requests stop here, before vertex packing, compression and checksums.
 pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'static str> {
     let Source {
         material,
@@ -1086,7 +1089,7 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
             return Err("expected influences for every vertex");
         }
         match skin {
-            skin::Binding::Shared { .. } => {
+            skin::Binding::Shared(_) => {
                 if normals.is_some() != surface.is_some() || surface.is_some() != material.is_some()
                 {
                     return Err("expected a complete surface on a shaded skin part");
@@ -1201,30 +1204,14 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
     if let Some(skin::Binding::Inline(skin)) = skin {
         skin.encode(&mut bytes, version >= 8)?;
     }
-    let upload = validate(&bytes)?;
-    if let Some(options) = packing {
-        return compact::prepare(&bytes, &options);
-    }
-    Ok((bytes, upload))
+    compact::prepare(&bytes, &packing)
 }
 
 pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'static str> {
-    let packed = source.packing.is_some();
-    let grid = source.packing.as_ref().and_then(|p| p.shared_grid);
-    let motion = match &source.packing {
-        Some(options) if !options.float => source
-            .skin
-            .as_ref()
-            .map_or(Some(0.), skin::Binding::translation_bound),
-        _ => None,
-    };
-    let (mut bytes, upload) = prepare(id, source)?;
-    if packed {
-        bytes = compact::encode(&bytes, motion, grid)?;
-    } else {
-        bytes.extend(Sha256::digest(&bytes));
-    }
-    Ok((bytes, upload))
+    let float = source.packing.float;
+    let colors = source.surface.as_ref().is_some_and(|s| s.colors.is_some());
+    let (bytes, upload) = prepare(id, source)?;
+    Ok((compact::encode(&bytes, float, colors)?, upload))
 }
 
 #[test]
@@ -1258,9 +1245,8 @@ fn material_images_stop_before_the_skin() {
 #[test]
 fn smooth_mesh_admission() {
     let source = r#"{"positions":[[0,0,0],[1,0,0],[0,1,0]],"triangles":[[0,1,2]],"normals":[[0,0,1],[0,1,0],[1,0,0]]}"#;
-    let (mut bytes, upload) = encode("m", json(source).unwrap()).unwrap();
+    let (mut bytes, upload) = prepare("m", json(source).unwrap()).unwrap();
     assert_eq!(upload, 3 * SMOOTH + 12);
-    bytes.truncate(bytes.len() - CHECKSUM);
     let saved = bytes.clone();
     for v in [0., 2., f32::NAN, f32::INFINITY] {
         let z = HEADER + 1 + 20;

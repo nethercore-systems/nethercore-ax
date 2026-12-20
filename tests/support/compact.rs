@@ -168,12 +168,26 @@ fn check_moved_mesh(measure: bool) {
             let record = &bytes[at..];
             let packed = mode == "auto";
             let stride = match (skin, packed) {
-                (true, true) => 18,
-                (false, true) => 27,
+                (true, true) => 16,
+                (false, true) => 24,
                 (true, false) => 44,
                 _ => 64,
             };
-            assert_eq!(&record[..4], &[5, 0, if skin { 2 } else { 4 }, stride]);
+            assert_eq!(
+                &record[..4],
+                &[
+                    12,
+                    0,
+                    if skin {
+                        2
+                    } else if packed {
+                        0x84
+                    } else {
+                        4
+                    },
+                    stride
+                ]
+            );
             let r = c.run(&format!("{name}-{mode}"), "4", BOTH, 0);
             assert_eq!(r["result"], score(1, 0));
             let b = Budgets::new(32 << 20);
@@ -227,9 +241,9 @@ fn check_moved_mesh(measure: bool) {
             // Fixed complete-package parity checks on both CI hosts, plus
             // independently specified wire landmarks (no AX decoder).
             let digest = if skin {
-                "90ffe26e903601384c459ea52d328073ef4d54f16a617728541ae5450bcb0e77"
+                "c9d8dcb117a0f78187fcfa48f9b1df2953935b79c5a5145d23533b1b2efddae5"
             } else {
-                "bd45833c68ea74c9b577512bbe94656e94ae21aa7289a944392bc100f8a9c9b2"
+                "7fea346ed2add0e1176090a7c349a4c17ed55bb90ead350a2f6ab6ca1e83a465"
             };
             assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest);
             let start = if skin { 47 } else { 63 };
@@ -242,10 +256,10 @@ fn check_moved_mesh(measure: bool) {
             );
             if skin {
                 assert_eq!(
-                    &body[..18],
-                    &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0]
+                    &body[..16],
+                    &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 128, 0, 128]
                 );
-                assert_eq!(&body[24..28], &[0, 1, 2, 3]);
+                assert_eq!(&body[22..26], &[0, 1, 2, 3]);
                 for row in view.vertices().chunks_exact(44) {
                     let sum: f32 = row[28..]
                         .chunks_exact(4)
@@ -264,8 +278,9 @@ fn check_moved_mesh(measure: bool) {
                 let oct = |x: f64| ((x * 32767.).round() as i16).to_le_bytes();
                 assert_eq!(&body[6..10], [oct(9. / 41.), oct(12. / 41.)].as_flattened());
                 assert_eq!(&body[10..14], &[0; 4]);
-                assert_eq!(&body[14..18], [oct(4. / 7.), oct(-3. / 7.)].as_flattened());
-                assert_eq!((body[18], body[22 * 27 + 18]), (0, 1));
+                let code =
+                    |i: usize| u16::from_le_bytes(body[24 * i + 14..][..2].try_into().unwrap());
+                assert_eq!((code(0) >> 15, code(22) >> 15), (0, 1));
             }
             c.export_mesh(
                 &PROJECT.replace("[[2], [2, 1, 1]]", "[[2, 1, 1], [2]]"),
@@ -292,7 +307,7 @@ fn compact_mesh_refusal_and_recovery() {
         let end = good.len() - 32;
         let stream = at + if skin { 47 } else { 63 };
         let body = decompress_to_vec_zlib(&good[stream..end]).unwrap();
-        let indices = if skin { 42 * 18 } else { 44 * 27 };
+        let indices = if skin { 42 * 16 } else { 44 * 24 };
         slot.read_rom(&good[..], None).unwrap();
         let prior = slot
             .installed()
@@ -339,9 +354,9 @@ fn compact_mesh_refusal_and_recovery() {
             (indices, 1, "degenerate"),
         ];
         if skin {
-            edits.extend([(6, 4, "joint"), (10, 1, "sum"), (25, 0, "duplicate")]);
+            edits.extend([(6, 4, "joint"), (10, 1, "weights"), (23, 0, "duplicate")]);
         } else {
-            edits.extend([(18, 2, "tangent"), (18, 1, "seam")]);
+            edits.push((15, body[15] ^ 0x80, "seam"));
         }
         for (i, v, why) in edits {
             let mut changed = body.clone();
@@ -395,9 +410,9 @@ fn compact_mesh_requires_named_order_opt_in() {
         fs::read(&output).unwrap()
     };
     let original = export("", true);
-    assert_eq!(original[section(&original)], 4);
+    assert_eq!(original[section(&original)], 12);
     let ordered = export(r#""packing":{},"#, true);
-    assert_eq!(ordered[section(&ordered)], 5);
+    assert_eq!(ordered, original);
     assert_eq!(export(r#""packing":{"independent":false},"#, true), ordered);
     for bad in [
         "[true,true]",
@@ -422,7 +437,7 @@ fn compact_mesh_requires_named_order_opt_in() {
 }
 
 #[test]
-fn compact_mesh_seams_fallback_and_last_good() {
+fn compact_mesh_seams_tiny_lanes_and_last_good() {
     let c = Case::new("packed-source");
     let dir = &c.root;
     fs::write(dir.join("ax.toml"), PROJECT).unwrap();
@@ -489,16 +504,16 @@ fn compact_mesh_seams_fallback_and_last_good() {
     for i in [0, 3] {
         thin["positions"][i][0] = json!(-0.810001);
     }
-    assert_eq!(encoding(&thin), "float-v5", "would collapse a CCW face");
+    assert_eq!(encoding(&thin), "compact-surface-v12");
     let mut tiled = surface.clone();
     tiled["surface"]["uv"][0][0] = json!(-100000);
-    assert_eq!(encoding(&tiled), "float-v5");
+    assert_eq!(encoding(&tiled), "compact-surface-v12");
     let mut tiny = skin.clone();
     tiny["skin"]["influences"][0] = json!([[0, 0.999999], [1, 0.000001]]);
-    assert_eq!(encoding(&tiny), "float-v5");
+    assert_eq!(encoding(&tiny), "compact-skin-v12");
     let mut large = skin.clone();
     large["skin"]["joints"][1]["channels"][0]["values"][1][1] = json!(500);
-    assert_eq!(encoding(&large), "float-v5");
+    assert_eq!(encoding(&large), "compact-skin-v12");
     let joint = skin["skin"]["joints"][1].clone();
     let mut many = skin.clone();
     many["skin"]["joints"]
@@ -506,10 +521,15 @@ fn compact_mesh_seams_fallback_and_last_good() {
         .unwrap()
         .resize(257, joint);
     many["skin"]["influences"][0] = json!([[256, 1]]);
-    assert_eq!(encoding(&many), "float-v5");
+    assert_eq!(encoding(&many), "compact-skin-v12");
     let wide = compile(&many).unwrap();
     let b = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(compile(&tiny).unwrap().bytes(), None)
+        .unwrap();
+    let first = slot.installed().unwrap().mesh().unwrap().vertices();
+    assert_eq!(word(&first[16..]), 1);
+    assert_eq!(f32::from_bits(word(&first[32..]) as u32), 1. / 32768.);
     slot.read_rom(wide.bytes(), None).unwrap();
     let mesh = slot.installed().unwrap().mesh().unwrap();
     assert_eq!(word(&mesh.vertices()[12..]), 256);

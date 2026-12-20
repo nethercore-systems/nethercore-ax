@@ -282,7 +282,6 @@ impl Document {
                         .is_some_and(|c| c.len() > 1 || n.mesh.is_some())
                 }));
         let mut inline = None;
-        let mut motion = None;
         let mut palette = None;
         let mut model = if skin {
             let (rig, order) = self.rig(data)?;
@@ -297,7 +296,6 @@ impl Document {
                 inline = Some(rig);
                 None
             } else {
-                motion = rig.translation_bound();
                 Some(model::Source {
                     nodes: Vec::new(),
                     clips: Vec::new(),
@@ -373,7 +371,7 @@ impl Document {
                         rig.influences = influences;
                         skin::Binding::Inline(rig)
                     } else {
-                        skin::Binding::Shared { influences, motion }
+                        skin::Binding::Shared(influences)
                     });
                 }
                 if shaded {
@@ -495,6 +493,14 @@ impl Document {
         if max as usize >= positions.len() {
             return Err("mesh index out of range".into());
         }
+        for (triangle, face) in triangles.iter().enumerate() {
+            if mesh::degenerate(face.map(|v| positions[v as usize])) {
+                return Err(format!(
+                    "triangle {triangle} (indices {}, {}, {}): degenerate mesh face",
+                    face[0], face[1], face[2]
+                ));
+            }
+        }
         for (bound, n) in [(idx.min(), min), (idx.max(), max)] {
             if numbers(bound.as_ref(), [f64::from(n)])? != [f64::from(n)] {
                 return Err("incorrect index min/max".into());
@@ -502,7 +508,7 @@ impl Document {
         }
         Ok(mesh::Source {
             material: None,
-            packing: skinned.then(Default::default),
+            packing: Default::default(),
             positions,
             triangles,
             normals: None,

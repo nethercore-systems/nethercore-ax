@@ -36,7 +36,7 @@ pub fn inspect_mesh(
             });
             let mut item = json!({
                 "id": m.id, "stored": entry.stored, "decoded": decoded,
-                "compression": if entry.packing.is_some() { "zlib" } else { "none" },
+                "compression": "zlib",
                 "packing": entry.packing, "surface": m.has_surface(), "images": images,
                 "clips": m.skin.filter(|_| !m.shares_pose()).map(|s| json!({
                     "ids": s.clip_ids().collect::<Vec<_>>(),
