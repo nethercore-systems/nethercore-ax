@@ -762,8 +762,10 @@ pub fn execute(
                 schedule = Some(hash(&data));
                 args.extend(["--record", &plan_file]);
             }
-            // .axr remains CPU-only. Regenerate captures from the exact staged plan.
+            // Compare corrected and straight pictures. Replaying the trace
+            // here needs no third set of images.
             let media = pictures.filter(|_| pass != 1);
+            let media_start = args.len();
             if media.is_some() {
                 args.extend(["--frames", &frames]);
             }
@@ -904,14 +906,15 @@ pub fn execute(
                     if pass == 0 {
                         write(&recording, &data)?;
                         run.remember(&recording, &data);
-                        if !run.capture {
-                            let mix = if case.mix.is_some() {
-                                format!(" --audio {audio}")
-                            } else {
-                                String::new()
-                            };
-                            writeln!(out, "Reproduce: ax-console run game.axrom --replay {recording}{mix} --out reproduce-{index}").map_err(output)?;
-                        }
+                        let mut command =
+                            vec!["ax-console", "run", "game.axrom", "--replay", &recording];
+                        command.extend_from_slice(&args[media_start..]);
+                        writeln!(
+                            out,
+                            "Reproduce: {} --out reproduce-{index}",
+                            command.join(" ")
+                        )
+                        .map_err(output)?;
                     }
                 } else {
                     complete &= artifacts.is_empty();

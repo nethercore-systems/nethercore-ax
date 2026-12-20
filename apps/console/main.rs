@@ -163,6 +163,8 @@ struct Run<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     trace_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    replay_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     peer: Option<direct::Receipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     views: Option<Vec<View>>,
@@ -277,6 +279,11 @@ impl<'a> Run<'a> {
         let run = *mode == "run";
         let window = *mode == "window";
         let audio_arg = if run { options.value("--audio")? } else { None };
+        let frames_file = if run {
+            options.value("--frames")?
+        } else {
+            None
+        };
         let listen = run && options.flag("--listen")?;
         let mute = (run || window) && options.flag("--mute")?;
         let route = match (listen, mute, audio_arg) {
@@ -338,11 +345,6 @@ impl<'a> Run<'a> {
         self.limits["consecutive_stalls"] = json!(MAX_STALLS);
         let expect_file = if run || playback {
             options.value("--expect")?
-        } else {
-            None
-        };
-        let frames_file = if run {
-            options.value("--frames")?
         } else {
             None
         };
@@ -511,7 +513,11 @@ impl<'a> Run<'a> {
             Vec::new()
         } else {
             let (samples, hash) = match recording.as_mut().and_then(|r| r.inputs.take()) {
-                Some((file, start)) => input::decode(&file[start..], &cart, source, slots, ticks)?,
+                Some((file, start)) => {
+                    // Hash the same bytes we play. Keep the capture index outside the CPU identity.
+                    self.replay_sha256 = frames_file.map(|_| files::hash(&file));
+                    input::decode(&file[start..], &cart, source, slots, ticks)?
+                }
                 None => input::samples(sample_file, &cart, source, slots, ticks)?,
             };
             self.identity["inputs_sha256"] = json!(hash);
@@ -626,6 +632,10 @@ impl<'a> Run<'a> {
                 },
                 plan,
             )?;
+            // Export replay pictures offline, even for a paced recording.
+            // An explicit listener still needs the live clock.
+            let offline =
+                audio_arg.is_some() || (replay.is_some() && frames_file.is_some() && !listen);
             self.drive(
                 &mut game,
                 ticks,
@@ -634,8 +644,7 @@ impl<'a> Run<'a> {
                     samples: &samples,
                     source,
                     slots,
-                    // Capture skips the waits while preserving the recording identity.
-                    paced: paced && audio_arg.is_none(),
+                    paced: paced && !offline,
                 },
                 check.then_some(Render::Probe(&mut record)),
                 sound.as_mut(),
@@ -1236,9 +1245,10 @@ const USAGE: launch::Usage = launch::Usage {
     commands: &[
         ("run", &[
             " ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] [--frames FILE] [AUDIO] --out NEW_DIR",
-            " ROM --replay FILE.axr [--inspect AT --watch NAME] [AUDIO] --out NEW_DIR",
+            " ROM --replay FILE.axr [--inspect AT --watch NAME] [--frames FILE] [AUDIO] --out NEW_DIR",
         ], "INPUT is --neutral or --input-schema FILE --inputs FILE. Recording needs scripted inputs.
-Use --frames FILE for an offscreen Vulkan capture. AT is initial or confirmed:T.
+Use --frames FILE for offscreen Vulkan pictures from inputs or a replay.
+AT is initial or confirmed:T.
 AUDIO is --audio START..END, --audio PLAN.toml, --mute or --listen with paced playback."),
         ("draw", &[VIEW_ARGS], VIEW_HELP),
         ("window", &[
