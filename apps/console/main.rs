@@ -255,98 +255,110 @@ impl<'a> Run<'a> {
         if args.first() == Some(&"peer") {
             return direct::execute(self, args, dir, budgets);
         }
-        let usage = || Failure::input("usage", "arguments");
-        let (args, audio_arg, route) = audio_options(args);
-        let split = matches!(
-            args,
-            ["window", _, "--session", _, "--ticks", _, "--split-kbm"]
-        );
+        let [
+            mode @ ("run" | "draw" | "window" | "check-window" | "check-texture"),
+            path,
+            words @ ..,
+        ] = args
+        else {
+            return Err(usage("Start with a command and a ROM file name."));
+        };
+        let mut options = Options::new(words);
+        let run = *mode == "run";
+        let window = *mode == "window";
+        let audio_arg = if run { options.value("--audio")? } else { None };
+        let listen = run && options.flag("--listen")?;
+        let mute = (run || window) && options.flag("--mute")?;
+        let route = match (listen, mute, audio_arg) {
+            (true, false, None) => Some(audio::Route::Live),
+            (false, true, None) => Some(audio::Route::Muted),
+            (false, false, _) => None,
+            _ => return Err(usage("Choose only one of --listen, --mute and --audio.")),
+        };
+        let mut recording = None;
+        let split = window && options.flag("--split-kbm")?;
         let max_ticks = if split { LIVE_TICKS } else { SCRIPT_TICKS };
         self.limits["ticks"] = json!(max_ticks);
-        let mut recording = None;
-        let (mode, path, session, ticks, rest) = match args {
-            ["run", path, "--replay", file, options @ ..] => {
-                let rec = replay::Recording::read(file, options)?;
-                let n = rec.ticks();
-                recording = Some(rec);
-                (&"run", path, &"", n, &[][..])
-            }
-            [
-                mode @ ("run" | "draw" | "window" | "check-window" | "check-texture"),
-                path,
-                "--session",
-                session,
-                "--ticks",
-                count,
-                rest @ ..,
-            ] => {
-                let ticks = count
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|n| (1..=max_ticks).contains(n))
-                    .ok_or_else(|| Failure::input("tick_range", "ticks"))?;
-                (mode, path, session, ticks, rest)
-            }
-            _ => return Err(usage()),
+        let (session, ticks) = if run && let Some(file) = options.value("--replay")? {
+            let inspect = options.pair("--inspect", "--watch")?;
+            options.finish()?;
+            let rec = replay::Recording::read(file, inspect)?;
+            let ticks = rec.ticks();
+            recording = Some(rec);
+            ("", ticks)
+        } else {
+            let session = options.required("--session")?;
+            let ticks = options
+                .required("--ticks")?
+                .parse::<u16>()
+                .ok()
+                .filter(|n| (1..=max_ticks).contains(n))
+                .ok_or_else(|| Failure::input("tick_range", "ticks"))?;
+            (session, ticks)
         };
         self.requested = Some(ticks);
         self.limits["attempts"] = json!(work_limit(ticks));
         self.limits["updates"] = json!(work_limit(ticks));
         self.limits["consecutive_stalls"] = json!(MAX_STALLS);
+        let (expect_file, plan, frames_file) = if run {
+            (
+                options.value("--expect")?,
+                options.value("--record")?,
+                options.value("--frames")?,
+            )
+        } else {
+            (None, None, None)
+        };
+        let view = matches!(*mode, "draw" | "check-texture");
+        let fit = view && options.flag("--fit")?;
+        let spectator = view && options.flag("--spectator")?;
+        let preview = if view {
+            options.value("--local-slots")?
+        } else {
+            None
+        };
+        if spectator && preview.is_some() {
+            return Err(usage("Choose either --spectator or --local-slots."));
+        }
+        let size = if view && let Some(wh) = options.value("--size")? {
+            let invalid = || usage("Use positive dimensions such as --size 960x540.");
+            let (w, h) = wh.split_once('x').ok_or_else(invalid)?;
+            let dim = |s: &str| s.parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(invalid);
+            Some([dim(w)?, dim(h)?])
+        } else {
+            None
+        };
+        let neutral = options.flag("--neutral")?;
+        let (schema_file, sample_file) = options.pair("--input-schema", "--inputs")?.unzip();
+        let explicit_pacing = options.flag("--paced")?;
+        options.finish()?;
+        let sources = [split, neutral, schema_file.is_some(), recording.is_some()];
+        if sources.into_iter().filter(|&chosen| chosen).count() != 1 {
+            return Err(usage(
+                "Choose one input source. Use --neutral or supply --input-schema and --inputs for a script.",
+            ));
+        }
+        if split && explicit_pacing {
+            return Err(usage(
+                "--split-kbm already runs at real time. Omit --paced.",
+            ));
+        }
         #[cfg(not(windows))]
         if split {
             return Err(Failure::new(6, "unsupported", "split_kbm", "inputs"));
         }
-        let (rest, frames_file) = match rest {
-            [input @ .., "--frames", name] if *mode == "run" => (input, Some(*name)),
-            _ => (rest, None),
-        };
-        let (rest, plan) = match rest {
-            [input @ .., "--record", name] if *mode == "run" => (input, Some(*name)),
-            _ => (rest, None),
-        };
-        let (rest, expect_file) = match rest {
-            [input @ .., "--expect", name] if *mode == "run" => (input, Some(*name)),
-            _ => (rest, None),
-        };
-        let view_options = matches!(*mode, "draw" | "check-texture");
-        let fit = view_options && rest.ends_with(&["--fit"]);
-        let rest = &rest[..rest.len() - usize::from(fit)];
-        let (rest, size) = match rest {
-            [input @ .., "--size", wh] if view_options => {
-                let (w, h) = wh.split_once('x').ok_or_else(usage)?;
-                let dim = |s: &str| s.parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(usage);
-                (input, Some([dim(w)?, dim(h)?]))
-            }
-            _ => (rest, None),
-        };
-        let spectator = view_options && rest.ends_with(&["--spectator"]);
-        let rest = &rest[..rest.len() - usize::from(spectator)];
-        let (rest, preview) = match rest {
-            [input @ .., "--local-slots", list] if !spectator && view_options => {
-                (input, Some(*list))
-            }
-            _ => (rest, None),
-        };
-        let explicit_pacing = rest.ends_with(&["--paced"]);
         let paced =
             split || explicit_pacing || recording.as_ref().is_some_and(replay::Recording::paced);
         if route == Some(audio::Route::Live) && !paced {
             return Err(Failure::input("listen_requires_pacing", "audio"));
         }
-        let (schema_file, sample_file) = match &rest[..rest.len() - usize::from(explicit_pacing)] {
-            ["--split-kbm"] if split => (None, None),
-            ["--neutral"] => (None, None),
-            [] if recording.is_some() => (None, None),
-            ["--input-schema", schema, "--inputs", inputs] => (Some(*schema), Some(*inputs)),
-            _ => return Err(usage()),
-        };
         if let Some(plan) = plan {
             recording = Some(replay::Recording::new(
                 ticks,
                 paced,
                 session,
-                schema_file.ok_or_else(usage)?,
+                schema_file
+                    .ok_or_else(|| usage("--record requires --input-schema and --inputs."))?,
                 expect_file,
                 plan,
             )?);
@@ -940,49 +952,113 @@ fn wait_only_for_future_work() {
     assert_eq!(tick_wait(3, late), ns(8_333_334));
 }
 
-fn audio_options<'a>(
-    args: &'a [&'a str],
-) -> (&'a [&'a str], Option<&'a str>, Option<audio::Route>) {
-    match args {
-        [rest @ .., "--audio", arg] if args.first() == Some(&"run") => (rest, Some(*arg), None),
-        [rest @ .., "--listen"] if args.first() == Some(&"run") => {
-            (rest, None, Some(audio::Route::Live))
+// Split once at option boundaries, before removing anything. A missing value
+// cannot take the next flag or a stray word from another option. Only names
+// supplied by the caller below are safe to include in diagnostics.
+struct Options<'a>(Vec<&'a [&'a str]>);
+
+fn usage(message: impl Into<String>) -> Failure {
+    Failure::input("usage", "arguments").detail(message.into())
+}
+
+impl<'a> Options<'a> {
+    fn new(words: &'a [&'a str]) -> Self {
+        Self(words.chunk_by(|_, word| !word.starts_with("--")).collect())
+    }
+
+    fn take(&mut self, key: &'static str) -> Result<Option<&'a [&'a str]>> {
+        let Some(i) = self.0.iter().position(|group| group[0] == key) else {
+            return Ok(None);
+        };
+        let group = self.0.swap_remove(i);
+        if self.0.iter().any(|other| other[0] == key) {
+            return Err(usage(format!("Supply {key} only once.")));
         }
-        [rest @ .., "--mute"] if matches!(args.first(), Some(&"run" | &"window")) => {
-            (rest, None, Some(audio::Route::Muted))
+        Ok(Some(&group[1..]))
+    }
+
+    fn flag(&mut self, key: &'static str) -> Result<bool> {
+        match self.take(key)? {
+            None => Ok(false),
+            Some([]) => Ok(true),
+            _ => Err(usage(format!("{key} takes no value."))),
         }
-        _ => (args, None, None),
+    }
+
+    fn value(&mut self, key: &'static str) -> Result<Option<&'a str>> {
+        match self.take(key)? {
+            None => Ok(None),
+            Some([value]) => Ok(Some(*value)),
+            _ => Err(usage(format!("Supply one value after {key}."))),
+        }
+    }
+
+    fn required(&mut self, key: &'static str) -> Result<&'a str> {
+        self.value(key)?
+            .ok_or_else(|| usage(format!("Supply {key} and its value.")))
+    }
+
+    fn pair(&mut self, a: &'static str, b: &'static str) -> Result<Option<(&'a str, &'a str)>> {
+        match (self.value(a)?, self.value(b)?) {
+            (Some(x), Some(y)) => Ok(Some((x, y))),
+            (None, None) => Ok(None),
+            _ => Err(usage(format!("Use {a} and {b} together."))),
+        }
+    }
+
+    fn finish(&self) -> Result<()> {
+        if !self.0.is_empty() {
+            return Err(usage("Unexpected argument or option for this command."));
+        }
+        Ok(())
     }
 }
 
 fn command(args: &[std::ffi::OsString]) -> Result<()> {
-    let usage = || Failure::input("usage", "arguments");
     let args = args
         .iter()
-        .map(|a| a.to_str().filter(|s| s.len() <= 128).ok_or_else(usage))
+        .map(|a| {
+            a.to_str()
+                .filter(|s| s.len() <= 128)
+                .ok_or_else(|| usage("Use UTF-8 arguments of at most 128 bytes each."))
+        })
         .collect::<Result<Vec<_>>>()?;
     let [args @ .., _output @ ("--out" | launch::DEVKIT_OUT), name] = args.as_slice() else {
-        return Err(usage());
+        return Err(usage("End the command with --out NEW_DIR."));
     };
     #[cfg(windows)]
     if *_output == launch::DEVKIT_OUT {
         use std::io::Read;
         let mut ready = [0];
         if std::io::stdin().read_exact(&mut ready).is_err() || ready != [1] {
-            return Err(usage());
+            return Err(Failure::input("usage", "arguments"));
         }
     }
-    // Bound each command before creating its output. The common scripted
-    // prefix through --paced takes 11 arguments, excluding --out and its path.
-    let (core_args, _, _) = audio_options(args);
-    let limit = match core_args {
-        ["run", .., "--frames", _] => 17,
-        ["draw" | "check-texture", ..] => 16, // --local-slots LIST --size WxH --fit
-        ["peer", ..] | ["run", .., "--record", _] => 15,
+    // Bound the requested combination before creating an output directory.
+    // A fully scripted command through --paced takes 11 words before --out.
+    let limit = match args {
+        ["run", ..] => {
+            let input = if args.contains(&"--frames") {
+                17
+            } else if args.contains(&"--record") {
+                15
+            } else {
+                13
+            };
+            let audio = if args.contains(&"--audio") {
+                2
+            } else {
+                usize::from(args.contains(&"--listen") || args.contains(&"--mute"))
+            };
+            input + audio
+        }
+        ["draw" | "check-texture", ..] => 16,
+        ["peer", ..] => 15,
+        ["window", ..] => 13 + usize::from(args.contains(&"--mute")),
         _ => 13,
     };
-    if core_args.len() > limit || args.contains(&"--out") {
-        return Err(usage());
+    if args.len() > limit || args.contains(&"--out") || args.contains(&launch::DEVKIT_OUT) {
+        return Err(usage("Use each option once and end with --out NEW_DIR."));
     }
     let dir = files::create_output(name)?;
     let budgets = Budgets::new(32 << 20);
@@ -1072,6 +1148,7 @@ const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
   check-texture ROM --session FILE --ticks N INPUT [--paced] [--spectator | --local-slots LIST] [--size WxH] [--fit] --out NEW_DIR
   peer ROM --session FILE --ticks N SCRIPT --bind PORT [--paced | --late T] [--no-draw] --out NEW_DIR
 
+Keep COMMAND and ROM first and --out NEW_DIR last. Other options can go in any order.
 INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
 With SCRIPT or --neutral, window shows the final state until you close it.
 --paced spaces the updates. Use window --split-kbm [--mute] on Windows for live play.
@@ -1142,7 +1219,8 @@ fn main() -> ExitCode {
             if let Some(detail) = e.detail
                 && (matches!(
                     e.reason,
-                    "publish_failed"
+                    "usage"
+                        | "publish_failed"
                         | "adapter"
                         | "software_adapter"
                         | "device"

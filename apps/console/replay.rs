@@ -135,7 +135,7 @@ impl Header {
 }
 
 impl Recording {
-    pub fn read(file: &str, options: &[&str]) -> Result<Self> {
+    pub fn read(file: &str, options: Option<(&str, &str)>) -> Result<Self> {
         let bytes = files::bytes(file, "replay", RECORDING_BYTES)?;
         let end = bytes
             .iter()
@@ -178,8 +178,8 @@ impl Recording {
         }
         h.check_observations()?;
         let inspect = match options {
-            [] => None,
-            ["--inspect", at, "--watch", name] => {
+            None => None,
+            Some((at, name)) => {
                 let row = (boundary(at, h.ticks).ok_or_else(invalid)? + 1) as usize;
                 let names: Vec<_> = h
                     .plan
@@ -195,7 +195,6 @@ impl Recording {
                 })?;
                 Some((row, column))
             }
-            _ => return Err(Failure::input("usage", "arguments")),
         };
         Ok(Self {
             header: h,

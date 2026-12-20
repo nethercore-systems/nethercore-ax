@@ -382,34 +382,32 @@ pub(super) fn execute<'a>(
 ) -> Result<()> {
     run.limits["wait_timeout_seconds"] = json!(wire::WAIT.as_secs());
     run.limits["sync_timeout_seconds"] = json!(SYNC_TIMEOUT.as_secs());
-    let usage = || Failure::input("usage", "arguments");
-    let [
-        "peer",
-        path,
-        "--session",
-        session,
-        "--ticks",
-        count,
-        "--input-schema",
-        schema,
-        "--inputs",
-        input,
-        "--bind",
-        port,
-        rest @ ..,
-    ] = args
-    else {
-        return Err(usage());
+    let ["peer", path, words @ ..] = args else {
+        return Err(usage("Supply the ROM file name after peer."));
     };
+    let mut options = Options::new(words);
+    let session = options.required("--session")?;
+    let count = options.required("--ticks")?;
+    let schema = options.required("--input-schema")?;
+    let input = options.required("--inputs")?;
+    let port = options.required("--bind")?;
+    let paced = options.flag("--paced")?;
+    let late = options.value("--late")?;
+    if paced && late.is_some() {
+        return Err(usage("Choose either --paced or --late."));
+    }
     // Local sink only: not part of the session or wire agreement. Bound raw
     // readbacks and their receipt entries independently of the CPU tick limit.
-    let (rest, sink) = match rest {
-        [rest @ .., "--no-draw"] => (rest, Sink::Disabled),
-        [rest @ .., "--check-slow"] => (rest, Sink::Slow),
-        [rest @ .., "--check-texture"] => (rest, Sink::Texture),
-        _ => (rest, Sink::Rects),
+    let sink = if options.flag("--no-draw")? {
+        Sink::Disabled
+    } else if options.flag("--check-slow")? {
+        Sink::Slow
+    } else if options.flag("--check-texture")? {
+        Sink::Texture
+    } else {
+        Sink::Rects
     };
-    let paced = rest == ["--paced"];
+    options.finish()?;
     run.identity["paced"] = json!(paced);
     if !paced {
         run.limits["stall_retries"] = json!(0);
@@ -423,23 +421,25 @@ pub(super) fn execute<'a>(
         .parse::<u16>()
         .ok()
         .filter(|n| (1..=LIVE_TICKS).contains(n))
-        .ok_or_else(usage)?;
+        .ok_or_else(|| usage(format!("Use --ticks from 1 to {LIVE_TICKS}.")))?;
     if graphics && usize::from(ticks) > PREFIX {
         return Err(Failure::input("texture_tick_range", "ticks"));
     }
-    let late = match rest {
-        [] | ["--paced"] => None,
-        ["--late", n] => Some(
+    let late = late
+        .map(|n| {
             n.parse::<u16>()
                 .ok()
                 .filter(|&t| t < ticks - 1)
-                .ok_or_else(usage)?,
-        ),
-        _ => return Err(usage()),
-    };
+                .ok_or_else(|| usage("Use --late with a tick before the final tick."))
+        })
+        .transpose()?;
     run.requested = Some(ticks);
     let (context, hash) = input::session(session)?;
-    let wire = Wire::open(dir, port.parse().map_err(|_| usage())?)?;
+    let wire = Wire::open(
+        dir,
+        port.parse()
+            .map_err(|_| usage("Supply a port number after --bind."))?,
+    )?;
     let installation = load(budgets, files::open(path, "rom")?, &context)?;
     let source = input::script_schema(schema, installation.schema())?;
     let (samples, inputs) = input::samples(Some(input), installation.schema(), &source, 1, ticks)?;

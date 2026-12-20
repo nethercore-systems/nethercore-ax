@@ -141,7 +141,7 @@ fn scheduled_pickup() {
     );
     assert_eq!(header["rows"][0], json!([-2, 2, 0, 0]));
     c.put("run.axr", &data);
-    let init = replay(&c, "init", "--inspect initial --watch x.1", 0);
+    let init = replay(&c, "init", "--watch x.1 --inspect initial", 0);
     assert_eq!(
         init["inspection"],
         json!({"tick":-1,"watch":"x.1","value":-2,"result":null})
