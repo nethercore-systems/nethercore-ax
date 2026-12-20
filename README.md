@@ -11,7 +11,7 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 
 **Playing?** Get the trusted `.axrom`, matching **Nethercore AX Console**, session settings and controls from the author. Open the ROM in the [Windows launcher](#open-nethercore-ax-console-on-windows) and choose the session file.
 
-**Making a game?** With DevKit and the matching Console, [list examples, play the Windows pickup round and change its score](docs/console.md#play-and-copy-staged-examples). No checkout or build tools needed. Open a project or copy an example in [Workshop](docs/console.md#export-from-workshop-on-windows). There’s no public bundle yet. Contributors can also [replay four ticks from source](docs/console.md#try-the-pickup-duel).
+**Making a game?** With DevKit and the matching Console, [list examples, play the Windows pickup round and change its score](docs/console.md#play-and-copy-staged-examples). No checkout or build tools needed. Open a project or copy an example in [Workshop](docs/console.md#export-from-workshop-on-windows). There’s no public bundle yet.
 
 [Luau author reference](docs/luau-reference.md) · [Editor completion](docs/luau-reference.md#game-editor-setup) · [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Local contributor preflight](CONTRIBUTING.md#fresh-checkout) · [Security](SECURITY.md)
 

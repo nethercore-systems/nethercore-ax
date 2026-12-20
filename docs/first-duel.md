@@ -1,6 +1,6 @@
 # Change the pickup duel’s scoring rule
 
-Two players race for one pickup. Change the reward, catch the wrong score, then replay a race where a late release changes the winner. Place the matching `ax-devkit` and `ax-console` binaries side by side in one trusted directory on `PATH`. Start in a fresh writable directory using Bash (including Git Bash). No checkout, window or network connection is needed.
+Two players race for one pickup. Change the reward, catch the wrong score, then replay a race where a late release changes the winner. Place the matching `ax-devkit` and `ax-console` binaries side by side in one trusted directory on `PATH`. Start in a fresh writable directory. No checkout, window or network connection is needed. In Windows PowerShell pipe each AX command to `Out-Host` to wait for it and check `$LASTEXITCODE` before continuing.
 
 ## 1. Run the unedited game
 
@@ -21,20 +21,20 @@ Change `local reward = 1` to `local reward = 2` in `race/main.luau`, save it and
 ax-devkit test race --scenario tie
 ```
 
-Expect exit 1: `result_mismatch` at tick 179, expected **1–0**, actual **2–0**. The race took exactly as long. Restore `local reward = 1`, save and repeat the command. It should pass. Leave the expected scores alone.
+Expect exit 1 and `result_mismatch` at tick 179. The game now scores **2–0** against the original **1–0** expectation. The race took exactly as long. Restore `local reward = 1`, save and repeat the command. It should pass. Leave the expected scores alone.
 
 ## 3. Move the ROM and replay the late release
 
-Run the full suite again so the latest folder includes the late release. Replace `ax-test-REPLACE_ME` with the folder this run prints. Replay requires the same ROM and Console build.
+From the folder containing `race`, run the full suite again and export your restored game.
 
 ```sh
 ax-devkit test race
-suite=ax-test-REPLACE_ME
 ax-devkit export race race.axrom
-mkdir replay
-mv race.axrom replay/
-cp "$suite/case-2.axr" replay/
-cd replay
+```
+
+Create a fresh folder called `replay`. Move `race.axrom` there. Copy just `case-2.axr` from the test folder this run printed into `replay`. Enter `replay` and use the same Console executable that recorded the match.
+
+```sh
 ax-console run race.axrom --replay case-2.axr --inspect initial --watch pickup --out start
 ax-console run race.axrom --replay case-2.axr --inspect confirmed:179 --watch score.2 --out contact
 ax-console run race.axrom --replay case-2.axr --inspect confirmed:181 --watch score.2 --out reset

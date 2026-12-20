@@ -46,7 +46,7 @@ Use `bit32` for 32-bit masks, shifts, rotations, field operations, bit counts an
 
 ## Game
 
-**[Run the pickup duel in the Console](console.md#try-the-pickup-duel).** The [project](../examples/pickup/ax.toml) declares `actions = [["move", "button"]]` before `[modes]` (manifest schema 2). Its [Luau entry](../examples/pickup/main.luau) returns a table with three required functions. None takes a frame delta or returns a score to the host.
+**[Run the pickup duel in the Console](console.md#try-the-pickup-duel).** The [project](../examples/pickup/ax.toml) declares `actions = [["move", "button"]]` before `[modes]` (manifest schema 2). Its [playable entry](../examples/pickup/round.luau), copied to `main.luau` by `ax-devkit copy pickup race`, returns a table with three required functions. None takes a frame delta or returns a score to the host.
 
 | Contract | When it runs | What it does |
 | --- | --- | --- |
