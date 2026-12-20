@@ -1,32 +1,22 @@
-//! Mesh-v5: one bounded zlib stream. Installed meshes use the ordinary float layouts.
-use super::{HEADER, SKIN_SURFACE, SKINNED, SMOOTH, SURFACE, StaticMesh, point, valid_id};
+//! Mesh-v12: one bounded zlib stream. Installed meshes use the ordinary float layouts.
+use super::{HEADER, SKIN_SURFACE, SKINNED, SMOOTH, STATIC, SURFACE, StaticMesh, point, valid_id};
 use glam::DVec3;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-const SKIN: usize = 18;
-const MATERIAL: usize = 27;
+const VERSION: u8 = 12;
+const COLOR: u8 = 0x80;
+const POSITION: usize = 6;
+const NORMAL: usize = 10;
+const MATERIAL: usize = 16;
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(serde::Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Packing {
-    #[serde(skip)]
-    pub(crate) shared_grid: Option<([u32; 2], bool)>,
     independent: bool,
     pub(super) float: bool,
     partitions: Vec<u32>,
-}
-
-impl Packing {
-    // Even a one-quantum change can open or close a hole in a cutout.
-    // Normalized byte and short colors already round-trip through UNORM16.
-    pub(crate) fn preserve_alpha(&mut self, colors: &[[f32; 4]]) {
-        self.float |= colors.iter().any(|c| {
-            let alpha = c[3];
-            unorm16(Range(0., 1.).pack(alpha)) != alpha
-        });
-    }
 }
 
 fn misses(faces: &[[u32; 3]]) -> usize {
@@ -111,36 +101,6 @@ fn remap(raw: &[u8], mesh: &StaticMesh<'_>, options: &Packing) -> Result<Vec<u8>
     Ok(result)
 }
 
-fn qualifies(original: &[u8], decoded: &[u8], motion: f64, texels: f64) -> bool {
-    let vec = |b: &[u8]| DVec3::from_array(point(b).map(f64::from));
-    let error = vec(original).distance(vec(decoded));
-    if error > 0.00005 {
-        return false;
-    }
-    let delta =
-        |i: usize| (f64::from(scalar(&original[i..])) - f64::from(scalar(&decoded[i..]))).abs();
-    if original.len() == SKINNED {
-        let weights = [28, 32, 36, 40].map(delta);
-        // mesh.wgsl: both paths use the same rounded translation palette.
-        // Each term sees p+t, a weight product and at most four adds. For
-        // nonnegative weights summing to <= 1.000001, 8 eps per path covers
-        // those six roundings even with cancellation. The unit floor covers
-        // subnormal loss. Charge both paths even for identical rigid weights.
-        let radius = vec(original).length().max(vec(decoded).length()) + motion;
-        let rounding = 16. * f64::from(f32::EPSILON) * radius.max(1.);
-        let posed = error + weights.iter().sum::<f64>() * radius + rounding;
-        posed <= 0.00025 && weights.iter().all(|&d| d <= 0.00004)
-    } else {
-        [12, 32].into_iter().all(|i| {
-            let a = vec(&original[i..]);
-            let b = vec(&decoded[i..]);
-            a == b || a.dot(b) > 0. && a.cross(b).length() <= 0.00017453 * a.dot(b)
-        }) && (delta(24) * delta(24) + delta(28) * delta(28)).sqrt() * texels <= 0.125
-            && delta(44) == 0.
-            && [48, 52, 56, 60].into_iter().all(|i| delta(i) <= 0.000008)
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     static COMPRESSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -153,6 +113,7 @@ fn expanded_len(bytes: usize) -> Result<u32> {
 fn compress(
     header: &[u8],
     stride: usize,
+    colors: bool,
     body: &[u8],
     tail: &[u8],
     uv: &[Range],
@@ -164,7 +125,12 @@ fn compress(
     #[cfg(test)]
     COMPRESSIONS.set(COMPRESSIONS.get() + 1);
     let mut bytes = header.to_vec();
-    bytes[..4].copy_from_slice(&[5, 0, header[0], stride as u8]);
+    bytes[..4].copy_from_slice(&[
+        VERSION,
+        0,
+        header[0] | if colors { COLOR } else { 0 },
+        stride as u8,
+    ]);
     let len = expanded_len(body.len() + tail.len())?;
     bytes.extend(len.to_le_bytes());
     for r in uv {
@@ -194,29 +160,46 @@ fn compress(
     Ok(bytes)
 }
 
-// Match mapped() for negative UVs, not Rust's signed fract().
-fn cell(x: f32, size: u32) -> (f32, u32) {
-    let tile = x.floor();
-    (tile, (((x - tile) * size as f32) as u32).min(size - 1))
+// Fixed attribute widths, independent of animation, texture grids or compression ratio.
+// Store the smallest integer type that can represent every referenced palette index.
+fn joint_width(mesh: &StaticMesh<'_>) -> usize {
+    if !matches!(mesh.stride, SKINNED | SKIN_SURFACE) {
+        return 0;
+    }
+    let largest = mesh
+        .vertices()
+        .chunks_exact(mesh.stride)
+        .flat_map(|row| super::skin::influences(row).0)
+        .max()
+        .unwrap_or(0);
+    match largest {
+        0..=255 => 1,
+        256..=65535 => 2,
+        _ => 4,
+    }
 }
 
-fn candidate(
-    header: &[u8],
-    body: &[u8],
-    mesh: &StaticMesh<'_>,
-    motion: f64,
-    shared: Option<([u32; 2], bool)>,
-) -> Option<Vec<u8>> {
-    let grid = mesh.images.map(|i| i.size).or(shared.map(|(size, _)| size));
-    let transformed =
-        mesh.material.is_some_and(|m| !m.uv.is_identity()) || shared.is_some_and(|(_, t)| t);
+pub(super) fn prepare(raw: &[u8], options: &Packing) -> Result<(Vec<u8>, usize)> {
+    super::validate(raw)?;
+    let mesh = StaticMesh::layout(raw)?;
+    let bytes = remap(raw, &mesh, options)?;
+    let upload = StaticMesh::layout(&bytes)?.planned_graphics();
+    expanded_len(bytes.len() - HEADER - mesh.id.len())?;
+    Ok((bytes, upload))
+}
+
+pub(super) fn encode(bytes: &[u8], float: bool, colors: bool) -> Result<Vec<u8>> {
+    let mesh = StaticMesh::layout(bytes)?;
+    let (header, body) = bytes.split_at(HEADER + mesh.id.len());
+    if float {
+        return compress(header, mesh.stride, false, &[], body, &[]);
+    }
     let mut ranges = [Range::default(); 5];
     for (i, r) in ranges[..3].iter_mut().enumerate() {
         *r = Range(mesh.bounds[0][i], mesh.bounds[1][i]);
     }
     let rows = mesh.vertices().chunks_exact(mesh.stride);
-    let mut texels = 2048;
-    let stride = if mesh.has_surface() {
+    let base = if mesh.has_surface() {
         for (i, r) in ranges[3..].iter_mut().enumerate() {
             let values = rows.clone().map(|v| scalar(&v[24 + i * 4..]));
             *r = Range(
@@ -224,130 +207,36 @@ fn candidate(
                 values.fold(f32::NEG_INFINITY, f32::max),
             );
         }
-        if let Some(size) = grid {
-            texels = texels.max(size[0]).max(size[1]);
-        }
-        MATERIAL
+        MATERIAL + if colors { 8 } else { 0 }
+    } else if mesh.has_normals() {
+        NORMAL
     } else {
-        SKIN
+        POSITION
     };
-    let mut packed = Vec::new();
+    let joints = joint_width(&mesh);
+    let stride = base + if joints == 0 { 0 } else { 4 * joints + 6 };
     let width = index_width(rows.len());
+    let mut packed = Vec::with_capacity(rows.len() * stride + mesh.indices().len() * width);
     for row in rows {
-        let start = packed.len();
-        pack_vertex(row, &ranges, &mut packed)?;
-        let decoded = unpack_vertex(&packed[start..], &ranges).ok()?;
-        // The ordinary cell and crossing checks assume the original grid.
-        // A different affine map can amplify even a tiny coordinate error.
-        if transformed && row[24..32] != decoded[24..32] {
-            return None;
-        }
-        if !qualifies(row, &decoded, motion, f64::from(texels)) {
-            return None;
-        }
-        if let Some(size) = grid {
-            for (offset, size) in [24, 28].into_iter().zip(size) {
-                if cell(scalar(&row[offset..]), size) != cell(scalar(&decoded[offset..]), size) {
-                    return None;
-                }
-            }
-        }
+        pack_vertex(row, &ranges, colors, joints, &mut packed)?;
     }
+    debug_assert_eq!(packed.len(), mesh.positions().len() * stride);
     for index in mesh.indices() {
         packed.extend_from_slice(&index.to_le_bytes()[..width]);
     }
-    let tail = &body[mesh.geometry().len()..];
-    let uv = if stride == MATERIAL {
+    let uv = if mesh.has_surface() {
         &ranges[3..]
     } else {
         &[]
     };
-    let bytes = compress(header, stride, &packed, tail, uv).ok()?;
-    drop(packed);
-    // Quantization can collapse or reverse a very small triangle.
-    let record = Record::parse(&bytes[..bytes.len() - super::CHECKSUM]).ok()?;
-    let mut decoded = vec![0; record.resident];
-    record.decode(&mut decoded).ok()?;
-    super::validate(&decoded).ok()?;
-    let vertices = &decoded[header.len()..];
-    for face in mesh.geometry()[mesh.vertex_bytes..].chunks_exact(12) {
-        let signs = |data: &[u8]| {
-            super::orientation(
-                [0, 4, 8].map(|i| point(&data[word(&face[i..]) as usize * mesh.stride..])),
-            )
-        };
-        // A strictly positive normal dot product is certain if at least one
-        // component agrees and none oppose. Otherwise retain the float record.
-        let mut agrees = false;
-        for (a, b) in signs(body).into_iter().zip(signs(vertices)) {
-            if !a.is_eq() && !b.is_eq() {
-                if a != b {
-                    return None;
-                }
-                agrees = true;
-            }
-        }
-        if !agrees {
-            return None;
-        }
-    }
-    if let Some(size) = grid {
-        // Each interpolated texel boundary is a segment ending on triangle
-        // edges. At any decoded crossing the original UV differs by at most
-        // the larger endpoint error. Divide by the original edge span to
-        // bound the shift of *every* crossing, regardless of repeat count.
-        for face in mesh.geometry()[mesh.vertex_bytes..].chunks_exact(12) {
-            for (offset, size) in [24, 28].into_iter().zip(size) {
-                if size == 1 {
-                    continue;
-                }
-                let [a, b, c] = [0, 4, 8].map(|corner| {
-                    let i = word(&face[corner..]) as usize * SURFACE + offset;
-                    let x = scalar(&body[i..]);
-                    let error = (f64::from(x) - f64::from(scalar(&vertices[i..]))).abs();
-                    (cell(x, size), f64::from(x), error)
-                });
-                for ((from, x, dx), (to, y, dy)) in [(a, b), (b, c), (c, a)] {
-                    if from != to && dx.max(dy) * f64::from(texels) > (x - y).abs() {
-                        return None;
-                    }
-                }
-            }
-        }
-    }
-    Some(bytes)
-}
-
-pub(super) fn prepare(raw: &[u8], options: &Packing) -> Result<(Vec<u8>, usize)> {
-    let mesh = StaticMesh::layout(raw)?;
-    if !matches!(mesh.stride, SKINNED | SURFACE | SKIN_SURFACE) && mesh.material.is_none() {
-        return Err("packing requires a surface or a skin");
-    }
-    let bytes = remap(raw, &mesh, options)?;
-    let upload = super::validate(&bytes)?;
-    // The float fallback must fit even if a smaller candidate would win.
-    expanded_len(bytes.len() - HEADER - mesh.id.len())?;
-    Ok((bytes, upload))
-}
-
-pub(super) fn encode(
-    bytes: &[u8],
-    motion: Option<f64>,
-    grid: Option<([u32; 2], bool)>,
-) -> Result<Vec<u8>> {
-    let mesh = StaticMesh::layout(bytes)?;
-    let (header, body) = bytes.split_at(HEADER + mesh.id.len());
-    let mut selected = compress(header, mesh.stride, &[], body, &[])?;
-    // All non-mesh bytes are identical. A tie is not a saving.
-    // Neither lossy layout encodes both a tangent frame and influences.
-    if matches!(mesh.stride, SKINNED | SURFACE)
-        && let Some(bound) = motion
-        && let Some(compact) = candidate(header, body, &mesh, bound, grid)
-        && compact.len() < selected.len()
-    {
-        selected = compact;
-    }
-    Ok(selected)
+    compress(
+        header,
+        stride,
+        colors,
+        &packed,
+        &body[mesh.geometry().len()..],
+        uv,
+    )
 }
 
 fn word(b: &[u8]) -> u32 {
@@ -417,23 +306,22 @@ fn catalog_checks_current_partitions_without_compressing() {
 }
 
 #[test]
-fn compact_mesh_index_width_and_size_gate() {
+fn compact_mesh_fixed_layout_and_index_width() {
     let json = r#"{"positions":[[0,0,0],[1,0,0],[0,1,0]],"triangles":[[0,1,2]],
         "normals":[[0,0,1],[0,0,1],[0,0,1]],
         "surface":{"uv":[[0,0],[0,0],[0,0]],"tangents":[[1,0,0,1],[1,0,0,1],[1,0,0,1]]}}"#;
-    let (mut raw, _) = super::encode("m", super::json(json).unwrap()).unwrap();
-    raw.truncate(raw.len() - super::CHECKSUM);
+    let (raw, _) = super::prepare("m", super::json(json).unwrap()).unwrap();
     let mesh = StaticMesh::layout(&raw).unwrap();
     let (header, body) = raw.split_at(HEADER + 1);
-    let packed = candidate(header, body, &mesh, 0., None).unwrap();
-    let float = compress(header, SURFACE, &[], body, &[]).unwrap();
-    assert!(packed.len() >= float.len());
-    let (prepared, _) = prepare(&raw, &Packing::default()).unwrap();
-    assert_eq!(encode(&prepared, Some(0.), None).unwrap(), float);
-    println!(
-        "tiny surface: packed={} float={} retained float",
-        packed.len(),
-        float.len()
+    // The wire layout is independent of compression on this tiny triangle.
+    let packed = encode(&raw, false, false).unwrap();
+    let float = encode(&raw, true, false).unwrap();
+    assert_eq!(&packed[..3], &[VERSION, 0, 4]);
+    assert_eq!(packed[3], 16);
+    assert_eq!(float[3], 64);
+    assert_eq!(
+        super::encode("m", super::json(json).unwrap()).unwrap().0,
+        packed
     );
 
     for (n, width) in [(65536u32, 2), (65537, 4)] {
@@ -444,8 +332,7 @@ fn compact_mesh_index_width_and_size_gate() {
         let indices = [0, n - 2, n - 1];
         body.extend(indices.into_iter().flat_map(u32::to_le_bytes));
         let raw = [h.as_slice(), &body].concat();
-        let view = StaticMesh::layout(&raw).unwrap();
-        let bytes = candidate(&h, &body, &view, 0., None).unwrap();
+        let bytes = encode(&raw, false, false).unwrap();
         let record = Record::parse(&bytes[..bytes.len() - super::CHECKSUM]).unwrap();
         assert_eq!(record.expanded, n as usize * MATERIAL + 3 * width);
         let mut decoded = vec![0; record.resident];
@@ -529,84 +416,134 @@ impl Range {
     }
 }
 
-// Rounding cumulative weights keeps every lane within one quantum and makes
-// the decoded sum exactly one in binary32. Never drop a small influence.
-fn pack_vertex(row: &[u8], ranges: &[Range; 5], out: &mut Vec<u8>) -> Option<()> {
+// The tangent plane is defined by the decoded normal at both ends. The
+// unlit sentinel has no frame, and uses the importer's +X placeholder.
+fn plane(n: DVec3) -> (DVec3, DVec3) {
+    if n == DVec3::ZERO {
+        (DVec3::X, DVec3::Y)
+    } else {
+        n.any_orthonormal_pair()
+    }
+}
+
+const TURN: f64 = std::f64::consts::TAU / 32768.;
+const UNIT: u16 = 32768;
+
+fn pack_vertex(
+    row: &[u8],
+    ranges: &[Range; 5],
+    colors: bool,
+    joints: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     for (r, x) in ranges.iter().zip(point(row)) {
         out.extend(r.pack(x).to_le_bytes());
     }
-    if row.len() == SKINNED {
-        for lane in row[12..28].chunks_exact(4) {
-            out.push(u8::try_from(word(lane)).ok()?);
-        }
-        let mut sum = 0.;
-        let mut previous = 0;
-        for lane in row[28..].chunks_exact(4) {
-            let w = scalar(lane);
-            sum += f64::from(w);
-            let next = (sum * 32768.).round() as u16;
-            if w != 0. && next == previous {
-                return None;
-            }
-            out.extend((next - previous).to_le_bytes());
-            previous = next;
-        }
-    } else {
+    if matches!(row.len(), SMOOTH | SURFACE | SKIN_SURFACE) {
+        let start = out.len();
         out.extend(oct(&row[12..]).into_iter().flat_map(i16::to_le_bytes));
+        if row.len() == SMOOTH {
+            return Ok(());
+        }
+        let (a, b) = plane(direction(&out[start..])?);
         for (r, x) in ranges[3..].iter().zip(row[24..32].chunks_exact(4)) {
             out.extend(r.pack(scalar(x)).to_le_bytes());
         }
-        out.extend(oct(&row[32..]).into_iter().flat_map(i16::to_le_bytes));
-        out.push(u8::from(scalar(&row[44..]) < 0.));
-        for x in row[48..].chunks_exact(4) {
-            out.extend(Range(0., 1.).pack(scalar(x)).to_le_bytes());
+        let t = DVec3::from_array(point(&row[32..]).map(f64::from));
+        let angle = (libm::atan2(t.dot(b), t.dot(a)) / TURN).round() as i16;
+        let sign = u16::from(scalar(&row[44..]) < 0.) << 15;
+        out.extend((sign | (angle as u16 & 0x7fff)).to_le_bytes());
+        if colors {
+            for x in row[48..64].chunks_exact(4) {
+                out.extend(Range(0., 1.).pack(scalar(x)).to_le_bytes());
+            }
         }
     }
-    Some(())
+    if joints != 0 {
+        let (ids, weights) = super::skin::influences(row);
+        for id in ids {
+            out.extend_from_slice(&id.to_le_bytes()[..joints]);
+        }
+        // Three cumulative boundaries encode four weights with exact unit
+        // sum. Reserve at least one quantum for each nonzero influence.
+        let mut sum = 0.;
+        let mut previous = 0;
+        for (i, &w) in weights[..3].iter().enumerate() {
+            sum += f64::from(w);
+            let left = weights[i + 1..].iter().filter(|&&x| x > 0.).count() as u16;
+            let next = if left == 0 {
+                UNIT
+            } else {
+                ((sum * f64::from(UNIT)).round() as u16).clamp(previous + 1, UNIT - left)
+            };
+            out.extend(next.to_le_bytes());
+            previous = next;
+        }
+    }
+    Ok(())
 }
 
-fn unorm16(value: u16) -> f32 {
-    f32::from(value) / 65535.
-}
-
-fn unpack_vertex(row: &[u8], ranges: &[Range; 5]) -> Result<[u8; SURFACE]> {
-    let mut out = [0; SURFACE];
+fn unpack_vertex(
+    row: &[u8],
+    ranges: &[Range; 5],
+    target: usize,
+    colors: bool,
+) -> Result<[u8; SKIN_SURFACE]> {
+    let mut out = [0; SKIN_SURFACE];
     for (i, r) in ranges[..3].iter().enumerate() {
         out[i * 4..][..4].copy_from_slice(&r.unpack(short(&row[2 * i..]))?.to_le_bytes());
     }
-    if row.len() == SKIN {
-        let mut sum = 0u32;
-        for i in 0..4 {
-            let q = short(&row[10 + i * 2..]);
-            sum += u32::from(q);
-            out[12 + i * 4] = row[6 + i];
-            out[28 + i * 4..][..4].copy_from_slice(&(f32::from(q) / 32768.).to_le_bytes());
-        }
-        if sum != 32768 {
-            return Err("invalid packed weight sum");
-        }
-    } else {
+    let mut offset = POSITION;
+    if matches!(target, SMOOTH | SURFACE | SKIN_SURFACE) {
         let n = direction(&row[6..])?;
-        let t = direction(&row[14..])?;
-        if t == DVec3::ZERO || n.dot(t).abs() > 0.0002 || row[18] > 1 {
-            return Err("invalid packed tangent");
+        for (dst, value) in out[12..24].chunks_exact_mut(4).zip(n.as_vec3().to_array()) {
+            dst.copy_from_slice(&value.to_le_bytes());
         }
-        let t = (t - n * n.dot(t)).normalize();
+        if target == SMOOTH {
+            return Ok(out);
+        }
         let uv = [
             ranges[3].unpack(short(&row[10..]))?,
             ranges[4].unpack(short(&row[12..]))?,
         ];
-        let rgba = row[19..].chunks_exact(2).map(|x| unorm16(short(x)));
-        let components = n
-            .as_vec3()
-            .to_array()
+        let code = short(&row[14..]);
+        let (a, b) = plane(n);
+        let (sin, cos) = libm::sincos(f64::from(code & 0x7fff) * TURN);
+        let t = a * cos + b * sin;
+        let sign = if code & 0x8000 == 0 { 1. } else { -1. };
+        let mut rgba = [1.; 4];
+        offset = MATERIAL;
+        if colors {
+            for c in &mut rgba {
+                *c = f32::from(short(&row[offset..])) / 65535.;
+                offset += 2;
+            }
+        }
+        let components = uv
             .into_iter()
-            .chain(uv)
             .chain(t.as_vec3().to_array())
-            .chain([if row[18] == 0 { 1. } else { -1. }])
+            .chain([sign])
             .chain(rgba);
-        for (dst, value) in out[12..].chunks_exact_mut(4).zip(components) {
+        for (dst, value) in out[24..64].chunks_exact_mut(4).zip(components) {
             dst.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    if matches!(target, SKINNED | SKIN_SURFACE) {
+        let (ids, weights) = row[offset..].split_at(row.len() - offset - 6);
+        let width = ids.len() / 4;
+        let mut previous = 0;
+        for i in 0..4 {
+            let start = target - 32 + i * 4;
+            out[start..][..width].copy_from_slice(&ids[i * width..][..width]);
+            let next = if i == 3 {
+                UNIT
+            } else {
+                short(&weights[i * 2..])
+            };
+            let q = next.checked_sub(previous).ok_or("invalid packed weights")?;
+            let weight = f32::from(q) / f32::from(UNIT);
+            out[start + 16..][..4].copy_from_slice(&weight.to_le_bytes());
+            previous = next;
         }
     }
     Ok(out)
@@ -626,27 +563,56 @@ pub(crate) struct Record<'a> {
     pub resident: usize,
 }
 
-pub(crate) const SCRATCH: usize = size_of::<Record>() + SURFACE + size_of::<[DVec3; 4]>();
+pub(crate) const SCRATCH: usize = size_of::<Record>() + SKIN_SURFACE + size_of::<[DVec3; 4]>();
 
 impl<'a> Record<'a> {
+    pub fn geometry_bytes(&self) -> usize {
+        // parse has already checked the full resident size.
+        self.vertices * self.target + self.indices * 4
+    }
+
+    pub fn quantized(&self) -> bool {
+        self.stride != self.target
+    }
+
     pub fn encoding(&self) -> &'static str {
-        match self.stride {
-            SKIN => "compact-skin-v5",
-            MATERIAL => "compact-surface-v5",
-            _ => "float-v5",
+        if !self.quantized() {
+            return "float-v12";
+        }
+        match self.target {
+            STATIC => "compact-static-v12",
+            SMOOTH => "compact-smooth-v12",
+            SURFACE => "compact-surface-v12",
+            SKINNED => "compact-skin-v12",
+            SKIN_SURFACE => "compact-skinned-surface-v12",
+            _ => unreachable!(),
         }
     }
 
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
         let h = bytes.get(..HEADER).ok_or("short packed header")?;
+        if !h.starts_with(&[VERSION, 0]) {
+            return Err("unsupported mesh version. Re-export with this DevKit");
+        }
         let stride = usize::from(h[3]);
-        let target = match (h[2], stride) {
-            (2 | 6 | 8 | 11, SKIN | SKINNED) => SKINNED,
-            (10, SMOOTH) => SMOOTH,
+        let colors = h[2] & COLOR != 0;
+        // Colored rows add eight bytes. Four joint IDs and three weight
+        // boundaries add 10, 14 or 22, including on a complete surface.
+        let base = stride
+            .checked_sub(if colors { 8 } else { 0 })
+            .ok_or("invalid packed color stride")?;
+        let target = match (h[2] & !COLOR, base) {
+            (1, POSITION | STATIC) => STATIC,
+            (3 | 10, NORMAL | SMOOTH) => SMOOTH,
+            (2 | 6 | 8 | 11, 16 | 20 | 28 | SKINNED) => SKINNED,
             (4 | 10, MATERIAL | SURFACE) => SURFACE,
-            (7 | 9 | 10 | 11, SKIN_SURFACE) => SKIN_SURFACE,
+            (7 | 9 | 10 | 11, 26 | 30 | 38 | SKIN_SURFACE) => SKIN_SURFACE,
             _ => return Err("unsupported packed layout or stride"),
         };
+        let has_uv = matches!(target, SURFACE | SKIN_SURFACE) && base != target;
+        if colors && !has_uv {
+            return Err("invalid packed colors");
+        }
         let (header, rest) = bytes
             .split_at_checked(HEADER + usize::from(h[36]))
             .ok_or("short packed ID")?;
@@ -659,7 +625,7 @@ impl<'a> Record<'a> {
             .ok_or("missing packed length")?;
         let expanded = u32::from_le_bytes(*length) as usize;
         let (uv, stream) = rest
-            .split_at_checked(if stride == MATERIAL { 16 } else { 0 })
+            .split_at_checked(if has_uv { 16 } else { 0 })
             .ok_or("short UV bounds")?;
         let mut ranges = [Range::default(); 5];
         for (i, r) in ranges[..3].iter_mut().enumerate() {
@@ -714,7 +680,7 @@ impl<'a> Record<'a> {
     pub fn decode(&self, bytes: &mut [u8]) -> Result<()> {
         let (header, body) = bytes.split_at_mut(self.header.len());
         header.copy_from_slice(self.header);
-        header[..4].copy_from_slice(&[self.header[2], 0, self.target as u8, 0]);
+        header[..4].copy_from_slice(&[self.header[2] & !COLOR, 0, self.target as u8, 0]);
         super::super::reader::inflate(self.stream, &mut body[..self.expanded])?;
         if self.target == self.stride {
             return Ok(());
@@ -735,7 +701,12 @@ impl<'a> Record<'a> {
             body[to + i * 4..][..4].copy_from_slice(&index.to_le_bytes());
         }
         for i in (0..self.vertices).rev() {
-            let v = unpack_vertex(&body[i * self.stride..][..self.stride], &self.ranges)?;
+            let v = unpack_vertex(
+                &body[i * self.stride..][..self.stride],
+                &self.ranges,
+                self.target,
+                self.header[2] & COLOR != 0,
+            )?;
             body[i * self.target..][..self.target].copy_from_slice(&v[..self.target]);
         }
         Ok(())
@@ -756,7 +727,7 @@ fn selected(mesh: &serde_json::Value) -> (bool, Vec<u8>) {
 }
 
 #[test]
-fn compact_mesh_preserves_front() {
+fn compact_mesh_keeps_corner_order_below_one_position_step() {
     use serde_json::json;
     for axis in 0..3 {
         for reverse in [false, true] {
@@ -771,13 +742,28 @@ fn compact_mesh_preserves_front() {
             }
             assert!(!selected(&mesh).0);
             // In units of the quantization grid: reversal, collapse, safe.
-            for (x, y, float) in [(1.51, 1.49, true), (0.4, 0.4, true), (1.51, 2.51, false)] {
+            for (x, y) in [(1.51, 1.49), (0.4, 0.4), (1.51, 2.51)] {
                 for (i, (x, y)) in [(0., 0.), (3.49, 1.51), (x, y)].into_iter().enumerate() {
                     let mut p = [-0.9 + x * 1.8 / 65535., -0.33 + y * 0.66 / 65535., 0.];
                     p.rotate_left(axis);
                     mesh["positions"][i] = json!(p);
                 }
-                assert_eq!(selected(&mesh).0, float, "{axis} {reverse} {y}");
+                let (float, data) = selected(&mesh);
+                assert!(!float);
+                super::validate_geometry(&data, true).unwrap();
+                let packed = StaticMesh::layout(&data).unwrap();
+                mesh["packing"]["float"] = json!(true);
+                let (_, reference) = selected(&mesh);
+                mesh["packing"]["float"] = json!(false);
+                let original = StaticMesh::layout(&reference).unwrap();
+                assert!(packed.indices().eq(original.indices()));
+                for (p, q) in packed.positions().zip(original.positions()) {
+                    assert!(
+                        DVec3::from_array(p.map(f64::from))
+                            .distance(DVec3::from_array(q.map(f64::from)))
+                            < 0.000016
+                    );
+                }
             }
         }
     }
@@ -815,12 +801,9 @@ fn compact_mesh_rigid_midpoint() {
         let pose = |x: f32| x + palette[0][12];
         let expected = pose(0.003905);
         assert_eq!((pose(packed) - expected).abs() > 0.00025, time == 0.5);
-        assert!(
-            (pose(edge(&high)) - expected).abs() <= 0.00025,
-            "time={time}"
-        );
+        assert_eq!(pose(edge(&high)), pose(packed));
     }
-    assert!(float);
+    assert!(!float);
 }
 
 #[test]
@@ -848,9 +831,14 @@ fn compact_mesh_mapped_repeat_cells() {
             let (float, data) = selected(&mesh);
             let view = StaticMesh::layout(&data).unwrap();
             let u = scalar(&view.vertices()[SURFACE + 24 + 4 * axis..]);
-            let texel = ((u - u.floor()) * 2.) as u32;
-            assert_eq!(texel, 0, "axis={axis} step={step} decoded={u}");
-            assert!(float);
+            assert!(!float);
+            assert!((u - step as f32).abs() <= 1.2 / 65535.);
+            assert_eq!(scalar(&view.vertices()[24 + 4 * axis..]), -1.);
+            assert!(
+                view.vertices()
+                    .chunks_exact(SURFACE)
+                    .any(|v| scalar(&v[24 + 4 * axis..]) == 1.4)
+            );
         }
     }
 }
@@ -880,13 +868,8 @@ fn compact_mesh_interpolated_boundaries() {
             let view = StaticMesh::layout(&data).unwrap();
             let [a, b] = [4, 5].map(|i| scalar(&view.vertices()[i * SURFACE + 24 + 4 * axis..]));
             assert!(a < boundary && boundary < b);
-            let split = (boundary - a) / (b - a);
-            assert_eq!(
-                split,
-                (boundary - left) / (right - left),
-                "axis={axis} boundary={boundary}"
-            );
-            assert!(float);
+            assert!((a - left).abs().max((b - right).abs()) < 0.000019);
+            assert!(!float);
         }
     }
 }
@@ -909,7 +892,7 @@ fn decode_layouts(measure: bool) {
         let (_, source) = compact_fixture::fixture(skin);
         for float in [true, false] {
             let mut input = super::json(&source.to_string()).unwrap();
-            input.packing.as_mut().unwrap().float = float;
+            input.packing.float = float;
             let (bytes, _) = super::encode("pickup", input).unwrap();
             let record = Record::parse(&bytes[..bytes.len() - super::CHECKSUM]).unwrap();
             assert_eq!(record.stride == record.target, float);

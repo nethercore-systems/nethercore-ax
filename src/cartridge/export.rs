@@ -1014,17 +1014,8 @@ impl MeshInput {
         for geometry in input.parts {
             let (bytes, planned_graphics) = mesh::encode(&self.id, geometry).map_err(error)?;
             let payload = bytes.len() - mesh::CHECKSUM;
-            let (encoding, resident) = match bytes[0] {
-                1 => ("static-v1", payload),
-                2 => ("skin-v2", payload),
-                3 => ("smooth-v3", payload),
-                4 => ("surface-v4", payload),
-                5 => {
-                    let record = mesh::compact::Record::parse(&bytes[..payload]).map_err(error)?;
-                    (record.encoding(), record.resident)
-                }
-                _ => return Err(error("unsupported mesh version").into()),
-            };
+            let record = mesh::compact::Record::parse(&bytes[..payload]).map_err(error)?;
+            let (encoding, resident) = (record.encoding(), record.resident);
             if !grouped {
                 report.encoding = encoding;
             }

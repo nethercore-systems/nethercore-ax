@@ -452,7 +452,7 @@ fn editable_room() -> Result<()> {
     let outdated = "Last import / Outdated sizes in bytes";
     let current = "Saved project / Bytes";
     // Detaching the globe removes its five-byte scene reference but leaves
-    // the packaged mesh intact. Replacing that mesh saves another 144 bytes.
+    // the packaged mesh intact. Replacing that mesh saves another 44 bytes.
     let new = old - 5;
     let check = |heading: &str, bytes: usize, scene: &str| -> Result<()> {
         let total = format!("final={bytes} remaining={}", (16 << 20) - bytes);
@@ -495,13 +495,13 @@ fn editable_room() -> Result<()> {
     check(
         outdated,
         new,
-        "globe/mesh.json id=globe encoding=static-v1 original=526",
+        "globe/mesh.json id=globe encoding=compact-static-v12 original=526",
     )?;
     stage(&app)?;
     check(
         current,
-        new - (458 - 314),
-        "globe/mesh.json id=globe encoding=static-v1 original=285",
+        new - (187 - 143),
+        "globe/mesh.json id=globe encoding=compact-static-v12 original=285",
     )?;
     fs::write(&path, original)?;
     app.click("back")?;
@@ -733,7 +733,7 @@ fn moved_pickup(root: &Path) -> Result<(std::path::PathBuf, usize)> {
     let mesh = report.meshes.first().unwrap();
     assert_eq!(
         (mesh.stored, mesh.resident, mesh.planned_graphics),
-        (183, 151, 108)
+        (118, 151, 108)
     );
     assert!(job.publish()?.is_none());
     fs::rename(output, &path)?;
@@ -785,12 +785,12 @@ fn moved_room() -> Result<()> {
     let labels = app.labels(SIZE)?;
     assert_eq!(
         labels
-            .matches("mesh block / none   stored 314   decoded 282")
+            .matches("mesh block / zlib   stored 143   decoded 282")
             .count(),
         1
     );
     assert!(
-        labels.contains("mesh globe / none   stored 458   decoded 426"),
+        labels.contains("mesh globe / zlib   stored 187   decoded 426"),
         "{labels}"
     );
     let small = [560, 540];
@@ -819,7 +819,7 @@ fn moved_room() -> Result<()> {
     assert_eq!(app.preview(Some(&path), geometry)?.unwrap(), block);
     assert!(
         app.labels(SIZE)?
-            .contains("mesh globe / none   stored 494   decoded 462")
+            .contains("mesh globe / zlib   stored 202   decoded 462")
     );
     app.click("model")?;
     app.click("nextMesh")?;
@@ -849,7 +849,7 @@ fn moved_rom() -> Result<()> {
             "pickup-duel",
             "Seats 2   Teams [1,1]",
             "move / button",
-            "stored 183   decoded 151",
+            "stored 118   decoded 151",
             "planned GPU 108",
             &format!("Packaged {size}"),
         ] {

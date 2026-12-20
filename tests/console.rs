@@ -419,7 +419,7 @@ fn inspect_moved_round_without_a_session() {
         json!([{ "seats":2,"teams":[] },{ "seats":2,"teams":[1,1] }])
     );
     assert_eq!(view["mesh"]["id"], "pickup");
-    assert_eq!(view["mesh"]["stored"], 183);
+    assert_eq!(view["mesh"]["stored"], 118);
     assert_eq!(view["mesh"]["decoded"], 151);
     assert_eq!(view["planned_gpu"], 108);
     assert_eq!(
@@ -1023,12 +1023,15 @@ fn moved_mesh_changes_geometry_not_the_rules() {
     let edited = c.run("raised", "4", BOTH, 0);
     for (r, height) in [(&first, 0.25f32), (&edited, 0.5)] {
         let mut geometry = Sha256::new();
+        // Midpoints round up one half-step. Vertices follow first fetch.
+        let x = 0.5f32 / 65535.;
+        let y = 0.75f32 / 65535.;
         for component in [
-            0., 0.75, 0., -0.5, 0., 0., 0., -0.75, 0., 0.5, 0., 0., 0., 0., height,
+            x, 0.75, 0., -0.5, y, 0., x, y, height, x, -0.75, 0., 0.5, y, 0.,
         ] {
             geometry.update(component.to_le_bytes());
         }
-        for index in [0u32, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4] {
+        for index in [0u32, 1, 2, 1, 3, 2, 3, 4, 2, 4, 0, 2] {
             geometry.update(index.to_le_bytes());
         }
         assert_eq!(

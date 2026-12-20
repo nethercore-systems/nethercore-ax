@@ -329,7 +329,7 @@ fn records_document_round_trip() {
         let out = export_command().arg(&dir).arg(&cart).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         let report = String::from_utf8(out.stdout).unwrap();
-        assert!(report.contains("mesh mesh.json id=pickup encoding=static-v1"));
+        assert!(report.contains("mesh mesh.json id=pickup encoding=compact-static-v12"));
         println!("{report}");
         fs::rename(cart, &rom).unwrap();
     };

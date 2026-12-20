@@ -378,7 +378,7 @@ fn inclusive_finished_file_sizes() {
     fs::write(dir.join("ax.toml"), format!("mesh='pickup'\n{config}")).unwrap();
     fs::copy("examples/pickup/mesh.json", dir.join("mesh.json")).unwrap();
     let report = cli(&dir, &output, false);
-    assert!(report.contains("encoding=static-v1") && report.contains("over=183"));
+    assert!(report.contains("encoding=compact-static-v12") && report.contains("over=118"));
     assert_eq!(fs::read(&output).unwrap(), good);
     fs::remove_dir_all(dir).unwrap();
 }
@@ -534,7 +534,7 @@ fn records_validate_before_publish_and_resident_allocation() {
     let len_at = 20 + word(8) + word(12);
     let len = word(len_at);
     let at = len_at + 4;
-    assert_eq!(good.len(), at + len + 183);
+    assert_eq!(good.len(), at + len + 118);
     let resident = entry.len() + 35 + len + 151;
     assert!(report.contains(&format!(
         "scene ax.toml compiled={len} stored={len} resident={len}"
@@ -645,20 +645,16 @@ fn check_pickup<'a>(
 
 fn assert_pickup_geometry(view: &ax_core::cartridge::StaticMesh<'_>) {
     assert_eq!(view.id, "pickup");
-    assert_eq!(
-        view.positions().collect::<Vec<_>>(),
-        [
-            [0., 0.75, 0.],
-            [-0.5, 0., 0.],
-            [0., -0.75, 0.],
-            [0.5, 0., 0.],
-            [0., 0., 0.25]
-        ]
-    );
-    assert_eq!(
-        view.indices().collect::<Vec<_>>(),
-        [0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4]
-    );
+    let x = 0.5f32 / 65535.;
+    let y = 0.75f32 / 65535.;
+    assert!(view.positions().eq([
+        [x, 0.75, 0.],
+        [-0.5, y, 0.],
+        [x, y, 0.25],
+        [x, -0.75, 0.],
+        [0.5, y, 0.]
+    ]));
+    assert!(view.indices().eq([0, 1, 2, 1, 3, 2, 3, 4, 2, 4, 0, 2]));
     assert_eq!(view.bounds, [[-0.5, -0.75, 0.], [0.5, 0.75, 0.25]]);
 }
 
@@ -674,7 +670,8 @@ fn reverse_faces(dir: &Path, write: impl Fn(&[u8])) {
     let mut slot = CartridgeSlot::new(&budgets);
     slot.read_rom(cart.bytes(), None).unwrap();
     let mesh = slot.installed().unwrap().mesh().unwrap();
-    assert!(mesh.indices().eq([1, 0, 4, 2, 1, 4, 3, 2, 4, 0, 3, 4]));
+    assert!(mesh.indices().eq([0, 1, 2, 3, 0, 2, 4, 3, 2, 1, 4, 2]));
+    assert_eq!(mesh.positions().next().unwrap()[0], -0.5);
     write(data);
 }
 
@@ -738,7 +735,7 @@ fn gltf_packed_export_and_recovery() {
     let export = start.elapsed();
     let good = fs::read(&output).unwrap();
     assert!(report.contains(&format!(
-        "mesh mesh.glb id=pickup encoding=static-v1 original={} compiled=151 stored=183 resident=151 planned_gpu=108",
+        "mesh mesh.glb id=pickup encoding=compact-static-v12 original={} compiled=151 stored=118 resident=151 planned_gpu=108",
         packed.len()
     )));
     let budgets = Budgets::new(32 << 20);
@@ -861,7 +858,7 @@ fn gltf_static_mesh_export_and_recovery() {
     let export = start.elapsed();
     let good = fs::read(&output).unwrap();
     assert!(report.contains(&format!(
-        "mesh mesh.gltf id=pickup encoding=static-v1 original={} compiled=151 stored=183 resident=151 planned_gpu=108",
+        "mesh mesh.gltf id=pickup encoding=compact-static-v12 original={} compiled=151 stored=118 resident=151 planned_gpu=108",
         text.len() + data.len()
     )));
     let budgets = Budgets::new(32 << 20);
@@ -1046,7 +1043,11 @@ fn gltf_static_mesh_export_and_recovery() {
     reject("oversized");
     for (at, byte, reason) in [
         (60, 5, "out of range"),
-        (62, 0, "degenerate"),
+        (
+            62,
+            0,
+            "mesh 0 primitive 0: triangle 0 (indices 0, 0, 4): degenerate mesh face",
+        ),
         (11, 127, "bounds"),
     ] {
         let mut bad = *data;
@@ -1054,6 +1055,12 @@ fn gltf_static_mesh_export_and_recovery() {
         fs::write(&buffer, bad).unwrap();
         reject(reason);
     }
+    // The first two corners remain distinct locally but round together after baking.
+    let distant = text.replace("[-0.5, 0, -0.25]", "[67108864, 67108864, -0.25]");
+    fs::write(&asset, distant).unwrap();
+    fs::write(&buffer, data).unwrap();
+    reject("mesh 0 primitive 0: triangle 0 (indices 0, 1, 4): degenerate mesh face");
+    fs::write(&asset, text).unwrap();
     let mut invalid = *data;
     invalid[..4].copy_from_slice(&f32::NAN.to_le_bytes());
     fs::write(&buffer, invalid).unwrap();
@@ -1209,9 +1216,15 @@ fn room_directory_identity_and_recovery() {
         assert_eq!(live(), costs);
     }
     // Directory = count, (length, record) x 2; lengths include digests.
-    let count = bytes.len() - (4 + 4 + 314 + 4 + 458);
+    let meshes = &original.report().meshes;
+    let count = bytes.len() - (4 + 4 + meshes[0].stored + 4 + meshes[1].stored);
     assert_eq!(&bytes[count..count + 4], &2u32.to_le_bytes());
-    for offset in [count, count + 4, count + 8 + 314, bytes.len() - 1] {
+    for offset in [
+        count,
+        count + 4,
+        count + 8 + meshes[0].stored,
+        bytes.len() - 1,
+    ] {
         let mut bad = bytes.to_vec();
         bad[offset] ^= 0xff;
         assert!(slot.read_rom(&bad[..], None).is_err());
@@ -1294,9 +1307,9 @@ fn static_mesh_clean_exports_and_recovery() {
     let view = rom.mesh().unwrap();
     assert_pickup_geometry(&view);
     let c = u32::from_le_bytes(good[12..16].try_into().unwrap()) as usize;
-    assert_eq!(good.len(), 20 + 35 + c + 183);
+    assert_eq!(good.len(), 20 + 35 + c + 118);
     assert!(report.contains(&format!(
-        "mesh mesh.json id=pickup encoding=static-v1 original={} compiled=151 stored=183 resident=151 planned_gpu=108",
+        "mesh mesh.json id=pickup encoding=compact-static-v12 original={} compiled=151 stored=118 resident=151 planned_gpu=108",
         mesh.len()
     )));
     let resident = source.len() + 35 + 151;
@@ -1313,7 +1326,7 @@ fn static_mesh_clean_exports_and_recovery() {
     // Visible in both hosts' normal captured test runs, without a sidecar.
     writeln!(
         std::io::stdout().lock(),
-        "static-v1 {} sha256={:x} edited={:x} export={export_time:?} admission={read_time:?} temporary_peak={peak}\n{report}",
+        "compact-static-v12 {} sha256={:x} edited={:x} export={export_time:?} admission={read_time:?} temporary_peak={peak}\n{report}",
         std::env::consts::OS, Sha256::digest(&good), Sha256::digest(&edited)
     ).unwrap();
     let old = view.geometry().to_vec();
@@ -1333,7 +1346,10 @@ fn static_mesh_clean_exports_and_recovery() {
         slot.read_rom(edited.as_slice(), None).unwrap();
         let raised = slot.installed().unwrap().mesh().unwrap();
         assert_eq!(raised.id, "pickup");
-        assert_eq!(raised.positions().last(), Some([0., 0., 0.5]));
+        assert_eq!(
+            raised.positions().nth(2),
+            Some([0.5 / 65535., 0.75 / 65535., 0.5])
+        );
         assert_eq!(raised.bounds[1], [0.5, 0.75, 0.5]);
         drop(pressure);
         slot.read_rom(good.as_slice(), None).unwrap();
@@ -1363,13 +1379,9 @@ fn surface_mesh_charges_and_recovers() {
     let geometry = 3 * 64 + 12;
     let upload = geometry + 8;
     let payload = 38 + geometry + 12 + 8;
-    let at = good.len() - payload - 32;
+    let at = 20 + 17 + u32::from_le_bytes(good[12..16].try_into().unwrap()) as usize;
     assert!(report.contains(&format!("resident={payload} planned_gpu={upload}")));
-    assert_eq!(&good[at..at + 4], &[4, 0, 64, 0]);
-    assert_eq!(
-        &good[at + 38 + 48..at + 38 + 64],
-        &1f32.to_le_bytes().repeat(4)
-    );
+    assert_eq!(&good[at..at + 4], &[12, 0, 4, 16]);
     for bad in [
         source.replace("[2,1]", "[1,1]"),
         source.replace("[1,0,0,1]", "[0,0,1,1]"),
@@ -1385,19 +1397,29 @@ fn surface_mesh_charges_and_recovers() {
     slot.read_rom(good.as_slice(), None).unwrap();
     let live = || [Resident, Temporary, PlannedGraphics].map(|p| b.usage(p).live);
     let resident = 17 + ENTRY.len() + payload;
-    let header = 38 + geometry;
+    let original = slot
+        .installed()
+        .unwrap()
+        .mesh()
+        .unwrap()
+        .geometry()
+        .to_vec();
+    assert_eq!(&original[48..64], &1f32.to_le_bytes().repeat(4));
+    let stream = at + 38 + 4 + 16;
+    let body =
+        miniz_oxide::inflate::decompress_to_vec_zlib(&good[stream..good.len() - 32]).unwrap();
+    let images = 3 * 16 + 3 * 2;
     for (offset, value) in [
-        (header, 0),
-        (header + 4, u32::MAX),
-        (header + 8, u32::MAX),
-        (38 + 24, f32::NAN.to_bits()),
-        (38 + 32, 0),
-        (38 + 44, 0),
-        (38 + 48, 2f32.to_bits()),
-        (38 + 64 + 44, (-1f32).to_bits()),
+        (images, 0u32),
+        (images + 4, u32::MAX),
+        (images + 8, u32::MAX),
+        (6, 0x8000),
+        (16 + 14, 0x8000),
     ] {
-        let mut bad = good[..at + payload].to_vec();
-        bad[at + offset..at + offset + 4].copy_from_slice(&value.to_le_bytes());
+        let mut bad = good[..stream].to_vec();
+        let mut raw = body.clone();
+        raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        bad.extend(miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1));
         bad.extend(Sha256::digest(&bad[at..]));
         let err = slot.read_rom(&bad[..], None).unwrap_err();
         assert!(!err.to_string().contains("checksum"));
@@ -1424,7 +1446,7 @@ fn surface_mesh_charges_and_recovers() {
         assert_eq!(first_texel(&slot), 8);
         assert_eq!(
             slot.installed().unwrap().mesh().unwrap().geometry(),
-            &good[at + 38..at + header]
+            original
         );
         drop(over);
         slot.read_rom(&changed[..], None).unwrap();
@@ -1448,12 +1470,19 @@ fn static_mesh_winding_survives_cancellation() {
     let output = dir.join("game.axrom");
     cli(&dir, &output, true);
     let good = fs::read(&output).unwrap();
-    let at = good.len() - 183;
+    let at = good.len() - 118;
     let budgets = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&budgets);
     slot.read_rom(good.as_slice(), None).unwrap();
     let destinations = || [Resident, PlannedGraphics].map(|p| budgets.usage(p));
     let baseline = destinations();
+    let original = slot
+        .installed()
+        .unwrap()
+        .mesh()
+        .unwrap()
+        .geometry()
+        .to_vec();
 
     // The first lies on y = 3x. The second has nonzero area in stored
     // binary32. Neither the origin nor which side faces us affects admission.
@@ -1478,27 +1507,40 @@ fn static_mesh_winding_survives_cancellation() {
             for _ in 0..3 {
                 let json = format!(r#"{{"positions":{positions},"triangles":[{indices:?}]}}"#);
                 fs::write(dir.join("mesh.json"), json).unwrap();
-                // Frame and checksum a separate record even when export refuses.
+                // Frame an explicit float control even when the exporter refuses.
                 let mut rom = good[..at].to_vec();
-                rom.extend([1, 0, 12, 0, 3, 0, 0, 0, 3, 0, 0, 0]);
+                rom.extend([12, 0, 1, 12, 3, 0, 0, 0, 3, 0, 0, 0]);
                 rom.extend(bounds.into_iter().flat_map(f32::to_le_bytes));
                 rom.extend(b"\x06pickup");
-                rom.extend(xyz.into_iter().flatten().flat_map(f32::to_le_bytes));
-                rom.extend(indices.into_iter().flat_map(u32::to_le_bytes));
+                let mut body: Vec<_> = xyz
+                    .into_iter()
+                    .flatten()
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                body.extend(indices.into_iter().flat_map(u32::to_le_bytes));
+                rom.extend((body.len() as u32).to_le_bytes());
+                rom.extend(miniz_oxide::deflate::compress_to_vec_zlib(&body, 1));
                 rom.extend(Sha256::digest(&rom[at..]));
                 let admission = slot.read_rom(rom.as_slice(), None);
                 let report = cli(&dir, &output, valid);
                 let installed = slot.installed().unwrap().mesh().unwrap();
                 if valid {
                     admission.unwrap();
-                    assert_eq!(fs::read(&output).unwrap(), rom);
                     assert!(installed.indices().eq(indices));
+                    slot.read_rom(&fs::read(&output).unwrap()[..], None)
+                        .unwrap();
+                    let view = slot.installed().unwrap().mesh().unwrap();
+                    for (p, i) in view.positions().zip(indices) {
+                        for (x, y) in p.into_iter().zip(xyz[i as usize]) {
+                            assert!((x - y).abs() <= 1.5 / 65535.);
+                        }
+                    }
                 } else {
                     assert!(report.contains("degenerate"));
                     assert!(admission.unwrap_err().to_string().contains("degenerate"));
-                    assert_eq!(destinations(), baseline);
+                    assert_eq!(destinations().map(|u| u.live), baseline.map(|u| u.live));
                     assert_eq!(fs::read(&output).unwrap(), good);
-                    assert_eq!(installed.geometry(), &good[at + 43..at + 151]);
+                    assert_eq!(installed.geometry(), original);
                 }
                 assert_eq!(budgets.usage(Temporary).live, 0);
                 println!("flat={flat} {indices:?}: export and admission accepted={valid}");
@@ -1513,8 +1555,8 @@ fn static_mesh_winding_survives_cancellation() {
 fn static_mesh_preflight_before_reservations() {
     let build = build(Path::new("examples/pickup")).unwrap();
     let good = build.bytes();
-    let at = good.len() - 183;
-    assert_eq!(&good[at..at + 12], &[1, 0, 12, 0, 5, 0, 0, 0, 12, 0, 0, 0]);
+    let at = good.len() - build.report().meshes[0].stored;
+    assert_eq!(&good[at..at + 12], &[12, 0, 1, 6, 5, 0, 0, 0, 12, 0, 0, 0]);
     assert_eq!(&good[at + 36..at + 43], b"\x06pickup");
     let b = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&b);
@@ -1528,42 +1570,61 @@ fn static_mesh_preflight_before_reservations() {
         assert_eq!(b.usage(PlannedGraphics), plan);
         assert_eq!(b.usage(Temporary).live, 0);
         let old = slot.installed().unwrap().mesh().unwrap();
-        assert_eq!(old.geometry(), &good[at + 43..at + 151]);
+        assert_pickup_geometry(&old);
     };
     for end in at..good.len() {
-        reject(&good[..end], "mesh");
+        reject(&good[..end], &format!("ROM @{at}:"));
     }
-    reject(&[good, &[0]].concat(), "length");
-    reject(&[good, &good[at..]].concat(), "length");
+    reject(&[good, &[0]].concat(), "checksum");
+    reject(&[good, &good[at..]].concat(), "checksum");
     let mut damaged = good.to_vec();
-    damaged[at + 43] ^= 1; // Finite, still within bounds, winding unchanged.
+    damaged[at + 47] ^= 1;
     reject(&damaged, "checksum");
     for (offset, value, cause) in [
         (0, u32::from_le_bytes([2, 0, 12, 0]), "version"),
-        (0, u32::from_le_bytes([1, 0, 16, 0]), "stride"),
+        (0, u32::from_le_bytes([12, 0, 1, 17]), "stride"),
         (4, u32::MAX, "counts"),
         (8, 0, "counts"),
         (8, 11, "counts"),
         (8, u32::MAX, "counts"),
         (12, f32::NEG_INFINITY.to_bits(), "bounds"),
         (32, f32::NAN.to_bits(), "bounds"),
-        (24, 0.75f32.to_bits(), "bounds"),
+        (24, (-0.75f32).to_bits(), "bounds"),
         (36, 255, "ID"),
         (37, 0, "ID"),
-        (43, f32::NAN.to_bits(), "position"),
-        (99, f32::INFINITY.to_bits(), "position"),
-        (147, 5, "index"),
-        (103, u32::MAX, "index"),
-        (103, 1, "degenerate"),
-        (103, 4, "degenerate"),
+        (43, 53, "length"),
     ] {
         let mut bad = good.to_vec();
         let m = &mut bad[at..];
         m[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         // Even a matching checksum must not authorize invalid geometry.
-        let hash = Sha256::digest(&m[..151]);
-        m[151..].copy_from_slice(&hash);
+        let (payload, seal) = m.split_at_mut(m.len() - 32);
+        seal.copy_from_slice(&Sha256::digest(&*payload));
         reject(&bad, cause);
+    }
+    // A malformed header never allocates. Invalid decoded indices and
+    // false extrema can only be checked once the vertex stream is available.
+    let body =
+        miniz_oxide::inflate::decompress_to_vec_zlib(&good[at + 47..good.len() - 32]).unwrap();
+    assert_eq!(body.len(), 5 * 6 + 12 * 2);
+    for (offset, value, why) in [
+        (2, 0u16, "bounds"),
+        (16, 0, "bounds"),
+        (52, 5, "index"),
+        (30, u16::MAX, "index"),
+        (30, 1, "degenerate"),
+        (30, 2, "degenerate"),
+    ] {
+        let mut raw = body.clone();
+        raw[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        let mut bad = good[..at + 47].to_vec();
+        bad.extend(miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1));
+        bad.extend(Sha256::digest(&bad[at..]));
+        let error = slot.read_rom(&bad[..], None).unwrap_err();
+        assert!(error.to_string().contains(why), "{error}");
+        assert_eq!(b.usage(Resident).live, baseline.live);
+        assert_eq!(b.usage(PlannedGraphics).live, plan.live);
+        assert_pickup_geometry(&slot.installed().unwrap().mesh().unwrap());
     }
     let mut corrupt_script = good.to_vec();
     corrupt_script[at - 1] ^= 1;
@@ -1577,10 +1638,7 @@ fn static_mesh_preflight_before_reservations() {
     assert_eq!(b.usage(PlannedGraphics).live, 108);
     assert_eq!(b.usage(Resident).live, baseline.live);
     assert_eq!(b.usage(Temporary).live, 0);
-    assert_eq!(
-        slot.installed().unwrap().mesh().unwrap().geometry(),
-        &good[at + 43..at + 151]
-    );
+    assert_pickup_geometry(&slot.installed().unwrap().mesh().unwrap());
     slot.read_rom(good, None).unwrap();
 }
 

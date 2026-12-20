@@ -99,7 +99,7 @@ or extra instance upload.
 
 For smooth static shading, `mesh.json` can supply `normals` in position order.
 This selects development mesh record version 3 (`smooth-v3`), stride 24:
-the [static layout](adr/0004-cartridge-budget-and-export.md#envelope-3-one-unpacked-static-mesh-214)
+the [static layout](adr/0004-cartridge-budget-and-export.md#envelope-3-with-one-static-mesh-214)
 with a binary32 XYZ normal after each position. Validate squared length within
 1e-6 of one on export and admission. Charge 24V + 4I geometry bytes. No change
 to the envelope. All orientations use the same 3D area check. Position-only and
@@ -213,8 +213,8 @@ spark of RGB (1, 0.5, 0.25) at opacity 0.5 between the two layers and expect
 
 ### Authoring and packing
 
-For this unpacked development path add `normals` and a `surface` object to
-the [static JSON mesh](adr/0004-cartridge-budget-and-export.md#envelope-3-one-unpacked-static-mesh-214).
+Add `normals` and a `surface` object to
+the [static JSON mesh](adr/0004-cartridge-budget-and-export.md#envelope-3-with-one-static-mesh-214).
 Provide `uv` pairs, `tangents` XYZW and optional `colors` RGBA in position
 order. Use finite binary32 values, color in [0,1], orthogonal unit N and T
 (squared lengths and dot product within 1e−6), W = ±1 constant across each
@@ -300,13 +300,15 @@ It projects T off N before baking scale, uses inverse transpose for N, reproject
 transformed T, keeps W and leaves UVs untouched. Optional `COLOR_0` is a
 linear VEC3 or VEC4 per vertex in [0,1], stored as FLOAT or normalized
 unsigned bytes or shorts. RGB implies alpha 1. Respect four-byte vertex alignment.
-The v5 packer preserves triangle order. Select one UV set per material, using
+The v12 packer preserves triangle order by default. Select one UV set per material, using
 the extension's `texCoord` in preference to the texture's. For each map,
 scale UV, rotate about (0, 0) in radians, then add the offset. Transform
 gradients without the offset so minification still follows the image.
 Generated tangent frames use the normal map's transformed coordinates.
-Keep the original selected UVs for Game overrides. A transformed surface
-can use compact vertices only when those UVs round-trip exactly.
+Store the selected UVs over their authored range for Game overrides.
+A textured vertex uses 16 bytes plus any vertex color and joint data.
+Negative and tiled coordinates work. Rounding can move a sample at a texel
+boundary, especially under magnification or a large UV transform.
 
 [Draw with the imported settings](luau-reference.md#use-a-blender-material).
 The base RGBA, metallic and roughness factors are linear in [0,1] and multiply
@@ -385,7 +387,7 @@ python -B tools/test_gltf_material.py "$TMPDIR/pickup-import-v1"
 ```
 
 The first check runs in ordinary CI after Cargo tests on each host. It compares
-repeat builds to a fixed whole-ROM hash, independently unpacks v5 including AO
+repeat builds to a fixed whole-ROM hash, independently unpacks v12 including AO
 and checks rejection, last-good preservation and retry.
 The last command needs a new directory and Vulkan. It retains editable projects
 beside separate play directories, moving only the ROM. Before capture it freezes
@@ -430,11 +432,11 @@ Development import profile:
 
 The exporter checks consumed accessor layouts and samples, not general glTF validity. POSITION bounds must match the vertices, optional index bounds must match the indices, and animation input min/max must match the first and last times. It does not compare optional animation output bounds with the keys. In an untextured skin, an unused accessor can refer to a missing bufferView without affecting the ROM. Textured skins also check unused accessor references and extents. Both containers check all declared bufferViews for range and overlap.
 
-The [v5 packer](adr/0004-cartridge-budget-and-export.md#compressed-presentation-meshes-42) also accepts target 6 for this pair. Use v2 vertex, index and joint data with two differences: replace the single ID with two records (`u16` UTF-8 byte length, name, binary32 duration), and store two `u8` channel counts per joint followed by the two channel lists in order. One hierarchy and one set of inverse binds. Admission checks both lists and durations, even for an unplayed clip. Lossy vertices must qualify across both clips; the rotating fixture uses compressed float rows. Joint names use the optional [label block](adr/0004-cartridge-budget-and-export.md) before the binds. The mesh upload is unchanged.
+The [v12 packer](adr/0004-cartridge-budget-and-export.md#compressed-presentation-meshes-42) also accepts target 6 for this pair. Use v2 vertex, index and joint data with two differences: replace the single ID with two records (`u16` UTF-8 byte length, name, binary32 duration), and store two `u8` channel counts per joint followed by the two channel lists in order. One hierarchy and one set of inverse binds. Admission checks both lists and durations, even for an unplayed clip. The rotating rig uses the same 16-byte packed position and skin rows for both clips. Joint names use the optional [label block](adr/0004-cartridge-budget-and-export.md) before the binds. The mesh upload is unchanged.
 
 Run `cargo test --locked --release -p ax-core --test console skinned_gltf -- --nocapture --test-threads=1`. The [fixture and oracle](../tests/support/skinned.rs) check input and whole-ROM SHA-256 on the normal test path. Add `--include-ignored` after `--` for offscreen GPU checks. By default the test releases its temporary files. To keep the sources, exports, reports and raw frames, set `AX_RIG_OUT` to a new directory on the same volume as your temporary directory. Compare the hashes across Windows and Linux, not GPU timestamps or exact pixels across adapters.
 
-Two white squares mark the rigid tip and four-weight patch. Compare decoded centres within 0.000002 m and all bright pixel centroids within 1 px, at both sizes. One view turns around (0.125, 0) by π/4 radians per second with a local STEP jump at 0.75 s. The other scales about that pivot and follows two cubic arcs with equal endpoint values and opposite slopes: displacement `slope × interval × u × (1−u)` over 0.5 and 2 seconds. Check bind, interior samples, either side of the jump, endpoints and clamping. Wrong clip, omitted binds and redistributed weights must each miss the affected marker by more than 5 px. Compare the confirmed result with no draw and require zero live charges after unload.
+Two white squares mark the rigid tip and four-weight patch. Compare pose centres against the independently rounded position grid within 0.000002 m and all bright pixel centroids within 1 px, at both sizes. One view turns around (0.125, 0) by π/4 radians per second with a local STEP jump at 0.75 s. The other scales about that pivot and follows two cubic arcs with equal endpoint values and opposite slopes: displacement `slope × interval × u × (1−u)` over 0.5 and 2 seconds. Check bind, interior samples, either side of the jump, endpoints and clamping. Wrong clip, omitted binds and redistributed weights must each miss the affected marker by more than 5 px. Compare the confirmed result with no draw and require zero live charges after unload.
 
 ## pickup-skin-v1: textured animation (#320)
 
@@ -444,7 +446,7 @@ Use the [skinned profile](#two-named-clips-from-gltf-or-glb-278). Choose the [ma
 ax.mesh(0, 0, 0, nil, "clip-1", 2)
 ```
 
-The [development record](adr/0004-cartridge-budget-and-export.md#compressed-presentation-meshes-42) keeps the full row through welding and compression. The Console binds the image array and palette together. At each vertex, transform T by the weighted linear basis and N by its inverse transpose, adjusting handedness for reflection. A singular blend has no inverse; the existing face-normal fallback applies for a collapsed normal. UVs and colors remain attached to the vertex. No animation in gameplay or collision.
+The [development record](adr/0004-cartridge-budget-and-export.md#compressed-presentation-meshes-42) welds complete rows before packing the surface and joint influences together. The Console binds the image array and palette together. At each vertex, transform T by the weighted linear basis and N by its inverse transpose, adjusting handedness for reflection. A singular blend has no inverse; the existing face-normal fallback applies for a collapsed normal. UVs and colors remain attached to the vertex. No animation in gameplay or collision.
 
 Run the portable check above on both hosts. It requires repeated exports from both containers to match one fixed ROM digest, checks the edited digest, independently reads all rows, layers, binds and keys, and rejects corrupt records even with repaired checksums. Run this additional Windows Vulkan check in a new directory:
 
