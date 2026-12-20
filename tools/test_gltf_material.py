@@ -897,11 +897,21 @@ def cutout_cells(root, console, exporter):
                 assert row[:w*2] == clear*(w//2)
             assert sum(raw[i:i+4] != clear for i in range(0,len(raw),4)) == (h//8)**2
 
-    # Same white flare, behind cyan glass for seat one and in front for seat two.
+    # Sharing a layer with base color still makes five assigned texture slots.
     glass = 'KHR_materials_transmission'
+    doc['extensionsUsed'] = [glass]
+    doc['materials'][0]['extensions'] = {glass:dict(transmissionFactor=1, transmissionTexture=dict(index=0))}
+    (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
+    subprocess.run([exporter,'export',source,root/'game.axrom'],check=True)
+    report = run_pickup(console,root,mode='check-texture',out='shared',backend='Vulkan')
+    assert len(report['artifacts']) == 2*len(SIZES)
+    for item in report['artifacts']:
+        frame = item['frame']
+        assert frame['draws_by_map_count'] == [0,0,0,0,0,2], frame['draws_by_map_count']
+
+    # Same white flare, behind cyan glass for seat one and in front for seat two.
     for key in ('samplers', 'textures', 'images'):
         del doc[key]
-    doc['extensionsUsed'] = [glass]
     doc['materials'] = [dict(pbrMetallicRoughness=dict(baseColorFactor=[0,1,1,1],metallicFactor=0),
                              extensions={glass:dict(transmissionFactor=1)})]
     (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())

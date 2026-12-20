@@ -1700,7 +1700,7 @@ impl<'a> Scene<'a> {
                 let name = format!("frame-{}.rgba16f", self.submissions);
                 files::publish_bytes(proof.dir, &name, hdr).map_err(|_| fault("frame_write"))?;
                 metrics["standard_draws"] = json!(standard);
-                let mut samples = [0usize; 5];
+                let mut samples = [0usize; 6];
                 for draw in views
                     .iter()
                     .flat_map(|v| &v.meshes)
@@ -1711,9 +1711,11 @@ impl<'a> Scene<'a> {
                     } else {
                         draw.color_surface()
                     };
-                    samples[surface.maps.iter().filter(|&&id| id != 0).count()] += 1;
+                    samples[surface.assigned_maps()] += 1;
                 }
-                metrics["draws_by_map_count"] = json!(samples);
+                // Retain the original histogram for frames without five-map draws.
+                let bins = if samples[5] == 0 { 5 } else { 6 };
+                metrics["draws_by_map_count"] = json!(&samples[..bins]);
                 metrics["hdr"] = json!({"path":name,"bytes":hdr.len(),"stride":hdr_stride,"sha256":files::hash(hdr)});
             }
             if timed {

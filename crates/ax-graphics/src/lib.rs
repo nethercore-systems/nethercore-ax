@@ -148,6 +148,11 @@ impl Surface {
             (self.flags & 255) | (u32::from(map) << 8) | (((factor * 65535.).round() as u32) << 16);
     }
 
+    /// Logical texture slots, including transmission even on a shared layer.
+    pub fn assigned_maps(self) -> usize {
+        self.maps.into_iter().filter(|&id| id != 0).count() + usize::from(self.flags & 0xff00 != 0)
+    }
+
     pub fn transmits(self) -> bool {
         self.flags >> 16 != 0
     }

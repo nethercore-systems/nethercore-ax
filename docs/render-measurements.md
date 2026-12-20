@@ -273,8 +273,10 @@ Vulkan and DX12 window and texture checks. Require a single retained upload,
 same-device replay, matching gameplay, zero live charges after unload and
 refusal of an invalid reference. A 33 MiB padded array must upload within
 32 MiB of temporary space. `draws_by_map_count` groups standard draws by
-the number of assigned map slots (zero through four). Shared images still
-occupy both slots. Each visible square covers `(height/8)²` pixels.
+the number of assigned map slots. Count each slot even when several sample
+the same image. The usual five bins cover zero through four slots. A frame
+using all four plus a transmission map appends a sixth bin for those draws.
+Each visible square covers `(height/8)²` pixels.
 The image-free case uses zero image bytes and one solid and one blended draw per seat. In the mapped case the last square shows the [spark between two wisps](#smoke-and-sparks). The solid backing joins the other opaque tiles. The two extra depths bring the total to four indexed draws per seat. Nine 2×2 layers use 144 bytes
 and 4,608 staging bytes. This workload uses 55,296 and 86,400 logical
 samples at the two sizes. Hardware traffic depends on the device.
