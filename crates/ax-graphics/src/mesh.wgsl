@@ -157,18 +157,20 @@ fn load_color(xy: vec2i, layer: u32) -> vec4f {
     let rgb = select(pow((c.rgb+0.055)/1.055, vec3f(2.4)), c.rgb/12.92, c.rgb <= vec3f(0.04045));
     return vec4f(rgb, c.a);
 }
-fn image_uv(s: Surface) -> vec2f {
+// Filtered shadow passes bind only the sRGB view, nearest passes only the
+// linear view. Read the size from the same binding that supplies the texels.
+fn image_uv(s: Surface, size: vec2u) -> vec2f {
     if frame.mode != 2 || s.maps.w == 0u { return s.uv; }
     let origin = vec2f(halves(s.maps.z));
     let extent = vec2f(halves(s.maps.w));
     // Clamp at texel centers after interpolation so filtering cannot pick
     // up a neighbour. One-pixel strips sample their sole row or column.
     let pixel = origin + clamp(s.uv * extent, vec2f(0.5), extent - 0.5);
-    return pixel / vec2f(textureDimensions(images));
+    return pixel / vec2f(size);
 }
 fn texel(s: Surface) -> vec2i {
     let size = textureDimensions(images);
-    return vec2i(min(vec2u(fract(image_uv(s))*vec2f(size)), size-1u));
+    return vec2i(min(vec2u(fract(image_uv(s, size))*vec2f(size)), size-1u));
 }
 fn nearest_base(f: Factors, xy: vec2i) -> vec4f {
     if f.base != 0u { return load_color(xy, f.base); }
@@ -197,7 +199,7 @@ fn filtered_base(f: Factors, uv: vec2f) -> vec4f {
 }
 @fragment fn filtered(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let f = overrides(s);
-    let uv = image_uv(s);
+    let uv = image_uv(s, textureDimensions(colors));
     let rgba = filtered_base(f, uv);
     var orm = vec3f(1);
     var light = f.light;
@@ -235,7 +237,7 @@ fn cast_depth(s: Surface, f: Factors, alpha: f32, front: bool) {
 }
 @fragment fn cast_filtered(s: Surface, @builtin(front_facing) front: bool) {
     let f = overrides(s);
-    cast_depth(s, f, filtered_base(f, image_uv(s)).a, front);
+    cast_depth(s, f, filtered_base(f, image_uv(s, textureDimensions(colors))).a, front);
 }
 
 fn visibility(world: vec3f, key: u32) -> f32 {

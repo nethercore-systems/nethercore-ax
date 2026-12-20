@@ -171,9 +171,10 @@ Other scalar factors are finite in [0,1]. Dielectric F0 is `0.04 × specular`
 A [mesh source rectangle](luau-reference.md#draw-smoke-and-sparks) selects the
 same top-left pixel region in base, ORM, normal and emissive layers. Apply
 the clamp after interpolation for nearest and linear sampling, including
-cutout shadows. The bottom left pickup tile selects one texel per seat.
-Verify that editing the source table after submission cannot change the
-tile and that selecting outside the image fails before any readback.
+cutout shadows. The glTF pickup capture selects a transparent cell for
+one camera and a solid cell for the other. Verify that changing the source
+table after submission cannot change the image and that AX renders a
+separate shadow map when the selected cells differ.
 
 The forward pass draws solids and cutouts first with strict less-than depth
 and depth writes. At upload, AX records whether each image layer and the

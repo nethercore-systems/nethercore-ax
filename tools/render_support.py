@@ -135,12 +135,12 @@ def verify(folder, report, cases, backend, window, mapped, *, imported=False, an
         assert f['presented'] == (window and i < len(cases)) and f['mesh_upload'] == (i == 0)
         assert f['draws_by_map_count'] == histogram and f['standard_draws'] == sum(histogram)
         assert f['palette_bytes'] == (256 if animated else 0)
-        assert f['instances'] == (2 if imported else 64 if mapped else 12)
+        assert f['instances'] == (2 if imported else 62 if mapped else 12)
         assert f['frame_upload_bytes'] == 2*VIEW_BYTES+120*f['instances']+f['palette_bytes']
         # Each view instances all solid tiles and all coplanar layers. Only
         # the overlapping red and blue planes need separate depths.
         indexed = 2 if imported else 8 if mapped else 4
-        blended = 14+tick if mapped and not imported else 1
+        blended = 13+tick if mapped and not imported else 1
         assert f['views'] == f['mesh_passes'] == f['view_uploads'] == 2
         assert f['blended_instances'] == [blended, blended]
         assert f['indexed_draws'] == indexed and f['bind_groups'] == indexed+2

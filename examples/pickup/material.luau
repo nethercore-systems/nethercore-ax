@@ -35,11 +35,6 @@
         ax.mesh( 0.5625, -0.375, 0, {orm=1, metallic=1})
         ax.mesh( 0.9375, -0.375, 0, 65535)
 
-        -- Each seat selects one texel. Reusing the table cannot change an earlier draw.
-        local cell = {0, view.slot-1, 1, 1}
-        ax.mesh(-0.75, -0.75, 0, {base_map=3}, {source=cell})
-        cell[2] = 1-cell[2]
-
         -- Three submissions of the same table. Change only the factor, then
         -- only the image. Contact restores the first two to their neighbor.
         local m = {base_map=3, emission=1}
