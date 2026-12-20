@@ -407,12 +407,13 @@ def capture(root, console, exporter, profile='software-vulkan'):
         if name in ('corrected', 'repeat'):
             assert (play/name/'run.axr').read_bytes() == (play/'cpu/run.axr').read_bytes()
         if name == 'corrected':
-            # The same confirmed pictures can be requested after recording.
-            subprocess.run([console, 'run', 'game.axrom', '--replay', 'case-0.axr',
+            # Replay the CPU recording made above. The DevKit case also embeds an expectation.
+            shutil.copyfile(play/'cpu/run.axr', play/'cpu.axr')
+            subprocess.run([console, 'run', 'game.axrom', '--replay', 'cpu.axr',
                             '--frames', 'corrected.json', '--out', 'stills'],
                            cwd=play, env=env, timeout=90, check=True)
             stills = json.loads((play/'stills/report.json').read_bytes())
-            assert stills['replay_sha256'] == digest((play/'case-0.axr').read_bytes())
+            assert stills['replay_sha256'] == digest((play/'cpu.axr').read_bytes())
             for field in ('identity', 'trace_sha256', 'result', 'capture'):
                 assert stills[field] == r[field], field
             assert stills['artifacts'] == [a for a in r['artifacts'] if a['role'] != 'recording']
