@@ -91,8 +91,8 @@ pub(super) fn pack(
             let source = artwork_file(project, path, "sky", *remaining)?;
             *remaining -= source.len();
             report.original += source.len();
-            let face =
-                gltf::png::decode(&source, &mut grid, workspace, face_limit).map_err(error)?;
+            let face = gltf::png::decode(&source, &mut grid, workspace, face_limit)
+                .map_err(|why| error(&why))?;
             let [side, h] = grid.unwrap();
             if side != h || sky::bytes(side).is_none() {
                 return Err(error(

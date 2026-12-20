@@ -747,11 +747,23 @@ class MaterialImport(unittest.TestCase):
         self.assertEqual(export(exe, source, out), rom)
         valid_png = png(BASE)
         stream = valid_png[41:-16]
+        note = chunk(b'tEXt', b'cycles.ViewLayer.samples\0' + b'1024')
+        compressed = chunk(b'zTXt', b'Description\0\0' + zlib.compress(b'paint'))
+        label = chunk(b'iTXt', b'Label\0\0\0en\0\0Wet paint')
+        path = source/'image0.png'
+        saved = path.read_bytes()
+        path.write_bytes(saved[:33]+note+note+saved[33:-12]+compressed+label+saved[-12:])
+        self.assertEqual(export(exe, source, out), rom)
+        path.write_bytes(saved)
+        interrupted = chunk(b'IDAT', stream[:1])+note+chunk(b'IDAT', stream[1:])
+        bad_crc = note[:-1]+bytes([note[-1]^1])
         def idat(data):
             return valid_png[:33]+chunk(b'IDAT', data)+valid_png[-12:]
         for i, blob, reason in [
             (0, idat(stream[:-1]), 'zlib'), (0, idat(stream+b'\0'), 'zlib'),
-            (0, valid_png[:33]+chunk(b'tEXt', b'k\0v')+valid_png[33:], 'IHDR'),
+            (0, valid_png[:33]+interrupted+valid_png[-12:], 'tEXt interrupts consecutive IDAT'),
+            (0, valid_png[:33]+bad_crc+valid_png[33:], 'bad PNG CRC in tEXt'),
+            (0, valid_png[:33]+chunk(b'tRNS', bytes(6))+valid_png[33:], 'PNG chunk tRNS'),
             # The compressed data holds only four pixels. A 1K grid can
             # reach inflate. A 4K grid plus its row tags exceeds workspace.
             (0, png(BASE, (1024,1024)), 'zlib'), (0, png(BASE, (4096,4096)), 'workspace'),

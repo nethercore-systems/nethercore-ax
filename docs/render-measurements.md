@@ -327,7 +327,10 @@ textures or samplers.
 
 Use noninterlaced 8-bit RGB or RGBA PNG. Before consecutive IDAT chunks,
 AX accepts one each of cICP, cHRM, gAMA, sRGB, iCCP, eXIf, oFFs and pHYs.
-AX checks CRCs and framing. The consuming slot defines transfer and orientation.
+Sky faces, atlas sheets and material images can also carry repeated
+tEXt, iTXt and zTXt before or after the IDAT run. AX checks chunk framing
+and CRCs and skips the text without decompressing or storing it.
+The consuming slot defines transfer and orientation.
 It neither applies profiles nor follows EXIF. External PNG names resolve
 beside the glTF after one UTF-8 percent decode. Spaces in names are fine.
 Paths, reserved device names, leading dots or spaces, queries and fragments

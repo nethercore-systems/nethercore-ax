@@ -333,7 +333,7 @@ pz = "harbour/pz.png"
 nz = "harbour/nz.png"
 ```
 
-Use six matching square, opaque 8-bit RGB or RGBA images. Use sRGB colors, no interlacing and a power-of-two side. Start at 128 pixels. The current baker accepts 8 through 512 when the shared artwork and workspace allowances fit. Treat each image as a view from the center. The file name indicates the direction through its center. Follow these axes across the file, starting at its top left.
+Use six matching square, opaque 8-bit RGB or RGBA images. Use sRGB colors, no interlacing and a power-of-two side. You can leave render notes in the PNGs. AX skips `tEXt`, `iTXt` and `zTXt` before or after the image data. Start at 128 pixels. The current baker accepts 8 through 512 when the shared artwork and workspace allowances fit. Treat each image as a view from the center. The file name indicates the direction through its center. Follow these axes across the file, starting at its top left.
 
 | Face | Right | Down |
 | --- | --- | --- |
