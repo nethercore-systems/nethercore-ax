@@ -527,14 +527,34 @@ fn catalog_work() {
     list().unwrap();
     fs::write(&path, TONE).unwrap();
     list().unwrap();
+    let rejected = || {
+        vm.run(|lua| {
+            lua.load("local t,e=project.list() assert(not t and e.detail:find('a.opus',1,true))")
+                .exec()
+        })
+        .unwrap();
+    };
     fs::write(&path, vec![0; TONE.len()]).unwrap();
-    vm.run(|lua| {
-        lua.load("local t,e=project.list() assert(not t and e.detail:find('a.opus',1,true))")
-            .exec()
-    })
-    .unwrap();
+    rejected();
     fs::write(&path, TONE).unwrap();
     list().unwrap();
+
+    // A recording editor can keep writing to one open file. Preserve the
+    // reader signature and size, corrupt a packet, then restore it in place.
+    {
+        use std::io::{Seek, Write};
+        let mut editor = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let mut bad = TONE.to_vec();
+        bad[TONE.len() / 2] ^= 1;
+        for _ in 0..2 {
+            editor.rewind().unwrap();
+            editor.write_all(&bad).unwrap();
+            rejected();
+            editor.rewind().unwrap();
+            editor.write_all(TONE).unwrap();
+            list().unwrap();
+        }
+    }
 
     for (text, limit) in [
         (rows.clone(), 4000),
