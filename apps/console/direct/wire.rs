@@ -1,5 +1,6 @@
-//! One connected loopback socket per other owner, in peer order. No retry queue:
-//! a missing, unexpected or invalid record terminates this development run.
+//! One authenticated, fixed-width record per remote owner and phase.
+//! Loopback uses datagrams. A private two-Console LAN uses an ordered stream.
+mod lan;
 use super::{Failure, Instant, Result, TIMEOUT, files};
 use ax_core::{
     input::MAX_SLOTS,
@@ -8,8 +9,8 @@ use ax_core::{
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::{
-    io::{self, Read},
-    net::{Ipv4Addr, UdpSocket},
+    io::{self, Read, Write},
+    net::{Ipv4Addr, TcpStream, UdpSocket},
     path::Path,
     sync::mpsc,
     thread,
@@ -30,8 +31,13 @@ pub enum Phase {
     Done,
 }
 
+enum Socket {
+    Loopback(UdpSocket),
+    Lan(TcpStream),
+}
+
 struct Connection {
-    socket: UdpSocket,
+    socket: Socket,
     key: Hmac<Sha256>,
     remote: Endpoint,
 }
@@ -45,7 +51,8 @@ pub struct Wire {
     pub started: Instant,
     pub(super) timeout: Option<Duration>,
     agreement: [u8; 32],
-    // Reuse one datagram for every owner and tick. The extra byte detects truncation.
+    // Only one record can be in progress. One extra byte detects oversized datagrams.
+    partial: usize,
     incoming: [u8; TAG + MAX_PAYLOAD + 1],
 }
 
@@ -59,7 +66,14 @@ fn lost(_: io::Error) -> Failure {
 
 // Bootstrap is a trusted parent pipe, not a CLI secret, file or network
 // message. On timeout the one-shot Console exits; the reader owns no socket.
-fn tickets(count: usize) -> Result<Vec<[u8; 44]>> {
+fn tickets(dir: &Path, ports: &[u8]) -> Result<Vec<[u8; 44]>> {
+    files::publish_bytes(dir, "bound", ports).map_err(lost)?;
+    let result = read_tickets(ports.len() / 2);
+    std::fs::remove_file(dir.join("bound")).map_err(lost)?;
+    result
+}
+
+fn read_tickets(count: usize) -> Result<Vec<[u8; 44]>> {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::Builder::new()
         .spawn(move || {
@@ -87,13 +101,28 @@ impl Wire {
         Ok((sockets, ports))
     }
 
-    pub fn open(dir: &Path, port: u16, count: usize) -> Result<Self> {
+    pub fn open(
+        dir: &Path,
+        count: usize,
+        port: Option<&str>,
+        host: Option<&str>,
+        join: Option<&str>,
+    ) -> Result<Self> {
+        let port = match (port, host, join) {
+            (Some(port), None, None) => port
+                .parse()
+                .map_err(|_| crate::usage("Supply a port number after --bind."))?,
+            (None, Some(value), None) if count == 1 => return lan::Route::host(value)?.open(dir),
+            (None, None, Some(value)) if count == 1 => return lan::Route::join(value)?.open(dir),
+            _ => {
+                return Err(crate::usage(
+                    "Choose --bind PORT or, for two Consoles, --lan-host or --lan-join.",
+                ));
+            }
+        };
         let started = Instant::now();
         let (sockets, ports) = Self::bind(port, count)?;
-        files::publish_bytes(dir, "bound", &ports).map_err(lost)?;
-        let bytes = tickets(count);
-        std::fs::remove_file(dir.join("bound")).map_err(lost)?;
-        Self::from_tickets(sockets, bytes?, started)
+        Self::from_tickets(sockets, tickets(dir, &ports)?, started)
     }
 
     fn from_tickets(
@@ -101,12 +130,30 @@ impl Wire {
         tickets: Vec<[u8; 44]>,
         started: Instant,
     ) -> Result<Self> {
+        if sockets.len() != tickets.len() {
+            return Err(Failure::input("invalid_ticket", "peer"));
+        }
+        let mut sockets = sockets.into_iter();
+        Self::connect(tickets, started, |other| {
+            let socket = sockets.next().unwrap();
+            if other == socket.local_addr().map_err(lost)?.port() {
+                return Err(Failure::input("invalid_ticket", "peer"));
+            }
+            socket.connect((LOCAL, other)).map_err(lost)?;
+            Ok(Socket::Loopback(socket))
+        })
+    }
+
+    fn connect(
+        tickets: Vec<[u8; 44]>,
+        started: Instant,
+        mut connect: impl FnMut(u16) -> Result<Socket>,
+    ) -> Result<Self> {
         let invalid = || Failure::input("invalid_ticket", "peer");
         let first = tickets.first().ok_or_else(invalid)?;
         let peer = first[0];
         let slot = first[1];
-        if sockets.len() != tickets.len()
-            || tickets.len() >= MAX_SLOTS
+        if tickets.len() >= MAX_SLOTS
             || usize::from(peer) > tickets.len()
             || !(1..=MAX_SLOTS as u8).contains(&slot)
         {
@@ -114,16 +161,12 @@ impl Wire {
         }
         let session = u64::from_le_bytes(first[4..12].try_into().unwrap());
         let mut links = Vec::with_capacity(tickets.len());
-        for (i, (socket, bytes)) in sockets.into_iter().zip(&tickets).enumerate() {
+        for (i, bytes) in tickets.iter().enumerate() {
             let other = u16::from_le_bytes([bytes[2], bytes[3]]);
-            if bytes[..2] != first[..2]
-                || bytes[4..12] != first[4..12]
-                || other == 0
-                || other == socket.local_addr().map_err(lost)?.port()
-            {
+            if bytes[..2] != first[..2] || bytes[4..12] != first[4..12] || other == 0 {
                 return Err(invalid());
             }
-            socket.connect((LOCAL, other)).map_err(lost)?;
+            let socket = connect(other)?;
             // Skip our own ID. The parent supplies one pairwise ticket per link.
             let remote = i as u8 + u8::from(i >= usize::from(peer));
             links.push(Connection {
@@ -144,8 +187,13 @@ impl Wire {
             started,
             timeout: Some(TIMEOUT),
             agreement: [0; 32],
+            partial: 0,
             incoming: [0; TAG + MAX_PAYLOAD + 1],
         })
+    }
+
+    pub fn is_lan(&self) -> bool {
+        matches!(self.links[0].socket, Socket::Lan(_))
     }
 
     pub fn remotes(&self) -> impl Iterator<Item = Endpoint> + '_ {
@@ -196,7 +244,11 @@ impl Wire {
 
     pub fn nonblocking(&self, enabled: bool) -> Result<()> {
         for link in &self.links {
-            link.socket.set_nonblocking(enabled).map_err(lost)?;
+            match &link.socket {
+                Socket::Loopback(s) => s.set_nonblocking(enabled),
+                Socket::Lan(s) => s.set_nonblocking(enabled),
+            }
+            .map_err(lost)?;
         }
         Ok(())
     }
@@ -215,11 +267,22 @@ impl Wire {
                 .into_bytes();
             buf[..TAG].copy_from_slice(&tag);
             let left = self.remaining(wait)?;
-            if wait.is_some() {
-                link.socket.set_write_timeout(Some(left)).map_err(lost)?;
-            }
-            if link.socket.send(&buf[..size]).map_err(lost)? != size {
-                return Err(Failure::host("short_send", "peer"));
+            match &link.socket {
+                Socket::Loopback(s) => {
+                    if wait.is_some() {
+                        s.set_write_timeout(Some(left)).map_err(lost)?;
+                    }
+                    if s.send(&buf[..size]).map_err(lost)? != size {
+                        return Err(Failure::host("short_send", "peer"));
+                    }
+                }
+                Socket::Lan(s) => {
+                    let mut s = s;
+                    if wait.is_some() {
+                        s.set_write_timeout(Some(left)).map_err(lost)?;
+                    }
+                    s.write_all(&buf[..size]).map_err(lan::io_error)?;
+                }
             }
             self.sent += size;
         }
@@ -233,27 +296,61 @@ impl Wire {
         len: usize,
         wait: Option<Instant>,
     ) -> Result<Option<&[u8]>> {
-        let left = self.remaining(wait)?;
         if len > MAX_PAYLOAD {
             return Err(Failure::input("peer_length", "peer"));
         }
         let link = &self.links[i];
-        if wait.is_some() {
-            link.socket.set_read_timeout(Some(left)).map_err(lost)?;
-        }
         let size = TAG + len;
-        let n = match link.socket.recv(&mut self.incoming[..=size]) {
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(timeout()),
-            Err(e) => return Err(lost(e)),
-        };
-        self.received += n;
-        self.remaining(wait)?;
-        if n != size {
-            return Err(Failure::input("peer_length", "peer"));
+        // Only completed records reach the MAC or the input cursor. A TCP read
+        // can end mid-record or deliver several ticks in a single burst.
+        loop {
+            let left = self.remaining(wait)?;
+            let read = match &link.socket {
+                Socket::Loopback(s) => {
+                    if wait.is_some() {
+                        s.set_read_timeout(Some(left)).map_err(lost)?;
+                    }
+                    s.recv(&mut self.incoming[..=size])
+                }
+                Socket::Lan(s) => {
+                    if wait.is_some() {
+                        s.set_read_timeout(Some(left)).map_err(lost)?;
+                    }
+                    let mut s = s;
+                    s.read(&mut self.incoming[self.partial..size])
+                }
+            };
+            let n = match read {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && wait.is_none() => {
+                    return Ok(None);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Err(timeout());
+                }
+                Err(e) if self.is_lan() => return Err(lan::io_error(e)),
+                Err(e) => return Err(lost(e)),
+            };
+            self.received += n;
+            self.remaining(wait)?;
+            if self.partial + n == size {
+                self.partial = 0;
+                break;
+            }
+            if matches!(link.socket, Socket::Loopback(_)) {
+                return Err(Failure::input("peer_length", "peer"));
+            }
+            if n == 0 {
+                return Err(Failure::host("peer_disconnected", "peer"));
+            }
+            self.partial += n;
         }
-        let (tag, data) = self.incoming[..n].split_at(TAG);
+        let (tag, data) = self.incoming[..size].split_at(TAG);
         self.mac(link, link.remote, phase, data)
             .verify_slice(tag)
             .map_err(|_| Failure::input("peer_authentication", "peer"))?;

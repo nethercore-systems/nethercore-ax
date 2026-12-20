@@ -43,6 +43,7 @@ pub(super) struct Receipt {
     prediction: Option<Prediction>,
     confirmed: Vec<Vec<[i32; 5]>>,
     trace_sha256: Option<String>,
+    confirmed_inputs_sha256: Option<String>,
     hud_trace: Option<HudTrace>,
 }
 
@@ -468,7 +469,9 @@ pub(super) fn execute<'a>(
     let count = options.required("--ticks")?;
     let schema = options.required("--input-schema")?;
     let input = options.required("--inputs")?;
-    let port = options.required("--bind")?;
+    let port = options.value("--bind")?;
+    let host = options.value("--lan-host")?;
+    let join = options.value("--lan-join")?;
     let local_list = options.value("--local-slots")?;
     let owner_list = options.value("--owners")?;
     if local_list.is_some() && owner_list.is_some() {
@@ -531,12 +534,10 @@ pub(super) fn execute<'a>(
         .as_ref()
         .and_then(|v| v.iter().max())
         .map_or(1, |max| usize::from(*max));
-    let wire = Wire::open(
-        dir,
-        port.parse()
-            .map_err(|_| usage("Supply a port number after --bind."))?,
-        remotes,
-    )?;
+    let wire = Wire::open(dir, remotes, port, host, join)?;
+    if wire.is_lan() {
+        run.identity["transport"] = json!("direct_tcp");
+    }
     if let Some(ids) = &owners {
         locals = Some(local_seats(ids, wire.local.peer));
     }
@@ -645,13 +646,8 @@ fn play<'a>(
     let source = setup.schema().clone();
     let graphics = matches!(sink, Sink::Slow | Sink::Texture);
     run.identity["player_sha256"] = json!(format!("{build:x}"));
-    run.identity["rom_sha256"] = json!(
-        setup
-            .rom_sha256()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    );
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    run.identity["rom_sha256"] = json!(hex(setup.rom_sha256()));
     run.identity["hz"] = json!(TICK_HZ);
     run.identity["owners"] = json!(seats);
     run.identity["local_slots"] = json!(locals);
@@ -988,8 +984,27 @@ fn play<'a>(
         if paced {
             wire.nonblocking(false).map_err(|e| e.phase("complete"))?;
         }
-        wire.exchange(Phase::Done, &[])
-            .map_err(|e| e.phase("complete"))?;
+        let inputs = game.confirmed_inputs_sha256();
+        receipt.confirmed_inputs_sha256 = inputs.map(|hash| hex(&hash));
+        // Preserve the original empty loopback Done. The LAN pair compares
+        // what each Game consumed and reported, even with drawing disabled.
+        let mut done = Vec::new();
+        if wire.is_lan() {
+            let hash =
+                inputs.ok_or_else(|| Failure::host("peer_stall", "peer").phase("complete"))?;
+            done.extend(hash);
+            done.extend(Sha256::digest(
+                serde_json::to_vec(&game.confirmed_result()).unwrap(),
+            ));
+        }
+        if wire
+            .exchange(Phase::Done, &done)
+            .map_err(|e| e.phase("complete"))?
+            .iter()
+            .any(|(_, other)| *other != done)
+        {
+            return Err(Failure::input("peer_disagreement", "peer").phase("complete"));
+        }
         receipt.hud_trace = hud_trace;
         // Live publication survives a later fault; only a complete run reports a winner.
         run.result = game.confirmed_result().cloned();

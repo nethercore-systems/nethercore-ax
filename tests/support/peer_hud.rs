@@ -57,7 +57,7 @@ fn play(
         Console::with_options(
             root,
             &name,
-            0,
+            ["--bind", "0"],
             "duel.json",
             if first && release {
                 "release.bin"
@@ -137,7 +137,7 @@ fn lost_final_exchange() {
         Console::with_options(
             dir.path(),
             name,
-            0,
+            ["--bind", "0"],
             "duel.json",
             "hold.bin",
             (8, None),
@@ -177,7 +177,7 @@ fn paced_release() {
         Console::with_options(
             root,
             &format!("paced-{seat}"),
-            0,
+            ["--bind", "0"],
             "duel.json",
             seat,
             (20, None),
