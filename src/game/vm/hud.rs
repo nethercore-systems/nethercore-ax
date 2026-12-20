@@ -1,20 +1,57 @@
 //! The private paint callback writes final canvas commands directly. The
 //! stable List outlives every draw and VM image. No Game value can name it.
-use super::{Meter, State, View, charge_draw, ffi};
-use ax_graphics::canvas::{Image, LABEL_FONT, Quad};
-use std::cell::RefCell;
+use super::{Meter, State, View, Viewports, charge_draw, ffi};
+use ax_graphics::canvas::{Canvas, Image, LABEL_FONT, Quad, Scale};
+use std::cell::{Cell, RefCell};
 
 #[derive(Default)]
-pub(super) struct List(RefCell<Vec<Quad>>);
+pub(super) struct List {
+    quads: RefCell<Vec<Quad>>,
+    canvas: Cell<(u32, bool)>,
+}
 
 impl List {
     pub fn usage(&self) -> (usize, usize) {
-        let list = self.0.borrow();
+        let list = self.quads.borrow();
         (list.len(), list.capacity())
     }
-    pub fn take(&self) -> Vec<Quad> {
-        self.0.take()
+    pub fn take(&self) -> (Vec<Quad>, u32, bool) {
+        let (start, uniform) = self.canvas.take();
+        (self.quads.take(), start, uniform)
     }
+}
+
+// The trusted draw wrapper validates the logical dimensions and holds the
+// current view. Share the exact centered fit with the renderer and pointer.
+unsafe fn canvas_transform(l: State, list: &List, start: u32) -> i32 {
+    unsafe {
+        let dim = |i| ffi::lua_tonumber(l, i) as u32;
+        let mode = if ffi::lua_toboolean(l, 6) != 0 {
+            Scale::Fit
+        } else {
+            Scale::Integer
+        };
+        let count = dim(7) as usize;
+        list.canvas.set((start, count > 1));
+        let (w, h) = (dim(2), dim(3));
+        let available = if count > 1 {
+            let layout = Viewports::new(count, ffi::lua_toboolean(l, 8) != 0);
+            let screen = [dim(9), dim(10)];
+            if layout.fits(screen) {
+                layout.minimum(screen)
+            } else {
+                screen
+            }
+        } else {
+            [w, h]
+        };
+        let canvas = Canvas::fit_within([0, 0, w, h], [dim(4), dim(5)], mode, available);
+        let ([x, y], step, denominator) = canvas.transform();
+        for v in [x, y, step] {
+            ffi::lua_pushnumber(l, v as f64 / denominator as f64);
+        }
+    }
+    3
 }
 
 unsafe fn integer(l: State, index: i32, lo: i64, hi: i64) -> i64 {
@@ -46,13 +83,17 @@ unsafe fn clip(l: State, at: i32) -> [i32; 4] {
 pub(super) unsafe fn record(l: State, meter: &Meter, kind: &'static str) -> i32 {
     unsafe {
         let list = &*ffi::lua_tolightuserdata(l, ffi::lua_upvalueindex(1)).cast::<List>();
-        let mut count = list.0.borrow().len();
+        let mut count = list.quads.borrow().len();
+        if kind == "canvas" {
+            // Text may emit several quads. Mark the actual boundary in this list.
+            return canvas_transform(l, list, count as u32);
+        }
         let mut push = |quad| {
             count += 1;
             charge_draw(l, meter, kind, count as _, View::HUD_QUAD as u32);
             // No fallible VM calls while borrowing the host list. Capacity
             // counts against this view just like the mesh and rectangle lists.
-            list.0.borrow_mut().push(quad);
+            list.quads.borrow_mut().push(quad);
         };
         let word = |i| integer(l, i, 0, u32::MAX.into()) as u32;
         let coordinate = |i| integer(l, i, i32::MIN.into(), i32::MAX.into()) as i32;

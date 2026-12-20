@@ -1221,20 +1221,40 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
     result
 }
 
-const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
-  No arguments or FILE.axrom    Open the launcher (offline play on Windows)
-  -h, --help                    Show this help
-  --version                     Show runtime and executable SHA-256
-  run ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] [--frames FILE] [AUDIO] --out NEW_DIR
-  run ROM --replay FILE.axr [--inspect AT --watch NAME] [AUDIO] --out NEW_DIR
-  draw ROM --session FILE --ticks N INPUT [--paced] [--spectator | --local-slots LIST] [--size WxH] [--fit] --out NEW_DIR
-  window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
-  window ROM --replay FILE.axr [--spectator | --local-slots LIST] [--mute] --out NEW_DIR
-  window ROM --session FILE --ticks N SCRIPT --record PLAN [--paced] [--expect FILE] [--spectator | --local-slots LIST] [--mute] --out NEW_DIR
-  check-window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
-  check-texture ROM --session FILE --ticks N INPUT [--paced] [--spectator | --local-slots LIST] [--size WxH] [--fit] --out NEW_DIR
-  peer ROM --session FILE --ticks N SCRIPT --bind PORT [--local-slots LIST] [--paced | --late T] [--no-draw] --out NEW_DIR
+const VIEW_ARGS: &str = " ROM --session FILE --ticks N INPUT [--paced] [--spectator | --local-slots LIST] [--size WxH] [--fit] --out NEW_DIR";
+const VIEW_HELP: &str = "INPUT is --neutral or --input-schema FILE --inputs FILE.
+Use --local-slots 1,3 to preview just those seats. Supply all players' inputs.
+Try --size 1001x607. Use --fit for fractional scaling instead of the default integer fit.
+Draw edge markers before ax.canvas and fitted labels after it.
+Use ax.canvas(w,h, \"uniform\") for equal HUD scales across local views.";
 
+const USAGE: launch::Usage = launch::Usage {
+    header: "usage: ax-console [FILE.axrom | COMMAND]
+  No arguments or FILE.axrom    Open the launcher (offline play on Windows)
+  -h, --help                    Show this help or use COMMAND --help
+  --version                     Show runtime and executable SHA-256",
+    commands: &[
+        ("run", &[
+            " ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] [--frames FILE] [AUDIO] --out NEW_DIR",
+            " ROM --replay FILE.axr [--inspect AT --watch NAME] [AUDIO] --out NEW_DIR",
+        ], "INPUT is --neutral or --input-schema FILE --inputs FILE. Recording needs scripted inputs.
+Use --frames FILE for an offscreen Vulkan capture. AT is initial or confirmed:T.
+AUDIO is --audio START..END, --audio PLAN.toml, --mute or --listen with paced playback."),
+        ("draw", &[VIEW_ARGS], VIEW_HELP),
+        ("window", &[
+            " ROM --session FILE --ticks N INPUT [--paced] [--mute] --out NEW_DIR",
+            " ROM --replay FILE.axr [--spectator | --local-slots LIST] [--mute] --out NEW_DIR",
+            " ROM --session FILE --ticks N SCRIPT --record PLAN [--paced] [--expect FILE] [--spectator | --local-slots LIST] [--mute] --out NEW_DIR",
+        ], "INPUT is --neutral, SCRIPT or --split-kbm on Windows. SCRIPT is --input-schema FILE --inputs FILE.
+Use --split-kbm without --paced. F10 toggles canvas scaling and F11 toggles fullscreen."),
+        ("check-window", &[" ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR"],
+         "INPUT is --neutral or --input-schema FILE --inputs FILE."),
+        ("check-texture", &[VIEW_ARGS], VIEW_HELP),
+        ("peer", &[" ROM --session FILE --ticks N SCRIPT --bind PORT [--local-slots LIST] [--paced | --late T] [--no-draw | --check-slow | --check-texture] --out NEW_DIR"],
+         "Requires a provisioned loopback session. SCRIPT is --input-schema FILE --inputs FILE.
+Supply only local seats in ascending order each tick."),
+    ],
+    guide: "
 Keep COMMAND and ROM first and --out NEW_DIR last. Other options can go in any order.
 INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
 With --replay or --record, window plays confirmed motion and sound at 120 ticks/s.
@@ -1256,7 +1276,8 @@ draw and check-texture --local-slots 1,3 preview this screen. Supply every playe
 peer --local-slots 1,3 sends only seats 1 and 3. Supply those two inputs per tick, in order.
 draw uses a 1920x1080 target by default without a GPU. Use --size WxH for a different size.
 check-texture --size checks final display pixels at that size. --fit allows fractional canvas scaling.
-Peer requires a provisioned loopback session.";
+Peer requires a provisioned loopback session.",
+};
 
 #[cfg(windows)]
 fn pipe_bytes(pipe: &impl std::os::windows::io::AsRawHandle) -> Option<u32> {

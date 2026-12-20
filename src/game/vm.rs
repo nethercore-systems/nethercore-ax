@@ -18,7 +18,7 @@ use crate::{
 };
 pub(super) use arena::Image;
 use arena::{Arena, allocator};
-use ax_graphics::canvas::{Canvas, Quad, Scale};
+use ax_graphics::canvas::{Quad, Scale};
 pub use diagnostic::Diagnostics;
 use diagnostic::guest_call;
 use mlua::ffi;
@@ -120,6 +120,7 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
                 }
                 ("light", fields + usize::from(shadows != 0))
             }
+            b"canvas" => return hud::record(l, meter, "canvas"),
             b"sprite" => return hud::record(l, meter, "sprite"),
             b"text" => return hud::record(l, meter, "text"),
             _ => ffi::lua_error(l),
@@ -150,25 +151,6 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
         }
     }
     0
-}
-
-// The trusted draw wrapper validates the logical dimensions and holds the
-// current view. Share the exact centered fit with the renderer and pointer.
-unsafe extern "C-unwind" fn canvas_transform(l: State) -> i32 {
-    unsafe {
-        let dim = |i| ffi::lua_tonumber(l, i) as u32;
-        let mode = if ffi::lua_toboolean(l, 5) != 0 {
-            Scale::Fit
-        } else {
-            Scale::Integer
-        };
-        let canvas = Canvas::scaled([0, 0, dim(1), dim(2)], Some([dim(3), dim(4)]), mode);
-        let ([x, y], step, denominator) = canvas.transform();
-        for v in [x, y, step] {
-            ffi::lua_pushnumber(l, v as f64 / denominator as f64);
-        }
-    }
-    3
 }
 
 // All counts originate in the wrapper. Check the combined payload again
@@ -636,8 +618,7 @@ impl Vm {
                 ffi::lua_pushnumber(l, value.into());
             }
             ffi::lua_pushboolean(l, i32::from(screen.scale == Scale::Fit));
-            ffi::lua_pushcfunction(l, canvas_transform);
-            guest_call(l, 11, RESULTS as _);
+            guest_call(l, 10, RESULTS as _);
             let layout = ffi::lua_tointeger(l, -1);
             shared = layout == 1;
             tiled = layout == 2;
@@ -926,7 +907,7 @@ impl Vm {
                 rects.push(rect);
             }
         });
-        let hud = self.hud.take();
+        let (hud, canvas_start, uniform_canvas) = self.hud.take();
         let layout = if tiled { grid } else { split };
         let painted = match painted {
             Ok(()) if !shared && !layout.fits(screen.size) => Err(Fault::TargetSize),
@@ -949,6 +930,8 @@ impl Vm {
             meshes,
             joints,
             canvas,
+            canvas_start,
+            uniform_canvas,
             hud,
         })
     }

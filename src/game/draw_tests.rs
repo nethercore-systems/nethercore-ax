@@ -435,6 +435,7 @@ fn draw_effects_are_discarded_even_on_error() {
         "ax.rect(1,2,0,4,5)",
         "ax.rect(1,2,3,4,16777216)",
         "ax.canvas(0,180)",
+        "ax.canvas(320,180,'unknown')",
         "ax.canvas(320,180); ax.canvas(640,360)",
         "ax.sprite(1,0,0,0,1,0,0,1,1,0)",
         "ax.sprite(1,0,0,1,1,0,0,1.5,1,0)",
@@ -480,15 +481,34 @@ fn draw_effects_are_discarded_even_on_error() {
 }
 
 #[test]
+fn uniform_canvas_centers_in_each_view_at_the_smallest_scale() {
+    let mut game = start(
+        r#"
+        local function noop() end
+        return {init=noop,update=noop,draw=function()
+            local v = ax.view("grid")
+            local c = ax.canvas(240, 240, "uniform")
+            assert(c.scale == 2 and c.width == 480 and c.height == 480)
+            assert(c.x == (v.width - 480) / 2 and c.y == 160)
+        end}
+        "#,
+        Delivery::Live,
+    );
+    let views = game.draw_at(SWAPPED, Screen::new([1439, 800])).unwrap();
+    assert_eq!(views.len(), 2);
+    assert!(views.iter().all(|v| v.uniform_canvas));
+}
+
+#[test]
 fn bitmap_recording_is_view_local_and_copies_clip_and_scalars() {
     let mut game = start(
         r#"
         local function noop() end
         return {init=noop,update=noop,draw=function()
-            if ax.view().slot == 1 then ax.canvas(320,180) end
             local clip={-1,0,12,10}
             ax.text(1,'☃1',-2,0,4294967295,clip)
             clip[1]=99
+            if ax.view().slot == 1 then ax.canvas(320,180) end
             for i=1,30 do ax.sprite(2,1,1,1,1,i,0,1,1,0) end
         end}
     "#,
@@ -497,6 +517,8 @@ fn bitmap_recording_is_view_local_and_copies_clip_and_scalars() {
     let views = game.draw(BOTH).unwrap();
     assert_eq!(views[0].canvas, Some([320, 180]));
     assert_eq!(views[1].canvas, None);
+    assert_eq!(views[0].canvas_start, 2);
+    assert_eq!(views[1].canvas_start, 0);
     assert_eq!(views[0].hud, views[1].hud);
     let items = &views[0].hud;
     assert_eq!(items.len(), 32);

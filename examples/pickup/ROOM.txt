@@ -55,7 +55,11 @@ a four-pixel right margin, draw ax.text(1, "0123456789", v.width-84, 4,
 logical width w and height h, anchors the panels to those edges and stacks
 them below 160 logical units. Below 112 x 64 the HUD can shrink.
 
-Call local c = ax.canvas(w, h) once before sprites or text. Logical (u, v)
+Room draws a two-pixel vertical divider at the left of the second local
+camera. Draw it before ax.canvas to keep it at the view edge on resize.
+A player alone on this machine gets no divider. The game chooses.
+
+Call local c = ax.canvas(w, h) once to fit later sprites and text. (u, v)
 lands at (c.x + u*c.scale, c.y + v*c.scale) in pixels from this view's
 top left. c.width and c.height are the fitted pixel extents. F10 toggles
 fractional fit (view.fit). The default uses integer steps where possible.

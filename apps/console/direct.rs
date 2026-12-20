@@ -96,6 +96,10 @@ impl Receipt {
         word(width);
         word(height);
         word(view.hud.len() as u32);
+        if view.canvas_start != 0 {
+            word(2); // Distinct from both quad tags. Preserve rows without a transition.
+            word(view.canvas_start);
+        }
         for quad in view.hud {
             match quad.image {
                 Image::Sprite(id, src) => {

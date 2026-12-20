@@ -66,10 +66,26 @@ impl Canvas {
         Self::scaled(view, logical, Scale::Integer)
     }
 
-    pub fn scaled([x, y, w, h]: [u32; 4], logical: Option<[u32; 2]>, scale: Scale) -> Self {
-        let [lw, lh] = logical.unwrap_or([w, h]).map(i128::from);
+    pub fn scaled(view: [u32; 4], logical: Option<[u32; 2]>, scale: Scale) -> Self {
+        let size = [view[2], view[3]];
+        Self::fit_within(view, logical.unwrap_or(size), scale, size)
+    }
+
+    /// Fit to the available area but center in the full view, even on half pixels.
+    pub fn fit_within(
+        [x, y, w, h]: [u32; 4],
+        logical: [u32; 2],
+        scale: Scale,
+        available: [u32; 2],
+    ) -> Self {
+        let [lw, lh] = logical.map(i128::from);
+        let [aw, ah] = available.map(i128::from);
         let [x, y, w, h] = [x, y, w, h].map(i128::from);
-        let (n, d) = if w * lh <= h * lw { (w, lw) } else { (h, lh) };
+        let (n, d) = if aw * lh <= ah * lw {
+            (aw, lw)
+        } else {
+            (ah, lh)
+        };
         let (n, d) = if scale == Scale::Integer && n >= d {
             (n / d, 1)
         } else {

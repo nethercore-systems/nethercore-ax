@@ -149,7 +149,17 @@ def check_help(exe, root, env, syntax, error):
         for private in (b'--ax-compile-worker', b'--devkit-out', b'--workshop'):
             assert private not in p.stdout, p
         assert set(root.iterdir()) == before
-    for args in ('unknown', '--help extra', '-h --help', '--version extra'):
+    topics = (('test', (b'--scenario', b'--capture')), ) if exe.stem == 'ax-devkit' else (
+        ('run', (b'--frames', b'--replay', b'--out')),
+        ('check-texture', (b'--fit', b'--local-slots', b'--size')))
+    for command, options in topics:
+        help_text = cli(exe, root, env, command + ' --help').stdout
+        assert help_text.startswith(f'usage: {exe.stem} {command} '.encode())
+        assert all(option in help_text for option in options)
+        assert cli(exe, root, env, command + ' -h').stdout == help_text
+        assert set(root.iterdir()) == before
+        cli(exe, root, env, command, error)
+    for args in ('unknown', 'unknown --help', '--help extra', '-h --help', '--version extra'):
         p = cli(exe, root, env, args, error)
         assert not p.stdout and b'--help' in p.stderr, p
         assert set(root.iterdir()) == before

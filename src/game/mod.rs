@@ -142,6 +142,11 @@ impl Viewports {
         w >= self.columns && h >= self.rows
     }
 
+    /// Every local view has at least this many pixels, including in a partial row.
+    pub fn minimum(self, [w, h]: [u32; 2]) -> [u32; 2] {
+        [w / self.columns, h / self.rows]
+    }
+
     /// Largest cell, including odd final pixels. Reuse one attachment for all views.
     pub fn extent(self, [w, h]: [u32; 2]) -> [u32; 2] {
         [w.div_ceil(self.columns), h.div_ceil(self.rows)]
@@ -240,6 +245,12 @@ pub struct View {
     pub joints: Vec<[f32; 16]>,
     #[serde(skip)]
     pub canvas: Option<[u32; 2]>,
+    /// HUD quads before ax.canvas use view pixels. The rest use the fitted canvas.
+    #[serde(skip)]
+    pub canvas_start: u32,
+    /// Fit the logical HUD to the smallest cell, keeping the full camera viewport.
+    #[serde(skip)]
+    pub uniform_canvas: bool,
     #[serde(skip)]
     pub hud: Vec<ax_graphics::canvas::Quad>,
 }

@@ -136,8 +136,8 @@ pub(super) const GAME: &[Call] = &[
     Call {
         path: "ax.canvas",
         phase: DRAW,
-        forms: &["(width: number, height: number) -> AXCanvas"],
-        help: "Set positive logical dimensions once before the HUD. `local fit = ax.canvas(320, 180)`",
+        forms: &["(width: number, height: number, sizing: \"uniform\"?) -> AXCanvas"],
+        help: "Fit later sprites and text once per view. Earlier draws keep view pixels. Match sizes across local cameras with `ax.canvas(320, 180, \"uniform\")`.",
     },
     Call {
         path: "ax.rect",

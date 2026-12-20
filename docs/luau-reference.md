@@ -62,7 +62,22 @@ At the start of `draw`, use `ax.view("shared")` for one screen, `ax.view("split"
 
 Use the returned `v.width` and `v.height` in physical pixels. `v.aspect` is their ratio. To keep 28 world units visible across a narrow view, set an orthographic camera's vertical span to `math.max(32, 28 / v.aspect)`. Shared and spectator views cover the full drawable area. Neighboring widths and heights can differ by a pixel. Read these values on each draw, even at the same tick.
 
-Sprites and text use view-local pixels unless you call `local c = ax.canvas(w, h)` once before the HUD. Lay out against `w` and `h` in logical units. The fitted rectangle begins at `c.x, c.y` relative to this view's top left, spans `c.width, c.height` pixels and has `c.scale` pixels per unit. `v.fit` selects fractional fit. The default uses an integer scale whenever the canvas fits. See [Room](../examples/pickup/room.luau) for a HUD that grows and rearranges with the view.
+Sprites and text start in view-local pixels. Call `local c = ax.canvas(w, h)` once to draw the rest of that view’s HUD in logical units. Earlier drawings keep their pixel positions, including in the margins. Later drawings clip to the fitted canvas and paint over earlier ones. Choose the layout first.
+
+For example, a two-player game can separate the cameras with a two-pixel divider and keep its labels on a fitted grid. Use the local seat order so a player alone on another machine gets no divider.
+
+```luau
+local v = ax.view("grid")
+if v.slot and v.slot == v.local_slots[2] then
+    ax.sprite(1, 1, 1, 1, 1, 0, 0, 2, v.height, 0x030813ff)
+end
+ax.canvas(160, 180, "uniform")
+ax.text(2, "GO", 4, 4, 0xffffffff)
+```
+
+Lay out against `w` and `h` in logical units. The fitted rectangle begins at `c.x, c.y` relative to this view's top left, spans `c.width, c.height` pixels and has `c.scale` pixels per unit. `v.fit` selects fractional fit. The default uses an integer scale whenever the canvas fits. See [Room](../examples/pickup/room.luau) for a HUD that grows and rearranges with the view.
+
+By default each view fits separately. With `ax.canvas(w, h, "uniform")`, use the same logical size in each view to get the same scale across this screen. AX fits to the smallest local cell and centers the result in each actual view. For example, four 240×240 canvases in a 1920×1439 grid all use 2× instead of the bottom pair jumping to 3×. At 1920×1440 all four use 3×. Fractional fit also uses the common size. Camera aspect, local seats and remote screens stay independent.
 
 Use `ax.sprite(id, sx, sy, sw, sh, x, y, w, h, rgba[, clip])` and `ax.text(font, string, x, y, rgba[, clip])` with a packed `0xRRGGBBAA` tint. Red, green and blue are **linear** multipliers on the decoded sprite or glyph. Alpha is straight opacity. Each byte runs from 0 to 255. Use `0xffffffff` to keep the source colors and opacity. On opaque white, `0xff766aff` gives about [255, 181, 173, 255] in an sRGB capture. See [check a HUD color](console.md#check-a-hud-color). The CPU rectangle recorder `ax.rect` takes opaque RGB24.
 
