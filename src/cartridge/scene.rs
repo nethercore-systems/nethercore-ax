@@ -42,16 +42,18 @@ fn local(node: &dyn TableLike) -> Result<DAffine3, &'static str> {
     if s.contains(&0.) {
         return Err("scale");
     }
-    // Scale first so squaring a finite quaternion cannot overflow or underflow.
-    let max = r.into_iter().map(f64::abs).fold(0., f64::max);
-    if max == 0. {
-        return Err("rotation");
-    }
     Ok(DAffine3::from_scale_rotation_translation(
         s.into(),
-        DQuat::from_array(r.map(|n| n / max)).normalize(),
+        unit_rotation(r).ok_or("rotation")?,
         t.into(),
     ))
+}
+
+pub(super) fn unit_rotation(r: [f64; 4]) -> Option<DQuat> {
+    // Scale first so squaring a finite quaternion cannot overflow or underflow.
+    let max = r.into_iter().map(f64::abs).fold(0., f64::max);
+    (max > 0. && r.into_iter().all(f64::is_finite))
+        .then(|| DQuat::from_array(r.map(|n| n / max)).normalize())
 }
 
 pub(crate) fn valid_world(w: &[f32; 12]) -> bool {

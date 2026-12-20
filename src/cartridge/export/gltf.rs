@@ -45,15 +45,10 @@ fn name_suffix(name: Option<&str>) -> String {
 
 impl Document {
     fn rotation(&self, node: usize, xyzw: [f64; 4]) -> Result<DQuat, String> {
-        let q = DQuat::from_array(xyzw);
-        let length = q.length();
-        if !length.is_finite() || length == 0. {
+        super::scene::unit_rotation(xyzw).ok_or_else(|| {
             let name = name_suffix(self.nodes.get(node).and_then(|n| n.name.as_deref()));
-            return Err(format!(
-                "node {node}{name}: cannot normalize to a unit XYZW rotation, got {xyzw:?} (length {length})"
-            ));
-        }
-        Ok(q.normalize())
+            format!("node {node}{name}: cannot normalize to a unit XYZW rotation, got {xyzw:?}")
+        })
     }
 
     fn node_rotation(&self, node: usize) -> Result<DQuat, String> {

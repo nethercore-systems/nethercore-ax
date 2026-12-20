@@ -888,10 +888,14 @@ fn gltf_static_mesh_export_and_recovery() {
         assert_eq!(build(&dir).unwrap().bytes(), good);
     }
     fs::write(&buffer, data).unwrap();
-    let rounded = text.replace("[0, 0, 1, 0]", "[0, 0, 1.00005, 0]");
-    assert_ne!(rounded, text);
-    fs::write(&asset, rounded).unwrap();
-    assert_eq!(build(&dir).unwrap().bytes(), good);
+    // The same half turn with exporter rounding or a length that underflows when squared.
+    let tiny_turn = "[0, 0, 2e-162, 0]";
+    for rotation in ["[0, 0, 1.00005, 0]", tiny_turn] {
+        let turned = text.replace("[0, 0, 1, 0]", rotation);
+        assert_ne!(turned, text);
+        fs::write(&asset, turned).unwrap();
+        assert_eq!(build(&dir).unwrap().bytes(), good);
+    }
     // The legacy file must never mask a bad explicitly selected asset.
     fs::copy("examples/pickup/mesh.json", dir.join("mesh.json")).unwrap();
     let reject = |reason: &str| {
@@ -961,6 +965,12 @@ fn gltf_static_mesh_export_and_recovery() {
     // Both primitives can share the accessors. A malformed second primitive
     // must still fail before it can replace the last good single-mesh cart.
     let pair = build(&dir).unwrap();
+    // The same rotation must also survive as a retained model node.
+    let mut tiny = doc.clone();
+    tiny["nodes"][0]["rotation"] = serde_json::from_str(tiny_turn).unwrap();
+    fs::write(&asset, tiny.to_string()).unwrap();
+    assert_eq!(build(&dir).unwrap().bytes(), pair.bytes());
+    fs::write(&asset, doc.to_string()).unwrap();
     slot.read_rom(pair.bytes(), None).unwrap();
     let rom = slot.installed().unwrap();
     assert_eq!(rom.envelope_version(), 9);

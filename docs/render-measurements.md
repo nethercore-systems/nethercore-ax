@@ -405,7 +405,7 @@ Two white squares mark the rigid tip and four-weight patch. Compare decoded cent
 
 ## pickup-skin-v1: textured animation (#320)
 
-Use the [skinned profile](#two-named-clips-from-gltf-or-glb-278). Choose the [material and PNGs](#pickup-import-v1-static-gltf-and-glb-318) per primitive. Keep each accessor and embedded image in its own non-overlapping view. Supply distinct surface and influence accessors. The same image, sampling, emission and path restrictions apply. Use `nil` for the imported material or supply a replacement table before the clip ID and seconds.
+Use the [skinned profile](#two-named-clips-from-gltf-or-glb-278). Choose the [material and PNGs](#pickup-import-v1-static-gltf-and-glb-318) per primitive. Vertex attributes may share a view with `byteStride`. Keep each embedded image in its own non-overlapping view. Supply distinct surface and influence accessors. The same image, sampling, emission and path restrictions apply. Use `nil` for the imported material or supply a replacement table before the clip ID and seconds.
 
 ```luau
 ax.mesh(0, 0, 0, nil, "clip-1", 2)
