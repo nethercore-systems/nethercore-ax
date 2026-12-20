@@ -260,11 +260,13 @@ impl<'a> Peers<'a> {
         Rc::get_mut(&mut self.setup.cart)?.take_media()
     }
 
-    /// Only the agreed setup can launch. As in InputSession, the GGRS socket
-    /// here is trusted and in-process; never deserialize peer traffic into it.
+    /// Only the agreed setup can launch. GGRS receives complete remote rows
+    /// from one trusted in-process producer. Physical ownership still controls
+    /// each seat in `receive`; never deserialize peer traffic into this socket.
     pub fn start(
         &self,
         socket: impl NonBlockingSocket<u8> + 'static,
+        producer: u8,
     ) -> Result<(Game, InputSession<Checkpoint>), Fault> {
         let s = &self.setup;
         let roster: Vec<_> = s
@@ -274,7 +276,7 @@ impl<'a> Peers<'a> {
                 if peer == s.local.peer {
                     PlayerType::Local
                 } else {
-                    PlayerType::Remote(peer)
+                    PlayerType::Remote(producer)
                 }
             })
             .collect();

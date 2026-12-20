@@ -184,7 +184,7 @@ fn agreement_precedes_launch_and_unwinds_refused_setups() {
     drop(busy);
     assert_eq!(b.usage(Pool::Resident).live, live);
     let agreed = local().agree(&[(B, good)]).unwrap();
-    let (game, history) = agreed.start(link::Port(0, Default::default())).unwrap();
+    let (game, history) = agreed.start(link::Port(0, Default::default()), 1).unwrap();
     assert_eq!(
         (game.frame(), game.last_confirmed(), history.tick()),
         (0, None, 0)
@@ -274,7 +274,7 @@ fn atomic_refusal_and_inclusive_windows() {
     ax_compile_worker();
     let (budgets, ctx) = (Budgets::new(32 << 20), context());
     let (mut a, mut b) = pair(&budgets, &ctx, SEATS);
-    let (game, history) = a.start(link::Port(0, Default::default())).unwrap();
+    let (game, history) = a.start(link::Port(0, Default::default()), 1).unwrap();
     let schema = a.schema().clone();
     let quiet = Sample::default();
     let mut invalid = quiet;
@@ -355,8 +355,8 @@ fn refused_input_cannot_replace_a_late_correction() {
     let (budgets, ctx) = (Budgets::new(32 << 20), context());
     let (mut a, mut b) = pair(&budgets, &ctx, SEATS);
     let wire = std::rc::Rc::<std::cell::RefCell<link::Link>>::default();
-    let (mut game, mut history) = a.start(link::Port(0, wire.clone())).unwrap();
-    let (mut other, mut origin) = b.start(link::Port(1, wire)).unwrap();
+    let (mut game, mut history) = a.start(link::Port(0, wire.clone()), 1).unwrap();
+    let (mut other, mut origin) = b.start(link::Port(1, wire), 0).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while (history.poll().unwrap(), origin.poll().unwrap()) != (Running, Running) {
         assert!(Instant::now() < deadline);

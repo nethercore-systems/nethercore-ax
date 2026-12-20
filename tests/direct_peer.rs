@@ -93,9 +93,15 @@ impl Console {
         }
     }
     fn port(&mut self) -> u16 {
+        self.ports::<1>()[0]
+    }
+    fn ports<const N: usize>(&mut self) -> [u16; N] {
         loop {
             if let Ok(bytes) = fs::read(self.dir.join("bound")) {
-                return u16::from_le_bytes(bytes.try_into().unwrap());
+                assert_eq!(bytes.len(), 2 * N);
+                return std::array::from_fn(|i| {
+                    u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])
+                });
             }
             assert!(
                 self.child.try_wait().unwrap().is_none(),
@@ -109,10 +115,15 @@ impl Console {
         thread::sleep(Duration::from_millis(5));
     }
     fn provision(&mut self, id: u8, slot: u8, port: u16, ticket: &[u8; 40]) {
+        self.provision_links(id, slot, &[(port, ticket)]);
+    }
+    fn provision_links(&mut self, id: u8, slot: u8, links: &[(u16, &[u8; 40])]) {
         let mut pipe = self.child.stdin.take().unwrap();
-        pipe.write_all(&[id, slot]).unwrap();
-        pipe.write_all(&port.to_le_bytes()).unwrap();
-        pipe.write_all(ticket).unwrap();
+        for (port, ticket) in links {
+            pipe.write_all(&[id, slot]).unwrap();
+            pipe.write_all(&port.to_le_bytes()).unwrap();
+            pipe.write_all(*ticket).unwrap();
+        }
     }
     fn finish(&mut self, exit: i32) -> Value {
         let status = loop {
@@ -349,6 +360,41 @@ fn two_local_seats_correct_together_and_must_cover_the_roster() {
         if late.is_some() {
             assert_eq!(b["restores"], 1);
             assert_eq!(a["identity"]["local_slots"], json!([1, 3]));
+        }
+    }
+
+    // The same three seats, now on three independent Consoles. Each lists
+    // its other owners in order. Only the session ID is common to all links.
+    let mut players = ["release", "move", "wait"].map(|input| {
+        Console::with_options(
+            root,
+            &format!("own-{input}"),
+            0,
+            "duel.json",
+            input,
+            (4, Some(1)),
+            &["--owners", "0,1,2"],
+        )
+    });
+    let [[ab, ac], [ba, bc], [ca, cb]] = players.each_mut().map(Console::ports);
+    let key_ab = ticket();
+    let [key_ac, key_bc] = std::array::from_fn(|_| {
+        let mut key = ticket();
+        key[..8].copy_from_slice(&key_ab[..8]);
+        key
+    });
+    players[0].provision_links(0, 1, &[(ba, &key_ab), (ca, &key_ac)]);
+    players[1].provision_links(1, 2, &[(ab, &key_ab), (cb, &key_bc)]);
+    players[2].provision_links(2, 3, &[(ac, &key_ac), (bc, &key_bc)]);
+    for (id, player) in players.iter_mut().enumerate() {
+        let r = player.finish(0);
+        assert_eq!(r["identity"]["owners"], json!([[1, 0], [2, 1], [3, 2]]));
+        assert_eq!(r["identity"]["local_slots"], json!([id + 1]));
+        assert_eq!(r["result"]["outcome"]["values"], json!({"1":1,"2":3,"3":2}));
+        assert_eq!(r["last_confirmed"], 3);
+        assert_eq!(r["peer"]["publications"], 1);
+        if id == 1 {
+            assert_eq!(r["restores"], 1);
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Two-owner development transport. Only validated #29 seat rows cross
+//! Private loopback transport. Only validated #29 seat rows cross
 //! into the in-process GGRS link; the remote input producer has no Game.
 mod wire;
 
@@ -7,7 +7,7 @@ use ax_core::{
     MAX_PREDICTION,
     game::Context,
     input::MAX_SLOTS,
-    peer::{Installation, Peers, Setup, TICK_PACKET},
+    peer::{Endpoint, Installation, Peers, Setup, TICK_PACKET},
 };
 use ggrs::SessionState;
 use std::path::Path;
@@ -153,31 +153,34 @@ fn agree<'a>(
     let length = offer.len();
     offer.extend(ticks.unwrap_or(0).to_le_bytes());
     offer.extend(late.unwrap_or(u16::MAX).to_le_bytes());
-    let reply = wire.exchange(Phase::Offer, &offer, offer.len())?;
+    let replies = wire.exchange(Phase::Offer, &offer)?;
     let n = setup.offer().len();
-    if reply[n..length] != offer[n..length] {
-        let field = fields
-            .into_iter()
-            .zip(offer[n..].chunks_exact(32).zip(reply[n..].chunks_exact(32)))
-            .find(|(_, (a, b))| a != b)
-            .map_or("context", |((name, _), _)| name);
-        return Err(Failure::input("incompatible_context", field));
+    let mut ticks = ticks;
+    let mut offers = Vec::with_capacity(replies.len());
+    for (from, reply) in &replies {
+        if reply[n..length] != offer[n..length] {
+            let field = fields
+                .iter()
+                .zip(offer[n..].chunks_exact(32).zip(reply[n..].chunks_exact(32)))
+                .find(|(_, (a, b))| a != b)
+                .map_or("context", |((name, _), _)| *name);
+            return Err(Failure::input("incompatible_context", field));
+        }
+        // Zero means live play. All recordings must agree on the end tick.
+        let remote = u16::from_le_bytes(reply[length..length + 2].try_into().unwrap());
+        if ticks.is_some_and(|t| remote != 0 && t != remote)
+            || reply[length + 2..] != offer[length + 2..]
+        {
+            return Err(Failure::input("incompatible_context", "schedule"));
+        }
+        ticks = ticks.or((remote != 0).then_some(remote));
+        offers.push((*from, &reply[..n]));
     }
-    // Zero is live input. A live seat can play against a recording, but
-    // two recordings must end together. Bind Ready to the resolved length.
-    let remote = u16::from_le_bytes(reply[length..length + 2].try_into().unwrap());
-    if ticks.is_some_and(|t| remote != 0 && t != remote)
-        || reply[length + 2..] != offer[length + 2..]
-    {
-        return Err(Failure::input("incompatible_context", "schedule"));
-    }
-    let ticks = ticks.or((remote != 0).then_some(remote));
     offer[length..length + 2].copy_from_slice(&ticks.unwrap_or(0).to_le_bytes());
     let peers = setup
-        .agree(&[(wire.remote, &reply[..n])])
+        .agree(&offers)
         .map_err(|_| Failure::input("incompatible_setup", "peer"))?;
-    // Never enter Ready on a bad parent assignment, even with a matching
-    // remote offer. Both owners must have the ticket for their first seat.
+    // Each owner needs a ticket for its first seat before anyone can start.
     if wire.slot != first_slot {
         return Err(Failure::input("invalid_ticket", "peer"));
     }
@@ -221,6 +224,7 @@ pub(super) fn prepare<'a>(
     }
     Ok(Round {
         installation: setup,
+        owners: None,
         locals,
         ticks,
         late,
@@ -303,43 +307,61 @@ fn history_error(_: GgrsError) -> Failure {
     Failure::host("peer_history", "peer")
 }
 
+struct Source {
+    owner: Endpoint,
+    // Game slot and its position in the combined remote row.
+    slots: Vec<(u8, usize)>,
+}
+
 // Only validated input goes to the state-free GGRS endpoint. It never
 // executes Game. Its tick is also the next remote row we need on the wire.
 struct Inputs<'a> {
     peers: Peers<'a>,
     producer: InputSession<()>,
+    sources: Vec<Source>,
+    next_source: usize,
+    row: [Sample; MAX_SLOTS],
     // Never sample or send a second local row for a stalled tick.
     sent: bool,
     missing: Option<Instant>,
 }
 
 impl Inputs<'_> {
-    fn accept(&mut self, wire: &Wire, frame: Frame, bytes: &[u8]) -> Result<()> {
+    fn receive_row(
+        &mut self,
+        wire: &mut Wire,
+        frame: Frame,
+        wait: Option<Instant>,
+    ) -> Result<bool> {
         let tick = self.producer.tick();
-        let mut row = [Sample::default(); MAX_SLOTS];
-        let width = self.producer.local_slots().len();
-        // Wire checked the exact peer-specific length. A packet's samples
-        // are consecutive times for one seat, never parallel players.
-        for ((slot, packet), sample) in self
-            .producer
-            .local_slots()
-            .zip(bytes.chunks_exact(TICK_PACKET))
-            .zip(&mut row)
-        {
-            let batch = self
-                .peers
-                .receive(wire.remote, frame, packet)
-                .map_err(|reason| Failure::input("peer_packet", "peer").detail(reason.into()))?;
-            if batch.slot != slot || batch.first != tick {
-                return Err(
-                    Failure::input("peer_packet", "peer").detail("unexpected seat or tick".into())
-                );
+        // Keep at most one partial tick. A faster owner cannot fill the history
+        // or advance confirmation while another owner's row is outstanding.
+        while let Some(source) = self.sources.get(self.next_source) {
+            let len = source.slots.len() * TICK_PACKET;
+            let Some(bytes) = wire.receive(self.next_source, Phase::Input, len, wait)? else {
+                return Ok(false);
+            };
+            for (&(slot, index), packet) in source.slots.iter().zip(bytes.chunks_exact(TICK_PACKET))
+            {
+                let batch = self
+                    .peers
+                    .receive(source.owner, frame, packet)
+                    .map_err(|reason| {
+                        Failure::input("peer_packet", "peer").detail(reason.into())
+                    })?;
+                if batch.slot != slot || batch.first != tick {
+                    return Err(Failure::input("peer_packet", "peer")
+                        .detail("unexpected seat or tick".into()));
+                }
+                self.row[index] = batch.samples()[0];
             }
-            *sample = batch.samples()[0];
+            self.next_source += 1;
         }
+        self.next_source = 0;
+        let width = self.producer.local_slots().len();
         let (requests, _) = self
             .producer
-            .step(tick, self.peers.schema(), &row[..width])
+            .step(tick, self.peers.schema(), &self.row[..width])
             .map_err(history_error)?;
         for request in requests {
             match request {
@@ -354,20 +376,19 @@ impl Inputs<'_> {
             return Err(Failure::host("peer_stall", "peer")
                 .detail(format!("Input producer did not advance at tick {tick}.")));
         }
-        Ok(())
-    }
-
-    fn exchange(&mut self, wire: &mut Wire, frame: Frame, packet: &[u8]) -> Result<bool> {
-        let bytes = wire.exchange(
-            Phase::Input,
-            packet,
-            self.producer.local_slots().len() * TICK_PACKET,
-        )?;
-        self.accept(wire, frame, &bytes)?;
         Ok(true)
     }
 
-    // Stop at the local tick even if the other Console is ahead. This keeps
+    fn exchange(&mut self, wire: &mut Wire, frame: Frame, packet: &[u8]) -> Result<bool> {
+        let start = Instant::now();
+        wire.send(Phase::Input, packet)?;
+        if !self.receive_row(wire, frame, Some(start))? {
+            return Err(wire::timeout());
+        }
+        Ok(true)
+    }
+
+    // Stop at the local tick even if other Consoles are ahead. This keeps
     // both the producer and the number of reads bounded by the Game history.
     fn poll(
         &mut self,
@@ -380,23 +401,42 @@ impl Inputs<'_> {
             wire.send(Phase::Input, packet)?;
             self.sent = true;
         }
-        let len = self.producer.local_slots().len() * TICK_PACKET;
         let before = self.producer.tick();
         while self.producer.tick() <= tick {
             if self.missing.is_some_and(|at| at.elapsed() >= wire::WAIT) {
                 return Err(wire::timeout());
             }
-            let Some(bytes) = wire.receive(Phase::Input, len)? else {
+            if !self.receive_row(wire, tick, None)? {
                 self.missing.get_or_insert_with(Instant::now);
                 // Wait for the last real row before ending the round. On any
                 // other retry, wake GGRS only if there is new input to apply.
                 return Ok(!last && (packet.is_some() || self.producer.tick() > before));
-            };
-            self.accept(wire, tick, &bytes)?;
+            }
             self.missing = None;
         }
         Ok(true)
     }
+}
+
+// A trusted parent supplies one zero-based owner per slot. Dense IDs give
+// every process the same socket order without putting addresses in the ROM.
+fn seat_owners(list: &str, count: usize) -> Result<Vec<u8>> {
+    let invalid = || {
+        usage("Use one owner per slot, numbered consecutively from 0, with at least two owners.")
+    };
+    let owners: Vec<_> = list
+        .split(',')
+        .map(|v| v.parse::<u8>().map_err(|_| invalid()))
+        .collect::<Result<_>>()?;
+    let last = owners.iter().copied().max().ok_or_else(invalid)?;
+    if owners.len() != count
+        || last == 0
+        || usize::from(last) >= count
+        || !(0..=last).all(|peer| owners.contains(&peer))
+    {
+        return Err(invalid());
+    }
+    Ok(owners)
 }
 
 pub(super) fn execute<'a>(
@@ -417,6 +457,10 @@ pub(super) fn execute<'a>(
     let input = options.required("--inputs")?;
     let port = options.required("--bind")?;
     let local_list = options.value("--local-slots")?;
+    let owner_list = options.value("--owners")?;
+    if local_list.is_some() && owner_list.is_some() {
+        return Err(usage("Choose either --local-slots or --owners."));
+    }
     let paced = options.flag("--paced")?;
     let late = options.value("--late")?;
     if paced && late.is_some() {
@@ -464,14 +508,30 @@ pub(super) fn execute<'a>(
     run.requested = Some(ticks);
     run.limits["timeout_seconds"] = json!(timed_run_timeout(ticks).as_secs());
     let (context, hash) = input::session(session)?;
-    let locals = local_list
+    let mut locals = local_list
         .map(|list| input::local_slots(list, context.teams.len()))
         .transpose()?;
+    let owners = owner_list
+        .map(|list| seat_owners(list, context.teams.len()))
+        .transpose()?;
+    let remotes = owners
+        .as_ref()
+        .and_then(|v| v.iter().max())
+        .map_or(1, |max| usize::from(*max));
     let wire = Wire::open(
         dir,
         port.parse()
             .map_err(|_| usage("Supply a port number after --bind."))?,
+        remotes,
     )?;
+    if let Some(ids) = &owners {
+        locals = Some(
+            ids.iter()
+                .enumerate()
+                .filter_map(|(i, &id)| (id == wire.local.peer).then_some(i as u8 + 1))
+                .collect(),
+        );
+    }
     let installation = load(budgets, files::open(path, "rom")?, &context)?;
     let source = input::script_schema(schema, installation.schema())?;
     let width = locals.as_ref().map_or(1, Vec::len);
@@ -485,6 +545,7 @@ pub(super) fn execute<'a>(
         wire,
         Round {
             installation,
+            owners,
             locals,
             ticks: Some(ticks),
             late,
@@ -500,6 +561,7 @@ pub(super) fn execute<'a>(
 
 pub(super) struct Round<'a> {
     installation: Installation<'a>,
+    owners: Option<Vec<u8>>,
     // The two-player launcher learns its single seat from the ticket.
     locals: Option<Vec<u8>>,
     ticks: Option<u16>,
@@ -537,6 +599,7 @@ fn play<'a>(
 ) -> Result<()> {
     let Round {
         installation,
+        owners,
         locals,
         ticks,
         late,
@@ -556,18 +619,18 @@ fn play<'a>(
     {
         return Err(admission("invalid peer roster".into()));
     }
-    let seats: Vec<_> = (1..=count as u8)
-        .map(|slot| {
-            (
-                slot,
+    let owners = owners.unwrap_or_else(|| {
+        (1..=count as u8)
+            .map(|slot| {
                 if locals.contains(&slot) {
                     wire.local.peer
                 } else {
-                    wire.remote.peer
-                },
-            )
-        })
-        .collect();
+                    1 - wire.local.peer
+                }
+            })
+            .collect()
+    });
+    let seats: Vec<_> = (1..=count as u8).zip(owners).collect();
     let setup = installation
         .bind(&seats, wire.local, build.into())
         .map_err(admission)?;
@@ -619,12 +682,10 @@ fn play<'a>(
         };
         let end_frame = ticks.map(i32::from);
         let (mut game, mut history) =
-            peers
-                .start(link.port(wire.local.peer))
-                .map_err(|fault| match fault {
-                    Fault::Host(_) => Failure::host("peer_start", "game"),
-                    other => Failure::from(other),
-                })?;
+            peers.start(link.port(0), 1).map_err(|fault| match fault {
+                Fault::Host(_) => Failure::host("peer_start", "game"),
+                other => Failure::from(other),
+            })?;
         run.initialized = true;
         let (bank, mut art) = peers.take_media().expect("sole agreed installation");
         let mut display = Some(&mut art);
@@ -640,20 +701,16 @@ fn play<'a>(
         let roster: Vec<_> = seats
             .iter()
             .map(|&(_, id)| {
-                if id == wire.remote.peer {
+                if id != wire.local.peer {
                     PlayerType::Local
                 } else {
-                    PlayerType::Remote(id)
+                    PlayerType::Remote(0)
                 }
             })
             .collect();
-        let mut producer = InputSession::<()>::new(
-            &roster,
-            MAX_PREDICTION,
-            source.clone(),
-            link.port(wire.remote.peer),
-        )
-        .map_err(history_error)?;
+        let mut producer =
+            InputSession::<()>::new(&roster, MAX_PREDICTION, source.clone(), link.port(1))
+                .map_err(history_error)?;
         let deadline = Instant::now() + SYNC_TIMEOUT;
         while (
             history.poll().map_err(history_error)?,
@@ -665,8 +722,24 @@ fn play<'a>(
             }
             std::thread::yield_now();
         }
+        let sources = wire
+            .remotes()
+            .map(|owner| Source {
+                owner,
+                slots: producer
+                    .local_slots()
+                    .enumerate()
+                    .filter_map(|(index, slot)| {
+                        (seats[usize::from(slot - 1)].1 == owner.peer).then_some((slot, index))
+                    })
+                    .collect(),
+            })
+            .collect();
         let mut inputs = Inputs {
             peers,
+            sources,
+            next_source: 0,
+            row: [Sample::default(); MAX_SLOTS],
             producer,
             sent: false,
             missing: None,
@@ -842,7 +915,7 @@ fn play<'a>(
                 }
             }
             if predict {
-                // Withhold both datagrams until the speculative step is complete.
+                // Withhold the entire row until the speculative step is complete.
                 deliver(history.tick())?;
             }
             if run.forward == tick {
@@ -907,7 +980,7 @@ fn play<'a>(
         if paced {
             wire.nonblocking(false).map_err(|e| e.phase("complete"))?;
         }
-        wire.exchange(Phase::Done, &[], 0)
+        wire.exchange(Phase::Done, &[])
             .map_err(|e| e.phase("complete"))?;
         receipt.hud_trace = hud_trace;
         // Live publication survives a later fault; only a complete run reports a winner.

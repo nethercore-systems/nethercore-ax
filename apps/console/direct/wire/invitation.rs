@@ -128,15 +128,15 @@ fn private_tickets() {
         tickets.read_exact(&mut bytes).unwrap();
         let b = Wire::connect(join, bytes, start).unwrap();
         assert_eq!([a.slot, b.slot], first);
-        assert_eq!(a.remote, b.local);
-        assert!(a.local == b.remote);
+        assert_eq!(a.links[0].remote, b.local);
+        assert_eq!(a.local, b.links[0].remote);
         assert_eq!(
-            a.socket.peer_addr().unwrap(),
-            b.socket.local_addr().unwrap()
+            a.links[0].socket.peer_addr().unwrap(),
+            b.links[0].socket.local_addr().unwrap()
         );
         assert_eq!(
-            b.socket.peer_addr().unwrap(),
-            a.socket.local_addr().unwrap()
+            b.links[0].socket.peer_addr().unwrap(),
+            a.links[0].socket.local_addr().unwrap()
         );
         assert_ne!(last, Some(a.local.session));
         last = Some(a.local.session);
