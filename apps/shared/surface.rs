@@ -513,7 +513,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                     opacity,
                     alpha_cutoff: m.alpha_cutoff.unwrap_or_default(),
                     flags,
-                    maps: m.maps,
+                    maps: m.maps.map(|id| id as u16),
                     emissive: m.emissive,
                     ..Default::default()
                 },

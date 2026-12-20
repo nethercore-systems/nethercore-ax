@@ -125,7 +125,10 @@ pub struct Surface {
     /// Extra light proportional to the painted surface, controlled by Game.
     pub glow: f32,
     pub alpha_cutoff: f32,
-    pub maps: [u32; 4],
+    // Two pairs per Uint32 lane in mesh.wgsl, sharing one vertex location.
+    pub maps: [u16; 4],
+    /// Top-left pixel x, y, width, height. All zeros keep the authored UVs.
+    pub source: [u16; 4],
     pub flags: u32,
     /// Authored linear light, independent of base color and vertex tint.
     pub emissive: [f32; 3],

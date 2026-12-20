@@ -199,6 +199,47 @@ ax.mesh("spark", sparkWorld, {
 })
 ```
 
+Use one textured card for several impacts. For a 512×384 sheet with four columns of 128×128 cells, the spark in column three, row three starts at pixel (256,256). Declare the card in `[meshes]`. Its glTF base image supplies the sheet. A HUD atlas declaration is unnecessary.
+
+```luau
+ax.mesh("flash", world, nil, {source={256,256,128,128}})
+```
+
+Pass `source={x,y,width,height}` in the final options table, after the material or after the clip and time. Use whole pixels from the top left, starting at zero, and positive extents inside the image. AX maps UV (0,0) through (1,1) onto that rectangle for every active map and clamps to its edge texels. Omit `source` for normal repeating UVs. The card needs one mapped primitive. A hierarchy can place it repeatedly. Image numbers on different primitives are independent.
+
+For moving cameras, start with an XY card facing +Z with corners at (±1,±1). Here the camera is level, looking toward the origin from the direction `{sin(yaw),0,cos(yaw)}`. Call this from each view's draw with that camera's yaw. The half-size is in metres.
+
+```luau
+local function puff(x, y, z, yaw, radius, cell, alpha, spark)
+    local c, s = math.cos(yaw), math.sin(yaw)
+    local pose = {radius*c,0,-radius*s, 0,radius,0, s,0,c, x,y,z}
+    local region = {128*(cell%4), 128*(cell//4), 128, 128}
+    local paint = {base_map=1, opacity=alpha}
+    if spark then
+        paint.base, paint.emission, paint.emissive_map = 0, {4,2,1}, 1
+        paint.blend = "additive"
+    end
+    ax.mesh("flash", pose, paint, {source=region, cast_shadow=false})
+end
+```
+
+In `update`, record the contact position and birth tick once per impact in the game sample. For a trail, save a few positions along the moving path with their own ticks. Replace the oldest when full. In `draw`, read each corrected record and skip expired ones. For example, use the first eight cells for expanding smoke and a short spark on top.
+
+```luau
+local age = now - hit.tick
+if age >= 0 and age < 48 then
+    puff(hit.x, hit.y+age*0.012, hit.z, yaw, 0.2+age*0.01, age//6, 1-age/48, false)
+    if age < 6 then puff(hit.x, hit.y, hit.z, yaw, 0.45, 10, 1-age/6, true) end
+    local t = age / 120
+    for i = -1, 1 do
+        ax.mesh("chip", {0.03,0,0, 0,0.03,0, 0,0,0.03,
+            hit.x+i*t, hit.y+1.8*t-4.9*t*t, hit.z}, 0xffbc52)
+    end
+end
+```
+
+Declare `chip` as a small fragment mesh. The same record drives the flash and fragments on both cameras. Correction replays update, so a retracted hit leaves no emitter to stop. Each source rectangle adds four mesh work units. The Luau calculations and each submission also share the 25,000 work units per view. Check `graphics.last_frame.draw_work` and `blended_instances` with `check-texture`.
+
 The default `blend="alpha"` covers the background in proportion to the final opacity. With `blend="additive"`, opacity scales the light added to the background. A spark behind smoke looks dimmer. A solid wall hides both.
 
 AX orders the layers for each camera. At equal depths the later call appears on top. Sorting uses the center of each primitive’s bounds along the view direction, including joint motion. Intersecting sheets and triangles inside one primitive can still appear out of order. Split large crossing surfaces into separate parts or use cutouts for hard edges.
@@ -333,7 +374,7 @@ local lamp = pose.Lamp
 * To pin the motion to its targets, use the corresponding `bindings` entry as the key. A unique name plus the targeted node names and properties keeps this binding stable through reorder and resampling. Renames or retargeting can invalidate it. Blank or repeated labels require a binding based on exact motion data and may need rebinding after export. AX reserves `@` followed by 32 hexadecimal digits for bindings.
 * For scenery and repeated props, use `ax.mesh(id, world)`. AX prepares the local matrices once at load. Use `ax.model` when you need attachment transforms, local edits, animation or individual finishes.
 * Before play, check `models.assets.crane.draw_work` in the same report. `mesh` estimates one `ax.mesh` placement. `rest` and `with_clocks` estimate one fully visible `ax.model` call with no options and with clip times, respectively. Multiply by the number on screen. Leave room for Luau, material edits, other objects and the HUD in the [per-view budget](render-measurements.md).
-* A prepared placement costs one unit plus twice the larger of the node count and the number of primitive instances. At rest `ax.model` adds three units per node to return the pose. With node controls or clip sampling it instead costs one plus six per node, four per visible primitive and one per clip slot and channel visited. Add 27 units for the shared material row on `ax.mesh` or on `ax.model` with positive glow or material controls. An explicit RGB `emission` or `emissive_map` adds four more on `ax.mesh`.
+* A prepared placement costs one unit plus twice the larger of the node count and the number of primitive instances. At rest `ax.model` adds three units per node to return the pose. With node controls or clip sampling it instead costs one plus six per node, four per visible primitive and one per clip slot and channel visited. Add 27 units for the shared material row on `ax.mesh` or on `ax.model` with positive glow or material controls. An explicit RGB `emission` or `emissive_map` adds four more on `ax.mesh`. A [source rectangle](#draw-smoke-and-sparks) adds another four.
 * Run `ax-console draw game.axrom --session session.json --ticks 2 --neutral --out cost` and check `limits.draw_work` in `cost/report.json` for actual usage per view. [Read the breakdown](console.md#local-views) in `limits.draw_breakdown` to see which calls used that allowance, even when a view failed. For a large library, also check [`limits.load`](console.md#load-cost) before adding more models. With `check-texture`, compare `graphics.last_frame.draw_work`, `instances`, `indexed_draws` and `triangle_pixels`. The renderer shares geometry and image uploads and groups compatible draws automatically.
 
 ### Switch a display or tint a uniform

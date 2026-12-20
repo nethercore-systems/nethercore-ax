@@ -75,6 +75,28 @@ pub(super) unsafe fn draw_row(l: State, call: &'static str, row: i64, cost: u32,
     unsafe { record(l, Operation::Draw(call, row), cost, remaining) }
 }
 
+// Only the trusted wrapper supplies these image dimensions. Never echo a
+// guest table or exception in a standalone Console diagnostic.
+pub(super) unsafe fn source_fault(l: State) -> ! {
+    unsafe {
+        if let Some(capture) = ffi::lua_getthreaddata(l).cast::<Capture>().as_ref() {
+            if capture.limits_only {
+                location(l);
+            }
+            capture.draw_fault.set(Some(if ffi::lua_gettop(l) == 3 {
+                format!(
+                    "ax.mesh source needs {{x,y,width,height}} in whole pixels inside {}x{}",
+                    ffi::lua_tonumber(l, 2),
+                    ffi::lua_tonumber(l, 3)
+                )
+            } else {
+                "ax.mesh source requires a single mapped primitive".into()
+            }));
+        }
+        ffi::luaL_error(l, c"invalid mesh source".as_ptr())
+    }
+}
+
 pub(super) unsafe fn light_limit(l: State, kind: &str, count: usize, limit: usize) -> ! {
     unsafe {
         if let Some(capture) = ffi::lua_getthreaddata(l).cast::<Capture>().as_ref() {

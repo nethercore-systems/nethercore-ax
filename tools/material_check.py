@@ -59,6 +59,7 @@ def swatches(slot, tick, mapped, pixel, side, fault=''):
                    shade(packed=rough,rough=.75), shade(), shade(packed=metal,metal=1), shade(emitter=True,strength=2),
                    shade(WHITE,ORM,emitter=True,metal=.6,strength=2,spec=slot), shade(base,ORM,emitter=True,metal=.6,strength=2,spec=slot),
                    shade(base,ORM,True,True,True,.75,emitter=True,metal=.6,strength=2,spec=slot), CLEAR, shade(metal=1), (0,1,1,1),
+                   shade(base if fault == 'whole-sheet' else BASE[2*slot]),
                    shade(base,strength=1 if tick else 3), shade(base if tick else WHITE,strength=1), shade(base,strength=1)]
         # Each half-opacity layer reflects the same direct light on black
         # paint. The middle layer adds a spark without obscuring the rear.
@@ -76,7 +77,7 @@ def oracle(root, w, h, tick, mapped):
     span, tile = w//2, h//8
     hdr = bytearray(struct.pack('<4e', *CLEAR)*(w*h))
     faults = 'linear-base gamma-alpha no-tint no-vertex-alpha gamma-g gamma-b linear-emissive paint-light emissive-alpha no-normal gamma-normal no-sign no-mirror ao-direct ao-emission fixed-specular'.split()
-    faults += ['lost-rear', 'dimmed-by-spark']
+    faults += ['lost-rear', 'dimmed-by-spark', 'whole-sheet']
     witnesses = {}
     for slot in range(2):
         for side in (1,-1):
@@ -87,7 +88,7 @@ def oracle(root, w, h, tick, mapped):
                     col = 3-col
                 offsets = []
                 for i, color in enumerate(correct):
-                    x = (i%6-2.5)*.375 if i < 24 else (i-25)*.375
+                    x = (i%6-2.5)*.375 if i < 24 else (i-26)*.375
                     left = int(span/2+x*h/2)-tile//2+col*tile//4
                     top = slot*h+int((.25+i//6*.375)*h/2)-tile//2+row*tile//2
                     at = (top*span+left)*8
@@ -103,16 +104,16 @@ def oracle(root, w, h, tick, mapped):
                             if not close(wrong,right) and gap > witnesses.get(fault,(0,))[0]:
                                 witnesses[fault] = gap,offset,wrong
                     if tick == 0:
-                        for name,i in [('factor-leak',24),('texture-leak',25)]:
-                            assert not close(correct[i],correct[26])
-                            witnesses[name] = 1,offsets[26],correct[i]
+                        for name,i in [('factor-leak',25),('texture-leak',26)]:
+                            assert not close(correct[i],correct[27])
+                            witnesses[name] = 1,offsets[27],correct[i]
     if mapped:
         assert set(faults) <= witnesses.keys(), witnesses.keys()
     bgra = display_frame(root, w, h, tick, hdr)
     # Only the last tile overlaps. Its four draws read no maps.
     counts = [0]*6
     if mapped:
-        counts += [3,1,1,1,1,1, 1,1,1,1,1,1, 2,3,4,0,1, 1,1,1, 0,0,0]
+        counts += [3,1,1,1,1,1, 1,1,1,1,1,1, 2,3,4,0,1, 1,1,1,1, 0,0,0]
     histogram = [2*counts.count(i) for i in range(5)]
     print(w,tick,'reject',list(witnesses),'draws',histogram,'logical loads',2*sum(counts)*tile**2,flush=True)
     return (w,h,tick,hdr,bgra,witnesses,histogram)
@@ -162,6 +163,7 @@ return cart
             (root/'build.axrom').rename(play/(label+'.axrom'))
         if mapped:
             export('invalid',entry.replace('normal=4','normal=10'),geometry)
+            export('outside',entry.replace('view.slot-1, 1, 1','view.slot, 1, 1'),geometry)
             large = mesh()
             large['surface']['images'] = dict(size=[1,4096], layers=[[WHITE]*4096]*33)
             export('pressure',entry,large)
@@ -171,8 +173,9 @@ return cart
         print(name,rom,flush=True)
         write_pickup_inputs(play)
         if mapped:
-            r = run_pickup(console, play, mode='check-texture', out='invalid', backend='Vulkan', cart='invalid', code=4)
-            assert r['phase'] == 'draw' and r['artifacts'] == [] and 'graphics' not in r
+            for bad in ('invalid','outside'):
+                r = run_pickup(console, play, mode='check-texture', out=bad, backend='Vulkan', cart=bad, code=4)
+                assert r['phase'] == 'draw' and r['artifacts'] == [] and 'graphics' not in r
             # The padded upload is larger than the entire temporary pool.
             # The same retained array must span submissions and still fit.
             r = run_pickup(console, play, mode='check-texture', out='pressure', backend='Vulkan', cart='pressure')
