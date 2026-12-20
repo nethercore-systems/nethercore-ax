@@ -24,7 +24,10 @@ pub struct Inputs {
     files: BTreeMap<PathBuf, (usize, [u8; 32])>,
     // Only the editor's own file handles can populate this hint.
     #[serde(skip)]
-    versions: BTreeMap<PathBuf, FileVersion>,
+    versions: BTreeMap<PathBuf, Option<FileVersion>>,
+    // A catalog may read only WAV headers. Never use these for publication.
+    #[serde(skip)]
+    headers: BTreeMap<PathBuf, [u8; 32]>,
 }
 struct Reads {
     root: PathBuf,
@@ -38,9 +41,18 @@ pub(super) fn opened(path: &Path, file: &std::fs::File) {
     READS.with_borrow_mut(|reads| {
         if let Some(job) = reads
             && let Ok(relative) = path.strip_prefix(&job.root)
-            && let Some(stamp) = version(file)
         {
-            job.inputs.versions.insert(relative.to_owned(), stamp);
+            job.inputs
+                .versions
+                .insert(relative.to_owned(), version(file));
+        }
+    });
+}
+
+pub(super) fn observe_headers(name: &str, digest: [u8; 32]) {
+    READS.with_borrow_mut(|reads| {
+        if let Some(job) = reads {
+            job.inputs.headers.insert(name.into(), digest);
         }
     });
 }
@@ -97,10 +109,28 @@ struct FileVersion {
 }
 
 fn version(file: &std::fs::File) -> Option<FileVersion> {
+    // Linux can stamp several writes with the same coarse clock tick.
+    // Only reuse a change time that was already past when we sampled it.
+    #[cfg(target_os = "linux")]
+    let tick = {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: ts is writable and remains live for the duration of the call.
+        if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) } != 0 {
+            return None;
+        }
+        ts
+    };
     let meta = file.metadata().ok()?;
     #[cfg(unix)]
     let (changed, identity) = {
         use std::os::unix::fs::MetadataExt;
+        #[cfg(target_os = "linux")]
+        if (meta.ctime(), meta.ctime_nsec()) >= (tick.tv_sec, tick.tv_nsec) {
+            return None;
+        }
         (
             meta.ctime()
                 .wrapping_mul(1_000_000_000)
@@ -110,25 +140,66 @@ fn version(file: &std::fs::File) -> Option<FileVersion> {
     };
     #[cfg(windows)]
     let (changed, identity) = {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
+            Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, ReOpenFile},
+            System::{
+                IO::DeviceIoControl,
+                Ioctl::{FSCTL_READ_FILE_USN_DATA, USN_RECORD_V2},
+            },
         };
-        let mut info = FILE_BASIC_INFO::default();
-        // SAFETY: file stays open, info has the requested layout and size.
-        if unsafe {
-            GetFileInformationByHandleEx(
+        // Windows can give consecutive saves the same timestamps, and
+        // coalesces writes under one sequence number until the writer closes.
+        // Query this file only. With an active writer, skip the cache.
+        // SAFETY: the original file stays open. Own the new handle only on success.
+        let handle = unsafe {
+            ReOpenFile(
                 file.as_raw_handle(),
-                FileBasicInfo,
-                (&raw mut info).cast(),
-                size_of::<FILE_BASIC_INFO>() as u32,
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                0,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // SAFETY: ReOpenFile returned a fresh handle that we close on scope exit.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        // Leave room for the variable-length UTF-16 file name after the record.
+        #[repr(C)]
+        struct Record {
+            info: USN_RECORD_V2,
+            name: [u16; 255],
+        }
+        let mut record = Record {
+            info: USN_RECORD_V2::default(),
+            name: [0; 255],
+        };
+        let mut bytes = 0;
+        // SAFETY: both the handle and the aligned output buffer live through
+        // this synchronous call. No pointers in the result are dereferenced.
+        if unsafe {
+            DeviceIoControl(
+                handle.as_raw_handle(),
+                FSCTL_READ_FILE_USN_DATA,
+                std::ptr::null(),
+                0,
+                (&raw mut record).cast(),
+                size_of::<Record>() as u32,
+                &mut bytes,
+                std::ptr::null_mut(),
             )
         } == 0
-            || info.ChangeTime == 0
+            || bytes < size_of::<USN_RECORD_V2>() as u32
         {
             return None;
         }
-        (info.ChangeTime, info.CreationTime as u64)
+        let info = record.info;
+        if info.MajorVersion != 2 || info.Usn == 0 {
+            return None;
+        }
+        (info.Usn, info.FileReferenceNumber)
     };
     #[cfg(not(any(windows, unix)))]
     let (changed, identity) = None?;
@@ -184,6 +255,7 @@ impl Inputs {
     pub fn verify_for_refresh(&mut self, root: &Path, limits: SourceLimits) -> Result<(), String> {
         let ((), checked) = Self::record(root, || self.verify(root, limits))?;
         self.versions = checked.versions;
+        self.headers = checked.headers;
         Ok(())
     }
 
@@ -228,6 +300,13 @@ impl Inputs {
                     "limit",
                     format!("{name} exceeds the import allowance"),
                 ));
+            }
+            if READS.with_borrow(Option::is_some)
+                && super::streams::source_name(&name)
+                && let Some(headers) =
+                    super::streams::wav_headers(root, &name, limits, Work::default())?
+            {
+                observe_headers(&name, headers);
             }
             verify_content(&file, &name, *size, expected)?;
         }
@@ -370,14 +449,13 @@ impl Buffer {
         };
         // Observe exact inputs, including sidecars chosen by glTF. WAV
         // validation visits only the headers. Export checks the full file.
-        let (meshes, mut inputs) = Inputs::record(&buffer.root, || {
+        let (meshes, inputs) = Inputs::record(&buffer.root, || {
             let limit = sources.artwork_bytes;
             super::skies::pack(&buffer.root, &buffer.declarations.skies, limit, None)?;
             super::pack_atlases(&buffer.root, &buffer.declarations.atlases, limit, None)?;
             buffer.recordings(Work::default())?;
             buffer.visit_meshes(visit)
         })?;
-        inputs.files.retain(|path, _| artwork(path));
         buffer.dependencies = inputs;
         Ok((buffer, meshes))
     }
@@ -398,7 +476,12 @@ impl Buffer {
             .trackers
             .iter()
             .map(|(id, name)| (Path::new(name), Some(("trackers", id))));
-        let art = self.dependencies.files.keys().map(|p| (p.as_path(), None));
+        let art = self
+            .dependencies
+            .files
+            .keys()
+            .filter(|path| artwork(path))
+            .map(|p| (p.as_path(), None));
         for (relative, audio) in streams.chain(trackers).chain(art) {
             if current.contains_key(relative) {
                 continue;
@@ -418,27 +501,45 @@ impl Buffer {
                     None => e,
                 })?;
             let changed =
-                state.is_none() || state.as_ref() != self.dependencies.versions.get(relative);
-            if let Some(v) = state {
-                current.insert(relative.to_owned(), v);
-            }
-            if let Some((size, digest)) = self.dependencies.files.get(relative) {
-                if saving || changed {
-                    verify_content(&self.root.join(relative), &name, *size, digest).map_err(
-                        |mut e| {
-                            if e.code == "invalid" {
-                                e.detail.push_str(". Refresh Assets.");
-                            }
-                            e
-                        },
-                    )?;
+                state.is_none() || Some(&state) != self.dependencies.versions.get(relative);
+            current.insert(relative.to_owned(), state);
+            let check = || {
+                let (size, digest) = self
+                    .dependencies
+                    .files
+                    .get(relative)
+                    .ok_or("missing source digest")?;
+                verify_content(&self.root.join(relative), &name, *size, digest)
+            };
+            if audio.is_some() {
+                // Reuse the validation for a recording open in another app
+                // if the bytes used by the catalog are still the same.
+                if changed && !audio_changed {
+                    audio_changed = match self.dependencies.headers.get(relative) {
+                        Some(old) => {
+                            super::streams::wav_headers(&self.root, &name, self.sources, work)
+                                .ok()
+                                .flatten()
+                                .as_ref()
+                                != Some(old)
+                        }
+                        None => check().is_err(),
+                    };
                 }
-            } else {
-                audio_changed |= changed;
+            } else if saving || changed {
+                check().map_err(|mut e| {
+                    if e.code == "invalid" {
+                        e.detail.push_str(". Refresh Assets.");
+                    }
+                    e
+                })?;
             }
         }
         if audio_changed {
-            self.recordings(work)?;
+            let ((), inputs) = Inputs::record(&self.root, || self.recordings(work))?;
+            self.dependencies.files.retain(|path, _| artwork(path));
+            self.dependencies.files.extend(inputs.files);
+            self.dependencies.headers = inputs.headers;
         }
         self.dependencies.versions = current;
         Ok(())
@@ -709,9 +810,8 @@ impl Project {
         Ok(())
     }
 
-    /// Adopt a successful import's verified artwork without losing live edits.
-    pub fn refresh_artwork(&self, mut inputs: Inputs) {
-        inputs.files.retain(|path, _| artwork(path));
+    /// Adopt a successful import's verified assets without losing live edits.
+    pub fn refresh_artwork(&self, inputs: Inputs) {
         self.0.borrow_mut().dependencies = inputs;
     }
 

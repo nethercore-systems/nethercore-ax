@@ -492,15 +492,11 @@ impl fmt::Display for StreamReport {
 
 // Select by bytes on the same regular file we consume. A PCM master may be
 // much larger than a source we must retain and decode in the editor.
-fn read_source(
+fn open_source(
     root: &Path,
-    input: &Input,
+    name: &str,
     limits: super::SourceLimits,
-    decoded: &mut usize,
-    catalog: bool,
-    meter: document::Work,
-) -> Result<(Source, usize), Diagnostic> {
-    let name = &input.name;
+) -> Result<(std::fs::File, usize, bool), Diagnostic> {
     let path = super::source_path(root, name)?;
     let (file, len, pcm) = super::with_input(&path, format_args!("{name}:1"), |mut file| {
         let len = file.metadata()?.len();
@@ -523,15 +519,40 @@ fn read_source(
             "recording exceeds input allowance; shorten audio",
         ));
     }
-    let size = len as usize;
+    Ok((file, len as usize, pcm))
+}
+
+pub(super) fn wav_headers(
+    root: &Path,
+    name: &str,
+    limits: super::SourceLimits,
+    meter: document::Work,
+) -> Result<Option<[u8; 32]>, Diagnostic> {
+    let (file, size, pcm) = open_source(root, name, limits)?;
+    if !pcm {
+        return Ok(None);
+    }
+    Ok(Some(
+        wav::Wave::open(file, size, limits.input_bytes, true, meter)?.header_digest(),
+    ))
+}
+
+fn read_source(
+    root: &Path,
+    input: &Input,
+    limits: super::SourceLimits,
+    decoded: &mut usize,
+    catalog: bool,
+    meter: document::Work,
+) -> Result<(Source, usize), Diagnostic> {
+    let name = &input.name;
+    let (file, size, pcm) = open_source(root, name, limits)?;
     let source = if pcm {
-        Source::Wave(wav::Wave::open(
-            file,
-            size,
-            limits.input_bytes,
-            catalog,
-            meter,
-        )?)
+        let wave = wav::Wave::open(file, size, limits.input_bytes, catalog, meter)?;
+        if catalog {
+            document::observe_headers(name, wave.header_digest());
+        }
+        Source::Wave(wave)
     } else {
         meter.reserve(size)?;
         *decoded = decoded.checked_sub(size).ok_or(MEMORY)?;

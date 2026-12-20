@@ -273,6 +273,15 @@ impl Wave {
         })
     }
 
+    // In catalog mode the reader has hashed every structural byte and
+    // skipped the sample and metadata payloads.
+    pub(super) fn header_digest(&self) -> [u8; 32] {
+        let Samples::Wav(pcm) = &self.samples else {
+            unreachable!()
+        };
+        pcm.input.1.clone().finalize().into()
+    }
+
     pub(super) fn finish(&mut self) -> Result<Option<[u8; 32]>, &'static str> {
         match &mut self.samples {
             Samples::Wav(pcm) => pcm.finish(),
