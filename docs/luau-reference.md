@@ -1,9 +1,5 @@
 # Luau author reference
 
-For subtle detail on wet glass, keep the [normal map scale](https://github.com/KhronosGroup/glTF/blob/main/specification/2.0/schema/material.normalTextureInfo.schema.json) in the glTF. A scale near 0.15 softens the surface. Zero leaves it smooth. Adjust `occlusionTexture.strength` from 0 to 1 to control indirect shading. Neither setting rewrites the image. The [thin glass profile](https://github.com/nethercore-systems/nethercore-ax/blob/main/docs/adr/0003-rendering-and-shader-contract.md#ax-gltf-material-profile) fixes IOR at 1.5. AX diagnoses `KHR_materials_ior` on import.
-
-Use [KHR_materials_specular](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_specular) for plastic, glass or painted surfaces. Set `specularFactor` from 0 to 1. The strength texture uses **alpha**. The tint texture uses **sRGB color** and multiplies the linear `specularColorFactor`. They can share an image. Metal still reflects the base color. In Workshop’s ROM inspector, layer zero means the value comes from the factor alone.
-
 AX has three host-selected profiles. Start with the profile that runs your code. Run commands from the repository root.
 
 ## Standard library
@@ -265,6 +261,10 @@ Run `ax-devkit inspect rom game.axrom` to check factors, sides, sampling, clips 
 | Emissive | sRGB light independent of the paint. Ignore alpha. |
 
 For a lit screen, connect the same image to Base Color and Emission or give the screen its own emissive image. AX keeps the linear emissive factor including `KHR_materials_emissive_strength`. The same image can appear twice in `maps` and occupy one layer. A tube can emit a constant color without any textures. To replace a finish in Game, use `{base=0, emission={0.7,0.93,1}}` for a light on black paint, or `{base_map=1, orm=2, normal=3, emissive_map=4, emission=0.5}` for four assigned layers with half-strength emission. See [material fields and defaults](render-measurements.md#pickup-material-v1-standard-slots-43).
+
+For subtle detail on wet glass, keep the [normal map scale](https://github.com/KhronosGroup/glTF/blob/main/specification/2.0/schema/material.normalTextureInfo.schema.json) in the glTF. A scale near 0.15 softens the surface. Zero leaves it smooth. Adjust `occlusionTexture.strength` from 0 to 1 to control indirect shading. Neither setting rewrites the image. The [thin glass profile](https://github.com/nethercore-systems/nethercore-ax/blob/main/docs/adr/0003-rendering-and-shader-contract.md#ax-gltf-material-profile) fixes IOR at 1.5. AX diagnoses `KHR_materials_ior` on import.
+
+Use [KHR_materials_specular](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_specular) for plastic, glass or painted surfaces. Set `specularFactor` from 0 to 1. The strength texture uses **alpha**. The tint texture uses **sRGB color** and multiplies the linear `specularColorFactor`. They can share an image. Metal still reflects the base color. In Workshop’s ROM inspector, layer zero means the value comes from the factor alone.
 
 Use [KHR_texture_transform](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_texture_transform) to tile, rotate or move each map independently. For example, two signs can pick different areas of the same sheet. The extension’s `texCoord` overrides the texture’s UV set. All active maps on one material must select the same set. A Game material replacement or pixel `source` rectangle uses the mesh coordinates directly.
 

@@ -328,9 +328,10 @@ The optional [glTF specular extension](https://github.com/KhronosGroup/glTF/tree
 multiplies the color factor by linearized texture RGB and the strength
 factor by texture alpha. At fixed IOR 1.5, clamp 0.04 times the tint to one,
 then multiply by strength. Use strength alone at grazing incidence.
-Apply this weighting to direct highlights and the filtered sky. The largest
-dielectric reflection channel determines how much light remains for diffuse
-color and transmission. A fully metallic surface is unaffected.
+Apply this weighting to direct highlights and the filtered sky. For diffuse
+color and transmission, use the largest dielectric channel in AX’s usual
+metallic mix. A white map at unit strength has the same effect as omitting
+the extension. A fully metallic surface is unaffected.
 
 [Per-instance glow](luau-reference.md#use-a-blender-material) adds evaluated paint
 times strength to imported emission. A replacement table supplies its own factors.
