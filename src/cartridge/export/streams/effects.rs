@@ -1,7 +1,7 @@
 //! Effect directory and per-ID receipts. Aliases point at their first owner,
 //! so a different loop neither re-encodes nor retains a second sample.
-use super::{Input, STEP, wav::Wave};
-use crate::cartridge::{qoa, samples};
+use super::{Input, MEMORY, wav::Wave};
+use crate::cartridge::{MAX_PACKAGED_BYTES, qoa, samples};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt};
 
@@ -100,9 +100,8 @@ impl<'a> Effects<'a> {
         input: &'a Input,
         id: &str,
         wave: &mut Wave,
-        work: &mut usize,
         source: (usize, usize),
-        output: Option<&mut Vec<u8>>,
+        output: Option<(&mut Vec<u8>, usize)>,
     ) -> Result<Option<[u8; 32]>, &'static str> {
         let super::Target::Sample(rate) = input.target else {
             unreachable!()
@@ -112,20 +111,24 @@ impl<'a> Effects<'a> {
         if input.range.end > spec.frames {
             return Err("loop exceeds output sample duration");
         }
+        let Some((v, available)) = output else {
+            return Ok(None);
+        };
         let key = (input.name.as_str(), spec.rate, spec.channels);
         let index = self.report.assets.len();
         let mut bytes = Vec::new();
         let owner = if let Some(&owner) = self.recipes.get(&key) {
             owner
         } else {
-            let frames = spec.frames.max(wave.frames) as usize;
-            let blocks = (frames * spec.channels as usize).div_ceil(STEP as usize);
-            *work = work
-                .checked_sub(blocks)
-                .ok_or("conversion allowance exceeded; shorten audio or share settings")?;
-            if output.is_none() {
-                self.recipes.insert(key, index);
-                return Ok(None);
+            // QOA is fixed-rate and stored verbatim. Check the chosen output
+            // before spending time on an effect that cannot fit even by itself.
+            if spec.encoded_len() > MAX_PACKAGED_BYTES {
+                return Err(
+                    "QOA alone exceeds the 16 MiB cartridge. Use [streams], reduce sample_rate or choose mono",
+                );
+            }
+            if spec.encoded_len() > available {
+                return Err(MEMORY);
             }
             bytes = wave.sample(spec)?;
             digest = wave.finish()?;
@@ -136,7 +139,12 @@ impl<'a> Effects<'a> {
             self.recipes.insert(key, owner);
             owner
         };
-        let Some(v) = output else { return Ok(None) };
+        let row = 1 + id.len() + 4 + 8;
+        let added = row + if owner == index { 4 + bytes.len() } else { 0 };
+        if bytes.capacity() + added > available {
+            return Err(MEMORY);
+        }
+        v.try_reserve(added).map_err(|_| MEMORY)?;
         let at = v.len();
         v.push(id.len() as u8);
         v.extend(id.as_bytes());

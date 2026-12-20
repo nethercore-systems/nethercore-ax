@@ -475,6 +475,9 @@ fn malformed_and_retry() {
     };
     for name in [
         "../song.it",
+        "audio/../song.it",
+        "audio//song.it",
+        "audio/aux/song.it",
         "dir\\song.it",
         "c:foo.it",
         "aux.it",
@@ -604,6 +607,11 @@ fn aliases_and_catalog() {
     );
     config("c='a.mod'\nb='b.mod'\na='a.mod'");
     assert_eq!(build(dir).unwrap().bytes(), first.bytes());
+    fs::create_dir_all(dir.join("audio/scores")).unwrap();
+    let changed = dir.join("audio/scores/b.mod");
+    fs::rename(dir.join("b.mod"), &changed).unwrap();
+    config("c='a.mod'\nb='audio/scores/b.mod'\na='a.mod'");
+    assert_eq!(build(dir).unwrap().bytes(), first.bytes());
     let limits = Limits {
         input_bytes: 8192,
         history_bytes: 8192,
@@ -612,9 +620,9 @@ fn aliases_and_catalog() {
     let (vm, _lease) = project.grant(Access::Edit).unwrap();
     vm.run(|lua| lua.load(r#"
         local assets = project.list().assets
-        assert(assets.a == 'a.mod' and assets.b == 'b.mod' and assets.pickup == 'mesh.json')
+        assert(assets.a == 'a.mod' and assets.b == 'audio/scores/b.mod' and assets.pickup == 'mesh.json')
         local d = project.read('ax.toml')
-        local ok, err = project.edit('ax.toml', d.revision, (string.gsub(d.source, 'b.mod', 'a.mod')))
+        local ok, err = project.edit('ax.toml', d.revision, (string.gsub(d.source, 'audio/scores/b.mod', 'a.mod')))
         assert(not ok and err.code == 'scope')
     "#).exec()).unwrap();
     let b = Budgets::new(32 << 20);
@@ -627,7 +635,6 @@ fn aliases_and_catalog() {
         rom.tracker("b").unwrap()
     ));
     assert_eq!(rom.mesh().unwrap().id, "pickup");
-    let changed = dir.join("b.mod");
     fs::write(&changed, vec![0; 8193]).unwrap();
     assert_eq!(project.reload().unwrap_err().code, "limit");
     *song.last_mut().unwrap() ^= 1;
