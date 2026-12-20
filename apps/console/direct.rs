@@ -4,11 +4,12 @@ mod wire;
 
 use super::*;
 use ax_core::{
+    MAX_PREDICTION,
     game::Context,
     peer::{Installation, Peers, Setup},
 };
 use ggrs::SessionState;
-use std::{cell::RefCell, path::Path, rc::Rc};
+use std::path::Path;
 #[cfg(windows)]
 pub(super) use wire::Invitation;
 use wire::Phase;
@@ -26,31 +27,6 @@ enum Sink {
     Texture,
 }
 
-#[derive(Default)]
-struct Link {
-    inbox: [Vec<(u8, Message)>; 2],
-    peak: usize,
-    overflow: bool,
-}
-
-struct Port(u8, Rc<RefCell<Link>>);
-impl NonBlockingSocket<u8> for Port {
-    fn send_to(&mut self, msg: &Message, to: &u8) {
-        let mut link = self.1.borrow_mut();
-        let queue = &mut link.inbox[usize::from(*to)];
-        if queue.len() == 64 {
-            link.overflow = true;
-            return;
-        }
-        queue.push((self.0, msg.clone()));
-        let queued = queue.len();
-        link.peak = link.peak.max(queued);
-    }
-    fn receive_all_messages(&mut self) -> Vec<(u8, Message)> {
-        std::mem::take(&mut self.1.borrow_mut().inbox[usize::from(self.0)])
-    }
-}
-
 #[derive(Default, Serialize)]
 pub(super) struct Receipt {
     slot: u8,
@@ -58,6 +34,7 @@ pub(super) struct Receipt {
     sent_bytes: usize,
     received_bytes: usize,
     queue_peak: usize,
+    peak_unconfirmed: Frame,
     max_step_us: u128,
     elapsed_us: u128,
     publications: u32,
@@ -220,6 +197,7 @@ pub(super) fn prepare<'a>(
         installation: setup,
         ticks,
         late,
+        paced: samples.is_empty() && late.is_none(),
         samples,
     })
 }
@@ -290,32 +268,110 @@ fn history_error(_: GgrsError) -> Failure {
     Failure::host("peer_history", "peer")
 }
 
-// GGRS exposes local submission, not a remote sample setter. This endpoint
-// only produces trusted messages. Its state is (), never a second Game.
-fn exchange_input(
-    wire: &mut Wire,
-    peers: &mut Peers<'_>,
-    producer: &mut InputSession<()>,
-    frame: Frame,
-    packet: &[u8],
-) -> Result<()> {
-    let bytes = wire.exchange(Phase::Input, packet)?;
-    let batch = peers
-        .receive(wire.remote, frame, &bytes)
-        .map_err(|reason| Failure::input("peer_packet", "peer").detail(reason.into()))?;
-    let (requests, _) = producer
-        .step(batch.first, peers.schema(), batch.samples())
-        .map_err(history_error)?;
-    for request in requests {
-        match request {
-            GgrsRequest::SaveGameState { cell, frame } => cell.save(frame, Some(()), None),
-            GgrsRequest::LoadGameState { cell, .. } => cell
-                .load()
-                .ok_or_else(|| Failure::host("peer_checkpoint", "peer"))?,
-            GgrsRequest::AdvanceFrame { .. } => (),
+// Only validated input goes to the state-free GGRS endpoint. It never
+// executes Game. Its tick is also the next remote row we need on the wire.
+struct Inputs<'a> {
+    peers: Peers<'a>,
+    producer: InputSession<()>,
+    // A stalled local tick has already been sent. Retain only its wire size.
+    sent: Option<usize>,
+    missing: Option<Instant>,
+}
+
+impl Inputs<'_> {
+    fn accept(&mut self, wire: &Wire, frame: Frame, bytes: &[u8]) -> Result<()> {
+        let batch = self
+            .peers
+            .receive(wire.remote, frame, bytes)
+            .map_err(|reason| Failure::input("peer_packet", "peer").detail(reason.into()))?;
+        let (requests, _) = self
+            .producer
+            .step(batch.first, self.peers.schema(), batch.samples())
+            .map_err(history_error)?;
+        for request in requests {
+            match request {
+                GgrsRequest::SaveGameState { cell, frame } => cell.save(frame, Some(()), None),
+                GgrsRequest::LoadGameState { cell, .. } => cell
+                    .load()
+                    .ok_or_else(|| Failure::host("peer_checkpoint", "peer"))?,
+                GgrsRequest::AdvanceFrame { .. } => (),
+            }
+        }
+        if self.producer.tick() != batch.first + 1 {
+            return Err(Failure::host("peer_stall", "peer").detail(format!(
+                "Input producer did not advance at tick {}.",
+                batch.first
+            )));
+        }
+        Ok(())
+    }
+
+    fn exchange(&mut self, wire: &mut Wire, frame: Frame, packet: &[u8]) -> Result<bool> {
+        let bytes = wire.exchange(Phase::Input, packet)?;
+        self.accept(wire, frame, &bytes)?;
+        Ok(true)
+    }
+
+    // Stop at the local tick even if the other Console is ahead. This keeps
+    // both the producer and the number of reads bounded by the Game history.
+    fn poll(
+        &mut self,
+        wire: &mut Wire,
+        tick: Frame,
+        packet: Option<&[u8]>,
+        last: bool,
+    ) -> Result<bool> {
+        if let Some(packet) = packet {
+            wire.send(Phase::Input, packet)?;
+            self.sent = Some(packet.len());
+        }
+        let len = self.sent.expect("current sample sent once");
+        let before = self.producer.tick();
+        while self.producer.tick() <= tick {
+            if self.missing.is_some_and(|at| at.elapsed() >= wire::WAIT) {
+                return Err(wire::timeout());
+            }
+            let Some(bytes) = wire.receive(Phase::Input, len)? else {
+                self.missing.get_or_insert_with(Instant::now);
+                // Wait for the last real row before ending the round. On any
+                // other retry, wake GGRS only if there is new input to apply.
+                return Ok(!last && (packet.is_some() || self.producer.tick() > before));
+            };
+            self.accept(wire, tick, &bytes)?;
+            self.missing = None;
+        }
+        Ok(true)
+    }
+}
+
+// Index the GGRS cells by post-update tick. A correction replaces each
+// affected save before we read it. These are handles, never extra VM copies.
+#[derive(Default)]
+struct Boundaries {
+    cells: [Option<ggrs::GameStateCell<Checkpoint>>; MAX_PREDICTION + 1],
+}
+
+impl Boundaries {
+    fn remember(&mut self, first: Frame, requests: &[GgrsRequest<ax_core::Ax<Checkpoint>>]) {
+        for request in requests {
+            if let GgrsRequest::SaveGameState { cell, frame } = request
+                && *frame > first
+            {
+                self.cells[(*frame - 1) as usize % self.cells.len()] = Some(cell.clone());
+            }
         }
     }
-    Ok(())
+
+    fn draw(&self, game: &mut Game, tick: Frame, slot: Option<u8>, screen: Screen) -> Result<View> {
+        if tick + 1 == game.frame() {
+            return Ok(game.draw_at(&[slot], screen)?.remove(0));
+        }
+        let image = self.cells[tick as usize % self.cells.len()]
+            .as_ref()
+            .and_then(|cell| cell.data())
+            .ok_or_else(|| Failure::host("peer_checkpoint", "game"))?;
+        Ok(game.draw_confirmed_for(tick, &image, slot, screen)?)
+    }
 }
 
 pub(super) fn execute<'a>(
@@ -326,7 +382,6 @@ pub(super) fn execute<'a>(
 ) -> Result<()> {
     run.limits["wait_timeout_seconds"] = json!(wire::WAIT.as_secs());
     run.limits["sync_timeout_seconds"] = json!(SYNC_TIMEOUT.as_secs());
-    run.limits["stall_retries"] = json!(0);
     let usage = || Failure::input("usage", "arguments");
     let [
         "peer",
@@ -354,6 +409,11 @@ pub(super) fn execute<'a>(
         [rest @ .., "--check-texture"] => (rest, Sink::Texture),
         _ => (rest, Sink::Rects),
     };
+    let paced = rest == ["--paced"];
+    run.identity["paced"] = json!(paced);
+    if !paced {
+        run.limits["stall_retries"] = json!(0);
+    }
     let graphics = matches!(sink, Sink::Slow | Sink::Texture);
     run.identity["presentation"] = json!(sink);
     if graphics {
@@ -368,7 +428,7 @@ pub(super) fn execute<'a>(
         return Err(Failure::input("texture_tick_range", "ticks"));
     }
     let late = match rest {
-        [] => None,
+        [] | ["--paced"] => None,
         ["--late", n] => Some(
             n.parse::<u16>()
                 .ok()
@@ -393,6 +453,7 @@ pub(super) fn execute<'a>(
             installation,
             ticks,
             late,
+            paced,
             samples,
         },
         dir,
@@ -406,6 +467,7 @@ pub(super) struct Round<'a> {
     installation: Installation<'a>,
     ticks: u16,
     late: Option<u16>,
+    paced: bool,
     samples: Vec<Sample>,
 }
 fn admission(e: String) -> Failure {
@@ -440,6 +502,7 @@ fn play<'a>(
         installation,
         ticks,
         late,
+        paced,
         samples,
     } = round;
     let build = launch::current_hash().map_err(|_| Failure::host("hash_failed", "console"))?;
@@ -461,6 +524,7 @@ fn play<'a>(
     run.identity["owners"] = json!(seats);
     run.identity["local_peer"] = json!(wire.local.peer);
     run.identity["late"] = json!(late);
+    run.identity["prediction_window"] = json!(MAX_PREDICTION);
     // Each spectator draw drains before the next. Only the rectangle lists
     // survive in the initial, predicted and confirmed parts of the receipt.
     let prefix = if matches!(sink, Sink::Rects | Sink::Texture) {
@@ -480,13 +544,13 @@ fn play<'a>(
         confirmed: Vec::with_capacity(prefix),
         ..Default::default()
     };
-    let link = Rc::<RefCell<Link>>::default();
+    let link = link::Link::new(64);
     let result = (|| {
         let mut peers = agree(&mut wire, setup, ticks, late)?;
         receipt.agreed = true;
         let (mut game, mut history) =
             peers
-                .start(Port(wire.local.peer, link.clone()))
+                .start(link.port(wire.local.peer))
                 .map_err(|fault| match fault {
                     Fault::Host(_) => Failure::host("peer_start", "game"),
                     other => Failure::from(other),
@@ -512,9 +576,9 @@ fn play<'a>(
         });
         let mut producer = InputSession::<()>::new(
             &roster,
-            WINDOW,
+            MAX_PREDICTION,
             source.clone(),
-            Port(wire.remote.peer, link.clone()),
+            link.port(wire.remote.peer),
         )
         .map_err(history_error)?;
         let deadline = Instant::now() + SYNC_TIMEOUT;
@@ -523,10 +587,19 @@ fn play<'a>(
             producer.poll().map_err(history_error)?,
         ) != (SessionState::Running, SessionState::Running)
         {
-            if link.borrow().overflow || Instant::now() >= deadline {
+            if link.overflow() || Instant::now() >= deadline {
                 return Err(Failure::host("peer_sync", "peer"));
             }
             std::thread::yield_now();
+        }
+        let mut inputs = Inputs {
+            peers,
+            producer,
+            sent: None,
+            missing: None,
+        };
+        if paced {
+            wire.nonblocking(true)?;
         }
         // Spectator observations must stay identical across local window sizes.
         let probe = Screen::new(presentation::CHECK_SIZES[0]);
@@ -543,6 +616,8 @@ fn play<'a>(
         #[cfg(not(windows))]
         let local: Option<u8> = None;
         let route = if local.is_some() {
+            // Keep the usual three ticks of device lead. A larger prediction
+            // ceiling must not add 125 ms to every sound on a healthy link.
             crate::audio::Route::Network(WINDOW)
         } else {
             crate::audio::Route::Silent
@@ -550,10 +625,7 @@ fn play<'a>(
         let mut sound = crate::audio::Output::new(&bank, budgets, Some(wire.slot), route, None)?;
         #[cfg(windows)]
         let mute = sound.as_ref().and_then(crate::audio::Output::mute);
-        // The history owns the corrected boundary. Keep only its cell until
-        // the pending frames have been submitted, so resize needs no input.
-        #[cfg(windows)]
-        let mut corrected: Option<ggrs::GameStateCell<Checkpoint>> = None;
+        let mut saved = Boundaries::default();
         let mut step = |request: PeerFrame<'_>, screen: Screen| -> Result<_> {
             #[cfg(not(windows))]
             let PeerFrame::Tick(sample) = request;
@@ -562,46 +634,56 @@ fn play<'a>(
                 PeerFrame::Tick(sample) => sample,
                 PeerFrame::Redraw { correction } => {
                     let previous = if correction {
-                        let image = corrected
-                            .as_ref()
-                            .and_then(|cell| cell.data())
-                            .ok_or_else(|| Failure::host("peer_checkpoint", "game"))?;
-                        Some(game.draw_previous_for(&image, local, screen)?)
+                        let tick = game.frame() - 2;
+                        Some(saved.draw(&mut game, tick, local, screen)?)
                     } else {
                         None
                     };
-                    return Ok((previous, game.draw_at(&[local], screen)?.pop(), false));
+                    return Ok(Some((
+                        game.frame() - 1,
+                        (previous, game.draw_at(&[local], screen)?.pop(), false),
+                    )));
                 }
             };
             let tick = game.frame();
-            let index = tick as usize;
-            let mut previous = None;
-            let mut current = None;
-            let predict = Some(index as u16) == late;
-            let packet = peers
-                .encode(wire.slot, tick, &source, std::slice::from_ref(sample))
-                .map_err(|_| Failure::input("local_packet", "inputs").at(tick))?;
-            let mut deliver = |frame| {
-                exchange_input(&mut wire, &mut peers, &mut producer, frame, &packet)
-                    .map_err(|e| e.phase("play").at(tick))
+            let predict = late.map(i32::from) == Some(tick);
+            let packet = if inputs.sent.is_none() {
+                Some(
+                    inputs
+                        .peers
+                        .encode(wire.slot, tick, &source, std::slice::from_ref(sample))
+                        .map_err(|_| Failure::input("local_packet", "inputs").at(tick))?,
+                )
+            } else {
+                None
             };
-            if !predict {
-                deliver(history.tick())?;
+            let mut deliver = |frame| {
+                let result = if paced {
+                    inputs.poll(
+                        &mut wire,
+                        frame,
+                        packet.as_deref(),
+                        tick + 1 == i32::from(ticks),
+                    )
+                } else {
+                    inputs.exchange(&mut wire, frame, packet.as_ref().unwrap())
+                };
+                result.map_err(|e| e.phase("play").at(tick))
+            };
+            if !predict && !deliver(history.tick())? {
+                return Ok(None);
             }
             let start = Instant::now();
-            let mut boundary = None;
+            let first = run.last_confirmed.map_or(0, |t| t + 1);
             run.attempts += 1;
+            let restores = run.work.restores;
             let dispatch = game.dispatch_audio(
                 Duration::MAX,
                 1,
                 |f| {
                     let step = history.step(f, &source, std::slice::from_ref(sample))?;
-                    for request in &step.0 {
-                        if let GgrsRequest::SaveGameState { cell, frame } = request
-                            && *frame == tick
-                        {
-                            boundary = Some(cell.clone());
-                        }
+                    if sink != Sink::Disabled {
+                        saved.remember(first, &step.0);
                     }
                     Ok(step)
                 },
@@ -625,57 +707,62 @@ fn play<'a>(
             receipt.max_step_us = receipt.max_step_us.max(start.elapsed().as_micros());
             run.forward = game.frame();
             run.last_confirmed = game.last_confirmed();
-            if link.borrow().overflow
-                || run.forward != tick + 1
-                || (!predict && run.last_confirmed != Some(tick))
+            if link.overflow()
+                || (run.forward == i32::from(ticks) && run.last_confirmed != Some(tick))
+                || (!paced
+                    && (run.forward != tick + 1 || (!predict && run.last_confirmed != Some(tick))))
             {
                 return Err(Failure::host("peer_stall", "peer").at(tick));
             }
+            let confirmed = run.last_confirmed.unwrap_or(-1);
+            receipt.peak_unconfirmed = receipt.peak_unconfirmed.max(run.forward - confirmed - 1);
             let after = late.map(i32::from) == Some(tick - 1);
-            // Throttle ordinary frames, never the prediction/correction pair
-            // or the forward boundary that follows it. No draw inside replay.
-            if sink != Sink::Disabled && (sink != Sink::Slow || index % 2 == 1 || predict || after)
-            {
-                if after {
-                    let image = boundary
-                        .as_ref()
-                        .and_then(|cell| cell.data())
-                        .ok_or_else(|| Failure::host("peer_checkpoint", "game"))?;
-                    if let Some(slot) = local {
-                        previous = Some(game.draw_previous_for(&image, Some(slot), screen)?);
+            let mut previous = None;
+            // Only the explicit delayed-tick control asks for a speculative
+            // spectator picture. Ordinary receipts hash confirmed rows once,
+            // after the whole correction, including a confirmation-only step.
+            let end = if predict { tick } else { confirmed };
+            if sink != Sink::Disabled {
+                for row in first..=end {
+                    if sink == Sink::Slow && row % 2 == 0 && !predict && !after {
+                        continue;
                     }
-                    let view = present(
-                        tick - 1,
-                        false,
-                        game.draw_previous_for(&image, None, probe)?,
-                    )?;
-                    if let Some(trace) = &mut trace {
+                    let speculative = row > confirmed;
+                    let mut draw =
+                        || present(row, speculative, saved.draw(&mut game, row, None, probe)?);
+                    let view = draw()?;
+                    if speculative {
+                        receipt.predict(row, run.last_confirmed, view);
+                    } else if let Some(trace) = &mut trace {
                         receipt.record(trace, view);
                     }
-                }
-                if let Some(slot) = local {
-                    current = Some(game.draw_at(&[Some(slot)], screen)?.remove(0));
-                    #[cfg(windows)]
-                    {
-                        corrected = boundary.filter(|_| after);
+                    if sink == Sink::Texture && (!after || row == tick) {
+                        draw()?;
                     }
-                }
-                let view = present(tick, predict, game.draw_at(&[None], probe)?.remove(0))?;
-                if predict {
-                    receipt.predict(tick, run.last_confirmed, view);
-                } else if let Some(trace) = &mut trace {
-                    receipt.record(trace, view);
-                }
-                if sink == Sink::Texture {
-                    // An immediate independent redraw, without an update or a pacing wait.
-                    present(tick, predict, game.draw_at(&[None], probe)?.remove(0))?;
                 }
             }
             if predict {
                 // Withhold both datagrams until the speculative step is complete.
                 deliver(history.tick())?;
             }
-            Ok((previous, current, predict))
+            if run.forward == tick {
+                // The first real row can correct the entire startup window
+                // without freeing the next tick. Replace the discarded view,
+                // but keep the already sent local sample for that tick.
+                if local.is_none() || run.work.restores == restores {
+                    return Ok(None);
+                }
+            } else {
+                inputs.sent = None;
+            }
+            let mut current = None;
+            if let Some(slot) = local {
+                if after {
+                    previous = Some(saved.draw(&mut game, tick - 1, Some(slot), screen)?);
+                }
+                current = Some(game.draw_at(&[Some(slot)], screen)?.remove(0));
+            }
+            Ok(Some((run.forward - 1, (previous, current, predict))))
         };
         #[cfg(windows)]
         if let Some(events) = window {
@@ -694,8 +781,14 @@ fn play<'a>(
             )?;
         }
         if local.is_none() {
-            for sample in &samples {
-                step(PeerFrame::Tick(sample), probe)?;
+            let origin = Instant::now();
+            for (tick, sample) in samples.iter().enumerate() {
+                if paced {
+                    std::thread::sleep(tick_wait(tick as Frame, origin.elapsed()));
+                }
+                while step(PeerFrame::Tick(sample), probe)?.is_none() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
         }
         if let Some(output) = sound {
@@ -710,6 +803,9 @@ fn play<'a>(
             }
         });
         run.graphics = scene.map(presentation::Scene::finish);
+        if paced {
+            wire.nonblocking(false)?;
+        }
         wire.exchange(Phase::Done, &[])?;
         receipt.hud_trace = hud_trace;
         // Live publication survives a later fault; only a complete run reports a winner.
@@ -726,7 +822,7 @@ fn play<'a>(
     receipt.sent_bytes = wire.sent;
     receipt.received_bytes = wire.received;
     receipt.elapsed_us = wire.started.elapsed().as_micros();
-    receipt.queue_peak = link.borrow().peak;
+    receipt.queue_peak = link.peak();
     run.peer = Some(receipt);
     run.view_charge = charge;
     result

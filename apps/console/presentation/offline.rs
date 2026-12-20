@@ -80,7 +80,8 @@ pub fn play(
 }
 
 pub(super) type Views = (Option<crate::View>, Option<crate::View>, bool);
-type Step<'a> = dyn FnMut(PeerFrame<'_>, Screen) -> Result<Views> + 'a;
+// The actual displayed tick can be the last one again after correction.
+type Step<'a> = dyn FnMut(PeerFrame<'_>, Screen) -> Result<Option<(i32, Views)>> + 'a;
 
 pub(crate) struct Peer<'a> {
     pub slot: u8,
@@ -111,27 +112,34 @@ fn redraw(tick: i32, elapsed: Duration, spent: Duration, required: bool) -> Opti
 }
 
 impl Peer<'_> {
-    // Same eight-tick ceiling as offline. Use the already committed frame as
-    // cursor; never predict more elapsed time while a peer exchange blocks.
+    // Keep the last committed view when the next tick in a catch-up burst
+    // has to wait. Seats::row retains that tick's exact sample for the retry.
     pub(super) fn advance<Id: Copy + Eq>(
         &mut self,
         first: i32,
         elapsed: Duration,
         seats: &mut Seats<Id>,
         screen: Screen,
-    ) -> Result<(i32, Views, Paint)> {
+    ) -> Result<Option<(i32, Views, Paint)>> {
         let start = Instant::now();
         if self.samples.is_empty() {
             seats.poll_pads(elapsed.as_nanos() as u64)?;
         }
         let mut tick = first;
+        let mut latest = None;
         loop {
             let sample = if self.samples.is_empty() {
                 &seats.row(tick).map_err(|_| super::fault("local_input"))?[0]
             } else {
                 &self.samples[tick as usize]
             };
-            let step = (self.step)(PeerFrame::Tick(sample), screen)?;
+            let Some((shown, step)) = (self.step)(PeerFrame::Tick(sample), screen)? else {
+                return Ok(latest);
+            };
+            if shown != tick {
+                debug_assert_eq!(shown, tick - 1);
+                return Ok(Some((shown, step, Paint::Request)));
+            }
             let last = tick + 1 == i32::from(self.ticks);
             if let Some(draw) = redraw(
                 tick,
@@ -139,8 +147,9 @@ impl Peer<'_> {
                 start.elapsed(),
                 last || step.2 || step.0.is_some(),
             ) {
-                return Ok((tick, step, draw));
+                return Ok(Some((tick, step, draw)));
             }
+            latest = Some((tick, step, Paint::Request));
             tick += 1;
         }
     }

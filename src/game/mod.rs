@@ -556,25 +556,21 @@ impl Game {
         Ok(views)
     }
 
-    /// Diagnostic spectator view of the confirmed boundary immediately before
-    /// the latest forward update. Read the GGRS save only after the whole
-    /// correction batch succeeded, never by drawing inside resimulation.
-    pub fn draw_previous(&mut self, checkpoint: &Checkpoint) -> Result<View, Fault> {
-        self.draw_previous_for(checkpoint, None, Screen::HEADLESS)
-    }
-
-    pub fn draw_previous_for(
+    /// A delayed packet can confirm several past ticks at once. A GGRS cell
+    /// is reusable, so check the exact post-update boundary before drawing.
+    pub fn draw_confirmed_for(
         &mut self,
+        tick: Frame,
         checkpoint: &Checkpoint,
         slot: Option<u8>,
         screen: Screen,
     ) -> Result<View, Fault> {
         if slot.is_some_and(|s| !(1..=self.state.slots).contains(&usize::from(s)))
-            || checkpoint.frame < 1
-            || checkpoint.frame != self.frame() - 1
-            || checkpoint.frame - 1 > self.state.confirmed
+            || tick < 0
+            || tick > self.state.confirmed
+            || checkpoint.frame != tick + 1
         {
-            return Err("expected previous confirmed boundary".into());
+            return Err("expected confirmed boundary".into());
         }
         self.draw_image(&checkpoint.image, slot, screen)
     }

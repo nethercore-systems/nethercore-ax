@@ -1,4 +1,4 @@
-//! One private loopback datagram per direction per round. No retry queue:
+//! One private loopback datagram per direction per phase or input tick. No retry queue:
 //! a missing, unexpected or invalid record terminates this development run.
 use super::{Failure, Instant, Result, TIMEOUT, files};
 use ax_core::peer::{Endpoint, MAX_PACKET};
@@ -35,6 +35,10 @@ pub struct Wire {
     pub received: usize,
     pub started: Instant,
     agreement: [u8; 32],
+}
+
+pub(super) fn timeout() -> Failure {
+    Failure::host("peer_timeout", "peer")
 }
 
 fn lost(_: io::Error) -> Failure {
@@ -120,23 +124,35 @@ impl Wire {
         self.exchange(Phase::Ready, &[]).map(|_| ())
     }
 
+    fn remaining(&self) -> Result<Duration> {
+        TIMEOUT
+            .checked_sub(self.started.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(timeout)
+    }
+
     pub fn exchange(&mut self, phase: Phase, payload: &[u8]) -> Result<Vec<u8>> {
-        let timeout = || Failure::host("peer_timeout", "peer");
-        let remaining = || {
-            TIMEOUT
-                .checked_sub(self.started.elapsed())
-                .filter(|d| !d.is_zero())
-                .ok_or_else(timeout)
-        };
+        self.socket
+            .set_write_timeout(Some(self.remaining()?.min(WAIT)))
+            .map_err(lost)?;
+        self.send(phase, payload)?;
+        self.socket
+            .set_read_timeout(Some(self.remaining()?.min(WAIT)))
+            .map_err(lost)?;
+        self.receive(phase, payload.len())?.ok_or_else(timeout)
+    }
+
+    pub fn nonblocking(&self, enabled: bool) -> Result<()> {
+        self.socket.set_nonblocking(enabled).map_err(lost)
+    }
+
+    pub fn send(&mut self, phase: Phase, payload: &[u8]) -> Result<()> {
+        self.remaining()?;
         if payload.len() > MAX_PACKET {
             return Err(Failure::input("peer_length", "peer"));
         }
-        self.socket
-            .set_write_timeout(Some(remaining()?.min(WAIT)))
-            .map_err(lost)?;
         let tag = self.mac(self.local, phase, payload).finalize().into_bytes();
-        // One extra byte detects truncation on systems that return a prefix.
-        let mut buf = [0; TAG + MAX_PACKET + 1];
+        let mut buf = [0; TAG + MAX_PACKET];
         let size = TAG + payload.len();
         buf[..TAG].copy_from_slice(&tag);
         buf[TAG..size].copy_from_slice(payload);
@@ -144,18 +160,25 @@ impl Wire {
             return Err(Failure::host("short_send", "peer"));
         }
         self.sent += size;
-        self.socket
-            .set_read_timeout(Some(remaining()?.min(WAIT)))
-            .map_err(lost)?;
-        let n = self
-            .socket
-            .recv(&mut buf[..=size])
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => timeout(),
-                _ => lost(e),
-            })?;
+        Ok(())
+    }
+
+    pub fn receive(&mut self, phase: Phase, len: usize) -> Result<Option<Vec<u8>>> {
+        self.remaining()?;
+        if len > MAX_PACKET {
+            return Err(Failure::input("peer_length", "peer"));
+        }
+        let size = TAG + len;
+        // One extra byte detects truncation on systems that return a prefix.
+        let mut buf = [0; TAG + MAX_PACKET + 1];
+        let n = match self.socket.recv(&mut buf[..=size]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(timeout()),
+            Err(e) => return Err(lost(e)),
+        };
         self.received += n;
-        remaining()?;
+        self.remaining()?;
         if n != size {
             return Err(Failure::input("peer_length", "peer"));
         }
@@ -163,7 +186,7 @@ impl Wire {
         self.mac(self.remote, phase, data)
             .verify_slice(tag)
             .map_err(|_| Failure::input("peer_authentication", "peer"))?;
-        Ok(data.to_vec())
+        Ok(Some(data.to_vec()))
     }
 }
 

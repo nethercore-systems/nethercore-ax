@@ -71,8 +71,8 @@ impl<'a> Output<'a> {
         }
         let mixer = Mixer::new(rom, slot, budgets)?;
         let device = if audible {
-            // Confirmed audio can pause for a full prediction window. Use
-            // the actual session setting for the remote reserve.
+            // Confirmed audio pauses while inputs are missing. The host
+            // chooses the startup reserve independently of queue capacity.
             Device::open(match route {
                 Route::Network(window) => window,
                 _ => 0,
