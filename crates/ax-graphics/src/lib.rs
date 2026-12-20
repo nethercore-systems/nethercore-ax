@@ -4,7 +4,7 @@ mod clusters;
 mod shadows;
 pub mod sky;
 pub use clusters::{Clusters, LOCAL_LIGHT_LIMIT, LocalLight};
-pub use shadows::{SHADOW_LIMIT, ShadowLight, ShadowMaps, ShadowViews};
+pub use shadows::{SHADOW_LIMIT, ShadowLight, ShadowMaps, ShadowProjection, ShadowViews};
 pub mod display;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use glam::{Mat4, Vec3};
@@ -251,7 +251,15 @@ fn pipeline(
         vertex: w::VertexState {
             module: shader,
             entry_point: Some(vertex),
-            compilation_options: Default::default(),
+            compilation_options: w::PipelineCompilationOptions {
+                // Only the depth pass uses light-relative vertices.
+                constants: if targets[0].is_none() {
+                    &[("casting", 1.)]
+                } else {
+                    &[]
+                },
+                ..Default::default()
+            },
             buffers,
         },
         primitive: w::PrimitiveState::default(),
@@ -1002,7 +1010,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         encoder: &'encoder mut w::CommandEncoder,
         maps: &ShadowMaps,
         layer: usize,
-        clip: Mat4,
+        projection: ShadowProjection,
     ) -> Self {
         let pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("AX shadow"),
@@ -1021,8 +1029,8 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             device,
             pass,
             MeshView {
-                clip,
-                eye: Vec3::ZERO,
+                clip: projection.clip,
+                eye: projection.origin,
                 lights: Lights::default(),
                 lit: true,
             },

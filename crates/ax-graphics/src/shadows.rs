@@ -16,9 +16,17 @@ pub enum ShadowLight {
     Spot(usize),
 }
 
+/// Spot projections operate on offsets from the light. Keep the origin
+/// in the reuse key even though the light buffer already carries it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowProjection {
+    pub clip: Mat4,
+    pub origin: Vec3,
+}
+
 pub struct ShadowViews {
     keys: [u32; SHADOW_LIMIT],
-    clips: [Mat4; SHADOW_LIMIT],
+    layers: [ShadowProjection; SHADOW_LIMIT],
     count: usize,
 }
 
@@ -40,13 +48,16 @@ impl ShadowViews {
     ) -> Self {
         let mut out = Self {
             keys: [0; SHADOW_LIMIT],
-            clips: [Mat4::IDENTITY; SHADOW_LIMIT],
+            layers: [ShadowProjection {
+                clip: Mat4::IDENTITY,
+                origin: Vec3::ZERO,
+            }; SHADOW_LIMIT],
             count: 0,
         };
         // A light can be valid for shading but have no representable
         // projection. Keep every other light, including its original key.
         for &source in selections.iter().flatten() {
-            let (key, clip) = match source {
+            let (key, clip, origin) = match source {
                 ShadowLight::Directional(i) => {
                     let (Some([lo, hi]), Some(sun)) = (bounds, lights.suns.get(i)) else {
                         continue;
@@ -65,6 +76,7 @@ impl ShadowViews {
                     (
                         i,
                         projection * translate * view * Mat4::from_translation(-center),
+                        Vec3::ZERO,
                     )
                 }
                 ShadowLight::Spot(i) => {
@@ -75,17 +87,14 @@ impl ShadowViews {
                         continue;
                     }
                     let projection = perspective(2. * outer, 1., near, range);
-                    (
-                        DIRECTIONAL_LIMIT + i,
-                        projection * rotation(direction) * Mat4::from_translation(-eye),
-                    )
+                    (DIRECTIONAL_LIMIT + i, projection * rotation(direction), eye)
                 }
             };
-            if !clip.is_finite() {
+            if !clip.is_finite() || !origin.is_finite() {
                 continue;
             }
             out.keys[out.count] = key as u32 + 1;
-            out.clips[out.count] = clip;
+            out.layers[out.count] = ShadowProjection { clip, origin };
             out.count += 1;
         }
         out
@@ -98,24 +107,25 @@ impl ShadowViews {
             return false;
         }
         let mut keys = [0; SHADOW_LIMIT];
-        for (i, clip) in self.projections().iter().enumerate() {
-            let Some(layer) = (0..prior.count).find(|&j| keys[j] == 0 && prior.clips[j] == *clip)
+        for (i, projection) in self.projections().iter().enumerate() {
+            let Some(layer) =
+                (0..prior.count).find(|&j| keys[j] == 0 && prior.layers[j] == *projection)
             else {
                 return false;
             };
             keys[layer] = self.keys[i];
         }
         self.keys = keys;
-        self.clips = prior.clips;
+        self.layers = prior.layers;
         true
     }
 
     /// A finite projection can still overflow when applied to the casters.
-    pub fn retain(&mut self, mut accept: impl FnMut(Mat4) -> bool) {
+    pub fn retain(&mut self, mut accept: impl FnMut(ShadowProjection) -> bool) {
         let mut count = 0;
         for i in 0..self.count {
-            if accept(self.clips[i]) {
-                self.clips[count] = self.clips[i];
+            if accept(self.layers[i]) {
+                self.layers[count] = self.layers[i];
                 self.keys[count] = self.keys[i];
                 count += 1;
             }
@@ -124,20 +134,25 @@ impl ShadowViews {
         self.count = count;
     }
 
-    pub fn projections(&self) -> &[Mat4] {
-        &self.clips[..self.count]
+    pub fn projections(&self) -> &[ShadowProjection] {
+        &self.layers[..self.count]
     }
 
     pub fn bytes(&self) -> usize {
-        size_of_val(&self.keys) + size_of_val(self.projections())
+        size_of_val(&self.keys) + self.count * size_of::<Mat4>()
     }
 
     // Append to the existing read-only light buffer. One vec4 of one-based
     // source IDs followed by four column vectors per requested light.
     pub(super) fn append(&self, data: &mut Vec<[u32; 4]>) {
         data.push(self.keys);
-        for clip in self.projections() {
-            data.extend(clip.to_cols_array_2d().map(bytemuck::cast::<_, [u32; 4]>));
+        for projection in self.projections() {
+            data.extend(
+                projection
+                    .clip
+                    .to_cols_array_2d()
+                    .map(bytemuck::cast::<_, [u32; 4]>),
+            );
         }
     }
 }
@@ -161,9 +176,29 @@ fn reordered_lights_keep_their_own_shader_keys() {
     assert!(second.reuse_layers(&first));
     assert_eq!(second.projections(), first.projections());
     assert_eq!(second.keys, [3, 2, 1, 0]);
-    second.retain(|clip| clip == first.clips[0]);
+    second.retain(|p| p == first.layers[0]);
     assert!(!second.reuse_layers(&first));
     assert_eq!(second.keys, [3, 1, 0, 0]);
+}
+
+#[test]
+fn moving_a_spot_requires_a_new_depth_pass() {
+    let maps = |origin| {
+        ShadowViews::new(
+            &[Some(ShadowLight::Spot(0)), None, None, None],
+            &Lights::default(),
+            &[LocalLight::new(origin, 10., Vec3::ONE, -Vec3::Z, 0.3, 0.54)],
+            None,
+        )
+    };
+    let first = maps(Vec3::ZERO);
+    let mut next = maps(Vec3::X);
+    assert_eq!(first.layers[0].clip, next.layers[0].clip);
+    assert!(!next.reuse_layers(&first));
+    let mut data = Vec::new();
+    next.append(&mut data);
+    assert_eq!(data.len(), 5);
+    assert_eq!(next.bytes(), size_of_val(data.as_slice()));
 }
 
 /// Views reuse the same depth layers sequentially, like the HDR target.

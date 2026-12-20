@@ -69,7 +69,9 @@ struct Instance {
 fn matrix(b: Instance) -> mat3x3f { return mat3x3f(b.x,b.y,b.z); }
 struct Surface {
     @builtin(position) clip: vec4f,
-    @location(0) world: vec3f, @location(1) normal: vec3f,
+    // Interpolate before adding the instance translation. Subtract the
+    // same origin in both passes, even far from the world origin.
+    @location(0) point: vec3f, @location(1) normal: vec3f,
     @location(2) @interpolate(flat) base_metal: vec4f,
     @location(3) @interpolate(flat) roughness: f32,
     @location(4) @interpolate(flat) specular: f32,
@@ -77,12 +79,14 @@ struct Surface {
     @location(10) @interpolate(flat) maps: vec4u,
     @location(11) @interpolate(flat) flags_emissive: vec4u,
     @location(6) uv: vec2f, @location(7) tangent: vec4f, @location(8) color: vec4f,
-    @location(9) @interpolate(flat) orientation: f32,
+    @location(9) @interpolate(flat) offset_sign: vec4f,
 }
+override casting: bool = false;
 fn transform(p: vec3f, n: vec3f, d: Instance) -> Surface {
-    let world = p + d.offset_rough.xyz;
-    return Surface(frame.clip * vec4f(world, 1), world, n, d.base_metal, d.offset_rough.w, d.specular,
-                   d.factors, d.maps, d.flags_emissive, vec2f(0), vec4f(0), vec4f(1), 1);
+    let offset = d.offset_rough.xyz;
+    let position = p + select(offset, offset - frame.eye, casting);
+    return Surface(frame.clip * vec4f(position, 1), p, n, d.base_metal, d.offset_rough.w, d.specular,
+                   d.factors, d.maps, d.flags_emissive, vec2f(0), vec4f(0), vec4f(1), vec4f(offset, 1));
 }
 @vertex fn vertex(d: Instance, @location(0) p: vec3f, @location(1) n: vec3f) -> Surface {
     return shaded(matrix(d)*p, matrix(d), n, vec4f(0), vec2f(0), vec4f(1), d);
@@ -129,7 +133,7 @@ fn shaded(point: vec3f, linear: mat3x3f, n: vec3f, tangent: vec4f, uv: vec2f, co
     let t = a * tangent.xyz;
     var s = transform(point, normal * inverseSqrt(max(dot(normal,normal), 1e-30)), d);
     s.uv = uv; s.color = color;
-    s.orientation = orientation;
+    s.offset_sign.w = orientation;
     s.tangent = vec4f(t * inverseSqrt(max(dot(t,t), 1e-30)), tangent.w * orientation);
     return s;
 }
@@ -239,7 +243,7 @@ fn coverage(s: Surface, f: Factors, sampled: f32, back: bool) -> f32 {
 // Binary shadows cannot represent colored transmission. Only opaque,
 // non-transmitting samples (including full metal) write shadow depth.
 fn cast_depth(s: Surface, f: Factors, alpha: f32, through: f32, front: bool) {
-    if (f.flags & 16u) != 0u || through > 0 || coverage(s, f, alpha, front == (s.orientation < 0)) < 1 { discard; }
+    if (f.flags & 16u) != 0u || through > 0 || coverage(s, f, alpha, front == (s.offset_sign.w < 0)) < 1 { discard; }
 }
 @fragment fn cast_solid(s: Surface, @builtin(front_facing) front: bool) {
     let f = overrides(s);
@@ -262,7 +266,7 @@ fn cast_depth(s: Surface, f: Factors, alpha: f32, through: f32, front: bool) {
     cast_depth(s, f, filtered_base(f, uv).a, weight * (1-metal), front);
 }
 
-fn visibility(world: vec3f, key: u32) -> f32 {
+fn visibility(position: vec3f, key: u32) -> f32 {
     if frame.shadow_start == 0u { return 1; }
     let match_key = grid[frame.shadow_start - 1u] == vec4u(key);
     if !any(match_key) { return 1; }
@@ -270,10 +274,12 @@ fn visibility(world: vec3f, key: u32) -> f32 {
     let at = frame.shadow_start + 4u * layer;
     let project = mat4x4f(bitcast<vec4f>(grid[at]), bitcast<vec4f>(grid[at+1u]),
                          bitcast<vec4f>(grid[at+2u]), bitcast<vec4f>(grid[at+3u]));
-    let clip = project * vec4f(world, 1);
-    if clip.w <= 0 || clip.z < 0 || clip.z > clip.w || any(abs(clip.xy) > clip.ww) { return 1; }
+    let clip = project * vec4f(position, 1);
+    if clip.w <= 0 || clip.z < 0 || any(abs(clip.xy) > clip.ww) { return 1; }
     let uv = clip.xy / clip.w * vec2f(0.5,-0.5) + 0.5;
-    return textureSampleCompareLevel(shadow_maps, shadow_compare, uv, i32(layer), clip.z/clip.w);
+    // A receiver beyond the last directional caster still sees that
+    // caster. Empty texels clear to 1 and pass the less-equal comparison.
+    return textureSampleCompareLevel(shadow_maps, shadow_compare, uv, i32(layer), min(clip.z/clip.w, 1.0));
 }
 
 const min_a2 = 0.08 * 0.08 * 0.08 * 0.08;
@@ -298,10 +304,10 @@ fn direct_light(b: Brdf, l: vec3f, radiance: vec3f) -> vec3f {
     let diffuse = (1-fresnel)*(1-m)*base/3.14159265;
     return radiance*nl*(diffuse + distribution*visibility*fresnel);
 }
-fn local_light(b: Brdf, world: vec3f, index: u32) -> vec3f {
+fn local_light(b: Brdf, s: Surface, index: u32) -> vec3f {
     let offset = 50u + 3u * index;
     let source = bitcast<vec4f>(grid[offset]);
-    let delta = source.xyz - world;
+    let delta = (source.xyz - s.offset_sign.xyz) - s.point;
     let d2 = dot(delta, delta);
     if d2 == 0 || d2 >= source.w * source.w { return vec3f(0); }
     let l = delta * inverseSqrt(d2);
@@ -319,7 +325,7 @@ fn local_light(b: Brdf, world: vec3f, index: u32) -> vec3f {
             falloff *= edge * edge;
         }
     }
-    return visibility(world, 5u + index) * direct_light(b, l, power.rgb * falloff);
+    return visibility(-delta, 5u + index) * direct_light(b, l, power.rgb * falloff);
 }
 // Pair adjacent tent weights into one bilinear read. Each tap returns
 // the offset from the pixel center and total weight on that axis.
@@ -358,7 +364,7 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     let m = s.base_metal.a * orm.b;
     // Position-only and posed reliefs use the deformed face, not a constant +Z.
     // Differentiate only first-order interpolants, before any divergent return.
-    let face = cross(dpdy(s.world), dpdx(s.world));
+    let face = cross(dpdy(s.point), dpdx(s.point));
     let length2 = dot(s.normal, s.normal);
     var unit = s.normal * inverseSqrt(max(length2, 1e-12));
     if f.normal != 0u {
@@ -372,7 +378,7 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     }
     // Mirroring the world also reverses winding. Reverse the fully mapped
     // normal on a two-sided back, and discard culled fragments before depth.
-    let back = front == (s.orientation < 0);
+    let back = front == (s.offset_sign.w < 0);
     unit = select(unit, -unit, back && (f.flags & 4u) != 0u);
     let dx = dpdxFine(unit); let dy = dpdyFine(unit);
     let opacity = coverage(s, f, rgba.a, back);
@@ -381,7 +387,7 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     let n = select(unit, face * inverseSqrt(max(dot(face,face), 1e-30)), length2 < 1e-12);
     // Orthographic rays are parallel even when the view rotates.
     let parallel = all(vec3f(frame.clip[0].w, frame.clip[1].w, frame.clip[2].w) == vec3f(0));
-    let v = normalize(select(frame.eye - s.world, -transpose(frame.clip)[2].xyz, parallel));
+    let v = normalize(select((frame.eye - s.offset_sign.xyz) - s.point, -transpose(frame.clip)[2].xyz, parallel));
     let nv = max(dot(n,v), 0.0001);
     let roughness = s.roughness * orm.g;
     let alpha = roughness * roughness;
@@ -396,7 +402,7 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     var direct = vec3f(0);
     for (var i = 0u; i < frame.count; i++) {
         let sun = frame.suns[i];
-        direct += visibility(s.world, 1u + i) * direct_light(brdf, sun.toward, sun.radiance);
+        direct += visibility(s.offset_sign.xyz + s.point, 1u + i) * direct_light(brdf, sun.toward, sun.radiance);
     }
     if frame.local_words != 0u {
         let params = bitcast<vec4f>(grid[0]);
@@ -409,7 +415,7 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
             var bits = ids[word];
             while bits != 0u {
                 let index = word * 32u + firstTrailingBit(bits);
-                direct += local_light(brdf, s.world, index);
+                direct += local_light(brdf, s, index);
                 bits &= bits - 1u;
             }
         }

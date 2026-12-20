@@ -1095,8 +1095,8 @@ impl<'a> Scene<'a> {
                 for batch in batches.by_ref() {
                     retained.push(batch?);
                 }
-                for (layer, &clip) in lights.projections().iter().enumerate() {
-                    let mut pass = MeshPass::shadow(device, encoder, maps, layer, clip);
+                for (layer, &projection) in lights.projections().iter().enumerate() {
+                    let mut pass = MeshPass::shadow(device, encoder, maps, layer, projection);
                     shadows::submit(&mut pass, &retained, visible_commands);
                     stats += pass.finish();
                 }
