@@ -167,31 +167,29 @@ impl<'a> Scene<'a> {
                 Some(prior) if v.reuse_layers(prior) => Depth::Reused,
                 Some(_) => Depth::ProjectionsChanged,
             };
-            if !frame.needs_depth(i) {
-                bytes += v.bytes();
-                frame.views[i] = Some(v);
-                continue;
+            if frame.needs_depth(i) {
+                v.retain(|clip| {
+                    let Some(work) = self.projection_work(plan, batch, clip, PREFERRED_SIDE) else {
+                        return false;
+                    };
+                    full_work = full_work.saturating_add(work);
+                    true
+                });
+                passes += v.projections().len();
+                layers = layers.max(v.projections().len());
+                uploads += uniforms * v.projections().len();
             }
-            v.retain(|clip| {
-                let Some(work) = self.projection_work(plan, batch, clip, PREFERRED_SIDE) else {
-                    return false;
-                };
-                full_work = full_work.saturating_add(work);
-                true
-            });
             if v.projections().len() != view.shadows.iter().flatten().count() {
                 frame.fallback = Some("projection");
                 if v.projections().is_empty() {
                     continue;
                 }
             }
-            passes += v.projections().len();
-            layers = layers.max(v.projections().len());
-            uploads += uniforms * v.projections().len();
+            // Reused views skip depth batches but still combine their own
+            // cluster data and remapped light keys in MeshPass::lighting.
+            let retained = usize::from(frame.needs_depth(i)) * batch.len() * size_of::<MeshBatch>();
+            scratch = scratch.max(retained + Clusters::bytes(view.local_lights.len()));
             bytes += v.bytes();
-            scratch = scratch.max(
-                batch.len() * size_of::<MeshBatch>() + Clusters::bytes(view.local_lights.len()),
-            );
             frame.views[i] = Some(v);
         }
         if passes == 0 {

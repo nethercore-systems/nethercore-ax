@@ -3,7 +3,7 @@ use super::{DEPTH, HDR, MeshPass, MeshPipelines, pipeline, w};
 
 pub fn texture(device: &w::Device, side: u32, levels: u32) -> w::Texture {
     device.create_texture(&w::TextureDescriptor {
-        label: Some("sky"),
+        label: Some(if side == 1 { "empty sky" } else { "sky" }),
         size: w::Extent3d {
             width: side,
             height: side,

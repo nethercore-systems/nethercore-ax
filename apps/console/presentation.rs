@@ -673,15 +673,18 @@ impl<'a> Scene<'a> {
             return Err(unsupported("output_copy"));
         }
 
-        let before = if observe && info.backend == w::Backend::Vulkan && rom.mesh().is_some() {
-            mesh_allocations(&device, 0, 0)
+        let sky_count = rom.sky_names().count();
+        let before = if observe
+            && info.backend == w::Backend::Vulkan
+            && (rom.mesh().is_some() || sky_count != 0)
+        {
+            mesh_allocations(&device, 0, 0, 0)
         } else {
             None
         };
         let begin = Instant::now();
         let decoded = rom.upload_bytes();
         let count = rom.atlases().len();
-        let sky_count = rom.sky_names().count();
         let directory = budgets
             .reserve(
                 Pool::Resident,
@@ -736,8 +739,12 @@ impl<'a> Scene<'a> {
             report["skies"] = json!({"uploads":sky_count,"bytes":sky_bytes,"staging":sky_staging});
         }
         if let Some(before) = before
-            && let Some(pending) =
-                mesh_allocations(&device, uploads.mesh_uploads, uploads.image_uploads)
+            && let Some(pending) = mesh_allocations(
+                &device,
+                uploads.mesh_uploads,
+                uploads.image_uploads,
+                sky_count,
+            )
         {
             report["mesh_allocations"] = json!({"before":before, "pending":pending});
         }
@@ -1290,10 +1297,11 @@ impl<'a> Scene<'a> {
         } else {
             (0, 0, 0, 0)
         };
-        let (hdr_stride, hdr_bytes) = if self.capture.as_ref().map_or(
-            (standard != 0 || sky_views != 0) && !self.display_only,
-            |r| r.texture.is_some(),
-        ) {
+        let (hdr_stride, hdr_bytes) = if proof.check
+            && self.capture.as_ref().map_or(
+                (standard != 0 || sky_views != 0) && !self.display_only,
+                |r| r.texture.is_some(),
+            ) {
             if !self.hdr_copy {
                 return Err(unsupported("hdr_copy"));
             }
@@ -1739,17 +1747,26 @@ struct Proof<'a> {
     artifacts: &'a mut Vec<Value>,
 }
 
-// Only count the retained labels from ax_graphics::Mesh, not staging or frame targets.
-fn mesh_allocations(device: &w::Device, meshes: usize, textures: usize) -> Option<Value> {
+// Keep uploaded assets and their placeholder separate from staging and frame targets.
+fn mesh_allocations(
+    device: &w::Device,
+    meshes: usize,
+    textures: usize,
+    skies: usize,
+) -> Option<Value> {
     let report = device.generate_allocator_report()?;
     let mut vertices = (0usize, 0u64);
     let mut indices = (0usize, 0u64);
     let mut images = (0usize, 0u64);
+    let mut cubes = (0usize, 0u64);
+    let mut placeholder = (0usize, 0u64);
     for allocation in report.allocations {
         let totals = match allocation.name.as_str() {
             "mesh vertices" => &mut vertices,
             "mesh indices" => &mut indices,
             "mesh images" => &mut images,
+            "sky" => &mut cubes,
+            "empty sky" => &mut placeholder,
             _ => continue,
         };
         if allocation.size == 0 {
@@ -1759,10 +1776,12 @@ fn mesh_allocations(device: &w::Device, meshes: usize, textures: usize) -> Optio
         totals.1 += allocation.size;
     }
     // A backend that strips labels cannot establish release. Keep excess counts visible.
-    if vertices.0 < meshes || indices.0 < meshes || images.0 < textures {
+    if vertices.0 < meshes || indices.0 < meshes || images.0 < textures || cubes.0 < skies {
         return None;
     }
-    Some(json!({"vertices": vertices, "indices": indices, "images": images}))
+    Some(
+        json!({"vertices": vertices, "indices": indices, "images": images, "skies": cubes, "sky_placeholder": placeholder}),
+    )
 }
 
 pub enum Output<'a> {
@@ -1809,7 +1828,7 @@ pub fn show(
         let sample = |scene: &Scene<'_>| {
             let images = scene.report["image_uploads"].as_u64()? as usize;
             let meshes = scene.report["mesh_uploads"].as_u64()? as usize;
-            mesh_allocations(&scene.device, meshes, images)
+            mesh_allocations(&scene.device, meshes, images, scene.skies.len())
         };
         let observe = scene.report.get("mesh_allocations").is_some();
         for frame in frames.iter() {
@@ -1821,9 +1840,10 @@ pub fn show(
         if observe {
             scene.report["mesh_allocations"]["last"] = json!(sample(&scene));
             scene.assets.clear();
+            scene.skies.clear();
             scene.drain()?;
             scene.report["mesh_allocations"]["after"] =
-                json!(mesh_allocations(&scene.device, 0, 0));
+                json!(mesh_allocations(&scene.device, 0, 0, 0));
         }
         return Ok(scene.report);
     }
