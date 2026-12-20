@@ -62,7 +62,7 @@ impl Document {
                     .into(),
             );
         }
-        let mut remaining = super::super::IMPORT_WORKSPACE;
+        let mut remaining = super::super::workspace().min(super::super::RESIDENT_BYTES);
         if !self.skins.is_empty() {
             let rows = nodes.iter().filter(|n| n.count == 0).count();
             remaining = remaining

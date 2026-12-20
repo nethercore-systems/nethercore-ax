@@ -77,7 +77,7 @@ def expected(w, h, positions, scores, prompt):
 
 
 def key_checks(root, play, exporter, run, tie):
-    # Two named clips share FLOAT time + translation data, charged twice.
+    # Named clips share FLOAT time and translation but expand separately.
     project = shutil.copytree(root / 'flight', root / 'pair')
     entry = project / 'main.luau'
     # The key-limit case replaces both motions. Deliberately request their positions.
@@ -93,9 +93,13 @@ def key_checks(root, play, exporter, run, tie):
     original = (kite / 'mesh.bin').read_bytes()
     manifest = project / 'ax.toml'
     text = manifest.read_text()
-    # Two uses of a 4-byte time and a 12-byte translation per key.
-    limit = (128 << 20) // (2 * 16)
-    for n in (limit-1, limit, limit+1):
+    # Two clips cross the former import ceiling and still play. Four
+    # using those same samplers exceed the entire 256 MiB resident pool.
+    keys = (128 << 20) // (2 * 16)
+    for n, too_large in ((keys, False), (keys+1, False), (keys+1, True)):
+        if too_large:
+            doc['animations'].extend(dict(clip, name='repeat'+str(i))
+                                     for i, clip in enumerate(doc['animations'][:2]))
         data = bytearray(original)
         data.extend(b'\0' * (-len(data) % 4))
         times = array.array('f', range(n))
@@ -115,7 +119,7 @@ def key_checks(root, play, exporter, run, tie):
             manifest.write_text(text.replace('kite/mesh.gltf', 'kite/mesh.'+ext))
             rom = root / (ext+'.axrom')
             proc = subprocess.run([exporter, 'export', project, rom], capture_output=True, timeout=60)
-            if n > limit:
+            if too_large:
                 assert proc.returncode == 1 and b'expanded animation exceeds import allowance' in proc.stderr, proc
                 assert digest(rom.read_bytes()) == exact
                 rom.rename(play / rom.name)
@@ -126,7 +130,7 @@ def key_checks(root, play, exporter, run, tie):
                 if ext == 'gltf':
                     exact = digest(rom.read_bytes())
                 assert digest(rom.read_bytes()) == exact
-            print(ext, n, proc.returncode, exact)
+            print(ext, n, len(doc["animations"]), proc.returncode, exact)
 
 
 def texel_checks(root, play, exporter, run, tie):

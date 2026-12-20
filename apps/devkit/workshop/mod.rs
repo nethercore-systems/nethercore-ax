@@ -65,9 +65,10 @@ fn camera([_, _, width, height]: [f32; 4], angle: f32, zoom: f32, high: bool) ->
 const SOURCES: SourceLimits = SourceLimits {
     input_bytes: INPUT_BYTES,
     code_bytes: ax_core::game::Game::COMPILER_INPUT,
-    extra_media: (8 << 20) - INPUT_BYTES,
-    artwork_bytes: ax_core::cartridge::export::document::INPUT_TOTAL,
-    pcm_bytes: ax_core::cartridge::export::document::INPUT_TOTAL,
+    // Buffered files use the current host grant. WAV is read incrementally.
+    extra_media: usize::MAX,
+    artwork_bytes: usize::MAX,
+    pcm_bytes: usize::MAX,
 };
 
 impl App {
@@ -352,10 +353,15 @@ fn placement<'a>(
     let mut uploads =
         surface::MeshUploads::new(device, queue, budgets, usage, skin, || asset.parts.iter())?;
     let prepared = asset.parts.iter().try_for_each(|mesh| {
+        // Editor views coexist while Refresh prepares a replacement. The
+        // cartridge is admitted separately, against a fresh Console budget.
         let charge = budgets
-            .reserve(Pool::PlannedGraphics, mesh.planned_graphics())
-            .map_err(|_| "Mesh exceeds graphics budget")?;
-        let part = uploads.upload(mesh, parts.len(), |i| &parts[i].0)?;
+            .reserve(Pool::Display, mesh.planned_graphics())
+            .map_err(|_| "Viewport asset size overflow")?;
+        let part = surface::allocate(device, || {
+            uploads.upload(mesh, parts.len(), |i| &parts[i].0)
+        })
+        .map_err(|_| "Insufficient device memory for the viewport")??;
         parts.push((part, charge));
         Ok::<_, &'static str>(())
     });
@@ -492,24 +498,19 @@ impl<'a> Screen<'a> {
             } else {
                 path
             };
-            let app = App::start(Some(root))?;
             let display = &self.native.display;
-            let asset = app
-                .project
-                .as_ref()
-                .unwrap()
-                .visit_meshes(|mesh| {
-                    placement(
-                        &display.device,
-                        &display.queue,
-                        self.image_usage,
-                        budgets,
-                        &mesh,
-                        ax_graphics::Skinning::BindPose,
-                    )
-                })
-                .map_err(|e| e.detail)?;
-            Ok((app, asset))
+            let (project, asset) = Project::open_with_meshes(root, SOURCES, 2 << 20, |mesh| {
+                placement(
+                    &display.device,
+                    &display.queue,
+                    self.image_usage,
+                    budgets,
+                    &mesh,
+                    ax_graphics::Skinning::BindPose,
+                )
+            })
+            .map_err(|e| e.detail)?;
+            Ok((App::bind(Some(Rc::new(project)))?, asset))
         };
         match open() {
             Ok((app, asset)) => {
@@ -1055,6 +1056,7 @@ impl App {
 
 struct Host<'a> {
     budgets: &'a Budgets,
+    admission: Budgets,
     imports: &'a Budgets,
     errors: EventLoopProxy<()>,
     screen: Option<Screen<'a>>,
@@ -1104,7 +1106,7 @@ impl ApplicationHandler for Host<'_> {
                 .poll_import(
                     &mut screen.import,
                     &mut screen.assets,
-                    self.budgets,
+                    &self.admission,
                     |mesh| {
                         let d = &screen.native.display;
                         placement(
@@ -1147,6 +1149,7 @@ pub fn run() -> Result<()> {
     let budgets = Budgets::new(32 << 20);
     let mut host = Host {
         budgets: &budgets,
+        admission: Budgets::new(32 << 20),
         imports: &Budgets::new(import::JOB),
         errors: events.create_proxy(),
         screen: None,

@@ -222,7 +222,7 @@ impl Wave {
         input.read_exact(&mut data).map_err(|_| FORMAT)?;
         if size < 36
             || data[12..16] != *b"fmt "
-            || data[4..8] != ((size - 8) as u32).to_le_bytes()
+            || data[4..8] != u32::try_from(size - 8).map_err(|_| FORMAT)?.to_le_bytes()
             || !matches!(&data[22..24], [1 | 2, 0])
         {
             return Err(FORMAT);
@@ -300,14 +300,24 @@ impl Wave {
         })
     }
 
-    pub(super) fn format(&self, rate: Option<u32>, mono: bool) -> qoa::Format {
+    fn frames_at(&self, rate: u32) -> Result<u32, &'static str> {
+        (u64::from(self.frames) * u64::from(rate))
+            .div_ceil(u64::from(self.rate))
+            .try_into()
+            .map_err(|_| "recording too long at the requested sample rate")
+    }
+
+    pub(super) fn format(
+        &self,
+        rate: Option<u32>,
+        mono: bool,
+    ) -> Result<qoa::Format, &'static str> {
         let rate = rate.unwrap_or(self.rate);
-        qoa::Format {
+        Ok(qoa::Format {
             channels: if self.stereo && !mono { 2 } else { 1 },
-            frames: (u64::from(self.frames) * u64::from(rate)).div_ceil(u64::from(self.rate))
-                as u32,
+            frames: self.frames_at(rate)?,
             rate,
-        }
+        })
     }
 
     pub(super) fn sample(&mut self, fmt: qoa::Format) -> Result<Vec<u8>, &'static str> {
@@ -340,8 +350,11 @@ impl Wave {
         } else {
             Channels::Mono
         };
-        let frames = (u64::from(self.frames) * 48000).div_ceil(u64::from(self.rate)) as u32;
-        let count = (frames + u32::from(SKIP)).div_ceil(STEP);
+        let frames = self.frames_at(48000)?;
+        let count = frames
+            .checked_add(u32::from(SKIP))
+            .ok_or("recording too long for Opus pre-skip")?
+            .div_ceil(STEP);
         *work = work
             .checked_sub(count as usize)
             .ok_or("conversion allowance exceeded; shorten audio or share settings")?;

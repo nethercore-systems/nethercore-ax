@@ -108,7 +108,7 @@ impl<'a> Effects<'a> {
             unreachable!()
         };
         let mut digest = None;
-        let spec = wave.format(rate, input.mono.unwrap_or(false));
+        let spec = wave.format(rate, input.mono.unwrap_or(false))?;
         if input.range.end > spec.frames {
             return Err("loop exceeds output sample duration");
         }

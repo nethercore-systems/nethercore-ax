@@ -188,7 +188,7 @@ impl Document {
             root,
             data,
             limit,
-            remaining: super::super::IMPORT_WORKSPACE,
+            remaining: super::super::workspace(),
             external: 0,
             textures: vec![false; self.textures.len()],
             samplers: vec![false; self.samplers.len()],
@@ -247,8 +247,12 @@ impl Document {
             }
             (false, None, Some(uri), None | Some("image/png")) => {
                 let name = image_name(uri)?;
-                file = artwork_file(maps.root, &name, "binary", maps.limit - maps.external)?;
-                maps.external += file.len();
+                // Only the current PNG coexists with the JSON, BIN and decoded maps.
+                file = artwork_file(maps.root, &name, "binary", maps.limit.min(maps.remaining))?;
+                maps.external = maps
+                    .external
+                    .checked_add(file.len())
+                    .ok_or("source size overflow")?;
                 file.as_slice()
             }
             _ => {
@@ -257,7 +261,7 @@ impl Document {
                 );
             }
         };
-        let decoded = png::decode(bytes, grid, maps.remaining, maps.remaining)
+        let decoded = png::decode(bytes, grid, maps.remaining, super::super::RESIDENT_BYTES)
             .map_err(|why| format!("image {i}: {why}"))?;
         maps.remaining -= decoded.len() * 4;
         maps.decoded[i] = decoded;
@@ -491,8 +495,8 @@ impl Document {
             let bytes = count * w as usize * h as usize * 4;
             maps.remaining = maps.remaining.checked_sub(bytes).ok_or_else(|| {
                 format!(
-                    "material layers require {bytes} bytes, {} remain in the {}-byte import workspace",
-                    maps.remaining, super::super::IMPORT_WORKSPACE
+                    "material layers require {bytes} bytes, {} available for import",
+                    maps.remaining
                 )
             })?;
         }

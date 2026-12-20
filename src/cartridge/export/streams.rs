@@ -454,8 +454,7 @@ impl fmt::Display for StreamReport {
 fn read_source(
     root: &Path,
     input: &Input,
-    limits: &mut super::SourceLimits,
-    remaining: &mut usize,
+    limits: super::SourceLimits,
     decoded: &mut usize,
     catalog: bool,
     meter: document::Work,
@@ -472,20 +471,18 @@ fn read_source(
         Ok((file, len, tag == *b"RIFF"))
     })
     .map_err(|detail| Diagnostic::new("io", detail))?;
-    let base = if pcm {
-        limits.pcm_bytes.max(limits.input_bytes)
+    let limit = if pcm {
+        limits.pcm_bytes.max(limits.media_bytes())
     } else {
-        limits.input_bytes
+        limits.media_bytes()
     };
-    if len > (*remaining).min(limits.media_bytes().max(base)) as u64 {
+    if len > limit as u64 {
         return Err(Diagnostic::new(
             "limit",
             "recording exceeds input allowance; shorten audio",
         ));
     }
     let size = len as usize;
-    limits.extra_media -= size.saturating_sub(base);
-    *remaining -= size;
     let source = if pcm {
         Source::Wave(wav::Wave::open(
             file,
@@ -495,11 +492,7 @@ fn read_source(
             meter,
         )?)
     } else {
-        meter.reserve(size.max(limits.input_bytes))?;
-        let mut data = Vec::new();
-        file.take(len + 1)
-            .read_to_end(&mut data)
-            .map_err(|_| "recording read failed")?;
+        let data = super::buffer_input(file, size, meter).map_err(|_| "recording read failed")?;
         if data.len() != size {
             return Err("recording changed during import; retry".into());
         }
@@ -519,7 +512,7 @@ fn read_source(
 pub(super) fn process(
     root: &Path,
     inputs: &Inputs,
-    limits: &mut super::SourceLimits,
+    limits: super::SourceLimits,
     mut output: Option<(&mut Vec<u8>, &mut Vec<u8>)>,
     meter: document::Work,
 ) -> Result<(StreamReport, SampleReport), Diagnostic> {
@@ -535,9 +528,9 @@ pub(super) fn process(
     let mut sources = BTreeMap::new();
     let ordered = streams.chain(samples);
     let last: BTreeMap<_, _> = ordered.clone().map(|(id, item)| (&item.name, id)).collect();
-    let mut work = super::IMPORT_WORKSPACE / (2 * STEP as usize);
-    let mut remaining = document::INPUT_TOTAL;
-    let mut decoded = super::IMPORT_WORKSPACE;
+    // Encoding work is counted in blocks, separately from buffered decode memory.
+    let mut work = (128 << 20) / (2 * STEP as usize);
+    let mut decoded = super::workspace();
     if let Some((streams, effects)) = &mut output {
         if count > 0 {
             streams.extend([0; 4]);
@@ -562,22 +555,15 @@ pub(super) fn process(
         let (source, size) = match sources.entry(name) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => {
-                let loaded = read_source(
-                    root,
-                    input,
-                    limits,
-                    &mut remaining,
-                    &mut decoded,
-                    output.is_none(),
-                    meter,
-                )
-                .map_err(|e| {
-                    let mut diagnostic = error(&e.detail);
-                    if e.code == "limit" {
-                        diagnostic.code = e.code;
-                    }
-                    diagnostic
-                })?;
+                let loaded =
+                    read_source(root, input, limits, &mut decoded, output.is_none(), meter)
+                        .map_err(|e| {
+                            let mut diagnostic = error(&e.detail);
+                            if e.code == "limit" {
+                                diagnostic.code = e.code;
+                            }
+                            diagnostic
+                        })?;
                 original = loaded.1;
                 e.insert(loaded)
             }

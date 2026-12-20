@@ -147,7 +147,8 @@ pub(super) fn read(mut data: &[u8], budget: &mut usize) -> Result<Wave, &'static
         let tag = if data[3] >> 6 == 3 { 21 } else { 36 };
         if !matches!(&data[tag..tag + 4], b"Xing" | b"Info")
             || data[tag + 4..tag + 8] != 15u32.to_be_bytes()
-            || data[tag + 12..tag + 16] != (data.len() as u32).to_be_bytes()
+            || u32::from_be_bytes(data[tag + 12..tag + 16].try_into().unwrap()) as usize
+                != data.len()
         {
             return Err(MP3);
         }

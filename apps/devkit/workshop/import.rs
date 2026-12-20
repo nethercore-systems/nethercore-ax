@@ -21,9 +21,9 @@ const DIAGNOSTIC: usize = 2048;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const REPLY: usize = LEDGER + DIAGNOSTIC;
 const STAGING: usize = MAX_PACKAGED_BYTES + REPLY;
-// The importer also holds source, decoded artwork and compression buffers.
-const WORKER_BYTES: usize = 384 << 20;
-pub(super) const JOB: usize = STAGING + WORKER_BYTES;
+// The parent owns the staged output and ledger. An export also needs the
+// verified bytes and a sibling .partial. The OS bounds the worker separately.
+pub(super) const JOB: usize = STAGING + 2 * MAX_PACKAGED_BYTES;
 const TOO_LARGE: &str =
     "Import report exceeds the staging budget. Reduce the asset list and refresh.";
 
@@ -43,7 +43,9 @@ struct Ledger {
 // ledger allowance for compiler rows, never a candidate for publication.
 // Never redirect arbitrary runtime stderr (including panics) into staging.
 pub(crate) fn worker(root: &Path, output: &Path, mut out: impl Write) -> Result<()> {
-    let limits = limit_worker(TIMEOUT.as_secs(), WORKER_BYTES);
+    let limits = ax_core::cartridge::export::import_memory()
+        .filter(|&bytes| bytes > 0)
+        .and_then(|bytes| limit_worker(TIMEOUT.as_secs(), bytes));
     let result = if limits.is_some() {
         export(root, output, &mut out)
     } else {
@@ -156,7 +158,6 @@ pub(super) struct Import<'a> {
     revision: String,
     started: Instant,
     _staging: Reservation<'a>,
-    worker: Option<Reservation<'a>>,
 }
 
 impl Drop for Import<'_> {
@@ -169,16 +170,22 @@ impl Drop for Import<'_> {
 }
 
 impl<'a> Import<'a> {
-    pub(super) fn start(app: &App, budgets: &'a Budgets, executable: &Path) -> Result<Self> {
+    fn start(
+        app: &App,
+        budgets: &'a Budgets,
+        executable: &Path,
+        output: Option<Destination>,
+    ) -> Result<Self> {
         let project = app.project.as_ref().ok_or("Open a project first")?;
         let (root, _) = project.preview_inputs().map_err(|e| e.detail)?;
-        let reserve = |n| {
-            budgets.reserve(Pool::Temporary, n).map_err(
-                |_| "Not enough import space. Wait for the current import to finish and retry.",
+        let staging = budgets
+            .reserve(
+                Pool::Temporary,
+                if output.is_some() { JOB } else { STAGING },
             )
-        };
-        let staging = reserve(STAGING)?;
-        let worker = reserve(WORKER_BYTES)?;
+            .map_err(
+                |_| "Not enough import space. Wait for the current import to finish and retry.",
+            )?;
         let scratch = Scratch::new()?;
         let mut command = Command::new(executable);
         // The offline sky baker uses scoped workers. glibc's per-thread
@@ -198,22 +205,16 @@ impl<'a> Import<'a> {
             .spawn()?;
         Ok(Self {
             child,
-            output: None,
+            output,
             scratch,
             revision: project.revision(),
             started: Instant::now(),
             _staging: staging,
-            worker: Some(worker),
         })
     }
 
     fn ready(&mut self) -> Result<bool> {
         if let Some(status) = self.child.try_wait()? {
-            // For export, reuse the worker allowance after exit for the verified
-            // ROM buffer and its sibling .partial (at most two packaged ROMs).
-            if self.output.is_none() {
-                self.worker.take();
-            }
             if !status.success() {
                 let mut text = String::new();
                 let reply = File::open(self.scratch.0.join("ledger"))?;
@@ -222,7 +223,7 @@ impl<'a> Import<'a> {
                 }
                 reply.take(REPLY as u64).read_to_string(&mut text)?;
                 if text.is_empty() {
-                    return Err("Import stopped. Reduce source size and retry.".into());
+                    return Err("Import stopped. Check available memory and retry.".into());
                 }
                 return Err(text.into());
             }
@@ -262,8 +263,8 @@ fn import_process() -> Result<()> {
     let app = App::start(Some(&root))?;
     let budgets = Budgets::new(32 << 20);
     let jobs = Budgets::new(JOB);
-    let start = || Import::start(&app, &jobs, &kit);
-    let pressure = jobs.reserve(Pool::Temporary, 1).unwrap();
+    let start = || Import::start(&app, &jobs, &kit, None);
+    let pressure = jobs.reserve(Pool::Temporary, JOB - STAGING + 1).unwrap();
     assert!(start().is_err());
     drop(pressure);
     let released = |path: &Path| -> Result<()> {
@@ -282,7 +283,7 @@ fn import_process() -> Result<()> {
     #[cfg(not(windows))]
     {
         let cancelled = start()?;
-        assert_eq!(jobs.usage(Pool::Temporary).live, JOB);
+        assert_eq!(jobs.usage(Pool::Temporary).live, STAGING);
         discard(cancelled)?;
         assert!(!app.state.get::<bool>("costs")?);
     }
@@ -297,7 +298,7 @@ fn import_process() -> Result<()> {
         let path = cancelled.scratch.0.clone();
         let process = cancelled.child.as_handle().try_clone_to_owned()?;
         let reply = File::open(path.join("ledger"))?;
-        assert_eq!(jobs.usage(Pool::Temporary).live, JOB);
+        assert_eq!(jobs.usage(Pool::Temporary).live, STAGING);
         let running = cancelled.child.try_wait()?.is_none();
         let before = Instant::now();
         drop(cancelled);
@@ -349,7 +350,6 @@ fn import_process() -> Result<()> {
     assert!(!app.state.get::<bool>("costs")?);
     let job = run()?;
     assert_eq!(jobs.usage(Pool::Temporary).live, STAGING);
-    assert!(start().is_err());
     let ledger = job.scratch.0.join("ledger");
     let mut reply = std::fs::read(&ledger)?;
     let parsed: Ledger = serde_json::from_slice(&reply)?;
@@ -415,12 +415,12 @@ fn import_process() -> Result<()> {
     assert!(run().err().unwrap().to_string().contains(TOO_LARGE));
     assert_eq!(prior, app.state.get::<mlua::Table>("costs")?);
     std::fs::write(&manifest, &original)?;
-    // Artwork no longer borrows the compressed recording allowance.
-    let allowance = super::SOURCES.media_bytes() + 1;
+    // Recover from malformed artwork with a source larger than the old 8 MiB grant.
+    let allowance = (8 << 20) + 1;
     let saved_len = bytes.len() - 1;
-    std::fs::File::create(&source)?.set_len(super::SOURCES.artwork_budget() as u64 + 1)?;
+    std::fs::write(&source, b"[]")?;
     let refusal = run().err().unwrap().to_string();
-    assert!(refusal.contains("reduce source size"), "{refusal}");
+    assert!(refusal.contains("expected an object"), "{refusal}");
     std::fs::write(&source, &bytes[..saved_len])?;
     assert_eq!(prior, app.state.get::<mlua::Table>("costs")?);
 
@@ -490,6 +490,16 @@ fn import_process() -> Result<()> {
         while !job.ready()? {
             std::thread::sleep(Duration::from_millis(5));
         }
+        // A second Refresh cannot replace the completed but still
+        // cancellable job. The event-loop slot owns this exclusion.
+        app.state.set("request", "refresh")?;
+        assert_eq!(
+            app.request_import(&mut slot, &jobs, &kit, &root)
+                .unwrap_err()
+                .to_string(),
+            "Import already running"
+        );
+        assert_eq!(slot.as_ref().unwrap().scratch.0, path);
         let cancel = app.point("cancelImport")?;
         app.dispatch("down", "", cancel, size)?;
         assert_eq!(app.state.get::<String>("capture")?, "cancelImport");
@@ -573,6 +583,7 @@ fn import_process() -> Result<()> {
         assert!(slot.is_none());
         app.click("replace")?;
         app.request_import(&mut slot, &jobs, &kit, &scratch.0)?;
+        assert_eq!(jobs.usage(Pool::Temporary).live, JOB);
         Ok(slot)
     };
     for case in [
@@ -664,7 +675,7 @@ fn import_process() -> Result<()> {
         app.click("back")?;
     }
     eprintln!(
-        "Import peaks: staging plus worker {}, temporary {}, resident {}, graphics {}",
+        "Import peaks: parent staging and publication {}, temporary {}, resident {}, graphics {}",
         jobs.usage(Pool::Temporary).peak,
         budgets.usage(Pool::Temporary).peak,
         budgets.usage(Pool::Resident).peak,
@@ -748,7 +759,7 @@ impl App {
         if bytes.len() > LEDGER {
             return Err(TOO_LARGE.into());
         }
-        let ledger: Ledger = serde_json::from_slice(&bytes)?;
+        let mut ledger: Ledger = serde_json::from_slice(&bytes)?;
         drop(bytes);
         let file = File::open(dir.join("preview.axrom"))?;
         if ledger.total > MAX_PACKAGED_BYTES || file.metadata()?.len() != ledger.total as u64 {
@@ -815,10 +826,10 @@ impl App {
         };
         let target = replacement.as_ref().unwrap_or(self);
         let data = target.stage_ledger(&ledger)?;
-        let verify = || {
+        let mut verify = || {
             ledger
                 .inputs
-                .verify(&root, limits)
+                .verify_for_refresh(&root, limits)
                 .map_err(|e| format!("{e}. Refresh again."))
         };
         if let Some(dest) = output {
@@ -909,20 +920,19 @@ impl App {
                 costs.set(3, true)?;
             }
         }
-        let mut job = match Import::start(self, budgets, executable) {
+        let job = match Import::start(self, budgets, executable, output) {
             Ok(job) => job,
             Err(e) => return self.import_failed(&e),
         };
         state.set(
             "message",
-            if output.is_some() {
+            if job.output.is_some() {
                 "Exporting saved project..."
             } else {
                 "Refreshing saved assets..."
             },
         )?;
         state.set("importing", true)?;
-        job.output = output;
         *slot = Some(job);
         Ok(())
     }

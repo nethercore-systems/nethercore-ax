@@ -173,7 +173,7 @@ impl<'a> Job<'a> {
         window: bool,
         workshop: Option<SourceLimits>,
     ) -> Result<Self, Error> {
-        // Workshop previews and exports share the same aggregate grant.
+        // Workshop previews and exports use the same source grants.
         let (candidate, limit) = if let Some(grant) = workshop {
             let (candidate, _) = Inputs::compile(project, grant).map_err(Error::Build)?;
             (candidate, grant.input_bytes.min(launch::JSON_LIMIT))

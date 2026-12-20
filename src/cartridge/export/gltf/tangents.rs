@@ -58,7 +58,7 @@ pub(super) fn generate(
     // three tangent spaces and our corner output. A 225,792-triangle terrain
     // peaked at 108 MiB committed for the whole export on Windows.
     const SCRATCH_PER_FACE: usize = 512;
-    if source.triangles.len() > *remaining / SCRATCH_PER_FACE {
+    if source.triangles.len() > super::super::workspace() / SCRATCH_PER_FACE {
         return Err(
             "tangent generation exceeds import workspace; supply TANGENT or reduce the geometry"
                 .into(),

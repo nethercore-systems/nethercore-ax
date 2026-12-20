@@ -1,4 +1,4 @@
-use super::{Diagnostic, read_bytes};
+use super::{Diagnostic, document::Work};
 use crate::cartridge::{
     budget::{Budgets, Pool},
     tracker,
@@ -13,10 +13,10 @@ pub(super) fn load(
     id: &str,
     name: &str,
     limit: usize,
+    work: Work,
 ) -> Result<(Vec<u8>, &'static str), Diagnostic> {
     let error = |why: &str| Diagnostic::at("trackers", id, name, why);
-    let limit = limit.min(super::document::INPUT_TOTAL);
-    let bytes = read_bytes(root, name, limit).map_err(|e| error(&e.detail))?;
+    let bytes = super::read_granted(root, name, limit, work).map_err(|e| error(&e.detail))?;
     if bytes.len() > limit {
         let mut e = error("module exceeds input allowance; reduce embedded samples");
         e.code = "limit";
@@ -102,7 +102,8 @@ pub(super) fn pack(
         let (index, owner, format) = if let Some(row) = sources.get(&name) {
             row.clone()
         } else {
-            let (data, format) = load(root, &id, &name, limit).map_err(|e| e.detail)?;
+            let (data, format) =
+                load(root, &id, &name, limit, Work::default()).map_err(|e| e.detail)?;
             original = data.len();
             let row = if let Some((index, owner, _)) = unique.get(&data) {
                 (*index, owner.clone(), format)

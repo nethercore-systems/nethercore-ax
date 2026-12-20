@@ -7,7 +7,7 @@ use crate::host::{Bindings, HostVm, Profile, charge_native};
 use mlua::{Lua, Table, Value};
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -19,20 +19,30 @@ const NAME: &str = "ax.toml";
 // bounded reads, including glTF sidecars and linked modules, not a directory scan.
 use sha2::{Digest, Sha256};
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-pub struct Inputs(std::collections::BTreeMap<PathBuf, (usize, [u8; 32])>);
+#[serde(transparent)]
+pub struct Inputs {
+    files: BTreeMap<PathBuf, (usize, [u8; 32])>,
+    // Only the editor's own file handles can populate this hint.
+    #[serde(skip)]
+    versions: BTreeMap<PathBuf, FileVersion>,
+}
 struct Reads {
     root: PathBuf,
     inputs: Inputs,
-    remaining: usize,
 }
-pub const INPUT_TOTAL: usize = 128 << 20;
 thread_local! {
     static READS: RefCell<Option<Reads>> = const { RefCell::new(None) };
 }
 
-// Earlier reads of the manifest, linked code and audio count against the job.
-pub(super) fn remaining_input() -> usize {
-    READS.with_borrow(|reads| reads.as_ref().map_or(INPUT_TOTAL, |job| job.remaining))
+pub(super) fn opened(path: &Path, file: &std::fs::File) {
+    READS.with_borrow_mut(|reads| {
+        if let Some(job) = reads
+            && let Ok(relative) = path.strip_prefix(&job.root)
+            && let Some(stamp) = version(file)
+        {
+            job.inputs.versions.insert(relative.to_owned(), stamp);
+        }
+    });
 }
 
 pub(super) fn observe(root: &Path, name: &str, bytes: &[u8]) -> Result<(), Diagnostic> {
@@ -47,12 +57,6 @@ pub(super) fn observe_input(
 ) -> Result<(), Diagnostic> {
     READS.with_borrow_mut(|reads| {
         if let Some(job) = reads {
-            job.remaining = job.remaining.checked_sub(size).ok_or_else(|| {
-                Diagnostic::new(
-                    "limit",
-                    format!("{name}: import input budget exceeded; reduce source size"),
-                )
-            })?;
             let path = root
                 .strip_prefix(&job.root)
                 .map_err(|_| "Invalid source folder")?
@@ -60,7 +64,7 @@ pub(super) fn observe_input(
             let fingerprint = (size, digest());
             if job
                 .inputs
-                .0
+                .files
                 .insert(path, fingerprint)
                 .is_some_and(|old| old != fingerprint)
             {
@@ -81,12 +85,80 @@ fn artwork(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("png"))
 }
 
+// File versions accelerate editing of a stable, local project. Only hashes
+// of the actual bytes count for Save and publication. Without a reliable
+// change indicator we fall back to checking the file every time.
+#[derive(PartialEq)]
+struct FileVersion {
+    size: u64,
+    modified: std::time::SystemTime,
+    changed: i64,
+    identity: u64,
+}
+
+fn version(file: &std::fs::File) -> Option<FileVersion> {
+    let meta = file.metadata().ok()?;
+    #[cfg(unix)]
+    let (changed, identity) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            meta.ctime()
+                .wrapping_mul(1_000_000_000)
+                .wrapping_add(meta.ctime_nsec()),
+            meta.ino(),
+        )
+    };
+    #[cfg(windows)]
+    let (changed, identity) = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+        };
+        let mut info = FILE_BASIC_INFO::default();
+        // SAFETY: file stays open, info has the requested layout and size.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        } == 0
+            || info.ChangeTime == 0
+        {
+            return None;
+        }
+        (info.ChangeTime, info.CreationTime as u64)
+    };
+    #[cfg(not(any(windows, unix)))]
+    let (changed, identity) = None?;
+    Some(FileVersion {
+        size: meta.len(),
+        modified: meta.modified().ok()?,
+        changed,
+        identity,
+    })
+}
+
+fn verify_content(
+    path: &Path,
+    name: &str,
+    size: usize,
+    expected: &[u8; 32],
+) -> Result<(), Diagnostic> {
+    let actual = super::hash_input(path, format_args!("{name}:1"), size)
+        .map_err(|detail| Diagnostic::new("io", detail))?;
+    if actual.0 != size as u64 || actual.1[..] != expected[..] {
+        return Err(format!("{name} changed").into());
+    }
+    Ok(())
+}
+
 impl Inputs {
     fn record<T, E>(root: &Path, read: impl FnOnce() -> Result<T, E>) -> Result<(T, Self), E> {
         let prior = READS.replace(Some(Reads {
             root: root.to_owned(),
             inputs: Self::default(),
-            remaining: INPUT_TOTAL,
         }));
         let result = read();
         let inputs = READS.replace(prior).unwrap().inputs;
@@ -101,23 +173,23 @@ impl Inputs {
     }
 
     pub fn verify(&self, root: &Path, limits: impl Into<SourceLimits>) -> Result<(), String> {
-        if !self.0.contains_key(Path::new(NAME)) {
+        if !self.files.contains_key(Path::new(NAME)) {
             return Err("Missing project revision".into());
         }
-        self.verify_files(root, limits.into(), Work::default())
-            .map_err(|e| e.detail)
+        self.verify_files(root, limits.into()).map_err(|e| e.detail)
     }
 
-    fn verify_files(
-        &self,
-        root: &Path,
-        limits: SourceLimits,
-        work: Work,
-    ) -> Result<(), Diagnostic> {
+    /// Verify worker output from scratch and keep the local file versions
+    /// observed during that comparison for subsequent in-memory edits.
+    pub fn verify_for_refresh(&mut self, root: &Path, limits: SourceLimits) -> Result<(), String> {
+        let ((), checked) = Self::record(root, || self.verify(root, limits))?;
+        self.versions = checked.versions;
+        Ok(())
+    }
+
+    fn verify_files(&self, root: &Path, limits: SourceLimits) -> Result<(), Diagnostic> {
         check_root(root)?;
-        let mut remaining = INPUT_TOTAL;
-        let mut art = limits.artwork_budget();
-        for (relative, (size, expected)) in &self.0 {
+        for (relative, (size, expected)) in &self.files {
             if !relative
                 .components()
                 .all(|c| matches!(c, std::path::Component::Normal(_)))
@@ -145,29 +217,19 @@ impl Inputs {
             } else if relative == Path::new(NAME) {
                 limits.input_bytes
             } else if artwork(relative) {
-                let available = art;
-                art = art.saturating_sub(*size);
-                available
+                limits.artwork_bytes
             } else if super::streams::source_name(&name) {
                 limits.media_bytes().max(limits.pcm_bytes)
             } else {
                 limits.media_bytes()
             };
-            if *size > limit.min(remaining) {
+            if *size > limit {
                 return Err(Diagnostic::new(
                     "limit",
                     format!("{name} exceeds the import allowance"),
                 ));
             }
-            // Charge a streamed comparison once per 32 KiB, including the
-            // first short block of each file. No source or pixels are retained.
-            work.reserve(size.div_ceil(32))?;
-            let actual = super::hash_input(&file, format_args!("{name}:1"), *size)
-                .map_err(|detail| Diagnostic::new("io", detail))?;
-            if actual.0 != *size as u64 || actual.1[..] != expected[..] {
-                return Err(format!("{name} changed").into());
-            }
-            remaining -= size;
+            verify_content(&file, &name, *size, expected)?;
         }
         Ok(())
     }
@@ -208,7 +270,7 @@ struct Buffer {
     sources: SourceLimits,
     limits: Limits,
     declarations: Declarations,
-    artwork: Inputs,
+    dependencies: Inputs,
     saved: Rc<str>,
     versions: VecDeque<Rc<str>>,
     cursor: usize,
@@ -230,42 +292,68 @@ fn revision() -> Result<String, Diagnostic> {
 pub(super) struct Work<'a>(Option<&'a Lua>);
 
 impl Work<'_> {
-    pub(super) fn reserve(self, bytes: usize) -> Result<usize, &'static str> {
+    pub(super) fn reserve(self, bytes: usize) -> Result<(), &'static str> {
         let Some(lua) = self.0 else {
-            return Ok(usize::MAX);
+            return Ok(());
         };
         let units = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX);
-        crate::host::charge_and_remaining(lua, units)
-            .map(|left| (left as usize).saturating_mul(1024))
-            .map_err(|_| "VM work budget exhausted")
+        charge_native(lua, units).map_err(|_| "VM work budget exhausted")
     }
 }
 
 impl Buffer {
-    fn load(
+    fn visit_meshes<T>(
+        &self,
+        mut visit: impl FnMut(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
+    ) -> Result<Vec<T>, Diagnostic> {
+        let limit = self.sources.artwork_bytes;
+        self.declarations
+            .mesh
+            .iter()
+            .map(|mesh| {
+                check_root(&self.root)?;
+                let prepared = mesh.prepare(&self.root, limit)?;
+                let model = (!prepared.directory.is_empty())
+                    .then(|| super::model::Model::read(&mut prepared.directory.as_slice()))
+                    .transpose()?;
+                let mut parts = Vec::with_capacity(prepared.parts.len());
+                for (i, bytes) in prepared.parts.iter().enumerate() {
+                    let mut part =
+                        crate::cartridge::StaticMesh::layout(bytes)?.link_rig(model, i)?;
+                    if model.is_some_and(|m| m.rig.is_some()) {
+                        part.validate_weights()?;
+                    }
+                    if let Some(owner) = model.and_then(|m| m.paint(i)) {
+                        part = part.with_paint(
+                            crate::cartridge::StaticMesh::layout(&prepared.parts[owner])?,
+                            i - owner,
+                        )?;
+                    } else if part.missing_layers() {
+                        return Err("missing material layers".into());
+                    }
+                    parts.push(part);
+                }
+                visit(crate::cartridge::MeshAsset::new(parts, model)).map_err(Diagnostic::from)
+            })
+            .collect()
+    }
+
+    fn load<T>(
         root: PathBuf,
         sources: SourceLimits,
         history_bytes: usize,
-    ) -> Result<Self, Diagnostic> {
+        visit: impl FnMut(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
+    ) -> Result<(Self, Vec<T>), Diagnostic> {
+        let sources = sources.bounded();
         let limits = Limits {
             input_bytes: sources.input_bytes,
             history_bytes,
         };
         let saved: Rc<str> = input(&root, NAME, limits)?.into();
         let declarations = encode_manifest(&saved)?;
-        // Record actual dependencies, including sidecars selected by glTF.
-        let ((), artwork) = Inputs::record(&root, || -> Result<_, Diagnostic> {
-            let mut remaining = sources.artwork_budget();
-            super::skies::pack(&root, &declarations.skies, &mut remaining, None)?;
-            super::pack_atlases(&root, &declarations.atlases, &mut remaining, None)?;
-            for mesh in &declarations.mesh {
-                mesh.prepare(&root, &mut remaining)?;
-            }
-            Ok(())
-        })?;
-        let buffer = Self {
+        let mut buffer = Self {
             sources,
-            artwork,
+            dependencies: Inputs::default(),
             root,
             limits,
             declarations,
@@ -274,40 +362,81 @@ impl Buffer {
             cursor: 0,
             revision: revision()?,
         };
-        buffer.recordings(Work::default())?;
-        Ok(buffer)
+        // Observe exact inputs, including sidecars chosen by glTF. WAV
+        // validation visits only the headers. Export checks the full file.
+        let (meshes, mut inputs) = Inputs::record(&buffer.root, || {
+            let limit = sources.artwork_bytes;
+            super::skies::pack(&buffer.root, &buffer.declarations.skies, limit, None)?;
+            super::pack_atlases(&buffer.root, &buffer.declarations.atlases, limit, None)?;
+            buffer.recordings(Work::default())?;
+            buffer.visit_meshes(visit)
+        })?;
+        inputs.files.retain(|path, _| artwork(path));
+        buffer.dependencies = inputs;
+        Ok((buffer, meshes))
     }
 
-    fn catalog(&self, work: Work) -> Result<(), Diagnostic> {
-        self.recordings(work)?;
-        self.artwork
-            .verify_files(&self.root, self.sources, work)
-            .map_err(|mut e| {
-                if e.code == "invalid" {
-                    e.detail.push_str(". Refresh Assets.");
+    // Each list, edit and undo reopens the declared regular files. Reuse
+    // validation only while they still have the same local file versions.
+    fn catalog(&mut self, work: Work, saving: bool) -> Result<(), Diagnostic> {
+        check_root(&self.root)?;
+        let mut current = BTreeMap::new();
+        let mut audio_changed = false;
+        for relative in self
+            .declarations
+            .streams
+            .values()
+            .map(|s| Path::new(&s.name))
+            .chain(self.declarations.trackers.values().map(Path::new))
+            .chain(self.dependencies.files.keys().map(PathBuf::as_path))
+        {
+            if current.contains_key(relative) {
+                continue;
+            }
+            work.reserve(1)?;
+            let name = relative
+                .to_str()
+                .ok_or("Invalid source name")?
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            let path = super::source_path(&self.root, &name)?;
+            let state = super::with_input(&path, format_args!("{name}:1"), |f| Ok(version(&f)))
+                .map_err(|e| Diagnostic::new("io", e))?;
+            let changed =
+                state.is_none() || state.as_ref() != self.dependencies.versions.get(relative);
+            if let Some(v) = state {
+                current.insert(relative.to_owned(), v);
+            }
+            if let Some((size, digest)) = self.dependencies.files.get(relative) {
+                if saving || changed {
+                    verify_content(&path, &name, *size, digest).map_err(|mut e| {
+                        if e.code == "invalid" {
+                            e.detail.push_str(". Refresh Assets.");
+                        }
+                        e
+                    })?;
                 }
-                e
-            })
+            } else {
+                audio_changed |= changed;
+            }
+        }
+        if audio_changed {
+            self.recordings(work)?;
+        }
+        self.dependencies.versions = current;
+        Ok(())
     }
 
     fn recordings(&self, work: Work) -> Result<(), Diagnostic> {
-        let mut limits = self.sources;
+        let limits = self.sources;
         if !self.declarations.streams.is_empty() {
             check_root(&self.root)?;
-            super::streams::process(
-                &self.root,
-                &self.declarations.streams,
-                &mut limits,
-                None,
-                work,
-            )?;
+            super::streams::process(&self.root, &self.declarations.streams, limits, None, work)?;
         }
         let mut seen = std::collections::BTreeSet::new();
         for (id, name) in &self.declarations.trackers {
             if seen.insert(name) {
                 check_root(&self.root)?;
-                work.reserve(limits.input_bytes)?;
-                super::trackers::load(&self.root, id, name, limits.input_bytes)?;
+                super::trackers::load(&self.root, id, name, limits.media_bytes(), work)?;
             }
         }
         Ok(())
@@ -320,7 +449,7 @@ impl Buffer {
         Ok(())
     }
 
-    fn validate(&self, source: &str, work: Work) -> Result<(), Diagnostic> {
+    fn validate(&mut self, source: &str, work: Work, saving: bool) -> Result<(), Diagnostic> {
         let candidate = encode_manifest(source)?;
         let base = &self.declarations;
         // A record grant cannot rewrite its own schema, asset ID or Game contract.
@@ -335,7 +464,7 @@ impl Buffer {
         {
             return Err(Diagnostic::new("scope", "changed project declarations"));
         }
-        self.catalog(work)?;
+        self.catalog(work, saving)?;
         self.unchanged()
     }
 
@@ -349,10 +478,10 @@ impl Buffer {
         if !matches!(revision_read, Value::String(s) if *s == self.revision.as_str()) {
             return Err(Diagnostic::new("stale", "read the current revision"));
         }
-        let current = &self.versions[self.cursor];
+        let current = self.versions[self.cursor].clone();
         match op {
             "save" => {
-                self.validate(current, work)?;
+                self.validate(&current, work, true)?;
                 replace(
                     &self.root.join(NAME),
                     current.as_bytes(),
@@ -360,7 +489,7 @@ impl Buffer {
                     |e| Diagnostic::new("io", e),
                     || self.unchanged(),
                 )?;
-                self.saved = current.clone();
+                self.saved = current;
             }
             "edit" => {
                 let Value::String(s) = candidate else {
@@ -370,8 +499,8 @@ impl Buffer {
                     return Err(Diagnostic::new("limit", "candidate exceeds host allowance"));
                 }
                 let source = s.to_str().map_err(|_| "expected UTF-8 text")?;
-                self.validate(&source, work)?;
-                if *source == **current {
+                self.validate(&source, work, false)?;
+                if *source == *current {
                     return Ok(());
                 }
                 // Plan eviction before discarding even the redo branch. The cursor
@@ -406,7 +535,7 @@ impl Buffer {
                 }
                 .filter(|&i| i < self.versions.len())
                 .ok_or_else(|| Diagnostic::new("history_empty", "no such version"))?;
-                self.validate(&self.versions[i], work)?;
+                self.validate(&self.versions[i].clone(), work, false)?;
                 self.revision = revision()?;
                 self.cursor = i;
             }
@@ -481,39 +610,9 @@ impl Project {
     /// Borrow the same validated geometry used for export without loading Game source.
     pub fn visit_meshes<T>(
         &self,
-        mut visit: impl FnMut(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
+        visit: impl FnMut(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
     ) -> Result<Vec<T>, Diagnostic> {
-        let b = self.0.borrow();
-        let mut remaining = b.sources.artwork_budget();
-        b.declarations
-            .mesh
-            .iter()
-            .map(|mesh| {
-                check_root(&b.root)?;
-                let prepared = mesh.prepare(&b.root, &mut remaining)?;
-                let model = (!prepared.directory.is_empty())
-                    .then(|| super::model::Model::read(&mut prepared.directory.as_slice()))
-                    .transpose()?;
-                let mut parts = Vec::with_capacity(prepared.parts.len());
-                for (i, bytes) in prepared.parts.iter().enumerate() {
-                    let mut part =
-                        crate::cartridge::StaticMesh::layout(bytes)?.link_rig(model, i)?;
-                    if model.is_some_and(|m| m.rig.is_some()) {
-                        part.validate_weights()?;
-                    }
-                    if let Some(owner) = model.and_then(|m| m.paint(i)) {
-                        part = part.with_paint(
-                            crate::cartridge::StaticMesh::layout(&prepared.parts[owner])?,
-                            i - owner,
-                        )?;
-                    } else if part.missing_layers() {
-                        return Err("missing material layers".into());
-                    }
-                    parts.push(part);
-                }
-                visit(crate::cartridge::MeshAsset::new(parts, model)).map_err(Diagnostic::from)
-            })
-            .collect()
+        self.0.borrow().visit_meshes(visit)
     }
 
     /// Preview a candidate with the production baker, without publishing a revision.
@@ -561,27 +660,41 @@ impl Project {
         sources: SourceLimits,
         history_bytes: usize,
     ) -> Result<Self, Diagnostic> {
+        Ok(Self::open_with_meshes(root, sources, history_bytes, |_| Ok(()))?.0)
+    }
+
+    /// Place each validated mesh during the initial read. The host controls
+    /// what to retain, and an error drops all provisional placements.
+    pub fn open_with_meshes<T>(
+        root: &Path,
+        sources: SourceLimits,
+        history_bytes: usize,
+        visit: impl FnMut(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
+    ) -> Result<(Self, Vec<T>), Diagnostic> {
         let root = root
             .canonicalize()
             .map_err(|_| Diagnostic::new("io", "cannot open project"))?;
-        Ok(Self(Rc::new(RefCell::new(Buffer::load(
-            root,
-            sources,
-            history_bytes,
-        )?))))
+        let (document, meshes) = Buffer::load(root, sources, history_bytes, visit)?;
+        Ok((Self(Rc::new(RefCell::new(document))), meshes))
     }
 
     /// Deliberate host reconciliation. Failed reload leaves the dirty session intact.
     pub fn reload(&self) -> Result<(), Diagnostic> {
         let mut b = self.0.borrow_mut();
-        *b = Buffer::load(b.root.clone(), b.sources, b.limits.history_bytes)?;
+        *b = Buffer::load(
+            b.root.clone(),
+            b.sources,
+            b.limits.history_bytes,
+            |_| Ok(()),
+        )?
+        .0;
         Ok(())
     }
 
     /// Adopt a successful import's verified artwork without losing live edits.
     pub fn refresh_artwork(&self, mut inputs: Inputs) {
-        inputs.0.retain(|path, _| artwork(path));
-        self.0.borrow_mut().artwork = inputs;
+        inputs.files.retain(|path, _| artwork(path));
+        self.0.borrow_mut().dependencies = inputs;
     }
 
     /// Host-only: preview saved inputs under the original grant, not the dirty buffer.
@@ -659,7 +772,7 @@ impl Project {
                             )?;
                             let work = Work(Some(lua));
                             let check = if op == "list" {
-                                b.catalog(work)
+                                b.catalog(work, false)
                             } else {
                                 b.change(op, &rev, &candidate, work)
                             };

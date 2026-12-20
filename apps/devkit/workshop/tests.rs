@@ -294,12 +294,11 @@ repeat_song='song.mod'",
         assert!(app.labels(size)?.replace('\n', "").contains(&missing));
     }
     app.click("refresh")?;
-    fs::write(&audio, vec![0; SOURCES.media_bytes() + 1])?;
+    // A truncated recording must not replace the last good ledger.
+    fs::write(&audio, b"RIFF")?;
     failed()?;
     let text = app.labels(small)?.replace('\n', "");
-    assert!(
-        text.contains(name) && text.contains("recording exceeds input allowance; shorten audio")
-    );
+    assert!(text.contains(name) && text.contains("expected 8/16/24/32-bit"));
     assert_eq!(app.state.get::<Table>("costs")?, prior);
     app.click("refresh")?;
     fs::write(&audio, wave)?;
@@ -311,7 +310,7 @@ repeat_song='song.mod'",
     app.check("not s.importError and not s.costs[3]")?;
     assert_eq!(app.state.get::<String>("mesh")?, mesh);
 
-    // A valid compiler report alone cannot authorize a replacement Editor VM.
+    // Forty small songs used to spend the maximum file allowance forty times.
     let saved = fs::read_to_string(&config)?;
     let mut many = saved.clone();
     for i in 0..40 {
@@ -320,17 +319,14 @@ repeat_song='song.mod'",
     }
     fs::write(&config, many)?;
     app.click("refresh")?;
+    let updated = stage()?.0.expect("open the expanded catalog");
+    updated.check("project.list().assets.song39=='song39.mod' and not d.dirty")?;
+    // A failed refresh still leaves the prior session and costs usable.
+    fs::remove_file(root.join("song39.mod"))?;
     failed()?;
     app.click_at("ledger", small)?;
     for size in [small, SIZE] {
-        painted_text(
-            &app,
-            size,
-            8,
-            87,
-            "ax.toml: reduce the asset list or scene complexity and retry",
-        )?;
-        painted_text(&app, size, 8, 111, "VM work budget exhausted")?;
+        assert!(app.labels(size)?.contains("song39.mod"));
     }
     app.click_at("streams", small)?;
     assert!(app.labels(small)?.contains(&format!("alias={owner}")));
@@ -526,7 +522,7 @@ fn editable_room() -> Result<()> {
     let globe = root.join("globe/mesh.json");
     let saved = fs::read(&globe)?;
     fs::remove_file(&globe)?;
-    for reason in ["restore", "reduce source size"] {
+    for reason in ["restore", "expected an object"] {
         for key in ["Tab", "Tab", "Enter"] {
             app.dispatch(key, "", [0.; 2], small)?;
         }
@@ -549,7 +545,7 @@ fn editable_room() -> Result<()> {
             "{error}"
         );
         app.check("d.dirty and s.selected=='plinth' and s.mesh=='globe' and s.costs.globe:find('Compiled 426')")?;
-        fs::File::create(&globe)?.set_len(SOURCES.artwork_budget() as u64 + 1)?;
+        fs::write(&globe, b"[]")?;
     }
     fs::write(&globe, &saved)?;
     assert!(stage(&app)?.0.is_none());
@@ -3914,6 +3910,7 @@ fn placed_viewport() -> Result<()> {
         let view = output.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
         let prior = budgets.usage(Pool::PlannedGraphics).live;
+        let displayed = budgets.usage(Pool::Display).live;
         let _charge = app
             .viewport(
                 &device,
@@ -3932,7 +3929,7 @@ fn placed_viewport() -> Result<()> {
             let pixels = if size == SIZE { 1136 * 614 } else { 704 * 446 };
             let buffers = size_of::<Draw>() + size_of::<Surface>() + size_of::<[f32; 16]>();
             assert_eq!(bytes, MeshPass::VIEW_BYTES + buffers);
-            assert_eq!(budgets.usage(Pool::Display).live, pixels * 12);
+            assert_eq!(budgets.usage(Pool::Display).live - displayed, pixels * 12);
         }
         let mut ui = Frame::new(quads.len());
         ui.view(size, Canvas::new([0, 0, width, height], None), &quads);
@@ -3948,7 +3945,7 @@ fn placed_viewport() -> Result<()> {
 
         let [left, top, span, h]: [u32; 4] = app.state.get("view")?;
         assert_eq!(
-            budgets.usage(Pool::Display).live,
+            budgets.usage(Pool::Display).live - displayed,
             span as usize * h as usize * 12
         );
         let center = left + span / 2;
@@ -4367,6 +4364,7 @@ fn placed_viewport() -> Result<()> {
     assert_eq!(budgets.usage(Pool::Resident).live, 0);
     assert_eq!(budgets.usage(Pool::Temporary).live, 0);
     assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
+    assert_eq!(budgets.usage(Pool::Display).live, 0);
     assert!(rx.try_recv().is_err());
     fs::remove_dir_all(dir)?;
     Ok(())

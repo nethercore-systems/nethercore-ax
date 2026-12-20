@@ -483,11 +483,15 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                 }));
                 self.image_uploads += 1;
                 self.image_bytes += i.pixels.len();
-                let texture = self.pipelines.material_image(w::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: i.layers,
-                });
+                // Stop before queuing writes against a failed texture allocation.
+                let texture = allocate(self.staging.device, || {
+                    self.pipelines.material_image(w::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: i.layers,
+                    })
+                })
+                .map_err(|_| "material_images")?;
                 self.image_staging += self.staging.write_level(&texture, 0, i.pixels)?;
                 Some(Layers::Uploaded(texture))
             }
