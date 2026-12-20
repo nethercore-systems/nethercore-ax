@@ -704,9 +704,6 @@ fn unsupported_extension(root: &Value, name: Option<&str>, required: bool) -> St
         message.push_str(&name_suffix(material["name"].as_str()));
     }
     message.push_str(match name {
-        "KHR_materials_transmission" => {
-            ". AX supports opaque, masked and alpha-blended surfaces. Glass transmission is unavailable."
-        }
         "KHR_texture_transform" => ". Bake texture transforms into the mesh UVs.",
         _ => ". Export core glTF 2.0.",
     });
@@ -714,30 +711,37 @@ fn unsupported_extension(root: &Value, name: Option<&str>, required: bool) -> St
 }
 
 const STRENGTH: &str = "KHR_materials_emissive_strength";
+const TRANSMISSION: &str = "KHR_materials_transmission";
+
+fn declared(root: &Value, name: &str) -> bool {
+    root["extensionsUsed"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|n| n == name))
+}
 
 fn parse(text: &str) -> Result<Document, String> {
     let SourceValue(raw) = serde_json::from_str(text).map_err(|e| e.to_string())?;
     for key in ["extensionsRequired", "extensionsUsed"] {
-        if let Some(list) = raw.get(key) {
-            let names = list
-                .as_array()
-                .ok_or("invalid glTF extension declaration")?;
-            for name in names {
-                if name.as_str() != Some(STRENGTH) {
-                    return Err(unsupported_extension(
-                        &raw,
-                        name.as_str(),
-                        key == "extensionsRequired",
-                    ));
-                }
+        let Some(list) = raw.get(key) else { continue };
+        let names = list
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or("invalid glTF extension declaration")?;
+        for (i, value) in names.iter().enumerate() {
+            let Some(name @ (STRENGTH | TRANSMISSION)) = value.as_str() else {
+                return Err(unsupported_extension(
+                    &raw,
+                    value.as_str(),
+                    key == "extensionsRequired",
+                ));
+            };
+            if names[..i].contains(value) {
+                return Err(format!("duplicate {name} in {key}"));
             }
-            if names.len() != 1 {
-                return Err("invalid glTF extension declaration".into());
+            if key == "extensionsRequired" && !declared(&raw, name) {
+                return Err(format!("include {name} in extensionsUsed"));
             }
         }
-    }
-    if raw.get("extensionsRequired").is_some() && raw.get("extensionsUsed").is_none() {
-        return Err(format!("include {STRENGTH} in extensionsUsed"));
     }
     // Check the original names before gltf-json canonicalizes numeric suffixes.
     for (mesh, object) in raw["meshes"].as_array().into_iter().flatten().enumerate() {
@@ -773,20 +777,21 @@ fn parse(text: &str) -> Result<Document, String> {
     }
     // gltf-json ignores extensions, accepts positional structs and narrows
     // indices/enums with `as u32` (4294967296 otherwise aliases index 0).
-    fn profile(root: &Value, v: &Value) -> Result<(), String> {
+    fn profile(root: &Value, v: &Value, material: bool) -> Result<(), String> {
         match v {
             Value::Object(fields) => {
+                let top = std::ptr::eq(v, root);
                 for (k, v) in fields {
                     match k.as_str() {
                         "extensions" => {
                             let extensions = v.as_object().ok_or("invalid glTF extensions")?;
                             for (name, value) in extensions {
-                                if name != STRENGTH {
+                                if !matches!(name.as_str(), STRENGTH | TRANSMISSION) {
                                     return Err(unsupported_extension(root, Some(name), false));
                                 }
-                                if root.get("extensionsUsed").is_none() || !value.is_object() {
+                                if !material || !declared(root, name) || !value.is_object() {
                                     return Err(format!(
-                                        "declare {STRENGTH} in extensionsUsed and use a material extension object"
+                                        "declare {name} in extensionsUsed and use a material extension object"
                                     ));
                                 }
                             }
@@ -809,6 +814,7 @@ fn parse(text: &str) -> Result<Document, String> {
                         | "normalTexture"
                         | "occlusionTexture"
                         | "emissiveTexture"
+                        | "transmissionTexture"
                             if !v.is_object() =>
                         {
                             return Err("expected named objects, no nulls".into());
@@ -827,7 +833,7 @@ fn parse(text: &str) -> Result<Document, String> {
                         }
                         _ => {}
                     }
-                    profile(root, v)?;
+                    profile(root, v, top && k == "materials")?;
                 }
             }
             Value::Array(items) => {
@@ -835,7 +841,7 @@ fn parse(text: &str) -> Result<Document, String> {
                     if item.is_array() {
                         return Err("expected named objects, no nulls".into());
                     }
-                    profile(root, item)?;
+                    profile(root, item, material)?;
                 }
             }
             Value::Null => return Err("expected named objects, no nulls".into()),
@@ -849,7 +855,7 @@ fn parse(text: &str) -> Result<Document, String> {
     if !raw.is_object() {
         return Err("expected named objects".into());
     }
-    profile(&raw, &raw)?;
+    profile(&raw, &raw, false)?;
     let mut ignored = None;
     let root: json::Root =
         serde_ignored::deserialize(&mut serde_json::Deserializer::from_str(text), |path| {

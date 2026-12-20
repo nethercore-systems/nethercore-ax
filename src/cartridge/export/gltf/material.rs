@@ -1,4 +1,4 @@
-//! Base color, ORM, normal and emissive layers. No runtime glTF state.
+//! Base color, ORM, normal, emissive and transmission layers. No runtime glTF state.
 use super::{DVec3, Diagnostic, Document, Path, artwork_file, mesh, numbers, png};
 use gltf::{
     Semantic::*,
@@ -21,13 +21,15 @@ struct SourceFactors {
     #[serde(rename = "emissiveFactor")]
     factor: Option<[Box<RawValue>; 3]>,
     #[serde(default)]
-    extensions: std::collections::BTreeMap<String, Strength>,
+    extensions: std::collections::BTreeMap<String, ExtensionFactors>,
 }
 
 #[derive(serde::Deserialize)]
-struct Strength {
+struct ExtensionFactors {
     #[serde(rename = "emissiveStrength")]
-    value: Option<Box<RawValue>>,
+    strength: Option<Box<RawValue>>,
+    #[serde(rename = "transmissionFactor")]
+    transmission: Option<Box<RawValue>>,
 }
 
 fn source_number(token: &RawValue, field: &str) -> Result<f64, String> {
@@ -105,6 +107,7 @@ struct LayerKey {
     occlusion: Option<usize>,
     normal: Option<usize>,
     emission: Option<usize>,
+    transmission: Option<usize>,
 }
 
 pub(super) struct Paint {
@@ -117,7 +120,7 @@ pub(super) struct Paint {
 
 impl Paint {
     pub(super) fn mapped(&self) -> bool {
-        self.defaults.maps != [0; 4]
+        self.defaults.layer_count() != 0
     }
 
     fn image_bytes(&self) -> usize {
@@ -186,11 +189,11 @@ impl Document {
             list.iter().any(|m| {
                 m.get("alphaCutoff").is_some()
                     || m.get("emissiveFactor").is_some()
-                    || m["extensions"].get(super::STRENGTH).is_some()
+                    || m.get("extensions").is_some()
             })
         }) {
             serde_json::from_str::<Factors>(text)
-                .map_err(|_| "invalid emissiveFactor")?
+                .map_err(|_| "invalid material factors")?
                 .materials
         } else {
             Vec::new()
@@ -378,8 +381,18 @@ impl Document {
             .as_ref()
             .map(|m| resolve(m.index.value(), m.tex_coord))
             .transpose()?;
+        let glass = material
+            .extensions
+            .as_ref()
+            .and_then(|e| e.transmission.as_ref())
+            .and_then(|t| t.transmission_texture.as_ref())
+            .map(|m| resolve(m.index.value(), m.tex_coord))
+            .transpose()?;
         let mut grid = None;
-        for i in [base, mr, normal, ao, emission].into_iter().flatten() {
+        for i in [base, mr, normal, ao, emission, glass]
+            .into_iter()
+            .flatten()
+        {
             self.image(maps, i, &mut grid)?;
         }
         let mut factor = [0.; 3];
@@ -395,7 +408,7 @@ impl Document {
         }
         let strength = factors
             .and_then(|e| e.extensions.get(super::STRENGTH))
-            .and_then(|s| s.value.as_deref())
+            .and_then(|s| s.strength.as_deref())
             .map_or(Ok(1.), |token| source_number(token, "emissiveStrength"))?;
         if strength < 0. {
             return Err("emissiveStrength must be a nonnegative number".into());
@@ -423,6 +436,32 @@ impl Document {
         if emission.is_some() && emission == base {
             slots[3] = slots[0];
         }
+        let source = factors
+            .and_then(|e| e.extensions.get(super::TRANSMISSION))
+            .and_then(|s| s.transmission.as_deref())
+            .map_or(Ok(0.), |token| source_number(token, "transmissionFactor"))?;
+        if !(0.0..=1.).contains(&source) || (source != 0. && !(source as f32).is_normal()) {
+            return Err("transmissionFactor must be zero or a positive normal f32 in [0,1]".into());
+        }
+        // All stored layers have a linear view. ORM red comes from occlusion,
+        // not the metallic-roughness image. Never overwrite another map's alpha.
+        let mut extra = None;
+        let transmission = (source != 0.).then(|| {
+            let map = glass.map_or(0, |id| {
+                for (image, slot) in [base, ao, normal, emission].into_iter().zip(slots) {
+                    if image == Some(id) {
+                        return slot;
+                    }
+                }
+                extra = Some(id);
+                count += 1;
+                count as u32
+            });
+            mesh::Transmission {
+                factor: source as f32,
+                map,
+            }
+        });
         let mut color = base_factor.map(|v| v as f32);
         if opaque {
             color[3] = 1.;
@@ -430,6 +469,7 @@ impl Document {
         let defaults = mesh::ImportedMaterial {
             base: color,
             alpha_cutoff,
+            transmission,
             metallic,
             roughness,
             maps: slots,
@@ -452,6 +492,7 @@ impl Document {
             occlusion: ao,
             normal,
             emission: separate,
+            transmission: extra,
         };
         paint.layer_source = *maps.layers.entry(key).or_insert(index);
         if paint.layer_source != index {
@@ -496,6 +537,9 @@ impl Document {
                 pixel[3] = 255;
             }
             layers.push(pixels);
+        }
+        if let Some(i) = extra {
+            layers.push(decoded[i].iter().map(|p| [p[0], 0, 0, 255]).collect());
         }
         Ok(paint)
     }

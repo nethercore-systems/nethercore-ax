@@ -126,6 +126,12 @@ fn lines(v: &Value) -> Vec<String> {
                 m["roughness"], m["metallic"]
             ));
             rows.push(format!("  Emissive RGB {}", m["emissive"]));
+            if let Some(t) = m.get("transmission") {
+                rows.push(format!(
+                    "  Transmission {} / layer {}",
+                    t["factor"], t["map"]
+                ));
+            }
             if !block["images"].is_null() {
                 rows.push(format!(
                     "  Layers (base/ORM/normal/emissive) {} / {filter}",

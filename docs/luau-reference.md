@@ -188,7 +188,15 @@ For a lit screen, connect the same image to Base Color and Emission or give the 
 
 Within a rigid model several finishes can share images. `layer_source` names the earlier part supplying the images. `material_source` supplies the entire finish. The inspector shows each part’s resolved settings. See [import limits and color rules](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318).
 
-Use glTF `OPAQUE` for solid surfaces, `MASK` for cutouts such as grilles and leaves, and `BLEND` for alpha blending. For a cutout, AX multiplies base factor alpha, base texture alpha and vertex alpha. At or above `alphaCutoff` (default 0.5) the pixel is solid and writes depth. Below it the whole pixel disappears, including emission. The background remains visible even if drawn later. A cutoff of zero keeps every pixel. Use a positive normal 32-bit float for any other threshold. Inspect `material.alpha_cutoff` on the exported part. To keep its cutout, draw with the imported finish. AX rejects `KHR_materials_transmission` on import.
+Use glTF `OPAQUE` for solid surfaces, `MASK` for cutouts such as grilles and leaves, and `BLEND` for alpha blending. For a cutout, AX multiplies base factor alpha, base texture alpha and vertex alpha. At or above `alphaCutoff` (default 0.5) the pixel is solid and writes depth. Below it the whole pixel disappears, including emission. The background remains visible even if drawn later. A cutoff of zero keeps every pixel. Use a positive normal 32-bit float for any other threshold. Inspect `material.alpha_cutoff` on the exported part. To keep its cutout, draw with the imported finish.
+
+### See through a glass surface
+
+For a window or lens, use glTF `KHR_materials_transmission`. Leave coverage `OPAQUE` for an unbroken pane. Set `transmissionFactor` to 1 for clear glass or to 0 for ordinary paint. The optional texture multiplies the factor by its linear red channel. Inspect `material.transmission.factor` and `map` in the ROM. Map 0 uses the factor alone. Zero transmission omits the entry.
+
+Draw the imported finish with `ax.model("window", world)` or `ax.mesh("window", world)`. Give the glass something to reflect with a [sky](#light-a-scene-with-a-sky) or lights. Set metallic to zero. Base color tints the view and roughness softens detail behind the pane. Reflections remain at full transmission. Use `MASK` for holes or `BLEND` for partial coverage.
+
+AX models a thin sheet at IOR 1.5. Each camera takes [one copy of the scene](render-measurements.md#thin-glass-655) before its first transmitting surface. Stacked panes sample that same picture. A nearer solid pane replaces the farther tint, and a blended object between panes can disappear behind the nearer one. Transmitting pixels receive shadows but cast no solid shadow.
 
 ### Draw smoke and sparks
 

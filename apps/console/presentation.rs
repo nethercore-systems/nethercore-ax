@@ -16,8 +16,8 @@ use ax_core::cartridge::{
 use ax_core::game::{MeshDraw, Motion, Screen, Viewports};
 use ax_core::input::MAX_SLOTS;
 use ax_graphics::{
-    Blit, Clusters, DEPTH, Draw, HDR, Material, MeshPass, MeshStats, MeshStreams, MeshView,
-    Surface, Targets, attachment,
+    Blit, Clusters, DEPTH, Draw, HDR, Material, MeshOrder, MeshPass, MeshStats, MeshStreams,
+    MeshView, Surface, Targets, ViewLayers, attachment,
     canvas::{self, Bitmap, Canvas, Scale},
     display::Display,
     sky, texture,
@@ -70,7 +70,7 @@ struct PreparedViews<'a> {
     cluster_build: Duration,
     palettes: Vec<[f32; 16]>,
     commands: Vec<Command<'a>>,
-    layers: [usize; MAX_SLOTS],
+    layers: [ViewLayers; MAX_SLOTS],
     triangle_pixels: usize,
 }
 
@@ -290,7 +290,7 @@ struct Command<'a> {
     palette_start: usize,
     coverage: [Vec2; 2],
     work: usize,
-    blend_depth: Option<f64>,
+    order: MeshOrder,
 }
 
 impl Command<'_> {
@@ -812,7 +812,7 @@ impl<'a> Scene<'a> {
     }
 
     fn compatible(&self, a: &Command<'_>, b: &Command<'_>) -> bool {
-        a.blend_depth == b.blend_depth
+        a.order == b.order
             && (a.draw.asset == b.draw.asset
                 || self.assets[a.draw.asset].compatible(&self.assets[b.draw.asset]))
     }
@@ -829,7 +829,7 @@ impl<'a> Scene<'a> {
         let mut cameras = [(Vec3::ZERO, Mat4::IDENTITY); MAX_SLOTS];
         let mut clusters = std::array::from_fn(|_| None);
         let mut cluster_build = Duration::ZERO;
-        let mut layers = [0; MAX_SLOTS];
+        let mut layers = [ViewLayers::default(); MAX_SLOTS];
         let mut palettes = vec![[0.; 16]; palette_bytes / 64];
         let mut cursor = 0;
         let mut commands: Vec<Command<'v>> =
@@ -903,9 +903,9 @@ impl<'a> Scene<'a> {
                     palette_start,
                     coverage,
                     work: cost,
-                    blend_depth: retained
+                    order: retained
                         .part
-                        .blend_depth(
+                        .order(
                             if draw.rgb.is_none() {
                                 retained.part.mesh.material().1
                             } else {
@@ -918,7 +918,7 @@ impl<'a> Scene<'a> {
                         )
                         .map_err(unsupported)?,
                 };
-                layers[i] += usize::from(command.blend_depth.is_some());
+                layers[i].include(command.order);
                 let mut slot = commands.len();
                 if asset.skin.is_none() {
                     for j in (start..commands.len()).rev() {
@@ -927,10 +927,10 @@ impl<'a> Scene<'a> {
                             slot = j + 1;
                             break;
                         }
-                        // Solid draws always precede blended ones. Only an
-                        // overlap within a group can constrain their order.
+                        // Opaque paint runs first, then layers by depth.
+                        // A depth tie keeps solids ahead of blended draws.
                         if self.assets[prev.draw.asset].asset().skin.is_some()
-                            || (prev.blend_depth.is_some() == command.blend_depth.is_some()
+                            || (prev.order.blended == command.order.blended
                                 && prev.overlaps(&command))
                         {
                             break;
@@ -1074,7 +1074,7 @@ impl<'a> Scene<'a> {
                             &first.part.renderer,
                             &first.part.mesh,
                             (&draws, poses, &surfaces),
-                            batch[0].blend_depth,
+                            batch[0].order,
                         ))
                     });
             // Stream ordinary draws directly. Only retain GPU buffer handles
@@ -1095,16 +1095,24 @@ impl<'a> Scene<'a> {
                 }
             }
             let selected = mesh_view.lights.sky_index();
-            let mut pass = MeshPass::new(device, encoder, target, mesh_view, plan.layers[i]);
-            if let Some(index) = selected {
-                let map = self.skies.get(index).ok_or_else(|| fault("unknown_sky"))?;
-                pass.sky(self.sky_renderer.as_ref().expect("uploaded sky"), map);
-            }
-            pass.lighting(plan.clusters[i].as_ref(), shadow);
-            for batch in retained.into_iter().map(Ok).chain(batches) {
-                pass.submit(&batch?);
-            }
-            stats += pass.finish();
+            stats += MeshPass::forward(
+                device,
+                encoder,
+                target,
+                mesh_view,
+                plan.layers[i],
+                |pass| -> Result<()> {
+                    if let Some(index) = selected {
+                        let map = self.skies.get(index).ok_or_else(|| fault("unknown_sky"))?;
+                        pass.sky(self.sky_renderer.as_ref().expect("uploaded sky"), map);
+                    }
+                    pass.lighting(plan.clusters[i].as_ref(), shadow);
+                    for batch in retained.into_iter().map(Ok).chain(batches) {
+                        pass.submit(&batch?);
+                    }
+                    Ok(())
+                },
+            )?;
             if let Some(set) = mesh_queries {
                 encoder.write_timestamp(set, 2 + 2 * i as u32);
             }
@@ -1389,7 +1397,9 @@ impl<'a> Scene<'a> {
             hud.covered_pixels,
         )?;
         // The forward pass releases its queued layers before the next view.
-        let layers = plan.layers.into_iter().max().unwrap();
+        let layers = plan.layers.iter().map(|l| l.queued).max().unwrap();
+        let glass_views = plan.layers.iter().filter(|l| l.transmitting != 0).count();
+        let glass = glass_views != 0;
         let _layers = self
             .budgets
             .reserve(Pool::Temporary, layers * MeshPass::LAYER_BYTES)
@@ -1433,17 +1443,23 @@ impl<'a> Scene<'a> {
         };
         let _capture = display_bytes(staging + packing + query_bytes)?;
         // Drop incompatible attachments before allocating replacements.
-        let reuse = self
-            .attachments
-            .take()
-            .filter(|a| keep && a.size == size && a.display == display && a.layout == layout);
+        let reuse = self.attachments.take().filter(|a| {
+            keep && a.size == size
+                && a.display == display
+                && a.layout == layout
+                && (!glass || a.scene.has_backdrop())
+        });
         let mut attachments = if let Some(a) = reuse {
             a
         } else {
             let edges = usize::from(divisor != 1) * count * Blit::REGION_BYTES;
-            let memory = display_bytes(pixels * 12 + usize::from(intermediate) * output + edges)?;
-            let scene =
-                surface::targets(device, [span, rows], hdr_bytes != 0).map_err(unsupported)?;
+            let memory = display_bytes(
+                pixels * Targets::bytes_per_pixel(glass)
+                    + usize::from(intermediate) * output
+                    + edges,
+            )?;
+            let scene = surface::targets(device, [span, rows], hdr_bytes != 0, glass)
+                .map_err(unsupported)?;
             let image = intermediate
                 .then(|| {
                     let usage = if divisor == 1 {
@@ -1628,8 +1644,11 @@ impl<'a> Scene<'a> {
             "draw_work":views.iter().map(|v| v.work_units).collect::<Vec<_>>(),
             "triangle_pixels":plan.triangle_pixels+shadows.work,"triangle_pixel_budget":surface::MAX_TRIANGLE_PIXELS,
             "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
-            "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes,"blended_instances":&plan.layers[..count],"pipeline_binds":stats.pipeline_binds,"view_uploads":stats.view_uploads,"indexed_draws":stats.draws,"bind_groups":stats.bind_groups+count+batches+usize::from(batches != 0)+usize::from(divisor!=1),
+            "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes+glass_views,"blended_instances":&plan.layers.map(|l|l.blended)[..count],"pipeline_binds":stats.pipeline_binds,"view_uploads":stats.view_uploads,"indexed_draws":stats.draws,"bind_groups":stats.bind_groups+count+batches+usize::from(batches != 0)+usize::from(divisor!=1),
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":scene_bytes+shadows.bytes+hud.bytes()+hud.texel_bytes(),"charges":usage(self.budgets)});
+        if glass {
+            metrics["transmission"] = json!({"instances":&plan.layers.map(|l|l.transmitting)[..count],"passes":glass_views,"backdrop_bytes":pixels*8});
+        }
         if sky_views != 0 {
             metrics["sky_draws"] = json!(sky_views);
         }

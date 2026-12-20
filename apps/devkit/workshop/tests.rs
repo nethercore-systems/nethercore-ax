@@ -959,7 +959,7 @@ fn preview_work() {
             surface::fits_frame(w as usize * h as usize, triangles, 0).then_some([w, h])
         }
     };
-    assert!(App::preview_target(&budgets, SIZE, 0, full(usize::MAX)).is_none());
+    assert!(App::preview_target(&budgets, SIZE, 0, false, full(usize::MAX)).is_none());
     for (size, triangles, expected) in [
         ([1024, 1024], 1023, [1024, 1024]),
         ([1024, 1024], 1024, [1024, 1024]),
@@ -968,7 +968,7 @@ fn preview_work() {
         ([704, 446], 1600, [704, 446]),
     ] {
         assert_eq!(
-            App::preview_target(&budgets, size, 0, full(triangles))
+            App::preview_target(&budgets, size, 0, false, full(triangles))
                 .unwrap()
                 .0,
             expected
@@ -2794,9 +2794,14 @@ fn dirty_resize() -> Result<()> {
                 .reserve(Pool::Display, size[0] as usize * size[1] as usize * 4)
                 .unwrap();
             let [_, _, w, h]: [u32; 4] = app.state.get("view")?;
-            let (target, _scene) =
-                App::preview_target(&budgets, [w, h], count * (64 + size_of::<Draw>()), Some)
-                    .unwrap();
+            let (target, _scene) = App::preview_target(
+                &budgets,
+                [w, h],
+                count * (64 + size_of::<Draw>()),
+                false,
+                Some,
+            )
+            .unwrap();
             assert_eq!(target, [w, h]);
             println!(
                 "{count} children {size:?} target {target:?} temporary {:?} graphics {:?}",
@@ -2837,7 +2842,7 @@ fn recover_dirty_editor() -> Result<()> {
             small.remaining(Pool::PlannedGraphics),
         )
         .unwrap();
-    assert!(App::preview_target(&small, SIZE, 0, Some).is_none());
+    assert!(App::preview_target(&small, SIZE, 0, false, Some).is_none());
     drop(full);
     assert!(app.vm.run(|lua| charge_native(lua, u32::MAX)).is_err());
     assert!(app.dispatch("paint", "", [0.; 2], SIZE).is_err());

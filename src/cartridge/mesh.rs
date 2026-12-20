@@ -227,7 +227,7 @@ impl<'a> StaticMesh<'a> {
     }
 
     pub(super) fn missing_layers(&self) -> bool {
-        self.images.is_none() && self.material.is_some_and(|m| m.maps != [0; 4])
+        self.images.is_none() && self.material.is_some_and(|m| m.layer_count() != 0)
     }
 
     pub fn planned_graphics(&self) -> usize {
@@ -318,7 +318,7 @@ impl<'a> StaticMesh<'a> {
             .then(|| ImportedMaterial::take(&mut tail))
             .transpose()?;
         let images = if let Some(m) = &material {
-            let count = m.maps.into_iter().max().unwrap();
+            let count = m.layer_count();
             // A model can supply local factors and borrow the mapped
             // pixels. Admission must resolve this reference before installation.
             let borrowed = (stride == SURFACE || shared) && tail.is_empty();
@@ -374,6 +374,14 @@ impl<'a> StaticMesh<'a> {
     }
 }
 
+/// Thin dielectric transmission, independent of coverage. A nonzero map
+/// selects the linear red channel of a one-based image layer.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct Transmission {
+    pub factor: f32,
+    pub map: u32,
+}
+
 /// Linear glTF factors. Absent channels have no layer and cost no texels.
 /// One-based layers in base, occlusion/roughness/metallic, normal, emissive order.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
@@ -382,6 +390,8 @@ pub struct ImportedMaterial {
     /// glTF MASK compares the product of base, texture and vertex alpha.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alpha_cutoff: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transmission: Option<Transmission>,
     pub roughness: f32,
     pub metallic: f32,
     pub maps: [u32; 4],
@@ -396,6 +406,7 @@ impl ImportedMaterial {
     pub const THREE_MAPS: Self = Self {
         base: [1.; 4],
         alpha_cutoff: None,
+        transmission: None,
         roughness: 1.,
         metallic: 1.,
         maps: [1, 2, 3, 0],
@@ -410,13 +421,28 @@ impl ImportedMaterial {
         cutoff == 0. || (cutoff > 0. && cutoff.is_normal())
     }
 
-    // An emitter and a dark finish may use the same physical image set.
-    fn layers(self) -> [u32; 4] {
-        let mut layers = self.maps;
-        if layers[3] == layers[0] {
-            layers[3] = 0;
-        }
-        layers
+    pub(super) fn layer_count(self) -> u32 {
+        self.maps
+            .into_iter()
+            .max()
+            .unwrap()
+            .max(self.transmission.map_or(0, |t| t.map))
+    }
+
+    // Sharing depends on physical layers. Emission can sample base, and
+    // transmission can sample any layer already carrying the right red.
+    fn layers(self) -> [u32; 5] {
+        let [base, orm, normal, emission] = self.maps;
+        let extra = self
+            .transmission
+            .filter(|t| t.map > self.maps.into_iter().max().unwrap());
+        [
+            base,
+            orm,
+            normal,
+            if emission == base { 0 } else { emission },
+            extra.map_or(0, |t| t.map),
+        ]
     }
 
     // Keep ordinary surfaces at 25 bytes. The fourth map may reuse the
@@ -427,6 +453,8 @@ impl ImportedMaterial {
     // A layer cannot be both separate and reused. This otherwise invalid
     // byte introduces a cutoff followed by the ordinary flags and factors.
     const MASK: u8 = Self::EMISSIVE_IMAGE | Self::REUSE_BASE;
+    // A transmitting finish prefixes the existing record (including MASK).
+    const TRANSMISSION: u8 = Self::MASK | 1;
 
     fn write(self, bytes: &mut Vec<u8>) {
         bytes.extend(
@@ -449,6 +477,11 @@ impl ImportedMaterial {
         if self.emissive != [0.; 3] {
             flags |= Self::EMISSIVE;
         }
+        if let Some(t) = self.transmission {
+            bytes.push(Self::TRANSMISSION);
+            bytes.extend(t.factor.to_le_bytes());
+            bytes.push(t.map as u8);
+        }
         if let Some(cutoff) = self.alpha_cutoff {
             bytes.push(Self::MASK);
             bytes.extend(cutoff.to_le_bytes());
@@ -465,7 +498,24 @@ impl ImportedMaterial {
             .ok_or("short mesh material")?;
         let values: [f32; 6] =
             std::array::from_fn(|i| f32::from_le_bytes(data[4 * i..][..4].try_into().unwrap()));
-        let (alpha_cutoff, flags, rest) = if data[24] == Self::MASK {
+        let (transmission, marker, rest) = if data[24] == Self::TRANSMISSION {
+            let (glass, rest) = rest.split_first_chunk::<6>().ok_or("short transmission")?;
+            let factor = f32::from_le_bytes(glass[..4].try_into().unwrap());
+            if !factor.is_normal() || !(0.0..=1.).contains(&factor) {
+                return Err("invalid transmission factor");
+            }
+            (
+                Some(Transmission {
+                    factor,
+                    map: glass[4].into(),
+                }),
+                glass[5],
+                rest,
+            )
+        } else {
+            (None, data[24], rest)
+        };
+        let (alpha_cutoff, flags, rest) = if marker == Self::MASK {
             let (mask, rest) = rest.split_first_chunk::<5>().ok_or("short alpha cutoff")?;
             let cutoff = f32::from_le_bytes(mask[..4].try_into().unwrap());
             if !Self::valid_cutoff(cutoff) {
@@ -473,7 +523,7 @@ impl ImportedMaterial {
             }
             (Some(cutoff), mask[4], rest)
         } else {
-            (None, data[24], rest)
+            (None, marker, rest)
         };
         if !values.into_iter().all(|v| (0.0..=1.).contains(&v))
             || flags & Self::REUSE_BASE != 0
@@ -493,6 +543,9 @@ impl ImportedMaterial {
         if flags & Self::REUSE_BASE != 0 {
             maps[3] = maps[0];
         }
+        if transmission.is_some_and(|t| t.map > layer + 1) {
+            return Err("invalid transmission layer");
+        }
         *bytes = rest;
         let mut emissive = [0.; 3];
         if flags & Self::EMISSIVE != 0 {
@@ -509,6 +562,7 @@ impl ImportedMaterial {
             emissive,
             base: values[..4].try_into().unwrap(),
             alpha_cutoff,
+            transmission,
             roughness: values[4],
             metallic: values[5],
             maps,
