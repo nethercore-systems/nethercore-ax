@@ -1688,7 +1688,11 @@ fn refusals_preserve_the_last_good_file() {
         ("[[2]]", "[[17]]", "ax.toml:4:"),
         ("[[2]]", "[[2],\n[3,1,1]]", "ax.toml:5:"),
         ("[[2]]", "[[2,2,0]]", "ax.toml:4:"),
-        ("[[2]]", "[[3,2,1],\n[3,1,2]]", "ax.toml:5: duplicate"),
+        (
+            "[[2]]",
+            "[[3,2,1],\n[2],[3,1,2]]",
+            "ax.toml:5: duplicate layout in mode 'duel' at rows 1 and 3. Keep one row. Team size order does not matter. Assign seats with the session's teams array.",
+        ),
         ("[[2]]", "[[2]]\nduel=[[3]]", "ax.toml:5:"),
         (
             "[modes]",

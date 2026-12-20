@@ -311,7 +311,7 @@ pub fn open(
     let mut plans = BTreeMap::new();
     for (index, Object(case)) in suite.scenarios.iter().enumerate() {
         let invalid = |rule: &str| Error::Stage(format!("tests.json: scenarios[{index}]: {rule}"));
-        launch::identifier(&case.name).map_err(|rule| invalid(&format!("name: {rule}")))?;
+        launch::check_name(&case.name, false).map_err(|rule| invalid(&format!("name: {rule}")))?;
         if !names.insert(case.name.as_str()) {
             return Err(invalid(&format!("duplicate name: {}", case.name)));
         }
@@ -402,7 +402,8 @@ pub fn open(
         }
     }
     if let Some(name) = selected {
-        launch::identifier(name).map_err(|rule| Error::Stage(format!("--scenario: {rule}")))?;
+        launch::check_name(name, false)
+            .map_err(|rule| Error::Stage(format!("--scenario: {rule}")))?;
         if !names.contains(name) {
             return Err(Error::Stage(format!(
                 "scenario not found in tests.json: {name}"

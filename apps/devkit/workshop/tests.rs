@@ -1644,7 +1644,7 @@ fn paired_export() -> Result<()> {
     let room = root.join("room");
     copy_room(&room)?;
     let mut app = App::start(Some(&room))?;
-    export(&mut app, "room", "room.axrom", None)?;
+    export(&mut app, "room", "Dusk ROAD.axrom", None)?;
     app.click("node:pickup")?;
     app.enter("field:base", "4607")?;
     app.click("export")?;

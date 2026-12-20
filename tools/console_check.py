@@ -123,7 +123,8 @@ def check_attachment(exe):
 
 
 def cli(exe, root, env, args, code=0):
-    p = sp.run([exe, *args.split()], cwd=root, env=env, timeout=45,
+    argv = args.split() if isinstance(args, str) else args
+    p = sp.run([exe, *argv], cwd=root, env=env, timeout=45,
                stdin=sp.DEVNULL, capture_output=True, start_new_session=not WINDOWS,
                creationflags=sp.CREATE_NO_WINDOW if WINDOWS else 0)
     assert p.returncode == code and bool(p.stderr) == bool(code), p
@@ -431,9 +432,33 @@ def check_distribution(bin_dir, root, env):
     stage = root / 'stage'
     smoke('stage')
     command = 'run game.axrom --session session.json --ticks 1 --neutral --out first'
+    run(['export', 'p', 'stage/Dusk ROAD.axrom'])
+    assert (stage / 'Dusk ROAD.axrom').read_bytes() == (stage / 'game.axrom').read_bytes()
+    for mode, caps in [('run', ['cpu_game']), ('draw', ['cpu_game', 'draw_rects'])]:
+        for bad in (True, False):
+            out = mode + ('-bad' if bad else '-ok')
+            session = 'schema.json' if bad else 'session.json'
+            cli(console, stage, env, [mode, 'Dusk ROAD.axrom', '--session', session, '--ticks', '1',
+                                      '--neutral', '--out', out], 2 if bad else 0)
+            receipt = stage / out / 'report.json'
+            assert receipt.stat().st_size <= 65536
+            r = json.loads(receipt.read_bytes())
+            assert r['identity']['player_sha256'] == hashes[console.name]
+            assert r['identity']['required'] == caps
+            assert r['identity']['effective'] == (['cpu_game'] if bad else caps)
+            assert r['partial'] == bad and r['initialized'] != bad
+            assert r['forward'] == (0 if bad else 1)
+            assert bool(r.get('views')) == (mode == 'draw' and not bad)
+            if bad:
+                assert r['field'] == 'session' and r['result'] is None
     cli(console, stage, env, command)
-    first = json.loads((stage / 'first/report.json').read_bytes())
-    assert first['forward'] == 1 and first['identity']['player_sha256'] == hashes[console.name]
+    assert (stage / 'first/report.json').read_bytes() == (stage / 'run-ok/report.json').read_bytes()
+    for index, (name, rule) in enumerate([('NuL .axrom', b'reserved device'), (' leading.axrom', b'start with'),
+                                          ('trailing.axrom ', b'end with a space'), ('a:b.axrom', b'ASCII')]):
+        args = command.split()
+        args[1], args[-1] = name, f'bad-leaf{index}'
+        error = cli(console, stage, env, args, 2).stderr
+        assert b'unsafe_path (rom)' in error and rule in error
     for index, name in enumerate(('./session.json', r'.\session.json', 'sub/session.json')):
         out = f'path{index}'
         bad = command.replace('session.json', name).replace('first', out)

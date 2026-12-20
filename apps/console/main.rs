@@ -419,6 +419,9 @@ impl<'a> Run<'a> {
             "prediction_window": window, "input_delay": launch::INPUT_DELAY, "roster": "local",
             "required": ["cpu_game"], "effective": ["cpu_game"], "neutral": !split && sample_file.is_none() && recording.is_none()
         });
+        if *mode == "draw" {
+            self.identity["required"] = json!(["cpu_game", "draw_rects"]);
+        }
         let (context, session_hash) = match &recording {
             Some(rec) => input::session_bytes(rec.session())?,
             None => {
@@ -429,10 +432,7 @@ impl<'a> Run<'a> {
                 input::session_bytes(&bytes)?
             }
         };
-        if *mode == "draw" {
-            self.identity["required"] = json!(["cpu_game", "draw_rects"]);
-            self.identity["effective"] = self.identity["required"].clone();
-        }
+        self.identity["effective"] = self.identity["required"].clone();
         self.identity["context_sha256"] = json!(session_hash);
         let slots = context.teams.len();
         if let Some((expected, hash)) = &expectation {
