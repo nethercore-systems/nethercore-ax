@@ -1,12 +1,14 @@
 //! Rigid, translated bodies. No world or contacts persist between calls.
 use super::{BoxRay, Budget, Hit, INVALID, Op, Result, UNSUPPORTED, balls::Ball};
 use parry2d::{
+    bounding_volume::{Aabb as Aabb2, BoundingVolume as _},
     math::{Pose as Pose2, Vector as Vec2},
-    shape::Cuboid as Rect,
+    shape::{Cuboid as Rect, Shape as _},
 };
 use parry3d::{
+    bounding_volume::{Aabb as Aabb3, BoundingVolume as _},
     math::{Pose as Pose3, Rotation, Vector as Vec3},
-    shape::Cuboid,
+    shape::{Cuboid, Shape as _},
 };
 
 #[derive(Clone, Copy)]
@@ -14,6 +16,22 @@ pub(super) enum Body {
     Ball(Ball),
     Rect(Pose2, Rect),
     Box(Pose3, Cuboid),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BoxBounds {
+    D2(Aabb2),
+    D3(Aabb3),
+}
+
+impl BoxBounds {
+    pub fn intersects(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::D2(a), Self::D2(b)) => a.intersects(&b),
+            (Self::D3(a), Self::D3(b)) => a.intersects(&b),
+            _ => unreachable!("one dimension per scan"),
+        }
+    }
 }
 
 pub(super) fn pose3(center: [f32; 3], q: [f32; 4]) -> Result<Pose3> {
@@ -65,6 +83,29 @@ impl Body {
                 Cuboid::new(Vec3::from_array(half)),
             ))
         }
+    }
+
+    // Linear sweeps keep their rotation. Parry merges the two endpoint boxes.
+    pub fn box_bounds(self, motion: Option<[f32; 3]>) -> Option<BoxBounds> {
+        Some(match self {
+            Self::Rect(p, shape) => BoxBounds::D2(match motion {
+                Some([x, y, _]) => {
+                    let mut end = p;
+                    end.translation += Vec2::new(x, y);
+                    shape.compute_swept_aabb(&p, &end)
+                }
+                None => shape.compute_aabb(&p),
+            }),
+            Self::Box(p, shape) => BoxBounds::D3(match motion {
+                Some(v) => {
+                    let mut end = p;
+                    end.translation += Vec3::from_array(v);
+                    shape.compute_swept_aabb(&p, &end)
+                }
+                None => shape.compute_aabb(&p),
+            }),
+            Self::Ball(_) => return None,
+        })
     }
 
     pub fn ray(self, ray: &BoxRay, limit: f32) -> Result<Option<(f32, [f32; 3])>> {
