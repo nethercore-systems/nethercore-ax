@@ -363,6 +363,28 @@ impl Document {
                 let mut source = self
                     .geometry(data, p, &primitive, skin, &mut remaining)
                     .map_err(locate)?;
+                let check_faces = |source: &mesh::Source| {
+                    let Some(triangle) = source.triangles.iter().position(|face| {
+                        mesh::degenerate(face.map(|v| source.positions[v as usize]))
+                    }) else {
+                        return Ok(());
+                    };
+                    // Tangent generation can split vertices. Report the original corners.
+                    let mut indices = primitive
+                        .reader(|_| Some(data))
+                        .read_indices()
+                        .ok_or_else(|| locate("invalid indices".into()))?
+                        .into_u32()
+                        .skip(triangle * 3);
+                    let [Some(a), Some(b), Some(c)] = std::array::from_fn(|_| indices.next())
+                    else {
+                        return Err(locate("invalid indices".into()));
+                    };
+                    Err(locate(format!(
+                        "triangle {triangle} (indices {a}, {b}, {c}): degenerate mesh face"
+                    )))
+                };
+                check_faces(&source)?;
                 if let Some(order) = palette.as_deref() {
                     let influences = self
                         .influences(p, &primitive, data, source.positions.len(), order)
@@ -409,7 +431,7 @@ impl Document {
                         || (material.unlit && !p.attributes.contains_key(&Valid(Normals))))
                     .then_some(material);
                     self.surface(
-                        (p, primitive),
+                        (p, &primitive),
                         basis.matrix3,
                         data,
                         &mut source,
@@ -419,13 +441,14 @@ impl Document {
                     .map_err(locate)?;
                 }
                 // Tangents are defined in mesh space, before baking a rigid node.
-                if !skin {
+                if basis != DAffine3::IDENTITY {
                     for p in &mut source.positions {
                         *p = basis
                             .transform_point3(DVec3::from(p.map(f64::from)))
                             .as_vec3()
                             .to_array();
                     }
+                    check_faces(&source)?;
                 }
                 parts.push(source);
             }
@@ -492,14 +515,6 @@ impl Document {
         }
         if max as usize >= positions.len() {
             return Err("mesh index out of range".into());
-        }
-        for (triangle, face) in triangles.iter().enumerate() {
-            if mesh::degenerate(face.map(|v| positions[v as usize])) {
-                return Err(format!(
-                    "triangle {triangle} (indices {}, {}, {}): degenerate mesh face",
-                    face[0], face[1], face[2]
-                ));
-            }
         }
         for (bound, n) in [(idx.min(), min), (idx.max(), max)] {
             if numbers(bound.as_ref(), [f64::from(n)])? != [f64::from(n)] {

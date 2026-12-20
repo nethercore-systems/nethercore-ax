@@ -1055,6 +1055,12 @@ fn gltf_static_mesh_export_and_recovery() {
         fs::write(&buffer, bad).unwrap();
         reject(reason);
     }
+    // The first two corners remain distinct locally but round together after baking.
+    let distant = text.replace("[-0.5, 0, -0.25]", "[67108864, 67108864, -0.25]");
+    fs::write(&asset, distant).unwrap();
+    fs::write(&buffer, data).unwrap();
+    reject("mesh 0 primitive 0: triangle 0 (indices 0, 1, 4): degenerate mesh face");
+    fs::write(&asset, text).unwrap();
     let mut invalid = *data;
     invalid[..4].copy_from_slice(&f32::NAN.to_le_bytes());
     fs::write(&buffer, invalid).unwrap();

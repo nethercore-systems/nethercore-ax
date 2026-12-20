@@ -775,7 +775,7 @@ impl Document {
 
     pub(super) fn surface(
         &self,
-        (primitive, input): (&gltf::json::mesh::Primitive, gltf::Primitive<'_>),
+        (primitive, input): (&gltf::json::mesh::Primitive, &gltf::Primitive<'_>),
         basis: glam::DMat3,
         data: &[u8],
         source: &mut mesh::Source,
@@ -860,7 +860,7 @@ impl Document {
             tangents: vec![[0.; 4]; size],
             colors: color
                 .map(|id| {
-                    self.colors(&input, id, data, count)
+                    self.colors(input, id, data, count)
                         .map_err(|why| format!("COLOR_0: {why}"))
                 })
                 .transpose()?,
