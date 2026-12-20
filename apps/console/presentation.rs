@@ -294,14 +294,20 @@ fn crossing_the_eye_charges_visible_extents() {
 
 struct Command<'a> {
     draw: &'a MeshDraw,
-    palette_start: usize,
+    // The entire palette already fits a u32-sized storage binding.
+    palette_start: u32,
     coverage: [Vec2; 2],
     work: usize,
+    refine_faces: bool,
     order: MeshOrder,
 }
 
 impl Command<'_> {
     const REFINE_PIXELS: usize = 128 * 128;
+
+    fn pose<'a>(&self, palettes: &'a [[f32; 16]], count: usize) -> &'a [[f32; 16]] {
+        &palettes[self.palette_start as usize..][..count]
+    }
 
     // A level surrounding the eye or a near-camera character can make
     // the aggregate depth bound useless. Refine cost only, never order.
@@ -315,10 +321,15 @@ impl Command<'_> {
     ) -> Result<()> {
         let asset = retained.asset();
         let faces = asset.indices().len() / 3;
-        if faces > *remaining || self.work <= faces.saturating_mul(Self::REFINE_PIXELS) {
+        if faces > *remaining || !self.refine_faces {
             return Ok(());
         }
+        // Reserve the same faces in submission order even if clipping
+        // alone proves this draw is already at the per-face minimum.
         *remaining -= faces;
+        if self.work <= faces {
+            return Ok(());
+        }
         let basis = glam::Mat3::from_cols_array(&self.draw.basis);
         let origin = Vec3::from(self.draw.offset);
         let (_, round) = retained
@@ -928,7 +939,7 @@ impl<'a> Scene<'a> {
                     .project(cameras[i].1, origin, basis, pose, triangles, bounds_size)
                     .map_err(unsupported)?;
                 let cost = if bounds_size.is_some() {
-                    estimate
+                    estimate.visible
                 } else {
                     triangles.saturating_mul(width as usize * height as usize)
                 };
@@ -939,9 +950,12 @@ impl<'a> Scene<'a> {
                 // view boundary, or a potential depth tie.
                 let command = Command {
                     draw,
-                    palette_start,
+                    palette_start: palette_start as u32,
                     coverage,
                     work: cost,
+                    // A tighter clip bound must not demote an eye-crossing
+                    // mesh that still needs a per-face check to fit.
+                    refine_faces: estimate.whole > triangles.saturating_mul(Command::REFINE_PIXELS),
                     order: retained
                         .part
                         .order(
@@ -991,7 +1005,7 @@ impl<'a> Scene<'a> {
                 recorded = rest;
                 for command in batch {
                     let retained = &self.assets[command.draw.asset];
-                    let pose = &palettes[command.palette_start..][..retained.joints()];
+                    let pose = command.pose(&palettes, retained.joints());
                     command.refine(
                         retained,
                         pose,
@@ -1060,8 +1074,7 @@ impl<'a> Scene<'a> {
                         let mut draws = Vec::with_capacity(batch.len());
                         let mut surfaces =
                             Vec::with_capacity(if extended { batch.len() } else { 0 });
-                        let poses = &plan.palettes[batch[0].palette_start..]
-                            [..first.joints() * batch.len()];
+                        let poses = batch[0].pose(&plan.palettes, first.joints() * batch.len());
                         for command in batch {
                             let draw = command.draw;
                             let retained = &self.assets[draw.asset];
