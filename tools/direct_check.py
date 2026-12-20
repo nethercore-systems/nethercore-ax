@@ -406,6 +406,18 @@ def capture(root, console, exporter, profile='software-vulkan'):
         assert len(r['artifacts']) == 3*len(frames)+1
         if name in ('corrected', 'repeat'):
             assert (play/name/'run.axr').read_bytes() == (play/'cpu/run.axr').read_bytes()
+        if name == 'corrected':
+            # The same confirmed pictures can be requested after recording.
+            subprocess.run([console, 'run', 'game.axrom', '--replay', 'case-0.axr',
+                            '--frames', 'corrected.json', '--out', 'stills'],
+                           cwd=play, env=env, timeout=90, check=True)
+            stills = json.loads((play/'stills/report.json').read_bytes())
+            assert stills['replay_sha256'] == digest((play/'case-0.axr').read_bytes())
+            for field in ('identity', 'trace_sha256', 'result', 'capture'):
+                assert stills[field] == r[field], field
+            assert stills['artifacts'] == [a for a in r['artifacts'] if a['role'] != 'recording']
+            for item in stills['artifacts']:
+                assert digest((play/'stills'/item['path']).read_bytes()) == item['sha256']
         g = r['graphics']
         assert g['backend'] == 'Vulkan' and g['samples'] == 1
         assert all(pool['live'] == 0 for pool in g['unloaded'].values())
