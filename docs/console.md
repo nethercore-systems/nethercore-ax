@@ -557,7 +557,7 @@ F8 assigns connected standard gamepads in Windows list order to seats without de
 
 The development session supports 1–16 slots. Hardware availability determines how many players can control a given game. Buttons above 16 have no live default. Mouse deltas belong to player one. The stick dead zone is 4096/32767 per axis, the trigger dead zone is 2048/65535. After calibration, a trigger button presses at 32768 and releases at 24575. Remapping, hardware qualification and Linux live play remain open.
 
-For [private loopback](peer-input.md#host-and-join-on-windows-260), each Console owns one of two seats. In games with several actions, select **Controls** to see the bindings. In each window the keyboard, mouse and first joined pad all control that window's seat, even for seat two. With two to five buttons alone, the first mouse action uses left click in loopback and right click in shared Play. Focus one window at a time. For simultaneous control on one PC use **Play**.
+In [private loopback](peer-input.md#host-and-join-on-windows-260), count only the seats on this Console, in ascending slot order. For example, with seats 2 and 4 in a two-button game, Space and E control slot 2 while right and left click control slot 4. With one local seat, a one-button game uses Space or the first joined pad. For several actions the keyboard, mouse and first joined pad all control that seat. Mouse buttons start with left click. **Controls** lets you switch guides when Play splits the mouse and keyboard and this Console has just one seat. Focus one window at a time. For simultaneous control on one PC use **Play**.
 
 ## Record two local seats in a Windows window
 
