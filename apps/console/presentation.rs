@@ -1948,8 +1948,8 @@ impl PeerDisplay {
     fn redraw_allowed(&self, size: [u32; 2], minimized: Option<bool>) -> bool {
         !self.required && self.visible(size, minimized)
     }
-    fn finished(&self, current: &Recording, ticks: u16) -> bool {
-        !self.required && current.tick + 1 == i32::from(ticks)
+    fn finished(&self, current: &Recording, end_frame: Option<i32>) -> bool {
+        !self.required && Some(current.tick + 1) == end_frame
     }
 
     fn record(
@@ -2212,7 +2212,7 @@ impl<'a> Host<'a> {
                 *origin = inspection_origin(Instant::now(), current.tick);
             }
         }
-        if self.display.finished(current, peer.ticks) {
+        if self.display.finished(current, peer.end_frame) {
             events.exit();
         } else {
             events.set_control_flow(ControlFlow::Poll);

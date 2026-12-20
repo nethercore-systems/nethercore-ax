@@ -346,9 +346,14 @@ impl<'a> Launcher<'a> {
                     return Ok(false);
                 }
                 [digit @ b'0'..=b'9'] => {
-                    let value = self.late.unwrap_or(0) * 10 + u16::from(*digit - b'0');
-                    if value < super::LIVE_TICKS {
-                        self.late = Some(value);
+                    let value = u32::from(self.late.unwrap_or(0)) * 10 + u32::from(*digit - b'0');
+                    let limit = if self.recording.is_some() {
+                        super::SCRIPT_TICKS
+                    } else {
+                        super::LIVE_TICKS
+                    };
+                    if value < u32::from(limit - 1) {
+                        self.late = Some(value as u16);
                         self.message = ""
                     } else {
                         self.message = "Delay tick exceeds the session limit."
@@ -413,23 +418,24 @@ impl<'a> Launcher<'a> {
     // installation and decoded rows through agreement, never reopen on Ready.
     fn prepare(&mut self) -> Result<()> {
         let budgets = self.budgets;
-        let charge = self
-            .recording
-            .as_ref()
-            .map(|_| {
-                budgets
-                    .reserve(
-                        super::Pool::Temporary,
-                        input::JSON_LIMIT
-                            + 1
-                            + usize::from(super::LIVE_TICKS)
-                                * (super::Sample::BYTE_LEN + size_of::<super::Sample>())
-                            + 1,
-                    )
-                    .map_err(|_| "Not enough memory for the recording.")
-            })
-            .transpose()?;
-        let recording = self.recording.as_deref().map(read_recording).transpose()?;
+        let (recording, charge) = if let Some(path) = &self.recording {
+            // Bound the read, then charge only these rows during ROM load.
+            let mut hold = budgets
+                .reserve(
+                    super::Pool::Temporary,
+                    input::JSON_LIMIT + RECORDING_BYTES + 2,
+                )
+                .map_err(|_| "Not enough memory for the recording.")?;
+            let (schema, bytes) = read_recording(path)?;
+            let decoded = bytes.len() / super::Sample::BYTE_LEN * size_of::<super::Sample>();
+            hold.shrink_to(schema.len() + bytes.len());
+            let rows = budgets
+                .reserve(super::Pool::Temporary, decoded)
+                .map_err(|_| "Not enough memory for the recording.")?;
+            (Some((schema, bytes, hold)), Some(rows))
+        } else {
+            (None, None)
+        };
         let rom = file(self.selected.as_ref().unwrap(), "axrom")?;
         self.slot.unload();
         let round = super::direct::prepare(
@@ -438,7 +444,7 @@ impl<'a> Launcher<'a> {
             rom,
             recording
                 .as_ref()
-                .map(|(s, b)| (s.as_slice(), b.as_slice())),
+                .map(|(s, b, _)| (s.as_slice(), b.as_slice())),
             self.late,
             self.digest,
         )
@@ -546,6 +552,8 @@ fn peer_message(e: &super::Failure) -> &'static str {
     }
 }
 #[cfg(windows)]
+const RECORDING_BYTES: usize = super::SCRIPT_TICKS as usize * super::Sample::BYTE_LEN;
+#[cfg(windows)]
 fn read_recording(path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     let read = |p: &Path, ext, limit, message| {
         let file = file(p, ext).map_err(|_| message)?;
@@ -561,7 +569,7 @@ fn read_recording(path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
         read(
             path,
             "bin",
-            usize::from(super::LIVE_TICKS) * super::Sample::BYTE_LEN,
+            RECORDING_BYTES,
             "Cannot read the seat recording. Choose another file.",
         )?,
     ))

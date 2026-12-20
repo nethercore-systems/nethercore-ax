@@ -68,7 +68,7 @@ fn play(
             options,
         )
     };
-    let reports = finish_pair(launch('a', !swap), launch('b', swap), [0, 0], swap, 0);
+    let reports = finish_pair(launch('a', !swap), launch('b', swap), [0, 0], swap, [0; 2]);
     for r in &reports {
         let peer = &r["peer"];
         assert_eq!(r["forward"], ticks);
@@ -119,6 +119,51 @@ fn play(
 
 fn edited() -> String {
     include_str!("../../examples/pickup/round.luau").replace("local reward = 1", "local reward = 2")
+}
+
+#[test]
+fn lost_final_exchange() {
+    let entry = edited()
+        .replace(
+            "local function update()",
+            "local function update() duel.n = (duel.n or 0) + 1",
+        )
+        .replace(
+            "local s = view.sample",
+            "local s = view.sample assert(s.n ~= 8)",
+        );
+    let dir = round(2, &entry);
+    let launch = |name, options: &[&str]| {
+        Console::with_options(
+            dir.path(),
+            name,
+            0,
+            "duel.json",
+            "hold.bin",
+            (8, None),
+            options,
+        )
+    };
+    let [draw, other] = finish_pair(
+        launch("draw", &[]),
+        launch("silent", &["--no-draw"]),
+        [0, 0],
+        false,
+        [4, 5],
+    );
+    assert_eq!(draw["phase"], "draw");
+    assert_eq!(other["phase"], "complete");
+    assert!(matches!(
+        other["reason"].as_str(),
+        Some("peer_io" | "peer_timeout")
+    ));
+    for r in [draw, other] {
+        assert_eq!(r["last_confirmed"], 7);
+        assert_eq!(r["peer"]["publications"], 1);
+        assert_eq!(r["result"], Value::Null);
+    }
+    // The identical cart and recordings still finish on a fresh pair.
+    play(dir.path(), 8, false, false, false, &["--no-draw"]);
 }
 
 #[test]

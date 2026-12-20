@@ -86,7 +86,7 @@ type Step<'a> = dyn FnMut(PeerFrame<'_>, Screen) -> Result<Option<(i32, Views)>>
 pub(crate) struct Peer<'a> {
     pub slot: u8,
     pub schema: &'a ActionSchema,
-    pub ticks: u16,
+    pub end_frame: Option<i32>,
     pub samples: &'a [crate::Sample],
     pub step: Box<Step<'a>>,
 }
@@ -140,7 +140,7 @@ impl Peer<'_> {
                 debug_assert_eq!(shown, tick - 1);
                 return Ok(Some((shown, step, Paint::Request)));
             }
-            let last = tick + 1 == i32::from(self.ticks);
+            let last = Some(tick + 1) == self.end_frame;
             if let Some(draw) = redraw(
                 tick,
                 elapsed,
@@ -204,7 +204,7 @@ fn install<'a>(
         return Err(error);
     }
     if let Some(peer) = host.peer {
-        if !host.display.finished(&host.frames[0], peer.ticks) {
+        if !host.display.finished(&host.frames[0], peer.end_frame) {
             return Err(Failure::host("window_closed", "peer"));
         }
         return Ok(false);

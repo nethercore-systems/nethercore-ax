@@ -345,7 +345,7 @@ fn multi_action_peer() {
         .publish(&cart)
         .unwrap();
     let recording = root.join("seat.bin");
-    fs::write(&recording, [0; 2 * crate::Sample::BYTE_LEN]).unwrap();
+    fs::write(&recording, vec![0; 36_000 * crate::Sample::BYTE_LEN]).unwrap();
     let mut menu = Launcher::new(&budgets).unwrap();
     for invited in [false, true] {
         menu.select(cart.clone()).unwrap();
@@ -384,8 +384,17 @@ fn multi_action_peer() {
         click(&mut menu, 126.);
         assert!(!menu.waiting && menu.message.contains("schema.json"));
         fs::write(schema, menu.schema().unwrap().recording_json()).unwrap();
+        click(&mut menu, 188.);
+        for digit in ["3", "5", "9", "9", "6", "0"] {
+            assert!(!menu.action(digit, [-1.; 2], |_| unreachable!()).unwrap());
+        }
+        assert_eq!(menu.late, Some(35_996));
         click(&mut menu, 126.);
         assert!(menu.waiting && menu.pending.is_some() && menu.invited == invited);
+        assert_eq!(
+            budgets.usage(Pool::Temporary).live,
+            36_000 * size_of::<crate::Sample>()
+        );
         menu.cancel("");
         menu.back("");
         assert_eq!(budgets.usage(Pool::Temporary).live, 0);

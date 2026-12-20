@@ -119,7 +119,7 @@ impl Receipt {
         }
         trace.rows += 1;
         serde_json::to_writer(&mut trace.rects, &view.rects).unwrap();
-        // Keep a short diagnostic prefix even for a full 4096-tick run.
+        // Keep the same short diagnostic prefix for every recording.
         if self.confirmed.len() < PREFIX {
             self.confirmed.push(view.rects);
         }
@@ -129,9 +129,9 @@ impl Receipt {
 fn agree<'a>(
     wire: &mut Wire,
     setup: Setup<'a>,
-    ticks: u16,
+    ticks: Option<u16>,
     late: Option<u16>,
-) -> Result<Peers<'a>> {
+) -> Result<(Peers<'a>, Option<u16>)> {
     // The field digests diagnose disagreement. Only #29 admits the offer.
     let mut offer = setup.offer().to_vec();
     let context = setup.context();
@@ -144,23 +144,35 @@ fn agree<'a>(
     for (_, part) in &fields {
         offer.extend(Sha256::digest(serde_json::to_vec(part).unwrap()));
     }
-    offer.extend(ticks.to_le_bytes());
+    let length = offer.len();
+    offer.extend(ticks.unwrap_or(0).to_le_bytes());
     offer.extend(late.unwrap_or(u16::MAX).to_le_bytes());
     let reply = wire.exchange(Phase::Offer, &offer)?;
     let n = setup.offer().len();
-    if reply[n..] != offer[n..] {
+    if reply[n..length] != offer[n..length] {
         let field = fields
             .into_iter()
             .zip(offer[n..].chunks_exact(32).zip(reply[n..].chunks_exact(32)))
             .find(|(_, (a, b))| a != b)
-            .map_or("schedule", |((name, _), _)| name);
+            .map_or("context", |((name, _), _)| name);
         return Err(Failure::input("incompatible_context", field));
     }
+    // Zero is live input. A live seat can play against a recording, but
+    // two recordings must end together. Bind Ready to the resolved length.
+    let remote = u16::from_le_bytes(reply[length..length + 2].try_into().unwrap());
+    if ticks.is_some_and(|t| remote != 0 && t != remote)
+        || reply[length + 2..] != offer[length + 2..]
+    {
+        return Err(Failure::input("incompatible_context", "schedule"));
+    }
+    let ticks = ticks.or((remote != 0).then_some(remote));
+    offer[length..length + 2].copy_from_slice(&ticks.unwrap_or(0).to_le_bytes());
     let peers = setup
         .agree(&[(wire.remote, &reply[..n])])
         .map_err(|_| Failure::input("incompatible_setup", "peer"))?;
     wire.ready(Sha256::digest(&offer).into())?;
-    Ok(peers)
+    wire.timeout = ticks.map(timed_run_timeout);
+    Ok((peers, ticks))
 }
 
 #[cfg(windows)]
@@ -181,16 +193,17 @@ pub(super) fn prepare<'a>(
         let source = input::schema_bytes(schema, setup.schema())?;
         let ticks = u16::try_from(bytes.len() / Sample::BYTE_LEN)
             .ok()
-            .filter(|n| (1..=LIVE_TICKS).contains(n))
+            .filter(|n| (1..=SCRIPT_TICKS).contains(n))
             .ok_or_else(|| Failure::input("recording_length", "inputs"))?;
         (
-            ticks,
+            Some(ticks),
             input::decode(bytes, setup.schema(), &source, 1, ticks)?.0,
         )
     } else {
-        (LIVE_TICKS, Vec::new())
+        // Only the explicit delay demonstration needs a fixed live run.
+        (late.map(|_| LIVE_TICKS), Vec::new())
     };
-    if late.is_some_and(|t| t >= ticks - 1) {
+    if late.zip(ticks).is_some_and(|(t, n)| t >= n - 1) {
         return Err(Failure::input("late_range", "inputs"));
     }
     Ok(Round {
@@ -414,14 +427,16 @@ pub(super) fn execute<'a>(
     }
     let graphics = matches!(sink, Sink::Slow | Sink::Texture);
     run.identity["presentation"] = json!(sink);
-    if graphics {
-        run.limits["ticks"] = json!(PREFIX);
-    }
+    run.limits["ticks"] = json!(if graphics {
+        PREFIX
+    } else {
+        usize::from(SCRIPT_TICKS)
+    });
     let ticks = count
         .parse::<u16>()
         .ok()
-        .filter(|n| (1..=LIVE_TICKS).contains(n))
-        .ok_or_else(|| usage(format!("Use --ticks from 1 to {LIVE_TICKS}.")))?;
+        .filter(|n| (1..=SCRIPT_TICKS).contains(n))
+        .ok_or_else(|| usage(format!("Use --ticks from 1 to {SCRIPT_TICKS}.")))?;
     if graphics && usize::from(ticks) > PREFIX {
         return Err(Failure::input("texture_tick_range", "ticks"));
     }
@@ -434,6 +449,7 @@ pub(super) fn execute<'a>(
         })
         .transpose()?;
     run.requested = Some(ticks);
+    run.limits["timeout_seconds"] = json!(timed_run_timeout(ticks).as_secs());
     let (context, hash) = input::session(session)?;
     let wire = Wire::open(
         dir,
@@ -451,7 +467,7 @@ pub(super) fn execute<'a>(
         wire,
         Round {
             installation,
-            ticks,
+            ticks: Some(ticks),
             late,
             paced,
             samples,
@@ -465,7 +481,7 @@ pub(super) fn execute<'a>(
 
 pub(super) struct Round<'a> {
     installation: Installation<'a>,
-    ticks: u16,
+    ticks: Option<u16>,
     late: Option<u16>,
     paced: bool,
     samples: Vec<Sample>,
@@ -528,7 +544,7 @@ fn play<'a>(
     // Each spectator draw drains before the next. Only the rectangle lists
     // survive in the initial, predicted and confirmed parts of the receipt.
     let prefix = if matches!(sink, Sink::Rects | Sink::Texture) {
-        PREFIX.min(usize::from(ticks))
+        PREFIX.min(ticks.map_or(PREFIX, usize::from))
     } else {
         0
     };
@@ -546,8 +562,16 @@ fn play<'a>(
     };
     let link = link::Link::new(64);
     let result = (|| {
-        let mut peers = agree(&mut wire, setup, ticks, late)?;
+        let (mut peers, ticks) = agree(&mut wire, setup, ticks, late)?;
         receipt.agreed = true;
+        // A live pair never consumes a timed spectator receipt. Draw only
+        // the players' actual views and keep no diagnostic frame history.
+        let sink = if ticks.is_some() {
+            sink
+        } else {
+            Sink::Disabled
+        };
+        let end_frame = ticks.map(i32::from);
         let (mut game, mut history) =
             peers
                 .start(link.port(wire.local.peer))
@@ -663,7 +687,7 @@ fn play<'a>(
                         &mut wire,
                         frame,
                         packet.as_deref(),
-                        tick + 1 == i32::from(ticks),
+                        Some(tick + 1) == end_frame,
                     )
                 } else {
                     inputs.exchange(&mut wire, frame, packet.as_ref().unwrap())
@@ -708,7 +732,7 @@ fn play<'a>(
             run.forward = game.frame();
             run.last_confirmed = game.last_confirmed();
             if link.overflow()
-                || (run.forward == i32::from(ticks) && run.last_confirmed != Some(tick))
+                || (Some(run.forward) == end_frame && run.last_confirmed != Some(tick))
                 || (!paced
                     && (run.forward != tick + 1 || (!predict && run.last_confirmed != Some(tick))))
             {
@@ -772,7 +796,7 @@ fn play<'a>(
                 budgets,
                 presentation::Peer {
                     slot: local.unwrap(),
-                    ticks,
+                    end_frame,
                     samples: &samples,
                     step: Box::new(&mut step),
                     schema: &source,
@@ -804,9 +828,10 @@ fn play<'a>(
         });
         run.graphics = scene.map(presentation::Scene::finish);
         if paced {
-            wire.nonblocking(false)?;
+            wire.nonblocking(false).map_err(|e| e.phase("complete"))?;
         }
-        wire.exchange(Phase::Done, &[])?;
+        wire.exchange(Phase::Done, &[])
+            .map_err(|e| e.phase("complete"))?;
         receipt.hud_trace = hud_trace;
         // Live publication survives a later fault; only a complete run reports a winner.
         run.result = game.confirmed_result().cloned();

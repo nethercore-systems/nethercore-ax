@@ -80,7 +80,7 @@ fn exercise(root: &Path, option: &str, late: bool, swap: bool) {
     for (console, corrected) in [(&mut a, false), (&mut b, late)] {
         let r = console.finish(0);
         match option {
-            "--no-draw" => peer_limits(&r, "disabled", 4096),
+            "--no-draw" => peer_limits(&r, "disabled", u16::MAX),
             "--check-slow" => peer_limits(&r, "slow", 8),
             "--check-texture" => peer_limits(&r, "texture", 8),
             _ => unreachable!(),
