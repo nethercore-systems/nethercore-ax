@@ -284,8 +284,8 @@ samples at the two sizes. Hardware traffic depends on the device.
 ## pickup-import-v1: static glTF and GLB (#318)
 
 Select `mesh.gltf` or `mesh.glb` as in [ADR 0004](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221).
-Assign materials per indexed primitive. [Intact models](luau-reference.md#draw-an-intact-blender-model) can reference several meshes and materials. Export dense FLOAT `NORMAL` VEC3,
-plus `TEXCOORD_0` VEC2 for any map. Interleaved vertex attributes share a
+Assign materials per indexed primitive. [Intact models](luau-reference.md#draw-an-intact-blender-model) can reference several meshes and materials. Export dense FLOAT `NORMAL` VEC3 for lit materials
+and `TEXCOORD_0` VEC2 for any active map. Interleaved vertex attributes share a
 `bufferView` with a `byteStride`. Optional direction and UV bounds are ignored.
 For a normal map, DevKit uses the supplied `TANGENT` VEC4 or generates
 [MikkTSpace](https://docs.rs/bevy_mikktspace/1.0.0/bevy_mikktspace/) frames
@@ -318,7 +318,12 @@ can carry a bright sign. Neither vertex color nor AO changes its light.
 [Per-instance glow](luau-reference.md#use-a-blender-material) adds evaluated paint
 times strength to imported emission. A replacement table supplies its own factors.
 
-Within a material, all maps share dimensions, UVs and one repeat sampler. Use nearest or linear
+With `KHR_materials_unlit`, only base color, vertex tint, sides and coverage
+affect the imported finish. AX checks fallback image references and files
+but excludes those lighting maps from the cartridge. Game glow still adds
+light proportional to the paint. Both modes share the final display transform.
+
+Within a material, all active maps share dimensions, UVs and one repeat sampler. Use nearest or linear
 for both minification and magnification. With one level AX uses the
 [glTF fallback](https://github.com/KhronosGroup/glTF/blob/main/specification/2.0/Specification.adoc#samplers)
 for mip filters. 9984 and 9986 use nearest, 9985 and 9987 use linear.

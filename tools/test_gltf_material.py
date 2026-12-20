@@ -281,6 +281,33 @@ class MaterialImport(unittest.TestCase):
             self.assertEqual(report['mesh']['images']['rgba8_bytes'], 16)
             self.assertEqual(report['mesh']['clips']['ids'], ['clip-0','clip-1'])
 
+    def test_unlit(self):
+        for animated in (False, True):
+            with self.subTest(animated=animated), tempfile.TemporaryDirectory() as folder:
+                src, out = Path(folder)/'p', Path(folder)/'sign.axrom'
+                doc = project(src, False, animated=animated)
+                unlit = 'KHR_materials_unlit'
+                doc['extensionsUsed'] = doc['extensionsRequired'] = [unlit]
+                mat = doc['materials'][0]
+                mat.update(extensions={unlit:{}}, alphaMode='MASK', doubleSided=True)
+                mat['normalTexture']['scale'] = .5
+                doc['textures'][2].pop('sampler')
+                del doc['meshes'][0]['primitives'][0]['attributes']['NORMAL']
+                path = src/'mesh.gltf'
+                path.write_text(json.dumps(doc))
+                subprocess.run([DEVKIT,'export',src,out], check=True, capture_output=True)
+                mesh = json.loads(subprocess.check_output([DEVKIT,'inspect','rom',out]))['mesh']
+                self.assertEqual(mesh['images']['rgba8_bytes'], 16)
+                self.assertEqual(mesh['material'], dict(base=[1]*4, unlit=True, roughness=1, metallic=1,
+                    maps=[1,0,0,0], emissive=[0]*3, double_sided=True, linear=False, alpha_cutoff=.5))
+                good = out.read_bytes()
+                mat['normalTexture']['index'] = len(doc['textures'])
+                path.write_text(json.dumps(doc))
+                self.assertEqual(export(DEVKIT,src,out,'invalid texture reference'), good)
+                del doc['extensionsUsed']
+                path.write_text(json.dumps(doc))
+                self.assertEqual(export(DEVKIT,src,out,'include '+unlit), good)
+
     def test_thin_glass(self):
         with tempfile.TemporaryDirectory() as folder:
             src, out = Path(folder)/'p', Path(folder)/'glass.axrom'

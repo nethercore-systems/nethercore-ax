@@ -387,6 +387,9 @@ pub struct Transmission {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct ImportedMaterial {
     pub base: [f32; 4],
+    /// Use base color and coverage without lighting.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unlit: bool,
     /// glTF MASK compares the product of base, texture and vertex alpha.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alpha_cutoff: Option<f32>,
@@ -405,6 +408,7 @@ impl ImportedMaterial {
     // The original three-map profile needed no extra bytes.
     pub const THREE_MAPS: Self = Self {
         base: [1.; 4],
+        unlit: false,
         alpha_cutoff: None,
         transmission: None,
         roughness: 1.,
@@ -455,6 +459,7 @@ impl ImportedMaterial {
     const MASK: u8 = Self::EMISSIVE_IMAGE | Self::REUSE_BASE;
     // A transmitting finish prefixes the existing record (including MASK).
     const TRANSMISSION: u8 = Self::MASK | 1;
+    const UNLIT: u8 = Self::MASK | 2;
 
     fn write(self, bytes: &mut Vec<u8>) {
         bytes.extend(
@@ -477,7 +482,9 @@ impl ImportedMaterial {
         if self.emissive != [0.; 3] {
             flags |= Self::EMISSIVE;
         }
-        if let Some(t) = self.transmission {
+        if self.unlit {
+            bytes.push(Self::UNLIT);
+        } else if let Some(t) = self.transmission {
             bytes.push(Self::TRANSMISSION);
             bytes.extend(t.factor.to_le_bytes());
             bytes.push(t.map as u8);
@@ -498,6 +505,7 @@ impl ImportedMaterial {
             .ok_or("short mesh material")?;
         let values: [f32; 6] =
             std::array::from_fn(|i| f32::from_le_bytes(data[4 * i..][..4].try_into().unwrap()));
+        let unlit = data[24] == Self::UNLIT;
         let (transmission, marker, rest) = if data[24] == Self::TRANSMISSION {
             let (glass, rest) = rest.split_first_chunk::<6>().ok_or("short transmission")?;
             let factor = f32::from_le_bytes(glass[..4].try_into().unwrap());
@@ -512,6 +520,9 @@ impl ImportedMaterial {
                 glass[5],
                 rest,
             )
+        } else if unlit {
+            let (&marker, rest) = rest.split_first().ok_or("short unlit material")?;
+            (None, marker, rest)
         } else {
             (None, data[24], rest)
         };
@@ -526,6 +537,7 @@ impl ImportedMaterial {
             (None, marker, rest)
         };
         if !values.into_iter().all(|v| (0.0..=1.).contains(&v))
+            || unlit && flags & !(1 | 8 | 16) != 0
             || flags & Self::REUSE_BASE != 0
                 && (flags & Self::EMISSIVE_IMAGE != 0 || flags & 1 == 0)
         {
@@ -561,6 +573,7 @@ impl ImportedMaterial {
         Ok(Self {
             emissive,
             base: values[..4].try_into().unwrap(),
+            unlit,
             alpha_cutoff,
             transmission,
             roughness: values[4],
@@ -673,10 +686,17 @@ pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
         }
     }
     if mesh.has_normals() {
+        let flat =
+            mesh.material.is_some_and(|m| m.unlit) && point(&mesh.vertices()[12..]) == [0.; 3];
         for vertex in mesh.vertices().chunks_exact(mesh.stride) {
             let n = point(&vertex[12..]);
             let length2 = n.into_iter().map(|v| v * v).sum::<f32>();
-            if !(0.999999..=1.000001).contains(&length2) {
+            let valid = if flat {
+                n == [0.; 3]
+            } else {
+                (0.999999..=1.000001).contains(&length2)
+            };
+            if !valid {
                 return Err("expected finite unit mesh normal");
             }
             if mesh.has_surface() {

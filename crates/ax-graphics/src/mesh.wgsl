@@ -387,6 +387,10 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     let opacity = coverage(s, f, rgba.a, back);
     if frame.mode == 0 || s.specular < 0 { return vec4f(s.base_metal.rgb, 1); }
     if opacity == 0 { discard; }
+    if (f.flags & 64u) != 0u {
+        let color = min(base * (1 + f.glow), vec3f(65504));
+        return vec4f(color * opacity, opacity);
+    }
     let n = select(unit, face * inverseSqrt(max(dot(face,face), 1e-30)), length2 < 1e-12);
     // Orthographic rays are parallel even when the view rotates.
     let parallel = all(vec3f(frame.clip[0].w, frame.clip[1].w, frame.clip[2].w) == vec3f(0));

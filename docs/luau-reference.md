@@ -240,7 +240,9 @@ Use `glow` alone to keep the imported finish. An RGB24 number or a regular mater
 
 Keep **Normals** enabled. Export the first UV set with images. For normal maps, include **Tangents** to keep an authored frame. If the file omits them, DevKit derives them from the triangles, normals and UVs. If a face has no usable UV direction, check its UV area or supply tangents. DevKit normalizes rotations and directions and aligns tangents to the surface. If it names a vertex or node, check for a zero direction, a tangent parallel to the normal, a sign other than ±1 or an invalid rotation. Use the same image size, first UV set, Repeat and either Closest or Linear throughout a material. AX uses a single texture level. Enable **Backface Culling** for a front-only sheet or leave it off to light both faces.
 
-Run `ax-devkit inspect rom game.axrom` to check factors, sides, sampling, clips and the four `maps` entries. Zero means absent. A solid color needs no image.
+For a sign or cartoon surface that keeps its color as the lights move, use glTF `KHR_materials_unlit`. AX multiplies the base color, base texture and vertex color and respects the alpha mode and sides. This finish can omit normals. A lit replacement then uses the face normal.
+
+Run `ax-devkit inspect rom game.axrom` to check factors, sides, sampling, clips and the four `maps` entries. An unlit finish shows `"unlit": true`. Zero means a map is absent. A solid color needs no image.
 
 | Map in order | What it controls |
 | --- | --- |

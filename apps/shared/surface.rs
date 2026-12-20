@@ -525,6 +525,9 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
             if m.alpha_cutoff.is_some() {
                 flags |= Surface::MASK;
             }
+            if m.unlit {
+                flags |= Surface::UNLIT;
+            }
             let mut surface = Surface {
                 opacity,
                 alpha_cutoff: m.alpha_cutoff.unwrap_or_default(),
