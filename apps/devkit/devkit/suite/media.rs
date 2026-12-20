@@ -162,8 +162,8 @@ impl Case {
 }
 
 impl Pictures {
-    pub(super) fn read(root: &Path, file: &str, case: &Case) -> Result<Self, Error> {
-        let bytes = input(root, file, REQUEST_LIMIT)?;
+    pub(super) fn read(root: &Path, file: &str, case: &Case, limit: usize) -> Result<Self, Error> {
+        let bytes = input(root, file, limit)?;
         let Object(request): Object<Request> =
             serde_json::from_slice(&bytes).map_err(|e| Error::Stage(format!("{file}: {e}")))?;
         let (_, ticks) = request
@@ -182,8 +182,8 @@ impl Pictures {
         })
     }
 
-    pub(super) fn verify(&self, root: &Path) -> Result<(), Error> {
-        if input(root, &self.file, REQUEST_LIMIT)? != self.bytes {
+    pub(super) fn verify(&self, root: &Path, limit: usize) -> Result<(), Error> {
+        if input(root, &self.file, limit)? != self.bytes {
             return Err(Error::Stage(format!(
                 "{} changed. Reload tests.",
                 self.file

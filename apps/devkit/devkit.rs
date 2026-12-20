@@ -14,8 +14,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
 };
 
-/// Editable project documents share the Workshop file allowance.
-pub(crate) const INPUT_BYTES: usize = 256 << 10;
+pub(crate) use launch::INPUT_BYTES;
 
 #[derive(Debug)]
 pub enum Error {
@@ -242,14 +241,7 @@ fn input(dir: &Path, name: impl AsRef<Path>, cap: usize) -> Result<Vec<u8>, Erro
         return Err(Error::Stage(if cap < launch::JSON_LIMIT {
             format!("{name}: input exceeds host allowance")
         } else {
-            // read_input stops after cap + 1. Report the actual file size when available.
-            let size = fs::symlink_metadata(&path)
-                .ok()
-                .filter(|m| m.is_file() && m.len() >= bytes.len() as u64)
-                .map_or_else(
-                    || format!("at least {}", bytes.len()),
-                    |m| m.len().to_string(),
-                );
+            let size = launch::input_size(fs::symlink_metadata(&path), bytes.len());
             format!("{name}: {size} bytes, limit {cap}")
         }));
     }

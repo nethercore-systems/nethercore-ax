@@ -4,8 +4,6 @@ use ax_core::game::Game;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const REQUEST_LIMIT: usize = 4096;
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Picture {

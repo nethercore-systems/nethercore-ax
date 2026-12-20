@@ -287,7 +287,7 @@ def capture(root, console, exporter, profile='software-vulkan'):
         if schedule:
             args += ['--record', schedule]
         if spec:
-            (play/(out+'.json')).write_text(json.dumps(spec))
+            (play/(out+'.json')).write_bytes(spec if isinstance(spec, bytes) else json.dumps(spec).encode())
             args += ['--frames', out+'.json']
         folder = play/out
         result = subprocess.run([*args, '--out', out], cwd=play, timeout=90, env=dict(env, **variables))
@@ -338,9 +338,17 @@ def capture(root, console, exporter, profile='software-vulkan'):
         refusal = run(f'invalid-{i}', 2, spec=dict(request, **invalid))
         assert not refusal['initialized'] and refusal['reason'] == 'invalid_capture'
         assert detail in refusal['detail']
-    for reason, bad in [('invalid_json', [['initial',[]]]), ('too_large', [dict(at='initial'+' '*4096)])]:
-        refusal = run(reason, 2, spec=dict(request, frames=bad))
-        assert not refusal['initialized'] and refusal['reason'] == reason
+    refusal = run('invalid_json', 2, spec=dict(request, frames=[['initial',[]]]))
+    assert not refusal['initialized'] and refusal['reason'] == 'invalid_json'
+    # Formatting the same checks must not inflate the receipt or change its pixels.
+    full = json.dumps(dict(request, frames=[dict(f, pixels=f['pixels']*32) for f in frames]),
+                      indent=4).encode().ljust(256 << 10)
+    padded = run('padded', spec=full)
+    assert padded['capture']['sha256'] == digest(full)
+    assert padded['limits']['frames']['report_bound'] <= padded['limits']['report_bytes']
+    refusal = run('too_large', 2, spec=full + b' ')
+    assert not refusal['initialized'] and refusal['reason'] == 'too_large'
+    assert '262145 bytes' in refusal['detail'] and '262144 bytes' in refusal['detail']
     for width, height, limit in [(4096,4096,'24 MiB'), (1024,768,'48 MiB')]:
         refusal = run(f'oversize-{width}', 2, spec=dict(request, size=[width,height]))
         assert not refusal['initialized'] and refusal['reason'] == 'invalid_capture'

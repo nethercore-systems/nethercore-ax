@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{fmt::Write, path::Path};
 
-use crate::launch::{AUDIO_PLAN_BYTES as PLAN_BYTES, CUE_BYTES, CUES};
+use crate::launch::{CUE_BYTES, CUES, INPUT_BYTES};
 type Cue<'a> = (u16, u32, &'a str, bool);
 
 #[derive(Deserialize, Default)]
@@ -66,7 +66,7 @@ impl Plan {
                 None,
             )
         } else {
-            let bytes = files::bytes(arg, "audio", PLAN_BYTES)?;
+            let bytes = files::bytes(arg, "audio", INPUT_BYTES)?;
             let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
             (
                 toml_edit::de::from_str(text).map_err(|_| invalid())?,
@@ -117,7 +117,7 @@ impl Plan {
             return Err(invalid());
         }
         run.limits["audio"] =
-            json!({"plan_bytes":PLAN_BYTES,"starts":CUES,"capture_bytes":plan.bytes()});
+            json!({"plan_bytes":INPUT_BYTES,"starts":CUES,"capture_bytes":plan.bytes()});
         run.audio = Some(
             json!({"complete":false,"plan_sha256":hash,"version":1,"start":plan.start,"end":plan.end,"allow_clipping":plan.allow_clipping}),
         );

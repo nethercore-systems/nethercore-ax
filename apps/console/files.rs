@@ -27,11 +27,14 @@ pub fn bytes(name: &str, field: &'static str, limit: usize) -> Result<Vec<u8>> {
 
 pub fn bounded(file: File, field: &'static str, limit: usize) -> Result<Vec<u8>> {
     let mut data = Vec::new();
-    file.take(limit as u64 + 1)
+    (&file)
+        .take(limit as u64 + 1)
         .read_to_end(&mut data)
         .map_err(|_| Failure::host("read_failed", field))?;
     if data.len() > limit {
-        return Err(Failure::input("too_large", field));
+        let size = launch::input_size(file.metadata(), data.len());
+        return Err(Failure::input("too_large", field)
+            .detail(format!("Input is {size} bytes, limit {limit} bytes.")));
     }
     Ok(data)
 }
