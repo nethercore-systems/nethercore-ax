@@ -123,7 +123,8 @@ def check_attachment(exe):
 
 
 def cli(exe, root, env, args, code=0):
-    p = sp.run([exe, *args.split()], cwd=root, env=env, timeout=45,
+    argv = args.split() if isinstance(args, str) else args
+    p = sp.run([exe, *argv], cwd=root, env=env, timeout=45,
                stdin=sp.DEVNULL, capture_output=True, start_new_session=not WINDOWS,
                creationflags=sp.CREATE_NO_WINDOW if WINDOWS else 0)
     assert p.returncode == code and bool(p.stderr) == bool(code), p
@@ -431,9 +432,36 @@ def check_distribution(bin_dir, root, env):
     stage = root / 'stage'
     smoke('stage')
     command = 'run game.axrom --session session.json --ticks 1 --neutral --out first'
+    run(['export', 'p', 'stage/Dusk ROAD.axrom'])
+    assert (stage / 'Dusk ROAD.axrom').read_bytes() == (stage / 'game.axrom').read_bytes()
+    session_data = json.loads((stage / 'session.json').read_bytes())
+    (stage / 'empty.json').write_text(json.dumps(dict(session_data, teams=[])))
+    for mode, caps in [('run', ['cpu_game']), ('draw', ['cpu_game', 'draw_rects'])]:
+        for bad in (True, False):
+            out = mode + ('-bad' if bad else '-ok')
+            session = 'empty.json' if bad else 'session.json'
+            cli(console, stage, env, [mode, 'Dusk ROAD.axrom', '--session', session, '--ticks', '1',
+                                      '--neutral', '--out', out], 2 if bad else 0)
+            receipt = stage / out / 'report.json'
+            assert receipt.stat().st_size <= 65536
+            r = json.loads(receipt.read_bytes())
+            assert r['identity']['player_sha256'] == hashes[console.name]
+            assert r['identity']['required'] == caps
+            assert r['identity']['effective'] == (['cpu_game'] if bad else caps)
+            assert r['partial'] == bad and r['initialized'] != bad
+            assert r['forward'] == (0 if bad else 1)
+            assert bool(r.get('views')) == (mode == 'draw' and not bad)
+            if bad:
+                assert (r['reason'], r['field']) == ('invalid_roster', 'session.teams')
+                assert 'Expected 2, got 0.' in r['detail'] and r['result'] is None
     cli(console, stage, env, command)
-    first = json.loads((stage / 'first/report.json').read_bytes())
-    assert first['forward'] == 1 and first['identity']['player_sha256'] == hashes[console.name]
+    assert (stage / 'first/report.json').read_bytes() == (stage / 'run-ok/report.json').read_bytes()
+    for index, (name, rule) in enumerate([('NuL .axrom', b'reserved device'), (' leading.axrom', b'start with'),
+                                          ('trailing.axrom ', b'end with a space'), ('a:b.axrom', b'ASCII')]):
+        args = command.split()
+        args[1], args[-1] = name, f'bad-leaf{index}'
+        error = cli(console, stage, env, args, 2).stderr
+        assert b'unsafe_path (rom)' in error and rule in error
     for index, name in enumerate(('./session.json', r'.\session.json', 'sub/session.json')):
         out = f'path{index}'
         bad = command.replace('session.json', name).replace('first', out)
@@ -468,7 +496,7 @@ def check_distribution(bin_dir, root, env):
             token = f'"{key}":'
             spec.write_text(json.dumps(suite_data).replace(token, f'"{field}": [], {token}'))
             assert field.encode() in run('test sensor', 1).stderr
-    for name, rule in [('', b'128'), ('x' * 129, b'128'), ('a/b', b'ASCII'), ('lanes', b'duplicate')]:
+    for name, rule in [('', b'128'), ('x' * 129, b'128'), ('a/b', b'ASCII'), ('a b', b'ASCII'), ('lanes', b'duplicate')]:
         spec.write_text(json.dumps(dict(suite_data, scenarios=[case, dict(case, name=name)])))
         error = run('test sensor --scenario lanes', 1).stderr
         assert b'scenarios[1]' in error and rule in error

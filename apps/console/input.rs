@@ -70,10 +70,18 @@ pub fn session_bytes(bytes: &[u8]) -> Result<(Context, String)> {
         return Err(Failure::input("invalid_roster", "session.player_count"));
     }
     if s.teams.len() != n {
-        return Err(Failure::input("invalid_roster", "session.teams"));
+        return Err(Failure::input("invalid_roster", "session.teams").detail(format!(
+            "Supply one team entry per seat. Expected {n}, got {}. For unteamed play use null for each seat, such as [null] for one player.",
+            s.teams.len()
+        )));
     }
     if s.starting_saves.len() != n {
-        return Err(Failure::input("invalid_roster", "session.starting_saves"));
+        return Err(
+            Failure::input("invalid_roster", "session.starting_saves").detail(format!(
+                "Supply one null save per seat. Expected {n}, got {}.",
+                s.starting_saves.len()
+            )),
+        );
     }
     if s.slots.iter().copied().ne(1..=s.player_count) {
         return Err(Failure::input("invalid_roster", "session.slots"));

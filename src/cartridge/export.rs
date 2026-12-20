@@ -10,7 +10,7 @@ use crate::input::{Action, ActionKind, ActionSchema};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     fs::{self, File},
     io::{self, Read},
@@ -1377,8 +1377,8 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             .as_array()
             .filter(|a| (1..=MAX_LAYOUTS).contains(&a.len()))
             .ok_or_else(|| error(item.span(), "expected 1-64 layouts"))?;
-        let mut layouts = BTreeSet::new();
-        for row in rows {
+        let mut layouts = BTreeMap::new();
+        for (index, row) in rows.iter().enumerate() {
             let invalid = || {
                 error(
                     row.span(),
@@ -1400,12 +1400,24 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 return Err(invalid());
             }
             sizes.sort_unstable();
-            if !layouts.insert((players, sizes)) {
-                return Err(error(row.span(), "duplicate layout"));
+            let number = index + 1;
+            let teamed = !sizes.is_empty();
+            if let Some(first) = layouts.insert((players, sizes), number) {
+                let hint = if teamed {
+                    " Team size order does not matter. Assign seats with the session's teams array."
+                } else {
+                    ""
+                };
+                return Err(error(
+                    row.span(),
+                    &format!(
+                        "duplicate layout in mode '{id}' at rows {first} and {number}. Keep one row.{hint}"
+                    ),
+                ));
             }
         }
         bytes.extend(bitcode::encode(&(id, layouts.len() as u8)));
-        for (players, sizes) in layouts {
+        for (players, sizes) in layouts.into_keys() {
             bytes.extend(bitcode::encode(&(players, sizes.len() as u8)));
             for size in sizes {
                 bytes.extend(bitcode::encode(&size));

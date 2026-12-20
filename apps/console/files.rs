@@ -1,5 +1,5 @@
 //! A stable, caller-owned working directory is the only root. No paths from the cart.
-use super::{Failure, Result, launch, launch::leaf};
+use super::{Failure, Result, launch};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -9,14 +9,15 @@ use std::{
 
 pub use launch::REPORT_LIMIT;
 
+fn leaf(name: &str, field: &'static str) -> Result<()> {
+    launch::leaf(name).map_err(|rule| Failure::input("unsafe_path", field).detail(rule.into()))
+}
+
 pub fn open(name: &str, field: &'static str) -> Result<File> {
-    let unsafe_path = Failure::input("unsafe_path", field);
-    if leaf(name).is_err() {
-        return Err(unsafe_path);
-    }
+    leaf(name, field)?;
     let meta = fs::symlink_metadata(name).map_err(|_| Failure::host("read_failed", field))?;
     if !launch::regular(&meta) {
-        return Err(unsafe_path);
+        return Err(Failure::input("unsafe_path", field));
     }
     File::open(name).map_err(|_| Failure::host("read_failed", field))
 }
@@ -40,9 +41,7 @@ pub fn bounded(file: File, field: &'static str, limit: usize) -> Result<Vec<u8>>
 }
 
 pub fn create_output(name: &str) -> Result<&Path> {
-    if leaf(name).is_err() {
-        return Err(Failure::input("unsafe_path", "out"));
-    }
+    leaf(name, "out")?;
     launch::create(Path::new(name)).map_err(|_| Failure::host("create_failed", "out"))
 }
 

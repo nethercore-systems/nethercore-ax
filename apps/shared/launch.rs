@@ -154,7 +154,8 @@ In PowerShell append | Out-Host to each AX command to wait for it to finish.
 Console runs use bare file names in the current folder. Use session.json
 without ./ or subfolders. Give --out a new folder name for every run.
 Use regular files. Names start with an ASCII letter or digit and may include
-dots, underscores and hyphens (1-{IDENTIFIER_BYTES} bytes, no trailing dot or device name).
+dots, underscores, hyphens and interior spaces. Quote names with spaces,
+like \"Dusk ROAD.axrom\". Use 1-{IDENTIFIER_BYTES} bytes, no final dot or space, and no device names.
 
 Console --ticks accepts 1-{SCRIPT_TICKS} for scripted runs and peer recordings at {TICK_HZ} Hz.
 Timed --split-kbm accepts 1-{LIVE_TICKS}. DevKit play stops after {PLAY_TICKS} ticks
@@ -380,7 +381,7 @@ pub fn regular(meta: &fs::Metadata) -> bool {
 
 pub const IDENTIFIER_BYTES: usize = 128;
 
-pub fn identifier(name: &str) -> Result<(), &'static str> {
+pub fn check_name(name: &str, allow_spaces: bool) -> Result<(), &'static str> {
     if !(1..=IDENTIFIER_BYTES).contains(&name.len()) {
         return Err("use 1-128 bytes");
     }
@@ -390,18 +391,25 @@ pub fn identifier(name: &str) -> Result<(), &'static str> {
     if name.ends_with('.') {
         return Err("do not end with a dot");
     }
+    if allow_spaces && name.ends_with(' ') {
+        return Err("do not end with a space");
+    }
     if !name
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b) || (allow_spaces && b == b' '))
     {
-        return Err("use ASCII letters, digits or . _ -");
+        return Err(if allow_spaces {
+            "use ASCII letters, digits or . _ - and interior spaces"
+        } else {
+            "use ASCII letters, digits or . _ -"
+        });
     }
     Ok(())
 }
 
 // Portable leaf names only, including on Unix. Exclude Win32 devices and streams.
 pub fn leaf(name: &str) -> Result<(), &'static str> {
-    identifier(name)?;
+    check_name(name, true)?;
     if ax_core::cartridge::device_name(name) {
         return Err("reserved device name; choose another name");
     }
