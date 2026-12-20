@@ -1,4 +1,5 @@
 //! ADR 0004 development envelopes and manifests. No compiler or guest here.
+use super::codec;
 use super::{
     Layout, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES, Mode,
     budget::{Budgets, CartridgeSlot, Pool, Reservation},
@@ -8,10 +9,6 @@ use super::{
 use crate::{
     game::Context,
     input::{Action, ActionKind, ActionSchema, MAX_SLOTS},
-};
-use miniz_oxide::inflate::{
-    TINFLStatus,
-    core::{DecompressorOxide, decompress, inflate_flags::*},
 };
 use sha2::{Digest, Sha256};
 use std::{fmt, io::Read, time::Duration};
@@ -82,25 +79,6 @@ fn temporary(_: Pool) -> RomError {
 }
 const ALLOCATION: RomError = RomError(0, "allocation failed", "free memory and retry", Cause::Host);
 
-// The destination supplies the history window. Charge the decoder and its
-// Huffman scratch for either stream, never two simultaneous inflates.
-const DECODE: usize =
-    size_of::<DecompressorOxide>() + size_of::<[u16; 16]>() + size_of::<[u32; 17]>();
-
-pub(super) fn inflate(input: &[u8], output: &mut [u8]) -> Result<(), &'static str> {
-    let decoded = decompress(
-        &mut DecompressorOxide::new(),
-        input,
-        output,
-        0,
-        TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
-    );
-    if decoded != (TINFLStatus::Done, input.len(), output.len()) {
-        return Err("invalid zlib stream or length");
-    }
-    Ok(())
-}
-
 // A Game can outlive its installation. Its immutable clip bindings point
 // into these allocations, so retain the payload and its charge together.
 pub(crate) struct AssetBytes {
@@ -152,6 +130,7 @@ pub enum Track<'a> {
 pub struct SoundBank<'a> {
     bank: samples::Bank,
     _sample_directory: Reservation<'a>,
+    _stream_charge: Reservation<'a>,
     trackers: Vec<u8>,
     streams: Vec<u8>,
     _resident: Reservation<'a>,
@@ -188,7 +167,10 @@ pub struct Rom<'a> {
     manifest: Vec<u8>,
     model_stored: usize,
     scene: Vec<u8>,
+    scene_stored: usize,
+    atlas_stored: usize,
     scene_work: u32,
+    _scene_charge: Reservation<'a>,
     modes_end: usize,
     source: String,
     duration: Option<Duration>,
@@ -676,20 +658,12 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             ids.try_reserve_exact(count).map_err(|_| ALLOCATION)?;
             let mut mesh_len = 0usize;
             let mut upload = 0usize;
-            let mut images = atlases;
-            let mut atlas_count = 0;
-            let mut previous = 2;
-            while !images.is_empty() {
-                let at = mesh_at - images.len();
-                let image =
-                    atlas(&mut images).ok_or(invalid(at, "invalid atlas dimensions or length"))?;
-                if image.id <= previous {
-                    return Err(invalid(at, "reserved, duplicate or unordered atlas ID"));
-                }
-                previous = image.id;
-                atlas_count += 1;
-                upload += image.pixels.len();
-            }
+            let atlas_stored = atlases.len();
+            let scene_stored = scene.len();
+            let atlas_at = mesh_at - atlas_stored;
+            let scene_at = atlas_at - 4 * usize::from(envelope >= 8) - scene_stored;
+            let atlas_len = section_size(atlases, atlas_at)?;
+            let scene_len = section_size(scene, scene_at)?;
             for _ in 0..count {
                 let at = bytes.len() - tail.len();
                 let section = if envelope >= 7 {
@@ -765,15 +739,39 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             } else {
                 0
             };
+            let _decoder = if expanded.is_some() {
+                Some(
+                    budgets
+                        .reserve(Pool::Temporary, codec::SCRATCH)
+                        .map_err(temporary)?,
+                )
+            } else {
+                None
+            };
             let stream_stored = streams.len();
-            let streams = if streams.is_empty() {
-                streams
+            let stream_error = |e| invalid(stream_at, e);
+            let (streams, stream_charge) = if streams.is_empty() {
+                (
+                    Vec::new(),
+                    budgets.reserve(Pool::Resident, 0).map_err(resident_error)?,
+                )
             } else {
                 let _work = budgets
                     .reserve(Pool::Temporary, opus::SCRATCH)
                     .map_err(temporary)?;
-                opus::validate(streams, mesh_id, trackers).map_err(|e| invalid(stream_at, e))?;
-                &streams[..streams.len() - 32]
+                let (frame, digest) = streams
+                    .split_last_chunk::<32>()
+                    .ok_or_else(|| stream_error("missing Opus digest"))?;
+                if Sha256::digest(frame)[..] != *digest {
+                    return Err(stream_error("Opus checksum mismatch"));
+                }
+                let len = section_size(frame, stream_at)?;
+                let charge = budgets
+                    .reserve(Pool::Resident, len)
+                    .map_err(resident_error)?;
+                let data = decode_section(frame, len, stream_at)?;
+                opus::validate(&data, mesh_id, trackers).map_err(stream_error)?;
+                (data, charge)
             };
             let _sample_work = budgets
                 .reserve(
@@ -790,63 +788,32 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let sample_directory = budgets
                 .reserve(Pool::Resident, samples::directory_bytes(sample_count))
                 .map_err(resident_error)?;
-            let (mut bank, pcm_bytes) =
-                samples::Bank::plan(samples, sample_count, mesh_id, streams, trackers)
-                    .map_err(sample_error)?;
+            let (mut bank, pcm_bytes) = samples::Bank::plan(
+                samples,
+                sample_count,
+                budgets.remaining(Pool::Resident) / 2,
+                mesh_id,
+                &streams,
+                trackers,
+            )
+            .map_err(sample_error)?;
             let sky_error = |e| invalid(sky_at, e);
             let sky = sky::plan(skies, |id| {
                 mesh_id.binary_search(&id).is_ok() || bank.index(id).is_some()
             })
             .map_err(sky_error)?;
             if !skies.is_empty() {
-                sky.check_music(streams, trackers).map_err(sky_error)?;
+                sky.check_music(&streams, trackers).map_err(sky_error)?;
             }
             upload = upload
                 .checked_add(sky.pixels)
                 .ok_or_else(|| sky_error("sky graphics length overflow"))?;
-            let scene_work = if !scene.is_empty() {
-                let _work = budgets
-                    .reserve(Pool::Temporary, scene::SCRATCH)
-                    .map_err(temporary)?;
-                scene::scan(scene, Some(mesh_id), |_| {}).map_err(|cause| {
-                    invalid(
-                        mesh_at - atlases.len() - 4 * usize::from(envelope >= 8) - scene.len(),
-                        cause,
-                    )
-                })?
-            } else {
-                0
-            };
 
             if expanded.is_none() {
                 std::str::from_utf8(entry)
                     .map_err(|e| invalid(start + e.valid_up_to(), "expected UTF-8 Luau source"))?;
                 check_text(entry, start)?;
             }
-            let len = expanded.unwrap_or(entry.len());
-            let total = manifest
-                .len()
-                .checked_add(len)
-                .and_then(|n| n.checked_add(mesh_len))
-                .and_then(|n| n.checked_add(model_len))
-                .and_then(|n| n.checked_add(atlases.len()))
-                .and_then(|n| n.checked_add(sky.directory.len()))
-                .and_then(|n| n.checked_add(sky.pixels))
-                .and_then(|n| n.checked_add(mesh::directory_bytes(count)))
-                .and_then(|n| n.checked_add(scene.len()))
-                .and_then(|n| n.checked_add(tracker_len))
-                .and_then(|n| n.checked_add(streams.len()))
-                .and_then(|n| n.checked_add(pcm_bytes))
-                .ok_or(invalid(start, "length overflow"))?;
-            let _decoder = if expanded.is_some() {
-                Some(
-                    budgets
-                        .reserve(Pool::Temporary, DECODE)
-                        .map_err(temporary)?,
-                )
-            } else {
-                None
-            };
             let graphics = |bytes| {
                 budgets.hold_graphics(bytes).map_err(|_| {
                     RomError(
@@ -857,33 +824,70 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     )
                 })
             };
-            // Geometry size is known before allocation. Material data follows the vertices.
             let base_upload = graphics(upload)?;
+            // Reserve only the scene until all of its references and transforms check out.
+            let scene_charge = budgets
+                .reserve(Pool::Resident, scene_len)
+                .map_err(resident_error)?;
+            let scene = decode_section(scene, scene_len, scene_at)?;
+            let scene_work = if !scene.is_empty() {
+                let _work = budgets
+                    .reserve(Pool::Temporary, scene::SCRATCH)
+                    .map_err(temporary)?;
+                scene::scan(&scene, Some(mesh_id), |_| {})
+                    .map_err(|cause| invalid(scene_at, cause))?
+            } else {
+                0
+            };
+
+            let len = expanded.unwrap_or(entry.len());
+            let total = manifest
+                .len()
+                .checked_add(len)
+                .and_then(|n| n.checked_add(mesh_len))
+                .and_then(|n| n.checked_add(model_len))
+                .and_then(|n| n.checked_add(atlas_len))
+                .and_then(|n| n.checked_add(sky.directory.len()))
+                .and_then(|n| n.checked_add(sky.pixels))
+                .and_then(|n| n.checked_add(mesh::directory_bytes(count)))
+                .and_then(|n| n.checked_add(scene_len))
+                .and_then(|n| n.checked_add(tracker_len))
+                .and_then(|n| n.checked_add(streams.len()))
+                .and_then(|n| n.checked_add(pcm_bytes))
+                .ok_or(invalid(start, "length overflow"))?;
             let mut material_upload = 0usize;
-            let audio_len = tracker_len + streams.len() + pcm_bytes;
             let art_len =
-                atlases.len() + mesh::directory_bytes(count) + sky.directory.len() + sky.pixels;
+                atlas_len + mesh::directory_bytes(count) + sky.directory.len() + sky.pixels;
             let audio_charge = budgets
-                .reserve(Pool::Resident, audio_len)
+                .reserve(Pool::Resident, tracker_len + pcm_bytes)
                 .map_err(resident_error)?;
             let art_charge = budgets.hold_resident(art_len).map_err(resident_error)?;
             let resident = budgets
-                .reserve(
-                    Pool::Resident,
-                    total - model_len - mesh_len - audio_len - art_len,
-                )
+                .reserve(Pool::Resident, manifest.len() + len)
                 .map_err(resident_error)?;
             let mesh_charge = budgets.hold_resident(mesh_len).map_err(resident_error)?;
+            let atlases = decode_section(atlases, atlas_len, atlas_at)?;
+            let mut images = atlases.as_slice();
+            let mut atlas_count = 0;
+            let mut previous = 2;
+            while !images.is_empty() {
+                let image = atlas(&mut images)
+                    .ok_or(invalid(atlas_at, "invalid atlas dimensions or length"))?;
+                if image.id <= previous {
+                    return Err(invalid(
+                        atlas_at,
+                        "reserved, duplicate or unordered atlas ID",
+                    ));
+                }
+                previous = image.id;
+                atlas_count += 1;
+                material_upload += image.pixels.len();
+            }
             bank.decode(samples, pcm_bytes).map_err(sample_error)?;
             drop(_sample_work);
             let models = if model_len != 0 {
                 let charge = budgets.hold_resident(model_len).map_err(resident_error)?;
-                let mut directory = Vec::new();
-                directory
-                    .try_reserve_exact(model_len)
-                    .map_err(|_| ALLOCATION)?;
-                directory.resize(model_len, 0);
-                inflate(model_stream, &mut directory).map_err(|e| invalid(model_at, e))?;
+                let directory = decode_section(model_stream, model_len, model_at)?;
                 let nodes = model::rest_count(&directory).map_err(|e| invalid(model_at, e))?;
                 let placements = budgets
                     .hold_resident(nodes * size_of::<model::Rest>())
@@ -998,18 +1002,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             };
             let declarations = copy(manifest)?;
 
-            let scene = copy(scene)?;
-            let streams = copy(streams)?;
-            let atlases = copy(atlases)?;
             let sky_directory = copy(sky.directory)?;
-            let mut sky_pixels = Vec::new();
-            if sky.pixels != 0 {
-                sky_pixels
-                    .try_reserve_exact(sky.pixels)
-                    .map_err(|_| ALLOCATION)?;
-                sky_pixels.resize(sky.pixels, 0);
-                inflate(sky.stream, &mut sky_pixels).map_err(sky_error)?;
-            }
+            let sky_pixels = decode_section(sky.stream, sky.pixels, sky_at)?;
             let mut modules = Vec::new();
             if tracker_len != 0 {
                 let _work = budgets
@@ -1026,7 +1020,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             text.try_reserve_exact(len).map_err(|_| ALLOCATION)?;
             if expanded.is_some() {
                 text.resize(len, 0);
-                inflate(entry, &mut text).map_err(|e| invalid(start, e))?;
+                codec::decode(entry, &mut text).map_err(|e| invalid(start, e))?;
                 check_text(&text, start)?;
             } else {
                 text.extend_from_slice(entry);
@@ -1056,7 +1050,10 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 sky_stored: skies.len(),
                 model_stored: tail.len(),
                 scene,
+                scene_stored,
+                atlas_stored,
                 scene_work,
+                _scene_charge: scene_charge,
                 manifest: declarations,
                 modes_end,
                 source: String::from_utf8(text)
@@ -1067,6 +1064,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 audio: SoundBank {
                     bank,
                     _sample_directory: sample_directory,
+                    _stream_charge: stream_charge,
                     trackers: modules,
                     streams,
                     _resident: audio_charge,
@@ -1171,17 +1169,41 @@ struct Sections<'a> {
     samples: &'a [u8],
 }
 
+fn section_size(frame: &[u8], at: usize) -> Result<usize, RomError> {
+    if frame.is_empty() {
+        return Ok(0);
+    }
+    let n = codec::expanded(frame).map_err(|e| invalid(at, e))?;
+    if n == 0 {
+        return Err(invalid(at, "empty compressed section"));
+    }
+    Ok(n)
+}
+
+// The caller holds the resident reservation for this destination.
+fn decode_section(frame: &[u8], len: usize, at: usize) -> Result<Vec<u8>, RomError> {
+    let mut data = Vec::new();
+    if len != 0 {
+        data.try_reserve_exact(len).map_err(|_| ALLOCATION)?;
+        data.resize(len, 0);
+        codec::decode(frame, &mut data).map_err(|e| invalid(at, e))?;
+    }
+    Ok(data)
+}
+
 fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let (header, body) = bytes
         .split_at_checked(HEADER)
         .ok_or(invalid(0, "truncated header"))?;
-    if &header[..4] != b"AXCR" {
-        return Err(invalid(0, "expected AXCR"));
+    let release = &header[..4] == codec::MAGIC;
+    if !release && &header[..4] != b"AXCR" {
+        return Err(invalid(0, "expected AXZ1"));
     }
     let envelope = u16::from_le_bytes(header[4..6].try_into().unwrap());
     let compressed = match envelope {
-        1 => false,
-        2..=11 => true,
+        1 if !release => false,
+        2..=11 if release => true,
+        2..=11 => return Err(invalid(4, "development ROM. Re-export with this DevKit")),
         _ => return Err(invalid(4, "unsupported envelope")),
     };
     let actions = match &header[6..8] {

@@ -1,5 +1,5 @@
 //! Structural admission only. Never resolve sample names or interpret effects.
-use super::{reader::inflate, valid_id};
+use super::{codec, valid_id};
 use sha2::{Digest, Sha256};
 
 type Check<T = ()> = Result<T, &'static str>;
@@ -108,7 +108,7 @@ pub(super) fn orders_len(kind: &str, data: &[u8]) -> u32 {
 }
 
 // Digest and block, plus IT's per-channel mask and field history. The reader
-// already charges the shared non-wrapping inflater separately.
+// already charges the shared Zstd decoder separately.
 type Payloads<'a> = [&'a [u8]; u8::MAX as usize];
 pub(super) const SCRATCH: usize = size_of::<Sha256>() + 64 + 64 * 2 + size_of::<Payloads>();
 
@@ -151,14 +151,14 @@ pub(super) fn scan(block: &[u8], mesh: &[&str], mut output: Option<&mut [u8]>) -
             let header = out.split_off_mut(..HEADER).unwrap();
             header[..8].copy_from_slice(h);
             let native = out.split_off_mut(..n).unwrap();
-            inflate(input, native)?;
+            codec::decode(input, native)?;
             header[8] = identify(native)? as u8;
             *payload = native;
         }
     }
     end(data)?;
     if output.is_some() && count > 1 {
-        // Compare borrowed native slices, not potentially different zlib streams.
+        // Compare borrowed native slices, not potentially different Zstd frames.
         // Group by length first to avoid scanning unequal-sized prefixes.
         payloads.sort_unstable_by_key(|p| (p.len(), *p));
         if payloads.windows(2).any(|pair| pair[0] == pair[1]) {

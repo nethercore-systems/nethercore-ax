@@ -36,7 +36,7 @@ pub fn inspect_mesh(
             });
             let mut item = json!({
                 "id": m.id, "stored": entry.stored, "decoded": decoded,
-                "compression": "zlib",
+                "compression": "zstd",
                 "packing": entry.packing, "surface": m.has_surface(), "images": images,
                 "clips": m.skin.filter(|_| !m.shares_pose()).map(|s| json!({
                     "ids": s.clip_ids().collect::<Vec<_>>(),
@@ -117,7 +117,7 @@ pub fn inspect_mesh(
                 json!({"named":m.clips().collect::<Vec<_>>(),"bindings":m.bindings().keys});
         }
         report_models = Some(
-            json!({"stored":rom.model_stored,"decoded":table.bytes.len(),"prepared":size_of_val(table.rest.as_slice()),"compression":"zlib","assets":models}),
+            json!({"stored":rom.model_stored,"decoded":table.bytes.len(),"prepared":size_of_val(table.rest.as_slice()),"compression":"zstd","assets":models}),
         );
     }
     let mesh = meshes.first();
@@ -131,7 +131,7 @@ pub fn inspect_mesh(
         "inspection only; Console requires an action schema"
     };
     let mut report = json!({
-        "structure": "valid", "session": "not checked", "execution": "not run",
+        "format": if rom.envelope == 1 { "AXCR" } else { "AXZ1" }, "structure": "valid", "session": "not checked", "execution": "not run",
         "compatibility": compatibility, "envelope": rom.envelope_version(),
         "manifest": if actions.is_some() { 2 } else { 1 }, "contract": rom.contract_version(),
         "duration_seconds": rom.expected_match_duration().map(|d| d.as_secs()),
@@ -139,12 +139,12 @@ pub fn inspect_mesh(
         "packaged": rom.packaged, "manifest_bytes": rom.manifest.len(),
         "entry": {
             "stored": rom.entry_stored, "decoded": rom.source.len(),
-            "compression": if rom.envelope == 1 { "none" } else { "zlib" }
+            "compression": if rom.envelope == 1 { "none" } else { "zstd" }
         },
         "resident": budgets.usage(Pool::Resident).live,
         "planned_gpu": budgets.usage(Pool::PlannedGraphics).live,
         "reader_temporary_peak": budgets.usage(Pool::Temporary).peak,
-        "mesh": mesh, "scene": {"stored": rom.scene.len(), "decoded": rom.scene.len(), "compression": "none", "records": records},
+        "mesh": mesh, "scene": {"stored": rom.scene_stored, "decoded": rom.scene.len(), "compression": "zstd", "records": records},
         "original_sizes": null, "runtime_usage": null, "previews": "unsupported"
     });
     report["modes"] = modes;
@@ -160,11 +160,13 @@ pub fn inspect_mesh(
                 })
             })
             .collect();
-        report["skies"] = json!({"stored":rom.sky_stored, "compression":"zlib",
+        report["skies"] = json!({"stored":rom.sky_stored, "compression":"zstd",
             "resident":rom.sky_directory.len()+rom.sky_pixels.len(),
             "planned_gpu":rom.sky_pixels.len(),"assets":assets});
     }
     if !rom.atlases.is_empty() {
+        report["atlas_block"] =
+            json!({"stored":rom.atlas_stored, "decoded":rom.atlases.len(), "compression":"zstd"});
         report["atlases"] = Value::Array(
             rom.atlases()
                 .map(|a| json!({"id":a.id,"size":a.size,"rgba_bytes":a.pixels.len()}))
@@ -186,7 +188,7 @@ pub fn inspect_mesh(
                 assets[s.id]["alias"] = json!(owner);
             }
         }
-        report["samples"] = json!({"stored":rom.sample_stored,"compression":"QOA","decoded_pcm":rom.audio.bank.pcm_bytes(),
+        report["samples"] = json!({"stored":rom.sample_stored,"compression":"zstd","codec":"QOA","decoded_pcm":rom.audio.bank.pcm_bytes(),
             "resident":rom.audio.bank.pcm_bytes()+super::samples::directory_bytes(rom.samples().len()),"assets":assets});
     }
     if let Some(first) = rom.assets().next() {
@@ -206,19 +208,19 @@ fn trackers(rom: &Rom<'_>) -> Value {
             json!({"format":t.format, "stored":t.stored, "decoded":t.bytes.len()})
         };
     }
-    json!({"stored":rom.tracker_stored, "resident":rom.audio.trackers.len(), "compression":"zlib", "assets":assets})
+    json!({"stored":rom.tracker_stored, "resident":rom.audio.trackers.len(), "compression":"zstd", "assets":assets})
 }
 
 fn streams(rom: &Rom<'_>) -> Value {
     let mut assets = json!({});
     for entry in opus::entries(&rom.audio.streams) {
         let s = entry.stream;
-        let mut info = json!({"stored":entry.stored, "channels":s.channels, "sample_rate":48000,
+        let mut info = json!({"packed":entry.stored, "channels":s.channels, "sample_rate":48000,
             "frames":s.frames, "usage":s.usage, "loop":s.loop_frames.map(|r|[r.start,r.end])});
         if let Some(owner) = entry.alias {
             info["alias"] = json!(owner);
         }
         assets[entry.id] = info;
     }
-    json!({"stored":rom.stream_stored, "resident":rom.audio.streams.len(), "compression":"Opus", "decoded_pcm":null, "assets":assets})
+    json!({"stored":rom.stream_stored, "resident":rom.audio.streams.len(), "compression":"zstd","codec":"Opus", "decoded_pcm":null, "assets":assets})
 }

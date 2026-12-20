@@ -1,8 +1,8 @@
-//! Offline single-entry development export. Never evaluate project code.
+//! Offline cartridge export. Never evaluate project code.
 use super::{
     IdError, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES,
     budget::{Budgets, Pool, RESIDENT_BYTES},
-    check_id, check_packaged_size, mesh, model,
+    check_id, check_packaged_size, codec, mesh, model,
     reader::check_text,
     scene, valid_counts, valid_id, valid_sizes,
 };
@@ -163,9 +163,11 @@ pub struct Report {
     pub prepared_bytes: usize,
     pub model_stored: usize,
     pub atlas_bytes: usize,
+    pub atlas_stored: usize,
     pub atlas_pixels: usize,
     pub skies: SkyReport,
     pub scene_bytes: usize,
+    pub scene_stored: usize,
     pub trackers: TrackerReport,
     pub streams: StreamReport,
     pub samples: SampleReport,
@@ -178,6 +180,7 @@ pub struct MeshReport {
     pub id: String,
     pub source: String,
     pub original: usize,
+    pub packed: usize,
     pub stored: usize,
     pub resident: usize,
     pub planned_graphics: usize,
@@ -241,15 +244,15 @@ impl Report {
         if self.scene_bytes != 0 {
             writeln!(
                 f,
-                "scene ax.toml compiled={0} stored={0} resident={0}",
-                self.scene_bytes
+                "scene ax.toml compiled={0} stored={1} resident={0}",
+                self.scene_bytes, self.scene_stored
             )?;
         }
         if self.atlas_bytes != 0 {
             writeln!(
                 f,
                 "atlases rgba8 stored={} resident={} planned_gpu={}",
-                self.atlas_bytes, self.atlas_bytes, self.atlas_pixels
+                self.atlas_stored, self.atlas_bytes, self.atlas_pixels
             )?;
             for atlas in atlases {
                 writeln!(f, "{atlas}")?;
@@ -259,7 +262,7 @@ impl Report {
             let s = &self.skies;
             writeln!(
                 f,
-                "skies srgb8-ggx original={} compiled={} stored={} resident={} planned_gpu={} sources=first-use compression=shared-zlib",
+                "skies srgb8-ggx original={} compiled={} stored={} resident={} planned_gpu={} sources=first-use compression=shared-zstd",
                 s.original,
                 s.pixels,
                 s.stored,
@@ -280,7 +283,7 @@ impl Report {
         if self.model_bytes != 0 {
             writeln!(
                 f,
-                "models zlib stored={} resident={} prepared={}",
+                "models zstd stored={} resident={} prepared={}",
                 self.model_stored,
                 self.model_bytes + self.prepared_bytes,
                 self.prepared_bytes
@@ -290,11 +293,43 @@ impl Report {
             let payload = m.resident;
             writeln!(
                 f,
-                "mesh {} id={} encoding={} original={} compiled={payload} stored={} resident={payload} planned_gpu={}",
-                m.source, m.id, m.encoding, m.original, m.stored, m.planned_graphics
+                "mesh {} id={} encoding={} original={} compiled={payload} stored={} resident={payload} planned_gpu={} packed={}",
+                m.source, m.id, m.encoding, m.original, m.stored, m.planned_graphics, m.packed
             )?;
         }
         Ok(())
+    }
+
+    /// Exact bytes before replacing each packed payload with its Zstd frame.
+    /// Length fields and section digests occupy the same space in both totals.
+    pub fn packed_bytes(&self) -> usize {
+        let mut packed = self.final_bytes - self.compressed_bytes + self.source_bytes
+            - self.scene_stored
+            + self.scene_bytes
+            - self.atlas_stored
+            + self.atlas_bytes;
+        for m in &self.meshes {
+            packed = packed - m.stored + m.packed;
+        }
+        if self.model_stored != 0 {
+            packed = packed - self.model_stored + 4 + self.model_bytes + 32;
+        }
+        if self.skies.stored != 0 {
+            packed = packed - self.skies.stored + 4 + self.skies.directory + self.skies.pixels + 32;
+        }
+        if self.streams.stored != 0 {
+            packed = packed - self.streams.stored + self.streams.resident + 32;
+        }
+        for m in &self.trackers.assets {
+            packed = packed - m.stored + m.compiled;
+        }
+        packed - self.samples.payload_bytes
+            + self
+                .samples
+                .assets
+                .iter()
+                .map(|s| s.compiled)
+                .sum::<usize>()
     }
 
     /// Keep the final size and compiler advice together on refusal.
@@ -302,20 +337,21 @@ impl Report {
         let mesh_bytes = self.meshes.iter().map(|m| m.stored).sum::<usize>();
         writeln!(
             f,
-            "container={} resident={} upload={}",
+            "container={} resident={} upload={} packed={} compression=zstd",
             self.final_bytes
                 - self.trackers.stored
                 - self.streams.stored
                 - self.samples.stored
                 - self.manifest_bytes
                 - self.compressed_bytes
-                - self.scene_bytes
-                - self.atlas_bytes
+                - self.scene_stored
+                - self.atlas_stored
                 - self.skies.stored
                 - self.model_stored
                 - mesh_bytes,
             self.resident_bytes(),
-            self.planned_graphics()
+            self.planned_graphics(),
+            self.packed_bytes()
         )?;
         let size = self.final_bytes;
         if size <= MAX_PACKAGED_BYTES {
@@ -328,12 +364,12 @@ impl Report {
             .stored
             .max(self.trackers.stored)
             .max(self.samples.stored)
-            .max(self.scene_bytes)
+            .max(self.scene_stored)
             .max(self.model_stored)
             .max(self.compressed_bytes)
             .max(mesh_bytes)
             .max(self.skies.stored)
-            .max(self.atlas_bytes);
+            .max(self.atlas_stored);
         if size > MAX_PACKAGED_BYTES && self.model_stored == largest {
             write!(
                 f,
@@ -348,7 +384,7 @@ impl Report {
                 "\nax.toml [skies.{}]: reduce face dimensions of the largest compiled sky or remove unused skies",
                 sky.id
             )?;
-        } else if size > MAX_PACKAGED_BYTES && self.atlas_bytes == largest {
+        } else if size > MAX_PACKAGED_BYTES && self.atlas_stored == largest {
             write!(
                 f,
                 "\nax.toml [atlases]: reduce atlas dimensions or remove unused sheets"
@@ -381,7 +417,7 @@ impl Report {
         {
             write!(f, "\n{}: trim unused module samples", m.name)?;
         } else if size > MAX_PACKAGED_BYTES
-            && self.scene_bytes > self.compressed_bytes.max(mesh_bytes)
+            && self.scene_stored > self.compressed_bytes.max(mesh_bytes)
         {
             write!(f, "\nax.toml: remove unused scene properties")?;
         } else if size > MAX_PACKAGED_BYTES
@@ -408,15 +444,14 @@ struct AtlasCost {
     name: String,
     original: usize,
     compiled: usize,
-    stored: usize,
 }
 
 impl fmt::Display for AtlasCost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "atlas {} id={} original={} compiled={} stored={}",
-            self.name, self.id, self.original, self.compiled, self.stored
+            "atlas {} id={} original={} compiled={} stored=shared",
+            self.name, self.id, self.original, self.compiled
         )
     }
 }
@@ -666,10 +701,14 @@ fn pack_atlases(
     for (id, name) in inputs {
         let bytes = artwork_file(project, name, "atlas", limit)?;
         let mut grid = None;
-        // Atlas pixels are stored raw.
         let workspace = memory.saturating_sub(total);
-        let pixels = gltf::png::decode(&bytes, &mut grid, workspace, MAX_PACKAGED_BYTES)
-            .map_err(|e| format!("{name}: {e}"))?;
+        let pixels = gltf::png::decode(
+            &bytes,
+            &mut grid,
+            workspace,
+            RESIDENT_BYTES.saturating_sub(total),
+        )
+        .map_err(|e| format!("{name}: {e}"))?;
         let [w, h] = grid.unwrap();
         let compiled = pixels.as_flattened().len();
         let cost = AtlasCost {
@@ -677,12 +716,14 @@ fn pack_atlases(
             name: name.clone(),
             original: bytes.len(),
             compiled,
-            stored: 12 + compiled,
         };
-        total += cost.stored;
-        if total > MAX_PACKAGED_BYTES || w.max(h) > u16::MAX.into() {
-            let reason = if total > MAX_PACKAGED_BYTES {
-                format!("atlas block={total} over={}", total - MAX_PACKAGED_BYTES)
+        total += 12 + compiled;
+        if total > RESIDENT_BYTES || w.max(h) > u16::MAX.into() {
+            let reason = if total > RESIDENT_BYTES {
+                format!(
+                    "decoded atlas block={total} over={}",
+                    total - RESIDENT_BYTES
+                )
             } else {
                 format!("atlas block={total} dimensions={w}x{h} limit=65535")
             };
@@ -771,7 +812,8 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     };
     let source_bytes = source.len();
     let expanded = word(source_bytes)?;
-    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(source.as_bytes(), 1);
+    let mut compressed = Vec::new();
+    codec::encode(&mut compressed, &[source.as_bytes()])?;
     drop(source);
     let mut audio = Vec::new();
     let mut modules = Vec::new();
@@ -804,7 +846,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         meshes.push(report);
     }
 
-    let mut bytes = b"AXCR".to_vec();
+    let mut bytes = codec::MAGIC.to_vec();
     let envelope: u16 = if !environments.is_empty() {
         11
     } else if !effects.is_empty() {
@@ -851,14 +893,17 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         bytes.extend([0; 4]);
     }
     bytes.extend(modules);
-    if envelope >= 4 {
-        bytes.extend(word(scene.len())?);
-        bytes.extend_from_slice(&scene);
-    }
-    if envelope >= 8 {
-        bytes.extend(word(atlas_bytes)?);
-        bytes.extend(sheets);
-    }
+    let scene_stored = if envelope >= 4 {
+        codec::section(&mut bytes, &scene)?
+    } else {
+        0
+    };
+    let atlas_stored = if envelope >= 8 {
+        codec::section(&mut bytes, &sheets)?
+    } else {
+        0
+    };
+    drop(sheets);
     let primitive_count = primitives.len();
     if envelope >= 7 {
         bytes.extend(word(primitive_count)?);
@@ -873,13 +918,15 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     let at = bytes.len();
     if !directory.is_empty() {
         bytes.extend(word(model_bytes)?);
-        bytes.extend(miniz_oxide::deflate::compress_to_vec_zlib(&directory, 1));
+        codec::encode(&mut bytes, &[&directory])?;
         bytes.extend(Sha256::digest(&bytes[at..]));
     }
     let model_stored = bytes.len() - at;
     let report = Report {
         skies,
         atlas_bytes,
+        atlas_stored,
+        scene_stored,
         primitive_count,
         model_bytes,
         prepared_bytes: model::rest_count(&directory)? * size_of::<model::Rest>(),
@@ -1007,6 +1054,7 @@ impl MeshInput {
             id: self.id.clone(),
             source: self.name(),
             original,
+            packed: 0,
             stored: 0,
             resident: 0,
             planned_graphics: 0,
@@ -1019,6 +1067,7 @@ impl MeshInput {
             if !grouped {
                 report.encoding = encoding;
             }
+            report.packed += record.packed_len(bytes.len());
             report.stored += bytes.len();
             report.resident += resident;
             report.planned_graphics += planned_graphics;

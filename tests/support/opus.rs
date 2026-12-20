@@ -77,7 +77,7 @@ fn moved_recordings() {
         (
             TONE,
             "3b9c61e598fadb4900a3db073957ddbd3dbc39191b5203b28522705dbe87c606",
-            "478754d8080ceaaa6cb0410f610a3b79b382b7c517505cd90c1aab78ded37c12",
+            "09c64e68a050d9cc4c3c2bd783a253a256a5517319b0817ed6281b23de85c189",
             "9e4f8aad287b6e214567aaacd6c5c6e71a5610c4e8142e17387a4eefba664f8b",
             [
                 307, 168, 175, 175, 176, 177, 174, 175, 175, 176, 178, 177, 317,
@@ -86,7 +86,7 @@ fn moved_recordings() {
         (
             EDIT,
             "5f4e1ef2d485d4efa3c21b79a2105ad4b698f28352edeaeb9bf52693c2ee299b",
-            "bcfdff18943be0ad0f05b71097de9a6cfe2212dddd60ccc48292eaca09cdbd17",
+            "03db1c2dcf117d03e6d9dd38603e2ec4613231e1acf7795f9aae65c6ea467a4a",
             "4d3603fe74508a7abe35c831943c771499b40a3ebec37c6e4fe2d416ba447e58",
             [
                 317, 181, 186, 184, 182, 186, 182, 186, 186, 185, 186, 187, 284,
@@ -147,7 +147,10 @@ fn moved_recordings() {
         identity(&voice, packets, &lengths);
         assert_eq!(
             b.usage(Pool::Resident).live,
-            bytes.len() - 32 - 32 - 810 + ENTRY.len()
+            33 + ENTRY.len()
+                + zstd::stream::decode_all(&bytes[frame::script_end(&bytes) + 4..bytes.len() - 40])
+                    .unwrap()
+                    .len()
         );
         assert!(report.contains(&format!("final={} ", bytes.len())));
         let run = case.run(&rom[..8], "4", BOTH, 0);
@@ -351,7 +354,7 @@ fn refusals_and_replacement() {
     let peak = b.usage(Pool::Temporary).peak;
     let live = candidate.report().resident_bytes();
     // One directory row (17 bytes including count), body length, header, index.
-    let start = 24 + 33 + 810;
+    let start = frame::script_end(&good) + 4;
     let end = good.len() - 8 - 32;
     let mut damaged = good.clone();
     damaged[end - 1] ^= 1;
@@ -363,10 +366,14 @@ fn refusals_and_replacement() {
     );
     assert!(slot.read_rom(&good[..end], None).is_err());
     for at in [0, 1, 7, 8, 16, 20, 21, 23, 27, 31, 35, 87] {
-        let mut bad = good.clone();
-        bad[start + at] = 255;
-        let digest = Sha256::digest(&bad[start..end]);
-        bad[end..end + 32].copy_from_slice(&digest);
+        let mut raw = zstd::stream::decode_all(&good[start..end]).unwrap();
+        raw[at] = 255;
+        let encoded = frame::encode(&raw, 1);
+        let mut bad = good[..start - 4].to_vec();
+        bad.extend(((encoded.len() + 32) as u32).to_le_bytes());
+        bad.extend(&encoded);
+        bad.extend(Sha256::digest(&encoded));
+        bad.extend(&good[end + 32..]);
         assert!(slot.read_rom(bad.as_slice(), None).is_err(), "{at}");
         assert_eq!(
             slot.installed().unwrap().stream("voice").unwrap().frames,
@@ -478,22 +485,23 @@ fn mixed_catalog() {
     assert_eq!(view["packaged"], report.final_bytes);
     assert_eq!(view["resident"], report.resident_bytes());
     assert_eq!(view["entry"]["stored"], report.compressed_bytes);
-    assert_eq!(view["scene"]["stored"], report.scene_bytes);
+    assert_eq!(view["scene"]["stored"], report.scene_stored);
+    assert_eq!(view["scene"]["decoded"], report.scene_bytes);
     assert_eq!(view["scene"]["records"]["west"]["mesh"], "pickup");
     assert_eq!(view["trackers"]["stored"], report.trackers.stored);
     assert_eq!(
         view["trackers"]["assets"]["song"],
-        json!({"format":"MOD","stored":67,"decoded":2140})
+        json!({"format":"MOD","stored":52,"decoded":2140})
     );
     assert_eq!(view["streams"]["stored"], report.streams.stored);
     assert_eq!(view["streams"]["resident"], report.streams.resident);
     assert_eq!(
-        view["streams"]["assets"]["a"]["stored"],
+        view["streams"]["assets"]["a"]["packed"],
         12 + 15 + 2550 + 56
     );
     assert_eq!(
         view["streams"]["assets"]["voice"],
-        json!({"alias":"a","stored":16,"usage":"dialogue","loop":null,
+        json!({"alias":"a","packed":16,"usage":"dialogue","loop":null,
             "channels":1,"sample_rate":48000,"frames":12000})
     );
     assert_eq!(view["streams"]["assets"]["a"]["usage"], "ambience");
@@ -583,74 +591,69 @@ fn catalog_work() {
 fn ceiling() {
     let c = Case::empty("opus-cap");
     let dir = &c.root;
-    check_ceiling(dir, "", 0);
-    fs::write(dir.join("theme.wav"), wav::wave(44100, 2, 440)).unwrap();
-    check_ceiling(dir, wav::THEME, 8610);
-    // Same master as a 44,117-frame stereo QOA effect in envelope 10.
-    let qoa = 8 + 9 * 40 + 2206 * 16;
-    check_ceiling(
-        dir,
-        &format!("{}[samples]\nfx='theme.wav'\n", wav::THEME),
-        8610 + 12 + 37 + 19 + qoa,
-    );
-}
-
-fn check_ceiling(dir: &Path, extra: &str, stored: usize) {
     let p = packets(TONE);
-    // Select two actual frames differing by one byte to fill the exact budget.
-    let available = MAX_PACKAGED_BYTES - (32 + 33 + 810 + 32 + 17 + 15 + 4) - stored;
-    let count = available / 179;
-    let mut audio = vec![p[4].as_slice(); count];
-    audio[..available % 179].fill(&p[6]);
+    // A long recording built from actual Opus packets used to fill the
+    // download by itself. Its packed index and packets now exceed 16 MiB.
+    let count = MAX_PACKAGED_BYTES / 179 + 1;
+    let audio = vec![p[4].as_slice(); count];
     fs::write(
         dir.join("tone.opus"),
         wrap(&p[0], &p[1], &audio, count as u64 * 960),
     )
     .unwrap();
-    let dest = dir.join("game.axrom");
-    let b = Budgets::new(32 << 20);
-    let mut slot = CartridgeSlot::new(&b);
-    let mut last = String::new();
-    for (id, size) in [
-        ("voic", 16777215),
-        ("voice", 16777216),
-        ("voices", 16777217),
-    ] {
-        project(dir, &format!("{}{extra}", VOICE.replace("voice", id)));
-        let cart = build(dir).unwrap();
-        assert_eq!(cart.bytes().len(), size);
-        assert_eq!(cart.report().final_bytes, size);
-        println!("{}", cart.report());
-        if size <= MAX_PACKAGED_BYTES {
-            cart.publish(&dest).unwrap();
-            last = hash(&dest);
-            slot.read_rom(cart.bytes(), None).unwrap();
-            if extra.contains("[samples]") {
-                assert_eq!(
-                    slot.installed().unwrap().sample("fx").unwrap().frames,
-                    44117
-                );
-            }
+    fs::write(dir.join("theme.wav"), wav::wave(44100, 2, 440)).unwrap();
+    let sample = format!("{}[samples]\nfx='theme.wav'\n", wav::THEME);
+    for extra in ["", wav::THEME, &sample] {
+        let rows = format!("[streams]\n{VOICE}{extra}");
+        super::trackers::check_ceiling(dir, &rows, |cart| {
+            assert_eq!(cart.stream("voice").unwrap().packet_count(), count);
             if !extra.is_empty() {
-                assert_eq!(
-                    slot.installed().unwrap().stream("theme").unwrap().frames,
-                    48019
-                );
+                assert_eq!(cart.stream("theme").unwrap().frames, 48019);
             }
-            assert_eq!(
-                slot.installed().unwrap().stream(id).unwrap().packet_count(),
-                count
-            );
-        } else {
-            assert!(
-                cart.report()
-                    .to_string()
-                    .contains("over=1\ntone.opus: shorten")
-            );
-            assert!(cart.publish(&dest).is_err());
-            assert_eq!(hash(&dest), last);
-            assert!(slot.read_rom(cart.bytes(), None).is_err());
-            slot.read_rom(fs::File::open(&dest).unwrap(), None).unwrap();
-        }
+            if extra.contains("[samples]") {
+                assert_eq!(cart.sample("fx").unwrap().frames, 44117);
+            }
+        });
     }
+
+    // A high-bitrate recording can still dominate the download. Use real
+    // stereo packets and a noise loop longer than the compression window.
+    use ::opus::{Application, Bitrate, Channels, Encoder};
+    let mut encoder = Encoder::new(48000, Channels::Stereo, Application::Audio).unwrap();
+    encoder.set_bitrate(Bitrate::Bits(480_000)).unwrap();
+    encoder.set_complexity(0).unwrap();
+    let mut seed = 12345u32;
+    let mut noise = Vec::new();
+    for _ in 0..2048 {
+        let pcm: [i16; 1920] = std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as i16
+        });
+        noise.push(encoder.encode_vec(&pcm, 1276).unwrap());
+    }
+    let music = packets(PAIR);
+    let audio = noise
+        .iter()
+        .map(Vec::as_slice)
+        .cycle()
+        .take(18_432)
+        .collect::<Vec<_>>();
+    fs::write(
+        dir.join("tone.opus"),
+        wrap(&music[0], &music[1], &audio, audio.len() as u64 * 960),
+    )
+    .unwrap();
+    project(dir, VOICE);
+    let cart = build(dir).unwrap();
+    assert!(cart.bytes().len() > MAX_PACKAGED_BYTES);
+    let over = cart.bytes().len() - MAX_PACKAGED_BYTES;
+    assert!(
+        cart.report()
+            .to_string()
+            .contains(&format!("over={over}\ntone.opus: shorten"))
+    );
+    let dest = dir.join("game.axrom");
+    let last = hash(&dest);
+    assert!(cart.publish(&dest).is_err());
+    assert_eq!(hash(&dest), last);
 }

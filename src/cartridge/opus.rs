@@ -165,13 +165,7 @@ pub(super) fn entries(mut bytes: &[u8]) -> impl ExactSizeIterator<Item = Entry<'
     })
 }
 
-pub(super) fn validate(block: &[u8], mesh: &[&str], trackers: &[u8]) -> Check<()> {
-    let (mut bytes, digest) = block
-        .split_last_chunk::<32>()
-        .ok_or("missing Opus digest")?;
-    if Sha256::digest(bytes)[..] != *digest {
-        return Err("Opus checksum mismatch");
-    }
+pub(super) fn validate(mut bytes: &[u8], mesh: &[&str], trackers: &[u8]) -> Check<()> {
     let count = take(&mut bytes, 1)?[0];
     if count == 0 {
         return Err("empty stream directory");

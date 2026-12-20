@@ -3,6 +3,8 @@
 mod compact;
 #[path = "support/document.rs"]
 mod document;
+#[path = "support/frame.rs"]
+mod frame;
 #[path = "support/glb.rs"]
 mod glb;
 #[path = "support/link.rs"]
@@ -419,7 +421,7 @@ fn inspect_moved_round_without_a_session() {
         json!([{ "seats":2,"teams":[] },{ "seats":2,"teams":[1,1] }])
     );
     assert_eq!(view["mesh"]["id"], "pickup");
-    assert_eq!(view["mesh"]["stored"], 118);
+    assert_eq!(view["mesh"]["stored"], 135);
     assert_eq!(view["mesh"]["decoded"], 151);
     assert_eq!(view["planned_gpu"], 108);
     assert_eq!(
@@ -968,8 +970,11 @@ fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
     );
 
     let mut bad = fs::read(c.cwd.join("game.axrom")).unwrap();
-    let id = bad.windows(5).position(|w| w == b"\x04west").unwrap();
-    bad[id + 1] = b'W';
+    let scene = frame::script_end(&bad) + 4;
+    frame::edit(&mut bad, scene, |raw| {
+        let id = raw.windows(5).position(|w| w == b"\x04west").unwrap();
+        raw[id + 1] = b'W';
+    });
     c.put("game.axrom", bad);
     assert_eq!(c.run("invalid", "4", "--neutral", 3)["reason"], "admission");
     c.export(&project.replacen("healthpack", "key", 1), entry);
@@ -1386,7 +1391,7 @@ fn admission_and_output_fail_closed() {
         c.run(name, "4", BOTH, 3);
     }
     let inject = |code: &[u8]| {
-        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(code, 1);
+        let compressed = frame::encode(code, 1);
         let mut bad = good[..51].to_vec();
         bad[12..16].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
         bad.extend((code.len() as u32).to_le_bytes());

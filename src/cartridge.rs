@@ -1,6 +1,7 @@
 //! Admission checks for the complete packaged cartridge.
 
 pub mod budget;
+mod codec;
 pub mod export;
 mod mesh;
 pub(crate) mod model;
