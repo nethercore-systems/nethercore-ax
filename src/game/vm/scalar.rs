@@ -1,32 +1,28 @@
 //! Luau 748's lmathlib.cpp delegates these calls to the host C library.
-//! Even sin(-pi/4) changes a branch between MSVC and GNU (#342). Keep
+//! Even sin(-pi/4) and pow(x, 2) change branches between MSVC and GNU (#342). Keep
 //! Luau's argument checks and stack protocol, but share one scalar libm.
 use super::{State, ffi};
 
-macro_rules! unary {
-    ($name:ident) => {
+macro_rules! scalar {
+    ($name:ident, $($arg:literal),+) => {
         unsafe extern "C-unwind" fn $name(l: State) -> i32 {
-            unsafe { ffi::lua_pushnumber(l, libm::$name(ffi::luaL_checknumber(l, 1))) };
+            unsafe {
+                let value = libm::$name($(ffi::luaL_checknumber(l, $arg)),+);
+                ffi::lua_pushnumber(l, value);
+            }
             1
         }
     };
 }
 
-unary!(sin);
-unary!(cos);
-unary!(tan);
-unary!(asin);
-unary!(acos);
-unary!(atan);
-
-unsafe extern "C-unwind" fn atan2(l: State) -> i32 {
-    unsafe {
-        let y = ffi::luaL_checknumber(l, 1);
-        let x = ffi::luaL_checknumber(l, 2);
-        ffi::lua_pushnumber(l, libm::atan2(y, x));
-    }
-    1
-}
+scalar!(sin, 1);
+scalar!(cos, 1);
+scalar!(tan, 1);
+scalar!(asin, 1);
+scalar!(acos, 1);
+scalar!(atan, 1);
+scalar!(atan2, 1, 2);
+scalar!(pow, 1, 2);
 
 // Only the private Game state, before authority selects and freezes grants.
 pub(super) unsafe fn install(l: State) {
@@ -40,6 +36,7 @@ pub(super) unsafe fn install(l: State) {
             (c"acos", acos),
             (c"atan", atan),
             (c"atan2", atan2),
+            (c"pow", pow),
         ] {
             ffi::lua_pushcfunctiond(l, op, name.as_ptr());
             ffi::lua_rawsetfield(l, -2, name.as_ptr());

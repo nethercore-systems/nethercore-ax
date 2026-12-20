@@ -61,7 +61,7 @@ struct Policy : AstVisitor {
     }
     bool arithmetic(AstExprBinary::Op op, Location location) {
         return op != AstExprBinary::Op::Pow || reject(location,
-            "Game does not support ^ or ^=. For bit flags use bit32.lshift(1, n) with n from 0 to 31. See Game.md for numbers and masks.");
+            "Game does not support ^ or ^=. Use x * x for a square or math.pow(x, n) for powers. For bit flags use bit32.lshift(1, n) with n from 0 to 31. See Game.md.");
     }
     bool visit(AstExprBinary* node) override { return arithmetic(node->op, node->location); }
     bool visit(AstStatCompoundAssign* node) override { return arithmetic(node->op, node->location); }

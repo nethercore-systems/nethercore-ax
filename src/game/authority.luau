@@ -118,7 +118,7 @@ local numbers = table.freeze({
     phi = math.phi, sqrt2 = math.sqrt2, tau = math.tau,
     abs = math.abs, ceil = math.ceil, floor = math.floor, round = math.round,
     min = math.min, max = math.max, clamp = math.clamp, sign = math.sign,
-    sqrt = math.sqrt, deg = math.deg, rad = math.rad, modf = math.modf,
+    sqrt = math.sqrt, pow = math.pow, deg = math.deg, rad = math.rad, modf = math.modf,
     sin = math.sin, cos = math.cos, tan = math.tan,
     asin = math.asin, acos = math.acos, atan = math.atan, atan2 = math.atan2,
     isfinite = math.isfinite, isinf = math.isinf, isnan = math.isnan,

@@ -195,7 +195,7 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `math.noise` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `math.phi` | upstream | Yes 30 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `math.pi` | upstream | Yes 30 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.pow` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.pow` | upstream | Mod 31 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `math.rad` | upstream | Yes 30 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `math.random` | upstream | Mod 32 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `math.randomseed` | upstream | No 33 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
@@ -334,7 +334,7 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 28. Syntax: no guest compiler grant (docs/machine.md)
 29. Mod: read-only subset of the pinned library (docs/core-vm.md #342)
 30. Yes: native scalar operations and constants (docs/core-vm.md #342)
-31. Mod: Luau arguments with a shared scalar libm for angles (docs/core-vm.md #342)
+31. Mod: Luau arguments with a shared scalar libm for angles and powers (docs/core-vm.md #342)
 32. Mod: checked numeric bounds on the session stream (docs/core-vm.md #342)
 33. No: only the host seeds Game (src/game/authority.luau)
 34. Pending: userdata identity and lifetime unqualified (#350)
