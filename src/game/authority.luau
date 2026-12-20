@@ -15,8 +15,8 @@ end
 -- Luau 748 converts words through a signed 64-bit cast and positions through
 -- a signed int. Check the cast domain before calling the original functions.
 -- In particular, an INT_MIN displacement can be negated by the shift helpers.
-local function word(v)
-    assert(type(v) == "number" and v >= -0x8000000000000000 and v < 0x8000000000000000)
+local function word(v, message)
+    assert(type(v) == "number" and v >= -0x8000000000000000 and v < 0x8000000000000000, message)
     return v
 end
 
@@ -44,15 +44,20 @@ local function format(pattern, ...)
         if code == "*" then
             assert(form == "" and printable(v), "string.format %* expects a scalar")
         elseif code == "d" or code == "i" then
-            assert(not string.find(form, "#", 1, true), "invalid signed format")
-            word(v)
+            assert(not string.find(form, "#", 1, true), "string.format cannot use # with %d or %i")
+            word(v, "string.format %d and %i expect a number in the signed 64-bit range")
         elseif code == "o" or code == "u" or code == "x" or code == "X" then
-            assert(not string.find(form, if code == "u" then "[+ #]" else "[+ ]"), "invalid unsigned format")
-            assert(type(v) == "number" and v >= -0x8000000000000000 and v < 18446744073709551616, "invalid unsigned value")
+            assert(not string.find(form, if code == "u" then "[+ #]" else "[+ ]"),
+                "string.format cannot use these flags with an unsigned number")
+            assert(type(v) == "number" and v >= -0x8000000000000000 and v < 18446744073709551616,
+                "string.format unsigned conversions expect a number from -2^63 up to but excluding 2^64")
         elseif code == "s" or code == "c" then
-            assert(not string.find(form, "[+ #]") and not string.find(form, "^%-*0"), "invalid text format")
+            assert(not string.find(form, "[+ #]") and not string.find(form, "^%-*0"),
+                "string.format accepts only the - flag for %s and %c")
             if code == "c" then
-                assert(not string.find(form, ".", 1, true) and type(v) == "number" and v >= -2147483648 and v < 2147483648, "invalid character")
+                assert(not string.find(form, ".", 1, true), "string.format %c cannot use precision")
+                assert(type(v) == "number" and v >= -2147483648 and v < 2147483648,
+                    "string.format %c expects a number in the signed 32-bit range")
             end
         elseif code ~= "q" then
             error("string.format supports integers, characters, strings and %* for scalars")
