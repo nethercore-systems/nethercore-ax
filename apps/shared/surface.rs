@@ -186,7 +186,7 @@ fn upload_directory_pressure() {
     assert_eq!(budgets.usage(Temporary).live, 0);
 }
 
-fn pitch(width: u32) -> usize {
+pub fn pitch(width: u32) -> usize {
     (width as usize * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT as usize)
 }
 
@@ -201,7 +201,7 @@ pub struct Staging<'d, 'b> {
 }
 
 impl<'d, 'b> Staging<'d, 'b> {
-    fn new(
+    pub fn new(
         device: &'d w::Device,
         queue: &'d w::Queue,
         budgets: &'b Budgets,
@@ -245,7 +245,7 @@ impl<'d, 'b> Staging<'d, 'b> {
         atlases: impl IntoIterator<Item = canvas::Atlas<'a>, IntoIter: ExactSizeIterator>,
     ) -> Result<Bitmap> {
         Bitmap::upload(self.device, format, atlases, |image, pixels| {
-            self.write_layers(image, pixels).map(drop)
+            self.write_level(image, 0, pixels).map(drop)
         })
     }
 
@@ -272,8 +272,12 @@ impl<'d, 'b> Staging<'d, 'b> {
         Ok(())
     }
 
-    fn write_layers(&mut self, image: &w::Texture, pixels: &[u8]) -> Result<usize> {
-        let size = image.size();
+    pub fn write_level(&mut self, image: &w::Texture, level: u32, pixels: &[u8]) -> Result<usize> {
+        let mut size = image.size();
+        size.width = (size.width >> level).max(1);
+        size.height = (size.height >> level).max(1);
+        let mut dest = image.as_image_copy();
+        dest.mip_level = level;
         let stride = size.width * 4;
         let pitch = pitch(size.width);
         let layout = w::TexelCopyBufferLayout {
@@ -284,8 +288,7 @@ impl<'d, 'b> Staging<'d, 'b> {
         let bytes = pitch * size.height as usize * size.depth_or_array_layers as usize;
         if bytes <= self.capacity {
             self.stage(bytes)?;
-            self.queue
-                .write_texture(image.as_image_copy(), pixels, layout, size);
+            self.queue.write_texture(dest, pixels, layout, size);
             return Ok(bytes);
         }
 
@@ -295,7 +298,6 @@ impl<'d, 'b> Staging<'d, 'b> {
             for (i, band) in plane.chunks(rows * stride as usize).enumerate() {
                 let height = band.len() / stride as usize;
                 self.stage(pitch * height)?;
-                let mut dest = image.as_image_copy();
                 dest.origin.y = (i * rows) as u32;
                 dest.origin.z = z as u32;
                 self.queue.write_texture(
@@ -472,7 +474,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                     height,
                     depth_or_array_layers: i.layers,
                 });
-                self.image_staging += self.staging.write_layers(&texture, i.pixels)?;
+                self.image_staging += self.staging.write_level(&texture, 0, i.pixels)?;
                 Some(Layers::Uploaded(texture))
             }
         } else {

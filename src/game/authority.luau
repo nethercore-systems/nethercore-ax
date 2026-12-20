@@ -131,7 +131,7 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, assets, assetCount, bank, tracks, query, env, guestChunk)
+return function(ctx, records, assets, assetCount, bank, tracks, skies, query, env, guestChunk)
     local defaultID, default = next(assets)
     default = default or {0, 0}
     local camera, lights
@@ -446,11 +446,12 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
         light = function(kind, options)
             assert(meshes, "light requires draw")
             local spatial = kind == "point" or kind == "spot"
-            assert(spatial or kind == "ambient" or kind == "directional",
-                "expected ambient, directional, point or spot light")
+            assert(spatial or kind == "ambient" or kind == "directional" or kind == "sky",
+                "expected ambient, directional, point, spot or sky light")
             assert(type(options) == "table", "expected light options")
             for key in next, options do
                 assert(key == "color" or key == "intensity" or (kind == "directional" and key == "toward")
+                    or (kind == "sky" and (key == "id" or key == "yaw"))
                     or (key == "shadows" and (kind == "directional" or kind == "spot"))
                     or (spatial and (key == "position" or key == "range"))
                     or (kind == "spot" and (key == "direction" or key == "inner" or key == "outer")),
@@ -484,7 +485,15 @@ return function(ctx, records, assets, assetCount, bank, tracks, query, env, gues
                 end
             end
             if not lights then lights = {[0]=0} end
-            if spatial then
+            if kind == "sky" then
+                assert(not lights.sky, "set one sky per view")
+                local index = skies and skies[options.id]
+                assert(index, "unknown sky, check [skies] in ax.toml")
+                local yaw = if options.yaw == nil then 0 else options.yaw
+                assert(position(yaw), "expected sky yaw in radians")
+                record("light", #lights + 1, suns)
+                lights.sky = {index, yaw, color, intensity}
+            elseif spatial then
                 local p, range = options.position, options.range
                 assert(type(p) == "table", "supply position = {x,y,z} for the light")
                 local px,py,pz = point(p)

@@ -6,7 +6,7 @@ import zlib
 from pickup_support import digest
 
 SIZES = [(640, 256), (768, 320)]
-VIEW_BYTES = 96 + 16 + 4*32  # Camera and mode, ambient/count, four directionals.
+VIEW_BYTES = 96 + 16 + 4*32 + 32  # Camera and mode, ambient/count, four directionals, sky.
 
 
 def chunk(tag, data):

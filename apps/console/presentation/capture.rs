@@ -124,7 +124,7 @@ impl<'a> Capture<'a> {
         }
         check_mesh(rom, &self.frames)?;
         let receipt = run.capture.as_mut().unwrap();
-        let renderer = if self.frames.iter().any(|f| f.standard_draws() > 0) {
+        let renderer = if self.frames.iter().any(Recording::uses_standard) {
             "standard_mesh"
         } else if self.frames.iter().any(Recording::draws_mesh) {
             "unlit_mesh"

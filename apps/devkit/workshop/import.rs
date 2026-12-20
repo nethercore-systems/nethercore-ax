@@ -180,7 +180,14 @@ impl<'a> Import<'a> {
         let staging = reserve(STAGING)?;
         let worker = reserve(WORKER_BYTES)?;
         let scratch = Scratch::new()?;
-        let child = Command::new(executable)
+        let mut command = Command::new(executable);
+        // The offline sky baker uses scoped workers. glibc's per-thread
+        // arenas otherwise exhaust the importer's address space on many cores.
+        #[cfg(target_os = "linux")]
+        command
+            .env("MALLOC_ARENA_MAX", "1")
+            .env("RUST_MIN_STACK", "524288");
+        let child = command
             .current_dir(&scratch.0)
             .arg("export")
             .arg(root)

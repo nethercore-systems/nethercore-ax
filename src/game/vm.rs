@@ -200,7 +200,9 @@ impl Vm {
         // Count logical declarations, clip keys and the binding scan.
         // Prepare the immutable rows and name index before Game starts.
         let mut nodes = 0;
-        let mut catalog_work = rom.map_or(0, |r| r.samples().len() + 4 * r.audio().music_count());
+        let mut catalog_work = rom.map_or(0, |r| {
+            r.samples().len() + 4 * r.audio().music_count() + r.sky_names().count()
+        });
         for (_, mesh, model) in assets() {
             catalog_work += 3;
             if let Some(skin) = mesh.skin {
@@ -372,11 +374,21 @@ impl Vm {
                 ffi::lua_rawseti(l, -2, 3);
                 ffi::lua_rawset(l, -3);
             }
+            if let Some(rom) = rom.filter(|r| r.sky_names().next().is_some()) {
+                ffi::lua_createtable(l, 0, rom.sky_names().count() as _);
+                for (i, (name, _)) in rom.sky_names().enumerate() {
+                    ffi::lua_pushlstring(l, name.as_ptr().cast(), name.len());
+                    ffi::lua_pushinteger(l, i as _);
+                    ffi::lua_rawset(l, -3);
+                }
+            } else {
+                ffi::lua_pushnil(l);
+            }
             ffi::lua_pushcfunction(l, crate::collision::game::query);
             // The loader and authority share only the guest table, never trusted globals.
             Bindings::Game.push(l);
             load(l, c"game", &guest, ffi::lua_gettop(l));
-            guest_call(l, 9, 4);
+            guest_call(l, 10, 4);
             ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.cart".as_ptr());
             for (key, name) in [
                 (c"ax.draw", "draw"),
@@ -615,6 +627,13 @@ impl Vm {
             };
             if ffi::lua_isnil(l, -1) == 0 {
                 let lights = lights.insert(ax_graphics::Lights::default());
+                ffi::lua_rawgetfield(l, -1, c"sky".as_ptr());
+                if ffi::lua_isnil(l, -1) == 0 {
+                    let rgb =
+                        glam::Vec3::from(ax_graphics::Draw::rgb24(number(2) as u32)) * number(3);
+                    lights.sky(number(0) as usize, number(1), rgb);
+                }
+                ffi::lua_pop(l, 1);
                 ffi::lua_rawgeti(l, -1, 0);
                 let count = ffi::lua_tointeger(l, -1) as usize;
                 ffi::lua_pop(l, 1);
