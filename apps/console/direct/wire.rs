@@ -124,7 +124,6 @@ impl Wire {
                 return Err(invalid());
             }
             socket.connect((LOCAL, other)).map_err(lost)?;
-            socket.set_write_timeout(Some(WAIT)).map_err(lost)?;
             // Skip our own ID. The parent supplies one pairwise ticket per link.
             let remote = i as u8 + u8::from(i >= usize::from(peer));
             links.push(Connection {
@@ -168,21 +167,22 @@ impl Wire {
         self.exchange(Phase::Ready, &[]).map(|_| ())
     }
 
-    fn remaining(&self) -> Result<Duration> {
-        let Some(limit) = self.timeout else {
-            // Live play ends on exit or a lost peer. Every exchange and
-            // missing input still has its own deadline.
-            return Ok(WAIT);
-        };
-        limit
-            .checked_sub(self.started.elapsed())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(timeout)
+    // Every blocking send and receive in a round shares one wait. Paced
+    // inputs are nonblocking and track the missing row across polls instead.
+    fn remaining(&self, wait: Option<Instant>) -> Result<Duration> {
+        let left = wait.map_or(WAIT, |at| WAIT.saturating_sub(at.elapsed()));
+        let left = self.timeout.map_or(left, |limit| {
+            left.min(limit.saturating_sub(self.started.elapsed()))
+        });
+        if left.is_zero() {
+            return Err(timeout());
+        }
+        Ok(left)
     }
 
     pub fn exchange(&mut self, phase: Phase, payload: &[u8]) -> Result<Vec<(Endpoint, Vec<u8>)>> {
         let started = Instant::now();
-        self.send(phase, payload)?;
+        self.send(phase, payload, Some(started))?;
         (0..self.links.len())
             .map(|i| {
                 let data = self
@@ -201,8 +201,7 @@ impl Wire {
         Ok(())
     }
 
-    pub fn send(&mut self, phase: Phase, payload: &[u8]) -> Result<()> {
-        self.remaining()?;
+    pub fn send(&mut self, phase: Phase, payload: &[u8], wait: Option<Instant>) -> Result<()> {
         if payload.len() > MAX_PAYLOAD {
             return Err(Failure::input("peer_length", "peer"));
         }
@@ -215,6 +214,10 @@ impl Wire {
                 .finalize()
                 .into_bytes();
             buf[..TAG].copy_from_slice(&tag);
+            let left = self.remaining(wait)?;
+            if wait.is_some() {
+                link.socket.set_write_timeout(Some(left)).map_err(lost)?;
+            }
             if link.socket.send(&buf[..size]).map_err(lost)? != size {
                 return Err(Failure::host("short_send", "peer"));
             }
@@ -230,20 +233,13 @@ impl Wire {
         len: usize,
         wait: Option<Instant>,
     ) -> Result<Option<&[u8]>> {
-        let remaining = self.remaining()?;
+        let left = self.remaining(wait)?;
         if len > MAX_PAYLOAD {
             return Err(Failure::input("peer_length", "peer"));
         }
         let link = &self.links[i];
-        if let Some(started) = wait {
-            // One deadline for the entire round, regardless of the owner count.
-            let left = WAIT
-                .checked_sub(started.elapsed())
-                .filter(|d| !d.is_zero())
-                .ok_or_else(timeout)?;
-            link.socket
-                .set_read_timeout(Some(remaining.min(left)))
-                .map_err(lost)?;
+        if wait.is_some() {
+            link.socket.set_read_timeout(Some(left)).map_err(lost)?;
         }
         let size = TAG + len;
         let n = match link.socket.recv(&mut self.incoming[..=size]) {
@@ -253,7 +249,7 @@ impl Wire {
             Err(e) => return Err(lost(e)),
         };
         self.received += n;
-        self.remaining()?;
+        self.remaining(wait)?;
         if n != size {
             return Err(Failure::input("peer_length", "peer"));
         }

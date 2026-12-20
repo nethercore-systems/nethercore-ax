@@ -381,7 +381,7 @@ impl Inputs<'_> {
 
     fn exchange(&mut self, wire: &mut Wire, frame: Frame, packet: &[u8]) -> Result<bool> {
         let start = Instant::now();
-        wire.send(Phase::Input, packet)?;
+        wire.send(Phase::Input, packet, Some(start))?;
         if !self.receive_row(wire, frame, Some(start))? {
             return Err(wire::timeout());
         }
@@ -398,7 +398,7 @@ impl Inputs<'_> {
         last: bool,
     ) -> Result<bool> {
         if let Some(packet) = packet {
-            wire.send(Phase::Input, packet)?;
+            wire.send(Phase::Input, packet, None)?;
             self.sent = true;
         }
         let before = self.producer.tick();
