@@ -179,8 +179,16 @@ fn sampling(s: Surface) -> Sampling {
 fn sample_layer(tex: texture_2d_array<f32>, layer: u32, p: Sampling) -> vec4f {
     return textureSampleGrad(tex, repeat_sampler, p.uv, layer-1u, p.dx, p.dy);
 }
-fn base_sample(f: Factors, p: Sampling) -> vec4f {
-    if f.base != 0u { return sample_layer(colors, f.base, p); }
+fn sample_color(layer: u32, p: Sampling, nearest: bool) -> vec4f {
+    if !nearest { return sample_layer(colors, layer, p); }
+    // A point sample can use the exact sRGB transfer. Some drivers'
+    // sRGB texture views approximate it enough to alter lit HDR values.
+    let c = sample_layer(images, layer, p);
+    let rgb = select(pow((c.rgb+0.055)/1.055, vec3f(2.4)), c.rgb/12.92, c.rgb <= vec3f(0.04045));
+    return vec4f(rgb, c.a);
+}
+fn base_sample(f: Factors, p: Sampling, nearest: bool) -> vec4f {
+    if f.base != 0u { return sample_color(f.base, p, nearest); }
     return vec4f(1);
 }
 fn transmission_sample(f: Factors, p: Sampling) -> f32 {
@@ -188,16 +196,22 @@ fn transmission_sample(f: Factors, p: Sampling) -> f32 {
     if layer == 0u { return transmission(f); }
     return transmission(f) * sample_layer(images, layer, p).r;
 }
+@fragment fn nearest(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return mapped_surface(s, front, true);
+}
 @fragment fn mapped(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return mapped_surface(s, front, false);
+}
+fn mapped_surface(s: Surface, front: bool, nearest: bool) -> vec4f {
     let f = overrides(s);
     let p = sampling(s);
-    let rgba = base_sample(f, p);
+    let rgba = base_sample(f, p, nearest);
     var orm = vec3f(1);
     var light = f.light;
     var direction = vec3f(0,0,1);
     if f.emissive != 0u {
         if f.emissive == f.base { light *= rgba.rgb; }
-        else { light *= sample_layer(colors, f.emissive, p).rgb; }
+        else { light *= sample_color(f.emissive, p, nearest).rgb; }
     }
     if f.orm != 0u { orm = sample_layer(images, f.orm, p).rgb; }
     if f.normal != 0u {
@@ -230,7 +244,7 @@ fn cast_depth(s: Surface, f: Factors, alpha: f32, through: f32, front: bool) {
     let weight = transmission_sample(f, p);
     var metal = s.base_metal.a;
     if weight > 0 && f.orm != 0u { metal *= sample_layer(images, f.orm, p).b; }
-    cast_depth(s, f, base_sample(f, p).a, weight * (1-metal), front);
+    cast_depth(s, f, base_sample(f, p, false).a, weight * (1-metal), front);
 }
 
 fn visibility(position: vec3f, key: u32) -> f32 {

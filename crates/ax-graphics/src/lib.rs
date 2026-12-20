@@ -615,10 +615,12 @@ impl<'a> MeshPipelines<'a> {
                 sampler: sampler.clone(),
             }
         });
-        let fragment = if mesh.images.is_some() {
-            "mapped"
-        } else {
+        let fragment = if mesh.images.is_none() {
             "fragment"
+        } else if linear == [false; 2] {
+            "nearest"
+        } else {
+            "mapped"
         };
         let attributes = w::vertex_attr_array![0=>Float32x3,1=>Float32x3,7=>Float32x2,8=>Float32x4,9=>Float32x4,4=>Uint32x4,5=>Float32x4];
         let renderer = match skin {
@@ -707,7 +709,7 @@ impl<'a> MeshPipelines<'a> {
             };
             let cast = match entries.1 {
                 "fragment" => "cast_solid",
-                "mapped" => "cast_mapped",
+                "nearest" | "mapped" => "cast_mapped",
                 _ => unreachable!(),
             };
             let caster = pipeline(
