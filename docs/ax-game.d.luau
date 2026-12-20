@@ -34,7 +34,7 @@ export type AXRecord = {
 }
 export type AXJoint = {translation: {number}, rotation: {number}, scale: {number}}
 export type AXNode = AXJoint & {name: string, parent: number?, primitives: number}
-export type AXNodes = {count: number, index: {[string]: number | false}, [number]: AXNode}
+export type AXNodes = {count: number, index: {[string]: number | false | nil}, [number]: AXNode}
 export type AXWorlds = {[number | string]: AXAffine}
 export type AXLocal = {
     translation: {number}?, rotation: {number}?, scale: {number}?,
@@ -64,10 +64,15 @@ export type AXQueryError = "invalid" | "unsupported" | "target_limit" | "exclusi
 export type AXCast = {origin: {number}, mask: number, exclude: {number}, limit: number}
 export type AXRay = AXCast & {direction: {number}, distance: number, normal: boolean}
 export type AXSweep = AXCast & {body: {any}, motion: {number}}
-export type AXGroup = {dimension: number, targets: {{any}}}
-    & ({rows: {AXRay | AXSweep}} | {rays: {AXRay}} | {sweeps: {AXSweep}})
-export type AXHit = {id: number, distance: number, normal: {number}?}
-    | {id: number, fraction: number, normal: {number}, source_point: {number}, target_point: {number}}
+export type AXTargets = {dimension: number, targets: {{any}}}
+export type AXRays = AXTargets & {rays: {AXRay}}
+export type AXSweeps = AXTargets & {sweeps: {AXSweep}}
+export type AXRows = AXTargets & {rows: {AXRay | AXSweep}}
+export type AXRayHit = {id: number, distance: number, normal: {number}?}
+export type AXSweepHit = {
+    id: number, fraction: number, normal: {number}?, source_point: {number}?, target_point: {number}?,
+}
+export type AXHit = AXRayHit | AXSweepHit
 
 declare ax: {
     --- Any phase. Read the frozen match settings. `local count = ax.session().player_count`
@@ -76,7 +81,7 @@ declare ax: {
     random_u16: () -> number,
     --- Any phase. Look up a placed record. Missing IDs return nil. `local door = ax.record("west")`
     record: (id: string) -> AXRecord?,
-    --- Any phase. Read a frozen model or skin hierarchy by index. Ambiguous names map to false. `local n = ax.nodes("crane").count`
+    --- Any phase. Read a frozen model or skin hierarchy by index. Missing names give nil, ambiguous ones false. `local n = ax.nodes("crane").count`
     nodes: (id: string) -> AXNodes,
     --- Update only. Read the frozen sample for slot 1 through player_count. `local word = ax.input(1).buttons.held[1]`
     input: (slot: number) -> AXInput,
@@ -90,8 +95,10 @@ declare ax: {
     finish_match: (payload: AXOutcome) -> (),
     --- Update only. Pass a compact request or batch. Check for nil and a reason. `local hits, why = ax.query({"ray",2,{0,0},{1,0},5,boxes,1,{},1})`
     query: (request: {any}) -> ({{any}}?, AXQueryError?),
-    --- Update only. Use one list of nearest casts. A miss is false. Refusal returns nil, reason and detail. `local hits, why, detail = ax.query_group({dimension=3, targets=walls, rows=casts})`
-    query_group: (group: AXGroup) -> ({AXHit | false}?, AXQueryError?, string?),
+    --- Update only. Use one list of nearest casts. A miss is false. Check for absent normals and contact points. Refusal returns nil, reason and detail. `local hits, why, detail = ax.query_group({dimension=3, targets=walls, rows=casts})`
+    query_group: ((group: AXRays) -> ({AXRayHit | false}?, AXQueryError?, string?))
+        & ((group: AXSweeps) -> ({AXSweepHit | false}?, AXQueryError?, string?))
+        & ((group: AXRows) -> ({AXHit | false}?, AXQueryError?, string?)),
     --- Update only. Emit a declared sample once. Use distinct sound IDs this tick. `ax.sound(3, "bell", {gain=0.5})`
     sound: (id: number, sample: string, options: AXVoice?) -> (),
     --- Update only. Renew a looping sample by ID each tick. Omit it to stop. `ax.loop(8, "motor", {pitch=1.2})`

@@ -16,6 +16,18 @@ return {
         local held: number = input.buttons.held[1]
         assert(held == input.held and ax.held(1, 1) == bit32.btest(held, 1))
         assert(type(input.vectors[1][1]) == "number" and type(input.deltas[2][2]) == "number")
+        -- A sweep can hit at the start without a normal or contact points.
+        local hull = {"hull", 7, 1, {0,0,0}, {{1,1,1},{1,-1,-1},{-1,1,-1},{-1,-1,1}}}
+        local check: AXSweeps = {
+            dimension=3, targets={hull},
+            sweeps={{origin={0,0,0}, body={"box",{0.1,0.1,0.1},{0,0,0,1}},
+                motion={1,0,0}, mask=1, exclude={}, limit=1}},
+        }
+        local hits, why = ax.query_group(check)
+        assert(hits, why)
+        local hit = hits[1]
+        assert(hit and hit.id == 7 and hit.fraction == 0)
+        assert(not hit.normal and not hit.source_point and not hit.target_point)
         local n = random_u16()
         assert(n >= 0 and n <= 65535)
         if ticks == 2 then finish({scores = {session().seed, count(true, nil, false)}}) end

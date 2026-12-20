@@ -68,7 +68,7 @@ Use `ax.sprite(id, sx, sy, sw, sh, x, y, w, h, rgba[, clip])` and `ax.text(font,
 
 ### Game editor setup
 
-Use `ax-devkit types` from the same kit as your Console. It prints the [Game declarations](ax-game.d.luau) with a signature, callback restrictions and a short example for every `ax` call and the global `random_u16` alias. This file is editor input only. Leave it out of `ax.toml`, imports and game code. Replace it when changing kits.
+Use `ax-devkit types` from the same kit as your Console. It prints the [Game declarations](ax-game.d.luau) with a signature, callback restrictions and a short example for every `ax` call and the global `random_u16` alias. This file is editor input only. Leave it out of `ax.toml`, imports and game code. Replace it when changing kits. To identify the exact pair, run `ax-devkit --version` and `ax-console --version` and compare their executable hashes with your kit.
 
 With both applications on PATH, run `ax-devkit copy pickup race` and enter `race`. On Windows PowerShell pipe the copy command to `Out-Host` to wait for it. Save the declarations without a byte order mark. These commands replace an existing definitions file.
 
@@ -92,7 +92,7 @@ For a terminal check with [luau-lsp 1.71.0](https://github.com/JohnnyMorganz/lua
 return ax.inpt(1).buttons.held[1]
 ```
 
-Use the checking mode appropriate for your source. Nonstrict inference can miss member errors. In strict code, luau-lsp 1.71.0 can reject a valid partial options table inside an overload. Name its type to check the fields directly, for example in `draw`.
+Use the checking mode appropriate for your source. Nonstrict inference can miss member errors. In strict code, luau-lsp 1.71.0 can reject a valid partial options table inside an overload. Name its type to check the fields directly. For `ax.query_group` use `AXRays`, `AXSweeps` or `AXRows` for mixed casts. Check for a miss or missing contact points before reading them. For lights and paint in `draw`, try these declarations.
 
 ```luau
 local lamp: AXPoint = {position={0,3,0}, range=8}

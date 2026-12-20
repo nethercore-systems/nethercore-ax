@@ -40,7 +40,7 @@ pub(super) const GAME: &[Call] = &[
         path: "ax.nodes",
         phase: READ,
         forms: &["(id: string) -> AXNodes"],
-        help: "Read a frozen model or skin hierarchy by index. Ambiguous names map to false. `local n = ax.nodes(\"crane\").count`",
+        help: "Read a frozen model or skin hierarchy by index. Missing names give nil, ambiguous ones false. `local n = ax.nodes(\"crane\").count`",
     },
     Call {
         path: "ax.input",
@@ -81,8 +81,12 @@ pub(super) const GAME: &[Call] = &[
     Call {
         path: "ax.query_group",
         phase: UPDATE,
-        forms: &["(group: AXGroup) -> ({AXHit | false}?, AXQueryError?, string?)"],
-        help: "Use one list of nearest casts. A miss is false. Refusal returns nil, reason and detail. `local hits, why, detail = ax.query_group({dimension=3, targets=walls, rows=casts})`",
+        forms: &[
+            "(group: AXRays) -> ({AXRayHit | false}?, AXQueryError?, string?)",
+            "(group: AXSweeps) -> ({AXSweepHit | false}?, AXQueryError?, string?)",
+            "(group: AXRows) -> ({AXHit | false}?, AXQueryError?, string?)",
+        ],
+        help: "Use one list of nearest casts. A miss is false. Check for absent normals and contact points. Refusal returns nil, reason and detail. `local hits, why, detail = ax.query_group({dimension=3, targets=walls, rows=casts})`",
     },
     Call {
         path: "ax.sound",

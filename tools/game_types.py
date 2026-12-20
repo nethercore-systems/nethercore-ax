@@ -15,11 +15,19 @@ def check(analyzer):
 
     context = """--!strict
 local seconds, t = 1, 1
+local _inside: AXSweepHit = {id=7, fraction=0}
+local rays: {AXRay} = {{origin={0,0}, direction={1,0}, distance=6,
+    mask=1, exclude={}, limit=1, normal=true}}
 local world = {1,0,0,0,1,0,0,0,1,0,0,0}
 local pose = ax.sample_pose("pilot")
 local lamp: AXPoint = {position={0,3,0}, range=8}
 local boxes: {{any}} = {{"box",1,1,{0,0},{1,1}}}
 local walls: {{any}} = {{"box",1,1,{0,0,0},{1,1,1}}}
+local hits = ax.query_group({dimension=2, targets=boxes, rays=rays})
+if hits then
+    local ray = hits[1]
+    if ray then local _distance: number = ray.distance end
+end
 local casts: {AXRay | AXSweep} = {{origin={0,0,0}, direction={1,0,0}, distance=6,
     mask=1, exclude={}, limit=1, normal=true}}
 """
@@ -42,6 +50,9 @@ local casts: {AXRay | AXSweep} = {{origin={0,0,0}, direction={1,0,0}, distance=6
             "local _seed: string = ax.session().seed",
             "ax.rect(0, 0, 1, 1)",
             'ax.sample_pose("pilot", "Run")',
+            "local function point(h: AXSweepHit): {number} return h.source_point end",
+            "local function target(h: AXSweepHit): {number} return h.target_point end",
+            "local function normal(h: AXSweepHit): {number} return h.normal end",
             "fixture_session()",
             "editor_clock()",
             "project.read()",

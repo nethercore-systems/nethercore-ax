@@ -32,7 +32,7 @@ export type AXRecord = {
 }
 export type AXJoint = {translation: {number}, rotation: {number}, scale: {number}}
 export type AXNode = AXJoint & {name: string, parent: number?, primitives: number}
-export type AXNodes = {count: number, index: {[string]: number | false}, [number]: AXNode}
+export type AXNodes = {count: number, index: {[string]: number | false | nil}, [number]: AXNode}
 export type AXWorlds = {[number | string]: AXAffine}
 export type AXLocal = {
     translation: {number}?, rotation: {number}?, scale: {number}?,
@@ -62,7 +62,12 @@ export type AXQueryError = "invalid" | "unsupported" | "target_limit" | "exclusi
 export type AXCast = {origin: {number}, mask: number, exclude: {number}, limit: number}
 export type AXRay = AXCast & {direction: {number}, distance: number, normal: boolean}
 export type AXSweep = AXCast & {body: {any}, motion: {number}}
-export type AXGroup = {dimension: number, targets: {{any}}}
-    & ({rows: {AXRay | AXSweep}} | {rays: {AXRay}} | {sweeps: {AXSweep}})
-export type AXHit = {id: number, distance: number, normal: {number}?}
-    | {id: number, fraction: number, normal: {number}, source_point: {number}, target_point: {number}}
+export type AXTargets = {dimension: number, targets: {{any}}}
+export type AXRays = AXTargets & {rays: {AXRay}}
+export type AXSweeps = AXTargets & {sweeps: {AXSweep}}
+export type AXRows = AXTargets & {rows: {AXRay | AXSweep}}
+export type AXRayHit = {id: number, distance: number, normal: {number}?}
+export type AXSweepHit = {
+    id: number, fraction: number, normal: {number}?, source_point: {number}?, target_point: {number}?,
+}
+export type AXHit = AXRayHit | AXSweepHit
