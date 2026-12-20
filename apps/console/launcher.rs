@@ -360,6 +360,7 @@ impl<'a> Launcher<'a> {
                 }
                 b"seat" if self.owner == 0 && self.slots() == 2 => {
                     self.owners.swap(0, 1);
+                    self.recording = None;
                     return Ok(false);
                 }
                 b"input" => {
@@ -420,7 +421,12 @@ impl<'a> Launcher<'a> {
     fn cancel(&mut self, message: &'static str) {
         self.waiting = false;
         self.invitation = Default::default();
-        self.owner = 0;
+        if self.owner != 0 {
+            // A recording belongs to the guest's seats, even if the host
+            // happens to have the same number of players.
+            self.recording = None;
+            self.owner = 0;
+        }
         self.connection = None;
         self.pending = None;
         self.message = message;

@@ -187,6 +187,7 @@ fn peer_actions() {
         request("up", 126.).as_string().unwrap().as_bytes().as_ref(),
         b"host"
     );
+    menu.recording = Some("first.bin".into());
     for event in ["Down", "Enter", "Down", "Down", "1", "7", "9"] {
         assert!(!key(&mut menu, event));
     }
@@ -194,6 +195,7 @@ fn peer_actions() {
         (menu.owners.as_slice(), menu.late),
         (&[1, 0][..], Some(179))
     );
+    assert!(menu.recording.is_none());
     assert!(!menu.paint(&budgets).unwrap().0.is_empty());
     for _ in 0..3 {
         key(&mut menu, "Backspace");
@@ -319,7 +321,12 @@ fn choose_nonconsecutive_seats_before_inviting() {
                 menu.session(&path).unwrap();
                 assert_eq!(menu.owners, [0, 0, 1, 2]);
                 assert_eq!(crate::direct::local_seats(&menu.owners, menu.owner), [4]);
-                menu.cancel("");
+                // Host disconnected before Join. A recording for seat 4
+                // cannot be reused as interleaved inputs for seats 1 and 2.
+                menu.recording = Some("right.bin".into());
+                menu.cancel("Host disconnected.");
+                assert_eq!(crate::direct::local_seats(&menu.owners, menu.owner), [1, 2]);
+                assert!(menu.recording.is_none());
             }
         }
     }
@@ -486,6 +493,7 @@ fn multi_action_peer() {
             36_000 * size_of::<crate::Sample>()
         );
         menu.cancel("");
+        assert_eq!(menu.recording.is_some(), !invited);
         menu.back("");
         assert_eq!(budgets.usage(Pool::Temporary).live, 0);
     }
