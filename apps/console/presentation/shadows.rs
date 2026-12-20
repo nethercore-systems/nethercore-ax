@@ -12,9 +12,21 @@ pub(super) struct Targets<'a> {
     _depth: Reservation<'a>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Depth {
+    #[default]
+    None,
+    First,
+    DrawsChanged,
+    JointsChanged,
+    ProjectionsChanged,
+    Reused,
+}
+
 #[derive(Default)]
 pub(super) struct Frame<'a> {
-    owner: [usize; MAX_SLOTS],
+    depth: [Depth; MAX_SLOTS],
     views: [Option<ShadowViews>; MAX_SLOTS],
     targets: Option<&'a Targets<'a>>,
     _uploads: Option<(Reservation<'a>, Reservation<'a>)>,
@@ -28,18 +40,18 @@ pub(super) struct Frame<'a> {
 
 impl Frame<'_> {
     pub fn view(&self, i: usize) -> Option<(&ShadowMaps, &ShadowViews)> {
-        Some((&self.targets?.maps, self.views[self.owner[i]].as_ref()?))
+        Some((&self.targets?.maps, self.views[i].as_ref()?))
     }
 
     pub fn needs_depth(&self, i: usize) -> bool {
-        self.owner[i] == i
+        self.depth[i] != Depth::Reused
     }
 
-    pub fn report(&self) -> Value {
+    pub fn report(&self, count: usize) -> Value {
         let side = self.targets.map_or(0, |t| t.side as usize);
         let layers = self.targets.map_or(0, |t| t.layers);
         json!({"requested":self.requested, "passes":self.passes, "side":side,
-            "depth_bytes":side*side*layers*4, "upload_bytes":self.bytes,
+            "depth_bytes":side*side*layers*4, "upload_bytes":self.bytes, "views":&self.depth[..count],
             "triangle_pixels":self.work, "fallback":self.fallback})
     }
 }
@@ -84,7 +96,6 @@ impl<'a> Scene<'a> {
             .map(|v| v.shadows.iter().flatten().count())
             .sum();
         let mut frame = Frame {
-            owner: std::array::from_fn(|i| i),
             requested,
             ..Default::default()
         };
@@ -101,24 +112,6 @@ impl<'a> Scene<'a> {
             commands = rest;
             if view.shadows[0].is_none() || !batch.iter().any(|cmd| cmd.draw.casts_shadow()) {
                 continue;
-            }
-            // A split-screen camera or HUD change doesn't affect the light
-            // views. Reuse only within this frame, comparing all draw inputs
-            // (including private geometry and explicit joint matrices).
-            if i != 0 {
-                let other = &plan.views[i - 1];
-                if other.shadows == view.shadows
-                    && other.lights == view.lights
-                    && other.local_lights == view.local_lights
-                    && other.meshes == view.meshes
-                    && other.joints == view.joints
-                {
-                    frame.owner[i] = frame.owner[i - 1];
-                    bytes += frame.views[frame.owner[i]]
-                        .as_ref()
-                        .map_or(0, ShadowViews::bytes);
-                    continue;
-                }
             }
             let mut stride = None;
             let mut uniforms = 0;
@@ -158,34 +151,45 @@ impl<'a> Scene<'a> {
                     *hi = hi.max(center + radius);
                 }
             }
-            let v = ShadowViews::new(
+            let mut v = ShadowViews::new(
                 &view.shadows,
                 view.lights.as_ref().unwrap(),
                 &view.local_lights,
                 bounds,
-                |clip| {
-                    // A finite matrix can still overflow on a submitted mesh.
-                    // Check every caster before sharing the map or charging it.
+            );
+            // Only the preceding view's layers are still on the device.
+            // Compare the recorded scene, including private actors and poses,
+            // then match actual projections independently of light order.
+            frame.depth[i] = match i.checked_sub(1).and_then(|j| frame.views[j].as_ref()) {
+                None => Depth::First,
+                Some(_) if plan.views[i - 1].meshes != view.meshes => Depth::DrawsChanged,
+                Some(_) if plan.views[i - 1].joints != view.joints => Depth::JointsChanged,
+                Some(prior) if v.reuse_layers(prior) => Depth::Reused,
+                Some(_) => Depth::ProjectionsChanged,
+            };
+            if frame.needs_depth(i) {
+                v.retain(|clip| {
                     let Some(work) = self.projection_work(plan, batch, clip, PREFERRED_SIDE) else {
                         return false;
                     };
                     full_work = full_work.saturating_add(work);
                     true
-                },
-            );
+                });
+                passes += v.projections().len();
+                layers = layers.max(v.projections().len());
+                uploads += uniforms * v.projections().len();
+            }
             if v.projections().len() != view.shadows.iter().flatten().count() {
                 frame.fallback = Some("projection");
                 if v.projections().is_empty() {
                     continue;
                 }
             }
-            passes += v.projections().len();
-            layers = layers.max(v.projections().len());
-            uploads += uniforms * v.projections().len();
+            // Reused views skip depth batches but still combine their own
+            // cluster data and remapped light keys in MeshPass::lighting.
+            let retained = usize::from(frame.needs_depth(i)) * batch.len() * size_of::<MeshBatch>();
+            scratch = scratch.max(retained + Clusters::bytes(view.local_lights.len()));
             bytes += v.bytes();
-            scratch = scratch.max(
-                batch.len() * size_of::<MeshBatch>() + Clusters::bytes(view.local_lights.len()),
-            );
             frame.views[i] = Some(v);
         }
         if passes == 0 {
@@ -278,10 +282,13 @@ impl<'a> Scene<'a> {
     fn reduced_work(&self, plan: &PreparedViews<'_>, frame: &Frame<'_>, side: u32) -> usize {
         let mut work = 0usize;
         let mut commands = plan.commands.as_slice();
-        for (view, projections) in plan.views.iter().zip(&frame.views) {
+        for (i, view) in plan.views.iter().enumerate() {
             let (batch, rest) = commands.split_at(view.meshes.len());
             commands = rest;
-            let Some(projections) = projections else {
+            if !frame.needs_depth(i) {
+                continue;
+            }
+            let Some(projections) = &frame.views[i] else {
                 continue;
             };
             for &clip in projections.projections() {

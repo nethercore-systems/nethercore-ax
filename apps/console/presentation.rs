@@ -20,7 +20,7 @@ use ax_graphics::{
     Surface, Targets, attachment,
     canvas::{self, Bitmap, Canvas, Scale},
     display::Display,
-    texture,
+    sky, texture,
 };
 use glam::{
     Mat4, Vec2, Vec3, Vec4,
@@ -103,7 +103,7 @@ impl Recording {
         })?;
         self.views = views;
         self.charge = Some(charge);
-        self.used_standard |= self.standard_draws() != 0;
+        self.used_standard |= self.uses_standard();
         self.tick = tick;
         self.screen = screen;
         Ok(true)
@@ -113,13 +113,26 @@ impl Recording {
         self.views.iter().any(|view| !view.meshes.is_empty())
     }
 
-    pub(super) fn standard_draws(&self) -> usize {
+    fn uses_standard(&self) -> bool {
+        self.views
+            .iter()
+            .any(|v| has_sky(v) || v.meshes.iter().any(MeshDraw::is_standard))
+    }
+
+    fn standard_draws(&self) -> usize {
         self.views
             .iter()
             .flat_map(|v| &v.meshes)
             .filter(|m| m.is_standard())
             .count()
     }
+}
+
+fn has_sky(view: &View) -> bool {
+    view.lights
+        .as_ref()
+        .and_then(ax_graphics::Lights::sky_index)
+        .is_some()
 }
 
 impl Generation {
@@ -465,11 +478,60 @@ fn region_buffer(
     Ok(buffer)
 }
 
+fn upload_skies(
+    art: &Artwork,
+    device: &w::Device,
+    queue: &w::Queue,
+    budgets: &Budgets,
+    maps: &mut Vec<w::TextureView>,
+) -> Result<(usize, usize)> {
+    let mut minimum = 0;
+    let mut total = 0;
+    for (_, side) in art.sky_names() {
+        if side > device.limits().max_texture_dimension_2d {
+            return Err(unsupported("sky_dimensions"));
+        }
+        minimum = minimum.max(surface::pitch(side));
+        for level in 0..side.ilog2() - 1 {
+            let width = side >> level;
+            total += 6 * surface::pitch(width) * width as usize;
+        }
+    }
+    if total == 0 {
+        return Ok((0, 0));
+    }
+    let mut staging = surface::Staging::new(device, queue, budgets, minimum, total)
+        .ok_or_else(|| unsupported("sky_staging"))?;
+    let mut bytes = 0;
+    for (_, side, mut pixels) in art.skies() {
+        let levels = side.ilog2() - 1;
+        let image = surface::allocate(device, || sky::texture(device, side, levels))
+            .map_err(unsupported)?;
+        bytes += pixels.len();
+        for level in 0..levels {
+            let width = (side >> level) as usize;
+            let faces = pixels
+                .split_off(..6 * width * width * 4)
+                .expect("admitted cube level");
+            staging
+                .write_level(&image, level, faces)
+                .map_err(unsupported)?;
+        }
+        debug_assert!(pixels.is_empty());
+        maps.push(sky::cube(&image));
+    }
+    queue.submit([]);
+    surface::drain(device).map_err(fault)?;
+    Ok((bytes, total))
+}
+
 pub(super) struct Scene<'a> {
     generation: Generation,
     assets: Vec<Retained<'a>>,
     atlases: Vec<canvas::AtlasInfo>,
-    _atlas_directory: Reservation<'a>,
+    skies: Vec<w::TextureView>,
+    sky_renderer: Option<sky::Renderer>,
+    _image_directory: Reservation<'a>,
     budgets: &'a Budgets,
     device: w::Device,
     queue: w::Queue,
@@ -611,13 +673,30 @@ impl<'a> Scene<'a> {
             return Err(unsupported("output_copy"));
         }
 
-        let before = if observe && info.backend == w::Backend::Vulkan && rom.mesh().is_some() {
-            mesh_allocations(&device, 0, 0)
+        let sky_count = rom.sky_names().count();
+        let before = if observe
+            && info.backend == w::Backend::Vulkan
+            && (rom.mesh().is_some() || sky_count != 0)
+        {
+            mesh_allocations(&device, 0, 0, 0)
         } else {
             None
         };
         let begin = Instant::now();
         let decoded = rom.upload_bytes();
+        let count = rom.atlases().len();
+        let directory = budgets
+            .reserve(
+                Pool::Resident,
+                count * (size_of::<canvas::AtlasInfo>() + size_of::<w::BindGroup>())
+                    + sky_count * size_of::<w::TextureView>(),
+            )
+            .map_err(|_| unsupported("bitmap_resident"))?;
+        let mut skies = Vec::new();
+        skies
+            .try_reserve_exact(sky_count)
+            .map_err(|_| unsupported("sky_resident"))?;
+        let (sky_bytes, sky_staging) = upload_skies(rom, &device, &queue, budgets, &mut skies)?;
         let mut assets: Vec<Retained<'_>> = Vec::new();
         assets
             .try_reserve_exact(rom.mesh_count())
@@ -637,13 +716,7 @@ impl<'a> Scene<'a> {
                 .map_err(unsupported)?;
             assets.push(Retained { part, asset: None });
         }
-        let count = rom.atlases().len();
-        let directory = budgets
-            .reserve(
-                Pool::Resident,
-                count * (size_of::<canvas::AtlasInfo>() + size_of::<w::BindGroup>()),
-            )
-            .map_err(|_| unsupported("bitmap_resident"))?;
+        let sky_renderer = (!skies.is_empty()).then(|| uploads.pipelines.sky_renderer());
         let mut atlases = Vec::new();
         atlases
             .try_reserve_exact(count)
@@ -662,9 +735,16 @@ impl<'a> Scene<'a> {
             "mesh_assets":assets.len(), "mesh_pipelines":uploads.pipelines.variant_count(), "blend_pipelines":uploads.pipelines.variant_count(),
             "shadow_pipelines":uploads.pipelines.variant_count(),
             "mesh_uploads":uploads.mesh_uploads, "mesh_bytes":uploads.mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
+        if sky_count != 0 {
+            report["skies"] = json!({"uploads":sky_count,"bytes":sky_bytes,"staging":sky_staging});
+        }
         if let Some(before) = before
-            && let Some(pending) =
-                mesh_allocations(&device, uploads.mesh_uploads, uploads.image_uploads)
+            && let Some(pending) = mesh_allocations(
+                &device,
+                uploads.mesh_uploads,
+                uploads.image_uploads,
+                sky_count,
+            )
         {
             report["mesh_allocations"] = json!({"before":before, "pending":pending});
         }
@@ -697,7 +777,9 @@ impl<'a> Scene<'a> {
         }
         let scene = Self {
             atlases,
-            _atlas_directory: directory,
+            skies,
+            sky_renderer,
+            _image_directory: directory,
             assets,
             budgets,
             device,
@@ -1011,7 +1093,12 @@ impl<'a> Scene<'a> {
                     stats += pass.finish();
                 }
             }
+            let selected = mesh_view.lights.sky_index();
             let mut pass = MeshPass::new(device, encoder, target, mesh_view, plan.layers[i]);
+            if let Some(index) = selected {
+                let map = self.skies.get(index).ok_or_else(|| fault("unknown_sky"))?;
+                pass.sky(self.sky_renderer.as_ref().expect("uploaded sky"), map);
+            }
             pass.lighting(plan.clusters[i].as_ref(), shadow);
             for batch in retained.into_iter().map(Ok).chain(batches) {
                 pass.submit(&batch?);
@@ -1148,12 +1235,17 @@ impl<'a> Scene<'a> {
         let mut triangles = 0usize;
         let mut palette_bytes = 0usize;
         let mut view_uploads = 0;
+        let mut sky_views = 0;
         let mut streams = 0;
         let mut largest_stream = 0;
         if instances != 0 && self.assets.is_empty() {
             return Err(Failure::rom("missing_mesh", "mesh").phase("presentation"));
         }
         for view in views {
+            if has_sky(view) {
+                sky_views += 1;
+                view_uploads += usize::from(view.meshes.is_empty());
+            }
             let bytes = view.meshes.len()
                 * (size_of::<Draw>() + usize::from(has_overrides(view)) * size_of::<Surface>());
             streams += bytes;
@@ -1205,11 +1297,11 @@ impl<'a> Scene<'a> {
         } else {
             (0, 0, 0, 0)
         };
-        let (hdr_stride, hdr_bytes) = if self
-            .capture
-            .as_ref()
-            .map_or(standard != 0 && !self.display_only, |r| r.texture.is_some())
-        {
+        let (hdr_stride, hdr_bytes) = if proof.check
+            && self.capture.as_ref().map_or(
+                (standard != 0 || sky_views != 0) && !self.display_only,
+                |r| r.texture.is_some(),
+            ) {
             if !self.hdr_copy {
                 return Err(unsupported("hdr_copy"));
             }
@@ -1225,7 +1317,7 @@ impl<'a> Scene<'a> {
                 .features()
                 .contains(w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let (mesh_queries, query_count, query_bytes) = if timed {
-            let mesh = if palette_bytes != 0 || standard != 0 {
+            let mesh = if palette_bytes != 0 || standard != 0 || sky_views != 0 {
                 2 * count as u32
             } else {
                 0
@@ -1537,8 +1629,11 @@ impl<'a> Scene<'a> {
             "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
             "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes,"blended_instances":&plan.layers[..count],"pipeline_binds":stats.pipeline_binds,"view_uploads":stats.view_uploads,"indexed_draws":stats.draws,"bind_groups":stats.bind_groups+count+batches+usize::from(batches != 0)+usize::from(divisor!=1),
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":scene_bytes+shadows.bytes+hud.bytes()+hud.texel_bytes(),"charges":usage(self.budgets)});
+        if sky_views != 0 {
+            metrics["sky_draws"] = json!(sky_views);
+        }
         if shadows.requested != 0 {
-            metrics["shadows"] = shadows.report();
+            metrics["shadows"] = shadows.report(count);
         }
         drop(shadows);
         if proof.check && cluster_bytes != 0 {
@@ -1652,17 +1747,26 @@ struct Proof<'a> {
     artifacts: &'a mut Vec<Value>,
 }
 
-// Only count the retained labels from ax_graphics::Mesh, not staging or frame targets.
-fn mesh_allocations(device: &w::Device, meshes: usize, textures: usize) -> Option<Value> {
+// Keep uploaded assets and their placeholder separate from staging and frame targets.
+fn mesh_allocations(
+    device: &w::Device,
+    meshes: usize,
+    textures: usize,
+    skies: usize,
+) -> Option<Value> {
     let report = device.generate_allocator_report()?;
     let mut vertices = (0usize, 0u64);
     let mut indices = (0usize, 0u64);
     let mut images = (0usize, 0u64);
+    let mut cubes = (0usize, 0u64);
+    let mut placeholder = (0usize, 0u64);
     for allocation in report.allocations {
         let totals = match allocation.name.as_str() {
             "mesh vertices" => &mut vertices,
             "mesh indices" => &mut indices,
             "mesh images" => &mut images,
+            "sky" => &mut cubes,
+            "empty sky" => &mut placeholder,
             _ => continue,
         };
         if allocation.size == 0 {
@@ -1672,10 +1776,12 @@ fn mesh_allocations(device: &w::Device, meshes: usize, textures: usize) -> Optio
         totals.1 += allocation.size;
     }
     // A backend that strips labels cannot establish release. Keep excess counts visible.
-    if vertices.0 < meshes || indices.0 < meshes || images.0 < textures {
+    if vertices.0 < meshes || indices.0 < meshes || images.0 < textures || cubes.0 < skies {
         return None;
     }
-    Some(json!({"vertices": vertices, "indices": indices, "images": images}))
+    Some(
+        json!({"vertices": vertices, "indices": indices, "images": images, "skies": cubes, "sky_placeholder": placeholder}),
+    )
 }
 
 pub enum Output<'a> {
@@ -1722,7 +1828,7 @@ pub fn show(
         let sample = |scene: &Scene<'_>| {
             let images = scene.report["image_uploads"].as_u64()? as usize;
             let meshes = scene.report["mesh_uploads"].as_u64()? as usize;
-            mesh_allocations(&scene.device, meshes, images)
+            mesh_allocations(&scene.device, meshes, images, scene.skies.len())
         };
         let observe = scene.report.get("mesh_allocations").is_some();
         for frame in frames.iter() {
@@ -1734,9 +1840,10 @@ pub fn show(
         if observe {
             scene.report["mesh_allocations"]["last"] = json!(sample(&scene));
             scene.assets.clear();
+            scene.skies.clear();
             scene.drain()?;
             scene.report["mesh_allocations"]["after"] =
-                json!(mesh_allocations(&scene.device, 0, 0));
+                json!(mesh_allocations(&scene.device, 0, 0, 0));
         }
         return Ok(scene.report);
     }
@@ -1777,7 +1884,7 @@ fn finish(mut host: Host<'_>) -> Result<Value> {
     drop(native);
     // Replay the exact same recordings on the same device, without another
     // callback, upload, or surface acquisition. Only the bounded check does this.
-    if host.proof.check && frames.iter().any(|f| f.standard_draws() != 0) {
+    if host.proof.check && frames.iter().any(Recording::uses_standard) {
         for frame in frames.iter() {
             scene.frame(frame, frame.screen.size, None, &mut host.proof)?;
         }

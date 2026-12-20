@@ -188,11 +188,12 @@ def room(root, console, exporter, binary, require_allocations=False):
             return
         samples = graphics['mesh_allocations']
         assert graphics['backend'] == 'Vulkan' and samples, (case, graphics['backend'], samples)
-        empty = dict(vertices=[0, 0], indices=[0, 0], images=[0, 0])
+        empty = dict(vertices=[0, 0], indices=[0, 0], images=[0, 0], skies=[0, 0], sky_placeholder=[0, 0])
         assert samples['before'] == samples['after'] == empty, (case, samples)
         live = samples['pending']
         assert live == samples['first'] == samples['last'], (case, samples)
-        for label, count in [('vertices', meshes), ('indices', meshes), ('images', images)]:
+        for label, count in [('vertices', meshes), ('indices', meshes), ('images', images),
+                             ('skies', 0), ('sky_placeholder', 1)]:
             number, size = live[label]
             assert number == count and (size > 0 if count else size == 0), (case, label, live)
 

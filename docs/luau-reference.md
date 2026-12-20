@@ -236,9 +236,9 @@ if powered then
 end
 ```
 
-Use `ax.light("ambient", {intensity = 0})` alone to see just emission and unlit surfaces. Omitting the last explicit light entirely brings back daylight. Environment reflections are pending.
+Use `ax.light("ambient", {intensity = 0})` alone to see just emission and unlit surfaces. Omitting the last explicit light entirely brings back daylight.
 
-Set `shadows = true` on a directional light or spot to let walls block it. Shadows default to off. A shadowed spot needs `outer` strictly below π/2. Ambient and point lights do not take this option. The development profile supports four shadowed lights in total per view, enough for four torches. A fifth fails the draw.
+Set `shadows = true` on a directional light or spot to let walls block it. Shadows default to off. A shadowed spot needs `outer` strictly below π/2. Ambient, sky and point lights do not take this option. The development profile supports four shadowed lights in total per view, enough for four torches. A fifth fails the draw.
 
 Submit the blockers in each view that needs their shadows, even if the camera cannot see them. Opaque faces and solid parts of a cutout cast shadows. On an alpha-blended face, only fully opaque samples cast. Additive surfaces never cast. Standard materials receive shadows, including blended surfaces. Unlit geometry casts by default and stays its original color. A shadow removes only its own light’s direct contribution. Ambient, emission and other lights still work.
 
@@ -254,6 +254,44 @@ ax.model("stadium", world, {nodes={Skyline={cast_shadow=false}}})
 For example, raise the cube in [Room](../examples/pickup/room.toml) from 0.5 to 2 metres and aim the directional light above at the floor. From the Top camera the shadow moves away from the cube even though its outline stays fixed. For finer shadows keep the lit world compact and choose a spot range close to the desired reach. See [shadow costs and fallback](render-measurements.md#shadows-61).
 
 The development profile allows four directionals and 128 points and spots combined per view, subject to draw work. Exceeding either fails that draw. Keep ranges close to the surfaces you need. Overlapping wide lights can be expensive. [Winch](../examples/winch/main.luau) puts a spot on a moving crate during the scoring window and flashes a point at the hook after a good drop.
+
+In a shared scene, submit the same meshes, materials, poses and casting flags in the same order to each camera. Adjacent views can then reuse a complete set of shadow maps even when each player submits their own torch first. Individual cameras can use different skies, brightness or colors. Changing a beam’s angle, position, range or direction can require new maps. Compare `graphics.last_frame.shadows.views` in `ax-console check-texture` to see why reuse stopped.
+
+### Light a scene with a sky
+
+In `ax.toml`, give each sky a distinct asset ID and six project-relative PNG paths.
+
+```toml
+[skies.harbour]
+px = "harbour/px.png"
+nx = "harbour/nx.png"
+py = "harbour/py.png"
+ny = "harbour/ny.png"
+pz = "harbour/pz.png"
+nz = "harbour/nz.png"
+```
+
+Use six matching square, opaque 8-bit RGB or RGBA images. Use sRGB colors, no interlacing and a power-of-two side. Start at 128 pixels. The current baker accepts 8 through 512 when the shared artwork and workspace allowances fit. Treat each image as a view from the center. The file name indicates the direction through its center. Follow these axes across the file, starting at its top left.
+
+| Face | Right | Down |
+| --- | --- | --- |
+| +X | −Z | −Y |
+| −X | +Z | −Y |
+| +Y | +X | +Z |
+| −Y | +X | −Z |
+| +Z | +X | −Y |
+| −Z | −X | −Y |
+
+In `draw()`, choose one sky per view. Positive `yaw` rotates around world Y in radians. A quarter turn moves a feature from +Z to +X. Moving the camera leaves the sky at infinity. Turning the camera changes the background and reflections together. An orthographic camera looks along one direction across the entire image.
+
+```luau
+ax.light("sky", {id = "harbour", yaw = math.pi / 2, intensity = 1.5})
+ax.light("directional", {toward = {1,2,1}, intensity = 2, shadows = true})
+```
+
+Try just the sky first. A matte wall picks up a broad wash of light. A polished metal shows a tinted reflection that spreads as roughness increases. `color` and `intensity` scale the background and both contributions in linear light. Doubling intensity adds one stop before tone mapping. The red ORM channel affects indirect diffuse only. A sky replaces default daylight like any explicit light. Add a directional or spot for cast shadows, or ambient for more diffuse fill. In-game objects never appear in this baked reflection.
+
+Export with `ax-devkit export`. Check `skies` in `ax-devkit inspect rom game.axrom` for the stored bytes, dimensions, mip count and planned GPU cost. [Filtering and costs](render-measurements.md#sky-lighting-44) explain the approximation.
 
 ### Draw an intact Blender model
 

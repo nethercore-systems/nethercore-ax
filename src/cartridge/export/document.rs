@@ -256,6 +256,7 @@ impl Buffer {
         // Record actual dependencies, including sidecars selected by glTF.
         let ((), artwork) = Inputs::record(&root, || -> Result<_, Diagnostic> {
             let mut remaining = sources.artwork_budget();
+            super::skies::pack(&root, &declarations.skies, &mut remaining, None)?;
             super::pack_atlases(&root, &declarations.atlases, &mut remaining, None)?;
             for mesh in &declarations.mesh {
                 mesh.prepare(&root, &mut remaining)?;
@@ -325,6 +326,7 @@ impl Buffer {
         // A record grant cannot rewrite its own schema, asset ID or Game contract.
         if candidate.fields != base.fields
             || candidate.mesh != base.mesh
+            || candidate.skies != base.skies
             || candidate.atlases != base.atlases
             || candidate.trackers != base.trackers
             || candidate.streams != base.streams

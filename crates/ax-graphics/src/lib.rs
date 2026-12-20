@@ -2,6 +2,7 @@
 pub mod canvas;
 mod clusters;
 mod shadows;
+pub mod sky;
 pub use clusters::{Clusters, LOCAL_LIGHT_LIMIT, LocalLight};
 pub use shadows::{SHADOW_LIMIT, ShadowLight, ShadowMaps, ShadowViews};
 pub mod display;
@@ -318,6 +319,10 @@ pub struct Lights {
     ambient: [f32; 3],
     count: u32,
     suns: [Directional; DIRECTIONAL_LIMIT],
+    sky_rgb: [f32; 3],
+    sky_id: u32,
+    sky_rotation: [f32; 2],
+    _pad: [u32; 2],
 }
 
 impl Lights {
@@ -338,6 +343,17 @@ impl Lights {
             .unwrap();
         lights.ambient = [0.10, 0.12, 0.15];
         lights
+    }
+
+    pub fn sky(&mut self, index: usize, yaw: f32, radiance: Vec3) {
+        self.sky_rgb = radiance.to_array();
+        self.sky_id = index as u32 + 1;
+        let (s, c) = yaw.sin_cos();
+        self.sky_rotation = [s, c];
+    }
+
+    pub fn sky_index(&self) -> Option<usize> {
+        self.sky_id.checked_sub(1).map(|i| i as usize)
     }
 
     pub fn add_ambient(&mut self, color: Vec3) {
@@ -386,15 +402,50 @@ pub struct MeshRenderer {
     forward: w::RenderPipeline,
     blended: w::RenderPipeline,
     caster: w::RenderPipeline,
+    bindings: ForwardBindings,
+}
+
+#[derive(Clone, PartialEq)]
+struct ForwardBindings {
     unshadowed: w::TextureView,
     compare: w::Sampler,
+    empty_sky: w::TextureView,
+    linear: w::Sampler,
+}
+
+// Keep one forward layout across views. Missing maps bind tiny unread defaults.
+fn program(device: &w::Device) -> (w::ShaderModule, ForwardBindings) {
+    let shader = device.create_shader_module(w::include_wgsl!("mesh.wgsl"));
+    let unshadowed = ShadowMaps::array(&ShadowMaps::texture(device, 1, 1));
+    let compare = device.create_sampler(&w::SamplerDescriptor {
+        compare: Some(w::CompareFunction::LessEqual),
+        min_filter: w::FilterMode::Linear,
+        mag_filter: w::FilterMode::Linear,
+        ..Default::default()
+    });
+    let empty_sky = sky::cube(&sky::texture(device, 1, 1));
+    let linear = device.create_sampler(&w::SamplerDescriptor {
+        min_filter: w::FilterMode::Linear,
+        mag_filter: w::FilterMode::Linear,
+        mipmap_filter: w::MipmapFilterMode::Linear,
+        ..Default::default()
+    });
+    (
+        shader,
+        ForwardBindings {
+            unshadowed,
+            compare,
+            empty_sky,
+            linear,
+        },
+    )
 }
 
 /// An installation's variants all use the same shader and target formats.
 /// The selected entry points and stride uniquely determine the vertex layout.
 pub struct MeshPipelines<'a> {
     device: &'a w::Device,
-    shader: Option<(w::ShaderModule, w::TextureView, w::Sampler)>,
+    shader: Option<(w::ShaderModule, ForwardBindings)>,
     variants: std::collections::BTreeMap<(&'static str, &'static str, u64), MeshRenderer>,
 }
 
@@ -513,19 +564,7 @@ impl<'a> MeshPipelines<'a> {
         attributes: &[w::VertexAttribute],
     ) -> MeshRenderer {
         let device = self.device;
-        let (shader, unshadowed, compare) = self.shader.get_or_insert_with(|| {
-            // All forward draws use one layout. One unsampled texel and
-            // one comparison sampler suffice for the entire installation.
-            let shader = device.create_shader_module(w::include_wgsl!("mesh.wgsl"));
-            let placeholder = ShadowMaps::array(&ShadowMaps::texture(device, 1, 1));
-            let compare = device.create_sampler(&w::SamplerDescriptor {
-                compare: Some(w::CompareFunction::LessEqual),
-                min_filter: w::FilterMode::Linear,
-                mag_filter: w::FilterMode::Linear,
-                ..Default::default()
-            });
-            (shader, placeholder, compare)
-        });
+        let (shader, bindings) = self.shader.get_or_insert_with(|| program(device));
         let variant = self.variants.entry((entries.0, entries.1, array_stride));
         let create = || {
             let instance = w::vertex_attr_array![
@@ -613,8 +652,7 @@ impl<'a> MeshPipelines<'a> {
                 forward,
                 blended,
                 caster,
-                unshadowed: unshadowed.clone(),
-                compare: compare.clone(),
+                bindings: bindings.clone(),
             }
         };
         variant.or_insert_with(create).clone()
@@ -759,6 +797,7 @@ pub struct MeshPass<'a> {
     clusters: Option<w::Buffer>,
     caster: bool,
     maps: Option<&'a w::TextureView>,
+    sky: Option<(&'a sky::Renderer, &'a w::TextureView)>,
     streams: MeshStreams<'a>,
     layers: Vec<Layer<'a>>,
     stats: MeshStats,
@@ -853,6 +892,7 @@ impl<'a> MeshPass<'a> {
             uniform: None,
             clusters: None,
             maps: None,
+            sky: None,
             streams: MeshStreams::default(),
             layers: Vec::with_capacity(layers),
             stats: MeshStats::default(),
@@ -954,17 +994,10 @@ impl<'a> MeshPass<'a> {
             self.frame.mode = mode;
             self.uniform = None;
         }
-        let uniform = self.uniform.get_or_insert_with(|| {
-            self.stats.view_uploads += 1;
-            buffer(
-                device,
-                "view and light",
-                bytemuck::bytes_of(&self.frame),
-                w::BufferUsages::UNIFORM | w::BufferUsages::STORAGE,
-            )
-        });
+        self.prepare_uniform();
+        let uniform = self.uniform.as_ref().unwrap();
         let entry = |binding, resource| w::BindGroupEntry { binding, resource };
-        let mut entries: [_; 8] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
+        let mut entries: [_; 10] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
         let mut count = 1;
         let pipeline = if self.caster {
             &renderer.caster
@@ -979,10 +1012,15 @@ impl<'a> MeshPass<'a> {
             );
             entries[2] = entry(
                 6,
-                w::BindingResource::TextureView(self.maps.unwrap_or(&renderer.unshadowed)),
+                w::BindingResource::TextureView(self.maps.unwrap_or(&renderer.bindings.unshadowed)),
             );
-            entries[3] = entry(7, w::BindingResource::Sampler(&renderer.compare));
-            count = 4;
+            entries[3] = entry(7, w::BindingResource::Sampler(&renderer.bindings.compare));
+            let cube = self
+                .sky
+                .map_or(&renderer.bindings.empty_sky, |(_, view)| view);
+            entries[4] = entry(8, w::BindingResource::TextureView(cube));
+            entries[5] = entry(9, w::BindingResource::Sampler(&renderer.bindings.linear));
+            count = 6;
             if batch.blend_depth.is_some() {
                 &renderer.blended
             } else {
@@ -1025,7 +1063,20 @@ impl<'a> MeshPass<'a> {
         }
     }
 
+    fn prepare_uniform(&mut self) {
+        self.uniform.get_or_insert_with(|| {
+            self.stats.view_uploads += 1;
+            buffer(
+                self.device,
+                "view and light",
+                bytemuck::bytes_of(&self.frame),
+                w::BufferUsages::UNIFORM | w::BufferUsages::STORAGE,
+            )
+        });
+    }
+
     pub fn finish(mut self) -> MeshStats {
+        self.background();
         let mut layers = std::mem::take(&mut self.layers);
         layers.sort_unstable_by(|a, b| {
             b.depth

@@ -37,7 +37,6 @@ impl ShadowViews {
         lights: &Lights,
         locals: &[LocalLight],
         bounds: Option<[Vec3; 2]>,
-        mut accept: impl FnMut(Mat4) -> bool,
     ) -> Self {
         let mut out = Self {
             keys: [0; SHADOW_LIMIT],
@@ -82,7 +81,7 @@ impl ShadowViews {
                     )
                 }
             };
-            if !clip.is_finite() || !accept(clip) {
+            if !clip.is_finite() {
                 continue;
             }
             out.keys[out.count] = key as u32 + 1;
@@ -90,6 +89,39 @@ impl ShadowViews {
             out.count += 1;
         }
         out
+    }
+
+    /// Match a complete set of depth layers without reordering shading.
+    /// Each layer keeps its projection and receives this view's light key.
+    pub fn reuse_layers(&mut self, prior: &Self) -> bool {
+        if self.count != prior.count {
+            return false;
+        }
+        let mut keys = [0; SHADOW_LIMIT];
+        for (i, clip) in self.projections().iter().enumerate() {
+            let Some(layer) = (0..prior.count).find(|&j| keys[j] == 0 && prior.clips[j] == *clip)
+            else {
+                return false;
+            };
+            keys[layer] = self.keys[i];
+        }
+        self.keys = keys;
+        self.clips = prior.clips;
+        true
+    }
+
+    /// A finite projection can still overflow when applied to the casters.
+    pub fn retain(&mut self, mut accept: impl FnMut(Mat4) -> bool) {
+        let mut count = 0;
+        for i in 0..self.count {
+            if accept(self.clips[i]) {
+                self.clips[count] = self.clips[i];
+                self.keys[count] = self.keys[i];
+                count += 1;
+            }
+        }
+        self.keys[count..].fill(0);
+        self.count = count;
     }
 
     pub fn projections(&self) -> &[Mat4] {
@@ -108,6 +140,30 @@ impl ShadowViews {
             data.extend(clip.to_cols_array_2d().map(bytemuck::cast::<_, [u32; 4]>));
         }
     }
+}
+
+#[test]
+fn reordered_lights_keep_their_own_shader_keys() {
+    let mut lights = Lights::direct(Vec3::Y);
+    lights.add_directional(Vec3::X, Vec3::ONE).unwrap();
+    lights.add_directional(Vec3::Y, Vec3::ONE).unwrap();
+    let maps = |a, b, c| {
+        ShadowViews::new(
+            &[Some(a), Some(b), Some(c), None],
+            &lights,
+            &[],
+            Some([-Vec3::ONE, Vec3::ONE]),
+        )
+    };
+    let [a, b, c] = [0, 1, 2].map(ShadowLight::Directional);
+    let first = maps(a, b, c);
+    let mut second = maps(c, a, b);
+    assert!(second.reuse_layers(&first));
+    assert_eq!(second.projections(), first.projections());
+    assert_eq!(second.keys, [3, 2, 1, 0]);
+    second.retain(|clip| clip == first.clips[0]);
+    assert!(!second.reuse_layers(&first));
+    assert_eq!(second.keys, [3, 1, 0, 0]);
 }
 
 /// Views reuse the same depth layers sequentially, like the HDR target.

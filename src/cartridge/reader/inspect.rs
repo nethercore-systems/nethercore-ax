@@ -146,6 +146,19 @@ pub fn inspect_mesh(
     if let Some(models) = report_models {
         report["models"] = models;
     }
+    if rom.sky_stored != 0 {
+        let assets: Vec<_> = rom
+            .skies()
+            .map(|(id, side, bytes)| {
+                json!({
+                    "id": id, "size": side, "levels": side.ilog2()-1, "rgba_bytes": bytes.len()
+                })
+            })
+            .collect();
+        report["skies"] = json!({"stored":rom.sky_stored, "compression":"zlib",
+            "resident":rom.sky_directory.len()+rom.sky_pixels.len(),
+            "planned_gpu":rom.sky_pixels.len(),"assets":assets});
+    }
     if !rom.atlases.is_empty() {
         report["atlases"] = Value::Array(
             rom.atlases()

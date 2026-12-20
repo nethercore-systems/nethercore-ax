@@ -2,7 +2,7 @@
 use super::{
     Layout, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES, Mode,
     budget::{Budgets, CartridgeSlot, Pool, Reservation},
-    check_packaged_size, mesh, model, opus, samples, scene, tracker, valid_counts, valid_id,
+    check_packaged_size, mesh, model, opus, samples, scene, sky, tracker, valid_counts, valid_id,
     valid_sizes,
 };
 use crate::{
@@ -165,6 +165,8 @@ pub struct Artwork {
     mesh: std::rc::Rc<AssetBytes>,
     pub(crate) skins: Option<std::rc::Rc<AssetBytes>>,
     pub(crate) models: Option<std::rc::Rc<ModelData>>,
+    sky_directory: Vec<u8>,
+    sky_pixels: Vec<u8>,
     atlases: Vec<u8>,
     atlas_count: usize,
     _graphics: Option<[super::budget::OwnedReservation; 2]>,
@@ -182,6 +184,7 @@ pub struct Rom<'a> {
     tracker_stored: usize,
     stream_stored: usize,
     sample_stored: usize,
+    sky_stored: usize,
     manifest: Vec<u8>,
     model_stored: usize,
     scene: Vec<u8>,
@@ -380,7 +383,7 @@ impl Artwork {
             .as_ref()
             .filter(|s| !std::rc::Rc::ptr_eq(s, &self.mesh))
             .map_or(0, |s| s.bytes.capacity());
-        self.mesh.bytes.capacity() + self.atlases.capacity() + rigs
+        self.mesh.bytes.capacity() + self.atlases.capacity() + self.sky_pixels.capacity() + rigs
     }
 
     /// A new device needs fresh media from the same verified cartridge.
@@ -395,10 +398,12 @@ impl Artwork {
             return;
         }
         self.uploaded = true;
+        self.sky_pixels = Vec::new();
         self.atlases = Vec::new();
         self.atlas_count = 0;
-        self._resident
-            .shrink_to(self.rest.capacity() * size_of::<mesh::Entry>());
+        self._resident.shrink_to(
+            self.rest.capacity() * size_of::<mesh::Entry>() + self.sky_directory.capacity(),
+        );
         // A standalone skin may still have live pointers into the payload.
         let Some(storage) = std::rc::Rc::get_mut(&mut self.mesh) else {
             return;
@@ -425,6 +430,21 @@ impl Artwork {
             entry.paint = 0;
         }
         storage.trim(out);
+    }
+
+    pub fn sky_names(&self) -> impl Iterator<Item = (&str, u32)> {
+        sky::entries(&self.sky_directory)
+    }
+    pub fn skies(&self) -> impl Iterator<Item = (&str, u32, &[u8])> {
+        let mut pixels = self.sky_pixels.as_slice();
+        self.sky_names()
+            .take_while(|_| !self.uploaded)
+            .map(move |(id, side)| {
+                let bytes = pixels
+                    .split_off(..sky::bytes(side).unwrap())
+                    .expect("admitted sky");
+                (id, side, bytes)
+            })
     }
 
     pub fn atlases(&self) -> impl ExactSizeIterator<Item = ax_graphics::canvas::Atlas<'_>> {
@@ -592,6 +612,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 trackers,
                 streams,
                 samples,
+                skies,
                 atlases,
                 scene,
                 mesh,
@@ -623,7 +644,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     })?;
             }
             let start = HEADER + manifest.len() + if expanded.is_some() { 4 } else { 0 };
-            let sample_at = start + entry.len() + 4;
+            let sky_at = start + entry.len() + 4;
+            let sample_at = sky_at + skies.len() + 4 * usize::from(envelope >= 11);
             let stream_at = sample_at + samples.len() + 4 * usize::from(envelope >= 10);
             let tracker_at = stream_at + streams.len() + 4 * usize::from(envelope >= 6);
             let mesh_at = bytes.len() - mesh.map_or(0, |m| m.len());
@@ -786,6 +808,17 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let (mut bank, pcm_bytes) =
                 samples::Bank::plan(samples, sample_count, mesh_id, streams, trackers)
                     .map_err(sample_error)?;
+            let sky_error = |e| invalid(sky_at, e);
+            let sky = sky::plan(skies, |id| {
+                mesh_id.binary_search(&id).is_ok() || bank.index(id).is_some()
+            })
+            .map_err(sky_error)?;
+            if !skies.is_empty() {
+                sky.check_music(streams, trackers).map_err(sky_error)?;
+            }
+            upload = upload
+                .checked_add(sky.pixels)
+                .ok_or_else(|| sky_error("sky graphics length overflow"))?;
             let scene_work = if !scene.is_empty() {
                 let _work = budgets
                     .reserve(Pool::Temporary, scene::SCRATCH)
@@ -812,6 +845,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 .and_then(|n| n.checked_add(mesh_len))
                 .and_then(|n| n.checked_add(model_len))
                 .and_then(|n| n.checked_add(atlases.len()))
+                .and_then(|n| n.checked_add(sky.directory.len()))
+                .and_then(|n| n.checked_add(sky.pixels))
                 .and_then(|n| n.checked_add(mesh::directory_bytes(count)))
                 .and_then(|n| n.checked_add(scene.len()))
                 .and_then(|n| n.checked_add(tracker_len))
@@ -841,7 +876,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let raw = graphics(upload)?;
             let mut packed_upload = 0usize;
             let audio_len = tracker_len + streams.len() + pcm_bytes;
-            let art_len = atlases.len() + mesh::directory_bytes(count);
+            let art_len =
+                atlases.len() + mesh::directory_bytes(count) + sky.directory.len() + sky.pixels;
             let audio_charge = budgets
                 .reserve(Pool::Resident, audio_len)
                 .map_err(resident_error)?;
@@ -985,6 +1021,15 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let scene = copy(scene)?;
             let streams = copy(streams)?;
             let atlases = copy(atlases)?;
+            let sky_directory = copy(sky.directory)?;
+            let mut sky_pixels = Vec::new();
+            if sky.pixels != 0 {
+                sky_pixels
+                    .try_reserve_exact(sky.pixels)
+                    .map_err(|_| ALLOCATION)?;
+                sky_pixels.resize(sky.pixels, 0);
+                inflate(sky.stream, &mut sky_pixels).map_err(sky_error)?;
+            }
             let mut modules = Vec::new();
             if tracker_len != 0 {
                 let _work = budgets
@@ -1012,6 +1057,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     + mesh.capacity()
                     + models.as_ref().map_or(0, |m| m.bytes.capacity())
                     + atlases.capacity()
+                    + sky_directory.capacity()
+                    + sky_pixels.capacity()
                     + rest.capacity() * size_of::<mesh::Entry>()
                     + scene.capacity()
                     + streams.capacity()
@@ -1026,6 +1073,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 tracker_stored: trackers.len(),
                 stream_stored,
                 sample_stored: samples.len(),
+                sky_stored: skies.len(),
                 model_stored: tail.len(),
                 scene,
                 scene_work,
@@ -1053,6 +1101,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                         bytes: mesh,
                         _resident: mesh_charge,
                     }),
+                    sky_directory,
+                    sky_pixels,
                     atlases,
                     atlas_count,
                     _graphics: Some(graphics),
@@ -1127,6 +1177,7 @@ fn atlas<'a>(bytes: &mut &'a [u8]) -> Option<ax_graphics::canvas::Atlas<'a>> {
 }
 
 struct Sections<'a> {
+    skies: &'a [u8],
     atlases: &'a [u8],
     envelope: u16,
     manifest: &'a [u8],
@@ -1150,7 +1201,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let envelope = u16::from_le_bytes(header[4..6].try_into().unwrap());
     let compressed = match envelope {
         1 => false,
-        2..=10 => true,
+        2..=11 => true,
         _ => return Err(invalid(4, "unsupported envelope")),
     };
     let actions = match &header[6..8] {
@@ -1187,6 +1238,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let mut scene = &[][..];
     let mut trackers = &[][..];
     let mut streams = &[][..];
+    let mut skies = &[][..];
     let mut samples = &[][..];
     let mut atlases = &[][..];
     let (entry, mesh) = if envelope >= 3 {
@@ -1210,6 +1262,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
             section = tail;
             Ok::<_, RomError>(block)
         };
+        skies = take(11, "missing sky length", "invalid sky length")?;
         samples = take(10, "missing sample length", "invalid sample length")?;
         streams = take(6, "missing stream length", "invalid stream length")?;
         trackers = take(5, "missing tracker length", "invalid tracker length")?;
@@ -1226,6 +1279,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         return Err(invalid(12, "source length must fill the remaining file"));
     }
     Ok(Sections {
+        skies,
         atlases,
         envelope,
         trackers,

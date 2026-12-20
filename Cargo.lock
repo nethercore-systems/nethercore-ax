@@ -143,6 +143,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "assetc-ibl"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08344d24e27fbf68e26722f71a50c7d0ec30d57caf52d13b21b093874dafb7fb"
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -191,6 +197,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 name = "ax-core"
 version = "0.0.0"
 dependencies = [
+ "assetc-ibl",
  "ax-graphics",
  "ax-tracker",
  "bevy_mikktspace",

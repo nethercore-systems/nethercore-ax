@@ -117,6 +117,79 @@ fn cli(dir: &Path, output: &Path, success: bool) -> String {
 }
 
 #[test]
+fn sky_only_cartridge_releases_pixels_after_upload_and_can_be_reloaded() {
+    let dir = project("sky");
+    let faces = ["px", "nx", "py", "ny", "pz", "nz"];
+    let mut config = format!("{PROJECT}\n[skies.harbour]\n");
+    for (i, name) in faces.iter().enumerate() {
+        config.push_str(&format!("{name} = '{name}.png'\n"));
+        let mut png =
+            oxiarc_png::Encoder::new(File::create(dir.join(format!("{name}.png"))).unwrap(), 8, 8);
+        png.set_color(oxiarc_png::ColorType::Rgb);
+        let mut image = png.write_header().unwrap();
+        image.write_image_data(&[30 * i as u8; 8 * 8 * 3]).unwrap();
+        image.finish().unwrap();
+    }
+    let pixels = 6 * (8 * 8 + 4 * 4) * 4;
+    // Reuse one face within a second sky. The first sky owns the source
+    // bytes, but every cube still needs its full set of compiled levels.
+    let mut shared = format!("{config}\n[skies.noon]\n");
+    let mut limits = ax_core::cartridge::export::SourceLimits::from(usize::MAX);
+    limits.artwork_bytes = 0;
+    for name in faces {
+        shared.push_str(&format!("{name} = 'px.png'\n"));
+        limits.artwork_bytes += fs::read(dir.join(format!("{name}.png"))).unwrap().len();
+    }
+    fs::write(dir.join("ax.toml"), shared).unwrap();
+    let both = ax_core::cartridge::export::build_with_limit(&dir, limits).unwrap();
+    assert_eq!(both.report().skies.original, limits.artwork_bytes);
+    assert_eq!(both.report().skies.pixels, pixels * 2);
+    assert!(both.to_string().contains(&format!(
+        "sky id=noon original=0 compiled={pixels} stored=shared"
+    )));
+    fs::write(dir.join("ax.toml"), config).unwrap();
+    let build = build(&dir).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(build.report().planned_graphics(), pixels);
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    let bytes = build.bytes();
+    slot.read_rom(bytes, None).unwrap();
+    let pools = [Resident, PlannedGraphics, Temporary];
+    let used = || pools.map(|pool| b.usage(pool).live);
+    assert_eq!(used(), [build.report().resident_bytes(), pixels, 0]);
+    for pool in [PlannedGraphics, Resident] {
+        let pressure = b
+            .reserve(pool, (256 << 20) - 2 * b.usage(pool).live + 1)
+            .unwrap();
+        let before = used();
+        assert!(
+            slot.read_rom(bytes, None)
+                .unwrap_err()
+                .to_string()
+                .contains("budget")
+        );
+        assert_eq!(used(), before);
+        drop(pressure);
+    }
+    let (_, mut art) = slot.take_media().unwrap();
+    let (_, side, data) = art.skies().next().unwrap();
+    assert_eq!((side, data.len()), (8, pixels));
+    for (i, face) in data[..6 * 8 * 8 * 4].chunks_exact(8 * 8 * 4).enumerate() {
+        assert_eq!(face[0], i as u8 * 30);
+    }
+    art.finish_upload();
+    assert_eq!(art.sky_names().next(), Some(("harbour", 8)));
+    assert!(art.skies().next().is_none());
+    assert_eq!(used(), [build.report().skies.directory, pixels, 0]);
+    drop(art);
+    assert_eq!(used(), [0; 3]);
+    slot.read_rom(bytes, None).unwrap();
+    slot.unload();
+    assert_eq!(used(), [0; 3]);
+}
+
+#[test]
 fn devkit_matches_direct_build_and_failed_publication() {
     let dir = project("devkit");
     let output = dir.join("game.axrom");

@@ -12,6 +12,7 @@ mod reader;
 pub(crate) use reader::{AssetBytes, ModelData, check_text};
 pub(crate) mod scene;
 pub(crate) mod skin;
+mod sky;
 mod tracker;
 pub use mesh::{ImportedMaterial, StaticMesh};
 pub use model::{MeshAsset, Placement};

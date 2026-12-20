@@ -2,6 +2,7 @@ struct Directional { toward: vec3f, radiance: vec3f }
 struct Frame {
     clip: mat4x4f, eye: vec3f, joints: u32, mode: u32, local_words: u32, shadow_start: u32,
     ambient: vec3f, count: u32, suns: array<Directional, 4>,
+    sky_rgb: vec3f, sky_id: u32, sky_rotation: vec2f,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> palettes: array<mat4x4f>;
@@ -16,6 +17,49 @@ struct Factors {
 @group(0) @binding(5) var<storage, read> grid: array<vec4u>;
 @group(0) @binding(6) var shadow_maps: texture_depth_2d_array;
 @group(0) @binding(7) var shadow_compare: sampler_comparison;
+@group(0) @binding(8) var sky: texture_cube<f32>;
+@group(0) @binding(9) var sky_sampler: sampler;
+
+// Rotate the world ray into the space of the selected cube. A positive
+// world yaw turns a feature on +Z toward +X.
+fn environment(ray: vec3f, level: f32) -> vec3f {
+    let s = frame.sky_rotation.x;
+    let c = frame.sky_rotation.y;
+    let d = vec3f(c*ray.x - s*ray.z, ray.y, s*ray.x + c*ray.z);
+    return textureSampleLevel(sky, sky_sampler, d, level).rgb * frame.sky_rgb;
+}
+
+struct SkyVertex { @builtin(position) clip: vec4f, @location(0) ray: vec3f }
+
+@vertex fn sky_vertex(@builtin(vertex_index) i: u32) -> SkyVertex {
+    let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;
+    // AX cameras have centered projections. Use the scaled basis rows,
+    // ignoring translation. Orthographic rays share one forward direction.
+    let m = transpose(frame.clip);
+    var ray = m[3].xyz;
+    if all(ray == vec3f(0)) {
+        ray = m[2].xyz;
+    } else {
+        let right = m[0].xyz;
+        let up = m[1].xyz;
+        ray += right * (xy.x / dot(right, right)) + up * (xy.y / dot(up, up));
+    }
+    return SkyVertex(vec4f(xy, 1, 1), ray);
+}
+
+@fragment fn sky_background(s: SkyVertex) -> @location(0) vec4f {
+    return vec4f(environment(s.ray, 0.0), 1);
+}
+
+// Analytic split-sum BRDF fit (Karis, Physically Based Shading on Mobile).
+fn reflected_fraction(f0: vec3f, rough: f32, nv: f32) -> vec3f {
+    let edge = min((1.0 - rough) * (1.0 - rough), exp2(-9.28 * nv));
+    let grazing = 1.04 * (edge * (1.0 - rough) + 0.0425 - 0.0275 * rough);
+    let scale = 1.04 - 0.572 * rough - grazing;
+    let bias = grazing + 0.022 * rough - 0.04;
+    return max(vec3f(0), f0 * scale + bias);
+}
+
 struct Instance {
     @location(2) offset_rough: vec4f, @location(3) base_metal: vec4f, @location(6) specular: f32,
     @location(10) x: vec3f, @location(11) y: vec3f, @location(12) z: vec3f,
@@ -301,8 +345,19 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     }
     let emission = light + base * f.glow;
     let ao = f.ao * orm.r;
-    let indirect_diffuse = frame.ambient * (1-f0) * (1-m) * base;
+    var irradiance = frame.ambient;
+    var reflection = vec3f(0);
+    if frame.sky_id != 0u {
+        let last = f32(textureNumLevels(sky) - 1u);
+        // GGX at roughness 1 and V=N samples the hemisphere uniformly.
+        // Its cosine-weighted average approximates irradiance divided by pi.
+        irradiance += environment(n, last);
+        let filtered = sqrt(sqrt(a2));
+        let radiance = environment(reflect(-v, n), filtered * last);
+        reflection = radiance * reflected_fraction(f0, filtered, nv);
+    }
+    let indirect_diffuse = irradiance * (1-f0) * (1-m) * base;
     // One premultiplied blend equation. Additive light has no coverage.
-    let radiance = min(direct + emission + ao * indirect_diffuse, vec3f(65504));
+    let radiance = min(direct + emission + reflection + ao * indirect_diffuse, vec3f(65504));
     return vec4f(radiance * opacity, select(opacity, 0., (f.flags & 16u) != 0u));
 }

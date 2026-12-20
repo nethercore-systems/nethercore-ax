@@ -35,6 +35,27 @@ fn room_switch() {
     }
     fs::write(file, globe.to_string()).unwrap();
     build(&source).unwrap().publish(&b).unwrap();
+    // Reopen this room with a single sky, then resize without any capture.
+    let sky = root.join("sky.axrom");
+    let mut image =
+        oxiarc_png::Encoder::new(fs::File::create(source.join("sky.png")).unwrap(), 8, 8);
+    image.set_color(oxiarc_png::ColorType::Rgb);
+    let mut writer = image.write_header().unwrap();
+    writer.write_image_data(&[180; 8 * 8 * 3]).unwrap();
+    writer.finish().unwrap();
+    let mut config = fs::read_to_string(source.join("ax.toml")).unwrap();
+    config.push_str("\n[skies.studio]\n");
+    for face in ["px", "nx", "py", "ny", "pz", "nz"] {
+        config.push_str(&format!("{face} = 'sky.png'\n"));
+    }
+    fs::write(source.join("ax.toml"), config).unwrap();
+    let main = source.join("main.luau");
+    let code = fs::read_to_string(&main).unwrap().replace(
+        "local view = ax.view()",
+        "local view = ax.view()\n    ax.light('sky',{id='studio'})",
+    );
+    fs::write(main, code).unwrap();
+    build(&source).unwrap().publish(&sky).unwrap();
     let riders = root.join("riders.axrom");
     let flight = root.join("flight.axrom");
     for folder in ["kite", "wing"] {
@@ -54,7 +75,7 @@ fn room_switch() {
     let budgets = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();
     let mut images = Vec::new();
-    for (i, path) in [&a, &b, &a, &riders, &flight, &riders]
+    for (i, path) in [&a, &b, &a, &riders, &flight, &riders, &sky]
         .into_iter()
         .enumerate()
     {
@@ -112,6 +133,27 @@ fn room_switch() {
                 assert_eq!(scene.report["cpu_artwork"]["atlases_uploaded"], 1);
                 assert_eq!(artifacts[0]["frame"]["hud"]["texture_upload"], false);
             }
+            if path == &sky {
+                let size = [3840, 2160];
+                let frame = scene.generation.record(
+                    -1,
+                    game.draw_at(&[Some(1), Some(2)], Screen::new(size))
+                        .unwrap(),
+                );
+                scene.hdr_copy = false;
+                let mut live = Proof {
+                    check: false,
+                    dir: &dir,
+                    artifacts: &mut artifacts,
+                };
+                scene.frame(&frame, size, None, &mut live).unwrap();
+                scene.drain().unwrap();
+                let last = &scene.report["last_frame"];
+                assert_eq!(last["render_size"], serde_json::json!(size));
+                assert_eq!(last["sky_draws"], 2);
+                assert_eq!(scene.capture_work, [1, 1]);
+                assert_eq!(artifacts.len(), 1);
+            }
             let frame = fs::read(dir.join("frame-1.raw")).unwrap();
             if restart {
                 assert!(images.last() == Some(&frame));
@@ -119,7 +161,7 @@ fn room_switch() {
             }
             images.push(frame);
             // Recreate both the mesh and the authored HUD on a local reset.
-            restart = path == &flight;
+            restart = path == &flight || path == &sky;
             Ok(restart)
         })
         .unwrap();

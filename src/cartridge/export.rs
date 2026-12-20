@@ -24,6 +24,8 @@ mod gltf;
 mod modules;
 pub use modules::SourceMap;
 mod publication;
+mod skies;
+pub use skies::SkyReport;
 mod streams;
 pub use streams::{RecordingCost, SampleCost, SampleReport, StreamReport};
 mod trackers;
@@ -159,6 +161,7 @@ pub struct Report {
     pub model_stored: usize,
     pub atlas_bytes: usize,
     pub atlas_pixels: usize,
+    pub skies: SkyReport,
     pub scene_bytes: usize,
     pub trackers: TrackerReport,
     pub streams: StreamReport,
@@ -183,6 +186,8 @@ impl Report {
             + self.manifest_bytes
             + self.scene_bytes
             + self.atlas_bytes
+            + self.skies.directory
+            + self.skies.pixels
             + self.trackers.resident
             + self.streams.resident
             + self.samples.resident
@@ -194,6 +199,7 @@ impl Report {
 
     pub fn planned_graphics(&self) -> usize {
         self.atlas_pixels
+            + self.skies.pixels
             + self
                 .meshes
                 .iter()
@@ -246,6 +252,28 @@ impl Report {
                 writeln!(f, "{atlas}")?;
             }
         }
+        if self.skies.stored != 0 {
+            let s = &self.skies;
+            writeln!(
+                f,
+                "skies srgb8-ggx original={} compiled={} stored={} resident={} planned_gpu={} sources=first-use compression=shared-zlib",
+                s.original,
+                s.pixels,
+                s.stored,
+                s.directory + s.pixels,
+                s.pixels
+            )?;
+            for sky in &s.assets {
+                writeln!(
+                    f,
+                    "sky id={} original={} compiled={} stored=shared faces={}",
+                    sky.id,
+                    sky.original,
+                    sky.compiled,
+                    sky.faces.join(",")
+                )?;
+            }
+        }
         if self.model_bytes != 0 {
             writeln!(
                 f,
@@ -280,6 +308,7 @@ impl Report {
                 - self.compressed_bytes
                 - self.scene_bytes
                 - self.atlas_bytes
+                - self.skies.stored
                 - self.model_stored
                 - mesh_bytes,
             self.resident_bytes(),
@@ -300,11 +329,21 @@ impl Report {
             .max(self.model_stored)
             .max(self.compressed_bytes)
             .max(mesh_bytes)
+            .max(self.skies.stored)
             .max(self.atlas_bytes);
         if size > MAX_PACKAGED_BYTES && self.model_stored == largest {
             write!(
                 f,
                 "\nmodels: remove unused tracks or simplify animation keys"
+            )?;
+        } else if size > MAX_PACKAGED_BYTES
+            && self.skies.stored == largest
+            && let Some(sky) = self.skies.assets.iter().max_by_key(|s| s.compiled)
+        {
+            write!(
+                f,
+                "\nax.toml [skies.{}]: reduce face dimensions of the largest compiled sky or remove unused skies",
+                sky.id
             )?;
         } else if size > MAX_PACKAGED_BYTES && self.atlas_bytes == largest {
             write!(
@@ -620,7 +659,7 @@ fn pack_atlases(
         let bytes = artwork_file(project, name, "atlas", *remaining)?;
         *remaining -= bytes.len();
         let mut grid = None;
-        // Atlas pixels are stored raw in development envelopes 8 through 10.
+        // Atlas pixels are stored raw.
         let workspace = IMPORT_WORKSPACE - total;
         let pixels = gltf::png::decode(&bytes, &mut grid, workspace, MAX_PACKAGED_BYTES)
             .map_err(|e| format!("{name}: {e}"))?;
@@ -665,7 +704,7 @@ pub struct SourceLimits {
     pub input_bytes: usize,
     pub code_bytes: usize,
     pub extra_media: usize,
-    /// Combined mesh, sidecar and atlas inputs, independent of buffered audio.
+    /// Combined mesh, sidecar, sky and atlas inputs, independent of buffered audio.
     pub artwork_bytes: usize,
     /// Streaming PCM can be larger than the buffered media allowance.
     pub pcm_bytes: usize,
@@ -704,6 +743,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         trackers,
         streams,
         atlases,
+        skies,
         mesh,
         scene,
         ..
@@ -732,6 +772,9 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     .map_err(|e| e.detail)?;
     let trackers = trackers::pack(project, trackers, limit, &mut modules)?;
     let mut remaining = limits.artwork_budget().min(document::remaining_input());
+    let mut environments = Vec::new();
+    let skies = skies::pack(project, &skies, &mut remaining, Some(&mut environments))
+        .map_err(|e| e.detail)?;
     let mut sheets = Vec::new();
     let mut costs = Vec::new();
     let atlas_bytes = pack_atlases(
@@ -753,7 +796,9 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     }
 
     let mut bytes = b"AXCR".to_vec();
-    let envelope: u16 = if !effects.is_empty() {
+    let envelope: u16 = if !environments.is_empty() {
+        11
+    } else if !effects.is_empty() {
         10
     } else if !directory.is_empty() {
         9
@@ -781,6 +826,13 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     bytes.extend(expanded);
     bytes.extend_from_slice(&compressed);
 
+    if envelope >= 11 {
+        bytes.extend(word(environments.len())?);
+        bytes.extend(environments);
+        if effects.is_empty() {
+            bytes.extend([0; 4]);
+        }
+    }
     bytes.extend(effects);
     if envelope >= 7 && audio.is_empty() {
         bytes.extend([0; 4]);
@@ -817,6 +869,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     }
     let model_stored = bytes.len() - at;
     let report = Report {
+        skies,
         atlas_bytes,
         primitive_count,
         model_bytes,
@@ -990,6 +1043,7 @@ struct Prepared {
 }
 
 struct Declarations {
+    skies: skies::Inputs,
     atlases: Vec<(u32, String)>,
     trackers: trackers::Inputs,
     streams: streams::Inputs,
@@ -1015,8 +1069,10 @@ fn check_asset_ids(
     root: &toml_edit::Table,
     mesh: Option<&str>,
 ) -> Result<(), Diagnostic> {
-    let tables = ["meshes", "models", "trackers", "streams", "samples"]
-        .map(|kind| (kind, root.get(kind).and_then(Item::as_table)));
+    let tables = [
+        "meshes", "models", "trackers", "streams", "samples", "skies",
+    ]
+    .map(|kind| (kind, root.get(kind).and_then(Item::as_table)));
     for (i, &(kind, table)) in tables.iter().enumerate() {
         let Some(table) = table else { continue };
         for (id, _) in table {
@@ -1069,6 +1125,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 | "meshes"
                 | "models"
                 | "atlases"
+                | "skies"
                 | "mesh_source"
                 | "trackers"
                 | "streams"
@@ -1164,6 +1221,12 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         }
     }
     mesh.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    let skies = root
+        .get("skies")
+        .map(skies::parse)
+        .transpose()
+        .map_err(|e| field("skies", &e))?
+        .unwrap_or_default();
     let mut atlases = Vec::new();
     if let Some(item) = root.get("atlases") {
         let invalid = || {
@@ -1313,6 +1376,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     // explicitly empty schema 2 declaration is distinct from an absent one.
     let Some(item) = root.get("actions") else {
         return Ok(Declarations {
+            skies,
             atlases,
             actions: None,
             streams,
@@ -1360,6 +1424,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         bytes.extend(bitcode::encode(&(name, kind as u8)));
     }
     Ok(Declarations {
+        skies,
         atlases,
         actions: Some(schema),
         streams,

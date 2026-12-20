@@ -41,6 +41,8 @@ harness = false
 [dependencies]
 ax-graphics = { path = "crates/ax-graphics" }
 ax-tracker = { path = "crates/ax-tracker" }
+# Offline GGX convolution over our six linear cube faces.
+assetc-ibl = "=0.9.0"
 # Match the glTF tangent basis at export using the same math on both hosts.
 bevy_mikktspace = { version = "=1.0.0", default-features = false }
 glam = "0.33"
