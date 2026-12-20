@@ -1973,11 +1973,14 @@ fn paired_frames() -> Result<()> {
         .unwrap()
         .copy(&pulse)?;
     let mut bank = App::start(Some(&pulse))?;
-    for op in ["test", "nextCase", "nextCase", "frames", "case"] {
+    for op in ["test", "nextCase", "nextCase", "frames", "suite"] {
         command(&mut bank, op)?;
     }
     let passed = report(&mut bank)?;
-    assert!(passed.contains("bank passed"), "{passed}");
+    for case in ["guard", "dodge", "bank", "crossfire"] {
+        assert!(passed.contains(&format!("{case} passed")), "{passed}");
+    }
+    assert!(bank.tests.comparison.is_some());
     let good = root.join(
         passed
             .lines()
@@ -2010,6 +2013,18 @@ fn paired_frames() -> Result<()> {
     command(&mut bank, "case")?;
     assert!(report(&mut bank)?.contains("bank passed"));
     assert!(!good.exists() && !old.unwrap().exists());
+    // The last case fails after the successful bank capture. It has no pictures.
+    let spec = pulse.join("tests.json");
+    let mut suite: serde_json::Value = serde_json::from_slice(&fs::read(&spec)?)?;
+    suite["scenarios"][3]["replay"]["checks"][0][1][0] = serde_json::json!(99);
+    fs::write(&spec, serde_json::to_vec(&suite)?)?;
+    command(&mut bank, "reload")?;
+    for op in ["suite", "replay"] {
+        command(&mut bank, op)?;
+        let failure = report(&mut bank)?;
+        assert!(failure.contains("crossfire failed: tick 0"), "{failure}");
+        assert!(bank.point("compare").is_err());
+    }
     fs::write(
         &frames,
         // An earlier passing assertion at the same coordinate must not mask this failure in Compare.
