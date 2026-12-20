@@ -25,6 +25,29 @@ Owner decision for [#657](https://github.com/nethercore-systems/nethercore-ax/is
 
 Game material tables default to white base, opacity 1, AO 1, roughness 0.8, metallic 0 and dielectric specular 1. Imported materials follow glTF defaults, including roughness and metallic 1. Combine occlusion with roughness and metallic when the UVs, transforms and sampling agree. A shared base and emissive image can use one layer. Optional specular maps remain tracked in [#61](https://github.com/nethercore-systems/nethercore-ax/issues/61).
 
+### AX glTF material profile
+
+Owner decision for [#61](https://github.com/nethercore-systems/nethercore-ax/issues/61) and [#655](https://github.com/nethercore-systems/nethercore-ax/issues/655). Keep one standard lit surface and an unlit path. Artists can author ordinary finishes in Blender without writing shaders. A cartridge can still use the shader hooks below for its own effects. See [current import support](../luau-reference.md#use-a-blender-material) for what works today.
+
+The approved [glTF extensions](https://github.com/KhronosGroup/glTF/blob/main/extensions/README.md) for this profile are limited to the following six.
+
+| Extension | AX behavior |
+| --- | --- |
+| `KHR_materials_unlit` | Draw base color with the authored alpha mode, independent of scene lighting. |
+| `KHR_texture_transform` | Preserve each texture's UV selection, offset, rotation and scale. Bake when equivalent. Diagnose unsupported UV sets. |
+| `KHR_materials_variants` | Select alternate material assignments on the same geometry. Keep the original assignments as the default. |
+| `KHR_materials_emissive_strength` | Scale independent linear emission. |
+| `KHR_materials_specular` | Apply optional dielectric strength (linear alpha) and color (sRGB) maps and their factors. Preserve the existing default reflection when omitted. |
+| `KHR_materials_transmission` | Use the factor and optional texture for thin glass. Keep the dielectric index of refraction (IOR) fixed at **1.5** across AX. |
+
+[Thin glass](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_materials_transmission/README.md) transmits light through a surface with no simulated interior. Alpha controls coverage independently. A pane can use `OPAQUE` coverage and full transmission while retaining angle-dependent reflections. Base color tints transmitted light and roughness blurs the view through the pane. Zero transmission preserves the ordinary material. Never convert transmission to reduced alpha.
+
+Workshop [procedural textures](https://github.com/nethercore-systems/nethercore-ax/issues/354) use these same channels whether generated at load or explicitly baked. For example, noise can vary the roughness of a frosted pane while transmission stays constant. A patterned transmission map uses linear red, independent of base alpha. Keep unused maps optional. Preview and Console must agree without a separate noise shader or a required bake.
+
+Qualify the original lens, storefront and chiller door in #655 through refresh, preview, export and ROM-only Console play. Compare against plain and alpha-blended controls from both sides. Measure per-view time and memory with glass enabled and absent. Document overlap, depth and shadow behavior. Leave the rendering technique open.
+
+**Outside the AX standard material** are adjustable IOR (`KHR_materials_ior`), clearcoat, sheen, anisotropy, iridescence, diffuse transmission, volume and dispersion. AX does not simulate thickness-dependent absorption, bulk refraction, optical focusing or caustics. Report unsupported material extensions by name and affected material instead of silently changing the finish. Importing authored lights (`KHR_lights_punctual`) is outside this profile. Existing Game light APIs are unchanged.
+
 ## Permanent shader domains
 
 Hook names below explain roles; they are not frozen signatures or file syntax. All hooks are optional where a standard draw exists. Defaults require no custom code.
