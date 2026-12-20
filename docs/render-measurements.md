@@ -313,13 +313,24 @@ alpha times factor and vertex alpha against the cutoff. Equality passes.
 A survivor writes opaque color and depth. A discarded fragment writes
 neither. A two-sided back reverses the mapped normal.
 A one-sided back contributes neither color nor depth. A reflection in the
-world transform reverses winding too. Use unit normal scale and AO strength.
+world transform reverses winding too. Apply [normal scale](https://github.com/KhronosGroup/glTF/blob/main/specification/2.0/schema/material.normalTextureInfo.schema.json)
+to tangent-space X and Y after sampling and before normalization. Zero
+leaves the geometric or interpolated direction. For [occlusion strength](https://github.com/KhronosGroup/glTF/blob/main/specification/2.0/schema/material.occlusionTextureInfo.schema.json),
+mix white toward sampled red by the strength. Both default to one.
 Optional occlusion supplies R. Absent AO, roughness and metallic samples use
 255. Decode emissive RGB from sRGB, ignoring alpha, then multiply by
 linear `emissiveFactor` (default black) and
 [`KHR_materials_emissive_strength`](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_emissive_strength)
 (default one). Without a map the factor needs no texture. Pure black paint
 can carry a bright sign. Neither vertex color nor AO changes its light.
+
+The optional [glTF specular extension](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_specular)
+multiplies the color factor by linearized texture RGB and the strength
+factor by texture alpha. At fixed IOR 1.5, clamp 0.04 times the tint to one,
+then multiply by strength. Use strength alone at grazing incidence.
+Apply this weighting to direct highlights and the filtered sky. The largest
+dielectric reflection channel determines how much light remains for diffuse
+color and transmission. A fully metallic surface is unaffected.
 
 [Per-instance glow](luau-reference.md#use-a-blender-material) adds evaluated paint
 times strength to imported emission. A replacement table supplies its own factors.
@@ -336,7 +347,7 @@ materials may share the same images while keeping their own filters. Inspect
 `material.min_linear` is present. With one level AX uses the
 [glTF fallback](https://github.com/KhronosGroup/glTF/blob/main/specification/2.0/Specification.adoc#samplers)
 for mip filters. 9984 and 9986 use nearest, 9985 and 9987 use linear.
-Omitted filters default to linear. Base and emissive RGB decode from sRGB before
+Omitted filters default to linear. Base, emissive and specular RGB decode from sRGB before
 filtering. Alpha, ORM and normal samples are linear. No unused images,
 textures or samplers.
 

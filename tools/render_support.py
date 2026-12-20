@@ -124,7 +124,7 @@ def verify(folder, report, cases, backend, window, mapped, *, imported=False, an
     assert g['mesh_uploads'] == 1 and g['mesh_bytes'] == 8*(96 if animated else 64)+12*4
     layers = 4 if imported else 9 if mapped else 0
     assert g['image_bytes'] == layers*16 and g['image_staging'] == layers*2*256
-    uniform = 6*32 if transformed else 0
+    uniform = 288 if transformed else 0
     assert g.get('material_bytes',0) == uniform
     assert g['upload_charges']['planned_graphics']['live'] == g['mesh_bytes']+g['image_bytes']+uniform
     assert g['upload_charges']['temporary']['live'] >= g['mesh_bytes']+g['image_staging']+uniform
@@ -164,8 +164,8 @@ def verify(folder, report, cases, backend, window, mapped, *, imported=False, an
         # Each mapped view has a discarded tile and four draws sharing one tile.
         visible = f['instances'] - (8 if mapped and not imported else 0)
         assert covered == visible*(h//8)**2
-        loads = (covered//visible)*sum(n*draws for n,draws in enumerate(f['draws_by_map_count']))
-        print(i+1,w,tick,'covered/loads, HDR bad/max ratio, display max, submit/gpu ns',covered,loads,bad,round(worst,5),error['maximum'],f['submit_ns'],f['gpu_ns'],flush=True)
+        slots = (covered//visible)*sum(n*draws for n,draws in enumerate(f['draws_by_map_count']))
+        print(i+1,w,tick,'covered/assigned slots, HDR bad/max ratio, display max, submit/gpu ns',covered,slots,bad,round(worst,5),error['maximum'],f['submit_ns'],f['gpu_ns'],flush=True)
         assert bad == error['bad_channels'] == 0, error
         for fault,(_,offset,wrong) in witnesses.items():
             assert not close(struct.unpack_from('<4e',data,offset),wrong), fault

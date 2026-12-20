@@ -48,14 +48,22 @@ pub struct Mesh {
     indices: w::Buffer,
     count: u32,
     images: Option<SurfaceImages>,
+    uniform: Option<MaterialBinding>,
     pub imported: Option<(Material, Surface)>,
+}
+
+// Retain the logical slot count with the binding. The host releases the
+// source material and pixels once the installation is ready.
+#[derive(PartialEq)]
+struct MaterialBinding {
+    buffer: w::Buffer,
+    slots: usize,
 }
 
 // The sampler belongs to the finish. Two draws can instance together
 // only when both texture views and the sampling rules agree.
 #[derive(PartialEq)]
 struct SurfaceImages {
-    transforms: Option<w::Buffer>,
     data: w::TextureView,
     color: w::TextureView,
     sampler: w::Sampler,
@@ -78,6 +86,10 @@ impl Mesh {
             .unwrap_or_else(|| (Material::new([1.; 3], 0.8, 0.).unwrap(), Surface::default()))
     }
     /// The bound array includes layers shared from another finish.
+    pub fn assigned_maps(&self) -> usize {
+        self.material().1.assigned_maps() + self.uniform.as_ref().map_or(0, |u| u.slots)
+    }
+
     pub fn image_layers(&self) -> u32 {
         self.images
             .as_ref()
@@ -99,6 +111,7 @@ impl Mesh {
         self.vertices == other.vertices
             && self.indices == other.indices
             && self.images == other.images
+            && self.uniform == other.uniform
     }
 
     fn buffers(device: &w::Device, geometry: Geometry<'_>) -> Self {
@@ -120,6 +133,7 @@ impl Mesh {
             indices,
             count,
             images: None,
+            uniform: None,
             imported: None,
         }
     }
@@ -148,7 +162,8 @@ impl Surface {
     pub const DOUBLE_SIDED: u32 = 4;
     pub const MASK: u32 = 8;
     pub const ADDITIVE: u32 = 16;
-    pub const TRANSFORM_UV: u32 = 32;
+    /// The draw uses this mesh's authored coordinates and reflectance.
+    pub const AUTHORED: u32 = 32;
     pub const UNLIT: u32 = 64;
 
     // Low byte is the mode, then a one-based layer, then a UNORM16
@@ -506,8 +521,16 @@ fn program(device: &w::Device) -> (w::ShaderModule, ForwardBindings) {
     )
 }
 
-/// One affine row pair per texture. Aligned for the fragment uniform.
-pub type TextureRows = [[[f32; 4]; 2]; 6];
+/// Optional immutable material data. Keep the ordinary draw record unchanged.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct MaterialUniform {
+    pub uv: [[[f32; 4]; 2]; 8],
+    pub specular: [f32; 4],
+    pub specular_maps: [u32; 2],
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
+}
 
 /// An installation's variants all use the same shader and target formats.
 /// The selected entry points and stride uniquely determine the vertex layout.
@@ -515,7 +538,7 @@ pub struct MeshPipelines<'a> {
     device: &'a w::Device,
     shader: Option<(w::ShaderModule, ForwardBindings)>,
     samplers: std::collections::BTreeMap<[bool; 2], w::Sampler>,
-    transforms: std::collections::BTreeMap<[[[u32; 4]; 2]; 6], w::Buffer>,
+    materials: std::collections::BTreeMap<[[u32; 4]; 18], w::Buffer>,
     variants: std::collections::BTreeMap<(&'static str, &'static str, u64), MeshRenderer>,
 }
 
@@ -525,7 +548,7 @@ impl<'a> MeshPipelines<'a> {
             device,
             shader: None,
             samplers: Default::default(),
-            transforms: Default::default(),
+            materials: Default::default(),
             variants: Default::default(),
         }
     }
@@ -535,7 +558,26 @@ impl<'a> MeshPipelines<'a> {
     }
 
     pub fn material_bytes(&self) -> usize {
-        self.transforms.len() * size_of::<TextureRows>()
+        self.materials.len() * size_of::<MaterialUniform>()
+    }
+
+    fn uniform(&mut self, data: &MaterialUniform) -> MaterialBinding {
+        let buffer = self
+            .materials
+            .entry(bytemuck::cast(*data))
+            .or_insert_with(|| {
+                buffer(
+                    self.device,
+                    "mesh material",
+                    bytemuck::bytes_of(data),
+                    w::BufferUsages::UNIFORM,
+                )
+            })
+            .clone();
+        MaterialBinding {
+            buffer,
+            slots: data.specular_maps.into_iter().filter(|&i| i != 0).count(),
+        }
     }
 
     /// XYZ or XYZ followed by four joint indices and weights.
@@ -553,14 +595,25 @@ impl<'a> MeshPipelines<'a> {
         (renderer, Mesh::buffers(self.device, geometry))
     }
     /// Little-endian XYZ and normal, with u32 triangle indices.
-    pub fn smooth(&mut self, geometry: Geometry<'_>) -> (MeshRenderer, Mesh) {
+    pub fn smooth(
+        &mut self,
+        geometry: Geometry<'_>,
+        data: Option<&MaterialUniform>,
+    ) -> (MeshRenderer, Mesh) {
         const STRIDE: usize = 24;
+        let mut mesh = Mesh::buffers(self.device, geometry);
+        mesh.uniform = data.map(|m| self.uniform(m));
+        let fragment = if data.is_some() {
+            "authored_solid"
+        } else {
+            "fragment"
+        };
         let renderer = self.with_layout(
-            ("vertex", "fragment"),
+            ("vertex", fragment),
             STRIDE as u64,
             &w::vertex_attr_array![0=>Float32x3,1=>Float32x3],
         );
-        (renderer, Mesh::buffers(self.device, geometry))
+        (renderer, mesh)
     }
     /// One retained array. The host can fill it in several bounded transfers.
     pub fn material_image(&self, size: w::Extent3d) -> w::Texture {
@@ -583,11 +636,12 @@ impl<'a> MeshPipelines<'a> {
         geometry: Geometry<'_>,
         images: Option<Layers<'_>>,
         linear: [bool; 2],
-        transforms: Option<&TextureRows>,
+        material: Option<&MaterialUniform>,
         skin: Skinning,
     ) -> (MeshRenderer, Mesh) {
         let device = self.device;
         let mut mesh = Mesh::buffers(device, geometry);
+        mesh.uniform = material.map(|m| self.uniform(m));
         mesh.images = images.map(|source| {
             let (data, color) = match source {
                 Layers::Shared(m) => {
@@ -621,21 +675,7 @@ impl<'a> MeshPipelines<'a> {
                     ..Default::default()
                 })
             });
-            let transforms = transforms.map(|rows| {
-                self.transforms
-                    .entry(bytemuck::cast(*rows))
-                    .or_insert_with(|| {
-                        buffer(
-                            device,
-                            "texture transforms",
-                            bytemuck::bytes_of(rows),
-                            w::BufferUsages::UNIFORM,
-                        )
-                    })
-                    .clone()
-            });
             SurfaceImages {
-                transforms,
                 data,
                 color,
                 sampler: sampler.clone(),
@@ -643,10 +683,11 @@ impl<'a> MeshPipelines<'a> {
         });
         let fragment = match (
             mesh.images.is_some(),
-            transforms.is_some(),
+            material.is_some(),
             linear == [false; 2],
         ) {
-            (false, _, _) => "fragment",
+            (false, false, _) => "fragment",
+            (false, true, _) => "authored_solid",
             (true, false, true) => "nearest",
             (true, false, false) => "mapped",
             (true, true, true) => "nearest_uv",
@@ -738,7 +779,7 @@ impl<'a> MeshPipelines<'a> {
                 clamp: 0.,
             };
             let cast = match entries.1 {
-                "fragment" => "cast_solid",
+                "fragment" | "authored_solid" => "cast_solid",
                 "nearest" | "mapped" => "cast_mapped",
                 "nearest_uv" | "mapped_uv" => "cast_uv",
                 _ => unreachable!(),
@@ -765,7 +806,7 @@ impl<'a> MeshPipelines<'a> {
 impl MeshRenderer {
     pub fn smooth(device: &w::Device, vertices: &[u8], indices: &[u8]) -> (Self, Mesh) {
         assert!(vertices.len().is_multiple_of(24) && indices.len().is_multiple_of(12));
-        MeshPipelines::new(device).smooth(Geometry::Upload(vertices, indices))
+        MeshPipelines::new(device).smooth(Geometry::Upload(vertices, indices), None)
     }
 
     /// Returns the number of indexed batches recorded (one bind group each).
@@ -1258,10 +1299,13 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             entries[count + 1] = entry(3, w::BindingResource::TextureView(&images.color));
             entries[count + 2] = entry(4, w::BindingResource::Sampler(&images.sampler));
             count += 3;
-            if let Some(uv) = &images.transforms {
-                entries[count] = entry(11, uv.as_entire_binding());
-                count += 1;
-            }
+        }
+        // The untextured shadow path only needs geometry and coverage.
+        if let Some(data) = &mesh.uniform
+            && (!self.caster || mesh.images.is_some())
+        {
+            entries[count] = entry(11, data.buffer.as_entire_binding());
+            count += 1;
         }
         if let Some(poses) = palette {
             entries[count] = entry(1, poses.as_entire_binding());

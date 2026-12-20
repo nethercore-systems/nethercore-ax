@@ -721,6 +721,7 @@ fn unsupported_extension(root: &Value, name: Option<&str>, required: bool) -> St
 const STRENGTH: &str = "KHR_materials_emissive_strength";
 const TRANSMISSION: &str = "KHR_materials_transmission";
 const UNLIT: &str = "KHR_materials_unlit";
+const SPECULAR: &str = "KHR_materials_specular";
 const UV: &str = "KHR_texture_transform";
 
 fn declared(root: &Value, name: &str) -> bool {
@@ -738,7 +739,8 @@ fn parse(text: &str) -> Result<Document, String> {
             .filter(|a| !a.is_empty())
             .ok_or("invalid glTF extension declaration")?;
         for (i, value) in names.iter().enumerate() {
-            let Some(name @ (STRENGTH | TRANSMISSION | UNLIT | UV)) = value.as_str() else {
+            let Some(name @ (STRENGTH | TRANSMISSION | UNLIT | SPECULAR | UV)) = value.as_str()
+            else {
                 return Err(unsupported_extension(
                     &raw,
                     value.as_str(),
@@ -801,7 +803,9 @@ fn parse(text: &str) -> Result<Document, String> {
                             let extensions = v.as_object().ok_or("invalid glTF extensions")?;
                             for (name, value) in extensions {
                                 let placement = match name.as_str() {
-                                    STRENGTH | TRANSMISSION | UNLIT if site == "materials" => true,
+                                    STRENGTH | TRANSMISSION | UNLIT | SPECULAR => {
+                                        site == "materials"
+                                    }
                                     UV => matches!(
                                         site,
                                         "baseColorTexture"
@@ -810,8 +814,9 @@ fn parse(text: &str) -> Result<Document, String> {
                                             | "occlusionTexture"
                                             | "emissiveTexture"
                                             | "transmissionTexture"
+                                            | "specularColorTexture"
+                                            | "specularTexture"
                                     ),
-                                    STRENGTH | TRANSMISSION | UNLIT => false,
                                     _ => {
                                         return Err(unsupported_extension(root, Some(name), false));
                                     }
@@ -843,6 +848,8 @@ fn parse(text: &str) -> Result<Document, String> {
                         | "occlusionTexture"
                         | "emissiveTexture"
                         | "transmissionTexture"
+                        | "specularColorTexture"
+                        | "specularTexture"
                             if !v.is_object() =>
                         {
                             return Err("expected named objects, no nulls".into());

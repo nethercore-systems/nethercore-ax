@@ -135,6 +135,7 @@ struct LayerKey {
     normal: Option<usize>,
     emission: Option<usize>,
     transmission: Option<usize>,
+    specular: [Option<usize>; 2],
 }
 
 pub(super) struct Paint {
@@ -181,6 +182,7 @@ struct Maps<'a> {
     textures: Vec<bool>,
     samplers: Vec<bool>,
     decoded: Vec<Vec<[u8; 4]>>,
+    opaque: Vec<Option<bool>>,
     sizes: Vec<Option<[u32; 2]>>,
     factors: Vec<SourceFactors>,
     layers: std::collections::BTreeMap<LayerKey, usize>,
@@ -223,6 +225,7 @@ impl Document {
             samplers: vec![false; self.samplers.len()],
             sizes: vec![None; images.len()],
             decoded: vec![Vec::new(); images.len()],
+            opaque: vec![None; images.len()],
             factors,
             layers: Default::default(),
         };
@@ -306,13 +309,21 @@ impl Document {
             .is_some_and(|e| e.unlit.is_some());
         let p = &material.pbr_metallic_roughness;
         let authored = &self.raw["materials"][index];
-        for (slot, field) in [("normalTexture", "scale"), ("occlusionTexture", "strength")] {
-            if !unlit
-                && let Some(value) = authored[slot].get(field)
-                && value.as_f64() != Some(1.)
-            {
-                return Err(format!("{slot} {field} {value}; use 1").into());
-            }
+        let normal_scale = material
+            .normal_texture
+            .as_ref()
+            .filter(|_| !unlit)
+            .map_or(1., |m| m.scale);
+        if !normal_scale.is_finite() {
+            return Err("normalTexture scale must be finite".into());
+        }
+        let occlusion_strength = material
+            .occlusion_texture
+            .as_ref()
+            .filter(|_| !unlit)
+            .map_or(1., |m| m.strength.0);
+        if !(0.0..=1.).contains(&occlusion_strength) {
+            return Err("occlusionTexture strength must be in [0,1]".into());
         }
         let raw = &authored["pbrMetallicRoughness"];
         let base_factor = numbers(raw.get("baseColorFactor"), [1.; 4])
@@ -360,6 +371,7 @@ impl Document {
         let mut grid = None;
         let mut uv_set = None;
         let mut transforms = mesh::TextureTransforms::IDENTITY;
+        let spec = &authored["extensions"][super::SPECULAR];
         let infos = [
             &raw["baseColorTexture"],
             &raw["metallicRoughnessTexture"],
@@ -367,6 +379,8 @@ impl Document {
             &authored["emissiveTexture"],
             &authored["extensions"][super::TRANSMISSION]["transmissionTexture"],
             &authored["occlusionTexture"],
+            &spec["specularColorTexture"],
+            &spec["specularTexture"],
         ];
         let mut resolve = |slot: usize,
                            index: usize,
@@ -438,6 +452,20 @@ impl Document {
             .map_or(Ok(None), |m| {
                 resolve(4, m.index.value(), m.tex_coord, !unlit)
             })?;
+        let specular = material
+            .extensions
+            .as_ref()
+            .and_then(|e| e.specular.as_ref());
+        let tint = specular
+            .and_then(|s| s.specular_color_texture.as_ref())
+            .map_or(Ok(None), |m| {
+                resolve(6, m.index.value(), m.tex_coord, !unlit)
+            })?;
+        let reflection = specular
+            .and_then(|s| s.specular_texture.as_ref())
+            .map_or(Ok(None), |m| {
+                resolve(7, m.index.value(), m.tex_coord, !unlit)
+            })?;
         let mut factor = [0.; 3];
         let decoded = &maps.decoded;
         let factors = maps.factors.get(index).filter(|_| !unlit);
@@ -505,6 +533,60 @@ impl Document {
                 map,
             }
         });
+        // A layer may supply tint (RGB), strength (A), or both. OPAQUE
+        // paint and emission discard source alpha, so matching the source
+        // image alone does not prove that the strength survived.
+        let mut packed = [None; 2];
+        let specular = if let Some(s) = specular.filter(|_| !unlit) {
+            let factor = s.specular_factor.0;
+            let color = s.specular_color_factor.0;
+            if spec
+                .get("specularFactor")
+                .is_some_and(|v| !v.as_f64().is_some_and(|n| (0.0..=1.).contains(&n)))
+            {
+                return Err("specularFactor must be in [0,1]".into());
+            }
+            if !color.into_iter().all(|c| c.is_finite() && c >= 0.) {
+                return Err("specularColorFactor requires finite nonnegative RGB".into());
+            }
+            let color_map = tint.map_or(0, |i| {
+                for (source, slot) in [base, mr.filter(|_| mr == ao), normal, emission]
+                    .into_iter()
+                    .zip(slots)
+                {
+                    if source == Some(i) {
+                        return slot;
+                    }
+                }
+                packed[0] = Some(i);
+                count as u32 + 1
+            });
+            let map = reflection.map_or(0, |i| {
+                if normal == Some(i) {
+                    return slots[2];
+                }
+                if base == Some(i) && !opaque {
+                    return slots[0];
+                }
+                if (base == Some(i) || emission == Some(i))
+                    && *maps.opaque[i].get_or_insert_with(|| decoded[i].iter().all(|p| p[3] == 255))
+                {
+                    return if base == Some(i) { slots[0] } else { slots[3] };
+                }
+                packed[1] = Some(i);
+                count as u32 + 1
+            });
+            count += usize::from(packed != [None; 2]);
+            let s = mesh::Specular {
+                color,
+                factor,
+                color_map,
+                map,
+            };
+            (s != mesh::Specular::DEFAULT).then_some(s)
+        } else {
+            None
+        };
         let mut color = base_factor.map(|v| v as f32);
         if opaque {
             color[3] = 1.;
@@ -529,6 +611,9 @@ impl Document {
             unlit,
             alpha_cutoff,
             transmission,
+            specular,
+            normal_scale,
+            occlusion_strength,
             metallic,
             roughness,
             maps: slots,
@@ -555,6 +640,7 @@ impl Document {
             normal,
             emission: separate,
             transmission: extra,
+            specular: packed,
         };
         paint.layer_source = *maps.layers.entry(key).or_insert(index);
         if paint.layer_source != index {
@@ -614,6 +700,13 @@ impl Document {
             let mut pixels = copy(Some(i))?;
             for pixel in &mut pixels {
                 *pixel = [pixel[0], 0, 0, 255];
+            }
+            layers.push(pixels);
+        }
+        if packed != [None; 2] {
+            let mut pixels = copy(packed[0])?;
+            for (i, pixel) in pixels.iter_mut().enumerate() {
+                pixel[3] = packed[1].map_or(255, |id| decoded[id][i][3]);
             }
             layers.push(pixels);
         }

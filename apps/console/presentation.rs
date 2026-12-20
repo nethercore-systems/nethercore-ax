@@ -1754,21 +1754,21 @@ impl<'a> Scene<'a> {
                 let name = format!("frame-{}.rgba16f", self.submissions);
                 files::publish_bytes(proof.dir, &name, hdr).map_err(|_| fault("frame_write"))?;
                 metrics["standard_draws"] = json!(standard);
-                let mut samples = [0usize; 6];
+                let mut samples = [0usize; 8];
                 for draw in views
                     .iter()
                     .flat_map(|v| &v.meshes)
                     .filter(|d| d.is_standard())
                 {
-                    let surface = if draw.rgb.is_none() {
-                        self.assets[draw.asset].part.mesh.material().1
+                    let slots = if draw.rgb.is_none() {
+                        self.assets[draw.asset].part.mesh.assigned_maps()
                     } else {
-                        draw.color_surface()
+                        draw.color_surface().assigned_maps()
                     };
-                    samples[surface.assigned_maps()] += 1;
+                    samples[slots] += 1;
                 }
-                // Retain the original histogram for frames without five-map draws.
-                let bins = if samples[5] == 0 { 5 } else { 6 };
+                // Always show the core slots, then any assigned extension maps.
+                let bins = samples.iter().rposition(|&n| n > 0).unwrap_or(0).max(4) + 1;
                 metrics["draws_by_map_count"] = json!(&samples[..bins]);
                 metrics["hdr"] = json!({"path":name,"bytes":hdr.len(),"stride":hdr_stride,"sha256":files::hash(hdr)});
             }

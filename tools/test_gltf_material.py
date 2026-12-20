@@ -334,6 +334,29 @@ class MaterialImport(unittest.TestCase):
                 self.assertEqual(m['transmission'], dict(factor=.75, map=layer))
                 self.assertEqual(m['alpha_cutoff'], .25)
                 self.assertEqual(m['emissive'], [2]*3)
+            # Tint and strength use different channels of the same finish.
+            # The strength in an emissive PNG must survive alpha removal.
+            spec = 'KHR_materials_specular'
+            doc['extensionsUsed'].append(spec)
+            doc['materials'][0]['normalTexture']['scale'] = .15299999713897705
+            doc['materials'][0]['occlusionTexture']['strength'] = .5
+            paint = doc['materials'][0]['extensions']
+            paint[spec] = dict(specularColorFactor=[2,1,.5], specularFactor=.25,
+                               specularColorTexture=dict(index=0),specularTexture=dict(index=4))
+            pane['transmissionTexture']['index'] = 1
+            mesh = inspect()
+            self.assertEqual(mesh['images']['rgba8_bytes'], 6*16)
+            self.assertAlmostEqual(mesh['material']['normal_scale'], .153)
+            self.assertEqual(mesh['material']['occlusion_strength'], .5)
+            self.assertEqual(mesh['material']['specular'],
+                             dict(factor=.25,color=[2,1,.5],color_map=1,map=6))
+            good = out.read_bytes()
+            for key, value in [('specularFactor',1.1),('specularColorFactor',[0,-1,1])]:
+                paint[spec][key] = value
+                save()
+                self.assertEqual(export(DEVKIT,src,out,key), good)
+                del paint[spec][key]
+            del paint[spec]
             del pane['transmissionFactor']
             self.assertNotIn('transmission', inspect()['material'])
             good = out.read_bytes()
@@ -779,11 +802,11 @@ class MaterialImport(unittest.TestCase):
         borrower['occlusionTexture']['extensions'] = {uv:dict(offset=[.5,0])}
         asset.write_bytes(json.dumps(doc).encode())
         r = subprocess.run([exe, 'export', source, out], check=True, capture_output=True)
-        self.assertIn(b'planned_gpu=1376', r.stdout)
+        self.assertIn(b'planned_gpu=1472', r.stdout)
         first, second = json.loads(subprocess.check_output([exe, 'inspect', 'rom', out]))['meshes']
         self.assertNotIn('uv', first['material'])
         self.assertEqual(second['layer_source'], 1)
-        base, mr, _, _, _, ao = second['material']['uv']
+        base, mr, _, _, _, ao, _, _ = second['material']['uv']
         self.assertEqual(base, dict(offset=[0,0], rotation=.25, scale=[-1,1]))
         self.assertEqual(mr['offset'], [0,0])
         self.assertEqual(ao['offset'], [.5,0])
@@ -1002,6 +1025,20 @@ def cutout_cells(root, console, exporter):
         frame = item['frame']
         assert frame['draws_by_map_count'] == [0,0,0,0,0,2], frame['draws_by_map_count']
 
+    # Seven assigned maps can share four layers. Check appearance as
+    # well as the assignment count after the CPU image storage is gone.
+    spec = 'KHR_materials_specular'
+    doc['extensionsUsed'].append(spec)
+    doc['materials'][0]['extensions'][spec] = dict(
+        specularColorTexture=dict(index=0), specularTexture=dict(index=0), specularFactor=.5)
+    (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
+    subprocess.run([exporter,'export',source,root/'game.axrom'],check=True)
+    coated = run_pickup(console,root,mode='check-texture',out='coated',backend='Vulkan')
+    assert coated['graphics']['image_bytes'] == report['graphics']['image_bytes'] == 4*16
+    for old,new in zip(report['artifacts'],coated['artifacts'],strict=True):
+        assert new['frame']['draws_by_map_count'] == [0,0,0,0,0,0,0,2]
+        assert old['frame']['hdr']['sha256'] != new['frame']['hdr']['sha256']
+
     # Same white flare, behind cyan glass for seat one and in front for seat two.
     for key in ('samplers', 'textures', 'images'):
         del doc[key]
@@ -1066,7 +1103,7 @@ def capture(root, animated=False):
                 assert trace == baseline
             frames = verify(play/mode,result,cases[edited],'Vulkan',False,True,imported=True,animated=animated)
             if not edited and not packed:
-                # Swap only the occlusion columns and shift that map back by
+                # Swap the occlusion columns and shift that map back by
                 # half a repeat. The original HDR oracle still applies, even
                 # though metallic and roughness occupy the same uploaded layer.
                 doc = json.loads((source/'mesh.gltf').read_bytes())
@@ -1074,6 +1111,11 @@ def capture(root, animated=False):
                 doc['extensionsUsed'] = [uv]
                 doc['materials'][0]['occlusionTexture']['extensions'] = {uv:dict(offset=[.5,0])}
                 (source/'image3.png').write_bytes(png([AO[i ^ 1] for i in range(4)]))
+                # Flip tangent XY twice. The stored image and scale both
+                # matter to reconstruct the original rigid and skinned light.
+                doc['materials'][0]['normalTexture']['scale'] = -1
+                x,y,z,a = NORMAL
+                (source/'image2.png').write_bytes(png([(255-x,255-y,z,a)]*4))
                 (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
                 subprocess.run([exporter,'export',source,out],check=True)
                 shifted = root/'shifted'

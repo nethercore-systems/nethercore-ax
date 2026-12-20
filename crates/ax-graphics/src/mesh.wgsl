@@ -21,11 +21,27 @@ struct Factors {
 @group(0) @binding(9) var sky_sampler: sampler;
 @group(0) @binding(10) var backdrop: texture_2d<f32>;
 struct UvTransform { u: vec4f, v: vec4f }
-struct TextureTransforms {
+struct MaterialUniform {
     base: UvTransform, orm: UvTransform, normal: UvTransform,
     emissive: UvTransform, glass: UvTransform, occlusion: UvTransform,
+    tint: UvTransform, strength: UvTransform,
+    specular: vec4f, specular_maps: vec2u,
+    normal_scale: f32, occlusion_strength: f32,
 }
-@group(0) @binding(11) var<uniform> transforms: TextureTransforms;
+@group(0) @binding(11) var<uniform> material: MaterialUniform;
+struct Settings {
+    specular: vec4f, maps: vec2u, has_specular: bool,
+    normal_scale: f32, occlusion_strength: f32,
+}
+const default_settings = Settings(vec4f(1), vec2u(0), false, 1, 1);
+
+fn settings(s: Surface) -> Settings {
+    if (s.flags_emissive.x & 32u) == 0u { return default_settings; }
+    let value = material.specular;
+    let maps = material.specular_maps;
+    return Settings(value, maps, any(value != vec4f(1)) || any(maps != vec2u(0)),
+                    material.normal_scale, material.occlusion_strength);
+}
 
 // Rotate the world ray into the space of the selected cube. A positive
 // world yaw turns a feature on +Z toward +X.
@@ -58,13 +74,20 @@ struct SkyVertex { @builtin(position) clip: vec4f, @location(0) ray: vec3f }
     return vec4f(environment(s.ray, 0.0), 1);
 }
 
+// RGB reflects at the material's metallic mix. W carries the strongest
+// dielectric channel, used for diffuse and transmitted energy by glTF specular.
+struct Fresnel { f0: vec4f, f90: vec4f, supplied: bool }
+fn remainder(f: Fresnel, reflected: vec4f) -> vec3f {
+    return 1 - select(reflected.rgb, vec3f(reflected.w), f.supplied);
+}
+
 // Analytic split-sum BRDF fit (Karis, Physically Based Shading on Mobile).
-fn reflected_fraction(f0: vec3f, rough: f32, nv: f32) -> vec3f {
+fn reflected_fraction(f: Fresnel, rough: f32, nv: f32) -> vec4f {
     let edge = min((1.0 - rough) * (1.0 - rough), exp2(-9.28 * nv));
     let grazing = 1.04 * (edge * (1.0 - rough) + 0.0425 - 0.0275 * rough);
     let scale = 1.04 - 0.572 * rough - grazing;
     let bias = grazing + 0.022 * rough - 0.04;
-    return max(vec3f(0), f0 * scale + bias);
+    return max(vec4f(0), f.f0 * scale + f.f90 * bias);
 }
 
 struct Instance {
@@ -157,7 +180,11 @@ fn overrides(s: Surface) -> Factors {
 }
 @fragment fn fragment(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let f = overrides(s);
-    return shade(s, f, vec4f(1), vec3f(1), vec3f(0,0,1), f.light, transmission(f), front);
+    return shade(s, f, vec4f(1), vec3f(1), vec3f(0,0,1), f.light, transmission(f), default_settings, front);
+}
+@fragment fn authored_solid(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let f = overrides(s);
+    return shade(s, f, vec4f(1), vec3f(1), vec3f(0,0,1), f.light, transmission(f), settings(s), front);
 }
 fn normal_map(c: vec3f) -> vec3f {
     // Reserve exact zero in the two lateral lanes for conventional flat maps.
@@ -185,10 +212,11 @@ fn sampling(s: Surface) -> Sampling {
 struct Coordinates {
     base: Sampling, orm: Sampling, normal: Sampling,
     emissive: Sampling, glass: Sampling, occlusion: Sampling,
-    shared_color: bool, shared_orm: bool,
+    tint: Sampling, strength: Sampling,
+    shared_color: bool, shared_orm: bool, shared_tint: bool, shared_specular: bool,
 }
 fn common_uv(p: Sampling) -> Coordinates {
-    return Coordinates(p, p, p, p, p, p, true, true);
+    return Coordinates(p, p, p, p, p, p, p, p, true, true, true, true);
 }
 fn same_uv(a: UvTransform, b: UvTransform) -> bool {
     return all(a.u == b.u) && all(a.v == b.v);
@@ -201,11 +229,14 @@ fn authored(s: Surface) -> Coordinates {
     let p = sampling(s);
     // Game replacement finishes and pixel rectangles select their own UVs.
     if (s.flags_emissive.x & 32u) == 0u || s.maps.w != 0u { return common_uv(p); }
-    return Coordinates(remap(p, transforms.base), remap(p, transforms.orm),
-                       remap(p, transforms.normal), remap(p, transforms.emissive),
-                       remap(p, transforms.glass), remap(p, transforms.occlusion),
-                       same_uv(transforms.base, transforms.emissive),
-                       same_uv(transforms.orm, transforms.occlusion));
+    return Coordinates(remap(p, material.base), remap(p, material.orm),
+                       remap(p, material.normal), remap(p, material.emissive),
+                       remap(p, material.glass), remap(p, material.occlusion),
+                       remap(p, material.tint), remap(p, material.strength),
+                       same_uv(material.base, material.emissive),
+                       same_uv(material.orm, material.occlusion),
+                       same_uv(material.base, material.tint),
+                       same_uv(material.tint, material.strength));
 }
 fn sample_layer(tex: texture_2d_array<f32>, layer: u32, p: Sampling) -> vec4f {
     return textureSampleGrad(tex, repeat_sampler, p.uv, layer-1u, p.dx, p.dy);
@@ -228,18 +259,18 @@ fn transmission_sample(f: Factors, p: Sampling) -> f32 {
     return transmission(f) * sample_layer(images, layer, p).r;
 }
 @fragment fn nearest(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    return mapped_surface(s, front, true, common_uv(sampling(s)));
+    return mapped_surface(s, front, true, common_uv(sampling(s)), default_settings);
 }
 @fragment fn mapped(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    return mapped_surface(s, front, false, common_uv(sampling(s)));
+    return mapped_surface(s, front, false, common_uv(sampling(s)), default_settings);
 }
 @fragment fn nearest_uv(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    return mapped_surface(s, front, true, authored(s));
+    return mapped_surface(s, front, true, authored(s), settings(s));
 }
 @fragment fn mapped_uv(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    return mapped_surface(s, front, false, authored(s));
+    return mapped_surface(s, front, false, authored(s), settings(s));
 }
-fn mapped_surface(s: Surface, front: bool, nearest: bool, p: Coordinates) -> vec4f {
+fn mapped_surface(s: Surface, front: bool, nearest: bool, p: Coordinates, authored_maps: Settings) -> vec4f {
     let f = overrides(s);
     let rgba = base_sample(f, p.base, nearest);
     var orm = vec3f(1);
@@ -252,11 +283,30 @@ fn mapped_surface(s: Surface, front: bool, nearest: bool, p: Coordinates) -> vec
     if f.orm != 0u {
         orm = sample_layer(images, f.orm, p.orm).rgb;
         if !p.shared_orm { orm.r = sample_layer(images, f.orm, p.occlusion).r; }
+        orm.r = mix(1.0, orm.r, authored_maps.occlusion_strength);
     }
     if f.normal != 0u {
-        direction = normal_map(sample_layer(images, f.normal, p.normal).rgb);
+        let decoded = normal_map(sample_layer(images, f.normal, p.normal).rgb);
+        // Scale tangent-space XY after filtering. Normalization in the
+        // tangent basis cancels the common divisor for large magnitudes.
+        let scale = authored_maps.normal_scale;
+        let divisor = max(1.0, abs(scale));
+        if scale != 0.0 { direction = decoded * vec3f(scale / divisor, scale / divisor, 1 / divisor); }
     }
-    return shade(s, f, rgba, orm, direction, light, transmission_sample(f, p.glass), front);
+    var spec = authored_maps;
+    let ids = spec.maps;
+    var tint = vec4f(1);
+    if ids.x != 0u {
+        if ids.x == f.base && p.shared_tint { tint = rgba; }
+        else { tint = sample_color(ids.x, p.tint, nearest); }
+    }
+    var strength = 1.0;
+    if ids.y != 0u {
+        if ids.y == ids.x && p.shared_specular { strength = tint.a; }
+        else { strength = sample_layer(images, ids.y, p.strength).a; }
+    }
+    spec.specular *= vec4f(tint.rgb, strength);
+    return shade(s, f, rgba, orm, direction, light, transmission_sample(f, p.glass), spec, front);
 }
 
 fn coverage(s: Surface, f: Factors, sampled: f32, back: bool) -> f32 {
@@ -309,11 +359,11 @@ fn visibility(position: vec3f, key: u32) -> f32 {
 
 const min_a2 = 0.08 * 0.08 * 0.08 * 0.08;
 struct Brdf {
-    n: vec3f, v: vec3f, nv: f32, base: vec3f, m: f32, a2: f32, f0: vec3f,
+    n: vec3f, v: vec3f, nv: f32, base: vec3f, m: f32, a2: f32, reflection: Fresnel,
 }
 fn direct_light(b: Brdf, l: vec3f, radiance: vec3f) -> vec3f {
     let n = b.n; let v = b.v; let nv = b.nv;
-    let base = b.base; let m = b.m; let a2 = b.a2; let f0 = b.f0;
+    let base = b.base; let m = b.m; let a2 = b.a2; let f = b.reflection;
     let nl = clamp(dot(n,l), 0, 1);
     if nl == 0 { return vec3f(0); }
     let h = (l + v) * inverseSqrt(max(dot(l+v, l+v), 1e-10));
@@ -325,9 +375,9 @@ fn direct_light(b: Brdf, l: vec3f, radiance: vec3f) -> vec3f {
     let d = max(sin2 + nh*nh*a2, min_a2);
     let distribution = a2 / (3.14159265*d*d);
     let visibility = 0.5 / max(nl*sqrt(a2+(1-a2)*nv*nv) + nv*sqrt(a2+(1-a2)*nl*nl), 1e-6);
-    let fresnel = f0 + (1-f0)*pow(1-vh, 5);
-    let diffuse = (1-fresnel)*(1-m)*base/3.14159265;
-    return radiance*nl*(diffuse + distribution*visibility*fresnel);
+    let fresnel = f.f0 + (f.f90-f.f0)*pow(1-vh, 5);
+    let diffuse = remainder(f, fresnel)*(1-m)*base/3.14159265;
+    return radiance*nl*(diffuse + distribution*visibility*fresnel.rgb);
 }
 fn local_light(b: Brdf, s: Surface, index: u32) -> vec3f {
     let offset = 50u + 3u * index;
@@ -387,7 +437,7 @@ fn behind(pixel: vec2f, alpha: f32) -> vec3f {
     return sum.rgb / sum.a;
 }
 
-fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, light: vec3f, weight: f32, front: bool) -> vec4f {
+fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, light: vec3f, weight: f32, spec: Settings, front: bool) -> vec4f {
     let base = s.base_metal.rgb * rgba.rgb * select(vec3f(1), s.color.rgb, (f.flags & 1u) != 0u);
     let m = s.base_metal.a * orm.b;
     // Position-only and posed reliefs use the deformed face, not a constant +Z.
@@ -427,10 +477,15 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     let variance = min(0.18, 0.5*(dot(dx,dx)+dot(dy,dy)));
     // Floor the filtered lobe, not the authored roughness. In alpha² units the floor is 0.08⁴.
     let a2 = clamp(alpha*alpha + variance, min_a2, 1.0);
-    let f0 = mix(vec3f(0.04 * s.specular), base, m);
+    // Fixed IOR 1.5. Tint only at normal incidence, strength through grazing.
+    let strength = spec.specular.a;
+    let dielectric = min(vec3f(1), 0.04 * s.specular * spec.specular.rgb) * strength;
+    let f0 = mix(dielectric, base, m);
+    let maximum = max(max(dielectric.r, dielectric.g), dielectric.b);
+    let fresnel = Fresnel(vec4f(f0, maximum), vec4f(vec3f(mix(strength, 1.0, m)), strength), spec.has_specular);
     // Transmission replaces diffuse light, leaving the GGX reflection intact.
     let diffuse = base * (1-weight);
-    let brdf = Brdf(n, v, nv, diffuse, m, a2, f0);
+    let brdf = Brdf(n, v, nv, diffuse, m, a2, fresnel);
     var direct = vec3f(0);
     for (var i = 0u; i < frame.count; i++) {
         let sun = frame.suns[i];
@@ -463,13 +518,13 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
         irradiance += environment(n, last);
         let filtered = sqrt(sqrt(a2));
         let radiance = environment(reflect(-v, n), filtered * last);
-        reflection = radiance * reflected_fraction(f0, filtered, nv);
+        reflection = radiance * reflected_fraction(fresnel, filtered, nv).rgb;
     }
-    let indirect_diffuse = irradiance * (1-f0) * (1-m) * diffuse;
+    let indirect_diffuse = irradiance * remainder(fresnel, fresnel.f0) * (1-m) * diffuse;
     var transmitted = vec3f(0);
     if weight > 0 && m < 1 {
-        let reflected = reflected_fraction(f0, sqrt(sqrt(a2)), nv);
-        transmitted = behind(s.clip.xy, alpha) * base * (1-reflected) * (1-m) * weight;
+        let reflected = reflected_fraction(fresnel, sqrt(sqrt(a2)), nv);
+        transmitted = behind(s.clip.xy, alpha) * base * remainder(fresnel, reflected) * (1-m) * weight;
     }
     // One premultiplied blend equation. Additive light has no coverage.
     let radiance = min(direct + emission + reflection + ao * indirect_diffuse + transmitted, vec3f(65504));
