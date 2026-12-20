@@ -3,10 +3,8 @@ use super::{
     Artwork, Budgets, EventLoop, Failure, Generation, Host, Instant, Path, Proof, Result, Screen,
 };
 use crate::{
-    ActionSchema, Checkpoint, Game, InputSession, MAX_STALLS, WINDOW,
-    direct::{PeerFrame, Picture},
-    local::Seats,
-    local_history,
+    ActionSchema, Checkpoint, Game, InputSession, MAX_STALLS, WINDOW, direct::PeerFrame,
+    local::Seats, local_history, replay::Picture,
 };
 use std::time::Duration;
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;

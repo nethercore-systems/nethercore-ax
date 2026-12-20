@@ -8,7 +8,6 @@ use crate::{Budgets, Failure, Pool, Reservation, Result, Run};
 use ax_core::{cartridge::SoundBank, game::AudioTick};
 pub use capture::Plan;
 use device::Device;
-#[cfg(windows)]
 pub(crate) use device::Mute;
 use mixer::{FRAMES, Mixer, RATE};
 use std::path::Path;
@@ -19,6 +18,7 @@ pub enum Route {
     Muted,
     Live,
     Network(usize),
+    Playback,
 }
 
 pub struct Output<'a> {
@@ -46,11 +46,19 @@ impl<'a> Output<'a> {
             return Ok(None);
         }
         let slot = plan.as_ref().and_then(|p| p.slot).or(local);
-        let audible = matches!(route, Route::Live | Route::Network(_));
+        let lead = match route {
+            Route::Live | Route::Playback => Some(0),
+            Route::Network(window) => Some(window),
+            Route::Silent | Route::Muted => None,
+        };
         let count = rom.music_count();
         let bytes = Mixer::BYTES
             + music::Music::bytes(count, rom.stream_count())
-            + if audible { device::BUFFER_BYTES } else { 0 }
+            + if lead.is_some() {
+                device::BUFFER_BYTES
+            } else {
+                0
+            }
             + plan.as_ref().map_or(0, Plan::bytes);
         let mut work = budgets
             .reserve(Pool::Temporary, bytes)
@@ -70,16 +78,7 @@ impl<'a> Output<'a> {
             work.shrink_to(bytes - plan.wav_bytes());
         }
         let mixer = Mixer::new(rom, slot, budgets)?;
-        let device = if audible {
-            // Confirmed audio pauses while inputs are missing. The host
-            // chooses the startup reserve independently of queue capacity.
-            Device::open(match route {
-                Route::Network(window) => window,
-                _ => 0,
-            })
-        } else {
-            None
-        };
+        let device = lead.and_then(|ticks| Device::open(ticks, route == Route::Playback));
         Ok(Some(Self {
             budgets,
             mixer,
@@ -91,7 +90,6 @@ impl<'a> Output<'a> {
         }))
     }
 
-    #[cfg(windows)]
     pub fn mute(&self) -> Option<Mute> {
         self.device.as_ref().map(Device::mute)
     }
@@ -113,6 +111,12 @@ impl<'a> Output<'a> {
         }
     }
 
+    pub fn start_playback(&self) {
+        if let Some(device) = &self.device {
+            device.start_playback();
+        }
+    }
+
     pub fn drain(&self) {
         if let Some(device) = &self.device {
             device.drain()
@@ -130,8 +134,8 @@ impl<'a> Output<'a> {
         info["listener_slot"] = self.slot.into();
         info["route"] = serde_json::json!(match self.route {
             Route::Muted => "muted",
-            Route::Live | Route::Network(_) if self.device.is_some() => "device",
-            Route::Live | Route::Network(_) => "device_unavailable",
+            Route::Live | Route::Network(_) | Route::Playback if self.device.is_some() => "device",
+            Route::Live | Route::Network(_) | Route::Playback => "device_unavailable",
             Route::Silent if self.capture.is_some() => "capture",
             Route::Silent => "silent",
         });

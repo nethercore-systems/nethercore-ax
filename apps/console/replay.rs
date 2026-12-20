@@ -8,6 +8,45 @@ use std::path::Path;
 use launch::RECORDING_BYTES;
 const HEADER: usize = 10 << 20;
 
+// Index the GGRS cells by post-update tick. A correction replaces each
+// affected save before we read it. These are handles, never extra VM copies.
+#[derive(Default)]
+pub(super) struct Boundaries {
+    cells: [Option<ggrs::GameStateCell<Checkpoint>>; ax_core::MAX_PREDICTION + 1],
+}
+
+pub(super) type Picture = (Vec<View>, OwnedReservation);
+
+impl Boundaries {
+    pub fn remember(&mut self, first: Frame, requests: &[GgrsRequest<ax_core::Ax<Checkpoint>>]) {
+        for request in requests {
+            if let GgrsRequest::SaveGameState { cell, frame } = request
+                && *frame > first
+            {
+                self.cells[(*frame - 1) as usize % self.cells.len()] = Some(cell.clone());
+            }
+        }
+    }
+
+    pub fn record(
+        &self,
+        game: &mut Game,
+        tick: Frame,
+        slots: &[Option<u8>],
+        screen: Screen,
+        budgets: &Budgets,
+    ) -> Result<Picture> {
+        if tick + 1 == game.frame() {
+            return Ok(game.record_at(slots, screen, budgets)?);
+        }
+        let image = self.cells[tick as usize % self.cells.len()]
+            .as_ref()
+            .and_then(|cell| cell.data())
+            .ok_or_else(|| Failure::host("peer_checkpoint", "game"))?;
+        Ok(game.record_confirmed_at(tick, &image, slots, screen, budgets)?)
+    }
+}
+
 pub struct Sender {
     session: InputSession<()>,
     link: link::Link,
