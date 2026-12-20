@@ -78,6 +78,7 @@ enum Query {
         op: Op,
         source: Body,
         motion: [f32; 3],
+        path: Option<solids::BoxBounds>,
     },
 }
 
@@ -219,7 +220,9 @@ impl Query {
                 }
                 Ok(Some(hit))
             }
-            Self::Volume { op, source, motion } => {
+            Self::Volume {
+                op, source, motion, ..
+            } => {
                 let other = match target {
                     Target::Body(body) => body,
                     Target::Hull(hull) => return hull.hit(*op, *source, *motion, hit),
@@ -457,10 +460,16 @@ unsafe fn request(l: State, header: &mut Budget<'_>) -> Result<Request> {
             if op != Op::Sweep && motion != [0.0; 3] {
                 return header.field("motion", Err(INVALID));
             }
+            let source = header.field("body", source(l, dim, origin))?;
             Query::Volume {
                 op,
-                source: header.field("body", source(l, dim, origin))?,
+                source,
                 motion,
+                path: if op == Op::Sweep {
+                    source.box_bounds(Some(motion))
+                } else {
+                    None
+                },
             }
         } else {
             let normal = fields == 10;
@@ -724,6 +733,9 @@ unsafe fn scan<const N: usize, const K: usize>(
     let volumes = rows
         .iter()
         .any(|row| matches!(row.req.query, Query::Volume { .. }));
+    let sweeps = rows
+        .iter()
+        .any(|row| matches!(row.req.query, Query::Volume { path: Some(_), .. }));
     unsafe {
         for i in 0..n {
             ffi::lua_rawgeti(l, -1, (i + 1) as _);
@@ -762,6 +774,10 @@ unsafe fn scan<const N: usize, const K: usize>(
                 }
                 _ => target,
             };
+            let bounds = match solid {
+                Target::Body(body) if sweeps => body.box_bounds(None),
+                _ => None,
+            };
             let ray_cost = match target {
                 Target::Bounds(..) => 0,
                 _ if fields == 6 => 4,
@@ -771,7 +787,14 @@ unsafe fn scan<const N: usize, const K: usize>(
                 if category & row.req.mask != 0 && !excluded[row.excluded.clone()].contains(&id) {
                     let (shape, cast) = match row.req.query {
                         Query::Ray { .. } => (target, ray_cost),
-                        Query::Volume { .. } => (solid, row.req.volume_work()),
+                        Query::Volume { path, .. } => {
+                            if let (Some(path), Some(bounds)) = (path, bounds)
+                                && !path.intersects(bounds)
+                            {
+                                continue;
+                            }
+                            (solid, row.req.volume_work())
+                        }
                     };
                     if cast != 0 {
                         scratch.budget.charge(cast)?;
