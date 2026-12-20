@@ -74,7 +74,9 @@ local function draw()
     end
     local label = "DROP ON WHITE"
     if s.tick == 440 then
-        label = if s.score[1] == s.score[2] then "DRAW" elseif s.score[1] > s.score[2] then "P1 WINS" else "P2 WINS"
+        local left, right = s.score[1], s.score[2]
+        local winner = if left == right then "DRAW" elseif left > right then "P1 WINS" else "P2 WINS"
+        label = string.format("%d   %s   %d", left, winner, right)
     end
     ax.text(2, label, 160 - 4 * label:len(), 8, 0xffffffff)
 end

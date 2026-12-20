@@ -20,6 +20,47 @@ local function word(v)
     return v
 end
 
+-- Luau also formats object addresses. Keep its scalar conversion, including
+-- the same number spelling used by concatenation.
+local function printable(v)
+    local kind = type(v)
+    return kind == "string" or kind == "number" or kind == "boolean" or kind == "nil"
+end
+
+local function scalar_text(...)
+    assert(printable(...), "tostring expects a number, string, boolean or nil")
+    return tostring(...)
+end
+
+local function format(pattern, ...)
+    assert(type(pattern) == "string", "string.format expects a format string")
+    local values, i = {...}, 0
+    -- Visit each conversion once. Luau checks widths and precision, formats
+    -- the arguments and preserves literal bytes, including embedded NUL.
+    for form, code in string.gmatch(pattern, "%%([-+ #.0-9]*)(.?)") do
+        if code == "%" and form == "" then continue end
+        i += 1
+        local v = values[i]
+        if code == "*" then
+            assert(form == "" and printable(v), "string.format %* expects a scalar")
+        elseif code == "d" or code == "i" then
+            assert(not string.find(form, "#", 1, true), "invalid signed format")
+            word(v)
+        elseif code == "o" or code == "u" or code == "x" or code == "X" then
+            assert(not string.find(form, if code == "u" then "[+ #]" else "[+ ]"), "invalid unsigned format")
+            assert(type(v) == "number" and v >= -0x8000000000000000 and v < 18446744073709551616, "invalid unsigned value")
+        elseif code == "s" or code == "c" then
+            assert(not string.find(form, "[+ #]") and not string.find(form, "^%-*0"), "invalid text format")
+            if code == "c" then
+                assert(not string.find(form, ".", 1, true) and type(v) == "number" and v >= -2147483648 and v < 2147483648, "invalid character")
+            end
+        elseif code ~= "q" then
+            error("string.format supports integers, characters, strings and %* for scalars")
+        end
+    end
+    return string.format(pattern, ...)
+end
+
 local function unary(op)
     return function(v) return op(word(v)) end
 end
@@ -759,7 +800,8 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
     env.rawget, env.rawset, env.rawequal = rawget, rawset, rawequal
     env.math, env.bit32 = numbers, bits
     env.table = table.freeze({clone = table.clone})
-    env.string = table.freeze({len = string.len})
+    env.tostring = scalar_text
+    env.string = table.freeze({len = string.len, format = format})
     -- Primitive method lookup must use exactly the same grants as string.*.
     local methods = getmetatable("")
     methods.__index = env.string
