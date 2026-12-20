@@ -66,7 +66,6 @@ pub(super) struct Arena {
     base: *mut u8,
     layout: Layout,
     pub(super) loading: Cell<Option<LoadHeap>>,
-    #[cfg(test)]
     pub(super) requested: Cell<u64>,
     pub(super) refused: Cell<bool>,
     spare_image: RefCell<Vec<MaybeUninit<u8>>>,
@@ -92,7 +91,6 @@ impl Arena {
             base,
             layout,
             loading: Cell::default(),
-            #[cfg(test)]
             requested: Cell::new(0),
             refused: Cell::new(false),
             spare_image: RefCell::default(),
@@ -321,7 +319,6 @@ pub(super) unsafe extern "C" fn allocator(
         unsafe { arena.release(p) };
         return ptr::null_mut();
     }
-    #[cfg(test)]
     arena
         .requested
         .set(arena.requested.get() + new.saturating_sub(if p.is_null() { 0 } else { old }) as u64);
