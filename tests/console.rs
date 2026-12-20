@@ -135,19 +135,20 @@ impl Case {
     }
 
     fn invoke(&self, out: &str, ticks: &str, args: &str, exit: i32) -> Duration {
+        self.invoke_options(
+            out,
+            &format!("--session session.json --ticks {ticks} {args}"),
+            exit,
+        )
+    }
+
+    fn invoke_options(&self, out: &str, args: &str, exit: i32) -> Duration {
         let start = Instant::now();
         let child = Command::new(CONSOLE)
             .current_dir(&self.cwd)
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
-            .args([
-                self.command,
-                "game.axrom",
-                "--session",
-                "session.json",
-                "--ticks",
-                ticks,
-            ])
+            .args([self.command, "game.axrom"])
             .args(args.split_ascii_whitespace())
             .args(["--out", out])
             .output()
@@ -186,7 +187,7 @@ impl Case {
                 r["identity"]["rom_sha256"],
                 hash(self.cwd.join("game.axrom"))
             );
-            if args.ends_with("--paced") {
+            if args.split_ascii_whitespace().any(|arg| arg == "--paced") {
                 assert!(elapsed.as_nanos() * 120 >= n as u128 * 1_000_000_000);
             }
         } else {
@@ -597,6 +598,12 @@ fn staged_examples_use_portable_projects_and_fresh_outputs() {
     assert_eq!(hash(&entry), bad);
     assert!(cli("play private-workspace two", false).contains("main.luau:2:"));
     assert!(!c.root.join("two").exists());
+    c.put("main.luau", round.replace("reward = 1", "reward = 2^0"));
+    let hint = cli("check private-workspace two", false);
+    assert!(
+        hint.contains("main.luau:2:") && hint.contains("bit32.lshift") && hint.contains("Game.md")
+    );
+    assert!(!c.root.join("two").exists());
     c.put("main.luau", round.replace("reward = 1", "reward = 2"));
     cli("check private-workspace one", false);
     cli("check private-workspace two", true);
@@ -640,9 +647,16 @@ fn display_checks_require_a_valid_texture_size() {
         "--input-schema move.json --inputs first.bin --paced --local-slots 1,2 --size 1x1 --fit";
     for mode in ["check-texture", "draw"] {
         c.command = mode;
-        for (i, args) in [tiny, full].iter().enumerate() {
+        for (i, args) in [
+            format!("--session session.json --ticks 1 {tiny}"),
+            format!("--session session.json --ticks 1 {full}"),
+            "--session session.json --local-slots 1,2 --ticks 1 --neutral --size 1x1".into(),
+        ]
+        .iter()
+        .enumerate()
+        {
             let name = format!("{mode}-{i}");
-            c.invoke(&name, "1", args, 6);
+            c.invoke_options(&name, args, 6);
             let failure: Value =
                 serde_json::from_slice(&fs::read(c.cwd.join(name).join("report.json")).unwrap())
                     .unwrap();
@@ -653,6 +667,19 @@ fn display_checks_require_a_valid_texture_size() {
         let extra = format!("{mode}-extra");
         c.invoke(&extra, "1", &format!("{full} --fit"), 2);
         assert!(!c.cwd.join(extra).exists());
+    }
+    for (i, (options, hint)) in [
+        ("--local-slots 1 --neutral --local-slots 2", "--local-slots"),
+        ("--local-slots 1 --neutral --spectator", "--spectator"),
+        ("--size --neutral", "--size"),
+        ("--neutral --private", "Unexpected"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let failure = c.run(&format!("flags-{i}"), "1", options, 2);
+        assert_eq!(failure["reason"], "usage");
+        assert!(failure["detail"].as_str().unwrap().contains(hint));
     }
     c.export(PROJECT, &game.replace("ax.view()", "ax.view(\"shared\")"));
     assert_eq!(c.run("shared", "1", tiny, 0)["views"][0]["shared"], true);
@@ -711,7 +738,7 @@ fn pickup_draws_in_the_requested_view_without_changing_the_match() {
         assert_eq!(report["result"], score(1, 0));
     }
     for (name, options) in [
-        ("solo", "--paced --local-slots 2 --size 641x360 --fit"),
+        ("solo", "--fit --size 641x360 --local-slots 2 --paced"),
         ("watch", "--paced --spectator --size 641x360 --fit"),
         ("spectator", "--spectator --size 641x360"),
         ("shared", "--size 641x360"),
