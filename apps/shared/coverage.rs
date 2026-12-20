@@ -119,6 +119,7 @@ fn skin_work(
     pose: &[[f32; 16]],
     mut projection: DMat4,
     round: Vec4,
+    clipped_w: f64,
     faces: usize,
     [width, height]: [u32; 2],
 ) -> f64 {
@@ -148,7 +149,7 @@ fn skin_work(
     if Footprint::outside(lo.as_vec4(), hi.as_vec4()) {
         return faces as f64;
     }
-    let min_w = lo.w;
+    let min_w = lo.w.max(clipped_w);
     if min_w <= 0. {
         return f64::INFINITY;
     }
@@ -310,22 +311,42 @@ impl<'a> Footprint<'a> {
         if !radius.is_finite() || !center.is_finite() {
             return Ok((full, FULL));
         }
-        // Only reject a bound wholly outside a clip plane. At the eye
-        // keep full coverage and original submission order.
-        let far_w = center.w + radius.w;
-        if far_w < 0. || center.x.abs() > far_w + radius.x || center.y.abs() > far_w + radius.y {
+        if center.w + radius.w < 0. {
             return Ok((triangles, FULL));
         }
+        // Test the combined clip planes in object space. Near the eye
+        // the extrema of X (or Y) and W can be on opposite sides of the
+        // box. Treating them independently can charge every screen pixel.
+        let mut world = DMat4::from_mat3(basis.as_dmat3());
+        world.w_axis = origin.as_dvec3().extend(1.);
+        let linear = clip.as_dmat4() * world;
+        let plane_span = |plane: DVec4| plane.truncate().abs().dot(extent.as_dvec3());
+        let w = linear.row(3);
+        for axis in [0, 1] {
+            let margin = f64::from(center.w) + f64::from(round.w) + f64::from(round[axis]);
+            let x = f64::from(center[axis]);
+            let row = linear.row(axis);
+            if margin - x + plane_span(w - row) < 0. || margin + x + plane_span(w + row) < 0. {
+                return Ok((triangles, FULL));
+            }
+        }
+        // Any point that survives near clipping has Z >= 0 and hence
+        // W >= W-Z. Bound W-Z directly, even when part of the mesh is
+        // behind the eye. This also holds for posed bounds and shadows.
+        let clipped_w = f64::from(center.w)
+            - f64::from(center.z)
+            - plane_span(w - linear.row(2))
+            - f64::from(round.w)
+            - f64::from(round.z);
         let summary = &self.spans.sum;
         let mut work = full;
         if let Summary::Skin(joints) = summary {
-            let mut world = DMat4::from_mat3(basis.as_dmat3());
-            world.w_axis = origin.as_dvec3().extend(1.);
             let sum = skin_work(
                 joints,
                 pose,
-                clip.as_dmat4() * world,
+                linear,
                 round,
+                clipped_w,
                 triangles,
                 [width, height],
             );
@@ -333,25 +354,25 @@ impl<'a> Footprint<'a> {
                 work = work.min((sum * 1.000001).ceil() as usize);
             }
         }
-        if center.w <= radius.w {
-            return Ok((work, FULL));
-        }
-
-        // For visible x in [-1,1], |w x - X| <= |dX| + |dw|. This bound
-        // covers the whole mesh. Only it can justify reordering commands.
-        let span = |n: u32, r: f32| {
-            let pixels = n as f32 * ((r + radius.w) / center.w);
-            (pixels.ceil() + 2.).min(n as f32) as usize
+        let coverage = if center.w > radius.w {
+            // For visible x in [-1,1], |w x - X| <= |dX| + |dw|. This bound
+            // covers the whole mesh. Only it can justify reordering commands.
+            let span = |n: u32, r: f32| {
+                let pixels = n as f32 * ((r + radius.w) / center.w);
+                (pixels.ceil() + 2.).min(n as f32) as usize
+            };
+            let area = span(width, radius.x) * span(height, radius.y);
+            work = work.min(area.saturating_mul(triangles));
+            let xy = center.xy();
+            let screen_extent = radius.xy() + radius.w;
+            let pad = Vec2::new(4. / width as f32, 4. / height as f32);
+            [
+                ((xy - screen_extent) / center.w - pad).clamp(Vec2::NEG_ONE, Vec2::ONE),
+                ((xy + screen_extent) / center.w + pad).clamp(Vec2::NEG_ONE, Vec2::ONE),
+            ]
+        } else {
+            FULL
         };
-        let area = span(width, radius.x) * span(height, radius.y);
-        work = work.min(area.saturating_mul(triangles));
-        let xy = center.xy();
-        let screen_extent = radius.xy() + radius.w;
-        let pad = Vec2::new(4. / width as f32, 4. / height as f32);
-        let coverage = [
-            ((xy - screen_extent) / center.w - pad).clamp(Vec2::NEG_ONE, Vec2::ONE),
-            ((xy + screen_extent) / center.w + pad).clamp(Vec2::NEG_ONE, Vec2::ONE),
-        ];
 
         if let Summary::Rigid(sum) = summary {
             // For any two visible points on a clipped triangle,
@@ -361,10 +382,13 @@ impl<'a> Footprint<'a> {
             // for ceil and two for raster rounding on each axis.
             // Compose before taking magnitudes. Opposing rotations commonly
             // cancel in a level assembled from nested Blender nodes.
-            let linear = (clip.as_dmat4() * DMat4::from_mat3(basis.as_dmat3())).abs();
-            let depth = linear.row(3).truncate().dot(extent.as_dvec3());
-            let min_w = (f64::from(center.w) - depth - f64::from(round.w))
-                .max(f64::from(center.w) - f64::from(radius.w));
+            let min_w = (f64::from(center.w) - plane_span(w) - f64::from(round.w))
+                .max(f64::from(center.w) - f64::from(radius.w))
+                .max(clipped_w);
+            if min_w <= 0. {
+                return Ok((work, coverage));
+            }
+            let linear = linear.abs();
             let limit = coverage[0].abs().max(coverage[1].abs());
             let axis = |i: usize, n: u32| -> DVec4 {
                 let scale = f64::from(n) * 0.5 / min_w;
@@ -466,6 +490,22 @@ fn projected_rigid_work_bounds_each_face_even_with_a_distant_pivot() {
         }
         assert!(work >= direct as usize && work < 1920 * 1080);
     }
+    // The bottom of this box is closest to the screen edge. Its top
+    // crosses the eye, so projecting X, Y and W separately loses the gap.
+    use glam::camera::rh::proj::directx::perspective;
+    let clip = perspective(std::f32::consts::FRAC_PI_2, 1., 0.25, 10.);
+    let tilted = Mat3::from_cols(Vec3::X * 0.2, Vec3::new(0., 0.2, 0.5), Vec3::Z * 0.1);
+    let project = |y| {
+        let position = Vec3::new(-3.75, y, -0.5);
+        rigid
+            .project(clip, position, tilted, &[], 32, Some(size))
+            .unwrap()
+    };
+    assert_eq!(project(-0.55), (32, FULL));
+    let (work, order) = project(-0.45);
+    assert!(work > 32 && work < 32 * 1920 * 1080);
+    assert_eq!(order, FULL);
+
     let mut eye = Mat4::IDENTITY;
     eye.z_axis.w = 1.;
     eye.w_axis.w = -0.5;

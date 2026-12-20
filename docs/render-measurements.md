@@ -1,5 +1,7 @@
 # Rendering measurements
 
+A tilted object can cross the eye plane while staying entirely outside the view. AX tests each side plane against the object’s bounds before assigning pixel work. For a visible point, clip Z is nonnegative, so W is at least W−Z. A positive lower bound on that difference lets AX charge the visible span of a rigid or animated surface even when it extends behind the camera. This estimate uses the same per-mesh and per-joint data prepared at load. A surface crossing the eye keeps its original draw order.
+
 Use the [material inspector](../fixtures/material-inspector), Light Room (#53), arena (#33) and Budget Bay (#59). These are test workloads, not new cartridge APIs or machine limits. Freeze the workload and the oracle before taking numbers. A camera, asset, shader, sample count or oracle change gets a new scenario version; don't compare it as the old workload.
 
 | Scenario | Fixed input and matched control | Expected result |
