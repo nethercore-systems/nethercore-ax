@@ -475,7 +475,7 @@ impl Game {
     }
 
     pub fn draw_at(&mut self, slots: &[Option<u8>], screen: Screen) -> Result<Vec<View>, Fault> {
-        self.draw_views(slots, screen, None)
+        self.draw_views(slots, screen, None, None)
     }
 
     /// Keep the actual commands charged until the host releases the frame.
@@ -485,6 +485,30 @@ impl Game {
         slots: &[Option<u8>],
         screen: Screen,
         budgets: &Budgets,
+    ) -> Result<(Vec<View>, OwnedReservation), Fault> {
+        self.record_image(slots, screen, budgets, None)
+    }
+
+    /// Record the same local camera set after correction, including shared
+    /// screens. Only the exact confirmed post-update image is eligible.
+    pub fn record_confirmed_at(
+        &mut self,
+        tick: Frame,
+        checkpoint: &Checkpoint,
+        slots: &[Option<u8>],
+        screen: Screen,
+        budgets: &Budgets,
+    ) -> Result<(Vec<View>, OwnedReservation), Fault> {
+        let image = self.confirmed_image(tick, checkpoint)?;
+        self.record_image(slots, screen, budgets, Some(image))
+    }
+
+    fn record_image(
+        &mut self,
+        slots: &[Option<u8>],
+        screen: Screen,
+        budgets: &Budgets,
+        image: Option<&Image>,
     ) -> Result<(Vec<View>, OwnedReservation), Fault> {
         // Reserve the vector and first camera before Game receives the request.
         let count = slots.len().min(crate::input::MAX_SLOTS);
@@ -496,7 +520,7 @@ impl Game {
         let mut charge = budgets
             .hold_temporary(first)
             .map_err(|_| Fault::RecordingMemory)?;
-        let views = self.draw_views(slots, screen, Some((budgets, &mut charge)))?;
+        let views = self.draw_views(slots, screen, Some((budgets, &mut charge)), image)?;
         Ok((views, charge))
     }
 
@@ -505,6 +529,7 @@ impl Game {
         slots: &[Option<u8>],
         screen: Screen,
         mut recording: Option<(&Budgets, &mut OwnedReservation)>,
+        confirmed: Option<&Image>,
     ) -> Result<Vec<View>, Fault> {
         let vm = self.vm.as_mut().ok_or("Game instance stopped")?;
         if slots.is_empty() {
@@ -530,6 +555,9 @@ impl Game {
                 budgets
                     .extend_temporary(charge, View::RECORDING_BYTES - size_of::<View>())
                     .map_err(|_| Fault::RecordingMemory)?;
+            }
+            if let Some(past) = confirmed {
+                vm.restore(past).map_err(Fault::Host)?;
             }
             let result = vm.draw(slot, locals, screen, i);
             vm.restore(&image).map_err(Fault::Host)?;
@@ -565,14 +593,22 @@ impl Game {
         slot: Option<u8>,
         screen: Screen,
     ) -> Result<View, Fault> {
-        if slot.is_some_and(|s| !(1..=self.state.slots).contains(&usize::from(s)))
-            || tick < 0
-            || tick > self.state.confirmed
-            || checkpoint.frame != tick + 1
-        {
+        if slot.is_some_and(|s| !(1..=self.state.slots).contains(&usize::from(s))) {
             return Err("expected confirmed boundary".into());
         }
-        self.draw_image(&checkpoint.image, slot, screen)
+        let image = self.confirmed_image(tick, checkpoint)?;
+        self.draw_image(image, slot, screen)
+    }
+
+    fn confirmed_image<'a>(
+        &self,
+        tick: Frame,
+        checkpoint: &'a Checkpoint,
+    ) -> Result<&'a Image, Fault> {
+        if tick < 0 || tick > self.state.confirmed || checkpoint.frame != tick + 1 {
+            return Err("expected confirmed boundary".into());
+        }
+        Ok(&checkpoint.image)
     }
 
     /// Select bounded post-update images before stepping. Initial is a normal draw.
@@ -620,15 +656,9 @@ impl Game {
         slot: Option<u8>,
         screen: Screen,
     ) -> Result<View, Fault> {
-        let vm = self.vm.as_mut().ok_or("Game instance stopped")?;
-        let current = vm.save();
-        vm.restore(image).map_err(Fault::Host)?;
-        let view = vm.draw(slot, slot.as_slice(), screen, 0);
-        vm.restore(&current).map_err(Fault::Host)?;
-        if matches!(view, Err(Fault::Guest(_, Some(Stop::HostTimeout)))) {
-            self.vm = None;
-        }
-        view
+        Ok(self
+            .draw_views(&[slot], screen, None, Some(image))?
+            .remove(0))
     }
 
     /// Supply one `InputSession::step` batch per due forward tick. Live results leave

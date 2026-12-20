@@ -45,7 +45,7 @@ impl Invitation {
         Ok(())
     }
 
-    pub fn poll(&mut self, slot: u8, join: bool) -> Result<Option<Wire>> {
+    pub fn poll(&mut self, first: [u8; 2], join: bool) -> Result<Option<Wire>> {
         if self.started.is_none() {
             self.begin(join)?;
         }
@@ -59,7 +59,7 @@ impl Invitation {
             if !available(output, 2, started, TIMEOUT)? {
                 return Ok(None);
             }
-            let result = host(slot, output, child.stdin.as_mut().unwrap());
+            let result = host(first, output, child.stdin.as_mut().unwrap());
             self.started = None;
             return result.map(Some);
         }
@@ -97,17 +97,17 @@ fn publish(mut output: impl Write) -> Result<UdpSocket> {
     Ok(socket)
 }
 
-fn host(slot: u8, mut output: impl Read, mut input: impl Write) -> Result<Wire> {
+fn host([local, remote]: [u8; 2], mut output: impl Read, mut input: impl Write) -> Result<Wire> {
     let mut bytes = [0; 44];
     let mut bound = [0; 2];
     output.read_exact(&mut bound).map_err(lost)?;
     let socket = UdpSocket::bind((LOCAL, 0)).map_err(lost)?;
     let port = socket.local_addr().map_err(lost)?.port();
     getrandom::getrandom(&mut bytes[4..]).map_err(|_| Failure::host("peer_random", "peer"))?;
-    bytes[..2].copy_from_slice(&[1, 3 - slot]);
+    bytes[..2].copy_from_slice(&[1, remote]);
     bytes[2..4].copy_from_slice(&port.to_le_bytes());
     input.write_all(&bytes).map_err(lost)?;
-    bytes[..2].copy_from_slice(&[0, slot]);
+    bytes[..2].copy_from_slice(&[0, local]);
     bytes[2..4].copy_from_slice(&bound);
     Wire::connect(socket, bytes, Instant::now())
 }
@@ -117,18 +117,18 @@ fn private_tickets() {
     let (mut reader, mut writer) = io::pipe().unwrap();
     let (mut tickets, mut send) = io::pipe().unwrap();
     let mut last = None;
-    for slot in [1, 2] {
+    for first in [[1, 2], [2, 1], [1, 3], [4, 1], [1, 16]] {
         let start = Instant::now();
         assert!(!available(&reader, 2, start, WAIT).unwrap());
         let join = publish(&mut writer).unwrap();
         assert!(available(&reader, 2, start, WAIT).unwrap());
-        let a = host(slot, &mut reader, &mut send).unwrap();
+        let a = host(first, &mut reader, &mut send).unwrap();
         assert!(available(&tickets, 44, start, WAIT).unwrap());
         let mut bytes = [0; 44];
         tickets.read_exact(&mut bytes).unwrap();
         let b = Wire::connect(join, bytes, start).unwrap();
-        assert_eq!((a.slot, b.slot), (slot, 3 - slot));
-        assert_eq!(a.seats(), b.seats());
+        assert_eq!([a.slot, b.slot], first);
+        assert_eq!(a.remote, b.local);
         assert!(a.local == b.remote);
         assert_eq!(
             a.socket.peer_addr().unwrap(),
@@ -165,7 +165,7 @@ fn cancelled_pipes() {
     );
     // Child exit with a queued port cannot complete even a racing Host.
     drop((input, socket));
-    assert!(host(1, &mut port, &mut ticket).is_err());
+    assert!(host([1, 2], &mut port, &mut ticket).is_err());
     assert!(available(&port, 2, start, WAIT).is_err());
     // Host cancellation before publication, then with a pending Join.
     for after in [false, true] {

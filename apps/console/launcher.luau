@@ -6,7 +6,18 @@ return function(event, x, y, names, selected, setup, slots, message, windows, in
         widgets.row(rows, id, text, 12, top, 456, 20, 468, 270)
     end
     if event == 'reset' then state = {} end
-    local actions = setup and (if state.guide == 'peer' then setup.peer or setup.actions else setup.actions)
+    local function here(mask, slot)
+        return mask // 2^(slot-1) % 2 == 1
+    end
+    local localCount, localSeats = 0, ''
+    for i = 1, slots do
+        if here(seat, i) then
+            localSeats ..= (if localCount == 0 then '' else ',')..i
+            localCount += 1
+        end
+    end
+    local different = setup and setup.peer and localCount == 1
+    local actions = setup and (if state.guide == 'peer' and different then setup.peer else setup.actions)
     local count = if state.guide then 6 else 4
     local function bindings(top)
         local first = state.first or 1
@@ -21,7 +32,12 @@ return function(event, x, y, names, selected, setup, slots, message, windows, in
     if not windows then
         line(nil, 'Offline play requires Windows.', 16)
     elseif #report > 0 then
-        for i = 1, #report do line(nil, report[i], i*21-18) end
+        local first = if #report > 10 then state.page or 1 else 1
+        for i = first, first + (if #report > 10 then 8 else 9) do
+            if not report[i] then break end
+            line(nil, report[i], (i-first)*21+3)
+        end
+        if #report > 10 then line('page', if first==1 then 'More results' else 'First page', 194) end
         line('back', 'Return to cartridges', 218)
     elseif waiting then
         if invited then
@@ -31,14 +47,25 @@ return function(event, x, y, names, selected, setup, slots, message, windows, in
             line(nil, 'Select Join in the second Console.', 80)
             line('cancel', 'Cancel', 110)
         end
+    elseif state.party then
+        line(nil, 'Choose seats here. Leave the others for the other window.', 4)
+        for i = 1, slots do
+            local side = if here(state.party, i) then 'Here' else 'Other window'
+            widgets.row(rows, i, 'Seat '..i..'   '..side, 12+(i-1)//8*228, 26+(i-1)%8*22, 224, 20, 468, 270)
+        end
+        if state.party == 0 or state.party == 2^slots-1 then
+            line(nil, 'Each Console needs at least one seat.', 204)
+        else
+            line('apply', 'Apply seats    Esc cancels', 204)
+        end
     elseif state.guide then
         local peer = state.guide == 'peer'
-        if setup.peer then
-            line(nil, if peer then 'Loopback - one seat per window' else 'Play - P1 keyboard, P2 mouse', 4)
+        if different then
+            line(nil, if peer then 'Loopback - one local seat' else 'Play - P1 keyboard, P2 mouse', 4)
             line('switch', if peer then 'Show Play controls' else 'Show loopback controls', 26)
         else
             line(nil, 'Play and loopback controls', 4)
-            line(nil, 'Loopback: focus window, press F8 for your seat', 26)
+            line(nil, if slots > 2 then 'F8 join    Seats '..localSeats else 'Loopback: focus window, press F8 for your seat', 26)
         end
         bindings(50)
         line('return', 'Back to session', 204)
@@ -58,14 +85,18 @@ return function(event, x, y, names, selected, setup, slots, message, windows, in
             line(nil, 'Select the session JSON supplied with this game.', 48)
         end
         line('session', 'Choose session file...', 70)
-        if slots == 2 then
+        if slots >= 2 then
             if setup.single then
-                line(nil, 'Loopback    F8 Enable Space    Esc Disconnect', 94)
+                line(nil, if localCount > 1 then 'F8 join    Space, right mouse, pads    Esc Disconnect' else 'Loopback    F8 Enable Space    Esc Disconnect', 94)
             else
                 line('controls', 'Controls...   Loopback: F8 Enable  Esc Disconnect', 94)
             end
             line(if invited then 'join' else 'host', if invited then 'Join' else 'Host - open second Console', 116)
-            if not invited then line('seat', 'Host seat: '..seat, 138) end
+            if slots > 2 then
+                line('party', 'Seats here: '..localSeats, 138)
+            elseif not invited then
+                line('seat', 'Host seat: '..seat, 138)
+            end
             line('input', if input then 'Clear: '..input else 'Choose seat recording...', 160)
             line('late', 'Delay tick: '..(late or 'Off')..'    Enter digits / Backspace', 182)
         elseif setup then
@@ -86,15 +117,31 @@ return function(event, x, y, names, selected, setup, slots, message, windows, in
     end
     if event == 'Escape' then
         if waiting then return if invited then 'close' else 'cancel' end
+        if state.party then state = {focus='party'} return nil end
         if state.guide then state = {focus='controls'} return nil end
         if selected or #report > 0 then return 'back' end
     end
-    if not waiting and slots == 2 and state.focus == 'late' then
+    if not waiting and slots >= 2 and state.focus == 'late' then
         if event == 'Backspace' then return 'erase' end
         if #event == 1 and event >= '0' and event <= '9' then return event end
     end
     local action = widgets.update(rows, state, event, x, y)
     if action then state.capture = nil end
+    if action == 'page' then
+        local next = (state.page or 1) + 9
+        state.page = if next > #report then 1 else next
+        return nil
+    end
+    if action == 'party' then state = {party=seat} return nil end
+    if state.party and action then
+        if action == 'apply' then
+            local mask = state.party
+            state = {focus='party'}
+            return mask
+        end
+        state.party += (if here(state.party, action) then -1 else 1) * 2^(action-1)
+        return nil
+    end
     if action == 'controls' or action == 'switch' then
         state = {guide=if state.guide == 'peer' then 'local' else 'peer'}
         return nil

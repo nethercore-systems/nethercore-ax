@@ -1,4 +1,4 @@
-//! Two-owner, one-seat-each development transport. Only #29 samples cross
+//! Two-owner development transport. Only validated #29 seat rows cross
 //! into the in-process GGRS link; the remote input producer has no Game.
 mod wire;
 
@@ -6,7 +6,8 @@ use super::*;
 use ax_core::{
     MAX_PREDICTION,
     game::Context,
-    peer::{Installation, Peers, Setup},
+    input::MAX_SLOTS,
+    peer::{Installation, Peers, Setup, TICK_PACKET},
 };
 use ggrs::SessionState;
 use std::path::Path;
@@ -129,6 +130,7 @@ impl Receipt {
 fn agree<'a>(
     wire: &mut Wire,
     setup: Setup<'a>,
+    first_slot: u8,
     ticks: Option<u16>,
     late: Option<u16>,
 ) -> Result<(Peers<'a>, Option<u16>)> {
@@ -147,7 +149,7 @@ fn agree<'a>(
     let length = offer.len();
     offer.extend(ticks.unwrap_or(0).to_le_bytes());
     offer.extend(late.unwrap_or(u16::MAX).to_le_bytes());
-    let reply = wire.exchange(Phase::Offer, &offer)?;
+    let reply = wire.exchange(Phase::Offer, &offer, offer.len())?;
     let n = setup.offer().len();
     if reply[n..length] != offer[n..length] {
         let field = fields
@@ -170,6 +172,11 @@ fn agree<'a>(
     let peers = setup
         .agree(&[(wire.remote, &reply[..n])])
         .map_err(|_| Failure::input("incompatible_setup", "peer"))?;
+    // Never enter Ready on a bad parent assignment, even with a matching
+    // remote offer. Both owners must have the ticket for their first seat.
+    if wire.slot != first_slot {
+        return Err(Failure::input("invalid_ticket", "peer"));
+    }
     wire.ready(Sha256::digest(&offer).into())?;
     wire.timeout = ticks.map(timed_run_timeout);
     Ok((peers, ticks))
@@ -183,6 +190,7 @@ pub(super) fn prepare<'a>(
     recording: Option<(&[u8], &[u8])>,
     late: Option<u16>,
     digest: [u8; 32],
+    locals: Option<Vec<u8>>,
 ) -> Result<Round<'a>> {
     let setup = load(budgets, file, context)?;
     if setup.rom_sha256() != digest {
@@ -191,13 +199,14 @@ pub(super) fn prepare<'a>(
 
     let (ticks, samples) = if let Some((schema, bytes)) = recording {
         let source = input::schema_bytes(schema, setup.schema())?;
-        let ticks = u16::try_from(bytes.len() / Sample::BYTE_LEN)
+        let width = locals.as_ref().map_or(1, Vec::len);
+        let ticks = u16::try_from(bytes.len() / Sample::BYTE_LEN / width)
             .ok()
             .filter(|n| (1..=SCRIPT_TICKS).contains(n))
             .ok_or_else(|| Failure::input("recording_length", "inputs"))?;
         (
             Some(ticks),
-            input::decode(bytes, setup.schema(), &source, 1, ticks)?.0,
+            input::decode(bytes, setup.schema(), &source, width, ticks)?.0,
         )
     } else {
         // Only the explicit delay demonstration needs a fixed live run.
@@ -208,6 +217,7 @@ pub(super) fn prepare<'a>(
     }
     Ok(Round {
         installation: setup,
+        locals,
         ticks,
         late,
         paced: samples.is_empty() && late.is_none(),
@@ -222,8 +232,7 @@ pub(super) fn window(
     wire: Wire,
     round: Round<'_>,
 ) -> Result<Vec<String>> {
-    // Displayed frame plus a replacement and its possible correction.
-    let _charge = reserve_views(budgets, 3)?;
+    let seats = crate::local::seat_names(round.locals.as_deref().unwrap_or(&[wire.slot]));
     let mut run = Run::default();
     play(
         &mut run,
@@ -234,30 +243,39 @@ pub(super) fn window(
         Sink::Rects,
         Some(events),
     )?;
-    Ok(report(run))
+    Ok(report(run, seats))
 }
 #[cfg(windows)]
-fn report(run: Run<'_>) -> Vec<String> {
+fn report(run: Run<'_>, seats: String) -> Vec<String> {
     let peer = run.peer.unwrap();
     let hud = peer.hud_trace.unwrap();
-    let mut lines = vec![format!(
-        "Seat {}   Confirmed ticks: {}   Rollback depth: {}",
-        peer.slot, hud.rows, run.work.max_depth
-    )];
+    let timing = format!(
+        "Confirmed ticks: {}   Rollback depth: {}",
+        hud.rows, run.work.max_depth
+    );
+    let mut lines = if seats.len() + 3 + timing.len() <= 56 {
+        vec![format!("{seats}   {timing}")]
+    } else {
+        vec![seats, timing]
+    };
     if let Some(result) = run.result {
-        lines.push(format!(
-            "Tick {} {:?} {} {}",
+        let mut line = format!(
+            "Tick {} {:?} {}",
             result.tick,
             result.outcome.kind,
             if result.outcome.teams { "team" } else { "seat" },
-            result
-                .outcome
-                .values
-                .iter()
-                .map(|(id, n)| format!("{id}:{n}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        );
+        for (id, score) in result.outcome.values {
+            let entry = format!("{id}:{score}");
+            if line.len() + 1 + entry.len() > 56 {
+                lines.push(line);
+                line = entry;
+            } else {
+                line.push(' ');
+                line.push_str(&entry);
+            }
+        }
+        lines.push(line);
     }
     for (name, hash) in [
         ("HUD", hud.sha256),
@@ -286,20 +304,38 @@ fn history_error(_: GgrsError) -> Failure {
 struct Inputs<'a> {
     peers: Peers<'a>,
     producer: InputSession<()>,
-    // A stalled local tick has already been sent. Retain only its wire size.
-    sent: Option<usize>,
+    // Never sample or send a second local row for a stalled tick.
+    sent: bool,
     missing: Option<Instant>,
 }
 
 impl Inputs<'_> {
     fn accept(&mut self, wire: &Wire, frame: Frame, bytes: &[u8]) -> Result<()> {
-        let batch = self
-            .peers
-            .receive(wire.remote, frame, bytes)
-            .map_err(|reason| Failure::input("peer_packet", "peer").detail(reason.into()))?;
+        let tick = self.producer.tick();
+        let mut row = [Sample::default(); MAX_SLOTS];
+        let width = self.producer.local_slots().len();
+        // Wire checked the exact peer-specific length. A packet's samples
+        // are consecutive times for one seat, never parallel players.
+        for ((slot, packet), sample) in self
+            .producer
+            .local_slots()
+            .zip(bytes.chunks_exact(TICK_PACKET))
+            .zip(&mut row)
+        {
+            let batch = self
+                .peers
+                .receive(wire.remote, frame, packet)
+                .map_err(|reason| Failure::input("peer_packet", "peer").detail(reason.into()))?;
+            if batch.slot != slot || batch.first != tick {
+                return Err(
+                    Failure::input("peer_packet", "peer").detail("unexpected seat or tick".into())
+                );
+            }
+            *sample = batch.samples()[0];
+        }
         let (requests, _) = self
             .producer
-            .step(batch.first, self.peers.schema(), batch.samples())
+            .step(tick, self.peers.schema(), &row[..width])
             .map_err(history_error)?;
         for request in requests {
             match request {
@@ -310,17 +346,19 @@ impl Inputs<'_> {
                 GgrsRequest::AdvanceFrame { .. } => (),
             }
         }
-        if self.producer.tick() != batch.first + 1 {
-            return Err(Failure::host("peer_stall", "peer").detail(format!(
-                "Input producer did not advance at tick {}.",
-                batch.first
-            )));
+        if self.producer.tick() != tick + 1 {
+            return Err(Failure::host("peer_stall", "peer")
+                .detail(format!("Input producer did not advance at tick {tick}.")));
         }
         Ok(())
     }
 
     fn exchange(&mut self, wire: &mut Wire, frame: Frame, packet: &[u8]) -> Result<bool> {
-        let bytes = wire.exchange(Phase::Input, packet)?;
+        let bytes = wire.exchange(
+            Phase::Input,
+            packet,
+            self.producer.local_slots().len() * TICK_PACKET,
+        )?;
         self.accept(wire, frame, &bytes)?;
         Ok(true)
     }
@@ -336,9 +374,9 @@ impl Inputs<'_> {
     ) -> Result<bool> {
         if let Some(packet) = packet {
             wire.send(Phase::Input, packet)?;
-            self.sent = Some(packet.len());
+            self.sent = true;
         }
-        let len = self.sent.expect("current sample sent once");
+        let len = self.producer.local_slots().len() * TICK_PACKET;
         let before = self.producer.tick();
         while self.producer.tick() <= tick {
             if self.missing.is_some_and(|at| at.elapsed() >= wire::WAIT) {
@@ -364,6 +402,8 @@ struct Boundaries {
     cells: [Option<ggrs::GameStateCell<Checkpoint>>; MAX_PREDICTION + 1],
 }
 
+pub(super) type Picture = (Vec<View>, OwnedReservation);
+
 impl Boundaries {
     fn remember(&mut self, first: Frame, requests: &[GgrsRequest<ax_core::Ax<Checkpoint>>]) {
         for request in requests {
@@ -375,15 +415,22 @@ impl Boundaries {
         }
     }
 
-    fn draw(&self, game: &mut Game, tick: Frame, slot: Option<u8>, screen: Screen) -> Result<View> {
+    fn record(
+        &self,
+        game: &mut Game,
+        tick: Frame,
+        slots: &[Option<u8>],
+        screen: Screen,
+        budgets: &Budgets,
+    ) -> Result<Picture> {
         if tick + 1 == game.frame() {
-            return Ok(game.draw_at(&[slot], screen)?.remove(0));
+            return Ok(game.record_at(slots, screen, budgets)?);
         }
         let image = self.cells[tick as usize % self.cells.len()]
             .as_ref()
             .and_then(|cell| cell.data())
             .ok_or_else(|| Failure::host("peer_checkpoint", "game"))?;
-        Ok(game.draw_confirmed_for(tick, &image, slot, screen)?)
+        Ok(game.record_confirmed_at(tick, &image, slots, screen, budgets)?)
     }
 }
 
@@ -404,6 +451,7 @@ pub(super) fn execute<'a>(
     let schema = options.required("--input-schema")?;
     let input = options.required("--inputs")?;
     let port = options.required("--bind")?;
+    let local_list = options.value("--local-slots")?;
     let paced = options.flag("--paced")?;
     let late = options.value("--late")?;
     if paced && late.is_some() {
@@ -451,6 +499,9 @@ pub(super) fn execute<'a>(
     run.requested = Some(ticks);
     run.limits["timeout_seconds"] = json!(timed_run_timeout(ticks).as_secs());
     let (context, hash) = input::session(session)?;
+    let locals = local_list
+        .map(|list| input::local_slots(list, context.teams.len()))
+        .transpose()?;
     let wire = Wire::open(
         dir,
         port.parse()
@@ -458,7 +509,9 @@ pub(super) fn execute<'a>(
     )?;
     let installation = load(budgets, files::open(path, "rom")?, &context)?;
     let source = input::script_schema(schema, installation.schema())?;
-    let (samples, inputs) = input::samples(Some(input), installation.schema(), &source, 1, ticks)?;
+    let width = locals.as_ref().map_or(1, Vec::len);
+    let (samples, inputs) =
+        input::samples(Some(input), installation.schema(), &source, width, ticks)?;
     run.identity["context_sha256"] = json!(hash);
     run.identity["inputs_sha256"] = json!(inputs);
     play(
@@ -467,6 +520,7 @@ pub(super) fn execute<'a>(
         wire,
         Round {
             installation,
+            locals,
             ticks: Some(ticks),
             late,
             paced,
@@ -481,6 +535,8 @@ pub(super) fn execute<'a>(
 
 pub(super) struct Round<'a> {
     installation: Installation<'a>,
+    // The two-player launcher learns its single seat from the ticket.
+    locals: Option<Vec<u8>>,
     ticks: Option<u16>,
     late: Option<u16>,
     paced: bool,
@@ -498,7 +554,7 @@ fn load<'a>(
 }
 
 pub(super) enum PeerFrame<'a> {
-    Tick(&'a Sample),
+    Tick(&'a [Sample]),
     #[cfg(windows)]
     Redraw {
         correction: bool,
@@ -516,13 +572,37 @@ fn play<'a>(
 ) -> Result<()> {
     let Round {
         installation,
+        locals,
         ticks,
         late,
         paced,
         samples,
     } = round;
     let build = launch::current_hash().map_err(|_| Failure::host("hash_failed", "console"))?;
-    let seats = wire.seats();
+    let local_capture = locals.is_some();
+    let locals = locals.unwrap_or_else(|| vec![wire.slot]);
+    let count = installation.slot_count();
+    if locals.is_empty()
+        || locals.len() >= count
+        || !locals.is_sorted_by(|a, b| a < b)
+        || locals
+            .iter()
+            .any(|&slot| !(1..=count as u8).contains(&slot))
+    {
+        return Err(admission("invalid peer roster".into()));
+    }
+    let seats: Vec<_> = (1..=count as u8)
+        .map(|slot| {
+            (
+                slot,
+                if locals.contains(&slot) {
+                    wire.local.peer
+                } else {
+                    wire.remote.peer
+                },
+            )
+        })
+        .collect();
     let setup = installation
         .bind(&seats, wire.local, build.into())
         .map_err(admission)?;
@@ -538,6 +618,7 @@ fn play<'a>(
     );
     run.identity["hz"] = json!(TICK_HZ);
     run.identity["owners"] = json!(seats);
+    run.identity["local_slots"] = json!(locals);
     run.identity["local_peer"] = json!(wire.local.peer);
     run.identity["late"] = json!(late);
     run.identity["prediction_window"] = json!(MAX_PREDICTION);
@@ -552,7 +633,7 @@ fn play<'a>(
     let bytes =
         prefix * size_of::<Vec<[i32; 5]>>() + lists * View::RECT_LIMIT * size_of::<[i32; 5]>();
     let mut charge = (sink != Sink::Disabled)
-        .then(|| budgets.hold_temporary(bytes + View::RECORDING_BYTES))
+        .then(|| budgets.hold_temporary(bytes))
         .transpose()
         .map_err(|_| Fault::RecordingMemory)?;
     let mut receipt = Receipt {
@@ -562,7 +643,7 @@ fn play<'a>(
     };
     let link = link::Link::new(64);
     let result = (|| {
-        let (mut peers, ticks) = agree(&mut wire, setup, ticks, late)?;
+        let (mut peers, ticks) = agree(&mut wire, setup, locals[0], ticks, late)?;
         receipt.agreed = true;
         // A live pair never consumes a timed spectator receipt. Draw only
         // the players' actual views and keep no diagnostic frame history.
@@ -591,13 +672,16 @@ fn play<'a>(
         } else {
             None
         };
-        let roster = seats.map(|(_, id)| {
-            if id == wire.remote.peer {
-                PlayerType::Local
-            } else {
-                PlayerType::Remote(id)
-            }
-        });
+        let roster: Vec<_> = seats
+            .iter()
+            .map(|&(_, id)| {
+                if id == wire.remote.peer {
+                    PlayerType::Local
+                } else {
+                    PlayerType::Remote(id)
+                }
+            })
+            .collect();
         let mut producer = InputSession::<()>::new(
             &roster,
             MAX_PREDICTION,
@@ -619,7 +703,7 @@ fn play<'a>(
         let mut inputs = Inputs {
             peers,
             producer,
-            sent: None,
+            sent: false,
             missing: None,
         };
         if paced {
@@ -628,18 +712,15 @@ fn play<'a>(
         // Spectator observations must stay identical across local window sizes.
         let probe = Screen::new(presentation::CHECK_SIZES[0]);
         if sink == Sink::Rects {
-            receipt.initial = game.draw_at(&[None], probe)?.remove(0).rects;
+            receipt.initial = game.record_at(&[None], probe, budgets)?.0.remove(0).rects;
         }
-        let mut present = |tick, predicted, view: View| match &mut scene {
-            Some(s) => s.check_view(tick, predicted, view, dir, &mut run.artifacts),
-            None => Ok(view),
-        };
         let mut trace = matches!(sink, Sink::Rects | Sink::Texture).then(Trace::default);
+        let screens: Vec<_> = locals.iter().copied().map(Some).collect();
         #[cfg(windows)]
-        let local = window.as_ref().map(|_| wire.slot);
+        let desktop = window.is_some();
         #[cfg(not(windows))]
-        let local: Option<u8> = None;
-        let route = if local.is_some() {
+        let desktop = false;
+        let route = if desktop {
             // Keep the usual three ticks of device lead. A larger prediction
             // ceiling must not add 125 ms to every sound on a healthy link.
             crate::audio::Route::Network(WINDOW)
@@ -659,23 +740,27 @@ fn play<'a>(
                 PeerFrame::Redraw { correction } => {
                     let previous = if correction {
                         let tick = game.frame() - 2;
-                        Some(saved.draw(&mut game, tick, local, screen)?)
+                        Some(saved.record(&mut game, tick, &screens, screen, budgets)?)
                     } else {
                         None
                     };
                     return Ok(Some((
                         game.frame() - 1,
-                        (previous, game.draw_at(&[local], screen)?.pop(), false),
+                        (
+                            previous,
+                            Some(game.record_at(&screens, screen, budgets)?),
+                            false,
+                        ),
                     )));
                 }
             };
             let tick = game.frame();
             let predict = late.map(i32::from) == Some(tick);
-            let packet = if inputs.sent.is_none() {
+            let packet = if !inputs.sent {
                 Some(
                     inputs
                         .peers
-                        .encode(wire.slot, tick, &source, std::slice::from_ref(sample))
+                        .encode_tick(&locals, tick, &source, sample)
                         .map_err(|_| Failure::input("local_packet", "inputs").at(tick))?,
                 )
             } else {
@@ -705,7 +790,7 @@ fn play<'a>(
                 Duration::MAX,
                 1,
                 |f| {
-                    let step = history.step(f, &source, std::slice::from_ref(sample))?;
+                    let step = history.step(f, &source, sample)?;
                     if sink != Sink::Disabled {
                         saved.remember(first, &step.0);
                     }
@@ -752,8 +837,34 @@ fn play<'a>(
                         continue;
                     }
                     let speculative = row > confirmed;
-                    let mut draw =
-                        || present(row, speculative, saved.draw(&mut game, row, None, probe)?);
+                    let mut draw = || -> Result<View> {
+                        let (mut spectator, _charge) =
+                            saved.record(&mut game, row, &[None], probe, budgets)?;
+                        if let Some(scene) = &mut scene {
+                            // Preserve one common spectator trace. Explicit local
+                            // captures exercise the same cameras as the window.
+                            if local_capture {
+                                let (views, _local) =
+                                    saved.record(&mut game, row, &screens, probe, budgets)?;
+                                scene.check_views(
+                                    row,
+                                    speculative,
+                                    views,
+                                    dir,
+                                    &mut run.artifacts,
+                                )?;
+                            } else {
+                                spectator = scene.check_views(
+                                    row,
+                                    speculative,
+                                    spectator,
+                                    dir,
+                                    &mut run.artifacts,
+                                )?;
+                            }
+                        }
+                        Ok(spectator.remove(0))
+                    };
                     let view = draw()?;
                     if speculative {
                         receipt.predict(row, run.last_confirmed, view);
@@ -773,18 +884,19 @@ fn play<'a>(
                 // The first real row can correct the entire startup window
                 // without freeing the next tick. Replace the discarded view,
                 // but keep the already sent local sample for that tick.
-                if local.is_none() || run.work.restores == restores {
+                if !desktop || run.work.restores == restores {
                     return Ok(None);
                 }
             } else {
-                inputs.sent = None;
+                inputs.sent = false;
             }
             let mut current = None;
-            if let Some(slot) = local {
+            if desktop {
                 if after {
-                    previous = Some(saved.draw(&mut game, tick - 1, Some(slot), screen)?);
+                    previous =
+                        Some(saved.record(&mut game, tick - 1, &screens, screen, budgets)?);
                 }
-                current = Some(game.draw_at(&[Some(slot)], screen)?.remove(0));
+                current = Some(game.record_at(&screens, screen, budgets)?);
             }
             Ok(Some((run.forward - 1, (previous, current, predict))))
         };
@@ -795,7 +907,7 @@ fn play<'a>(
                 display.take().unwrap(),
                 budgets,
                 presentation::Peer {
-                    slot: local.unwrap(),
+                    slots: &locals,
                     end_frame,
                     samples: &samples,
                     step: Box::new(&mut step),
@@ -804,9 +916,9 @@ fn play<'a>(
                 mute,
             )?;
         }
-        if local.is_none() {
+        if !desktop {
             let origin = Instant::now();
-            for (tick, sample) in samples.iter().enumerate() {
+            for (tick, sample) in samples.chunks_exact(locals.len()).enumerate() {
                 if paced {
                     std::thread::sleep(tick_wait(tick as Frame, origin.elapsed()));
                 }
@@ -830,7 +942,7 @@ fn play<'a>(
         if paced {
             wire.nonblocking(false).map_err(|e| e.phase("complete"))?;
         }
-        wire.exchange(Phase::Done, &[])
+        wire.exchange(Phase::Done, &[], 0)
             .map_err(|e| e.phase("complete"))?;
         receipt.hud_trace = hud_trace;
         // Live publication survives a later fault; only a complete run reports a winner.
@@ -883,8 +995,8 @@ fn peer_report() {
     let budgets = Budgets::new(32 << 20);
     let mut menu = crate::launcher::Launcher::new(&budgets).unwrap();
     for kind in [Some(Scores), Some(Winners), Some(Ranks), Some(Draw), None] {
-        for teams in [false, true] {
-            let ids = if teams { [254, 255] } else { [1, 2] };
+        for (teams, count) in [(false, 2), (true, 2), (false, 16)] {
+            let first = if teams { 254 } else { 1 };
             let result = kind.map(|kind| MatchResult {
                 tick: 4095,
                 outcome: Outcome {
@@ -893,7 +1005,9 @@ fn peer_report() {
                     values: if kind == Draw {
                         Default::default()
                     } else {
-                        [(ids[0], i32::MIN + 2), (ids[1], i32::MIN)].into()
+                        (0..count)
+                            .map(|i| (first + i, if i == 0 { i32::MIN + 2 } else { i32::MIN }))
+                            .collect()
                     },
                 },
             });
@@ -913,11 +1027,20 @@ fn peer_report() {
                 }),
                 ..Default::default()
             };
-            menu.report = report(run);
+            let names = crate::local::seat_names(&(2..=count).collect::<Vec<_>>());
+            menu.report = report(run, names);
+            assert!(menu.report.iter().all(|line| line.len() <= 56));
+            if count == 16 && kind.is_some() {
+                assert!(menu.report.len() > 10);
+                menu.event("reset", [-1.; 2], |_| unreachable!()).unwrap();
+                assert!(!menu.paint(&budgets).unwrap().0.is_empty());
+                menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap();
+                assert!(!menu.paint(&budgets).unwrap().0.is_empty());
+                continue;
+            }
             if kind.is_some_and(|k| k != Draw) {
                 assert!(menu.report[1].ends_with(":-2147483648"));
             }
-            assert!(menu.report.iter().all(|line| line.len() <= 56));
             let (quads, _charge) = menu.paint(&budgets).unwrap();
             let mut bottom = 0;
             let mut rows = 0;

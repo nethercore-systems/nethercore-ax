@@ -57,7 +57,6 @@ pub struct Recording {
     screen: Screen,
     pub(super) used_standard: bool,
     views: Vec<View>,
-    // The peer path reserves its bounded display and scratch views separately.
     charge: Option<OwnedReservation>,
     owner: Weak<AtomicBool>,
 }
@@ -577,15 +576,15 @@ impl<'a> Scene<'a> {
 
     // Consume the sample synchronously. Only the diagnostic rectangle projection
     // survives the drain, never a queue of replayable predicted commands.
-    pub(super) fn check_view(
+    pub(super) fn check_views(
         &mut self,
         tick: i32,
         predicted: bool,
-        view: View,
+        views: Vec<View>,
         dir: &Path,
         artifacts: &mut Vec<Value>,
-    ) -> Result<View> {
-        let mut frame = self.generation.record(tick, vec![view]);
+    ) -> Result<Vec<View>> {
+        let mut frame = self.generation.record(tick, views);
         frame.predicted = predicted;
         self.frame(
             &frame,
@@ -597,7 +596,7 @@ impl<'a> Scene<'a> {
                 artifacts,
             },
         )?;
-        Ok(frame.views.remove(0))
+        Ok(frame.views)
     }
 
     pub(super) fn finish(self) -> Value {
@@ -1959,12 +1958,12 @@ impl PeerDisplay {
         screen: Screen,
         (tick, (previous, next, predicted), draw): (i32, offline::Views, offline::Paint),
     ) -> Result<bool> {
-        let view = next.ok_or_else(|| fault("incomplete_presentation"))?;
-        let record = |tick, view| Recording {
+        let record = |tick, (views, charge)| Recording {
             screen,
-            ..generation.record(tick, vec![view])
+            charge: Some(charge),
+            ..generation.record(tick, views)
         };
-        *current = record(tick, view);
+        *current = record(tick, next.ok_or_else(|| fault("incomplete_presentation"))?);
         current.predicted = predicted;
         self.correction = previous.map(|v| record(tick - 1, v));
         self.required = draw == offline::Paint::Required;
@@ -1982,9 +1981,11 @@ impl PeerDisplay {
         if !current.views.is_empty() && current.screen == screen {
             return Ok(());
         }
-        drop(std::mem::take(&mut current.views));
+        current.views = Vec::new();
+        current.charge = None;
         if let Some(frame) = &mut self.correction {
-            drop(std::mem::take(&mut frame.views));
+            frame.views = Vec::new();
+            frame.charge = None;
         }
         let request = super::direct::PeerFrame::Redraw {
             correction: self.correction.is_some(),
@@ -1993,10 +1994,14 @@ impl PeerDisplay {
             (peer.step)(request, screen)?.ok_or_else(|| fault("incomplete_presentation"))?;
         debug_assert_eq!(tick, current.tick);
         if let Some(frame) = &mut self.correction {
-            frame.views = vec![previous.ok_or_else(|| fault("incomplete_presentation"))?];
+            let (views, charge) = previous.ok_or_else(|| fault("incomplete_presentation"))?;
+            frame.views = views;
+            frame.charge = Some(charge);
             frame.screen = screen;
         }
-        current.views = vec![next.ok_or_else(|| fault("incomplete_presentation"))?];
+        let (views, charge) = next.ok_or_else(|| fault("incomplete_presentation"))?;
+        current.views = views;
+        current.charge = Some(charge);
         current.screen = screen;
         Ok(())
     }
@@ -2112,7 +2117,7 @@ impl<'a> Host<'a> {
             attrs
                 .with_active(self.offline.is_some())
                 .with_title(if let Some(p) = &self.peer {
-                    seats.peer_title(p.slot, !p.samples.is_empty())
+                    seats.peer_title(p.slots, !p.samples.is_empty())
                 } else {
                     seats.title()
                 })
@@ -2191,6 +2196,9 @@ impl<'a> Host<'a> {
                 .display
                 .record(&scene.generation, current, screen, batch)?;
             if redraw && visible {
+                if peer.samples.is_empty() {
+                    window.set_title(&seats.peer_title(peer.slots, false));
+                }
                 window.request_redraw();
             }
         }

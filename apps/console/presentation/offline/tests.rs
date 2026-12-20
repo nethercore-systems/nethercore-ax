@@ -363,7 +363,7 @@ fn peer_progress() {
     // Feed actual Pickup updates through the peer pacing and display path.
     // Mark the boundary here; direct_peer independently proves restoration.
     let mut peer = Peer {
-        slot: 1,
+        slots: &[1],
         schema: &schema,
         end_frame: Some(18),
         samples: &[],
@@ -375,15 +375,20 @@ fn peer_progress() {
                 return Ok(Some((
                     tick + 1,
                     (
-                        Some(saved),
-                        live.game.draw_at(&[Some(1)], screen)?.pop(),
+                        Some((
+                            vec![saved],
+                            budgets
+                                .hold_temporary(crate::View::RECORDING_BYTES)
+                                .unwrap(),
+                        )),
+                        Some(live.game.record_at(&[Some(1)], screen, &budgets)?),
                         false,
                     ),
                 )));
             };
             let tick = live.game.frame();
             let previous = if matches!(tick, 13 | 17) {
-                live.game.draw_at(&[Some(1)], screen)?.pop()
+                Some(live.game.record_at(&[Some(1)], screen, &budgets)?)
             } else {
                 None
             };
@@ -392,7 +397,7 @@ fn peer_progress() {
                 1,
                 |f| {
                     live.history
-                        .step(f, &live.schema, &[*sample, crate::Sample::default()])
+                        .step(f, &live.schema, &[sample[0], crate::Sample::default()])
                 },
                 |_| {},
             )?;
@@ -400,7 +405,7 @@ fn peer_progress() {
                 tick,
                 (
                     previous,
-                    live.game.draw_at(&[Some(1)], screen)?.pop(),
+                    Some(live.game.record_at(&[Some(1)], screen, &budgets)?),
                     matches!(tick, 12 | 16),
                 ),
             )))
@@ -554,7 +559,7 @@ fn every_redraw() {
         seats.queue_sprint();
         if multi {
             seats.aim_and_guard(7);
-            let title = seats.peer_title(2, recorded);
+            let title = seats.peer_title(&[2], recorded);
             assert!(title.contains("Seat 2") && !title.contains("P1"));
             assert_eq!(title.contains("Arrows"), !recorded);
         }
@@ -562,13 +567,16 @@ fn every_redraw() {
         let mut calls = 0;
         let mut waits = 0;
         let mut peer = Peer {
-            slot: if multi { 2 } else { 1 },
+            slots: if multi { &[2] } else { &[1] },
             schema: &schema,
             end_frame: (recorded || late.is_some()).then_some(count),
             samples: &samples,
             step: Box::new(|request, _| {
                 let PeerFrame::Tick(sample) = request else {
                     panic!("unexpected redraw")
+                };
+                let [sample] = sample else {
+                    panic!("expected one seat")
                 };
                 if recorded {
                     assert_eq!(*sample, crate::Sample::default());

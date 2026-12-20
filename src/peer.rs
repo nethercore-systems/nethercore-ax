@@ -27,6 +27,8 @@ const VERSION: u8 = 1;
 const ROM_SHA256: std::ops::Range<usize> = 43..75;
 const HEADER: usize = 19;
 const WINDOW: Frame = MAX_PREDICTION as Frame;
+/// One canonical packet carrying a single seat for one tick.
+pub const TICK_PACKET: usize = HEADER + ActionSample::BYTE_LEN;
 pub const MAX_PACKET: usize = HEADER + MAX_PREDICTION * ActionSample::BYTE_LEN;
 
 /// Trusted channel metadata for these exact bytes, never decoded from them.
@@ -98,6 +100,9 @@ impl<'a> Installation<'a> {
     }
     pub fn rom_sha256(&self) -> &[u8] {
         &self.digest
+    }
+    pub fn slot_count(&self) -> usize {
+        self.context.teams.len()
     }
     pub fn bind(
         self,
@@ -299,6 +304,43 @@ impl<'a> Peers<'a> {
         source: &ActionSchema,
         samples: &[ActionSample],
     ) -> Result<Vec<u8>, &'static str> {
+        let mut bytes = Vec::new();
+        self.append(slot, first, source, samples, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Append one complete #29 packet per seat without allocating per seat.
+    pub fn encode_tick(
+        &mut self,
+        slots: &[u8],
+        tick: Frame,
+        source: &ActionSchema,
+        row: &[ActionSample],
+    ) -> Result<Vec<u8>, &'static str> {
+        if row.len() != slots.len() || !(1..=MAX_SLOTS).contains(&slots.len()) {
+            return Err("invalid local row");
+        }
+        let mut bytes = Vec::with_capacity(slots.len() * TICK_PACKET);
+        let before = self.next;
+        for (&slot, sample) in slots.iter().zip(row) {
+            if let Err(error) =
+                self.append(slot, tick, source, std::slice::from_ref(sample), &mut bytes)
+            {
+                self.next = before;
+                return Err(error);
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn append(
+        &mut self,
+        slot: u8,
+        first: Frame,
+        source: &ActionSchema,
+        samples: &[ActionSample],
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), &'static str> {
         let local = self.setup.local;
         let i = self.seat(slot, local.peer)?;
         let (seq, tick) = self.next[i];
@@ -311,7 +353,7 @@ impl<'a> Peers<'a> {
         let end = first
             .checked_add(samples.len() as Frame)
             .ok_or("tick exhausted")?;
-        let mut bytes = Vec::with_capacity(HEADER + samples.len() * ActionSample::BYTE_LEN);
+        bytes.reserve(HEADER + samples.len() * ActionSample::BYTE_LEN);
         bytes.push(VERSION);
         bytes.extend(local.session.to_le_bytes());
         bytes.push(slot);
@@ -327,7 +369,7 @@ impl<'a> Peers<'a> {
             );
         }
         self.next[i] = (seq + 1, end);
-        Ok(bytes)
+        Ok(())
     }
 
     /// `frame` is the host's next forward tick, not a peer timestamp or a replay cursor.

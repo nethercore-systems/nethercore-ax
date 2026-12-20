@@ -1,7 +1,10 @@
 //! One private loopback datagram per direction per phase or input tick. No retry queue:
 //! a missing, unexpected or invalid record terminates this development run.
 use super::{Failure, Instant, Result, TIMEOUT, files};
-use ax_core::peer::{Endpoint, MAX_PACKET};
+use ax_core::{
+    input::MAX_SLOTS,
+    peer::{Endpoint, TICK_PACKET},
+};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::{
@@ -16,6 +19,8 @@ use std::{
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 pub(super) const WAIT: Duration = Duration::from_secs(5);
 const TAG: usize = 32;
+// Each owner has at least one seat. Even 15 one-tick packets fit in 945 bytes.
+const MAX_PAYLOAD: usize = (MAX_SLOTS - 1) * TICK_PACKET;
 
 #[derive(Clone, Copy)]
 pub enum Phase {
@@ -75,21 +80,12 @@ impl Wire {
         Self::connect(socket, bytes?, started)
     }
 
-    pub(super) fn seats(&self) -> [(u8, u8); 2] {
-        let owner = if self.slot == 1 {
-            self.local.peer
-        } else {
-            self.remote.peer
-        };
-        [(1, owner), (2, 1 - owner)]
-    }
-
     fn connect(socket: UdpSocket, bytes: [u8; 44], started: Instant) -> Result<Self> {
         let port = socket.local_addr().map_err(lost)?.port();
         let peer = bytes[0];
         let slot = bytes[1];
         let other = u16::from_le_bytes([bytes[2], bytes[3]]);
-        if peer > 1 || !(1..=2).contains(&slot) || other == port || other == 0 {
+        if peer > 1 || !(1..=MAX_SLOTS as u8).contains(&slot) || other == port || other == 0 {
             return Err(Failure::input("invalid_ticket", "peer"));
         }
         let session = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
@@ -123,7 +119,7 @@ impl Wire {
 
     pub fn ready(&mut self, agreement: [u8; 32]) -> Result<()> {
         self.agreement = agreement;
-        self.exchange(Phase::Ready, &[]).map(|_| ())
+        self.exchange(Phase::Ready, &[], 0).map(|_| ())
     }
 
     fn remaining(&self) -> Result<Duration> {
@@ -138,7 +134,7 @@ impl Wire {
             .ok_or_else(timeout)
     }
 
-    pub fn exchange(&mut self, phase: Phase, payload: &[u8]) -> Result<Vec<u8>> {
+    pub fn exchange(&mut self, phase: Phase, payload: &[u8], expected: usize) -> Result<Vec<u8>> {
         self.socket
             .set_write_timeout(Some(self.remaining()?.min(WAIT)))
             .map_err(lost)?;
@@ -146,7 +142,7 @@ impl Wire {
         self.socket
             .set_read_timeout(Some(self.remaining()?.min(WAIT)))
             .map_err(lost)?;
-        self.receive(phase, payload.len())?.ok_or_else(timeout)
+        self.receive(phase, expected)?.ok_or_else(timeout)
     }
 
     pub fn nonblocking(&self, enabled: bool) -> Result<()> {
@@ -155,11 +151,11 @@ impl Wire {
 
     pub fn send(&mut self, phase: Phase, payload: &[u8]) -> Result<()> {
         self.remaining()?;
-        if payload.len() > MAX_PACKET {
+        if payload.len() > MAX_PAYLOAD {
             return Err(Failure::input("peer_length", "peer"));
         }
         let tag = self.mac(self.local, phase, payload).finalize().into_bytes();
-        let mut buf = [0; TAG + MAX_PACKET];
+        let mut buf = [0; TAG + MAX_PAYLOAD];
         let size = TAG + payload.len();
         buf[..TAG].copy_from_slice(&tag);
         buf[TAG..size].copy_from_slice(payload);
@@ -172,12 +168,12 @@ impl Wire {
 
     pub fn receive(&mut self, phase: Phase, len: usize) -> Result<Option<Vec<u8>>> {
         self.remaining()?;
-        if len > MAX_PACKET {
+        if len > MAX_PAYLOAD {
             return Err(Failure::input("peer_length", "peer"));
         }
         let size = TAG + len;
         // One extra byte detects truncation on systems that return a prefix.
-        let mut buf = [0; TAG + MAX_PACKET + 1];
+        let mut buf = [0; TAG + MAX_PAYLOAD + 1];
         let n = match self.socket.recv(&mut buf[..=size]) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
