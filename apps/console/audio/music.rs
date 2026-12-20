@@ -226,22 +226,29 @@ impl<'a> Music<'a> {
                 index,
                 format,
                 bytes,
-                ..
+                orders,
             } = track
                 // Each declared track can run independently. Extra aliases
                 // share the source bytes and need at most PLAYERS clocks.
                 && modules.iter().filter(|m| m.payload == index).count() < PLAYERS
             {
-                // libxmp tests the XM title before the MOD magic. The reader
-                // already proved the complete structure. Hide just the first
-                // title byte from autodetection, never change the ROM.
+                // libxmp tests the XM title before the MOD magic and counts
+                // even unused orders when locating the sample bank. Present
+                // only the validated MOD layout. Keep the original in the ROM.
                 let (mut copy, _staging);
-                let bytes = if format == "MOD" && bytes.starts_with(b"Extended Module: ") {
+                let padding = 952 + orders as usize..1080;
+                let xm_title = bytes.starts_with(b"Extended Module: ");
+                let bytes = if format == "MOD"
+                    && (xm_title || bytes[padding.clone()].iter().any(|&v| v != 0))
+                {
                     _staging = budgets
                         .reserve(Pool::Temporary, bytes.len())
                         .map_err(|_| memory())?;
                     copy = bytes.to_vec();
-                    copy[0] = 0;
+                    if xm_title {
+                        copy[0] = 0;
+                    }
+                    copy[padding].fill(0);
                     &copy
                 } else {
                     bytes

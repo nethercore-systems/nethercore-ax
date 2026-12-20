@@ -213,14 +213,29 @@ fn play_the_score_and_jump_to_its_second_order() {
         )
         .unwrap();
         // A persistent request every update must not retrigger the intro.
-        for (name, command, expected) in [
-            ("loop", "ax.music(1, 'score', {loop=true})", playing),
+        let repeat = "ax.music(1, 'score', {loop=true})";
+        let mut cases = vec![
+            ("loop", repeat, playing),
             (
                 "jump",
                 "if not duel.started then ax.music(1, 'score', {seek=1}) duel.started=true end",
                 seek,
             ),
-        ] {
+        ];
+        if source == "lantern.mod" {
+            cases.push(("padding", repeat, playing));
+        }
+        for (name, command, expected) in cases {
+            if name == "padding" {
+                // Same loop, with a full pattern's worth of sample bytes.
+                // An unused order must not shift the start of the instrument.
+                let path = dir.join(source);
+                let mut song = fs::read(&path).unwrap();
+                song[42..44].copy_from_slice(&512u16.to_be_bytes());
+                song[954] = 2;
+                song.extend_from_slice(&song[song.len() - 32..].repeat(31));
+                fs::write(path, song).unwrap();
+            }
             let entry = ENTRY.replace(
                 "update = function()",
                 &format!("update = function()\n{command}"),
@@ -233,7 +248,7 @@ fn play_the_score_and_jump_to_its_second_order() {
             let wav = fs::read(take.join("mix.wav")).unwrap();
             let pcm = &wav[44..];
             assert_eq!(pcm.len(), 360000 * 4);
-            let frames = if name == "loop" { 360000 } else { 153600 };
+            let frames = if name == "jump" { 153600 } else { 360000 };
             assert_eq!(
                 format!("{:x}", Sha256::digest(&pcm[..frames * 4])),
                 expected,
@@ -244,7 +259,7 @@ fn play_the_score_and_jump_to_its_second_order() {
                 serde_json::from_slice(&fs::read(take.join("report.json")).unwrap()).unwrap();
             let music = &report["audio"]["music"];
             assert_eq!(music["starts"], 1);
-            assert_eq!(music["wraps"], u32::from(name == "loop"));
+            assert_eq!(music["wraps"], u32::from(name != "jump"));
             assert_eq!(music["seeks"], u32::from(name == "jump"));
             assert_eq!(music["errors"], 0);
             assert_eq!(music["refused"], 0);
