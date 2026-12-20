@@ -65,7 +65,7 @@ fn exercise(root: &Path, option: &str, late: bool, swap: bool) {
         Console::with_options(
             root,
             &name,
-            0,
+            ["--bind", "0"],
             "duel.json",
             if seat == 1 { "wait" } else { "move" },
             (4, late.then_some(1)),

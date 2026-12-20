@@ -25,6 +25,7 @@ pub use audio::{AudioTick, Sound};
 use ax_graphics::canvas::Scale;
 pub use contract::{Context, Outcome, OutcomeKind};
 use ggrs::{Frame, GgrsError, GgrsRequest, InputStatus};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 pub use vm::Diagnostics;
 use vm::{Image, Vm};
@@ -93,6 +94,7 @@ pub struct MatchResult {
 pub struct Checkpoint {
     frame: Frame,
     image: Image,
+    inputs: Option<Sha256>,
     candidate: Option<MatchResult>,
 }
 
@@ -332,6 +334,9 @@ struct Authority {
     frame: Frame,
     confirmed: Frame,
     work: Work,
+    // Peer receipts follow the same checkpoints as the updates. Restoring one
+    // discards all subsequently predicted samples without a second input ring.
+    inputs: Option<Sha256>,
     candidate: Option<MatchResult>,
     final_result: Option<MatchResult>,
 }
@@ -432,6 +437,7 @@ impl Game {
                 frame: 0,
                 confirmed: -1,
                 work: Work::default(),
+                inputs: None,
                 candidate: None,
                 final_result: None,
             },
@@ -456,6 +462,20 @@ impl Game {
         self.state.rows.push(vm.observe(&names)?);
         self.state.watches = names;
         Ok(())
+    }
+
+    pub(crate) fn trace_peer_inputs(&mut self) {
+        debug_assert_eq!(self.frame(), 0);
+        self.state.inputs = Some(Sha256::new());
+    }
+
+    /// Canonical tick-major samples consumed by Game, only at a fully
+    /// confirmed peer boundary. Includes every seat, independent of locality.
+    pub fn confirmed_inputs_sha256(&self) -> Option<[u8; 32]> {
+        if self.state.frame != self.state.confirmed + 1 {
+            return None;
+        }
+        Some(self.state.inputs.as_ref()?.clone().finalize().into())
     }
 
     pub fn confirmed_rows(&self) -> &[Vec<Result<i32, WatchError>>] {
@@ -765,6 +785,7 @@ impl Authority {
                         Some(Checkpoint {
                             frame,
                             image: vm.save(),
+                            inputs: self.inputs.clone(),
                             candidate: self.candidate.clone(),
                         }),
                         None,
@@ -786,6 +807,7 @@ impl Authority {
                     for (_, image) in self.pictures.iter_mut().take_while(|(t, _)| *t >= frame) {
                         *image = None;
                     }
+                    self.inputs = snapshot.inputs.clone();
                     self.candidate = snapshot.candidate.clone();
                 }
                 GgrsRequest::AdvanceFrame { inputs } => {
@@ -799,6 +821,11 @@ impl Authority {
                     }
                     let next = self.frame.checked_add(1).ok_or("tick overflow")?;
                     let samples = inputs.into_iter().map(|(s, _)| s).collect::<Vec<_>>();
+                    if let Some(inputs) = &mut self.inputs {
+                        for sample in &samples {
+                            inputs.update(sample.to_le_bytes());
+                        }
+                    }
                     let sounds = self.sounds.begin(self.frame, self.confirmed)?;
                     if let Some(outcome) = vm.update(&samples, sounds)?
                         && self.candidate.is_none()

@@ -286,7 +286,8 @@ impl<'a> Peers<'a> {
             .cart
             .installed()
             .ok_or_else(|| Fault::Host("peer media already taken".into()))?;
-        let game = Game::from_rom(rom, &s.context, Delivery::Live)?;
+        let mut game = Game::from_rom(rom, &s.context, Delivery::Live)?;
+        game.trace_peer_inputs();
         Ok((game, history))
     }
 

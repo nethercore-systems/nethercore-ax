@@ -1262,8 +1262,10 @@ Use --split-kbm without --paced. F10 toggles canvas scaling and F11 toggles full
         ("check-window", &[" ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR"],
          "INPUT is --neutral or --input-schema FILE --inputs FILE."),
         ("check-texture", &[VIEW_ARGS], VIEW_HELP),
-        ("peer", &[" ROM --session FILE --ticks N SCRIPT --bind PORT [--local-slots LIST | --owners LIST] [--paced | --late T] [--no-draw | --check-slow | --check-texture] --out NEW_DIR"],
-         "Requires a provisioned loopback session. SCRIPT is --input-schema FILE --inputs FILE.
+        ("peer", &[" ROM --session FILE --ticks N SCRIPT LINK [--local-slots LIST | --owners LIST] [--paced | --late T] [--no-draw | --check-slow | --check-texture] --out NEW_DIR"],
+         "Requires a trusted parent. SCRIPT is --input-schema FILE --inputs FILE.
+LINK is --bind PORT for loopback. For two Consoles on a private LAN use
+--lan-host LOCAL_IP:PORT,GUEST_IP on one and --lan-join HOST_IP on the other.
 Supply only local seats in ascending order each tick. For three or more Consoles
 give every Console the same owner per slot, e.g. --owners 0,0,1,2."),
     ],

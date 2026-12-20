@@ -41,7 +41,7 @@ impl Console {
         Self::with_options(
             root,
             name,
-            port,
+            ["--bind", &port.to_string()],
             session,
             input,
             (4, late.then_some(1)),
@@ -51,27 +51,27 @@ impl Console {
     fn with_options(
         root: &Path,
         name: &str,
-        port: u16,
+        link: [&str; 2],
         session: &str,
         input: &str,
         (ticks, late): (usize, Option<usize>),
         options: &[&str],
     ) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-console"));
-        cmd.stdin(Stdio::piped()).args([
-            "peer",
-            "pickup.axrom",
-            "--session",
-            session,
-            "--ticks",
-            &ticks.to_string(),
-            "--input-schema",
-            "actions.json",
-            "--inputs",
-            input,
-            "--bind",
-            &port.to_string(),
-        ]);
+        cmd.stdin(Stdio::piped())
+            .args([
+                "peer",
+                "pickup.axrom",
+                "--session",
+                session,
+                "--ticks",
+                &ticks.to_string(),
+                "--input-schema",
+                "actions.json",
+                "--inputs",
+                input,
+            ])
+            .args(link);
         if let Some(tick) = late {
             cmd.args(["--late", &tick.to_string()]);
         }
@@ -335,7 +335,7 @@ fn two_local_seats_correct_together_and_must_cover_the_roster() {
         Console::with_options(
             root,
             name,
-            0,
+            ["--bind", "0"],
             "duel.json",
             input,
             (4, late),
@@ -369,7 +369,7 @@ fn two_local_seats_correct_together_and_must_cover_the_roster() {
         Console::with_options(
             root,
             &format!("own-{input}"),
-            0,
+            ["--bind", "0"],
             "duel.json",
             input,
             (4, Some(1)),
@@ -609,6 +609,53 @@ fn check_failed_update(publish: bool) {
             assert_eq!(r["resimulated"], 0);
             assert_eq!(r.get("result"), Some(&Value::Null));
         }
+    }
+}
+
+#[test]
+fn private_stream_compares_confirmed_inputs_including_a_correction() {
+    let files = prepare();
+    let root = files.path();
+    let mut host = Console::with_options(
+        root,
+        "host",
+        ["--lan-host", "127.0.0.1:0,127.0.0.1"],
+        "duel.json",
+        "wait",
+        (4, Some(1)),
+        &["--no-draw"],
+    );
+    let mut join = Console::with_options(
+        root,
+        "join",
+        ["--lan-join", "127.0.0.1"],
+        "duel.json",
+        "move",
+        (4, Some(1)),
+        &[],
+    );
+    let port = host.port();
+    assert_eq!(join.port(), 0);
+    let key = ticket();
+    host.provision(0, 1, port, &key);
+    join.provision(1, 2, port, &key);
+    let mut expected = Sha256::new();
+    for (one, two) in fs::read(root.join("wait"))
+        .unwrap()
+        .chunks_exact(44)
+        .zip(fs::read(root.join("move")).unwrap().chunks_exact(44))
+    {
+        expected.update(one);
+        expected.update(two);
+    }
+    let hash = format!("{:x}", expected.finalize());
+    let pair = [host.finish(0), join.finish(0)];
+    assert_eq!(pair[1]["restores"], 1);
+    for r in pair {
+        assert_eq!(r["last_confirmed"], 3);
+        assert_eq!(r["peer"]["confirmed_inputs_sha256"], hash);
+        assert_eq!(r["result"]["outcome"]["values"], json!({"1":0,"2":1}));
+        assert_eq!(r["peer"]["publications"], 1);
     }
 }
 
