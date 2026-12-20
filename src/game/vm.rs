@@ -200,7 +200,7 @@ impl Vm {
         // Count logical declarations, clip keys and the binding scan.
         // Prepare the immutable rows and name index before Game starts.
         let mut nodes = 0;
-        let mut catalog_work = rom.map_or(0, |r| r.samples().len() + 4 * r.stream_count());
+        let mut catalog_work = rom.map_or(0, |r| r.samples().len() + 4 * r.audio().music_count());
         for (_, mesh, model) in assets() {
             catalog_work += 3;
             if let Some(skin) = mesh.skin {
@@ -353,15 +353,22 @@ impl Vm {
                 ffi::lua_pushinteger(l, index as _);
                 ffi::lua_rawset(l, -3);
             }
-            ffi::lua_createtable(l, 0, rom.map_or(0, |r| r.stream_count() as _));
-            for (index, (id, stream)) in rom.into_iter().flat_map(|r| r.streams()).enumerate() {
+            ffi::lua_createtable(l, 0, rom.map_or(0, |r| r.audio().music_count() as _));
+            for (index, (id, track)) in rom.into_iter().flat_map(|r| r.audio().music()).enumerate()
+            {
+                use crate::cartridge::Track;
+                // A module has order positions and no PCM loop point.
+                let (end, loop_end) = match track {
+                    Track::Stream(s) => (s.frames, s.loop_frames.map_or(0., |r| f64::from(r.end))),
+                    Track::Module { orders, .. } => (orders, -1.),
+                };
                 ffi::lua_pushlstring(l, id.as_ptr().cast(), id.len());
                 ffi::lua_createtable(l, 3, 0);
                 ffi::lua_pushinteger(l, (index + 1) as _);
                 ffi::lua_rawseti(l, -2, 1);
-                ffi::lua_pushnumber(l, stream.frames.into());
+                ffi::lua_pushnumber(l, end.into());
                 ffi::lua_rawseti(l, -2, 2);
-                ffi::lua_pushnumber(l, stream.loop_frames.map_or(0, |range| range.end).into());
+                ffi::lua_pushnumber(l, loop_end);
                 ffi::lua_rawseti(l, -2, 3);
                 ffi::lua_rawset(l, -3);
             }

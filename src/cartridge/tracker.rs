@@ -24,6 +24,12 @@ fn end(data: &[u8]) -> Check {
     }
 }
 
+fn row<'a>(data: &mut &'a [u8]) -> Check<(&'a str, u8)> {
+    let n = byte(data)?;
+    let id = std::str::from_utf8(take(data, n.into())?).map_err(|_| "invalid tracker ID")?;
+    Ok((id, byte(data)?))
+}
+
 // IDs in byte order, indices assigned at first use. The resident copy keeps
 // the directory and length-prefixed native bytes, never a second alias copy.
 pub(super) fn directory<'a>(data: &mut &'a [u8], mut visit: impl FnMut(&'a str, u8)) -> Check<u8> {
@@ -31,9 +37,7 @@ pub(super) fn directory<'a>(data: &mut &'a [u8], mut visit: impl FnMut(&'a str, 
     let mut previous = "";
     let mut unique = 0;
     for _ in 0..count {
-        let n = byte(data)?;
-        let id = std::str::from_utf8(take(data, n.into())?).map_err(|_| "invalid tracker ID")?;
-        let index = byte(data)?;
+        let (id, index) = row(data)?;
         if !valid_id(id) || id <= previous || index > unique {
             return Err("invalid tracker directory");
         }
@@ -52,20 +56,55 @@ pub(super) fn contains(mut block: &[u8], name: &str) -> bool {
     directory(&mut block, |id, _| found |= id == name).is_ok() && found
 }
 
-pub(super) fn lookup<'a>(mut data: &'a [u8], name: &str) -> Option<&'a [u8]> {
-    let mut target = None;
-    directory(&mut data, |id, i| {
-        if id == name {
-            target = Some(i)
+// Keep the two validated length words and one format byte with each native
+// payload. Playback and inspection need no parallel metadata allocation.
+pub(super) const HEADER: usize = 9;
+
+pub(super) struct Entry<'a> {
+    pub id: &'a str,
+    pub index: usize,
+    pub format: &'static str,
+    pub stored: usize,
+    pub bytes: &'a [u8],
+}
+
+// Borrow the validated native slices once per catalog, including aliases.
+pub(super) fn entries(mut data: &[u8]) -> impl ExactSizeIterator<Item = Entry<'_>> {
+    let (count, mut rows) = data.split_first().map_or((0, &[][..]), |(&n, b)| (n, b));
+    let mut payloads: Payloads = [&[]; 255];
+    if count != 0 {
+        let unique = directory(&mut data, |_, _| {}).expect("validated tracker directory");
+        for body in &mut payloads[..usize::from(unique)] {
+            let n = HEADER + long(data, 0);
+            *body = take(&mut data, n).unwrap();
+        }
+    }
+    (0..count).map(move |_| {
+        let (id, index) = row(&mut rows).expect("validated tracker row");
+        let index = usize::from(index);
+        let body = payloads[index];
+        Entry {
+            id,
+            index,
+            format: FORMATS[usize::from(body[8])].0,
+            stored: long(body, 4),
+            bytes: &body[HEADER..],
         }
     })
-    .ok()?;
-    let mut sample = &[][..];
-    for _ in 0..=target? {
-        let n = long(take(&mut data, 4).ok()?, 0);
-        sample = take(&mut data, n).ok()?;
+}
+
+// Only admitted orders can reach Game. A terminal marker is not a position.
+pub(super) fn orders_len(kind: &str, data: &[u8]) -> u32 {
+    match kind {
+        "MOD" => u32::from(data[950]),
+        "XM" => word(data, 64) as u32,
+        "IT" | "S3M" => {
+            let start = if kind == "IT" { 192 } else { 96 };
+            let orders = &data[start..start + word(data, 32)];
+            orders.strip_suffix(&[255]).unwrap_or(orders).len() as u32
+        }
+        _ => unreachable!("validated tracker type"),
     }
-    Some(sample)
 }
 
 // Digest and block, plus IT's per-channel mask and field history. The reader
@@ -75,12 +114,7 @@ pub(super) const SCRATCH: usize = size_of::<Sha256>() + 64 + 64 * 2 + size_of::<
 
 /// First pass checks all framing without expansion. Second pass writes directly
 /// into the reserved installation and checks each native slice independently.
-pub(super) fn scan(
-    block: &[u8],
-    mesh: &[&str],
-    mut output: Option<&mut [u8]>,
-    mut describe: impl FnMut(&'static str, usize, usize),
-) -> Check<usize> {
+pub(super) fn scan(block: &[u8], mesh: &[&str], mut output: Option<&mut [u8]>) -> Check<usize> {
     let (mut data, digest) = block
         .split_last_chunk::<32>()
         .ok_or("missing tracker digest")?;
@@ -110,14 +144,15 @@ pub(super) fn scan(
             return Err("empty tracker stream");
         }
         total = total
-            .checked_add(4)
+            .checked_add(HEADER)
             .and_then(|v| v.checked_add(n))
             .ok_or("tracker size overflow")?;
         if let Some(out) = &mut output {
-            out.split_off_mut(..4).unwrap().copy_from_slice(&h[..4]);
+            let header = out.split_off_mut(..HEADER).unwrap();
+            header[..8].copy_from_slice(h);
             let native = out.split_off_mut(..n).unwrap();
             inflate(input, native)?;
-            describe(validate(native)?, input.len(), native.len());
+            header[8] = identify(native)? as u8;
             *payload = native;
         }
     }
@@ -133,18 +168,25 @@ pub(super) fn scan(
     Ok(total)
 }
 
+type Format = (&'static str, usize, &'static [u8], fn(&[u8]) -> Check);
+const FORMATS: [Format; 4] = [
+    ("IT", 0, b"IMPM", it),
+    ("XM", 0, b"Extended Module: ", xm),
+    ("S3M", 44, b"SCRM", s3m),
+    ("MOD", 1080, b"M.K.", protracker),
+];
+
 pub(super) fn validate(data: &[u8]) -> Check<&'static str> {
+    identify(data).map(|i| FORMATS[i].0)
+}
+
+fn identify(data: &[u8]) -> Check<usize> {
     // Signatures can fall in another format's title or sample bytes.
     let mut error = None;
-    for (matches, format, check) in [
-        (data.starts_with(b"IMPM"), "IT", it as fn(&[u8]) -> Check),
-        (data.starts_with(b"Extended Module: "), "XM", xm),
-        (data.get(44..48) == Some(b"SCRM"), "S3M", s3m),
-        (data.get(1080..1084) == Some(b"M.K."), "MOD", protracker),
-    ] {
-        if matches {
+    for (i, &(_, at, magic, check)) in FORMATS.iter().enumerate() {
+        if data.get(at..at + magic.len()) == Some(magic) {
             match check(data) {
-                Ok(()) => return Ok(format),
+                Ok(()) => return Ok(i),
                 Err(reason) => {
                     error.get_or_insert(reason);
                 }

@@ -142,14 +142,18 @@ pub struct Mixer<'a> {
 impl<'a> Mixer<'a> {
     pub const BYTES: usize = VOICES * size_of::<Voice<'a>>() + size_of::<Block>();
 
-    pub fn new(rom: &'a SoundBank<'a>, local: Option<u8>) -> Self {
-        Self {
+    pub fn new(
+        rom: &'a SoundBank<'a>,
+        local: Option<u8>,
+        budgets: &'a crate::Budgets,
+    ) -> crate::Result<Self> {
+        Ok(Self {
             rom,
             local,
             voices: Vec::with_capacity(VOICES),
-            music: Music::new(rom),
+            music: Music::new(rom, budgets)?,
             stats: Stats::default(),
-        }
+        })
     }
 
     pub fn begin(&mut self, tick: &AudioTick<'_>, mut started: impl FnMut(u32, &'a str, bool)) {
@@ -237,8 +241,8 @@ fn pulse_motor_survives_partitioned_pulls_and_a_full_mixer() {
     let mut slot = crate::CartridgeSlot::new(&budgets);
     slot.read_rom(cart.bytes(), None).unwrap();
     let rom = slot.installed().unwrap();
-    let mut whole = Mixer::new(rom.audio(), None);
-    let mut split = Mixer::new(rom.audio(), None);
+    let mut whole = Mixer::new(rom.audio(), None, &budgets).unwrap();
+    let mut split = Mixer::new(rom.audio(), None, &budgets).unwrap();
     let motor = rom.samples().position(|s| s.id == "drive").unwrap();
     let voice = |id| Sound::Voice {
         id,

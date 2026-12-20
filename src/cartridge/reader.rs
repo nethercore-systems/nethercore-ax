@@ -136,6 +136,17 @@ impl ModelData {
     }
 }
 
+/// Asset ordinal shared by the Game catalog and the confirmed mixer.
+pub enum Track<'a> {
+    Stream(opus::Stream<'a>),
+    Module {
+        index: usize,
+        format: &'static str,
+        bytes: &'a [u8],
+        orders: u32,
+    },
+}
+
 /// Immutable data used by the mixer. Playback can borrow this while the
 /// renderer consumes the upload buffers from the same installation.
 pub struct SoundBank<'a> {
@@ -171,7 +182,6 @@ pub struct Rom<'a> {
     tracker_stored: usize,
     stream_stored: usize,
     sample_stored: usize,
-    module_info: Vec<(&'static str, usize, usize)>,
     manifest: Vec<u8>,
     model_stored: usize,
     scene: Vec<u8>,
@@ -255,12 +265,32 @@ impl SoundBank<'_> {
     pub fn stream_count(&self) -> usize {
         self.streams.first().copied().unwrap_or_default().into()
     }
+    pub fn music_count(&self) -> usize {
+        self.stream_count() + usize::from(self.trackers.first().copied().unwrap_or_default())
+    }
+    pub fn music(&self) -> impl Iterator<Item = (&str, Track<'_>)> {
+        self.streams()
+            .map(|(name, stream)| (name, Track::Stream(stream)))
+            .chain(tracker::entries(&self.trackers).map(|t| {
+                (
+                    t.id,
+                    Track::Module {
+                        index: t.index,
+                        format: t.format,
+                        bytes: t.bytes,
+                        orders: tracker::orders_len(t.format, t.bytes),
+                    },
+                )
+            }))
+    }
     pub fn has_audio(&self) -> bool {
-        !self.streams.is_empty() || self.samples().len() != 0
+        self.music_count() != 0 || self.samples().len() != 0
     }
     /// Borrow the original self-contained module; no playback or file lookup.
     pub fn tracker(&self, id: &str) -> Option<&[u8]> {
-        tracker::lookup(&self.trackers, id)
+        tracker::entries(&self.trackers)
+            .find(|t| t.id == id)
+            .map(|t| t.bytes)
     }
 }
 
@@ -724,8 +754,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 let _work = budgets
                     .reserve(Pool::Temporary, tracker::SCRATCH)
                     .map_err(temporary)?;
-                tracker::scan(trackers, mesh_id, None, |_, _, _| {})
-                    .map_err(|e| invalid(tracker_at, e))?
+                tracker::scan(trackers, mesh_id, None).map_err(|e| invalid(tracker_at, e))?
             } else {
                 0
             };
@@ -957,7 +986,6 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let streams = copy(streams)?;
             let atlases = copy(atlases)?;
             let mut modules = Vec::new();
-            let mut module_info = Vec::new();
             if tracker_len != 0 {
                 let _work = budgets
                     .reserve(Pool::Temporary, tracker::SCRATCH)
@@ -966,23 +994,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     .try_reserve_exact(tracker_len)
                     .map_err(|_| ALLOCATION)?;
                 modules.resize(tracker_len, 0);
-                // Host diagnostics only, bounded by the validated u8 directory.
-                if session.is_none() {
-                    module_info
-                        .try_reserve_exact(usize::from(trackers[0]))
-                        .map_err(|_| ALLOCATION)?;
-                }
-                tracker::scan(
-                    trackers,
-                    mesh_id,
-                    Some(&mut modules),
-                    |kind, stored, decoded| {
-                        if session.is_none() {
-                            module_info.push((kind, stored, decoded));
-                        }
-                    },
-                )
-                .map_err(|e| invalid(tracker_at, e))?;
+                tracker::scan(trackers, mesh_id, Some(&mut modules))
+                    .map_err(|e| invalid(tracker_at, e))?;
             }
             let mut text = Vec::new();
             text.try_reserve_exact(len).map_err(|_| ALLOCATION)?;
@@ -1013,7 +1026,6 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 tracker_stored: trackers.len(),
                 stream_stored,
                 sample_stored: samples.len(),
-                module_info,
                 model_stored: tail.len(),
                 scene,
                 scene_work,

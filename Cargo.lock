@@ -192,6 +192,7 @@ name = "ax-core"
 version = "0.0.0"
 dependencies = [
  "ax-graphics",
+ "ax-tracker",
  "bevy_mikktspace",
  "bitcode",
  "cc",
@@ -238,6 +239,14 @@ dependencies = [
  "font8x8",
  "glam",
  "wgpu",
+]
+
+[[package]]
+name = "ax-tracker"
+version = "0.0.0"
+dependencies = [
+ "cc",
+ "sha2",
 ]
 
 [[package]]

@@ -47,9 +47,9 @@ impl<'a> Output<'a> {
         }
         let slot = plan.as_ref().and_then(|p| p.slot).or(local);
         let audible = matches!(route, Route::Live | Route::Network(_));
-        let count = rom.stream_count();
+        let count = rom.music_count();
         let bytes = Mixer::BYTES
-            + music::Music::bytes(count)
+            + music::Music::bytes(count, rom.stream_count())
             + if audible { device::BUFFER_BYTES } else { 0 }
             + plan.as_ref().map_or(0, Plan::bytes);
         let mut work = budgets
@@ -69,6 +69,7 @@ impl<'a> Output<'a> {
         if let Some(plan) = &plan {
             work.shrink_to(bytes - plan.wav_bytes());
         }
+        let mixer = Mixer::new(rom, slot, budgets)?;
         let device = if audible {
             // Confirmed audio can pause for a full prediction window. Use
             // the actual session setting for the remote reserve.
@@ -81,7 +82,7 @@ impl<'a> Output<'a> {
         };
         Ok(Some(Self {
             budgets,
-            mixer: Mixer::new(rom, slot),
+            mixer,
             slot,
             device,
             route,
@@ -152,8 +153,13 @@ fn cue_desk_can_unload_mid_crossfade_and_play_again() {
     use ax_core::game::Sound;
     use std::fs;
     crate::ax_compile_worker();
-    let root = std::env::temp_dir().join(format!("ax-encore-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::copy(
+        "tests/fixtures/trackers/lantern.mod",
+        root.join("lantern.mod"),
+    )
+    .unwrap();
     fs::copy("examples/cue/main.luau", root.join("main.luau")).unwrap();
     for (from, to) in [("pickup", "coin"), ("title-loop", "title")] {
         fs::copy(
@@ -165,27 +171,40 @@ fn cue_desk_can_unload_mid_crossfade_and_play_again() {
     let manifest = include_str!("../../examples/cue/ax.toml");
     fs::write(
         root.join("ax.toml"),
-        format!("{manifest}\nwin = {{source='coin.wav', usage='music'}}\n"),
+        format!("{manifest}\nwin = {{source='coin.wav', usage='music'}}\n[trackers]\nlamp='lantern.mod'\n"),
     )
     .unwrap();
-    let cart = ax_core::cartridge::export::build(&root);
-    fs::remove_dir_all(root).unwrap();
-    let cart = cart.unwrap();
+    let cart = ax_core::cartridge::export::build(root).unwrap();
+    project.close().unwrap();
     let budgets = Budgets::new(32 << 20);
     let mut slot = crate::CartridgeSlot::new(&budgets);
     let mut reference = vec![];
+    let mut required = 0;
     for chunk in [FRAMES, 31] {
         slot.read_rom(cart.bytes(), None).unwrap();
         let rom = slot.installed().unwrap();
-        let mut output = Output::new(rom.audio(), &budgets, None, Route::Silent, None)
-            .unwrap()
-            .unwrap();
+        let open = || Output::new(rom.audio(), &budgets, None, Route::Silent, None);
+        let available = budgets.remaining(Pool::Resident);
+        if required > 0 {
+            let hold = budgets
+                .reserve(Pool::Resident, available - required + 1)
+                .unwrap();
+            let fault = open().err().expect("one byte short");
+            assert_eq!(fault.reason, "audio_memory");
+            drop(hold);
+            assert_eq!(budgets.remaining(Pool::Resident), available);
+        }
+        let mut output = open().unwrap().unwrap();
+        required = available - budgets.remaining(Pool::Resident);
+        assert!(required > 0);
         let mixer = &mut output.mixer;
-        let mut song = [[0.; 2]; 2 * FRAMES];
-        for (tick, frame) in [542000, 0].into_iter().enumerate() {
+        // Return to the module while it is still fading out.
+        let sequence = [(0, 542000), (1, 0), (2, 1), (0, 0), (2, 0)];
+        let mut song = [[0.; 2]; 5 * FRAMES];
+        for (tick, (track, frame)) in sequence.into_iter().enumerate() {
             let command = Sound::Music {
                 id: 1,
-                stream: Some(tick),
+                stream: Some(track),
                 gain: 0.5,
                 looping: true,
                 seek: Some(frame),
@@ -204,6 +223,8 @@ fn cue_desk_can_unload_mid_crossfade_and_play_again() {
                 mixer.pull(part);
             }
         }
+        assert_eq!(mixer.music.stats.starts, 5);
+        assert_eq!(mixer.music.stats.refused, 0);
         assert_eq!(mixer.music.stats.active, 2);
         assert_eq!(mixer.music.stats.wraps, 1);
         assert_eq!(mixer.music.stats.errors, 0);

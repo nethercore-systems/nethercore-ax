@@ -128,11 +128,14 @@ Only confirmed ticks reach the device. A correction replaces the entire predicte
 
 ### Start a soundtrack in update
 
-For a 16-second stereo ambience, declare its loop in the project's `ax.toml`. Use `ax-devkit inspect rom FILE` to check the actual frame count after import.
+Declare a recording or a self-contained [MOD, S3M, XM or IT module](adr/0004-cartridge-budget-and-export.md#envelope-5-native-tracker-music-322) in `ax.toml`. The recording below has a 16-second loop. Use `ax-devkit inspect rom FILE` to check its frame count after import.
 
 ```toml
 [streams]
 harbour = {source="harbour.wav", usage="ambience", loop=[0,768000]}
+
+[trackers]
+battle = "lantern.mod"
 ```
 
 ```luau
@@ -145,10 +148,11 @@ end
 
 Call once on each transition. Start again on rematch. The same confirmed tick drives all local views. Persistent music keeps playing across updates without a call. Use a separate numeric ID for independent dialogue. The rules for IDs match sample voices. Issue at most one music command per ID per update.
 
-- `ax.music(id, stream, options?)` starts a stream. Reusing an ID with the same playing stream sets its options without restarting. A new stream on that ID replaces the old one. Other IDs continue.
+- `ax.music(id, track, options?)` starts a song or recording. Reusing an ID with the same playing track sets its options without restarting. A different track on that ID replaces the old one. Other IDs continue.
 - `gain` defaults to 1 and must be finite and nonnegative. By default a declared loop plays the introduction once and repeats the half-open interval. Without a loop the track plays once. Set `loop=false` to play the whole recording once, or `loop=true` to repeat the declared interval or the entire recording.
-- `seek` is a zero-based frame after encoder trim. Use an integer before the end of the stream and before the loop end when looping. Set it only when you want to jump. For example, `ax.music(1, "harbour", {gain=0.35, seek=96000})` jumps to two seconds. Seeking to zero restarts a playing track.
-- `fade` is the transition length in frames, default zero. A first start fades in, a level change ramps the existing gain and a replacement crossfades two independent players. With `battle` declared, `ax.music(1, "battle", {fade=24000})` changes tracks over half a second. A seek jumps immediately. `ax.stop_music(id, fade?)` ends the track now or fades to silence. All times here use 48,000 frames per second. The Game clock advances at 120 ticks per second.
+- For a stream, `seek` is a zero-based frame after encoder trim. Use an integer before the end of the stream and before the loop end when looping. Set it only when you want to jump. For example, `ax.music(1, "harbour", {gain=0.35, seek=96000})` jumps to two seconds. Seeking to zero restarts a playing track.
+- For a module, `seek` is a zero-based **order** in the song’s pattern list. While another track is playing on ID 1, `ax.music(1, "battle", {seek=1, loop=true, fade=24000})` crossfades to the second entry of `battle` and follows the tracker's own tempo and effects. If `battle` is already playing on that ID, it jumps immediately. A jump starts at the entry point without playing earlier notes. Playback starts in the first sequence by default. An explicit order selects its sequence. The end marker is not a position. By default the song stops at the first complete sequence repeat. `loop=true` follows the authored restart. Instrument loops play in either mode.
+- `fade` is the transition length in frames, default zero. A first start fades in, a level change ramps the existing gain and a replacement crossfades two independent players. With `battle` declared, `ax.music(1, "battle", {fade=24000})` changes tracks over half a second. A seek jumps immediately. `ax.stop_music(id, fade?)` ends the track now or fades to silence. Stream positions and all fades use 48,000 frames per second. The Game clock advances at 120 ticks per second.
 
 Try `ax-devkit copy cue band` and `ax-devkit test band --scenario encore`. Listen to `case-0/mix.wav` in the test folder. The [editable Game](../examples/cue/main.luau) scores from its own beat clock. No device, player cursor or decoded data is visible to Game. See [mix checks](console.md#check-the-game-mix) for cue logs and playback budgets.
 

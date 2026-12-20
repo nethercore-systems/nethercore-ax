@@ -161,13 +161,109 @@ fn native_trackers() {
         assert_eq!(b.usage(Pool::Resident).live, 0);
         assert_eq!(
             b.usage(Pool::Resident).peak,
-            ENTRY.len() + 33 + 12 + data.len()
+            ENTRY.len() + 33 + 8 + 9 + data.len()
         );
         assert_eq!(b.usage(Pool::Temporary).live, 0);
         assert_eq!(b.usage(Pool::PlannedGraphics).peak, 0);
         let r = case.run("native", "4", BOTH, 0);
         assert_eq!(r["identity"]["format"]["envelope"], 5);
         assert_eq!(r["result"], score(1, 0));
+    }
+}
+
+// The four different scores, order changes and upstream reference procedure
+// live in tests/fixtures/trackers. Exercise a moved ROM without other audio.
+#[test]
+fn play_the_score_and_jump_to_its_second_order() {
+    for (source, playing, seek) in [
+        (
+            "lantern.mod",
+            "31bcc2e2062db257fcb2bcf5b6e742187ab892b0215492083710f6addfd90e37",
+            "dd25f1fc966900fd51a9991fd304c5179b62639a2a1ab91bb8c1503e8b304a86",
+        ),
+        (
+            "signal.s3m",
+            "5ac232453bba0fef6cef9f0612d8339f295f73990a66caee17c014a7bfb590c7",
+            "4dd29f84cbae171a806b8b591c9571bbf30f01d41bff50e9871f5854b95bfd00",
+        ),
+        (
+            "riverside.xm",
+            "40a959152766a2ebe0aaae29f5aae00010df66214807f460b908883cc169ca98",
+            "fb285ffec05b412923313c007142591b80fa620edc0c3643e625780d29f28754",
+        ),
+        (
+            "all-clear.it",
+            "4a14478e42bee8e469c9487635bcdf96321cd5da500669269dbee20e20ddf3b9",
+            "40bd4114fc60234b27fe8e28a836a81aaef3039e4d211476f7279b04a4d8aee0",
+        ),
+    ] {
+        let c = Case::empty(source);
+        fs::create_dir(&c.cwd).unwrap();
+        c.put("session.json", SESSION);
+        let dir = c.root.join("source");
+        fs::create_dir(&dir).unwrap();
+        fs::copy(
+            Path::new("tests/fixtures/trackers").join(source),
+            dir.join(source),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ax.toml"),
+            format!("{CONFIG}[trackers]\nscore='{source}'\n"),
+        )
+        .unwrap();
+        // A persistent request every update must not retrigger the intro.
+        let repeat = "ax.music(1, 'score', {loop=true})";
+        let mut cases = vec![
+            ("loop", repeat, playing),
+            (
+                "jump",
+                "if not duel.started then ax.music(1, 'score', {seek=1}) duel.started=true end",
+                seek,
+            ),
+        ];
+        if source == "lantern.mod" {
+            cases.push(("padding", repeat, playing));
+        }
+        for (name, command, expected) in cases {
+            if name == "padding" {
+                // Same loop, with a full pattern's worth of sample bytes.
+                // An unused order must not shift the start of the instrument.
+                let path = dir.join(source);
+                let mut song = fs::read(&path).unwrap();
+                song[42..44].copy_from_slice(&512u16.to_be_bytes());
+                song[954] = 2;
+                song.extend_from_slice(&song[song.len() - 32..].repeat(31));
+                fs::write(path, song).unwrap();
+            }
+            let entry = ENTRY.replace(
+                "update = function()",
+                &format!("update = function()\n{command}"),
+            );
+            fs::write(dir.join("main.luau"), entry).unwrap();
+            export(&dir, true);
+            fs::rename(dir.join("game.axrom"), c.cwd.join("game.axrom")).unwrap();
+            c.invoke(name, "900", "--neutral --audio 0..900", 0);
+            let take = c.cwd.join(name);
+            let wav = fs::read(take.join("mix.wav")).unwrap();
+            let pcm = &wav[44..];
+            assert_eq!(pcm.len(), 360000 * 4);
+            let frames = if name == "jump" { 153600 } else { 360000 };
+            assert_eq!(
+                format!("{:x}", Sha256::digest(&pcm[..frames * 4])),
+                expected,
+                "{source} {name}"
+            );
+            assert!(pcm[frames * 4..].iter().all(|&v| v == 0));
+            let report: Value =
+                serde_json::from_slice(&fs::read(take.join("report.json")).unwrap()).unwrap();
+            let music = &report["audio"]["music"];
+            assert_eq!(music["starts"], 1);
+            assert_eq!(music["wraps"], u32::from(name != "jump"));
+            assert_eq!(music["seeks"], u32::from(name == "jump"));
+            assert_eq!(music["errors"], 0);
+            assert_eq!(music["refused"], 0);
+        }
     }
 }
 
@@ -322,7 +418,7 @@ fn review_canonical_payloads() {
     let mut slot = CartridgeSlot::new(&b);
     slot.read_rom(shared.as_slice(), None).unwrap();
     let shared_cost = b.usage(Pool::Resident).live;
-    assert_eq!(shared_cost, ENTRY.len() + 33 + 7 + 4 + it.len());
+    assert_eq!(shared_cost, ENTRY.len() + 33 + 7 + 9 + it.len());
     let result = slot.read_rom(duplicate.as_slice(), None);
     println!(
         "shared={shared_cost} duplicate={result:?} live={}",
@@ -338,7 +434,7 @@ fn review_canonical_payloads() {
     assert_eq!(slot.installed().unwrap().tracker("b").unwrap(), it);
     assert_eq!(b.usage(Pool::Temporary).live, 0);
     slot.read_rom(distinct.as_slice(), None).unwrap();
-    assert_eq!(b.usage(Pool::Resident).live, shared_cost + 4 + it.len());
+    assert_eq!(b.usage(Pool::Resident).live, shared_cost + 9 + it.len());
     assert_eq!(slot.installed().unwrap().tracker("b").unwrap(), edited);
     assert_eq!(slot.installed().unwrap().tracker("a").unwrap(), it);
     slot.unload();
@@ -490,12 +586,12 @@ fn aliases_and_catalog() {
     config("a='a.mod'\nb='b.mod'\nc='a.mod'");
     let first = build(dir).unwrap();
     let report = first.report();
-    assert_eq!(report.trackers.resident, 10 + 4 + song.len());
+    assert_eq!(report.trackers.resident, 10 + 9 + song.len());
     assert_eq!(report.trackers.stored, 10 + 8 + 67 + 32);
     assert!(
         report
             .to_string()
-            .contains("trackers original=4280 compiled=2140 stored=117 metadata=50 resident=2154")
+            .contains("trackers original=4280 compiled=2140 stored=117 metadata=50 resident=2159")
     );
     assert_eq!(report.to_string().matches("alias=a").count(), 2);
     assert_eq!(
@@ -558,7 +654,7 @@ fn aliases_and_catalog() {
     assert_eq!(rom.tracker("absent"), None);
     assert_eq!(
         b.usage(Pool::Resident).live,
-        report.resident_bytes() + 4 + song.len()
+        report.resident_bytes() + 9 + song.len()
     );
     config("pickup='a.mod'");
     assert!(build(dir).is_err());

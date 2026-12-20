@@ -134,8 +134,9 @@ pub(super) fn pack(
             alias: (compiled == 0).then_some(owner),
         });
     }
-    report.resident =
-        bytes.len() - start - 4 + unique.len() * 4 + budgets.usage(Pool::Resident).live;
+    report.resident = bytes.len() - start - 4
+        + unique.len() * tracker::HEADER
+        + budgets.usage(Pool::Resident).live;
     bytes.extend(streams);
     bytes.extend(Sha256::digest(&bytes[start + 4..]));
     report.stored = bytes.len() - start - 4;

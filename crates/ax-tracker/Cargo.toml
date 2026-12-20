@@ -1,0 +1,11 @@
+[package]
+name = "ax-tracker"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+links = "xmp-lite"
+
+[build-dependencies]
+cc = "1"
+sha2 = "0.10"

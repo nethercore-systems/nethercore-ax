@@ -1,8 +1,9 @@
-//! Streamed music runs on the confirmed-tick producer. The audio callback
+//! Streamed and sequenced music runs on the confirmed-tick producer. The audio callback
 //! receives the same finished stereo blocks as it does for sample voices.
 use super::mixer::{RATE, Stereo};
+use crate::{Budgets, Failure, Pool, Reservation, Result};
 use ax_core::cartridge::{
-    SoundBank,
+    SoundBank, Track,
     opus::{STEP, Stream},
 };
 use opus::{Channels, Decoder};
@@ -26,7 +27,7 @@ pub struct Stats {
     pub active: usize,
 }
 
-struct Reader<'a> {
+struct Opus<'a> {
     stream: Stream<'a>,
     decoder: Decoder,
     // Keep the previous packet too. Even a two-frame loop across a
@@ -35,7 +36,7 @@ struct Reader<'a> {
     next: usize,
 }
 
-impl<'a> Reader<'a> {
+impl<'a> Opus<'a> {
     fn new(stream: Stream<'a>) -> Option<Self> {
         let channels = if stream.channels == 1 {
             Channels::Mono
@@ -95,6 +96,16 @@ impl Level {
     }
 }
 
+struct Module {
+    payload: usize,
+    player: ax_tracker::Player,
+}
+
+enum Reader<'a> {
+    Stream(Opus<'a>),
+    Module(usize),
+}
+
 struct Player<'a> {
     id: u32,
     asset: usize,
@@ -106,23 +117,60 @@ struct Player<'a> {
 }
 
 impl Player<'_> {
-    fn mix(&mut self, mut out: &mut [Stereo], stats: &mut Stats) -> Option<bool> {
-        let s = &self.reader.stream;
-        let channels = usize::from(s.channels);
-        let range = if self.looping {
-            s.loop_frames.clone().unwrap_or(0..s.frames)
-        } else {
-            0..s.frames
-        };
-        if self.at >= range.end {
-            self.at = range.start;
+    fn cursor(&self) -> Option<usize> {
+        match self.reader {
+            Reader::Module(i) => Some(i),
+            Reader::Stream(_) => None,
         }
+    }
+
+    fn seek(&mut self, position: u32, modules: &mut [Module]) -> Option<()> {
+        match &self.reader {
+            Reader::Stream(_) => self.at = position,
+            Reader::Module(index) => modules[*index].player.seek(position).ok()?,
+        }
+        Some(())
+    }
+
+    fn mix(
+        &mut self,
+        mut out: &mut [Stereo],
+        modules: &mut [Module],
+        stats: &mut Stats,
+    ) -> Option<bool> {
         while !out.is_empty() {
-            let pcm = self.reader.samples(self.at, stats)?;
-            let count = out
-                .len()
-                .min(pcm.len() / channels)
-                .min((range.end - self.at) as usize);
+            let (pcm, channels, done) = match &mut self.reader {
+                Reader::Stream(reader) => {
+                    let s = &reader.stream;
+                    let channels = usize::from(s.channels);
+                    let range = if self.looping {
+                        s.loop_frames.clone().unwrap_or(0..s.frames)
+                    } else {
+                        0..s.frames
+                    };
+                    if self.at >= range.end {
+                        self.at = range.start;
+                    }
+                    let pcm = reader.samples(self.at, stats)?;
+                    let count = out
+                        .len()
+                        .min(pcm.len() / channels)
+                        .min((range.end - self.at) as usize);
+                    self.at += count as u32;
+                    let end = self.at == range.end;
+                    if end && self.looping {
+                        self.at = range.start;
+                        stats.wraps += 1;
+                    }
+                    (&pcm[..count * channels], channels, end && !self.looping)
+                }
+                Reader::Module(index) => {
+                    let (pcm, wrap) = modules[*index].player.read(out.len(), self.looping).ok()?;
+                    stats.wraps += u64::from(wrap);
+                    (pcm, 2, pcm.is_empty())
+                }
+            };
+            let count = pcm.len() / channels;
             for (dest, sample) in out[..count].iter_mut().zip(pcm.chunks_exact(channels)) {
                 let gain = self.gain.value() / 32768.;
                 dest[0] += f32::from(sample[0]) * gain;
@@ -132,13 +180,8 @@ impl Player<'_> {
                     return Some(false);
                 }
             }
-            self.at += count as u32;
-            if self.at == range.end {
-                if !self.looping {
-                    return Some(false);
-                }
-                self.at = range.start;
-                stats.wraps += 1;
+            if done {
+                return Some(false);
             }
             out = &mut out[count..];
         }
@@ -147,30 +190,99 @@ impl Player<'_> {
 }
 
 pub struct Music<'a> {
-    tracks: Vec<(&'a str, Stream<'a>)>,
+    tracks: Vec<(&'a str, Track<'a>)>,
+    modules: Vec<Module>,
+    module_bytes: usize,
+    _resident: Reservation<'a>,
     players: Vec<Player<'a>>,
     pub stats: Stats,
 }
 
 impl<'a> Music<'a> {
-    pub fn bytes(count: usize) -> usize {
+    pub fn bytes(count: usize, streams: usize) -> usize {
         if count == 0 {
             return 0;
         }
-        // SAFETY: a pure size query for libopus's largest supported channel count.
-        let decoder = unsafe { opusic_sys::opus_decoder_get_size(2) } as usize;
-        count * size_of::<(&str, Stream<'_>)>()
-            + PLAYERS * (size_of::<Player<'_>>() + size_of::<[Pcm; 2]>() + decoder)
+        let opus = if streams == 0 {
+            0
+        } else {
+            // SAFETY: a pure size query for libopus's largest supported channel count.
+            let decoder = unsafe { opusic_sys::opus_decoder_get_size(2) } as usize;
+            size_of::<[Pcm; 2]>() + decoder
+        };
+        count * size_of::<(&str, Track<'_>)>()
+            + (count - streams) * size_of::<Module>()
+            + PLAYERS * (size_of::<Player<'_>>() + opus)
     }
 
-    pub fn new(rom: &'a SoundBank<'a>) -> Self {
-        let tracks: Vec<_> = rom.streams().collect();
+    pub fn new(rom: &'a SoundBank<'a>, budgets: &'a Budgets) -> Result<Self> {
+        let mut tracks = Vec::with_capacity(rom.music_count());
+        let mut modules: Vec<Module> = Vec::with_capacity(rom.music_count() - rom.stream_count());
+        let mut module_bytes = 0;
+        let memory = || Failure::host("audio_memory", "trackers");
+        let limit = budgets.remaining(Pool::Resident);
+        for (id, track) in rom.music() {
+            if let Track::Module {
+                index,
+                format,
+                bytes,
+                orders,
+            } = track
+                // Each declared track can run independently. Extra aliases
+                // share the source bytes and need at most PLAYERS clocks.
+                && modules.iter().filter(|m| m.payload == index).count() < PLAYERS
+            {
+                // libxmp tests the XM title before the MOD magic and counts
+                // even unused orders when locating the sample bank. Present
+                // only the validated MOD layout. Keep the original in the ROM.
+                let (mut copy, _staging);
+                let padding = 952 + orders as usize..1080;
+                let xm_title = bytes.starts_with(b"Extended Module: ");
+                let bytes = if format == "MOD"
+                    && (xm_title || bytes[padding.clone()].iter().any(|&v| v != 0))
+                {
+                    _staging = budgets
+                        .reserve(Pool::Temporary, bytes.len())
+                        .map_err(|_| memory())?;
+                    copy = bytes.to_vec();
+                    if xm_title {
+                        copy[0] = 0;
+                    }
+                    copy[padding].fill(0);
+                    &copy
+                } else {
+                    bytes
+                };
+                let (player, charge) =
+                    ax_tracker::Player::open(bytes, format, limit - module_bytes).map_err(
+                        |error| match error {
+                            ax_tracker::Error::Memory => memory().detail(format!(
+                                "{id}: tracker player exceeds remaining asset memory"
+                            )),
+                            _ => Failure::rom("tracker_decode", "trackers").detail(format!(
+                                "{id}: libxmp-lite cannot play this {format} module ({error:?})"
+                            )),
+                        },
+                    )?;
+                module_bytes += charge;
+                modules.push(Module {
+                    payload: index,
+                    player,
+                });
+            }
+            tracks.push((id, track));
+        }
         let players = Vec::with_capacity(if tracks.is_empty() { 0 } else { PLAYERS });
-        Self {
+        Ok(Self {
             tracks,
+            modules,
+            module_bytes,
+            _resident: budgets
+                .reserve(Pool::Resident, module_bytes)
+                .map_err(|_| memory())?,
             players,
             stats: Stats::default(),
-        }
+        })
     }
 
     pub fn report(&self) -> Option<serde_json::Value> {
@@ -178,10 +290,38 @@ impl<'a> Music<'a> {
             return None;
         }
         let mut report = serde_json::json!(self.stats);
-        report["reserved_bytes"] = Self::bytes(self.tracks.len()).into();
-        report["pcm_bytes_per_player"] = size_of::<[Pcm; 2]>().into();
+        let streams = self
+            .tracks
+            .iter()
+            .take_while(|(_, t)| matches!(t, Track::Stream(_)))
+            .count();
+        report["reserved_bytes"] = Self::bytes(self.tracks.len(), streams).into();
+        if streams > 0 {
+            report["pcm_bytes_per_player"] = size_of::<[Pcm; 2]>().into();
+        }
+        if !self.modules.is_empty() {
+            report["tracker_bytes"] = self.module_bytes.into();
+            report["tracker_players"] = self.modules.len().into();
+        }
         report["players"] = PLAYERS.into();
         Some(report)
+    }
+
+    // A separate name for the same score permits an independent clock.
+    // Prefer a free clock, then let this ID return to its own outgoing song.
+    fn cursor(&self, payload: usize, id: u32) -> Option<usize> {
+        let mut reuse = None;
+        for (i, module) in self.modules.iter().enumerate() {
+            if module.payload != payload {
+                continue;
+            }
+            match self.players.iter().find(|p| p.cursor() == Some(i)) {
+                None => return Some(i),
+                Some(p) if p.id == id => reuse = Some(i),
+                _ => {}
+            }
+        }
+        reuse
     }
 
     pub fn command(&mut self, sound: ax_core::game::Sound) -> Option<&'a str> {
@@ -203,7 +343,10 @@ impl<'a> Music<'a> {
                 .find(|p| p.id == id && p.asset == asset && !p.ending)
         {
             if let Some(frame) = seek {
-                p.at = frame;
+                if p.seek(frame, &mut self.modules).is_none() {
+                    self.stats.errors += 1;
+                    return None;
+                }
                 self.stats.seeks += 1;
             }
             p.looping = looping;
@@ -213,20 +356,33 @@ impl<'a> Music<'a> {
             return None;
         }
 
-        // Keep the previous track playing if there is no room for a crossfade.
-        // An immediate replacement can reuse its slot.
-        if stream.is_some()
-            && self.players.len() == PLAYERS
-            && (fade != 0 || !self.players.iter().any(|p| p.id == id))
+        // Check both limits before touching the current song. Drop outgoing
+        // players before allocating an immediate replacement, even at capacity.
+        let cursor = if let Some(asset) = stream
+            && let Track::Module { index, .. } = self.tracks[asset].1
         {
+            let Some(i) = self.cursor(index, id) else {
+                self.stats.refused += 1;
+                return None;
+            };
+            Some(i)
+        } else {
+            None
+        };
+        let recycle = |p: &Player<'_>| {
+            p.id == id && (fade == 0 || (cursor.is_some() && p.cursor() == cursor))
+        };
+        if stream.is_some() && self.players.len() == PLAYERS && !self.players.iter().any(recycle) {
             self.stats.refused += 1;
             return None;
         }
+        let mut level = Level::default();
         self.players.retain_mut(|p| {
             if p.id != id {
                 return true;
             }
-            if fade == 0 {
+            if recycle(p) {
+                level.to = p.gain.value();
                 return false;
             }
             if !p.ending || fade < p.gain.left {
@@ -235,23 +391,34 @@ impl<'a> Music<'a> {
             }
             true
         });
+
         let asset = stream?;
         let (name, data) = &self.tracks[asset];
-        let Some(reader) = Reader::new(data.clone()) else {
-            self.stats.errors += 1;
-            return None;
+        let reader = match data {
+            Track::Stream(data) => {
+                let Some(reader) = Opus::new(data.clone()) else {
+                    self.stats.errors += 1;
+                    return None;
+                };
+                Reader::Stream(reader)
+            }
+            Track::Module { .. } => Reader::Module(cursor.unwrap()),
         };
-        let mut level = Level::default();
         level.ramp(gain, fade);
-        self.players.push(Player {
+        let mut player = Player {
             id,
             asset,
             reader,
-            at: seek.unwrap_or(0),
+            at: 0,
             looping,
             ending: false,
             gain: level,
-        });
+        };
+        if player.seek(seek.unwrap_or(0), &mut self.modules).is_none() {
+            self.stats.errors += 1;
+            return None;
+        }
+        self.players.push(player);
         self.stats.starts += 1;
         self.stats.seeks += u64::from(seek.is_some());
         self.stats.peak_players = self.stats.peak_players.max(self.players.len());
@@ -260,10 +427,11 @@ impl<'a> Music<'a> {
 
     pub fn pull(&mut self, out: &mut [Stereo]) {
         self.players.retain_mut(|p| {
-            p.mix(out, &mut self.stats).unwrap_or_else(|| {
-                self.stats.errors += 1;
-                false
-            })
+            p.mix(out, &mut self.modules, &mut self.stats)
+                .unwrap_or_else(|| {
+                    self.stats.errors += 1;
+                    false
+                })
         });
         self.stats.active = self.players.len();
     }
