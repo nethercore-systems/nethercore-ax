@@ -383,6 +383,10 @@ fn editable_room() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let root = scratch.0.join("room");
     copy_room(&root)?;
+    let old = crate::devkit::Job::export(&root, &scratch.0.join("before.axrom"))?
+        .candidate
+        .bytes()
+        .len();
     let mut app = App::start(Some(&root))?;
     app.click("node:plinth")?;
     app.click("assets")?;
@@ -449,7 +453,6 @@ fn editable_room() -> Result<()> {
     let current = "Saved project / Bytes";
     // Detaching the globe removes its five-byte scene reference but leaves
     // the packaged mesh intact. Replacing that mesh saves another 144 bytes.
-    let old = 3077;
     let new = old - 5;
     let check = |heading: &str, bytes: usize, scene: &str| -> Result<()> {
         let total = format!("final={bytes} remaining={}", (16 << 20) - bytes);

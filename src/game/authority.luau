@@ -172,7 +172,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
     end
 
     local inputs, first, view, layout, rects, meshes, rectLimit, record
-    local hud, canvasWidth, canvasHeight, screenWidth, gridWidth, gridHeight, canvasTransform
+    local hud, canvasWidth, canvasHeight, screenWidth, screenHeight, gridWidth, gridHeight
     local function random_u16() return math.random(0, 65535) end
     local function input(slot)
         assert(inputs and integer(slot, 1, players), "input requires update and a valid slot")
@@ -438,11 +438,14 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
             assert(view and integer(slot, 1, players), "is_local requires draw and a valid slot")
             return table.find(view.local_slots, slot) ~= nil
         end,
-        canvas = function(w, h)
-            assert(hud and hud == 0 and not canvasWidth)
+        canvas = function(w, h, sizing)
+            assert(hud and not canvasWidth, "choose a canvas once during draw")
             assert(integer(w, 1, 2147483647) and integer(h, 1, 2147483647))
+            assert(sizing == nil or sizing == "uniform", "expected uniform or no canvas sizing")
             canvasWidth, canvasHeight = w, h
-            local x, y, scale = canvasTransform(view.width, view.height, w, h, view.fit)
+            local count = if sizing and not view.shared then view.local_count else 0
+            local x, y, scale = record("canvas", view.width, view.height, w, h, view.fit,
+                count, layout == "grid", screenWidth, screenHeight)
             return table.freeze({x=x, y=y, scale=scale, width=w*scale, height=h*scale})
         end,
         sprite = function(id, sx, sy, sw, sh, x, y, w, h, rgba, clip)
@@ -782,8 +785,8 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
         return result, audio
     end
     -- The host rolls back this whole call, including the freeze and closure cells.
-    local function paint(slot, locals, capacity, charge, width, height, fullWidth, tileW, tileH, fit, transform)
-        screenWidth, gridWidth, gridHeight, canvasTransform = fullWidth, tileW, tileH, transform
+    local function paint(slot, locals, capacity, charge, width, height, fullWidth, tileW, tileH, fit)
+        screenWidth, screenHeight, gridWidth, gridHeight = fullWidth, height, tileW, tileH
         view = {
             slot = slot, sample = cart.sample, local_slots = locals, local_count = #locals, shared = false,
             width = width, height = height, aspect = width / height, fit = fit,

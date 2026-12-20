@@ -114,8 +114,8 @@ declare ax: {
         & ((layout: "shared" | "split" | "grid") -> AXView),
     --- Draw only. Check whether a valid match slot is on this Console. `local here = ax.is_local(2)`
     is_local: (slot: number) -> boolean,
-    --- Draw only. Set positive logical dimensions once before the HUD. `local fit = ax.canvas(320, 180)`
-    canvas: (width: number, height: number) -> AXCanvas,
+    --- Draw only. Fit later sprites and text once per view. Earlier draws keep view pixels. Match sizes across local cameras with `ax.canvas(320, 180, "uniform")`.
+    canvas: (width: number, height: number, sizing: "uniform"?) -> AXCanvas,
     --- Draw only. Record a positive-size opaque RGB24 rectangle. `ax.rect(4, 8, 24, 3, 0xff6600)`
     rect: (x: number, y: number, width: number, height: number, rgb: number) -> (),
     --- Draw only. Draw an atlas region with linear RGBA tint. Clip edges are left, top, right, bottom. `ax.sprite(1, 0, 0, 8, 8, 4, 4, 16, 16, 0xffffffff)`

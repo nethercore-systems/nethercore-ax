@@ -283,7 +283,7 @@ Player two wins at tick 179 and the players reset at 181. The win is brief. Chec
 
 Play starts in a resizable 16:9 window. On a 1920×1080 desktop the initial client area is 1600×900. On a larger desktop it can open at 1920×1080. Drag the edges to any aspect ratio or press **F11** for borderless fullscreen on the current monitor. Press F11 again to return.
 
-3D cameras and HUDs without a logical canvas use the drawable pixels. If the game calls `ax.canvas(w,h)`, **F10** switches between integer scaling and fractional fit for those sprites and labels. Both center the canvas, preserve aspect and shrink it to fit smaller windows. For example, a 320×180 canvas at 1440×810 starts at 4× with bars. Fit uses 4.5×. Neither mode changes the scene resolution, player inputs or game clock.
+3D cameras use the whole view. Sprites and labels start in view-local pixels. After `ax.canvas(w,h)`, **F10** switches later sprites and labels between integer scaling and fractional fit. A divider drawn earlier stays at the view edge. Both modes center the canvas, preserve aspect and shrink it to fit smaller windows. Pass `"uniform"` as the third argument to fit equal canvases to the smallest local view. For example, a 320×180 canvas at 1440×810 starts at 4× with bars. Fit uses 4.5×. Neither mode changes the scene resolution, player inputs or game clock.
 
 To check native detail in an exported Room, use a fresh directory with the SDK pair on PATH.
 
@@ -315,6 +315,8 @@ The Console supplies the ordered player slots on this machine. In `draw`, choose
 Use the returned `width` and `height` in drawable pixels and `aspect` (width divided by height). A solo player or spectator gets the full display. Boundaries round down to whole pixels. A layout needs at least one pixel per row and column or returns `target_size`. Recompute framing in each draw. Resizing or switching F10 may call draw again without advancing the game.
 
 To check just the first player's view, try `ax-console draw game.axrom --session session.json --local-slots 1 --ticks 2 --neutral --size 960x540 --out solo`. You can also put `--local-slots 1` after `--neutral`.
+
+Use `ax-console check-texture --help`, `ax-console run --help` or `ax-devkit test --help` to look up the options for a capture. Each also accepts `-h` without a project or an output folder.
 
 `ax-console draw` uses 1920×1080 by default. Add `--size 1001x607` to check other sizes without a GPU. Add `--fit` for fractional scaling. Try the same options with `check-texture` to inspect actual pixels. [Room's guide](../examples/pickup/ROOM.txt) shows camera framing, corner anchors and the canvas mapping.
 

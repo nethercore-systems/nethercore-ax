@@ -19,20 +19,57 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "usage: ax-devkit [COMMAND]
+const USAGE: launch::Usage = launch::Usage {
+    header: "usage: ax-devkit [COMMAND]
   No arguments                  Open the editor
-  -h, --help                    Show this help
-  --version                     Show runtime and executable SHA-256
-  examples                      List projects and controls
-  types                         Print Game editor definitions (ax-game.d.luau)
-  copy NAME NEW_DIR             Copy editable sources
-  try NAME NEW_DIR              Copy, build and run (windowed examples need Windows)
-  export PROJECT_DIR OUTPUT.axrom
-  inspect rom FILE.axrom        Read metadata without running Game
-  play PROJECT_DIR NEW_DIR      Open a Console window (Windows)
-  test PROJECT_DIR [--scenario NAME] [--capture]
-  check PROJECT_DIR NEW_DIR     Run 14 neutral ticks without a window
-Use a new folder name in the current directory for NEW_DIR.
+  -h, --help                    Show this help or use COMMAND --help
+  --version                     Show runtime and executable SHA-256",
+    commands: &[
+        ("examples", &[""], "List projects and controls."),
+        (
+            "types",
+            &[""],
+            "Print Game editor definitions for ax-game.d.luau.",
+        ),
+        (
+            "copy",
+            &[" NAME NEW_DIR"],
+            "Copy editable sources to a new folder in the current directory.",
+        ),
+        (
+            "try",
+            &[" NAME NEW_DIR"],
+            "Copy, build and run a bundled project. Windowed examples need Windows.",
+        ),
+        (
+            "export",
+            &[" PROJECT_DIR OUTPUT.axrom"],
+            "Build a cartridge from the saved project.",
+        ),
+        (
+            "inspect",
+            &[" rom FILE.axrom"],
+            "Read cartridge metadata without running Game.",
+        ),
+        (
+            "play",
+            &[" PROJECT_DIR NEW_DIR"],
+            "Open the saved project in a Console window on Windows.",
+        ),
+        (
+            "test",
+            &[" PROJECT_DIR [--scenario NAME] [--capture]"],
+            "Run the saved suite or choose one scenario. Add --capture for its requested frames.
+Try ax-devkit test study --scenario finish --capture after ax-devkit copy room study.
+Rename the test folder to keep it across runs.",
+        ),
+        (
+            "check",
+            &[" PROJECT_DIR NEW_DIR"],
+            "Run 14 neutral ticks without a window.",
+        ),
+    ],
+    guide: "Use a new folder name in the current directory for NEW_DIR.
 Test keeps the latest run per project here. Rename a test folder to keep it.
 To check capture, run ax-devkit test p --scenario late --capture
 on the Pickup copy below. Its request is in p/frames.json.
@@ -103,9 +140,10 @@ or budget (shared query scratch exhausted this tick).
 Frame the world and HUD in draw()
   ax-devkit copy room study
   ax-devkit test study --scenario finish --capture
-Read ax.view().width, height and aspect after choosing shared or split.
-ax.canvas(w,h) returns the fitted x, y, width, height and scale in that
-view. See ROOM.txt for narrow views, resizing and fractional fit.";
+Choose the layout with ax.view('grid') before drawing. Place dividers in
+view pixels, then call ax.canvas(w,h) for fitted labels. See ROOM.txt
+for narrow views, resizing and fractional fit.",
+};
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

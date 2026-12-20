@@ -74,17 +74,62 @@ pub fn current_hash() -> io::Result<sha2::digest::Output<Sha256>> {
     file_hash(exe)
 }
 
+/// One set of command forms feeds both the command index and focused help.
+#[derive(Debug)]
+pub struct Usage {
+    pub header: &'static str,
+    pub commands: &'static [(&'static str, &'static [&'static str], &'static str)],
+    pub guide: &'static str,
+}
+
+impl std::fmt::Display for Usage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "{}", self.header)?;
+        for (command, forms, hint) in self.commands {
+            for form in *forms {
+                write!(f, "  {command}{form}")?;
+                if !hint.contains('\n') {
+                    write!(f, "  {hint}")?;
+                }
+                writeln!(f)?;
+            }
+        }
+        f.write_str(self.guide)
+    }
+}
+
+impl std::error::Error for Usage {}
+
 /// Both standalone tools describe the same handoff, even without a checkout.
-pub fn cli_info(args: &[OsString], usage: &str) -> Option<io::Result<()>> {
-    let [flag] = args else { return None };
+pub fn cli_info(args: &[OsString], usage: Usage) -> Option<io::Result<()>> {
+    let (command, flag) = match args {
+        [flag] => (None, flag),
+        [cmd, flag] => (Some(cmd), flag),
+        [cmd, kind, flag] if cmd == "inspect" && kind == "rom" => (Some(cmd), flag),
+        _ => return None,
+    };
     let version = match flag.to_str()? {
-        "--version" => true,
+        "--version" if command.is_none() => true,
         "-h" | "--help" => false,
         _ => return None,
+    };
+    let topic = match command {
+        Some(cmd) => Some(usage.commands.iter().find(|(name, _, _)| cmd == name)?),
+        None => None,
     };
     #[cfg(windows)]
     attach_cli(true);
     let mut out = io::stdout().lock();
+    if let Some((command, forms, hint)) = topic {
+        return Some(
+            forms
+                .iter()
+                .try_for_each(|form| {
+                    writeln!(out, "usage: {} {command}{form}", env!("CARGO_BIN_NAME"))
+                })
+                .and_then(|_| writeln!(out, "{hint}")),
+        );
+    }
     if version {
         return Some(current_hash().and_then(|hash| {
             writeln!(

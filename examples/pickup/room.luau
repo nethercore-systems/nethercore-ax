@@ -33,6 +33,10 @@ local function race(view)
     local zoom = math.max(2, math.floor(view.height / 270))
     zoom = math.max(1, math.min(zoom, view.width // 160, view.height // 128))
     local w, h = math.max(112, view.width // zoom), math.max(64, view.height // zoom)
+    -- Only the second camera on this screen needs a divider.
+    if view.slot and view.slot == view.local_slots[2] then
+        box(0, 0, 2, view.height, 0x030813ff)
+    end
     ax.canvas(w, h)
     for seat = 1, 2 do
         local progress = math.min(1, s.travel[seat] / distance)

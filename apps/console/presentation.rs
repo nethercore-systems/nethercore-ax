@@ -1311,20 +1311,35 @@ impl<'a> Scene<'a> {
                 }
             }
         }
-        let canvas = |i: usize, view: &View| {
-            let view_rect = layout.rect(display, i);
-            Canvas::scaled(view_rect, view.canvas, self.scale)
-                .on_target(view_rect, layout.rect(size, i))
+        // One ordered HUD. Plan and emit the same slices with their own clip bounds.
+        let scale = self.scale;
+        let layers = || {
+            views.iter().enumerate().flat_map(|(i, view)| {
+                let rect = layout.rect(display, i);
+                let target = layout.rect(size, i);
+                let available = if view.uniform_canvas {
+                    layout.minimum(display)
+                } else {
+                    [rect[2], rect[3]]
+                };
+                let (pixels, fitted) = view.hud.split_at(view.canvas_start as usize);
+                [(None, pixels), (view.canvas, fitted)]
+                    .into_iter()
+                    .filter(|(_, quads)| !quads.is_empty())
+                    .map(move |(logical, quads)| {
+                        let canvas = match logical {
+                            Some(size) => Canvas::fit_within(rect, size, scale, available),
+                            None => Canvas::new(rect, None),
+                        };
+                        (canvas.on_target(rect, target), quads)
+                    })
+            })
         };
-        let texels = views
-            .iter()
-            .enumerate()
-            .map(|(i, v)| canvas(i, v).texels(&v.hud))
-            .sum::<usize>();
+        let texels = layers().map(|(canvas, quads)| canvas.texels(quads)).sum();
         let (mut hud, _plan) =
             surface::hud_frame(&self.device, self.budgets, quads, texels).map_err(unsupported)?;
-        for (i, view) in views.iter().enumerate() {
-            hud.view_with_atlases(size, canvas(i, view), &view.hud, &self.atlases);
+        for (canvas, quads) in layers() {
+            hud.view_with_atlases(size, canvas, quads, &self.atlases);
         }
         let output = width as usize * height as usize * 4;
         let (standard, stride, padded, packing) = if proof.check {
