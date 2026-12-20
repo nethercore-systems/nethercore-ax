@@ -149,7 +149,14 @@ fn raw(source: &str) -> Surface {
 // Compare values, not C entry points (distinct closures can share a function).
 unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CStr> {
     unsafe {
-        let base = [c"type", c"typeof", c"rawget", c"rawset", c"rawequal"];
+        let base = [
+            c"type",
+            c"typeof",
+            c"rawget",
+            c"rawset",
+            c"rawequal",
+            c"ipairs",
+        ];
         let game = extra == Some(c"select");
         for name in [c"assert", c"error"]
             .into_iter()
@@ -778,6 +785,20 @@ fn game_operations_match_the_linked_interpreter() {
         local original = {part, nil, part, lamp=part}
         original.self = original
         local copy = table.clone(original)
+        local order = 0
+        local names = {3, 8, nil, 4, other=7, [part]=5}
+        for i, n in ipairs(names) do
+            order = 10*order + n
+            if i == 1 then names[3] = 6 end
+        end
+        assert(order == 3864)
+        names[2] = nil
+        local last = 0
+        for i, n in ipairs(names) do
+            assert(i == 1 and n == 3)
+            last = i
+        end
+        assert(last == 1)
         assert(copy ~= original and copy.self == original and copy.lamp == part)
         assert(copy[1] == part and copy[2] == nil and copy[3] == part)
         copy.lamp = {visible=false}

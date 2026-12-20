@@ -88,6 +88,7 @@
       "bit32.rrotate",
       "bit32.rshift",
       "error",
+      "ipairs",
       "math",
       "math.abs",
       "math.acos",

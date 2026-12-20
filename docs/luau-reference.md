@@ -10,7 +10,7 @@ Check [availability by profile](luau-profiles.md) before using a builtin. The [n
 
 Use `type`, `typeof`, `rawequal`, `rawget` and `rawset` for ordinary values. Raw writes still respect frozen inputs, views, session data and libraries. Game does not grant metatable access or object formatting.
 
-Use `string.len(prompt)` or `prompt:len()` for a byte count. The built-in ASCII font advances eight pixels per character. On a 320-wide canvas, [Winch](../examples/winch/main.luau) centers a changing label with `ax.text(2, label, 160 - 4 * label:len(), 8, 0xffffffff)`. A byte count includes embedded zero bytes. It does not measure Unicode display width. For an array, keep an explicit count.
+Use `string.len(prompt)` or `prompt:len()` for a byte count. The built-in ASCII font advances eight pixels per character. On a 320-wide canvas, [Winch](../examples/winch/main.luau) centers a changing label with `ax.text(2, label, 160 - 4 * label:len(), 8, 0xffffffff)`. A byte count includes embedded zero bytes. It does not measure Unicode display width. For an ordered array, use [an `ipairs` loop](#game-source).
 
 Use `table.clone` to edit a copy of a placement or a set of [node controls](#draw-an-intact-blender-model). The outer table is writable even when the original is frozen. Nested values still point to the originals. Replace a whole entry to leave the shared data alone.
 
@@ -70,11 +70,22 @@ Use `ax.sprite(id, sx, sy, sw, sh, x, y, w, h, rgba[, clip])` and `ax.text(font,
 
 Use UTF-8 Luau with LF or CRLF. Type annotations, generics, casts, methods, `continue`, conditionals, escaped and long strings, long comments and binary, hexadecimal and exponent literals work without new library grants. `--!strict` does not run a type checker. Numeric `for`, `//` and `//=` remain available.
 
-For an ordered array, keep a count and loop over its indices. With `local path = {1, 2, 3, 5, 6}` and `local total = 0`, use `for i = 1, 5 do total += path[i] end`. The result is 17.
+Use `ipairs` directly in the loop to visit an array in order. [Winch](../examples/winch/main.luau) uses the same target list for scoring and drawing.
+
+```luau
+local rig = ax.nodes("courier")
+local upper = {"Chest", "Head"}
+local joints = {}
+for i, name in ipairs(upper) do
+    joints[i] = assert(rig.index[name], "Expected a unique joint")
+end
+```
+
+The loop starts at index 1, reads each entry as it goes and stops at the first `nil`. It visits `false` and skips named fields. If gaps are intentional, use a numeric loop with explicit bounds. Write `ipairs(items)` directly, with one argument. Aliases, manual iterator calls, `pairs`, `next` and bare `in items` are unavailable.
 
 For a working multi-file Game, run `ax-devkit copy pulse duel`. The first line of [main.luau](../examples/pulse/main.luau), `--@import hit beam`, binds `hit` to the first value returned by [beam.luau](../examples/pulse/beam.luau). Put the module beside the entry and start it with `--@module game 1`. The first word after `--@import` names a local variable. Use an ASCII letter or underscore followed by letters, digits or underscores. Mixed case works, for example `--@import checkHit beam`. The second word names the module. Use a lowercase file stem without a path or extension. The development linker resolves [fixed imports](adr/0014-offline-modules.md) at export and each Game evaluates the module once at load. Give each directive its own comment line. Runtime `require` is unavailable. Run `ax-devkit test duel --scenario dodge` to exercise the imported hit test.
 
-Game reserves `require`, `loadfile`, `loadstring`, `dofile` and `class`. It rejects generic iteration, `#`, backticks, `^`, `^=`, attributes, `--!native` and `--!optimize`. These are admission restrictions, not Luau syntax errors. Export checks each reachable file and the single linked entry without running it. Reading a ROM checks framing and text; starting Game checks the entry again inside the bounded compiler worker. Supplied bytecode is not accepted.
+Game reserves `require`, `loadfile`, `loadstring`, `dofile` and `class`. It rejects other forms of generic iteration, `#`, backticks, `^`, `^=`, attributes, `--!native` and `--!optimize`. These are admission restrictions, not Luau syntax errors. Export checks each reachable file and the single linked entry without running it. Reading a ROM checks framing and text; starting Game checks the entry again inside the bounded compiler worker. Supplied bytecode is not accepted.
 
 ### Read actions in `update()`
 
@@ -447,13 +458,11 @@ Use `local rig = ax.nodes("courier")` to inspect the read-only rest hierarchy, p
 This example fades from running into a jump. It interpolates translation and scale, takes the shorter rotation path and normalizes the result. It edits the first sample. Each character can use its own clocks and weight.
 
 ```luau
-local rig = ax.nodes("courier")
-
-local function fade(a, b, weight, count)
+local function fade(a, b, weight)
     if weight == 0 then return a end
     if weight == 1 then return b end
-    for i = 1, count do
-        local left, right = a[i], b[i]
+    for i, left in ipairs(a) do
+        local right = b[i]
         for j = 1, 3 do
             left.translation[j] += weight * (right.translation[j] - left.translation[j])
             left.scale[j] += weight * (right.scale[j] - left.scale[j])
@@ -477,7 +486,7 @@ local function drawRunner(world, runSeconds, jumpTicks)
     local run = ax.sample_pose("courier", "Run", runSeconds)
     local spring = ax.sample_pose("courier", "Spring", jumpTicks / 120)
     local weight = math.clamp(jumpTicks / 12, 0, 1)
-    local pose = fade(run, spring, weight, rig.count)
+    local pose = fade(run, spring, weight)
     local joints = ax.model("courier", world, {pose = pose})
     ax.mesh("tag", joints.Badge)
 end

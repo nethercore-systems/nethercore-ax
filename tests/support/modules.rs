@@ -270,7 +270,7 @@ fn linked_game_modules() {
                 ),
                 (
                     "--@module game 1\r\nlocal path={1,2}\r\nfor _,i in path do end",
-                    "counter.luau:3: Game does not support generic for loops",
+                    "counter.luau:3: Game supports ordered arrays with for i, value in ipairs(items) do",
                 ),
                 ("--@module game 1\n--!native\nreturn 1", "counter.luau:2:"),
                 (

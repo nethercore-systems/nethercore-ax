@@ -2,6 +2,7 @@
 #include "Luau/Parser.h"
 #include <climits>
 #include <string_view>
+#include <vector>
 
 namespace {
 using namespace Luau;
@@ -33,13 +34,32 @@ struct Policy : AstVisitor {
     }
     static constexpr auto reservedClass = "Game reserves the name class";
     static constexpr auto backticks = "Game does not support backtick strings. Use quoted strings";
+    // Luau's inext increments a signed int. Keep the generator and its
+    // initial index inside the loop. Only the exact callee may read ipairs.
+    // A loop variable's typeof annotation can itself contain another loop.
+    static constexpr auto ordered = "Game supports ordered arrays with for i, value in ipairs(items) do. Use a numeric loop for explicit bounds";
+    std::vector<AstExprGlobal*> iterators;
+
     bool visit(AstStatForIn* node) override {
-        return reject(node->location, "Game does not support generic for loops. For an array use for i = 1, count do and read items[i]");
+        auto call = node->values.size == 1 ? node->values.data[0]->as<AstExprCall>() : nullptr;
+        auto callee = call && call->args.size == 1 ? call->func->as<AstExprGlobal>() : nullptr;
+        if (!callee || callee->name != "ipairs")
+            return reject(node->location, ordered);
+        iterators.push_back(callee);
+        return true;
+    }
+    bool visit(AstExprGlobal* node) override {
+        if (node->name == "ipairs") {
+            if (iterators.empty() || iterators.back() != node)
+                return reject(node->location, "Use ipairs directly in for i, value in ipairs(items) do");
+            iterators.pop_back();
+        }
+        return true;
     }
     bool visit(AstStatClass* node) override { return reject(node->location, reservedClass); }
     bool visit(AstExprInterpString* node) override { return reject(node->location, backticks); }
     bool visit(AstExprUnary* node) override {
-        return node->op != AstExprUnary::Op::Len || reject(node->location, "Game does not support #. Keep an explicit count for arrays or use string.len for bytes");
+        return node->op != AstExprUnary::Op::Len || reject(node->location, "Game does not support #. Use ipairs for ordered arrays, an explicit count for gaps or string.len for bytes");
     }
     bool arithmetic(AstExprBinary::Op op, Location location) {
         return op != AstExprBinary::Op::Pow || reject(location,

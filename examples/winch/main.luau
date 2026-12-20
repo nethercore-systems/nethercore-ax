@@ -1,14 +1,14 @@
 -- Winch. Drop your crate when the carriage crosses the white line.
 local state = {tick = 0, drops = {0, 0}, score = {0, 0}}
-local target = {200, 260}
+local targets = {200, 260}
 
 local function update()
     if state.tick == 440 then return end
     state.tick += 1
-    for seat = 1, 2 do
+    for seat, target in ipairs(targets) do
         if state.drops[seat] == 0 and ax.pressed(seat, 1) then
             state.drops[seat] = state.tick
-            state.score[seat] = math.max(0, 100 - math.abs(state.tick - target[seat]))
+            state.score[seat] = math.max(0, 100 - math.abs(state.tick - target))
         end
     end
     if state.tick == 440 then ax.finish_match({scores = state.score}) end
@@ -33,11 +33,11 @@ local function draw()
     ax.light("ambient", {color = 0xadc9ff, intensity = 0.18})
     ax.light("directional", {toward = {3,4,4}, intensity = 3.9})
     ax.canvas(320, 180)
-    for seat = 1, 2 do
+    for seat, target in ipairs(targets) do
         local stand = ax.record(if seat == 1 then "left" else "right")
         local carrying = s.drops[seat] == 0
         local time = if carrying then s.tick else s.drops[seat]
-        local offset = time - target[seat]
+        local offset = time - target
         local sweep = math.clamp(0.5 + offset / 360, 0, 1)
         local color = colors[seat]
         local pose = ax.model(stand.mesh, stand.world, {
