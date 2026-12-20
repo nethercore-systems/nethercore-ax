@@ -285,14 +285,15 @@ samples at the two sizes. Hardware traffic depends on the device.
 
 Select `mesh.gltf` or `mesh.glb` as in [ADR 0004](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221).
 Assign materials per indexed primitive. [Intact models](luau-reference.md#draw-an-intact-blender-model) can reference several meshes and materials. Export dense FLOAT `NORMAL` VEC3,
-plus `TEXCOORD_0` VEC2 for any map. Give each its own view without bounds.
+plus `TEXCOORD_0` VEC2 for any map. Interleaved vertex attributes share a
+`bufferView` with a `byteStride`. Optional direction and UV bounds are ignored.
 For a normal map, DevKit uses the supplied `TANGENT` VEC4 or generates
 [MikkTSpace](https://docs.rs/bevy_mikktspace/1.0.0/bevy_mikktspace/) frames
 at export. Generated frames split vertices where adjacent faces need different
 directions or handedness. If you supply tangents, split mirrored seams in the
 source and use unit orthogonal directions. The [importer](adr/0004-cartridge-budget-and-export.md#static-gltf-source-221)
-corrects rounding up to 0.0001 in direction length and normalized absolute dot product.
-AX projects T off N before baking scale, uses inverse transpose for N, reprojects the
+uses the cross product of the source directions to reject parallel pairs.
+It projects T off N before baking scale, uses inverse transpose for N, reprojects the
 transformed T, keeps W and leaves UVs untouched. Optional `COLOR_0` is a
 linear VEC3 or VEC4 per vertex in [0,1], stored as FLOAT or normalized
 unsigned bytes or shorts. RGB implies alpha 1. Respect four-byte vertex alignment.

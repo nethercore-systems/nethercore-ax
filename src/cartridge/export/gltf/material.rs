@@ -166,20 +166,6 @@ impl Document {
         limit: usize,
     ) -> Result<(Vec<Paint>, usize), Diagnostic> {
         let images = &self.images;
-        let mut views: Vec<_> = self
-            .accessors
-            .iter()
-            .filter_map(|a| a.buffer_view.map(|i| i.value()))
-            .collect();
-        views.extend(
-            images
-                .iter()
-                .filter_map(|i| i.buffer_view.map(|v| v.value())),
-        );
-        views.sort_unstable();
-        if views.into_iter().ne(0..self.buffer_views.len()) {
-            return Err("use separate views for each accessor and embedded image".into());
-        }
         #[derive(serde::Deserialize)]
         struct Factors {
             #[serde(default)]
@@ -249,8 +235,11 @@ impl Document {
             image.mime_type.as_ref().map(|m| m.0.as_str()),
         ) {
             (true, Some(index), None, Some("image/png")) => {
-                // geometry() checked every nonempty, disjoint range against logical BIN.
-                let v = &self.buffer_views[index.value()];
+                // validate_buffers checked every extent against the logical BIN.
+                let v = self
+                    .buffer_views
+                    .get(index.value())
+                    .ok_or("invalid image bufferView")?;
                 if v.byte_stride.is_some() || v.target.is_some() {
                     return Err("remove image bufferView stride and target".into());
                 }
@@ -545,16 +534,14 @@ impl Document {
     }
 }
 
-fn direction(value: [f32; 3], kind: &str, vertex: usize) -> Result<DVec3, String> {
-    let v = DVec3::from_array(value.map(f64::from));
-    let length = v.length();
-    if !super::unit_length(length) {
-        return Err(format!(
-            "vertex {vertex}: expected unit {kind}, got length {length} (tolerance {})",
-            super::UNIT_TOLERANCE
-        ));
-    }
-    Ok(v / length)
+fn direction(v: DVec3, kind: &str, vertex: usize) -> Result<DVec3, String> {
+    v.try_normalize().ok_or_else(|| {
+        format!(
+            "vertex {vertex}: cannot normalize {kind} {:?} (length {})",
+            v.to_array(),
+            v.length()
+        )
+    })
 }
 
 impl Document {
@@ -644,12 +631,8 @@ impl Document {
             if accessor.data_type() != F32
                 || accessor.dimensions() != kind
                 || accessor.count() != source.positions.len()
-                || accessor.min().is_some()
-                || accessor.max().is_some()
             {
-                return Err(
-                    "use dense FLOAT NORMAL, TANGENT and TEXCOORD_0 without bounds in vertex order",
-                );
+                return Err("use dense FLOAT NORMAL, TANGENT and TEXCOORD_0 in vertex order");
             }
             Ok(accessor)
         };
@@ -694,14 +677,16 @@ impl Document {
         };
         if paint.defaults.maps[2] != 0 && supplied.is_none() {
             for (i, n) in ns.iter_mut().enumerate() {
-                *n = direction(*n, "NORMAL", i)?.as_vec3().to_array();
+                *n = direction(DVec3::from_array(n.map(f64::from)), "NORMAL", i)?
+                    .as_vec3()
+                    .to_array();
             }
             super::tangents::generate(source, &mut ns, &mut surface, remaining)?;
         }
         let inverse_transpose = basis.inverse().transpose();
         for (vertex, normal) in ns.iter_mut().enumerate() {
-            let n = direction(*normal, "NORMAL", vertex)?;
-            let transformed = (inverse_transpose * n).normalize();
+            let n = DVec3::from_array(normal.map(f64::from));
+            let transformed = direction(inverse_transpose * n, "NORMAL", vertex)?;
             *normal = transformed.as_vec3().to_array();
             let frame = supplied
                 .as_mut()
@@ -719,22 +704,28 @@ impl Document {
                     .to_array();
                 continue;
             }
-            let tangent = direction([x, y, z], "TANGENT", vertex)?;
-            let dot = n.dot(tangent);
-            if dot.abs() > super::UNIT_TOLERANCE || sign.abs() != 1. {
+            // Cross the original f32 directions in f64. Normalizing them first
+            // can turn an exactly parallel pair into a spurious tiny vector.
+            let tangent = DVec3::from_array([x, y, z].map(f64::from));
+            let across = n.cross(tangent);
+            if !across.is_finite() || across == DVec3::ZERO || sign.abs() != 1. {
                 return Err(format!(
-                    "vertex {vertex}: expected orthogonal unit NORMAL and TANGENT with sign +/-1, got normalized dot {dot}, sign {sign} (tolerance {})",
-                    super::UNIT_TOLERANCE
+                    "vertex {vertex}: expected nonparallel NORMAL and TANGENT with sign +/-1, got {:?}, {:?}, sign {sign}",
+                    n.to_array(),
+                    tangent.to_array()
                 ));
             }
             if keep {
-                // Remove source skew before a nonuniform scale can amplify it.
-                let tangent = basis * (tangent - n * dot);
-                surface.tangents[vertex] = (tangent - transformed * transformed.dot(tangent))
-                    .normalize()
-                    .as_vec3()
-                    .extend(sign)
-                    .to_array();
+                // Project onto the surface before nonuniform scale can amplify skew.
+                let tangent = basis * across.cross(n).normalize();
+                surface.tangents[vertex] = direction(
+                    tangent.reject_from_normalized(transformed),
+                    "TANGENT",
+                    vertex,
+                )?
+                .as_vec3()
+                .extend(sign)
+                .to_array();
             }
         }
         source.normals = Some(ns);

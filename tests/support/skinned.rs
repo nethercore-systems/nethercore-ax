@@ -998,12 +998,12 @@ fn skinned_gltf_refusal_and_recovery() {
         // Normalize joint and animation values at import, keeping the
         // canonical ROM and the sign of the second rotation key.
         let mut rounded = doc.clone();
-        rounded["nodes"][0]["rotation"] = json!([0., 0., 0., -1.00005]);
+        rounded["nodes"][0]["rotation"] = json!([0., 0., 0., -1.0002]);
         rounded["nodes"][4]["rotation"] = json!([0., 0., 0., 0.99995]);
         let mut keys = data.clone();
         let at = offset(&doc, 8);
         keys[at + 12..at + 16].copy_from_slice(&1.00005f32.to_le_bytes());
-        let q = -std::f32::consts::FRAC_1_SQRT_2 * 1.00005;
+        let q = -std::f32::consts::FRAC_1_SQRT_2 * 1.0002;
         keys[at + 24..at + 32].copy_from_slice(&floats(&[q, q]));
         source(&dir, name, rounded, &keys);
         export(&dir, &cart);
