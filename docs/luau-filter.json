@@ -58,6 +58,7 @@
       "ax.music",
       "ax.nodes",
       "ax.pressed",
+      "ax.project",
       "ax.query",
       "ax.query_group",
       "ax.random_u16",
@@ -139,7 +140,7 @@
       "error"
     ]
   },
-  "membership_sha256": "3bb797c42198ce13ea8e9f5a614ea0ec0fe97929a16b6a2b709fa9ec5b5db317",
+  "membership_sha256": "30fcccba620d62fa169dd91fd4be7043cbf28536f721b96fba2b12215f50cfb0",
   "packages": {
     "libm": {
       "checksum": "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981",

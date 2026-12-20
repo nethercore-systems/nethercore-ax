@@ -82,6 +82,7 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `ax.music` | AX | Yes 15 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13
 `ax.nodes` | AX | Yes 12 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13
 `ax.pressed` | AX | Yes 15 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13
+`ax.project` | AX | Yes 14 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13
 `ax.query` | AX | Yes 15 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13
 `ax.query_group` | AX | Yes 15 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13
 `ax.random_u16` | AX | Mod 16 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13

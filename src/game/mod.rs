@@ -258,6 +258,44 @@ pub struct View {
 }
 
 impl View {
+    pub const DEFAULT_CAMERA: [f32; 9] = [0., 0., 4., 0., 0., 0., -2., 0., 8.];
+
+    /// The renderer and Game's draw-time projection use the same display
+    /// rectangle, even when the GPU renders a smaller backing texture.
+    pub fn camera_transform(
+        camera: Option<[f32; 9]>,
+        [width, height]: [u32; 2],
+    ) -> Option<(glam::Vec3, glam::Mat4)> {
+        use glam::{
+            Vec3,
+            camera::rh::{
+                proj::directx::{orthographic, perspective},
+                view::look_at_mat4,
+            },
+        };
+        let aspect = width as f32 / height as f32;
+        let [x, y, z, tx, ty, tz, v, near, far] = camera.unwrap_or(Self::DEFAULT_CAMERA);
+        let eye = Vec3::new(x, y, z);
+        let target = Vec3::new(tx, ty, tz);
+        if camera.is_some()
+            && (near <= 0.
+                || far <= near
+                || v == 0.
+                || v >= std::f32::consts::PI
+                || (target - eye).cross(Vec3::Y).try_normalize().is_none())
+        {
+            return None;
+        }
+        let projection = if v > 0. {
+            perspective(v, aspect, near, far)
+        } else {
+            let half = -v * 0.5;
+            orthographic(-half * aspect, half * aspect, -half, half, near, far)
+        };
+        let clip = projection * look_at_mat4(eye, target, Vec3::Y);
+        clip.is_finite().then_some((eye, clip))
+    }
+
     /// Maximum number of rectangles retained in the CPU projection.
     pub const RECT_LIMIT: usize = 32;
     const RECT_FIELDS: usize = 5;

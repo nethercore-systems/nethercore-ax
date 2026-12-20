@@ -12,6 +12,7 @@ struct DrawWork {
     mesh: u32,
     rect: u32,
     light: u32,
+    project: u32,
     sprite: u32,
     text: u32,
     remaining: u32,
@@ -58,6 +59,7 @@ unsafe fn record(l: State, operation: Operation, cost: u32, remaining: u32) {
                 "mesh" => &mut view.mesh,
                 "rect" => &mut view.rect,
                 "light" => &mut view.light,
+                "project" => &mut view.project,
                 "sprite" => &mut view.sprite,
                 "text" => &mut view.text,
                 _ => unreachable!("unknown AX drawing operation"),
@@ -206,6 +208,7 @@ impl Charge {
             Operation::Draw(call, row) => {
                 let max = Game::DRAW_WORK;
                 let list = match call {
+                    "project" => "point",
                     "sprite" | "text" => "HUD quad",
                     "sample_pose" => "sample before mesh",
                     _ => call,
@@ -292,7 +295,7 @@ impl Diagnostics {
         let v = draws.last_mut().unwrap();
         v.remaining = remaining;
         v.complete = complete;
-        let native = v.fixed + v.model + v.mesh + v.rect + v.light + v.sprite + v.text;
+        let native = v.fixed + v.model + v.mesh + v.rect + v.light + v.project + v.sprite + v.text;
         v.luau = (Game::DRAW_WORK - remaining).saturating_sub(native);
     }
 

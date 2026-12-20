@@ -290,7 +290,7 @@ impl Request {
             "png",
             &png,
             json!({"stride":stride,"size":self.size,"format":"rgba8-srgb",
-            "camera":view.camera.unwrap_or(DEFAULT_CAMERA),"coverage":[0,0,w,h],
+            "camera":view.camera.unwrap_or(View::DEFAULT_CAMERA),"coverage":[0,0,w,h],
             "canvas":{"logical":view.canvas,"origin":origin,"step":step,"denominator":denominator}}),
         )?;
         if report.get("first_difference").is_none()

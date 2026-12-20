@@ -124,6 +124,8 @@ declare ax: {
     text: (font: number, text: string, x: number, y: number, rgba: number, clip: {number}?) -> (),
     --- Draw only. Set one nonvertical camera. Give a vertical angle in radians or vertical span, then 0 < near < far. `ax.camera("perspective", {0,2,4}, {0,0,0}, 1, 0.1, 100)`
     camera: (mode: "perspective" | "orthographic", eye: {number}, target: {number}, vertical: number, near: number, far: number) -> (),
+    --- Draw only. Project world XYZ to this view’s top-left pixels. Both coordinates are nil outside the camera. `local px, py = ax.project({0,1,0})`
+    project: (point: {number}) -> (number?, number?),
     --- Draw only. Use a matching options table such as AXPoint. Only directional and spot lights cast shadows. `ax.light("point", lamp)`
     light: ((kind: "ambient", options: AXAmbient) -> ())
         & ((kind: "directional", options: AXDirectional) -> ())

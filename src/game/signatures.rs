@@ -170,6 +170,12 @@ pub(super) const GAME: &[Call] = &[
         help: "Set one nonvertical camera. Give a vertical angle in radians or vertical span, then 0 < near < far. `ax.camera(\"perspective\", {0,2,4}, {0,0,0}, 1, 0.1, 100)`",
     },
     Call {
+        path: "ax.project",
+        phase: DRAW,
+        forms: &["(point: {number}) -> (number?, number?)"],
+        help: "Project world XYZ to this view’s top-left pixels. Both coordinates are nil outside the camera. `local px, py = ax.project({0,1,0})`",
+    },
+    Call {
         path: "ax.light",
         phase: DRAW,
         forms: &[

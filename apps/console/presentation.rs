@@ -22,13 +22,7 @@ use ax_graphics::{
     display::Display,
     sky, texture,
 };
-use glam::{
-    Mat4, Vec2, Vec3, Vec4,
-    camera::rh::{
-        proj::directx::{orthographic, perspective},
-        view::look_at_mat4,
-    },
-};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::{
     path::Path,
     sync::{
@@ -180,7 +174,6 @@ impl Generation {
         }
     }
 }
-const DEFAULT_CAMERA: [f32; 9] = [0., 0., 4., 0., 0., 0., -2., 0., 8.];
 pub(super) const CHECK_SIZES: [[u32; 2]; 2] = [[640, 256], [768, 320]];
 
 // Leave space for the desktop and window frame. Fullscreen and subsequent
@@ -197,32 +190,6 @@ fn has_overrides(view: &View) -> bool {
     view.meshes
         .iter()
         .any(|m| m.rgb.is_none() || m.color_surface() != Surface::default())
-}
-
-fn camera(view: &View, aspect: f32) -> Result<(Vec3, Mat4)> {
-    let [x, y, z, tx, ty, tz, v, near, far] = view.camera.unwrap_or(DEFAULT_CAMERA);
-    let eye = Vec3::new(x, y, z);
-    let target = Vec3::new(tx, ty, tz);
-    if view.camera.is_some()
-        && (near <= 0.
-            || far <= near
-            || v == 0.
-            || v >= std::f32::consts::PI
-            || (target - eye).cross(Vec3::Y).try_normalize().is_none())
-    {
-        return Err(unsupported("camera_range"));
-    }
-    let projection = if v > 0. {
-        perspective(v, aspect, near, far)
-    } else {
-        let half = -v * 0.5;
-        orthographic(-half * aspect, half * aspect, -half, half, near, far)
-    };
-    let clip = projection * look_at_mat4(eye, target, Vec3::Y);
-    if !clip.is_finite() {
-        return Err(unsupported("camera_range"));
-    }
-    Ok((eye, clip))
 }
 
 // Bound raster work only. The GPU still receives the original triangle.
@@ -889,9 +856,10 @@ impl<'a> Scene<'a> {
         for (i, view) in views.iter().enumerate() {
             let [_, _, width, height] = layout.rect(size, i);
             let [_, _, w, h] = layout.rect(display, i);
-            cameras[i] = camera(view, w as f32 / h as f32)?;
+            cameras[i] = View::camera_transform(view.camera, [w, h])
+                .ok_or_else(|| unsupported("camera_range"))?;
             if !view.meshes.is_empty() && !view.local_lights.is_empty() {
-                let [.., near, far] = view.camera.unwrap_or(DEFAULT_CAMERA);
+                let [.., near, far] = view.camera.unwrap_or(View::DEFAULT_CAMERA);
                 let start = Instant::now();
                 clusters[i] = Some(Clusters::new(
                     &view.local_lights,

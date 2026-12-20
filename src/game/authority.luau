@@ -241,7 +241,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
         sounds[#sounds+1] = row
     end
     local function point(p)
-        assert(type(p) == "table", "expected an audio position or direction")
+        assert(type(p) == "table", "expected a position or direction")
         local x,y,z = p[1], p[2], p[3]
         assert(position(x) and position(y) and position(z), "expected a finite XYZ vector")
         return x,y,z
@@ -575,6 +575,10 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
                 record("light", #lights + 1, suns, cast)
                 lights[#lights + 1] = {x,y,z,color,intensity,cast}
             end
+        end,
+        project = function(at)
+            assert(view, "project requires draw")
+            return record("project", view.width, view.height, camera, point(at))
         end,
         camera = function(mode, eye, target, vertical, near, far)
             assert(meshes and not camera, "set one camera per draw")

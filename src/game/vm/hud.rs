@@ -8,6 +8,8 @@ use std::cell::{Cell, RefCell};
 pub(super) struct List {
     quads: RefCell<Vec<Quad>>,
     canvas: Cell<(u32, bool)>,
+    projection: Cell<Option<Projection>>,
+    points: Cell<u32>,
 }
 
 impl List {
@@ -16,8 +18,70 @@ impl List {
         (list.len(), list.capacity())
     }
     pub fn take(&self) -> (Vec<Quad>, u32, bool) {
+        self.projection.set(None);
+        self.points.set(0);
         let (start, uniform) = self.canvas.take();
         (self.quads.take(), start, uniform)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Projection {
+    size: [u32; 2],
+    custom: bool,
+    clip: glam::Mat4,
+}
+
+// The draw wrapper can install one camera and change the initial layout.
+// Reuse the matrix until either happens. List::take clears it even on a fault.
+unsafe fn project(l: State, list: &List, meter: &Meter) -> i32 {
+    unsafe {
+        let count = list.points.get() + 1;
+        charge_draw(l, meter, "project", count.into(), 4);
+        list.points.set(count);
+        let size = [
+            ffi::lua_tonumber(l, 2) as u32,
+            ffi::lua_tonumber(l, 3) as u32,
+        ];
+        let custom = ffi::lua_isnil(l, 4) == 0;
+        let clip = match list.projection.get() {
+            Some(p) if p.custom == custom && p.size == size => p.clip,
+            _ => {
+                let camera = custom.then(|| {
+                    std::array::from_fn(|i| {
+                        ffi::lua_rawgeti(l, 4, (i + 1) as _);
+                        let v = ffi::lua_tonumber(l, -1) as f32;
+                        ffi::lua_pop(l, 1);
+                        v
+                    })
+                });
+                let Some((_, clip)) = View::camera_transform(camera, size) else {
+                    ffi::luaL_error(l, c"camera outside projection range".as_ptr());
+                };
+                list.projection.set(Some(Projection { size, custom, clip }));
+                clip
+            }
+        };
+        let point = glam::Vec3::from_array(std::array::from_fn(|i| {
+            ffi::lua_tonumber(l, (5 + i) as _) as f32
+        }));
+        // Clip before dividing. AX excludes the right and bottom pixel edges.
+        let p = clip * point.extend(1.);
+        let [x, y, z, w] = p.to_array();
+        if p.is_finite() && -w <= x && x < w && -w < y && y <= w && 0. <= z && z <= w {
+            ffi::lua_pushnumber(
+                l,
+                (1. + f64::from(x) / f64::from(w)) * 0.5 * f64::from(size[0]),
+            );
+            ffi::lua_pushnumber(
+                l,
+                (1. - f64::from(y) / f64::from(w)) * 0.5 * f64::from(size[1]),
+            );
+        } else {
+            ffi::lua_pushnil(l);
+            ffi::lua_pushnil(l);
+        }
+        2
     }
 }
 
@@ -83,6 +147,9 @@ unsafe fn clip(l: State, at: i32) -> [i32; 4] {
 pub(super) unsafe fn record(l: State, meter: &Meter, kind: &'static str) -> i32 {
     unsafe {
         let list = &*ffi::lua_tolightuserdata(l, ffi::lua_upvalueindex(1)).cast::<List>();
+        if kind == "project" {
+            return project(l, list, meter);
+        }
         let mut count = list.quads.borrow().len();
         if kind == "canvas" {
             // Text may emit several quads. Mark the actual boundary in this list.

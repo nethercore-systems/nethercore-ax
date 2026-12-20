@@ -113,7 +113,7 @@ The early headless duel supplies the workload for this gate; it does not depend 
 
 [ADR 0016](adr/0016-text-layout.md) separates bitmap HUD text from scalable labels. Measure and draw from one layout; Editor text entry is not Game input.
 
-[ADR 0018](adr/0018-camera-views.md) gives the game read-only local slot membership during drawing. It chooses one shared screen or individual local cameras and HUDs. Spectators have no local slots. Camera projection is separate from the shape used for drawing and hit testing.
+[ADR 0018](adr/0018-camera-views.md) gives the game read-only local slot membership during drawing. It chooses one shared screen or individual local cameras and HUDs. Spectators have no local slots. During draw, [`ax.project`](luau-reference.md#follow-a-world-point-with-a-label) maps a world point to this view’s pixels and returns two nils outside the frustum. Camera projection is separate from the shape used for drawing and hit testing.
 
 ## Skeletal rendering baseline
 

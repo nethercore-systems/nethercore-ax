@@ -90,6 +90,30 @@ By default each view fits separately. With `ax.canvas(w, h, "uniform")`, use the
 
 Use `ax.sprite(id, sx, sy, sw, sh, x, y, w, h, rgba[, clip])` and `ax.text(font, string, x, y, rgba[, clip])` with a packed `0xRRGGBBAA` tint. Red, green and blue are **linear** multipliers on the decoded sprite or glyph. Alpha is straight opacity. Each byte runs from 0 to 255. Use `0xffffffff` to keep the source colors and opacity. On opaque white, `0xff766aff` gives about [255, 181, 173, 255] in an sRGB capture. See [check a HUD color](console.md#check-a-hud-color). The CPU rectangle recorder `ax.rect` takes opaque RGB24.
 
+### Follow a world point with a label
+
+During `draw`, choose the layout and set the camera first. `local x, y = ax.project({wx, wy, wz})` returns fractional pixels from the top left of this view. X increases right and Y increases down. Leave out any split-screen offset. With no custom camera, the call uses the same default camera as the renderer.
+
+Both results are `nil` behind the camera or outside the frustum. The top and left edges belong to the view. The bottom and right edges do not. A point behind a wall can still project. The call never reads depth or tests for occlusion.
+
+Try this in `draw` in a copy of Room. The camera below follows the cube for two local players and looks toward the origin for one. The label follows the cube in either view. Convert the pixel coordinates through the returned canvas fit, including its margins on odd-sized displays. If the HUD already uses a canvas, reuse its fit.
+
+```luau
+local v = ax.view("shared")
+local cube = ax.record("cube")
+local m = cube.world
+local center = if v.local_count == 1 then 0 else m[10]
+ax.camera("orthographic", {center,3,5}, {center,0.5,0}, 5, 0.1, 30)
+ax.mesh(cube.mesh, m)
+local x, y = ax.project({m[10], m[11], m[12]})
+local c = ax.canvas(320, 180)
+if x and y then
+    local col = math.floor((x - c.x) / c.scale + 0.5)
+    local row = math.floor((y - c.y) / c.scale + 0.5)
+    ax.text(2, "P3", col - 8, row - 4, 0xffffffff)
+end
+```
+
 ### Game editor setup
 
 Use `ax-devkit types` from the same kit as your Console. It prints the [Game declarations](ax-game.d.luau) with a signature, callback restrictions and a short example for every `ax` call and the global `random_u16` alias. This file is editor input only. Leave it out of `ax.toml`, imports and game code. Replace it when changing kits. To identify the exact pair, run `ax-devkit --version` and `ax-console --version` and compare their executable hashes with your kit.
