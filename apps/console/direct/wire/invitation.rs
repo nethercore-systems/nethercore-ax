@@ -14,7 +14,7 @@ const MARKER: &str = "AX_CONSOLE_INVITED";
 pub struct Invitation {
     children: Vec<Child>,
     join: Vec<UdpSocket>,
-    started: Option<Instant>,
+    announced: bool,
     pub(crate) roster: Vec<u8>,
 }
 
@@ -77,18 +77,16 @@ impl Invitation {
 
     pub fn poll(&mut self, owners: &[u8], owner: u8) -> Result<Option<Wire>> {
         let remotes = usize::from(*owners.iter().max().expect("validated multiplayer seats"));
-        if self.started.is_none() {
+        if !self.announced {
             if owner == 0 {
                 self.invite(owners, remotes)?;
             } else {
                 self.join = publish(io::stdout().lock(), remotes)?;
             }
-            self.started = Some(Instant::now());
+            self.announced = true;
         }
-        let started = self.started.unwrap();
-        // Allow time for every invited person to select a ROM and session.
-        // The short Wire deadline begins only once everyone has joined.
-        let selection = TIMEOUT * remotes as u32;
+        // File selection is interactive. Cancel and closed pipes end the
+        // invitation. Wire's deadlines start after everyone has joined.
         if owner == 0 {
             let mut ready = true;
             for child in &mut self.children {
@@ -96,12 +94,7 @@ impl Invitation {
                 if child.try_wait().map_err(lost)?.is_some() {
                     return Err(Failure::host("peer_io", "peer"));
                 }
-                ready &= available(
-                    child.stdout.as_ref().unwrap(),
-                    2 * remotes as u32,
-                    started,
-                    selection,
-                )?;
+                ready &= available(child.stdout.as_ref().unwrap(), 2 * remotes as u32)?;
             }
             if !ready {
                 return Ok(None);
@@ -116,12 +109,11 @@ impl Invitation {
                     )
                 })
                 .collect();
-            self.started = None;
+            self.announced = false;
             return host(owners, pipes).map(Some);
         }
         let input = io::stdin();
-        let limit = if remotes == 1 { WAIT } else { selection };
-        if !available(&input, 44 * remotes as u32, started, limit)? {
+        if !available(&input, 44 * remotes as u32)? {
             return Ok(None);
         }
         let mut bytes = vec![[0; 44]; remotes];
@@ -132,15 +124,12 @@ impl Invitation {
         if bytes[0][0] != owner {
             return Err(Failure::input("invalid_ticket", "peer"));
         }
-        self.started = None;
+        self.announced = false;
         Wire::from_tickets(std::mem::take(&mut self.join), bytes, Instant::now()).map(Some)
     }
 }
 
-fn available(pipe: &impl AsRawHandle, len: u32, since: Instant, limit: Duration) -> Result<bool> {
-    if since.elapsed() >= limit {
-        return Err(Failure::host("peer_timeout", "peer"));
-    }
+fn available(pipe: &impl AsRawHandle, len: u32) -> Result<bool> {
     match crate::pipe_bytes(pipe) {
         Some(n) if n <= len => Ok(n == len),
         _ => Err(Failure::host("peer_io", "peer")),
@@ -208,13 +197,13 @@ fn private_tickets() {
     let mut last = None;
     for first in [[1, 2], [2, 1], [1, 3], [4, 1], [1, 16]] {
         let start = Instant::now();
-        assert!(!available(&reader, 2, start, WAIT).unwrap());
+        assert!(!available(&reader, 2).unwrap());
         let join = publish(&mut writer, 1).unwrap();
-        assert!(available(&reader, 2, start, WAIT).unwrap());
+        assert!(available(&reader, 2).unwrap());
         let mut owners = vec![u8::from(first[1] == 1); *first.iter().max().unwrap() as usize];
         *owners.last_mut().unwrap() = 1 - owners[0];
         let a = host(&owners, vec![(&mut reader, &mut send)]).unwrap();
-        assert!(available(&tickets, 44, start, WAIT).unwrap());
+        assert!(available(&tickets, 44).unwrap());
         let mut bytes = [0; 44];
         tickets.read_exact(&mut bytes).unwrap();
         let b = Wire::from_tickets(join, vec![bytes], start).unwrap();
@@ -233,7 +222,7 @@ fn private_tickets() {
         last = Some(a.local.session);
     }
     drop(writer);
-    assert!(available(&reader, 2, Instant::now(), WAIT).is_err());
+    assert!(available(&reader, 2).is_err());
 }
 #[test]
 fn three_consoles() {
@@ -283,34 +272,23 @@ fn three_consoles() {
 }
 #[test]
 fn cancelled_pipes() {
-    let start = Instant::now();
     let (mut port, output) = io::pipe().unwrap();
     let (input, mut ticket) = io::pipe().unwrap();
-    assert_eq!(
-        available(&port, 2, start, Duration::ZERO)
-            .unwrap_err()
-            .reason,
-        "peer_timeout"
-    );
+    assert!(!available(&port, 2).unwrap());
     let socket = publish(output, 1).unwrap();
-    assert!(available(&port, 2, start, WAIT).unwrap());
-    assert_eq!(
-        available(&input, 44, start, Duration::ZERO)
-            .unwrap_err()
-            .reason,
-        "peer_timeout"
-    );
+    assert!(available(&port, 2).unwrap());
+    assert!(!available(&input, 44).unwrap());
     // Child exit with a queued port cannot complete even a racing Host.
     drop((input, socket));
     assert!(host(&[0, 1], vec![(&mut port, &mut ticket)]).is_err());
-    assert!(available(&port, 2, start, WAIT).is_err());
+    assert!(available(&port, 2).is_err());
     // Host cancellation before publication, then with a pending Join.
     for after in [false, true] {
         let (port, mut output) = io::pipe().unwrap();
         let (input, ticket) = io::pipe().unwrap();
         let _join = after.then(|| publish(&mut output, 1).unwrap());
         drop((port, ticket));
-        assert!(available(&input, 44, start, WAIT).is_err());
+        assert!(available(&input, 44).is_err());
         assert!(publish(output, 1).is_err());
     }
 }

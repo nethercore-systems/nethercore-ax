@@ -40,7 +40,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         line('back', 'Return to cartridges', 218)
     elseif waiting then
         if invited then
-            line(nil, if consoles > 2 then 'Waiting for everyone to join. Seats '..localSeats else 'Waiting for host. This window closes on timeout.', 80)
+            line(nil, 'Waiting for everyone to join. Seats '..localSeats, 80)
             line('close', 'Cancel and close this Console', 110)
         else
             line(nil, if consoles > 2 then 'Select Join in each of the other '..(consoles-1)..' Consoles.' else 'Select Join in the second Console.', 80)
