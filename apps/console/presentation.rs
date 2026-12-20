@@ -1767,7 +1767,7 @@ impl<'a> Scene<'a> {
                 let name = format!("frame-{}.rgba16f", self.submissions);
                 files::publish_bytes(proof.dir, &name, hdr).map_err(|_| fault("frame_write"))?;
                 metrics["standard_draws"] = json!(standard);
-                let mut samples = [0usize; 8];
+                let mut samples = [0usize; 9];
                 for draw in views
                     .iter()
                     .flat_map(|v| &v.meshes)

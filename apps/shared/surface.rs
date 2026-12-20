@@ -1,6 +1,6 @@
 //! Window and surface ownership for Console and Workshop.
 use ax_core::cartridge::{
-    StaticMesh,
+    Images, StaticMesh,
     budget::{Budgets, Pool, Reservation},
 };
 use ax_graphics::{
@@ -57,6 +57,7 @@ impl Uploaded<'_> {
             depth,
             blended,
             transmission,
+            texture_indices: self.mesh.texture_indices(surface),
         })
     }
 }
@@ -132,7 +133,7 @@ pub fn fits_frame(pixels: usize, triangles: usize, quads: usize) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Stream<'a> {
     Geometry(usize, &'a [u8]),
-    Layers([u32; 2], u32, &'a [u8]),
+    Layers(Images<'a>),
 }
 
 /// Sort by stream, then by declaration index. The first exact match already
@@ -181,8 +182,8 @@ impl<'b, 'a> Directory<'b, 'a> {
 fn upload_directory_pressure() {
     use Pool::Temporary;
     let geometry = Stream::Geometry(12, &[0; 24]);
-    let paint = Stream::Layers([1, 1], 1, &[255; 4]);
-    let entries = || [(geometry, 0), (paint, 0), (geometry, 1), (paint, 1)].into_iter();
+    let other = Stream::Geometry(24, &[0; 24]);
+    let entries = || [(geometry, 0), (other, 0), (geometry, 1), (other, 1)].into_iter();
     let bytes = 4 * size_of::<(Stream<'_>, usize)>();
     let budgets = Budgets::new(bytes);
     let one = budgets.reserve(Temporary, 1).unwrap();
@@ -195,7 +196,7 @@ fn upload_directory_pressure() {
     let directory = Directory::new(&budgets, entries).unwrap();
     assert_eq!(budgets.usage(Temporary).live, bytes);
     assert_eq!(directory.entries.capacity(), 4);
-    assert_eq!((directory.owner(geometry), directory.owner(paint)), (0, 0));
+    assert_eq!((directory.owner(geometry), directory.owner(other)), (0, 0));
     drop(directory);
     assert_eq!(budgets.usage(Temporary).live, 0);
 }
@@ -364,7 +365,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                 let layers = mesh
                     .images
                     .filter(|_| mesh.material_back == 0)
-                    .map(|i| (Stream::Layers(i.size, i.layers, i.pixels), index));
+                    .map(|i| (Stream::Layers(i), index));
                 std::iter::once((geometry, index)).chain(layers)
             })
         })?;
@@ -374,24 +375,27 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         let limits = device.limits();
         let mut total = 0usize;
         for &(key, _) in &directory.entries {
-            let (minimum, bytes) = match key {
-                Stream::Geometry(_, bytes) => (bytes.len(), bytes.len()),
-                Stream::Layers([width, height], layers, _) => {
-                    if width.max(height) > limits.max_texture_dimension_2d
-                        || layers > limits.max_texture_array_layers
-                        || !usage.contains(
-                            w::TextureUsages::COPY_DST | w::TextureUsages::TEXTURE_BINDING,
-                        )
-                    {
-                        return Err("material_images");
-                    }
-                    let pitch = pitch(width);
-                    let bytes = pitch * height as usize * layers as usize;
-                    (pitch, bytes)
+            match key {
+                Stream::Geometry(_, bytes) => {
+                    required = required.max(bytes.len());
+                    total = total.saturating_add(bytes.len());
                 }
-            };
-            required = required.max(minimum);
-            total = total.saturating_add(bytes);
+                Stream::Layers(images) => {
+                    for ([width, height], layers, _) in images.uploads() {
+                        if width.max(height) > limits.max_texture_dimension_2d
+                            || layers > limits.max_texture_array_layers
+                            || !usage.contains(
+                                w::TextureUsages::COPY_DST | w::TextureUsages::TEXTURE_BINDING,
+                            )
+                        {
+                            return Err("material_images");
+                        }
+                        let pitch = pitch(width);
+                        required = required.max(pitch);
+                        total = total.saturating_add(pitch * height as usize * layers as usize);
+                    }
+                }
+            }
         }
         let uniforms = assets()
             .filter(|a| a.borrow().material.is_some_and(|m| m.needs_uniform()))
@@ -462,45 +466,55 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
             image_alpha.clone_from(&owner.image_alpha);
             Some(Layers::Shared(&owner.mesh))
         } else if let Some(i) = asset.images {
-            let first = self
-                .directory
-                .owner(Stream::Layers(i.size, i.layers, i.pixels));
+            let first = self.directory.owner(Stream::Layers(i));
             if first != index {
                 let owner = previous(first);
                 image_alpha.clone_from(&owner.image_alpha);
                 Some(Layers::Shared(&owner.mesh))
             } else {
-                let [width, height] = i.size;
-                let layer_bytes = i.pixels.len() / i.layers as usize;
+                let textures = if i.mixed_sizes() {
+                    i.layers as usize
+                } else {
+                    1
+                };
                 let charge = self
                     .budgets
                     .reserve(
                         Pool::Resident,
-                        size_of::<LayerAlpha>() + 2 * size_of::<usize>() + i.layers as usize,
+                        size_of::<LayerAlpha>()
+                            + 4 * size_of::<usize>()
+                            + i.layers as usize
+                            + textures * 2 * size_of::<w::TextureView>(),
                     )
                     .map_err(|_| "mesh_resident")?;
-                let layers = i
-                    .pixels
-                    .chunks_exact(layer_bytes)
-                    .map(|p| p[3..].iter().step_by(4).any(|&a| a != 255))
-                    .collect();
+                let mut layers = Vec::with_capacity(i.layers as usize);
+                let mut uploaded = Vec::with_capacity(textures);
+                for ([width, height], depth, pixels) in i.uploads() {
+                    let bytes = pixels.len() / depth as usize;
+                    layers.extend(
+                        pixels
+                            .chunks_exact(bytes)
+                            .map(|p| p[3..].iter().step_by(4).any(|&a| a != 255)),
+                    );
+                    // Stop before queuing writes against a failed allocation.
+                    let texture = allocate(self.staging.device, || {
+                        self.pipelines.material_image(w::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: depth,
+                        })
+                    })
+                    .map_err(|_| "material_images")?;
+                    self.image_staging += self.staging.write_level(&texture, 0, pixels)?;
+                    uploaded.push(texture);
+                }
                 image_alpha = Some(Rc::new(LayerAlpha {
                     layers,
                     _charge: charge,
                 }));
-                self.image_uploads += 1;
+                self.image_uploads += uploaded.len();
                 self.image_bytes += i.pixels.len();
-                // Stop before queuing writes against a failed texture allocation.
-                let texture = allocate(self.staging.device, || {
-                    self.pipelines.material_image(w::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: i.layers,
-                    })
-                })
-                .map_err(|_| "material_images")?;
-                self.image_staging += self.staging.write_level(&texture, 0, i.pixels)?;
-                Some(Layers::Uploaded(texture))
+                Some(Layers::Uploaded(uploaded))
             }
         } else {
             None
@@ -551,9 +565,11 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                 emissive: m.emissive,
                 ..Default::default()
             };
-            if let Some(t) = m.transmission {
-                surface.set_transmission(t.factor, t.map as u8);
-            }
+            surface.set_extra_maps(
+                m.transmission.map_or(0., |t| t.factor),
+                m.transmission.map_or(0, |t| t.map),
+                m.occlusion_map.unwrap_or(0),
+            );
             mesh.imported = Some((
                 Material::new([r, g, b], m.roughness, m.metallic).ok_or("mesh_material")?,
                 surface,

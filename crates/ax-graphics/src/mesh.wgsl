@@ -10,8 +10,9 @@ struct Factors {
     opacity: f32, ao: f32, glow: f32, flags: u32,
     base: u32, orm: u32, normal: u32, emissive: u32, light: vec3f,
 }
-@group(0) @binding(2) var images: texture_2d_array<f32>;
-@group(0) @binding(3) var colors: texture_2d_array<f32>;
+// Each role can bind the shared array or its own native-sized texture.
+@group(0) @binding(2) var base_map: texture_2d_array<f32>;
+@group(0) @binding(3) var orm_map: texture_2d_array<f32>;
 @group(0) @binding(4) var repeat_sampler: sampler;
 // Header, 16 columns, 9 rows, 24 depth slices, then three vec4s per light.
 @group(0) @binding(5) var<storage, read> grid: array<vec4u>;
@@ -29,6 +30,12 @@ struct MaterialUniform {
     normal_scale: f32, occlusion_strength: f32,
 }
 @group(0) @binding(11) var<uniform> material: MaterialUniform;
+@group(0) @binding(12) var glass_map: texture_2d_array<f32>;
+@group(0) @binding(13) var normal_texture: texture_2d_array<f32>;
+@group(0) @binding(14) var emission_map: texture_2d_array<f32>;
+@group(0) @binding(15) var occlusion_map: texture_2d_array<f32>;
+@group(0) @binding(16) var tint_map: texture_2d_array<f32>;
+@group(0) @binding(17) var strength_map: texture_2d_array<f32>;
 struct Settings {
     specular: vec4f, maps: vec2u,
     normal_scale: f32, occlusion_strength: f32,
@@ -187,22 +194,21 @@ fn normal_map(c: vec3f) -> vec3f {
 }
 // Thin glass uses linear red, including when it shares the color layer.
 fn transmission(f: Factors) -> f32 { return unpack2x16unorm(f.flags).y; }
-fn transmission_map(f: Factors) -> u32 { return (f.flags >> 8u) & 255u; }
-fn image_uv(s: Surface, size: vec2u) -> vec2f {
-    if frame.mode != 2 || s.maps.w == 0u { return s.uv; }
+fn transmission_map(f: Factors) -> u32 { return (f.flags >> 8u) & 15u; }
+fn image_uv(s: Surface, rect: bool) -> vec2f {
+    if !rect { return s.uv; }
     let origin = vec2f(halves(s.maps.z));
     let extent = vec2f(halves(s.maps.w));
-    // Clamp at texel centers after interpolation so filtering cannot pick
-    // up a neighbour. One-pixel strips sample their sole row or column.
-    let pixel = origin + clamp(s.uv * extent, vec2f(0.5), extent - 0.5);
-    return pixel / vec2f(size);
+    // Clamp in pixels. Each selected map normalizes by its own size.
+    return origin + clamp(s.uv * extent, vec2f(0.5), extent - 0.5);
 }
 // Take derivatives before branching on a material's active maps. The
 // hardware chooses the min or mag filter even with a single image level.
-struct Sampling { uv: vec2f, dx: vec2f, dy: vec2f }
+struct Sampling { uv: vec2f, dx: vec2f, dy: vec2f, rect: bool }
 fn sampling(s: Surface) -> Sampling {
-    let uv = image_uv(s, textureDimensions(images));
-    return Sampling(uv, dpdx(uv), dpdy(uv));
+    let rect = frame.mode == 2 && s.maps.w != 0u;
+    let uv = image_uv(s, rect);
+    return Sampling(uv, dpdx(uv), dpdy(uv), rect);
 }
 struct Coordinates {
     base: Sampling, orm: Sampling, normal: Sampling,
@@ -218,7 +224,7 @@ fn same_uv(a: UvTransform, b: UvTransform) -> bool {
 }
 fn remap(p: Sampling, m: UvTransform) -> Sampling {
     let linear = transpose(mat2x2f(m.u.xy, m.v.xy));
-    return Sampling(linear * p.uv + vec2f(m.u.z, m.v.z), linear * p.dx, linear * p.dy);
+    return Sampling(linear * p.uv + vec2f(m.u.z, m.v.z), linear * p.dx, linear * p.dy, false);
 }
 fn authored(s: Surface) -> Coordinates {
     let p = sampling(s);
@@ -234,24 +240,29 @@ fn authored(s: Surface) -> Coordinates {
                        same_uv(material.tint, material.strength));
 }
 fn sample_layer(tex: texture_2d_array<f32>, layer: u32, p: Sampling) -> vec4f {
-    return textureSampleGrad(tex, repeat_sampler, p.uv, layer-1u, p.dx, p.dy);
+    let index = select(layer-1u, 0u, textureNumLayers(tex) == 1u);
+    if p.rect {
+        let size = vec2f(textureDimensions(tex));
+        return textureSampleGrad(tex, repeat_sampler, p.uv / size, index, p.dx / size, p.dy / size);
+    }
+    return textureSampleGrad(tex, repeat_sampler, p.uv, index, p.dx, p.dy);
 }
-fn sample_color(layer: u32, p: Sampling, nearest: bool) -> vec4f {
-    if !nearest { return sample_layer(colors, layer, p); }
+fn sample_color(tex: texture_2d_array<f32>, layer: u32, p: Sampling, nearest: bool) -> vec4f {
+    let c = sample_layer(tex, layer, p);
+    if !nearest { return c; }
     // A point sample can use the exact sRGB transfer. Some drivers'
     // sRGB texture views approximate it enough to alter lit HDR values.
-    let c = sample_layer(images, layer, p);
     let rgb = select(pow((c.rgb+0.055)/1.055, vec3f(2.4)), c.rgb/12.92, c.rgb <= vec3f(0.04045));
     return vec4f(rgb, c.a);
 }
 fn base_sample(f: Factors, p: Sampling, nearest: bool) -> vec4f {
-    if f.base != 0u { return sample_color(f.base, p, nearest); }
+    if f.base != 0u { return sample_color(base_map, f.base, p, nearest); }
     return vec4f(1);
 }
 fn transmission_sample(f: Factors, p: Sampling) -> f32 {
     let layer = transmission_map(f);
     if layer == 0u { return transmission(f); }
-    return transmission(f) * sample_layer(images, layer, p).r;
+    return transmission(f) * sample_layer(glass_map, layer, p).r;
 }
 @fragment fn nearest(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     return mapped_surface(s, front, true, common_uv(sampling(s)), default_settings);
@@ -273,15 +284,17 @@ fn mapped_surface(s: Surface, front: bool, nearest: bool, p: Coordinates, author
     var direction = vec3f(0,0,1);
     if f.emissive != 0u {
         if f.emissive == f.base && p.shared_color { light *= rgba.rgb; }
-        else { light *= sample_color(f.emissive, p.emissive, nearest).rgb; }
+        else { light *= sample_color(emission_map, f.emissive, p.emissive, nearest).rgb; }
     }
     if f.orm != 0u {
-        orm = sample_layer(images, f.orm, p.orm).rgb;
-        if !p.shared_orm { orm.r = sample_layer(images, f.orm, p.occlusion).r; }
+        orm = sample_layer(orm_map, f.orm, p.orm).rgb;
+        let ao = (f.flags >> 12u) & 15u;
+        if ao != 0u { orm.r = sample_layer(occlusion_map, ao, p.occlusion).r; }
+        else if !p.shared_orm { orm.r = sample_layer(orm_map, f.orm, p.occlusion).r; }
         orm.r = mix(1.0, orm.r, authored_maps.occlusion_strength);
     }
     if f.normal != 0u {
-        let decoded = normal_map(sample_layer(images, f.normal, p.normal).rgb);
+        let decoded = normal_map(sample_layer(normal_texture, f.normal, p.normal).rgb);
         // Scale tangent-space XY after filtering. Normalization in the
         // tangent basis cancels the common divisor for large magnitudes.
         let scale = authored_maps.normal_scale;
@@ -295,12 +308,12 @@ fn mapped_surface(s: Surface, front: bool, nearest: bool, p: Coordinates, author
     var tint = vec4f(1);
     if ids.x != 0u {
         if ids.x == f.base && p.shared_tint { tint = rgba; }
-        else { tint = sample_color(ids.x, p.tint, nearest); }
+        else { tint = sample_color(tint_map, ids.x, p.tint, nearest); }
     }
     var strength = 1.0;
     if ids.y != 0u {
         if ids.y == ids.x && p.shared_specular { strength = tint.a; }
-        else { strength = sample_layer(images, ids.y, p.strength).a; }
+        else { strength = sample_layer(strength_map, ids.y, p.strength).a; }
     }
     spec.specular *= vec4f(tint.rgb, strength);
     return shade(s, f, rgba, orm, direction, light, transmission_sample(f, p.glass), spec, front);
@@ -334,7 +347,7 @@ fn cast_maps(s: Surface, front: bool, p: Coordinates) {
     let f = overrides(s);
     let weight = transmission_sample(f, p.glass);
     var metal = s.base_metal.a;
-    if weight > 0 && f.orm != 0u { metal *= sample_layer(images, f.orm, p.orm).b; }
+    if weight > 0 && f.orm != 0u { metal *= sample_layer(orm_map, f.orm, p.orm).b; }
     cast_depth(s, f, base_sample(f, p.base, false).a, weight * (1-metal), front);
 }
 

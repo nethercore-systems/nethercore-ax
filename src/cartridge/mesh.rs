@@ -330,7 +330,7 @@ impl<'a> StaticMesh<'a> {
             // pixels. Admission must resolve this reference before installation.
             let borrowed = (stride == SURFACE || shared) && tail.is_empty();
             let images = (count != 0 && !borrowed)
-                .then(|| Images::take(&mut tail))
+                .then(|| Images::take(&mut tail, count))
                 .transpose()?;
             if images.is_some_and(|i| i.layers != count || stride == SMOOTH)
                 || (count == 0 && (m.linear || m.min_linear.is_some()))
@@ -339,7 +339,8 @@ impl<'a> StaticMesh<'a> {
             }
             images
         } else if stride == SKIN_SURFACE || (stride == SURFACE && !tail.is_empty()) {
-            let images = Images::take(&mut tail)?;
+            // Untagged surfaces can use the implicit three-map material.
+            let images = Images::take(&mut tail, 3)?;
             if stride == SKIN_SURFACE && images.layers != 3 {
                 return Err("expected three skinned surface layers");
             }
@@ -434,6 +435,9 @@ pub struct ImportedMaterial {
     pub normal_scale: f32,
     #[serde(skip_serializing_if = "unit_factor")]
     pub occlusion_strength: f32,
+    /// A dedicated red channel when occlusion and metallic-roughness differ in size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occlusion_map: Option<u32>,
     pub roughness: f32,
     pub metallic: f32,
     pub maps: [u32; 4],
@@ -458,6 +462,7 @@ impl ImportedMaterial {
         specular: None,
         normal_scale: 1.,
         occlusion_strength: 1.,
+        occlusion_map: None,
         roughness: 1.,
         metallic: 1.,
         maps: [1, 2, 3, 0],
@@ -501,15 +506,17 @@ impl ImportedMaterial {
             .into_iter()
             .max()
             .unwrap()
+            .max(self.occlusion_map.unwrap_or(0))
             .max(self.transmission.map_or(0, |t| t.map))
             .max(self.specular.map_or(0, Specular::last_layer))
     }
 
     // Sharing depends on physical layers. Emission can sample base, and
     // transmission can sample any layer already carrying the right red.
-    fn layers(&self) -> [u32; 6] {
+    fn layers(&self) -> [u32; 7] {
         let [base, orm, normal, emission] = self.maps;
-        let last = self.maps.into_iter().max().unwrap();
+        let occlusion = self.occlusion_map.unwrap_or(0);
+        let last = self.maps.into_iter().max().unwrap().max(occlusion);
         let glass = self.transmission.map_or(0, |t| t.map);
         let specular = self.specular.map_or(0, Specular::last_layer);
         [
@@ -517,6 +524,7 @@ impl ImportedMaterial {
             orm,
             normal,
             if emission == base { 0 } else { emission },
+            occlusion,
             if glass > last { glass } else { 0 },
             if specular > last.max(glass) {
                 specular
@@ -541,6 +549,7 @@ impl ImportedMaterial {
     const TRANSFORMS: u8 = Self::MASK | 4;
     const SPECULAR: u8 = Self::MASK | 5;
     const MAP_FACTORS: u8 = Self::MASK | 6;
+    const OCCLUSION: u8 = Self::MASK | 7;
 
     fn write(self, bytes: &mut Vec<u8>) {
         bytes.extend(
@@ -588,6 +597,9 @@ impl ImportedMaterial {
             bytes.push(Self::MAP_FACTORS);
             bytes.extend(self.normal_scale.to_le_bytes());
             bytes.extend(self.occlusion_strength.to_le_bytes());
+        }
+        if self.occlusion_map.is_some() {
+            bytes.push(Self::OCCLUSION);
         }
         if !self.uv.is_identity() {
             bytes.push(Self::TRANSFORMS);
@@ -670,6 +682,10 @@ impl ImportedMaterial {
             } else {
                 (1., 1.)
             };
+        let separate_ao = tail.first() == Some(&Self::OCCLUSION);
+        if separate_ao {
+            tail = &tail[1..];
+        }
         let mut uv = TextureTransforms::IDENTITY;
         if let Some(data) = tail.strip_prefix(&[Self::TRANSFORMS]) {
             tail = data;
@@ -706,11 +722,22 @@ impl ImportedMaterial {
         {
             return Err("invalid map factors");
         }
+        let occlusion_map = if separate_ao {
+            if maps[1] == 0 {
+                return Err("occlusion layer without metallic-roughness");
+            }
+            layer += 1;
+            Some(layer)
+        } else {
+            None
+        };
         if transmission.is_some_and(|t| t.map > layer + 1) {
             return Err("invalid transmission layer");
         }
         let last = layer.max(transmission.map_or(0, |t| t.map));
-        if specular.is_some_and(|s| unlit || s.last_layer() > last + 1) {
+        if specular
+            .is_some_and(|s| unlit || s.color_map > last + 1 || s.map > last.max(s.color_map) + 1)
+        {
             return Err("invalid specular layer");
         }
         let present = [
@@ -751,6 +778,7 @@ impl ImportedMaterial {
             specular,
             normal_scale,
             occlusion_strength,
+            occlusion_map,
             roughness: values[4],
             metallic: values[5],
             maps,
@@ -762,32 +790,84 @@ impl ImportedMaterial {
     }
 }
 
-/// A single level of equally sized RGBA8 layers, borrowed from the mesh record.
-#[derive(Clone, Copy)]
+/// Borrow the original RGBA8 levels. Uniform layers use a single texture
+/// array. Mixed material maps carry a size table followed by native texels.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Images<'a> {
     pub size: [u32; 2],
     pub layers: u32,
     pub pixels: &'a [u8],
+    dimensions: &'a [[u8; 8]],
 }
 
 impl<'a> Images<'a> {
-    fn take(bytes: &mut &'a [u8]) -> Result<Self, &'static str> {
+    fn take(bytes: &mut &'a [u8], material_layers: u32) -> Result<Self, &'static str> {
+        const INVALID: &str = "invalid RGBA8 dimensions or layer count";
         let (header, rest) = bytes
             .split_first_chunk::<12>()
             .ok_or("short image header")?;
         let [w, h, layers] =
             std::array::from_fn(|i| u32::from_le_bytes(header[i * 4..][..4].try_into().unwrap()));
-        let (pixels, tail) = [w, h, layers]
-            .into_iter()
-            .try_fold(4usize, |n, x| n.checked_mul(x as usize))
-            .filter(|&n| n != 0)
-            .and_then(|n| rest.split_at_checked(n))
-            .ok_or("invalid RGBA8 dimensions or layer count")?;
-        *bytes = tail;
-        Ok(Self {
+        // Only a material with that many mapped slots can declare a size table.
+        let (dimensions, rest) = if [w, h] == [0, 0] && layers > 1 && layers == material_layers {
+            let (table, rest) = rest.split_at_checked(layers as usize * 8).ok_or(INVALID)?;
+            (table.as_chunks::<8>().0, rest)
+        } else {
+            (&[][..], rest)
+        };
+        let mut images = Self {
             size: [w, h],
             layers,
-            pixels,
+            pixels: &[],
+            dimensions,
+        };
+        let mut bytes_needed = 0usize;
+        for ([width, height], depth) in images.groups() {
+            let len = [width, height, depth]
+                .into_iter()
+                .try_fold(4usize, |n, x| n.checked_mul(x as usize))
+                .filter(|&n| n != 0)
+                .ok_or(INVALID)?;
+            bytes_needed = bytes_needed.checked_add(len).ok_or(INVALID)?;
+        }
+        let (pixels, tail) = rest.split_at_checked(bytes_needed).ok_or(INVALID)?;
+        *bytes = tail;
+        images.pixels = pixels;
+        images.size = images.sizes().next().ok_or(INVALID)?;
+        Ok(images)
+    }
+
+    pub fn mixed_sizes(self) -> bool {
+        !self.dimensions.is_empty()
+    }
+
+    pub fn sizes(self) -> impl ExactSizeIterator<Item = [u32; 2]> + 'a {
+        (0..self.layers).map(move |layer| {
+            if !self.mixed_sizes() {
+                return self.size;
+            }
+            let size = self.dimensions[layer as usize];
+            [0, 4].map(|i| u32::from_le_bytes(size[i..i + 4].try_into().unwrap()))
+        })
+    }
+
+    fn groups(self) -> impl Iterator<Item = ([u32; 2], u32)> + 'a {
+        let (count, depth) = if self.mixed_sizes() {
+            (self.layers, 1)
+        } else {
+            (1, self.layers)
+        };
+        self.sizes()
+            .take(count as usize)
+            .map(move |size| (size, depth))
+    }
+
+    pub fn uploads(self) -> impl Iterator<Item = ([u32; 2], u32, &'a [u8])> + 'a {
+        let mut rest = self.pixels;
+        self.groups().map(move |([w, h], depth)| {
+            let (pixels, tail) = rest.split_at(w as usize * h as usize * depth as usize * 4);
+            rest = tail;
+            ([w, h], depth, pixels)
         })
     }
 }
@@ -960,6 +1040,8 @@ pub(super) struct Surface {
 #[serde(deny_unknown_fields)]
 pub(super) struct ImageSource {
     pub size: [u32; 2],
+    #[serde(skip)]
+    pub layer_sizes: Vec<[u32; 2]>,
     pub layers: Vec<Vec<[u8; 4]>>,
 }
 
@@ -1090,10 +1172,26 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
         m.write(&mut bytes);
     }
     if let Some(images) = surface.and_then(|s| s.images) {
-        let [w, h] = images.size;
         let count = u32::try_from(images.layers.len()).map_err(|_| "layer count exceeds u32")?;
+        let [w, h] = if images.layer_sizes.is_empty() {
+            images.size
+        } else {
+            [0; 2]
+        };
         bytes.extend([w, h, count].into_iter().flat_map(u32::to_le_bytes));
-        for layer in images.layers {
+        bytes.extend(
+            images
+                .layer_sizes
+                .iter()
+                .flatten()
+                .flat_map(|n| n.to_le_bytes()),
+        );
+        for (index, layer) in images.layers.into_iter().enumerate() {
+            let [w, h] = images
+                .layer_sizes
+                .get(index)
+                .copied()
+                .unwrap_or(images.size);
             if (w as usize).checked_mul(h as usize) != Some(layer.len()) {
                 return Err("expected width times height RGBA8 pixels per image");
             }
@@ -1127,6 +1225,34 @@ pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'sta
         bytes.extend(Sha256::digest(&bytes));
     }
     Ok((bytes, upload))
+}
+
+#[test]
+fn material_images_stop_before_the_skin() {
+    let mut data: Vec<_> = [0u32, 0, 3, 4, 2, 2, 1, 1, 4]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    data.extend(0..56);
+    for end in 0..data.len() {
+        assert!(Images::take(&mut &data[..end], 3).is_err());
+    }
+    data.push(99);
+    let mut tail = data.as_slice();
+    let images = Images::take(&mut tail, 3).unwrap();
+    assert_eq!(tail, [99]);
+    assert_eq!(
+        images
+            .uploads()
+            .map(|(size, depth, bytes)| (size, depth, bytes[0], bytes.len()))
+            .collect::<Vec<_>>(),
+        [([4, 2], 1, 0, 32), ([2, 1], 1, 32, 8), ([1, 4], 1, 40, 16)]
+    );
+    assert!(Images::take(&mut data.as_slice(), 2).is_err());
+    data[12..20].fill(0);
+    assert!(Images::take(&mut data.as_slice(), 3).is_err());
+    data[12..20].fill(255);
+    assert!(Images::take(&mut data.as_slice(), 3).is_err());
 }
 
 #[test]
@@ -1172,6 +1298,7 @@ fn displayed_bounds_both_skin_layouts() {
                 colors: None,
                 images: Some(ImageSource {
                     size: [1, 1],
+                    layer_sizes: Vec::new(),
                     layers: vec![vec![[255; 4]]; 3],
                 }),
             });

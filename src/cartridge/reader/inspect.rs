@@ -26,9 +26,14 @@ pub fn inspect_mesh(
     let meshes: Vec<_> = rom
         .entries()
         .map(|(m, entry, decoded)| {
-            let images = m.images.as_ref().map(
-                |i| json!({"size": i.size, "layers": i.layers, "rgba8_bytes": i.pixels.len()}),
-            );
+            let images = m.images.map(|i| {
+                let mut out =
+                    json!({"size": i.size, "layers": i.layers, "rgba8_bytes": i.pixels.len()});
+                if i.mixed_sizes() {
+                    out["layer_sizes"] = json!(i.sizes().collect::<Vec<_>>());
+                }
+                out
+            });
             let mut item = json!({
                 "id": m.id, "stored": entry.stored, "decoded": decoded,
                 "compression": if entry.packing.is_some() { "zlib" } else { "none" },
