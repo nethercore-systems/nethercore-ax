@@ -228,34 +228,30 @@ For volumes the normal points from source A toward target B. Move A opposite it 
 
 Each update has 15,000 work units shared with Luau and 1 MiB for temporary native query data. The native call pays 128 units before reading compact arguments. Every scan releases its temporary storage when it returns, including on failure. Returned tables use the 8 MiB Game heap. Retaining hits can fill that heap. Copy just the fields the game needs across updates.
 
-| Single request | Max targets / exclusions / hits | Additional work |
-|---|---|---|
-| Plain ray with both lists ≤16 | 16 / 16 / 64 | 96 × n |
-| Other ray | 64 / 64 / 64 | 64 × n + 32 × k |
-| Ball source | 16 / 16 / 16 | 192 × n |
-| Box source | 64 / 64 / 64 | 128 × n + 32 × k |
+A single ray or box request can have up to 64 targets, 64 exclusions and a hit limit up to 64. A ball source allows 16 of each. Groups accept 1–16 nearest rays and box sweeps with up to 64 shared targets. Every request validates every target, including excluded and masked records.
 
-Use the first matching row. Here n includes masked and excluded targets. A nearest-only scan keeps at most one hit, so k = min(n, 1) for limit 1. Other scans can sort all hits, so k = n. Work covers validation, filtering, casting, sorting and copying. Single requests pay up front. Four nearest 3D box sweeps against 25 targets use 13,440 units including entry charges. Four nearest rays with normals against those targets use 7,040 units. Group requests that share targets to avoid repeating work.
-
-Single requests reserve 704 native bytes for limit 1. Other requests reserve 1,040 bytes when both lists fit in 16 slots, otherwise 3,728 bytes. These bounds cover target IDs, exclusions and fixed scan records. Add 864 bytes for a 3D box contact or sweep and 12 per point in the largest hull. A scan reserves memory before use. Native reservation failure returns `nil, "budget"` without partial hits. Work or heap exhaustion stops the update.
+A single request with hit limit 0 or 1 reserves 704 native bytes. Other single requests reserve 1,040 bytes when both lists fit in 16 slots, otherwise 3,728 bytes. A group reserves 256 bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add 864 bytes for a 3D box contact or sweep and 12 per point in the largest hull. A scan reserves memory before use. Native reservation failure returns `nil, "budget"` without partial hits. Work or heap exhaustion stops the update.
 
 ### Shared targets
 
-The Luau helper `ax.query_group` checks named fields and builds compact requests on the Game heap. This spends ordinary Luau work and can reject a malformed group before reaching the native call. The helper returns named hits on the same heap. The native scan and scratch costs below apply to both forms.
+Single and grouped calls use the same scan. A group pays the 128-unit entry once and adds 20 per request header. The named helper `ax.query_group` also spends ordinary Luau work checking fields, building compact requests and naming results on the Game heap. For either API add 16 per volume request and 2 per excluded ID, including duplicates.
 
-Pay the 128-unit native entry charge once, plus 20 for each request header before reading the rows. After scratch admission add 16 per sweep and 2 per excluded ID, including duplicates. For each target pay 10 units to read a five-field record or 16 for a six-field record. For each target add 1 for every two requests, rounding up, for filtering and simple ray tests against min/max bounds. Other selected pairs pay the following extra charges before casting.
+Each target costs 10 units to decode a five-field record or 16 for six fields. Add one unit for every two requests, rounding up, for filters and simple min/max ray tests. Only pairs that pass the filters pay for the actual operation. These charges are development estimates.
 
-| Selected pair | Work units |
+| Work | Units |
 |---|---|
 | Ray against an unposed hull / any six-field target | 2 / 4 |
-| Validate and rank a ray hit | 1 |
-| Box sweep against any admitted target | 16 |
-| Validate and rank a sweep hit | 8 |
-| Additional contact geometry for a sweep starting in intersection | 72 |
+| Ray hit | 1 |
+| Volume test or sweep in 2D / 3D | 6 / 12 |
+| Volume hit in 2D / 3D | 6 / 12 |
+| Extra contact geometry at initial intersection for a box pair or a ball against a box | 72 |
+| Retain a hit for sorting when the hit limit exceeds one | 32 |
 
-Count 256 native bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add 864 bytes when any row is a 3D sweep and 12 per point in the largest hull. A group validates the whole scan before creating its Luau results.
+A multi-hit scan ranks all hits even if only the first few are requested. Hulls also pay the [per-point charges](#convex-target-costs).
 
-Two sweeps followed by two pairs of normal rays against 25 min/max boxes, each request excluding one ID, use a peak workspace of 1,896 bytes. Hitting the other 24 targets with no initial intersections uses 2,621 work units across all three calls. If they all miss the cost drops to 2,141 units. Six separate calls spend 13,760 units.
+**Example with two drivers.** Two 3D sweeps followed by two pairs of normal rays against 25 min/max boxes, each request excluding one ID, use a peak workspace of 1,896 bytes. If the other 24 boxes all hit with no initial intersections, the three groups cost 2,621 units. All misses cost 1,949. Six separate calls cost 3,710 or 3,038 respectively.
+
+**Example with four listeners.** A door test per sound and listener can fill one batch with four sounds × four ears. Use row `(sound - 1) * 4 + listener` for the corresponding gain. Only group requests that see the same target poses. If a slide depends on a movement result, issue it afterwards. In the [four-clerk example](https://github.com/nethercore-systems/nethercore-ax/issues/17#issuecomment-7877704128), eight sounds in eight groups of four rays leave 4,517 units for other work. Two groups of 16 leave 6,161. Peak native query storage for the update rises from 1,792 to 3,328 bytes. These figures include the movement in the example. The complete game also pays for its audio and gameplay.
 
 Check `limits.peak_update_work` and `limits.query_scratch.peak` against `limits.work_per_update` and `limits.query_scratch.budget` in the Console report. Peak scratch counts the largest native workspace across individual and grouped calls. The two maxima include prediction and replay and can occur on different ticks. If a Game error follows a scratch refusal, the report identifies the last request and target counts, workspace needed and limit. A successful retry clears that context.
 

@@ -86,9 +86,11 @@ fn admission_and_recovery() {
             assert(hits[1] == nil)
         end
     "#;
-    // Pinned two-seat update: 72 input/result units, four 128 + 16*96
-    // casts and 385 interpreter interrupts. Removing one target per cast
-    // (not one loop iteration) must buy exactly 4*96 extra loop edges.
+    // The four masked rays pay 128 each plus 10 for each decoded box and
+    // one for its filter. Dropping one box per call buys 4 * 11 loop edges.
+    // The other 457 units cover the two seats and Luau interrupts.
+    let at = 15_000 - 457 - 4 * (128 + 16 * 11);
+    let smaller = at + 4 * 11;
     let fewer = full.replace("for i=1,4", "t[16]=nil; for i=1,4");
     // Two simultaneous bank shots and both remaining segments. All 25
     // boxes tie at the range limit. The lowest ID is excluded on each ray.
@@ -112,7 +114,7 @@ fn admission_and_recovery() {
         ray[6] = {boxes[1]}
         assert(ax.query(ray)[1][2] == 25)
     "#;
-    // Two drivers, 25 colliders each. All hit at half travel. One
+    // Four drivers, 25 colliders each. All hit at half travel. One
     // excluded, with the rest in reverse ID order. Compare a sorted prefix.
     let driving = r#"
         local t = {}
@@ -122,7 +124,7 @@ fn admission_and_recovery() {
         local hits,why = ax.query(q)
         assert(why == nil and hits[17][2] == 18 and hits[18] == nil)
         q[9] = 1
-        for driver=1,2 do
+        for driver=1,4 do
             local h = ax.query(q)[1]
             assert(h[1] == 0.5 and h[2] == 2 and h[3][1] == 1)
         end
@@ -241,32 +243,37 @@ fn admission_and_recovery() {
         ("hull-over", &hull_room.replace("i=1,600", "i=1,1200"), 4),
         (
             "driving-over",
-            &driving.replace("driver=1,2", "driver=1,4"),
+            &driving.replace("driver=1,4", "driver=1,12"),
             4,
         ),
         ("salvos-retry", &format!("{salvos} {retry}"), 0),
-        ("salvos-at", &format!("for i=1,7494 do end; {salvos}"), 0),
-        ("salvos-over", &format!("for i=1,7495 do end; {salvos}"), 4),
+        ("salvos-at", &format!("for i=1,12818 do end; {salvos}"), 0),
+        ("salvos-over", &format!("for i=1,12819 do end; {salvos}"), 4),
         (
+            // The 16 masked balls must pay for validation and filtering.
             "ball-work",
-            &format!("for i=1,12000 do end; {ball_batch}"),
+            &format!("for i=1,14240 do end; {ball_batch}"),
             4,
         ),
         (
             "ball-empty",
             &format!(
-                "for i=1,12000 do end; {}",
+                "for i=1,14240 do end; {}",
                 ball_batch.replace(",t,", ",{},")
             ),
             0,
         ),
         ("full", full, 0),
-        ("below", &format!("for i=1,7886 do end; {full}"), 0),
-        ("at", &format!("for i=1,7887 do end; {full}"), 0),
-        ("one-over", &format!("for i=1,7888 do end; {full}"), 4),
-        ("fewer", &format!("for i=1,8271 do end; {fewer}"), 0),
-        ("fewer-over", &format!("for i=1,8272 do end; {fewer}"), 4),
-        ("over", &format!("for i=1,9000 do end; {full}"), 4),
+        ("below", &format!("for i=1,{} do end; {full}", at - 1), 0),
+        ("at", &format!("for i=1,{at} do end; {full}"), 0),
+        ("one-over", &format!("for i=1,{} do end; {full}", at + 1), 4),
+        ("fewer", &format!("for i=1,{smaller} do end; {fewer}"), 0),
+        (
+            "fewer-over",
+            &format!("for i=1,{} do end; {fewer}", smaller + 1),
+            4,
+        ),
+        ("over", &format!("for i=1,13500 do end; {full}"), 4),
         ("fresh", full, 0),
     ] {
         c.export(

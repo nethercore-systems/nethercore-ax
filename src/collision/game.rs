@@ -532,11 +532,17 @@ impl Budget<'_> {
         self.meter.charge(units).map_err(|_| WORK)
     }
 
-    fn reserve(&mut self, n: usize, workspace: usize, work: usize) -> Result<()> {
+    fn reserve(
+        &mut self,
+        n: usize,
+        workspace: usize,
+        volumes: usize,
+        exclusions: usize,
+    ) -> Result<()> {
         self.targets = Some(n);
         self.workspace = workspace;
         self.scratch(0)?;
-        self.charge(work as u32)
+        self.charge((16 * volumes + 2 * exclusions) as u32)
     }
 
     fn scratch(&mut self, points: usize) -> Result<()> {
@@ -579,7 +585,8 @@ unsafe fn cast(l: State, budget: &mut Budget) -> Result<()> {
         let n = sequence(l, max, c"target_limit")?;
         ffi::lua_pop(l, 1);
         let exclusions = exclusions(l, max)?;
-        if req.cap == 1 {
+        // A zero-result request still validates every pair but never needs a sorted list.
+        if req.cap <= 1 {
             single::<ARENA, 1>(l, req, n, exclusions, budget)
         } else if n.max(exclusions) <= SMALL {
             single::<SMALL, SMALL>(l, req, n, exclusions, budget)
@@ -622,10 +629,14 @@ impl<const K: usize> Scan<K> {
         };
         // Only a hit needs result validation and ranking. Sweeps can
         // return a normal and two witnesses in addition to the metric.
-        scratch.charge_group(match self.req.query {
+        let hit_work = match self.req.query {
             Query::Ray { .. } => 1,
-            Query::Volume { .. } => 8,
-        })?;
+            Query::Volume { .. } => self.req.volume_work(),
+        };
+        // Non-nearest scans keep every hit for sorting, even with a short output limit.
+        scratch
+            .budget
+            .charge(hit_work + if K > 1 { 32 } else { 0 })?;
         if std::iter::once(&hit.metric)
             .chain(hit.vectors().iter().flatten())
             .any(|x| !x.is_finite() || x.is_subnormal())
@@ -657,6 +668,12 @@ impl<const K: usize> Scan<K> {
 }
 
 impl Request {
+    // Price a selected pair before calling Parry, and the same amount
+    // again for a hit. 3D casts and witness transforms cost more than 2D.
+    fn volume_work(&self) -> u32 {
+        if self.dim == 3 { 12 } else { 6 }
+    }
+
     fn group_is_sweep(&self, header: &mut Budget<'_>) -> Result<bool> {
         if self.cap != 1 {
             return header.field("limit", Err(UNSUPPORTED));
@@ -730,7 +747,9 @@ unsafe fn scan<const N: usize, const K: usize>(
             // Pay once for decoding. Each pair of rows pays for filtering
             // and simple slab tests. Posed rays, hulls and sweeps cost extra.
             let decode = if fields == 6 { 16 } else { 10 };
-            scratch.charge_group(decode + rows.len().div_ceil(2) as u32)?;
+            scratch
+                .budget
+                .charge(decode + rows.len().div_ceil(2) as u32)?;
             let target =
                 decoder
                     .query
@@ -752,10 +771,10 @@ unsafe fn scan<const N: usize, const K: usize>(
                 if category & row.req.mask != 0 && !excluded[row.excluded.clone()].contains(&id) {
                     let (shape, cast) = match row.req.query {
                         Query::Ray { .. } => (target, ray_cost),
-                        Query::Volume { .. } => (solid, 16),
+                        Query::Volume { .. } => (solid, row.req.volume_work()),
                     };
                     if cast != 0 {
-                        scratch.charge_group(cast)?;
+                        scratch.budget.charge(cast)?;
                     }
                     if let Target::Hull(hull) = shape {
                         let sweep = matches!(row.req.query, Query::Volume { op: Op::Sweep, .. });
@@ -781,16 +800,7 @@ unsafe fn single<const N: usize, const K: usize>(
         assert!(K == 1 || K == N);
         assert!(size_of::<Scan<K>>() <= ROW + (K - 1) * HIT);
     }
-    let retained = n.min(K);
-    let work = match req.query {
-        Query::Ray { normal: false, .. } if n.max(exclusions) <= SMALL => 96 * n,
-        Query::Ray { .. } => 64 * n + 32 * retained,
-        Query::Volume {
-            source: Body::Ball(_),
-            ..
-        } => 192 * n,
-        Query::Volume { .. } => 128 * n + 32 * retained,
-    };
+    let volumes = usize::from(matches!(req.query, Query::Volume { .. }));
     let contacts = match req.query {
         Query::Volume {
             op: Op::Sweep | Op::Contact,
@@ -800,7 +810,7 @@ unsafe fn single<const N: usize, const K: usize>(
         _ => 0,
     };
     let workspace = 2 * N * size_of::<u32>() + ROW + (K - 1) * HIT + contacts;
-    budget.reserve(n, workspace, work)?;
+    budget.reserve(n, workspace, volumes, exclusions)?;
     unsafe {
         let mut ids = [0; N];
         read_exclusions(l, &mut ids[..exclusions])?;
@@ -856,7 +866,7 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
             0
         };
         let workspace = (ARENA + total) * size_of::<u32>() + M * ROW + contacts;
-        budget.reserve(n, workspace, 16 * sweeps + 2 * total)?;
+        budget.reserve(n, workspace, sweeps, total)?;
         // A driver usually excludes only itself. Pack all the lists into one
         // reservation, then release it before allocating any guest tables.
         let mut ids = vec![0; total];

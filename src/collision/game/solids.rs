@@ -94,14 +94,6 @@ impl<'s, 'meter> Scratch<'s, 'meter> {
             budget,
         }
     }
-
-    pub fn charge_group(&mut self, units: u32) -> Result<()> {
-        // Single requests already paid for the worst case.
-        if self.budget.group_row.is_some() {
-            self.budget.charge(units)?;
-        }
-        Ok(())
-    }
 }
 
 // In 3D Parry clips two four-vertex faces: at most eight contained vertices
@@ -194,9 +186,8 @@ pub(super) fn hit(
                 if op == Op::Overlap {
                     return Ok(Some(hit));
                 }
-                // Keep the full 96-unit contact path including the initial
-                // test (16) and hit validation (8).
-                scratch.charge_group(72)?;
+                // Reserve the manifold or contact query before entering Parry.
+                scratch.budget.charge(72)?;
                 let (dist, n, pa, pb) = if let Some((x, y)) = boxes {
                     let m: &mut query::ContactManifold<(), ()> = $manifold;
                     m.points.clear();
