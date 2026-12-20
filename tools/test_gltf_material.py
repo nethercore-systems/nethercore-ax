@@ -281,6 +281,49 @@ class MaterialImport(unittest.TestCase):
             self.assertEqual(report['mesh']['images']['rgba8_bytes'], 16)
             self.assertEqual(report['mesh']['clips']['ids'], ['clip-0','clip-1'])
 
+    def test_thin_glass(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src, out = Path(folder)/'p', Path(folder)/'glass.axrom'
+            doc = project(src, False, animated=True)
+            strength, glass = 'KHR_materials_emissive_strength', 'KHR_materials_transmission'
+            doc['extensionsUsed'] = [strength, glass]
+            doc['extensionsRequired'] = [glass, strength]
+            # The ORM red comes from AO, so the original MR red needs its own layer.
+            pane = dict(transmissionFactor=.75, transmissionTexture=dict(index=1))
+            doc['materials'][0].update(alphaMode='MASK', alphaCutoff=.25,
+                extensions={strength:dict(emissiveStrength=2), glass:pane})
+            def save():
+                (src/'mesh.gltf').write_bytes(json.dumps(doc).encode())
+            def inspect():
+                save()
+                subprocess.run([DEVKIT,'export',src,out], check=True, capture_output=True)
+                return json.loads(subprocess.check_output([DEVKIT,'inspect','rom',out]))['mesh']
+            for texture, layer in [(1,5), (0,1), (3,2), (2,3), (4,4)]:
+                pane['transmissionTexture']['index'] = texture
+                mesh = inspect()
+                self.assertEqual(mesh['images']['rgba8_bytes'], 16*max(4,layer))
+                m = mesh['material']
+                self.assertEqual(m['transmission'], dict(factor=.75, map=layer))
+                self.assertEqual(m['alpha_cutoff'], .25)
+                self.assertEqual(m['emissive'], [2]*3)
+            del pane['transmissionFactor']
+            self.assertNotIn('transmission', inspect()['material'])
+            good = out.read_bytes()
+            # Validate even dormant texture references. A rejected refresh keeps the old ROM.
+            for change, reason in [
+                (dict(transmissionTexture=dict(index=5)), 'invalid texture reference'),
+                (dict(transmissionTexture=dict(index=0,texCoord=1)), 'incompatible UVs'),
+                (dict(transmissionTexture=[0]), 'expected named objects'),
+                (dict(transmissionFactor=1.01), 'transmissionFactor'),
+                (dict(transmissionFactor=1e-90), 'transmissionFactor'),
+            ]:
+                doc['materials'][0]['extensions'][glass] = change
+                save()
+                self.assertEqual(export(DEVKIT,src,out,reason), good)
+            doc['extensionsUsed'] = [strength]
+            save()
+            self.assertEqual(export(DEVKIT,src,out,'include '+glass), good)
+
     def test_painted_screen(self):
         with tempfile.TemporaryDirectory() as folder:
             src, out = Path(folder)/'p', Path(folder)/'screen.axrom'
@@ -673,8 +716,8 @@ class MaterialImport(unittest.TestCase):
             ('sampler', lambda d: d['samplers'][0].update(wrapT=33071)),
             ('sampler', lambda d: d['samplers'][0].update(minFilter=9729)),
             ('transforms', lambda d: d.update(extensionsUsed=['KHR_texture_transform'])),
-            ('"KHR_materials_transmission" on material 0 "Glass"',
-             lambda d: d['materials'][0].update(name='Glass', extensions={'KHR_materials_transmission': {}})),
+            ('"KHR_materials_volume" on material 0 "Glass"',
+             lambda d: d['materials'][0].update(name='Glass', extensions={'KHR_materials_volume': {}})),
             ('image URI', lambda d: d['images'][0].update(uri='../image0.png')),
             ('image URI', lambda d: d['images'][0].update(uri='%2e%2e/image0.png')),
             ('image URI', lambda d: d['images'][0].update(uri='%2e%2e%5cimage0.png')),
@@ -853,6 +896,41 @@ def cutout_cells(root, console, exporter):
                 row = raw[y*w*4:(y+1)*w*4]
                 assert row[:w*2] == clear*(w//2)
             assert sum(raw[i:i+4] != clear for i in range(0,len(raw),4)) == (h//8)**2
+
+    # Sharing a layer with base color still makes five assigned texture slots.
+    glass = 'KHR_materials_transmission'
+    doc['extensionsUsed'] = [glass]
+    doc['materials'][0]['extensions'] = {glass:dict(transmissionFactor=1, transmissionTexture=dict(index=0))}
+    (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
+    subprocess.run([exporter,'export',source,root/'game.axrom'],check=True)
+    report = run_pickup(console,root,mode='check-texture',out='shared',backend='Vulkan')
+    assert len(report['artifacts']) == 2*len(SIZES)
+    for item in report['artifacts']:
+        frame = item['frame']
+        assert frame['draws_by_map_count'] == [0,0,0,0,0,2], frame['draws_by_map_count']
+
+    # Same white flare, behind cyan glass for seat one and in front for seat two.
+    for key in ('samplers', 'textures', 'images'):
+        del doc[key]
+    doc['materials'] = [dict(pbrMetallicRoughness=dict(baseColorFactor=[0,1,1,1],metallicFactor=0),
+                             extensions={glass:dict(transmissionFactor=1)})]
+    (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
+    script.write_text(script.read_text().replace(draw, '''ax.light("ambient",{intensity=0})
+        ax.camera("orthographic",{0,0,4},{0,0,0},2,.1,10)
+        ax.mesh(0,0,0,nil)
+        local z = if ax.view().slot == 1 then -.5 else .5
+        ax.mesh(0,0,z,{base=0,emission={2,2,2},blend="additive"})'''))
+    subprocess.run([exporter,'export',source,root/'game.axrom'],check=True)
+    report = run_pickup(console,root,mode='check-texture',out='glass',backend='Vulkan')
+    assert len(report['artifacts']) == 2*len(SIZES)
+    for item in report['artifacts']:
+        frame = item['frame']
+        assert frame['transmission']['instances'] == [1,1] and frame['mesh_passes'] == 4
+        w,h = frame['size']
+        raw = (root/'glass'/item['path']).read_bytes()
+        for x in (w//4, 3*w//4):
+            b,g,r = struct.unpack_from('3B', raw, 4*(w*(h//2)+x))
+            assert min(b,g) > 180 and (r == 0 if x < w//2 else r > 180), (b,g,r)
 
 
 def capture(root, animated=False):

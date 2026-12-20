@@ -36,7 +36,7 @@ Oracle: two equal side-by-side views, eye (0,0,4) toward −Z, orthographic vert
 
 Each Game view records its commands before the renderer submits them. For a rigid model, `ax.mesh` records a root transform and expands the [prepared placement](luau-reference.md#draw-an-intact-blender-model) directly into the final commands. Flat sets of instances need no temporary pose. Hierarchies share one Game scratch buffer through the largest parent index in the view. `ax.model` records the transforms and visible primitive ranges while building the pose. The `ax.mesh` form and `ax.model` with positive glow or [material controls](luau-reference.md#switch-a-display-or-tint-a-uniform) add a shared material row. Each selected material adds three units for the slot, tint and emission multiplier. Only `ax.model` publishes the pose to Luau. The host budgets for the densest possible recording per work unit. For live and diagnostic frames the Console reserves that maximum for one camera at a time. Only actual vector capacities overlap later cameras, other retained ticks, upload and readback. The temporary pool covers upload staging and ordered commands for every camera. A single view bounds the CPU draw and surface arrays because the renderer releases them after each batch upload.
 
-The Console plans one forward color pass per view plus any [shadow depth passes](#shadows-61). Identical uploaded geometry and image layers can be shared across assets. Compatible commands use indexed instancing. In an A, B, A sequence the last A can join the first when its projected rectangle is disjoint from B or only B is in the other depth-write group. The planner preserves possible depth ties, pose order, view boundaries and HUD order. One render submission covers the frame. Large texture uploads can require separate copy submissions. The interactive Console reuses one scratch color and depth pair until the render extent or view span changes. It clears the pair for every view. Budget 12 bytes per view pixel plus four per output pixel, uniforms, instances and any timestamp resolve. Staging and readback have separate charges. These estimates exclude driver overhead and swapchain depth.
+The Console plans one forward color pass per view plus any [shadow depth passes](#shadows-61) and a second color pass for [thin glass](#thin-glass-655). Identical uploaded geometry and image layers can be shared across assets. Compatible commands use indexed instancing. In an A, B, A sequence the last A can join the first when its projected rectangle is disjoint from B or only B is in the other depth-write group. The planner preserves possible depth ties, pose order, view boundaries and HUD order. One render submission covers the frame. Large texture uploads can require separate copy submissions. The interactive Console reuses one scratch color and depth pair until the render extent or view span changes. It clears the pair for every view. Budget 12 bytes per view pixel plus four per output pixel, uniforms, instances and any timestamp resolve. Staging and readback have separate charges. These estimates exclude driver overhead and swapchain depth.
 
 Console and Workshop guard against overdraw at 2³⁰ triangle-pixels. Both start with a full-coverage bound. When needed, count both triangles of each visible HUD quad over its clipped destination. For rigid geometry, installation sums the products of each triangle’s local extents. Projecting this small matrix bounds the sum of screen rectangles without charging every face for the entire mesh. Workshop uses that same estimate for project assets drawn at bind pose. For animated skins, upload records the bounds of each joint’s influenced points and the variation of its weighted coordinates across faces. Each draw projects that summary with the palette used for rendering. Moving limbs can change work without a second pass over every vertex.
 
@@ -71,6 +71,16 @@ A directional uses an orthographic map fitted to casters and lit receivers, incl
 Depth passes use the same indexed batches, instance buffers, joints, winding, base samples and [alpha rules](luau-reference.md#light-a-view) as color. Disabled casters stay in the color batch. Depth draws skip their instance ranges. With all casters disabled the request costs zero depth passes. Adjacent views reuse a complete set of identical light projections when their mesh draws (including material and casting choices) and joint overrides match in order. Match each projection once and bind its layer to the current camera’s light index. Light order, brightness, camera, HUD and sky may differ. Shading still follows submission order. Projectors add 16 bytes per receiving view plus 64 per shadowed light to the light buffer. Each depth pass adds the same 272 bytes per view-uniform upload as color. `mesh_pipelines`, `blend_pipelines` and `shadow_pipelines` count solid, blended and shadow variants respectively.
 
 The `views` list in `graphics.last_frame.shadows` records the depth plan in camera order. `first` starts a set when the preceding view has no maps. `reused` shares that preceding set. `draws_changed`, `joints_changed` and `projections_changed` identify the first mismatch. `none` has no request with a caster. Check the same report for requested projections across all views, actual depth passes after reuse, side length, depth storage, uploads, estimated triangle-pixels and any fallback. `mesh_passes`, `indexed_draws`, `triangle_pixels` and `mesh_pass_ns` include depth passes. Each provisional 1024² layer costs an estimated 4 MiB of host depth storage. The views take turns using one array. If the combined raster estimate or device allocation fails, try 512, 256 and 128. If none fits or the extra uploads are unavailable, keep all lights without shadows. A light with an unrepresentable projection loses only its own shadow. The requested color dimensions and simulation are unchanged. Compare captures at the same shadow setting and actual side length. Revisit the four-layer profile with hardware evidence in #35 and #38.
+
+### Thin glass (#655)
+
+The importer validates the [glTF transmission factor and texture](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/KHR_materials_transmission) alongside emission. Inspect the [ROM fields](adr/0004-cartridge-budget-and-export.md) separately from alpha. The GPU takes a UNORM16 factor and an optional layer index in unused instance flag bits. Linear red can share a layer with paint, occlusion, normal or emission. A metallic-roughness image loses its original red when combined with occlusion, so that source can need a separate layer.
+
+Console and Workshop draw opaque paint and sky, then sort [layers](#smoke-and-sparks). Before the farthest transmitting run, copy the active HDR rectangle including farther alpha and additive draws. Resume with color and depth intact. Each glass sample replaces the transmitted fraction of diffuse light with that scene filtered by base color, the nonmetallic fraction and the energy left after reflection. The dielectric reflects at fixed IOR 1.5. Direct highlights, sky reflections and emission remain. A clear sample reads one pixel. Roughness widens a tent filter up to four pixels on either side with at most 25 bilinear reads. Clamp to the active camera even on uneven splits.
+
+Coverage still controls depth. Opaque and surviving cutout samples write depth. Blends leave it unchanged. Nonzero transmission through the dielectric skips binary shadow casting at that sample. Zero-weight areas and full metal retain the ordinary shadow test. The shared picture cannot show recursive transmission. The closest depth-writing pane wins. Blended objects between panes can be absent from the picture, and intersecting bounds have the usual sorting limitation.
+
+Budget one reusable RGBA16F copy at the largest view extent, eight bytes per pixel in host display memory. Only views with transmitting draws copy and resume. The interactive Console reuses this storage across frames until the target changes. `graphics.last_frame.transmission` reports the extra passes and copy size. `mesh_pass_ns` includes the copy and both passes for each affected camera.
 
 ## pickup-direct-v1: one directional light (#19)
 
@@ -176,17 +186,17 @@ one camera and a solid cell for the other. Verify that changing the source
 table after submission cannot change the image and that AX renders a
 separate shadow map when the selected cells differ.
 
-The forward pass draws solids and cutouts first with strict less-than depth
+The forward pass draws ordinary solids and cutouts first with strict less-than depth
 and depth writes. At upload, AX records whether each image layer and the
 vertex colors contain any alpha below one. A draw with a reduced opacity
 factor or a selected source of alpha uses the blended path unless masked.
 Fully solid inputs stay in the solid path. Additive draws always blend.
 
-AX sorts blended runs together from far to near within each camera. Compare
+AX sorts blended and transmitting runs together from far to near within each camera. Compare
 the midpoint of the projected depth range of each primitive’s local box,
 or the union of its transformed joint boxes for a skin. Use view distance
 before perspective division or linear orthographic depth. Keep submission
-order for overlapping ties. Do not sort individual triangles. Intersections
+order for overlapping ties within a group. At equal depth draw depth-writing glass before blended runs. Do not sort individual triangles. Intersections
 and large overlapping bounds can give approximate ordering. Blended draws
 test strictly in front of solid depth and leave depth unchanged.
 
@@ -263,8 +273,10 @@ Vulkan and DX12 window and texture checks. Require a single retained upload,
 same-device replay, matching gameplay, zero live charges after unload and
 refusal of an invalid reference. A 33 MiB padded array must upload within
 32 MiB of temporary space. `draws_by_map_count` groups standard draws by
-the number of assigned map slots (zero through four). Shared images still
-occupy both slots. Each visible square covers `(height/8)²` pixels.
+the number of assigned map slots. Count each slot even when several sample
+the same image. The usual five bins cover zero through four slots. A frame
+using all four plus a transmission map appends a sixth bin for those draws.
+Each visible square covers `(height/8)²` pixels.
 The image-free case uses zero image bytes and one solid and one blended draw per seat. In the mapped case the last square shows the [spark between two wisps](#smoke-and-sparks). The solid backing joins the other opaque tiles. The two extra depths bring the total to four indexed draws per seat. Nine 2×2 layers use 144 bytes
 and 4,608 staging bytes. This workload uses 55,296 and 86,400 logical
 samples at the two sizes. Hardware traffic depends on the device.
@@ -377,7 +389,7 @@ Development import profile:
 
 - Use one skin across the indexed primitives of one or more mesh leaves. Keep a common root for the joints and any attachment nodes. Use local TRS. The joint hierarchy determines the pose, including transformed ancestors. Ignore the mesh leaf's placement for skinning. Give animated transforms to the rig. Use source-space POSITION bounds, metres, +Y up and +Z facing. AX remaps joint slots and FLOAT MAT4 inverse binds together to parent-first order. Omitted inverse binds mean identity.
 - Use dense views, unsigned byte or short VEC4 `JOINTS_0` and FLOAT VEC4 `WEIGHTS_0`. An optional matching `_1` pair is scanned too. Ignore zero weights before resolving indices. Require one to four distinct nonzero influences, positive and summing to one within 1e-6. Never truncate or renormalize.
-- The example has two named animations. A rest-only skeleton works without a clip. Target a joint or attachment's translation, rotation or scale at most once per clip. Supply FLOAT SCALAR seconds with min/max and FLOAT VEC3 or XYZW VEC4 outputs; STEP, LINEAR (default) and CUBICSPLINE are sampled directly. Keep incoming/value/outgoing vectors for each cubic key. Reused samplers count each time against the tool's 128 MiB expanded animation workspace. Materials accept `KHR_materials_emissive_strength` as in #320 below. No other extensions, morphs, inferred collision or key reduction.
+- The example has two named animations. A rest-only skeleton works without a clip. Target a joint or attachment's translation, rotation or scale at most once per clip. Supply FLOAT SCALAR seconds with min/max and FLOAT VEC3 or XYZW VEC4 outputs; STEP, LINEAR (default) and CUBICSPLINE are sampled directly. Keep incoming/value/outgoing vectors for each cubic key. Reused samplers count each time against the tool's 128 MiB expanded animation workspace. Materials accept `KHR_materials_emissive_strength` and [thin glass](#thin-glass-655) as for rigid parts. No other extensions, morphs, inferred collision or key reduction.
 
 The exporter checks consumed accessor layouts and samples, not general glTF validity. POSITION bounds must match the vertices, optional index bounds must match the indices, and animation input min/max must match the first and last times. It does not compare optional animation output bounds with the keys. In an untextured skin, an unused accessor can refer to a missing bufferView without affecting the ROM. Textured skins also check unused accessor references and extents. Both containers check all declared bufferViews for range and overlap.
 

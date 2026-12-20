@@ -58,7 +58,7 @@ impl Frame<'_> {
 
 /// The color planner may have reordered commands into shared batches.
 pub(super) fn submit<'a>(
-    pass: &mut MeshPass<'a>,
+    pass: &mut MeshPass<'a, '_>,
     batches: &[MeshBatch<'a>],
     mut commands: &[Command<'_>],
 ) {

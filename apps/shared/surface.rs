@@ -4,7 +4,7 @@ use ax_core::cartridge::{
     budget::{Budgets, Pool, Reservation},
 };
 use ax_graphics::{
-    Geometry, Layers, Material, Mesh, MeshPipelines, MeshRenderer, Skinning, Surface,
+    Geometry, Layers, Material, Mesh, MeshOrder, MeshPipelines, MeshRenderer, Skinning, Surface,
     canvas::{self, Bitmap},
     display::Display,
 };
@@ -31,14 +31,14 @@ struct LayerAlpha<'a> {
 }
 
 impl Uploaded<'_> {
-    pub fn blend_depth(
+    pub fn order(
         &self,
         surface: Surface,
         clip: Mat4,
         offset: Vec3,
         basis: glam::Mat3,
         pose: &[[f32; 16]],
-    ) -> Result<Option<f64>> {
+    ) -> Result<MeshOrder> {
         let alpha = surface.opacity < 1.
             || surface.flags & Surface::ADDITIVE != 0
             || (self.footprint.vertex_alpha() && surface.flags & Surface::VERTEX_COLOR != 0)
@@ -46,10 +46,18 @@ impl Uploaded<'_> {
                 && self.image_alpha.as_ref().is_some_and(|map| {
                     map.layers.get(surface.maps[0] as usize - 1) == Some(&true)
                 }));
-        if !alpha || surface.flags & Surface::MASK != 0 {
-            return Ok(None);
-        }
-        self.footprint.depth(clip, offset, basis, pose).map(Some)
+        let blended = alpha && surface.flags & Surface::MASK == 0;
+        let transmission = surface.transmits();
+        let depth = if blended || transmission {
+            self.footprint.depth(clip, offset, basis, pose)?
+        } else {
+            0.
+        };
+        Ok(MeshOrder {
+            depth,
+            blended,
+            transmission,
+        })
     }
 }
 
@@ -68,9 +76,15 @@ pub fn allocate<T>(device: &w::Device, make: impl FnOnce() -> T) -> Result<T> {
     }
 }
 
-pub fn targets(device: &w::Device, size: [u32; 2], readback: bool) -> Result<ax_graphics::Targets> {
+pub fn targets(
+    device: &w::Device,
+    size: [u32; 2],
+    readback: bool,
+    glass: bool,
+) -> Result<ax_graphics::Targets> {
     use ax_graphics::Targets;
-    allocate(device, || Targets::textures(device, size, readback)).map(Targets::from_textures)
+    allocate(device, || Targets::textures(device, size, readback, glass))
+        .map(Targets::from_textures)
 }
 
 // The game supplies the quads. Scaling them to a physical display also
@@ -507,16 +521,20 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
             if m.alpha_cutoff.is_some() {
                 flags |= Surface::MASK;
             }
+            let mut surface = Surface {
+                opacity,
+                alpha_cutoff: m.alpha_cutoff.unwrap_or_default(),
+                flags,
+                maps: m.maps.map(|id| id as u16),
+                emissive: m.emissive,
+                ..Default::default()
+            };
+            if let Some(t) = m.transmission {
+                surface.set_transmission(t.factor, t.map as u8);
+            }
             mesh.imported = Some((
                 Material::new([r, g, b], m.roughness, m.metallic).ok_or("mesh_material")?,
-                Surface {
-                    opacity,
-                    alpha_cutoff: m.alpha_cutoff.unwrap_or_default(),
-                    flags,
-                    maps: m.maps.map(|id| id as u16),
-                    emissive: m.emissive,
-                    ..Default::default()
-                },
+                surface,
             ));
         }
         Ok(Uploaded {

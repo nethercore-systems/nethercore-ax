@@ -140,6 +140,22 @@ impl Surface {
     pub const DOUBLE_SIDED: u32 = 4;
     pub const MASK: u32 = 8;
     pub const ADDITIVE: u32 = 16;
+
+    // Low byte is the mode, then a one-based layer, then a UNORM16
+    // transmission weight. Keep the instance stride and all 16 locations.
+    pub fn set_transmission(&mut self, factor: f32, map: u8) {
+        self.flags =
+            (self.flags & 255) | (u32::from(map) << 8) | (((factor * 65535.).round() as u32) << 16);
+    }
+
+    /// Logical texture slots, including transmission even on a shared layer.
+    pub fn assigned_maps(self) -> usize {
+        self.maps.into_iter().filter(|&id| id != 0).count() + usize::from(self.flags & 0xff00 != 0)
+    }
+
+    pub fn transmits(self) -> bool {
+        self.flags >> 16 != 0
+    }
 }
 
 impl Default for Surface {
@@ -271,6 +287,7 @@ pub struct Targets {
     pub viewport: [u32; 2],
     pub color: w::TextureView,
     depth: w::TextureView,
+    backdrop: Option<w::TextureView>,
 }
 impl Targets {
     const BACKGROUND: w::Color = w::Color {
@@ -281,25 +298,43 @@ impl Targets {
     };
 
     pub fn new(device: &w::Device, size: [u32; 2]) -> Self {
-        Self::from_textures(Self::textures(device, size, false))
+        Self::from_textures(Self::textures(device, size, false, false))
     }
-    /// Let the host check allocation before creating views on either image.
-    pub fn textures(device: &w::Device, size: [u32; 2], copy: bool) -> [w::Texture; 2] {
+    pub fn has_backdrop(&self) -> bool {
+        self.backdrop.is_some()
+    }
+    /// RGBA16F and depth32, plus one reusable scene copy for thin glass.
+    pub fn bytes_per_pixel(glass: bool) -> usize {
+        8 + 4 + usize::from(glass) * 8
+    }
+    /// Let the host check allocation before creating views on these images.
+    pub fn textures(
+        device: &w::Device,
+        size: [u32; 2],
+        copy: bool,
+        glass: bool,
+    ) -> ([w::Texture; 2], Option<w::Texture>) {
         use w::TextureUsages as U;
         let mut usage = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING;
-        if copy {
+        if copy || glass {
             usage |= U::COPY_SRC;
         }
-        [
-            texture(device, size, HDR, usage),
-            texture(device, size, DEPTH, U::RENDER_ATTACHMENT),
-        ]
+        (
+            [
+                texture(device, size, HDR, usage),
+                texture(device, size, DEPTH, U::RENDER_ATTACHMENT),
+            ],
+            glass.then(|| texture(device, size, HDR, U::COPY_DST | U::TEXTURE_BINDING)),
+        )
     }
-    pub fn from_textures([color, depth]: [w::Texture; 2]) -> Self {
+    pub fn from_textures(
+        ([color, depth], backdrop): ([w::Texture; 2], Option<w::Texture>),
+    ) -> Self {
         Self {
             viewport: [color.width(), color.height()],
             color: color.create_view(&Default::default()),
             depth: depth.create_view(&Default::default()),
+            backdrop: backdrop.map(|t| t.create_view(&Default::default())),
         }
     }
 }
@@ -382,10 +417,11 @@ struct Frame {
     mode: u32,
     local_words: u32,
     shadow_start: u32,
-    _pad: u32,
+    viewport: u32,
     lights: Lights,
 }
 
+#[derive(Clone, Copy)]
 pub struct MeshView {
     pub clip: Mat4,
     pub eye: Vec3,
@@ -413,6 +449,7 @@ struct ForwardBindings {
     unshadowed: w::TextureView,
     compare: w::Sampler,
     empty_sky: w::TextureView,
+    empty_scene: w::TextureView,
     linear: w::Sampler,
 }
 
@@ -426,7 +463,13 @@ fn program(device: &w::Device) -> (w::ShaderModule, ForwardBindings) {
         mag_filter: w::FilterMode::Linear,
         ..Default::default()
     });
-    let empty_sky = sky::cube(&sky::texture(device, 1, 1));
+    let empty = sky::texture(device, 1, 1);
+    let empty_sky = sky::cube(&empty);
+    let empty_scene = empty.create_view(&w::TextureViewDescriptor {
+        dimension: Some(w::TextureViewDimension::D2),
+        array_layer_count: Some(1),
+        ..Default::default()
+    });
     let linear = device.create_sampler(&w::SamplerDescriptor {
         min_filter: w::FilterMode::Linear,
         mag_filter: w::FilterMode::Linear,
@@ -439,6 +482,7 @@ fn program(device: &w::Device) -> (w::ShaderModule, ForwardBindings) {
             unshadowed,
             compare,
             empty_sky,
+            empty_scene,
             linear,
         },
     )
@@ -678,9 +722,39 @@ impl MeshRenderer {
         mesh: &Mesh,
         draws: &[Draw],
     ) -> usize {
-        let mut pass = MeshPass::new(device, encoder, target, view, 0);
-        pass.draw(self, mesh, (draws, &[], &[]), None);
+        let mut pass = MeshPass::color(device, encoder, target, view, ViewLayers::default(), false);
+        pass.draw(self, mesh, (draws, &[], &[]), MeshOrder::default());
         pass.finish().draws
+    }
+}
+
+/// Coverage determines depth writes. Transmission independently requires
+/// the scene behind the draw, even when coverage is fully opaque.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MeshOrder {
+    pub depth: f64,
+    pub blended: bool,
+    pub transmission: bool,
+}
+
+impl MeshOrder {
+    fn queued(self) -> bool {
+        self.transmission || self.blended
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ViewLayers {
+    pub blended: usize,
+    pub transmitting: usize,
+    pub queued: usize,
+}
+
+impl ViewLayers {
+    pub fn include(&mut self, order: MeshOrder) {
+        self.blended += usize::from(order.blended);
+        self.transmitting += usize::from(order.transmission);
+        self.queued += usize::from(order.queued());
     }
 }
 
@@ -693,7 +767,7 @@ pub struct MeshStreams<'a> {
 
 #[derive(Clone)]
 pub struct MeshBatch<'a> {
-    blend_depth: Option<f64>,
+    order: MeshOrder,
     renderer: &'a MeshRenderer,
     mesh: &'a Mesh,
     draws: w::Buffer,
@@ -704,6 +778,14 @@ pub struct MeshBatch<'a> {
 }
 
 impl MeshBatch<'_> {
+    fn color_pipeline(&self) -> &w::RenderPipeline {
+        if self.order.blended {
+            &self.renderer.blended
+        } else {
+            &self.renderer.forward
+        }
+    }
+
     pub fn instance_count(&self) -> usize {
         self.count as usize
     }
@@ -716,7 +798,7 @@ impl<'a> MeshStreams<'a> {
         renderer: &'m MeshRenderer,
         mesh: &'m Mesh,
         (draws, palettes, surfaces): (&[Draw], &'a [[f32; 16]], &[Surface]),
-        blend_depth: Option<f64>,
+        order: MeshOrder,
     ) -> MeshBatch<'m> {
         debug_assert!(!draws.is_empty() && palettes.len().is_multiple_of(draws.len()));
         debug_assert!(surfaces.is_empty() || surfaces.len() == draws.len());
@@ -739,7 +821,7 @@ impl<'a> MeshStreams<'a> {
             self.palette.as_ref().unwrap().1.clone()
         });
         MeshBatch {
-            blend_depth,
+            order,
             renderer,
             mesh,
             palette,
@@ -766,8 +848,7 @@ impl<'a> MeshStreams<'a> {
 // Prepare bindings in upload order, even when a transparent part needs to
 // draw much later than the other parts sharing its animation palette.
 struct Layer<'a> {
-    depth: f64,
-    order: usize,
+    sequence: usize,
     batch: MeshBatch<'a>,
     group: w::BindGroup,
 }
@@ -790,9 +871,10 @@ impl std::ops::AddAssign for MeshStats {
 }
 
 /// Color and depth share the uploaded geometry and instance buffers.
-#[must_use = "finish the pass to draw transparent layers"]
-pub struct MeshPass<'a> {
-    pass: w::RenderPass<'a>,
+#[must_use = "finish the pass to collect its draw statistics"]
+pub struct MeshPass<'a, 'encoder> {
+    pass: w::RenderPass<'encoder>,
+    backdrop: Option<&'a w::TextureView>,
     device: &'a w::Device,
     pipeline: Option<w::RenderPipeline>,
     frame: Frame,
@@ -806,25 +888,100 @@ pub struct MeshPass<'a> {
     stats: MeshStats,
 }
 
-impl<'a> MeshPass<'a> {
+impl<'a, 'encoder> MeshPass<'a, 'encoder> {
     pub const VIEW_BYTES: usize = size_of::<Frame>();
     pub const LAYER_BYTES: usize = size_of::<Layer>();
 
-    pub fn new(
+    /// Keep opaque drawing, sky and blending in one pass unless a recorded
+    /// finish samples the scene. Hold only queued bindings across the copy.
+    pub fn forward<E>(
         device: &'a w::Device,
-        encoder: &'a mut w::CommandEncoder,
-        target: &Targets,
+        encoder: &mut w::CommandEncoder,
+        target: &'a Targets,
         view: MeshView,
-        layers: usize,
+        layers: ViewLayers,
+        submit: impl FnOnce(&mut MeshPass<'a, '_>) -> Result<(), E>,
+    ) -> Result<MeshStats, E> {
+        let (layers, mut stats) = {
+            let mut pass = MeshPass::color(device, encoder, target, view, layers, false);
+            submit(&mut pass)?;
+            pass.background();
+            let mut queue = std::mem::take(&mut pass.layers);
+            queue.sort_unstable_by(|a, b| {
+                let (left, right) = (a.batch.order, b.batch.order);
+                right
+                    .depth
+                    .partial_cmp(&left.depth)
+                    .expect("finite layer depth")
+                    .then(left.blended.cmp(&right.blended))
+                    .then(a.sequence.cmp(&b.sequence))
+            });
+            // Include farther blended and additive light in the backdrop.
+            // All panes in this view share one copy, including overlaps.
+            let mut queue = queue.into_iter().peekable();
+            while let Some(layer) = queue.next_if(|l| !l.batch.order.transmission) {
+                pass.draw_layer(layer);
+            }
+            if queue.peek().is_none() {
+                return Ok(pass.stats);
+            }
+            (queue, pass.stats)
+        };
+        let [width, height] = target.viewport;
+        encoder.copy_texture_to_texture(
+            target.color.texture().as_image_copy(),
+            target
+                .backdrop
+                .as_ref()
+                .expect("reserved glass backdrop")
+                .texture()
+                .as_image_copy(),
+            w::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let mut pass = MeshPass::color(device, encoder, target, view, ViewLayers::default(), true);
+        for layer in layers {
+            pass.draw_layer(layer);
+        }
+        stats += pass.finish();
+        Ok(stats)
+    }
+
+    fn color(
+        device: &'a w::Device,
+        encoder: &'encoder mut w::CommandEncoder,
+        target: &'a Targets,
+        view: MeshView,
+        layers: ViewLayers,
+        resume: bool,
     ) -> Self {
+        let mut color = attachment(&target.color, Targets::BACKGROUND);
+        if resume {
+            color.ops.load = w::LoadOp::Load;
+        }
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-            label: Some("AX forward"),
-            color_attachments: &[Some(attachment(&target.color, Targets::BACKGROUND))],
+            label: Some(if resume {
+                "AX transmission and blend"
+            } else {
+                "AX forward"
+            }),
+            color_attachments: &[Some(color)],
             depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
                 view: &target.depth,
                 depth_ops: Some(w::Operations {
-                    load: w::LoadOp::Clear(1.0),
-                    store: w::StoreOp::Discard,
+                    load: if resume {
+                        w::LoadOp::Load
+                    } else {
+                        w::LoadOp::Clear(1.0)
+                    },
+                    store: if layers.transmitting != 0 {
+                        w::StoreOp::Store
+                    } else {
+                        w::StoreOp::Discard
+                    },
                 }),
                 stencil_ops: None,
             }),
@@ -832,12 +989,17 @@ impl<'a> MeshPass<'a> {
         });
         let [w, h] = target.viewport;
         pass.set_viewport(0., 0., w as f32, h as f32, 0., 1.);
-        Self::begin(device, pass, view, false, layers)
+        let mut pass = Self::begin(device, pass, view, false, layers.queued);
+        if layers.transmitting != 0 {
+            pass.backdrop = target.backdrop.as_ref();
+            pass.frame.viewport = w | (h << 16);
+        }
+        pass
     }
 
     pub fn shadow(
         device: &'a w::Device,
-        encoder: &'a mut w::CommandEncoder,
+        encoder: &'encoder mut w::CommandEncoder,
         maps: &ShadowMaps,
         layer: usize,
         clip: Mat4,
@@ -871,7 +1033,7 @@ impl<'a> MeshPass<'a> {
 
     fn begin(
         device: &'a w::Device,
-        pass: w::RenderPass<'a>,
+        pass: w::RenderPass<'encoder>,
         view: MeshView,
         caster: bool,
         layers: usize,
@@ -883,11 +1045,12 @@ impl<'a> MeshPass<'a> {
             mode: u32::from(view.lit),
             local_words: 0,
             shadow_start: 0,
-            _pad: 0,
+            viewport: 0,
             lights: view.lights,
         };
         Self {
             pass,
+            backdrop: None,
             device,
             frame,
             caster,
@@ -940,7 +1103,7 @@ impl<'a> MeshPass<'a> {
         renderer: &'a MeshRenderer,
         mesh: &'a Mesh,
         (draws, palettes, surfaces): (&[Draw], &'a [[f32; 16]], &[Surface]),
-        blend_depth: Option<f64>,
+        order: MeshOrder,
     ) {
         if !draws.is_empty() {
             let run = self.streams.upload(
@@ -948,7 +1111,7 @@ impl<'a> MeshPass<'a> {
                 renderer,
                 mesh,
                 (draws, palettes, surfaces),
-                blend_depth,
+                order,
             );
             self.submit(&run);
         }
@@ -1000,7 +1163,7 @@ impl<'a> MeshPass<'a> {
         self.prepare_uniform();
         let uniform = self.uniform.as_ref().unwrap();
         let entry = |binding, resource| w::BindGroupEntry { binding, resource };
-        let mut entries: [_; 10] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
+        let mut entries: [_; 11] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
         let mut count = 1;
         let pipeline = if self.caster {
             &renderer.caster
@@ -1023,16 +1186,18 @@ impl<'a> MeshPass<'a> {
                 .map_or(&renderer.bindings.empty_sky, |(_, view)| view);
             entries[4] = entry(8, w::BindingResource::TextureView(cube));
             entries[5] = entry(9, w::BindingResource::Sampler(&renderer.bindings.linear));
-            count = 6;
-            if batch.blend_depth.is_some() {
-                &renderer.blended
-            } else {
-                &renderer.forward
-            }
+            entries[6] = entry(
+                10,
+                w::BindingResource::TextureView(if batch.order.transmission {
+                    self.backdrop.expect("queued glass backdrop")
+                } else {
+                    &renderer.bindings.empty_scene
+                }),
+            );
+            count = 7;
+            batch.color_pipeline()
         };
-        if let Some(images) = &mesh.images
-            && (!self.caster || mesh.filtered.is_none())
-        {
+        if let Some(images) = &mesh.images {
             entries[count] = entry(2, w::BindingResource::TextureView(images));
             count += 1;
         }
@@ -1051,13 +1216,10 @@ impl<'a> MeshPass<'a> {
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries[..count],
         });
-        if !self.caster
-            && let Some(depth) = batch.blend_depth
-        {
+        if !self.caster && batch.order.queued() {
             debug_assert!(self.layers.len() < self.layers.capacity());
             self.layers.push(Layer {
-                depth,
-                order: self.layers.len(),
+                sequence: self.layers.len(),
                 batch: batch.clone(),
                 group,
             });
@@ -1078,24 +1240,18 @@ impl<'a> MeshPass<'a> {
         });
     }
 
-    pub fn finish(mut self) -> MeshStats {
-        self.background();
-        let mut layers = std::mem::take(&mut self.layers);
-        layers.sort_unstable_by(|a, b| {
-            b.depth
-                .partial_cmp(&a.depth)
-                .expect("finite layer depth")
-                .then(a.order.cmp(&b.order))
-        });
-        for layer in layers {
-            self.issue(
-                &layer.batch.renderer.blended,
-                &layer.group,
-                &layer.batch,
-                std::iter::once(0..layer.batch.count),
-            );
-        }
+    pub fn finish(self) -> MeshStats {
+        debug_assert!(self.layers.is_empty());
         self.stats
+    }
+
+    fn draw_layer(&mut self, layer: Layer<'a>) {
+        self.issue(
+            layer.batch.color_pipeline(),
+            &layer.group,
+            &layer.batch,
+            std::iter::once(0..layer.batch.count),
+        );
     }
 
     fn issue(

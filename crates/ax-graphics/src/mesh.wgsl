@@ -1,6 +1,6 @@
 struct Directional { toward: vec3f, radiance: vec3f }
 struct Frame {
-    clip: mat4x4f, eye: vec3f, joints: u32, mode: u32, local_words: u32, shadow_start: u32,
+    clip: mat4x4f, eye: vec3f, joints: u32, mode: u32, local_words: u32, shadow_start: u32, viewport: u32,
     ambient: vec3f, count: u32, suns: array<Directional, 4>,
     sky_rgb: vec3f, sky_id: u32, sky_rotation: vec2f,
 }
@@ -19,6 +19,7 @@ struct Factors {
 @group(0) @binding(7) var shadow_compare: sampler_comparison;
 @group(0) @binding(8) var sky: texture_cube<f32>;
 @group(0) @binding(9) var sky_sampler: sampler;
+@group(0) @binding(10) var backdrop: texture_2d<f32>;
 
 // Rotate the world ray into the space of the selected cube. A positive
 // world yaw turns a feature on +Z toward +X.
@@ -146,7 +147,7 @@ fn overrides(s: Surface) -> Factors {
 }
 @fragment fn fragment(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let f = overrides(s);
-    return shade(s, f, vec4f(1), vec3f(1), vec3f(0,0,1), f.light, front);
+    return shade(s, f, vec4f(1), vec3f(1), vec3f(0,0,1), f.light, transmission(f), front);
 }
 fn normal_map(c: vec3f) -> vec3f {
     // Reserve exact zero in the two lateral lanes for conventional flat maps.
@@ -157,8 +158,19 @@ fn load_color(xy: vec2i, layer: u32) -> vec4f {
     let rgb = select(pow((c.rgb+0.055)/1.055, vec3f(2.4)), c.rgb/12.92, c.rgb <= vec3f(0.04045));
     return vec4f(rgb, c.a);
 }
-// Filtered shadow passes bind only the sRGB view, nearest passes only the
-// linear view. Read the size from the same binding that supplies the texels.
+// Thin glass uses linear red, including when it shares the color layer.
+fn transmission(f: Factors) -> f32 { return unpack2x16unorm(f.flags).y; }
+fn transmission_map(f: Factors) -> u32 { return (f.flags >> 8u) & 255u; }
+fn nearest_transmission(f: Factors, xy: vec2i) -> f32 {
+    let layer = transmission_map(f);
+    if layer == 0u { return transmission(f); }
+    return transmission(f) * textureLoad(images, xy, layer-1u, 0).r;
+}
+fn filtered_transmission(f: Factors, uv: vec2f) -> f32 {
+    let layer = transmission_map(f);
+    if layer == 0u { return transmission(f); }
+    return transmission(f) * textureSampleLevel(images, linear_repeat, uv, layer-1u, 0).r;
+}
 fn image_uv(s: Surface, size: vec2u) -> vec2f {
     if frame.mode != 2 || s.maps.w == 0u { return s.uv; }
     let origin = vec2f(halves(s.maps.z));
@@ -195,7 +207,7 @@ fn filtered_base(f: Factors, uv: vec2f) -> vec4f {
     if f.normal != 0u {
         direction = normal_map(textureLoad(images, xy, f.normal-1u, 0).rgb);
     }
-    return shade(s, f, rgba, orm, direction, light, front);
+    return shade(s, f, rgba, orm, direction, light, nearest_transmission(f, xy), front);
 }
 @fragment fn filtered(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let f = overrides(s);
@@ -212,7 +224,7 @@ fn filtered_base(f: Factors, uv: vec2f) -> vec4f {
     if f.normal != 0u {
         direction = normal_map(textureSampleLevel(images, linear_repeat, uv, f.normal-1u, 0).rgb);
     }
-    return shade(s, f, rgba, orm, direction, light, front);
+    return shade(s, f, rgba, orm, direction, light, filtered_transmission(f, uv), front);
 }
 
 fn coverage(s: Surface, f: Factors, sampled: f32, back: bool) -> f32 {
@@ -224,20 +236,30 @@ fn coverage(s: Surface, f: Factors, sampled: f32, back: bool) -> f32 {
 }
 
 // Use the color pass vertex entries and coverage, without any BRDF work.
-// A partially transparent sample receives light but casts no opaque shadow.
-fn cast_depth(s: Surface, f: Factors, alpha: f32, front: bool) {
-    if (f.flags & 16u) != 0u || coverage(s, f, alpha, front == (s.orientation < 0)) < 1 { discard; }
+// Binary shadows cannot represent colored transmission. Only opaque,
+// non-transmitting samples (including full metal) write shadow depth.
+fn cast_depth(s: Surface, f: Factors, alpha: f32, through: f32, front: bool) {
+    if (f.flags & 16u) != 0u || through > 0 || coverage(s, f, alpha, front == (s.orientation < 0)) < 1 { discard; }
 }
 @fragment fn cast_solid(s: Surface, @builtin(front_facing) front: bool) {
-    cast_depth(s, overrides(s), 1, front);
+    let f = overrides(s);
+    cast_depth(s, f, 1, transmission(f) * (1-s.base_metal.a), front);
 }
 @fragment fn cast_mapped(s: Surface, @builtin(front_facing) front: bool) {
     let f = overrides(s);
-    cast_depth(s, f, nearest_base(f, texel(s)).a, front);
+    let xy = texel(s);
+    let weight = nearest_transmission(f, xy);
+    var metal = s.base_metal.a;
+    if weight > 0 && f.orm != 0u { metal *= textureLoad(images, xy, f.orm-1u, 0).b; }
+    cast_depth(s, f, nearest_base(f, xy).a, weight * (1-metal), front);
 }
 @fragment fn cast_filtered(s: Surface, @builtin(front_facing) front: bool) {
     let f = overrides(s);
-    cast_depth(s, f, filtered_base(f, image_uv(s, textureDimensions(colors))).a, front);
+    let uv = image_uv(s, textureDimensions(colors));
+    let weight = filtered_transmission(f, uv);
+    var metal = s.base_metal.a;
+    if weight > 0 && f.orm != 0u { metal *= textureSampleLevel(images, linear_repeat, uv, f.orm-1u, 0).b; }
+    cast_depth(s, f, filtered_base(f, uv).a, weight * (1-metal), front);
 }
 
 fn visibility(world: vec3f, key: u32) -> f32 {
@@ -299,7 +321,39 @@ fn local_light(b: Brdf, world: vec3f, index: u32) -> vec3f {
     }
     return visibility(world, 5u + index) * direct_light(b, l, power.rgb * falloff);
 }
-fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, light: vec3f, front: bool) -> vec4f {
+// Pair adjacent tent weights into one bilinear read. Each tap returns
+// the offset from the pixel center and total weight on that axis.
+fn tent(i: i32, radius: f32) -> vec2f {
+    if i == 0 { return vec2f(0, 1+radius); }
+    let x = f32(2*abs(i)-1);
+    let first = radius-(x-1);
+    let second = max(0., radius-x);
+    let total = first + second;
+    return vec2f(sign(f32(i)) * (x + second/total), total);
+}
+
+// Thin, parallel-sided glass has no displacement. Filter the same view's
+// linear scene before exposure. Clamp samples to the active rectangle.
+fn behind(pixel: vec2f, alpha: f32) -> vec3f {
+    let extent = vec2f(halves(frame.viewport));
+    let radius = min(4., alpha * extent.y / 540.);
+    if radius < 0.001 { return textureLoad(backdrop, vec2i(pixel), 0).rgb; }
+    let size = vec2f(textureDimensions(backdrop));
+    let pairs = i32(ceil(radius * 0.5));
+    var sum = vec4f(0);
+    for (var y = -pairs; y <= pairs; y++) {
+        let v = tent(y, radius);
+        for (var x = -pairs; x <= pairs; x++) {
+            let u = tent(x, radius);
+            let p = clamp(pixel + vec2f(u.x,v.x), vec2f(0.5), extent-0.5);
+            let color = textureSampleLevel(backdrop, sky_sampler, p/size, 0).rgb;
+            sum += u.y * v.y * vec4f(color, 1);
+        }
+    }
+    return sum.rgb / sum.a;
+}
+
+fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, light: vec3f, weight: f32, front: bool) -> vec4f {
     let base = s.base_metal.rgb * rgba.rgb * select(vec3f(1), s.color.rgb, (f.flags & 1u) != 0u);
     let m = s.base_metal.a * orm.b;
     // Position-only and posed reliefs use the deformed face, not a constant +Z.
@@ -336,7 +390,9 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     // Floor the filtered lobe, not the authored roughness. In alpha² units the floor is 0.08⁴.
     let a2 = clamp(alpha*alpha + variance, min_a2, 1.0);
     let f0 = mix(vec3f(0.04 * s.specular), base, m);
-    let brdf = Brdf(n, v, nv, base, m, a2, f0);
+    // Transmission replaces diffuse light, leaving the GGX reflection intact.
+    let diffuse = base * (1-weight);
+    let brdf = Brdf(n, v, nv, diffuse, m, a2, f0);
     var direct = vec3f(0);
     for (var i = 0u; i < frame.count; i++) {
         let sun = frame.suns[i];
@@ -371,8 +427,13 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
         let radiance = environment(reflect(-v, n), filtered * last);
         reflection = radiance * reflected_fraction(f0, filtered, nv);
     }
-    let indirect_diffuse = irradiance * (1-f0) * (1-m) * base;
+    let indirect_diffuse = irradiance * (1-f0) * (1-m) * diffuse;
+    var transmitted = vec3f(0);
+    if weight > 0 && m < 1 {
+        let reflected = reflected_fraction(f0, sqrt(sqrt(a2)), nv);
+        transmitted = behind(s.clip.xy, alpha) * base * (1-reflected) * (1-m) * weight;
+    }
     // One premultiplied blend equation. Additive light has no coverage.
-    let radiance = min(direct + emission + reflection + ao * indirect_diffuse, vec3f(65504));
+    let radiance = min(direct + emission + reflection + ao * indirect_diffuse + transmitted, vec3f(65504));
     return vec4f(radiance * opacity, select(opacity, 0., (f.flags & 16u) != 0u));
 }
