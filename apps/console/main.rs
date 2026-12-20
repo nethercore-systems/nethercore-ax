@@ -60,7 +60,10 @@ fn timed_run_timeout(ticks: u16) -> Duration {
 }
 
 type Result<T> = std::result::Result<T, Failure>;
-type Check<'a> = &'a mut dyn FnMut(&mut Game) -> Result<()>;
+enum Render<'a, 'b> {
+    Probe(&'a mut dyn FnMut(&mut Game) -> Result<()>),
+    Playback(&'a mut presentation::Desktop<'b>, &'a [Option<u8>]),
+}
 
 #[derive(Serialize, Debug)]
 struct Failure {
@@ -286,8 +289,34 @@ impl<'a> Run<'a> {
         let split = window && options.flag("--split-kbm")?;
         let max_ticks = if split { LIVE_TICKS } else { SCRIPT_TICKS };
         self.limits["ticks"] = json!(max_ticks);
-        let (session, ticks) = if run && let Some(file) = options.value("--replay")? {
-            let inspect = options.pair("--inspect", "--watch")?;
+        let script = run || window && !split;
+        let replay = if script {
+            options.value("--replay")?
+        } else {
+            None
+        };
+        let plan = if script && replay.is_none() {
+            options.value("--record")?
+        } else {
+            None
+        };
+        let playback = window && (replay.is_some() || plan.is_some());
+        let view = matches!(*mode, "draw" | "check-texture");
+        let spectator = (view || playback) && options.flag("--spectator")?;
+        let preview = if view || playback {
+            options.value("--local-slots")?
+        } else {
+            None
+        };
+        if spectator && preview.is_some() {
+            return Err(usage("Choose either --spectator or --local-slots."));
+        }
+        let (session, ticks) = if let Some(file) = replay {
+            let inspect = if run {
+                options.pair("--inspect", "--watch")?
+            } else {
+                None
+            };
             options.finish()?;
             let rec = replay::Recording::read(file, inspect)?;
             let ticks = rec.ticks();
@@ -307,26 +336,17 @@ impl<'a> Run<'a> {
         self.limits["attempts"] = json!(work_limit(ticks));
         self.limits["updates"] = json!(work_limit(ticks));
         self.limits["consecutive_stalls"] = json!(MAX_STALLS);
-        let (expect_file, plan, frames_file) = if run {
-            (
-                options.value("--expect")?,
-                options.value("--record")?,
-                options.value("--frames")?,
-            )
-        } else {
-            (None, None, None)
-        };
-        let view = matches!(*mode, "draw" | "check-texture");
-        let fit = view && options.flag("--fit")?;
-        let spectator = view && options.flag("--spectator")?;
-        let preview = if view {
-            options.value("--local-slots")?
+        let expect_file = if run || playback {
+            options.value("--expect")?
         } else {
             None
         };
-        if spectator && preview.is_some() {
-            return Err(usage("Choose either --spectator or --local-slots."));
-        }
+        let frames_file = if run {
+            options.value("--frames")?
+        } else {
+            None
+        };
+        let fit = view && options.flag("--fit")?;
         let size = if view && let Some(wh) = options.value("--size")? {
             let invalid = || usage("Use positive dimensions such as --size 960x540.");
             let (w, h) = wh.split_once('x').ok_or_else(invalid)?;
@@ -450,7 +470,9 @@ impl<'a> Run<'a> {
         } else {
             "canvas"
         };
-        if graphics {
+        // Playback is a consumer of the original CPU recording. Its display
+        // and local cameras belong in the graphics receipt, outside the identity.
+        if graphics && !playback {
             self.identity["required"] = json!(["cpu_game", renderer, mode]);
         }
         if let Some(mesh) = rom.mesh() {
@@ -508,14 +530,22 @@ impl<'a> Run<'a> {
             local_history(&cart, slots, window)?
         };
         let seats = if spectator {
-            self.identity["spectator"] = json!(true);
+            if !playback {
+                self.identity["spectator"] = json!(true);
+            }
             vec![None]
         } else if let Some(list) = preview {
             // Preview one Console's layout with the whole recorded input row.
             // Do not change who supplies inputs or the replay identity.
             let seats = input::local_slots(list, slots)?;
-            self.identity["local_slots"] = json!(seats);
+            if !playback {
+                self.identity["local_slots"] = json!(seats);
+            }
             seats.into_iter().map(Some).collect()
+        } else if playback {
+            // A scheduled remote input changes delivery only. All players
+            // are still present on the default replay screen.
+            (1..=slots as u8).map(Some).collect()
         } else {
             history.local_slots().map(Some).collect()
         };
@@ -580,7 +610,7 @@ impl<'a> Run<'a> {
             Ok(())
         };
         let listener = seats.first().copied().flatten();
-        if !split {
+        if !split && !playback {
             let plan = audio_arg
                 .map(|arg| audio::Plan::read(arg, ticks, slots, self))
                 .transpose()?;
@@ -607,7 +637,7 @@ impl<'a> Run<'a> {
                     // Capture skips the waits while preserving the recording identity.
                     paced: paced && audio_arg.is_none(),
                 },
-                check.then_some(&mut record),
+                check.then_some(Render::Probe(&mut record)),
                 sound.as_mut(),
             )?;
             if let Some(output) = sound {
@@ -634,52 +664,84 @@ impl<'a> Run<'a> {
                 frames.push(generation.pending());
             }
             let (_bank, mut art) = slot.take_media().unwrap();
-            let graphics = if split {
-                #[cfg(not(windows))]
-                unreachable!("split input rejected at admission");
-                #[cfg(windows)]
-                {
-                    let mut artifacts = Vec::new();
-                    let mut desktop = presentation::Desktop::open(
-                        &mut art,
-                        budgets,
-                        generation,
-                        &mut frames,
-                        dir,
-                        &mut artifacts,
-                        local.unwrap(),
-                    )?;
-                    let mut sound = audio::Output::new(
-                        &_bank,
-                        budgets,
-                        listener,
-                        route.unwrap_or(audio::Route::Live),
-                        None,
-                    )?;
-                    desktop.set_audio(sound.as_ref());
-                    let driven = self.drive(
+            let graphics = if split || playback {
+                let mut artifacts = Vec::new();
+                let mut desktop = presentation::Desktop::open(
+                    &mut art,
+                    budgets,
+                    generation,
+                    &mut frames,
+                    dir,
+                    &mut artifacts,
+                    #[cfg(windows)]
+                    local,
+                )?;
+                let mut sound = audio::Output::new(
+                    &_bank,
+                    budgets,
+                    listener,
+                    route.unwrap_or(if playback {
+                        audio::Route::Playback
+                    } else {
+                        audio::Route::Live
+                    }),
+                    None,
+                )?;
+                desktop.set_audio(sound.as_ref());
+                let driven = if playback {
+                    self.drive(
+                        &mut game,
+                        ticks,
+                        &mut history,
+                        Feed::Script {
+                            samples: &samples,
+                            source,
+                            slots,
+                            paced: false,
+                        },
+                        Some(Render::Playback(&mut desktop, &seats)),
+                        sound.as_mut(),
+                    )
+                } else {
+                    #[cfg(not(windows))]
+                    unreachable!("split input rejected at admission");
+                    #[cfg(windows)]
+                    self.drive(
                         &mut game,
                         ticks,
                         &mut history,
                         Feed::Desktop(&mut desktop, source, &seats),
                         None,
                         sound.as_mut(),
-                    );
-                    if let Some(output) = sound {
-                        output.finish(dir, self)?;
+                    )
+                };
+                if let Some(output) = sound {
+                    if playback && driven.is_ok() {
+                        output.drain();
                     }
-                    // Keep observed capabilities even if a later update or draw failed.
-                    if desktop.used_standard() {
-                        self.identity["required"][1] = json!("standard_mesh");
-                    }
-                    if desktop.is_active() {
-                        self.identity["effective"] = self.identity["required"].clone();
-                    }
+                    output.finish(dir, self)?;
+                }
+                if playback {
                     driven?;
-                    let (report, seats) = desktop.finish()?;
-                    seats.publish(dir, &mut artifacts, &mut self.identity)?;
-                    self.artifacts = artifacts;
-                    report
+                    desktop.finish_playback(&seats)?
+                } else {
+                    #[cfg(not(windows))]
+                    unreachable!("split input rejected at admission");
+                    #[cfg(windows)]
+                    {
+                        // Keep observed capabilities even if a later update or draw failed.
+                        if desktop.used_standard() {
+                            self.identity["required"][1] = json!("standard_mesh");
+                        }
+                        if desktop.is_active() {
+                            self.identity["effective"] = self.identity["required"].clone();
+                        }
+                        driven?;
+                        let (report, seats) = desktop.finish()?;
+                        seats.publish(dir, &mut artifacts, &mut self.identity)?;
+                        self.artifacts = artifacts;
+                        report
+                    }
                 }
             } else {
                 use presentation::Output;
@@ -777,13 +839,15 @@ impl<'a> Run<'a> {
         ticks: u16,
         history: &mut InputSession<Checkpoint>,
         mut feed: Feed<'_, '_>,
-        mut check: Option<Check<'_>>,
+        mut render: Option<Render<'_, '_>>,
         mut sound: Option<&mut audio::Output<'_>>,
     ) -> Result<()> {
         let origin = Instant::now();
         let limit_per_run = work_limit(ticks);
         let mut timeout = TIMEOUT;
-        if matches!(feed, Feed::Script { paced: true, .. }) {
+        let playback = matches!(render, Some(Render::Playback(..)));
+        let mut saved = replay::Boundaries::default();
+        if playback || matches!(feed, Feed::Script { paced: true, .. }) {
             timeout = timed_run_timeout(ticks);
             self.limits["timeout_seconds"] = json!(timeout.as_secs());
         }
@@ -805,6 +869,7 @@ impl<'a> Run<'a> {
             if origin.elapsed() >= timeout {
                 return Err(fail("watchdog", self.forward));
             }
+            let first = self.last_confirmed.map_or(0, |tick| tick + 1);
             let before = self.work.stalls;
             let mut limit = None;
             // Split only the last two updates for the bounded graphics regression.
@@ -813,7 +878,7 @@ impl<'a> Run<'a> {
                 due,
                 if self.boundaries.is_some() || self.pictures.is_some() {
                     1
-                } else if check.is_some() && left > 1 {
+                } else if render.is_some() && left > 1 {
                     left - 1
                 } else {
                     left
@@ -858,6 +923,9 @@ impl<'a> Run<'a> {
                             history.step(frame, source, desktop.seats().row(frame)?)?
                         }
                     };
+                    if playback {
+                        saved.remember(first, &batch.0);
+                    }
                     updates += batch
                         .0
                         .iter()
@@ -891,10 +959,26 @@ impl<'a> Run<'a> {
             {
                 rows.push((self.forward, self.last_confirmed));
             }
+            // Read only fully corrected images, including a confirmation-only
+            // step. A subsequent dispatch can recycle these GGRS cells.
+            if let Some(Render::Playback(desktop, slots)) = &mut render {
+                for tick in first..=self.last_confirmed.unwrap_or(-1) {
+                    let last = tick + 1 == i32::from(ticks);
+                    desktop.present(game, &saved, slots, tick, last)?;
+                    // A correction can queue the first 18 blocks before the
+                    // first picture. Start from the picture clock instead.
+                    // 50 ms covers the measured 40 ms surface startup hitch.
+                    if tick == i32::from(TICK_HZ / 20)
+                        && let Some(output) = &sound
+                    {
+                        output.start_playback();
+                    }
+                }
+            }
             if ran > 0 {
                 stalled = 0;
                 if self.forward == i32::from(ticks) - 1
-                    && let Some(record) = check.take()
+                    && let Some(Render::Probe(record)) = &mut render
                 {
                     record(game)?;
                 }
@@ -1045,7 +1129,11 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
         }
         ["draw" | "check-texture", ..] => 16,
         ["peer", ..] => 15 + 2 * usize::from(args.contains(&"--local-slots")),
-        ["window", ..] => 13 + usize::from(args.contains(&"--mute")),
+        ["window", ..] => {
+            13 + 2 * usize::from(args.contains(&"--expect"))
+                + usize::from(args.contains(&"--mute"))
+                + 2 * usize::from(args.contains(&"--local-slots") || args.contains(&"--spectator"))
+        }
         _ => 13,
     };
     if args.len() > limit || args.contains(&"--out") || args.contains(&launch::DEVKIT_OUT) {
@@ -1135,13 +1223,17 @@ const USAGE: &str = "usage: ax-console [FILE.axrom | COMMAND]
   run ROM --replay FILE.axr [--inspect AT --watch NAME] [AUDIO] --out NEW_DIR
   draw ROM --session FILE --ticks N INPUT [--paced] [--spectator | --local-slots LIST] [--size WxH] [--fit] --out NEW_DIR
   window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
+  window ROM --replay FILE.axr [--spectator | --local-slots LIST] [--mute] --out NEW_DIR
+  window ROM --session FILE --ticks N SCRIPT --record PLAN [--paced] [--expect FILE] [--spectator | --local-slots LIST] [--mute] --out NEW_DIR
   check-window ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR
   check-texture ROM --session FILE --ticks N INPUT [--paced] [--spectator | --local-slots LIST] [--size WxH] [--fit] --out NEW_DIR
   peer ROM --session FILE --ticks N SCRIPT --bind PORT [--local-slots LIST] [--paced | --late T] [--no-draw] --out NEW_DIR
 
 Keep COMMAND and ROM first and --out NEW_DIR last. Other options can go in any order.
 INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
-With SCRIPT or --neutral, window shows the final state until you close it.
+With --replay or --record, window plays confirmed motion and sound at 120 ticks/s.
+It closes at the end. Esc stops early. F9 toggles sound. --record also saves run.axr.
+With only SCRIPT or --neutral, window shows the final state until you close it.
 --paced spaces the updates. Use window --split-kbm [--mute] on Windows for live play.
 AUDIO is --audio START..END or --audio PLAN.toml for mix.wav and cues.tsv,
 --mute to mix silently or --listen for paced playback on the default device.

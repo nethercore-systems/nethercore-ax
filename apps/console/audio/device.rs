@@ -21,6 +21,7 @@ struct Counters {
     queued: AtomicU64,
     initial_lead: AtomicU64,
     muted: AtomicBool,
+    waiting_for_video: AtomicBool,
     ending: AtomicBool,
     drained: AtomicBool,
     max_output_us: AtomicU64,
@@ -31,9 +32,7 @@ struct Counters {
     first_gap: AtomicU64,
     failed: AtomicBool,
 }
-#[cfg(windows)]
 pub(crate) struct Mute(Arc<Counters>);
-#[cfg(windows)]
 impl Mute {
     pub fn toggle(&self) {
         self.0.muted.fetch_xor(true, Relaxed);
@@ -92,7 +91,8 @@ impl Reader {
             let needed =
                 ((out.len() / channels) as u64 * u64::from(RATE)).div_ceil(rate * FRAMES as u64);
             let queued = self.counters.queued.load(Relaxed);
-            if queued < (window as u64 + needed + 1).min(BLOCKS as u64)
+            if (self.counters.waiting_for_video.load(Relaxed)
+                || queued < (window as u64 + needed + 1).min(BLOCKS as u64))
                 && !self
                     .counters
                     .ending
@@ -170,12 +170,11 @@ impl Reader {
 }
 
 impl Device {
-    #[cfg(windows)]
     pub fn mute(&self) -> Mute {
         Mute(self.counters.clone())
     }
 
-    pub fn open(window: usize) -> Option<Self> {
+    pub fn open(window: usize, waiting_for_video: bool) -> Option<Self> {
         #[cfg(test)]
         crate::compile_tests::device_boundary();
         let output = cpal::default_host().default_output_device()?;
@@ -185,7 +184,10 @@ impl Device {
             return None;
         }
         let (tx, rx) = sync_channel(BLOCKS);
-        let counters = Arc::<Counters>::default();
+        let counters = Arc::new(Counters {
+            waiting_for_video: AtomicBool::new(waiting_for_video),
+            ..Counters::default()
+        });
         let reader = Reader::new(rx, config, counters.clone(), window);
         fn build<T: SizedSample + FromSample<f32>>(
             output: &cpal::Device,
@@ -229,6 +231,10 @@ impl Device {
             dropped: 0,
             config,
         })
+    }
+
+    pub fn start_playback(&self) {
+        self.counters.waiting_for_video.store(false, Relaxed);
     }
 
     pub fn push(&mut self, block: Block) {
@@ -304,6 +310,12 @@ fn resampling_crosses_blocks_and_mute_consumes_in_place() {
         assert!(wait.iter().all(|&sample| sample == 0.));
         assert_eq!(counters.consumed.load(Relaxed), 0);
         assert_eq!(counters.underruns.load(Relaxed), 0);
+        // A large confirmation burst can fill the queue before the window
+        // has submitted its first picture. A short callback must still wait.
+        counters.waiting_for_video.store(true, Relaxed);
+        reader.render(&mut wait[..128], config);
+        assert_eq!(counters.consumed.load(Relaxed), 0);
+        counters.waiting_for_video.store(false, Relaxed);
         let mut at = 0;
         for (frames, muted) in [(263, false), (63, true), (376, false)] {
             counters.muted.store(muted, Relaxed);

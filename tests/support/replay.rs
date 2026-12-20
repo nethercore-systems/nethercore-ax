@@ -9,7 +9,7 @@ fn receipt(c: &Case, name: &str) -> Value {
 fn replay(c: &Case, name: &str, args: &str, exit: i32) -> Value {
     let child = Command::new(CONSOLE)
         .current_dir(&c.cwd)
-        .args(["run", "game.axrom", "--replay", "run.axr"])
+        .args([c.command, "game.axrom", "--replay", "run.axr"])
         .args(args.split_ascii_whitespace())
         .args(["--out", name])
         .output()
@@ -84,7 +84,7 @@ fn playable_pickup_checks_the_seeded_target_even_when_scores_match() {
 
 #[test]
 fn scheduled_pickup() {
-    let c = Case::new("scheduled");
+    let mut c = Case::new("scheduled");
     let mut plan = json!({"version":1,"watches":[["x",1],["x",2],["score",1],["score",2]],
         "checks":[[0,[-1,1,0,0]],[1,[-1,0,0,1]],[2,[-2,2,0,1]],[3,[-1,1,0,1]]],
         "remote":1,"arrivals":[0,4,4,4]});
@@ -361,4 +361,52 @@ fn scheduled_pickup() {
     );
     c.export(PROJECT, ENTRY);
     replay(&c, "after-fault", "", 0);
+
+    // Window presentation must not weaken the same-build recording check.
+    c.command = "window";
+    c.export(PROJECT, &ENTRY.replace("+= 1", "+= 2"));
+    let denied = replay(&c, "changed-window", "--local-slots 2 --mute", 2);
+    assert_eq!(denied["reason"], "identity_mismatch");
+    assert_eq!(denied["forward"], 0);
+}
+
+#[test]
+#[ignore = "requires a desktop and GPU, no live controls"]
+fn watch_corrected_pickup() {
+    let mut c = Case::with_project(
+        "watch",
+        PROJECT,
+        &ENTRY.replace(
+            "local s = view.sample",
+            "local s = view.sample\n        assert(s.score[1] == 0)",
+        ),
+    );
+    c.put(
+        "plan.json",
+        json!({"version":1, "remote":1, "arrivals":[0,4,4,4],
+        "watches":[["score",2]], "checks":[[1,[1]]]})
+        .to_string(),
+    );
+    for (name, input, code) in [("late", WAIT, 0), ("changed", BOTH, 1)] {
+        c.invoke(name, "4", &format!("{input} --record plan.json"), code);
+    }
+    c.command = "window";
+    c.put("run.axr", fs::read(c.cwd.join("late/run.axr")).unwrap());
+    let source = receipt(&c, "late");
+    let seen = replay(&c, "seen", "", 0);
+    for key in ["identity", "trace_sha256", "result", "attempts", "stalls"] {
+        assert_eq!(seen[key], source[key], "{key}");
+    }
+    assert_eq!(seen["max_depth"], 2);
+    let last = &seen["graphics"]["last_frame"];
+    assert_eq!(last["views"], 2);
+    assert_eq!(last["tick"], 3);
+    assert_eq!(last["presented"], true);
+    assert!(last["submission"].as_u64().unwrap() >= 2);
+    // The delayed input predicted P1. Drawing that win would fail the
+    // assertion, as it does when player one actually keeps holding.
+    c.put("run.axr", fs::read(c.cwd.join("changed/run.axr")).unwrap());
+    let wrong = replay(&c, "wrong", "--local-slots 2", 4);
+    assert_eq!(wrong["phase"], "draw");
+    assert_eq!(wrong["result"], Value::Null);
 }

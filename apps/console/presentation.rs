@@ -90,16 +90,24 @@ impl Recording {
         budgets: &Budgets,
     ) -> Result<bool> {
         let tick = game.frame() - 1;
+        self.replace(tick, screen, || {
+            game.record_at(seats, screen, budgets).map_err(Into::into)
+        })
+    }
+
+    fn replace(
+        &mut self,
+        tick: i32,
+        screen: Screen,
+        draw: impl FnOnce() -> Result<super::replay::Picture>,
+    ) -> Result<bool> {
         if !self.views.is_empty() && self.tick == tick && self.screen == screen {
             return Ok(false);
         }
         // A resize replaces the recording. Never charge or retain both.
         self.views = Vec::new();
         self.charge = None;
-        let (views, charge) = game.record_at(seats, screen, budgets).map_err(|error| {
-            let failure = Failure::from(error);
-            if tick < 0 { failure } else { failure.at(tick) }
-        })?;
+        let (views, charge) = draw().map_err(|e| if tick < 0 { e } else { e.at(tick) })?;
         self.views = views;
         self.charge = Some(charge);
         self.used_standard |= self.uses_standard();
@@ -2049,7 +2057,7 @@ struct Host<'a> {
     preview: Option<(&'a mut super::Game, &'a [Option<u8>])>,
     #[cfg(windows)]
     offline: Option<offline::Offline<'a>>,
-    #[cfg(windows)]
+    playback: bool,
     mute: Option<crate::audio::Mute>,
     #[cfg(windows)]
     peer: Option<Peer<'a>>,
@@ -2085,7 +2093,7 @@ impl<'a> Host<'a> {
             local: None,
             #[cfg(windows)]
             offline: None,
-            #[cfg(windows)]
+            playback: false,
             mute: None,
             #[cfg(windows)]
             peer: None,
@@ -2109,7 +2117,11 @@ impl<'a> Host<'a> {
         };
         let attrs = Window::default_attributes()
             .with_active(!self.proof.check && !cfg!(test))
-            .with_title("Nethercore AX Console")
+            .with_title(if self.playback {
+                "Nethercore AX Console | Replay | F9 sound | Esc stop"
+            } else {
+                "Nethercore AX Console"
+            })
             .with_inner_size(PhysicalSize::<u32>::from(size));
         #[cfg(windows)]
         let attrs = if let Some((_, seats)) = &self.local {
@@ -2243,7 +2255,10 @@ impl<'a> Host<'a> {
             && !event.repeat
         {
             use winit::keyboard::KeyCode;
-            #[cfg(windows)]
+            if self.playback && event.physical_key == KeyCode::Escape {
+                events.exit();
+                return Ok(());
+            }
             if event.physical_key == KeyCode::F9
                 && let Some(mute) = &self.mute
             {
@@ -2324,6 +2339,9 @@ impl<'a> Host<'a> {
             WindowEvent::RedrawRequested
                 if self.peer.is_some()
                     && !self.display.redraw_allowed(size, window.is_minimized()) => {}
+            // A timed replay owns the confirmed cell only until the next
+            // dispatch. Submit it synchronously at its presentation boundary.
+            WindowEvent::RedrawRequested if self.playback => {}
             WindowEvent::RedrawRequested if drawable => {
                 let n = scene.submissions as usize;
                 let len = self.frames.len() / CHECK_SIZES.len();
@@ -2475,15 +2493,14 @@ fn refresh(
     Ok(())
 }
 
-// Pump the same surface from the Console's bounded drive loop. Winit still
-// handles redraws synchronously; neither redraw nor input advances a tick.
-#[cfg(windows)]
+// A bounded window uses the same event loop for live input and replay.
+// Only live play opens input devices. Playback advances on confirmed ticks.
 pub struct Desktop<'a> {
     host: Host<'a>,
     events: EventLoop<()>,
+    first_present: Option<Instant>,
 }
 
-#[cfg(windows)]
 impl<'a> Desktop<'a> {
     pub fn open(
         asset: &'a mut Artwork,
@@ -2492,7 +2509,7 @@ impl<'a> Desktop<'a> {
         frames: &'a mut [Recording],
         dir: &'a Path,
         artifacts: &'a mut Vec<Value>,
-        seats: super::local::Seats,
+        #[cfg(windows)] local: Option<super::local::Seats>,
     ) -> Result<Self> {
         #[cfg(test)]
         crate::compile_tests::device_boundary();
@@ -2508,14 +2525,121 @@ impl<'a> Desktop<'a> {
                 artifacts,
             },
         );
-        host.local = Some((Instant::now(), seats));
-        Ok(Self { host, events })
+        #[cfg(windows)]
+        {
+            host.local = local.map(|seats| (Instant::now(), seats));
+        }
+        #[cfg(windows)]
+        let playback = host.local.is_none();
+        #[cfg(not(windows))]
+        let playback = true;
+        host.playback = playback;
+        let mut desktop = Self {
+            host,
+            events,
+            first_present: None,
+        };
+        if playback {
+            while desktop.host.active.is_none() {
+                desktop.poll(Duration::from_millis(1))?;
+                if Instant::now() >= desktop.host.deadline {
+                    return Err(fault("presentation_timeout"));
+                }
+            }
+        }
+        Ok(desktop)
     }
 
     pub fn set_audio(&mut self, sound: Option<&crate::audio::Output<'_>>) {
         self.host.mute = sound.and_then(crate::audio::Output::mute);
     }
 
+    fn poll(&mut self, timeout: Duration) -> Result<()> {
+        use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
+        if let PumpStatus::Exit(_) = self.events.pump_app_events(Some(timeout), &mut self.host) {
+            return Err(self
+                .host
+                .failure
+                .take()
+                .unwrap_or_else(|| fault("window_closed")));
+        }
+        Ok(())
+    }
+
+    // Stall and correction attempts have no duration on the recorded timeline.
+    // Let a slower display sample the latest due tick, never a prediction.
+    pub fn present(
+        &mut self,
+        game: &mut super::Game,
+        saved: &super::replay::Boundaries,
+        slots: &[Option<u8>],
+        tick: i32,
+        last: bool,
+    ) -> Result<()> {
+        if let Some(origin) = self.first_present {
+            loop {
+                let wait = super::tick_wait(tick - 1, origin.elapsed());
+                self.poll(wait)?;
+                if super::tick_wait(tick - 1, origin.elapsed()).is_zero() {
+                    break;
+                }
+            }
+            if !last && super::tick_wait(tick, origin.elapsed()).is_zero() {
+                return Ok(());
+            }
+        }
+        let start = Instant::now();
+        loop {
+            let host = &mut self.host;
+            let (window, native, scene) = host.active.as_mut().unwrap();
+            let size: [u32; 2] = window.inner_size().into();
+            let current = &mut host.frames[0];
+            if !size.contains(&0)
+                && window.is_minimized() != Some(true)
+                && Viewports::for_views(&current.views).fits(size)
+            {
+                let screen = Screen {
+                    size,
+                    scale: scene.scale,
+                };
+                current.replace(tick, screen, || {
+                    saved.record(game, tick, slots, screen, host.budgets)
+                })?;
+                let before = scene.submissions;
+                scene.frame(current, size, Some((window, native)), &mut host.proof)?;
+                if scene.submissions != before {
+                    self.first_present.get_or_insert_with(Instant::now);
+                    return Ok(());
+                }
+            }
+            // Intermediate frames can be coalesced. A successful run must
+            // actually submit the first and final confirmed boundaries.
+            if tick != 0 && !last {
+                return Ok(());
+            }
+            if start.elapsed() >= Duration::from_secs(1) {
+                return Err(fault("incomplete_presentation").at(tick));
+            }
+            self.poll(Duration::from_millis(8))?;
+        }
+    }
+
+    pub fn finish_playback(self, slots: &[Option<u8>]) -> Result<Value> {
+        let elapsed = self
+            .first_present
+            .ok_or_else(|| fault("incomplete_presentation"))?
+            .elapsed();
+        let mut report = finish(self.host)?;
+        report["playback"] = json!({
+            "local_slots":slots.iter().flatten().collect::<Vec<_>>(),
+            "first_tick":0, "elapsed_us":elapsed.as_micros(),
+        });
+        Ok(report)
+    }
+}
+
+#[cfg(windows)]
+impl Desktop<'_> {
     pub fn seats(&mut self) -> &mut super::local::Seats {
         &mut self.host.local.as_mut().unwrap().1
     }
@@ -2529,25 +2653,16 @@ impl<'a> Desktop<'a> {
     }
 
     pub fn pump(&mut self, game: &mut super::Game, slots: &[Option<u8>]) -> Result<Duration> {
-        use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
         let host = &mut self.host;
         let local = host.local.as_mut().unwrap();
         if let Some((window, _, scene)) = &host.active {
             refresh(&mut host.frames[0], game, scene, window, &local.1, slots)?;
         }
-        if let PumpStatus::Exit(_) = self
-            .events
-            .pump_app_events(Some(Duration::from_millis(1)), host)
-        {
-            return Err(host
-                .failure
-                .take()
-                .unwrap_or_else(|| fault("window_closed")));
-        }
-        if host.active.is_none() {
+        self.poll(Duration::from_millis(1))?;
+        if self.host.active.is_none() {
             return Ok(Duration::ZERO);
         }
-        let (origin, seats) = host.local.as_mut().unwrap();
+        let (origin, seats) = self.host.local.as_mut().unwrap();
         let elapsed = origin.elapsed();
         seats.poll_pads(elapsed.as_nanos() as u64)?;
         Ok(elapsed)

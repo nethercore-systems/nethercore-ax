@@ -395,45 +395,6 @@ impl Inputs<'_> {
     }
 }
 
-// Index the GGRS cells by post-update tick. A correction replaces each
-// affected save before we read it. These are handles, never extra VM copies.
-#[derive(Default)]
-struct Boundaries {
-    cells: [Option<ggrs::GameStateCell<Checkpoint>>; MAX_PREDICTION + 1],
-}
-
-pub(super) type Picture = (Vec<View>, OwnedReservation);
-
-impl Boundaries {
-    fn remember(&mut self, first: Frame, requests: &[GgrsRequest<ax_core::Ax<Checkpoint>>]) {
-        for request in requests {
-            if let GgrsRequest::SaveGameState { cell, frame } = request
-                && *frame > first
-            {
-                self.cells[(*frame - 1) as usize % self.cells.len()] = Some(cell.clone());
-            }
-        }
-    }
-
-    fn record(
-        &self,
-        game: &mut Game,
-        tick: Frame,
-        slots: &[Option<u8>],
-        screen: Screen,
-        budgets: &Budgets,
-    ) -> Result<Picture> {
-        if tick + 1 == game.frame() {
-            return Ok(game.record_at(slots, screen, budgets)?);
-        }
-        let image = self.cells[tick as usize % self.cells.len()]
-            .as_ref()
-            .and_then(|cell| cell.data())
-            .ok_or_else(|| Failure::host("peer_checkpoint", "game"))?;
-        Ok(game.record_confirmed_at(tick, &image, slots, screen, budgets)?)
-    }
-}
-
 pub(super) fn execute<'a>(
     run: &mut Run<'a>,
     args: &[&str],
@@ -730,7 +691,7 @@ fn play<'a>(
         let mut sound = crate::audio::Output::new(&bank, budgets, Some(wire.slot), route, None)?;
         #[cfg(windows)]
         let mute = sound.as_ref().and_then(crate::audio::Output::mute);
-        let mut saved = Boundaries::default();
+        let mut saved = replay::Boundaries::default();
         let mut step = |request: PeerFrame<'_>, screen: Screen| -> Result<_> {
             #[cfg(not(windows))]
             let PeerFrame::Tick(sample) = request;
