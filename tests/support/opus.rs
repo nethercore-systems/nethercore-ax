@@ -525,13 +525,21 @@ fn catalog_work() {
     let (vm, _lease) = p.grant(Access::Read).unwrap();
     let list = || vm.run(|lua| lua.load("assert(project.list().assets.s254)").exec());
     list().unwrap();
-    fs::write(path, TONE).unwrap();
-    assert!(format!("{:?}", list().unwrap_err()).contains("Work"));
+    fs::write(&path, TONE).unwrap();
+    list().unwrap();
+    fs::write(&path, vec![0; TONE.len()]).unwrap();
+    vm.run(|lua| {
+        lua.load("local t,e=project.list() assert(not t and e.detail:find('a.opus',1,true))")
+            .exec()
+    })
+    .unwrap();
+    fs::write(&path, TONE).unwrap();
+    list().unwrap();
 
-    for (text, limit, ok) in [
-        (rows.clone(), 4000, true),
-        (rows.replacen("a.opus", "b.opus", 1), 4000, false),
-        (rows, 4900, false),
+    for (text, limit) in [
+        (rows.clone(), 4000),
+        (rows.replacen("a.opus", "b.opus", 1), 4000),
+        (rows, 4900),
     ] {
         project(&c.root, &text);
         let limits = Limits {
@@ -544,10 +552,10 @@ fn catalog_work() {
             lua.load("assert(project.list().assets.s254 == 'a.opus')")
                 .exec()
         });
-        assert_eq!(result.is_ok(), ok, "{result:?}");
-        if !ok {
-            assert!(format!("{result:?}").contains("Work"));
-        }
+        result.unwrap();
+        // The editor still bounds repeated native calls in a single script.
+        let result = vm.run(|lua| lua.load("for i=1,10 do assert(project.list()) end").exec());
+        assert!(format!("{result:?}").contains("Work"));
     }
 }
 

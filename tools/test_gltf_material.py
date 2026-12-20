@@ -788,9 +788,8 @@ class MaterialImport(unittest.TestCase):
             (0, valid_png[:33]+interrupted+valid_png[-12:], 'tEXt interrupts consecutive IDAT'),
             (0, valid_png[:33]+bad_crc+valid_png[33:], 'bad PNG CRC in tEXt'),
             (0, valid_png[:33]+chunk(b'tRNS', bytes(6))+valid_png[33:], 'PNG chunk tRNS'),
-            # The compressed data holds only four pixels. A 1K grid can
-            # reach inflate. A 4K grid plus its row tags exceeds workspace.
-            (0, png(BASE, (1024,1024)), 'zlib'), (0, png(BASE, (4096,4096)), 'workspace'),
+            # Neither declared grid matches the four compressed pixels.
+            (0, png(BASE, (1024,1024)), 'zlib'), (0, png(BASE, (4096,4096)), 'zlib'),
             (3, png(AO, (1,4)), 'grids'), (0, png(BASE, (2**32-1,2**32-1)), 'oversized'),
             (0, png(BASE, (1,1)), 'zlib'), (0, png(BASE)[:-1], 'truncated'),
             (0, png(None, filtered=b'\5'+bytes(17)), 'row filter'),
@@ -810,13 +809,11 @@ class MaterialImport(unittest.TestCase):
             reject('not a link')
             path.unlink()
             print('symlink refused')
-        remaining = (128<<20) - sum(p.stat().st_size for p in source.iterdir() if p.suffix in ('.gltf','.png','.bin'))
+        # One byte above the old combined source ceiling is still read
+        # as a PNG. Its content must fail without replacing the good ROM.
         with path.open('wb') as f:
-            f.truncate(remaining)
+            f.truncate((128 << 20) + 1)
         reject('PNG signature')
-        with path.open('ab') as f:
-            f.write(b'x')
-        reject('binary allowance')
         outside.replace(path)
 
 

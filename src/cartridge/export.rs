@@ -1,7 +1,7 @@
 //! Offline single-entry development export. Never evaluate project code.
 use super::{
     IdError, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES,
-    budget::{Budgets, Pool},
+    budget::{Budgets, Pool, RESIDENT_BYTES},
     check_id, check_packaged_size, mesh, model,
     reader::check_text,
     scene, valid_counts, valid_id, valid_sizes,
@@ -21,6 +21,9 @@ use toml_edit::{Document, Item};
 
 pub mod document;
 mod gltf;
+mod memory;
+pub use memory::import_memory;
+use memory::workspace;
 mod modules;
 pub use modules::SourceMap;
 mod publication;
@@ -462,6 +465,15 @@ impl Build {
     /// The caller chooses the destination, never the manifest. Stage beside it so
     /// a single rename commits the result; never delete the previous ROM first.
     pub fn publish(&self, output: &Path) -> Result<(), String> {
+        self.publish_after(output, || Ok(()))
+    }
+
+    /// Recheck a live source project after staging and before the atomic rename.
+    pub fn publish_after(
+        &self,
+        output: &Path,
+        verify: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         check_packaged_size(&self.bytes).map_err(|e| e.to_string())?;
         // Check a fresh installation before opening the output.
         let budgets = Budgets::new(0);
@@ -472,7 +484,7 @@ impl Build {
             .reserve(Pool::PlannedGraphics, self.report.planned_graphics())
             .map_err(|_| "planned graphics budget exceeded; simplify the mesh")?;
         publication::output_file(output)?;
-        publication::replace(output, &self.bytes, true, |s| s, || Ok(()))
+        publication::replace(output, &self.bytes, true, |s| s, verify)
     }
 }
 
@@ -511,12 +523,24 @@ fn source_folder(root: &Path, relative: &Path) -> Result<PathBuf, &'static str> 
 /// Read at most limit + 1 bytes so callers can reject oversized inputs.
 /// Use a logical label, never the host path, in Workshop and CLI diagnostics.
 pub fn read_input(path: &Path, label: impl fmt::Display, limit: usize) -> Result<Vec<u8>, String> {
-    with_input(path, label, |file| {
-        let mut bytes = Vec::new();
-        file.take((limit as u64).saturating_add(1))
-            .read_to_end(&mut bytes)?;
-        Ok(bytes)
-    })
+    with_input(path, label, |file| buffer_input(file, limit))
+}
+
+// Allocate for the open file, never for the grant. A short read or growth
+// within the grant is a changed input, not an invitation to keep buffering.
+fn buffer_input(file: File, limit: usize) -> io::Result<Vec<u8>> {
+    let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+    let size = len.min(limit.saturating_add(1));
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size.saturating_add(1))
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    let read = size.saturating_add(1).min(limit.saturating_add(1));
+    file.take(read as u64).read_to_end(&mut bytes)?;
+    if bytes.len() != size {
+        return Err(io::Error::other("file changed during import"));
+    }
+    Ok(bytes)
 }
 
 /// Same file checks and extra byte as read_input, without retaining the file.
@@ -563,6 +587,7 @@ fn with_input<T>(
         return Err(format!("{label}: {action}"));
     }
     let file = File::open(path).map_err(read_error)?;
+    document::opened(path, &file);
     read(file).map_err(read_error)
 }
 
@@ -573,16 +598,8 @@ fn source_path(project: &Path, name: &str) -> Result<PathBuf, Diagnostic> {
     Ok(folder.join(path.file_name().ok_or("Invalid source path")?))
 }
 
-fn read_bytes(project: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Diagnostic> {
-    let file = source_path(project, name)?;
-    let bytes = read_input(&file, format_args!("{name}:1"), limit)
-        .map_err(|detail| Diagnostic::new("io", detail))?;
-    document::observe(project, name, &bytes)?;
-    Ok(bytes)
-}
-
 fn artwork_file(project: &Path, name: &str, kind: &str, cap: usize) -> Result<Vec<u8>, Diagnostic> {
-    read_artwork(project, name, 0..=cap, |_| {
+    read_sized(project, name, 0..=cap, Default::default(), |_| {
         Diagnostic::new(
             "limit",
             format!(
@@ -593,31 +610,28 @@ fn artwork_file(project: &Path, name: &str, kind: &str, cap: usize) -> Result<Ve
     })
 }
 
-fn read_artwork(
+fn read_sized(
     project: &Path,
     name: &str,
     sizes: std::ops::RangeInclusive<usize>,
+    work: document::Work,
     wrong_size: impl FnOnce(usize) -> Diagnostic,
 ) -> Result<Vec<u8>, Diagnostic> {
     let path = source_path(project, name)?;
     // Reject a known mismatch before buffering. Check again after reading
     // in case the file changed between the metadata and the last byte.
     let bytes = with_input(&path, format_args!("{name}:1"), |file| {
-        let bound = *sizes.end() as u64 + 1;
+        let bound = (*sizes.end() as u64).saturating_add(1);
         let len = file.metadata()?.len().min(bound) as usize;
         if !sizes.contains(&len) {
             return Ok(Err(len));
         }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(len + 1)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        file.take(bound).read_to_end(&mut bytes)?;
-        Ok(if sizes.contains(&bytes.len()) {
-            Ok(bytes)
-        } else {
-            Err(bytes.len())
-        })
+        work.reserve(len).map_err(io::Error::other)?;
+        let bytes = buffer_input(file, len)?;
+        if bytes.len() != len {
+            return Err(io::Error::other("file changed during import"));
+        }
+        Ok(Ok(bytes))
     })
     .map_err(|detail| Diagnostic::new("io", detail))?
     .map_err(wrong_size)?;
@@ -635,32 +649,25 @@ fn mesh_json(project: &Path, name: &str, cap: usize) -> Result<String, Diagnosti
 }
 
 fn limited_input(project: &Path, name: &str, limit: usize) -> Result<String, Diagnostic> {
-    let text = utf8(name, read_bytes(project, name, limit)?)?;
-    if text.len() > limit {
-        return Err(Diagnostic::new(
-            "limit",
-            format!("{name}: input exceeds host allowance"),
-        ));
-    }
-    Ok(text)
+    let bytes = read_sized(project, name, 0..=limit, Default::default(), |_| {
+        Diagnostic::new("limit", format!("{name}: input exceeds host allowance"))
+    })?;
+    utf8(name, bytes)
 }
-
-// Import work stays bounded independently of installed cartridge capacity.
-const IMPORT_WORKSPACE: usize = 128 << 20;
 
 fn pack_atlases(
     project: &Path,
     inputs: &[(u32, String)],
-    remaining: &mut usize,
+    limit: usize,
     mut output: Option<(&mut Vec<u8>, &mut Vec<AtlasCost>)>,
 ) -> Result<usize, Diagnostic> {
     let mut total = 0;
+    let memory = workspace();
     for (id, name) in inputs {
-        let bytes = artwork_file(project, name, "atlas", *remaining)?;
-        *remaining -= bytes.len();
+        let bytes = artwork_file(project, name, "atlas", limit)?;
         let mut grid = None;
         // Atlas pixels are stored raw.
-        let workspace = IMPORT_WORKSPACE - total;
+        let workspace = memory.saturating_sub(total);
         let pixels = gltf::png::decode(&bytes, &mut grid, workspace, MAX_PACKAGED_BYTES)
             .map_err(|e| format!("{name}: {e}"))?;
         let [w, h] = grid.unwrap();
@@ -704,7 +711,7 @@ pub struct SourceLimits {
     pub input_bytes: usize,
     pub code_bytes: usize,
     pub extra_media: usize,
-    /// Combined mesh, sidecar, sky and atlas inputs, independent of buffered audio.
+    /// One mesh and its sidecars, or one sky face or atlas.
     pub artwork_bytes: usize,
     /// Streaming PCM can be larger than the buffered media allowance.
     pub pcm_bytes: usize,
@@ -723,8 +730,15 @@ impl From<usize> for SourceLimits {
 }
 
 impl SourceLimits {
-    pub fn artwork_budget(self) -> usize {
-        self.artwork_bytes.min(document::INPUT_TOTAL)
+    // File grants are maxima for simultaneous input, not a tally of files
+    // already processed. Never buffer more than the host can currently grant.
+    fn bounded(mut self) -> Self {
+        let memory = workspace();
+        self.input_bytes = self.input_bytes.min(memory);
+        self.code_bytes = self.code_bytes.min(memory);
+        self.artwork_bytes = self.artwork_bytes.min(memory);
+        self.extra_media = self.extra_media.min(memory - self.input_bytes);
+        self
     }
 
     pub fn media_bytes(self) -> usize {
@@ -734,7 +748,7 @@ impl SourceLimits {
 
 /// Apply the host's input allowance in addition to format and compiler limits.
 pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Result<Build, String> {
-    let mut limits = limits.into();
+    let limits = limits.into().bounded();
     let limit = limits.input_bytes;
     let config = limited_input(project, "ax.toml", limit).map_err(|e| e.detail)?;
     let Declarations {
@@ -765,32 +779,27 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     let (streams, samples) = streams::process(
         project,
         &streams,
-        &mut limits,
+        limits,
         Some((&mut audio, &mut effects)),
         document::Work::default(),
     )
     .map_err(|e| e.detail)?;
-    let trackers = trackers::pack(project, trackers, limit, &mut modules)?;
-    let mut remaining = limits.artwork_budget().min(document::remaining_input());
+    let trackers = trackers::pack(project, trackers, limits.media_bytes(), &mut modules)?;
+    let artwork = limits.artwork_bytes;
     let mut environments = Vec::new();
-    let skies = skies::pack(project, &skies, &mut remaining, Some(&mut environments))
-        .map_err(|e| e.detail)?;
+    let skies =
+        skies::pack(project, &skies, artwork, Some(&mut environments)).map_err(|e| e.detail)?;
     let mut sheets = Vec::new();
     let mut costs = Vec::new();
-    let atlas_bytes = pack_atlases(
-        project,
-        &atlases,
-        &mut remaining,
-        Some((&mut sheets, &mut costs)),
-    )
-    .map_err(|e| e.detail)?;
+    let atlas_bytes = pack_atlases(project, &atlases, artwork, Some((&mut sheets, &mut costs)))
+        .map_err(|e| e.detail)?;
 
     let mut meshes = Vec::new();
     let mut primitives = Vec::new();
     let mut directory = Vec::new();
     for input in mesh {
         let report = input
-            .export(project, &mut remaining, &mut primitives, &mut directory)
+            .export(project, artwork, &mut primitives, &mut directory)
             .map_err(|e| e.detail)?;
         meshes.push(report);
     }
@@ -962,16 +971,8 @@ impl MeshInput {
         }
     }
 
-    fn charge(&self, remaining: &mut usize, original: usize) -> Result<(), String> {
-        *remaining = remaining.checked_sub(original).ok_or_else(|| {
-            format!("{}: combined mesh sources require {original} bytes; {remaining} bytes remain in the import allowance; reduce source size", self.name())
-        })?;
-        Ok(())
-    }
-
-    fn prepare(&self, root: &Path, remaining: &mut usize) -> Result<Prepared, Diagnostic> {
-        let (input, original) = self.load(root, *remaining)?;
-        self.charge(remaining, original)?;
+    fn prepare(&self, root: &Path, limit: usize) -> Result<Prepared, Diagnostic> {
+        let (input, _) = self.load(root, limit)?;
         let error = |why| format!("{}: {why}", self.name());
         let mut directory = Vec::new();
         if let Some(model) = input.model {
@@ -989,12 +990,11 @@ impl MeshInput {
     fn export(
         &self,
         root: &Path,
-        remaining: &mut usize,
+        limit: usize,
         sections: &mut Vec<Vec<u8>>,
         directory: &mut Vec<u8>,
     ) -> Result<MeshReport, Diagnostic> {
-        let (input, original) = self.load(root, *remaining)?;
-        self.charge(remaining, original)?;
+        let (input, original) = self.load(root, limit)?;
         let error = |why| format!("{}: {why}", self.name());
         let grouped = input.model.is_some();
         if let Some(model) = input.model {

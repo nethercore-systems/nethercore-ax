@@ -28,6 +28,15 @@ pub(super) struct Input {
     mono: Option<bool>,
 }
 
+impl Input {
+    pub(super) fn section(&self) -> &'static str {
+        match self.target {
+            Target::Sample(_) => "samples",
+            Target::Stream(..) => "streams",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
     Stream(Usage, Option<i32>),
@@ -228,7 +237,28 @@ struct Recording {
     packets: Vec<u8>,
 }
 
+const MEMORY: &str = "not enough import memory for recording";
+
 impl Recording {
+    fn storage(&self) -> usize {
+        self.offsets.capacity() + self.packets.capacity()
+    }
+
+    fn push(&mut self, packet: &[u8], available: usize) -> Result<(), &'static str> {
+        // Include the final offset. A passthrough track has no PCM work to
+        // charge, but both its index and its packets stay live during packing.
+        let size = self.offsets.len() + 8 + self.packets.len() + packet.len();
+        if size > available || size > u32::MAX as usize {
+            return Err(MEMORY);
+        }
+        self.offsets.try_reserve(8).map_err(|_| MEMORY)?;
+        self.packets.try_reserve(packet.len()).map_err(|_| MEMORY)?;
+        self.offsets
+            .extend((self.packets.len() as u32).to_le_bytes());
+        self.packets.extend_from_slice(packet);
+        Ok(())
+    }
+
     // An Opus source used as a short effect needs the audible PCM region,
     // with the header pre-skip and final granule applied once.
     fn decode(&self, budget: &mut usize) -> Result<wav::Wave, &'static str> {
@@ -238,6 +268,9 @@ impl Recording {
         *budget = budget
             .checked_sub((self.offsets.len() / 4 - 1) * STEP as usize * channels * 2)
             .ok_or("source decode allowance exceeded")?;
+        if *budget < self.storage() {
+            return Err(MEMORY);
+        }
         let mut pcm = Vec::new();
         pcm.try_reserve_exact(len)
             .map_err(|_| "cannot allocate decoded sample")?;
@@ -279,6 +312,15 @@ impl Recording {
 enum Source {
     Passthrough(Recording),
     Wave(wav::Wave),
+}
+
+impl Source {
+    fn storage(&self) -> usize {
+        match self {
+            Source::Wave(w) => w.storage(),
+            Source::Passthrough(rec) => rec.storage(),
+        }
+    }
 }
 
 // Feed exact pages to the upstream reader. No resynchronization, multiplexing,
@@ -360,8 +402,7 @@ fn parse(mut bytes: &[u8], budget: &mut usize) -> Result<Source, &'static str> {
                 _ => {
                     opus::packet(b, out.channels)?;
                     decoded = decoded.checked_add(STEP).ok_or("Opus duration overflow")?;
-                    out.offsets.extend((out.packets.len() as u32).to_le_bytes());
-                    out.packets.extend_from_slice(b);
+                    out.push(b, *budget)?;
                 }
             }
         }
@@ -454,8 +495,7 @@ impl fmt::Display for StreamReport {
 fn read_source(
     root: &Path,
     input: &Input,
-    limits: &mut super::SourceLimits,
-    remaining: &mut usize,
+    limits: super::SourceLimits,
     decoded: &mut usize,
     catalog: bool,
     meter: document::Work,
@@ -472,20 +512,18 @@ fn read_source(
         Ok((file, len, tag == *b"RIFF"))
     })
     .map_err(|detail| Diagnostic::new("io", detail))?;
-    let base = if pcm {
-        limits.pcm_bytes.max(limits.input_bytes)
+    let limit = if pcm {
+        limits.pcm_bytes.max(limits.media_bytes())
     } else {
-        limits.input_bytes
+        limits.media_bytes()
     };
-    if len > (*remaining).min(limits.media_bytes().max(base)) as u64 {
+    if len > limit as u64 {
         return Err(Diagnostic::new(
             "limit",
             "recording exceeds input allowance; shorten audio",
         ));
     }
     let size = len as usize;
-    limits.extra_media -= size.saturating_sub(base);
-    *remaining -= size;
     let source = if pcm {
         Source::Wave(wav::Wave::open(
             file,
@@ -495,20 +533,20 @@ fn read_source(
             meter,
         )?)
     } else {
-        meter.reserve(size.max(limits.input_bytes))?;
-        let mut data = Vec::new();
-        file.take(len + 1)
-            .read_to_end(&mut data)
-            .map_err(|_| "recording read failed")?;
+        meter.reserve(size)?;
+        *decoded = decoded.checked_sub(size).ok_or(MEMORY)?;
+        let data = super::buffer_input(file, size).map_err(|_| "recording read failed")?;
         if data.len() != size {
             return Err("recording changed during import; retry".into());
         }
         document::observe(root, name, &data)?;
-        if data.starts_with(b"OggS") {
+        let source = if data.starts_with(b"OggS") {
             parse(&data, decoded)?
         } else {
             Source::Wave(compressed::read(&data, decoded)?)
-        }
+        };
+        *decoded += size;
+        source
     };
     Ok((source, size))
 }
@@ -519,7 +557,7 @@ fn read_source(
 pub(super) fn process(
     root: &Path,
     inputs: &Inputs,
-    limits: &mut super::SourceLimits,
+    limits: super::SourceLimits,
     mut output: Option<(&mut Vec<u8>, &mut Vec<u8>)>,
     meter: document::Work,
 ) -> Result<(StreamReport, SampleReport), Diagnostic> {
@@ -532,16 +570,21 @@ pub(super) fn process(
         .iter()
         .filter(|(_, input)| matches!(input.target, Target::Sample(_)));
     let count = streams.clone().count();
-    let mut sources = BTreeMap::new();
+    // Leave space for the IDs before the unique payloads so sealing never
+    // has to copy an entire soundtrack into a second allocation.
+    let directory = streams.clone().map(|(id, _)| 11 + id.len()).sum::<usize>();
+    let mut sources: BTreeMap<_, (Source, usize)> = BTreeMap::new();
     let ordered = streams.chain(samples);
     let last: BTreeMap<_, _> = ordered.clone().map(|(id, item)| (&item.name, id)).collect();
-    let mut work = super::IMPORT_WORKSPACE / (2 * STEP as usize);
-    let mut remaining = document::INPUT_TOTAL;
-    let mut decoded = super::IMPORT_WORKSPACE;
+    // Encoding work is counted in blocks, separately from buffered decode memory.
+    let mut work = (128 << 20) / (2 * STEP as usize);
+    let workspace = super::workspace();
+    let mut retained = 0;
     if let Some((streams, effects)) = &mut output {
         if count > 0 {
             streams.extend([0; 4]);
             streams.push(count as u8);
+            streams.resize(5 + directory, 0);
         }
         if count < inputs.len() {
             effects.extend([0; 4]);
@@ -551,33 +594,29 @@ pub(super) fn process(
     }
     for (id, input) in ordered {
         let name = &input.name;
-        let table = if matches!(input.target, Target::Sample(_)) {
-            "samples"
-        } else {
-            "streams"
-        };
-        let error = |why: &str| Diagnostic::at(table, id, name, why);
-        let prior_decode = decoded;
+        let error = |why: &str| Diagnostic::at(input.section(), id, name, why);
+        let entry = sources.entry(name);
+        if let Entry::Occupied(cached) = &entry {
+            retained -= cached.get().0.storage();
+        }
+        let packed = output.as_ref().map_or(0, |(v, s)| v.len() + s.len());
+        let prior_decode = workspace
+            .checked_sub(retained + packed)
+            .ok_or_else(|| error(MEMORY))?;
+        let mut decoded = prior_decode;
         let mut original = 0;
-        let (source, size) = match sources.entry(name) {
+        let (source, size) = match entry {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => {
-                let loaded = read_source(
-                    root,
-                    input,
-                    limits,
-                    &mut remaining,
-                    &mut decoded,
-                    output.is_none(),
-                    meter,
-                )
-                .map_err(|e| {
-                    let mut diagnostic = error(&e.detail);
-                    if e.code == "limit" {
-                        diagnostic.code = e.code;
-                    }
-                    diagnostic
-                })?;
+                let loaded =
+                    read_source(root, input, limits, &mut decoded, output.is_none(), meter)
+                        .map_err(|e| {
+                            let mut diagnostic = error(&e.detail);
+                            if e.code == "limit" {
+                                diagnostic.code = e.code;
+                            }
+                            diagnostic
+                        })?;
                 original = loaded.1;
                 e.insert(loaded)
             }
@@ -604,6 +643,7 @@ pub(super) fn process(
             }
             Target::Stream(..) => {
                 music.report.decode_work_bytes += prior_decode - decoded;
+                let available = workspace.saturating_sub(retained + packed + source.storage());
                 music
                     .write(
                         input,
@@ -611,7 +651,7 @@ pub(super) fn process(
                         source,
                         &mut work,
                         original,
-                        output.as_mut().map(|(v, _)| &mut **v),
+                        output.as_mut().map(|(v, _)| (&mut **v, available)),
                     )
                     .map_err(error)?
             }
@@ -621,12 +661,24 @@ pub(super) fn process(
         }
         if last[name] == id {
             sources.remove(name);
+        } else {
+            // Later stream IDs use the recipe row. Only an effect still
+            // needs the original packets to decode its PCM.
+            if matches!(inputs[last[name]].target, Target::Stream(..))
+                && let Source::Passthrough(rec) = source
+            {
+                rec.offsets = Vec::new();
+                rec.packets = Vec::new();
+            }
+            retained += source.storage();
         }
     }
     let mut report = music.report;
     let mut samples = effects.report;
     if let Some((v, s)) = output {
-        v.extend(music.bodies);
+        if count > 0 {
+            v[5..5 + directory].copy_from_slice(&music.directory);
+        }
         report.stored = seal(v);
         report.resident = report.stored.saturating_sub(32);
         samples.stored = seal(s);
@@ -652,7 +704,7 @@ struct OpusPack<'a> {
     report: StreamReport,
     recipes: BTreeMap<(&'a String, Option<i32>, bool), Row<'a>>,
     unique: BTreeMap<[u8; 32], Row<'a>>,
-    bodies: Vec<u8>,
+    directory: Vec<u8>,
 }
 
 impl<'a> OpusPack<'a> {
@@ -663,7 +715,7 @@ impl<'a> OpusPack<'a> {
         source: &mut Source,
         work: &mut usize,
         original: usize,
-        output: Option<&mut Vec<u8>>,
+        mut output: Option<(&mut Vec<u8>, usize)>,
     ) -> Result<Option<[u8; 32]>, &'static str> {
         let Target::Stream(usage, bitrate) = input.target else {
             unreachable!()
@@ -698,17 +750,23 @@ impl<'a> OpusPack<'a> {
                 let rec = match source {
                     Source::Passthrough(rec) => &*rec,
                     Source::Wave(wave) => {
-                        converted = wave.convert(key.1.unwrap(), key.2, work, output.is_some())?;
-                        if output.is_some() {
+                        converted = wave.convert(
+                            key.1.unwrap(),
+                            key.2,
+                            work,
+                            output.as_ref().map(|f| f.1),
+                        )?;
+                        if let Some((_, available)) = &mut output {
+                            *available = available.saturating_sub(converted.storage());
                             fingerprint = wave.finish()?;
                         }
                         &converted
                     }
                 };
-                e.insert(if output.is_none() {
-                    (0, id, rec.frames)
+                e.insert(if let Some((bytes, available)) = &mut output {
+                    store(rec, id, &mut cost, &mut self.unique, bytes, *available)?
                 } else {
-                    store(rec, id, &mut cost, &mut self.unique, &mut self.bodies)
+                    (0, id, rec.frames)
                 })
             }
         };
@@ -718,7 +776,8 @@ impl<'a> OpusPack<'a> {
         if owner != id {
             cost.alias = Some(owner.clone());
         }
-        if let Some(v) = output {
+        if output.is_some() {
+            let v = &mut self.directory;
             v.push(id.len() as u8);
             v.extend(id.as_bytes());
             v.extend([index, usage as u8]);
@@ -736,7 +795,8 @@ fn store<'a>(
     cost: &mut RecordingCost,
     unique: &mut BTreeMap<[u8; 32], Row<'a>>,
     bodies: &mut Vec<u8>,
-) -> Row<'a> {
+    available: usize,
+) -> Result<Row<'a>, &'static str> {
     let count = rec.offsets.len() / 4 - 1;
     let mut header = vec![rec.channels];
     header.extend(rec.skip.to_le_bytes());
@@ -748,13 +808,22 @@ fn store<'a>(
         .chain_update(&rec.packets)
         .finalize();
     let next = unique.len() as u8;
-    *unique.entry(key.into()).or_insert_with(|| {
-        cost.index = rec.offsets.len();
-        cost.packets = rec.packets.len();
-        bodies.extend(((header.len() + cost.index + cost.packets) as u32).to_le_bytes());
-        bodies.extend(header);
-        bodies.extend(&rec.offsets);
-        bodies.extend(&rec.packets);
-        (next, id, rec.frames)
-    })
+    let entry = match unique.entry(key.into()) {
+        Entry::Occupied(e) => return Ok(*e.get()),
+        Entry::Vacant(e) => e,
+    };
+    cost.index = rec.offsets.len();
+    cost.packets = rec.packets.len();
+    let length = header.len() + cost.index + cost.packets;
+    if length + 4 > available {
+        return Err(MEMORY);
+    }
+    bodies
+        .try_reserve_exact(length + 4 + 32)
+        .map_err(|_| MEMORY)?;
+    bodies.extend((length as u32).to_le_bytes());
+    bodies.extend(header);
+    bodies.extend(&rec.offsets);
+    bodies.extend(&rec.packets);
+    Ok(*entry.insert((next, id, rec.frames)))
 }

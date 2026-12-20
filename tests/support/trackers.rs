@@ -320,17 +320,18 @@ fn review_catalog_work() {
     check(&config, 8192, true);
     check(config.split_once("id8").unwrap().0, 1 << 20, true);
     check(&config, 1 << 20, true);
-    // Two 4,900-unit inputs leave room for nine entries, not 255.
+    // A cached module costs one file check even when 255 IDs share it.
     check(&config, 4900 * 1024, true);
     let mut many = config.clone();
     for i in 9..255 {
         many.push_str(&format!("id{i}='s0.it'\n"));
     }
-    check(&many, 4900 * 1024, false);
+    check(&many, 4900 * 1024, true);
+    check(&many, 10_001 * 1024, false);
     for i in 1..9 {
         config = config.replace(&format!("id{i}='s0"), &format!("id{i}='s{i}"));
     }
-    check(&config, 1 << 20, false);
+    check(&config, 1 << 20, true);
 }
 
 #[test]

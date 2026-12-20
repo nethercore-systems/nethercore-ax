@@ -809,7 +809,11 @@ fn gltf_packed_export_and_recovery() {
         ("\"byteLength\": 84", "\"byteLength\": 85", "byteLength"),
         ("\"byteLength\": 84", "\"byteLength\": 80", "padding"),
         ("\"byteLength\": 84", "\"byteLength\": 83", "bufferView"),
-        ("\"byteLength\": 84", "\"byteLength\": 134217729", "exceeds"),
+        (
+            "\"byteLength\": 84",
+            "\"byteLength\": 134217729",
+            "byteLength",
+        ),
     ] {
         reject(&glb::pack(&text.replace(from, to), data), why);
     }
@@ -953,7 +957,11 @@ fn gltf_static_mesh_export_and_recovery() {
         ("\"byteOffset\": 60", "\"byteOffset\": 64", "bufferView"),
         ("\"byteOffset\": 60", "\"byteOffset\": 59", "alignment"),
         ("\"byteOffset\": 60", "\"byteOffset\": 56", "overlapping"),
-        ("\"byteLength\": 84", "\"byteLength\": 134217729", "exceeds"),
+        (
+            "\"byteLength\": 84",
+            "\"byteLength\": 134217729",
+            "byteLength",
+        ),
     ] {
         fs::write(&asset, text.replacen(key, replacement, 1)).unwrap();
         reject(reason);
@@ -1013,11 +1021,16 @@ fn gltf_static_mesh_export_and_recovery() {
         fs::write(&asset, text.replace("mesh.bin", uri)).unwrap();
         reject("disallowed buffer URI");
     }
-    File::create(&asset)
-        .unwrap()
-        .set_len((128 << 20) + 1)
+    // An explicit caller grant still bounds one complete source bundle.
+    File::create(&asset).unwrap().set_len(8193).unwrap();
+    let error = ax_core::cartridge::export::build_with_limit(&dir, 8192)
+        .err()
         .unwrap();
-    reject("exceeds");
+    assert!(
+        error.contains("exceeds JSON allowance of 8192 bytes"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&output).unwrap(), good);
     fs::write(&asset, text).unwrap();
     fs::remove_file(&buffer).unwrap();
     reject("mesh.bin:1: missing; restore file");

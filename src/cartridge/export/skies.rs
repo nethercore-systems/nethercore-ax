@@ -1,5 +1,5 @@
 //! Convert named cube faces at export. Nothing in this module runs in Game.
-use super::{Diagnostic, IMPORT_WORKSPACE, artwork_file, asset_path, gltf};
+use super::{Diagnostic, artwork_file, asset_path, gltf};
 use crate::cartridge::sky;
 use assetc_ibl::Level;
 use sha2::{Digest, Sha256};
@@ -54,13 +54,14 @@ pub(super) struct SkyCost {
 pub(super) fn pack(
     project: &Path,
     inputs: &Inputs,
-    remaining: &mut usize,
+    limit: usize,
     output: Option<&mut Vec<u8>>,
 ) -> Result<SkyReport, Diagnostic> {
     let mut report = SkyReport::default();
     if inputs.is_empty() {
         return Ok(report);
     }
+    let memory = super::workspace();
     let mut directory = Vec::new();
     // The sharp level already holds every decoded face. Reuse its range for
     // repeated paths, including references from later skies in the same ROM.
@@ -69,9 +70,9 @@ pub(super) fn pack(
     for (id, names) in inputs {
         let mut grid = None;
         let before = report.original;
-        let workspace = IMPORT_WORKSPACE - report.pixels;
+        let workspace = memory.saturating_sub(report.pixels);
         // Two linear mip chains plus the baker's temporary face buffers.
-        let face_limit = workspace / (6 * 4 * 3);
+        let face_limit = (workspace / (6 * 4 * 3)).min(super::RESIDENT_BYTES / 6);
         for (i, path) in names.iter().enumerate() {
             let error =
                 |e: &str| Diagnostic::located("skies", Some(id), FACES[i], format!("{path}: {e}"));
@@ -88,8 +89,7 @@ pub(super) fn pack(
                 }
                 continue;
             }
-            let source = artwork_file(project, path, "sky", *remaining)?;
-            *remaining -= source.len();
+            let source = artwork_file(project, path, "sky", limit)?;
             report.original += source.len();
             let face = gltf::png::decode(&source, &mut grid, workspace, face_limit)
                 .map_err(|why| error(&why))?;

@@ -1,5 +1,5 @@
 //! One bounded authoring path. Never give a document URI to the filesystem.
-use super::{Diagnostic, Imported, artwork_file, mesh, mesh_json, read_artwork};
+use super::{Diagnostic, Imported, artwork_file, mesh, mesh_json, read_sized};
 use crate::cartridge::{model, skin};
 use glam::{DAffine3, DQuat, DVec3};
 use gltf::{
@@ -343,7 +343,7 @@ impl Document {
                 .collect();
         }
         let mut owners = vec![None; paints.len()];
-        let mut remaining = super::IMPORT_WORKSPACE;
+        let mut remaining = super::workspace().min(super::RESIDENT_BYTES);
         let mut parts = Vec::new();
         for (mesh, raw) in self.inner.meshes().zip(&self.meshes) {
             for (index, (primitive, p)) in mesh.primitives().zip(&raw.primitives).enumerate() {
@@ -524,7 +524,7 @@ where
 fn packed_source(bytes: &[u8]) -> Result<gltf::Glb<'_>, String> {
     // 1.4 subtracts the header size before validating the declared length.
     let header = bytes.first_chunk::<12>().ok_or("truncated GLB header")?;
-    if header[8..] != (bytes.len() as u32).to_le_bytes() {
+    if u32::from_le_bytes(header[8..].try_into().unwrap()) as usize != bytes.len() {
         return Err("GLB length does not match file".into());
     }
     let glb = gltf::Glb::from_slice(bytes).map_err(|e| match e {
@@ -610,22 +610,30 @@ pub(super) fn load(
                 "disallowed buffer URI; use mesh.bin beside the glTF",
             ));
         }
-        sidecar = read_artwork(root, BUFFER, length..=length, |observed| {
-            let why = if observed < length {
-                format!("truncated ({observed} bytes)")
-            } else {
-                format!("oversized (at least {observed} bytes)")
-            };
-            invalid(&format!(
-                "{BUFFER} {why}; restore the matching file: buffers[0].byteLength requires exactly {length} bytes"
-            ))
-        })?;
+        sidecar = read_sized(
+            root,
+            BUFFER,
+            length..=length,
+            Default::default(),
+            |observed| {
+                let why = if observed < length {
+                    format!("truncated ({observed} bytes)")
+                } else {
+                    format!("oversized (at least {observed} bytes)")
+                };
+                invalid(&format!(
+                    "{BUFFER} {why}; restore the matching file: buffers[0].byteLength requires exactly {length} bytes"
+                ))
+            },
+        )?;
         (sidecar.as_slice(), text.len() + length)
     };
     let (source, external) = doc
         .prepare(text, data, root, limit - original, retain)
         .map_err(|e| Diagnostic::new(e.code, format!("{name}: {}", e.detail)))?;
-    original += external;
+    original = original
+        .checked_add(external)
+        .ok_or("source size overflow")?;
     Ok((source, original))
 }
 

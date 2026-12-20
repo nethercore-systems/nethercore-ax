@@ -86,6 +86,32 @@ fn gltf_input_limits_match_catalog_and_export() {
         "buffers[0].byteLength 84 exceeds 83 bytes; reduce the buffer and update byteLength",
     );
     let original = build_with_limit(&dir, total).unwrap();
+    // Two independent models fit one at a time. Each still needs room for
+    // its own JSON and BIN together.
+    for name in ["pickup", "spare"] {
+        let folder = dir.join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("mesh.gltf"), &padded).unwrap();
+        fs::write(folder.join("mesh.bin"), data).unwrap();
+    }
+    let pair = RECORDS.replacen("mesh = \"pickup\"", "", 1)
+        + "\n[meshes]\npickup='pickup/mesh.gltf'\nspare='spare/mesh.gltf'\n";
+    fs::write(dir.join("ax.toml"), pair).unwrap();
+    let project = open(total).unwrap();
+    let (vm, _lease) = project.grant(Access::Edit).unwrap();
+    run(
+        &vm,
+        "local m=assert(project.list()).assets assert(m.pickup and m.spare)",
+    );
+    assert_eq!(
+        build_with_limit(&dir, total).unwrap().report().meshes.len(),
+        2
+    );
+    fs::write(
+        dir.join("ax.toml"),
+        format!("mesh_source='mesh.gltf'\n{RECORDS}"),
+    )
+    .unwrap();
     reject(
         8192,
         "limit",
@@ -234,10 +260,18 @@ fn catalog_console(source: &str) -> String {
         assert_eq!(hash(&cart), good);
         fs::remove_file(asset).unwrap();
     } else {
-        // A same-length replacement must invalidate a cached sidecar.
+        // Restoring the modification time must not disguise a same-size edit.
+        let sidecar = dir.join("mesh.bin");
+        let time = fs::metadata(&sidecar).unwrap().modified().unwrap();
         let mut other = *data;
         other[0] ^= 1;
-        fs::write(dir.join("mesh.bin"), other).unwrap();
+        fs::write(&sidecar, other).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&sidecar)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
         run(
             &vm,
             "local t,e=project.list(); assert(not t and e.code=='invalid' and e.detail:find('mesh.bin changed',1,true))",
