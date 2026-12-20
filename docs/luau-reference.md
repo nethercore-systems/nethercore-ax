@@ -461,7 +461,7 @@ In Blender, give the moving objects, attachments and NLA tracks distinct names. 
 crane = "crane/mesh.glb"
 ```
 
-Use `[models]` to keep the pivot and hierarchy even for one object. A rigid glTF or GLB under `[meshes]` with several meshes, primitives, branches or node animations also becomes a model. A simple static chain under `[meshes]` keeps its baked transform. Choose IDs distinct from other [mesh, model and audio IDs](#play-samples-in-update). For an animated character, use [one skin across the weighted parts](#bind-a-motion). Keep rigid props separate and attach them in draw.
+Use `[models]` to keep the pivot and hierarchy even for one object. A rigid glTF or GLB under `[meshes]` with several meshes, primitives, branches or node animations also becomes a model. A simple static chain under `[meshes]` keeps its baked transform. Choose IDs distinct from other [mesh, model and audio IDs](#play-samples-in-update). For an animated character, use [one skin across the weighted parts](#bind-a-motion). A rigid prop can stay on the character. Keep a separate asset for gear you swap in draw.
 
 ```luau
 -- Inside draw, using the track names from Winch.
@@ -517,6 +517,8 @@ ax.model("clerk", otherWorld, {
 ### Bind a motion
 
 Declare the character once in `[meshes]`. A body, coat and boots can use separate meshes or material primitives on one glTF skin. Each call draws every piece with the same pose. Use `ax.mesh("runner", world)` to draw at rest, even before you have any clips. Omit the material or pass `nil` to keep each part’s paint. Each part owns its image layers, so a whole-character replacement can specify color and surface factors only.
+
+Parent a torch to the wrist in the glTF hierarchy and leave its mesh unskinned. It follows the wrist, including the torch’s own offset, animation and materials. Its children move with it. `ax.mesh` draws the whole character. Use `ax.model` to get the torch’s world transform or pass an edited pose. A hidden character also hides the attached torch. For a separate first-person view, [draw a separate item at the socket](#attach-a-mesh-to-a-joint).
 
 For ordinary playback, use a unique Blender animation name and a clock in seconds. This keeps working when you retime the motion or edit a key. AX clamps the time to each channel. Keep the tick counter, looping and hit-stop in Game.
 

@@ -13,8 +13,27 @@ use gltf::{
 
 type Result<T> = std::result::Result<T, String>;
 
+pub(super) struct Bindings {
+    pub palette: Vec<u32>,
+    // By mesh, in source node order. None uses authored vertex weights.
+    // Each rigid placement uses one unbound pose row for all its vertices.
+    pub placements: Vec<Vec<Option<u32>>>,
+}
+
+fn identity(parent: Option<u32>) -> Joint {
+    Joint {
+        name: String::new(),
+        parent,
+        inverse_bind: glam::Mat4::IDENTITY.to_cols_array(),
+        translation: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        scale: [1.; 3],
+        channels: Vec::new(),
+    }
+}
+
 impl Document {
-    pub(super) fn rig(&self, data: &[u8]) -> Result<(skin::Source, Vec<u32>)> {
+    pub(super) fn rig(&self, data: &[u8]) -> Result<(skin::Source, Bindings)> {
         let [skin] = self.skins.as_slice() else {
             return Err("export one skin".into());
         };
@@ -24,21 +43,22 @@ impl Document {
         if skin.joints.is_empty() {
             return Err("expected at least one skin joint".into());
         }
+        let (tree, order, remaining) = self.hierarchy(data)?;
+        let mut weighted_leaf = vec![false; order.len()];
         for (i, node) in self.nodes.iter().enumerate() {
-            if node.mesh.is_some() && node.children.as_ref().is_some_and(|v| !v.is_empty()) {
-                return Err(format!(
-                    "node {i}{}: attach children to the rig instead of a weighted mesh",
-                    super::name_suffix(node.name.as_deref())
-                ));
-            }
-            if node.skin.map(|s| s.value()) != node.mesh.map(|_| 0) {
-                return Err(format!(
-                    "node {i}{}: use skin 0 on every mesh of this rig",
-                    super::name_suffix(node.name.as_deref())
-                ));
+            if let Some(s) = node.skin {
+                if s.value() != 0 || node.mesh.is_none() {
+                    return Err(format!(
+                        "node {i}{}: use skin 0 on a mesh",
+                        super::name_suffix(node.name.as_deref())
+                    ));
+                }
+                weighted_leaf[order[i]] = node.children.as_ref().is_none_or(Vec::is_empty);
             }
         }
-        let (tree, order) = self.hierarchy(data)?;
+        if !self.nodes.iter().any(|n| n.skin.is_some()) {
+            return Err("use skin 0 on at least one mesh".into());
+        }
         let index = |n: usize| order.get(n).copied().ok_or("invalid joint node");
         let skeleton = skin.skeleton.map(|i| index(i.value())).transpose()?;
         let mut slots = vec![None; tree.nodes.len()];
@@ -61,7 +81,7 @@ impl Document {
             }
         }
 
-        // Mesh leaves supply primitives, not pose matrices. Omit Blender's
+        // Weighted mesh leaves supply primitives, not pose matrices. Omit Blender's
         // inert armature wrapper to preserve existing joint numbers and clip
         // bindings. A transformed or animated ancestor contributes to the pose.
         let root = &tree.nodes[0];
@@ -76,21 +96,34 @@ impl Document {
             && tree
                 .nodes
                 .iter()
-                .any(|n| n.parent == Some(0) && n.count != 0)
+                .enumerate()
+                .any(|(i, n)| n.parent == Some(0) && weighted_leaf[i])
             && tree
                 .nodes
                 .iter()
-                .filter(|n| n.parent == Some(0) && n.count == 0)
+                .enumerate()
+                .filter(|(i, n)| n.parent == Some(0) && !weighted_leaf[*i])
                 .count()
                 == 1;
         let mut pose = vec![None; tree.nodes.len()];
         let mut below = vec![false; tree.nodes.len()];
         let mut palette = vec![0; skin.joints.len()];
         let mut joints = Vec::new();
+        // A rigid prop and the armature can be siblings in the scene.
+        let roots = tree
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, n)| n.parent.is_none() && !weighted_leaf[*i])
+            .count();
+        let scene = (roots > 1).then(|| {
+            joints.push(identity(None));
+            0
+        });
         for (i, node) in tree.nodes.into_iter().enumerate() {
             below[i] =
                 skeleton.is_none() || skeleton == Some(i) || node.parent.is_some_and(|p| below[p]);
-            if node.count != 0 {
+            if weighted_leaf[i] {
                 if slots[i].is_some() || skeleton == Some(i) {
                     return Err("a weighted mesh must be separate from its skeleton".into());
                 }
@@ -105,10 +138,7 @@ impl Document {
             if i == 0 && wrapper {
                 continue;
             }
-            let parent = node.parent.and_then(|p| pose[p]);
-            if parent.is_none() && !joints.is_empty() {
-                return Err("place joints and attachments under one skeleton root".into());
-            }
+            let parent = node.parent.and_then(|p| pose[p]).or(scene);
             let id = joints.len() as u32;
             pose[i] = Some(id);
             // Unweighted nodes still carry local transforms and names. They
@@ -132,6 +162,28 @@ impl Document {
                 channels: node.channels,
             });
         }
+        let mut placements = vec![Vec::new(); self.meshes.len()];
+        for (i, node) in self.nodes.iter().enumerate() {
+            let Some(mesh) = node.mesh else { continue };
+            let mut rigid = if node.skin.is_none() {
+                pose[order[i]]
+            } else {
+                None
+            };
+            if let Some(id) = rigid
+                && joints[id as usize].inverse_bind != glam::Mat4::IDENTITY.to_cols_array()
+            {
+                // A mesh node can itself be a glTF joint. Its skin matrix
+                // includes the inverse bind, but its rigid geometry must not.
+                rigid = Some(joints.len() as u32);
+                joints.push(identity(Some(id)));
+            }
+            placements[mesh.value()].push(rigid);
+        }
+        // Include attachment and generated rows in the sparse clip directory.
+        if joints.len() * self.animations.len().saturating_sub(2) > remaining {
+            return Err("expanded animation exceeds import allowance".into());
+        }
         Ok((
             skin::Source {
                 clip: String::new(),
@@ -139,7 +191,10 @@ impl Document {
                 joints,
                 influences: Vec::new(),
             },
-            palette,
+            Bindings {
+                palette,
+                placements,
+            },
         ))
     }
 
