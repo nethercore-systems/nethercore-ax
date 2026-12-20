@@ -35,14 +35,6 @@ impl std::ops::Deref for Document {
     }
 }
 
-// Allow small rounding errors only on import. The ROM still requires
-// normalized directions and rotation keys.
-const UNIT_TOLERANCE: f64 = 0.0001;
-
-fn unit_length(length: f64) -> bool {
-    (1. - UNIT_TOLERANCE..=1. + UNIT_TOLERANCE).contains(&length)
-}
-
 fn label(name: &str) -> String {
     format!("{:?}", &name[..name.floor_char_boundary(80)])
 }
@@ -53,15 +45,10 @@ fn name_suffix(name: Option<&str>) -> String {
 
 impl Document {
     fn rotation(&self, node: usize, xyzw: [f64; 4]) -> Result<DQuat, String> {
-        let q = DQuat::from_array(xyzw);
-        let length = q.length();
-        if !unit_length(length) {
+        super::scene::unit_rotation(xyzw).ok_or_else(|| {
             let name = name_suffix(self.nodes.get(node).and_then(|n| n.name.as_deref()));
-            return Err(format!(
-                "node {node}{name}: expected a unit XYZW rotation, got {xyzw:?} (length {length}, tolerance {UNIT_TOLERANCE})"
-            ));
-        }
-        Ok(q.normalize())
+            format!("node {node}{name}: cannot normalize to a unit XYZW rotation, got {xyzw:?}")
+        })
     }
 
     fn node_rotation(&self, node: usize) -> Result<DQuat, String> {
@@ -200,9 +187,27 @@ impl Document {
         if self.asset.version != "2.0" || self.scene.is_some_and(|s| s.value() != 0) {
             return Err("expected glTF 2.0 and scene 0");
         }
+        // glTF requires a stride for distinct vertex accessors sharing a view.
+        // Reusing the same accessor in several primitives is always fine.
+        let mut attributes = vec![None; self.buffer_views.len()];
         for p in self.meshes.iter().flat_map(|m| &m.primitives) {
             let idx = self.accessor(p.indices.ok_or("missing indices")?)?;
             self.check(&idx, Some(ElementArrayBuffer))?;
+            for &id in p.attributes.values() {
+                let view = self
+                    .accessors
+                    .get(id.value())
+                    .ok_or("invalid accessor index")?
+                    .buffer_view
+                    .ok_or("missing vertex bufferView")?
+                    .value();
+                let owner = attributes.get_mut(view).ok_or("invalid bufferView index")?;
+                if self.buffer_views[view].byte_stride.is_none()
+                    && owner.replace(id).is_some_and(|other| other != id)
+                {
+                    return Err("shared vertex bufferView requires byteStride");
+                }
+            }
         }
         // View::new resolves its parent immediately, even for unused views.
         if self
@@ -353,13 +358,6 @@ impl Document {
                     || p.attributes
                         .keys()
                         .any(|k| matches!(k, Valid(Normals | Tangents | TexCoords(_) | Colors(_))));
-                if !multi
-                    && !skin
-                    && !shaded
-                    && (self.accessors.len() != 2 || self.buffer_views.len() != 2)
-                {
-                    return Err("use two accessors and two bufferViews for a static mesh".into());
-                }
                 let locate = |why: String| {
                     let name = name_suffix(raw.name.as_deref());
                     format!("mesh {}{name} primitive {index}: {why}", mesh.index())

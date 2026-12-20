@@ -534,7 +534,7 @@ class MaterialImport(unittest.TestCase):
             ('material 0: incompatible UVs', lambda d: d['materials'][0]['occlusionTexture'].update(texCoord=1)),
             ('invalid animation sampler', lambda d: d['animations'][1]['channels'][0].update(sampler=99)),
             ('animate the rig', lambda d: d['animations'][1]['channels'][0]['target'].update(node=0)),
-            ('separate views', lambda d: d['accessors'][2].update(bufferView=6)),
+            ('shared vertex bufferView requires byteStride', lambda d: d['accessors'][2].update(bufferView=6)),
         ]:
             bad = json.loads(original)
             mutate(bad)
@@ -640,19 +640,43 @@ class MaterialImport(unittest.TestCase):
             self.assertEqual(export(exe, source, out), rom)
         normal.write_bytes(saved)
         doc = json.loads(original)
-        # Slight skew along the normal must not change the mapped highlight
-        # or the mirrored tangent sign. Keep refusing a genuinely bad frame.
+        # Interleave NORMAL and TANGENT with the same direction and sign.
+        # Optional accessor bounds do not change the rendered data.
         path = source/'mesh.bin'
         buffer = path.read_bytes()
-        row = doc['bufferViews'][3]['byteOffset']
-        for skew in (0.000034, 0.0002):
-            data = bytearray(buffer)
-            struct.pack_into('<4f', data, row, 1.000008, .6*skew, .8*skew, -1)
+        data = bytearray(buffer)
+        views, accessors = doc['bufferViews'], doc['accessors']
+        n, t = views[1]['byteOffset'], views[3]['byteOffset']
+        views[1].update(byteOffset=len(data), byteStride=28, byteLength=28*8)
+        accessors[1].update(min=[0,.6,.8], max=[0,.6,.8])
+        accessors[3].update(bufferView=1, byteOffset=12)
+        for i in range(8):
+            data += buffer[n+12*i:n+12*i+12] + buffer[t+16*i:t+16*i+16]
+        doc['buffers'][0]['byteLength'] = len(data)
+        path.write_bytes(data)
+        asset.write_bytes(json.dumps(doc).encode())
+        self.assertEqual(export(exe, source, out), rom)
+        asset.write_bytes(original)
+        doc = json.loads(original)
+        # Source skew and length disappear on projection. A parallel tangent
+        # has no direction on the surface and a zero sign has no handedness.
+        data = bytearray(buffer)
+        for skew in (.000034, .000124, .0002):
+            struct.pack_into('<4f', data, t, 1.0002, .6*skew, .8*skew, -1)
             path.write_bytes(data)
-            if skew < .0001:
-                self.assertEqual(export(exe, source, out), rom)
-            else:
-                reject('vertex 0: expected orthogonal unit NORMAL and TANGENT')
+            self.assertEqual(export(exe, source, out), rom)
+        for tangent in [(0,.6,.8,-1), (0,-.6,-.8,-1), (1,0,0,0)]:
+            struct.pack_into('<4f', data, t, *tangent)
+            path.write_bytes(data)
+            reject('vertex 0: expected nonparallel NORMAL and TANGENT')
+        # Independently normalizing this exactly opposite pair introduces a tiny cross product.
+        struct.pack_into('<3f', data, n, 9,4,7)
+        struct.pack_into('<4f', data, t, -63,-28,-49,-1)
+        path.write_bytes(data)
+        reject('vertex 0: expected nonparallel NORMAL and TANGENT')
+        struct.pack_into('<3f', data, n, 0,0,0)
+        path.write_bytes(data)
+        reject('vertex 0: cannot normalize NORMAL')
         path.write_bytes(buffer)
         doc['materials'][0]['emissiveFactor'] = [112/255]*3
         asset.write_bytes(json.dumps(doc).encode())
