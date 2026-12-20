@@ -38,6 +38,7 @@ impl Trs {
 // leaves the high bit of the part count free for the optional slot table.
 const MATERIALS: usize = 1 << 31;
 
+#[derive(Default)]
 pub(super) struct Source {
     pub nodes: Vec<Part>,
     pub rig: Option<skin::Source>,

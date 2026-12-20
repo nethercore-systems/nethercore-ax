@@ -282,27 +282,25 @@ impl Document {
                         .is_some_and(|c| c.len() > 1 || n.mesh.is_some())
                 }));
         let mut inline = None;
-        let mut palette = None;
+        let mut bindings = None;
         let mut model = if skin {
-            let (rig, order) = self.rig(data)?;
-            palette = Some(order);
-            let count: usize = self.meshes.iter().map(|m| m.primitives.len()).sum();
+            let (rig, weights) = self.rig(data)?;
+            let single = weights.placements.len() == 1
+                && weights.placements[0].len() == 1
+                && self.meshes[0].primitives.len() == 1;
+            bindings = Some(weights);
             // A lone unnamed finish is always slot 1. It needs no directory.
             let named = self
                 .materials
                 .iter()
                 .any(|m| m.name.as_ref().is_some_and(|n| !n.is_empty()));
-            if count == 1 && !self.animations.is_empty() && !named {
+            if single && !self.animations.is_empty() && !named {
                 inline = Some(rig);
                 None
             } else {
                 Some(model::Source {
-                    nodes: Vec::new(),
-                    clips: Vec::new(),
-                    paints: vec![0; count],
-                    materials: Vec::new(),
-                    slots: Vec::new(),
                     rig: Some(rig),
+                    ..Default::default()
                 })
             }
         } else if multi {
@@ -343,14 +341,27 @@ impl Document {
         let mut owners = vec![None; paints.len()];
         let mut remaining = super::workspace().min(super::RESIDENT_BYTES);
         let mut parts = Vec::new();
-        for (mesh, raw) in self.inner.meshes().zip(&self.meshes) {
+        let meshes = self
+            .inner
+            .meshes()
+            .zip(&self.meshes)
+            .flat_map(|(mesh, raw)| {
+                let placements = bindings
+                    .as_ref()
+                    .map_or(&[None][..], |b| &b.placements[mesh.index()]);
+                placements
+                    .iter()
+                    .map(move |&rigid| (mesh.clone(), raw, rigid))
+            });
+        for (mesh, raw, rigid) in meshes {
             for (index, (primitive, p)) in mesh.primitives().zip(&raw.primitives).enumerate() {
-                if let Some(group) = &mut model
-                    && !group.materials.is_empty()
-                {
-                    group
-                        .slots
-                        .push(p.material.map_or(0, |m| m.value() as u32 + 1));
+                if let Some(group) = &mut model {
+                    group.paints.push(0);
+                    if !group.materials.is_empty() {
+                        group
+                            .slots
+                            .push(p.material.map_or(0, |m| m.value() as u32 + 1));
+                    }
                 }
                 let shaded = p.material.is_some()
                     || p.attributes
@@ -385,10 +396,16 @@ impl Document {
                     )))
                 };
                 check_faces(&source)?;
-                if let Some(order) = palette.as_deref() {
-                    let influences = self
-                        .influences(p, &primitive, data, source.positions.len(), order)
-                        .map_err(locate)?;
+                if let Some(bindings) = &bindings {
+                    let vertices = source.positions.len();
+                    let influences = if let Some(row) = rigid {
+                        let mut weight = skin::Influences::default();
+                        weight.push(row, 1.)?;
+                        vec![weight; vertices]
+                    } else {
+                        self.influences(p, &primitive, data, vertices, &bindings.palette)
+                            .map_err(locate)?
+                    };
                     source.skin = Some(if let Some(mut rig) = inline.take() {
                         rig.influences = influences;
                         skin::Binding::Inline(rig)

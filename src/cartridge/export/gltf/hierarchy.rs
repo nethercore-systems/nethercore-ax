@@ -3,7 +3,7 @@ use super::Document;
 use crate::cartridge::model::{Part, Source, Trs};
 
 impl Document {
-    pub(super) fn hierarchy(&self, data: &[u8]) -> Result<(Source, Vec<usize>), String> {
+    pub(super) fn hierarchy(&self, data: &[u8]) -> Result<(Source, Vec<usize>, usize), String> {
         let [scene] = self.scenes.as_slice() else {
             return Err("export exactly one scene".into());
         };
@@ -63,12 +63,6 @@ impl Document {
             );
         }
         let mut remaining = super::super::workspace().min(super::super::RESIDENT_BYTES);
-        if !self.skins.is_empty() {
-            let rows = nodes.iter().filter(|n| n.count == 0).count();
-            remaining = remaining
-                .checked_sub(rows * self.animations.len().saturating_sub(2))
-                .ok_or("expanded animation exceeds import allowance")?;
-        }
         let clips = self.channels(data, &mut remaining, |node, track| {
             let index = order
                 .get(node)
@@ -85,13 +79,11 @@ impl Document {
         Ok((
             Source {
                 nodes,
-                rig: None,
                 clips,
-                paints: vec![0; first],
-                materials: Vec::new(),
-                slots: Vec::new(),
+                ..Default::default()
             },
             order,
+            remaining,
         ))
     }
 }

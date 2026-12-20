@@ -473,6 +473,7 @@ fn skinned_attachment_after_unload() {
     // Inline and shared skins have different owners after the ROM unloads.
     attachment_after_unload(1);
     attachment_after_unload(2);
+    attachment_after_unload(3);
 }
 
 fn attachment_after_unload(parts: usize) {
@@ -493,6 +494,16 @@ fn attachment_after_unload(parts: usize) {
             .unwrap()
             .push(json!({"mesh":1,"skin":0}));
         doc["scenes"][0]["nodes"] = json!([0, 2, 7]);
+    } else if parts == 3 {
+        // One rigid piece instanced at two different points on the skin.
+        doc["meshes"].as_array_mut().unwrap().push(json!({
+            "primitives":[{"attributes":{"POSITION":0},"indices":1}]
+        }));
+        doc["nodes"][6]["mesh"] = json!(1);
+        doc["nodes"][6]["children"] = json!([7]);
+        doc["nodes"].as_array_mut().unwrap().push(json!({
+            "mesh":1,"name":"cap","translation":[0.,0.5,0.],"scale":[2.,1.,1.]
+        }));
     }
     source(&dir, "mesh.glb", doc, &data);
     fs::write(
@@ -500,7 +511,7 @@ fn attachment_after_unload(parts: usize) {
         r#"
 local rig = ax.nodes("pickup")
 local tip = rig.index.tip
-assert(rig.count == 6 and rig[tip].parent == rig.index.pivot)
+assert(rig.count == (if rig.index.cap then 7 else 6) and rig[tip].parent == rig.index.pivot)
 assert(rig[rig.index.grip].parent == tip)
 local function draw()
     local world = {1,0,0,0,1,0,0,0,1,3,0,0}
@@ -542,27 +553,28 @@ return {init=function() end, update=function() end, draw=draw}
     let mesh = rom.mesh().unwrap();
     let without_geometry = rom.upload_bytes() - mesh.geometry().len();
     let skin = mesh.skin.unwrap();
-    let mut reference = [[0.; 16]; 6];
+    let joints = if parts == 3 { 7 } else { 6 };
+    let mut reference = vec![[0.; 16]; joints];
     skin.sample_clip(0, Some(0.75), &mut reference).unwrap();
     let resident = b.usage(Resident).live;
     let mut game = Game::from_rom(rom, &ctx, Delivery::Live).unwrap();
     assert_eq!(b.usage(Resident).live, resident);
     let mut view = game.draw(&[Some(1)]).unwrap().remove(0);
     assert_eq!(view.meshes.len(), parts * 2);
-    assert_eq!(view.joints.len(), 12);
+    assert_eq!(view.joints.len(), 2 * joints);
     for (i, draw) in view.meshes.iter().enumerate() {
         assert_eq!(draw.asset, i % parts);
         assert_eq!(
             draw.motion,
             Motion::Joints {
-                start: (i / parts * 6) as _,
-                count: 6
+                start: (i / parts * joints) as _,
+                count: joints as _
             }
         );
     }
     let before = view.joints.clone();
-    skin.apply_binds(&mut view.joints[..6]).unwrap();
-    assert_eq!(view.joints[..6], reference);
+    skin.apply_binds(&mut view.joints[..joints]).unwrap();
+    assert_eq!(view.joints[..joints], reference);
     // The near-plane work check needs these exact weighted corners even
     // after surface data is gone, for both inline and shared rigs.
     let faces: Vec<_> = rom
@@ -571,6 +583,32 @@ return {init=function() end, update=function() end, draw=draw}
         .collect();
     assert_eq!(faces.len(), parts);
     assert!(faces.iter().all(|part| !part.is_empty()));
+    if parts == 3 {
+        // The wrist's inverse bind must not cancel its translation on either
+        // attachment. Use the unbound wrist from each independent pose.
+        for pose in before.chunks_exact(joints) {
+            let tip = Mat4::from_cols_array(&pose[2]);
+            let grip = tip * Mat4::from_translation(Vec3::X * 0.125);
+            let cap = grip
+                * Mat4::from_translation(Vec3::Y * 0.5)
+                * Mat4::from_scale(Vec3::new(2., 1., 1.));
+            let mut palette = pose.to_vec();
+            skin.apply_binds(&mut palette).unwrap();
+            for (mesh, world) in rom.meshes().skip(1).zip([grip, cap]) {
+                let corners = mesh
+                    .triangles()
+                    .flatten()
+                    .zip(mesh.posed_triangles(&palette).flatten());
+                for (local, actual) in corners {
+                    let expected = world.transform_point3(local.into());
+                    assert!(
+                        expected.distance(actual.into()) < METRES as f32,
+                        "{expected:?} != {actual:?}"
+                    );
+                }
+            }
+        }
+    }
     let (_, mut art) = slot.take_media().unwrap();
     art.finish_upload();
     assert!(

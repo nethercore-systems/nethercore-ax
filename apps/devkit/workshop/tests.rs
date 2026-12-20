@@ -1842,8 +1842,28 @@ fn paired_export() -> Result<()> {
         fs::read(root.join("mixed.axrom"))?,
         fs::read(root.join("flight.axrom"))?
     );
+    // Keep a rigid tail on Flight's moving pivot through Workshop Refresh and Export.
+    let source = flight.join("kite/mesh.gltf");
+    let mut kite: serde_json::Value = serde_json::from_slice(&fs::read(&source)?)?;
+    kite["nodes"][1]["children"] = serde_json::json!([2]);
+    kite["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "mesh":1,"name":"tail","translation":[0.15625,0,0],"scale":[0.5,0.5,1]
+        }));
+    kite["meshes"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "primitives":[{"attributes":{"POSITION":0},"indices":8}]
+        }));
+    fs::write(source, kite.to_string())?;
+    let mut tailed = App::start(Some(&flight))?;
+    refresh(&mut tailed)?;
+    export(&mut tailed, "flight", "tail.axrom", None)?;
     for name in [
-        "room", "blue", "box", "edited", "original", "packed", "flight", "mixed",
+        "room", "blue", "box", "edited", "original", "packed", "flight", "mixed", "tail",
     ] {
         let file = format!("{name}.axrom");
         fs::rename(root.join(&file), moved.join(&file))?;
