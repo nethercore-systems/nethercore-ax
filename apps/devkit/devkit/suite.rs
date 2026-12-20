@@ -5,6 +5,7 @@ use ax_core::{
     Sample,
     input::{ActionKind, ActionSchema, MAX_SLOTS},
 };
+use ggrs::InputPredictor;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{
@@ -43,8 +44,6 @@ struct Case {
     changes: Vec<(u16, Vec<u64>)>,
     #[serde(default)]
     axes: Vec<(u16, u8, String, ValueAtTick)>,
-    #[serde(skip)]
-    inputs: Vec<u8>,
     replay: Option<Object<Replay>>,
     frames: Option<String>,
     audio: Option<String>,
@@ -65,6 +64,38 @@ enum ValueAtTick {
     Pair([i16; 2]),
 }
 
+#[derive(Clone, Copy)]
+struct Delay {
+    slot: u8,
+    from: u16,
+    depth: u16,
+    stalls: u16,
+}
+
+impl Delay {
+    fn work(self) -> ax_core::game::Work {
+        ax_core::game::Work {
+            restores: 1,
+            max_depth: self.depth.into(),
+            resimulated: self.depth.into(),
+            stalls: self.stalls.into(),
+        }
+    }
+
+    fn arrivals(self, ticks: u16) -> Vec<u32> {
+        let resume = self.from + self.depth;
+        (0..ticks)
+            .map(|tick| {
+                if tick < self.from {
+                    u32::from(tick)
+                } else {
+                    u32::from(tick.max(resume)) + u32::from(self.stalls)
+                }
+            })
+            .collect()
+    }
+}
+
 impl Case {
     fn window(&self) -> usize {
         let Some(Object(r)) = &self.replay else {
@@ -80,15 +111,21 @@ impl Case {
         }
     }
 
-    fn expand(&self, schema: &ActionSchema) -> Result<Vec<u8>, Error> {
+    // Validate the saved events once, without expanding long holds. A selected
+    // case visits the same spans again on the worker to stage its recording.
+    fn rows(
+        &self,
+        schema: &ActionSchema,
+        mut emit: impl FnMut(std::ops::Range<u16>, &[Sample]),
+    ) -> Result<(), Error> {
         let invalid = |reason: String| Error::Stage(format!("tests.json: {}: {reason}", self.name));
         let mut rows = vec![Sample::default(); self.held.len()];
-        let mut bytes = Vec::with_capacity(usize::from(self.ticks) * rows.len() * Sample::BYTE_LEN);
         let mut held = &self.held;
         let mut changes = self.changes.iter().peekable();
         let mut axes = self.axes.iter().peekable();
         let mut assigned = BTreeSet::new();
-        for tick in 0..self.ticks {
+        let mut tick = 0;
+        while tick < self.ticks {
             if let Some((_, row)) = changes.next_if(|(at, _)| *at == tick) {
                 held = row;
             }
@@ -147,10 +184,29 @@ impl Case {
                 sample.buttons.held = mask;
                 sample.buttons.pressed = mask & !previous;
                 sample.buttons.released = previous & !mask;
-                bytes.extend(sample.to_le_bytes());
-                // Only displacement expires. Stick and trigger positions persist.
+            }
+            let next = changes
+                .peek()
+                .map_or(self.ticks, |c| c.0)
+                .min(axes.peek().map_or(self.ticks, |a| a.0));
+            if next <= tick || next > self.ticks {
+                return Err(invalid(format!(
+                    "axes tick {next}: use chronological ticks from 0 to {}",
+                    self.ticks - 1
+                )));
+            }
+            emit(tick..tick + 1, &rows);
+            // Button edges and displacement expire after one tick. Stick and
+            // trigger positions persist until the next authored change.
+            for sample in &mut rows {
+                sample.buttons.pressed = 0;
+                sample.buttons.released = 0;
                 sample.deltas = Default::default();
             }
+            if next > tick + 1 {
+                emit(tick + 1..next, &rows);
+            }
+            tick = next;
         }
         if let Some((tick, ..)) = axes.next() {
             return Err(invalid(format!(
@@ -158,7 +214,39 @@ impl Case {
                 self.ticks - 1
             )));
         }
-        Ok(bytes)
+        Ok(())
+    }
+
+    fn expand(&self, schema: &ActionSchema) -> Result<(Vec<u8>, Option<Delay>), Error> {
+        let mut bytes =
+            Vec::with_capacity(usize::from(self.ticks) * self.held.len() * Sample::BYTE_LEN);
+        let mut predicted = [Sample::default(); MAX_SLOTS];
+        let mut delay = None;
+        self.rows(schema, |span, row| {
+            // Prefer a change during play. A final-tick change cannot be
+            // corrected without extending the author's recording.
+            let from = span.start;
+            if row.len() >= 2
+                && from + 1 < self.ticks
+                && let Some(i) = row.iter().zip(&predicted).position(|(a, b)| a != b)
+            {
+                delay = Some(Delay {
+                    slot: i as u8 + 1,
+                    from,
+                    depth: (self.ticks - from - 1).min((launch::WINDOW - 1) as u16),
+                    stalls: 0,
+                });
+            }
+            for (prediction, &sample) in predicted.iter_mut().zip(row) {
+                *prediction = ax_core::Ax::<()>::predict(sample);
+            }
+            for _ in span {
+                for &sample in row {
+                    bytes.extend(sample.to_le_bytes());
+                }
+            }
+        })?;
+        Ok((bytes, delay))
     }
 }
 
@@ -180,7 +268,7 @@ struct Replay {
 pub struct Tests {
     suite: Suite,
     schema: Vec<u8>,
-    spec: Vec<u8>,
+    spec: (usize, String),
     session: Vec<u8>,
     build: Build,
     sources: Inputs,
@@ -205,16 +293,18 @@ pub fn open(
     let project = root.as_path();
     let limits = limit.unwrap_or_else(|| usize::MAX.into());
     let document_bytes = limits.input_bytes.min(INPUT_BYTES);
-    let data = input(project, "tests.json", document_bytes)?;
+    let suite_bytes = cartridge::export::import_memory().unwrap_or(INPUT_BYTES);
+    let data = input(project, "tests.json", suite_bytes)?;
     let Object(mut suite): Object<Suite> =
         serde_json::from_slice(&data).map_err(|e| Error::Stage(format!("tests.json: {e}")))?;
-    if suite.version != 1 || !(1..=32).contains(&suite.scenarios.len()) {
+    let spec = (data.len(), hash(&data));
+    drop(data);
+    if suite.version != 1 || suite.scenarios.is_empty() {
         return Err(Error::Stage(
-            "tests.json: use version 1 and 1–32 scenarios".into(),
+            "tests.json: use version 1 and at least one scenario".into(),
         ));
     }
     let mut names = BTreeSet::new();
-    let mut total = 0;
     for (index, Object(case)) in suite.scenarios.iter_mut().enumerate() {
         let invalid = |rule: &str| Error::Stage(format!("tests.json: scenarios[{index}]: {rule}"));
         launch::identifier(&case.name).map_err(|rule| invalid(&format!("name: {rule}")))?;
@@ -298,10 +388,6 @@ pub fn open(
                 case.pictures = Some(media::Pictures::read(project, file, case, document_bytes));
             }
         }
-        total += usize::from(case.ticks) * case.held.len() * Sample::BYTE_LEN;
-        if total > 64 << 20 {
-            return Err(invalid("expanded inputs exceed 64 MiB across this suite"));
-        }
     }
     if let Some(name) = selected {
         launch::identifier(name).map_err(|rule| Error::Stage(format!("--scenario: {rule}")))?;
@@ -331,15 +417,14 @@ pub fn open(
             "tests.json: input schema exceeds the Console limit".into(),
         ));
     }
-    // The whole suite is bounded above. Reject malformed rows before staging
-    // output or starting the first Console, even on a selected-case run.
-    for Object(case) in &mut suite.scenarios {
-        case.inputs = case.expand(declared)?;
+    // Validate every case before any output, even with --scenario.
+    for Object(case) in &suite.scenarios {
+        case.rows(declared, |_, _| {})?;
     }
     Ok(Tests {
         suite,
         schema,
-        spec: data,
+        spec,
         session: input(project, "session.json", launch::JSON_LIMIT)?,
         build,
         sources,
@@ -369,17 +454,14 @@ impl Tests {
         self.sources
             .verify(&self.root, self.limit)
             .map_err(|e| Error::Stage(format!("{e}. Reload tests.")))?;
-        for (name, expected, cap) in [
-            (
-                "tests.json",
-                &self.spec,
-                self.limit.input_bytes.min(INPUT_BYTES),
-            ),
-            ("session.json", &self.session, launch::JSON_LIMIT),
-        ] {
-            if input(&self.root, name, cap)? != *expected {
-                return Err(Error::Stage(format!("{name} changed. Reload tests.")));
-            }
+        let (size, actual) =
+            cartridge::export::hash_input(&self.root.join("tests.json"), "tests.json", self.spec.0)
+                .map_err(Error::Stage)?;
+        if size != self.spec.0 as u64 || format!("{actual:x}") != self.spec.1 {
+            return Err(Error::Stage("tests.json changed. Reload tests.".into()));
+        }
+        if input(&self.root, "session.json", launch::JSON_LIMIT)? != self.session {
+            return Err(Error::Stage("session.json changed. Reload tests.".into()));
         }
         Ok(())
     }
@@ -518,10 +600,10 @@ impl Run {
     }
 
     fn verify_files(&self, skip: std::ops::Range<usize>) -> Result<(), Error> {
-        for (i, (name, len, digest)) in self.files.iter().enumerate() {
-            if skip.contains(&i) {
-                continue;
-            }
+        for (name, len, digest) in self.files[..skip.start]
+            .iter()
+            .chain(&self.files[skip.end..])
+        {
             self.check_cancel()?;
             self.check_folder(name)?;
             let (size, actual) =
@@ -562,6 +644,57 @@ impl Run {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    Case,
+    Replay,
+    Straight,
+    Correction,
+}
+
+impl Pass {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Case => "case",
+            Self::Replay => "replay",
+            Self::Straight => "straight",
+            Self::Correction => "corrected",
+        }
+    }
+}
+
+// Read only the observation rows, and only on a disagreement between two
+// otherwise valid recordings. Console owns playback and the AXR format.
+fn watch_difference(original: &[u8], other: &[u8], replay: &Replay) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Observations {
+        rows: Vec<Vec<i32>>,
+    }
+    let rows = |data: &[u8]| {
+        let end = data
+            .iter()
+            .take(launch::RECORDING_HEADER + 1)
+            .position(|&b| b == b'\n')?;
+        serde_json::from_slice::<Observations>(&data[..end]).ok()
+    };
+    for (i, (a, b)) in rows(original)?
+        .rows
+        .iter()
+        .zip(&rows(other)?.rows)
+        .enumerate()
+    {
+        if let Some(j) = a.iter().zip(b).position(|(x, y)| x != y) {
+            let (name, index) = replay.watches.get(j)?;
+            let suffix = index.map(|slot| format!(".{slot}")).unwrap_or_default();
+            let at = i
+                .checked_sub(1)
+                .map_or_else(|| "initial".into(), |t| format!("tick {t}"));
+            return Some(format!("{at}: {name}{suffix} was {} vs {}", a[j], b[j]));
+        }
+    }
+    None
 }
 
 pub fn execute(
@@ -642,17 +775,32 @@ pub fn execute(
 
     writeln!(out, "Test folder: {folder}").map_err(|e| Error::Output(folder.clone(), e))?;
 
-    let seed = serde_json::from_slice::<Value>(&tests.session)
-        .ok()
-        .and_then(|s| s["seed"].as_u64());
+    let session = serde_json::from_slice::<Value>(&tests.session).unwrap_or_default();
+    let seed = session["seed"].as_u64();
     for (index, Object(case)) in suite.scenarios.iter().enumerate() {
         let output = |e| Error::Output(case.name.clone(), e);
         if selected.is_some_and(|s| s != case.name) {
             continue;
         }
+        if let Some(slots) = session["player_count"].as_u64()
+            && slots != case.held.len() as u64
+        {
+            return Err(Error::Stage(format!(
+                "tests.json: {}: held has {} {}, session.json player_count is {slots}. Supply one input per player.",
+                case.name,
+                case.held.len(),
+                if case.held.len() == 1 {
+                    "entry"
+                } else {
+                    "entries"
+                }
+            )));
+        }
         let start_case = run.files.len();
         let window = case.window();
-        let bytes = &case.inputs;
+        run.check_cancel()?;
+        let (data, automatic) = case.expand(tests.build.actions().unwrap())?;
+        let bytes = &data;
         // A staged null asserts the match is still running. Omitting --expect
         // would let an early finish pass, including on detached replay.
         let expected = serde_json::to_vec(&case.expect).unwrap();
@@ -690,6 +838,27 @@ pub fn execute(
             "--expect",
             &expect,
         ];
+        let declared = case.replay.as_ref().map(|Object(r)| r);
+        let authored = declared.and_then(|r| {
+            r.remote.map(|slot| Delay {
+                slot,
+                from: r.from,
+                depth: r.depth,
+                stalls: r.stalls,
+            })
+        });
+        // A developer's delayed recording already exercises correction.
+        // Keep their original case and detached replay intact. Only add
+        // the missing comparison, using the same recording inputs.
+        let comparison = if authored.is_some() {
+            Some(Pass::Straight)
+        } else if automatic.is_some() {
+            Some(Pass::Correction)
+        } else if declared.is_some() && pictures.is_some() {
+            Some(Pass::Straight)
+        } else {
+            None
+        };
         let mut first = replay.and_then(|r| r.recorded.clone());
         let recording = format!("case-{index}.axr");
         let passes = if let (Some(original), Some(previous)) = (&first, replay) {
@@ -712,57 +881,33 @@ pub fn execute(
             }
             write(&recording, &data)?;
             run.remember(&recording, &data);
-            1..2
-        } else if let Some(Object(r)) = &case.replay {
-            // Local recording already uses straight inputs. Only delayed delivery
-            // or a second frame comparison needs another run after detached replay.
-            if r.remote.is_some() || pictures.is_some() {
-                0..3
-            } else {
-                0..2
-            }
+            [Some(Pass::Replay), None, None]
         } else {
-            0..1
+            [Some(Pass::Case), declared.map(|_| Pass::Replay), comparison]
         };
-        for pass in passes {
-            let stage = ["case", "replay", "straight"][pass];
-            let receipt = format!("{stage}-{index}");
+        for pass in passes.into_iter().flatten() {
+            let receipt = format!("{}-{index}", pass.name());
             let plan_file = format!("{receipt}.json");
             let mut args = base.to_vec();
             let mut schedule = None;
-            let straight = pass == 2;
-            let work = match &case.replay {
-                Some(Object(r)) if !straight && r.remote.is_some() => ax_core::game::Work {
-                    restores: 1,
-                    max_depth: r.depth.into(),
-                    resimulated: r.depth.into(),
-                    stalls: r.stalls.into(),
-                },
-                _ => Default::default(),
+            let delay = match pass {
+                Pass::Case | Pass::Replay => authored,
+                Pass::Correction => automatic,
+                Pass::Straight => None,
             };
-            if pass == 1 {
+            let work = delay.map(Delay::work).unwrap_or_default();
+            let record = pass != Pass::Replay && (declared.is_some() || delay.is_some());
+            if pass == Pass::Replay {
                 args = vec!["run", "game.axrom", "--replay", &recording];
-            } else if let Some(Object(r)) = &case.replay {
-                let remote = r.remote.filter(|_| !straight);
-                let mut arrivals = Vec::new();
-                if remote.is_some() {
-                    let resume = r.from + r.depth;
-                    for t in 0..case.ticks {
-                        arrivals.push(if t < r.from {
-                            u32::from(t)
-                        } else {
-                            u32::from(t.max(resume)) + u32::from(r.stalls)
-                        });
-                    }
-                }
+            } else if record {
                 let plan = launch::Plan {
                     version: 1,
-                    remote,
-                    arrivals,
+                    remote: delay.map(|d| d.slot),
+                    arrivals: delay.map(|d| d.arrivals(case.ticks)).unwrap_or_default(),
                     prediction_window: (window != launch::WINDOW).then_some(window),
                     expected_work: Some(json!(work)),
-                    watches: r.watches.clone(),
-                    checks: r.checks.clone(),
+                    watches: declared.map(|r| r.watches.clone()).unwrap_or_default(),
+                    checks: declared.map(|r| r.checks.clone()).unwrap_or_default(),
                 };
                 let data = serde_json::to_vec(&plan).unwrap();
                 if data.len() > launch::REPLAY_PLAN_BYTES {
@@ -780,7 +925,7 @@ pub fn execute(
             }
             // Compare corrected and straight pictures. Replaying the trace
             // here needs no third set of images.
-            let media = pictures.filter(|_| pass != 1);
+            let media = pictures.filter(|_| pass != Pass::Replay);
             let media_start = args.len();
             if media.is_some() {
                 args.extend(["--frames", &frames]);
@@ -813,14 +958,7 @@ pub fn execute(
             let report_path = child.receipt.clone();
             drop(child);
             let remember = |run: &mut Run, items: Option<&[Value]>| {
-                media::remember_outputs(
-                    run,
-                    &receipt,
-                    items,
-                    case.mix.is_some(),
-                    media,
-                    pass != 1 && case.replay.is_some(),
-                );
+                media::remember_outputs(run, &receipt, items, case.mix.is_some(), media, record);
             };
             let (status, data) = response.inspect_err(|_| remember(run, None))?;
             run.remember(&report_path, &data);
@@ -899,34 +1037,57 @@ pub fn execute(
                 && report["attempts"] == u64::from(case.ticks) + work.stalls
                 && report.get("first_difference") == Some(&Value::Null)
                 && report.get("result") == Some(&result);
-            if let Some(Object(r)) = &case.replay {
+            if declared.is_some() {
                 complete &= report["trace_sha256"]
                     .as_str()
                     .is_some_and(|s| s.len() == 64);
-                if let Some(original) = &first {
-                    let mut wanted = original["identity"].clone();
-                    if straight {
-                        wanted["roster"] = json!("local");
-                        wanted["schedule_sha256"] = json!(schedule);
-                    }
-                    complete &= launch::compare_identity(&wanted, id).is_ok()
-                        && original["trace_sha256"] == report["trace_sha256"];
-                } else {
-                    let roster = match r.remote {
-                        Some(slot) => json!({"remote":slot}),
-                        None => json!("local"),
-                    };
-                    complete &= id["schedule_sha256"] == json!(schedule) && id["roster"] == roster;
+            }
+            if let Some(original) = &first {
+                let mut wanted = original["identity"].clone();
+                if pass != Pass::Replay {
+                    wanted["roster"] = delay.map_or(json!("local"), |d| json!({"remote": d.slot}));
+                    wanted["schedule_sha256"] = json!(schedule);
+                }
+                complete &= launch::compare_identity(&wanted, id).is_ok();
+                if pass == Pass::Replay && status.success() {
+                    complete &= original["trace_sha256"] == report["trace_sha256"];
+                }
+            } else {
+                let roster = delay.map_or(json!("local"), |d| json!({"remote": d.slot}));
+                complete &= id["schedule_sha256"] == json!(schedule) && id["roster"] == roster;
+                if record || comparison.is_some() {
                     first = Some(report.clone());
                 }
-                if pass != 1 && completed {
+            }
+            if completed {
+                if complete && report["confirmed_inputs_sha256"] != id["inputs_sha256"] {
+                    return Err(Error::Stage(format!(
+                        "{}: {receipt} confirmed inputs differ from {inputs}",
+                        case.name
+                    )));
+                }
+                if record {
                     let data = input(&dir, format!("{receipt}/run.axr"), launch::RECORDING_BYTES)?;
                     if Value::Array(artifacts)
                         != json!([{"role":"recording","path":"run.axr","bytes":data.len(),"sha256":hash(&data),"complete":true}])
                     {
                         return Err(Error::Stage("Invalid Console recording".into()));
                     }
-                    if pass == 0 {
+                    if complete
+                        && status.success()
+                        && pass != Pass::Case
+                        && let (Some(original), Some(plan)) = (&first, declared)
+                        && original["trace_sha256"] != report["trace_sha256"]
+                    {
+                        let baseline = input(&dir, &recording, launch::RECORDING_BYTES)?;
+                        let mismatch =
+                            watch_difference(&baseline, &data, plan).ok_or_else(invalid)?;
+                        return Err(Error::Stage(format!(
+                            "{} failed: {mismatch} (case-{index} vs {receipt})",
+                            case.name
+                        )));
+                    }
+                    if pass == Pass::Case {
                         write(&recording, &data)?;
                         run.remember(&recording, &data);
                         let mut command =
@@ -942,8 +1103,6 @@ pub fn execute(
                 } else {
                     complete &= artifacts.is_empty();
                 }
-            } else {
-                complete &= id["roster"] == "local" && artifacts.is_empty();
             }
             if completed && (!complete || status.success() && !passed) {
                 return Err(invalid());
@@ -1024,14 +1183,39 @@ pub fn execute(
                         // A passing picture from an earlier case cannot explain this failure.
                         run.comparison = None;
                     }
-                    if pass != 2 && pictures.is_none() {
+                    if matches!(pass, Pass::Case | Pass::Replay)
+                        && declared.is_some()
+                        && pictures.is_none()
+                    {
                         run.recorded = first;
                     }
                 }
                 return Err(Error::Stage("project test failed".into()));
             }
         }
-        run.summary.push_str(&format!("{} passed\n", case.name));
+        let rollback = if matches!(passes[0], Some(Pass::Replay)) {
+            "detached replay only".to_owned()
+        } else if let Some(d) = authored.or(automatic) {
+            format!(
+                "rollback verified: slot {} at tick {}, {} {} repeated. Matched {}.",
+                d.slot,
+                d.from,
+                d.depth,
+                if d.depth == 1 { "update" } else { "updates" },
+                if declared.is_some() {
+                    "confirmed inputs, watched values and result"
+                } else {
+                    "confirmed inputs and result"
+                }
+            )
+        } else if case.held.len() == 1 {
+            "rollback not exercised: single-player case".into()
+        } else {
+            "rollback not exercised: no differing predicted input before the last tick".into()
+        };
+        writeln!(out, "{}: {rollback}", case.name).map_err(output)?;
+        run.summary
+            .push_str(&format!("{} passed\n{rollback}\n", case.name));
     }
     Ok(())
 }

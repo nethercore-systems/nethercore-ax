@@ -126,7 +126,7 @@ pub(super) fn check_mix(
                 .is_some_and(|a| a.contains(&item))
         {
             return Err(Error::Stage(format!(
-                "{receipt}/{name} differs from the corrected run. Set slot in the audio plan to compare the same listener."
+                "{receipt}/{name} differs from the first run. Set slot in the audio plan to compare the same listener."
             )));
         }
     }

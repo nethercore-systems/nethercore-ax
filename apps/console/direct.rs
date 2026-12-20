@@ -646,8 +646,7 @@ fn play<'a>(
     let source = setup.schema().clone();
     let graphics = matches!(sink, Sink::Slow | Sink::Texture);
     run.identity["player_sha256"] = json!(format!("{build:x}"));
-    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    run.identity["rom_sha256"] = json!(hex(setup.rom_sha256()));
+    run.identity["rom_sha256"] = json!(files::hex(setup.rom_sha256()));
     run.identity["hz"] = json!(TICK_HZ);
     run.identity["owners"] = json!(seats);
     run.identity["local_slots"] = json!(locals);
@@ -985,7 +984,7 @@ fn play<'a>(
             wire.nonblocking(false).map_err(|e| e.phase("complete"))?;
         }
         let inputs = game.confirmed_inputs_sha256();
-        receipt.confirmed_inputs_sha256 = inputs.map(|hash| hex(&hash));
+        receipt.confirmed_inputs_sha256 = inputs.map(|hash| files::hex(&hash));
         // Preserve the original empty loopback Done. The LAN pair compares
         // what each Game consumed and reported, even with drawing disabled.
         let mut done = Vec::new();
