@@ -1275,7 +1275,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         for (id, value) in table {
             let name = value
                 .as_str()
-                .filter(|n| filename(n, &["mod", "s3m", "xm", "it"]))
+                .filter(|n| asset_path(n, &["mod", "s3m", "xm", "it"]))
                 .ok_or_else(|| {
                     Diagnostic::located(
                         "trackers",
@@ -1284,7 +1284,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                         detail(
                             value.span(),
                             &format!(
-                                "{id}: use a regular root file named id.mod, id.s3m, id.xm or id.it"
+                                "{id}: use a project-relative .mod, .s3m, .xm or .it path, such as audio/theme.xm"
                             ),
                         ),
                     )

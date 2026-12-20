@@ -195,14 +195,14 @@ Only confirmed ticks reach the device. A correction replaces the entire predicte
 
 ### Start a soundtrack in update
 
-Declare a recording or a self-contained [MOD, S3M, XM or IT module](adr/0004-cartridge-budget-and-export.md#envelope-5-native-tracker-music-322) in `ax.toml`. The recording below has a 16-second loop. Use `ax-devkit inspect rom FILE` to check its frame count after import.
+Declare a recording or a self-contained [MOD, S3M, XM or IT module](adr/0004-cartridge-budget-and-export.md#envelope-5-native-tracker-music-322) in `ax.toml`. Recordings and modules can live in project subfolders. The recording below has a 16-second loop. Use `ax-devkit inspect rom FILE` to check its frame count after import.
 
 ```toml
 [streams]
 harbour = {source="harbour.wav", usage="ambience", loop=[0,768000]}
 
 [trackers]
-battle = "lantern.mod"
+battle = "audio/scores/lantern.mod"
 ```
 
 ```luau

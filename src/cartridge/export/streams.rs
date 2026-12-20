@@ -573,8 +573,7 @@ fn read_source(
 }
 
 // Visit streams first so that an Opus source can pass through intact before
-// a sample recipe decodes it. One source grant and one conversion ledger cover
-// both tables, including WAVs used as both music and effects.
+// a sample recipe decodes it. Both tables share sources and the host workspace.
 pub(super) fn process(
     root: &Path,
     inputs: &Inputs,
@@ -597,8 +596,6 @@ pub(super) fn process(
     let mut sources: BTreeMap<_, (Source, usize)> = BTreeMap::new();
     let ordered = streams.chain(samples);
     let last: BTreeMap<_, _> = ordered.clone().map(|(id, item)| (&item.name, id)).collect();
-    // Encoding work is counted in blocks, separately from buffered decode memory.
-    let mut work = (128 << 20) / (2 * STEP as usize);
     let workspace = super::workspace();
     let mut retained = 0;
     if let Some((streams, effects)) = &mut output {
@@ -651,26 +648,25 @@ pub(super) fn process(
                 let Source::Wave(wave) = source else {
                     unreachable!()
                 };
+                let available = prior_decode.saturating_sub(wave.storage());
                 effects
                     .write(
                         input,
                         id,
                         wave,
-                        &mut work,
                         (original, *size),
-                        output.as_mut().map(|(_, samples)| &mut **samples),
+                        output.as_mut().map(|(_, v)| (&mut **v, available)),
                     )
                     .map_err(error)?
             }
             Target::Stream(..) => {
                 music.report.decode_work_bytes += prior_decode - decoded;
-                let available = workspace.saturating_sub(retained + packed + source.storage());
+                let available = prior_decode.saturating_sub(source.storage());
                 music
                     .write(
                         input,
                         id,
                         source,
-                        &mut work,
                         original,
                         output.as_mut().map(|(v, _)| (&mut **v, available)),
                     )
@@ -734,7 +730,6 @@ impl<'a> OpusPack<'a> {
         input: &'a Input,
         id: &'a String,
         source: &mut Source,
-        work: &mut usize,
         original: usize,
         mut output: Option<(&mut Vec<u8>, usize)>,
     ) -> Result<Option<[u8; 32]>, &'static str> {
@@ -771,12 +766,8 @@ impl<'a> OpusPack<'a> {
                 let rec = match source {
                     Source::Passthrough(rec) => &*rec,
                     Source::Wave(wave) => {
-                        converted = wave.convert(
-                            key.1.unwrap(),
-                            key.2,
-                            work,
-                            output.as_ref().map(|f| f.1),
-                        )?;
+                        converted =
+                            wave.convert(key.1.unwrap(), key.2, output.as_ref().map(|f| f.1))?;
                         if let Some((_, available)) = &mut output {
                             *available = available.saturating_sub(converted.storage());
                             fingerprint = wave.finish()?;

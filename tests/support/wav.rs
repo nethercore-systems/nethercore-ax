@@ -221,7 +221,7 @@ fn tagged_master() {
 }
 
 #[test]
-fn conversion_work() {
+fn catalog_and_export_share_a_recording_across_recipes() {
     let c = Case::empty("wav-work");
     let dir = &c.root;
     let mut data = wave(48000, 1, 440);
@@ -242,8 +242,8 @@ fn conversion_work() {
             .collect::<String>()
     };
     project(dir, &rows(false));
-    let e = Project::open(dir, limits).err().unwrap();
-    assert!(e.detail.contains("conversion allowance"));
+    // The catalog only reads headers, even for 97 distinct conversions.
+    Project::open(dir, limits).unwrap();
     project(dir, &rows(true));
     Project::open(dir, limits).unwrap();
     let cart = build(dir).unwrap();

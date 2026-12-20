@@ -23,7 +23,7 @@ pub(super) struct Wave {
     samples: Samples,
     rate: u32,
     pub(super) stereo: bool,
-    pub(super) frames: u32,
+    frames: u32,
 }
 
 enum Samples {
@@ -357,7 +357,6 @@ impl Wave {
         &mut self,
         kbps: i32,
         mono: bool,
-        work: &mut usize,
         available: Option<usize>,
     ) -> Result<Recording, &'static str> {
         let (input_frames, rate) = (self.frames, self.rate);
@@ -371,9 +370,6 @@ impl Wave {
             .checked_add(u32::from(SKIP))
             .ok_or("recording too long for Opus pre-skip")?
             .div_ceil(STEP);
-        *work = work
-            .checked_sub(count as usize)
-            .ok_or("conversion allowance exceeded; shorten audio or share settings")?;
         let mut out = Recording {
             channels: channels as u8,
             skip: SKIP,
