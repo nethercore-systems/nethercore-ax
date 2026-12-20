@@ -68,34 +68,28 @@ fn image_name(uri: &str) -> Result<std::borrow::Cow<'_, str>, &'static str> {
 
 // AX retains one image level. Use the corresponding level-zero fallback for
 // mip filters, as specified by glTF 2.0 §3.8.3. All slots share a sampler.
-fn linear_filter(s: &gltf::json::texture::Sampler) -> Result<bool, String> {
+fn linear_filters(s: &gltf::json::texture::Sampler) -> Result<[bool; 2], String> {
     let mag = s.mag_filter.unwrap_or(Valid(MagFilter::Linear));
     let min = s.min_filter.unwrap_or(Valid(MinFilter::Linear));
-    if s.wrap_s == Valid(WrappingMode::Repeat) && s.wrap_t == Valid(WrappingMode::Repeat) {
-        match (mag, min) {
-            (
-                Valid(MagFilter::Nearest),
-                Valid(
-                    MinFilter::Nearest
-                    | MinFilter::NearestMipmapNearest
-                    | MinFilter::NearestMipmapLinear,
-                ),
-            ) => return Ok(false),
-            (
-                Valid(MagFilter::Linear),
-                Valid(
-                    MinFilter::Linear
-                    | MinFilter::LinearMipmapNearest
-                    | MinFilter::LinearMipmapLinear,
-                ),
-            ) => return Ok(true),
-            _ => {}
-        }
+    if s.wrap_s != Valid(WrappingMode::Repeat) || s.wrap_t != Valid(WrappingMode::Repeat) {
+        return Err(format!(
+            "incompatible sampler (wrapS {:?}, wrapT {:?}); use Repeat",
+            s.wrap_s, s.wrap_t
+        ));
     }
-    Err(format!(
-        "incompatible sampler (magFilter {mag:?}, minFilter {min:?}, wrapS {:?}, wrapT {:?}); use Repeat with Closest or Linear for both filters",
-        s.wrap_s, s.wrap_t
-    ))
+    let Valid(mag) = mag else {
+        return Err("invalid sampler magFilter".into());
+    };
+    let Valid(min) = min else {
+        return Err("invalid sampler minFilter".into());
+    };
+    Ok([
+        mag == MagFilter::Linear,
+        matches!(
+            min,
+            MinFilter::Linear | MinFilter::LinearMipmapNearest | MinFilter::LinearMipmapLinear
+        ),
+    ])
 }
 
 // Key the bytes we actually build. glTF can give two texture records the
@@ -355,11 +349,12 @@ impl Document {
                 if uv != 0 {
                     return Err("incompatible UVs; use TEXCOORD_0 for all maps".into());
                 }
-                let filter = sampler.map_or(Ok(true), linear_filter)?;
+                let filter = sampler.map_or(Ok([true; 2]), linear_filters)?;
                 if linear.replace(filter).is_some_and(|old| old != filter) {
                     return Err(format!(
-                    "incompatible sampler for texture {index}; use one filter across the material"
-                ).into());
+                        "incompatible sampler for texture {index}; use one sampler per material"
+                    )
+                    .into());
                 }
                 self.image(maps, image, &mut grid)?;
                 Ok(Some(image))
@@ -461,6 +456,7 @@ impl Document {
         if opaque {
             color[3] = 1.;
         }
+        let [mag, min] = linear.filter(|_| count != 0).unwrap_or_default();
         let defaults = mesh::ImportedMaterial {
             base: color,
             unlit,
@@ -471,7 +467,8 @@ impl Document {
             maps: slots,
             emissive,
             double_sided: material.double_sided,
-            linear: linear.unwrap_or(false) && count != 0,
+            linear: mag,
+            min_linear: (mag != min).then_some(min),
         };
         let mut paint = Paint {
             defaults,

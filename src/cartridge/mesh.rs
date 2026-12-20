@@ -326,7 +326,7 @@ impl<'a> StaticMesh<'a> {
                 .then(|| Images::take(&mut tail))
                 .transpose()?;
             if images.is_some_and(|i| i.layers != count || stride == SMOOTH)
-                || (count == 0 && m.linear)
+                || (count == 0 && (m.linear || m.min_linear.is_some()))
             {
                 return Err("material does not match mesh layers");
             }
@@ -401,7 +401,10 @@ pub struct ImportedMaterial {
     /// Linear RGB including KHR_materials_emissive_strength.
     pub emissive: [f32; 3],
     pub double_sided: bool,
+    /// Magnification and, unless overridden, minification.
     pub linear: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_linear: Option<bool>,
 }
 
 impl ImportedMaterial {
@@ -417,6 +420,7 @@ impl ImportedMaterial {
         emissive: [0.; 3],
         double_sided: false,
         linear: false,
+        min_linear: None,
     };
 
     // GPUs can flush a subnormal cutoff to zero, accepting even fully
@@ -460,6 +464,7 @@ impl ImportedMaterial {
     // A transmitting finish prefixes the existing record (including MASK).
     const TRANSMISSION: u8 = Self::MASK | 1;
     const UNLIT: u8 = Self::MASK | 2;
+    const MIXED_FILTER: u8 = Self::MASK | 3;
 
     fn write(self, bytes: &mut Vec<u8>) {
         bytes.extend(
@@ -492,6 +497,9 @@ impl ImportedMaterial {
         if let Some(cutoff) = self.alpha_cutoff {
             bytes.push(Self::MASK);
             bytes.extend(cutoff.to_le_bytes());
+        }
+        if self.min_linear.is_some_and(|min| min != self.linear) {
+            bytes.push(Self::MIXED_FILTER);
         }
         bytes.push(flags);
         if flags & Self::EMISSIVE != 0 {
@@ -535,6 +543,13 @@ impl ImportedMaterial {
             (Some(cutoff), mask[4], rest)
         } else {
             (None, marker, rest)
+        };
+        let mixed = flags == Self::MIXED_FILTER;
+        let (flags, rest) = if mixed {
+            let (&flags, rest) = rest.split_first().ok_or("short material filter")?;
+            (flags, rest)
+        } else {
+            (flags, rest)
         };
         if !values.into_iter().all(|v| (0.0..=1.).contains(&v))
             || unlit && flags & !(1 | 8 | 16) != 0
@@ -581,6 +596,7 @@ impl ImportedMaterial {
             maps,
             double_sided: flags & 8 != 0,
             linear: flags & 16 != 0,
+            min_linear: mixed.then_some(flags & 16 == 0),
         })
     }
 }

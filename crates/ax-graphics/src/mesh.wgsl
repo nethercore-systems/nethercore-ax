@@ -12,7 +12,7 @@ struct Factors {
 }
 @group(0) @binding(2) var images: texture_2d_array<f32>;
 @group(0) @binding(3) var colors: texture_2d_array<f32>;
-@group(0) @binding(4) var linear_repeat: sampler;
+@group(0) @binding(4) var repeat_sampler: sampler;
 // Header, 16 columns, 9 rows, 24 depth slices, then three vec4s per light.
 @group(0) @binding(5) var<storage, read> grid: array<vec4u>;
 @group(0) @binding(6) var shadow_maps: texture_depth_2d_array;
@@ -157,24 +157,9 @@ fn normal_map(c: vec3f) -> vec3f {
     // Reserve exact zero in the two lateral lanes for conventional flat maps.
     return vec3f(select(2*c.xy-1, vec2f(0), round(255*c.xy) == vec2f(128)), 2*c.z-1);
 }
-fn load_color(xy: vec2i, layer: u32) -> vec4f {
-    let c = textureLoad(images, xy, layer-1u, 0);
-    let rgb = select(pow((c.rgb+0.055)/1.055, vec3f(2.4)), c.rgb/12.92, c.rgb <= vec3f(0.04045));
-    return vec4f(rgb, c.a);
-}
 // Thin glass uses linear red, including when it shares the color layer.
 fn transmission(f: Factors) -> f32 { return unpack2x16unorm(f.flags).y; }
 fn transmission_map(f: Factors) -> u32 { return (f.flags >> 8u) & 255u; }
-fn nearest_transmission(f: Factors, xy: vec2i) -> f32 {
-    let layer = transmission_map(f);
-    if layer == 0u { return transmission(f); }
-    return transmission(f) * textureLoad(images, xy, layer-1u, 0).r;
-}
-fn filtered_transmission(f: Factors, uv: vec2f) -> f32 {
-    let layer = transmission_map(f);
-    if layer == 0u { return transmission(f); }
-    return transmission(f) * textureSampleLevel(images, linear_repeat, uv, layer-1u, 0).r;
-}
 fn image_uv(s: Surface, size: vec2u) -> vec2f {
     if frame.mode != 2 || s.maps.w == 0u { return s.uv; }
     let origin = vec2f(halves(s.maps.z));
@@ -184,51 +169,41 @@ fn image_uv(s: Surface, size: vec2u) -> vec2f {
     let pixel = origin + clamp(s.uv * extent, vec2f(0.5), extent - 0.5);
     return pixel / vec2f(size);
 }
-fn texel(s: Surface) -> vec2i {
-    let size = textureDimensions(images);
-    return vec2i(min(vec2u(fract(image_uv(s, size))*vec2f(size)), size-1u));
+// Take derivatives before branching on a material's active maps. The
+// hardware chooses the min or mag filter even with a single image level.
+struct Sampling { uv: vec2f, dx: vec2f, dy: vec2f }
+fn sampling(s: Surface) -> Sampling {
+    let uv = image_uv(s, textureDimensions(images));
+    return Sampling(uv, dpdx(uv), dpdy(uv));
 }
-fn nearest_base(f: Factors, xy: vec2i) -> vec4f {
-    if f.base != 0u { return load_color(xy, f.base); }
+fn sample_layer(tex: texture_2d_array<f32>, layer: u32, p: Sampling) -> vec4f {
+    return textureSampleGrad(tex, repeat_sampler, p.uv, layer-1u, p.dx, p.dy);
+}
+fn base_sample(f: Factors, p: Sampling) -> vec4f {
+    if f.base != 0u { return sample_layer(colors, f.base, p); }
     return vec4f(1);
 }
-fn filtered_base(f: Factors, uv: vec2f) -> vec4f {
-    if f.base != 0u { return textureSampleLevel(colors, linear_repeat, uv, f.base-1u, 0); }
-    return vec4f(1);
+fn transmission_sample(f: Factors, p: Sampling) -> f32 {
+    let layer = transmission_map(f);
+    if layer == 0u { return transmission(f); }
+    return transmission(f) * sample_layer(images, layer, p).r;
 }
 @fragment fn mapped(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let f = overrides(s);
-    let xy = texel(s);
-    let rgba = nearest_base(f, xy);
+    let p = sampling(s);
+    let rgba = base_sample(f, p);
     var orm = vec3f(1);
     var light = f.light;
     var direction = vec3f(0,0,1);
     if f.emissive != 0u {
         if f.emissive == f.base { light *= rgba.rgb; }
-        else { light *= load_color(xy, f.emissive).rgb; }
+        else { light *= sample_layer(colors, f.emissive, p).rgb; }
     }
-    if f.orm != 0u { orm = textureLoad(images, xy, f.orm-1u, 0).rgb; }
+    if f.orm != 0u { orm = sample_layer(images, f.orm, p).rgb; }
     if f.normal != 0u {
-        direction = normal_map(textureLoad(images, xy, f.normal-1u, 0).rgb);
+        direction = normal_map(sample_layer(images, f.normal, p).rgb);
     }
-    return shade(s, f, rgba, orm, direction, light, nearest_transmission(f, xy), front);
-}
-@fragment fn filtered(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    let f = overrides(s);
-    let uv = image_uv(s, textureDimensions(colors));
-    let rgba = filtered_base(f, uv);
-    var orm = vec3f(1);
-    var light = f.light;
-    var direction = vec3f(0,0,1);
-    if f.emissive != 0u {
-        if f.emissive == f.base { light *= rgba.rgb; }
-        else { light *= textureSampleLevel(colors, linear_repeat, uv, f.emissive-1u, 0).rgb; }
-    }
-    if f.orm != 0u { orm = textureSampleLevel(images, linear_repeat, uv, f.orm-1u, 0).rgb; }
-    if f.normal != 0u {
-        direction = normal_map(textureSampleLevel(images, linear_repeat, uv, f.normal-1u, 0).rgb);
-    }
-    return shade(s, f, rgba, orm, direction, light, filtered_transmission(f, uv), front);
+    return shade(s, f, rgba, orm, direction, light, transmission_sample(f, p), front);
 }
 
 fn coverage(s: Surface, f: Factors, sampled: f32, back: bool) -> f32 {
@@ -251,19 +226,11 @@ fn cast_depth(s: Surface, f: Factors, alpha: f32, through: f32, front: bool) {
 }
 @fragment fn cast_mapped(s: Surface, @builtin(front_facing) front: bool) {
     let f = overrides(s);
-    let xy = texel(s);
-    let weight = nearest_transmission(f, xy);
+    let p = sampling(s);
+    let weight = transmission_sample(f, p);
     var metal = s.base_metal.a;
-    if weight > 0 && f.orm != 0u { metal *= textureLoad(images, xy, f.orm-1u, 0).b; }
-    cast_depth(s, f, nearest_base(f, xy).a, weight * (1-metal), front);
-}
-@fragment fn cast_filtered(s: Surface, @builtin(front_facing) front: bool) {
-    let f = overrides(s);
-    let uv = image_uv(s, textureDimensions(colors));
-    let weight = filtered_transmission(f, uv);
-    var metal = s.base_metal.a;
-    if weight > 0 && f.orm != 0u { metal *= textureSampleLevel(images, linear_repeat, uv, f.orm-1u, 0).b; }
-    cast_depth(s, f, filtered_base(f, uv).a, weight * (1-metal), front);
+    if weight > 0 && f.orm != 0u { metal *= sample_layer(images, f.orm, p).b; }
+    cast_depth(s, f, base_sample(f, p).a, weight * (1-metal), front);
 }
 
 fn visibility(position: vec3f, key: u32) -> f32 {
