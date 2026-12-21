@@ -490,6 +490,7 @@ struct Buffer {
     limits: Limits,
     declarations: Arc<Declarations>,
     dependencies: Inputs,
+    opening_warning: Option<String>,
     saved: Arc<str>,
     versions: VecDeque<Arc<str>>,
     cursor: usize,
@@ -540,14 +541,19 @@ impl Buffer {
     fn visit_meshes<T>(
         &self,
         mut visit: impl FnMut(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
-    ) -> Result<Vec<T>, Diagnostic> {
+    ) -> Result<(Vec<T>, Option<String>), Diagnostic> {
         let limit = self.sources.artwork_bytes;
-        self.declarations
+        let mut warning = None;
+        let meshes = self
+            .declarations
             .mesh
             .iter()
             .map(|mesh| {
                 check_root(&self.root)?;
                 let prepared = mesh.prepare(&self.root, limit)?;
+                if warning.is_none() {
+                    warning = prepared.warning;
+                }
                 let model = (!prepared.directory.is_empty())
                     .then(|| super::model::Model::read(&mut prepared.directory.as_slice()))
                     .transpose()?;
@@ -570,7 +576,8 @@ impl Buffer {
                 }
                 visit(crate::cartridge::MeshAsset::new(parts, model)).map_err(Diagnostic::from)
             })
-            .collect()
+            .collect::<Result<_, Diagnostic>>()?;
+        Ok((meshes, warning))
     }
 
     fn load<T>(
@@ -589,6 +596,7 @@ impl Buffer {
         let mut buffer = Self {
             sources,
             dependencies: Inputs::default(),
+            opening_warning: None,
             root,
             limits,
             declarations: Arc::new(declarations),
@@ -599,7 +607,7 @@ impl Buffer {
         };
         // Observe exact inputs, including sidecars chosen by glTF. WAV
         // validation visits only the headers. Export checks the full file.
-        let (meshes, inputs) = Inputs::record(&buffer.root, || {
+        let ((meshes, warning), inputs) = Inputs::record(&buffer.root, || {
             let limit = sources.artwork_bytes;
             super::skies::pack(&buffer.root, &buffer.declarations.skies, limit, None)?;
             super::pack_atlases(&buffer.root, &buffer.declarations.atlases, limit, None)?;
@@ -607,6 +615,7 @@ impl Buffer {
             buffer.visit_meshes(visit)
         })?;
         buffer.dependencies = inputs;
+        buffer.opening_warning = warning;
         Ok((buffer, meshes))
     }
 
@@ -886,7 +895,12 @@ impl Project {
         &self,
         visit: impl FnMut(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
     ) -> Result<Vec<T>, Diagnostic> {
-        self.0.borrow().visit_meshes(visit)
+        Ok(self.0.borrow().visit_meshes(visit)?.0)
+    }
+
+    /// First notice from opening the document. Export reports list all affected materials.
+    pub fn opening_warning(&self) -> Option<String> {
+        self.0.borrow().opening_warning.clone()
     }
 
     /// Preview a candidate with the production baker, without publishing a revision.

@@ -178,6 +178,40 @@ fn stage_assets(app: &App, root: &Path) -> Result<(Option<App>, Vec<String>)> {
 }
 
 #[test]
+fn glass_warning() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("winch");
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "winch")
+        .unwrap()
+        .copy(&root)?;
+    let source = root.join("crane/mesh.glb");
+    let original = fs::read(&source)?;
+    let mut glb = gltf::Glb::from_slice(&original)?;
+    let mut doc: serde_json::Value = serde_json::from_slice(&glb.json)?;
+    doc["extensionsUsed"] = serde_json::json!(["KHR_materials_transmission", "KHR_materials_ior"]);
+    doc["materials"][5]["extensions"] = serde_json::json!({
+        "KHR_materials_transmission":{"transmissionFactor":0.74},
+        "KHR_materials_ior":{"ior":1.49}
+    });
+    glb.json = serde_json::to_vec(&doc)?.into();
+    fs::write(&source, glb.to_vec()?)?;
+    let app = App::start(Some(&root))?;
+    let warning = r#"crane/mesh.glb: KHR_materials_ior 1.49 on material 5 "Cargo". AX uses 1.5."#;
+    assert!(app.labels(SIZE)?.contains(warning));
+    app.click("assets")?;
+    stage_assets(&app, &root)?;
+    assert!(app.labels(SIZE)?.contains("Warnings"));
+    app.click("ledger")?;
+    assert!(app.labels(SIZE)?.contains(warning));
+    fs::write(&source, original)?;
+    stage_assets(&app, &root)?;
+    assert!(!app.labels(SIZE)?.contains("KHR_materials_ior"));
+    Ok(())
+}
+
+#[test]
 fn audio_ledger() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let root = scratch.0.join("room");

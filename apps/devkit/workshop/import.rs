@@ -32,6 +32,7 @@ struct Ledger {
     digest: [u8; 32],
     inputs: Inputs,
     report: String,
+    warnings: bool,
     streams: String,
     samples: String,
     trackers: String,
@@ -100,6 +101,7 @@ pub(super) fn export(root: &Path, output: &Path, mut out: impl Write) -> Result<
         digest: Sha256::digest(build.bytes()).into(),
         inputs,
         report: project,
+        warnings: report.warnings().next().is_some(),
         streams: report.streams.to_string(),
         samples: report.samples.to_string(),
         trackers: report.trackers.to_string(),
@@ -717,6 +719,7 @@ impl App {
                 ),
             )?;
             table.set(2, ledger.report.as_str())?;
+            table.set(8, ledger.warnings)?;
             // String keys belong to mesh IDs, including "streams" and "trackers".
             for (slot, text) in [
                 (4, &ledger.streams),

@@ -238,6 +238,7 @@ impl Document {
         data: &[u8],
         root: &Path,
         limit: usize,
+        warnings: &mut Vec<String>,
     ) -> Result<(Vec<Paint>, usize), Diagnostic> {
         let images = &self.images;
         #[derive(serde::Deserialize)]
@@ -273,7 +274,24 @@ impl Document {
             layers: Default::default(),
         };
         let mut paints = Vec::new();
-        for i in 0..self.materials.len() {
+        for (i, material) in self.materials.iter().enumerate() {
+            if let Some(ext) = material.extensions.as_ref().and_then(|e| e.ior.as_ref())
+                && ext.ior.0 != 1.5
+            {
+                let value = ext.ior.0;
+                let name = super::name_suffix(material.name.as_deref());
+                if !value.is_finite() || (value != 0. && value < 1.) {
+                    return Err(format!(
+                        "material {i}{name}: {} requires 0 or a value of at least 1",
+                        super::IOR
+                    )
+                    .into());
+                }
+                warnings.push(format!(
+                    "{} {value} on material {i}{name}. AX uses 1.5.",
+                    super::IOR
+                ));
+            }
             let paint = self
                 .convert(i, &mut maps)
                 .map_err(|e| Diagnostic::new(e.code, format!("material {i}: {}", e.detail)))?;

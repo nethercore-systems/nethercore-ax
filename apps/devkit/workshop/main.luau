@@ -166,7 +166,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             local ancestor = if not i and s.group ~= 'import' then 'sceneBack' else nil
             row('sceneBack','Scene',8,8,74,32)
             if s.importError or s.costs then
-                row('ledger',s.importError and 'Import error' or s.costs[3] and 'Last import' or 'Saved sizes',86,8,106,32)
+                row('ledger',s.importError and 'Import error' or s.costs[3] and 'Last import' or s.costs[8] and 'Warnings' or 'Saved sizes',86,8,106,32)
             end
             row(s.importing and 'cancelImport' or 'refresh',s.importing and 'Cancel' or 'Refresh',196,8,88,32,false,width,height,'import')
             local costsTop = 110

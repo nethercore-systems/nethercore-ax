@@ -48,6 +48,8 @@ Qualify the original lens, storefront and chiller door in #655 through refresh, 
 
 **Outside the AX standard material** are adjustable IOR (`KHR_materials_ior`), clearcoat, sheen, anisotropy, iridescence, diffuse transmission, volume and dispersion. AX does not simulate thickness-dependent absorption, bulk refraction, optical focusing or caustics. Report unsupported material extensions by name and affected material instead of silently changing the finish. Importing authored lights (`KHR_lights_punctual`) is outside this profile. Existing Game light APIs are unchanged.
 
+For [optional `KHR_materials_ior`](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_materials_ior/README.md), use core glTF's 1.5 and warn on every material whose requested value differs. A file that requires this extension cannot fall back. Keep the authored transmission and specular inputs in both authoring paths. Store no IOR parameter in the cartridge.
+
 ## Permanent shader domains
 
 Hook names below explain roles; they are not frozen signatures or file syntax. All hooks are optional where a standard draw exists. Defaults require no custom code.

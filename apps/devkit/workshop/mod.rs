@@ -207,6 +207,9 @@ impl App {
                 error
             }
         })?;
+        if let Some(warning) = project.as_ref().and_then(|p| p.opening_warning()) {
+            state.set("message", warning)?;
+        }
         Ok(Self {
             play: None,
             tests: Default::default(),
