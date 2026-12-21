@@ -1,6 +1,7 @@
 //! The private paint callback writes final canvas commands directly. The
 //! stable List outlives every draw and VM image. No Game value can name it.
 use super::{Meter, State, View, Viewports, charge_draw, ffi};
+use crate::game::MouseMode;
 use ax_graphics::canvas::{Canvas, Image, LABEL_FONT, Quad, Scale};
 use std::cell::{Cell, RefCell};
 
@@ -8,6 +9,7 @@ use std::cell::{Cell, RefCell};
 pub(super) struct List {
     quads: RefCell<Vec<Quad>>,
     canvas: Cell<(u32, bool)>,
+    mouse: Cell<Option<MouseMode>>,
     projection: Cell<Option<Projection>>,
     points: Cell<u32>,
 }
@@ -17,11 +19,11 @@ impl List {
         let list = self.quads.borrow();
         (list.len(), list.capacity())
     }
-    pub fn take(&self) -> (Vec<Quad>, u32, bool) {
+    pub fn take(&self) -> (Vec<Quad>, u32, bool, Option<MouseMode>) {
         self.projection.set(None);
         self.points.set(0);
         let (start, uniform) = self.canvas.take();
-        (self.quads.take(), start, uniform)
+        (self.quads.take(), start, uniform, self.mouse.take())
     }
 }
 
@@ -149,6 +151,19 @@ pub(super) unsafe fn record(l: State, meter: &Meter, kind: &'static str) -> i32 
         let list = &*ffi::lua_tolightuserdata(l, ffi::lua_upvalueindex(1)).cast::<List>();
         if kind == "project" {
             return project(l, list, meter);
+        }
+        if kind == "mouse" {
+            let mut len = 0;
+            let mode = ffi::luaL_checklstring(l, 2, &mut len);
+            list.mouse.set(Some(
+                match std::slice::from_raw_parts(mode.cast::<u8>(), len) {
+                    b"free" => MouseMode::Free,
+                    b"confined" => MouseMode::Confined,
+                    b"captured" => MouseMode::Captured,
+                    _ => ffi::luaL_error(l, c"expected free, confined or captured".as_ptr()),
+                },
+            ));
+            return 0;
         }
         let mut count = list.quads.borrow().len();
         if kind == "canvas" {

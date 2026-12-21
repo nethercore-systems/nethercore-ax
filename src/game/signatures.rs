@@ -134,6 +134,12 @@ pub(super) const GAME: &[Call] = &[
         help: "Check whether a valid match slot is on this Console. `local here = ax.is_local(2)`",
     },
     Call {
+        path: "ax.mouse_mode",
+        phase: DRAW,
+        forms: &["(mode: \"free\" | \"confined\" | \"captured\") -> ()"],
+        help: "Request a visible free or confined pointer, or hidden relative aiming. The first local view with a request decides. `ax.mouse_mode(\"captured\")`",
+    },
+    Call {
         path: "ax.canvas",
         phase: DRAW,
         forms: &["(width: number, height: number, sizing: \"uniform\"?) -> AXCanvas"],

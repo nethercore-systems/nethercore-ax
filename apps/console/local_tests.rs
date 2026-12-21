@@ -688,6 +688,62 @@ fn pulse_in_the_offline_launcher() {
 }
 
 #[test]
+fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
+    use ax_core::{game::MouseMode, input::Action};
+    use winit::event::{DeviceId, MouseButton};
+    let schema = ActionSchema::new(&[
+        Action {
+            name: "fire",
+            kind: ActionKind::Button,
+        },
+        Action {
+            name: "look",
+            kind: ActionKind::Delta,
+        },
+    ])
+    .unwrap();
+    let mut s = Seats::<u8>::local(&schema, 1, 0).unwrap();
+    let up = state(false, false);
+    let button = |state| DeviceEvent::Button { button: 0, state };
+    let click = |state| WindowEvent::MouseInput {
+        device_id: DeviceId::dummy(),
+        state,
+        button: MouseButton::Left,
+    };
+    s.inside = true;
+    s.focus(0, true, up).unwrap();
+    s.pointer.request(MouseMode::Captured);
+    s.relative(1, 2, [3072, -4], [0; 2]).unwrap();
+    s.focus(2, false, up).unwrap();
+    s.relative(3, 2, [300, 30], [0; 2]).unwrap();
+    s.pointer.request(MouseMode::Free);
+    s.focus(4, true, up).unwrap();
+    assert!(s.pointer.accepts(true));
+    s.pointer.request(MouseMode::Captured);
+    assert!(!s.pointer.accepts(true));
+    s.device(5, 2, button(Pressed)).unwrap();
+    s.window(6, &click(Pressed), false).unwrap();
+    s.relative(7, 2, [10, 30], [0; 2]).unwrap();
+    s.window(8, &click(Released), false).unwrap();
+    s.device(9, 2, button(Released)).unwrap();
+    assert_eq!(s.row(0).unwrap(), &[Sample::default()]);
+
+    s.device(at(1), 2, button(Pressed)).unwrap();
+    s.relative(at(1), 2, [-12288, 6], [0; 2]).unwrap();
+    let row = &s.row(1).unwrap()[0];
+    assert_eq!(row.buttons.pressed, 1);
+    assert_eq!(row.deltas[0], [-12288, 6]);
+    s.focus(at(2), false, up).unwrap();
+    s.focus(at(2), true, up).unwrap();
+    s.pointer.request(MouseMode::Confined);
+    assert!(!s.pointer.accepts(true));
+    s.command(at(2), KeyCode::F8, up).unwrap();
+    assert!(s.pointer.accepts(true));
+    assert!(!s.pointer.accepts(false));
+    assert_eq!(s.row(2).unwrap()[0].buttons.released, 1);
+}
+
+#[test]
 fn four_players_lose_and_regain_only_their_own_controls() {
     use ActionKind::*;
     use ax_core::input::Action;

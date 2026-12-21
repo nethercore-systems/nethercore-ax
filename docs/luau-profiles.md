@@ -79,6 +79,7 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `ax.loop` | AX | Yes 15 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13
 `ax.mesh` | AX | Yes 14 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13
 `ax.model` | AX | Yes 14 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13
+`ax.mouse_mode` | AX | Yes 14 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13
 `ax.music` | AX | Yes 15 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13
 `ax.nodes` | AX | Yes 12 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13
 `ax.pressed` | AX | Yes 15 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13 | No 13

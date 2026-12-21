@@ -55,6 +55,7 @@
       "ax.loop",
       "ax.mesh",
       "ax.model",
+      "ax.mouse_mode",
       "ax.music",
       "ax.nodes",
       "ax.pressed",
@@ -142,7 +143,7 @@
       "error"
     ]
   },
-  "membership_sha256": "30fcccba620d62fa169dd91fd4be7043cbf28536f721b96fba2b12215f50cfb0",
+  "membership_sha256": "1c108f671ac23afb69450ffddd30516c772538377164abcbe7969b4670daa307",
   "packages": {
     "libm": {
       "checksum": "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981",

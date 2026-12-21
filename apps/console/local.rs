@@ -1,6 +1,7 @@
 //! Route desktop controls to the same per-seat sampler used by recorded Game input.
 mod layout;
 mod pads;
+mod pointer;
 use super::{ActionSchema, Failure, Frame, GgrsError, Result, Sample, Value, files, json};
 use ax_core::input::{
     ActionKind, ActionSampler, Button, DigitalEvent as Event, Source, TimedDigitalEvent, tick_at,
@@ -66,6 +67,7 @@ pub struct Seats<Id = DeviceId> {
     players: Vec<usize>,
     focused: bool,
     inside: bool,
+    pointer: pointer::Pointer,
     enabled: [bool; 2],
     owners: [Option<Id>; 2],
     modifiers: [bool; SHORTCUTS.len()],
@@ -133,6 +135,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             pads_unavailable: false,
             focused: false,
             inside: false,
+            pointer: pointer::Pointer::default(),
             enabled: [false; 2],
             owners: [None; 2],
             modifiers: [false; SHORTCUTS.len()],
@@ -194,6 +197,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         if self.focused != focused {
             self.focused = focused;
             if !focused {
+                self.pointer.suspend();
                 self.modifiers.fill(false);
                 for pad in &mut self.pads {
                     pad.forget();
@@ -221,6 +225,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         state: impl FnOnce(&Layout) -> Snapshot,
     ) -> Result<()> {
         if self.focused && key == KeyCode::F8 {
+            self.pointer.resume();
             // Rejoin only missing devices. Do not reset the other seat's held contribution.
             self.acquire(
                 ns,
@@ -236,6 +241,7 @@ impl<Id: Copy + Eq> Seats<Id> {
     }
 
     pub fn window(&mut self, ns: u64, event: &WindowEvent, lobby: bool) -> Result<()> {
+        self.pointer.window(event, self.focused, self.inside);
         match event {
             WindowEvent::Focused(focus) => {
                 if *focus && !self.focused && (self.start_on_focus || self.enabled[0]) {
@@ -285,6 +291,9 @@ impl<Id: Copy + Eq> Seats<Id> {
                         }
                         self.owners[i] = None;
                         self.enabled[i] = false;
+                        if i == 1 {
+                            self.pointer.suspend();
+                        }
                         self.push(ns, Event::DeviceLost(i as u16))?;
                     }
                 }
@@ -305,7 +314,9 @@ impl<Id: Copy + Eq> Seats<Id> {
                 };
                 (button, key.state)
             }
-            DeviceEvent::Button { button, state } if self.inside || !state.is_pressed() => {
+            DeviceEvent::Button { button, state }
+                if self.pointer.accepts(self.inside) || !state.is_pressed() =>
+            {
                 let Some(button) = self.layout.mouse(button) else {
                     return Ok(());
                 };
@@ -341,7 +352,7 @@ impl<Id: Copy + Eq> Seats<Id> {
     }
 
     fn relative(&mut self, ns: u64, id: Id, motion: [i32; 2], wheel: [i32; 2]) -> Result<()> {
-        if self.inside && self.layout.deltas && self.accepts(1, id) {
+        if self.pointer.accepts(self.inside) && self.layout.deltas && self.accepts(1, id) {
             self.owners[1] = Some(id);
             self.push(
                 ns,
@@ -353,6 +364,23 @@ impl<Id: Copy + Eq> Seats<Id> {
             )?;
         }
         Ok(())
+    }
+
+    pub fn present_pointer(
+        &mut self,
+        window: &std::sync::Arc<winit::window::Window>,
+        views: &[ax_core::game::View],
+    ) -> Option<&'static str> {
+        self.pointer
+            .request(ax_core::game::MouseMode::requested(views));
+        if self.focused && self.enabled[1] {
+            return self.pointer.present(window);
+        }
+        None
+    }
+
+    pub fn release_pointer(&mut self) {
+        self.pointer.suspend();
     }
 
     pub fn assign(&mut self, slots: &[u8], order: &[u8]) {

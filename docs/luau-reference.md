@@ -208,6 +208,16 @@ The [playable round](../examples/pickup/round.luau) uses `ax.held(slot, 1)` for 
 
 For vectors, scalars and deltas, `i` is 1 or 2. With look and wheel declared as deltas in that order, read `s.deltas[1]` for look and `s.deltas[2]` for wheel. To report a score, pickup calls `ax.finish_match({scores = score})` in `update()`. Only a [confirmed result](adr/0006-gameplay-lifecycle-and-multiplayer.md#when-an-outcome-may-leave-the-simulation) leaves Game.
 
+### Choose the local mouse mode in `draw()`
+
+```luau
+ax.mouse_mode(if paused then "free" else "captured")
+```
+
+Use `"free"` for menus, `"confined"` to keep a visible cursor in the window, or `"captured"` to hide the cursor for continuous relative look. Keep reading the same delta actions in `update()`. Confinement adds no absolute pointer coordinates.
+
+Request the mode each draw. The last call within a view wins. For split screens, the first local view that makes a request chooses the window's mode. If all views omit it, the cursor is free. Only live Windows play with an active mouse binding applies this request. It never grabs a cursor during simulation, headless checks or replay.
+
 ### Play samples in `update()`
 
 Declare effects in [`ax.toml`](console.md#check-the-game-mix) under `[samples]`. The root `mesh` value and the keys in `[meshes]`, `[models]`, `[samples]`, `[streams]` and `[trackers]` share one set of asset IDs. Name a model `bell` and its sound `bell_hit`, for example. Sprite atlases have separate numeric IDs.

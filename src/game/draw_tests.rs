@@ -168,6 +168,8 @@ fn the_game_can_share_a_screen_without_changing_local_input_or_state() {
         local function draw()
             local v = ax.view(if ax.view().sample.together then "shared" else "split")
             assert(v == ax.view())
+            if v.shared then ax.mouse_mode("free") end
+            if v.slot then ax.mouse_mode(if v.slot == 1 then "captured" else "confined") end
             local x,y = ax.project({0,0,0})
             assert(x == v.width/2 and y == v.height/2)
             local center = v.slot or 3
@@ -194,6 +196,7 @@ fn the_game_can_share_a_screen_without_changing_local_input_or_state() {
         assert_eq!(screen.len(), 1);
         assert_eq!(screen[0].slot, None);
         assert_eq!(screen[0].shared, count != 0);
+        assert_eq!(MouseMode::requested(&screen), MouseMode::Free);
         assert_eq!(screen[0].rects, [[0, first, 1 + count, 1, mask]]);
     }
     let mut control = start(source, Delivery::Live);
@@ -212,6 +215,15 @@ fn the_game_can_share_a_screen_without_changing_local_input_or_state() {
     let views = game.draw(BOTH).unwrap();
     assert_eq!(views, control.draw(BOTH).unwrap());
     assert_eq!(views.len(), 2);
+    assert_eq!(MouseMode::requested(&views), MouseMode::Captured);
+    assert_eq!(
+        MouseMode::requested(&game.draw(SWAPPED).unwrap()),
+        MouseMode::Confined
+    );
+    assert_eq!(
+        MouseMode::requested(&game.draw(&[None]).unwrap()),
+        MouseMode::Free
+    );
     for (i, v) in views.iter().enumerate() {
         assert!(!v.shared);
         assert_eq!(v.slot, BOTH[i]);
@@ -227,6 +239,9 @@ fn local_membership_is_frozen_and_only_visible_in_draw() {
         "ax.project({0,0/0,1})",
         "ax.canvas(160, 128).scale = 0",
         "ax.is_local(3)",
+        "ax.mouse_mode('locked')",
+        "ax.mouse_mode('captured\\0')",
+        "ax.mouse_mode(nil)",
         "ax.view('other')",
         "ax.canvas(160,128); ax.view('grid')",
         "ax.view('grid'); ax.view('shared')",
@@ -637,6 +652,7 @@ fn recording_is_bounded_and_only_available_in_draw() {
     for call in [
         "ax.rect(0,0,1,1,0)",
         "ax.is_local(1)",
+        "ax.mouse_mode('captured')",
         "ax.project({0,0,0})",
         "ax.view('shared')",
         "ax.light('ambient',{})",

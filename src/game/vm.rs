@@ -120,6 +120,7 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
                 }
                 ("light", fields + usize::from(shadows != 0))
             }
+            b"mouse" => return hud::record(l, meter, "mouse"),
             b"project" => return hud::record(l, meter, "project"),
             b"canvas" => return hud::record(l, meter, "canvas"),
             b"sprite" => return hud::record(l, meter, "sprite"),
@@ -927,7 +928,7 @@ impl Vm {
                 rects.push(rect);
             }
         });
-        let (hud, canvas_start, uniform_canvas) = self.hud.take();
+        let (hud, canvas_start, uniform_canvas, mouse_mode) = self.hud.take();
         let layout = if tiled { grid } else { split };
         let painted = match painted {
             Ok(()) if !shared && !layout.fits(screen.size) => Err(Fault::TargetSize),
@@ -938,6 +939,7 @@ impl Vm {
         }
         painted?;
         Ok(View {
+            mouse_mode,
             work_units: Game::DRAW_WORK - self.meter.remaining(),
             camera,
             lights,

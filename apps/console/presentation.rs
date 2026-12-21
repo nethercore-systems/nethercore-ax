@@ -503,6 +503,8 @@ impl<'a> Prompt<'a> {
 pub(super) struct Scene<'a> {
     #[cfg(windows)]
     prompt: Option<Prompt<'a>>,
+    #[cfg(windows)]
+    mouse_notice: Option<Prompt<'a>>,
     generation: Generation,
     assets: Vec<Retained<'a>>,
     atlases: Vec<canvas::AtlasInfo>,
@@ -529,6 +531,28 @@ pub(super) struct Scene<'a> {
 }
 
 impl<'a> Scene<'a> {
+    #[cfg(windows)]
+    fn present_pointer(
+        &mut self,
+        seats: &mut super::local::Seats,
+        window: &Arc<Window>,
+        views: &[View],
+    ) {
+        // Keep the notice visible even in fullscreen, separate from ready-up.
+        if let Some(text) = seats.present_pointer(window, views) {
+            self.mouse_notice
+                .get_or_insert_with(|| Prompt {
+                    text,
+                    players: vec![],
+                    footer: [50, 12, 300, 24],
+                    font: None,
+                })
+                .text = text;
+        } else {
+            self.mouse_notice = None;
+        }
+    }
+
     pub(super) fn offscreen(
         asset: &'a mut Artwork,
         budgets: &'a Budgets,
@@ -762,6 +786,8 @@ impl<'a> Scene<'a> {
         let scene = Self {
             #[cfg(windows)]
             prompt: None,
+            #[cfg(windows)]
+            mouse_notice: None,
             atlases,
             skies,
             sky_renderer,
@@ -1526,7 +1552,10 @@ impl<'a> Scene<'a> {
             blit.draw_regions(&mut pass, &source, edges);
         }
         #[cfg(windows)]
-        let _prompt = if let (Some(prompt), Some((_, frame))) = (&mut self.prompt, &surface) {
+        let _prompt = if let (Some(prompt), Some((_, frame))) = (
+            self.prompt.as_mut().or(self.mouse_notice.as_mut()),
+            &surface,
+        ) {
             Some(prompt.draw(
                 device,
                 &self.queue,
@@ -2230,6 +2259,10 @@ impl<'a> Host<'a> {
             if current.predicted && !peer.samples.is_empty() {
                 *origin = inspection_origin(Instant::now(), current.tick);
             }
+            // Apply only the current live view, never a correction replay.
+            if visible && peer.samples.is_empty() && scene.prompt.is_none() && !current.predicted {
+                scene.present_pointer(seats, window, &current.views);
+            }
         }
         if self.display.finished(current, peer.end_frame) {
             events.exit();
@@ -2282,7 +2315,7 @@ impl<'a> Host<'a> {
                 return Ok(());
             }
             #[cfg(windows)]
-            if (self.offline.is_some() || self.peer.is_some())
+            if self.local.is_some()
                 && (event.physical_key == KeyCode::Escape
                     || (event.physical_key == KeyCode::F5 && self.offline.is_some()))
             {
@@ -2376,6 +2409,19 @@ impl<'a> Host<'a> {
                     return Ok(());
                 }
                 scene.frame(frame, size, Some((window, native)), &mut self.proof)?;
+                #[cfg(windows)]
+                if scene.submissions != n as u64
+                    && scene.prompt.is_none()
+                    && !frame.predicted
+                    && !self.playback
+                    && self
+                        .peer
+                        .as_ref()
+                        .is_none_or(|peer| peer.samples.is_empty())
+                    && let Some((_, seats)) = &mut self.local
+                {
+                    scene.present_pointer(seats, window, &frame.views);
+                }
                 if self.proof.check && scene.submissions != n as u64 {
                     if n + 1 == self.frames.len() {
                         events.exit();
@@ -2394,6 +2440,13 @@ impl<'a> Host<'a> {
 }
 
 impl ApplicationHandler for Host<'_> {
+    #[cfg(windows)]
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some((_, seats)) = &mut self.local {
+            seats.release_pointer();
+        }
+    }
+
     #[cfg(windows)]
     fn device_event(
         &mut self,
@@ -2672,7 +2725,8 @@ impl Desktop<'_> {
     }
 
     pub fn finish(mut self) -> Result<(Value, super::local::Seats)> {
-        let (_, seats) = self.host.local.take().unwrap();
+        let (_, mut seats) = self.host.local.take().unwrap();
+        seats.release_pointer();
         Ok((finish(self.host)?, seats))
     }
 }
