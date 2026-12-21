@@ -14,7 +14,7 @@ pub use super::launch::JSON_LIMIT;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Session {
+pub(super) struct Session {
     version: u16,
     mode: String,
     player_count: u8,
@@ -24,6 +24,22 @@ struct Session {
     #[serde(deserialize_with = "params")]
     params: BTreeMap<String, i32>,
     starting_saves: Vec<()>,
+}
+
+impl From<&Context> for Session {
+    fn from(context: &Context) -> Self {
+        let player_count = context.teams.len() as u8;
+        Self {
+            version: context.version,
+            mode: context.mode.clone(),
+            player_count,
+            slots: (1..=player_count).collect(),
+            teams: context.teams.clone(),
+            seed: context.seed,
+            params: context.params.clone(),
+            starting_saves: vec![(); context.teams.len()],
+        }
+    }
 }
 
 // Serde's default map accepts duplicate keys with last-write-wins semantics.
@@ -64,7 +80,10 @@ pub fn session(file: &str) -> Result<(Context, String)> {
 }
 
 pub fn session_bytes(bytes: &[u8]) -> Result<(Context, String)> {
-    let s: Session = parse(bytes, "session")?;
+    checked_session(parse(bytes, "session")?)
+}
+
+pub(super) fn checked_session(s: Session) -> Result<(Context, String)> {
     let n = usize::from(s.player_count);
     if !(1..=MAX_SLOTS).contains(&n) {
         return Err(Failure::input("invalid_roster", "session.player_count"));

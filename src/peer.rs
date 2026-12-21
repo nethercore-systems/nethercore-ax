@@ -3,7 +3,7 @@ use crate::{
     InputSession, MAX_PREDICTION,
     cartridge::{
         Artwork, Rom, SoundBank,
-        budget::{Budgets, CartridgeSlot},
+        budget::{Budgets, CartridgeSlot, Package},
     },
     game::{Checkpoint, Context, Delivery, Fault, Game},
     input::{ActionSample, ActionSchema, MAX_SLOTS},
@@ -83,6 +83,26 @@ impl<'a> Installation<'a> {
         let mut reader = Hashed(input, Sha256::new());
         cart.read_rom(&mut reader, Some(context))
             .map_err(|e| e.to_string())?;
+        Self::admitted(cart, context, reader.1.finalize().into())
+    }
+
+    /// Admit an already staged playtest cartridge. No caller-provided hash is trusted.
+    pub fn staged(
+        budgets: &'a Budgets,
+        bytes: &Package,
+        context: &Context,
+    ) -> Result<Self, String> {
+        let mut cart = CartridgeSlot::new(budgets);
+        cart.install(|_| Ok((&bytes[..], None)), Some(context))
+            .map_err(|e| e.to_string())?;
+        Self::admitted(cart, context, Sha256::digest(&bytes[..]).into())
+    }
+
+    fn admitted(
+        cart: CartridgeSlot<'a, Rom<'a>>,
+        context: &Context,
+        digest: [u8; 32],
+    ) -> Result<Self, String> {
         let rom = cart.installed().unwrap();
         let schema = rom
             .actions()
@@ -92,11 +112,14 @@ impl<'a> Installation<'a> {
             cart,
             context: context.clone(),
             schema,
-            digest: reader.1.finalize().into(),
+            digest,
         })
     }
     pub fn schema(&self) -> &ActionSchema {
         &self.schema
+    }
+    pub fn title(&self) -> Option<&str> {
+        self.cart.installed()?.title()
     }
     pub fn rom_sha256(&self) -> &[u8] {
         &self.digest

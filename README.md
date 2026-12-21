@@ -11,6 +11,8 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 
 **Playing?** Get the trusted `.axrom`, matching **Nethercore AX Console**, session settings and controls from the author. Open the ROM in the [Windows launcher](#open-nethercore-ax-console-on-windows) and choose the session file.
 
+**Invited to a [private LAN playtest](docs/peer-input.md#private-lan-playtests)?** Open the matching Windows Console and select **Join playtest**. Paste the private invitation, verify the host and review the build before accepting. Console receives the game directly from the developer.
+
 **Making a game?** With DevKit and the matching Console, [list examples, play the Windows pickup round and change its score](docs/console.md#play-and-copy-staged-examples). No checkout or build tools needed. Open a project or copy an example in [Workshop](docs/console.md#export-from-workshop-on-windows). There’s no public bundle yet.
 
 [Luau author reference](docs/luau-reference.md) · [Editor completion](docs/luau-reference.md#game-editor-setup) · [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Local contributor preflight](CONTRIBUTING.md#fresh-checkout) · [Security](SECURITY.md)
@@ -22,6 +24,8 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 1. In File Explorer, double-click `ax-console.exe`. Under **Local cartridges**, choose **Open cartridge...** and pick a local `.axrom`. You can also drag one ROM onto the executable. Use the mouse or Up/Down and Enter. Cancel leaves the launcher open.
 2. Choose the author's session JSON, check the mode, seed and [local controls](docs/console.md#local-controls-on-windows), then select **Play**. The game chooses whether local players share a view or see separate views. No project, account or network is needed.
 3. Focus the game with the pointer inside, release the controls and press **F8**. In Pickup, use Space for player 1 and right mouse for player 2. In Pulse, use WASD, arrows, Space and E for player 1 and a standard gamepad for player 2. **F5** starts fresh with the same ROM and session. **Esc** or closing the game returns to the launcher. Select another cartridge or reopen a recent one and choose its session again. Close the launcher to quit.
+
+To host a [private playtest](docs/peer-input.md#private-lan-playtests), open the cartridge and session, check the seats and choose **Share on LAN**. Only share with trusted testers. They can retain the game.
 
 For [private loopback](docs/peer-input.md#host-and-join-on-windows-260), choose a multiplayer session. With three or more players, set **Seats here** in each Console so every player belongs to exactly one window. For example, assign 1 and 3 here and 2 and 4 in the other window. Select **Host** to open the second Console, choose the same ROM and session there, then **Join**. Focus a window and press **F8** to enable its local controls. The game chooses shared or split views.
 

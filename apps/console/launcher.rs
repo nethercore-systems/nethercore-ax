@@ -18,6 +18,8 @@ type Result<T, E = &'static str> = std::result::Result<T, E>;
 #[derive(Debug)]
 pub struct SystemFailure;
 
+#[cfg(windows)]
+mod room;
 #[cfg(all(test, windows))]
 mod tests;
 const SOURCE: &str = concat!(
@@ -127,6 +129,8 @@ pub struct Launcher<'a> {
     #[cfg(windows)]
     invitation: super::direct::Invitation,
     #[cfg(windows)]
+    lobby: room::Lobby,
+    #[cfg(windows)]
     budgets: &'a Budgets,
     #[cfg(windows)]
     pending: Option<(super::direct::Round<'a>, Option<Reservation<'a>>)>,
@@ -160,6 +164,8 @@ impl<'a> Launcher<'a> {
             report: vec![],
             #[cfg(windows)]
             invitation,
+            #[cfg(windows)]
+            lobby: Default::default(),
             #[cfg(windows)]
             budgets,
             #[cfg(windows)]
@@ -251,7 +257,11 @@ impl<'a> Launcher<'a> {
         [x, y]: [f64; 2],
     ) -> Result<(Value, Option<Table>), SystemFailure> {
         self.vm
-            .run(|_| {
+            .run(|lua| {
+                #[cfg(windows)]
+                let lobby = self.lobby.view(lua)?;
+                #[cfg(not(windows))]
+                let lobby = lua.create_table()?;
                 self.handler.call((
                     event,
                     x,
@@ -271,6 +281,7 @@ impl<'a> Launcher<'a> {
                     self.recording.as_deref().map(|p| label(p, None)),
                     self.late,
                     self.report.clone(),
+                    lobby,
                 ))
             })
             .map_err(|_| SystemFailure)
@@ -340,6 +351,13 @@ impl<'a> Launcher<'a> {
                         self.message = message;
                     }
                 }),
+                #[cfg(windows)]
+                command if self.owner == 0 && command.starts_with(b"lan_") => {
+                    if let Err(message) = self.lobby(&command[4..]) {
+                        self.message = message;
+                    }
+                    Ok(())
+                }
                 #[cfg(windows)]
                 b"host" | b"join"
                     if !self.waiting
@@ -440,9 +458,17 @@ impl<'a> Launcher<'a> {
     }
 
     #[cfg(windows)]
+    pub fn take_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.lobby.redraw)
+    }
+
+    #[cfg(windows)]
     pub fn poll(&mut self) -> bool {
         if !self.waiting {
             return false;
+        }
+        if let Some(ready) = self.poll_lobby() {
+            return ready;
         }
         match self.invitation.poll(&self.owners, self.owner) {
             Ok(Some(wire)) => {
@@ -485,10 +511,10 @@ impl<'a> Launcher<'a> {
         };
         let rom = file(&self.selected.as_ref().unwrap().path, "axrom")?;
         self.slot.unload();
+        let installation = super::direct::load(budgets, rom, &self.setup.as_ref().unwrap().0)
+            .map_err(|e| peer_message(&e))?;
         let round = super::direct::prepare(
-            budgets,
-            &self.setup.as_ref().unwrap().0,
-            rom,
+            installation,
             recording
                 .as_ref()
                 .map(|(s, b, _)| (s.as_slice(), b.as_slice())),
@@ -509,10 +535,21 @@ impl<'a> Launcher<'a> {
     ) {
         let (round, _charge) = self.pending.take().unwrap();
         let mut retry = false;
-        let result = super::direct::window(events, self.budgets, wire, round).map_err(|e| {
-            retry = matches!(e.reason, "incompatible_setup" | "incompatible_context");
+        let private = wire.is_lan();
+        let (confirmed, result) = super::direct::window(events, self.budgets, wire, round);
+        let result = result.map_err(|e| {
+            if private
+                && matches!(
+                    e.reason,
+                    "window_closed" | "peer_io" | "peer_timeout" | "peer_disconnected"
+                )
+            {
+                return "Disconnected. Resume or rejoin the playtest.";
+            }
+            retry = !private && matches!(e.reason, "incompatible_setup" | "incompatible_context");
             peer_message(&e)
         });
+        self.lobby.played(confirmed.is_some());
         self.back(result.as_ref().err().copied().unwrap_or(""));
         if !retry {
             self.cancel(self.message);
@@ -595,7 +632,9 @@ fn peer_message(e: &super::Failure) -> &'static str {
         },
         "peer_admission" => "Check the cartridge and session.",
         "late_range" => "Leave a tick after the delayed input.",
-        "peer_timeout" | "peer_io" | "window_closed" => "Disconnected. Host a new session.",
+        "peer_timeout" | "peer_io" | "peer_disconnected" | "window_closed" => {
+            "Disconnected. Host a new session."
+        }
         "schema_mismatch" => "Choose a recording with a matching schema.json.",
         "invalid_schema" | "invalid_json" => "Check the recording's schema.json.",
         "recording_length" | "invalid_sample" => {

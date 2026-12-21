@@ -36,6 +36,31 @@ Cap input at 811 bytes before buffering. `receive` validates into fixed storage;
 
 For `arena16` (`fire:button`, `move:vector`, `brake:scalar`, `look:delta`), one sample per packet is the worst overhead: 19 + 44 = **63 bytes/player/tick**, **1,008 bytes/tick** for 16 seats. The test sums actual packet lengths across 1,024 ticks and times encode plus admission, including assertions, for two logical peers. Count each original packet once, excluding setup, transport framing, authentication, retransmission and fan-out. This is not a network throughput or latency result.
 
+## Private LAN playtests
+
+Use the same Windows Console build on each computer. The host needs the exported cartridge and its session. Guests need only Console and a private invite. Each computer must be able to reach every other one on a trusted private IPv4 network. There is no public lobby, relay or automatic router configuration.
+
+1. In DevKit, drop the exported `.axrom` into Workshop and choose **Open in Console**. You can also open the file directly in Console. Choose the game's session file. With two players, select **Host seat** to swap sides. With four, **Seats here** defaults to two per machine. Select **Consoles** once for 2+1+1 or twice for four solo machines, then **Apply seats**. The game controls shared and split views.
+2. Choose **Share on LAN**. Select the network your testers use. `127.0.0.1` is only for windows on this PC. Choose **Offer**, check the title and build, then **Copy private invite**. Send the whole code privately to the other testers. Anyone with the code on the network can take an available spot. Recipients can save and redistribute the game. Keep codes out of logs, screenshots and public issues.
+3. Each tester opens **Join playtest**, chooses **Paste invite from clipboard**, checks the host address and selects **Connect**. Connections fill the remaining Consoles in arrival order. Once everyone connects, check the unverified title, byte count, ROM SHA-256, peer addresses and local seats. Compare the digest with the developer. **Decline** cancels the offer for everyone. **Receive and play** authorizes this build only.
+4. Focus the game with the pointer inside, release held controls and press **F8**. The first local player uses the first local bindings, even for a higher seat number. See [controls](console.md#local-controls-on-windows). The launcher uses live play here. Recordings and the manual delay setting are for the separate same-desktop workflow below.
+5. Leave with **Esc**. To try another build, open the new ROM and session in the same Console and offer again. Guests select **Rejoin playtest** and review the new build. **Resume your room** can offer the last build that reached confirmed play, even after its file changes. An unsuccessful offer leaves it intact. **Stop offering** stops new joins, **End room** discards the invite and previous build. Invites expire 15 minutes after creation. After expiry or a network change, copy a fresh invite. No listener stays open between offers.
+
+A private invite carries a local address, an ephemeral TLS certificate and a bearer secret. Console checks the host against the invitation and sends the game only after all guests approve. It transfers the ROM (at most 16 MiB) plus the validated match setup. No source project, editor tools, file permissions or device access are transferred. Each guest stages the ROM in memory, checks its full digest and admits it through the normal reader. The host distributes fresh per-pair tickets only after all guests pass. The invitation channel closes before gameplay. The usual direct connections authenticate match data without encrypting it. The code does not establish a real-world identity. Only join people and networks you trust.
+
+Console accounts for compressed packages separately from decoded assets and reader scratch. One room can retain the previous game and one replacement (up to 32 MiB together). Reoffering the same stored game shares its bytes. A cancelled transfer stays charged until its worker releases the buffer.
+
+### Scripted invite checks
+
+A trusted parent can test the handoff with the [same Cue recording](#two-consoles-on-a-private-lan-30) on Windows or Linux. Each participant needs its own schema and local inputs for this check. The guest starts without a ROM or session file. Use the same executable on every peer.
+
+```text
+ax-console peer game.axrom --session session.json --share HOST_IPV4 --owners 0,1 --input-schema schema.json --inputs local.bin --ticks 1555 --paced --out host
+ax-console peer --receive ROM_SHA256 --owner 1 --input-schema schema.json --inputs local.bin --ticks 1555 --paced --out guest
+```
+
+Read a little-endian `u16` byte count and exactly that many ASCII bytes from the host's private stdout pipe. Start each guest and forward the header and code intact to its private stdin pipe within five seconds. Never log this pipe. Supply the expected 64-digit digest independently for consent. Use consecutive owner IDs from zero, one per seat. For example, `--owners 0,0,1,2` needs guests with `--owner 1` and `--owner 2`. Give each the corresponding seat inputs. Compare the same confirmed traces, outcome and publication count as in the provisioned check. A wrong expected digest must decline before transfer, with no initialized match or result.
+
 ## Host and Join on Windows (#260)
 
 1. Open the exported ROM, choose the session and check the mode and seed. **Play** runs locally. For a two-player match, **Host seat** selects player 1 or 2. With more players open **Seats here**. Choose the number of **Consoles** first, then select a seat to move it to the next Console. Each Console needs at least one player. Choose **Apply seats** or press Esc to discard the edit.
@@ -80,7 +105,7 @@ Keep `pickup.axrom`, `duel.json`, `schema.json`, `hold.bin` and `release.bin` to
 
 ## Two Consoles on a private LAN (#30)
 
-For automated play on two machines, use the **same Console executable**, exported ROM, session and schema on both. Give each process only its local seats’ recording. The Windows Host and Join buttons still pair windows on one desktop. This provisioned CLI path has no discovery, relay, port forwarding or public listener.
+For automated play on two machines, use the **same Console executable**, exported ROM, session and schema on both. Give each process only its local seats’ recording. For automatic game handoff see [private LAN playtests](#private-lan-playtests). This provisioned CLI path has no discovery, relay, port forwarding or public listener.
 
 1. Run `ax-devkit copy cue band` and `ax-devkit test band --scenario encore`. In the printed test directory, split `inputs-0.bin` into alternating 44-byte samples. Give the first sample of each tick to seat 1, the second to seat 2. Keep the original file for comparison.
 2. From a separate working directory per Console, start `ax-console peer game.axrom --session session.json --input-schema schema.json --inputs local.bin --owners 0,1 --ticks 1555 --paced LINK --out match`. Replace `LINK` with `--lan-host LOCAL_IP:0,GUEST_IP` on the listener and `--lan-join HOST_IP` on the guest. Supply literal private IPv4 addresses. For a local control, use `127.0.0.1` throughout. The listener accepts only the designated source IP and closes after pairing. TCP handles loss and ordering. Either end can own either seat.

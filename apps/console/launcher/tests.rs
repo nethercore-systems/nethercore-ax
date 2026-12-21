@@ -222,7 +222,7 @@ fn peer_actions() {
         b"host"
     );
     menu.recording = Some("first.bin".into());
-    for event in ["Down", "Enter", "Down", "Down", "1", "7", "9"] {
+    for event in ["Down", "Down", "Enter", "Down", "Down", "1", "7", "9"] {
         assert!(!key(&mut menu, event));
     }
     assert_eq!(

@@ -1272,11 +1272,17 @@ Use --split-kbm without --paced. F10 toggles canvas scaling and F11 toggles full
         ("peer", &[
             " ROM --session FILE --ticks N SCRIPT LINK [SEATS] [--paced | --late T] [--no-draw | --check-slow | --check-texture | --window [--mute]] --out NEW_DIR",
             " ROM --session FILE --live [--ticks N] LINK [SEATS] [--mute] --out NEW_DIR",
+            " --receive ROM_SHA256 --owner N --ticks N SCRIPT [--paced | --late T] --out NEW_DIR",
+            " --receive ROM_SHA256 --owner N --live [--ticks N] [--mute] --out NEW_DIR",
         ],
          "Requires a trusted parent. SCRIPT is --input-schema FILE --inputs FILE.
 LINK is --bind PORT for loopback. On a private LAN use --lan-join HOST_IP,...
 for lower owners and --lan-host LOCAL_IP:PORT,GUEST_IP,... for higher owners.
 List private IPv4 addresses in owner order. With two Consoles either may host.
+To send the game, replace LINK and SEATS with --share PRIVATE_IP --owners LIST.
+Forward the length-prefixed invite from host stdout to each guest's stdin by
+private pipe. Never log it. Guests use --receive with the expected ROM digest
+and --owner with their assigned nonzero Console number. No guest ROM is needed.
 SEATS is --local-slots LIST or --owners LIST. Supply local seats in ascending order.
 For three or more Consoles use the same list everywhere, e.g. --owners 0,0,1,2.
 On Windows, --window shows a recording. Use --live instead of SCRIPT for local

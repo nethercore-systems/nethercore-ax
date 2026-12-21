@@ -1,8 +1,13 @@
 //! Host reservations, not an allocator. Reserve before decode, native work or upload.
 //! Keep the guard with the allocation; share that owner, not a second charge per ID.
-//! Stored bytes, VM memory and rollback history never enter these counters.
+//! Stored packages have their own host ledger. VM memory and rollback history stay separate.
 
-use std::{cell::Cell, ops::Deref, rc::Rc};
+use std::{
+    cell::Cell,
+    ops::{Deref, DerefMut},
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
 
 pub(super) const RESIDENT_BYTES: usize = 256 << 20;
 
@@ -21,6 +26,67 @@ pub enum Pool {
 pub struct Usage {
     pub live: usize,
     pub peak: usize,
+}
+
+/// One room can keep its last playable package while offering a replacement.
+/// The same allocation travels between the UI and worker, even on cancellation.
+#[derive(Clone, Default)]
+pub struct Packages(Arc<Mutex<Usage>>);
+
+pub struct Package {
+    bytes: Vec<u8>,
+    _hold: PackageCharge,
+}
+
+struct PackageCharge {
+    ledger: Arc<Mutex<Usage>>,
+    size: usize,
+}
+
+impl Packages {
+    pub fn usage(&self) -> Usage {
+        *self.0.lock().unwrap()
+    }
+
+    pub fn allocate(&self, size: usize) -> Option<Package> {
+        let mut usage = self.0.lock().unwrap();
+        if size > super::MAX_PACKAGED_BYTES || size > 2 * super::MAX_PACKAGED_BYTES - usage.live {
+            return None;
+        }
+        usage.live += size;
+        usage.peak = usage.peak.max(usage.live);
+        drop(usage);
+        let mut package = Package {
+            bytes: Vec::new(),
+            _hold: PackageCharge {
+                ledger: self.0.clone(),
+                size,
+            },
+        };
+        package.bytes.try_reserve_exact(size).ok()?;
+        package.bytes.resize(size, 0);
+        Some(package)
+    }
+}
+
+impl Drop for PackageCharge {
+    fn drop(&mut self) {
+        self.ledger.lock().unwrap().live -= self.size;
+    }
+}
+
+impl Deref for Package {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl DerefMut for Package {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
 }
 
 /// One set per host admission domain, including overlapping installations.

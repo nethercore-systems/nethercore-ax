@@ -15,6 +15,7 @@ use std::path::Path;
 pub(super) use wire::Invitation;
 use wire::Phase;
 pub(super) use wire::Wire;
+pub(super) use wire::room;
 
 const PREFIX: usize = 8;
 const SYNC_TIMEOUT: Duration = Duration::from_secs(2);
@@ -239,15 +240,12 @@ fn agree<'a>(
 
 #[cfg(windows)]
 pub(super) fn prepare<'a>(
-    budgets: &'a Budgets,
-    context: &Context,
-    file: std::fs::File,
+    setup: Installation<'a>,
     recording: Option<(&[u8], &[u8])>,
     late: Option<u16>,
     digest: [u8; 32],
     seats: Option<(&[u8], u8)>,
 ) -> Result<Round<'a>> {
-    let setup = load(budgets, file, context)?;
     let locals = seats.map(|(ids, owner)| local_seats(ids, owner));
     if setup.rom_sha256() != digest {
         return Err(Failure::input("changed_rom", "rom"));
@@ -294,10 +292,10 @@ pub(super) fn window(
     budgets: &Budgets,
     wire: Wire,
     round: Round<'_>,
-) -> Result<Vec<String>> {
+) -> (Option<Frame>, Result<Vec<String>>) {
     let seats = crate::local::seat_names(round.locals.as_deref().unwrap_or(&[wire.slot]));
     let mut run = Run::default();
-    play(
+    let result = play(
         &mut run,
         budgets,
         wire,
@@ -308,8 +306,8 @@ pub(super) fn window(
             events,
             muted: false,
         }),
-    )?;
-    Ok(report(run, seats))
+    );
+    (run.last_confirmed, result.map(|()| report(run, seats)))
 }
 #[cfg(windows)]
 fn report(run: Run<'_>, seats: String) -> Vec<String> {
@@ -543,11 +541,36 @@ pub(super) fn execute<'a>(
 ) -> Result<()> {
     run.limits["wait_timeout_seconds"] = json!(wire::WAIT.as_secs());
     run.limits["sync_timeout_seconds"] = json!(SYNC_TIMEOUT.as_secs());
-    let ["peer", path, words @ ..] = args else {
-        return Err(usage("Supply the ROM file name after peer."));
+    let (path, receive, words) = match args {
+        ["peer", "--receive", hash, words @ ..]
+            if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            ("", Some(hash.to_ascii_lowercase()), words)
+        }
+        ["peer", path, words @ ..] if !path.starts_with("--") => (*path, None, words),
+        _ => {
+            return Err(usage(
+                "Supply a ROM file name or --receive ROM_SHA256 after peer.",
+            ));
+        }
     };
     let mut options = Options::new(words);
-    let session = options.required("--session")?;
+    let share = options.value("--share")?;
+    let session = if receive.is_none() {
+        Some(options.required("--session")?)
+    } else {
+        None
+    };
+    let owner = if receive.is_some() {
+        options
+            .required("--owner")?
+            .parse::<u8>()
+            .ok()
+            .filter(|&n| n > 0 && usize::from(n) < MAX_SLOTS)
+            .ok_or_else(|| usage("Supply the invited Console's nonzero owner number."))?
+    } else {
+        0
+    };
     let live = options.flag("--live")?;
     let show = options.flag("--window")? || live;
     let muted = show && options.flag("--mute")?;
@@ -575,6 +598,18 @@ pub(super) fn execute<'a>(
     let join = options.value("--lan-join")?;
     let local_list = options.value("--local-slots")?;
     let owner_list = options.value("--owners")?;
+    if (receive.is_some() || share.is_some())
+        && (port.is_some()
+            || host.is_some()
+            || join.is_some()
+            || local_list.is_some()
+            || owner_list.is_some() != share.is_some()
+            || receive.is_some() && share.is_some())
+    {
+        return Err(usage(
+            "Use --share with --owners, or --receive with --owner, without other network options.",
+        ));
+    }
     if local_list.is_some() && owner_list.is_some() {
         return Err(usage("Choose either --local-slots or --owners."));
     }
@@ -630,25 +665,61 @@ pub(super) fn execute<'a>(
         .transpose()?;
     run.requested = ticks;
     run.limits["timeout_seconds"] = json!(ticks.map(|t| timed_run_timeout(t).as_secs()));
-    let (context, hash) = input::session(session)?;
-    let mut locals = local_list
-        .map(|list| input::local_slots(list, context.teams.len()))
-        .transpose()?;
-    let owners = owner_list
-        .map(|list| seat_owners(list, context.teams.len()))
-        .transpose()?;
-    let remotes = owners
-        .as_ref()
-        .and_then(|v| v.iter().max())
-        .map_or(1, |max| usize::from(*max));
-    let wire = Wire::open(dir, remotes, port, host, join)?;
+    let mut locals = None;
+    let (wire, installation, owners, hash) = if let Some(expected) = receive {
+        let invite = room::receive_code()?;
+        let (wire, (installation, owners, hash)) = invite.receive(
+            &ax_core::cartridge::budget::Packages::default(),
+            owner,
+            &room::Stop::default(),
+            |preview, _| Ok(preview.owner == owner && files::hex(&preview.digest) == expected),
+            |preview, rom| {
+                let installation = preview.admit(budgets, &rom)?;
+                Ok((installation, preview.owners, preview.hash))
+            },
+        )?;
+        (wire, installation, Some(owners), hash)
+    } else {
+        let (context, hash) = input::session(session.unwrap())?;
+        let owners = owner_list
+            .map(|list| seat_owners(list, context.teams.len()))
+            .transpose()?;
+        let (wire, installation) = if let Some(ip) = share {
+            let ip = ip
+                .parse()
+                .map_err(|_| usage("Use --share PRIVATE_IPV4 with --owners."))?;
+            let (game, installation) = room::Game::read(
+                budgets,
+                &ax_core::cartridge::budget::Packages::default(),
+                files::open(path, "rom")?,
+                &context,
+                owners.as_deref().unwrap(),
+            )?;
+            let (host, listener) = room::Host::open(ip)?;
+            room::publish(&host.invite)?;
+            (
+                host.share(listener, game, &room::Stop::default(), |_| {})?,
+                installation,
+            )
+        } else {
+            let remotes = owners
+                .as_ref()
+                .and_then(|v| v.iter().max())
+                .map_or(1, |max| usize::from(*max));
+            locals = local_list
+                .map(|list| input::local_slots(list, context.teams.len()))
+                .transpose()?;
+            let wire = Wire::open(dir, remotes, port, host, join)?;
+            (wire, load(budgets, files::open(path, "rom")?, &context)?)
+        };
+        (wire, installation, owners, hash)
+    };
     if wire.is_lan() {
         run.identity["transport"] = json!("direct_tcp");
     }
     if let Some(ids) = &owners {
         locals = Some(local_seats(ids, wire.local.peer));
     }
-    let installation = load(budgets, files::open(path, "rom")?, &context)?;
     run.identity["context_sha256"] = json!(hash);
     let samples = if let Some((schema, input, count)) = recording {
         let source = input::script_schema(schema, installation.schema())?;
@@ -698,9 +769,9 @@ pub(super) struct Round<'a> {
 fn admission(e: String) -> Failure {
     Failure::input("peer_admission", "session").detail(e)
 }
-fn load<'a>(
+pub(super) fn load<'a>(
     budgets: &'a Budgets,
-    file: std::fs::File,
+    file: impl std::io::Read,
     context: &Context,
 ) -> Result<Installation<'a>> {
     Installation::read(budgets, file, context).map_err(admission)

@@ -1,6 +1,7 @@
 //! One authenticated, fixed-width record per remote owner and phase.
 //! Loopback uses datagrams. A private LAN uses one stream per pair.
 mod lan;
+pub(crate) mod room;
 use super::{Failure, Instant, Result, TIMEOUT, files};
 use ax_core::{
     input::MAX_SLOTS,
@@ -75,12 +76,62 @@ fn tickets(dir: &Path, ports: &[u8]) -> Result<Vec<[u8; 44]>> {
     result
 }
 
+fn issue(owners: &[u8], ports: &[Vec<u8>], lan: bool) -> Result<Vec<Vec<[u8; 44]>>> {
+    let remotes = ports.len() - 1;
+    let random = |bytes: &mut [u8]| {
+        getrandom::getrandom(bytes).map_err(|_| Failure::host("peer_random", "peer"))
+    };
+    let mut session = [0; 8];
+    random(&mut session)?;
+    let mut tickets = vec![vec![]; remotes + 1];
+    let first: Vec<_> = (0..=remotes)
+        .map(|id| {
+            owners
+                .iter()
+                .position(|&peer| usize::from(peer) == id)
+                .expect("dense ownership") as u8
+                + 1
+        })
+        .collect();
+    // Visit each pair once. This fills both lists in ascending remote order,
+    // the same order as the provisioned peer command. Skip each row's own ID.
+    for a in 0..remotes {
+        for b in a + 1..=remotes {
+            let mut bytes = [0; 44];
+            bytes[4..12].copy_from_slice(&session);
+            random(&mut bytes[12..])?;
+            for (local, other) in [(a, b), (b, a)] {
+                // On LAN only the lower owner listens. Both ends need its port.
+                let (row, column) = if lan {
+                    (a, b - 1)
+                } else {
+                    (other, local - usize::from(local > other))
+                };
+                let k = 2 * column;
+                bytes[..2].copy_from_slice(&[local as u8, first[local]]);
+                bytes[2..4].copy_from_slice(&ports[row][k..k + 2]);
+                tickets[local].push(bytes);
+            }
+        }
+    }
+    Ok(tickets)
+}
+
 fn read_tickets(count: usize) -> Result<Vec<[u8; 44]>> {
+    from_parent(move |pipe| {
+        let mut bytes = vec![[0; 44]; count];
+        pipe.read_exact(bytes.as_flattened_mut())?;
+        Ok(bytes)
+    })
+}
+
+fn from_parent<T: Send + 'static>(
+    read: impl FnOnce(&mut io::Stdin) -> io::Result<T> + Send + 'static,
+) -> Result<T> {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::Builder::new()
         .spawn(move || {
-            let mut bytes = vec![[0; 44]; count];
-            if io::stdin().read_exact(bytes.as_flattened_mut()).is_ok() {
+            if let Ok(bytes) = read(&mut io::stdin()) {
                 let _ = tx.send(bytes);
             }
         })
