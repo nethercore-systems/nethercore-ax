@@ -71,20 +71,9 @@ Cartridges implement exactly `init()`, `update()` and `draw()`. The host schedul
 
 [ADR 0028](adr/0028-cpu-player.md) selects one CPU-only command on Nethercore AX Console and a bounded, versioned receipt for same-build reproduction. See [current commands](console.md) for the implemented subset. Recording, replay inspection and media capture are not implied.
 
-### Deterministic Luau: trusted pickup-duel profile
+### Deterministic Luau
 
-This is the source subset exercised by the headless fixture, not a frozen AX language or an untrusted-cartridge loader. A cart may keep ordinary local tables and closures. Use `local match = fixture_session` at module load or in any callback.
-
-| As a cart author | Host rule |
-|---|---|
-| Match setup | Before loading the single module, bind a read-only record: `player_count = 2`, `mode = 'pickup-duel'`, ordered `slots = {1,2}`, `teams = {1,2}` indexed by slot, a `u16` seed and `params.spawn_distance = 2`. All tables and the global binding are read-only, including through aliases. No local identity or transport data. |
-| Numbers | Decimal Luau numbers and basic binary64 arithmetic in the pinned interpreter; no power, remainder, transcendental library or native code. An observed field must be an exact signed 32-bit integer (both zeros encode as zero). Fractional, nonfinite, out-of-range and nonnumeric observations stop the run; no truncation or numeric-string coercion. This is not VM-wide float-state serialization. |
-| Tables | Read named fields or indices. Traverse by numeric `for` with explicit bounds; generic `for … in`, `pairs`, `next` and `#` are unavailable. Allocation order, sparse-table length and address formatting are not inputs. |
-| Randomness | The host seeds the pinned Luau generator once, before module load. `random_u16()` draws an integer in `[0, 65535]`; the guest cannot reseed it. The duel uses its first draw to choose the pickup location. |
-| Code and host APIs | Compile one trusted text chunk with optimizations disabled, then resolve all three callbacks before `init()`. No module discovery/order, `require`, dynamic code, clock, I/O or host entropy. Only `assert`, `error`, `select`, `random_u16`, `fixture_session` and the fixture's input/observation table are in the guest environment. |
-| GC and identity | No GC counters/controls, weak tables, metatables, coroutines, debug/reflection or object-to-string formatting. Plain quoted strings and line comments are supported; escapes, long strings/comments, interpolation and compiler directives are rejected before evaluation. |
-
-The [replay check](core-vm.md#replay-the-headless-pickup-duel) compares these game fields, not the VM heap. Each module load, `init()` and `update()` has its own deterministic allowance of interpreter interrupt points (calls, returns and loop edges in the pinned VM, not individual instructions or native CPU time). The instance shares one cap on live VM allocator bytes across all calls; collection runs at successful call boundaries. Either limit stops the instance. A separate elapsed-time watchdog aborts the host run without publishing a tick or match result. It cannot preempt a native call. These are [trusted-fixture limits](core-vm.md#run-one-trusted-luau-tick), not a sandbox, permanent budgets or rollback qualification.
+Use the [Game profile](luau-profiles.md), [author guide](luau-reference.md) and [lifecycle checks](core-vm.md#check-game-lifecycle-and-isolation). The [cross-host Pickup runs](core-vm.md#replay-pickup-on-both-hosts) compare confirmed, ordered observations from exported cartridges. A watch accepts an exact signed 32-bit integer and treats both zeros alike. A watch failure identifies the first affected field and tick.
 
 ## Player input (working design)
 

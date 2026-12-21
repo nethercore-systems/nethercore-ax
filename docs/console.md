@@ -710,10 +710,9 @@ Use a system temporary directory outside the checkout. The check creates and rem
 
 For the isolated [binary regression](../tests/console.rs) and [compiler controls](../apps/console/compile_tests.rs), run `cargo test --locked --release -p ax-core --bin ax-console --test console -- --nocapture --test-threads=1`. These check detached launches and pacing, refusal before Game load and recovery with the same ROM.
 
-The following internal tools stay outside the distribution.
+CI also [compares the confirmed Pickup races](core-vm.md#replay-pickup-on-both-hosts) on Windows and Linux. The following internal tools stay outside the distribution.
 
 - `copy-floor` and `tools/compare.py` measure raw byte copies independently of gameplay.
-- `trusted-tick` feeds cross-host traces, pacing, `tools/test_tick_trace.py` and duel checks. Move overlapping work to ordinary projects, #335 and scoped validators only with comparable restore, fault, timing and cross-OS evidence.
 - `fixtures/material-inspector` retains the sphere reference, roughness test and #171/#176 checks until an ordinary material project (#206/#27) reproduces those observations. It isn't a shipped editor.
 
 When coverage transfers, remove redundant fixture targets, scripts, selectors and instructions together. Keep independent oracles. These migrations do not block distribution checks.

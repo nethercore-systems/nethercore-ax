@@ -83,6 +83,10 @@ fn menu_cadence() {
 }
 
 pub(super) fn start(source: &str, delivery: Delivery) -> Game {
+    start_seeded(source, delivery, 2)
+}
+
+fn start_seeded(source: &str, delivery: Delivery, seed: u16) -> Game {
     ax_compile_worker();
     let manifest = Manifest {
         contract_version: 1,
@@ -99,7 +103,7 @@ pub(super) fn start(source: &str, delivery: Delivery) -> Game {
         version: 1,
         mode: "pickup-duel".into(),
         teams: vec![Some(1), Some(2)],
-        seed: 2,
+        seed,
         params: [("spawn_distance".into(), 2)].into(),
     };
     let mut game = Game::start(&manifest, context, source, delivery).unwrap();
@@ -780,13 +784,25 @@ fn present(game: &mut Game, slots: &[Option<u8>], predicted: bool) {
     }
 }
 
-fn winner() -> MatchResult {
+fn watch_pickup(game: &mut Game) {
+    game.watch(vec![
+        ("pickup".into(), None),
+        ("x".into(), Some(1)),
+        ("x".into(), Some(2)),
+        ("score".into(), Some(1)),
+        ("score".into(), Some(2)),
+    ])
+    .unwrap();
+    assert_eq!(take_calls(game), ["observe"]);
+}
+
+fn winner(slot: u8) -> MatchResult {
     MatchResult {
         tick: 1,
         outcome: Outcome {
             kind: OutcomeKind::Scores,
             teams: false,
-            values: [(1, 0), (2, 1)].into(),
+            values: [(1, i32::from(slot == 1)), (2, i32::from(slot == 2))].into(),
         },
     }
 }
@@ -870,7 +886,7 @@ fn pickup_round_retracts_a_predicted_tie() {
         published,
         [MatchResult {
             tick: 5,
-            ..winner()
+            ..winner(2)
         }]
     );
     assert_eq!(game.confirmed_result(), straight.confirmed_result());
@@ -991,7 +1007,7 @@ fn local_views_across_a_real_late_correction() {
                 if late { (1, 1, 2, 2) } else { (0, 0, 0, 0) }
             );
             assert_eq!((game.frame(), game.last_confirmed()), (4, Some(3)));
-            assert_eq!(game.confirmed_result(), Some(&winner()));
+            assert_eq!(game.confirmed_result(), Some(&winner(2)));
             // Reject stale direct input; only the session can replace history.
             assert!(
                 history
@@ -1015,7 +1031,7 @@ fn local_views_across_a_real_late_correction() {
                 assert_eq!(take_calls(&mut game), vec!["update"; ran.into()]);
             }
             assert_eq!(game.frame(), 5);
-            assert_eq!(published, [winner()]);
+            assert_eq!(published, [winner(2)]);
         }
     }
 }
@@ -1119,7 +1135,7 @@ fn pickup_cadence() {
         }
         assert_eq!(ticks, [0, 1, 2, 3]);
         assert_eq!(game.last_confirmed(), Some(3));
-        assert_eq!(published, [winner()]);
+        assert_eq!(published, [winner(2)]);
         // Visible in ordinary workspace CI, separate from the straight trace.
         writeln!(std::io::stderr(), "Game {mode}: ticks={} frames={frames} dispatches={dispatches} catch_up={catch_up} max_update_burst={burst:?} max_frame_check={longest_draw:?}", game.frame()).unwrap();
     }
@@ -1127,21 +1143,14 @@ fn pickup_cadence() {
     // Cumulative two-step Pickup, not the editable round's restart rule.
     let no_draw = PICKUP.replace("draw = function()", "draw = function() do return end");
     // Only the first contact can go to slot 2; subsequent ties go to slot 1.
-    for (contest, release, contact, final_row) in [
-        (*b"HH", *b"RR", [0, 0, 0, 1, 0], [0, -1, 1, 180, 0]),
-        (*b"RH", *b"IR", [0, -1, 0, 0, 1], [0, -1, 1, 179, 1]),
+    for (seed, contest, release, contact, final_row) in [
+        (2, *b"HH", *b"RR", [0, 0, 0, 1, 0], [0, -1, 1, 180, 0]),
+        (2, *b"RH", *b"IR", [0, -1, 0, 0, 1], [0, -1, 1, 179, 1]),
+        (1, *b"HH", *b"RR", [1, 1, 1, 1, 0], [1, 0, 2, 180, 0]),
     ] {
         let run = |source: &str| {
-            let mut game = start(source, Delivery::OfflineReplay);
-            game.watch(vec![
-                ("pickup".into(), None),
-                ("x".into(), Some(1)),
-                ("x".into(), Some(2)),
-                ("score".into(), Some(1)),
-                ("score".into(), Some(2)),
-            ])
-            .unwrap();
-            assert_eq!(take_calls(&mut game), ["observe"]);
+            let mut game = start_seeded(source, Delivery::OfflineReplay, seed);
+            watch_pickup(&mut game);
             let mut history =
                 InputSession::new(&[Local; 2], 3, schema.clone(), Port(0, Default::default()))
                     .unwrap();
@@ -1167,11 +1176,52 @@ fn pickup_cadence() {
         );
         let rows = straight.confirmed_rows();
         assert_eq!(rows.len(), 721);
-        assert_eq!(rows[0], [0, -2, 2, 0, 0].map(Ok));
-        assert_eq!(rows[1], [0, -1, 1, 0, 0].map(Ok));
+        let p = contact[0];
+        assert_eq!(rows[0], [p, p - 2, p + 2, 0, 0].map(Ok));
+        assert_eq!(rows[1], [p, p - 1, p + 1, 0, 0].map(Ok));
         assert_eq!(rows[2], contact.map(Ok));
-        assert_eq!(rows[3], [0, -2, 2, contact[3], contact[4]].map(Ok));
+        assert_eq!(rows[3], [p, p - 2, p + 2, contact[3], contact[4]].map(Ok));
+        assert_eq!(rows[4], [p, p - 1, p + 1, contact[3], contact[4]].map(Ok));
         assert_eq!(rows[720], final_row.map(Ok));
+        // Race four ticks under the real clock too. Redraws may repeat a
+        // boundary or skip one, but must never change the watched trajectory.
+        let reordered = PICKUP.replace("local duel = {}", "local duel = {x=false, pickup=false}");
+        for redraw in [false, true] {
+            let (mut game, mut supply) = run(&reordered);
+            let (mut frames, mut dispatches, mut catch_up, mut burst) = (0, 0, 0, Duration::ZERO);
+            let clock = Instant::now();
+            while game.frame() < 4 {
+                let due = clock.elapsed();
+                assert!(due < Duration::from_secs(5));
+                let begin = Instant::now();
+                let ran = game
+                    .dispatch(
+                        due,
+                        (4 - game.frame() as u16).min(2),
+                        &mut supply,
+                        |_| unreachable!(),
+                    )
+                    .unwrap();
+                if ran > 0 {
+                    burst = burst.max(begin.elapsed());
+                }
+                dispatches += 1;
+                catch_up += usize::from(ran > 1);
+                if redraw {
+                    let view = game.draw(&[Some(1)]).unwrap();
+                    let x = rows[game.frame() as usize][1].unwrap();
+                    assert_eq!(view[0].rects[1][0], 80 + 12 * x);
+                    frames += 1;
+                } else if ran == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert_eq!(game.confirmed_rows(), &rows[..=4]);
+            assert_eq!(game.confirmed_result(), straight.confirmed_result());
+            eprintln!(
+                "paced: 4 ticks, {dispatches} dispatches, {frames} frames, catch-up dispatches={catch_up}, max update burst {burst:?}"
+            );
+        }
         for (source, visible) in [(PICKUP, true), (no_draw.as_str(), false)] {
             let (mut game, mut supply) = run(source);
             let (mut frames, mut dispatches, mut catch_up, mut burst) = (0, 0, 0, Duration::ZERO);

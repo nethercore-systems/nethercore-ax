@@ -1,127 +1,86 @@
-//! Compare every confirmed prefix, including rows replaced in a single dispatch.
+//! Compare corrected Pickup with an on-time game, including whole confirmed prefixes.
 use super::*;
-
-// Adapt only the bundled duel's inputs and observations. Game owns the session,
-// RNG, callbacks, checkpoints and result. One rectangle per tick fits this run.
-const DUEL: &str = concat!(
-    "local fixture_session, fixture = ax.session(), {}\nlocal cart = (function()\n",
-    include_str!("../../../fixtures/duel/duel.luau"),
-    r#"
-    end)()
-    local step, rows, n = cart.update, {}, 0
-    cart.update = function()
-        fixture.input = {ax.input(1).vectors[1][1], ax.input(2).vectors[1][1]}
-        step()
-        local d = fixture.duel
-        n += 1
-        rows[n] = {d.x[1], d.x[2], d.score[1]+1, d.score[2]+1, d.pickup}
-        if d.score[1]+d.score[2] > 0 then
-            local hand = {winners={if d.score[1]>0 then 1 else 2}}
-            ax.finish_match(hand)
-            hand.winners[1] = 99
-        end
-    end
-    cart.draw = function()
-        for i=1,n do
-            local r = rows[i]
-            ax.rect(r[1],r[2],r[3],r[4],r[5])
-        end
-    end
-    return cart
-    "#
-);
-
-fn trace(game: &mut Game) -> Vec<[i32; 5]> {
-    let rows = game.draw(&[None]).unwrap().remove(0).rects;
-    assert_eq!(rows.len(), game.frame() as usize);
-    rows
-}
-
-fn win(slot: u8) -> MatchResult {
-    MatchResult {
-        tick: 1,
-        outcome: Outcome {
-            kind: OutcomeKind::Winners,
-            teams: false,
-            values: [(slot, 1)].into(),
-        },
-    }
-}
 
 #[test]
 fn corrected_duels() {
-    // After the opening move, alternate slot one's actual axis between 0 and -1.
-    for (late, depth) in [(6, 6), (9, 9), (12, 12), (18, 17)] {
-        contest(late, 18, [0, -1], -1, depth, Some(2));
+    for delivery in [Delivery::Live, Delivery::OfflineReplay] {
+        for (late, depth) in [(6, 6), (9, 9), (12, 12), (18, 17)] {
+            contest(delivery, late, 18, depth, Some(2));
+        }
+        contest(delivery, 9, 9, 8, None); // Both release. Retract the finish.
+        contest(delivery, 6, 9, 0, Some(1)); // Both hold. Correct prediction.
     }
-    contest(9, 9, [0, -1], 0, 8, None); // Retract the finish.
-    contest(6, 9, [1, 1], -1, 0, Some(1)); // Correct prediction.
 }
 
-fn contest(
-    late: Frame,
-    window: usize,
-    remote: [i16; 2],
-    local: i16,
-    depth: Frame,
-    slot: Option<u8>,
-) {
-    let schema = ActionSchema::new(&[Action {
-        name: "move",
-        kind: ActionKind::Vector,
-    }])
-    .unwrap();
+fn contest(delivery: Delivery, late: Frame, window: usize, depth: Frame, slot: Option<u8>) {
+    let schema = schema();
+    // Begin with both already holding. Slot 1 releases before contact, then
+    // alternates press and release while slot 2 continues to play.
     let samples = |f: Frame| {
-        let axes = if f == 0 {
-            [1, -1]
-        } else {
-            [remote[(f as usize - 1) % 2], local]
-        };
-        axes.map(|axis| Sample {
-            vectors: [[axis, 0], [0; 2]],
-            ..Default::default()
+        buttons(match (f, slot) {
+            (0, _) | (_, Some(1)) => *b"HH",
+            (1, None) => *b"RR",
+            (_, None) => *b"II",
+            _ if f % 2 == 1 => *b"RH",
+            _ => *b"PH",
         })
     };
     let end = late + 8;
-    let want = slot.map(win);
+    let want = slot.map(winner);
+    let publications = if delivery == Delivery::Live {
+        want.as_slice()
+    } else {
+        &[]
+    };
     let wire = Rc::<RefCell<Link>>::default();
     let session = |roster, id| {
         InputSession::new(roster, window, schema.clone(), Port(id, wire.clone())).unwrap()
     };
-    let expected = {
-        let mut straight = start(DUEL, Delivery::Live);
+    let (expected, latest, inputs) = {
+        let mut straight = start(PICKUP, Delivery::OfflineReplay);
+        watch_pickup(&mut straight);
+        straight.trace_inputs().unwrap();
         let mut history = session(&[Local; 2], 0);
-        let mut results = vec![];
         let ran = straight
             .dispatch(
                 Duration::MAX,
                 end as u16,
                 |f| history.step(f, &schema, &samples(f)),
-                |r| results.push(r.clone()),
+                |_| panic!("offline publication"),
             )
             .unwrap();
         assert_eq!(Frame::from(ran), end);
         assert_eq!(straight.last_confirmed(), Some(end - 1));
         assert_eq!(straight.confirmed_result(), want.as_ref());
-        assert_eq!(results.as_slice(), want.as_slice());
         assert_eq!(straight.work().restores, 0);
-        let rows = trace(&mut straight);
-        assert_eq!(rows[0], [-1, 1, 1, 1, 0]);
+        let rows = straight.confirmed_rows().to_vec();
+        assert_eq!(rows[0], [0, -2, 2, 0, 0].map(Ok));
+        assert_eq!(rows[1], [0, -1, 1, 0, 0].map(Ok));
         assert_eq!(
-            rows[1],
+            rows[2],
             match slot {
-                Some(1) => [0, 0, 2, 1, 0],
-                Some(2) => [-1, 0, 1, 2, 0],
-                None => [-1, 1, 1, 1, 0],
+                Some(1) => [0, 0, 0, 1, 0],
+                Some(2) => [0, -1, 0, 0, 1],
+                None => [0, -1, 1, 0, 0],
                 _ => unreachable!(),
             }
+            .map(Ok)
         );
-        rows
+        (
+            rows,
+            straight.draw(BOTH).unwrap(),
+            straight.confirmed_inputs_sha256().unwrap(),
+        )
     };
     let mut receiver = session(&[Remote(1), Local], 0);
     let mut sender = session(&[Local, Remote(0)], 1);
-    let mut game = start(DUEL, Delivery::Live);
-    let mut other = start(DUEL, Delivery::OfflineReplay);
+    let mut game = start(PICKUP, delivery);
+    let replay = delivery == Delivery::OfflineReplay;
+    if replay {
+        watch_pickup(&mut game);
+    }
+    game.trace_inputs().unwrap();
+    let mut other = start(PICKUP, Delivery::OfflineReplay);
     let deadline = Instant::now() + Duration::from_secs(5);
     while (receiver.poll().unwrap(), sender.poll().unwrap())
         != (SessionState::Running, SessionState::Running)
@@ -168,36 +127,49 @@ fn contest(
         assert_eq!(game.frame(), before + Frame::from(ran));
         assert_eq!(game.frame(), receiver.tick());
         let updates = game.work().resimulated - repeated + u64::from(ran);
-        assert_eq!(take_calls(&mut game), vec!["update"; updates as usize]);
-        let rows = trace(&mut game);
-        assert_eq!(take_calls(&mut game), ["draw"]);
+        let calls = if replay {
+            &["update", "observe"][..]
+        } else {
+            &["update"][..]
+        };
+        assert_eq!(take_calls(&mut game), calls.repeat(updates as usize));
+        let views = game.draw(BOTH).unwrap();
+        assert_eq!(take_calls(&mut game), ["draw", "draw"]);
         let confirmed = game.last_confirmed().unwrap();
-        let n = confirmed as usize + 1;
-        assert_eq!(rows[..n], expected[..n]);
+        if replay {
+            assert_eq!(game.confirmed_rows(), &expected[..confirmed as usize + 2]);
+        }
         if held {
             assert_eq!(confirmed, 0);
-            assert_eq!(game.state.candidate, Some(win(1)));
+            assert_eq!(game.state.candidate, Some(winner(1)));
             assert!(game.confirmed_result().is_none() && published.is_empty());
+            if attempt == 1 {
+                // Slot one is predicted to win. Slot two stops if it released too.
+                assert_eq!(views[0].rects[1][0], 80);
+                assert_eq!(views[0].rects[2][0], if slot.is_some() { 80 } else { 92 });
+                assert_eq!(views[0].rects[3][2], 9);
+            }
             if attempt == late {
                 assert_eq!(game.frame() - 1, late.min(window as Frame - 1));
-                assert_eq!(rows[1], [0, 1 + i32::from(local), 2, 1, 0]);
-                assert_eq!(rows[1] == expected[1], slot == Some(1));
                 old = wire.borrow().inbox[0].clone();
                 assert!(!old.is_empty());
             }
             if stalled {
-                assert!(receiver.step(before, &schema, &[samples(0)[0]]).is_err());
+                let changed = buttons(*b"PP")[1];
+                assert_ne!(changed, samples(before)[1]);
+                assert!(receiver.step(before, &schema, &[changed]).is_err());
             }
         } else if attempt > late {
             assert_eq!(game.state.candidate, want);
             assert_eq!(game.confirmed_result(), want.as_ref());
-            assert_eq!(published.as_slice(), want.as_slice());
+            assert_eq!(published.as_slice(), publications);
         }
     }
     assert_eq!((game.frame(), other.frame()), (end, end));
     assert_eq!(other.confirmed_result(), want.as_ref());
     assert_eq!(game.last_confirmed(), Some(end - 1));
-    assert_eq!(trace(&mut game), expected);
+    assert_eq!(game.draw(BOTH).unwrap(), latest);
+    assert_eq!(game.confirmed_inputs_sha256(), Some(inputs));
     let work = game.work();
     assert_eq!(work.stalls, stalls as u64);
     assert_eq!(work.restores, u64::from(depth != 0));
@@ -212,9 +184,10 @@ fn contest(
         )
         .unwrap();
     assert_eq!(ran, 0);
-    assert_eq!(trace(&mut game), expected);
+    assert_eq!(game.draw(BOTH).unwrap(), latest);
+    assert_eq!(game.confirmed_inputs_sha256(), Some(inputs));
     assert_eq!(game.confirmed_result(), want.as_ref());
-    assert_eq!(published.as_slice(), want.as_slice());
+    assert_eq!(published.as_slice(), publications);
     println!(
         "late={late} window={window} work={work:?} confirmed={} winner={slot:?}",
         end - 1

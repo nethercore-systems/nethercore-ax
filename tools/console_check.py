@@ -32,7 +32,6 @@ def check_bins(data):
         ('ax-core', 'ax-console', 'apps/console/main.rs'),
         ('ax-core', 'ax-devkit', 'apps/devkit/main.rs'),
         ('ax-core', 'copy-floor', 'tools/copy_floor.rs'),
-        ('ax-core', 'trusted-tick', 'tools/trusted_tick.rs'),
         ('material-inspector', 'material-inspector', 'fixtures/material-inspector/src/main.rs'),
     ]:
         raise ValueError(f'unreviewed workspace bins: {actual}')
@@ -650,6 +649,7 @@ def check_distribution(bin_dir, root, env):
     assert (late['restores'], late['max_depth'], late['resimulated'], late['stalls']) == (1, 2, 2, 1)
     assert (staged / 'inputs-2.bin').read_bytes() == recording([(179, 3), (1, 2), (1, 0), (1, 3), (1, 0)])
     print('late', late['identity'], late['trace_sha256'])
+    late_trace = pickup_recording(staged / 'case-2.axr', late)
     assert late['identity']['player_sha256'] == hashes[console.name]
     assert late['identity']['rom_sha256'] == digest((staged / 'game.axrom').read_bytes())
     assert (root / 'with-types.axrom').read_bytes() == (staged / 'game.axrom').read_bytes()
@@ -929,6 +929,7 @@ def check_distribution(bin_dir, root, env):
     assert (root / 'original/main.luau').read_bytes() == original
     exe.rename(console)
     check_files(install, hashes)
+    return late_trace
 
 
 def check_devkit(bin_dir, root, env):
@@ -1031,6 +1032,57 @@ def check_devkit(bin_dir, root, env):
                 print(shell, args, code, len(out), len(err))
 
 
+def pickup_recording(path, report):
+    header, actions = path.read_bytes().split(b'\n', 1)
+    recorded = json.loads(header)
+    inputs = digest(actions)
+    assert report['confirmed_inputs_sha256'] == inputs
+    assert report['last_confirmed'] + 2 == len(recorded['rows'])
+    return dict(session=json.loads(recorded['session']), inputs=inputs,
+                watches=recorded['plan']['watches'], rows=recorded['rows'], result=report['result'])
+
+
+def check_races(console, play, env, late):
+    """Race the moved cumulative Pickup ROM with both seats or a late start."""
+    traces = {'late': late}
+    fields = [['pickup', None], ['x', 1], ['x', 2], ['score', 1], ['score', 2]]
+    for race, seed, p, held, a, b in [
+            ('both', 2, 0, 3, 1, 0), ('wait', 2, 0, 2, 0, 1), ('shift', 1, 1, 3, 1, 0)]:
+        samples = recording([(1, 3), (1, held), (1, 0), (1, 3)])
+        rows = [[p, p - 2, p + 2, 0, 0], [p, p - 1, p + 1, 0, 0], [p, p - b, p, a, b],
+                [p, p - 2, p + 2, a, b], [p, p - 1, p + 1, a, b]]
+        session = dict(SESSION, seed=seed)
+        plan = dict(version=1, remote=None, arrivals=[], watches=fields, checks=list(enumerate(rows[1:])))
+        (play / 'race.json').write_text(json.dumps(session))
+        (play / 'plan.json').write_text(json.dumps(plan))
+        (play / 'race.bin').write_bytes(samples)
+        args = 'game.axrom --session race.json --ticks 4 --input-schema move.json --inputs race.bin'
+        for mode, flags in [('straight', ''), ('repeat', ''), ('paced', ' --paced')]:
+            out = f'{race}-{mode}'
+            cli(console, play, env, f'run {args} --record plan.json{flags} --out {out}')
+            report = json.loads((play / out / 'report.json').read_bytes())
+            trace = pickup_recording(play / out / 'run.axr', report)
+            assert trace['session'] == session and trace['inputs'] == digest(samples)
+            assert trace['watches'] == fields and trace['rows'] == rows
+            assert report['last_confirmed'] == 3 and report['result']['tick'] == 1
+            assert report['result']['outcome']['values'] == {'1': a, '2': b}
+            assert report['trace_sha256'] == digest(json.dumps(rows, separators=(',', ':')).encode())
+            if mode == 'straight':
+                traces[race] = trace
+            else:
+                assert trace == traces[race]
+        cli(console, play, env, f'draw {args} --paced --out {race}-views')
+        drawn = json.loads((play / f'{race}-views/report.json').read_bytes())
+        assert drawn['result'] == traces[race]['result']
+        assert [v['slot'] for v in drawn['views']] == [1, 2]
+        for view in drawn['views']:
+            assert [r[0] for r in view['rects'][:3]] == [80 + 12 * n for n in rows[-1][:3]]
+            assert [r[2] for r in view['rects'][3:]] == [1 + 8 * a, 1 + 8 * b]
+    if path := os.environ.get('AX_PICKUP_TRACE'):
+        with Path(path).open('xb') as f:
+            f.write(json.dumps(traces, sort_keys=True, indent=2).encode() + b'\n')
+
+
 def check(bin_dir, root):
     data = metadata()
     check_bins(data)
@@ -1039,7 +1091,7 @@ def check(bin_dir, root):
     env = dict(os.environ, PATH='')
     for key in ('DISPLAY', 'WAYLAND_DISPLAY'):
         env.pop(key, None)
-    check_distribution(bin_dir, root, env)
+    late = check_distribution(bin_dir, root, env)
     play = root / 'moved game'
     play.mkdir()
     exe = play / ('ax-console' + SUFFIX)
@@ -1049,6 +1101,7 @@ def check(bin_dir, root):
     sp.run([exporter, 'export', 'examples/pickup', cart], check=True, timeout=45, stdout=sp.PIPE)
     cart = cart.rename(play / cart.name)
     write_pickup_inputs(play)
+    check_races(exe, play, env, late)
     binary, rom = digest(exe.read_bytes()), digest(cart.read_bytes())
     print('Console', binary, 'ROM', rom, 'DevKit', digest(exporter.read_bytes()))
     check_devkit(bin_dir, root, env)

@@ -29,4 +29,4 @@ Every push to `main` and manual dispatch runs full Windows and Ubuntu checks, in
 
 ## Targeted checks
 
-Use only the relevant [change evidence](docs/design-philosophy.md#change-specific-evidence), [distribution and widget checks](docs/console.md#check-the-distribution), [VM controls](docs/core-vm.md#run-one-trusted-luau-tick), [replay checks](docs/core-vm.md#replay-the-headless-pickup-duel) or [benchmarks](docs/core-vm.md#benchmarks-and-regressions).
+Use only the relevant [change evidence](docs/design-philosophy.md#change-specific-evidence), [distribution and widget checks](docs/console.md#check-the-distribution), [VM controls](docs/core-vm.md#check-game-lifecycle-and-isolation), [replay checks](docs/core-vm.md#replay-pickup-on-both-hosts) or [benchmarks](docs/core-vm.md#benchmarks-and-regressions).
