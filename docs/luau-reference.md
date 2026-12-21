@@ -21,6 +21,17 @@ Use `%d` or `%i` for signed integers, `%u`, `%o`, `%x` or `%X` for unsigned inte
 
 Use `string.len(prompt)` or `prompt:len()` for a byte count. The built-in ASCII font advances eight pixels per character. On a 320-wide canvas, [Winch](../examples/winch/main.luau) centers a changing label with `ax.text(2, label, 160 - 4 * label:len(), 8, 0xffffffff)`. A byte count includes embedded zero bytes. It does not measure Unicode display width. For an ordered array, use [an `ipairs` loop](#game-source).
 
+For a fixed list of moves, `table.pack` records how many arguments you supplied. Add a move in one place and the menu wraps at the new count.
+
+```luau
+local moves = table.pack("Jab", "Hook", "Kick")
+local function nextMove(i)
+    return i % moves.n + 1
+end
+```
+
+`moves.n` includes any `nil` arguments. It stays at its original value when you add or remove entries later. Track a changing count yourself or use `ipairs` to visit a dense list.
+
 Use `table.clone` to edit a copy of a placement or a set of [node controls](#draw-an-intact-blender-model). The outer table is writable even when the original is frozen. Nested values still point to the originals. Replace a whole entry to leave the shared data alone.
 
 ```luau

@@ -321,7 +321,9 @@ fn restore_replays_game_rng_not_document_state() {
             local x='x'
             for i=1,19 do x=x..x end
             local input = ax.input(1)
-            local copy = clone(input)
+            local slots = table.pack(input, nil, ax.input(2))
+            assert(slots.n == 3 and slots[1] == input and slots[2] == nil and slots[3].buttons)
+            local copy = clone(slots[1])
             assert(copy.buttons == input.buttons)
             copy.buttons = nil
             assert(input.buttons and len(x) == 524288 and x:len() == len(x))
@@ -809,6 +811,14 @@ fn game_operations_match_the_linked_interpreter() {
         assert(fmt("%* %* %* %#x %08X", true, nil, 0.125, 42, 65535) == "true nil 0.125 0x2a 0000FFFF")
         assert(fmt("%c%u/%o\0%d", 0, -1, 8, -0x8000000000000000) == "\00018446744073709551615/10\0-9223372036854775808")
         local part = {visible=true}
+        local pack = table.pack
+        assert(pack().n == 0 and pack("Jab", "Hook", "Kick").n == 3)
+        local function pair() return part, nil end
+        local slots = pack(part, false, nil, pair())
+        assert(slots.n == 5 and slots[1] == slots[4] and slots[2] == false)
+        assert(slots[3] == nil and slots[5] == nil)
+        slots[6] = true
+        assert(slots.n == 5)
         local original = {part, nil, part, lamp=part}
         original.self = original
         local copy = table.clone(original)

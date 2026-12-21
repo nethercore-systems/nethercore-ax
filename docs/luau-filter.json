@@ -132,6 +132,7 @@
       "string.len",
       "table",
       "table.clone",
+      "table.pack",
       "tostring",
       "type",
       "typeof"
