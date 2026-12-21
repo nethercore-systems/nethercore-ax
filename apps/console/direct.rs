@@ -1019,7 +1019,7 @@ fn play<'a>(
         };
         #[cfg(not(windows))]
         let (desktop, route) = (false, audio::Route::Silent);
-        let mut sound = crate::audio::Output::new(&bank, budgets, Some(wire.slot), route, None)?;
+        let mut sound = crate::audio::Output::new(&bank, budgets, Some(wire.slot), route)?;
         #[cfg(windows)]
         let mute = sound.as_ref().and_then(crate::audio::Output::mute);
         // Ready agrees on the session before init. Wait for every owner to

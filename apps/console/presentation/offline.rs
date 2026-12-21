@@ -76,7 +76,6 @@ pub fn play(
         budgets,
         offline.locals.first().copied().flatten(),
         crate::audio::Route::Live,
-        None,
     )?;
     let mute = offline.sound.as_ref().and_then(crate::audio::Output::mute);
     install(events, &mut art, budgets, seats, Some(offline), None, mute)
