@@ -229,12 +229,12 @@ fn install<'a>(
     host.display.required = peer.is_some();
     host.peer = peer;
     host.local = Some((Instant::now(), seats));
-    events
-        .run_app_on_demand(&mut host)
-        .map_err(|_| super::unsupported("event_loop"))?;
+    let result = events.run_app_on_demand(&mut host);
+    // The final live submission can still own staging on reset, exit or failure.
     if let Some((_, _, scene)) = &host.active {
         scene.drain()?;
     }
+    result.map_err(|_| super::unsupported("event_loop"))?;
     if let Some(error) = host.failure {
         return Err(error);
     }

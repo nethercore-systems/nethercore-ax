@@ -906,10 +906,14 @@ impl ViewLayers {
     }
 }
 
-/// Upload a run once, even when several lights and the viewer need it.
+/// Upload one view once, even when several lights and the viewer need it.
 /// Consecutive parts of one model share the exact same sampled palette.
 #[derive(Default)]
 pub struct MeshStreams<'a> {
+    draws: Option<w::Buffer>,
+    surfaces: Option<w::Buffer>,
+    remaining: std::ops::Range<u32>,
+    stats: MeshStats,
     palette: Option<(&'a [[f32; 16]], w::Buffer)>,
 }
 
@@ -922,11 +926,12 @@ pub struct MeshBatch<'a> {
     surfaces: Option<w::Buffer>,
     palette: Option<w::Buffer>,
     stride: u32,
+    first: u32,
     count: u32,
 }
 
-impl MeshBatch<'_> {
-    fn color_pipeline(&self) -> &w::RenderPipeline {
+impl<'a> MeshBatch<'a> {
+    fn color_pipeline(&self) -> &'a w::RenderPipeline {
         if self.order.blended {
             &self.renderer.blended
         } else {
@@ -940,22 +945,41 @@ impl MeshBatch<'_> {
 }
 
 impl<'a> MeshStreams<'a> {
-    pub fn upload<'m>(
+    /// Upload the instances in submission order. Each batch takes its own
+    /// contiguous slice so instance indices stay local to the joint palette.
+    pub fn upload(&mut self, device: &w::Device, draws: &[Draw], surfaces: &[Surface]) {
+        assert!(surfaces.is_empty() || surfaces.len() == draws.len());
+        let vertices = |label, bytes: &[u8]| {
+            (!bytes.is_empty()).then(|| buffer(device, label, bytes, w::BufferUsages::VERTEX))
+        };
+        self.draws = vertices("frame-local draws", cast_slice(draws));
+        self.surfaces = vertices("surface factors", cast_slice(surfaces));
+        self.remaining = 0..draws.len().try_into().unwrap();
+        self.stats.instance_buffers +=
+            usize::from(self.draws.is_some()) + usize::from(self.surfaces.is_some());
+    }
+
+    pub fn batch<'m>(
         &mut self,
         device: &w::Device,
         renderer: &'m MeshRenderer,
         mesh: &'m Mesh,
-        (draws, palettes, surfaces): (&[Draw], &'a [[f32; 16]], &[Surface]),
+        (instances, palettes): (usize, &'a [[f32; 16]]),
         order: MeshOrder,
     ) -> MeshBatch<'m> {
-        debug_assert!(!draws.is_empty() && palettes.len().is_multiple_of(draws.len()));
-        debug_assert!(surfaces.is_empty() || surfaces.len() == draws.len());
+        assert!(instances != 0 && instances <= self.remaining.len());
+        let first = self.remaining.start;
+        let count = instances as u32;
+        self.remaining.start += count;
+        self.stats.batches += 1;
+        debug_assert!(palettes.len().is_multiple_of(instances));
         let palette = (!palettes.is_empty()).then(|| {
             if self
                 .palette
                 .as_ref()
                 .is_none_or(|(last, _)| !std::ptr::eq(*last, palettes))
             {
+                self.stats.palette_buffers += 1;
                 self.palette = Some((
                     palettes,
                     buffer(
@@ -973,24 +997,30 @@ impl<'a> MeshStreams<'a> {
             renderer,
             mesh,
             palette,
-            stride: (palettes.len() / draws.len()) as u32,
-            count: draws.len().try_into().unwrap(),
-            draws: buffer(
-                device,
-                "frame-local draws",
-                cast_slice(draws),
-                w::BufferUsages::VERTEX,
-            ),
-            surfaces: (!surfaces.is_empty()).then(|| {
-                buffer(
-                    device,
-                    "surface factors",
-                    cast_slice(surfaces),
-                    w::BufferUsages::VERTEX,
-                )
-            }),
+            stride: (palettes.len() / instances) as u32,
+            first,
+            count,
+            draws: self.draws.as_ref().unwrap().clone(),
+            surfaces: self.surfaces.clone(),
         }
     }
+
+    pub fn finish(self) -> MeshStats {
+        debug_assert!(self.remaining.is_empty());
+        self.stats
+    }
+}
+
+// The view, lights, sky and shadow maps are fixed for a pass. Geometry
+// and instance addresses are vertex bindings and can change independently.
+#[derive(PartialEq)]
+struct MeshBindings<'a> {
+    pipeline: &'a w::RenderPipeline,
+    images: Option<&'a SurfaceImages>,
+    indices: [u8; 6],
+    material: Option<&'a MaterialBinding>,
+    transmission: bool,
+    palette: Option<w::Buffer>,
 }
 
 // Prepare bindings in upload order, even when a transparent part needs to
@@ -1003,6 +1033,9 @@ struct Layer<'a> {
 
 #[derive(Default)]
 pub struct MeshStats {
+    pub batches: usize,
+    pub instance_buffers: usize,
+    pub palette_buffers: usize,
     pub draws: usize,
     pub bind_groups: usize,
     pub pipeline_binds: usize,
@@ -1011,6 +1044,9 @@ pub struct MeshStats {
 
 impl std::ops::AddAssign for MeshStats {
     fn add_assign(&mut self, pass: Self) {
+        self.batches += pass.batches;
+        self.instance_buffers += pass.instance_buffers;
+        self.palette_buffers += pass.palette_buffers;
         self.draws += pass.draws;
         self.bind_groups += pass.bind_groups;
         self.pipeline_binds += pass.pipeline_binds;
@@ -1025,6 +1061,7 @@ pub struct MeshPass<'a, 'encoder> {
     backdrop: Option<&'a w::TextureView>,
     device: &'a w::Device,
     pipeline: Option<w::RenderPipeline>,
+    previous: Option<(MeshBindings<'a>, w::BindGroup)>,
     frame: Frame,
     uniform: Option<w::Buffer>,
     clusters: Option<w::Buffer>,
@@ -1071,9 +1108,9 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
                 pass.draw_layer(layer);
             }
             if queue.peek().is_none() {
-                return Ok(pass.stats);
+                return Ok(pass.finish());
             }
-            (queue, pass.stats)
+            (queue, pass.finish())
         };
         let [width, height] = target.viewport;
         encoder.copy_texture_to_texture(
@@ -1203,6 +1240,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             frame,
             caster,
             pipeline: None,
+            previous: None,
             uniform: None,
             clusters: None,
             maps: None,
@@ -1221,6 +1259,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         shadows: Option<(&'a ShadowMaps, &ShadowViews)>,
     ) {
         debug_assert_eq!(self.stats.draws, 0);
+        self.previous = None;
         let lights = clusters.map_or(&[][..], |clusters| {
             self.frame.local_words = clusters.words;
             clusters.data.as_slice()
@@ -1254,13 +1293,10 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         order: MeshOrder,
     ) {
         if !draws.is_empty() {
-            let run = self.streams.upload(
-                self.device,
-                renderer,
-                mesh,
-                (draws, palettes, surfaces),
-                order,
-            );
+            self.streams.upload(self.device, draws, surfaces);
+            let run =
+                self.streams
+                    .batch(self.device, renderer, mesh, (draws.len(), palettes), order);
             self.submit(&run);
         }
     }
@@ -1294,7 +1330,6 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             palette,
             ..
         } = batch;
-        let device = self.device;
         let stride = batch.stride;
         let mode = if self.frame.mode == 0 {
             0
@@ -1307,15 +1342,49 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             self.frame.joints = stride;
             self.frame.mode = mode;
             self.uniform = None;
+            self.previous = None;
         }
         self.prepare_uniform();
+        let pipeline = if self.caster {
+            &renderer.caster
+        } else {
+            batch.color_pipeline()
+        };
+        let key = MeshBindings {
+            pipeline,
+            images: mesh.images.as_ref(),
+            indices: batch.order.texture_indices,
+            material: mesh
+                .uniform
+                .as_ref()
+                .filter(|_| !self.caster || mesh.images.is_some()),
+            transmission: batch.order.transmission,
+            palette: palette.clone(),
+        };
+        if self.previous.as_ref().is_none_or(|(last, _)| *last != key) {
+            let group = self.bindings(&key, renderer);
+            self.stats.bind_groups += 1;
+            self.previous = Some((key, group));
+        }
+        let group = self.previous.as_ref().unwrap().1.clone();
+        if !self.caster && batch.order.queued() {
+            debug_assert!(self.layers.len() < self.layers.capacity());
+            self.layers.push(Layer {
+                sequence: self.layers.len(),
+                batch: batch.clone(),
+                group,
+            });
+        } else {
+            self.issue(pipeline, &group, batch, ranges);
+        }
+    }
+
+    fn bindings(&self, key: &MeshBindings<'a>, renderer: &MeshRenderer) -> w::BindGroup {
         let uniform = self.uniform.as_ref().unwrap();
         let entry = |binding, resource| w::BindGroupEntry { binding, resource };
         let mut entries: [_; 18] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
         let mut count = 1;
-        let pipeline = if self.caster {
-            &renderer.caster
-        } else {
+        if !self.caster {
             // Without lights alias the unread storage binding to the uniform.
             entries[1] = entry(
                 5,
@@ -1336,16 +1405,15 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             entries[5] = entry(9, w::BindingResource::Sampler(&renderer.bindings.linear));
             entries[6] = entry(
                 10,
-                w::BindingResource::TextureView(if batch.order.transmission {
+                w::BindingResource::TextureView(if key.transmission {
                     self.backdrop.expect("queued glass backdrop")
                 } else {
                     &renderer.bindings.empty_scene
                 }),
             );
             count = 7;
-            batch.color_pipeline()
-        };
-        if let Some(images) = &mesh.images {
+        }
+        if let Some(images) = key.images {
             entries[count] = entry(4, w::BindingResource::Sampler(&images.sampler));
             count += 1;
             let mut bind = |binding, index: u8, color: bool| {
@@ -1358,7 +1426,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
                 entries[count] = entry(binding, w::BindingResource::TextureView(texture));
                 count += 1;
             };
-            let [base, orm, normal, emission, glass, occlusion] = batch.order.texture_indices;
+            let [base, orm, normal, emission, glass, occlusion] = key.indices;
             bind(2, base, true);
             bind(3, orm, false);
             bind(12, glass, false);
@@ -1366,9 +1434,8 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
                 bind(13, normal, false);
                 bind(14, emission, true);
                 bind(15, occlusion, false);
-                let [tint, strength] = mesh
-                    .uniform
-                    .as_ref()
+                let [tint, strength] = key
+                    .material
                     .filter(|_| images.views.len() > 1)
                     .map_or([0; 2], |u| u.specular.map(|id| id.saturating_sub(1) as u8));
                 bind(16, tint, true);
@@ -1376,32 +1443,19 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             }
         }
         // The untextured shadow path only needs geometry and coverage.
-        if let Some(data) = &mesh.uniform
-            && (!self.caster || mesh.images.is_some())
-        {
+        if let Some(data) = key.material {
             entries[count] = entry(11, data.buffer.as_entire_binding());
             count += 1;
         }
-        if let Some(poses) = palette {
+        if let Some(poses) = &key.palette {
             entries[count] = entry(1, poses.as_entire_binding());
             count += 1;
         }
-        self.stats.bind_groups += 1;
-        let group = device.create_bind_group(&w::BindGroupDescriptor {
+        self.device.create_bind_group(&w::BindGroupDescriptor {
             label: Some("mesh view"),
-            layout: &pipeline.get_bind_group_layout(0),
+            layout: &key.pipeline.get_bind_group_layout(0),
             entries: &entries[..count],
-        });
-        if !self.caster && batch.order.queued() {
-            debug_assert!(self.layers.len() < self.layers.capacity());
-            self.layers.push(Layer {
-                sequence: self.layers.len(),
-                batch: batch.clone(),
-                group,
-            });
-        } else {
-            self.issue(pipeline, &group, batch, ranges);
-        }
+        })
     }
 
     fn prepare_uniform(&mut self) {
@@ -1416,8 +1470,9 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         });
     }
 
-    pub fn finish(self) -> MeshStats {
+    pub fn finish(mut self) -> MeshStats {
         debug_assert!(self.layers.is_empty());
+        self.stats += self.streams.finish();
         self.stats
     }
 
@@ -1451,11 +1506,21 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         }
         pass.set_bind_group(0, group, &[]);
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-        pass.set_vertex_buffer(1, draws.slice(..));
+        let span = |stride: usize| {
+            let start = u64::from(batch.first) * stride as u64;
+            start..start + u64::from(batch.count) * stride as u64
+        };
+        let instances = draws.slice(span(size_of::<Draw>()));
+        pass.set_vertex_buffer(1, instances);
         // The default mode ignores these attributes. Reuse the larger draw
         // stream to satisfy the vertex layout without uploading defaults.
         const { assert!(size_of::<Draw>() >= size_of::<Surface>()) };
-        pass.set_vertex_buffer(2, surfaces.as_ref().unwrap_or(draws).slice(..));
+        pass.set_vertex_buffer(
+            2,
+            surfaces
+                .as_ref()
+                .map_or(instances, |s| s.slice(span(size_of::<Surface>()))),
+        );
         pass.set_index_buffer(mesh.indices.slice(..), w::IndexFormat::Uint32);
         for instances in ranges {
             debug_assert!(instances.start < instances.end && instances.end <= batch.count);

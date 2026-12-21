@@ -16,6 +16,21 @@ Use the [material inspector](../fixtures/material-inspector), Light Room (#53), 
 
 Other rows beyond `sphere-v1` are **NOT RUN** until their feature and fixture exist. For future image comparisons, pin resolution, mask, numeric tolerance and a discriminating negative control with the fixture *before* collecting results; don't fit pixels or tolerances to a driver capture. Record a human visual verdict separately.
 
+## Frame costs and reuse (#759)
+
+In a temporary directory with the release pair on PATH, compare the same cartridge, seats, inputs, size and ticks across builds. For an animated shared view, use the packaged Winch game.
+
+```sh
+ax-devkit copy winch Winch
+ax-devkit export Winch winch.axrom
+cp Winch/session.json session.json
+ax-console check-texture winch.axrom --session session.json --ticks 180 --neutral --local-slots 1,2 --size 1920x1080 --out pictures
+```
+
+In `pictures/report.json`, compare the frame hashes and shadow plans first. Each game view uploads at most one draw buffer and one surface buffer. `instance_buffers` counts both, `palette_buffers` counts actual joint uploads, and `mesh_batches` counts the runs shared by color and shadow passes. `indexed_draws` includes the casters. `bind_groups` counts group creations, including composition. Check `frame_upload_bytes`, pool peaks and zero live bytes on unload. Repeat with separate cameras and different materials. Remove the temporary directory after inspection.
+
+For pacing, play the ROM in Console with F3 details. Record the adapter, backend, power mode, active views, resolution and background load. Alternate builds, skip startup and compare the same interval, including p95 and p99 frame times. Check CPU work, GPU time when available, acquire, present and wait separately. A live frame can finish on the GPU during the next update and recording. The wait includes retiring the previous submission before reusing targets. Captures wait for their own readback and cannot measure live pacing.
+
 ## pickup-unlit-v1: ordinary Console (#215)
 
 From the checkout with a visible desktop and a fresh evidence directory outside the checkout:
