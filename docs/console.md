@@ -51,7 +51,8 @@ output. The file and one-based line refer to the sources used for that
 build, including imported modules. During rollback the tick is the update
 that failed. Load and init run before tick 0. Local developer receipts can
 contain the linked Game line and a short, single-line cause. Keep assertion
-text free of private information. Path-like messages are withheld and long
+text free of private information. Standalone numeric ratios like `HP 25/100`
+stay visible. Other slash-containing messages are withheld and long
 messages marked `[truncated]`. The map stays in DevKit. Standalone Console
 keeps the fault code, phase and available tick without guest text.
 

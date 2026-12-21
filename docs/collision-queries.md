@@ -109,7 +109,7 @@ assert(hits, detail or reason)
 -- hits[1].distance is about 0.4 metres. hits[2].fraction is about 0.6.
 ```
 
-Every target must support every operation in the group, even when masked or excluded. A group containing a ray can use boxes and 3D hulls. It cannot include ball targets.
+Each row applies its own mask and exclusions. A ray can share a list with a box sweep that hits a ball, as long as the ray filters out the ball. If the ray selects it, the whole group returns `unsupported`.
 
 The whole group succeeds or fails together. A refusal gives `nil`, a stable [reason](#results-and-validation) and a diagnostic string. Show the diagnostic when debugging and use the reason in Game logic. For example, a zero direction in the second ray gives `invalid` and `row 2.direction (invalid)`. A successful retry is independent.
 
@@ -206,7 +206,7 @@ For `ax.query`, success returns a fresh list and nil. No hit is an empty list. R
 - `unsupported` for mixed dimensions, unsupported group operations or shapes or a group hit limit other than 1
 - `budget` for insufficient query scratch this update
 
-Hull sources, hull contact depth, ray/ball, distance, closest points, other shapes and cooked assets remain unavailable. Unsupported pairs refuse even if filtered out. Fatal Game work, memory and watchdog stops discard the tick.
+Hull sources, hull contact depth, ray/ball, distance, closest points, other shapes and cooked assets remain unavailable. AX validates every target record and ID, then requires pair support only for selected targets. For example, give a wall category 1 and a ground hull category 2. With mask 1 a box can query contact depth against the wall using the same list it uses to sweep against both. Fatal Game work, memory and watchdog stops discard the tick.
 
 Use [world metres](adr/0017-spatial-conventions.md). AX converts Luau geometry once to scalar binary32, rounds to nearest with ties to even and makes signed zero positive. It rejects nonfinite values and magnitudes above 1,048,576 after conversion. Coordinates, angles, rotations, ray directions and sweep displacements can settle to zero. AX rounds components below the normal binary32 range to positive zero and validates the resulting shape. Ray distance caps and the required zero motion for contacts and overlaps still reject underflow and subnormals. Bounds must increase on every axis. Volume queries convert bounds to centre and half extents in binary32. Half extents must remain normal.
 

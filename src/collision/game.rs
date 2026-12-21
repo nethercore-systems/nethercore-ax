@@ -83,44 +83,26 @@ enum Target<'a> {
     Hull(Hull<'a>),
 }
 
-impl Query {
-    fn limit(&self) -> usize {
-        match self {
-            Self::Volume {
-                source: Body::Ball(_),
-                ..
-            } => SMALL,
-            _ => ARENA,
-        }
-    }
-
+impl<'a> Target<'a> {
     // Validate the whole record, even for a masked or excluded target.
-    unsafe fn target<'a>(
-        &self,
+    unsafe fn read(
         l: State,
         dim: usize,
+        has_ray: bool,
         fields: usize,
         points: &'a mut Vec<Vector>,
         budget: &mut Budget,
-    ) -> Result<Target<'a>> {
+    ) -> Result<Self> {
         enum Kind {
             Box,
             Ball,
             Hull,
         }
         unsafe {
-            let ray = matches!(self, Self::Ray { .. });
-            let contact = matches!(
-                self,
-                Self::Volume {
-                    op: Op::Contact,
-                    ..
-                }
-            );
             let kind = tag(l, 1, |name| match name {
                 b"box" => Some(Kind::Box),
-                b"ball" if !ray => Some(Kind::Ball),
-                b"hull" if dim == 3 && !contact => Some(Kind::Hull),
+                b"ball" => Some(Kind::Ball),
+                b"hull" if dim == 3 => Some(Kind::Hull),
                 _ => None,
             })?;
             let p = vector(l, 4, dim)?;
@@ -166,7 +148,7 @@ impl Query {
                 return Ok(Target::Body(posed(l, p, 5, dim)?));
             }
             // Preserve the unsupported radius-shaped target with a box tag.
-            if !ray {
+            if !has_ray {
                 let kind = ffi::lua_rawgeti(l, -1, 5);
                 ffi::lua_pop(l, 1);
                 if kind == ffi::LUA_TNUMBER {
@@ -178,6 +160,18 @@ impl Query {
                 return Err(INVALID);
             }
             Ok(Target::Bounds(p, hi))
+        }
+    }
+}
+
+impl Query {
+    fn limit(&self) -> usize {
+        match self {
+            Self::Volume {
+                source: Body::Ball(_),
+                ..
+            } => SMALL,
+            _ => ARENA,
         }
     }
 
@@ -721,13 +715,10 @@ unsafe fn scan<const N: usize, const K: usize>(
     let mut ids = [0; N];
     let mut points = Vec::new();
     let mut scratch = solids::Scratch::new(budget);
-    // Any ray rules out ball targets and needs the original slab endpoints.
-    // With no ray, all rows have the same target rules.
-    let decoder = rows
+    let dim = rows[0].req.dim;
+    let has_ray = rows
         .iter()
-        .find(|row| matches!(row.req.query, Query::Ray { .. }))
-        .unwrap_or(&rows[0])
-        .req;
+        .any(|row| matches!(row.req.query, Query::Ray { .. }));
     let volumes = rows
         .iter()
         .any(|row| matches!(row.req.query, Query::Volume { .. }));
@@ -760,16 +751,11 @@ unsafe fn scan<const N: usize, const K: usize>(
             scratch
                 .budget
                 .charge(decode + rows.len().div_ceil(2) as u32)?;
-            let target =
-                decoder
-                    .query
-                    .target(l, decoder.dim, fields, &mut points, scratch.budget)?;
+            let target = Target::read(l, dim, has_ray, fields, &mut points, scratch.budget)?;
             // Convert min/max once for all sweeps, even if every sweep masks
             // this box. Reconstructing the endpoints would change ray hits.
             let solid = match target {
-                Target::Bounds(lo, hi) if volumes => {
-                    Target::Body(Body::bounds(decoder.dim, lo, hi)?)
-                }
+                Target::Bounds(lo, hi) if volumes => Target::Body(Body::bounds(dim, lo, hi)?),
                 _ => target,
             };
             let bounds = match solid {
@@ -783,9 +769,18 @@ unsafe fn scan<const N: usize, const K: usize>(
             };
             for row in &mut *rows {
                 if category & row.req.mask != 0 && !excluded[row.excluded.clone()].contains(&id) {
-                    let (shape, cast) = match row.req.query {
-                        Query::Ray { .. } => (target, ray_cost),
-                        Query::Volume { path, .. } => {
+                    // Only a selected pair needs support. A sweep may use a
+                    // ball on the same list as a ray that excludes it.
+                    let (shape, cast) = match (row.req.query, target) {
+                        (Query::Ray { .. }, Target::Body(Body::Ball(_)))
+                        | (
+                            Query::Volume {
+                                op: Op::Contact, ..
+                            },
+                            Target::Hull(_),
+                        ) => return Err(UNSUPPORTED),
+                        (Query::Ray { .. }, _) => (target, ray_cost),
+                        (Query::Volume { path, .. }, _) => {
                             if let (Some(path), Some(bounds)) = (path, bounds)
                                 && !path.intersects(bounds)
                             {

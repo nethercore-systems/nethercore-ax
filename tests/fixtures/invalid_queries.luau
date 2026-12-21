@@ -43,6 +43,14 @@ local batches = {
         local balls = {{"ball",2,1,{2,0},1}}
         local masked = {"ray",2,o,d,2,balls,0,{},1}
         reach[6] = balls
+        local rows = assert(ax.query({reach,masked}))
+        assert(rows[1][1][2]==2 and not rows[2][1])
+        masked[7],masked[8] = 1,{2}
+        rows = assert(ax.query({masked,reach}))
+        assert(not rows[1][1] and rows[2][1][2]==2)
+        balls[1][5] = -1
+        reject("invalid",masked)
+        balls[1][5],masked[8] = 1,{}
         reject("unsupported",{reach,masked})
         reject("unsupported",{masked,reach})
         reject("unsupported",{{"sweep",2,o,1,d,q[6],1,{},1}})
@@ -76,6 +84,9 @@ local batches = {
         pair.rays = nil
         hits = assert(ax.query_group(pair))
         assert(hits[1].fraction==1 and hits[2].distance==2)
+        pair.targets,r.exclude = {a,balls[1]},{2}
+        hits = assert(ax.query_group(pair))
+        assert(hits[1].id==2 and hits[2].id==1)
         r.motion = d
         hits,why = ax.query_group(pair)
         assert(not hits and why=="invalid")
