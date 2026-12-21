@@ -289,10 +289,10 @@ fn decision(profile: &str, path: &str) -> Value {
             "read-only subset of the pinned library",
             "docs/core-vm.md #343",
         ),
-        "table.clone" if game => (
+        "table.clone" | "table.pack" if game => (
             "supported",
             "table",
-            "writable shallow copy within the Game heap",
+            "shallow copies and counted lists within the Game heap",
             "docs/core-vm.md #343",
         ),
         "string" | "@meta.string" | "@meta.string.__index" if game => (

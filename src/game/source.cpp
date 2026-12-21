@@ -57,7 +57,7 @@ struct Policy : AstVisitor {
     }
     bool visit(AstStatClass* node) override { return reject(node->location, reservedClass); }
     bool visit(AstExprUnary* node) override {
-        return node->op != AstExprUnary::Op::Len || reject(node->location, "Game does not support #. Use ipairs for ordered arrays, an explicit count for gaps or string.len for bytes");
+        return node->op != AstExprUnary::Op::Len || reject(node->location, "Game does not support #. Use ipairs for ordered arrays, table.pack(a, b, c).n for a fixed count or string.len for bytes");
     }
     bool arithmetic(AstExprBinary::Op op, Location location) {
         return op != AstExprBinary::Op::Pow || reject(location,

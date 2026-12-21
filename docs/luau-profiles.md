@@ -267,7 +267,7 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `table.isfrozen` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.maxn` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.move` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`table.pack` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`table.pack` | upstream | Yes 44 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.remove` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.sort` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.unpack` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
@@ -347,7 +347,7 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 41. Yes: value inspection and raw access preserve read-only tables (docs/core-vm.md #341)
 42. Yes: Game argument selection (src/host.rs)
 43. Mod: read-only subset of the pinned library (docs/core-vm.md #343)
-44. Yes: writable shallow copy within the Game heap (docs/core-vm.md #343)
+44. Yes: shallow copies and counted lists within the Game heap (docs/core-vm.md #343)
 45. Mod: native scalar text without object identity (docs/core-vm.md #344)
 
 ## Disabled in this build

@@ -822,7 +822,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
     env.type, env.typeof, env.ipairs = type, typeof, ipairs
     env.rawget, env.rawset, env.rawequal = rawget, rawset, rawequal
     env.math, env.bit32 = numbers, bits
-    env.table = table.freeze({clone = table.clone})
+    env.table = table.freeze({clone = table.clone, pack = table.pack})
     env.tostring = scalar_text
     env.string = table.freeze({len = string.len, format = format})
     -- Primitive method lookup must use exactly the same grants as string.*.
