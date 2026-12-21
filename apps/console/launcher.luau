@@ -39,25 +39,40 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         if #report > 10 then line('page', if first==1 then 'More results' else 'First page', 194) end
         line('back', 'Return to cartridges', 218)
     elseif room.mode == 'host' then
-        line(nil, 'Private LAN playtest    Live controls only', 4)
-        line(nil, 'Use matching Consoles on a trusted network.', 26)
-        if room.switch then
-            line('lan_network', 'Network: '..room.ip..'    Select to change', 48)
+        if room.internet then
+            line(nil, 'Internet playtest    Only invite people you trust.', 4)
+            line(nil, 'You host. Allow TCP '..room.port..'. Guests just connect.', 26)
+            line(if room.switch then 'lan_network' else nil, (if room.switch then 'Change: ' else 'Local: ')..room.ip, 48)
+            if room.forward then
+                line('lan_external', if room.endpoint then 'Change public address: '..room.endpoint else 'Paste public IPv4 after forwarding TCP '..room.port, 70)
+            else
+                line(nil, 'Your guests need '..(if room.v6 then 'IPv6' else 'IPv4')..'. They can keep your game.', 70)
+            end
+            line(nil, if room.forward then 'Guests can keep your game. Invites last 15 min.' else 'The invite includes your IP and lasts 15 min.', 92)
         else
-            line(nil, 'This computer only    No private LAN found', 48)
+            line(nil, 'Private LAN playtest    Live controls only', 4)
+            line(nil, 'Use matching Consoles on a trusted network.', 26)
+            if room.switch then
+                line('lan_network', 'Network: '..room.ip..'    Select to change', 48)
+            else
+                line(nil, 'This computer only    No private LAN found', 48)
+            end
+            line(nil, 'Testers can keep and redistribute your game.', 70)
+            line(nil, if room.reuse then 'Reuse your invite until it expires.' else 'New invite, valid for 15 minutes.', 92)
         end
-        line(nil, 'Testers can keep and redistribute your game.', 70)
-        line(nil, if room.reuse then 'Reuse your invite until it expires.' else 'New invite, valid for 15 minutes.', 92)
-        if selected then
+        if room.internet and not room.endpoint then
+            line(nil, 'Use your router address. Include :port if needed.', 116)
+        elseif selected then
             line('lan_offer', 'Offer to '..(consoles-1)..'    '..selected, 116)
         else
             line(nil, 'Open another cartridge to offer a new build.', 116)
         end
-        if room.last then line('lan_again', 'Offer last working build    '..room.last, 138) end
+        if room.last and (not room.internet or room.endpoint) then line('lan_again', 'Offer last working build    '..room.last, 138) end
         if room.last or room.reuse then line('lan_end', 'End room and clear last build', 160) end
+        line('lan_scope', if room.internet then 'Use private LAN' else 'Host over the Internet...', 182)
         line('lan_leave', 'Back', 204)
     elseif room.mode == 'sharing' then
-        line(nil, 'Private playtest    '..room.ip, 4)
+        line(nil, if room.internet then 'Host    '..room.endpoint else 'LAN playtest    '..room.ip, 4)
         line(nil, room.title, 26)
         line(nil, 'Unverified    '..room.bytes..' bytes', 48)
         line(nil, 'SHA256  '..room.digest[1], 70)
@@ -69,16 +84,17 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         line('lan_end', 'End room and revoke invite', 202)
     elseif room.mode == 'join' then
         line(nil, 'Join a private playtest', 4)
-        line(nil, 'Only connect to a host you trust on your LAN.', 30)
-        line(nil, 'You can review the build before downloading.', 52)
+        line(nil, 'Only connect to people you trust.', 25)
+        line(nil, 'You can review the build before downloading.', 46)
         if room.address then
-            line('lan_connect', 'Connect to '..room.address, 86)
+            line(nil, room.address, 66)
+            line('lan_connect', if room.internet then 'Connect over the Internet' else 'Connect on LAN', 86)
             line('lan_forget', 'Forget this invite', 108)
         end
         line('lan_paste', 'Paste invite from clipboard', 130)
         line('lan_leave', 'Back to cartridges', 202)
     elseif room.mode == 'review' then
-        line(nil, 'UNVERIFIED PLAYTEST    '..room.address, 3)
+        line(nil, if #room.peers==0 then 'UNVERIFIED PLAYTEST' else 'UNVERIFIED PLAYTEST    '..room.address, 3)
         line(nil, room.title, 24)
         local seats = ''
         for j=1,#room.seats do seats ..= (if j>1 then ',' else '')..room.seats[j] end
@@ -88,7 +104,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         local i = state.route or 1
         local peers = 'Peers '
         for j=i,i+2 do if room.peers[j] then peers ..= ' '..room.peers[j] end end
-        line(if #room.peers > 3 then 'routes' else nil, peers, 108)
+        line(if #room.peers > 3 then 'routes' else nil, if #room.peers==0 then 'Host    '..room.address else peers, 108)
         line(nil, if #room.peers > 3 then 'Select Peers for more. F8 in game to ready up.' else 'Press F8 when ready. Esc disconnects.', 129)
         line(nil, 'You receive the game. Ask before sharing it.', 150)
         line('lan_decline', 'Decline', 176)
@@ -166,7 +182,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
                 line('join', 'Join as Console '..(owner+1)..' of '..consoles, 116)
             else
                 widgets.row(rows, 'host', 'Host - '..consoles..' windows here', 12, 116, 224, 20, 468, 270)
-                widgets.row(rows, 'lan_share', 'Share on LAN...', 240, 116, 228, 20, 468, 270)
+                widgets.row(rows, 'lan_share', 'Share playtest...', 240, 116, 228, 20, 468, 270)
             end
             if slots > 2 then
                 line('party', 'Seats here: '..localSeats, 138)

@@ -12,10 +12,12 @@ use crate::{
 use ax_core::cartridge::budget::{Package, Packages};
 use mlua::{Lua, Table};
 use std::{
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
 };
 
+const ROOM_PORT: u16 = 42670;
+const ADDRESS: &str = "Copy a public IPv4 address or IPv4:port.";
 const PASTE: &str = "Copy a private AX invite, then paste it here.";
 const RETRY: &str = "Connection lost. Check the host and try again.";
 
@@ -35,7 +37,9 @@ enum Page {
 pub(super) struct Lobby {
     storage: Packages,
     page: Page,
-    addresses: Vec<Ipv4Addr>,
+    addresses: Vec<IpAddr>,
+    internet: bool,
+    external: Option<SocketAddr>,
     host: Option<Host>,
     guest: Option<Invite>,
     last: Option<Game>,
@@ -83,7 +87,7 @@ impl Task {
     }
 }
 
-fn clipboard() -> Result<Invite> {
+fn clipboard() -> Result<String> {
     use clipboard_win::{Clipboard, formats, raw};
     let _open = Clipboard::new_attempts(4).map_err(|_| PASTE)?;
     let size = raw::size(formats::CF_UNICODETEXT).ok_or(PASTE)?;
@@ -92,7 +96,23 @@ fn clipboard() -> Result<Invite> {
     }
     let mut bytes = Vec::new();
     raw::get_string(&mut bytes).map_err(|_| PASTE)?;
-    Invite::parse(std::str::from_utf8(&bytes).map_err(|_| PASTE)?.trim()).map_err(|_| PASTE)
+    Ok(std::str::from_utf8(&bytes)
+        .map_err(|_| PASTE)?
+        .trim()
+        .to_owned())
+}
+
+fn public_address(text: &str) -> Result<SocketAddr> {
+    let addr: SocketAddr = if let Ok(ip) = text.parse::<Ipv4Addr>() {
+        SocketAddr::new(ip.into(), ROOM_PORT)
+    } else {
+        text.parse().map_err(|_| ADDRESS)?
+    };
+    if addr.is_ipv4() && room::public(addr.ip()) && addr.port() >= 1024 {
+        Ok(addr)
+    } else {
+        Err(ADDRESS)
+    }
 }
 
 fn message(e: &Failure) -> &'static str {
@@ -158,6 +178,14 @@ impl Lobby {
         if matches!(self.page, Page::Host | Page::Sharing(_)) {
             if let Some(ip) = self.addresses.first() {
                 data.set("ip", ip.to_string())?;
+                data.set("internet", self.internet)?;
+                if self.internet {
+                    let endpoint = self.address();
+                    data.set("endpoint", endpoint.map(|addr| addr.to_string()))?;
+                    data.set("forward", !room::public(*ip))?;
+                    data.set("v6", ip.is_ipv6())?;
+                    data.set("port", endpoint.map_or(ROOM_PORT, |addr| addr.port()))?;
+                }
             }
             data.set("switch", self.addresses.len() > 1)?;
             data.set("reuse", self.host.as_ref().is_some_and(|h| !h.expired()))?;
@@ -172,29 +200,50 @@ impl Lobby {
             }
         } else if let Some(invite) = &self.guest {
             data.set("address", invite.address.to_string())?;
+            data.set("internet", room::public(invite.address.ip()))?;
         }
         Ok(data)
     }
 
-    fn networks(&mut self) -> Result<()> {
-        let mut addresses: Vec<_> = if_addrs::get_if_addrs()
+    fn address(&self) -> Option<SocketAddr> {
+        let ip = *self.addresses.first()?;
+        if room::public(ip) {
+            Some(SocketAddr::new(ip, ROOM_PORT))
+        } else {
+            self.external
+        }
+    }
+
+    fn networks(&mut self, internet: bool) -> Result<()> {
+        let mut addresses = if_addrs::get_if_addrs()
             .map_err(|_| "Cannot list local networks.")?
             .into_iter()
-            .filter_map(|a| match a.ip() {
-                IpAddr::V4(ip) if ip.is_private() => Some(ip),
-                _ => None,
+            .map(|a| a.ip())
+            .filter(|ip| {
+                matches!(ip, IpAddr::V4(v) if v.is_private()) || internet && room::public(*ip)
             })
-            .collect();
-        addresses.sort_unstable();
+            .collect::<Vec<_>>();
+        addresses.sort_unstable_by_key(|ip| (!room::public(*ip), *ip));
         addresses.dedup();
-        addresses.push(Ipv4Addr::LOCALHOST);
+        if !internet {
+            addresses.push(Ipv4Addr::LOCALHOST.into());
+        }
+        if addresses.is_empty() {
+            return Err("No Internet network found. Check your connection.");
+        }
+        if self.internet != internet {
+            self.host = None;
+            self.external = None;
+        }
         if let Some(h) = &self.host {
-            if let Some(i) = addresses.iter().position(|ip| ip == h.invite.address.ip()) {
+            if let Some(i) = addresses.iter().position(|ip| *ip == h.bound.ip()) {
                 addresses.rotate_left(i);
             } else {
                 self.host = None;
+                self.external = None;
             }
         }
+        self.internet = internet;
         self.addresses = addresses;
         self.page = Page::Host;
         Ok(())
@@ -217,15 +266,25 @@ impl<'a> Launcher<'a> {
     pub(super) fn lobby(&mut self, action: &[u8]) -> Result<()> {
         self.message = "";
         match action {
-            b"share" if self.selected.is_some() && self.slots() >= 2 => self.lobby.networks()?,
-            b"resume" if self.lobby.last.is_some() => self.lobby.networks()?,
+            b"share" if self.selected.is_some() && self.slots() >= 2 => {
+                let reuse = self.lobby.host.is_some() && self.lobby.internet;
+                self.lobby.networks(reuse)?;
+            }
+            b"resume" if self.lobby.last.is_some() => self.lobby.networks(self.lobby.internet)?,
+            b"scope" => self.lobby.networks(!self.lobby.internet)?,
+            b"external" if self.lobby.internet => {
+                let address = public_address(&clipboard().map_err(|_| ADDRESS)?)?;
+                self.lobby.host = None;
+                self.lobby.external = Some(address);
+            }
             b"find" => self.lobby.page = Page::Join,
             b"network" if !self.lobby.addresses.is_empty() => {
                 self.lobby.host = None;
+                self.lobby.external = None;
                 self.lobby.addresses.rotate_left(1);
             }
             b"offer" | b"again" => self.offer(action == b"again")?,
-            b"paste" => self.lobby.guest = Some(clipboard()?),
+            b"paste" => self.lobby.guest = Some(Invite::parse(&clipboard()?).map_err(|_| PASTE)?),
             b"connect" => self.connect()?,
             b"accept" | b"decline" => {
                 let yes = action == b"accept";
@@ -293,7 +352,14 @@ impl<'a> Launcher<'a> {
                 h.reopen()
                     .map_err(|_| "Cannot reopen. End the room and try again.")?,
             ),
-            _ => Host::open(ip).map_err(|_| "Cannot host. Check the chosen network.")?,
+            _ if l.internet => Host::single_port(ip, l.address().ok_or(ADDRESS)?)
+                .map_err(|_| "Cannot host. Check the network and TCP port.")?,
+            _ => {
+                let IpAddr::V4(ip) = ip else {
+                    return Err(RETRY);
+                };
+                Host::open(ip).map_err(|_| "Cannot host. Check the chosen network.")?
+            }
         };
         let copy = game.clone();
         let serving = host.clone();
@@ -405,6 +471,34 @@ impl<'a> Launcher<'a> {
 }
 
 #[test]
+fn internet_offer_needs_a_reachable_address() {
+    let lan = "192.168.2.5".parse().unwrap();
+    let mut lobby = Lobby {
+        addresses: vec![lan],
+        internet: true,
+        ..Lobby::default()
+    };
+    assert_eq!(lobby.address(), None);
+    for bad in [
+        "127.0.0.1",
+        "10.1.2.3",
+        "100.66.1.2",
+        "23.45.67.89:22",
+        "https://example.org",
+    ] {
+        assert!(public_address(bad).is_err());
+    }
+    let forwarded = public_address("23.45.67.89:43210").unwrap();
+    lobby.external = Some(forwarded);
+    assert_eq!(lobby.address(), Some(forwarded));
+    lobby.addresses[0] = "2600::1".parse().unwrap();
+    assert_eq!(
+        lobby.address(),
+        Some(SocketAddr::new(lobby.addresses[0], ROOM_PORT))
+    );
+}
+
+#[test]
 fn cancelled_worker_holds_the_candidate_until_it_exits() {
     use crate::MAX_PACKAGED_BYTES as MAX;
     use std::{sync::Arc, time::Duration};
@@ -512,7 +606,7 @@ fn invite_again_after_decline_and_file_replacement() {
         }
         click(&mut host, 300., 126.);
         assert!(matches!(host.lobby.page, Page::Host));
-        while host.lobby.addresses[0] != Ipv4Addr::LOCALHOST {
+        while host.lobby.addresses[0] != IpAddr::V4(Ipv4Addr::LOCALHOST) {
             click(&mut host, 32., 58.);
         }
         click(&mut host, 32., if again { 148. } else { 126. });

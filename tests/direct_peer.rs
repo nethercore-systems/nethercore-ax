@@ -81,7 +81,7 @@ impl Console {
         let start = Instant::now();
         let child = cmd
             .current_dir(root)
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .args(["--out", name])
             .spawn()
@@ -368,6 +368,76 @@ fn two_local_seats_correct_together_and_must_cover_the_roster() {
     for stream in [false, true] {
         three_owners(root, stream);
     }
+    invited_owners(root);
+}
+
+fn invited_owners(root: &Path) {
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(fs::read(root.join("pickup.axrom")).unwrap())
+    );
+    let mut invite = Vec::new();
+    let mut players = [0, 1, 2].map(|id| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-console"));
+        cmd.stdin(Stdio::piped()).arg("peer");
+        if id == 0 {
+            cmd.args([
+                "pickup.axrom",
+                "--session",
+                "duel.json",
+                "--share",
+                "127.0.0.1",
+                "--advertise",
+                "127.0.0.1:0",
+                "--owners",
+                "0,1,2",
+            ]);
+        } else {
+            cmd.args(["--receive", &hash, "--owner", &id.to_string()]);
+        }
+        cmd.args([
+            "--input-schema",
+            "actions.json",
+            "--inputs",
+            ["release", "move", "wait"][id],
+            "--ticks",
+            "4",
+            "--late",
+            "1",
+        ]);
+        let mut player = Console::spawn(root, &format!("invite-{id}"), &mut cmd);
+        if id == 0 {
+            let pipe = player.child.stdout.as_mut().unwrap();
+            let mut header = [0; 2];
+            pipe.read_exact(&mut header).unwrap();
+            let n = usize::from(u16::from_le_bytes(header));
+            assert!((1..=2048).contains(&n));
+            invite.extend(header);
+            invite.resize(n + 2, 0);
+            pipe.read_exact(&mut invite[2..]).unwrap();
+        } else {
+            player
+                .child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&invite)
+                .unwrap();
+        }
+        player
+    });
+    let results = players.each_mut().map(|player| player.finish(0));
+    for r in &results {
+        assert_eq!(r["identity"]["transport"], "player_relay_tls");
+        assert_eq!(r["last_confirmed"], 3);
+        assert_eq!(r["result"]["outcome"]["values"], json!({"1":1,"2":3,"3":2}));
+        assert_eq!(
+            r["peer"]["confirmed_inputs_sha256"],
+            results[0]["peer"]["confirmed_inputs_sha256"]
+        );
+        assert_eq!(r["peer"]["publications"], 1);
+    }
+    assert_eq!(results[1]["restores"], 1);
 }
 
 fn three_owners(root: &Path, stream: bool) {

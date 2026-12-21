@@ -179,10 +179,12 @@ fn private_tickets() {
         tickets.read_exact(&mut bytes).unwrap();
         let b = Wire::from_tickets(join, vec![bytes], start).unwrap();
         assert_eq!([a.slot, b.slot], first);
-        assert_eq!(a.links[0].remote, b.local);
-        assert_eq!(a.local, b.links[0].remote);
-        let (Socket::Loopback(host), Socket::Loopback(join)) =
-            (&a.links[0].socket, &b.links[0].socket)
+        assert_eq!(a.remotes().next(), Some(b.local));
+        assert_eq!(b.remotes().next(), Some(a.local));
+        let (super::Links::Direct(left), super::Links::Direct(right)) = (&a.links, &b.links) else {
+            panic!("desktop invitations must stay direct");
+        };
+        let (Socket::Loopback(host), Socket::Loopback(join)) = (&left[0].socket, &right[0].socket)
         else {
             panic!("desktop invitations must stay on loopback");
         };
@@ -229,7 +231,7 @@ fn three_consoles() {
     }
     for console in &mut consoles {
         for i in 0..2 {
-            let from = console.links[i].remote.peer;
+            let from = console.remotes().nth(i).unwrap().peer;
             assert_eq!(
                 console
                     .receive(i, Phase::Offer, 1, Some(Instant::now()))

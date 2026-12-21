@@ -1,6 +1,5 @@
 //! An invited playtest first stages a cartridge over a private TLS connection.
-//! Admit the exact bytes locally, then hand the ordinary LAN player the same
-//! independent input streams and pair tickets as the provisioned peer command.
+//! Admit the exact bytes locally before choosing a direct or forwarded route.
 mod tls;
 
 use super::{Failure, Result, WAIT, Wire, issue, lan, lost, timeout};
@@ -17,10 +16,12 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{self, Read, Write},
-    net::{Ipv4Addr, TcpListener},
+    net::{IpAddr, Ipv4Addr, TcpListener},
     sync::Arc,
     time::Instant,
 };
+#[cfg(windows)]
+pub(crate) use tls::public;
 pub(crate) use tls::{CODE_LIMIT, Host, Invite, LIFETIME, Stop};
 
 #[cfg(windows)]
@@ -200,7 +201,110 @@ fn read(stream: &mut impl Read, bytes: &mut [u8]) -> Result<()> {
 fn agree(stream: &mut impl Read) -> Result<bool> {
     let mut reply = [0];
     read(stream, &mut reply)?;
-    Ok(reply == [1])
+    match reply {
+        [1] => Ok(true),
+        [0] => Ok(false),
+        _ => Err(invalid()),
+    }
+}
+
+// Only a connectivity failure can rule out a direct route. An invalid
+// ticket, failed authentication or changed agreement still ends the offer.
+fn reachable<T>(candidate: Result<T>) -> Result<Option<T>> {
+    match candidate {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if matches!(e.reason, "peer_io" | "peer_disconnected" | "peer_timeout") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn plan(peers: &[Ipv4Addr], owner: usize) -> Result<Option<(Vec<lan::Route>, Vec<u8>)>> {
+    if peers.is_empty() {
+        return Ok(None);
+    }
+    reachable(lan::group(peers, owner).and_then(|routes| {
+        let ports = lan::ports(&routes)?;
+        Ok((routes, ports))
+    }))
+}
+
+fn probe(routes: Vec<lan::Route>, tickets: Vec<[u8; 44]>) -> Result<Option<Wire>> {
+    reachable(
+        lan::connect(routes, tickets, Instant::now()).and_then(|mut wire| {
+            wire.exchange(super::Phase::Probe, &[])?;
+            Ok(wire)
+        }),
+    )
+}
+
+// All guests first acknowledge ordinary ROM admission on their original
+// stream. Keep those streams until each mesh link has carried a verified
+// record and everyone has the same route decision. Never change mid-game.
+fn pair(mut guests: Vec<tls::Guest>, offer: &Offer) -> Result<Wire> {
+    let mut mesh = plan(&offer.peers, 0)?;
+    let mut ports = Vec::with_capacity(guests.len() + 1);
+    for (_, _, stream) in &mut guests {
+        if agree(stream)? {
+            if offer.peers.is_empty() {
+                return Err(invalid());
+            }
+            let mut row = vec![0; 2 * (offer.peers.len() - 1)];
+            read(stream, &mut row)?;
+            ports.push(row);
+        } else {
+            mesh = None;
+        }
+    }
+    if let Some((routes, local)) = mesh {
+        ports.insert(0, local);
+        let mut tickets = issue(&offer.owners, &ports, true)?;
+        for ((_, _, stream), row) in guests.iter_mut().zip(&tickets[1..]) {
+            send(stream, &[1])?;
+            send(stream, row.as_flattened())?;
+        }
+        let direct = probe(routes, tickets.swap_remove(0))?;
+        let mut use_mesh = direct.is_some();
+        for (_, _, stream) in &mut guests {
+            use_mesh &= agree(stream)?;
+        }
+        for (_, _, stream) in &mut guests {
+            send(stream, &[u8::from(use_mesh)])?;
+        }
+        if use_mesh {
+            return direct.ok_or_else(invalid);
+        }
+    } else {
+        for (_, _, stream) in &mut guests {
+            send(stream, &[0])?;
+        }
+    }
+
+    let mut session = [0; 8];
+    getrandom::getrandom(&mut session).map_err(|_| Failure::host("peer_random", "peer"))?;
+    let mut channels = Vec::with_capacity(guests.len());
+    for (_, _, mut stream) in guests {
+        send(&mut stream, &session)?;
+        channels.push(play(stream));
+    }
+    Ok(Wire::hosted(
+        &offer.owners,
+        0,
+        u64::from_le_bytes(session),
+        channels,
+    ))
+}
+
+// Carry the established TLS state, including any buffered bytes, across
+// admission. Gameplay uses the normal peer deadlines and nonblocking poll.
+fn play<C>(stream: rustls::StreamOwned<C, tls::Socket>) -> Box<dyn super::hosted::Channel>
+where
+    C: 'static,
+    rustls::StreamOwned<C, std::net::TcpStream>: super::hosted::Channel,
+{
+    Box::new(rustls::StreamOwned {
+        conn: stream.conn,
+        sock: stream.sock.tcp,
+    })
 }
 
 impl Host {
@@ -240,8 +344,19 @@ impl Host {
         }
         drop(listener);
         guests.sort_by_key(|(id, _, _)| *id);
-        let mut peers = vec![*self.invite.address.ip()];
-        peers.extend(guests.iter().map(|(_, ip, _)| *ip));
+        let mut peers = Vec::new();
+        if !self.invite.single_port && remotes > 1 {
+            let IpAddr::V4(ip) = self.invite.address.ip() else {
+                return Err(invalid());
+            };
+            peers.push(ip);
+            for (_, addr, _) in &guests {
+                let IpAddr::V4(ip) = addr else {
+                    return Err(invalid());
+                };
+                peers.push(*ip);
+            }
+        }
         let offer = Offer {
             bytes: game.size(),
             title: game.title,
@@ -277,21 +392,7 @@ impl Host {
             send(stream, &game.rom)?;
         }
 
-        // Each guest binds its game sockets only after digest verification
-        // and local admission. Withhold every ticket until all are ready.
-        let routes = lan::group(&offer.peers, 0)?;
-        let mut ports = vec![lan::ports(&routes)?];
-        for (_, _, stream) in &mut guests {
-            let mut row = vec![0; 2 * remotes];
-            read(stream, &mut row)?;
-            ports.push(row);
-        }
-        let mut tickets = issue(&offer.owners, &ports, true)?;
-        for ((_, _, stream), row) in guests.iter_mut().zip(&tickets[1..]) {
-            send(stream, row.as_flattened())?;
-        }
-        drop(guests);
-        lan::connect(routes, tickets.swap_remove(0), Instant::now())
+        pair(guests, &offer)
     }
 }
 
@@ -331,14 +432,23 @@ impl Invite {
         let here = usize::from(owner);
         if !(1..=MAX_PACKAGED_BYTES).contains(&bytes)
             || !direct::valid_owners(&owners, context.teams.len())
-            || peers.len() != usize::from(*owners.iter().max().unwrap()) + 1
-            || peers.get(here) != Some(&link.sock.local()?)
-            || peers.first() != Some(self.address.ip())
+            || !owners.contains(&owner)
+            || title.chars().count() > 48
+            || title.chars().any(char::is_control)
+        {
+            return Err(invalid());
+        }
+        let count = usize::from(*owners.iter().max().unwrap()) + 1;
+        if self.single_port || count == 2 {
+            if !peers.is_empty() {
+                return Err(invalid());
+            }
+        } else if peers.len() != count
+            || peers[here] != link.sock.local()?
+            || IpAddr::V4(peers[0]) != self.address.ip()
             || peers
                 .iter()
                 .any(|ip| !lan::private(*ip) || ip.is_loopback() != self.address.ip().is_loopback())
-            || title.chars().count() > 48
-            || title.chars().any(char::is_control)
         {
             return Err(invalid());
         }
@@ -360,16 +470,35 @@ impl Invite {
         let mut rom = allocate(storage, bytes)?;
         read(&mut link, &mut rom)?;
         let peers = preview.peers.clone();
+        let owners = preview.owners.clone();
         let accepted = admit(preview, rom)?;
-        let routes = lan::group(&peers, here)?;
-        send(&mut link, &lan::ports(&routes)?)?;
-        let mut tickets = vec![[0; 44]; routes.len()];
-        read(&mut link, tickets.as_flattened_mut())?;
-        drop(link);
-        if tickets[0][0] != owner {
-            return Err(invalid());
+        let route = plan(&peers, here)?;
+        send(&mut link, &[u8::from(route.is_some())])?;
+        if let Some((_, ports)) = &route {
+            send(&mut link, ports)?;
         }
-        Ok((lan::connect(routes, tickets, Instant::now())?, accepted))
+        if agree(&mut link)? {
+            let (routes, _) = route.ok_or_else(invalid)?;
+            let mut tickets = vec![[0; 44]; routes.len()];
+            read(&mut link, tickets.as_flattened_mut())?;
+            if tickets[0][0] != owner {
+                return Err(invalid());
+            }
+            let direct = probe(routes, tickets)?;
+            send(&mut link, &[u8::from(direct.is_some())])?;
+            if agree(&mut link)? {
+                return Ok((direct.ok_or_else(invalid)?, accepted));
+            }
+        }
+        let mut session = [0; 8];
+        read(&mut link, &mut session)?;
+        let wire = Wire::hosted(
+            &owners,
+            owner,
+            u64::from_le_bytes(session),
+            vec![play(link)],
+        );
+        Ok((wire, accepted))
     }
 }
 
