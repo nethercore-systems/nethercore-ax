@@ -38,6 +38,13 @@ pub(crate) struct Meter {
 }
 
 impl Meter {
+    pub(crate) fn budget(work: u32) -> Self {
+        Self {
+            remaining: Cell::new(work),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn begin(&self, work: u32, watchdog: Duration) -> Instant {
         let deadline = Instant::now() + watchdog;
         self.remaining.set(work);

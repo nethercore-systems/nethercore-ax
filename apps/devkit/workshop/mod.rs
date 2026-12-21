@@ -7,7 +7,7 @@ mod source;
 mod tests;
 use ax_core::cartridge::export::{
     SourceLimits,
-    document::{Access, Grant, Project},
+    document::{Access, Grant, Project, Save},
 };
 use ax_core::{
     cartridge::budget::{Budgets, Pool, Reservation},
@@ -221,6 +221,51 @@ impl App {
         })
     }
 
+    fn request_save(&self, slot: &mut Option<Save>) -> Result<()> {
+        let request = self.state.get::<String>("request")?;
+        self.state.set("request", mlua::Nil)?;
+        if request == "cancelSave" {
+            slot.take();
+            return self.end_save(Some("Save cancelled."));
+        }
+        let revision = self.state.get::<String>("saving")?;
+        match self
+            ._lease
+            .as_ref()
+            .ok_or("Project closed")?
+            .save(&revision)
+        {
+            Ok(save) => *slot = Some(save),
+            Err(e) => self.end_save(Some(&e.detail))?,
+        }
+        Ok(())
+    }
+
+    fn end_save(&self, error: Option<&str>) -> Result<()> {
+        self.state.set("saving", mlua::Nil)?;
+        self.state.set("capture", mlua::Nil)?;
+        self.state.set("focus", "save")?;
+        if let Some(error) = error {
+            self.state.set("message", error)?;
+        } else {
+            self.vm
+                .run(|_| self.handler.call::<()>(("saved", "", 0, 0, 0, 0)))?;
+        }
+        Ok(())
+    }
+
+    fn poll_save(&self, slot: &mut Option<Save>) -> Result<bool> {
+        let Some(save) = slot else { return Ok(false) };
+        let error = match save.poll() {
+            Ok(false) => return Ok(false),
+            Ok(true) => None,
+            Err(e) => Some(e.detail),
+        };
+        slot.take();
+        self.end_save(error.as_deref())?;
+        Ok(true)
+    }
+
     #[cfg(test)]
     fn dispatch(
         &self,
@@ -230,7 +275,15 @@ impl App {
         size: [u32; 2],
     ) -> Result<Vec<Quad>> {
         let budgets = Budgets::new(32 << 20);
-        Ok(self.deliver(event, key, point, size, &budgets)?.0)
+        let rows = self.deliver(event, key, point, size, &budgets)?.0;
+        if self.state.get::<Option<String>>("request")?.as_deref() == Some("save") {
+            let mut save = None;
+            self.request_save(&mut save)?;
+            while save.is_some() && !self.poll_save(&mut save)? {
+                std::thread::yield_now();
+            }
+        }
+        Ok(rows)
     }
 
     fn deliver<'a>(
@@ -381,6 +434,7 @@ fn placement<'a>(
 }
 
 struct Screen<'a> {
+    save: Option<Save>,
     import: Option<import::Import<'a>>,
     window: Arc<Window>,
     title: String,
@@ -435,6 +489,7 @@ impl<'a> Screen<'a> {
         let blit = Blit::new(&display.device, display.format(), true);
         let mut screen = Self {
             import: None,
+            save: None,
             window,
             title: "Nethercore AX DevKit".into(),
             deferred: false,
@@ -474,6 +529,13 @@ impl<'a> Screen<'a> {
     }
 
     fn load(&mut self, path: &Path, budgets: &'a Budgets) -> Result<()> {
+        if self.save.is_some() {
+            self.app
+                .state
+                .set("message", "Wait for Save or cancel it.")?;
+            self.window.request_redraw();
+            return Ok(());
+        }
         if Self::rom_drop(path) {
             let s = self.app.state.clone();
             if self.app.busy()
@@ -620,6 +682,7 @@ impl<'a> Screen<'a> {
             Ok(output) => output,
             Err(_) => {
                 self.import.take();
+                self.save.take();
                 self.app.restart()?;
                 self.model = None;
                 self.deferred = true;
@@ -641,6 +704,7 @@ impl<'a> Screen<'a> {
                 self.app.rom = None;
             }
             match self.app.state.get::<Option<String>>("request")?.as_deref() {
+                Some("save" | "cancelSave") => self.app.request_save(&mut self.save)?,
                 Some("romMesh") => self.preview(None, budgets)?,
                 Some("refresh" | "cancelImport" | "export" | "replace" | "cancelExport") => {
                     self.app.request_import(
@@ -1105,7 +1169,7 @@ impl ApplicationHandler for Host<'_> {
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
         if let Some(screen) = &mut self.screen
-            && (screen.app.busy() || screen.import.is_some())
+            && (screen.app.busy() || screen.import.is_some() || screen.save.is_some())
             && !events.exiting()
         {
             match screen
@@ -1127,7 +1191,7 @@ impl ApplicationHandler for Host<'_> {
                     },
                 )
                 .and_then(|changed| {
-                    if changed {
+                    if screen.app.poll_save(&mut screen.save)? || changed {
                         screen.window.request_redraw();
                     }
                     screen.app.poll()
@@ -1143,7 +1207,7 @@ impl ApplicationHandler for Host<'_> {
                 }
             }
             events.set_control_flow(ControlFlow::wait_duration(
-                std::time::Duration::from_millis(50),
+                std::time::Duration::from_millis(if screen.save.is_some() { 8 } else { 50 }),
             ));
         } else {
             events.set_control_flow(ControlFlow::Wait);

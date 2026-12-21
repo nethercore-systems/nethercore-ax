@@ -9,7 +9,12 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
-    rc::Rc,
+    rc::{Rc, Weak},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
 };
 use toml_edit::{Document, Item};
 
@@ -18,7 +23,7 @@ const NAME: &str = "ax.toml";
 // Test and Assets record dependencies. Observe the actual
 // bounded reads, including glTF sidecars and linked modules, not a directory scan.
 use sha2::{Digest, Sha256};
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct Inputs {
     files: BTreeMap<PathBuf, (usize, [u8; 32])>,
@@ -100,7 +105,7 @@ fn artwork(path: &Path) -> bool {
 // File versions accelerate editing of a stable, local project. Only hashes
 // of the actual bytes count for Save and publication. Without a reliable
 // change indicator we fall back to checking the file every time.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct FileVersion {
     size: u64,
     modified: std::time::SystemTime,
@@ -211,13 +216,27 @@ fn version(file: &std::fs::File) -> Option<FileVersion> {
     })
 }
 
+fn source_name(relative: &Path) -> Result<String, Diagnostic> {
+    Ok(relative
+        .to_str()
+        .ok_or("Invalid source name")?
+        .replace(std::path::MAIN_SEPARATOR, "/"))
+}
+
+fn source_version(root: &Path, name: &str) -> Result<Option<FileVersion>, Diagnostic> {
+    let path = super::source_path(root, name)?;
+    super::with_input(&path, format_args!("{name}:1"), |f| Ok(version(&f)))
+        .map_err(|e| Diagnostic::new("io", e))
+}
+
 fn verify_content(
     path: &Path,
     name: &str,
     size: usize,
     expected: &[u8; 32],
+    work: Work,
 ) -> Result<(), Diagnostic> {
-    let actual = super::hash_input(path, format_args!("{name}:1"), size)
+    let actual = super::hash_until(path, format_args!("{name}:1"), size, || work.cancelled())
         .map_err(|detail| Diagnostic::new("io", detail))?;
     if actual.0 != size as u64 || actual.1[..] != expected[..] {
         return Err(format!("{name} changed").into());
@@ -226,6 +245,10 @@ fn verify_content(
 }
 
 impl Inputs {
+    fn artwork(&self) -> impl Iterator<Item = (&PathBuf, &(usize, [u8; 32]))> {
+        self.files.iter().filter(|(p, _)| artwork(p))
+    }
+
     fn record<T, E>(root: &Path, read: impl FnOnce() -> Result<T, E>) -> Result<(T, Self), E> {
         let prior = READS.replace(Some(Reads {
             root: root.to_owned(),
@@ -311,7 +334,7 @@ impl Inputs {
             {
                 observe_headers(&name, headers);
             }
-            verify_content(&file, &name, *size, expected)?;
+            verify_content(&file, &name, *size, expected, Work::default())?;
         }
         Ok(())
     }
@@ -345,16 +368,130 @@ pub struct Project(Rc<RefCell<Buffer>>);
 
 /// Host-only lease. Dropping it revokes even a cached guest function.
 #[must_use]
-pub struct Grant(Rc<Access>);
+pub struct Grant {
+    access: Rc<Access>,
+    project: Weak<RefCell<Buffer>>,
+}
 
+/// A validation of one immutable edit. Only the submitting Editor can
+/// commit it. Dropping the operation before commit leaves the file alone.
+pub struct Save {
+    grant: Weak<Access>,
+    project: Weak<RefCell<Buffer>>,
+    cancel: Arc<AtomicBool>,
+    task: Option<JoinHandle<Result<Buffer, Diagnostic>>>,
+    resume: Option<std::sync::mpsc::SyncSender<()>>,
+}
+
+impl Grant {
+    /// Check a scene Save without running file scans on the window thread.
+    pub fn save(&self, revision: &str) -> Result<Save, Diagnostic> {
+        if *self.access != Access::EditAndSave {
+            return Err(Diagnostic::new("denied", "operation not granted"));
+        }
+        let project = self.project.upgrade().ok_or("project closed")?;
+        let mut snapshot = project.borrow().clone();
+        if revision != snapshot.revision {
+            return Err(Diagnostic::new("stale", "read the current revision"));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let (resume, active) = std::sync::mpsc::sync_channel(0);
+        let task = std::thread::Builder::new()
+            .spawn(move || {
+                let current = snapshot.versions[snapshot.cursor].clone();
+                // Bound revalidation of changed recordings as in an edit. No
+                // VM or dispatch deadline is involved in reading the artwork.
+                let meter = Meter::budget(crate::host::FIXTURE_WORK);
+                let work = Work {
+                    meter: Some((&meter, snapshot.limits.units())),
+                    cancel: Some(&stop),
+                };
+                snapshot.validate(&current, work, true)?;
+                // The window can be inactive for a long time. Wait for a
+                // fresh poll before the final check. Even one changed file
+                // (or a filesystem without versions) can need a full reread.
+                active.recv().map_err(|_| "save cancelled")?;
+                check_root(&snapshot.root)?;
+                for (path, before) in &snapshot.dependencies.versions {
+                    if work.cancelled() {
+                        return Err("save cancelled".into());
+                    }
+                    let name = source_name(path)?;
+                    let now = source_version(&snapshot.root, &name)?;
+                    if before.is_none() || *before != now {
+                        snapshot.verify_dependency(path, &name, work)?;
+                    }
+                }
+                Ok(snapshot)
+            })
+            .map_err(|e| Diagnostic::new("io", e.to_string()))?;
+        Ok(Save {
+            grant: Rc::downgrade(&self.access),
+            project: self.project.clone(),
+            cancel,
+            task: Some(task),
+            resume: Some(resume),
+        })
+    }
+}
+
+impl Save {
+    /// Called by the event loop, serialized with cancellation and other edits.
+    pub fn poll(&mut self) -> Result<bool, Diagnostic> {
+        let task = self.task.as_ref().ok_or("save already finished")?;
+        if !task.is_finished() {
+            // A zero-capacity channel accepts only a waiting worker.
+            let _ = self.resume.as_ref().unwrap().try_send(());
+            return Ok(false);
+        }
+        let checked = self
+            .task
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| "save check stopped")??;
+        let project = self.project.upgrade().ok_or("project closed")?;
+        let mut live = project.borrow_mut();
+        if self.grant.upgrade().is_none() {
+            return Err(Diagnostic::new("expired", "grant expired"));
+        }
+        if live.revision != checked.revision || live.saved != checked.saved {
+            return Err(Diagnostic::new("stale", "document changed during save"));
+        }
+        // Refresh can replace the catalog without editing the scene.
+        if live
+            .dependencies
+            .artwork()
+            .ne(checked.dependencies.artwork())
+        {
+            return Err(Diagnostic::new("stale", "assets changed during save"));
+        }
+        live.commit(Work::default())?;
+        live.dependencies = checked.dependencies;
+        Ok(true)
+    }
+}
+
+impl Drop for Save {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.resume.take(); // wake a worker waiting for a poll
+            let _ = task.join();
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Buffer {
     root: PathBuf,
     sources: SourceLimits,
     limits: Limits,
-    declarations: Declarations,
+    declarations: Arc<Declarations>,
     dependencies: Inputs,
-    saved: Rc<str>,
-    versions: VecDeque<Rc<str>>,
+    saved: Arc<str>,
+    versions: VecDeque<Arc<str>>,
     cursor: usize,
     revision: String,
 }
@@ -371,11 +508,21 @@ fn revision() -> Result<String, Diagnostic> {
 // Reserve work where validation actually reads a source. A path can change
 // from PCM to a buffered format between two Editor calls.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Work<'a>(Option<(&'a Meter, u32)>);
+pub(super) struct Work<'a> {
+    meter: Option<(&'a Meter, u32)>,
+    cancel: Option<&'a AtomicBool>,
+}
 
 impl Work<'_> {
+    fn cancelled(self) -> bool {
+        self.cancel.is_some_and(|stop| stop.load(Ordering::Relaxed))
+    }
+
     pub(super) fn reserve(self, bytes: usize) -> Result<(), &'static str> {
-        let Some((meter, reply)) = self.0 else {
+        if self.cancelled() {
+            return Err("save cancelled");
+        }
+        let Some((meter, reply)) = self.meter else {
             return Ok(());
         };
         // Checking a replacement file is optional in this dispatch. Leave
@@ -437,14 +584,14 @@ impl Buffer {
             input_bytes: sources.input_bytes,
             history_bytes,
         };
-        let saved: Rc<str> = input(&root, NAME, limits)?.into();
+        let saved: Arc<str> = input(&root, NAME, limits)?.into();
         let declarations = encode_manifest(&saved)?;
         let mut buffer = Self {
             sources,
             dependencies: Inputs::default(),
             root,
             limits,
-            declarations,
+            declarations: Arc::new(declarations),
             versions: VecDeque::from([saved.clone()]),
             saved,
             cursor: 0,
@@ -481,64 +628,34 @@ impl Buffer {
             .map(|(id, name)| (Path::new(name), Some(("trackers", id))));
         let art = self
             .dependencies
-            .files
-            .keys()
-            .filter(|path| artwork(path))
-            .map(|p| (p.as_path(), None));
+            .artwork()
+            .map(|(p, _)| (p.as_path(), None));
         for (relative, audio) in streams.chain(trackers).chain(art) {
             if current.contains_key(relative) {
                 continue;
             }
             work.reserve(1)?;
-            let name = relative
-                .to_str()
-                .ok_or("Invalid source name")?
-                .replace(std::path::MAIN_SEPARATOR, "/");
-            let state = super::source_path(&self.root, &name)
-                .and_then(|path| {
-                    super::with_input(&path, format_args!("{name}:1"), |f| Ok(version(&f)))
-                        .map_err(|e| Diagnostic::new("io", e))
-                })
-                .map_err(|e| match audio {
-                    Some((section, id)) => Diagnostic::at(section, id, &name, &e.detail),
-                    None => e,
-                })?;
+            let name = source_name(relative)?;
+            let state = source_version(&self.root, &name).map_err(|e| match audio {
+                Some((section, id)) => Diagnostic::at(section, id, &name, &e.detail),
+                None => e,
+            })?;
             let changed =
                 state.is_none() || Some(&state) != self.dependencies.versions.get(relative);
             current.insert(relative.to_owned(), state);
-            let check = || {
-                let (size, digest) = self
-                    .dependencies
-                    .files
-                    .get(relative)
-                    .ok_or("missing source digest")?;
-                verify_content(&self.root.join(relative), &name, *size, digest)
-            };
             if audio.is_some() {
-                // Reuse the validation for a recording open in another app
-                // if the bytes used by the catalog are still the same.
+                // If the recording did change, revalidate the catalog once.
                 if changed && !audio_changed {
-                    audio_changed = match self.dependencies.headers.get(relative) {
-                        Some(old) => {
-                            super::streams::wav_headers(&self.root, &name, self.sources, work)
-                                .ok()
-                                .flatten()
-                                .as_ref()
-                                != Some(old)
-                        }
-                        None => check().is_err(),
-                    };
+                    audio_changed = self.verify_dependency(relative, &name, work).is_err();
                 }
             } else if saving || changed {
-                check().map_err(|mut e| {
-                    if e.code == "invalid" {
-                        e.detail.push_str(". Refresh Assets.");
-                    }
-                    e
-                })?;
+                self.verify_dependency(relative, &name, work)?;
             }
         }
         if audio_changed {
+            if work.cancelled() {
+                return Err("save cancelled".into());
+            }
             let ((), inputs) = Inputs::record(&self.root, || self.recordings(work))?;
             self.dependencies.files.retain(|path, _| artwork(path));
             self.dependencies.files.extend(inputs.files);
@@ -546,6 +663,28 @@ impl Buffer {
         }
         self.dependencies.versions = current;
         Ok(())
+    }
+
+    fn verify_dependency(&self, path: &Path, name: &str, work: Work) -> Result<(), Diagnostic> {
+        if let Some(expected) = self.dependencies.headers.get(path) {
+            let actual = super::streams::wav_headers(&self.root, name, self.sources, work)?;
+            return if actual.as_ref() == Some(expected) {
+                Ok(())
+            } else {
+                Err(format!("{name} changed. Refresh Assets.").into())
+            };
+        }
+        let (size, digest) = self
+            .dependencies
+            .files
+            .get(path)
+            .ok_or("missing source digest")?;
+        verify_content(&self.root.join(path), name, *size, digest, work).map_err(|mut e| {
+            if e.code == "invalid" {
+                e.detail.push_str(". Refresh Assets.");
+            }
+            e
+        })
     }
 
     fn recordings(&self, work: Work) -> Result<(), Diagnostic> {
@@ -590,6 +729,26 @@ impl Buffer {
         self.unchanged()
     }
 
+    fn commit(&mut self, work: Work) -> Result<(), Diagnostic> {
+        let current = self.versions[self.cursor].clone();
+        replace(
+            &self.root.join(NAME),
+            current.as_bytes(),
+            true,
+            |e| Diagnostic::new("io", e),
+            || {
+                self.unchanged()?;
+                // A synchronous tool must not publish after its deadline.
+                if let Some((meter, _)) = work.meter {
+                    meter.interrupt().map_err(|_| "save interrupted")?;
+                }
+                Ok(())
+            },
+        )?;
+        self.saved = current;
+        Ok(())
+    }
+
     fn change(
         &mut self,
         op: &str,
@@ -604,14 +763,7 @@ impl Buffer {
         match op {
             "save" => {
                 self.validate(&current, work, true)?;
-                replace(
-                    &self.root.join(NAME),
-                    current.as_bytes(),
-                    true,
-                    |e| Diagnostic::new("io", e),
-                    || self.unchanged(),
-                )?;
-                self.saved = current;
+                self.commit(work)?;
             }
             "edit" => {
                 let Value::String(s) = candidate else {
@@ -645,7 +797,7 @@ impl Buffer {
                 let next = revision()?;
                 self.versions.truncate(self.cursor + 1);
                 self.versions.drain(..self.cursor + 1 - keep);
-                self.versions.push_back(Rc::from(&*source));
+                self.versions.push_back(Arc::from(&*source));
                 self.cursor = keep;
                 self.revision = next;
             }
@@ -859,12 +1011,15 @@ impl Project {
     /// Bind only to a fresh metered Editor VM, before any trusted Luau runs.
     pub fn grant(&self, access: Access) -> mlua::Result<(HostVm, Grant)> {
         let vm = Self::editor()?;
-        let grant = Grant(Rc::new(access));
+        let grant = Grant {
+            access: Rc::new(access),
+            project: Rc::downgrade(&self.0),
+        };
         vm.run(|lua| {
             let api = lua.create_table()?;
             for op in ["list", "read", "edit", "undo", "redo", "save"] {
-                let project = Rc::downgrade(&self.0);
-                let lease = Rc::downgrade(&grant.0);
+                let project = grant.project.clone();
+                let lease = Rc::downgrade(&grant.access);
                 let call = lua.create_function(
                     move |lua, (name, rev, candidate): (Value, Value, Value)| {
                         let (Some(project), Some(access)) = (project.upgrade(), lease.upgrade())
@@ -894,7 +1049,10 @@ impl Project {
                             )?;
                             let meter = lua.app_data_ref::<Rc<Meter>>().expect("active dispatch");
                             let reply = if op == "list" { 0 } else { b.limits.units() };
-                            let work = Work(Some((&meter, reply)));
+                            let work = Work {
+                                meter: Some((&meter, reply)),
+                                cancel: None,
+                            };
                             let check = if op == "list" {
                                 b.catalog(work, false)
                             } else {

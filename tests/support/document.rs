@@ -783,7 +783,7 @@ fn records_document_history_and_external_change() {
         ..LIMITS
     };
     let project = Project::open(&c.root, limits).unwrap();
-    let (vm, _lease) = project.grant(Access::EditAndSave).unwrap();
+    let (vm, lease) = project.grant(Access::EditAndSave).unwrap();
     run(&vm, READ);
     run(
         &vm,
@@ -803,8 +803,33 @@ fn records_document_history_and_external_change() {
         reject('history_empty', project.redo(name, pending.revision))
     "#,
     );
+    let poll = |mut save: ax_core::cartridge::export::document::Save| loop {
+        match save.poll() {
+            Ok(false) => std::thread::yield_now(),
+            Ok(true) => panic!("published a stale or revoked save"),
+            Err(e) => break e.code,
+        }
+    };
+    let (_, read) = project.grant(Access::Read).unwrap();
+    assert_eq!(read.save(&project.revision()).err().unwrap().code, "denied");
+    let (_, owner) = project.grant(Access::EditAndSave).unwrap();
+    let revoked = owner.save(&project.revision()).unwrap();
+    drop(owner);
+    assert_eq!(poll(revoked), "expired");
+    let earlier = lease.save(&project.revision()).unwrap();
+    run(&vm, "assert(project.undo(name, pending.revision))");
+    assert_eq!(poll(earlier), "stale");
+    run(
+        &vm,
+        "assert(project.redo(name, read().revision)); pending=read()",
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
     let external = source.replace("amount = 25", "amount = 31");
-    fs::write(&path, &external).unwrap();
+    let replacement = c.root.join("replacement");
+    fs::write(&replacement, &external).unwrap();
+    let pending = lease.save(&project.revision()).unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert_eq!(poll(pending), "external");
     run(
         &vm,
         r#"

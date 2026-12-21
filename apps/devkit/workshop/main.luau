@@ -61,7 +61,6 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             return
         end
         s.message, edit, s.confirm, picker = '', nil, nil, nil
-        if op=='save' and s.costs then s.costs[3]=true end
         if selectId then s.selected = selectId end
         refresh()
     end
@@ -125,6 +124,15 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         if event == 'close' then
             s.close = not (s.dirty or s.typing) or s.confirm ~= nil
             if not s.close then s.confirm = 'Unsaved. Close again to discard.' end
+        end
+        if event == 'saved' then
+            s.dirty,s.confirm,s.message = false,nil,'Saved.'
+            if s.costs then s.costs[3]=true end
+            return rows
+        end
+        if s.saving and (event == 'Escape' or event == 'close') then
+            s.request,s.capture = 'cancelSave',nil
+            return rows
         end
         if s.romName and drag then s.world,drag = drag.original,nil end
         local cancelPointer = event=='blur' or event=='resize' or event=='close' or event=='Escape'
@@ -213,7 +221,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             row('run','Run saved',160,height-34,84,28)
             row('undo','Undo',110,8,54,32)
             row('redo','Redo',168,8,54,32)
-            row('save',s.dirty and 'Save *' or 'Save',226,8,68,32)
+            row(s.saving and 'cancelSave' or 'save',s.saving and 'Cancel' or s.dirty and 'Save *' or 'Save',226,8,68,32)
             row('assets','Assets',298,8,68,32)
             row('test','Test',370,8,54,32)
             row('export','Export',428,8,72,32)
@@ -383,6 +391,10 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             paint(ancestor)
             return rows
         end
+        if s.saving then
+            if ui.update(rows,s,event,x,y,ancestor)=='cancelSave' then s.request='cancelSave' end
+            return rows
+        end
         if edit then
             if event == 'text' and #edit.text + #key > 255 then edit.overflow = true end
             if edit.overflow then
@@ -481,7 +493,12 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         elseif action == 'orbit' then s.angle += 0.25
         elseif action == 'in' and s.zoom > 0.5 then s.zoom *= 0.8
         elseif action == 'out' and s.zoom < 500 then s.zoom *= 1.25
-        elseif action == 'undo' or action == 'redo' or action == 'save' then change(action)
+        elseif action == 'save' then
+            if s.importing then s.message='Wait for Refresh or cancel it.'
+            else
+                s.request,s.saving,s.message,s.focus='save',doc.revision,'Saving... Esc to cancel','cancelSave'
+            end
+        elseif action == 'undo' or action == 'redo' then change(action)
         elseif action == 'scene' or action == 'place' then
             edit = {create=action,key=action == 'scene' and 'Scene ID' or 'Instance ID',text=''}
             s.message = ''
