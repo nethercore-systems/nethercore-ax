@@ -150,31 +150,57 @@ impl<'a> StaticMesh<'a> {
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
     }
 
-    fn face_rows(&self) -> impl Iterator<Item = [&[u8]; 3]> + '_ {
-        let mut rows = self.indices().map(|i| {
+    fn faces<T>(&self, mut read: impl FnMut(u32, &[u8]) -> T) -> impl Iterator<Item = [T; 3]> {
+        let mut corners = self.indices().map(move |i| {
             let start = i as usize * self.stride;
-            &self.vertices()[start..start + self.stride]
+            read(i, &self.vertices()[start..start + self.stride])
         });
-        std::iter::from_fn(move || Some([rows.next()?, rows.next()?, rows.next()?]))
+        std::iter::from_fn(move || Some([corners.next()?, corners.next()?, corners.next()?]))
     }
 
     /// Read admitted faces in index order with a direct lookup per corner.
     pub fn triangles(&self) -> impl Iterator<Item = [[f32; 3]; 3]> + '_ {
-        self.face_rows().map(|face| face.map(point))
+        self.faces(|_, row| point(row))
     }
 
     /// Indexed skin corners in the same order and layout used by the vertex shader.
     pub fn skinned_triangles(&self) -> impl Iterator<Item = [SkinCorner; 3]> + '_ {
         self.skin
             .into_iter()
-            .flat_map(|_| self.face_rows())
-            .map(|face| face.map(skin_corner))
+            .flat_map(|_| self.faces(|_, row| skin_corner(row)))
     }
 
     /// The same indexed faces after applying one sampled skin palette.
     pub fn posed_triangles(&self, palette: &[[f32; 16]]) -> impl Iterator<Item = [[f32; 3]; 3]> {
-        self.skinned_triangles()
-            .map(move |face| face.map(|p| weighted_point(p, palette)))
+        self.skin
+            .into_iter()
+            .flat_map(move |_| self.map_triangles(palette, |p| p))
+    }
+
+    /// Reuse recently projected corners of adjacent triangles. A miss simply
+    /// recomputes the same vertex. No mesh-sized scratch or cross-pose state.
+    pub fn map_triangles<T: Copy>(
+        &self,
+        palette: &[[f32; 16]],
+        project: impl Fn([f32; 3]) -> T,
+    ) -> impl Iterator<Item = [T; 3]> {
+        let mut recent = [None; 256];
+        self.faces(move |index, row| {
+            let slot = index as usize % recent.len();
+            if let Some((key, value)) = recent[slot]
+                && key == index
+            {
+                return value;
+            }
+            let p = if self.skin.is_some() {
+                weighted_point(skin_corner(row), palette)
+            } else {
+                point(row)
+            };
+            let value = project(p);
+            recent[slot] = Some((index, value));
+            value
+        })
     }
 
     /// Contiguous LE vertex and index buffers, without metadata or animation.
