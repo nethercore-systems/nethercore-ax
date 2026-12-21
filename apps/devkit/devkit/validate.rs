@@ -239,7 +239,14 @@ fn analyze(path: &Path, files: Vec<AnalysisFile>, report: &mut Report) -> Result
         .lines()
         .any(|s| s.starts_with("[INFO] Loading definitions file: @AX "))
     {
-        return Err("expected luau-lsp 1.71.0 to load the AX Game definitions".into());
+        let cause = log
+            .lines()
+            .find(|line| !line.is_empty() && !line.starts_with("[INFO]"))
+            .unwrap_or("no AX definitions reported");
+        return Err(format!(
+            "Luau analysis unavailable ({status}). Check that luau-lsp --version prints 1.71.0. {cause}"
+        )
+        .into());
     }
     let mut lines = log.lines().peekable();
     while let Some(line) = lines.next() {
