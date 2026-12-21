@@ -584,11 +584,36 @@ pub fn hash_input(
     label: impl fmt::Display,
     limit: usize,
 ) -> Result<(u64, sha2::digest::Output<Sha256>), String> {
+    hash_until(path, label, limit, || false)
+}
+
+fn hash_until(
+    path: &Path,
+    label: impl fmt::Display,
+    limit: usize,
+    cancelled: impl Fn() -> bool,
+) -> Result<(u64, sha2::digest::Output<Sha256>), String> {
     with_input(path, label, |file| {
-        let bounded = file.take((limit as u64).saturating_add(1));
-        let mut hashed = crate::peer::Hashed(bounded, Sha256::new());
-        let len = io::copy(&mut hashed, &mut io::sink())?;
-        Ok((len, hashed.1.finalize()))
+        // Large local projects may live across a filesystem bridge. Keep one
+        // read in flight and check for cancellation between blocks.
+        let mut input = file.take((limit as u64).saturating_add(1));
+        let mut block = vec![0; limit.saturating_add(1).min(256 << 10)];
+        let mut hash = Sha256::new();
+        let mut len = 0;
+        loop {
+            if cancelled() {
+                return Err(io::Error::other("cancelled"));
+            }
+            match input.read(&mut block) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+                Ok(0) => return Ok((len, hash.finalize())),
+                Ok(n) => {
+                    len += n as u64;
+                    hash.update(&block[..n]);
+                }
+            }
+        }
     })
 }
 

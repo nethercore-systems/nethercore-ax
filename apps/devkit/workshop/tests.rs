@@ -3013,6 +3013,30 @@ fn recover_dirty_editor() -> Result<()> {
     let dir = variant("recover", START)?;
     let mut app = App::start(Some(&dir))?;
     app.enter("field:target", "9")?;
+    // Exercise the real request and the gap between a finished check
+    // and publication. No background thread may change the document.
+    let budgets = Budgets::new(32 << 20);
+    let mut save = None;
+    for cancel in ["Escape", "cancelSave"] {
+        let point = app.point("save")?;
+        for event in ["down", "up"] {
+            app.deliver(event, "", point, SIZE, &budgets)?;
+        }
+        app.request_save(&mut save)?;
+        app.dispatch("resize", "", [0.; 2], SIZE)?;
+        app.highlighted("cancelSave", SIZE)?;
+        app.check("s.saving and d.dirty and s.dirty")?;
+        if cancel == "Escape" {
+            app.dispatch(cancel, "", [0.; 2], SIZE)?;
+        } else {
+            app.click(cancel)?;
+        }
+        app.check("s.request=='cancelSave'")?;
+        app.request_save(&mut save)?;
+        assert!(save.is_none());
+        assert_eq!(fs::read_to_string(dir.join("ax.toml"))?, START);
+        app.check("d.dirty and s.dirty and not s.saving and not s.capture")?;
+    }
     let small = Budgets::new(1);
     assert!(app.deliver("paint", "", [0.; 2], SIZE, &small).is_err());
     assert_eq!(small.usage(Pool::Temporary).peak, 0);
