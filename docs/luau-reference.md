@@ -140,7 +140,17 @@ With both applications on PATH, run `ax-devkit copy pickup race` and enter `race
 - PowerShell (including Windows PowerShell 5.1) — `ax-devkit types | Set-Content -Encoding ascii ax-game.d.luau`
 - Bash — `ax-devkit types > ax-game.d.luau`
 
-For a terminal check with [luau-lsp 1.71.0](https://github.com/JohnnyMorganz/luau-lsp/releases/tag/1.71.0) on PATH, run `luau-lsp analyze --platform=standard --definitions=@AX=ax-game.d.luau main.luau`. No editor, language server or project setup is required to export, test or play.
+**Check a project.** Run `ax-devkit validate duel` from the parent of a saved game. It checks the Game entry and reachable imports, asset declarations, scene, recordings and other inputs. It also checks a supplied session and test cases. It leaves the project and any previous ROM alone. Use `--json` to read `errors`, `warnings` and `skipped`. Errors give a nonzero exit status.
+
+For type checking, supply a trusted [luau-lsp 1.71.0](https://github.com/JohnnyMorganz/luau-lsp/releases/tag/1.71.0) executable. The analyzer runs locally with your user permissions. AX prepares a temporary copy of just the linked Game sources and the definitions for this kit. Diagnostics refer to your original files, including calls through `--@import`. The checker follows each file’s Luau mode. An ordinary editor checking a single file can still report an imported name as an unknown global.
+
+```sh
+ax-devkit copy pulse duel
+ax-devkit validate duel --luau-lsp /path/to/luau-lsp
+ax-devkit test duel
+```
+
+On Windows use a path such as `"C:\Tools\luau-lsp.exe"`. Only validation with this option runs the analyzer. Warnings and type errors are static findings. Export still decides whether the whole game fits. Run `ax-devkit check duel smoke` in a fresh location to try the first 14 ticks, then use the game's scenarios to exercise play and rollback.
 
 **Try completion in Neovim 0.13.0.** Start `nvim --clean main.luau` in the project directory. Run the following as one editor command. It starts the standard Luau server for this buffer without running any project code or plugins.
 

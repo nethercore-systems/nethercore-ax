@@ -141,6 +141,11 @@ pub(super) fn read(mut data: &[u8], budget: &mut usize) -> Result<Wave, &'static
         offset = flac_start(data)?;
         Box::new(FlacReader::try_new(stream, Default::default()).map_err(|_| FLAC)?)
     } else {
+        if data.first() != Some(&0xff) {
+            return Err(
+                "unrecognized audio header. Supply a WAV, Ogg Opus, FLAC or gapless MP3 recording",
+            );
+        }
         if !data.starts_with(&[0xff, 0xfb]) || data.len() < 52 {
             return Err(MP3);
         }

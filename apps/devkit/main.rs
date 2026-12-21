@@ -32,6 +32,11 @@ const USAGE: launch::Usage = launch::Usage {
             "Print Game editor definitions for ax-game.d.luau.",
         ),
         (
+            "validate",
+            &[" PROJECT_DIR [--luau-lsp EXECUTABLE] [--json]"],
+            "Check saved sources, assets, session and tests without running Game. Supply a trusted analyzer path for Game types.",
+        ),
+        (
             "copy",
             &[" NAME NEW_DIR"],
             "Copy editable sources to a new folder in the current directory.",
@@ -234,6 +239,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 capture,
                 &mut out,
             )?);
+        }
+        [cmd, project, options @ ..] if cmd == "validate" => {
+            let mut analyzer = None;
+            let mut json = false;
+            let mut args = options.iter();
+            while let Some(arg) = args.next() {
+                match arg.to_str() {
+                    Some("--luau-lsp") if analyzer.is_none() => {
+                        analyzer = Some(Path::new(args.next().ok_or(USAGE)?))
+                    }
+                    Some("--json") if !json => json = true,
+                    _ => return Err(USAGE.into()),
+                }
+            }
+            return devkit::validate::run(Path::new(project), analyzer, json, &mut out);
         }
         [cmd] if cmd == "types" => {
             return Ok(out.write_all(include_bytes!("../../docs/ax-game.d.luau"))?);

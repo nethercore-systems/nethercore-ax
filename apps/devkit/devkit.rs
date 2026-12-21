@@ -1,6 +1,7 @@
 //! Only a fresh stage can launch Console. CLI waits; Workshop polls.
 use crate::{examples, launch};
 pub mod suite;
+pub mod validate;
 use ax_core::cartridge::{
     self,
     export::{Build, SourceLimits, SourceMap, build, build_with_limit, document::Inputs},
@@ -15,6 +16,24 @@ use std::{
 };
 
 pub(crate) use launch::INPUT_BYTES;
+pub(crate) const IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub struct Scratch(pub PathBuf);
+impl Scratch {
+    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let mut bytes = [0; 16];
+        getrandom::getrandom(&mut bytes).map_err(|_| "Cannot allocate temporary folder")?;
+        let id = u128::from_be_bytes(bytes);
+        let path = std::env::temp_dir().join(format!("ax-preview-{id:032x}"));
+        launch::create(&path)?;
+        Ok(Self(path))
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 #[derive(Debug)]
 pub enum Error {

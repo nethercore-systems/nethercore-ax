@@ -1,4 +1,5 @@
 """Check Game code and every hover example with the external Luau analyzer."""
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -66,5 +67,68 @@ local casts: {AXRay | AXSweep} = {{origin={0,0,0}, direction={1,0,0}, distance=6
                 sys.exit(f"Game expected a type error on {number}: {example}\n{output}")
 
 
+def check_project(analyzer, kit):
+    # Pulse already exercises real imports, audio and replay. Break two
+    # recordings and a dormant strict call without changing the good export.
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+
+        def run(*args, code=0):
+            result = subprocess.run([kit, *args], cwd=root, capture_output=True, timeout=90)
+            assert result.returncode == code, (args, result.stdout, result.stderr)
+            return result.stdout
+
+        run("copy", "pulse", "duel")
+        project = root / "duel"
+        run("export", "duel", "good.axrom")
+        rom = (root / "good.axrom").read_bytes()
+
+        def validate(*locations):
+            saved = {f: f.read_bytes() for f in project.iterdir() if f.is_file()}
+            report = json.loads(run("validate", "duel", "--luau-lsp", analyzer, "--json",
+                                    code=int(bool(locations))))
+            assert sorted(e["location"] for e in report["errors"]) == sorted(locations), report
+            assert not report["skipped"] and (root / "good.axrom").read_bytes() == rom
+            assert saved == {f: f.read_bytes() for f in project.iterdir() if f.is_file()}
+
+        validate()
+        entry = project / "main.luau"
+        original = entry.read_bytes()
+        entry.write_bytes(b"--@import aim sight\n" + original)
+        sight = project / "sight.luau"
+        # AX binds the first return value, or nil for a setup-only import.
+        sight.write_bytes(b'--@module game 1\n--!strict\nassert(type(ax) == "table")\n')
+        validate()
+        sight.write_bytes(sight.read_bytes() + b'ax.mouse_mode("aim")\n')
+        validate("sight.luau:4:15")
+        # The linked alias binds from the start, even when declared later.
+        sight.write_bytes(b"--@module game 1\n--!strict\nreturn function()\n    mode(false)\nend\n--@import mode init\n")
+        (project / "init.luau").write_bytes(b"--@module game 1\n--!strict\nreturn function(x: string) return x end, 42\n")
+        sounds = {name: (project / name).read_bytes() for name in ["bank.wav", "drive.wav"]}
+        for name in sounds:
+            (project / name).write_bytes(b"broken")
+        issue = "sight.luau:4:10"
+        validate(issue, *sounds)
+        for name, data in sounds.items():
+            (project / name).write_bytes(data)
+            validate(issue, *(n for n in sounds if (project / n).read_bytes() == b"broken"))
+        sight.write_bytes(sight.read_bytes().replace(b"mode(false)", b'mode("on")'))
+        validate()
+        sight.write_bytes(sight.read_bytes().replace(b'mode("on")', b'ax.mouse_mode("aim")'))
+        validate("sight.luau:4:19")
+        wrong = sight.read_bytes()
+        sight.write_bytes(wrong.replace(b"--!strict", b"--!nocheck"))
+        validate()
+        # A multiline diagnostic should stay attached to one location.
+        sight.write_bytes(b"--@module game 1\n--!strict\nlocal s = {x=1,y=0}\n"
+                          b"local z: {x:number,y: string,q: number} = s\nreturn z\n")
+        validate("sight.luau:4:43")
+        sight.write_bytes(wrong.replace(b'"aim"', b'"captured"'))
+        validate()
+        run("export", "duel", "repaired.axrom")
+
+
 if __name__ == "__main__":
     check(sys.argv[1])
+    if len(sys.argv) == 3:
+        check_project(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())

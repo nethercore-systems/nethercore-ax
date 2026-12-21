@@ -1,7 +1,7 @@
 //! Bounded, device-free evidence from the production mix before clipping.
 use super::mixer::{FRAMES, RATE, Stereo};
+pub use crate::launch::mix::Plan;
 use crate::{Budgets, Failure, Pool, Reservation, Result, Run, files};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fmt::Write, io::Write as _, path::Path};
@@ -14,40 +14,6 @@ const WAV_BLOCK: usize = FRAMES * 4;
 // Keep float samples for the plan's arbitrary frame ranges. Only one
 // tick of PCM16, the header and the bounded cue log need export space.
 const FIXED_BYTES: usize = CUES * (size_of::<Cue>() + CUE_BYTES) + 44 + WAV_BLOCK;
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct Plan {
-    version: u8,
-    start: u16,
-    end: u16,
-    pub slot: Option<u8>,
-    #[serde(default)]
-    allow_clipping: bool,
-    cues: Option<Vec<(u16, u32, String, bool)>>,
-    #[serde(default)]
-    peaks: Vec<Peak>,
-    #[serde(default)]
-    marks: Vec<Mark>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Peak {
-    start: usize,
-    end: usize,
-    left: Stereo,
-    right: Stereo,
-    every: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Mark {
-    frame: usize,
-    value: Stereo,
-    tolerance: f32,
-}
 
 fn invalid() -> Failure {
     Failure::input("invalid_audio", "audio")
@@ -74,64 +40,18 @@ impl Plan {
             )
         } else {
             let bytes = files::bytes(arg, "audio", INPUT_BYTES)?;
-            let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
             (
-                toml_edit::de::from_str(text).map_err(|_| invalid())?,
+                Self::parse(&bytes).map_err(|_| invalid())?,
                 Some(files::hash(&bytes)),
             )
         };
-        if plan.version != 1
-            || plan.start >= plan.end
-            || plan.end > ticks
-            || plan
-                .slot
-                .is_some_and(|s| !(1..=slots).contains(&usize::from(s)))
-        {
-            return Err(invalid());
-        }
-        let interval = plan.frames();
-        let mut work = 0;
-        for p in &plan.peaks {
-            if !interval.contains(&p.start)
-                || p.end <= p.start
-                || p.end > interval.end
-                || p.every
-                    .is_some_and(|n| n == 0 || !(p.end - p.start).is_multiple_of(n))
-                || [p.left, p.right]
-                    .iter()
-                    .any(|&[lo, hi]| !lo.is_finite() || !hi.is_finite() || lo < 0. || lo > hi)
-            {
-                return Err(invalid());
-            }
-            work += p.end - p.start;
-        }
-        if work > 4 * interval.len()
-            || plan.marks.iter().any(|m| {
-                !interval.contains(&m.frame)
-                    || !m.tolerance.is_finite()
-                    || m.tolerance < 0.
-                    || m.value.iter().any(|v| !v.is_finite())
-            })
-        {
-            return Err(invalid());
-        }
-        if let Some(expected) = &plan.cues
-            && (expected.windows(2).any(|p| p[0].0 > p[1].0)
-                || expected.iter().any(|(tick, _, name, _)| {
-                    !(plan.start..plan.end).contains(tick) || name.is_empty() || name.len() > 32
-                }))
-        {
-            return Err(invalid());
-        }
+        plan.validate(ticks, slots).map_err(|_| invalid())?;
         run.limits["audio"] =
             json!({"plan_bytes":INPUT_BYTES,"starts":CUES,"capture_bytes":plan.bytes()});
         run.audio = Some(
             json!({"complete":false,"plan_sha256":hash,"version":1,"start":plan.start,"end":plan.end,"allow_clipping":plan.allow_clipping}),
         );
         Ok(plan)
-    }
-    fn frames(&self) -> std::ops::Range<usize> {
-        self.start as usize * FRAMES..self.end as usize * FRAMES
     }
     fn bytes(&self) -> usize {
         FIXED_BYTES + usize::from(self.end - self.start) * PCM_BYTES_PER_TICK

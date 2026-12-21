@@ -441,10 +441,7 @@ impl<'a> Run<'a> {
         if let Some((expected, hash)) = &expectation {
             self.identity["expect_sha256"] = json!(hash);
             if let Some(expected) = expected
-                && (expected.version != 1
-                    || expected.seed != context.seed
-                    || expected.tick >= ticks
-                    || expected.scores.len() != slots)
+                && expected.validate(&context, ticks).is_err()
             {
                 return Err(Failure::input("invalid_expectation", "expect"));
             }

@@ -668,52 +668,12 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let _scratch = budgets
                 .reserve(Pool::Temporary, scratch())
                 .map_err(temporary)?;
-            let mut selected = None;
-            let (duration, modes_end) = scan(manifest, |mode| {
-                if let Some(ctx) = session
-                    && ctx.mode == mode.id
-                {
-                    selected = Some(ctx.check_mode(MATCH_CONTRACT_VERSION, Some(&mode)));
-                }
-            })?;
-            let declarations_end = if actions {
-                let _views = budgets
-                    .reserve(Pool::Temporary, size_of::<Actions>())
-                    .map_err(temporary)?;
-                read_actions(manifest, modes_end, ActionSchema::validate)?.1
-            } else {
-                modes_end
-            };
-            let mut inherited = 0;
-            let title_start = if defaults {
-                read_defaults(manifest, declarations_end, |key, _| {
-                    if session.is_some_and(|ctx| !ctx.params.contains_key(key)) {
-                        inherited += 1;
-                    }
-                })?
-            } else {
-                declarations_end
-            };
-            let tail = &manifest[title_start..];
-            if titled {
-                if !std::str::from_utf8(tail).is_ok_and(super::valid_title) {
-                    return Err(invalid(HEADER + title_start, "invalid cartridge title"));
-                }
-            } else if !tail.is_empty() {
-                return Err(invalid(HEADER + title_start, "trailing manifest data"));
-            }
-            if let Some(ctx) = session {
-                selected
-                    .unwrap_or_else(|| ctx.check_mode(MATCH_CONTRACT_VERSION, None))
-                    .and_then(|()| {
-                        (ctx.params.len() + inherited <= super::MAX_PARAMS)
-                            .then_some(())
-                            .ok_or("too many session parameters after applying defaults")
-                    })
-                    .map_err(|cause| {
-                        RomError(HEADER, cause, "choose a supported session", Cause::Session)
-                    })?;
-            }
+            let ManifestIndex {
+                duration,
+                modes_end,
+                declarations_end,
+                title_start,
+            } = check_manifest(manifest, actions, defaults, titled, session, budgets)?;
             let start = HEADER + manifest.len() + if expanded.is_some() { 4 } else { 0 };
             let sky_at = start + entry.len() + 4;
             let sample_at = sky_at + skies.len() + 4 * usize::from(envelope >= 11);
@@ -1439,6 +1399,77 @@ fn read_defaults(
         visit(key, i32::from_le_bytes(r.take(4)?.try_into().unwrap()));
     }
     Ok(r.at - HEADER)
+}
+
+/// Admission for a selected session needs only the compiled declarations. Run
+/// the same checks during authoring even when an asset cannot be decoded.
+pub(super) struct ManifestIndex {
+    duration: Option<Duration>,
+    modes_end: usize,
+    declarations_end: usize,
+    title_start: usize,
+}
+
+pub(super) fn check_manifest(
+    manifest: &[u8],
+    actions: bool,
+    defaults: bool,
+    titled: bool,
+    session: Option<&Context>,
+    budgets: &Budgets,
+) -> Result<ManifestIndex, RomError> {
+    let mut selected = None;
+    let (duration, modes_end) = scan(manifest, |mode| {
+        if let Some(ctx) = session
+            && ctx.mode == mode.id
+        {
+            selected = Some(ctx.check_mode(MATCH_CONTRACT_VERSION, Some(&mode)));
+        }
+    })?;
+    let declarations_end = if actions {
+        let _views = budgets
+            .reserve(Pool::Temporary, size_of::<Actions>())
+            .map_err(temporary)?;
+        read_actions(manifest, modes_end, ActionSchema::validate)?.1
+    } else {
+        modes_end
+    };
+    let mut inherited = 0;
+    let title_start = if defaults {
+        read_defaults(manifest, declarations_end, |key, _| {
+            if session.is_some_and(|ctx| !ctx.params.contains_key(key)) {
+                inherited += 1;
+            }
+        })?
+    } else {
+        declarations_end
+    };
+    let tail = &manifest[title_start..];
+    if titled {
+        if !std::str::from_utf8(tail).is_ok_and(super::valid_title) {
+            return Err(invalid(HEADER + title_start, "invalid cartridge title"));
+        }
+    } else if !tail.is_empty() {
+        return Err(invalid(HEADER + title_start, "trailing manifest data"));
+    }
+    if let Some(ctx) = session {
+        selected
+            .unwrap_or_else(|| ctx.check_mode(MATCH_CONTRACT_VERSION, None))
+            .and_then(|()| {
+                (ctx.params.len() + inherited <= super::MAX_PARAMS)
+                    .then_some(())
+                    .ok_or("too many session parameters after applying defaults")
+            })
+            .map_err(|cause| {
+                RomError(HEADER, cause, "choose a supported session", Cause::Session)
+            })?;
+    }
+    Ok(ManifestIndex {
+        duration,
+        modes_end,
+        declarations_end,
+        title_start,
+    })
 }
 
 fn scan(
