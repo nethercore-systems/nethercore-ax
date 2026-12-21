@@ -222,25 +222,31 @@ fn admission_and_recovery() {
         assert(why == nil and hits[16][1][3][1] == -1)
         assert(ax.query({r,r})[2][1][3][1] == -1)
     "#;
-    // Reuse the same point buffer across two masked hulls and a smaller cast.
-    let hull_room = r#"
+    let hulls = r#"
         local foot = {{0,0,0},{1,0,0},{0,1,0},{0,0,1}}
         local points = {}
         for i=1,600 do points[i] = foot[i] or foot[1] end
         local t = {{"hull",1,1,{0,0,0},points},{"hull",2,1,{0,0,0},points}}
-        local r = {"ray",3,{-1,0.25,0.25},{1,0,0},2,t,0,{},1}
         local batch = {}
+    "#;
+    // Keep the ray and box reservations independently observable.
+    let hull_room = hulls.to_owned()
+        + r#"
+        local r = {"ray",3,{-1,0.25,0.25},{1,0,0},2,t,0,{},1}
         for i=1,16 do batch[i] = r end
         local hits,why = ax.query(batch)
         assert(why == nil and hits[16][1] == nil)
+        t[2],r[7],r[10] = nil,1,"normal"
+        t[1][5] = foot
+        assert(ax.query({r})[1][1][2] == 1)
+    "#;
+    let hull_sweeps = hulls.to_owned()
+        + r#"
         -- Both hulls are selected. The batch can afford one bounds pass
         -- per hull, but not a new point scan for each box.
         local q = {"sweep",3,{-1,0,2},{"box",{0.5,0.5,0.5},{0,0,0,1}},{2,0,0},t,1,{},1}
         for i=1,16 do batch[i] = q end
         assert(not ax.query(batch)[16][1])
-        t[2],r[7],r[10] = nil,1,"normal"
-        t[1][5] = foot
-        assert(ax.query({r})[1][1][2] == 1)
     "#;
     let ball_batch = r#"
         local t = {}
@@ -270,7 +276,8 @@ fn admission_and_recovery() {
         ("crossing", crossing, 0),
         ("grouped-rays", grouped_rays, 0),
         ("rebounds", rebounds, 0),
-        ("hull-room", hull_room, 0),
+        ("hull-room", &hull_room, 0),
+        ("hull-sweeps", &hull_sweeps, 0),
         ("hull-over", &hull_room.replace("i=1,600", "i=1,2000"), 4),
         (
             "driving-over",
@@ -326,7 +333,8 @@ fn admission_and_recovery() {
         match name {
             "salvos-at" => assert_eq!(scratch["peak"], 2 * 64 * 4 + 192),
             "grouped-rays" | "rebounds" => assert_eq!(scratch["peak"], 3_328),
-            "hull-room" => assert_eq!(scratch["peak"], 3_328 + 864 + 600 * 12),
+            "hull-room" => assert_eq!(scratch["peak"], 3_328 + 600 * 12),
+            "hull-sweeps" => assert_eq!(scratch["peak"], 3_328 + 864 + 600 * 12),
             _ => {}
         }
         if exit == 4 {
