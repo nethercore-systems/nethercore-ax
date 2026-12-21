@@ -170,8 +170,21 @@ fn admission_and_recovery() {
         drop[1],drop[5] = "contact",{0,0,0}
         local hit,why = ax.query(drop)
         assert(not hit and why=="unsupported")
+        -- The wall alone is selected for contact, the dock remains in the world.
+        t[2] = {"box",7,2,{0.25,2,-13},{1,4,-12}}
+        drop[7] = 2
+        local wall = assert(ax.query(drop))[1]
+        assert(wall[2]==7 and wall[1]==0.25 and wall[3][1]==1)
+        drop[7],drop[8] = 3,{6}
+        assert(ax.query(drop)[1][1]==wall[1])
+        t[2][2] = 6
+        local dup,reason = ax.query(drop)
+        assert(not dup and reason=="invalid")
+        t[2][2] = 7
         dock[5],cast[7] = foot,0
         local bad,err = ax.query(cast)
+        assert(not bad and err=="invalid")
+        bad,err = ax.query(drop)
         assert(not bad and err=="invalid")
     "#;
     let grouped_rays = r#"

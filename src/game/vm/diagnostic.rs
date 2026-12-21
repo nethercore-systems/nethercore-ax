@@ -148,7 +148,11 @@ pub(super) unsafe fn model_fault(l: State, kind: &str) -> ! {
                 let mut len = 0;
                 let p = ffi::lua_tolstring(l, index, &mut len);
                 let bytes = std::slice::from_raw_parts(p.cast(), len.min(56));
-                cause(bytes, len > bytes.len())
+                // A model label can reach the player. Never interpret it as a ratio.
+                if bytes.contains(&b'/') || bytes.contains(&b'\\') {
+                    return PATH_OMITTED.into();
+                }
+                single_line(&String::from_utf8_lossy(bytes), len > bytes.len())
             };
             let message = match kind {
                 "visible" => format!(
@@ -474,6 +478,8 @@ impl Diagnostics {
     }
 }
 
+const PATH_OMITTED: &str = "Game error (path omitted)";
+
 fn cause(bytes: &[u8], truncated: bool) -> String {
     let message = String::from_utf8_lossy(bytes);
     // Luau prepends the source of its error. The trusted callsite below
@@ -485,9 +491,21 @@ fn cause(bytes: &[u8], truncated: bool) -> String {
             line.parse::<u32>().ok().map(|_| rest)
         })
         .unwrap_or(&message);
-    if text.contains(['/', '\\']) {
-        return "Game error (path omitted)".into();
+    // Treat a whole numeric token like 25/100 as a ratio. A clipped
+    // token could have a path suffix outside the byte limit.
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if text.contains('\\')
+        || text.split_ascii_whitespace().any(|word| {
+            word.split_once('/')
+                .is_some_and(|(a, b)| truncated || !digits(a) || !digits(b))
+        })
+    {
+        return PATH_OMITTED.into();
     }
+    single_line(text, truncated)
+}
+
+fn single_line(text: &str, truncated: bool) -> String {
     let mut out = String::new();
     for c in text.chars() {
         if out.len() + c.len_utf8() > 240 {
@@ -528,6 +546,27 @@ fn local_text_is_bounded_and_single_line() {
         cause(long.as_bytes(), false),
         format!("{} [truncated]", "a".repeat(239))
     );
+}
+
+#[test]
+fn only_complete_numeric_ratios_pass_the_developer_path_filter() {
+    assert_eq!(
+        cause(br#"[string "game"]:2: HP 25/100 MP 3/12"#, false),
+        "HP 25/100 MP 3/12"
+    );
+    for path in [
+        "25/",
+        "/100",
+        "a25/100",
+        "25/100.txt",
+        "2/4/8",
+        "25\\100",
+        "HP 25/100 ./log",
+        "C:1/2",
+    ] {
+        assert_eq!(cause(path.as_bytes(), false), PATH_OMITTED);
+    }
+    assert_eq!(cause(b"25/100", true), PATH_OMITTED);
 }
 
 // Called by Luau before it unwinds the failing stack. Do not allocate or
