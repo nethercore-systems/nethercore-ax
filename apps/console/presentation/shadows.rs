@@ -25,11 +25,11 @@ enum Depth {
 }
 
 #[derive(Default)]
-pub(super) struct Frame<'a> {
+pub(super) struct Frame<'f, 'a> {
     depth: [Depth; MAX_SLOTS],
     views: [Option<ShadowViews>; MAX_SLOTS],
-    targets: Option<&'a Targets<'a>>,
-    _uploads: Option<(Reservation<'a>, Reservation<'a>)>,
+    targets: Option<&'f Targets<'a>>,
+    pub(super) charges: Option<(Reservation<'a>, Reservation<'a>)>,
     fallback: Option<&'static str>,
     pub requested: usize,
     pub passes: usize,
@@ -37,7 +37,7 @@ pub(super) struct Frame<'a> {
     pub bytes: usize,
 }
 
-impl Frame<'_> {
+impl Frame<'_, '_> {
     pub fn view(&self, i: usize) -> Option<(&ShadowMaps, &ShadowViews)> {
         Some((&self.targets?.maps, self.views[i].as_ref()?))
     }
@@ -84,7 +84,7 @@ impl<'a> Scene<'a> {
         &self,
         plan: &PreparedViews<'_>,
         cache: &'f mut Option<Targets<'a>>,
-    ) -> Frame<'f>
+    ) -> Frame<'f, 'a>
     where
         'a: 'f,
     {
@@ -232,7 +232,7 @@ impl<'a> Scene<'a> {
                 });
             }
             frame.targets = cache.as_ref();
-            frame._uploads = Some((graphics, temp));
+            frame.charges = Some((graphics, temp));
             frame.passes = passes;
             frame.uploads = uploads;
             frame.bytes = bytes;

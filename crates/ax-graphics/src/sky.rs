@@ -63,6 +63,7 @@ impl MeshPipelines<'_> {
 impl<'a> MeshPass<'a, '_> {
     pub fn sky(&mut self, renderer: &'a Renderer, image: &'a w::TextureView) {
         debug_assert!(!self.caster && self.stats.draws == 0);
+        self.previous = None;
         self.sky = Some((renderer, image));
     }
 

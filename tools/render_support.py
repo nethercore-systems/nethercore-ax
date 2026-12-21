@@ -145,7 +145,12 @@ def verify(folder, report, cases, backend, window, mapped, *, imported=False, an
         blended = 13+tick if mapped and not imported else 1
         assert f['views'] == f['mesh_passes'] == f['view_uploads'] == 2
         assert f['blended_instances'] == [blended, blended]
-        assert f['indexed_draws'] == indexed and f['bind_groups'] == indexed+2
+        # Each view creates a solid group and a blit group. The additional
+        # depth-sorted swatches all share one blended group in that view.
+        assert f['mesh_batches'] == f['indexed_draws'] == indexed
+        assert f['instance_buffers'] == 4
+        assert f['palette_buffers'] == (2 if animated else 0)
+        assert f['bind_groups'] == (4 if imported else 6)
         assert f['pipeline_binds'] == (2 if imported else 4) and f['hdr']['stride'] == w*4
         data,raw = [(folder / a['path']).read_bytes() for a in (f['hdr'],item)]
         for buf,meta in [(data,f['hdr']),(raw,item)]:

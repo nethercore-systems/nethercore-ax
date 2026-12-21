@@ -540,7 +540,23 @@ impl<'a> Overlay<'a> {
     }
 }
 
+// wgpu retains submitted resources. Keep their budget reservations until
+// the GPU completes, even when the CPU has moved on to the next tick.
+#[cfg(windows)]
+struct Submitted<'a> {
+    tick: i32,
+    _dynamic: [Reservation<'a>; 2],
+    _hud: [Reservation<'a>; 2],
+    _bitmap: Option<Reservation<'a>>,
+    _shadows: Option<(Reservation<'a>, Reservation<'a>)>,
+    _overlay: Option<OverlayFrame<'a>>,
+}
+
 pub(super) struct Scene<'a> {
+    #[cfg(windows)]
+    submitted: Option<Submitted<'a>>,
+    #[cfg(windows)]
+    recording_room: Option<usize>,
     #[cfg(windows)]
     prompt: Option<Prompt>,
     #[cfg(windows)]
@@ -843,6 +859,10 @@ impl<'a> Scene<'a> {
         }
         let scene = Self {
             #[cfg(windows)]
+            submitted: None,
+            #[cfg(windows)]
+            recording_room: None,
+            #[cfg(windows)]
             prompt: None,
             #[cfg(windows)]
             mouse_notice: None,
@@ -1038,12 +1058,66 @@ impl<'a> Scene<'a> {
         })
     }
 
+    fn instances(
+        &self,
+        commands: &[Command<'_>],
+        extended: bool,
+    ) -> Result<(Vec<Draw>, Vec<Surface>)> {
+        let mut draws = Vec::with_capacity(commands.len());
+        let mut surfaces = Vec::with_capacity(if extended { commands.len() } else { 0 });
+        for command in commands {
+            let draw = command.draw;
+            let retained = &self.assets[draw.asset];
+            let offset = Vec3::from(draw.offset);
+            let s = draw.color_surface();
+            if !s.glow.is_finite() || s.glow < 0. {
+                return Err(fault("material"));
+            }
+            let mut placed = if let Some(rgb) = draw.rgb {
+                let color = Draw::rgb24(rgb);
+                if extended {
+                    if !(0.0..=1.).contains(&s.opacity)
+                        || !(0.0..=1.).contains(&s.ao)
+                        || s.flags & !(Surface::VERTEX_COLOR | Surface::ADDITIVE) != 0
+                        || !s.emissive.into_iter().all(|v| v.is_finite() && v >= 0.)
+                        || s.maps
+                            .into_iter()
+                            .any(|id| u32::from(id) > retained.part.mesh.image_layers())
+                    {
+                        return Err(fault("material"));
+                    }
+                    surfaces.push(s);
+                }
+                if let Some([rough, metal, spec]) = draw.standard {
+                    let material = Material::standard(color, rough, metal, spec)
+                        .ok_or_else(|| fault("material"))?;
+                    Draw::at(offset, material)
+                } else {
+                    Draw::unlit(offset, color)
+                }
+            } else {
+                let (mut material, mut surface) = retained.part.mesh.material();
+                if let Some(factors) = draw.factors {
+                    material = material.tinted(factors.tint);
+                    surface.emissive = surface.emissive.map(|v| v * factors.emission_scale);
+                }
+                surface.glow = s.glow;
+                surface.source = s.source;
+                surfaces.push(surface);
+                Draw::at(offset, material)
+            };
+            placed.basis = draw.basis;
+            draws.push(placed);
+        }
+        Ok((draws, surfaces))
+    }
+
     // Both sinks record exactly this sequence. Reuse the cleared scratch targets
     // across views, preserving only the previously blitted output rectangles.
     fn record_views(
         &self,
         encoder: &mut w::CommandEncoder,
-        (output, target, shadows): (&w::TextureView, &mut Targets, &shadows::Frame<'_>),
+        (output, target, shadows): (&w::TextureView, &mut Targets, &shadows::Frame<'_, '_>),
         plan: &PreparedViews<'_>,
         size: [u32; 2],
         mesh_queries: Option<&w::QuerySet>,
@@ -1075,68 +1149,21 @@ impl<'a> Scene<'a> {
             let (visible_commands, rest) = commands.split_at(view.meshes.len());
             commands = rest;
             let mut streams = MeshStreams::default();
+            let (draws, surfaces) = self.instances(visible_commands, extended)?;
+            streams.upload(device, &draws, &surfaces);
             let mut batches =
                 visible_commands
                     .chunk_by(|a, b| self.compatible(a, b))
                     .map(|batch| {
                         let first = &self.assets[batch[0].draw.asset];
-                        let mut draws = Vec::with_capacity(batch.len());
-                        let mut surfaces =
-                            Vec::with_capacity(if extended { batch.len() } else { 0 });
                         let poses = batch[0].pose(&plan.palettes, first.joints() * batch.len());
-                        for command in batch {
-                            let draw = command.draw;
-                            let retained = &self.assets[draw.asset];
-                            let offset = Vec3::from(draw.offset);
-                            let s = draw.color_surface();
-                            if !s.glow.is_finite() || s.glow < 0. {
-                                return Err(fault("material"));
-                            }
-                            let mut placed = if let Some(rgb) = draw.rgb {
-                                let color = Draw::rgb24(rgb);
-                                if extended {
-                                    if !(0.0..=1.).contains(&s.opacity)
-                                        || !(0.0..=1.).contains(&s.ao)
-                                        || s.flags & !(Surface::VERTEX_COLOR | Surface::ADDITIVE)
-                                            != 0
-                                        || !s.emissive.into_iter().all(|v| v.is_finite() && v >= 0.)
-                                        || s.maps.into_iter().any(|id| {
-                                            u32::from(id) > retained.part.mesh.image_layers()
-                                        })
-                                    {
-                                        return Err(fault("material"));
-                                    }
-                                    surfaces.push(s);
-                                }
-                                if let Some([rough, metal, spec]) = draw.standard {
-                                    let material = Material::standard(color, rough, metal, spec)
-                                        .ok_or_else(|| fault("material"))?;
-                                    Draw::at(offset, material)
-                                } else {
-                                    Draw::unlit(offset, color)
-                                }
-                            } else {
-                                let (mut material, mut surface) = retained.part.mesh.material();
-                                if let Some(factors) = draw.factors {
-                                    material = material.tinted(factors.tint);
-                                    surface.emissive =
-                                        surface.emissive.map(|v| v * factors.emission_scale);
-                                }
-                                surface.glow = s.glow;
-                                surface.source = s.source;
-                                surfaces.push(surface);
-                                Draw::at(offset, material)
-                            };
-                            placed.basis = draw.basis;
-                            draws.push(placed);
-                        }
-                        Ok(streams.upload(
+                        streams.batch(
                             device,
                             &first.part.renderer,
                             &first.part.mesh,
-                            (&draws, poses, &surfaces),
+                            (batch.len(), poses),
                             batch[0].order,
-                        ))
+                        )
                     });
             // Stream ordinary draws directly. Only retain GPU buffer handles
             // when we need to replay the same batches from the lights.
@@ -1146,9 +1173,7 @@ impl<'a> Scene<'a> {
                 && shadows.needs_depth(i)
             {
                 retained.reserve_exact(visible_commands.len());
-                for batch in batches.by_ref() {
-                    retained.push(batch?);
-                }
+                retained.extend(batches.by_ref());
                 for (layer, &projection) in lights.projections().iter().enumerate() {
                     let mut pass = MeshPass::shadow(device, encoder, maps, layer, projection);
                     shadows::submit(&mut pass, &retained, visible_commands);
@@ -1168,12 +1193,13 @@ impl<'a> Scene<'a> {
                         pass.sky(self.sky_renderer.as_ref().expect("uploaded sky"), map);
                     }
                     pass.lighting(plan.clusters[i].as_ref(), shadow);
-                    for batch in retained.into_iter().map(Ok).chain(batches) {
-                        pass.submit(&batch?);
+                    for batch in retained.into_iter().chain(batches) {
+                        pass.submit(&batch);
                     }
                     Ok(())
                 },
             )?;
+            stats += streams.finish();
             if let Some(set) = mesh_queries {
                 encoder.write_timestamp(set, 2 + 2 * i as u32);
             }
@@ -1220,6 +1246,16 @@ impl<'a> Scene<'a> {
         true
     }
 
+    #[cfg(windows)]
+    fn retire(&mut self) -> Result<Duration> {
+        let Some(submitted) = self.submitted.take() else {
+            return Ok(Duration::ZERO);
+        };
+        let start = Instant::now();
+        self.drain().map_err(|e| e.at(submitted.tick))?;
+        Ok(start.elapsed())
+    }
+
     fn frame(
         &mut self,
         frame: &Recording,
@@ -1230,6 +1266,10 @@ impl<'a> Scene<'a> {
         if !frame.owner.ptr_eq(&Arc::downgrade(&self.generation.0)) {
             return Err(fault("stale_recording").at(frame.tick));
         }
+        // Retire before allocating or resizing the next frame. A previous
+        // submission must never change admission or shadow quality.
+        #[cfg(windows)]
+        let prior_wait = self.retire()?;
         // Only interactive presentation may reduce resolution. The recorded
         // Game views, cameras and input geometry stay at the requested size.
         let interactive = native.is_some() && !proof.check;
@@ -1239,7 +1279,15 @@ impl<'a> Scene<'a> {
         loop {
             let sink = native.as_mut().map(|(window, n)| (*window, &mut **n));
             match self
-                .render(frame, display, divisor, sink, proof)
+                .render(
+                    frame,
+                    display,
+                    divisor,
+                    sink,
+                    proof,
+                    #[cfg(windows)]
+                    prior_wait,
+                )
                 .map_err(|e| e.at(frame.tick))
             {
                 Ok(()) => {
@@ -1294,6 +1342,7 @@ impl<'a> Scene<'a> {
         divisor: u32,
         native: Option<(&Window, &mut Native<'a>)>,
         proof: &mut Proof,
+        #[cfg(windows)] prior_wait: Duration,
     ) -> Result<()> {
         let views = &frame.views;
         #[cfg(windows)]
@@ -1443,10 +1492,8 @@ impl<'a> Scene<'a> {
         let _graphics = reserve(dynamic)?;
         let _temp = self
             .budgets
-            // All GPU staging lives through submission. record_views drops
-            // the CPU draw and surface arrays after uploading each batch,
-            // so the largest single view bounds those arrays. Keep every
-            // command, palette, cluster and uniform charged across views.
+            // GPU staging, commands and palettes span the whole frame.
+            // Only the CPU instance arrays are scoped to one view.
             .reserve(
                 Pool::Temporary,
                 shared + largest_stream + dynamic + instances * size_of::<Command<'_>>(),
@@ -1742,13 +1789,32 @@ impl<'a> Scene<'a> {
             (buffer, rx)
         });
         #[cfg(windows)]
+        let overlap = keep
+            && self.monitor.is_some()
+            && self
+                .recording_room
+                .is_some_and(|bytes| self.budgets.remaining(Pool::Temporary) >= bytes);
+        #[cfg(not(windows))]
+        let overlap = false;
+        #[cfg(windows)]
         let waiting = Instant::now();
-        self.drain()?;
+        if !overlap {
+            self.drain()?;
+        }
         // Only diagnostics consume a frame receipt. Interactive play keeps
         // numeric observations, never a JSON tree or copied pixel data.
         #[cfg(windows)]
         if let Some(monitor) = &mut self.monitor {
-            drop(shadows);
+            if overlap {
+                self.submitted = Some(Submitted {
+                    tick: frame.tick,
+                    _dynamic: [_graphics, _temp],
+                    _hud: _plan,
+                    _bitmap: upload.map(surface::Staging::into_charge),
+                    _shadows: shadows.charges,
+                    _overlay: _prompt,
+                });
+            }
             monitor.finish(
                 now,
                 monitor::Rendering {
@@ -1761,7 +1827,7 @@ impl<'a> Scene<'a> {
                     acquire,
                     submit,
                     present: now.duration_since(presenting),
-                    wait: waiting.elapsed(),
+                    wait: prior_wait + waiting.elapsed(),
                 },
             );
             if keep {
@@ -1776,6 +1842,7 @@ impl<'a> Scene<'a> {
             "canvas_scale": if self.scale == Scale::Fit { "fit" } else { "integer" },
             "draw_work":views.iter().map(|v| v.work_units).collect::<Vec<_>>(),
             "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
+            "mesh_batches":stats.batches, "instance_buffers":stats.instance_buffers, "palette_buffers":stats.palette_buffers,
             "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes+glass_views,"blended_instances":&plan.layers.map(|l|l.blended)[..count],"pipeline_binds":stats.pipeline_binds,"view_uploads":stats.view_uploads,"indexed_draws":stats.draws,"bind_groups":stats.bind_groups+count+batches+usize::from(batches != 0)+usize::from(divisor!=1),
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":scene_bytes+shadows.bytes+hud.bytes()+hud.texel_bytes(),"charges":usage(self.budgets)});
         if glass {
@@ -2305,10 +2372,20 @@ impl<'a> Host<'a> {
         self.active = Some((window, native, scene));
         #[cfg(windows)]
         if let Some((origin, seats)) = &mut self.local {
+            // A shared camera can split on the next tick. Allow for every
+            // local seat. Peer catch-up may retain the displayed picture,
+            // the last step, a correction and the replacement simultaneously.
+            let scene = &mut self.active.as_mut().unwrap().2;
+            scene.recording_room = self
+                .offline
+                .as_ref()
+                .map(|o| o.locals.len())
+                .or_else(|| self.peer.as_ref().map(|p| 4 * p.slots.len()))
+                .map(|views| views * View::RECORDING_BYTES);
             if let Some(peer) = &self.peer
                 && let Some(route) = peer.ready_route
             {
-                self.active.as_mut().unwrap().2.prompt = Some(Prompt::new(
+                scene.prompt = Some(Prompt::new(
                     seats.ready_prompt(),
                     peer.roster,
                     peer.slots,
@@ -3130,6 +3207,7 @@ fn surface_admission() {
             monitor.cycle();
             monitor.finish(Instant::now(), monitor::Rendering::default());
             scene.monitor = Some(monitor);
+            scene.recording_room = Some(2 * View::RECORDING_BYTES);
             let pressure = b
                 .reserve(Pool::Temporary, b.remaining(Pool::Temporary) - staging)
                 .unwrap();
@@ -3137,14 +3215,28 @@ fn surface_admission() {
             let scene = &host.active.as_ref().unwrap().2;
             assert_eq!(scene.submissions, before + 1);
             assert!(scene.overlay.font.is_none());
+            assert!(scene.submitted.is_none());
             drop(pressure);
             let available = b.remaining(Pool::Temporary);
             host.event(events, WindowEvent::RedrawRequested).unwrap();
             let scene = &host.active.as_ref().unwrap().2;
             assert!(scene.overlay.font.is_some());
             assert_eq!(scene.submissions, before + 2);
+            assert!(scene.submitted.is_some());
+            assert!(b.remaining(Pool::Temporary) < available);
+            // The next frame fits only after the last submission retires.
+            let rest = b
+                .reserve(PlannedGraphics, b.remaining(PlannedGraphics))
+                .unwrap();
+            host.event(events, WindowEvent::RedrawRequested).unwrap();
+            let scene = &mut host.active.as_mut().unwrap().2;
+            assert_eq!(scene.submissions, before + 3);
+            assert!(scene.submitted.is_some());
             assert_eq!(scene.report, prior);
+            scene.retire().unwrap();
+            assert_eq!(scene.retire().unwrap(), Duration::ZERO);
             assert_eq!(b.remaining(Pool::Temporary), available);
+            drop(rest);
             self.1 = true;
         }
     }
