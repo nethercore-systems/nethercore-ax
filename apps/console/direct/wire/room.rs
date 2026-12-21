@@ -89,13 +89,10 @@ pub(crate) struct Game {
     rom: Arc<Package>,
 }
 
-fn title(installation: &Installation<'_>) -> String {
+fn title(installation: &Installation<'_>) -> Option<String> {
     installation
         .title()
-        .unwrap_or("Untitled cartridge")
-        .chars()
-        .take(48)
-        .collect()
+        .map(|s| s.trim().chars().take(48).collect())
 }
 
 fn allocate(storage: &Packages, size: usize) -> Result<Package> {
@@ -104,33 +101,38 @@ fn allocate(storage: &Packages, size: usize) -> Result<Package> {
         .ok_or_else(|| Failure::host("memory_budget", "rom"))
 }
 
+fn package(storage: &Packages, mut file: File) -> Result<Package> {
+    let failed = |_| Failure::host("read_failed", "rom");
+    let size = file.metadata().map_err(failed)?.len();
+    if size > MAX_PACKAGED_BYTES as u64 {
+        return Err(Failure::input("too_large", "rom"));
+    }
+    let mut rom = allocate(storage, size as usize)?;
+    file.read_exact(&mut rom).map_err(failed)?;
+    if file.read(&mut [0]).map_err(failed)? != 0 {
+        return Err(Failure::input("changed_rom", "rom"));
+    }
+    Ok(rom)
+}
+
 impl Game {
     // Read exactly one regular file, once. The host may explicitly offer the
     // same immutable bytes again even after the author replaces the file.
     pub fn read<'a>(
         budgets: &'a crate::Budgets,
         storage: &Packages,
-        mut file: File,
+        file: File,
         context: &Context,
         owners: &[u8],
     ) -> Result<(Self, Installation<'a>)> {
         if !direct::valid_owners(owners, context.teams.len()) {
             return Err(invalid());
         }
-        let failed = |_| Failure::host("read_failed", "rom");
-        let size = file.metadata().map_err(failed)?.len();
-        if size > MAX_PACKAGED_BYTES as u64 {
-            return Err(Failure::input("too_large", "rom"));
-        }
-        let mut rom = allocate(storage, size as usize)?;
-        file.read_exact(&mut rom).map_err(failed)?;
-        if file.read(&mut [0]).map_err(failed)? != 0 {
-            return Err(Failure::input("changed_rom", "rom"));
-        }
+        let rom = package(storage, file)?;
         let installation =
             Installation::staged(budgets, &rom, context).map_err(direct::admission)?;
         let game = Self {
-            title: title(&installation),
+            title: title(&installation).unwrap_or_else(|| context.mode.clone()),
             context: installation.context().clone(),
             owners: owners.to_vec(),
             digest: installation.rom_sha256().try_into().unwrap(),
@@ -143,8 +145,8 @@ impl Game {
     pub fn reinstall<'a>(&self, budgets: &'a crate::Budgets) -> Result<Installation<'a>> {
         Installation::staged(budgets, &self.rom, &self.context).map_err(direct::admission)
     }
-    pub fn size(&self) -> usize {
-        self.rom.len()
+    pub fn bytes(&self) -> &[u8] {
+        &self.rom
     }
 }
 
@@ -160,6 +162,15 @@ pub(crate) struct Preview {
 }
 
 impl Preview {
+    // Hold the bytes we actually hashed until admission. Never trust a
+    // library label, digest filename or a second read of a changing export.
+    #[cfg(any(test, windows))]
+    pub fn local(&self, storage: &Packages, file: File) -> Option<Package> {
+        use sha2::{Digest, Sha256};
+        let bytes = package(storage, file).ok()?;
+        (self.bytes == bytes.len() && Sha256::digest(&*bytes)[..] == self.digest).then_some(bytes)
+    }
+
     pub fn admit<'a>(
         &self,
         budgets: &'a crate::Budgets,
@@ -170,7 +181,11 @@ impl Preview {
         }
         let installation =
             Installation::staged(budgets, bytes, &self.context).map_err(direct::admission)?;
-        if installation.rom_sha256() != self.digest || title(&installation) != self.title {
+        // A declared title always wins. For untitled builds the host's
+        // display label is advisory and never used to identify or open a file.
+        if installation.rom_sha256() != self.digest
+            || title(&installation).is_some_and(|name| name != self.title)
+        {
             return Err(Failure::input("changed_rom", "rom"));
         }
         if installation.context() != &self.context {
@@ -208,6 +223,36 @@ fn agree(stream: &mut impl Read) -> Result<bool> {
         [0] => Ok(false),
         _ => Err(invalid()),
     }
+}
+
+// Two columns of eight seats fit the ready screen, including player numbers.
+// Only the host assigns seats. Each peer supplies names in local seat order.
+pub(crate) const NAME_BYTES: usize = 16;
+type Label = [u8; NAME_BYTES];
+
+fn labels(count: usize, names: &[String]) -> Result<Vec<Label>> {
+    let mut labels = vec![[b' '; NAME_BYTES]; count];
+    for (label, name) in labels.iter_mut().zip(names) {
+        label
+            .get_mut(..name.len())
+            .ok_or_else(invalid)?
+            .copy_from_slice(name.as_bytes());
+    }
+    Ok(labels)
+}
+
+fn roster(labels: &[Label]) -> Result<Vec<String>> {
+    if !labels
+        .as_flattened()
+        .iter()
+        .all(|b| (b' '..=b'~').contains(b))
+    {
+        return Err(invalid());
+    }
+    Ok(labels
+        .iter()
+        .map(|label| std::str::from_utf8(label).unwrap().trim().to_owned())
+        .collect())
 }
 
 // Only a connectivity failure can rule out a direct route. An invalid
@@ -315,6 +360,7 @@ impl Host {
         listener: TcpListener,
         game: Game,
         stop: &Stop,
+        names: &[String],
         mut joined: impl FnMut(usize),
     ) -> Result<Wire> {
         let remotes = usize::from(*game.owners.iter().max().unwrap());
@@ -360,7 +406,7 @@ impl Host {
             }
         }
         let offer = Offer {
-            bytes: game.size(),
+            bytes: game.bytes().len(),
             title: game.title,
             digest: game.digest,
             session: (&game.context).into(),
@@ -375,27 +421,49 @@ impl Host {
         }
         // Notice a decline or disconnect immediately, even if a different
         // player is still reading their prompt. Never start a partial group.
-        let mut approved = vec![false; guests.len()];
+        let mut seats = vec![[b' '; NAME_BYTES]; offer.owners.len()];
+        let home = direct::local_seats(&offer.owners, 0);
+        let local = labels(home.len(), names)?;
+        for (slot, label) in home.into_iter().zip(local) {
+            seats[usize::from(slot - 1)] = label;
+        }
+        let mut requests = vec![0; guests.len()];
         loop {
-            for (yes, (_, _, stream)) in approved.iter_mut().zip(&mut guests) {
-                if stream.sock.ready()? && !*yes {
-                    if !agree(stream)? {
-                        return Err(Failure::input("invite_declined", "peer"));
+            for (request, (owner, _, stream)) in requests.iter_mut().zip(&mut guests) {
+                if stream.sock.ready()? && *request == 0 {
+                    read(stream, std::slice::from_mut(request))?;
+                    match *request {
+                        0 => return Err(Failure::input("invite_declined", "peer")),
+                        1 | 2 => {}
+                        _ => return Err(invalid()),
                     }
-                    *yes = true;
+                    for slot in direct::local_seats(&offer.owners, *owner) {
+                        read(stream, &mut seats[usize::from(slot - 1)])?;
+                    }
                 }
             }
-            if approved.iter().all(|&b| b) {
+            if !requests.contains(&0) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        for (_, _, stream) in &mut guests {
-            send(stream, &game.rom)?;
+        let players = roster(&seats)?;
+        for (request, (_, _, stream)) in requests.into_iter().zip(&mut guests) {
+            send(stream, seats.as_flattened())?;
+            if request == 1 {
+                send(stream, &game.rom)?;
+            }
         }
 
-        pair(guests, &offer)
+        let mut wire = pair(guests, &offer)?;
+        wire.roster = players;
+        Ok(wire)
     }
+}
+
+pub(crate) struct Approval {
+    pub local: Option<Package>,
+    pub names: Vec<String>,
 }
 
 impl Invite {
@@ -404,7 +472,7 @@ impl Invite {
         storage: &Packages,
         requested: u8,
         stop: &Stop,
-        approve: impl FnOnce(&Preview, &dyn Fn() -> Result<()>) -> Result<bool>,
+        approve: impl FnOnce(&Preview, &dyn Fn() -> Result<()>) -> Result<Option<Approval>>,
         admit: impl FnOnce(Preview, Package) -> Result<T>,
     ) -> Result<(Wire, T)> {
         let build = build()?;
@@ -440,6 +508,7 @@ impl Invite {
                 .any(|key| !ax_core::cartridge::valid_id(key))
             || !direct::valid_owners(&owners, context.teams.len())
             || !owners.contains(&owner)
+            || title.trim().is_empty()
             || title.chars().count() > 48
             || title.chars().any(char::is_control)
         {
@@ -468,13 +537,32 @@ impl Invite {
             owner,
             peers,
         };
-        let yes = approve(&preview, &|| link.sock.ready().map(drop))?;
-        send(&mut link, &[u8::from(yes)])?;
-        if !yes {
+        let Some(approval) = approve(&preview, &|| link.sock.ready().map(drop))? else {
+            send(&mut link, &[0])?;
             return Err(Failure::input("invite_declined", "peer"));
+        };
+        let slots = direct::local_seats(&preview.owners, owner);
+        let ours = labels(slots.len(), &approval.names)?;
+        let mut reply = vec![if approval.local.is_some() { 2 } else { 1 }];
+        reply.extend_from_slice(ours.as_flattened());
+        send(&mut link, &reply)?;
+        let mut seats = vec![[0; NAME_BYTES]; preview.owners.len()];
+        read(&mut link, seats.as_flattened_mut())?;
+        if slots
+            .iter()
+            .zip(ours)
+            .any(|(&slot, name)| seats[usize::from(slot - 1)] != name)
+        {
+            return Err(invalid());
         }
-        let mut rom = allocate(storage, bytes)?;
-        read(&mut link, &mut rom)?;
+        let players = roster(&seats)?;
+        let rom = if let Some(rom) = approval.local {
+            rom
+        } else {
+            let mut rom = allocate(storage, bytes)?;
+            read(&mut link, &mut rom)?;
+            rom
+        };
         let peers = preview.peers.clone();
         let owners = preview.owners.clone();
         let accepted = admit(preview, rom)?;
@@ -493,17 +581,20 @@ impl Invite {
             let direct = probe(routes, tickets)?;
             send(&mut link, &[u8::from(direct.is_some())])?;
             if agree(&mut link)? {
-                return Ok((direct.ok_or_else(invalid)?, accepted));
+                let mut wire = direct.ok_or_else(invalid)?;
+                wire.roster = players;
+                return Ok((wire, accepted));
             }
         }
         let mut session = [0; 8];
         read(&mut link, &mut session)?;
-        let wire = Wire::hosted(
+        let mut wire = Wire::hosted(
             &owners,
             owner,
             u64::from_le_bytes(session),
             vec![play(link)],
         );
+        wire.roster = players;
         Ok((wire, accepted))
     }
 }
@@ -524,7 +615,7 @@ fn changed_offer_stops_before_pairing_and_allows_retry() {
     let (game, _installation) = Game::read(
         &budget,
         &Packages::default(),
-        File::open(file).unwrap(),
+        File::open(&file).unwrap(),
         &context,
         &[0, 1],
     )
@@ -535,18 +626,32 @@ fn changed_offer_stops_before_pairing_and_allows_retry() {
     let mut changed = game.clone();
     changed.digest[31] ^= 1;
     let mut listener = Some(first);
-    for (candidate, reject) in [(changed, true), (game, false)] {
+    for (candidate, reject, reuse) in [
+        (changed, true, false),
+        (game.clone(), false, false),
+        (game, false, true),
+    ] {
         let bound = listener.take().unwrap_or_else(|| host.reopen().unwrap());
         let stop = Stop::default();
         thread::scope(|scope| {
-            let serve = scope.spawn(|| host.share(bound, candidate, &stop, |_| {}));
+            let serve =
+                scope.spawn(|| host.share(bound, candidate, &stop, &["Rook".into()], |_| {}));
             let local = crate::Budgets::new(32 << 20);
             let storage = Packages::default();
             let received = invite.receive(
                 &storage,
                 1,
                 &stop,
-                |_, _| Ok(true),
+                |p, _| {
+                    let cached = p.local(&storage, File::open(&file).unwrap());
+                    assert_eq!(cached.is_some(), !reject);
+                    // A changed digest must request a transfer and still fail
+                    // admission. A verified repeat skips the transfer entirely.
+                    Ok(Some(Approval {
+                        local: cached.filter(|_| reuse),
+                        names: vec!["Nix 2".into()],
+                    }))
+                },
                 |p, bytes| p.admit(&local, &bytes),
             );
             assert_eq!(storage.usage().live, 0);
@@ -559,7 +664,9 @@ fn changed_offer_stops_before_pairing_and_allows_retry() {
                 assert_eq!(received.err().unwrap().reason, "changed_rom");
                 assert!(sent.is_err());
             } else {
-                assert!(received.is_ok() && sent.is_ok());
+                let roster = sent.unwrap().roster;
+                assert_eq!(roster, ["Rook", "Nix 2"]);
+                assert_eq!(received.unwrap().0.roster, roster);
             }
         });
     }

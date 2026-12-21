@@ -235,7 +235,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         Ok(())
     }
 
-    pub fn window(&mut self, ns: u64, event: &WindowEvent) -> Result<()> {
+    pub fn window(&mut self, ns: u64, event: &WindowEvent, lobby: bool) -> Result<()> {
         match event {
             WindowEvent::Focused(focus) => {
                 if *focus && !self.focused && (self.start_on_focus || self.enabled[0]) {
@@ -251,6 +251,11 @@ impl<Id: Copy + Eq> Seats<Id> {
                 ..
             } if event.state.is_pressed() && !event.repeat => {
                 if let PhysicalKey::Code(code) = event.physical_key {
+                    let code = if lobby && matches!(code, KeyCode::Enter | KeyCode::NumpadEnter) {
+                        KeyCode::F8
+                    } else {
+                        code
+                    };
                     if self.focused && code == KeyCode::F8 {
                         if !self.enabled[0] {
                             self.modifiers = SHORTCUTS.map(|(_, vk)| down(vk));
@@ -477,7 +482,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         } else if self.needs_pad() {
             "Connect required gamepads and press F8"
         } else {
-            "Press F8 when ready"
+            "Press Enter or F8 when ready"
         }
     }
 

@@ -703,7 +703,16 @@ pub(super) fn execute<'a>(
             &ax_core::cartridge::budget::Packages::default(),
             owner,
             &room::Stop::default(),
-            |preview, _| Ok(preview.owner == owner && files::hex(&preview.digest) == expected),
+            |preview, _| {
+                Ok(
+                    (preview.owner == owner && files::hex(&preview.digest) == expected).then_some(
+                        room::Approval {
+                            local: None,
+                            names: vec![],
+                        },
+                    ),
+                )
+            },
             |preview, rom| {
                 let installation = preview.admit(budgets, &rom)?;
                 Ok((installation, preview.owners))
@@ -738,7 +747,7 @@ pub(super) fn execute<'a>(
             };
             room::publish(&host.invite)?;
             (
-                host.share(listener, game, &room::Stop::default(), |_| {})?,
+                host.share(listener, game, &room::Stop::default(), &[], |_| {})?,
                 installation,
             )
         } else {
@@ -1027,6 +1036,8 @@ fn play<'a>(
                 wire::Transport::DirectTcp => "LAN mesh",
             });
         let mut waiting_for_display = desktop && paced;
+        #[cfg(windows)]
+        let roster = std::mem::take(&mut wire.roster);
         if !waiting_for_display {
             wire.exchange(Phase::Loaded, &[])?;
         }
@@ -1242,6 +1253,7 @@ fn play<'a>(
                 budgets,
                 presentation::Peer {
                     ready_route,
+                    roster: &roster,
                     slots: &locals,
                     end_frame,
                     samples: &samples,

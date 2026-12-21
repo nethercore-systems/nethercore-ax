@@ -1,6 +1,6 @@
 //! Native services for the bundled launcher. Only the System UI can request
 //! clipboard access or network I/O. No socket or credential enters Luau.
-use super::{Launcher, Result, file, peer_message};
+use super::{Cartridge, Launcher, Result, file, peer_message};
 use crate::{
     Failure,
     direct::{
@@ -13,8 +13,29 @@ use ax_core::cartridge::budget::{Package, Packages};
 use mlua::{Lua, Table};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
 };
+
+// For an untitled export the host approves this short display name on the
+// Start hosting screen. Never send a directory or use the name as a path.
+impl Cartridge {
+    fn room_name(&self) -> String {
+        let label = self.label.trim();
+        let stem = label
+            .rsplit_once('.')
+            .filter(|(_, ext)| ext.eq_ignore_ascii_case("axrom"))
+            .map_or(label, |(stem, _)| stem)
+            .trim();
+        if stem.is_empty() || stem.contains(['/', '\\', ':']) || stem.chars().any(char::is_control)
+        {
+            return format!("Game {}", &files::hex(&self.digest)[..12]);
+        }
+        stem.chars().take(38).collect()
+    }
+}
 
 const ROOM_PORT: u16 = 42670;
 const ADDRESS: &str = "Copy a public IPv4 address or IPv4:port.";
@@ -45,6 +66,9 @@ pub(super) struct Lobby {
     last: Option<Game>,
     offering: Option<Game>,
     task: Option<Task>,
+    cached: bool,
+    save: bool,
+    names: [String; ax_core::input::MAX_SLOTS],
     pub(super) redraw: bool,
 }
 
@@ -52,15 +76,22 @@ pub(super) struct Lobby {
 // only socket state, immutable host data and a single bounded transfer.
 enum Notice {
     Joined(usize),
-    Review(Box<Preview>),
-    Admit(Box<Preview>, Package),
+    Review(Box<Preview>, bool),
+    Admit(Box<Preview>, Arc<Package>),
+    Saved(Option<Cartridge>),
     Done(crate::Result<Box<Wire>>),
+}
+
+enum Reply {
+    Decline,
+    Join(Vec<String>),
+    Ready { save: bool },
 }
 
 struct Task {
     stop: Stop,
     inbox: Receiver<Notice>,
-    reply: Sender<bool>,
+    reply: Sender<Reply>,
 }
 impl Drop for Task {
     fn drop(&mut self) {
@@ -69,7 +100,7 @@ impl Drop for Task {
 }
 impl Task {
     fn start(
-        work: impl FnOnce(&Stop, &Sender<Notice>, Receiver<bool>) -> crate::Result<Wire>
+        work: impl FnOnce(&Stop, &Sender<Notice>, Receiver<Reply>) -> crate::Result<Wire>
         + Send
         + 'static,
     ) -> Result<Self> {
@@ -167,6 +198,19 @@ fn message(e: &Failure) -> &'static str {
 }
 
 impl Lobby {
+    pub(super) fn set_name(&mut self, position: usize, name: &str) -> Result<()> {
+        let target = self
+            .names
+            .get_mut(position)
+            .ok_or("Choose a local player.")?;
+        if name.len() > room::NAME_BYTES || !name.bytes().all(|c| c.is_ascii_graphic() || c == b' ')
+        {
+            return Err("Use up to 16 printable English characters.");
+        }
+        *target = name.trim().to_owned();
+        Ok(())
+    }
+
     pub(super) fn active_seats(&self) -> &[u8] {
         if self.host.as_ref().is_some_and(|host| !host.expired())
             && let Some(game) = &self.last
@@ -177,10 +221,13 @@ impl Lobby {
         }
     }
 
-    pub(super) fn view(&self, lua: &Lua) -> mlua::Result<Table> {
+    pub(super) fn view(&self, lua: &Lua, menu: &Launcher<'_>) -> mlua::Result<Table> {
         let data = lua.create_table()?;
+        data.set("names", self.names.as_slice())?;
+        data.set("nameBytes", room::NAME_BYTES)?;
         let digest = |value: &[u8; 32]| {
             let text = files::hex(value);
+            data.set("build", &text[..12])?;
             data.set("digest", [&text[..32], &text[32..]])
         };
         let mode = match &self.page {
@@ -189,7 +236,18 @@ impl Lobby {
                 data.set("rejoin", self.guest.is_some())?;
                 return Ok(data);
             }
-            Page::Host => "host",
+            Page::Host => {
+                if let Some(game) = &menu.selected {
+                    let name = menu
+                        .slot
+                        .installed()
+                        .and_then(|rom| rom.title())
+                        .map(|t| t.trim().chars().take(48).collect())
+                        .unwrap_or_else(|| game.room_name());
+                    data.set("displayName", name)?;
+                }
+                "host"
+            }
             Page::Join => "join",
             Page::Sharing(n) => {
                 data.set("joined", *n)?;
@@ -197,6 +255,7 @@ impl Lobby {
             }
             Page::Connecting => "connecting",
             Page::Review(p) => {
+                data.set("cached", self.cached)?;
                 data.set("title", p.title.as_str())?;
                 data.set("game", super::settings::view(lua, &p.context)?)?;
                 data.set("bytes", p.bytes)?;
@@ -219,6 +278,7 @@ impl Lobby {
         if matches!(self.page, Page::Host | Page::Sharing(_)) {
             if let Some(ip) = self.addresses.first() {
                 data.set("ip", ip.to_string())?;
+                data.set("loopback", ip.is_loopback())?;
                 data.set("internet", self.internet)?;
                 if self.internet {
                     let endpoint = self.address();
@@ -237,12 +297,13 @@ impl Lobby {
             if let Some(g) = self.offering.as_ref() {
                 data.set("title", g.title.as_str())?;
                 data.set("game", super::settings::view(lua, &g.context)?)?;
-                data.set("bytes", g.size())?;
+                data.set("bytes", g.bytes().len())?;
                 digest(&g.digest)?;
                 data.set("count", *g.owners.iter().max().unwrap())?;
             }
         } else if let Some(invite) = &self.guest {
             data.set("address", invite.address.to_string())?;
+            data.set("loopback", invite.address.ip().is_loopback())?;
             data.set("internet", room::public(invite.address.ip()))?;
         }
         Ok(data)
@@ -293,7 +354,7 @@ impl<'a> Launcher<'a> {
         {
             // Resuming A while B is selected does not make B a played game.
             if game.digest == self.digest {
-                self.remember_selection();
+                self.remember_selection(Some(game.bytes()));
             }
             self.lobby.last = Some(game);
         }
@@ -318,19 +379,27 @@ impl<'a> Launcher<'a> {
                 self.lobby.addresses.rotate_left(1);
             }
             b"offer" | b"again" => self.offer(action == b"again")?,
-            b"paste" => {
+            b"paste" | b"invite" => {
+                if action == b"invite" {
+                    self.lobby.page = Page::Join;
+                }
                 self.lobby.guest = None;
                 self.lobby.guest = Some(Invite::parse(&clipboard()?).map_err(|_| PASTE)?);
             }
             b"connect" => self.connect()?,
-            b"accept" | b"decline" => {
-                let yes = action == b"accept";
+            b"accept" | b"once" | b"decline" if matches!(self.lobby.page, Page::Review(_)) => {
+                self.lobby.save =
+                    action == b"accept" && self.library.is_some() && !self.lobby.cached;
                 self.lobby
                     .task
                     .as_ref()
                     .ok_or(RETRY)?
                     .reply
-                    .send(yes)
+                    .send(if action == b"decline" {
+                        Reply::Decline
+                    } else {
+                        Reply::Join(self.lobby.names.to_vec())
+                    })
                     .map_err(|_| RETRY)?;
                 self.lobby.page = Page::Receiving;
             }
@@ -370,12 +439,16 @@ impl<'a> Launcher<'a> {
             let installation = game.reinstall(self.budgets).map_err(|e| message(&e))?;
             (game, installation)
         } else {
-            let source = file(&self.selected.as_ref().ok_or(RETRY)?.path, "axrom")?;
+            let selected = self.selected.as_ref().ok_or(RETRY)?;
+            let source = file(&selected.path, "axrom")?;
             let context = &self.setup.as_ref().ok_or(RETRY)?.0;
-            let pair = Game::read(self.budgets, &l.storage, source, context, &self.owners)
+            let mut pair = Game::read(self.budgets, &l.storage, source, context, &self.owners)
                 .map_err(|e| message(&e))?;
             if pair.0.digest != self.digest {
                 return Err("Cartridge changed. Open it again.");
+            }
+            if pair.1.title().is_none() {
+                pair.0.title = selected.room_name();
             }
             pair
         };
@@ -404,8 +477,9 @@ impl<'a> Launcher<'a> {
         };
         let copy = game.clone();
         let serving = host.clone();
+        let names = l.names.clone();
         l.task = Some(Task::start(move |stop, tx, _| {
-            serving.share(listener, copy, stop, |n| {
+            serving.share(listener, copy, stop, &names, |n| {
                 let _ = tx.send(Notice::Joined(n));
             })
         })?);
@@ -420,27 +494,46 @@ impl<'a> Launcher<'a> {
     fn connect(&mut self) -> Result<()> {
         let invite = self.lobby.guest.clone().ok_or(PASTE)?;
         let storage = self.lobby.storage.clone();
+        let library = self.library.clone();
         self.lobby.task = Some(Task::start(move |stop, tx, rx| {
             let (wire, ()) = invite.receive(
                 &storage,
                 0,
                 stop,
                 |p, check| {
-                    if tx.send(Notice::Review(Box::new(p.clone()))).is_err() {
-                        return Ok(false);
+                    let local = library
+                        .as_ref()
+                        .and_then(|lib| lib.find(p.digest))
+                        .and_then(|game| file(&game.path, "axrom").ok())
+                        .and_then(|f| p.local(&storage, f));
+                    if tx
+                        .send(Notice::Review(Box::new(p.clone()), local.is_some()))
+                        .is_err()
+                    {
+                        return Ok(None);
                     }
                     loop {
                         match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                            Ok(yes) => return Ok(yes),
-                            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
+                            Ok(Reply::Join(names)) => {
+                                return Ok(Some(room::Approval { local, names }));
+                            }
+                            Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
                             Err(mpsc::RecvTimeoutError::Timeout) => check()?,
                         }
                     }
                 },
                 |p, rom| {
-                    if tx.send(Notice::Admit(Box::new(p), rom)).is_ok()
-                        && rx.recv().unwrap_or(false)
+                    let rom = Arc::new(rom);
+                    let digest = p.digest;
+                    let label = p.title.clone();
+                    if tx
+                        .send(Notice::Admit(Box::new(p), Arc::clone(&rom)))
+                        .is_ok()
+                        && let Ok(Reply::Ready { save }) = rx.recv()
                     {
+                        if save && let Some(lib) = &library {
+                            let _ = tx.send(Notice::Saved(lib.save(digest, label, &rom)));
+                        }
                         Ok(())
                     } else {
                         Err(Failure::input("peer_admission", "rom"))
@@ -480,7 +573,12 @@ impl<'a> Launcher<'a> {
         self.lobby.redraw = true;
         match update {
             Notice::Joined(count) => self.lobby.page = Page::Sharing(count),
-            Notice::Review(preview) => self.lobby.page = Page::Review(preview),
+            Notice::Review(preview, cached) => {
+                self.lobby.cached = cached;
+                self.lobby.page = Page::Review(preview);
+            }
+            Notice::Saved(Some(game)) => self.remember(game),
+            Notice::Saved(None) => self.save_failed = true,
             Notice::Admit(preview, rom) => {
                 match preview.admit(self.budgets, &rom).and_then(|installation| {
                     direct::prepare(
@@ -493,7 +591,9 @@ impl<'a> Launcher<'a> {
                 }) {
                     Ok(round) => {
                         self.pending = Some((round, None));
-                        let _ = task.reply.send(true);
+                        let _ = task.reply.send(Reply::Ready {
+                            save: self.lobby.save,
+                        });
                     }
                     Err(e) => self.end_offer(message(&e)),
                 }
@@ -636,11 +736,13 @@ fn invite_again_after_decline_and_file_replacement() {
     let guest_budget = Budgets::new(32 << 20);
     let mut host = Launcher::new(&host_budget).unwrap();
     let mut guest = Launcher::new(&guest_budget).unwrap();
+    let host_home = tempfile::tempdir().unwrap();
+    host.open_library(host_home.path());
+    guest.open_library(dir.path());
     let mut code = None;
     let mut first = None;
     let mut kept = 0;
     let mut host_peak = 0;
-    let mut guest_peak = 0;
     for (name, again, yes) in [
         ("pickup", false, true),
         ("pulse", false, false),
@@ -673,13 +775,19 @@ fn invite_again_after_decline_and_file_replacement() {
             click(&mut host, 32., 138.); // A declined swap must not stick.
         }
         click(&mut host, 300., 88.); // Play with friends
+        if first.is_none() {
+            host.click("players", None);
+            super::tests::enter(&mut host, "Sky Pilot");
+        }
         click(&mut host, 300., 117.); // Same network
         assert!(matches!(host.lobby.page, Page::Host));
+        assert!(host.shows("Share as   export"));
         while host.lobby.addresses[0] != IpAddr::V4(Ipv4Addr::LOCALHOST) {
             click(&mut host, 32., 58.);
         }
         click(&mut host, 32., if again { 148. } else { 126. });
         assert!(host.waiting, "{}", host.message);
+        assert!(host.shows("This PC only"));
         let offered = if again { kept } else { build.bytes().len() };
         let live = if again { kept } else { kept + offered };
         host_peak = host_peak.max(live);
@@ -691,6 +799,7 @@ fn invite_again_after_decline_and_file_replacement() {
         if guest.lobby.guest.is_none() {
             guest.lobby.guest = Some(Invite::parse(&token).unwrap());
         }
+        assert!(guest.shows("Connect on this PC"));
         click(&mut guest, 32., 94.);
         poll(&mut host, &mut guest, true);
         let Page::Review(p) = &guest.lobby.page else {
@@ -700,15 +809,25 @@ fn invite_again_after_decline_and_file_replacement() {
         assert_eq!(p.owner, 1);
         assert_eq!(p.owners, if yes { [1, 0] } else { [0, 1] });
         assert_eq!(p.bytes, offered);
+        assert_eq!(p.title, "export");
         if name == "pickup" || again {
             assert_eq!(p.context.seed, 42);
             assert_eq!(p.context.params["spawn_distance"], 20);
         }
-        assert_eq!(guest.lobby.storage.usage().live, 0);
-        assert_eq!(guest.lobby.storage.usage().peak, guest_peak);
+        assert_eq!(guest.lobby.cached, again);
+        assert_eq!(
+            guest.lobby.storage.usage().live,
+            if again { offered } else { 0 }
+        );
+        assert_eq!(
+            guest.lobby.storage.usage().peak,
+            if again { offered } else { 0 }
+        );
         assert_eq!(p.digest, if again { first.unwrap() } else { host.digest });
         assert!(!guest.paint(&guest_budget).unwrap().0.is_empty());
         let digest = p.digest;
+        guest.click("players", None);
+        super::tests::enter(&mut guest, "Rae");
         for menu in [&mut host, &mut guest] {
             menu.click("settings", None);
             assert!(menu.button("seed").is_none());
@@ -735,12 +854,17 @@ fn invite_again_after_decline_and_file_replacement() {
             assert_eq!(old == digest, again);
         }
         first.get_or_insert(digest);
-        click(&mut guest, 32., if yes { 208. } else { 186. });
+        if yes && !again && name == "pulse" {
+            guest.click("lan_once", None);
+        } else {
+            click(&mut guest, 32., if yes { 208. } else { 186. });
+        }
         poll(&mut host, &mut guest, false);
         for m in [&mut host, &mut guest] {
             assert_eq!(m.connection.is_some(), yes, "{}", m.message);
             assert_eq!(m.pending.is_some(), yes);
             if yes {
+                assert_eq!(m.connection.as_ref().unwrap().roster, ["Rae", "Sky Pilot"]);
                 m.cancel("");
             } else {
                 click(m, 32., 208.);
@@ -748,14 +872,40 @@ fn invite_again_after_decline_and_file_replacement() {
         }
         if yes {
             assert_eq!(host.lobby.storage.usage().live, live);
-            host.played(true);
+            if name == "pulse" && !again {
+                // A still belongs to the room. Repair the saved B from the
+                // admitted offer even after its source has changed again.
+                let copy = host
+                    .library
+                    .as_ref()
+                    .unwrap()
+                    .save(host.digest, "export".into(), build.bytes())
+                    .unwrap();
+                std::fs::write(&copy.path, b"partial").unwrap();
+                std::fs::write(&path, b"re-exporting").unwrap();
+                host.played(true);
+                assert!(std::fs::read(&copy.path).unwrap() == build.bytes());
+                assert_eq!(host.lobby.storage.usage().peak, host_peak);
+                std::fs::write(&path, build.bytes()).unwrap();
+            } else {
+                host.played(true);
+            }
             kept = offered;
-            guest_peak = guest_peak.max(offered);
         } else {
             assert_eq!(host.lobby.last.as_ref().unwrap().digest, first.unwrap());
         }
         assert_eq!(guest.lobby.storage.usage().live, 0);
-        assert_eq!(guest.lobby.storage.usage().peak, guest_peak);
+        assert_eq!(
+            guest.lobby.storage.usage().peak,
+            if yes { offered } else { 0 }
+        );
+        // A fresh guest can rejoin A without receiving it again. Declining B
+        // or playing it once must never put B in the library.
+        guest = Launcher::new(&guest_budget).unwrap();
+        guest.open_library(dir.path());
+        assert_eq!(guest.recent.len(), 1);
+        assert_eq!(guest.recent[0].digest, first.unwrap());
+        assert_eq!(guest.recent[0].label, "export");
         assert_eq!(host.lobby.storage.usage().live, kept);
         host.back("");
         guest.back("");
@@ -765,8 +915,40 @@ fn invite_again_after_decline_and_file_replacement() {
     click(&mut host, 32., 190.);
     assert!(host.lobby.host.is_none() && host.lobby.last.is_none());
     assert_eq!(host.lobby.storage.usage().live, 0);
-    assert!(guest.recent.is_empty());
+    let cached = guest.recent[0].path.clone();
+    guest.click("1", None);
+    assert_eq!(guest.digest, first.unwrap());
+    guest.start().unwrap();
+    guest.back("");
+    // Do not play a different valid game under the downloaded identity.
+    std::fs::copy(&path, &cached).unwrap();
+    guest.click("1", None);
+    assert!(guest.message.contains("changed"));
+    assert!(guest.selected.is_none());
+    // Playing a good external copy must restore the previously saved game.
+    let good = dir.path().join("original.axrom");
+    build(Path::new("examples/pickup"))
+        .unwrap()
+        .publish(&good)
+        .unwrap();
+    guest.select(good.clone()).unwrap();
+    guest.start().unwrap();
+    guest.back("");
+    guest = Launcher::new(&guest_budget).unwrap();
+    guest.open_library(dir.path());
+    guest.click("1", None);
+    assert_eq!(guest.digest, first.unwrap());
+    guest.start().unwrap();
+    guest.back("");
+    assert!(good.is_file());
+    guest.click("manage", None);
+    guest.click("1", None);
+    guest.click("remove_game", None);
+    assert!(!cached.exists() && guest.recent.is_empty() && path.is_file());
     assert_eq!(host.recent.len(), 1);
+    host.open_library(host_home.path());
+    assert_eq!(host.recent.len(), 1);
+    assert!(host.recent[0].downloaded);
     click(&mut host, 32., 72.);
     assert_eq!(host.owners, [0, 1]);
 }

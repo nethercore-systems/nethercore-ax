@@ -406,16 +406,57 @@ fn upload_skies(
 }
 
 // System text sits on the final surface, outside the cartridge's HUD,
-// work estimate, split views and recorded output. Borrow the installed
+// split views and recorded output. Borrow the installed
 // font when available. A game with no HUD needs it only while waiting.
 #[cfg(windows)]
 struct Prompt<'a> {
     text: &'static str,
+    players: Vec<canvas::Quad>,
+    footer: [i32; 4],
     font: Option<(Bitmap, Reservation<'a>)>,
 }
 
 #[cfg(windows)]
 impl<'a> Prompt<'a> {
+    fn new(text: &'static str, roster: &[String], local: &[u8], route: &str) -> Self {
+        let mut rows = vec![];
+        let columns = if roster.len() > 8 { 2 } else { 1 };
+        let w = if columns == 1 { 320 } else { 384 };
+        let x = (400 - w) / 2;
+        let lines = roster.len().min(8) as i32;
+        let y = 106 - 9 * lines;
+        crate::rows::line(
+            &mut rows,
+            &format!("Players    {route}     > Your seats"),
+            [x, y - 20, w, 20],
+            0x122c44ff,
+        );
+        for (i, name) in roster.iter().enumerate() {
+            let slot = i as u8 + 1;
+            let here = local.contains(&slot);
+            let who = if here { ">" } else { " " };
+            let label = format!("{who} P{slot}  {name}");
+            let rect = [
+                x + (i as i32 / 8) * 192,
+                y + (i as i32 % 8) * 18,
+                w / columns,
+                18,
+            ];
+            crate::rows::line(
+                &mut rows,
+                &label,
+                rect,
+                if here { 0x165546ff } else { 0x182e45ff },
+            );
+        }
+        Self {
+            text,
+            players: rows,
+            footer: [x, y + lines * 18 + 6, w, 24],
+            font: None,
+        }
+    }
+
     fn draw(
         &mut self,
         device: &w::Device,
@@ -442,9 +483,8 @@ impl<'a> Prompt<'a> {
         };
         let display = [target.width(), target.height()];
         let grid = Canvas::new([0, 0, display[0], display[1]], Some([400, 225]));
-        let mut quads = Vec::with_capacity(1 + self.text.len());
-        let w = 16 + 8 * self.text.len() as i32;
-        crate::rows::line(&mut quads, self.text, [200 - w / 2, 100, w, 24], 0x10263bff);
+        let mut quads = self.players.clone();
+        crate::rows::line(&mut quads, self.text, self.footer, 0x10263bff);
         let (mut ui, [vertices, lookup]) =
             surface::hud_frame(device, budgets, quads.len(), grid.texels(&quads))
                 .map_err(unsupported)?;
@@ -2083,11 +2123,15 @@ impl<'a> Host<'a> {
         self.active = Some((window, native, scene));
         #[cfg(windows)]
         if let Some((origin, seats)) = &mut self.local {
-            if self.peer.as_ref().is_some_and(|p| p.ready_route.is_some()) {
-                self.active.as_mut().unwrap().2.prompt = Some(Prompt {
-                    text: seats.ready_prompt(),
-                    font: None,
-                });
+            if let Some(peer) = &self.peer
+                && let Some(route) = peer.ready_route
+            {
+                self.active.as_mut().unwrap().2.prompt = Some(Prompt::new(
+                    seats.ready_prompt(),
+                    peer.roster,
+                    peer.slots,
+                    route,
+                ));
             }
             // Start input and simulation together, after creating the window
             // and uploading the scene. Startup is never overdue gameplay.
@@ -2256,7 +2300,11 @@ impl<'a> Host<'a> {
             .is_none_or(|peer| peer.samples.is_empty())
             && let Some((origin, seats)) = &mut self.local
         {
-            seats.window(origin.elapsed().as_nanos() as u64, &event)?;
+            seats.window(
+                origin.elapsed().as_nanos() as u64,
+                &event,
+                scene.prompt.is_some(),
+            )?;
         }
         let size: [u32; 2] = window.inner_size().into();
         let [width, height] = size;

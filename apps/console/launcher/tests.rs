@@ -33,6 +33,10 @@ fn match_settings_travel_with_the_invitation() {
     menu.click("1", None);
     menu.click("2", None);
     menu.click("return", None);
+    let teams = menu.setup.as_ref().unwrap().0.teams.clone();
+    menu.click("layouts", None);
+    menu.click("2", None);
+    assert_eq!(menu.setup.as_ref().unwrap().0.teams, teams);
     menu.click("seed", None);
     enter(&mut menu, "65536");
     assert!(menu.message.contains("65535"));
@@ -132,6 +136,134 @@ fn renamed_workshop_game_keeps_its_title() {
     menu.start().unwrap();
     menu.back("");
     assert_eq!(row(&menu, 3), "Dusk ROAD");
+}
+
+#[test]
+fn local_library_tracks_reexports_and_never_removes_the_original() {
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("local.axrom");
+    let duplicate = dir.path().join("different name.axrom");
+    let budget = Budgets::new(32 << 20);
+    let open = || {
+        let mut app = Launcher::new(&budget).unwrap();
+        app.open_library(dir.path());
+        app
+    };
+    let a = build(Path::new("examples/pickup")).unwrap();
+    let b = build(Path::new("examples/pulse")).unwrap();
+    a.publish(&rom).unwrap();
+    fs::copy(&rom, &duplicate).unwrap();
+    let mut app = open();
+    for path in [&rom, &duplicate] {
+        app.select(path.clone()).unwrap();
+        app.start().unwrap();
+        app.back("");
+    }
+    drop(app);
+    let mut app = open();
+    assert_eq!(app.recent.len(), 1);
+    assert_eq!(app.recent[0].path, duplicate);
+    let previous = app.recent[0].digest;
+    fs::write(&duplicate, b.bytes()).unwrap();
+    app.click("1", None);
+    assert_ne!(app.digest, previous);
+    app.start().unwrap();
+    drop(app);
+    let mut app = open();
+    assert_eq!(app.recent.len(), 1);
+    assert!(app.library.as_ref().unwrap().find(previous).is_none());
+    app.click("manage", None);
+    app.click("1", None);
+    app.click("cancel_remove", None);
+    assert_eq!(app.recent.len(), 1);
+    app.click("manage", None);
+    app.click("1", None);
+    app.click("remove_game", None);
+    assert!(open().recent.is_empty());
+    assert_eq!(fs::read(&rom).unwrap(), a.bytes());
+    assert_eq!(fs::read(&duplicate).unwrap(), b.bytes());
+}
+
+#[test]
+fn same_named_downloads_are_distinct_across_pages() {
+    use sha2::Digest;
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budget).unwrap();
+    menu.open_library(dir.path());
+    let project = dir.path().join("pickup");
+    fs::create_dir(&project).unwrap();
+    let source = Path::new("examples/pickup");
+    for file in ["main.luau", "mesh.json"] {
+        fs::copy(source.join(file), project.join(file)).unwrap();
+    }
+    let manifest = fs::read_to_string(source.join("ax.toml")).unwrap();
+    for distance in 60..67 {
+        let revision = manifest.replace(
+            "spawn_distance = 60",
+            &format!("spawn_distance = {distance}"),
+        );
+        fs::write(
+            project.join("ax.toml"),
+            format!("title = 'Arcade'\n{revision}"),
+        )
+        .unwrap();
+        let game = build(&project).unwrap();
+        let id = sha2::Sha256::digest(game.bytes()).into();
+        let entry = menu
+            .library
+            .as_ref()
+            .unwrap()
+            .save(id, "Arcade".into(), game.bytes())
+            .unwrap();
+        menu.remember(entry);
+    }
+    let first = menu.recent[0].clone();
+    let last = menu.recent[6].clone();
+    for game in [&first, &last] {
+        if game.digest == last.digest {
+            menu.click("next_games", None);
+        }
+        let row = menu.button("1").unwrap().get::<String>(5).unwrap();
+        assert!(
+            row.contains("Arcade") && row.contains(&crate::files::hex(&game.digest[..6])),
+            "{row}"
+        );
+    }
+    menu.click("manage", None);
+    menu.click("1", None);
+    assert!(menu.shows(&crate::files::hex(&last.digest[..6])));
+    menu.click("remove_game", None);
+    assert!(!last.path.exists() && first.path.is_file());
+    menu.open_library(dir.path());
+    assert_eq!(menu.recent.len(), 6);
+    assert!(menu.recent.iter().any(|c| c.digest == first.digest));
+}
+
+#[test]
+fn disconnect_keeps_a_failed_library_write_visible() {
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("local.axrom");
+    build(Path::new("examples/pickup"))
+        .unwrap()
+        .publish(&rom)
+        .unwrap();
+    let budget = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budget).unwrap();
+    let profile = dir.path().join("profile");
+    fs::create_dir(&profile).unwrap();
+    menu.open_library(&profile);
+    menu.select(rom).unwrap();
+    fs::rename(&profile, dir.path().join("unavailable")).unwrap();
+    menu.start().unwrap();
+    assert!(menu.save_failed);
+    menu.back("Disconnected. Resume or rejoin the playtest.");
+    assert!(menu.shows("Disconnected") && menu.shows("not saved"));
+    menu.click("1", None);
+    assert!(!menu.shows("not saved"));
 }
 
 #[test]
@@ -275,6 +407,12 @@ fn round_trip() {
 }
 
 impl Launcher<'_> {
+    pub(super) fn shows(&self, text: &str) -> bool {
+        let rows = self.dispatch("paint", [-1.; 2]).unwrap().1.unwrap();
+        rows.sequence_values::<Table>()
+            .any(|row| row.unwrap().get::<String>(5).unwrap().contains(text))
+    }
+
     pub(crate) fn button(&self, id: &str) -> Option<Table> {
         let rows = self.dispatch("paint", [-1.; 2]).unwrap().1.unwrap();
         rows.sequence_values::<Table>()
@@ -493,6 +631,20 @@ fn choose_nonconsecutive_seats_before_inviting() {
                 click(&mut menu, 32., 12.);
                 click(&mut menu, 32., 213.);
                 assert_eq!(menu.owners, [0, 0, 1, 2]);
+                menu.click("friends", None);
+                menu.click("players", None);
+                // Guests 3 and 4 choose their own names and devices.
+                assert!(menu.button("3").is_none());
+                menu.click("2", None);
+                enter(&mut menu, "Piper");
+                menu.click("assign", None);
+                menu.click("1", None);
+                menu.click("2", None);
+                menu.click("return", None);
+                menu.click("done", None);
+                assert_eq!(&menu.controls[..4], &[2, 1, 3, 4]);
+                assert_eq!(menu.owners, [0, 0, 1, 2]);
+                menu.click("return", None);
                 // Both ends retain the desktop invitation after a seed mismatch.
                 menu.invitation.roster = menu.owners.clone();
                 menu.back("Seeds differ.");

@@ -10,10 +10,28 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         state = {room=room.mode}
         if room.mode == 'host' then
             state.focus = if room.internet and not room.endpoint then 'lan_external' elseif selected then 'lan_offer' else 'lan_again'
+        elseif room.mode == 'join' then
+            state.focus = if room.address then 'lan_connect' else 'lan_paste'
+        elseif room.mode == 'review' then
+            state.focus = 'lan_accept'
+        elseif not room.mode and not selected then
+            state.focus = 'open'
         end
     end
     local invited = owner ~= 0
     local game = if state.settings and state.settings.previous then room.lastGame else room.game or (setup and setup.game)
+    if state.players and not state.assign then
+        local request = players(state.players, room, line, rows, event, x, y)
+        if event == 'paint' then
+            if message ~= '' then line(nil, message, 225) end
+            line(nil, 'Up / Down   Enter Select   Esc Back', 246)
+            return nil, rows
+        end
+        if request == 'done' then state.players, state.focus = nil, 'players' return nil end
+        if request == 'assign' then state.assign, state.focus = true, nil return nil end
+        if request and #state.players.seats == 1 then state.players, state.focus = nil, 'players' end
+        return request
+    end
     if state.settings then
         local request = settings(state.settings, game, if room.mode then nil else setup, line, rows, event, x, y)
         if request == 'done' then
@@ -37,6 +55,11 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         end
     end
     local different = setup and setup.peer and localCount == 1
+    local function profile(count)
+        local name = room.names[1]
+        if count == 1 then return if name == '' then 'Set your name...' else 'Name   '..name end
+        return 'Names and controls...'
+    end
     local actions = setup and (if state.guide == 'peer' and different then setup.peer else setup.actions)
     local count = 6
     local function bindings(top)
@@ -54,13 +77,14 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     end
     if state.assign then
         local selected = {}
-        if room.seats then
-            for i=1,#room.seats do selected[room.seats[i]] = true end
+        local here = room.seats or (state.players and state.players.seats)
+        if here then
+            for i=1,#here do selected[here[i]] = true end
         else
             for i=1,slots do selected[i] = state.guide ~= 'peer' or owners[i] == owner end
         end
         line(nil, if state.swap then 'Swap with...' else 'Choose two players to swap controls on this PC', 4)
-        local total = if room.seats then #room.seats elseif state.guide == 'peer' then localCount else slots
+        local total = if here then #here elseif state.guide == 'peer' then localCount else slots
         local i = 0
         for pos=1,#room.controls do
             local player = room.controls[pos]
@@ -102,8 +126,8 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             line(nil, 'Allow Console in Windows Firewall if prompted.', 92)
         else
             line(nil, 'Host on the same network    Trusted friends only', 4)
-            line(nil, 'Only people on your local network can join.', 26)
-            line(if room.switch then 'lan_network' else nil, if room.ip == '127.0.0.1' then 'This PC only'..(if room.switch then '    Change' else '') else 'This PC   '..room.ip..'    Change', 48)
+            line(nil, if room.loopback then 'Other computers cannot join this room.' else 'Only people on your local network can join.', 26)
+            line(if room.switch then 'lan_network' else nil, if room.loopback then 'This PC only'..(if room.switch then '    Change' else '') else 'This PC   '..room.ip..'    Change', 48)
             line(nil, 'For friends elsewhere, go back and use Internet.', 70)
         end
         if room.internet and not room.endpoint then
@@ -118,9 +142,10 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             widgets.row(rows, 'lan_again', 'Host last build  '..room.last, 12, 138, 272, 20, 468, 270)
             widgets.row(rows, 'previousMatch', 'Last match details...', 288, 138, 180, 20, 468, 270)
         end
-        line(nil, 'Friends can keep and share the game you send.', 160)
+        if room.displayName then line(nil, 'Share as   '..room.displayName, 160) end
         if room.last or room.reuse then line('lan_end', 'End room and clear last build', 182) end
-        line('lan_leave', 'Back', 204)
+        widgets.row(rows, 'lan_leave', 'Back', 12, 204, 78, 20, 468, 270)
+        widgets.row(rows, nil, 'Friends can keep and share this game.', 96, 204, 372, 20, 468, 270)
     elseif room.mode == 'sharing' then
         line(nil, room.title, 4)
         if state.build then
@@ -128,8 +153,13 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             line(nil, 'SHA256  '..room.digest[1], 48)
             line(nil, '        '..room.digest[2], 70)
         else
-            line(nil, if room.internet then 'Listening on this PC    TCP '..room.port else 'Local network only    '..room.ip, 26)
-            line(nil, if room.internet then 'Invite address   '..room.endpoint else 'Only invite people on your network.', 48)
+            if room.loopback then
+                line(nil, 'This PC only', 26)
+                line(nil, 'Paste this invite in another Console here.', 48)
+            else
+                line(nil, if room.internet then 'Listening on this PC    TCP '..room.port else 'Local network only    '..room.ip, 26)
+                line(nil, if room.internet then 'Invite address   '..room.endpoint else 'Only invite people on your network.', 48)
+            end
             line(nil, if room.joined == room.count then 'Everyone joined. Waiting for approval and transfer.' else 'Waiting for friends    '..room.joined..' / '..room.count..' joined', 76)
         end
         line('lan_copy', 'Copy private invite    Valid for 15 minutes', 100)
@@ -139,36 +169,46 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         line('lan_end', 'End room and revoke invite', 202)
     elseif room.mode == 'join' then
         line(nil, 'Join a private playtest', 4)
-        line(nil, if room.address and not room.internet then 'LAN invite. You must be on the same network.' else 'Only connect to people you trust.', 25)
+        line(nil, if room.loopback then 'This invite only works on the host PC.' elseif room.address and not room.internet then 'LAN invite. You must be on the same network.' else 'Only connect to people you trust.', 25)
         line(nil, if room.internet then 'Ask the host to keep the room open.' else 'You can review the game before downloading.', 46)
         if room.address then
             line(nil, room.address, 66)
-            line('lan_connect', if room.internet then 'Connect over the Internet' else 'Connect on LAN', 86)
+            line('lan_connect', if room.loopback then 'Connect on this PC' elseif room.internet then 'Connect over the Internet' else 'Connect on LAN', 86)
             line('lan_forget', 'Forget this invite', 108)
         end
         line('lan_paste', 'Paste invite from clipboard', 130)
         line('lan_leave', 'Back to cartridges', 202)
     elseif room.mode == 'review' then
-        line(nil, if #room.peers==0 then 'UNVERIFIED PLAYTEST' else 'UNVERIFIED PLAYTEST    '..room.address, 3)
-        line(nil, room.title, 24)
+        line(nil, room.title, 3)
+        line(nil, 'Unverified   '..room.bytes..' bytes    '..room.build, 24)
         local seats = ''
         for j=1,#room.seats do seats ..= (if j>1 then ',' else '')..room.seats[j] end
-        line(nil, room.bytes..' bytes    Your seats: '..seats, 45)
-        line(nil, 'SHA256  '..room.digest[1], 66)
-        line(nil, '        '..room.digest[2], 87)
+        line(nil, 'Host   '..room.address, 45)
+        if state.build then
+            line(nil, 'SHA256  '..room.digest[1], 66)
+            line(nil, '        '..room.digest[2], 87)
+        else
+            line(nil, game.name..'    '..game.players..' players    Seed '..game.seed, 66)
+            line(nil, if room.cached then 'In your library. No download needed.' else 'Only play games from people you trust.', 87)
+        end
         local i = state.route or 1
         local peers = 'Peers '
         for j=i,i+2 do if room.peers[j] then peers ..= ' '..room.peers[j] end end
-        line(if #room.peers > 3 then 'routes' else nil, if #room.peers==0 then 'Host    '..room.address else peers, 108)
-        if #room.seats > 1 then
-            widgets.row(rows, 'settings', 'Match details...', 12, 129, 224, 20, 468, 270)
-            widgets.row(rows, 'assign', 'Assign controls...', 240, 129, 228, 20, 468, 270)
+        if state.build and #room.peers > 0 then
+            line(if #room.peers > 3 then 'routes' else nil, peers, 108)
         else
-            line('settings', 'Match details    '..game.name, 129)
+            line(nil, if #room.seats == 1 then 'Your seat   P'..seats else 'Your seats   '..seats, 108)
         end
-        line(nil, 'Ask before sharing the game. F8 when ready.', 150)
-        line('lan_decline', 'Decline', 176)
-        line('lan_accept', 'Receive and play', 198)
+        widgets.row(rows, 'settings', 'Match details...', 12, 129, 224, 20, 468, 270)
+        widgets.row(rows, 'players', profile(#room.seats), 240, 129, 228, 20, 468, 270)
+        line('build', if state.build then 'Show match' elseif #room.peers > 0 then 'Check game build and LAN peers...' else 'Check game build...', 150)
+        if not room.cached and room.save then
+            widgets.row(rows, 'lan_decline', 'Decline', 12, 176, 224, 20, 468, 270)
+            widgets.row(rows, 'lan_once', 'Play once', 240, 176, 228, 20, 468, 270)
+        else
+            line('lan_decline', 'Decline', 176)
+        end
+        line('lan_accept', if room.cached then 'Join with my copy' elseif room.save then 'Save to library and play' else 'Play once', 198)
     elseif room.mode then
         line(nil, 'Host    '..room.address, 48)
         line(nil, if room.mode == 'connecting' then 'Connecting and waiting for all players...' else 'Waiting for the host and checking the game...', 76)
@@ -236,7 +276,8 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             line(nil, 'For friends on other networks. One TCP port.', 80)
             line('lan_share', 'Host on the same network', 108)
             line(nil, 'For friends on your Wi-Fi or LAN.', 130)
-            line('settings', 'Match settings    '..game.name, 158)
+            widgets.row(rows, 'settings', 'Match settings...', 12, 158, 224, 20, 468, 270)
+            widgets.row(rows, 'players', profile(localCount), 240, 158, 228, 20, 468, 270)
             if slots > 2 then
                 line('party', 'Network seats...', 180)
             elseif not invited then
@@ -271,17 +312,47 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             end
             line('back', 'Back to games', 201)
         end
+    elseif state.remove then
+        line(nil, if room.owned[state.remove] then 'Delete this downloaded game?' else 'Forget this game?', 22)
+        line(nil, names[state.remove], 58)
+        line(nil, if room.owned[state.remove] then 'Joining again will need another download.' else 'The original file stays on your computer.', 92)
+        line('cancel_remove', 'Cancel', 148)
+        line('remove_game', if room.owned[state.remove] then 'Delete game' else 'Forget game', 175)
     else
-        line(nil, if invited then 'Join as Console '..(owner+1)..' - Local cartridges' else 'Local cartridges', 12)
-        line('open', 'Open cartridge...', 40)
+        if room.total > 6 then
+            widgets.row(rows, 'prev_games', 'Previous', 12, 12, 112, 20, 468, 270)
+            widgets.row(rows, 'next_games', 'Next', 356, 12, 112, 20, 468, 270)
+            widgets.row(rows, nil, 'My games    '..(room.first+1)..'-'..(room.first+#names)..' / '..room.total, 128, 12, 224, 20, 468, 270)
+        else
+            line(nil, if invited then 'Join as Console '..(owner+1)..' - Local cartridges' else 'My games', 12)
+            if not invited and #names == 0 then
+                line(nil, 'Have an .axrom? Open it to play or host.', 86)
+                line(nil, 'Joining a friend? Paste their invite with Ctrl+V.', 112)
+                line(nil, 'Your games will appear here.', 146)
+            end
+        end
+        if windows and #names > 0 and not invited then
+            widgets.row(rows, 'open', 'Open cartridge...', 12, 40, 272, 20, 468, 270)
+        else
+            line('open', 'Open cartridge...', 40)
+        end
         for i = 1, #names do line(i, names[i], 42 + i*21) end
-        if not invited then
+        if windows and #names > 0 and not invited then
+            widgets.row(rows, 'manage', if state.manage then 'Done' else 'Manage...', 288, 40, 180, 20, 468, 270)
+        end
+        if state.manage then
+            line(nil, 'Choose a game to remove from your library.', 196)
+        elseif not invited then
             widgets.row(rows, 'lan_find', if room.rejoin then 'Rejoin playtest...' else 'Join playtest...', 12, 196, 224, 20, 468, 270)
             if room.resume then widgets.row(rows, 'lan_resume', 'Resume your room...', 240, 196, 228, 20, 468, 270) end
         end
     end
     if message ~= '' then line(nil, message, 225) end
-    if windows then line(nil, if waiting and not room.mode then 'Enter / Esc Cancel' else 'Up / Down   Enter Select   Esc Back', 246) end
+    if room.saveFailed then
+        line(nil, 'Library unavailable. Game was not saved.', 246)
+    elseif windows then
+        line(nil, if waiting and not room.mode then 'Enter / Esc Cancel' else 'Up / Down   Enter Select   Esc Back', 246)
+    end
     if event == 'paint' then
         local focus = widgets.resolve(rows, state)
         if focus then rows[focus][6] = 0x154283ff end
@@ -302,6 +373,8 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         return nil
     end
     if event == 'Escape' then
+        if state.remove then state.remove, state.focus = nil, 'manage' return nil end
+        if state.manage then state.manage, state.focus = nil, 'manage' return nil end
         if state.build then state.build = false return nil end
         if room.mode then return if waiting then 'lan_stop' else 'lan_leave' end
         if waiting then return if invited then 'close' else 'cancel' end
@@ -317,6 +390,24 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     end
     local action = widgets.update(rows, state, event, x, y)
     if action then state.capture = nil end
+    if action == 'manage' then state.manage = not state.manage return nil end
+    if state.manage and action and names[action] then
+        state.remove, state.focus = action, 'cancel_remove'
+        return nil
+    end
+    if action == 'remove_game' or action == 'cancel_remove' then
+        local item = state.remove
+        state.remove, state.focus, state.manage = nil, 'manage', nil
+        return if action == 'remove_game' then {remove=item} else nil
+    end
+    if room.mode == 'join' and (event == 'Paste' or action == 'lan_paste') then
+        state.focus = 'lan_connect'
+        return 'lan_paste'
+    end
+    if event == 'Paste' and not room.mode and not selected and not invited and not waiting and #report == 0 then
+        return 'lan_invite'
+    end
+    if event == 'Paste' and room.mode == 'host' and room.forward then return 'lan_external' end
     if action == 'build' then state.build = not state.build return nil end
     if action == 'routes' then
         local next = (state.route or 1) + 3
@@ -329,6 +420,17 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         return nil
     end
     if action == 'assign' then state.assign, state.focus = true, nil return nil end
+    if action == 'players' then
+        local here = room.seats or {}
+        if not room.seats then
+            for i=1,slots do if owners[i] == owner then here[#here+1] = i end end
+        end
+        state.players = {seats=here}
+        if #here == 1 then
+            state.players.edit, state.players.text, state.players.focus = 1, {''}, 'save'
+        end
+        return nil
+    end
     if action == 'party' then state = {party=owners, count=consoles, friends=state.friends} return nil end
     if state.party and action then
         if action == 'apply' then
