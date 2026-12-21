@@ -451,6 +451,11 @@ fn peer_limits_before_admission() {
             .args(["--bind", "0", flag]);
         Console::spawn(root, &format!("peer{flag}-{ticks}"), &mut cmd).finish(exit)
     };
+    // Never silently replace a requested window with an offscreen run,
+    // or combine live controls with a recording.
+    assert_eq!(attempt("4", "--live", 2)["reason"], "usage");
+    #[cfg(not(windows))]
+    assert_eq!(attempt("4", "--window", 6)["reason"], "peer_window");
     for ticks in ["0", "65536"] {
         assert_eq!(attempt(ticks, "--paced", 2)["reason"], "usage");
     }
@@ -683,6 +688,55 @@ fn private_stream_compares_confirmed_inputs_including_a_correction() {
         assert_eq!(r["peer"]["confirmed_inputs_sha256"], hash);
         assert_eq!(r["result"]["outcome"]["values"], json!({"1":0,"2":1}));
         assert_eq!(r["peer"]["publications"], 1);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "opens two Windows Console play windows"]
+fn live_player_joins_a_recording() {
+    let files = prepare();
+    let root = files.path();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-console"));
+    cmd.stdin(Stdio::piped()).args([
+        "peer",
+        "pickup.axrom",
+        "--session",
+        "duel.json",
+        "--live",
+        "--mute",
+        "--lan-host",
+        "127.0.0.1:0,127.0.0.1",
+    ]);
+    let mut host = Console::spawn(root, "live", &mut cmd);
+    let mut guest = Console::with_options(
+        root,
+        "recording",
+        ["--lan-join", "127.0.0.1"],
+        "duel.json",
+        "move",
+        (4, None),
+        &["--window", "--mute", "--paced"],
+    );
+    let port = host.port();
+    assert_eq!(guest.port(), 0);
+    let key = ticket();
+    host.provision(0, 1, port, &key);
+    guest.provision(1, 2, port, &key);
+
+    // No F8. Only seat two can have pressed a button.
+    let mut expected = Sha256::new();
+    for sample in fs::read(root.join("move")).unwrap().chunks_exact(44) {
+        expected.update([0; 44]);
+        expected.update(sample);
+    }
+    let hash = format!("{:x}", expected.finalize());
+    for (r, mode) in [(host.finish(0), "live"), (guest.finish(0), "recording")] {
+        assert_eq!(r["identity"]["window"], mode);
+        assert_eq!(r["requested"], 4);
+        assert_eq!(r["last_confirmed"], 3);
+        assert_eq!(r["peer"]["confirmed_inputs_sha256"], hash);
+        assert_eq!(r["peer"]["hud_trace"].is_null(), mode == "live");
     }
 }
 

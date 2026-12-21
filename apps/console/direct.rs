@@ -1,4 +1,4 @@
-//! Private loopback transport. Only validated #29 seat rows cross
+//! Direct peers on loopback or a private LAN. Only validated #29 seat rows cross
 //! into the in-process GGRS link; the remote input producer has no Game.
 mod wire;
 
@@ -236,6 +236,12 @@ pub(super) fn prepare<'a>(
 }
 
 #[cfg(windows)]
+struct Window<'a> {
+    events: &'a mut winit::event_loop::EventLoop<()>,
+    muted: bool,
+}
+
+#[cfg(windows)]
 pub(super) fn window(
     events: &mut winit::event_loop::EventLoop<()>,
     budgets: &Budgets,
@@ -251,7 +257,10 @@ pub(super) fn window(
         round,
         Path::new(""),
         Sink::Rects,
-        Some(events),
+        Some(Window {
+            events,
+            muted: false,
+        }),
     )?;
     Ok(report(run, seats))
 }
@@ -329,6 +338,31 @@ struct Inputs<'a> {
 }
 
 impl Inputs<'_> {
+    // The window is already pumping events. Use the same one-record cursor
+    // as input delivery so waiting for another display never blocks it.
+    fn poll_loaded(&mut self, wire: &mut Wire) -> Result<bool> {
+        if let Some(start) = self.missing {
+            if start.elapsed() >= wire::WAIT {
+                return Err(wire::timeout());
+            }
+        } else {
+            self.missing = Some(Instant::now());
+            wire.send(Phase::Loaded, &[], None)?;
+        }
+        while self.next_source < self.sources.len() {
+            if wire
+                .receive(self.next_source, Phase::Loaded, 0, None)?
+                .is_none()
+            {
+                return Ok(false);
+            }
+            self.next_source += 1;
+        }
+        self.next_source = 0;
+        self.missing = None;
+        Ok(true)
+    }
+
     fn receive_row(
         &mut self,
         wire: &mut Wire,
@@ -467,9 +501,28 @@ pub(super) fn execute<'a>(
     };
     let mut options = Options::new(words);
     let session = options.required("--session")?;
-    let count = options.required("--ticks")?;
-    let schema = options.required("--input-schema")?;
-    let input = options.required("--inputs")?;
+    let live = options.flag("--live")?;
+    let show = options.flag("--window")? || live;
+    let muted = show && options.flag("--mute")?;
+    let ticks = options
+        .value("--ticks")?
+        .map(|count| {
+            count
+                .parse::<u16>()
+                .ok()
+                .filter(|n| (1..=SCRIPT_TICKS).contains(n))
+                .ok_or_else(|| usage(format!("Use --ticks from 1 to {SCRIPT_TICKS}.")))
+        })
+        .transpose()?;
+    let recording = if live {
+        None
+    } else {
+        Some((
+            options.required("--input-schema")?,
+            options.required("--inputs")?,
+            ticks.ok_or_else(|| usage("Supply --ticks and its value."))?,
+        ))
+    };
     let port = options.value("--bind")?;
     let host = options.value("--lan-host")?;
     let join = options.value("--lan-join")?;
@@ -478,14 +531,19 @@ pub(super) fn execute<'a>(
     if local_list.is_some() && owner_list.is_some() {
         return Err(usage("Choose either --local-slots or --owners."));
     }
-    let paced = options.flag("--paced")?;
+    let paced = options.flag("--paced")? || live;
     let late = options.value("--late")?;
     if paced && late.is_some() {
-        return Err(usage("Choose either --paced or --late."));
+        return Err(usage("--late requires a recording without --paced."));
     }
     // Local sink only: not part of the session or wire agreement. Bound raw
     // readbacks and their receipt entries independently of the CPU tick limit.
-    let sink = if options.flag("--no-draw")? {
+    let sink = if live {
+        // Only draw the players' views. No timed spectator diagnostics.
+        Sink::Disabled
+    } else if show {
+        Sink::Rects
+    } else if options.flag("--no-draw")? {
         Sink::Disabled
     } else if options.flag("--check-slow")? {
         Sink::Slow
@@ -495,35 +553,36 @@ pub(super) fn execute<'a>(
         Sink::Rects
     };
     options.finish()?;
+    if show {
+        run.identity["window"] = json!(if live { "live" } else { "recording" });
+        run.identity["muted"] = json!(muted);
+        #[cfg(not(windows))]
+        return Err(presentation::unsupported("peer_window"));
+    }
     run.identity["paced"] = json!(paced);
     if !paced {
         run.limits["stall_retries"] = json!(0);
     }
     let graphics = matches!(sink, Sink::Slow | Sink::Texture);
     run.identity["presentation"] = json!(sink);
-    run.limits["ticks"] = json!(if graphics {
+    run.limits["ticks"] = json!(ticks.map(|_| if graphics {
         PREFIX
     } else {
         usize::from(SCRIPT_TICKS)
-    });
-    let ticks = count
-        .parse::<u16>()
-        .ok()
-        .filter(|n| (1..=SCRIPT_TICKS).contains(n))
-        .ok_or_else(|| usage(format!("Use --ticks from 1 to {SCRIPT_TICKS}.")))?;
-    if graphics && usize::from(ticks) > PREFIX {
+    }));
+    if graphics && ticks.is_some_and(|t| usize::from(t) > PREFIX) {
         return Err(Failure::input("texture_tick_range", "ticks"));
     }
     let late = late
         .map(|n| {
             n.parse::<u16>()
                 .ok()
-                .filter(|&t| t < ticks - 1)
+                .filter(|&t| ticks.is_some_and(|n| t < n - 1))
                 .ok_or_else(|| usage("Use --late with a tick before the final tick."))
         })
         .transpose()?;
-    run.requested = Some(ticks);
-    run.limits["timeout_seconds"] = json!(timed_run_timeout(ticks).as_secs());
+    run.requested = ticks;
+    run.limits["timeout_seconds"] = json!(ticks.map(|t| timed_run_timeout(t).as_secs()));
     let (context, hash) = input::session(session)?;
     let mut locals = local_list
         .map(|list| input::local_slots(list, context.teams.len()))
@@ -543,12 +602,22 @@ pub(super) fn execute<'a>(
         locals = Some(local_seats(ids, wire.local.peer));
     }
     let installation = load(budgets, files::open(path, "rom")?, &context)?;
-    let source = input::script_schema(schema, installation.schema())?;
-    let width = locals.as_ref().map_or(1, Vec::len);
-    let (samples, inputs) =
-        input::samples(Some(input), installation.schema(), &source, width, ticks)?;
     run.identity["context_sha256"] = json!(hash);
-    run.identity["inputs_sha256"] = json!(inputs);
+    let samples = if let Some((schema, input, count)) = recording {
+        let source = input::script_schema(schema, installation.schema())?;
+        let width = locals.as_ref().map_or(1, Vec::len);
+        let (samples, inputs) =
+            input::samples(Some(input), installation.schema(), &source, width, count)?;
+        run.identity["inputs_sha256"] = json!(inputs);
+        samples
+    } else {
+        Vec::new()
+    };
+    #[cfg(windows)]
+    let mut events = show
+        .then(winit::event_loop::EventLoop::new)
+        .transpose()
+        .map_err(|_| presentation::unsupported("event_loop"))?;
     play(
         run,
         budgets,
@@ -557,7 +626,7 @@ pub(super) fn execute<'a>(
             installation,
             owners,
             locals,
-            ticks: Some(ticks),
+            ticks,
             late,
             paced,
             samples,
@@ -565,7 +634,7 @@ pub(super) fn execute<'a>(
         dir,
         sink,
         #[cfg(windows)]
-        None,
+        events.as_mut().map(|events| Window { events, muted }),
     )
 }
 
@@ -605,7 +674,7 @@ fn play<'a>(
     round: Round<'_>,
     dir: &Path,
     sink: Sink,
-    #[cfg(windows)] window: Option<&mut winit::event_loop::EventLoop<()>>,
+    #[cfg(windows)] window: Option<Window<'_>>,
 ) -> Result<()> {
     let Round {
         installation,
@@ -677,6 +746,14 @@ fn play<'a>(
     let result = (|| {
         let (mut peers, ticks) = agree(&mut wire, setup, locals[0], ticks, late)?;
         receipt.agreed = true;
+        // A live Console can join a timed recording. Report its agreed end.
+        if run.requested.is_none()
+            && let Some(ticks) = ticks
+        {
+            run.requested = Some(ticks);
+            run.limits["ticks"] = json!(SCRIPT_TICKS);
+            run.limits["timeout_seconds"] = json!(timed_run_timeout(ticks).as_secs());
+        }
         // A live pair never consumes a timed spectator receipt. Draw only
         // the players' actual views and keep no diagnostic frame history.
         let sink = if ticks.is_some() {
@@ -756,23 +833,25 @@ fn play<'a>(
         let mut trace = matches!(sink, Sink::Rects | Sink::Texture).then(Trace::default);
         let screens: Vec<_> = locals.iter().copied().map(Some).collect();
         #[cfg(windows)]
-        let desktop = window.is_some();
-        #[cfg(not(windows))]
-        let desktop = false;
-        let route = if desktop {
+        let (desktop, route) = match &window {
+            None => (false, audio::Route::Silent),
+            Some(w) if w.muted => (true, audio::Route::Muted),
             // Keep the usual three ticks of device lead. A larger prediction
             // ceiling must not add 125 ms to every sound on a healthy link.
-            crate::audio::Route::Network(WINDOW)
-        } else {
-            crate::audio::Route::Silent
+            Some(_) => (true, audio::Route::Network(WINDOW)),
         };
+        #[cfg(not(windows))]
+        let (desktop, route) = (false, audio::Route::Silent);
         let mut sound = crate::audio::Output::new(&bank, budgets, Some(wire.slot), route, None)?;
         #[cfg(windows)]
         let mute = sound.as_ref().and_then(crate::audio::Output::mute);
         // Ready agrees on the session before init. Wait for every owner to
         // finish loading as well, or a faster Console can spend the whole
         // round at the prediction limit waiting for the last one to start.
-        wire.exchange(Phase::Loaded, &[])?;
+        let mut waiting_for_display = desktop && paced;
+        if !waiting_for_display {
+            wire.exchange(Phase::Loaded, &[])?;
+        }
         if paced {
             wire.nonblocking(true)?;
         }
@@ -802,6 +881,17 @@ fn play<'a>(
                     )));
                 }
             };
+            if waiting_for_display {
+                // Only now has the window opened and uploaded its scene.
+                // Tick zero is sealed. Start its clock here on every display.
+                if !inputs.poll_loaded(&mut wire)? {
+                    return Ok(None);
+                }
+                waiting_for_display = false;
+                realign.set(Some(
+                    Instant::now() - Duration::from_nanos(tick_deadline_ns(0)),
+                ));
+            }
             let tick = game.frame();
             let predict = late.map(i32::from) == Some(tick);
             let packet = if !inputs.sent {
@@ -963,9 +1053,9 @@ fn play<'a>(
             Ok(Some((run.forward - 1, (previous, current, predict))))
         };
         #[cfg(windows)]
-        if let Some(events) = window {
+        if let Some(window) = window {
             presentation::peer(
-                events,
+                window.events,
                 display.take().unwrap(),
                 budgets,
                 presentation::Peer {

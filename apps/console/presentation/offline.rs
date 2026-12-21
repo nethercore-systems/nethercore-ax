@@ -143,17 +143,14 @@ impl Peer<'_> {
                 debug_assert_eq!(shown, tick - 1);
                 return Ok(Some((shown, step, Paint::Request)));
             }
-            if self.realign.get().is_some() {
-                // Stop this catch-up burst before sampling against the old clock.
+            let last = Some(tick + 1) == self.end_frame;
+            let required = last || step.2 || step.0.is_some();
+            // Stop this burst before the next sample, without forcing a
+            // minimized window to present an ordinary frame.
+            if !required && self.realign.get().is_some() {
                 return Ok(Some((tick, step, Paint::Request)));
             }
-            let last = Some(tick + 1) == self.end_frame;
-            if let Some(draw) = redraw(
-                tick,
-                elapsed,
-                start.elapsed(),
-                last || step.2 || step.0.is_some(),
-            ) {
+            if let Some(draw) = redraw(tick, elapsed, start.elapsed(), required) {
                 return Ok(Some((tick, step, draw)));
             }
             latest = Some((tick, step, Paint::Request));

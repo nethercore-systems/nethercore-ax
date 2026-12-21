@@ -552,6 +552,7 @@ fn every_redraw() {
         (9, true, Some(7), false),
         (2, true, Some(0), false),
         (1, false, None, false),
+        (1, true, None, false),
         (9, false, Some(7), true),
         (9, true, Some(7), true),
     ] {
@@ -604,6 +605,9 @@ fn every_redraw() {
             }),
         };
         let mut tick = 0;
+        if count == 1 {
+            peer.realign.set(Some(Instant::now()));
+        }
         let mut elapsed = Duration::from_millis(730);
         let mut redraws = 0;
         let mut replacements = 0;
@@ -632,7 +636,17 @@ fn every_redraw() {
                 assert!(frame <= late.unwrap());
             }
             tick = frame + 1;
-            if peer.end_frame.is_none() {
+            if count == 1 {
+                // A hidden window may skip the first live frame. A recording
+                // ending at that same boundary still owes its final frame.
+                assert!(
+                    draw == if recorded {
+                        Paint::Required
+                    } else {
+                        Paint::Request
+                    }
+                );
+            } else if peer.end_frame.is_none() {
                 assert!(draw != Paint::Required);
             }
             if draw != Paint::Yield {
