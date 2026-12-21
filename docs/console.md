@@ -71,7 +71,13 @@ In `[scene.fields]` in `ax.toml`, use `amount = "number"` for a number without r
 
 Put `title = "Dusk ROAD"` at the top of `ax.toml`, before any table. Use one nonblank line. Reopen the project after editing the file outside Workshop. Save and export as usual. Drop the ROM into Workshop to see the title with the filename. Run `ax-devkit inspect rom game.axrom` to see the full UTF-8 title.
 
-The Console shows the title on selection and in Recent, even after you open the file under another name. It uses the filename when the title is absent. The launcher displays up to 49 characters with its built-in font. The title has no role in choosing modes, seats or saves. Changing it changes the exported bytes, so use the new ROM on all peers and make fresh recordings. Renaming the same file keeps its identity.
+The Console shows the title on selection and in **My games**, even after you open the file under another name. It uses the filename when the title is absent. The launcher displays up to 49 characters with its built-in font. The title has no role in choosing modes, seats or saves. Changing it changes the exported bytes, so use the new ROM on all peers and make fresh recordings. Renaming the same file keeps its identity.
+
+### My games on Windows
+
+Start a local game or reach confirmed play as host to remember its file. Console stores the title, full cartridge digest and local path under `%LOCALAPPDATA%\Nethercore\AX\Library`. It leaves that file in place. Use **Manage** and select the game to forget it. Reopening a local export after a rebuild uses the new version.
+
+An invited player can choose **Play once** or **Save to library and play**. Saved games live in the same folder. When two entries have the same name, the list and deletion prompt show the first 12 digits of each build's SHA-256. **Manage** asks before deleting a saved game. If a saved game is missing or changed, you can play another exact copy to repair it or receive it again from the host. It checks the full digest before reusing a file, even when the title matches. If the library is unavailable, you can still play. Invites, player names, session settings and saves stay out of the library.
 
 ### Starting from one cartridge
 
@@ -555,7 +561,7 @@ if ($replay.ExitCode -ne 0) { throw 'Playback failed. Check replay/report.json.'
 
 ## Local controls on Windows
 
-Open a cartridge in Console and choose **Controls**. Select **More** to page through longer lists. With multiple players, choose **Assign controllers** and select two players to exchange their devices. **Show online controls** narrows the list to seats on this PC. A guest with several seats can swap control sets during game review, before the download. The primary set includes the keyboard. These preferences stay on this Console until you close it and apply only to live input. Local controls start when the game gets focus. Release held buttons first and move the pointer inside the window. In a [private playtest](peer-input.md#private-playtests), press **F8** when ready. The round waits for every Console to do this with all required pads connected. For a timed recording, the existing `--split-kbm` flag uses the same assignments. The game chooses its own views.
+Open a cartridge in Console and choose **Controls**. Select **More** to page through longer lists. With multiple players, choose **Assign controllers** and select two players to exchange their devices. **Show online controls** narrows the list to seats on this PC. A guest with several seats can swap control sets during game review, before the download. The primary set includes the keyboard. These preferences stay on this Console until you close it and apply only to live input. Local controls start when the game gets focus. Release held buttons first and move the pointer inside the window. In a [private playtest](peer-input.md#private-playtests), press **Enter** or **F8** when ready. The round waits for every Console to do this with all required pads connected. For a timed recording, the existing `--split-kbm` flag uses the same assignments. The game chooses its own views.
 
 Try **Inputs** in Workshop or run `ax-devkit copy pulse arena` and `ax-devkit play arena staged`. In Pulse, player one steers with WASD, aims with the arrows, fires with Space or left mouse and guards with E or right mouse. Player two uses the left and right sticks, South and East. Guard to block a shot, release and fire back.
 

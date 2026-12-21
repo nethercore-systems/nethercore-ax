@@ -510,6 +510,7 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
             &WindowEvent::CursorEntered {
                 device_id: DeviceId::dummy(),
             },
+            false,
         )
         .unwrap();
         for tick in 0..13 {

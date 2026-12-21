@@ -11,7 +11,7 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 
 **Playing?** Open a trusted `.axrom` in [Nethercore AX Console for Windows](#open-nethercore-ax-console-on-windows). That’s the only game file you need.
 
-**Invited to a [private playtest](docs/peer-input.md#private-playtests)?** Open the matching Windows Console and select **Join playtest**. Paste the private invitation, verify the host and review the build before accepting. Console receives the game directly from the developer.
+**Invited to a [private playtest](docs/peer-input.md#private-playtests)?** Open the matching Windows Console and select **Join playtest**. Paste the private invitation, verify the host and review the build before accepting. Console can receive the game directly from the host or reuse a matching local copy.
 
 **Making a game?** With DevKit and the matching Console, [list examples, play the Windows pickup round and change its score](docs/console.md#play-and-copy-staged-examples). No checkout or build tools needed. Open a project or copy an example in [Workshop](docs/console.md#export-from-workshop-on-windows). The public playtest download includes only Console.
 
@@ -29,7 +29,7 @@ To [play with friends](docs/peer-input.md#private-playtests), check the seats an
 
 For [testing multiple windows on one PC](docs/peer-input.md#host-and-join-on-windows-260), select a multiplayer mode. Adjust **Network seats** for three or more players. Open **Advanced** and choose **Test in … windows on this PC**. In each new Console, open the same ROM and choose **Join**.
 
-The trusted [System](docs/adr/0010-application-lifecycle.md) menu remembers up to six successfully started cartridges until Console closes. Reset reopens the selected cartridge and checks its contents. If you replaced or moved the file, open it again from the menu. Neither reset nor return writes saves. For scripts, [wait for Console and check its exit code](docs/console.md#wait-for-console-on-windows). Contributors can [verify the two applications](docs/console.md#check-the-distribution) separately.
+**My games** remembers local games by path. Invited guests can keep a copy or play once. Use **Manage** to remove a game. Forgetting a local game leaves the original in place. See [the library](docs/console.md#my-games-on-windows) for storage details. Reset reopens the selected cartridge and checks its contents. If you replaced or moved the file, open it again from the menu. Neither reset nor return writes saves. For scripts, [wait for Console and check its exit code](docs/console.md#wait-for-console-on-windows). Contributors can [verify the two applications](docs/console.md#check-the-distribution) separately.
 
 For a single-file build with the MSVC runtime linked statically, run from the repository root in Git Bash on Windows:
 

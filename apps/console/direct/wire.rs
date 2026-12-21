@@ -61,6 +61,8 @@ enum Links {
 
 pub struct Wire {
     links: Links,
+    // Ephemeral labels for the invited ready screen, outside the match context.
+    pub(crate) roster: Vec<String>,
     pub local: Endpoint,
     pub slot: u8,
     sent: usize,
@@ -278,6 +280,7 @@ impl Wire {
     fn new(links: Links, local: Endpoint, slot: u8, started: Instant) -> Self {
         Self {
             links,
+            roster: Vec::new(),
             local,
             slot,
             sent: 0,

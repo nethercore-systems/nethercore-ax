@@ -39,7 +39,7 @@ return function(s, game, choices, line, rows, event, x, y)
         line('return', 'Cancel', 200)
         if event == 'Paste' then return 'paste_'..field end
         if event == 'ClearField' then
-            s.text, s.warning = {''}, nil
+            s.text, s.warning, s.focus = {''}, nil, 'save'
             return nil
         elseif event == 'Backspace' then
             if s.warning then s.warning = nil elseif #s.text > 1 then s.text[#s.text] = nil end
@@ -145,6 +145,7 @@ return function(s, game, choices, line, rows, event, x, y)
         local index = if list == 'modes' then choices.starts[action] else choices.starts[choices.mode] + action - 1
         start(nil)
         s.focus = if list == 'modes' then 'layouts' else 'modes'
+        if action == (if list == 'modes' then choices.mode else choices.layout) then return nil end
         return index
     else
         start(action)

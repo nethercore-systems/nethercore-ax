@@ -88,6 +88,7 @@ type Step<'a> = dyn FnMut(PeerFrame<'_>, Screen) -> Result<Option<(i32, Views)>>
 
 pub(crate) struct Peer<'a> {
     pub ready_route: Option<&'static str>,
+    pub roster: &'a [String],
     pub slots: &'a [u8],
     pub schema: &'a ActionSchema,
     pub end_frame: Option<i32>,

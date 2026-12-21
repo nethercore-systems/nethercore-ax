@@ -234,9 +234,10 @@ impl ApplicationHandler for Desktop<'_> {
                         KeyCode::Escape => "Escape",
                         KeyCode::Backspace => "Backspace",
                         _ if event.text_with_all_modifiers() == Some("\x16") => "Paste",
-                        _ if event.text.as_deref().is_some_and(|s| {
-                            matches!(s.as_bytes(), [b'a'..=b'z' | b'-' | b'_'])
-                        }) =>
+                        _ if event
+                            .text
+                            .as_deref()
+                            .is_some_and(|s| matches!(s.as_bytes(), [b' '..=b'~'])) =>
                         {
                             event.text.as_deref().unwrap()
                         }
@@ -383,6 +384,10 @@ fn run(path: Option<PathBuf>) -> Result<()> {
         idle: None,
         result: Ok(()),
     };
+    #[cfg(windows)]
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        desktop.menu.open_library(std::path::Path::new(&base));
+    }
     if let Some(path) = path
         && let Err(message) = desktop.menu.select(path)
     {

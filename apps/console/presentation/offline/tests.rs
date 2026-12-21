@@ -376,6 +376,7 @@ fn peer_progress() {
     // Mark the boundary here; direct_peer independently proves restoration.
     let mut peer = Peer {
         ready_route: None,
+        roster: &[],
         realign: &Default::default(),
         slots: &[1],
         schema: &schema,
@@ -583,6 +584,7 @@ fn every_redraw() {
         let mut waits = 0;
         let mut peer = Peer {
             ready_route: None,
+            roster: &[],
             realign: &Default::default(),
             slots: if multi { &[2] } else { &[1] },
             schema: &schema,

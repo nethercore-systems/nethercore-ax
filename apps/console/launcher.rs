@@ -19,6 +19,8 @@ type Result<T, E = &'static str> = std::result::Result<T, E>;
 pub struct SystemFailure;
 
 #[cfg(windows)]
+mod library;
+#[cfg(windows)]
 mod room;
 mod settings;
 use settings::Preset;
@@ -30,6 +32,9 @@ const SOURCE: &str = concat!(
     "\nend)()\n",
     "local settings = (function()\n",
     include_str!("launcher/settings.luau"),
+    "\nend)()\n",
+    "local players = (function()\n",
+    include_str!("launcher/players.luau"),
     "\nend)()\n",
     include_str!("launcher.luau")
 );
@@ -47,11 +52,8 @@ fn extension(path: &Path, ext: &str) -> bool {
     path.extension()
         .is_some_and(|s| s.eq_ignore_ascii_case(ext))
 }
-fn file(path: &Path, ext: &str) -> Result<File> {
+fn local_path(path: &Path) -> Result<PathBuf> {
     let error = "Choose a regular local file.";
-    if !extension(path, ext) {
-        return Err(error);
-    }
     let path = std::path::absolute(path).map_err(|_| error)?;
     #[cfg(windows)]
     {
@@ -88,8 +90,12 @@ fn file(path: &Path, ext: &str) -> Result<File> {
             }
         }
     }
-    if !fs::symlink_metadata(&path).is_ok_and(|m| launch::regular(&m)) {
-        return Err(error);
+    Ok(path)
+}
+fn file(path: &Path, ext: &str) -> Result<File> {
+    let path = local_path(path)?;
+    if !extension(&path, ext) || !fs::symlink_metadata(&path).is_ok_and(|m| launch::regular(&m)) {
+        return Err("Choose a regular local file.");
     }
     File::open(path).map_err(|_| "Cannot read the file. Check access and try again.")
 }
@@ -106,11 +112,30 @@ pub enum Choice {
     Recording,
 }
 
-// Keep only the short display label when a selection releases its media.
+// Never retain a decoded game or a set of match rules in the library.
 #[derive(Clone)]
 struct Cartridge {
     path: PathBuf,
     label: String,
+    digest: [u8; 32],
+    #[cfg(windows)]
+    downloaded: bool,
+}
+
+impl Cartridge {
+    fn library_label(&self, games: &[Self]) -> String {
+        if games.iter().any(|other| {
+            other.digest != self.digest && other.label.eq_ignore_ascii_case(&self.label)
+        }) {
+            format!(
+                "{:.34}   {}",
+                self.label,
+                super::files::hex(&self.digest[..6])
+            )
+        } else {
+            self.label.clone()
+        }
+    }
 }
 
 pub struct Launcher<'a> {
@@ -118,6 +143,11 @@ pub struct Launcher<'a> {
     vm: HostVm,
     slot: CartridgeSlot<'a, Rom<'a>>,
     recent: Vec<Cartridge>,
+    #[cfg(windows)]
+    library: Option<library::Library>,
+    #[cfg(windows)]
+    save_failed: bool,
+    first: usize,
     selected: Option<Cartridge>,
     digest: [u8; 32],
     setup: Option<(Context, Table)>,
@@ -155,6 +185,11 @@ impl<'a> Launcher<'a> {
             vm,
             slot: CartridgeSlot::new(budgets),
             recent: vec![],
+            #[cfg(windows)]
+            library: None,
+            #[cfg(windows)]
+            save_failed: false,
+            first: 0,
             selected: None,
             digest: [0; 32],
             setup: None,
@@ -198,9 +233,32 @@ impl<'a> Launcher<'a> {
     }
     pub fn select(&mut self, path: PathBuf) -> Result<()> {
         self.back("");
+        let path = std::path::absolute(&path).map_err(|_| "Cannot open this file.")?;
         self.digest = self.load(&path)?;
-        let label = label(&path, self.slot.installed().and_then(Rom::title));
-        self.selected = Some(Cartridge { path, label });
+        let remembered = self.recent.iter().find(|item| item.path == path);
+        #[cfg(windows)]
+        if let Some(item) = remembered
+            && item.downloaded
+            && item.digest != self.digest
+        {
+            self.slot.unload();
+            return Err("Saved copy changed. Join again to replace it.");
+        }
+        let label = label(
+            &path,
+            self.slot.installed().and_then(Rom::title).or_else(|| {
+                remembered
+                    .filter(|p| p.digest == self.digest)
+                    .map(|p| p.label.as_str())
+            }),
+        );
+        self.selected = Some(Cartridge {
+            #[cfg(windows)]
+            downloaded: remembered.is_some_and(|item| item.downloaded),
+            path,
+            label,
+            digest: self.digest,
+        });
         #[cfg(windows)]
         if let Some((digest, index, context)) = &self.invitation.preset
             && digest == &self.digest
@@ -308,17 +366,31 @@ impl<'a> Launcher<'a> {
         self.vm
             .run(|lua| {
                 #[cfg(windows)]
-                let lobby = self.lobby.view(lua)?;
+                let lobby = self.lobby.view(lua, self)?;
                 #[cfg(not(windows))]
                 let lobby = lua.create_table()?;
                 lobby.set("controls", self.controls.as_slice())?;
+                lobby.set("first", self.first)?;
+                lobby.set("total", self.recent.len())?;
+                let page = self
+                    .recent
+                    .iter()
+                    .skip(self.first)
+                    .take(if self.selected.is_none() { 6 } else { 0 });
+                #[cfg(windows)]
+                {
+                    lobby.set("save", self.library.is_some())?;
+                    lobby.set("saveFailed", self.save_failed)?;
+                    lobby.set(
+                        "owned",
+                        page.clone().map(|c| c.downloaded).collect::<Vec<_>>(),
+                    )?;
+                }
                 self.handler.call((
                     event,
                     x,
                     y,
-                    self.recent
-                        .iter()
-                        .map(|p| p.label.as_str())
+                    page.map(|p| p.library_label(&self.recent))
                         .collect::<Vec<_>>(),
                     self.selected.as_ref().map(|p| p.label.as_str()),
                     self.setup.as_ref().map(|s| &s.1),
@@ -363,8 +435,35 @@ impl<'a> Launcher<'a> {
         pick: impl FnOnce(Choice) -> Result<Option<PathBuf>>,
     ) -> Result<bool, SystemFailure> {
         let (request, _) = self.dispatch(event, point)?;
+        #[cfg(windows)]
+        if !request.is_nil() {
+            self.save_failed = false;
+        }
         let selection = match request {
             Value::Nil => return Ok(false),
+            #[cfg(windows)]
+            Value::Table(request)
+                if request.contains_key("player").map_err(|_| SystemFailure)? =>
+            {
+                let index: usize = request.get("player").map_err(|_| SystemFailure)?;
+                let name: String = request.get("name").map_err(|_| SystemFailure)?;
+                self.message = self
+                    .lobby
+                    .set_name(index.checked_sub(1).ok_or(SystemFailure)?, &name)
+                    .err()
+                    .unwrap_or("");
+                return Ok(false);
+            }
+            #[cfg(windows)]
+            Value::Table(request)
+                if self.selected.is_none()
+                    && request.contains_key("remove").map_err(|_| SystemFailure)? =>
+            {
+                let row: usize = request.get("remove").map_err(|_| SystemFailure)?;
+                let index = self.first + row.checked_sub(1).ok_or(SystemFailure)?;
+                self.message = self.remove_game(index).err().unwrap_or("");
+                return Ok(false);
+            }
             Value::Table(request)
                 if request
                     .contains_key("controls")
@@ -406,13 +505,32 @@ impl<'a> Launcher<'a> {
                 return Ok(false);
             }
             Value::Integer(i) if self.selected.is_none() => {
-                let index = (i as usize).checked_sub(1).ok_or(SystemFailure)?;
+                let index = self.first + (i as usize).checked_sub(1).ok_or(SystemFailure)?;
                 let path = self.recent.get(index).ok_or(SystemFailure)?.path.clone();
                 self.select(path).inspect_err(|_| {
+                    #[cfg(windows)]
+                    if self.library.is_none() {
+                        self.recent.remove(index);
+                    }
+                    #[cfg(not(windows))]
                     self.recent.remove(index);
+                    self.first = 0;
                 })
             }
             Value::String(s) => match s.as_bytes().as_ref() {
+                b"next_games" | b"prev_games" if self.selected.is_none() => {
+                    self.first = if s.as_bytes().as_ref() == b"next_games" {
+                        if self.first + 6 < self.recent.len() {
+                            self.first + 6
+                        } else {
+                            0
+                        }
+                    } else {
+                        self.first.saturating_sub(6)
+                    };
+                    self.message = "";
+                    return Ok(false);
+                }
                 #[cfg(windows)]
                 kind @ (b"paste_name" | b"paste_seed" | b"paste_value") => {
                     self.paste_setting(kind, &room::clipboard().unwrap_or_default())?;
@@ -710,15 +828,31 @@ impl<'a> Launcher<'a> {
             ax_core::game::Fault::Invalid(_) => "Check the session, mode and cartridge source.",
             _ => "Game failed to start. Check cartridge and session.",
         })?;
-        self.remember_selection();
+        self.remember_selection(None);
         Ok((game, schema))
     }
-    fn remember_selection(&mut self) {
-        if let Some(selected) = &self.selected {
-            self.recent.retain(|p| p.path != selected.path);
-            self.recent.insert(0, selected.clone());
-            self.recent.truncate(6);
+    fn remember_selection(&mut self, _offered: Option<&[u8]>) {
+        if let Some(selected) = self.selected.clone() {
+            #[cfg(windows)]
+            let selected = if let Some(lib) = &self.library {
+                let saved = lib.saved_copy(&selected, _offered);
+                let item = saved.as_ref().unwrap_or(&selected);
+                self.save_failed = lib.remember(item, &selected.path, &self.recent).is_err();
+                if saved.is_some() {
+                    self.recent.retain(|p| p.path != selected.path);
+                }
+                saved.unwrap_or(selected)
+            } else {
+                selected
+            };
+            self.remember(selected);
         }
+    }
+    fn remember(&mut self, game: Cartridge) {
+        self.recent
+            .retain(|p| p.path != game.path && p.digest != game.digest);
+        self.recent.insert(0, game);
+        self.first = 0;
     }
     #[cfg(windows)]
     pub fn media(

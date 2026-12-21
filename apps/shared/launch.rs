@@ -60,7 +60,7 @@ pub const WINDOW: usize = 3;
 pub const REPLAY_WINDOWS: std::ops::RangeInclusive<usize> = 2..=ax_core::MAX_PREDICTION;
 pub const INPUT_DELAY: usize = 0;
 
-pub fn file_hash(file: fs::File) -> io::Result<sha2::digest::Output<Sha256>> {
+pub fn file_hash(file: impl io::Read) -> io::Result<sha2::digest::Output<Sha256>> {
     let mut reader = ax_core::peer::Hashed(file, Sha256::new());
     io::copy(&mut reader, &mut io::sink())?;
     Ok(reader.1.finalize())
