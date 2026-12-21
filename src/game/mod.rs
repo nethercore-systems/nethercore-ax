@@ -399,8 +399,8 @@ impl Game {
     pub const MAX_WATCH_TICKS: u16 = u16::MAX;
     /// Base allowance for load, init and diagnostic observation.
     pub const BASE_WORK: u32 = 10_000;
-    pub const UPDATE_WORK: u32 = 15_000;
-    pub const DRAW_WORK: u32 = 25_000;
+    pub const UPDATE_WORK: u32 = 25_000;
+    pub const DRAW_WORK: u32 = 40_000;
     pub const QUERY_BYTES: usize = crate::host::QUERY_BYTES;
     pub const WATCHDOG: Duration = crate::host::FIXTURE_WATCHDOG;
 

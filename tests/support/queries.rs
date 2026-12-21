@@ -89,7 +89,7 @@ fn admission_and_recovery() {
     // The four masked rays pay 128 each plus 10 for each decoded box and
     // one for its filter. Dropping one box per call buys 4 * 11 loop edges.
     // The other 457 units cover the two seats and Luau interrupts.
-    let at = 15_000 - 457 - 4 * (128 + 16 * 11);
+    let at = Game::UPDATE_WORK - 457 - 4 * (128 + 16 * 11);
     let smaller = at + 4 * 11;
     let fewer = full.replace("for i=1,4", "t[16]=nil; for i=1,4");
     // Two simultaneous bank shots and both remaining segments. All 25
@@ -223,42 +223,57 @@ fn admission_and_recovery() {
         for i=1,16 do t[i] = {"ball",i,1,{1,0},1} end
         assert(ax.query({"contact",2,{0,0},1,{0,0},t,0,{},0})[1] == nil)
     "#;
+    let salvo_at = Game::UPDATE_WORK - 2_182;
+    let before_balls = Game::UPDATE_WORK - 760;
     for (name, body, exit) in [
         ("control", "for i=1,4000 do end", 0),
-        ("wrong-type", "for i=1,120 do ax.query(false) end", 4),
+        ("wrong-type", "for i=1,200 do ax.query(false) end", 4),
         ("ball-control", ball_batch, 0),
         ("driving", driving, 0),
+        (
+            "twelve-drivers",
+            &driving.replace("driver=1,4", "driver=1,12"),
+            0,
+        ),
         ("convoy", convoy, 0),
         (
             "initial-contacts",
             &convoy
                 .replace("{0,1,0}", "{3,1,0}")
-                .replace("{q,q,q,q}", "{q,q,q,q,q,q,q,q}"),
+                .replace("{q,q,q,q}", "{q,q,q,q,q,q,q,q,q,q,q,q}"),
             4,
         ),
         ("crossing", crossing, 0),
         ("grouped-rays", grouped_rays, 0),
         ("rebounds", rebounds, 0),
         ("hull-room", hull_room, 0),
-        ("hull-over", &hull_room.replace("i=1,600", "i=1,1200"), 4),
+        ("hull-over", &hull_room.replace("i=1,600", "i=1,2000"), 4),
         (
             "driving-over",
-            &driving.replace("driver=1,4", "driver=1,12"),
+            &driving.replace("driver=1,4", "driver=1,20"),
             4,
         ),
         ("salvos-retry", &format!("{salvos} {retry}"), 0),
-        ("salvos-at", &format!("for i=1,12818 do end; {salvos}"), 0),
-        ("salvos-over", &format!("for i=1,12819 do end; {salvos}"), 4),
+        (
+            "salvos-at",
+            &format!("for i=1,{salvo_at} do end; {salvos}"),
+            0,
+        ),
+        (
+            "salvos-over",
+            &format!("for i=1,{} do end; {salvos}", salvo_at + 1),
+            4,
+        ),
         (
             // The 16 masked balls must pay for validation and filtering.
             "ball-work",
-            &format!("for i=1,14240 do end; {ball_batch}"),
+            &format!("for i=1,{before_balls} do end; {ball_batch}"),
             4,
         ),
         (
             "ball-empty",
             &format!(
-                "for i=1,14240 do end; {}",
+                "for i=1,{before_balls} do end; {}",
                 ball_batch.replace(",t,", ",{},")
             ),
             0,
@@ -273,7 +288,6 @@ fn admission_and_recovery() {
             &format!("for i=1,{} do end; {fewer}", smaller + 1),
             4,
         ),
-        ("over", &format!("for i=1,13500 do end; {full}"), 4),
         ("fresh", full, 0),
     ] {
         c.export(
@@ -300,7 +314,7 @@ fn admission_and_recovery() {
                     r["detail"]
                         .as_str()
                         .unwrap()
-                        .starts_with("ax.query (requests 8, targets 25) needs at least ")
+                        .starts_with("ax.query (requests 12, targets 25) needs at least ")
                 );
             }
         }

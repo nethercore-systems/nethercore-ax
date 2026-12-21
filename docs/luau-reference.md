@@ -367,7 +367,7 @@ if age >= 0 and age < 48 then
 end
 ```
 
-Declare `chip` as a small fragment mesh. The same record drives the flash and fragments on both cameras. Correction replays update, so a retracted hit leaves no emitter to stop. Each source rectangle adds four mesh work units. The Luau calculations and each submission also share the 25,000 work units per view. Check `graphics.last_frame.draw_work` and `blended_instances` with `check-texture`.
+Declare `chip` as a small fragment mesh. The same record drives the flash and fragments on both cameras. Correction replays update, so a retracted hit leaves no emitter to stop. Each source rectangle adds four mesh work units. The Luau calculations and each submission also share the 40,000 work units per view. Check `graphics.last_frame.draw_work` and `blended_instances` with `check-texture`.
 
 The default `blend="alpha"` covers the background in proportion to the final opacity. With `blend="additive"`, opacity scales the light added to the background. A spark behind smoke looks dimmer. A solid wall hides both.
 

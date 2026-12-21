@@ -1524,8 +1524,8 @@ fn collected_updates_or_terminal_fault() {
     assert_eq!(ok["result"], score(2, 7));
     assert_eq!(ok["limits"]["vm_heap_bytes"], 8 << 20);
     assert_eq!(ok["limits"]["base_work"], 10_000);
-    assert_eq!(ok["limits"]["work_per_update"], 15_000);
-    assert_eq!(ok["limits"]["work_per_view"], 25_000);
+    assert_eq!(ok["limits"]["work_per_update"], 25_000);
+    assert_eq!(ok["limits"]["work_per_view"], 40_000);
     // The same pressure before init has no post-collection measurement.
     c.export(
         PROJECT,
@@ -1549,7 +1549,7 @@ fn collected_updates_or_terminal_fault() {
     assert!(load.get("luau_bytes").is_none());
     for (reason, body) in [
         ("memory_budget", "x=x..x"),
-        ("work_budget", "for i=1,15000 do end"),
+        ("work_budget", "for i=1,25000 do end"),
     ] {
         c.export(
             PROJECT,

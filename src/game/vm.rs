@@ -1238,8 +1238,8 @@ return {
             ("load", 10_000),
             ("init", 10_000),
             ("observe", 10_000),
-            ("update", 15_000),
-            ("draw", 25_000),
+            ("update", Game::UPDATE_WORK),
+            ("draw", Game::DRAW_WORK),
         ] {
             vm.protected(phase, units, |_| {})?;
             assert_eq!(
