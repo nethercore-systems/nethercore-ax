@@ -1264,8 +1264,8 @@ pub fn execute(
                 {
                     diagnostic.push_str(&format!("\n{message}"));
                 }
-                if status.code() == Some(4)
-                    && let Some(message) = game_fault(&report, &rom, tests.build.source_map())
+                if let Some(message) =
+                    game_diagnostic(&report, status, &rom, tests.build.source_map())
                 {
                     diagnostic.insert_str(0, &format!("{message}\n"));
                 }

@@ -57,15 +57,33 @@ fn hash(data: &[u8]) -> String {
 
 // Resolve only against the exact linked source staged for this child. Neither
 // current editor contents nor a location supplied in a guest string is trusted.
-fn game_fault(report: &serde_json::Value, rom: &str, map: &SourceMap) -> Option<String> {
-    if report["version"] != 1
-        || report["exit"] != 4
+fn game_diagnostic(
+    report: &serde_json::Value,
+    status: ExitStatus,
+    rom: &str,
+    map: &SourceMap,
+) -> Option<String> {
+    let exit = status.code()?;
+    if report["version"] != 1 || report["exit"] != exit || report["identity"]["rom_sha256"] != rom {
+        return None;
+    }
+    let cause = report["detail"].as_str()?;
+    if cause.is_empty() || cause.len() > 252 || cause.chars().any(char::is_control) {
+        return None;
+    }
+    if exit == 5
+        && report["status"] == "host_fault"
+        && report["reason"] == "watchdog"
+        && report["field"] == "game"
+    {
+        return Some(cause.to_owned());
+    }
+    if exit != 4
         || report["status"] != "guest_fault"
         || !matches!(
             report["reason"].as_str(),
             Some("guest_error" | "work_budget" | "memory_budget")
         )
-        || report["identity"]["rom_sha256"] != rom
     {
         return None;
     }
@@ -78,10 +96,6 @@ fn game_fault(report: &serde_json::Value, rom: &str, map: &SourceMap) -> Option<
         "update" | "draw" => format!("{phase} tick {}", report["failed_tick"].as_i64()?),
         _ => return None,
     };
-    let cause = report["detail"].as_str()?;
-    if cause.is_empty() || cause.len() > 252 || cause.chars().any(char::is_control) {
-        return None;
-    }
     if phase == "load" && report["game_line"].is_null() && report["reason"] != "guest_error" {
         return Some(cause.to_owned());
     }
@@ -411,11 +425,11 @@ impl Console {
         }
         if !status.success() {
             let message = self.source.as_ref().and_then(|(rom, map)| {
-                if status.code() != Some(4) {
+                if !matches!(status.code(), Some(4 | 5)) {
                     return None;
                 }
                 let data = input(&self.dir, &self.receipt, launch::REPORT_LIMIT).ok()?;
-                game_fault(&serde_json::from_slice(&data).ok()?, rom, map)
+                game_diagnostic(&serde_json::from_slice(&data).ok()?, status, rom, map)
             });
             return Err(Error::Child(status, receipt, message));
         }

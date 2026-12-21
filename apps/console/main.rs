@@ -873,7 +873,18 @@ impl<'a> Run<'a> {
         }
         let mut updates = 0;
         let mut stalled = 0;
-        let fail = |reason, frame| Failure::host(reason, "game").phase("update").at(frame);
+        let fail = |reason, frame| {
+            let failure = Failure::host(reason, "game").phase("update").at(frame);
+            if reason == "watchdog" {
+                failure.detail(format!(
+                    "Total drive time {:.3} s reached the {} s limit for the whole run.",
+                    origin.elapsed().as_secs_f64(),
+                    timeout.as_secs(),
+                ))
+            } else {
+                failure
+            }
+        };
         while self.forward < i32::from(ticks) {
             let due = match &mut feed {
                 #[cfg(windows)]
@@ -1198,7 +1209,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
     if let Err(failure) = &mut result
         && matches!(
             failure.reason,
-            "guest_error" | "work_budget" | "memory_budget"
+            "guest_error" | "work_budget" | "memory_budget" | "watchdog"
         )
         && let Some((line, cause)) = run.diagnostics.take()
     {
@@ -1387,8 +1398,7 @@ fn main() -> ExitCode {
                         | "invalid_roster"
                         | "unsafe_path"
                 ) || launch::replay_diagnostic(e.reason)
-                    || e.reason == "memory_budget"
-                        && e.phase == "load"
+                    || (e.reason == "watchdog" || e.reason == "memory_budget" && e.phase == "load")
                         && matches!(args.as_slice(), [.., flag, _] if flag == "--out")
                     || e.reason == "work_budget" && matches!(e.phase, "draw" | "update"))
             {
