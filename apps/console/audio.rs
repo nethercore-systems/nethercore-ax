@@ -35,17 +35,12 @@ impl<'a> Output<'a> {
     pub fn new(
         rom: &'a SoundBank<'a>,
         budgets: &'a Budgets,
-        local: Option<u8>,
+        slot: Option<u8>,
         route: Route,
-        plan: Option<Plan>,
     ) -> Result<Option<Self>> {
         if !rom.has_audio() {
-            if plan.is_some() {
-                return Err(Failure::input("no_samples", "audio"));
-            }
             return Ok(None);
         }
-        let slot = plan.as_ref().and_then(|p| p.slot).or(local);
         let lead = match route {
             Route::Live | Route::Playback => Some(0),
             Route::Network(window) => Some(window),
@@ -58,25 +53,13 @@ impl<'a> Output<'a> {
                 device::BUFFER_BYTES
             } else {
                 0
-            }
-            + plan.as_ref().map_or(0, Plan::bytes);
-        let mut work = budgets
-            .reserve(Pool::Temporary, bytes)
-            .map_err(|_| {
-                let failure = Failure::host("audio_memory", "audio");
-                if plan.is_some() {
-                    failure.detail(format!(
-                        "Mixing and capture need {bytes} bytes of temporary memory. Use a shorter audio interval within the same run."
-                    ))
-                } else {
-                    failure
-                }
-            })?;
-        // Check the full mix and export up front. The WAV does not exist
-        // during play, so confirmed cameras can use that staging space.
-        if let Some(plan) = &plan {
-            work.shrink_to(bytes - plan.wav_bytes());
-        }
+            };
+        let work = budgets.reserve(Pool::Temporary, bytes).map_err(|_| {
+            let available = budgets.remaining(Pool::Temporary);
+            Failure::host("audio_memory", "audio").detail(format!(
+                "The mixer alone needs {bytes} temporary bytes. Only {available} remain. Shortening the recording won't help."
+            ))
+        })?;
         let mixer = Mixer::new(rom, slot, budgets)?;
         let device = lead.and_then(|ticks| Device::open(ticks, route == Route::Playback));
         Ok(Some(Self {
@@ -85,9 +68,18 @@ impl<'a> Output<'a> {
             slot,
             device,
             route,
-            capture: plan.map(capture::Capture::new),
+            capture: None,
             _work: work,
         }))
+    }
+
+    pub fn record(&mut self, plan: Plan, run: &mut Run<'_>) -> Result<()> {
+        self.capture = Some(capture::Capture::new(
+            plan,
+            self.budgets,
+            &mut run.limits["audio"],
+        )?);
+        Ok(())
     }
 
     pub fn mute(&self) -> Option<Mute> {
@@ -146,7 +138,7 @@ impl<'a> Output<'a> {
             return Err(Failure::host("music_decode", "audio"));
         }
         if let Some(capture) = self.capture {
-            capture.finish(self.budgets, dir, run)?
+            capture.finish(dir, run)?
         }
         Ok(())
     }
@@ -187,7 +179,7 @@ fn cue_desk_can_unload_mid_crossfade_and_play_again() {
     for chunk in [FRAMES, 31] {
         slot.read_rom(cart.bytes(), None).unwrap();
         let rom = slot.installed().unwrap();
-        let open = || Output::new(rom.audio(), &budgets, None, Route::Silent, None);
+        let open = || Output::new(rom.audio(), &budgets, None, Route::Silent);
         let available = budgets.remaining(Pool::Resident);
         if required > 0 {
             let hold = budgets

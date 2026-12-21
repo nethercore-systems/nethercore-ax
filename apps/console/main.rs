@@ -627,15 +627,20 @@ impl<'a> Run<'a> {
             let mut sound = audio::Output::new(
                 rom.audio(),
                 budgets,
-                listener,
+                plan.as_ref().and_then(|p| p.slot).or(listener),
                 match route {
                     Some(audio::Route::Live) if self.sender.is_some() => {
                         audio::Route::Network(window)
                     }
                     _ => route.unwrap_or(audio::Route::Silent),
                 },
-                plan,
             )?;
+            if let Some(plan) = plan {
+                sound
+                    .as_mut()
+                    .ok_or_else(|| Failure::input("no_samples", "audio"))?
+                    .record(plan, self)?;
+            }
             // Export replay pictures offline, even for a paced recording.
             // An explicit listener still needs the live clock.
             let offline =
@@ -698,7 +703,6 @@ impl<'a> Run<'a> {
                     } else {
                         audio::Route::Live
                     }),
-                    None,
                 )?;
                 desktop.set_audio(sound.as_ref());
                 let driven = if playback {
@@ -1305,6 +1309,7 @@ AUDIO is --audio START..END or --audio PLAN.toml for mix.wav and cues.tsv,
 --mute to mix silently or --listen for paced playback on the default device.
 Try --audio 0..15 for the first 15 ticks. A numeric range takes precedence
 over a file of the same name. Audio capture never opens a device.
+See limits.audio.max_capture_ticks in report.json for this run's audio capacity.
 For a soundtrack and a checked rematch, try ax-devkit copy cue band,
 then ax-devkit test band --scenario encore. Open case-0/mix.wav.
 Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).

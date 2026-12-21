@@ -62,6 +62,19 @@ pub fn publish_parts<'a>(
     name: &str,
     parts: impl IntoIterator<Item = &'a [u8]>,
 ) -> io::Result<()> {
+    publish_with(dir, name, |file| {
+        for part in parts {
+            file.write_all(part)?;
+        }
+        Ok(())
+    })
+}
+
+pub fn publish_with(
+    dir: &Path,
+    name: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let stage = dir.join(format!("{name}.partial"));
     // Keep the failed operation and OS error without exposing a host path.
     let context = |op: &'static str| {
@@ -69,9 +82,7 @@ pub fn publish_parts<'a>(
     };
     let mut file = File::create_new(&stage).map_err(context("create staging file for"))?;
     let result = (|| {
-        for part in parts {
-            file.write_all(part).map_err(context("write"))?;
-        }
+        write(&mut file).map_err(context("write"))?;
         file.sync_all().map_err(context("sync"))?;
         drop(file);
         // Publish the complete bytes without replacing even a concurrent collision.
