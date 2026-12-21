@@ -716,8 +716,9 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
             elseif material then
                 for key, value in next, material do
                     if key == "base_map" or key == "orm" or key == "normal" or key == "emissive_map" then
-                        assert((asset[4] or 1) == 1, "model parts own their image layers")
-                        assert(integer(value, 1, imageCount) and value <= 65535, "unknown mesh image")
+                        if (asset[4] or 1) ~= 1 or not integer(value, 1, imageCount) or value > 65535 then
+                            record("map", id, key, value, imageCount, asset[4] or 1)
+                        end
                     elseif key == "vertex_color" then
                         assert(type(value) == "boolean")
                     elseif key == "blend" then

@@ -596,6 +596,17 @@ class MaterialImport(unittest.TestCase):
             self.assertEqual(error['phase'], 'draw')
             self.assertIn("unknown clip 'turn' on 'pickup'", error['detail'])
             self.assertEqual(error['game_line'], entry[:entry.index(b'clip-1')].count(b'\n') + 1)
+            for name, setting, expected in [
+                ('layer', b'base_map=5', "base_map=5"),
+                ('private', b'normal="private/hidden.png"', "normal=<non-number>"),
+            ]:
+                script.write_bytes(entry.replace(b'nil, if turn', b'{'+setting+b'}, if turn'))
+                export(exe, source, play/'bad.axrom', animated=True)
+                bad = run_pickup(console, play, mode='draw', out=name, cart='bad', code=4)
+                self.assertEqual((bad['reason'], bad['game_line']), ('guest_error', error['game_line']))
+                for field in ['ax.mesh', 'pickup', expected, '1 to 4']:
+                    self.assertIn(field, bad['detail'])
+                self.assertNotIn('hidden.png', bad['detail'])
             for mode in ('run','draw'):
                 result = run_pickup(console,play,mode=mode,out=mode)
                 trace = pickup_trace(result,binary,digest(rom),mode=mode)
@@ -1121,6 +1132,36 @@ def cutout_cells(root, console, exporter):
         for x in (w//4, 3*w//4):
             b,g,r = struct.unpack_from('3B', raw, 4*(w*(h//2)+x))
             assert min(b,g) > 180 and (r == 0 if x < w//2 else r > 180), (b,g,r)
+
+    # Vertex alpha is one throughout the angled card. A cutoff of exactly
+    # one must keep the same pixels as a lower threshold.
+    source = root/'angled'
+    doc = project(source, False)
+    (source/'image0.png').write_bytes(png([(255,255,255,255)]*4))
+    script = source/'main.luau'
+    draw = '''ax.camera("perspective", {0,1,0}, {0,1,-1}, 1,.03,12)
+        ax.light("ambient", {intensity=.5})
+        ax.mesh("pickup", {1.1,0,.75,0,1.3,0,0,0,1,0,1,-.9})'''
+    script.write_text(script.read_text().replace('ax.mesh(0, 0, 0, nil)',draw))
+    for cutoff in (.5,1):
+        doc['materials'][0].update(alphaMode='MASK', alphaCutoff=cutoff)
+        (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
+        subprocess.run([exporter,'export',source,root/'game.axrom'],check=True)
+        name = f'angled-{cutoff}'
+        report = run_pickup(console,root,mode='check-texture',out=name,backend='Vulkan')
+        assert len(report['artifacts']) == 2*len(SIZES)
+        shots = []
+        for item in report['artifacts']:
+            raw = (root/name/item['path']).read_bytes()
+            w,h = item['frame']['size']
+            for x in (w//4, 3*w//4):
+                offset = 4*(w*(h//2)+x)
+                assert raw[offset:offset+4] != raw[:4]
+            shots.append(digest(raw))
+        if cutoff == .5:
+            reference = shots
+        else:
+            assert shots == reference
 
 
 def capture(root, animated=False):

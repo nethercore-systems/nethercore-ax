@@ -324,7 +324,10 @@ fn coverage(s: Surface, f: Factors, sampled: f32, back: bool) -> f32 {
     // fragment entry so FXC can compile textured materials on DX12.
     if back && (f.flags & 2u) != 0u { return 0; }
     if frame.mode == 0 || s.specular < 0 { return 1; }
-    let a = f.opacity * sampled * select(1., s.color.a, (f.flags & 1u) != 0u);
+    // VERTEX_COLOR still tints RGB. For OPAQUE_VERTICES use the known
+    // alpha even at grazing angles and exact cutout thresholds.
+    let vertex_alpha = (f.flags & (1u | 128u)) == 1u;
+    let a = f.opacity * sampled * select(1., s.color.a, vertex_alpha);
     // glTF MASK includes equality, even at a zero cutoff.
     return select(a, step(s.factors.w, a), (f.flags & 8u) != 0u);
 }

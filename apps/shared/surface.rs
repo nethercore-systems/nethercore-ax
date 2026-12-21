@@ -32,6 +32,15 @@ struct LayerAlpha<'a> {
 }
 
 impl Uploaded<'_> {
+    /// Use the same vertex alpha classification for coverage and ordering.
+    /// Interpolating even a constant one can yield a value just below one.
+    pub fn draw_surface(&self, mut paint: Surface) -> Surface {
+        if paint.flags & Surface::VERTEX_COLOR != 0 && !self.footprint.vertex_alpha() {
+            paint.flags |= Surface::OPAQUE_VERTICES;
+        }
+        paint
+    }
+
     pub fn order(
         &self,
         surface: Surface,

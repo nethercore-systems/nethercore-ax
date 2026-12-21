@@ -1088,7 +1088,7 @@ impl<'a> Scene<'a> {
                     {
                         return Err(fault("material"));
                     }
-                    surfaces.push(s);
+                    surfaces.push(retained.part.draw_surface(s));
                 }
                 if let Some([rough, metal, spec]) = draw.standard {
                     let material = Material::standard(color, rough, metal, spec)
@@ -1105,7 +1105,7 @@ impl<'a> Scene<'a> {
                 }
                 surface.glow = s.glow;
                 surface.source = s.source;
-                surfaces.push(surface);
+                surfaces.push(retained.part.draw_surface(surface));
                 Draw::at(offset, material)
             };
             placed.basis = draw.basis;

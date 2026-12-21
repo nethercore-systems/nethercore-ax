@@ -1014,7 +1014,7 @@ impl App {
                         indices.push((index, part, order));
                         draw.basis = basis.to_cols_array();
                         draws.push(draw);
-                        factors.push(surface);
+                        factors.push(uploaded.draw_surface(surface));
                     }
                 }
                 Some(())
