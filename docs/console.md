@@ -247,7 +247,9 @@ Each view gets 40,000 work units (`limits.work_per_view`) for Luau and recording
 
 ### Load cost
 
-In `report.json`, `limits.load.model_nodes` counts prepared model nodes and skin joints, including invisible parts and sockets. `module_work` includes module execution and setup for the session, scene and assets. Count three units per mesh or model declaration, one per model node or skin joint scanned for bindings, one per clip, one per sample and four per music stream. The [read-only hierarchy tables](core-vm.md) are built in separately metered batches before the module runs. Selecting a new model during a correction never constructs those tables.
+Use `ax-devkit check PROJECT OUTPUT` to export and start the cartridge with the project's session. Check `OUTPUT/receipt/report.json` before sharing. A plain export skips Game execution.
+
+In `report.json`, `limits.load.model_nodes` counts prepared model nodes and skin joints, including invisible parts and sockets. `module_work` includes module execution and setup for the session, scene and assets. Count three units per mesh or model declaration, one per clip, one per sample or sky and four per music stream. AX builds [read-only hierarchies](core-vm.md) in separately metered batches before the module runs. Model nodes and skin joints consume Game heap without spending module work a second time. Selecting a new model during a correction never constructs those tables.
 
 To check the scene's share before playing, run `ax-devkit inspect rom game.axrom` and read `scene.load_work`. AX charges one unit for the directory, one per 16 bytes of decoded scene data rounded up, 18 per record and one per property. The host freezes the records as it writes them. A load work refusal reports the scene charge alongside the asset charge.
 

@@ -189,8 +189,8 @@ impl Vm {
         diagnostics: Option<Diagnostics>,
     ) -> Result<Self, Fault> {
         let assets = || rom.into_iter().flat_map(|r| r.declarations());
-        // Count logical declarations, clip keys and the binding scan.
-        // Prepare the immutable rows and name index before Game starts.
+        // The module installs declarations and clip keys. Hierarchy rows
+        // and name lookups are already charged in models::prepare.
         let mut nodes = 0;
         let mut catalog_work = rom.map_or(0, |r| {
             r.samples().len() + 4 * r.audio().music_count() + r.sky_names().count()
@@ -199,17 +199,17 @@ impl Vm {
             catalog_work += 3;
             if let Some(skin) = mesh.skin {
                 nodes += skin.joint_count();
-                catalog_work += skin.joint_count() + skin.clip_count();
+                catalog_work += skin.clip_count();
             }
             if let Some(model) = model {
                 nodes += model.node_count;
-                catalog_work += model.node_count + model.clip_count;
+                catalog_work += model.clip_count;
             }
         }
         let (wrapper, guest) = super::compile::compile(source)?;
         // Prepare immutable presentation metadata outside the guest. The
-        // existing catalog grant bounds total keys before allocation. Each
-        // channel contributes once, within the admitted ROM's resident bytes.
+        // catalog grant bounds total clip keys before allocation. Scans
+        // of admitted nodes and channels are bounded by resident bytes.
         let scene_work = scene.map_or(0, |s| s.work as usize);
         let load_work =
             context.teams.len() * 2 + context.params.len() + scene_work + catalog_work + 1;

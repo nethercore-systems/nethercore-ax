@@ -265,6 +265,8 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
         Some(diagnostics.clone()),
     )
     .unwrap();
+    fs::copy(c.cwd.join("dock/session.json"), c.cwd.join("session.json")).unwrap();
+    let original_module = &c.run("original", "1", "--neutral", 0)["limits"]["load"]["module_work"];
     let view = game.draw(&[Some(1), Some(2)]).unwrap();
     assert_eq!(view.len(), 1);
     assert_eq!(view[0].meshes.len(), 34);
@@ -335,9 +337,20 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
         text.replace("[meshes]", &format!("{declarations}\n[meshes]")),
     )
     .unwrap();
+    // The same module installs each new declaration and its four clip
+    // slots. Its 18 hierarchy rows are metered separately before it runs.
+    fs::remove_file(c.cwd.join("game.axrom")).unwrap();
+    devkit(["export", "dock", "game.axrom"]);
+    let catalog = &c.run("catalog", "1", "--neutral", 0)["limits"]["load"];
+    assert_eq!(
+        catalog["module_work"],
+        original_module.as_u64().unwrap() + 39 * (3 + 4)
+    );
+
     let entry = dock.join("main.luau");
     let check = r#"for i=2,40 do
         local n = ax.nodes("bay"..i)
+        assert(n == ax.nodes("bay"..i) and n ~= ax.nodes("crane"))
         assert(n[n.index.Lamp].parent == n.index.Lower)
     end
 "#;
@@ -361,7 +374,6 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
         check.to_owned() + &source.replace("    ax.canvas(320, 180)", placements),
     )
     .unwrap();
-    fs::copy(dock.join("session.json"), c.cwd.join("session.json")).unwrap();
     fs::remove_file(c.cwd.join("game.axrom")).unwrap();
     devkit(["export", "dock", "game.axrom"]);
     let loaded = &c.run("roster", "1", "--neutral", 0)["limits"]["load"];
@@ -383,6 +395,7 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     .unwrap();
     slot.unload();
     let original_mesh = draw[0]["mesh"].as_u64().unwrap();
+    let original_model = draw[0]["model"].as_u64().unwrap();
     let views = game.draw(&[Some(1)]).unwrap();
     let parts = &views[0].meshes;
     assert_eq!(parts.len(), 3 * 16 + 34);
@@ -396,6 +409,12 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     assert_eq!(
         draw[0]["mesh"],
         original_mesh + work["mesh"].as_u64().unwrap() + 2 * 27
+    );
+    // These controls only change shadow casting and visibility. No local
+    // matrix needs rebuilding, and even hidden parts return the full pose.
+    assert_eq!(
+        draw[0]["model"],
+        original_model + 4 * work["rest"].as_u64().unwrap()
     );
     assert_eq!(game.draw(&[Some(1)]).unwrap(), views);
     drop(game);
