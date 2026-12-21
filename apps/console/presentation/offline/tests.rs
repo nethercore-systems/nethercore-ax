@@ -23,8 +23,6 @@ fn room_switch() {
     }
     fs::copy(pickup.join("room.toml"), source.join("ax.toml")).unwrap();
     fs::copy(pickup.join("room.luau"), source.join("main.luau")).unwrap();
-    let session = root.join("session.json");
-    fs::copy(pickup.join("session.json"), &session).unwrap();
     let a = root.join("a.axrom");
     let b = root.join("b.axrom");
     build(&source).unwrap().publish(&a).unwrap();
@@ -82,11 +80,6 @@ fn room_switch() {
         let mut restart = false;
         menu.select(path.clone()).unwrap();
         menu.event("reset", [-1.; 2], |_| unreachable!()).unwrap();
-        menu.event("Enter", [-1.; 2], |setup| {
-            assert_eq!(setup, Choice::Session);
-            Ok(Some(session.clone()))
-        })
-        .unwrap();
         assert!(menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap());
         menu.play(|launcher, mut game, _| {
             let dir = root.join(format!("{i}-{restart}"));
@@ -167,7 +160,7 @@ fn room_switch() {
         .unwrap();
         menu.back("");
         menu.event("reset", [-1.; 2], |_| unreachable!()).unwrap();
-        assert!(menu.select(session.clone()).is_err());
+        assert!(menu.select(pickup.join("session.json")).is_err());
         for pool in [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics] {
             assert_eq!(budgets.usage(pool).live, 0);
         }
@@ -257,14 +250,30 @@ fn reset_and_switch() {
                 assert!(!menu.event(key, [-1.; 2], |_| unreachable!()).unwrap());
             }
         }
-        assert!(
-            !menu
-                .event("Enter", [-1.; 2], |s| {
-                    assert_eq!(s, Choice::Session);
-                    Ok(Some(setup.clone()))
-                })
-                .unwrap()
-        );
+        // Use a fixed seed to compare views across different plays.
+        if sprint {
+            assert_eq!(menu.slots(), 1);
+            menu.owner = 1;
+            assert!(menu.button("friends").is_none());
+            menu.click("mode", None);
+            assert!(menu.button("join").is_some());
+            menu.owner = 0;
+            menu.select(path.clone()).unwrap();
+            menu.click("friends", None);
+            assert_eq!(menu.slots(), 2);
+            menu.click("return", None);
+            assert_eq!(menu.slots(), 1);
+            menu.click("friends", None);
+            assert_eq!(menu.slots(), 2);
+            assert!(!menu.event("Escape", [-1.; 2], |_| unreachable!()).unwrap());
+            assert_eq!(menu.slots(), 1);
+            menu.click("friends", None);
+            menu.click("lan_share", None);
+            menu.click("lan_leave", None);
+            assert_eq!(menu.slots(), 1);
+        }
+        menu.click("advanced", None);
+        menu.click("session", Some(setup));
         assert!(menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap());
         let mut launches = 0;
         menu.play(|menu, game, schema| {

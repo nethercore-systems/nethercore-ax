@@ -435,6 +435,7 @@ impl Game {
         delivery: Delivery,
         diagnostics: Option<Diagnostics>,
     ) -> Result<Self, Fault> {
+        let context = rom.resolve_params(context);
         let mut selected = context.check_mode(rom.contract_version(), None);
         rom.visit_modes(|mode| {
             if mode.id == context.mode {
@@ -446,7 +447,7 @@ impl Game {
 
         let scene = rom.scene().map_err(|e| Fault::Host(e.to_string()))?;
         Self::launch(
-            context,
+            &context,
             rom.source(),
             delivery,
             scene.as_ref(),

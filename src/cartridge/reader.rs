@@ -173,6 +173,7 @@ pub struct Rom<'a> {
     _scene_charge: Reservation<'a>,
     modes_end: usize,
     declarations_end: usize,
+    title_start: usize,
     source: String,
     duration: Option<Duration>,
     pub(crate) budgets: &'a Budgets,
@@ -519,14 +520,39 @@ impl Rom<'_> {
     pub fn contract_version(&self) -> u16 {
         MATCH_CONTRACT_VERSION
     }
+    pub fn manifest_version(&self) -> u16 {
+        super::manifest_schema(
+            self.modes_end != self.declarations_end,
+            self.title().is_some(),
+            self.title_start != self.declarations_end,
+        )
+    }
     pub fn expected_match_duration(&self) -> Option<Duration> {
         self.duration
     }
 
     /// Display text only. The path, session and ROM digest retain their own roles.
     pub fn title(&self) -> Option<&str> {
-        let bytes = &self.manifest[self.declarations_end..];
+        let bytes = &self.manifest[self.title_start..];
         (!bytes.is_empty()).then(|| std::str::from_utf8(bytes).expect("validated title"))
+    }
+
+    /// Apply only absent keys. The host's explicit session always wins.
+    pub fn resolve_params<'a>(&self, context: &'a Context) -> std::borrow::Cow<'a, Context> {
+        let mut resolved = std::borrow::Cow::Borrowed(context);
+        self.visit_defaults(|key, value| {
+            if !context.params.contains_key(key) {
+                resolved.to_mut().params.insert(key.to_owned(), value);
+            }
+        });
+        resolved
+    }
+
+    fn visit_defaults(&self, visit: impl FnMut(&str, i32)) {
+        if self.title_start != self.declarations_end {
+            read_defaults(&self.manifest, self.declarations_end, visit)
+                .expect("validated defaults");
+        }
     }
 
     /// The returned schema belongs to the input session, not the installation.
@@ -611,6 +637,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 manifest,
                 actions,
                 titled,
+                defaults,
                 entry,
                 expanded,
                 trackers,
@@ -640,20 +667,32 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             } else {
                 modes_end
             };
-            let tail = &manifest[declarations_end..];
+            let mut inherited = 0;
+            let title_start = if defaults {
+                read_defaults(manifest, declarations_end, |key, _| {
+                    if session.is_some_and(|ctx| !ctx.params.contains_key(key)) {
+                        inherited += 1;
+                    }
+                })?
+            } else {
+                declarations_end
+            };
+            let tail = &manifest[title_start..];
             if titled {
                 if !std::str::from_utf8(tail).is_ok_and(super::valid_title) {
-                    return Err(invalid(
-                        HEADER + declarations_end,
-                        "invalid cartridge title",
-                    ));
+                    return Err(invalid(HEADER + title_start, "invalid cartridge title"));
                 }
             } else if !tail.is_empty() {
-                return Err(invalid(HEADER + declarations_end, "trailing manifest data"));
+                return Err(invalid(HEADER + title_start, "trailing manifest data"));
             }
             if let Some(ctx) = session {
                 selected
                     .unwrap_or_else(|| ctx.check_mode(MATCH_CONTRACT_VERSION, None))
+                    .and_then(|()| {
+                        (ctx.params.len() + inherited <= super::MAX_PARAMS)
+                            .then_some(())
+                            .ok_or("too many session parameters after applying defaults")
+                    })
                     .map_err(|cause| {
                         RomError(HEADER, cause, "choose a supported session", Cause::Session)
                     })?;
@@ -1090,6 +1129,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 manifest: declarations,
                 modes_end,
                 declarations_end,
+                title_start,
                 source: String::from_utf8(text)
                     .map_err(|_| invalid(start, "expected UTF-8 Luau source"))?,
                 duration,
@@ -1195,6 +1235,7 @@ struct Sections<'a> {
     manifest: &'a [u8],
     actions: bool,
     titled: bool,
+    defaults: bool,
     entry: &'a [u8],
     expanded: Option<usize>,
     mesh: Option<&'a [u8]>,
@@ -1241,19 +1282,19 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         2..=11 => return Err(invalid(4, "development ROM. Re-export with this DevKit")),
         _ => return Err(invalid(4, "unsupported envelope")),
     };
-    let (actions, titled) = match &header[6..8] {
-        [1, 0] => (false, false),
-        [2, 0] if compressed => (true, false),
-        [3, 0] if compressed => (false, true),
-        [4, 0] if compressed => (true, true),
-        _ => return Err(invalid(6, "unsupported schema")),
-    };
+    let schema = u16::from_le_bytes(header[6..8].try_into().unwrap());
+    if !(1..=8).contains(&schema) || (!compressed && schema != 1) {
+        return Err(invalid(6, "unsupported schema"));
+    }
+    let flags = schema - 1;
+    let (actions, titled, defaults) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
     let length = |at| {
         let word = u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
         usize::try_from(word).map_err(|_| invalid(at, "length overflow"))
     };
     let m = length(8)?;
-    let extra = if actions { MAX_ACTION_BYTES } else { 0 };
+    let extra = usize::from(actions) * MAX_ACTION_BYTES
+        + usize::from(defaults) * (1 + super::MAX_PARAMS * (1 + MAX_ID_BYTES + 4));
     if m < 14 + usize::from(actions) || (!titled && m > MAX_MANIFEST + extra) {
         return Err(invalid(8, "invalid manifest length"));
     }
@@ -1329,6 +1370,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         manifest,
         actions,
         titled,
+        defaults,
         entry,
         expanded,
     })
@@ -1339,17 +1381,46 @@ struct Records<'a> {
     at: usize,
 }
 impl<'a> Records<'a> {
-    fn record<T: bitcode::Decode<'a>>(&mut self, len: usize) -> Result<T, RomError> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], RomError> {
         let (record, rest) = self
             .rest
             .split_at_checked(len)
             .ok_or(invalid(self.at, "truncated record"))?;
-        let value =
-            bitcode::decode(record).map_err(|_| invalid(self.at, "invalid bitcode record"))?;
         self.rest = rest;
         self.at += len;
-        Ok(value)
+        Ok(record)
     }
+    fn record<T: bitcode::Decode<'a>>(&mut self, len: usize) -> Result<T, RomError> {
+        let at = self.at;
+        bitcode::decode(self.take(len)?).map_err(|_| invalid(at, "invalid bitcode record"))
+    }
+}
+
+fn read_defaults(
+    bytes: &[u8],
+    start: usize,
+    mut visit: impl FnMut(&str, i32),
+) -> Result<usize, RomError> {
+    let mut r = Records {
+        rest: &bytes[start..],
+        at: HEADER + start,
+    };
+    let count = usize::from(r.take(1)?[0]);
+    if !(1..=super::MAX_PARAMS).contains(&count) {
+        return Err(invalid(HEADER + start, "invalid default parameter count"));
+    }
+    let mut previous = None;
+    for _ in 0..count {
+        let at = r.at;
+        let size = usize::from(*r.rest.first().ok_or(invalid(at, "missing parameter"))?);
+        let key: &str = r.record(size + 1)?;
+        if !valid_id(key) || previous >= Some(key) {
+            return Err(invalid(at, "invalid or unordered parameter ID"));
+        }
+        previous = Some(key);
+        visit(key, i32::from_le_bytes(r.take(4)?.try_into().unwrap()));
+    }
+    Ok(r.at - HEADER)
 }
 
 fn scan(

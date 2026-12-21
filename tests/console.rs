@@ -46,7 +46,7 @@ fn export_command() -> Command {
     command.arg("export");
     command
 }
-const PROJECT: &str = include_str!("../examples/pickup/ax.toml");
+const PROJECT: &str = include_str!("support/pickup.toml");
 const ENTRY: &str = include_str!("../examples/pickup/main.luau");
 const MESH: &str = include_str!("../examples/pickup/mesh.json");
 const SESSION: &str = r#"{"version":1,"mode":"pickup-duel","player_count":2,"slots":[1,2],"teams":[1,2],"seed":2,"params":{"spawn_distance":2},"starting_saves":[null,null]}"#;
@@ -406,13 +406,17 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
 fn inspect_moved_round_without_a_session() {
     let c = Case::empty("inspect");
     fs::create_dir(&c.cwd).unwrap();
-    c.export(PROJECT, include_str!("../examples/pickup/round.luau"));
+    c.export(
+        include_str!("../examples/pickup/ax.toml"),
+        include_str!("../examples/pickup/round.luau"),
+    );
     let path = c.cwd.join("game.axrom");
     let good = fs::read(&path).unwrap();
     let view = c.inspect();
     assert_eq!(view["packaged"], good.len());
     assert_eq!(view["envelope"], 3);
-    assert_eq!(view["manifest"], 2);
+    assert_eq!(view["manifest"], 6);
+    assert_eq!(view["default_params"], json!({"spawn_distance": 60}));
     assert_eq!(view["contract"], 1);
     assert_eq!(view["duration_seconds"], Value::Null);
     assert_eq!(view["actions"], json!([["move", "button"]]));
@@ -426,7 +430,7 @@ fn inspect_moved_round_without_a_session() {
     assert_eq!(view["planned_gpu"], 108);
     assert_eq!(
         view["resident"],
-        35 + include_bytes!("../examples/pickup/round.luau").len() + 151
+        55 + include_bytes!("../examples/pickup/round.luau").len() + 151
     );
     assert_eq!(fs::read(&path).unwrap(), good);
     assert_eq!(c.cwd.read_dir().unwrap().count(), 1);
@@ -559,14 +563,14 @@ fn staged_examples_use_portable_projects_and_fresh_outputs() {
     let list = cli("examples", true);
     assert!(list.contains("export PROJECT_DIR OUTPUT.axrom"));
     for label in [
-        "pickup: Playable",
-        "F8",
+        "pickup: Focus the game window",
         "Space",
         "right mouse",
         "queries: Nonvisual",
     ] {
         assert!(list.contains(label));
     }
+    assert!(!list.contains("F8"));
     for invalid in ["../escape", "NUL.txt", "a:b", "a/b", "a."] {
         cli(&format!("copy pickup {invalid}"), false);
     }

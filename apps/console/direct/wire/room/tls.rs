@@ -112,7 +112,8 @@ impl Invite {
             .map_err(|_| invalid())?;
         #[cfg(test)]
         crate::compile_tests::device_boundary();
-        let tcp = TcpStream::connect_timeout(&self.address, WAIT).map_err(lan::io_error)?;
+        let tcp = TcpStream::connect_timeout(&self.address, WAIT)
+            .map_err(|e| lan::io_error(e).phase("connect"))?;
         let mut link = StreamOwned::new(client, Socket::new(tcp, stop)?);
         link.write_all(&self.token)
             .and_then(|_| link.flush())

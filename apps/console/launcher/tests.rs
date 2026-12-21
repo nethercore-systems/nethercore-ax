@@ -33,14 +33,8 @@ fn renamed_workshop_game_keeps_its_title() {
     };
     menu.select(moved).unwrap();
     assert_eq!(row(&menu, 1), "Dusk ROAD");
-    let session = root.join("session.json");
-    assert_eq!(menu.slots(), 0);
-    key(&mut menu, "Down");
-    assert!(!key(&mut menu, "Enter"));
-    assert!(menu.selected.is_some() && menu.setup.is_none() && !menu.message.is_empty());
-    fs::copy(demo.join("session.json"), session).unwrap();
-    key(&mut menu, "Down");
-    assert!(!key(&mut menu, "Enter"));
+    assert!(!root.join("session.json").exists());
+    assert!(key(&mut menu, "Enter"));
     assert_eq!(menu.slots(), 2);
     assert!(menu.message.is_empty());
     menu.start().unwrap();
@@ -119,40 +113,41 @@ fn round_trip() {
             .unwrap()
     );
     assert!(menu.recent.is_empty());
-    assert!(menu.start().is_err());
+    assert!(key(&mut menu, "Enter"));
+    let original = menu.setup.as_ref().unwrap().0.clone();
+    assert_eq!(original.teams, [None, None]);
+    // Both windows restore the same auto-generated choice on a retry.
+    menu.invitation.preset = Some((menu.preset.as_ref().unwrap().index, original.seed));
+    menu.select(cart.clone()).unwrap();
+    assert_eq!(menu.setup.as_ref().unwrap().0, original);
+    menu.invitation.preset = None;
+    menu.click("mode", None);
+    let teams = &menu.setup.as_ref().unwrap().0;
+    assert_eq!(teams.teams, [Some(1), Some(2)]);
+    assert_eq!(teams.seed, original.seed);
+    menu.click("mode", None);
+    assert_eq!(menu.setup.as_ref().unwrap().0, original);
+
+    // An invalid optional override leaves normal Play intact.
     let invalid = root.join("wrong session.json");
     fs::write(&invalid, vec![b' '; input::JSON_LIMIT + 1]).unwrap();
-    assert!(
-        !menu
-            .event("Enter", point, |_| Ok(Some(invalid.clone())))
-            .unwrap()
-    );
-    assert!(menu.message.contains("Invalid session") && menu.start().is_err());
+    menu.click("advanced", None);
+    menu.click("session", Some(&invalid));
+    assert!(menu.message.contains("Invalid session"));
+    assert_eq!(menu.setup.as_ref().unwrap().0, original);
     let session = include_str!("../../../examples/pickup/session.json");
     fs::write(&invalid, session.replace("[null, null]", "[null]")).unwrap();
-    assert!(
-        !menu
-            .event("Enter", point, |_| Ok(Some(invalid.clone())))
-            .unwrap()
-    );
+    menu.click("session", Some(&invalid));
     assert_eq!(
         menu.message,
         "Invalid session. Choose a matching session file."
     );
-    let wrong = session.replace("pickup-duel", "wrong");
-    fs::write(&invalid, wrong).unwrap();
-    assert!(!menu.event("Enter", point, |_| Ok(Some(invalid))).unwrap());
+    fs::write(&invalid, session.replace("pickup-duel", "wrong")).unwrap();
+    menu.click("session", Some(&invalid));
     assert!(key(&mut menu, "Enter"));
     assert!(menu.start().is_err() && menu.recent.is_empty());
-    key(&mut menu, "Down");
-    assert!(
-        !menu
-            .event("Enter", point, |session| {
-                assert_eq!(session, Choice::Session);
-                Ok(Some("examples/pickup/session.json".into()))
-            })
-            .unwrap()
-    );
+    menu.click("advanced", None);
+    menu.click("session", Some(Path::new("examples/pickup/session.json")));
     assert!(key(&mut menu, "Enter"));
     let (mut game, _) = menu.start().unwrap();
     assert_eq!(game.frame(), 0);
@@ -175,6 +170,41 @@ fn round_trip() {
 }
 
 impl Launcher<'_> {
+    pub(crate) fn button(&self, id: &str) -> Option<Table> {
+        let rows = self.dispatch("paint", [-1.; 2]).unwrap().1.unwrap();
+        rows.sequence_values::<Table>()
+            .map(|r| r.unwrap())
+            .find(|row| row.get::<String>("id").is_ok_and(|name| name == id))
+    }
+
+    // Exercise the real pointer handler without pinning diagnostics to row positions.
+    pub(crate) fn click(&mut self, id: &str, file: Option<&Path>) {
+        let row = self
+            .button(id)
+            .unwrap_or_else(|| panic!("missing button {id}"));
+        let point = [
+            row.get::<f64>(1).unwrap() + 5.,
+            row.get::<f64>(2).unwrap() + 5.,
+        ];
+        for event in ["down", "up"] {
+            assert!(
+                !self
+                    .action(event, point, |kind| {
+                        assert_eq!(
+                            kind,
+                            if id == "session" {
+                                Choice::Session
+                            } else {
+                                Choice::Recording
+                            }
+                        );
+                        Ok(file.map(PathBuf::from))
+                    })
+                    .unwrap()
+            );
+        }
+    }
+
     pub(crate) fn system_handler(&mut self, body: &str) {
         (self.vm, self.handler) = HostVm::system(&format!("return function() {body} end")).unwrap();
     }
@@ -212,6 +242,9 @@ fn peer_actions() {
         .unwrap();
     let request = |event, y| menu.dispatch(event, [32., y]).unwrap().0;
     request("reset", 0.);
+    request("Up", 0.);
+    request("Up", 0.);
+    assert!(request("Enter", 0.).is_nil()); // Advanced
     request("Down", 0.);
     request("Down", 0.);
     assert_eq!(
@@ -222,16 +255,20 @@ fn peer_actions() {
             .as_ref(),
         b"host"
     );
-    request("down", 126.);
+    request("down", 112.);
     request("blur", 0.);
-    assert!(request("up", 126.).is_nil());
-    request("down", 126.);
+    assert!(request("up", 112.).is_nil());
+    request("down", 112.);
     assert_eq!(
-        request("up", 126.).as_string().unwrap().as_bytes().as_ref(),
+        request("up", 112.).as_string().unwrap().as_bytes().as_ref(),
         b"host"
     );
     menu.recording = Some("first.bin".into());
-    for event in ["Down", "Down", "Enter", "Down", "Down", "1", "7", "9"] {
+    key(&mut menu, "Escape");
+    menu.click("seat", None);
+    menu.click("advanced", None);
+    menu.click("late", None);
+    for event in ["1", "7", "9"] {
         assert!(!key(&mut menu, event));
     }
     assert_eq!(
@@ -249,15 +286,13 @@ fn peer_actions() {
     menu.owner = 1;
     let action = |event, y| menu.dispatch(event, [32., y]).unwrap().0;
     action("reset", 0.);
-    action("Down", 0.);
-    action("Down", 0.);
     assert_eq!(
         action("Enter", 0.).as_string().unwrap().as_bytes().as_ref(),
         b"join"
     );
-    action("down", 126.);
+    action("down", 63.);
     assert_eq!(
-        action("up", 126.).as_string().unwrap().as_bytes().as_ref(),
+        action("up", 63.).as_string().unwrap().as_bytes().as_ref(),
         b"join"
     );
     // Local play has no published port and must not consume the Join role.
@@ -342,11 +377,11 @@ fn choose_nonconsecutive_seats_before_inviting() {
                 .sequence_values::<Table>()
                 .map(|row| row.unwrap().get(5).unwrap())
                 .collect();
-            assert!(labels.iter().any(|row| row.starts_with("Seats here: ")));
+            assert!(labels.iter().any(|row| row.starts_with("Network seats")));
             assert!(labels.iter().any(|row| row.starts_with(if invited {
                 "Join"
             } else {
-                "Host -"
+                "Play with friends"
             })));
             if n == 4 && !invited {
                 click(&mut menu, 32., 143.);
@@ -364,7 +399,7 @@ fn choose_nonconsecutive_seats_before_inviting() {
                 menu.owner = 2;
                 menu.session(Path::new("examples/pickup/session.json"))
                     .unwrap();
-                click(&mut menu, 32., 126.);
+                click(&mut menu, 32., 63.);
                 assert!(!menu.waiting && menu.pending.is_none());
                 menu.session(&path).unwrap();
                 assert_eq!(menu.owners, [0, 0, 1, 2]);
@@ -494,26 +529,16 @@ fn multi_action_peer() {
     let mut menu = Launcher::new(&budgets).unwrap();
     for invited in [false, true] {
         menu.select(cart.clone()).unwrap();
-        menu.session(Path::new("examples/pulse/session.json"))
-            .unwrap();
-        let click = |menu: &mut Launcher<'_>, y| {
-            for event in ["down", "up"] {
-                assert!(
-                    !menu
-                        .action(event, [32., y], |kind| {
-                            assert_eq!(kind, Choice::Recording);
-                            Ok(Some(recording.clone()))
-                        })
-                        .unwrap()
-                );
-            }
-        };
         menu.owner = u8::from(invited);
-        click(&mut menu, 126.);
+        let start = if invited { "join" } else { "host" };
+        if !invited {
+            menu.click("advanced", None);
+        }
+        menu.click(start, None);
         assert!(menu.waiting && menu.pending.is_some() && (menu.owner != 0) == invited);
         menu.cancel("");
         menu.owner = u8::from(invited);
-        click(&mut menu, 103.);
+        menu.click("controls", None);
         let rows = menu.dispatch("paint", [-1.; 2]).unwrap().1.unwrap();
         let labels: Vec<_> = rows
             .sequence_values::<Table>()
@@ -523,18 +548,19 @@ fn multi_action_peer() {
             assert!(labels.iter().any(|s| s.contains(control)), "{labels:?}");
         }
         assert!(!menu.action("Escape", [-1.; 2], |_| unreachable!()).unwrap());
-        click(&mut menu, 168.);
+        menu.click("advanced", None);
+        menu.click("input", Some(&recording));
         let schema = root.join("schema.json");
         fs::write(&schema, b"{}").unwrap();
-        click(&mut menu, 126.);
+        menu.click(start, None);
         assert!(!menu.waiting && menu.message.contains("schema.json"));
         fs::write(schema, menu.schema().unwrap().recording_json()).unwrap();
-        click(&mut menu, 188.);
+        menu.click("late", None);
         for digit in ["3", "5", "9", "9", "6", "0"] {
             assert!(!menu.action(digit, [-1.; 2], |_| unreachable!()).unwrap());
         }
         assert_eq!(menu.late, Some(35_996));
-        click(&mut menu, 126.);
+        menu.click(start, None);
         assert!(menu.waiting && menu.pending.is_some() && (menu.owner != 0) == invited);
         assert_eq!(
             budgets.usage(Pool::Temporary).live,
@@ -586,14 +612,13 @@ fn retry_before_publication() {
     for invited in [false, true] {
         menu.owner = u8::from(invited);
         menu.select(cart.clone()).unwrap();
-        let click = |menu: &mut Launcher<'_>, y, file: Option<&Path>| {
-            for e in ["down", "up"] {
-                assert!(
-                    !menu
-                        .action(e, [32., y], |_| Ok(file.map(PathBuf::from)))
-                        .unwrap()
-                );
+        let start = if invited { "join" } else { "host" };
+        let click = |menu: &mut Launcher<'_>, id: &str, file: Option<&Path>| {
+            menu.dispatch("reset", [-1.; 2]).unwrap();
+            if id != "seat" {
+                menu.click("advanced", None);
             }
+            menu.click(id, file);
             assert_eq!(menu.owner != 0, invited);
             assert!(!menu.close);
             if !menu.waiting {
@@ -601,48 +626,48 @@ fn retry_before_publication() {
             }
             (menu.waiting, menu.message)
         };
-        click(&mut menu, 79., Some(&bad));
+        click(&mut menu, "session", Some(&bad));
         assert_eq!(
-            click(&mut menu, 126., None),
+            click(&mut menu, start, None),
             (false, "Check the cartridge and session.")
         );
-        click(&mut menu, 79., Some(session));
+        click(&mut menu, "session", Some(session));
         fs::write(&cart, changed.bytes()).unwrap();
         assert_eq!(
-            click(&mut menu, 126., None),
+            click(&mut menu, start, None),
             (false, "Cartridge changed. Open it again.")
         );
         fs::write(&cart, &original).unwrap();
         if !invited {
-            click(&mut menu, 148., None);
+            click(&mut menu, "seat", None);
             assert_eq!(menu.owners, [1, 0]);
         }
         let schema = root.join("schema.json");
         let recording = root.join("move.bin");
         let good = r#"{"version":1,"actions":[{"name":"move","kind":"button"}]}"#;
         fs::write(&recording, [0; crate::Sample::BYTE_LEN]).unwrap();
-        click(&mut menu, 168., Some(&recording));
+        click(&mut menu, "input", Some(&recording));
         for wrong in [
             good.replace("move", "jump"),
             good.replace("button", "scalar"),
             String::new(),
         ] {
             fs::write(&schema, wrong).unwrap();
-            let (waiting, message) = click(&mut menu, 126., None);
+            let (waiting, message) = click(&mut menu, start, None);
             assert!(!waiting && message.contains("schema.json"));
             assert_eq!(budgets.usage(Pool::Temporary).live, 0);
         }
         fs::write(&schema, good).unwrap();
         fs::write(&recording, [255; crate::Sample::BYTE_LEN]).unwrap();
-        assert!(click(&mut menu, 126., None).1.contains("seat recording"));
+        assert!(click(&mut menu, start, None).1.contains("seat recording"));
         fs::write(&recording, [0; crate::Sample::BYTE_LEN]).unwrap();
-        click(&mut menu, 192., None);
+        click(&mut menu, "late", None);
         menu.action("0", [-1.; 2], |_| unreachable!()).unwrap();
-        click(&mut menu, 126., None);
+        click(&mut menu, start, None);
         assert!(!menu.waiting && menu.message.contains("delayed input"));
         // Retry with a following row. Freeze the admitted bytes, not paths.
         fs::write(&recording, [0; 2 * crate::Sample::BYTE_LEN]).unwrap();
-        click(&mut menu, 126., None);
+        click(&mut menu, start, None);
         assert!(menu.waiting && menu.pending.is_some() && (menu.owner != 0) == invited);
         assert!(budgets.usage(Pool::Temporary).live > 0 && menu.slot.installed().is_none());
         fs::remove_file(&recording).unwrap();

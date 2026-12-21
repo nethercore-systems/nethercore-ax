@@ -56,6 +56,7 @@ pub struct Seats<Id = DeviceId> {
     layout: Layout,
     pads: Vec<Pad>,
     apartment: Option<Apartment>,
+    start_on_focus: bool,
     join_pads: bool,
     ready: bool,
     pads_unavailable: bool,
@@ -89,6 +90,13 @@ fn snapshot(layout: &Layout) -> Snapshot {
 }
 
 impl<Id: Copy + Eq> Seats<Id> {
+    /// Starting a local game assigns controls. Invited players ready up separately.
+    pub fn local(cart: &ActionSchema, slots: usize, ticks: u16) -> Result<Self> {
+        let mut seats = Self::new(cart, slots, ticks)?;
+        seats.start_on_focus = true;
+        Ok(seats)
+    }
+
     pub fn new(cart: &ActionSchema, slots: usize, ticks: u16) -> Result<Self> {
         if !(1..=ax_core::input::MAX_SLOTS).contains(&slots) {
             return Err(Failure::input("invalid_slots", "session.slots"));
@@ -115,6 +123,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             samplers,
             pads: (0..slots).map(|_| Pad::default()).collect(),
             apartment: None,
+            start_on_focus: false,
             join_pads: false,
             ready: false,
             pads_unavailable: false,
@@ -189,6 +198,10 @@ impl<Id: Copy + Eq> Seats<Id> {
                 self.push(ns, Event::FocusLost)?;
             } else {
                 self.push(ns, Event::FocusGained)?;
+                if std::mem::take(&mut self.start_on_focus) {
+                    self.enabled = [true, self.layout.mouse_enabled()];
+                    self.join_pads = true;
+                }
                 if self.enabled.contains(&true) {
                     self.acquire(ns, state(&self.layout), self.enabled)?;
                 }
@@ -221,7 +234,7 @@ impl<Id: Copy + Eq> Seats<Id> {
     pub fn window(&mut self, ns: u64, event: &WindowEvent) -> Result<()> {
         match event {
             WindowEvent::Focused(focus) => {
-                if *focus && !self.focused && self.enabled[0] {
+                if *focus && !self.focused && (self.start_on_focus || self.enabled[0]) {
                     self.modifiers = SHORTCUTS.map(|(_, vk)| down(vk));
                 }
                 self.focus(ns, *focus, snapshot)?;
@@ -251,7 +264,7 @@ impl<Id: Copy + Eq> Seats<Id> {
     pub fn device(&mut self, ns: u64, id: Id, event: DeviceEvent) -> Result<()> {
         let (button, state) = match event {
             DeviceEvent::Added | DeviceEvent::Removed => {
-                // Hotplug carries no class. An unclaimed F8 snapshot cannot
+                // Hotplug carries no class. An unclaimed snapshot cannot
                 // authorize a later arrival. Only removal can evict an owner.
                 let lost = (matches!(event, DeviceEvent::Removed)
                     && self.owners.contains(&Some(id)))
@@ -470,8 +483,8 @@ impl<Id: Copy + Eq> Seats<Id> {
         if recorded {
             title.push_str("Recorded input");
         } else {
-            if !self.desktop_ready() {
-                title.push_str("F8: Enable input | ");
+            if !self.start_on_focus && !self.desktop_ready() {
+                title.push_str("F8: reconnect input | ");
             }
             title.push_str(
                 &self
@@ -507,8 +520,8 @@ impl<Id: Copy + Eq> Seats<Id> {
                 "up"
             }
         };
-        let join = if !self.desktop_ready() {
-            "F8: enable input | "
+        let join = if !self.start_on_focus && !self.desktop_ready() {
+            "F8: reconnect input | "
         } else {
             ""
         };

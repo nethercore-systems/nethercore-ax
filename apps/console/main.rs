@@ -424,7 +424,7 @@ impl<'a> Run<'a> {
         if *mode == "draw" {
             self.identity["required"] = json!(["cpu_game", "draw_rects"]);
         }
-        let (context, session_hash) = match &recording {
+        let context = match &recording {
             Some(rec) => input::session_bytes(rec.session())?,
             None => {
                 let bytes = files::bytes(session, "session", input::JSON_LIMIT)?;
@@ -435,7 +435,6 @@ impl<'a> Run<'a> {
             }
         };
         self.identity["effective"] = self.identity["required"].clone();
-        self.identity["context_sha256"] = json!(session_hash);
         let slots = context.teams.len();
         if let Some((expected, hash)) = &expectation {
             self.identity["expect_sha256"] = json!(hash);
@@ -465,11 +464,13 @@ impl<'a> Run<'a> {
             error.detail(e.to_string())
         })?;
         let rom = slot.installed().unwrap();
+        let context = rom.resolve_params(&context);
+        self.identity["context_sha256"] = json!(input::context_hash(&context));
         let cart = rom
             .actions()
             .map_err(|_| Failure::host("read_failed", "actions"))?
             .ok_or_else(|| Failure::rom("missing_schema", "actions"))?;
-        self.identity["format"] = json!({"envelope": rom.envelope_version(), "manifest": launch::MANIFEST_VERSION, "contract": rom.contract_version(), "sample_bytes": Sample::BYTE_LEN});
+        self.identity["format"] = json!({"envelope": rom.envelope_version(), "manifest": rom.manifest_version(), "contract": rom.contract_version(), "sample_bytes": Sample::BYTE_LEN});
         let graphics = !matches!(*mode, "run" | "draw");
         let renderer = if rom.mesh().is_some() {
             "unlit_mesh"
@@ -509,7 +510,7 @@ impl<'a> Run<'a> {
         #[cfg(windows)]
         let local = if split {
             self.identity["required"] = json!(["cpu_game", renderer, "window", "split_kbm"]);
-            Some(local::Seats::new(&cart, slots, ticks)?)
+            Some(local::Seats::local(&cart, slots, ticks)?)
         } else {
             None
         };
@@ -1291,7 +1292,7 @@ and --owner with their assigned nonzero Console number. No guest ROM is needed.
 SEATS is --local-slots LIST or --owners LIST. Supply local seats in ascending order.
 For three or more Consoles use the same list everywhere, e.g. --owners 0,0,1,2.
 On Windows, --window shows a recording. Use --live instead of SCRIPT for local
-controls at 120 ticks/s. Press F8 to enable input. Esc leaves the match."),
+controls at 120 ticks/s. In invited rooms press F8 when ready. Esc leaves the match."),
     ],
     guide: "
 Keep COMMAND and ROM first and --out NEW_DIR last. Other options can go in any order.

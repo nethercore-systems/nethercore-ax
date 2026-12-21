@@ -131,10 +131,14 @@ pub fn inspect_mesh(
         "inspection only; Console requires an action schema"
     };
     let title = rom.title();
+    let mut defaults = serde_json::Map::new();
+    rom.visit_defaults(|key, value| {
+        defaults.insert(key.to_owned(), json!(value));
+    });
     let mut report = json!({
         "format": if rom.envelope == 1 { "AXCR" } else { "AXZ1" }, "structure": "valid", "session": "not checked", "execution": "not run",
         "compatibility": compatibility, "envelope": rom.envelope_version(),
-        "manifest": crate::cartridge::manifest_schema(actions.is_some(), title.is_some()),
+        "manifest": rom.manifest_version(),
         "contract": rom.contract_version(),
         "duration_seconds": rom.expected_match_duration().map(|d| d.as_secs()),
         "actions": actions.as_ref().map(|a| a.declarations()),
@@ -150,6 +154,9 @@ pub fn inspect_mesh(
         "original_sizes": null, "runtime_usage": null, "previews": "unsupported"
     });
     report["modes"] = modes;
+    if !defaults.is_empty() {
+        report["default_params"] = defaults.into();
+    }
     if let Some(title) = title {
         report["title"] = json!(title);
     }

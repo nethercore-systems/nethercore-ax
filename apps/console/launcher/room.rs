@@ -115,7 +115,47 @@ fn public_address(text: &str) -> Result<SocketAddr> {
     }
 }
 
+// Ask Windows for the route to an off-link documentation address. This reads
+// the routing table locally. No packet, DNS lookup or public IP service.
+fn preferred_network() -> Option<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::GetBestInterface;
+    let mut index = 0;
+    // SAFETY: IPv4 in network byte order, with writable storage for the index.
+    let error = unsafe { GetBestInterface(u32::from_ne_bytes([192, 0, 2, 1]), &mut index) };
+    (error == 0).then_some(index)
+}
+
+fn networks(
+    interfaces: impl IntoIterator<Item = (IpAddr, Option<u32>)>,
+    preferred: Option<u32>,
+    internet: bool,
+) -> Vec<IpAddr> {
+    let mut addresses = Vec::new();
+    let mut primary = None;
+    for (ip, index) in interfaces {
+        if matches!(ip, IpAddr::V4(v) if v.is_private()) || internet && room::public(ip) {
+            if ip.is_ipv4() && preferred.is_some() && index == preferred && primary.is_none() {
+                primary = Some(ip);
+            }
+            addresses.push(ip);
+        }
+    }
+    addresses.sort_unstable_by_key(|ip| (Some(*ip) != primary, ip.is_ipv6(), *ip));
+    addresses.dedup();
+    if !internet {
+        addresses.push(Ipv4Addr::LOCALHOST.into());
+    }
+    addresses
+}
+
 fn message(e: &Failure) -> &'static str {
+    if e.phase == "connect" {
+        return if e.reason == "peer_timeout" {
+            "No answer. Check the host port and firewall."
+        } else {
+            "Host unreachable. Check the address and port."
+        };
+    }
     match e.reason {
         "invalid_invite" | "invalid_offer" => "Invalid invite or offer. Ask for a new invite.",
         "invite_declined" => "Offer declined. You can try again.",
@@ -215,19 +255,12 @@ impl Lobby {
     }
 
     fn networks(&mut self, internet: bool) -> Result<()> {
-        let mut addresses = if_addrs::get_if_addrs()
+        let interfaces = if_addrs::get_if_addrs()
             .map_err(|_| "Cannot list local networks.")?
             .into_iter()
-            .map(|a| a.ip())
-            .filter(|ip| {
-                matches!(ip, IpAddr::V4(v) if v.is_private()) || internet && room::public(*ip)
-            })
-            .collect::<Vec<_>>();
-        addresses.sort_unstable_by_key(|ip| (!room::public(*ip), *ip));
-        addresses.dedup();
-        if !internet {
-            addresses.push(Ipv4Addr::LOCALHOST.into());
-        }
+            .filter(if_addrs::Interface::is_oper_up)
+            .map(|a| (a.ip(), a.index));
+        let mut addresses = networks(interfaces, preferred_network(), internet);
         if addresses.is_empty() {
             return Err("No Internet network found. Check your connection.");
         }
@@ -266,12 +299,10 @@ impl<'a> Launcher<'a> {
     pub(super) fn lobby(&mut self, action: &[u8]) -> Result<()> {
         self.message = "";
         match action {
-            b"share" if self.selected.is_some() && self.slots() >= 2 => {
-                let reuse = self.lobby.host.is_some() && self.lobby.internet;
-                self.lobby.networks(reuse)?;
+            b"share" | b"internet" if self.selected.is_some() && self.slots() >= 2 => {
+                self.lobby.networks(action == b"internet")?;
             }
             b"resume" if self.lobby.last.is_some() => self.lobby.networks(self.lobby.internet)?,
-            b"scope" => self.lobby.networks(!self.lobby.internet)?,
             b"external" if self.lobby.internet => {
                 let address = public_address(&clipboard().map_err(|_| ADDRESS)?)?;
                 self.lobby.host = None;
@@ -284,7 +315,10 @@ impl<'a> Launcher<'a> {
                 self.lobby.addresses.rotate_left(1);
             }
             b"offer" | b"again" => self.offer(action == b"again")?,
-            b"paste" => self.lobby.guest = Some(Invite::parse(&clipboard()?).map_err(|_| PASTE)?),
+            b"paste" => {
+                self.lobby.guest = None;
+                self.lobby.guest = Some(Invite::parse(&clipboard()?).map_err(|_| PASTE)?);
+            }
             b"connect" => self.connect()?,
             b"accept" | b"decline" => {
                 let yes = action == b"accept";
@@ -307,14 +341,18 @@ impl<'a> Launcher<'a> {
                 self.message = "Copied. Send privately to your testers.";
             }
             b"forget" => self.lobby.guest = None,
-            b"end" => {
-                self.end_offer("");
-                self.lobby.host = None;
-                self.lobby.last = None;
+            b"end" | b"leave" => {
+                if action == b"end" {
+                    self.end_offer("");
+                    self.lobby.host = None;
+                    self.lobby.last = None;
+                }
                 self.lobby.page = Page::Closed;
+                if let Some(index) = self.preset.as_ref().and_then(|p| p.return_to) {
+                    self.choose(Some(index), self.setup.as_ref().unwrap().0.seed)?;
+                }
             }
             b"stop" => self.end_offer(""),
-            b"leave" => self.lobby.page = Page::Closed,
             _ => return Err("Choose a playtest action."),
         }
         Ok(())
@@ -471,6 +509,26 @@ impl<'a> Launcher<'a> {
 }
 
 #[test]
+fn forwarding_uses_the_routed_adapter_even_with_virtual_networks_and_ipv6() {
+    let physical = IpAddr::from([192, 168, 1, 10]);
+    let virtual_lan = IpAddr::from([172, 16, 0, 1]);
+    let v6 = "2600::1".parse().unwrap();
+    let cards = [
+        (virtual_lan, Some(1)),
+        (v6, Some(2)),
+        (physical, Some(2)),
+        (virtual_lan, Some(3)),
+    ];
+    assert_eq!(networks(cards, Some(2), true), [physical, virtual_lan, v6]);
+    assert_eq!(
+        networks(cards, Some(2), false),
+        [physical, virtual_lan, Ipv4Addr::LOCALHOST.into()]
+    );
+    assert_eq!(networks([(v6, Some(2))], None, true), [v6]);
+    assert_eq!(networks([], None, false), [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+}
+
+#[test]
 fn internet_offer_needs_a_reachable_address() {
     let lan = "192.168.2.5".parse().unwrap();
     let mut lobby = Lobby {
@@ -596,15 +654,15 @@ fn invite_again_after_decline_and_file_replacement() {
             click(&mut host, 32., 72.); // Reopen the host's replaced export.
             assert_eq!(host.selected.as_ref().unwrap().path, path);
         }
-        host.session(&root.join("session.json")).unwrap();
         if first.is_none() {
-            click(&mut host, 32., 148.); // Host player 2.
+            click(&mut host, 32., 138.); // Host player 2.
         }
         assert_eq!(host.owners, [1, 0]);
         if !yes {
-            click(&mut host, 32., 148.); // A declined swap must not stick.
+            click(&mut host, 32., 138.); // A declined swap must not stick.
         }
-        click(&mut host, 300., 126.);
+        click(&mut host, 300., 88.); // Play with friends
+        click(&mut host, 300., 117.); // Same network
         assert!(matches!(host.lobby.page, Page::Host));
         while host.lobby.addresses[0] != IpAddr::V4(Ipv4Addr::LOCALHOST) {
             click(&mut host, 32., 58.);
@@ -631,11 +689,25 @@ fn invite_again_after_decline_and_file_replacement() {
         assert_eq!(p.owner, 1);
         assert_eq!(p.owners, if yes { [1, 0] } else { [0, 1] });
         assert_eq!(p.bytes, offered);
+        if name == "pickup" || again {
+            assert_eq!(p.context.params["spawn_distance"], 60);
+        }
         assert_eq!(guest.lobby.storage.usage().live, 0);
         assert_eq!(guest.lobby.storage.usage().peak, guest_peak);
         assert_eq!(p.digest, if again { first.unwrap() } else { host.digest });
         assert!(!guest.paint(&guest_budget).unwrap().0.is_empty());
         let digest = p.digest;
+        host.click("build", None);
+        let details = host.dispatch("paint", [-1.; 2]).unwrap().1.unwrap();
+        let text = details
+            .sequence_values::<mlua::Table>()
+            .map(|row| row.unwrap().get::<String>(5).unwrap())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let hex = files::hex(&digest);
+        assert!(text.contains("Unverified") && text.contains(&format!("{offered} bytes")));
+        assert!(text.contains(&hex[..32]) && text.contains(&hex[32..]));
+        host.click("build", None);
         if let Some(old) = first {
             assert_eq!(old == digest, again);
         }
@@ -667,13 +739,11 @@ fn invite_again_after_decline_and_file_replacement() {
     }
     assert_ne!(host.lobby.last.as_ref().unwrap().digest, first.unwrap());
     click(&mut host, 310., 203.);
-    click(&mut host, 32., 170.);
+    click(&mut host, 32., 190.);
     assert!(host.lobby.host.is_none() && host.lobby.last.is_none());
     assert_eq!(host.lobby.storage.usage().live, 0);
     assert!(guest.recent.is_empty());
     assert_eq!(host.recent.len(), 1);
     click(&mut host, 32., 72.);
-    host.session(Path::new("examples/pulse/session.json"))
-        .unwrap();
     assert_eq!(host.owners, [0, 1]);
 }

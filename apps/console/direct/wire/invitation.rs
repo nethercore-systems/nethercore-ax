@@ -16,6 +16,8 @@ pub struct Invitation {
     join: Vec<UdpSocket>,
     announced: bool,
     pub(crate) roster: Vec<u8>,
+    // Non-secret menu hints only. The agreement still checks the full context.
+    pub(crate) preset: Option<(usize, u16)>,
 }
 
 impl Invitation {
@@ -28,6 +30,13 @@ impl Invitation {
     pub fn guest() -> Option<(u8, Self)> {
         let hint = std::env::var(MARKER).ok()?;
         let (id, list) = hint.split_once(':')?;
+        let (list, preset) = match list.split_once(':') {
+            Some((list, hint)) => {
+                let (index, seed) = hint.split_once(':')?;
+                (list, Some((index.parse().ok()?, seed.parse().ok()?)))
+            }
+            None => (list, None),
+        };
         let id = id.parse::<u8>().ok()?;
         let slots = list.split(',').count();
         if id == 0 || slots > MAX_SLOTS || !Self::connected() {
@@ -38,14 +47,20 @@ impl Invitation {
             id,
             Self {
                 roster,
+                preset,
                 ..Self::default()
             },
         ))
     }
 
-    fn invite(&mut self, owners: &[u8], remotes: usize) -> Result<()> {
+    fn invite(
+        &mut self,
+        owners: &[u8],
+        remotes: usize,
+        preset: Option<(usize, u16)>,
+    ) -> Result<()> {
         // A rejected seed or cartridge can be corrected in the same windows.
-        if self.roster == owners && self.children.len() == remotes {
+        if self.roster == owners && self.children.len() == remotes && self.preset == preset {
             let mut alive = true;
             for child in &mut self.children {
                 alive &= child.try_wait().map_err(lost)?.is_none();
@@ -61,10 +76,11 @@ impl Invitation {
             .map(u8::to_string)
             .collect::<Vec<_>>()
             .join(",");
+        let hint = preset.map_or_else(String::new, |(index, seed)| format!(":{index}:{seed}"));
         for id in 1..=remotes {
             self.children.push(
                 Command::new(&exe)
-                    .env(MARKER, format!("{id}:{seats}"))
+                    .env(MARKER, format!("{id}:{seats}{hint}"))
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .spawn()
@@ -72,14 +88,20 @@ impl Invitation {
             );
         }
         self.roster = owners.to_vec();
+        self.preset = preset;
         Ok(())
     }
 
-    pub fn poll(&mut self, owners: &[u8], owner: u8) -> Result<Option<Wire>> {
+    pub fn poll(
+        &mut self,
+        owners: &[u8],
+        owner: u8,
+        preset: Option<(usize, u16)>,
+    ) -> Result<Option<Wire>> {
         let remotes = usize::from(*owners.iter().max().expect("validated multiplayer seats"));
         if !self.announced {
             if owner == 0 {
-                self.invite(owners, remotes)?;
+                self.invite(owners, remotes, preset)?;
             } else {
                 self.join = publish(io::stdout().lock(), remotes)?;
             }

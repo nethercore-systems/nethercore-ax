@@ -108,6 +108,13 @@ struct Cartridge {
     label: String,
 }
 
+struct Preset {
+    index: usize,
+    count: usize,
+    multiplayer: Option<usize>,
+    return_to: Option<usize>,
+}
+
 pub struct Launcher<'a> {
     handler: Function,
     vm: HostVm,
@@ -116,6 +123,7 @@ pub struct Launcher<'a> {
     selected: Option<Cartridge>,
     digest: [u8; 32],
     setup: Option<(Context, Table)>,
+    preset: Option<Preset>,
     pub message: &'static str,
     // Console 0 hosts. Other IDs identify the window the host invited.
     pub(super) owner: u8,
@@ -150,6 +158,7 @@ impl<'a> Launcher<'a> {
             selected: None,
             digest: [0; 32],
             setup: None,
+            preset: None,
             message: "",
             #[cfg(windows)]
             owner,
@@ -179,6 +188,7 @@ impl<'a> Launcher<'a> {
         self.selected = None;
         self.digest = [0; 32];
         self.setup = None;
+        self.preset = None;
         self.message = message;
         self.report.clear();
         self.owners.clear();
@@ -190,7 +200,13 @@ impl<'a> Launcher<'a> {
         self.digest = self.load(&path)?;
         let label = label(&path, self.slot.installed().and_then(Rom::title));
         self.selected = Some(Cartridge { path, label });
-        Ok(())
+        #[cfg(windows)]
+        if let Some((index, seed)) = self.invitation.preset {
+            return self.choose(Some(index), seed);
+        }
+        let mut seed = [0; 2];
+        getrandom::getrandom(&mut seed).map_err(|_| "Cannot start a new game.")?;
+        self.choose(None, u16::from_le_bytes(seed))
     }
     fn load(&mut self, path: &Path) -> Result<[u8; 32]> {
         use sha2::Digest;
@@ -208,19 +224,109 @@ impl<'a> Launcher<'a> {
         let error = "Invalid session. Choose a matching session file.";
         let bytes = super::files::bounded(file(path, "json")?, "session", input::JSON_LIMIT)
             .map_err(|_| error)?;
-        let (ctx, _) = input::session_bytes(&bytes).map_err(|_| error)?;
+        let ctx = input::session_bytes(&bytes).map_err(|_| error)?;
+        let schema = self.schema()?;
+        self.configure(schema, ctx, None)
+    }
+    // Walk validated declarations in cartridge order. Prefer the fewest
+    // players on first open. Only materialize the selected layout.
+    fn choose(&mut self, index: Option<usize>, seed: u16) -> Result<()> {
+        let schema = self.schema()?;
+        let rom = self.slot.installed().unwrap();
+        let mut count = 0;
+        let mut chosen = None;
+        let mut multiplayer = None;
+        let mut players = u8::MAX;
+        rom.visit_modes(|mode| {
+            for layout in mode.layouts {
+                if layout.players > 1 && multiplayer.is_none_or(|(p, _)| layout.players < p) {
+                    multiplayer = Some((layout.players, count));
+                }
+                // An invitation is a hint. A different ROM may have fewer
+                // modes and must still be selectable for local play.
+                if index == Some(count)
+                    || (index.is_none() && layout.players < players)
+                    || count == 0
+                {
+                    players = layout.players;
+                    let teams = if layout.team_sizes.is_empty() {
+                        vec![None; usize::from(players)]
+                    } else {
+                        layout
+                            .team_sizes
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(i, &size)| {
+                                std::iter::repeat_n(Some(i as u8 + 1), usize::from(size))
+                            })
+                            .collect()
+                    };
+                    chosen = Some((
+                        count,
+                        Context {
+                            version: rom.contract_version(),
+                            mode: mode.id.to_owned(),
+                            teams,
+                            seed,
+                            params: Default::default(),
+                        },
+                    ));
+                }
+                count += 1;
+            }
+        })
+        .map_err(|_| "Cannot read game modes.")?;
+        let (i, ctx) = chosen.ok_or("This cartridge does not have that game mode.")?;
+        self.configure(
+            schema,
+            ctx,
+            Some(Preset {
+                index: i,
+                count,
+                multiplayer: multiplayer.map(|(_, i)| i),
+                return_to: None,
+            }),
+        )
+    }
+    fn configure(
+        &mut self,
+        schema: super::ActionSchema,
+        ctx: Context,
+        preset: Option<Preset>,
+    ) -> Result<()> {
         #[cfg(windows)]
-        let layout = super::local::Layout::new(&self.schema()?, ctx.teams.len());
+        let layout = super::local::Layout::new(&schema, ctx.teams.len());
+        #[cfg(not(windows))]
+        let _ = schema;
         let setup = self
             .vm
             .run(|lua| {
                 let info = lua.create_table()?;
-                info.set("name", format!("{}  Seed {}", ctx.mode, ctx.seed))?;
+                info.set("name", ctx.mode.as_str())?;
+                info.set("seed", ctx.seed)?;
+                info.set("custom", preset.is_none())?;
+                info.set("multiple", preset.as_ref().is_some_and(|p| p.count > 1))?;
+                info.set(
+                    "multiplayer",
+                    preset.as_ref().is_some_and(|p| p.multiplayer.is_some()),
+                )?;
+                if ctx.teams[0].is_some() {
+                    let mut sizes = std::collections::BTreeMap::new();
+                    for id in ctx.teams.iter().flatten() {
+                        *sizes.entry(id).or_insert(0) += 1;
+                    }
+                    info.set(
+                        "teams",
+                        sizes
+                            .values()
+                            .map(i32::to_string)
+                            .collect::<Vec<_>>()
+                            .join("v"),
+                    )?;
+                }
                 #[cfg(windows)]
                 {
                     info.set("inviteSlots", self.invitation.roster.len())?;
-                    info.set("single", layout.single)?;
-                    info.set("desktop", layout.desktop_seats())?;
                     info.set("actions", layout.legend())?;
                     // Only a split desktop changes bindings when one Console owns one seat.
                     if !layout.single && layout.desktop_seats() == 2 {
@@ -253,6 +359,7 @@ impl<'a> Launcher<'a> {
             self.recording = None;
         }
         self.setup = Some((ctx, setup));
+        self.preset = preset;
         self.message = "";
         Ok(())
     }
@@ -351,21 +458,38 @@ impl<'a> Launcher<'a> {
                 b"open" => {
                     pick(Choice::Cartridge).and_then(|path| path.map_or(Ok(()), |p| self.select(p)))
                 }
-                action @ (b"session" | b"beside") => {
-                    let cart = self.selected.as_ref().ok_or(SystemFailure)?;
-                    let path = if action == b"beside" {
-                        Ok(Some(cart.path.with_file_name("session.json")))
-                    } else {
-                        pick(Choice::Session)
-                    };
-                    path.map(|path| {
-                        if let Some(path) = path
-                            && let Err(message) = self.session(&path)
-                        {
-                            self.setup = None;
-                            self.message = message;
+                b"session" if self.selected.is_some() => {
+                    match pick(Choice::Session) {
+                        Ok(Some(path)) => {
+                            if let Err(e) = self.session(&path) {
+                                self.message = e;
+                                return Ok(false);
+                            }
                         }
-                    })
+                        Err(e) => {
+                            self.message = e;
+                            return Ok(false);
+                        }
+                        Ok(None) => return Ok(false),
+                    }
+                    Ok(())
+                }
+                action @ (b"mode" | b"multiplayer") if self.setup.is_some() => {
+                    let seed = self.setup.as_ref().unwrap().0.seed;
+                    let previous = self.preset.as_ref().map(|p| p.index);
+                    let next = if action == b"multiplayer" {
+                        self.preset.as_ref().and_then(|p| p.multiplayer)
+                    } else {
+                        self.preset.as_ref().map(|p| (p.index + 1) % p.count)
+                    };
+                    if let Err(e) = self.choose(next, seed) {
+                        self.message = e;
+                        self.dispatch("reset", [-1.; 2])?;
+                    } else if action == b"multiplayer" {
+                        // Browsing host options must not change the local game.
+                        self.preset.as_mut().unwrap().return_to = previous;
+                    }
+                    return Ok(false);
                 }
                 #[cfg(windows)]
                 command if self.owner == 0 && command.starts_with(b"lan_") => {
@@ -486,7 +610,11 @@ impl<'a> Launcher<'a> {
         if let Some(ready) = self.poll_lobby() {
             return ready;
         }
-        match self.invitation.poll(&self.owners, self.owner) {
+        let preset = self
+            .preset
+            .as_ref()
+            .map(|p| (p.index, self.setup.as_ref().unwrap().0.seed));
+        match self.invitation.poll(&self.owners, self.owner, preset) {
             Ok(Some(wire)) => {
                 self.waiting = false;
                 self.connection = Some(wire);
@@ -612,7 +740,7 @@ impl<'a> Launcher<'a> {
     }
     fn start(&mut self) -> Result<(Game, super::ActionSchema)> {
         let schema = self.schema()?;
-        let (context, _) = self.setup.as_ref().ok_or("Choose a session file.")?;
+        let (context, _) = self.setup.as_ref().ok_or("Choose a cartridge.")?;
         let rom = self.slot.installed().ok_or("Choose a cartridge.")?;
         let game = Game::from_rom(rom, context, Delivery::Live).map_err(|e| match e {
             ax_core::game::Fault::Invalid(_) => "Check the session, mode and cartridge source.",

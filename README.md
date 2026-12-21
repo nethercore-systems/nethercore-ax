@@ -3,17 +3,17 @@
 [![CI](https://github.com/nethercore-systems/nethercore-ax/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/nethercore-systems/nethercore-ax/actions/workflows/check.yml)
 [![License: MIT or Apache 2.0](https://img.shields.io/badge/license-MIT%20or%20Apache%202.0-blue)](#license)
 
-Nethercore AX is a virtual console in early development for small, competitive 3D multiplayer games. Think Quake III Arena for movement and timing, Dreamcast for scale. There’s no playable console release yet.
+Nethercore AX is a virtual console in early development for small, competitive 3D multiplayer games. Think Quake III Arena for movement and timing, Dreamcast for scale. [Download a Windows Console prerelease](https://github.com/nethercore-systems/nethercore-ax/releases) for trusted playtests.
 
 AX specifies the machine, not how you build your game. Your Luau code owns movement, entities and rules; there’s no required scene graph or ECS. The host is designed to rewind and replay simulation ticks when input arrives late, without game-specific save and restore code. The target is 120 ticks per second for up to 16 players, not a qualified performance claim.
 
 A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB** is the aim for ordinary arcade games. Source projects have no AX size cap. The [development exporter](docs/adr/0004-cartridge-budget-and-export.md#export-a-script-project) packages a Luau entry, its declarations and assets.
 
-**Playing?** Get the trusted `.axrom`, matching **Nethercore AX Console**, session settings and controls from the author. Open the ROM in the [Windows launcher](#open-nethercore-ax-console-on-windows) and choose the session file.
+**Playing?** Open a trusted `.axrom` in [Nethercore AX Console for Windows](#open-nethercore-ax-console-on-windows). That’s the only game file you need.
 
 **Invited to a [private playtest](docs/peer-input.md#private-playtests)?** Open the matching Windows Console and select **Join playtest**. Paste the private invitation, verify the host and review the build before accepting. Console receives the game directly from the developer.
 
-**Making a game?** With DevKit and the matching Console, [list examples, play the Windows pickup round and change its score](docs/console.md#play-and-copy-staged-examples). No checkout or build tools needed. Open a project or copy an example in [Workshop](docs/console.md#export-from-workshop-on-windows). There’s no public bundle yet.
+**Making a game?** With DevKit and the matching Console, [list examples, play the Windows pickup round and change its score](docs/console.md#play-and-copy-staged-examples). No checkout or build tools needed. Open a project or copy an example in [Workshop](docs/console.md#export-from-workshop-on-windows). The public playtest download includes only Console.
 
 [Luau author reference](docs/luau-reference.md) · [Editor completion](docs/luau-reference.md#game-editor-setup) · [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Local contributor preflight](CONTRIBUTING.md#fresh-checkout) · [Security](SECURITY.md)
 
@@ -22,12 +22,12 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 ## Open Nethercore AX Console on Windows
 
 1. In File Explorer, double-click `ax-console.exe`. Under **Local cartridges**, choose **Open cartridge...** and pick a local `.axrom`. You can also drag one ROM onto the executable. Use the mouse or Up/Down and Enter. Cancel leaves the launcher open.
-2. Select **Use session.json beside game** if the author supplied that file next to the ROM. Otherwise select **Choose session file**. Check the mode, seed and [local controls](docs/console.md#local-controls-on-windows), then select **Play**. The game chooses whether local players share a view or see separate views. No project, account or network is needed.
-3. Focus the game with the pointer inside, release the controls and press **F8**. In Pickup, use Space for player 1 and right mouse for player 2. In Pulse, use WASD, arrows, Space and E for player 1 and a standard gamepad for player 2. **F5** starts fresh with the same ROM and session. **Esc** or closing the game returns to the launcher. Select another cartridge or reopen a recent one and choose its session again. Close the launcher to quit.
+2. Select **Play locally**. Console starts with the smallest player count the game supports. Use **Change players or mode** to cycle through other options. The game chooses whether local players share a view or see separate views.
+3. [Controls](docs/console.md#local-controls-on-windows) work as soon as the game has focus. Release any held buttons first. In Pickup, use Space for player 1 and right mouse for player 2. In Pulse, use WASD, arrows, Space and E for player 1 and a standard gamepad for player 2. **F5** restarts with the same setup. **Esc** or closing the game returns to the launcher. Close the launcher to quit.
 
-To host a [private playtest](docs/peer-input.md#private-playtests), open the cartridge and session, check the seats and choose **Share playtest**. Use LAN or **Host over the Internet** on one reachable TCP port. Only share with trusted testers. They can retain the game.
+To [play with friends](docs/peer-input.md#private-playtests), check the seats and choose **Play with friends**. Pick **Host over the Internet** for remote friends or **Host on the same network** for local play. Only share with trusted testers. They can retain the game. Everyone needs the same Console build.
 
-For [private loopback](docs/peer-input.md#host-and-join-on-windows-260), choose a multiplayer session. With three or more players, set **Seats here** in each Console so every player belongs to exactly one window. For example, assign 1 and 3 here and 2 and 4 in the other window. Select **Host** to open the second Console, choose the same ROM and session there, then **Join**. Focus a window and press **F8** to enable its local controls. The game chooses shared or split views.
+For [testing multiple windows on one PC](docs/peer-input.md#host-and-join-on-windows-260), select a multiplayer mode. Adjust **Network seats** for three or more players. Open **Advanced** and choose **Test in … windows on this PC**. In each new Console, open the same ROM and choose **Join**.
 
 The trusted [System](docs/adr/0010-application-lifecycle.md) menu remembers up to six successfully started cartridges until Console closes. Reset reopens the selected cartridge and checks its contents. If you replaced or moved the file, open it again from the menu. Neither reset nor return writes saves. For scripts, [wait for Console and check its exit code](docs/console.md#wait-for-console-on-windows). Contributors can [verify the two applications](docs/console.md#check-the-distribution) separately.
 

@@ -409,6 +409,67 @@ fn inclusive_finished_file_sizes() {
 }
 
 #[test]
+fn cartridge_defaults_are_canonical_and_session_overrides_win() {
+    use ax_core::game::Context;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(dir.join("main.luau"), ENTRY).unwrap();
+    let export = |params: &str| {
+        fs::write(
+            dir.join("ax.toml"),
+            format!("title = 'Duel'\nactions = []\ndefault_params = {params}\n{PROJECT}"),
+        )
+        .unwrap();
+        build(dir)
+    };
+    let cart = export("{ z = -2147483648, a = 2147483647 }").unwrap();
+    assert_eq!(cart.manifest_version(), 8);
+    assert_eq!(
+        cart.bytes(),
+        export("{ a = 2147483647, z = -2147483648 }")
+            .unwrap()
+            .bytes()
+    );
+    for invalid in ["true", "{ a = 1.5 }", "{ a = 2147483648 }", "{ '!' = 1 }"] {
+        assert!(export(invalid).is_err(), "{invalid}");
+    }
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    let mut ctx = Context {
+        version: 1,
+        mode: "duel".into(),
+        teams: vec![None; 2],
+        seed: 1,
+        params: Default::default(),
+    };
+    slot.read_rom(cart.bytes(), Some(&ctx)).unwrap();
+    let rom = slot.installed().unwrap();
+    assert_eq!(rom.title(), Some("Duel"));
+    assert_eq!(rom.manifest_version(), cart.manifest_version());
+    assert_eq!(rom.resolve_params(&ctx).params["a"], i32::MAX);
+    ctx.params.insert("a".into(), 0);
+    assert_eq!(
+        rom.resolve_params(&ctx).params,
+        [("a".into(), 0), ("z".into(), i32::MIN)].into()
+    );
+    assert_eq!(ctx.params.len(), 1);
+    ctx.params.extend((1..=31).map(|i| (format!("p{i}"), i)));
+    assert!(
+        slot.read_rom(cart.bytes(), Some(&ctx))
+            .unwrap_err()
+            .is_session_error()
+    );
+    let bytes = cart.bytes();
+    let start = bytes.windows(3).position(|b| b == b"\x02\x01a").unwrap();
+    for (offset, value) in [(0, 0), (0, 33), (1, 255), (8, b'a'), (8, b'!')] {
+        let mut malformed = bytes.to_vec();
+        malformed[start + offset] = value;
+        assert!(slot.read_rom(&malformed[..], None).is_err());
+    }
+    assert_eq!(slot.installed().unwrap().title(), Some("Duel"));
+}
+
+#[test]
 fn display_title_does_not_supply_actions() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
@@ -1313,7 +1374,7 @@ fn static_mesh_clean_exports_and_recovery() {
     let good = fs::read(&output).unwrap();
     let source = include_str!("../examples/pickup/main.luau");
     let mesh = include_str!("../examples/pickup/mesh.json");
-    let config = "mesh='pickup'\nactions=[['move','button']]\nentry='main.luau'\ncontract=1\n[modes]\npickup-duel=[[2,1,1],[2]]";
+    let config = "mesh='pickup'\nactions=[['move','button']]\nentry='main.luau'\ncontract=1\n[modes]\npickup-duel=[[2,1,1],[2]]\n[default_params]\nspawn_distance=60";
     let asset = dir.join("mesh.json");
     fs::write(dir.join("main.luau"), source).unwrap();
     fs::write(dir.join("ax.toml"), config).unwrap();
@@ -1363,12 +1424,13 @@ fn static_mesh_clean_exports_and_recovery() {
     let view = rom.mesh().unwrap();
     assert_pickup_geometry(&view);
     let c = u32::from_le_bytes(good[12..16].try_into().unwrap()) as usize;
-    assert_eq!(good.len(), 20 + 35 + c + 135);
+    let manifest = 35 + 1 + 1 + "spawn_distance".len() + 4;
+    assert_eq!(good.len(), 20 + manifest + c + 135);
     assert!(report.contains(&format!(
         "mesh mesh.json id=pickup encoding=compact-static-v12 original={} compiled=151 stored=135 resident=151 planned_gpu=108",
         mesh.len()
     )));
-    let resident = source.len() + 35 + 151;
+    let resident = source.len() + manifest + 151;
     assert!(report.contains(&format!("container=20 resident={resident} upload=108")));
     assert!(report.contains(&format!(
         "final={} remaining={}",

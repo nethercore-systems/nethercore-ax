@@ -74,6 +74,7 @@ pub const MATCH_CONTRACT_VERSION: u16 = 1;
 const MAX_MODES: usize = 256;
 const MAX_LAYOUTS: usize = 64;
 const MAX_ID_BYTES: usize = 32;
+pub(crate) const MAX_PARAMS: usize = 32;
 
 /// Multiplayer declarations after decoding, independent of the launcher.
 pub struct Manifest<'a> {
@@ -106,9 +107,9 @@ pub(crate) fn valid_id(id: &str) -> bool {
     check_id(id).is_ok()
 }
 
-// Schemas 3 and 4 append the display title to schemas 1 and 2 respectively.
-fn manifest_schema(actions: bool, titled: bool) -> u16 {
-    1 + u16::from(actions) + 2 * u16::from(titled)
+// Optional sections are encoded after the modes in order: actions, defaults, title.
+fn manifest_schema(actions: bool, titled: bool, defaults: bool) -> u16 {
+    1 + u16::from(actions) + 2 * u16::from(titled) + 4 * u16::from(defaults)
 }
 
 fn valid_title(text: &str) -> bool {

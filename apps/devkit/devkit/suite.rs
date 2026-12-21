@@ -1053,7 +1053,7 @@ pub fn execute(
                 && id["neutral"] == false
                 && id["paced"] == false
                 && id["format"]["sample_bytes"] == Sample::BYTE_LEN
-                && id["format"]["manifest"] == launch::MANIFEST_VERSION
+                && id["format"]["manifest"] == tests.build.manifest_version()
                 && id["format"]["contract"] == cartridge::MATCH_CONTRACT_VERSION
                 && ["rules_sha256", "context_sha256", "actions_sha256"]
                     .iter()
