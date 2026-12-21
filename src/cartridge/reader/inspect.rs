@@ -150,7 +150,8 @@ pub fn inspect_mesh(
         "resident": budgets.usage(Pool::Resident).live,
         "planned_gpu": budgets.usage(Pool::PlannedGraphics).live,
         "reader_temporary_peak": budgets.usage(Pool::Temporary).peak,
-        "mesh": mesh, "scene": {"stored": rom.scene_stored, "decoded": rom.scene.len(), "compression": "zstd", "records": records},
+        "mesh": mesh, "scene": {"stored": rom.scene_stored, "decoded": rom.scene.len(),
+            "compression": "zstd", "load_work": rom.scene_work, "records": records},
         "original_sizes": null, "runtime_usage": null, "previews": "unsupported"
     });
     report["modes"] = modes;

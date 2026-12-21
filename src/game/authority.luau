@@ -206,7 +206,6 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
         return value
     end
     freeze_tree(ctx)
-    if records then freeze_tree(records) end
     local players = ctx.player_count
     local team_ids, team_count = {}, 0
     for slot = 1, players do

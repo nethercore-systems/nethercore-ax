@@ -209,14 +209,12 @@ impl Vm {
         // Prepare immutable presentation metadata outside the guest. The
         // existing catalog grant bounds total keys before allocation. Each
         // channel contributes once, within the admitted ROM's resident bytes.
-        let load_work = context.teams.len() * 2
-            + context.params.len()
-            + scene.map_or(0, |s| s.work as usize)
-            + catalog_work
-            + 1;
+        let scene_work = scene.map_or(0, |s| s.work as usize);
+        let load_work =
+            context.teams.len() * 2 + context.params.len() + scene_work + catalog_work + 1;
         let report_load = |fault: &Fault, heap| {
             if let Some(capture) = &diagnostics {
-                capture.load_failure(fault, load_work, catalog_work, nodes, heap);
+                capture.load_failure(fault, load_work, catalog_work, nodes, scene_work, heap);
             }
         };
         if load_work > Game::BASE_WORK as usize {
@@ -1060,8 +1058,8 @@ unsafe fn int_field(l: State, key: &CStr, value: i32) {
     }
 }
 
-// Called under the protected load with scratch and work reserved. Copy only
-// scalars into the metered arena; no ROM or native handles survive a restore.
+// The scene scan reserved the cost of writing these scalar fields. Freeze each
+// table as we finish it so load never walks the same records again in Luau.
 unsafe fn push_scene(l: State, scene: &Scene<'_>) {
     unsafe {
         let text = |s: &str| {
@@ -1084,6 +1082,7 @@ unsafe fn push_scene(l: State, scene: &Scene<'_>) {
                 ffi::lua_pushnumber(l, n.into());
                 ffi::lua_rawseti(l, -2, (i + 1) as _);
             }
+            ffi::lua_setreadonly(l, -1, 1);
             ffi::lua_rawsetfield(l, -2, c"world".as_ptr());
             ffi::lua_createtable(l, 0, record.properties.len() as _);
             for &(name, value) in record.properties {
@@ -1094,9 +1093,12 @@ unsafe fn push_scene(l: State, scene: &Scene<'_>) {
                 }
                 ffi::lua_rawset(l, -3);
             }
+            ffi::lua_setreadonly(l, -1, 1);
             ffi::lua_rawsetfield(l, -2, c"properties".as_ptr());
+            ffi::lua_setreadonly(l, -1, 1);
             ffi::lua_rawset(l, -3);
         });
+        ffi::lua_setreadonly(l, -1, 1);
     }
 }
 

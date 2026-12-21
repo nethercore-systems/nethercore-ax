@@ -958,6 +958,7 @@ fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
     );
     c.export(project, entry);
     let first = c.run("first", "4", "--neutral", 0);
+    let first_scene_work = c.inspect()["scene"]["load_work"].as_u64().unwrap();
     c.export(&edited, entry);
     let moved = c.run("moved", "4", "--neutral", 0);
     // Parent T(5,2,-1) Ry(pi) S(2,1,1): world X goes from 1 to 3.
@@ -1001,6 +1002,30 @@ fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
         assert_eq!(r["phase"], "update");
         assert_eq!(r["forward"], 0);
     }
+    // Fill the scene without changing the rules. Unused markers shouldn't
+    // leave the game paying for a second traversal in Luau.
+    let mut full = project.to_owned();
+    for i in 0..252 {
+        full.push_str(&format!(
+            "\n[scene.records.m{i}]\nkind='marker'\ntranslation=[{i},0,0]\n"
+        ));
+    }
+    c.export(&full, entry);
+    let crowded = c.run("full", "4", "--neutral", 0);
+    assert_eq!(crowded["result"], first["result"]);
+    let inspected = c.inspect();
+    assert_eq!(
+        inspected["scene"]["records"].as_object().unwrap().len(),
+        255
+    );
+    let scene_work = inspected["scene"]["load_work"].as_u64().unwrap();
+    let module_work = |r: &Value| r["limits"]["load"]["module_work"].as_u64().unwrap();
+    assert!(scene_work > first_scene_work);
+    assert_eq!(
+        module_work(&crowded) - module_work(&first),
+        scene_work - first_scene_work
+    );
+
     // Ordinary ROM size and valid data, but copying it alone would exceed load work.
     let mut heavy = format!("{PROJECT}\n[scene.fields]\n");
     let name = "x".repeat(255);
@@ -1018,7 +1043,11 @@ fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
     let r = c.run("heavy", "1", "--neutral", 4);
     assert_eq!(r["phase"], "load");
     assert_eq!(r["reason"], "work_budget");
-    assert!(r["detail"].as_str().unwrap().contains("before Game code"));
+    let detail = r["detail"].as_str().unwrap();
+    assert!(detail.contains("before Game code"));
+    let work = &c.inspect()["scene"]["load_work"];
+    assert!(work.as_u64().unwrap() > 10_000);
+    assert!(detail.contains(&format!("{work} for scene records")));
     c.export(project, entry);
     assert_eq!(first, c.run("retry", "4", "--neutral", 0));
 }
