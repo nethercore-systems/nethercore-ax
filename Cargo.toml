@@ -48,7 +48,7 @@ pollster = "1.0"
 wgpu = { version = "31", default-features = false }
 winit = "0.30"
 ggrs = "=0.13.0"
-getrandom = "0.2"
+getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_ignored = "0.1"
 serde_json = { version = "1", features = ["raw_value"] }
@@ -85,7 +85,7 @@ font8x8 = "0.3"
 tempfile = "3"
 
 [build-dependencies]
-getrandom = "0.2"
+getrandom = "0.4"
 # Compile only the admission visitor, against mlua's locked Luau headers.
 cc = "1"
 serde_json = "1"
