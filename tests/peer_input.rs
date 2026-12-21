@@ -118,6 +118,20 @@ fn agreement_precedes_launch_and_unwinds_refused_setups() {
         bad[offset] ^= 1;
         refuse(B, &bad);
     }
+    let other = [92; 32];
+    let mut sibling = good.to_vec();
+    sibling[11..43].copy_from_slice(&other);
+    refuse(B, &sibling);
+    let paired = |from, bytes: &[u8]| local().agree_with_companion(&[(from, bytes)], Some(other));
+    drop(paired(B, good).unwrap());
+    drop(paired(B, &sibling).unwrap());
+    assert!(paired(A, &sibling).is_err());
+    for offset in [0, 1, 3, 11, 43, 75, 107, 139] {
+        let mut bad = sibling.clone();
+        bad[offset] ^= 1;
+        assert!(paired(B, &bad).is_err());
+    }
+    assert_eq!(b.usage(Pool::Resident).live, live);
     for field in [
         "parameter",
         "seed",

@@ -24,6 +24,7 @@ impl<R: Read> Read for Hashed<R> {
 }
 
 const VERSION: u8 = 1;
+const BUILD_SHA256: std::ops::Range<usize> = 11..43;
 const ROM_SHA256: std::ops::Range<usize> = 43..75;
 const HEADER: usize = 19;
 const WINDOW: Frame = MAX_PREDICTION as Frame;
@@ -154,7 +155,7 @@ impl<'a> Installation<'a> {
         offer[0] = VERSION;
         offer[1..3].copy_from_slice(&rom.contract_version().to_le_bytes());
         offer[3..11].copy_from_slice(&local.session.to_le_bytes());
-        offer[11..43].copy_from_slice(&build);
+        offer[BUILD_SHA256].copy_from_slice(&build);
         offer[ROM_SHA256].copy_from_slice(&digest);
         offer[75..107].copy_from_slice(&Sha256::digest(rom.source()));
         offer[107..139].copy_from_slice(&identity(&schema.declarations()));
@@ -223,6 +224,21 @@ impl<'a> Setup<'a> {
 
     /// Require exactly one authenticated agreement per distinct remote owner.
     pub fn agree(self, replies: &[(Endpoint, &[u8])]) -> Result<Peers<'a>, &'static str> {
+        self.agree_with_companion(replies, None)
+    }
+
+    /// The host may supply one independently verified companion build.
+    /// Compare complete offers, including the session and every content digest.
+    pub fn agree_with_companion(
+        self,
+        replies: &[(Endpoint, &[u8])],
+        companion: Option<[u8; 32]>,
+    ) -> Result<Peers<'a>, &'static str> {
+        let companion = companion.map(|digest| {
+            let mut expected = self.offer;
+            expected[BUILD_SHA256].copy_from_slice(&digest);
+            expected
+        });
         if replies.is_empty() || replies.len() >= self.seats.len() {
             return Err("invalid peer count");
         }
@@ -236,7 +252,7 @@ impl<'a> Setup<'a> {
             {
                 return Err("unexpected setup sender");
             }
-            if bytes != self.offer {
+            if bytes != self.offer && companion.as_ref().is_none_or(|other| bytes != other) {
                 return Err("incompatible peer setup");
             }
             *seen = true;
