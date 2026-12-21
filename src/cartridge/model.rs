@@ -640,6 +640,7 @@ pub struct MeshAsset<'a> {
     pub is_model: bool,
     pub id: &'a str,
     pub parts: Vec<super::StaticMesh<'a>>,
+    pub images: super::ImageScope<'a>,
     pub groups: Vec<Placement>,
 }
 
@@ -656,6 +657,7 @@ impl<'a> MeshAsset<'a> {
             let count = parts.len();
             return Self {
                 is_model: model.is_some(),
+                images: Default::default(),
                 id,
                 parts,
                 groups: vec![Placement {
@@ -681,6 +683,7 @@ impl<'a> MeshAsset<'a> {
             id,
             parts,
             groups,
+            images: Default::default(),
             is_model: true,
         }
     }

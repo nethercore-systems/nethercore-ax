@@ -776,12 +776,14 @@ impl<'a> Scene<'a> {
         assets
             .try_reserve_exact(rom.mesh_count())
             .map_err(|_| unsupported("mesh_staging"))?;
+        let images = ax_core::cartridge::ImageScope::default();
         let mut uploads = surface::MeshUploads::new(
             &device,
             &queue,
             budgets,
             uses(w::TextureFormat::Rgba8Unorm),
             ax_graphics::Skinning::Animated,
+            &images,
             || rom.meshes(),
         )
         .map_err(unsupported)?;

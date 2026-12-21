@@ -843,6 +843,18 @@ class MaterialImport(unittest.TestCase):
         self.assertEqual(base, dict(offset=[0,0], rotation=.25, scale=[-1,1]))
         self.assertEqual(mr['offset'], [0,0])
         self.assertEqual(ao['offset'], [.5,0])
+        # Removing the normal from the second finish must preserve its UVs
+        # and borrow just the three remaining slots, including emission at 4.
+        del borrower['normalTexture']
+        asset.write_bytes(json.dumps(doc).encode())
+        r = subprocess.run([exe, 'export', source, out], check=True, capture_output=True)
+        self.assertIn(b'planned_gpu=1472', r.stdout)
+        self.assertIn(b'images=64', r.stdout)
+        a, b = json.loads(subprocess.check_output([exe, 'inspect', 'rom', out]))['meshes']
+        self.assertEqual(a, first)
+        self.assertEqual(b['images']['rgba8_bytes'], 0)
+        self.assertEqual(b['images']['layer_sources'], [[1,1],[1,2],[1,4]])
+        self.assertEqual(b['material']['uv'], second['material']['uv'])
         asset.write_bytes(original)
         self.assertEqual(export(exe, source, out), rom)
         for reason, mutate in [

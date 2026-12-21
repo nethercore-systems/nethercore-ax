@@ -191,6 +191,36 @@ pub struct MeshReport {
     pub stored: usize,
     pub resident: usize,
     pub planned_graphics: usize,
+    packed_geometry: usize,
+    animation: usize,
+    images: mesh::ImageCosts,
+}
+
+impl MeshReport {
+    // Geometry, inline rigs and texels share a Zstd frame. Only direct
+    // the author to one category if the other inputs cannot explain half.
+    fn remedy(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        let dominates = |bytes| self.packed - bytes < self.stored / 2;
+        let advice = if dominates(self.images.bytes) {
+            "texture data dominates. Reduce map resolution or reuse images"
+        } else if dominates(self.packed_geometry) {
+            "remove unused vertices or simplify the mesh"
+        } else if dominates(self.animation) {
+            "review the rig and animation key counts"
+        } else {
+            "compare packed geometry, images and animation before reducing this asset"
+        };
+        write!(f, "\n{}: {advice}", self.source)?;
+        for (channel, map) in &self.images.largest {
+            let [w, h] = map.size;
+            write!(
+                f,
+                "\n  largest {channel} map on part {}: {w}x{h} RGBA8 ({} bytes before compression)",
+                map.part, map.bytes
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl Report {
@@ -311,6 +341,14 @@ impl Report {
                 f,
                 "mesh {} id={} encoding={} original={} compiled={payload} stored={} resident={payload} planned_gpu={} packed={}",
                 m.source, m.id, m.encoding, m.original, m.stored, m.planned_graphics, m.packed
+            )?;
+            let images = m.images.bytes;
+            writeln!(
+                f,
+                "  before zstd geometry={} images={images} animation={} other={}",
+                m.packed_geometry,
+                m.animation,
+                m.packed - images - m.packed_geometry - m.animation
             )?;
         }
         Ok(())
@@ -437,14 +475,10 @@ impl Report {
         {
             write!(f, "\nax.toml: remove unused scene properties")?;
         } else if size > MAX_PACKAGED_BYTES
+            && mesh_bytes == largest
             && let Some(m) = self.meshes.iter().max_by_key(|m| m.stored)
-            && mesh_bytes > self.compressed_bytes
         {
-            write!(
-                f,
-                "\n{}: remove unused vertices or simplify the mesh",
-                m.source
-            )?;
+            m.remedy(f)?;
         } else if size > MAX_PACKAGED_BYTES || self.compressed_bytes >= self.source_bytes {
             write!(
                 f,
@@ -893,9 +927,16 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     let mut meshes = Vec::new();
     let mut primitives = Vec::new();
     let mut directory = Vec::new();
+    let mut images = mesh::ImageBank::default();
     for input in mesh {
         let report = input
-            .export(project, artwork, &mut primitives, &mut directory)
+            .export(
+                project,
+                artwork,
+                &mut primitives,
+                &mut directory,
+                &mut images,
+            )
             .map_err(|e| e.detail)?;
         meshes.push(report);
     }
@@ -1089,8 +1130,13 @@ impl MeshInput {
                 .map_err(error)?;
         }
         let mut parts = Vec::new();
+        let mut images = mesh::ImageBank::default();
         for geometry in input.parts {
-            parts.push(mesh::prepare(&self.id, geometry).map_err(error)?.0);
+            parts.push(
+                mesh::prepare(&self.id, geometry, parts.len(), &mut images)
+                    .map_err(error)?
+                    .0,
+            );
         }
         Ok(Prepared {
             parts,
@@ -1105,6 +1151,7 @@ impl MeshInput {
         limit: usize,
         sections: &mut Vec<Vec<u8>>,
         directory: &mut Vec<u8>,
+        images: &mut mesh::ImageBank,
     ) -> Result<MeshReport, Diagnostic> {
         let (input, original) = self.load(root, limit)?;
         let error = |why| format!("{}: {why}", self.name());
@@ -1124,21 +1171,28 @@ impl MeshInput {
             stored: 0,
             resident: 0,
             planned_graphics: 0,
+            packed_geometry: 0,
+            animation: 0,
+            images: Default::default(),
         };
         for geometry in input.parts {
-            let (bytes, planned_graphics) = mesh::encode(&self.id, geometry).map_err(error)?;
+            let (bytes, cost) =
+                mesh::encode(&self.id, geometry, sections.len(), images).map_err(error)?;
             let payload = bytes.len() - mesh::CHECKSUM;
             let record = mesh::compact::Record::parse(&bytes[..payload]).map_err(error)?;
             let (encoding, resident) = (record.encoding(), record.resident);
             if !grouped {
                 report.encoding = encoding;
             }
+            report.packed_geometry += record.packed_geometry_bytes();
             report.packed += record.packed_len(bytes.len());
             report.stored += bytes.len();
             report.resident += resident;
-            report.planned_graphics += planned_graphics;
+            report.planned_graphics += cost.upload;
+            report.animation += cost.animation;
             sections.push(bytes);
         }
+        report.images = std::mem::take(&mut images.costs);
         Ok(report)
     }
 }

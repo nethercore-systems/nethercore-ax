@@ -1,10 +1,11 @@
 //! Window and surface ownership for Console and Workshop.
 use ax_core::cartridge::{
-    Images, StaticMesh,
+    ImageScope, ImageView, Images, StaticMesh,
     budget::{Budgets, Pool, Reservation},
 };
 use ax_graphics::{
-    Geometry, Layers, Material, Mesh, MeshOrder, MeshPipelines, MeshRenderer, Skinning, Surface,
+    Geometry, ImageViews, Layers, Material, Mesh, MeshOrder, MeshPipelines, MeshRenderer, Skinning,
+    Surface,
     canvas::{self, Bitmap},
     display::Display,
 };
@@ -333,6 +334,7 @@ pub struct MeshUploads<'device, 'data, 'budget> {
     skin: Skinning,
     pub pipelines: MeshPipelines<'device>,
     directory: Directory<'budget, 'data>,
+    scope: &'data ImageScope<'data>,
     pub mesh_uploads: usize,
     pub image_uploads: usize,
     pub mesh_bytes: usize,
@@ -347,6 +349,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         budgets: &'b Budgets,
         usage: w::TextureUsages,
         skin: Skinning,
+        scope: &'data ImageScope<'data>,
         assets: impl Fn() -> I,
     ) -> Result<Self>
     where
@@ -369,14 +372,17 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         let mut required = 0;
         let limits = device.limits();
         let mut total = 0usize;
-        for &(key, _) in &directory.entries {
+        for &(key, index) in &directory.entries {
             match key {
                 Stream::Geometry(_, bytes) => {
                     required = required.max(bytes.len());
                     total = total.saturating_add(bytes.len());
                 }
                 Stream::Layers(images) => {
-                    for ([width, height], layers, _) in images.uploads() {
+                    for view in images.views(scope, index) {
+                        let ImageView::Upload([width, height], layers, _) = view else {
+                            continue;
+                        };
                         if width.max(height) > limits.max_texture_dimension_2d
                             || layers > limits.max_texture_array_layers
                             || !usage.contains(
@@ -407,6 +413,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
             skin,
             pipelines: MeshPipelines::new(device),
             directory,
+            scope,
             mesh_uploads: 0,
             image_uploads: 0,
             mesh_bytes: 0,
@@ -456,22 +463,22 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
             (Geometry::Shared(&previous(first).mesh), 0)
         };
         let mut image_alpha = None;
-        let images = if asset.material_back != 0 {
-            let owner = previous(index - asset.material_back);
-            image_alpha.clone_from(&owner.image_alpha);
-            Some(Layers::Shared(&owner.mesh))
-        } else if let Some(i) = asset.images {
-            let first = self.directory.owner(Stream::Layers(i));
+        let images = if let Some(i) = asset.images {
+            let first = if asset.material_back != 0 {
+                index - asset.material_back
+            } else if let Some(owner) = i.whole_source(self.scope)
+                && previous(owner).mesh.image_layers() == i.layers
+            {
+                owner
+            } else {
+                self.directory.owner(Stream::Layers(i))
+            };
             if first != index {
                 let owner = previous(first);
                 image_alpha.clone_from(&owner.image_alpha);
                 Some(Layers::Shared(&owner.mesh))
             } else {
-                let textures = if i.mixed_sizes() {
-                    i.layers as usize
-                } else {
-                    1
-                };
+                let textures = i.view_count();
                 let charge = self
                     .budgets
                     .reserve(
@@ -479,12 +486,34 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                         size_of::<LayerAlpha>()
                             + 4 * size_of::<usize>()
                             + i.layers as usize
-                            + textures * 2 * size_of::<w::TextureView>(),
+                            + textures * size_of::<ImageViews>(),
                     )
                     .map_err(|_| "mesh_resident")?;
                 let mut layers = Vec::with_capacity(i.layers as usize);
-                let mut uploaded = Vec::with_capacity(textures);
-                for ([width, height], depth, pixels) in i.uploads() {
+                let mut views: Vec<ImageViews> = Vec::with_capacity(textures);
+                for view in i.views(self.scope, index) {
+                    let ([width, height], depth, pixels) = match view {
+                        ImageView::Shared(part, layer) => {
+                            if part == index {
+                                // An isolated preview first imported this external layer here.
+                                layers.push(layers[layer]);
+                                views.push(views[layer].clone());
+                            } else {
+                                let owner = previous(part);
+                                layers.push(
+                                    owner
+                                        .image_alpha
+                                        .as_ref()
+                                        .expect("validated image owner")
+                                        .layers[layer],
+                                );
+                                views.push(owner.mesh.image_layer(layer));
+                            }
+                            continue;
+                        }
+                        ImageView::Upload(size, depth, pixels) => (size, depth, pixels),
+                    };
+                    self.image_bytes += pixels.len();
                     let bytes = pixels.len() / depth as usize;
                     layers.extend(
                         pixels
@@ -501,15 +530,14 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                     })
                     .map_err(|_| "material_images")?;
                     self.image_staging += self.staging.write_level(&texture, 0, pixels)?;
-                    uploaded.push(texture);
+                    views.push(ImageViews::new(texture));
+                    self.image_uploads += 1;
                 }
                 image_alpha = Some(Rc::new(LayerAlpha {
                     layers,
                     _charge: charge,
                 }));
-                self.image_uploads += uploaded.len();
-                self.image_bytes += i.pixels.len();
-                Some(Layers::Uploaded(uploaded))
+                Some(Layers::Views(views))
             }
         } else {
             None

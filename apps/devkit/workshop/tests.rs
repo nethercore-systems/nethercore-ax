@@ -4485,6 +4485,38 @@ fn placed_viewport() -> Result<()> {
         "uv":vec![[0.75,0.75];6], "tangents":vec![[1,0,0,1];6],
         "images":{"size":[129,2],"layers":[vec![[255,0,0,255];258],vec![[0,0,255,255];258]]}
     });
+    // ROM inspection uploads only the selected model. Its paint can live
+    // in another declaration that has already left the viewport.
+    {
+        let room = scratch.0.join("painted");
+        copy_room(&room)?;
+        let mut painted = source.clone();
+        painted["surface"]["images"]["layers"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!(vec![[128, 128, 255, 255]; 258]));
+        for name in ["block", "globe"] {
+            fs::write(room.join(name).join("mesh.json"), painted.to_string())?;
+        }
+        crate::devkit::Job::export(&room, &path)?.publish()?;
+        let first = viewer.preview(Some(&path), load)?.unwrap();
+        viewer.click("model")?;
+        viewer.click("layer")?;
+        let red = render(&viewer, SIZE, Some(&first))?;
+        drop(first);
+        viewer.click("nextMesh")?;
+        let second = viewer
+            .preview(None, |asset| {
+                let images = asset.parts[0].images.unwrap();
+                assert!(images.pixels.is_empty());
+                assert_eq!(asset.images.extra_bytes(images, 0), 3 * 129 * 2 * 4);
+                load(asset)
+            })?
+            .unwrap();
+        viewer.click("layer")?;
+        assert!(red.iter().all(|p| p[0] > p[2]));
+        assert_eq!(render(&viewer, SIZE, Some(&second))?, red);
+    }
     let mut reference = None;
     let mut packed = offset.clone();
     packed["packing"] = serde_json::json!({"float":true});

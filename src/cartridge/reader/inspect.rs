@@ -29,6 +29,13 @@ pub fn inspect_mesh(
             let images = m.images.map(|i| {
                 let mut out =
                     json!({"size": i.size, "layers": i.layers, "rgba8_bytes": i.pixels.len()});
+                if (0..i.layers as usize).any(|n| i.source(n).is_some()) {
+                    out["layer_sources"] = json!(
+                        (0..i.layers as usize)
+                            .map(|n| i.source(n).map(|(p, l)| [p + 1, l + 1]))
+                            .collect::<Vec<_>>()
+                    );
+                }
                 if i.mixed_sizes() {
                     out["layer_sizes"] = json!(i.sizes().collect::<Vec<_>>());
                 }

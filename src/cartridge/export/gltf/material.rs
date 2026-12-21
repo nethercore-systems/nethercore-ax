@@ -187,16 +187,13 @@ pub(super) struct Paint {
     pub layer_source: usize,
     pub used: bool,
     sizes: Vec<[u32; 2]>,
-    layers: Vec<Vec<[u8; 4]>>,
+    layers: Vec<mesh::Pixels>,
+    unique_bytes: usize,
 }
 
 impl Paint {
     pub(super) fn mapped(&self) -> bool {
         self.defaults.layer_count() != 0
-    }
-
-    fn image_bytes(&self) -> usize {
-        self.layers.iter().map(|l| l.len() * 4).sum()
     }
 }
 
@@ -212,6 +209,7 @@ impl Default for Paint {
             layer_source: 0,
             used: false,
             layers: Vec::new(),
+            unique_bytes: 0,
         }
     }
 }
@@ -229,6 +227,7 @@ struct Maps<'a> {
     sizes: Vec<Option<[u32; 2]>>,
     factors: Vec<SourceFactors>,
     layers: std::collections::BTreeMap<Vec<Layer>, usize>,
+    prepared: std::collections::BTreeMap<Layer, mesh::Pixels>,
 }
 
 impl Document {
@@ -272,6 +271,7 @@ impl Document {
             opaque: vec![None; images.len()],
             factors,
             layers: Default::default(),
+            prepared: Default::default(),
         };
         let mut paints = Vec::new();
         for (i, material) in self.materials.iter().enumerate() {
@@ -716,22 +716,25 @@ impl Document {
             paint.layer_source = *owner.get();
             return Ok(paint);
         }
-        let bytes = entry
-            .key()
-            .iter()
-            .map(|layer| decoded[layer.source()].len() * 4)
-            .sum();
-        maps.remaining = maps.remaining.checked_sub(bytes).ok_or_else(|| {
-            format!(
-                "material layers require {bytes} bytes, {} available for import",
-                maps.remaining
-            )
-        })?;
-        paint.layers = entry
-            .key()
-            .iter()
-            .map(|layer| layer.build(decoded))
-            .collect::<Result<_, _>>()?;
+        // A shared base can have several finishes, each with different
+        // companion maps. Build and account for each physical layer once.
+        for &key in entry.key() {
+            let pixels = match maps.prepared.entry(key) {
+                std::collections::btree_map::Entry::Occupied(row) => row.get().clone(),
+                std::collections::btree_map::Entry::Vacant(row) => {
+                    let bytes = decoded[key.source()].len() * 4;
+                    maps.remaining = maps.remaining.checked_sub(bytes).ok_or_else(|| {
+                        format!(
+                            "material layers require {bytes} bytes, {} available for import",
+                            maps.remaining
+                        )
+                    })?;
+                    paint.unique_bytes += bytes;
+                    row.insert(mesh::Pixels::from(key.build(decoded)?)).clone()
+                }
+            };
+            paint.layers.push(pixels);
+        }
         entry.or_insert(index);
         Ok(paint)
     }
@@ -848,7 +851,7 @@ impl Document {
         // are still checked but do not need an array of their own.
         let attributes = if keep { 52 } else { 12 };
         *remaining = remaining
-            .checked_sub(paint.image_bytes() + count * attributes)
+            .checked_sub(std::mem::take(&mut paint.unique_bytes) + count * attributes)
             .ok_or("model surfaces exceed resident budget")?;
         let mut ns: Vec<[f32; 3]> = if let Some(id) = n {
             self.rows(attribute(id, Vec3)?, data, Some(ArrayBuffer))?
