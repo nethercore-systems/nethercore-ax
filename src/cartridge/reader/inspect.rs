@@ -91,15 +91,18 @@ pub fn inspect_mesh(
             }
             let mut instances = 0u64;
             let mut channels = 0u64;
+            let mut animated = 0u64;
             let nodes: Vec<_> = m
                 .nodes()
                 .map(|n| {
                     instances += n.count as u64;
+                    let previous = channels;
                     n.sample(|_| {
                         channels += 1;
                         Ok(None)
                     })
                     .expect("validated model channels");
+                    animated += u64::from(channels != previous);
                     json!({
                         "name":n.name, "parent":n.parent.map(|i|i+1), "local":n.local,
                         "first":n.first+1, "count":n.count
@@ -107,13 +110,10 @@ pub fn inspect_mesh(
                 })
                 .collect();
             let rest = View::rest_work(m.node_count, instances, true);
-            let with_clocks = if m.clip_count == 0 {
-                rest
-            } else {
-                u64::from(View::model_work(m.node_count, m.clip_count))
-                    + instances * u64::from(View::MODEL_PART)
-                    + channels * u64::from(View::MODEL_CHANNEL)
-            };
+            let with_clocks = rest
+                + m.clip_count as u64
+                + animated * u64::from(View::MODEL_EDIT)
+                + channels * u64::from(View::MODEL_CHANNEL);
             let mesh =
                 View::rest_work(m.node_count, instances, false) + (View::MESH_FIELDS + 1) as u64;
             models[id]["nodes"] = json!(nodes);

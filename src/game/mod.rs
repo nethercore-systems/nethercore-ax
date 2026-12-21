@@ -333,6 +333,7 @@ impl View {
     }
 
     pub(crate) const MODEL_CHANNEL: u32 = 1;
+    pub(crate) const MODEL_EDIT: u32 = 1;
     pub(crate) const MODEL_PART: u32 = 4;
     pub(crate) fn model_work(nodes: usize, clocks: usize) -> u32 {
         (1 + nodes * 6 + clocks) as u32

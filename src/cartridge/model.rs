@@ -390,7 +390,10 @@ impl<'a> Node<'a> {
         })
     }
 
-    pub fn sample(self, mut clock: impl FnMut(usize) -> Result<Option<f64>>) -> Result<Trs> {
+    pub fn sample(
+        self,
+        mut clock: impl FnMut(usize) -> Result<Option<f64>>,
+    ) -> Result<Option<Trs>> {
         let mut local = self.local;
         let mut active = 0;
         let mut data = self.tracks;
@@ -411,7 +414,7 @@ impl<'a> Node<'a> {
                 }
             }
         }
-        Ok(local)
+        Ok((active != 0).then_some(local))
     }
 }
 
