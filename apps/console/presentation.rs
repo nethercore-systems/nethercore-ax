@@ -180,7 +180,7 @@ pub(super) const CHECK_SIZES: [[u32; 2]; 2] = [[640, 256], [768, 320]];
 
 // Leave space for the desktop and window frame. Fullscreen and subsequent
 // resizes follow the drawable size, with no fixed aspect or resolution.
-fn play_size(monitor: Option<PhysicalSize<u32>>) -> [u32; 2] {
+pub(super) fn play_size(monitor: Option<PhysicalSize<u32>>) -> [u32; 2] {
     let Some(size) = monitor else {
         return [1280, 720];
     };
@@ -2306,19 +2306,13 @@ impl<'a> Host<'a> {
         let Some((asset, generation)) = self.asset.take() else {
             return Ok(());
         };
-        let size = if self.proof.check {
-            CHECK_SIZES[0]
-        } else {
-            play_size(events.primary_monitor().map(|monitor| monitor.size()))
-        };
         let attrs = Window::default_attributes()
             .with_active(!self.proof.check && !cfg!(test))
             .with_title(if self.playback {
                 "Nethercore AX Console | Replay | F9 sound | Esc stop"
             } else {
                 "Nethercore AX Console"
-            })
-            .with_inner_size(PhysicalSize::<u32>::from(size));
+            });
         #[cfg(windows)]
         let attrs = if let Some((_, seats)) = &mut self.local {
             seats.title_change(
@@ -2341,11 +2335,21 @@ impl<'a> Host<'a> {
         } else {
             attrs
         };
-        let window = Arc::new(
-            events
-                .create_window(attrs)
-                .map_err(|_| unsupported("window"))?,
-        );
+        let window = if self.proof.check {
+            events.create_window(attrs.with_inner_size(PhysicalSize::<u32>::from(CHECK_SIZES[0])))
+        } else {
+            #[cfg(windows)]
+            {
+                crate::video::play_window(events, attrs, self.live.as_ref())
+            }
+            #[cfg(not(windows))]
+            {
+                let size = play_size(events.primary_monitor().map(|monitor| monitor.size()));
+                events.create_window(attrs.with_inner_size(PhysicalSize::<u32>::from(size)))
+            }
+        }
+        .map_err(|_| unsupported("window"))?;
+        let window = Arc::new(window);
         let size: [u32; 2] = window.inner_size().into();
         if !size.contains(&0)
             && let Some((game, seats)) = &mut self.preview

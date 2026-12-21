@@ -381,6 +381,10 @@ impl ApplicationHandler for Desktop<'_> {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        #[cfg(windows)]
+        if let Some(idle) = &self.idle {
+            self.menu.video.display = idle.window.current_monitor();
+        }
         self.idle.take();
     }
 }
@@ -483,7 +487,7 @@ fn run(path: Option<PathBuf>) -> Result<()> {
                     game,
                     schema,
                     menu.slots(),
-                    crate::video::Player::new(menu.local_controls(), &menu.video.settings),
+                    crate::video::Player::new(menu.local_controls(), &menu.video),
                 )
                 .map_err(|_| "Game stopped. Check cartridge and display settings.")
             }
