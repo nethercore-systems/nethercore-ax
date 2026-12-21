@@ -342,14 +342,18 @@ impl Report {
                 "mesh {} id={} encoding={} original={} compiled={payload} stored={} resident={payload} planned_gpu={} packed={}",
                 m.source, m.id, m.encoding, m.original, m.stored, m.planned_graphics, m.packed
             )?;
-            let images = m.images.bytes;
-            writeln!(
-                f,
-                "  before zstd geometry={} images={images} animation={} other={}",
-                m.packed_geometry,
-                m.animation,
-                m.packed - images - m.packed_geometry - m.animation
-            )?;
+            // Keep simple, untextured props to one ledger line. Show the
+            // complete breakdown on refusal, even for pure geometry.
+            if self.final_bytes > MAX_PACKAGED_BYTES || m.images.bytes != 0 || m.animation != 0 {
+                let images = m.images.bytes;
+                writeln!(
+                    f,
+                    "  before zstd geometry={} images={images} animation={} other={}",
+                    m.packed_geometry,
+                    m.animation,
+                    m.packed - images - m.packed_geometry - m.animation
+                )?;
+            }
         }
         Ok(())
     }
