@@ -165,6 +165,12 @@ fn admission_and_recovery() {
         assert(h[2]==6 and math.round(h[1]*1000)==923 and h[3][2]>0.92 and not pair[2][1])
         local drop = {"sweep",3,{0,3,-12.5},{"box",{1.07,0.825,1.42},{0,0,0,1}},{0,-3,0},t,1,{},1}
         assert(math.round(ax.query(drop)[1][1]*10000)==2250)
+        -- A quarter turn puts the end of the dock outside its unrotated bounds.
+        dock[6],drop[3][3] = {0,1,0,1},-16.5
+        assert(ax.query(drop)[1][2] == 6)
+        dock[6] = nil
+        assert(not ax.query(drop)[1])
+        drop[3][3] = -12.5
         drop[4] = 0.5
         assert(math.round(ax.query(drop)[1][1]*3000)==1000)
         drop[1],drop[5] = "contact",{0,0,0}
@@ -223,10 +229,15 @@ fn admission_and_recovery() {
         for i=1,600 do points[i] = foot[i] or foot[1] end
         local t = {{"hull",1,1,{0,0,0},points},{"hull",2,1,{0,0,0},points}}
         local r = {"ray",3,{-1,0.25,0.25},{1,0,0},2,t,0,{},1}
-        local rays = {}
-        for i=1,16 do rays[i] = r end
-        local hits,why = ax.query(rays)
+        local batch = {}
+        for i=1,16 do batch[i] = r end
+        local hits,why = ax.query(batch)
         assert(why == nil and hits[16][1] == nil)
+        -- Both hulls are selected. The batch can afford one bounds pass
+        -- per hull, but not a new point scan for each box.
+        local q = {"sweep",3,{-1,0,2},{"box",{0.5,0.5,0.5},{0,0,0,1}},{2,0,0},t,1,{},1}
+        for i=1,16 do batch[i] = q end
+        assert(not ax.query(batch)[16][1])
         t[2],r[7],r[10] = nil,1,"normal"
         t[1][5] = foot
         assert(ax.query({r})[1][1][2] == 1)
@@ -315,7 +326,7 @@ fn admission_and_recovery() {
         match name {
             "salvos-at" => assert_eq!(scratch["peak"], 2 * 64 * 4 + 192),
             "grouped-rays" | "rebounds" => assert_eq!(scratch["peak"], 3_328),
-            "hull-room" => assert_eq!(scratch["peak"], 3_328 + 600 * 12),
+            "hull-room" => assert_eq!(scratch["peak"], 3_328 + 864 + 600 * 12),
             _ => {}
         }
         if exit == 4 {

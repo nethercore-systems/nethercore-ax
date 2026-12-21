@@ -218,13 +218,15 @@ Parry tests solid, closed slabs. Grazing counts and starting inside or on a boun
 
 For a hull, Parry uses the extreme point along each search direction. AX sorts local vertices by X, Y and Z before the search, so tied projections always choose the same point. A hull ray starting at distance zero omits its normal. An initially intersecting hull sweep returns zero without witnesses.
 
-For box sweeps against boxes, Parry first checks the axis-aligned bounds of the moving box's entire path against the stationary box's bounds. Each source and target needs its bounds only once per scan. Disjoint bounds mean a miss. Touching or overlapping bounds still need a detailed test. This keeps a [downward sweep beside a wall](https://github.com/nethercore-systems/nethercore-ax/issues/17#issuecomment-7864136039) from hitting a wall outside its path.
+For box sweeps against boxes or convex hulls, Parry compares axis-aligned bounds for the entire path and the stationary target. For a hull this includes the pose of every point. Disjoint bounds mean a miss. Touching or overlapping bounds still need the detailed test. This keeps a [downward sweep beside a wall](https://github.com/nethercore-systems/nethercore-ax/issues/17#issuecomment-7864136039) from hitting a wall outside its path.
 
 Parry starts the detailed test with inclusive intersection. A zero-motion sweep tests only the start. Initial intersection returns fraction +0 even moving away. Contact depth is nonnegative, zero at touch. Box pairs use the deepest point of Parry's fresh contact manifold. If face clipping gives no points, AX asks Parry for a single box contact. An initial intersection always counts. When neither method returns a point, report zero depth or fraction and omit the vectors. For ball contacts against a ball or box, AX requests predicted contact only after intersection because zero prediction can omit a touching pair. For separated sweeps, two balls use Parry's ball cast. A box or hull in the pair selects its linear support-map cast. Fractions lie in `[0,1]`.
 
 For volumes the normal points from source A toward target B. Move A opposite it to separate. A and B are approximate world points on their respective shapes. Omit all three vectors for undefined direction (coincident centres at start, zero squared separation for balls, zero cast normal or a zero-time support-map cast without witnesses). Overlap sets and nine-field rays have no vectors. AX returns binary32 results as Luau numbers with positive zero. In returned normals and contact points, AX rounds subnormal components to positive zero. If the entire normal vanishes, it omits the vectors. Nonfinite results and subnormal distances, fractions and depths are invalid. Depth and points can exceed the input bound.
 
 **Precision ([ADR 0007](adr/0007-deterministic-collision.md), 15 December 2026).** Pinned scalar f32 Parry defines the geometry. For unit balls, sweeping from the origin by `(8192,0)` toward `(4096,2.125)` reports a hit at 0.5 with normal `(0,1.0625)` despite 0.125 m clearance. At `(2,1/4096)` a stationary pair counts as touching. Near-ties can collapse to identical fractions: use the lower ID, not an epsilon or a higher-precision reconstruction. With identical 3D boxes of half extent 1/8192 m offset by that distance along X, clipping yields no points and the single contact reports zero depth. Overlap and the initial sweep still hit. The [characterization cases](../tests/fixtures/ball_queries.luau) record these effects in both dimensions, including translated points. Reproducibility does not imply ideal accuracy or unit-length normals.
+
+Hull rays can also report support outside a flat edge at ordinary game scales. In the [deck example](https://github.com/nethercore-systems/nethercore-ax/issues/17#issuecomment-7918294826), a downward ray from 4 m up and 16 cm beyond the edge hits at 4.346 m in both query APIs. A ray 16 cm inside hits at 4 m. The error depends on the shape and ray origin. There is no fixed clearance guarantee.
 
 ## Development admission
 
@@ -261,7 +263,9 @@ A `work_budget` report names the request and target counts when known. “Needs 
 
 ### Convex target costs
 
-Each hull costs 8 work units per point at decode, including points on excluded targets. Each scan reuses one point buffer and stops checking the list when another point would exceed the remaining decode work. Each selected ray or overlap adds 2 work units per point. A selected sweep adds 4 to cover both the initial intersection and the possible cast. A group reads each target once. No persistent shape or triangulation is built. These development estimates depend on point count and selected pairs. Time and iteration count do not determine admission.
+Each hull costs 8 work units per point at decode, including points on excluded targets. Each scan reuses one point buffer and stops checking the list when another point would exceed the remaining decode work. The first box sweep that selects a hull pays 1 unit per point to compute its world bounds. All box sweeps in the batch reuse those bounds. Disjoint pairs skip both the 12-unit test and its per-point charge.
+
+Each selected ray or overlap adds 2 work units per point. A sweep reaching the detailed test adds 4 for the initial intersection and possible cast. No persistent shape or triangulation is built. Time and iteration count do not determine admission.
 
 ## Reproduce
 
