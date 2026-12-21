@@ -52,25 +52,7 @@ impl Preset {
                     choices.index = count;
                     choices.current = choices.modes.len() - 1;
                     players = layout.players;
-                    let teams = if layout.team_sizes.is_empty() {
-                        vec![None; usize::from(players)]
-                    } else {
-                        layout
-                            .team_sizes
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(i, &size)| {
-                                std::iter::repeat_n(Some(i as u8 + 1), usize::from(size))
-                            })
-                            .collect()
-                    };
-                    chosen = Some(Context {
-                        version: rom.contract_version(),
-                        mode: mode.id.to_owned(),
-                        teams,
-                        seed,
-                        params: Default::default(),
-                    });
+                    chosen = Some(Context::for_layout(mode.id, *layout, seed));
                 }
                 count += 1;
             }

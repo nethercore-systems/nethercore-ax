@@ -316,7 +316,9 @@ cargo run --locked --release --bin ax-devkit -- export examples/duel target/duel
 cargo test --locked --release -p ax-core --test script_export -- --nocapture --test-threads=1
 ```
 
-Copy [the two editable files](../../examples/duel) to start a project. Pass its directory and a caller-selected `.axrom` file in an existing directory. In `ax.toml` set `contract = 1`, `entry = "main.luau"` and optionally `duration_seconds = 90` **before** `[modes]`. Each mode maps to an array of complete layouts: `arena = [[2], [3], [3, 2, 1]]` permits two or three unteamed players or teams of one and two. Duration is advisory; omission differs from zero. Mode, layout and team-size order do not affect output. Duplicate layouts after sorting are errors.
+Pass the project directory and a caller-selected `.axrom` file in an existing directory. For solo play `ax.toml` needs only `entry = "main.luau"`. Omitting `[modes]` supplies contract 1, `solo = [[1]]` and, if omitted, `actions = []`. Declare actions for interactive play. An explicit empty modes table or unsupported contract is invalid.
+
+For custom layouts set `contract = 1`, `entry = "main.luau"`, `actions` and optionally `duration_seconds = 90` **before** `[modes]`. The declaration `arena = [[2], [3], [3, 2, 1]]` permits two or three unteamed players or teams of one and two. Explicit modes retain the distinction between an absent action schema (inspection only) and an empty list. Duration is advisory. Omission differs from zero. Mode, layout and team-size order do not affect output. Duplicate layouts after sorting are errors.
 
 | Input | Packed development encoding | Reader and decoded limits | Loss |
 | --- | --- | --- | --- |

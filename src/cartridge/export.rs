@@ -1,12 +1,16 @@
 //! Offline cartridge export. Never evaluate project code.
 use super::{
-    IdError, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES,
+    IdError, Layout, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES,
+    MAX_PACKAGED_BYTES,
     budget::{Budgets, Pool, RESIDENT_BYTES},
     check_id, check_packaged_size, codec, mesh, model,
     reader::check_text,
     scene, valid_counts, valid_id, valid_sizes,
 };
-use crate::input::{Action, ActionKind, ActionSchema};
+use crate::{
+    game::Context,
+    input::{Action, ActionKind, ActionSchema},
+};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
@@ -17,7 +21,7 @@ use std::{
     ops::Range,
     path::{Component, Path, PathBuf},
 };
-use toml_edit::{Document, Item};
+use toml_edit::{Array, Document, Item};
 
 pub mod document;
 mod gltf;
@@ -470,6 +474,7 @@ impl fmt::Display for AtlasCost {
 /// Display writes the complete compiler report used by the DevKit CLI.
 pub struct Build {
     bytes: Vec<u8>,
+    preview: Context,
     actions: Option<ActionSchema>,
     source_map: SourceMap,
     report: Report,
@@ -498,6 +503,11 @@ impl Build {
 
     pub fn manifest_version(&self) -> u16 {
         u16::from_le_bytes(self.bytes[6..8].try_into().unwrap())
+    }
+
+    /// The first smallest layout in ROM order with a repeatable preview seed.
+    pub fn preview(&self) -> &Context {
+        &self.preview
     }
 
     /// The ordered declarations used to write this exact ROM. An absent
@@ -832,6 +842,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     let limit = limits.input_bytes;
     let config = limited_input(project, "ax.toml", limit).map_err(|e| e.detail)?;
     let Declarations {
+        preview,
         actions,
         titled,
         defaults,
@@ -988,6 +999,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     };
     Ok(Build {
         bytes,
+        preview,
         actions,
         source_map,
         report,
@@ -1136,6 +1148,7 @@ struct Prepared {
 }
 
 struct Declarations {
+    preview: Context,
     skies: skies::Inputs,
     atlases: Vec<(u32, String)>,
     trackers: trackers::Inputs,
@@ -1235,7 +1248,10 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             ));
         }
     }
-    if root.get("contract").and_then(Item::as_integer) != Some(MATCH_CONTRACT_VERSION.into()) {
+    let solo = !root.contains_key("modes");
+    if (!solo || root.contains_key("contract"))
+        && root.get("contract").and_then(Item::as_integer) != Some(MATCH_CONTRACT_VERSION.into())
+    {
         return Err(field("contract", "expected match contract 1"));
     }
     // Only this literal Game file is addressable. No project-supplied OS path.
@@ -1411,11 +1427,19 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 })
         })
         .transpose()?;
-    let modes = root
-        .get("modes")
-        .and_then(Item::as_table)
-        .filter(|m| (1..=MAX_MODES).contains(&m.len()))
-        .ok_or_else(|| field("modes", "expected 1-256 modes"))?;
+    // Source shorthand only. Emit the same declarations as an explicit
+    // one-seat project, including an empty action list for a passive Game.
+    let mut implicit = toml_edit::Table::new();
+    let modes = match root.get("modes") {
+        None => {
+            implicit["solo"] = toml_edit::value(Array::from_iter([Array::from_iter([1])]));
+            &implicit
+        }
+        Some(item) => item
+            .as_table()
+            .filter(|m| (1..=MAX_MODES).contains(&m.len()))
+            .ok_or_else(|| field("modes", "expected 1-256 modes"))?,
+    };
     let seconds = duration.unwrap_or_default();
     let mut bytes = bitcode::encode(&(
         MATCH_CONTRACT_VERSION,
@@ -1424,6 +1448,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         seconds as u16,
         (seconds >> 16) as u16,
     ));
+    let mut preview: Option<Context> = None;
     let mut sorted = modes.iter().collect::<Vec<_>>();
     sorted.sort_unstable_by_key(|&(id, _)| id);
     for (id, item) in sorted {
@@ -1483,14 +1508,28 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         }
         bytes.extend(bitcode::encode(&(id, layouts.len() as u8)));
         for (players, sizes) in layouts.into_keys() {
+            if preview
+                .as_ref()
+                .is_none_or(|ctx| usize::from(players) < ctx.teams.len())
+            {
+                preview = Some(Context::for_layout(
+                    id,
+                    Layout {
+                        players,
+                        team_sizes: &sizes,
+                    },
+                    0,
+                ));
+            }
             bytes.extend(bitcode::encode(&(players, sizes.len() as u8)));
             for size in sizes {
                 bytes.extend(bitcode::encode(&size));
             }
         }
     }
-    // An explicitly empty action list is distinct from an absent one.
-    let actions = if let Some(item) = root.get("actions") {
+    // Preserve the distinct absent schema for existing explicit modes.
+    let empty = toml_edit::value(Array::new());
+    let actions = if let Some(item) = root.get("actions").or_else(|| solo.then_some(&empty)) {
         let rows = item
             .as_array()
             .filter(|a| a.len() <= ActionSchema::MAX_ACTIONS)
@@ -1563,6 +1602,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         bytes.extend_from_slice(title.as_bytes());
     }
     Ok(Declarations {
+        preview: preview.expect("every validated mode has a layout"),
         skies,
         atlases,
         actions,

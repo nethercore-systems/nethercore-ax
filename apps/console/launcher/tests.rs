@@ -15,6 +15,39 @@ pub(super) fn enter(menu: &mut Launcher<'_>, text: &str) {
 }
 
 #[test]
+fn a_three_callback_game_opens_as_solo_with_no_match_files() {
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    let manifest = project.join("ax.toml");
+    fs::write(&manifest, "entry='main.luau'\n").unwrap();
+    fs::write(
+        project.join("main.luau"),
+        "return {init=function() end, update=function() end,
+            draw=function() ax.text(1,'Start',10,20,0xffffffff) end}",
+    )
+    .unwrap();
+    let solo = build(project).unwrap();
+    fs::write(
+        &manifest,
+        "contract=1\nentry='main.luau'\nactions=[]\n[modes]\nsolo=[[1]]\n",
+    )
+    .unwrap();
+    assert_eq!(solo.bytes(), build(project).unwrap().bytes());
+    let rom = project.join("solo.axrom");
+    solo.publish(&rom).unwrap();
+    let budget = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budget).unwrap();
+    menu.select(rom).unwrap();
+    assert!(menu.button("friends").is_none());
+    assert_eq!(menu.slots(), 1);
+    assert!(key(&mut menu, "Enter"));
+    let (mut game, schema) = menu.start().unwrap();
+    assert!(schema.declarations().is_empty());
+    assert_eq!(game.draw(&[Some(1)]).unwrap().len(), 1);
+}
+
+#[test]
 fn match_settings_travel_with_the_invitation() {
     crate::ax_compile_worker();
     let folder = tempfile::tempdir().unwrap();

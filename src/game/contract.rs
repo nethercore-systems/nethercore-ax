@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    cartridge::{Manifest, Mode, valid_id, validate_manifest},
+    cartridge::{Layout, MATCH_CONTRACT_VERSION, Manifest, Mode, valid_id, validate_manifest},
     input::MAX_SLOTS,
 };
 
@@ -40,6 +40,28 @@ pub(super) fn validate(manifest: &Manifest<'_>, context: &Context) -> Result<(),
 }
 
 impl Context {
+    /// Start with contiguous seats in one declared layout. The ROM still
+    /// validates the chosen teams and supplies missing parameters before init.
+    pub fn for_layout(mode: &str, layout: Layout<'_>, seed: u16) -> Self {
+        let teams = if layout.team_sizes.is_empty() {
+            vec![None; usize::from(layout.players)]
+        } else {
+            layout
+                .team_sizes
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &size)| std::iter::repeat_n(Some(i as u8 + 1), usize::from(size)))
+                .collect()
+        };
+        Self {
+            version: MATCH_CONTRACT_VERSION,
+            mode: mode.to_owned(),
+            teams,
+            seed,
+            params: BTreeMap::new(),
+        }
+    }
+
     // The ROM reader and Game both supply the selected, validated declaration.
     pub(crate) fn check_mode(
         &self,
@@ -93,7 +115,7 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cartridge::{Layout, MATCH_CONTRACT_VERSION, Mode};
+    use crate::cartridge::Mode;
 
     const MODES: &[Mode<'_>] = &[Mode {
         id: "arena",

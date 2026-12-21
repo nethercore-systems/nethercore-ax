@@ -1,8 +1,11 @@
 //! Shared by DevKit and the standalone Console.
 #[path = "frames.rs"]
 pub mod frames;
+#[path = "session.rs"]
+mod session;
 use ax_core::scheduler::TICK_HZ;
 use serde::Deserialize;
+pub use session::Session;
 use sha2::{Digest, Sha256};
 use std::{ffi::OsString, fs, io, io::Write, path::Path};
 
