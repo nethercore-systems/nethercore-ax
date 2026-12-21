@@ -1,7 +1,8 @@
 //! Immediate 3D hulls need only support points. Keep Parry's exact
 //! ConvexPolyhedron support lookup without building its face graph.
-use super::{Body, BoxRay, Hit, INVALID, Op, Result, UNSUPPORTED, solids};
+use super::{Body, BoxRay, Budget, Hit, INVALID, Op, Result, UNSUPPORTED, solids};
 use parry3d::{
+    bounding_volume::details::point_cloud_aabb_ref,
     math::{Pose, Vector},
     query::{details, gjk::VoronoiSimplex},
     shape::{Ball, SupportMap},
@@ -31,6 +32,14 @@ impl<'a> Hull<'a> {
             return Err(INVALID);
         }
         Ok(Self { pose, points })
+    }
+
+    pub fn sweep_bounds(self, budget: &mut Budget) -> Result<solids::BoxBounds> {
+        budget.charge(self.points.len() as u32)?;
+        Ok(solids::BoxBounds::D3(point_cloud_aabb_ref(
+            &self.pose,
+            self.points,
+        )))
     }
 
     pub fn work(self, sweep: bool) -> u32 {

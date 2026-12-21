@@ -758,7 +758,7 @@ unsafe fn scan<const N: usize, const K: usize>(
                 Target::Bounds(lo, hi) if volumes => Target::Body(Body::bounds(dim, lo, hi)?),
                 _ => target,
             };
-            let bounds = match solid {
+            let mut bounds = match solid {
                 Target::Body(body) if sweeps => body.box_bounds(None),
                 _ => None,
             };
@@ -781,6 +781,13 @@ unsafe fn scan<const N: usize, const K: usize>(
                         ) => return Err(UNSUPPORTED),
                         (Query::Ray { .. }, _) => (target, ray_cost),
                         (Query::Volume { path, .. }, _) => {
+                            // Only the first selected box sweep needs to walk the hull.
+                            if path.is_some()
+                                && bounds.is_none()
+                                && let Target::Hull(hull) = solid
+                            {
+                                bounds = Some(hull.sweep_bounds(scratch.budget)?);
+                            }
                             if let (Some(path), Some(bounds)) = (path, bounds)
                                 && !path.intersects(bounds)
                             {
