@@ -314,6 +314,8 @@ For a sign or cartoon surface that keeps its color as the lights move, use glTF 
 
 Run `ax-devkit inspect rom game.axrom` to check factors, sides, sampling, clips and the four `maps` entries. An unlit finish shows `"unlit": true`. Zero means a map is absent. A solid color needs no image.
 
+For a replacement finish on a single primitive, look up its ID in `meshes`. Each of `base_map`, `orm`, `normal` and `emissive_map` takes a **one-based image layer on that mesh** from 1 through `images.layers`. Use the local layer number even when `layer_sources` points to shared pixels. Omit fields for unused maps. If `images` is null, draw with a color such as `{base=0xffffff}` or import a textured model with UVs. Room’s `block` has no image layers. On a model with several primitives, leave the finish out to keep each part’s maps or use a solid replacement.
+
 | Map in order | What it controls |
 | --- | --- |
 | Base color | sRGB paint and linear opacity. Linear vertex color (`COLOR_0`) multiplies the paint. Opaque materials ignore alpha. |

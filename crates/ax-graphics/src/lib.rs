@@ -233,6 +233,8 @@ impl Surface {
     /// The draw uses this mesh's authored coordinates and reflectance.
     pub const AUTHORED: u32 = 32;
     pub const UNLIT: u32 = 64;
+    /// The selected geometry has unit alpha at every vertex.
+    pub const OPAQUE_VERTICES: u32 = 128;
 
     // Low byte is the mode, then two material layer IDs (at most eight),
     // then the UNORM16 transmission weight. No extra vertex location.

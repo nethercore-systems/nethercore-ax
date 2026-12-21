@@ -155,6 +155,31 @@ pub(super) unsafe fn model_fault(l: State, kind: &str) -> ! {
                 single_line(&String::from_utf8_lossy(bytes), len > bytes.len())
             };
             let message = match kind {
+                "map" => {
+                    // The role comes from the wrapper. Never echo guest strings
+                    // or call a guest formatter for a malformed layer number.
+                    let value = if ffi::lua_type(l, 4) == ffi::LUA_TNUMBER {
+                        format!("{:?}", ffi::lua_tonumber(l, 4))
+                    } else {
+                        "<non-number>".into()
+                    };
+                    let value = value.strip_suffix(".0").unwrap_or(&value);
+                    let layers = ffi::lua_tointeger(l, 5).min(65535);
+                    let why = if ffi::lua_tointeger(l, 6) > 1 {
+                        "Each part owns its image layers. Keep the imported finish or use a solid color.".into()
+                    } else if layers == 0 {
+                        "This mesh has no image layers. Use a solid color or import a textured mesh.".into()
+                    } else {
+                        format!(
+                            "Select a whole image layer from 1 to {layers}. See images.layers in ax-devkit inspect rom."
+                        )
+                    };
+                    format!(
+                        "ax.mesh on '{}' received {}={value}. {why}",
+                        label(2),
+                        label(3)
+                    )
+                }
                 "visible" => format!(
                     "ax.model expects a boolean 'visible' option on '{}'.",
                     label(2)
