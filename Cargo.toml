@@ -55,7 +55,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 hmac = "0.12"
 # Use the same signer and verifier already linked by rustls for offline release pairs.
-aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys"] }
 # Private invitations and cartridge delivery. Keep default traffic local and offline.
 rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs"] }
@@ -75,7 +75,7 @@ symphonia = { version = "=0.6.1", default-features = false, features = ["flac", 
 opus = "=0.4.0"
 # Pin the safe wrapper's bundled encoder and avoid host-specific SIMD dispatch.
 opusic-sys = { version = "=0.7.9", features = ["fixed-point", "no-simd"] }
-toml_edit = { version = "=0.25.21", default-features = false, features = ["parse", "serde"] }
+toml_edit = { version = "=0.25.22", default-features = false, features = ["parse", "serde"] }
 parry2d = { version = "=0.31.1", features = ["enhanced-determinism"] }
 parry3d = { version = "=0.31.1", features = ["enhanced-determinism"] }
 robust = "=1.2.0"
