@@ -1,10 +1,10 @@
 //! One desktop installation per play. Return to the same System event loop.
-use super::{
-    Artwork, Budgets, EventLoop, Failure, Generation, Host, Instant, Path, Proof, Result, Screen,
-};
+use super::{Artwork, Budgets, EventLoop, Failure, Generation, Host, Instant, Path, Proof, Result};
 use crate::{
-    ActionSchema, Checkpoint, Game, InputSession, MAX_STALLS, WINDOW, direct::PeerFrame,
-    local::Seats, local_history, replay::Picture,
+    ActionSchema, Checkpoint, Game, InputSession, MAX_STALLS, WINDOW,
+    direct::{Inspection, PeerFrame},
+    local::Seats,
+    local_history,
 };
 use std::time::Duration;
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
@@ -88,11 +88,18 @@ pub fn play(
     )
 }
 
-pub(super) type Views = (Option<Picture>, Option<Picture>, bool);
+#[derive(Default, serde::Serialize)]
+pub(crate) struct WindowWork {
+    pub(super) recordings: u64,
+    pub(super) draws: u64,
+    submissions: u64,
+}
+
 // The actual displayed tick can be the last one again after correction.
-type Step<'a> = dyn FnMut(PeerFrame<'_>, Screen) -> Result<Option<(i32, Views)>> + 'a;
+type Step<'a> = dyn FnMut(PeerFrame<'_>) -> Result<Option<(i32, Inspection)>> + 'a;
 
 pub(crate) struct Peer<'a> {
+    pub work: &'a mut WindowWork,
     pub ready_route: Option<&'static str>,
     pub roster: &'a [String],
     pub slots: &'a [u8],
@@ -124,15 +131,14 @@ fn redraw(tick: i32, elapsed: Duration, spent: Duration, required: bool) -> Opti
 }
 
 impl Peer<'_> {
-    // Keep the last committed view when the next tick in a catch-up burst
+    // Keep the last committed tick when the next tick in a catch-up burst
     // has to wait. Seats::row retains that tick's exact sample for the retry.
     pub(super) fn advance<Id: Copy + Eq>(
         &mut self,
         first: i32,
         elapsed: Duration,
         seats: &mut Seats<Id>,
-        screen: Screen,
-    ) -> Result<Option<(i32, Views, Paint)>> {
+    ) -> Result<Option<(i32, Inspection, Paint)>> {
         let start = Instant::now();
         if self.samples.is_empty() {
             seats.poll_pads(elapsed.as_nanos() as u64)?;
@@ -147,7 +153,7 @@ impl Peer<'_> {
                 let start = tick as usize * width;
                 &self.samples[start..start + width]
             };
-            let Some((shown, step)) = (self.step)(PeerFrame::Tick(sample), screen)? else {
+            let Some((shown, step)) = (self.step)(PeerFrame::Tick(sample))? else {
                 return Ok(latest);
             };
             if shown != tick {
@@ -155,7 +161,7 @@ impl Peer<'_> {
                 return Ok(Some((shown, step, Paint::Request)));
             }
             let last = Some(tick + 1) == self.end_frame;
-            let required = last || step.2 || step.0.is_some();
+            let required = last || step != Inspection::Ordinary;
             // Stop this burst before the next sample, without forcing a
             // minimized window to present an ordinary frame.
             if !required && self.realign.get().is_some() {
@@ -241,6 +247,9 @@ fn install<'a>(
     if let Some(peer) = host.peer {
         if !host.display.finished(&host.frames[0], peer.end_frame) {
             return Err(Failure::host("window_closed", "peer"));
+        }
+        if let Some((_, _, scene)) = &host.active {
+            peer.work.submissions = scene.submissions;
         }
         return Ok(false);
     }

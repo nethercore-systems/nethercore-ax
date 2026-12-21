@@ -91,6 +91,22 @@ impl Recording {
         })
     }
 
+    #[cfg(windows)]
+    pub(super) fn draw_peer(
+        &mut self,
+        game: &mut super::Game,
+        saved: &super::replay::Boundaries,
+        seats: &[Option<u8>],
+        screen: Screen,
+        budgets: &Budgets,
+    ) -> Result<()> {
+        let tick = self.tick;
+        self.replace(tick, screen, || {
+            saved.record(game, tick, seats, screen, budgets)
+        })?;
+        Ok(())
+    }
+
     fn replace(
         &mut self,
         tick: i32,
@@ -2122,7 +2138,7 @@ mod offline;
 #[cfg(windows)]
 pub use offline::play;
 #[cfg(windows)]
-pub(crate) use offline::{Peer, peer};
+pub(crate) use offline::{Peer, WindowWork, peer};
 
 #[cfg(windows)]
 fn inspection_origin(presented: Instant, tick: i32) -> Instant {
@@ -2143,6 +2159,12 @@ struct PeerDisplay {
 
 #[cfg(windows)]
 impl PeerDisplay {
+    // A shared camera can split on the next tick. At most the corrected
+    // picture and the current one coexist, each with a view per local seat.
+    fn max_views(seats: usize) -> usize {
+        2 * seats
+    }
+
     fn visible(&self, size: [u32; 2], minimized: Option<bool>) -> bool {
         !self.occluded && !size.contains(&0) && minimized != Some(true)
     }
@@ -2153,23 +2175,25 @@ impl PeerDisplay {
         !self.required && Some(current.tick + 1) == end_frame
     }
 
-    fn record(
+    // A later tick can supersede this request before the OS asks for paint.
+    // Only refresh records player views, from the latest committed state.
+    fn advance(
         &mut self,
         generation: &Generation,
         current: &mut Recording,
         screen: Screen,
-        (tick, (previous, next, predicted), draw): (i32, offline::Views, offline::Paint),
-    ) -> Result<bool> {
-        let record = |tick, (views, charge)| Recording {
+        (tick, inspection, draw): (i32, super::direct::Inspection, offline::Paint),
+    ) -> bool {
+        use super::direct::Inspection;
+        let pending = |tick| Recording {
             screen,
-            charge: Some(charge),
-            ..generation.record(tick, views)
+            ..generation.record(tick, Vec::new())
         };
-        *current = record(tick, next.ok_or_else(|| fault("incomplete_presentation"))?);
-        current.predicted = predicted;
-        self.correction = previous.map(|v| record(tick - 1, v));
+        *current = pending(tick);
+        current.predicted = inspection == Inspection::Predicted;
+        self.correction = (inspection == Inspection::Corrected).then(|| pending(tick - 1));
         self.required = draw == offline::Paint::Required;
-        Ok(draw == offline::Paint::Request)
+        draw == offline::Paint::Request
     }
 
     // Repaint at the same boundary. Retain prediction flags, retry deadline
@@ -2183,28 +2207,17 @@ impl PeerDisplay {
         if !current.views.is_empty() && current.screen == screen {
             return Ok(());
         }
+        // Release both charges before resizing the first of a pair.
         current.views = Vec::new();
         current.charge = None;
-        if let Some(frame) = &mut self.correction {
-            frame.views = Vec::new();
-            frame.charge = None;
+        for frame in self.correction.iter_mut().chain([current]) {
+            (peer.step)(super::direct::PeerFrame::Redraw(frame, screen))?;
+            if frame.views.is_empty() || frame.screen != screen {
+                return Err(fault("incomplete_presentation"));
+            }
+            peer.work.recordings += 1;
+            peer.work.draws += frame.views.len() as u64;
         }
-        let request = super::direct::PeerFrame::Redraw {
-            correction: self.correction.is_some(),
-        };
-        let (tick, (previous, next, _)) =
-            (peer.step)(request, screen)?.ok_or_else(|| fault("incomplete_presentation"))?;
-        debug_assert_eq!(tick, current.tick);
-        if let Some(frame) = &mut self.correction {
-            let (views, charge) = previous.ok_or_else(|| fault("incomplete_presentation"))?;
-            frame.views = views;
-            frame.charge = Some(charge);
-            frame.screen = screen;
-        }
-        let (views, charge) = next.ok_or_else(|| fault("incomplete_presentation"))?;
-        current.views = views;
-        current.charge = Some(charge);
-        current.screen = screen;
         Ok(())
     }
 
@@ -2378,15 +2391,16 @@ impl<'a> Host<'a> {
         self.active = Some((window, native, scene));
         #[cfg(windows)]
         if let Some((origin, seats)) = &mut self.local {
-            // A shared camera can split on the next tick. Allow for every
-            // local seat. Peer catch-up may retain the displayed picture,
-            // the last step, a correction and the replacement simultaneously.
             let scene = &mut self.active.as_mut().unwrap().2;
             scene.recording_room = self
                 .offline
                 .as_ref()
                 .map(|o| o.locals.len())
-                .or_else(|| self.peer.as_ref().map(|p| 4 * p.slots.len()))
+                .or_else(|| {
+                    self.peer
+                        .as_ref()
+                        .map(|p| PeerDisplay::max_views(p.slots.len()))
+                })
                 .map(|views| views * View::RECORDING_BYTES);
             if let Some(peer) = &self.peer
                 && let Some(route) = peer.ready_route
@@ -2431,7 +2445,7 @@ impl<'a> Host<'a> {
             && let Some(prompt) = &mut scene.prompt
         {
             let ready = seats.controls_ready()?;
-            (peer.step)(super::direct::PeerFrame::Controls(ready), screen)?;
+            (peer.step)(super::direct::PeerFrame::Controls(ready))?;
             let Some(start) = peer.realign.take() else {
                 if prompt.text != seats.ready_prompt() {
                     prompt.text = seats.ready_prompt();
@@ -2458,7 +2472,7 @@ impl<'a> Host<'a> {
                 events.set_control_flow(ControlFlow::WaitUntil(due));
                 return Ok(());
             }
-            let Some(batch) = peer.advance(tick, origin.elapsed(), seats, screen)? else {
+            let Some(batch) = peer.advance(tick, origin.elapsed(), seats)? else {
                 events.set_control_flow(ControlFlow::WaitUntil(
                     Instant::now() + Duration::from_millis(1),
                 ));
@@ -2470,7 +2484,7 @@ impl<'a> Host<'a> {
             }
             let redraw = self
                 .display
-                .record(&scene.generation, current, screen, batch)?;
+                .advance(&scene.generation, current, screen, batch);
             if redraw && visible {
                 if peer.samples.is_empty() && seats.title_change(true, false) {
                     window.set_title(&seats.peer_title(peer.slots, false));
@@ -2658,6 +2672,9 @@ impl<'a> Host<'a> {
                     }
                 } else if let Some(peer) = &mut self.peer {
                     self.display.refresh(frame, peer, screen)?;
+                    if !Viewports::for_views(&frame.views).fits(size) {
+                        return Ok(());
+                    }
                 } else if self.local.is_some() && (frame.views.is_empty() || frame.screen != screen)
                 {
                     // The bounded desktop pump borrows Game outside this event.
@@ -3243,6 +3260,25 @@ fn surface_admission() {
             assert_eq!(scene.retire().unwrap(), Duration::ZERO);
             assert_eq!(b.remaining(Pool::Temporary), available);
             drop(rest);
+            // With two split cameras, leave room for both pictures of a
+            // correction while the GPU still owns this frame's upload.
+            scene.monitor = Some(monitor::Monitor::default());
+            let pair = PeerDisplay::max_views(2) * View::RECORDING_BYTES;
+            scene.recording_room = Some(pair);
+            for short in [1, 0] {
+                let pressure = b
+                    .reserve(Pool::Temporary, available - staging - pair + short)
+                    .unwrap();
+                host.event(events, WindowEvent::RedrawRequested).unwrap();
+                let scene = &mut host.active.as_mut().unwrap().2;
+                assert_eq!(scene.submitted.is_some(), short == 0);
+                if short == 0 {
+                    assert_eq!(b.remaining(Pool::Temporary), 4 * View::RECORDING_BYTES);
+                }
+                scene.retire().unwrap();
+                drop(pressure);
+                assert_eq!(b.remaining(Pool::Temporary), available);
+            }
             self.1 = true;
         }
     }
