@@ -343,14 +343,22 @@ impl<'a> Launcher<'a> {
                 b"open" => {
                     pick(Choice::Cartridge).and_then(|path| path.map_or(Ok(()), |p| self.select(p)))
                 }
-                b"session" => pick(Choice::Session).map(|path| {
-                    if let Some(path) = path
-                        && let Err(message) = self.session(&path)
-                    {
-                        self.setup = None;
-                        self.message = message;
-                    }
-                }),
+                action @ (b"session" | b"beside") => {
+                    let cart = self.selected.as_ref().ok_or(SystemFailure)?;
+                    let path = if action == b"beside" {
+                        Ok(Some(cart.path.with_file_name("session.json")))
+                    } else {
+                        pick(Choice::Session)
+                    };
+                    path.map(|path| {
+                        if let Some(path) = path
+                            && let Err(message) = self.session(&path)
+                        {
+                            self.setup = None;
+                            self.message = message;
+                        }
+                    })
+                }
                 #[cfg(windows)]
                 command if self.owner == 0 && command.starts_with(b"lan_") => {
                     if let Err(message) = self.lobby(&command[4..]) {

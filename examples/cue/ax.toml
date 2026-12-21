@@ -1,4 +1,5 @@
 contract = 1
+title = "Cue Desk"
 entry = "main.luau"
 actions = [["tap", "button"]]
 

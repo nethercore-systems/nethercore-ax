@@ -45,7 +45,8 @@ local function box(x, y, w, h, color, clip)
 end
 
 local function draw()
-    local state = ax.view("shared").sample
+    local v = ax.view("shared")
+    local state = v.sample
     local tick = math.max(0, state.tick)
     local done = tick == finish
     local pulse = tick * 400 * 16 / length
@@ -64,7 +65,9 @@ local function draw()
         box(16,y,288,42,0x0c1120ff)
         box(16,y,62,42,if lit then white else color)
         ax.text(2,if slot == 1 then "P1" else "P2",24,y+10,ink)
-        ax.text(2,if slot == 1 then "SPACE" else "RMB",24,y+24,ink)
+        if ax.is_local(slot) then
+            ax.text(2,if slot == v.local_slots[1] then "SPACE" else "RMB",24,y+24,ink)
+        end
         box(176,y+3,16,36,if lit then color else 0x28384aff)
         box(183,y+3,2,36,white)
         local lane = {86,y,264,y+42}
