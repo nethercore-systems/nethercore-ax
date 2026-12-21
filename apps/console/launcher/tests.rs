@@ -33,7 +33,16 @@ fn renamed_workshop_game_keeps_its_title() {
     };
     menu.select(moved).unwrap();
     assert_eq!(row(&menu, 1), "Dusk ROAD");
-    menu.session(&demo.join("session.json")).unwrap();
+    let session = root.join("session.json");
+    assert_eq!(menu.slots(), 0);
+    key(&mut menu, "Down");
+    assert!(!key(&mut menu, "Enter"));
+    assert!(menu.selected.is_some() && menu.setup.is_none() && !menu.message.is_empty());
+    fs::copy(demo.join("session.json"), session).unwrap();
+    key(&mut menu, "Down");
+    assert!(!key(&mut menu, "Enter"));
+    assert_eq!(menu.slots(), 2);
+    assert!(menu.message.is_empty());
     menu.start().unwrap();
     menu.back("");
     assert_eq!(row(&menu, 3), "Dusk ROAD");

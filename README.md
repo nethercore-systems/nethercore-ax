@@ -22,7 +22,7 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 ## Open Nethercore AX Console on Windows
 
 1. In File Explorer, double-click `ax-console.exe`. Under **Local cartridges**, choose **Open cartridge...** and pick a local `.axrom`. You can also drag one ROM onto the executable. Use the mouse or Up/Down and Enter. Cancel leaves the launcher open.
-2. Choose the author's session JSON, check the mode, seed and [local controls](docs/console.md#local-controls-on-windows), then select **Play**. The game chooses whether local players share a view or see separate views. No project, account or network is needed.
+2. Select **Use session.json beside game** if the author supplied that file next to the ROM. Otherwise select **Choose session file**. Check the mode, seed and [local controls](docs/console.md#local-controls-on-windows), then select **Play**. The game chooses whether local players share a view or see separate views. No project, account or network is needed.
 3. Focus the game with the pointer inside, release the controls and press **F8**. In Pickup, use Space for player 1 and right mouse for player 2. In Pulse, use WASD, arrows, Space and E for player 1 and a standard gamepad for player 2. **F5** starts fresh with the same ROM and session. **Esc** or closing the game returns to the launcher. Select another cartridge or reopen a recent one and choose its session again. Close the launcher to quit.
 
 To host a [private playtest](docs/peer-input.md#private-lan-playtests), open the cartridge and session, check the seats and choose **Share on LAN**. Only share with trusted testers. They can retain the game.

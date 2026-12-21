@@ -152,7 +152,9 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             line(nil, 'Select the session JSON supplied with this game.', 48)
         end
         line('session', 'Choose session file...', 70)
-        if invited and setup and setup.inviteSlots > 0 and setup.inviteSlots ~= slots then
+        if not setup then
+            line('beside', 'Use session.json beside game', 94)
+        elseif invited and setup.inviteSlots > 0 and setup.inviteSlots ~= slots then
             line(nil, 'To join, choose the '..setup.inviteSlots..'-player session.', 116)
         elseif slots >= 2 then
             if setup.single then
@@ -173,7 +175,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             end
             line('input', if input then 'Clear: '..input else 'Choose seat recording...', 160)
             line('late', 'Delay tick: '..(late or 'Off')..'    Enter digits / Backspace', 182)
-        elseif setup then
+        else
             bindings(94)
         end
         line('back', 'Back to cartridges', 204)

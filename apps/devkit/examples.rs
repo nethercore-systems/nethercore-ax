@@ -280,7 +280,7 @@ pub const EXAMPLES: &[Example] = &[
     Example {
         name: "cue",
         capability: "Soundtrack",
-        description: "Cue Desk. Press F8 with both controls released. Tap Space or right mouse as the square crosses white. Tap after the last beat to play again. Test encore for a late note across the music loop.",
+        description: "Cue Desk. Release the controls and press F8. Tap Space as the square crosses white. A second player on this computer uses right mouse. Tap after the last beat to play again. Test encore for a late note across the music loop.",
         window: cfg!(windows),
         files: &[
             ("ax.toml", include_bytes!("../../examples/cue/ax.toml")),
