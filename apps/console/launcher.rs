@@ -797,7 +797,7 @@ impl<'a> Launcher<'a> {
         let (round, _charge) = self.pending.take().unwrap();
         let mut retry = false;
         let private = wire.transport().is_some();
-        let player = crate::video::Player::new(self.peer_controls(&round), &self.video.settings);
+        let player = crate::video::Player::new(self.peer_controls(&round), &self.video);
         let (confirmed, result) = super::direct::window(events, self.budgets, wire, round, player);
         let result = result.map_err(|e| {
             if private

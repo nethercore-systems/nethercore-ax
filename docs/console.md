@@ -272,7 +272,7 @@ Player two wins at tick 179 and the players reset at 181. The win is brief. Chec
 
 ## Window size and scaling
 
-Play starts in a resizable 16:9 window. On a 1920×1080 desktop the initial client area is 1600×900. On a larger desktop it can open at 1920×1080. Drag the edges to any aspect ratio or press **F11** for borderless fullscreen on the current monitor. Press F11 again to return.
+Play starts in a resizable 16:9 window. On Windows it opens centered on the launcher's display, leaving room for the title bar, borders and taskbar. The game starts at 1600×900 on a 1920×1080 desktop when it fits, or up to 1920×1080 on a larger desktop. Drag the edges to any aspect ratio or press **F11** for borderless fullscreen on the current monitor. Press F11 again to return.
 
 3D cameras use the whole view. Sprites and labels start in view-local pixels. After `ax.canvas(w,h)`, **F10** switches later sprites and labels between integer scaling and fractional fit. A divider drawn earlier stays at the view edge. Both modes center the canvas, preserve aspect and shrink it to fit smaller windows. Pass `"uniform"` as the third argument to fit equal canvases to the smallest local view. For example, a 320×180 canvas at 1440×810 starts at 4× with bars. Fit uses 4.5×. Neither mode changes the scene resolution, player inputs or game clock.
 

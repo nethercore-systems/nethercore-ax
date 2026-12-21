@@ -3,6 +3,112 @@
 use crate::surface;
 use serde::{Deserialize, Serialize};
 use wgpu as w;
+use winit::{
+    dpi::{PhysicalPosition, PhysicalSize},
+    event_loop::ActiveEventLoop,
+    monitor::MonitorHandle,
+    window::{Window, WindowAttributes},
+};
+
+pub fn play_window(
+    events: &ActiveEventLoop,
+    attrs: WindowAttributes,
+    live: Option<&Live>,
+) -> Result<Window, winit::error::OsError> {
+    let area = live
+        .and_then(|live| live.display.as_ref())
+        .and_then(WorkArea::read)
+        .or_else(|| events.primary_monitor().as_ref().and_then(WorkArea::read));
+    let size = crate::presentation::play_size(area.as_ref().map(|a| a.display));
+    let attrs = attrs.with_inner_size(PhysicalSize::<u32>::from(size));
+    let Some(area) = area else {
+        return events.create_window(attrs);
+    };
+    let window = events.create_window(attrs.with_position(area.origin).with_visible(false))?;
+    area.show(&window, size);
+    Ok(window)
+}
+
+// winit reports the full display. Windows also reserves space for taskbars
+// and other docked windows, on any edge of each display.
+struct WorkArea {
+    display: PhysicalSize<u32>,
+    origin: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+}
+
+impl WorkArea {
+    fn read(monitor: &MonitorHandle) -> Option<Self> {
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+        use winit::platform::windows::MonitorHandleExtWindows;
+
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Windows fills this sized structure synchronously. A display
+        // removed since leaving the launcher can fail the lookup.
+        if unsafe { GetMonitorInfoW(monitor.hmonitor() as _, &mut info) } == 0 {
+            return None;
+        }
+        let size = |r: windows_sys::Win32::Foundation::RECT| {
+            PhysicalSize::new(r.right.abs_diff(r.left), r.bottom.abs_diff(r.top))
+        };
+        Some(Self {
+            display: size(info.rcMonitor),
+            origin: PhysicalPosition::new(info.rcWork.left, info.rcWork.top),
+            size: size(info.rcWork),
+        })
+    }
+
+    fn fit(&self, desired: [u32; 2], frame: PhysicalSize<u32>) -> PhysicalSize<u32> {
+        let width = desired[0].min(self.size.width.saturating_sub(frame.width));
+        let height = desired[1].min(self.size.height.saturating_sub(frame.height));
+        let unit = (width / 16).min(height / 9).max(1);
+        PhysicalSize::new(16 * unit, 9 * unit)
+    }
+
+    fn center(&self, outer: PhysicalSize<u32>) -> PhysicalPosition<i32> {
+        PhysicalPosition::new(
+            self.origin.x + (self.size.width.saturating_sub(outer.width) / 2) as i32,
+            self.origin.y + (self.size.height.saturating_sub(outer.height) / 2) as i32,
+        )
+    }
+
+    fn show(&self, window: &Window, desired: [u32; 2]) {
+        // Measure the actual frame at the target DPI before the first paint.
+        let outer = window.outer_size();
+        let inner = window.inner_size();
+        let frame = PhysicalSize::new(
+            outer.width.saturating_sub(inner.width),
+            outer.height.saturating_sub(inner.height),
+        );
+        let size = self.fit(desired, frame);
+        if size != inner {
+            let _ = window.request_inner_size(size);
+        }
+        window.set_outer_position(self.center(window.outer_size()));
+        window.set_visible(true);
+    }
+}
+
+#[test]
+fn place_play_above_the_taskbar_and_inside_offset_displays() {
+    let mut area = WorkArea {
+        display: [1920, 1080].into(),
+        origin: [0, 0].into(),
+        size: [1920, 1032].into(),
+    };
+    let wanted = [1600, 900];
+    assert_eq!(area.fit(wanted, [16, 39].into()), wanted.into());
+    assert_eq!(area.center([1616, 939].into()), [152, 46].into());
+
+    // A smaller work area on the left display with a larger frame.
+    area.origin = [-1920, 48].into();
+    area.size = [1590, 934].into();
+    assert_eq!(area.fit(wanted, [24, 60].into()), [1552, 873].into());
+    assert_eq!(area.center([1576, 933].into()), [-1913, 48].into());
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Level {
@@ -99,6 +205,7 @@ pub fn open(
 pub struct Menu {
     pub settings: Settings,
     pub adapters: Vec<(String, String)>,
+    pub display: Option<MonitorHandle>,
 }
 
 impl Menu {
@@ -186,6 +293,7 @@ impl Counters {
 pub struct Live {
     pub settings: Settings,
     pub counters: Counters,
+    display: Option<MonitorHandle>,
 }
 
 #[derive(Default)]
@@ -195,11 +303,12 @@ pub struct Player<'a> {
 }
 
 impl<'a> Player<'a> {
-    pub fn new(controls: crate::local::Controls<'a>, settings: &Settings) -> Self {
+    pub fn new(controls: crate::local::Controls<'a>, menu: &Menu) -> Self {
         Self {
             controls,
             live: Live {
-                settings: settings.clone(),
+                settings: menu.settings.clone(),
+                display: menu.display.clone(),
                 ..Default::default()
             },
         }
