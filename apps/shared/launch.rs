@@ -320,6 +320,32 @@ pub struct Expect {
 }
 
 impl Expect {
+    pub fn validate(&self, session: &ax_core::game::Context, ticks: u16) -> Result<(), String> {
+        if self.version != 1 {
+            return Err(format!("expect.version is {}, use 1", self.version));
+        }
+        if self.seed != session.seed {
+            return Err(format!(
+                "expect.seed is {}, use the session seed {}",
+                self.seed, session.seed
+            ));
+        }
+        if self.tick >= ticks {
+            return Err(format!(
+                "expect.tick is {}, use a tick in 0..{ticks}",
+                self.tick
+            ));
+        }
+        let slots = session.teams.len();
+        if self.scores.len() != slots {
+            return Err(format!(
+                "expect.scores has {} entries, supply one for each of {slots} seats",
+                self.scores.len()
+            ));
+        }
+        Ok(())
+    }
+
     pub fn result(&self) -> ax_core::game::MatchResult {
         use ax_core::game::{MatchResult, Outcome, OutcomeKind};
         MatchResult {

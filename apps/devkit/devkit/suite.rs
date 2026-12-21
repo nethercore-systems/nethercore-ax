@@ -455,15 +455,20 @@ fn schema(suite: &Suite, actions: Option<&ActionSchema>) -> Result<Vec<u8>, Erro
 pub(super) fn validate(
     project: &Path,
     checks: Option<&cartridge::export::DeclarationsCheck>,
-    players: Option<usize>,
+    session: Option<&ax_core::game::Context>,
 ) -> Result<(), Error> {
     let Specification { suite, plans, .. } = specification(project, None, true, None)?;
     if let Some(checks) = checks {
         schema(&suite, checks.actions.as_ref())?;
     }
     for Object(case) in &suite.scenarios {
-        if let Some(players) = players {
-            case.check_players(players as u64)?;
+        if let Some(session) = session {
+            case.check_players(session.teams.len() as u64)?;
+            if let Some(Object(expect)) = &case.expect {
+                expect.validate(session, case.ticks).map_err(|reason| {
+                    Error::Stage(format!("tests.json: {}: {reason}", case.name))
+                })?;
+            }
         }
         if let Some(file) = &case.audio {
             let bytes = plan(&plans, project, INPUT_BYTES, file)?;

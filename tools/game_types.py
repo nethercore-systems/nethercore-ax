@@ -96,9 +96,14 @@ def check_project(analyzer, kit):
         original = entry.read_bytes()
         entry.write_bytes(b"--@import aim sight\n" + original)
         sight = project / "sight.luau"
+        # AX binds the first return value, or nil for a setup-only import.
+        sight.write_bytes(b'--@module game 1\n--!strict\nassert(type(ax) == "table")\n')
+        validate()
+        sight.write_bytes(sight.read_bytes() + b'ax.mouse_mode("aim")\n')
+        validate("sight.luau:4:15")
         # The linked alias binds from the start, even when declared later.
         sight.write_bytes(b"--@module game 1\n--!strict\nreturn function()\n    mode(false)\nend\n--@import mode init\n")
-        (project / "init.luau").write_bytes(b"--@module game 1\n--!strict\nreturn function(x: string) return x end\n")
+        (project / "init.luau").write_bytes(b"--@module game 1\n--!strict\nreturn function(x: string) return x end, 42\n")
         sounds = {name: (project / name).read_bytes() for name in ["bank.wav", "drive.wav"]}
         for name in sounds:
             (project / name).write_bytes(b"broken")

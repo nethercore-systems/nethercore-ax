@@ -14,12 +14,12 @@ pub struct ProjectCheck {
 
 pub struct DeclarationsCheck {
     pub actions: Option<ActionSchema>,
-    pub players: usize,
+    pub session: Context,
     pub issues: Vec<Diagnostic>,
     pub warnings: Vec<String>,
 }
 
-pub fn validate(project: &Path, session: Option<&Context>, analyze: bool) -> ProjectCheck {
+pub fn validate(project: &Path, session: Option<Context>, analyze: bool) -> ProjectCheck {
     let limits = SourceLimits::from(usize::MAX).bounded();
     let mut files = Vec::new();
     let game =
@@ -31,19 +31,19 @@ pub fn validate(project: &Path, session: Option<&Context>, analyze: bool) -> Pro
 fn declarations(
     root: &Path,
     limits: SourceLimits,
-    session: Option<&Context>,
+    session: Option<Context>,
 ) -> Result<DeclarationsCheck, Diagnostic> {
     let config = limited_input(root, "ax.toml", limits.input_bytes)?;
     let data = encode_manifest(&config)?;
     let mut issues = Vec::new();
     let mut warnings = Vec::new();
-    let session = session.unwrap_or(&data.preview);
+    let session = session.unwrap_or(data.preview);
     if let Err(e) = super::super::reader::check_manifest(
         &data.manifest,
         data.actions.is_some(),
         data.defaults,
         data.titled,
-        Some(session),
+        Some(&session),
         &Budgets::new(limits.input_bytes),
     ) {
         issues.push(Diagnostic::new("session", e.to_string()));
@@ -100,7 +100,7 @@ fn declarations(
     }
     Ok(DeclarationsCheck {
         actions: data.actions,
-        players: session.teams.len(),
+        session,
         issues,
         warnings,
     })

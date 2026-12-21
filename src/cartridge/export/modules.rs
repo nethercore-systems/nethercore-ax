@@ -14,7 +14,7 @@ pub struct AnalysisFile {
     pub name: String,
     pub text: String,
     header: usize,
-    bindings: Vec<usize>,
+    inserted: Vec<usize>,
 }
 
 impl AnalysisFile {
@@ -24,26 +24,38 @@ impl AnalysisFile {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
+        let mut inserted = Vec::new();
+        let module = name != "main.luau";
+        if module {
+            // Match v[slot] = factory(...). Parentheses select one result,
+            // including nil when a module runs only for its side effects.
+            text.push_str("return ((function(...)\n");
+            inserted.push(1);
+        }
         // Prefix all stems so even a Game module named init is a regular file.
-        for (alias, id, _) in imports {
+        for (alias, id, line) in imports {
+            inserted.push(*line);
             writeln!(text, "local {alias} = require(\"./ax-{id}\");").unwrap();
         }
         text.extend(lines);
+        if module {
+            text.push_str("\nend)())\n");
+        }
         Self {
             name: name.to_owned(),
             text,
             header,
-            bindings: imports.iter().map(|(_, _, line)| *line).collect(),
+            inserted,
         }
     }
 
     pub fn location(&self, line: usize, column: usize) -> (usize, usize) {
         if line <= self.header {
             (line, column)
-        } else if let Some(at) = self.bindings.get(line - self.header - 1) {
+        } else if let Some(at) = self.inserted.get(line - self.header - 1) {
             (*at, 1)
         } else {
-            (line - self.bindings.len(), column)
+            (line - self.inserted.len(), column)
         }
     }
 }

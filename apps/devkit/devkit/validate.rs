@@ -110,7 +110,7 @@ pub fn run(root: &Path, analyzer: Option<&Path>, json: bool, out: &mut impl Writ
     } else {
         None
     };
-    let checks = export::validate(root, session.as_ref(), analyzer.is_some());
+    let checks = export::validate(root, session, analyzer.is_some());
     match checks.game {
         Err(problem) => {
             report.error("compile", "main.luau", problem);
@@ -133,15 +133,15 @@ pub fn run(root: &Path, analyzer: Option<&Path>, json: bool, out: &mut impl Writ
     }
     if exists(root, "tests.json") {
         let declarations = checks.project.as_ref().ok();
-        let players = declarations
+        let session = declarations
             .filter(|d| session_ok && !d.issues.iter().any(|issue| issue.code == "session"))
-            .map(|d| d.players);
-        if players.is_none() {
-            report
-                .skipped
-                .push("scenario seat counts because the session could not be resolved.".into());
+            .map(|d| &d.session);
+        if session.is_none() {
+            report.skipped.push(
+                "scenario seats and expectations because the session could not be resolved.".into(),
+            );
         }
-        if let Err(error) = suite::validate(root, declarations, players) {
+        if let Err(error) = suite::validate(root, declarations, session) {
             report.error("tests", "tests.json", error);
         }
     }

@@ -188,6 +188,13 @@ def check_mixed(run, root, console, env):
     assert 'absent.luau' in str(checked['errors']) and checked['skipped']
     for name, data in originals.items():
         (project / name).write_bytes(data)
+    for key, value in [('version', 2), ('seed', 55), ('tick', 3)]:
+        suite = json.loads(saved)
+        suite['scenarios'][0]['expect'][key] = value
+        spec.write_bytes(json.dumps(suite).encode())
+        issue, = json.loads(run('validate duel --json', 1).stdout)['errors']
+        assert issue['code'] == 'tests' and f'guard: expect.{key}' in issue['detail'], issue
+    spec.write_bytes(saved)
     before = set(root.glob('ax-test-*'))
     output = run('test duel').stdout
     assert all(passed(output, name) for name in (b'guard', b'dodge', b'bank', b'crossfire'))
