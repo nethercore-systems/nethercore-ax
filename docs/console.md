@@ -67,6 +67,12 @@ Contributors: [verify a fresh installation](#check-the-distribution) without cop
 
 In `[scene.fields]` in `ax.toml`, use `amount = "number"` for a number without range limits. To constrain it, supply **both** bounds, as in `amount = { type = "number", min = 1, max = 40 }`. Both must be finite and `min` must be less than or equal to `max`. Records can use either endpoint. In this example a value of 1 passes and 0 fails.
 
+## Give a game a title
+
+Put `title = "Dusk ROAD"` at the top of `ax.toml`, before any table. Use one nonblank line. Reopen the project after editing the file outside Workshop. Save and export as usual. Drop the ROM into Workshop to see the title with the filename. Run `ax-devkit inspect rom game.axrom` to see the full UTF-8 title.
+
+The Console shows the title on selection and in Recent, even after you open the file under another name. It uses the filename when the title is absent. The launcher displays up to 49 characters with its built-in font. The title has no role in choosing modes, seats or saves. Changing it changes the exported bytes, so use the new ROM on all peers and make fresh recordings. Renaming the same file keeps its identity.
+
 ## Inspect a moved ROM
 
 Drop a local `.axrom` onto DevKit to inspect it read-only. Back returns to the editor without replacing your project. Dropping another ROM replaces the report, even on failure. Use Previous/Next and Left/Right for longer reports. Preview uses the selected mesh’s imported material when present. See [Blender export and drawing](luau-reference.md#use-a-blender-material). Use Previous mesh or Next mesh to select a complete asset. [Rigid models](luau-reference.md#draw-an-intact-blender-model) show their assembled rest pose. Run Winch to see animated controls. Switching checks the ROM against the inspected bytes before loading the selected mesh. For individual meshes, cycle RGBA layers as base color and step through two poses per skinned clip (start and midpoint for named clips, otherwise start and 0.5 s). Game-selected materials, continuous animation and audio playback are unavailable.

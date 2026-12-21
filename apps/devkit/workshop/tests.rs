@@ -1643,6 +1643,12 @@ fn paired_export() -> Result<()> {
     };
     let room = root.join("room");
     copy_room(&room)?;
+    let project = room.join("ax.toml");
+    let title = "title = \"Dusk ROAD\"\n";
+    fs::write(
+        &project,
+        format!("{title}{}", fs::read_to_string(&project)?),
+    )?;
     let mut app = App::start(Some(&room))?;
     export(&mut app, "room", "room.axrom", None)?;
     export(&mut app, "room", "Dusk ROAD.axrom", None)?;
@@ -1656,9 +1662,15 @@ fn paired_export() -> Result<()> {
     app.check("s.dirty and not s.request and not s.panel")?;
     painted_text(&app, narrow, 250, 516, "Save changes before export.")?;
     app.click("save")?;
+    assert!(fs::read_to_string(&project)?.starts_with(title));
     let mut app = App::start(Some(&room))?;
     app.check("r.pickup.properties.base==4607 and not s.dirty")?;
     export(&mut app, "room", "blue.axrom", None)?;
+    let mut viewer = App::start(None)?;
+    viewer.preview(Some(&root.join("blue.axrom")), |mesh| {
+        Ok(mesh.id.to_owned())
+    })?;
+    assert!(viewer.labels(narrow)?.contains("Title   Dusk ROAD"));
     app.click("node:pickup")?;
     app.enter("field:base", "16759576")?;
     app.click("mesh")?;

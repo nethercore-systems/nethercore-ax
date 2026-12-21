@@ -8,6 +8,38 @@ fn key(menu: &mut Launcher<'_>, name: &str) -> bool {
 }
 
 #[test]
+fn renamed_workshop_game_keeps_its_title() {
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let demo = Path::new("examples/pickup");
+    let source = fs::read_to_string(demo.join("workshop.toml")).unwrap();
+    fs::write(
+        root.join("ax.toml"),
+        format!("title = 'Dusk ROAD'\n{source}"),
+    )
+    .unwrap();
+    fs::copy(demo.join("workshop.luau"), root.join("main.luau")).unwrap();
+    fs::copy(demo.join("mesh.json"), root.join("mesh.json")).unwrap();
+    let moved = root.join("elsewhere.axrom");
+    let output = root.join("race.axrom");
+    build(root).unwrap().publish(&output).unwrap();
+    fs::rename(output, &moved).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    let row = |menu: &Launcher<'_>, i: i32| {
+        let rows = menu.dispatch("paint", [-1.; 2]).unwrap().1.unwrap();
+        rows.get::<Table>(i).unwrap().get::<String>(5).unwrap()
+    };
+    menu.select(moved).unwrap();
+    assert_eq!(row(&menu, 1), "Dusk ROAD");
+    menu.session(&demo.join("session.json")).unwrap();
+    menu.start().unwrap();
+    menu.back("");
+    assert_eq!(row(&menu, 3), "Dusk ROAD");
+}
+
+#[test]
 fn round_trip() {
     crate::ax_compile_worker();
     let root = std::env::temp_dir().join(format!("AX moved carts {}", std::process::id()));
@@ -119,7 +151,9 @@ fn round_trip() {
     drop(game);
     menu.back("");
     key(&mut menu, "reset");
-    assert_eq!(menu.recent, std::slice::from_ref(&cart));
+    assert_eq!(menu.recent.len(), 1);
+    assert_eq!(menu.recent[0].path, cart);
+    assert_eq!(menu.recent[0].label, "A game.AXROM");
     key(&mut menu, "Down");
     fs::write(&cart, b"replaced").unwrap();
     assert!(!key(&mut menu, "Enter"));

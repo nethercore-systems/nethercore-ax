@@ -172,6 +172,7 @@ pub struct Rom<'a> {
     scene_work: u32,
     _scene_charge: Reservation<'a>,
     modes_end: usize,
+    declarations_end: usize,
     source: String,
     duration: Option<Duration>,
     pub(crate) budgets: &'a Budgets,
@@ -522,18 +523,23 @@ impl Rom<'_> {
         self.duration
     }
 
+    /// Display text only. The path, session and ROM digest retain their own roles.
+    pub fn title(&self) -> Option<&str> {
+        let bytes = &self.manifest[self.declarations_end..];
+        (!bytes.is_empty()).then(|| std::str::from_utf8(bytes).expect("validated title"))
+    }
+
     /// The returned schema belongs to the input session, not the installation.
     pub fn actions(&self) -> Result<Option<ActionSchema>, RomError> {
-        if self.modes_end == self.manifest.len() {
+        if self.modes_end == self.declarations_end {
             return Ok(None);
         }
         let _scratch = self
             .budgets
             .reserve(Pool::Temporary, scratch() + size_of::<Actions>())
             .map_err(temporary)?;
-        read_actions(&self.manifest, self.modes_end, |a| {
-            ActionSchema::new(a).map(Some)
-        })
+        read_actions(&self.manifest, self.modes_end, ActionSchema::new)
+            .map(|(schema, _)| Some(schema))
     }
 
     pub fn visit_modes(&self, visit: impl FnMut(Mode<'_>)) -> Result<(), RomError> {
@@ -589,6 +595,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 envelope,
                 manifest,
                 actions,
+                titled,
                 entry,
                 expanded,
                 trackers,
@@ -610,13 +617,24 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     selected = Some(ctx.check_mode(MATCH_CONTRACT_VERSION, Some(&mode)));
                 }
             })?;
-            if actions {
+            let declarations_end = if actions {
                 let _views = budgets
                     .reserve(Pool::Temporary, size_of::<Actions>())
                     .map_err(temporary)?;
-                read_actions(manifest, modes_end, ActionSchema::validate)?;
-            } else if modes_end != manifest.len() {
-                return Err(invalid(HEADER + modes_end, "trailing manifest data"));
+                read_actions(manifest, modes_end, ActionSchema::validate)?.1
+            } else {
+                modes_end
+            };
+            let tail = &manifest[declarations_end..];
+            if titled {
+                if !std::str::from_utf8(tail).is_ok_and(super::valid_title) {
+                    return Err(invalid(
+                        HEADER + declarations_end,
+                        "invalid cartridge title",
+                    ));
+                }
+            } else if !tail.is_empty() {
+                return Err(invalid(HEADER + declarations_end, "trailing manifest data"));
             }
             if let Some(ctx) = session {
                 selected
@@ -1056,6 +1074,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 _scene_charge: scene_charge,
                 manifest: declarations,
                 modes_end,
+                declarations_end,
                 source: String::from_utf8(text)
                     .map_err(|_| invalid(start, "expected UTF-8 Luau source"))?,
                 duration,
@@ -1160,6 +1179,7 @@ struct Sections<'a> {
     envelope: u16,
     manifest: &'a [u8],
     actions: bool,
+    titled: bool,
     entry: &'a [u8],
     expanded: Option<usize>,
     mesh: Option<&'a [u8]>,
@@ -1206,9 +1226,11 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         2..=11 => return Err(invalid(4, "development ROM. Re-export with this DevKit")),
         _ => return Err(invalid(4, "unsupported envelope")),
     };
-    let actions = match &header[6..8] {
-        [1, 0] => false,
-        [2, 0] if compressed => true,
+    let (actions, titled) = match &header[6..8] {
+        [1, 0] => (false, false),
+        [2, 0] if compressed => (true, false),
+        [3, 0] if compressed => (false, true),
+        [4, 0] if compressed => (true, true),
         _ => return Err(invalid(6, "unsupported schema")),
     };
     let length = |at| {
@@ -1217,7 +1239,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     };
     let m = length(8)?;
     let extra = if actions { MAX_ACTION_BYTES } else { 0 };
-    if !(14 + usize::from(actions)..=MAX_MANIFEST + extra).contains(&m) {
+    if m < 14 + usize::from(actions) || (!titled && m > MAX_MANIFEST + extra) {
         return Err(invalid(8, "invalid manifest length"));
     }
     let s = length(12)?;
@@ -1291,6 +1313,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         scene,
         manifest,
         actions,
+        titled,
         entry,
         expanded,
     })
@@ -1406,7 +1429,7 @@ fn read_actions<T>(
     bytes: &[u8],
     start: usize,
     consume: impl FnOnce(&[Action<'_>]) -> Result<T, crate::input::ActionError>,
-) -> Result<T, RomError> {
+) -> Result<(T, usize), RomError> {
     let mut r = Records {
         rest: &bytes[start..],
         at: HEADER + start,
@@ -1437,8 +1460,7 @@ fn read_actions<T>(
         };
         *action = Action { name, kind };
     }
-    if !r.rest.is_empty() {
-        return Err(invalid(r.at, "trailing manifest data"));
-    }
-    consume(&actions[..count]).map_err(|_| invalid(HEADER + start, "invalid action declaration"))
+    let schema = consume(&actions[..count])
+        .map_err(|_| invalid(HEADER + start, "invalid action declaration"))?;
+    Ok((schema, r.at - HEADER))
 }
