@@ -172,6 +172,54 @@ fn renamed_workshop_game_keeps_its_title() {
 }
 
 #[test]
+fn graphics_follow_the_device_across_restarts_without_the_game() {
+    use crate::video::Level;
+    let dir = tempfile::tempdir().unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let open = |discrete: bool| {
+        let mut menu = Launcher::new(&budgets).unwrap();
+        menu.open_library(dir.path());
+        menu.video
+            .adapters
+            .push(("igpu".into(), "Vulkan Integrated".into()));
+        if discrete {
+            menu.video
+                .adapters
+                .push(("dgpu".into(), "Dx12 Discrete".into()));
+        }
+        menu.click("graphics", None);
+        menu
+    };
+    {
+        let mut menu = open(true);
+        assert!(menu.shows("> Automatic"));
+        menu.click("2", None);
+        menu.click("meter", None);
+        assert!(menu.shows("> Dx12 Discrete") && menu.shows("Compact"));
+        assert_eq!(menu.video.settings.preferred.as_deref(), Some("dgpu"));
+    }
+    {
+        let menu = open(false);
+        assert!(menu.shows("unavailable"));
+        assert_eq!(menu.video.settings.monitor, Level::Compact);
+    }
+    let mut menu = open(true);
+    assert!(menu.shows("> Dx12 Discrete"));
+    menu.click("0", None);
+    menu.click("meter", None);
+    assert!(menu.shows("Detailed"));
+    menu.click("meter", None);
+    assert_eq!(menu.video.settings, Default::default());
+    assert!(
+        !dir.path()
+            .join("Nethercore/AX/Library/console.display")
+            .exists()
+    );
+    menu.click("return", None);
+    assert!(menu.shows("Open cartridge"));
+}
+
+#[test]
 fn controls_follow_the_same_game_and_local_player_across_launches() {
     use crate::local::Control;
     use std::os::windows::fs::OpenOptionsExt;

@@ -287,7 +287,7 @@ struct Window<'a> {
     events: &'a mut winit::event_loop::EventLoop<()>,
     muted: bool,
     invited: bool,
-    controls: crate::local::Controls<'a>,
+    player: crate::video::Player<'a>,
 }
 
 #[cfg(windows)]
@@ -296,7 +296,7 @@ pub(super) fn window(
     budgets: &Budgets,
     wire: Wire,
     round: Round<'_>,
-    controls: crate::local::Controls<'_>,
+    player: crate::video::Player<'_>,
 ) -> (Option<Frame>, Result<Vec<String>>) {
     let seats = crate::local::seat_names(round.locals.as_deref().unwrap_or(&[wire.slot]));
     let mut run = Run::default();
@@ -313,7 +313,7 @@ pub(super) fn window(
             events,
             muted: false,
             invited,
-            controls,
+            player,
         }),
     );
     (run.last_confirmed, result.map(|()| report(run, seats)))
@@ -805,7 +805,7 @@ pub(super) fn execute<'a>(
             events,
             muted,
             invited,
-            controls: Default::default(),
+            player: Default::default(),
         }),
     )
 }
@@ -1063,6 +1063,8 @@ fn play<'a>(
         let mut startup = (paced && !desktop).then(|| Startup::new(origin));
         let realign = std::cell::Cell::new(None);
         let mut saved = replay::Boundaries::default();
+        #[cfg(windows)]
+        let counters = window.as_ref().map(|w| w.player.live.counters.clone());
         let mut step = |request: PeerFrame<'_>, screen: Screen| -> Result<_> {
             let (sample, controls) = match request {
                 PeerFrame::Tick(sample) => (Some(sample), None),
@@ -1070,20 +1072,18 @@ fn play<'a>(
                 PeerFrame::Controls(ready) => (None, Some(ready)),
                 #[cfg(windows)]
                 PeerFrame::Redraw { correction } => {
+                    let begin = Instant::now();
                     let previous = if correction {
                         let tick = game.frame() - 2;
                         Some(saved.record(&mut game, tick, &screens, screen, budgets)?)
                     } else {
                         None
                     };
-                    return Ok(Some((
-                        game.frame() - 1,
-                        (
-                            previous,
-                            Some(game.record_at(&screens, screen, budgets)?),
-                            false,
-                        ),
-                    )));
+                    let current = game.record_at(&screens, screen, budgets)?;
+                    if let Some(counters) = &counters {
+                        counters.draw(begin.elapsed());
+                    }
+                    return Ok(Some((game.frame() - 1, (previous, Some(current), false))));
                 }
             };
             if waiting_for_display {
@@ -1151,6 +1151,10 @@ fn play<'a>(
             );
             // A restore can succeed before a replayed update faults. Its
             // cursor identifies that update, not completed forward progress.
+            #[cfg(windows)]
+            if let Some(counters) = &counters {
+                counters.update(start.elapsed(), game.frame() - tick, run.work, game.work());
+            }
             run.work = game.work();
             dispatch.map_err(|e| {
                 let failed = match e {
@@ -1252,11 +1256,17 @@ fn play<'a>(
             }
             let mut current = None;
             if desktop {
+                #[cfg(windows)]
+                let begin = Instant::now();
                 if after {
                     previous =
                         Some(saved.record(&mut game, tick - 1, &screens, screen, budgets)?);
                 }
                 current = Some(game.record_at(&screens, screen, budgets)?);
+                #[cfg(windows)]
+                if let Some(counters) = &counters {
+                    counters.draw(begin.elapsed());
+                }
             }
             Ok(Some((run.forward - 1, (previous, current, predict))))
         };
@@ -1277,7 +1287,7 @@ fn play<'a>(
                     schema: &source,
                 },
                 mute,
-                window.controls,
+                window.player,
             )?;
         }
         if !desktop {

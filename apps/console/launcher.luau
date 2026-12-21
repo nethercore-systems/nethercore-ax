@@ -18,6 +18,45 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             state.focus = 'open'
         end
     end
+    if state.graphics then
+        local first = state.firstAdapter or 1
+        local function selectedGpu(i)
+            return if room.adapter == i then '> ' else '  '
+        end
+        line(nil, 'Graphics    Saved on this PC', 4)
+        line(0, selectedGpu(0)..'Automatic    Prefer high performance', 29)
+        for i=first,first+3 do
+            if not room.adapters[i] then break end
+            line(i, selectedGpu(i)..room.adapters[i], 51+22*(i-first))
+        end
+        if #room.adapters > 4 then
+            line('more', 'More adapters...', 139)
+        elseif not room.adapter then
+            line(nil, 'Saved GPU unavailable. Using Automatic.', 139)
+        else
+            line(nil, 'Selection applies to the next game window.', 139)
+        end
+        line('meter', 'Performance monitor    '..room.monitor, 162)
+        line(nil, 'In game    F3 Cycle monitor    F4 Copy stats', 183)
+        line('return', 'Back', 204)
+        if event == 'paint' then
+            local focus = widgets.resolve(rows, state)
+            if focus then rows[focus][6] = 0x154283ff end
+            if message ~= '' then line(nil, message, 225) end
+            return nil, rows
+        end
+        local action = if event == 'Escape' then 'return' else widgets.update(rows, state, event, x, y)
+        if not action then return nil end
+        state.capture = nil
+        if action == 'return' then
+            state = {focus='graphics'}
+        elseif action == 'more' then
+            state.firstAdapter = if first+4 > #room.adapters then 1 else first+4
+        else
+            return {display=if action == 'meter' then -1 else action}
+        end
+        return nil
+    end
     local invited = owner ~= 0
     local game = if state.settings and state.settings.previous then room.lastGame else room.game or (setup and setup.game)
     if state.players and not state.assign then
@@ -297,8 +336,9 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             elseif slots == 2 and not invited then
                 line('seat', 'Online player    P'..localSeats..'    Swap', 128)
             end
-            widgets.row(rows, 'controls', 'Controls...', 12, 160, 224, 20, 468, 270)
-            widgets.row(rows, 'advanced', 'Advanced...', 240, 160, 228, 20, 468, 270)
+            widgets.row(rows, 'controls', 'Controls...', 12, 160, 148, 20, 468, 270)
+            if windows then widgets.row(rows, 'graphics', 'Graphics...', 164, 160, 148, 20, 468, 270) end
+            widgets.row(rows, 'advanced', 'Advanced...', 316, 160, 152, 20, 468, 270)
             if #game.params > 0 then
                 local p = game.params[1]
                 local more = if #game.params > 1 then '   +'..(#game.params-1) else ''
@@ -338,7 +378,11 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             line(nil, 'Choose a game to remove from your library.', 196)
         elseif not invited then
             widgets.row(rows, 'lan_find', if room.rejoin then 'Rejoin playtest...' else 'Join playtest...', 12, 196, 224, 20, 468, 270)
-            if room.resume then widgets.row(rows, 'lan_resume', 'Resume your room...', 240, 196, 228, 20, 468, 270) end
+            if room.resume then
+                widgets.row(rows, 'lan_resume', 'Resume your room...', 240, 196, 228, 20, 468, 270)
+            elseif windows then
+                widgets.row(rows, 'graphics', 'Graphics...', 240, 196, 228, 20, 468, 270)
+            end
         end
     end
     if message ~= '' then line(nil, message, 225) end
@@ -436,6 +480,11 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         else
             state.party[action] = (state.party[action]+1) % state.count
         end
+        return nil
+    end
+    if action == 'graphics' then
+        local gpu = room.adapter or 0
+        state = {graphics=true, focus=gpu, firstAdapter=if gpu == 0 then 1 else (gpu-1)//4*4+1}
         return nil
     end
     if action == 'advanced' then state = {advanced=true} return nil end

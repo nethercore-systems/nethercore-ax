@@ -254,6 +254,11 @@ impl<'d, 'b> Staging<'d, 'b> {
         })
     }
 
+    /// Transfers queued for the next submission remain charged until completion.
+    pub fn into_charge(self) -> Reservation<'b> {
+        self.charge
+    }
+
     /// Standalone installations can outlive a skipped or deferred redraw.
     pub fn install_bitmap<'a>(
         mut self,
@@ -416,7 +421,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         if self.staging.pending != 0 {
             self.staging.queue.submit([]);
         }
-        self.staging.charge
+        self.staging.into_charge()
     }
 
     pub fn upload<'m>(
@@ -630,13 +635,16 @@ pub fn select_device(
     if software && adapter.get_info().device_type != w::DeviceType::Cpu {
         return Err("software_adapter");
     }
-    let timestamps = w::Features::TIMESTAMP_QUERY | w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    open_adapter(adapter, check, failed)
+}
+
+pub fn limits() -> w::Limits {
     // Each pass has one color target. Mesh reads palettes in the vertex
     // stage and local lights in the fragment stage. Canvas reads texels
     // in its own fragment stage. No pass uses
     // dynamic offsets or storage textures.
     // WebGPU's default counts can exclude a capable software adapter.
-    let limits = w::Limits {
+    w::Limits {
         max_color_attachments: 1,
         max_dynamic_storage_buffers_per_pipeline_layout: 0,
         max_storage_buffers_per_shader_stage: 1,
@@ -646,12 +654,20 @@ pub fn select_device(
         max_storage_textures_in_vertex_stage: 0,
         max_storage_textures_in_fragment_stage: 0,
         ..Default::default()
-    };
+    }
+}
+
+pub fn open_adapter(
+    adapter: w::Adapter,
+    timing: bool,
+    failed: impl Fn() + Clone + Send + Sync + 'static,
+) -> Result<(w::Adapter, w::Device, w::Queue)> {
+    let timestamps = w::Features::TIMESTAMP_QUERY | w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
     let mut request = w::DeviceDescriptor {
-        required_limits: limits,
+        required_limits: limits(),
         ..Default::default()
     };
-    if check && adapter.features().contains(timestamps) {
+    if timing && adapter.features().contains(timestamps) {
         request.required_features = timestamps;
     }
     let (device, queue) =

@@ -153,6 +153,8 @@ pub struct Launcher<'a> {
     #[cfg(windows)]
     bindings: controls::Bindings,
     #[cfg(windows)]
+    pub(crate) video: crate::video::Menu,
+    #[cfg(windows)]
     save_failed: bool,
     first: usize,
     selected: Option<Cartridge>,
@@ -196,6 +198,8 @@ impl<'a> Launcher<'a> {
             library: None,
             #[cfg(windows)]
             bindings: Default::default(),
+            #[cfg(windows)]
+            video: Default::default(),
             #[cfg(windows)]
             save_failed: false,
             first: 0,
@@ -385,6 +389,7 @@ impl<'a> Launcher<'a> {
                 #[cfg(windows)]
                 {
                     self.bindings.view(lua, &lobby)?;
+                    self.video.view(&lobby)?;
                     lobby.set("save", self.library.is_some())?;
                     lobby.set("saveFailed", self.save_failed)?;
                     lobby.set(
@@ -468,6 +473,24 @@ impl<'a> Launcher<'a> {
                 let row: usize = request.get("remove").map_err(|_| SystemFailure)?;
                 let index = self.first + row.checked_sub(1).ok_or(SystemFailure)?;
                 self.message = self.remove_game(index).err().unwrap_or("");
+                return Ok(false);
+            }
+            #[cfg(windows)]
+            Value::Table(request)
+                if request.contains_key("display").map_err(|_| SystemFailure)? =>
+            {
+                let index = request.get("display").map_err(|_| SystemFailure)?;
+                let next = self.video.change(index).ok_or(SystemFailure)?;
+                self.message = if self
+                    .library
+                    .as_ref()
+                    .is_some_and(|lib| lib.save_display(&next).is_ok())
+                {
+                    "Graphics saved."
+                } else {
+                    "Only for this launch. Cannot save settings."
+                };
+                self.video.settings = next;
                 return Ok(false);
             }
             #[cfg(windows)]
@@ -774,9 +797,8 @@ impl<'a> Launcher<'a> {
         let (round, _charge) = self.pending.take().unwrap();
         let mut retry = false;
         let private = wire.transport().is_some();
-        let controls = self.peer_controls(&round);
-        let (confirmed, result) =
-            super::direct::window(events, self.budgets, wire, round, controls);
+        let player = crate::video::Player::new(self.peer_controls(&round), &self.video.settings);
+        let (confirmed, result) = super::direct::window(events, self.budgets, wire, round, player);
         let result = result.map_err(|e| {
             if private
                 && matches!(
