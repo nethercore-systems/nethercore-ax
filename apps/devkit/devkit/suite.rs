@@ -795,6 +795,12 @@ pub fn execute(
     let shared = run.files.len();
 
     writeln!(out, "Test folder: {folder}").map_err(|e| Error::Output(folder.clone(), e))?;
+    // Leave room for the test results in Workshop's summary. The full
+    // material list is available from Assets and the export report.
+    if let Some(warning) = tests.build.report().warnings().next() {
+        writeln!(out, "warning {warning}").map_err(|e| Error::Output(folder.clone(), e))?;
+        run.summary.push_str(&format!("warning {warning}\n"));
+    }
 
     let session = serde_json::from_slice::<Value>(&tests.session).unwrap_or_default();
     let seed = session["seed"].as_u64();

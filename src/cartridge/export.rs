@@ -179,6 +179,7 @@ pub struct MeshReport {
     pub encoding: &'static str,
     pub id: String,
     pub source: String,
+    pub warnings: Vec<String>,
     pub original: usize,
     pub packed: usize,
     pub stored: usize,
@@ -187,6 +188,12 @@ pub struct MeshReport {
 }
 
 impl Report {
+    pub fn warnings(&self) -> impl Iterator<Item = &str> {
+        self.meshes
+            .iter()
+            .flat_map(|mesh| mesh.warnings.iter().map(String::as_str))
+    }
+
     pub fn resident_bytes(&self) -> usize {
         self.source_bytes
             + self.manifest_bytes
@@ -228,6 +235,9 @@ impl Report {
     }
 
     fn write_project(&self, f: &mut impl fmt::Write, atlases: &[AtlasCost]) -> fmt::Result {
+        for warning in self.warnings() {
+            writeln!(f, "warning {warning}")?;
+        }
         writeln!(
             f,
             "code main.luau original={} compiled={} stored={}",
@@ -983,6 +993,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
 struct Imported {
     parts: Vec<mesh::Source>,
     model: Option<model::Source>,
+    warnings: Vec<String>,
 }
 
 #[derive(PartialEq)]
@@ -1021,12 +1032,16 @@ impl MeshInput {
         } else {
             root
         };
-        self.read(root, limit).map_err(|mut e| {
+        let (mut input, bytes) = self.read(root, limit).map_err(|mut e| {
             if let Some(folder) = &self.folder {
                 e.detail = format!("{folder}/{}", e.detail);
             }
             e
-        })
+        })?;
+        for warning in &mut input.warnings {
+            *warning = format!("{}: {warning}", self.name());
+        }
+        Ok((input, bytes))
     }
 
     fn read(&self, root: &Path, limit: usize) -> Result<(Imported, usize), Diagnostic> {
@@ -1038,6 +1053,7 @@ impl MeshInput {
                 Imported {
                     parts: vec![mesh::json(&text)?],
                     model: None,
+                    warnings: Vec::new(),
                 },
                 text.len(),
             ))
@@ -1057,7 +1073,11 @@ impl MeshInput {
         for geometry in input.parts {
             parts.push(mesh::prepare(&self.id, geometry).map_err(error)?.0);
         }
-        Ok(Prepared { parts, directory })
+        Ok(Prepared {
+            parts,
+            directory,
+            warning: input.warnings.into_iter().next(),
+        })
     }
 
     fn export(
@@ -1079,6 +1099,7 @@ impl MeshInput {
             encoding: "model",
             id: self.id.clone(),
             source: self.name(),
+            warnings: input.warnings,
             original,
             packed: 0,
             stored: 0,
@@ -1106,6 +1127,7 @@ impl MeshInput {
 struct Prepared {
     parts: Vec<Vec<u8>>,
     directory: Vec<u8>,
+    warning: Option<String>,
 }
 
 struct Declarations {

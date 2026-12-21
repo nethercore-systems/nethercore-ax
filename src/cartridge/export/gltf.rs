@@ -326,8 +326,9 @@ impl Document {
                     .map_err(|why| self.accessor_error(i, why))?;
             }
         }
+        let mut warnings = Vec::new();
         let (mut paints, external) = if painted {
-            self.paints(text, data, root, limit)?
+            self.paints(text, data, root, limit, &mut warnings)?
         } else {
             (Vec::new(), 0)
         };
@@ -473,7 +474,14 @@ impl Document {
         if paints.iter().any(|paint| !paint.used) {
             return Err("remove unreferenced materials".into());
         }
-        Ok((Imported { parts, model }, external))
+        Ok((
+            Imported {
+                parts,
+                model,
+                warnings,
+            },
+            external,
+        ))
     }
 
     fn geometry(
@@ -758,6 +766,7 @@ fn unsupported_extension(root: &Value, name: Option<&str>, required: bool) -> St
 
 const STRENGTH: &str = "KHR_materials_emissive_strength";
 const TRANSMISSION: &str = "KHR_materials_transmission";
+const IOR: &str = "KHR_materials_ior";
 const UNLIT: &str = "KHR_materials_unlit";
 const SPECULAR: &str = "KHR_materials_specular";
 const UV: &str = "KHR_texture_transform";
@@ -772,23 +781,22 @@ fn parse(text: &str) -> Result<Document, String> {
     let SourceValue(raw) = serde_json::from_str(text).map_err(|e| e.to_string())?;
     for key in ["extensionsRequired", "extensionsUsed"] {
         let Some(list) = raw.get(key) else { continue };
+        let required = key == "extensionsRequired";
         let names = list
             .as_array()
             .filter(|a| !a.is_empty())
             .ok_or("invalid glTF extension declaration")?;
         for (i, value) in names.iter().enumerate() {
-            let Some(name @ (STRENGTH | TRANSMISSION | UNLIT | SPECULAR | UV)) = value.as_str()
-            else {
-                return Err(unsupported_extension(
-                    &raw,
-                    value.as_str(),
-                    key == "extensionsRequired",
-                ));
+            let name = match value.as_str() {
+                Some(name @ (STRENGTH | TRANSMISSION | UNLIT | SPECULAR | UV)) => name,
+                // AX uses core glTF's fixed 1.5. Only optional IOR can fall back.
+                Some(IOR) if !required => IOR,
+                other => return Err(unsupported_extension(&raw, other, required)),
             };
             if names[..i].contains(value) {
                 return Err(format!("duplicate {name} in {key}"));
             }
-            if key == "extensionsRequired" && !declared(&raw, name) {
+            if required && !declared(&raw, name) {
                 return Err(format!("include {name} in extensionsUsed"));
             }
         }
@@ -841,7 +849,7 @@ fn parse(text: &str) -> Result<Document, String> {
                             let extensions = v.as_object().ok_or("invalid glTF extensions")?;
                             for (name, value) in extensions {
                                 let placement = match name.as_str() {
-                                    STRENGTH | TRANSMISSION | UNLIT | SPECULAR => {
+                                    STRENGTH | TRANSMISSION | IOR | UNLIT | SPECULAR => {
                                         site == "materials"
                                     }
                                     UV => matches!(

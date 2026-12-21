@@ -363,6 +363,22 @@ class MaterialImport(unittest.TestCase):
             self.assertEqual(mesh['material']['specular'],
                              dict(factor=.25,color=[2,1,.5],color_map=7,map=8))
             good = out.read_bytes()
+            # Optional optics can use core glTF's dielectric without losing
+            # the skinned pane's transmission, independent maps or reflection.
+            ior = 'KHR_materials_ior'
+            doc['extensionsUsed'].append(ior)
+            paint[ior] = dict(ior=1.49)
+            self.assertEqual(inspect(), mesh)
+            self.assertEqual(out.read_bytes(), good)
+            doc['extensionsRequired'].append(ior)
+            save()
+            self.assertEqual(export(DEVKIT,src,out,'unsupported required extension "'+ior+'"'), good)
+            doc['extensionsRequired'].pop()
+            paint[ior]['ior'] = .5
+            save()
+            self.assertEqual(export(DEVKIT,src,out,ior), good)
+            del paint[ior]
+            doc['extensionsUsed'].pop()
             for key, value in [('specularFactor',1.1),('specularColorFactor',[0,-1,1])]:
                 paint[spec][key] = value
                 save()
