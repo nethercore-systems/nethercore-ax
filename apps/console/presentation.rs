@@ -509,7 +509,64 @@ fn upload_skies(
     Ok((bytes, total))
 }
 
+// System text sits on the final surface, outside the cartridge's HUD,
+// work estimate, split views and recorded output. Borrow the installed
+// font when available. A game with no HUD needs it only while waiting.
+#[cfg(windows)]
+struct Prompt<'a> {
+    text: &'static str,
+    font: Option<(Bitmap, Reservation<'a>)>,
+}
+
+#[cfg(windows)]
+impl<'a> Prompt<'a> {
+    fn draw(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        target: &w::Texture,
+        installed: Option<&Bitmap>,
+        budgets: &'a Budgets,
+    ) -> Result<[Reservation<'a>; 3]> {
+        let bitmap = if let Some(bitmap) = installed {
+            bitmap
+        } else {
+            if self.font.is_none() {
+                let charge = budgets
+                    .reserve(Pool::Display, 2 * canvas::TEXTURE_BYTES)
+                    .map_err(|_| unsupported("target_memory"))?;
+                let bitmap = surface::Staging::for_bitmap(device, queue, budgets, [])
+                    .map_err(unsupported)?
+                    .install_bitmap(target.format(), [])
+                    .map_err(fault)?;
+                self.font = Some((bitmap, charge));
+            }
+            &self.font.as_ref().unwrap().0
+        };
+        let display = [target.width(), target.height()];
+        let grid = Canvas::new([0, 0, display[0], display[1]], Some([400, 225]));
+        let mut quads = Vec::with_capacity(1 + self.text.len());
+        let w = 16 + 8 * self.text.len() as i32;
+        crate::rows::line(&mut quads, self.text, [200 - w / 2, 100, w, 24], 0x10263bff);
+        let (mut ui, [vertices, lookup]) =
+            surface::hud_frame(device, budgets, quads.len(), grid.texels(&quads))
+                .map_err(unsupported)?;
+        ui.view(display, grid, &quads);
+        let charge = budgets
+            .reserve(Pool::Display, 2 * ui.planned_bytes())
+            .map_err(|_| unsupported("target_memory"))?;
+        let data = surface::hud_upload(device, &ui).map_err(unsupported)?;
+        let view = target.create_view(&Default::default());
+        bitmap.draw(device, encoder, &view, &data);
+
+        Ok([vertices, lookup, charge])
+    }
+}
+
 pub(super) struct Scene<'a> {
+    #[cfg(windows)]
+    prompt: Option<Prompt<'a>>,
     generation: Generation,
     assets: Vec<Retained<'a>>,
     atlases: Vec<canvas::AtlasInfo>,
@@ -763,6 +820,8 @@ impl<'a> Scene<'a> {
             retained.asset = Some(asset);
         }
         let scene = Self {
+            #[cfg(windows)]
+            prompt: None,
             atlases,
             skies,
             sky_renderer,
@@ -1621,6 +1680,19 @@ impl<'a> Scene<'a> {
             });
             blit.draw_regions(&mut pass, &source, edges);
         }
+        #[cfg(windows)]
+        let _prompt = if let (Some(prompt), Some((_, frame))) = (&mut self.prompt, &surface) {
+            Some(prompt.draw(
+                device,
+                &self.queue,
+                &mut encoder,
+                &frame.texture,
+                self.bitmap.as_ref().map(|(b, ..)| b),
+                self.budgets,
+            )?)
+        } else {
+            None
+        };
         let encode_ns = begin.elapsed().as_nanos();
         if let Some(buffer) = &readback {
             if let Some(set) = queries {
@@ -2168,7 +2240,11 @@ impl<'a> Host<'a> {
             attrs
                 .with_active(self.offline.is_some())
                 .with_title(if let Some(p) = &self.peer {
-                    seats.peer_title(p.slots, !p.samples.is_empty())
+                    if p.wait_for_controls {
+                        seats.ready_title(p.slots)
+                    } else {
+                        seats.peer_title(p.slots, !p.samples.is_empty())
+                    }
                 } else {
                     seats.title()
                 })
@@ -2201,7 +2277,13 @@ impl<'a> Host<'a> {
         let native = Native::new(display.ok_or_else(|| fault("surface"))?);
         self.active = Some((window, native, scene));
         #[cfg(windows)]
-        if let Some((origin, _)) = &mut self.local {
+        if let Some((origin, seats)) = &mut self.local {
+            if self.peer.as_ref().is_some_and(|p| p.wait_for_controls) {
+                self.active.as_mut().unwrap().2.prompt = Some(Prompt {
+                    text: seats.ready_prompt(),
+                    font: None,
+                });
+            }
             // Start input and simulation together, after creating the window
             // and uploading the scene. Startup is never overdue gameplay.
             *origin = Instant::now();
@@ -2230,6 +2312,30 @@ impl<'a> Host<'a> {
         } else {
             current.screen
         };
+        if !self.display.required
+            && let Some(prompt) = &mut scene.prompt
+        {
+            let ready = seats.controls_ready()?;
+            (peer.step)(super::direct::PeerFrame::Controls(ready), screen)?;
+            let Some(start) = peer.realign.take() else {
+                if prompt.text != seats.ready_prompt() {
+                    prompt.text = seats.ready_prompt();
+                    window.request_redraw();
+                }
+                let title = seats.ready_title(peer.slots);
+                if window.title() != title {
+                    window.set_title(&title);
+                }
+                events.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(16),
+                ));
+                return Ok(());
+            };
+            *origin = start;
+            seats.begin_match()?;
+            scene.prompt = None;
+            window.set_title(&seats.peer_title(peer.slots, false));
+        }
         if !self.display.required {
             let tick = current.tick + 1;
             let due = *origin + Duration::from_nanos(crate::tick_deadline_ns(tick as u32));

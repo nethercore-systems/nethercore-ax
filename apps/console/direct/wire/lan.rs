@@ -20,6 +20,16 @@ pub(super) fn io_error(e: io::Error) -> Failure {
     }
 }
 
+// Inspect a nonblocking stream without consuming an invitation or input record.
+pub(super) fn pending(tcp: &TcpStream) -> Result<bool> {
+    match tcp.peek(&mut [0]) {
+        Ok(0) => Err(Failure::host("peer_disconnected", "peer")),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(e) => Err(io_error(e)),
+    }
+}
+
 pub(super) fn private(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip == Ipv4Addr::LOCALHOST
 }

@@ -57,6 +57,7 @@ pub struct Seats<Id = DeviceId> {
     pads: Vec<Pad>,
     apartment: Option<Apartment>,
     join_pads: bool,
+    ready: bool,
     pads_unavailable: bool,
     samplers: Box<[ActionSampler]>,
     focused: bool,
@@ -115,6 +116,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             pads: (0..slots).map(|_| Pad::default()).collect(),
             apartment: None,
             join_pads: false,
+            ready: false,
             pads_unavailable: false,
             focused: false,
             inside: false,
@@ -397,12 +399,77 @@ impl<Id: Copy + Eq> Seats<Id> {
         Ok(&self.samples[start..start + width])
     }
 
+    // Before an invited round, F8 claims devices but there is no simulation
+    // clock yet. Never queue lobby movement, taps or transfers for tick zero.
+    pub fn controls_ready(&mut self) -> Result<bool> {
+        self.pending.clear();
+        self.transfers.clear();
+        self.poll_pads(0)?;
+        // Loaded is a commitment. A later hotplug can be repaired with F8
+        // without trying to withdraw the signal from other Consoles.
+        self.ready |= self.desktop_ready() && !self.needs_pad();
+        Ok(self.ready)
+    }
+
+    fn desktop_ready(&self) -> bool {
+        self.enabled[0] && (!self.layout.mouse_enabled() || self.enabled[1])
+    }
+
+    fn needs_pad(&self) -> bool {
+        self.pads
+            .iter()
+            .skip(self.layout.desktop_seats())
+            .any(|p| !p.joined())
+    }
+
+    pub fn begin_match(&mut self) -> Result<()> {
+        self.begin_with(snapshot)
+    }
+
+    fn begin_with(&mut self, state: impl FnOnce(&Layout) -> Snapshot) -> Result<()> {
+        self.pending.clear();
+        self.transfers.clear();
+        for pad in &mut self.pads {
+            pad.forget();
+        }
+        if self.focused {
+            self.push(0, Event::FocusGained)?;
+            self.acquire(0, state(&self.layout), self.enabled)
+        } else {
+            self.push(0, Event::FocusLost)
+        }
+    }
+
+    pub fn ready_prompt(&self) -> &'static str {
+        if self.ready {
+            if self.needs_pad() || !self.desktop_ready() {
+                "Ready. Press F8 to reconnect controls"
+            } else {
+                "Ready. Waiting for other players"
+            }
+        } else if self.needs_pad() {
+            "Connect required gamepads and press F8"
+        } else {
+            "Press F8 when ready"
+        }
+    }
+
+    pub fn ready_title(&self, slots: &[u8]) -> String {
+        let prompt = self.ready_prompt();
+        let mut title = format!("Nethercore AX Console | {} | {prompt}", seat_names(slots));
+        self.pad_status(&mut title, |i| slots[i]);
+        title.push_str(" | Esc: Leave");
+        title
+    }
+
     pub fn peer_title(&self, slots: &[u8], recorded: bool) -> String {
         let mut title = format!("Nethercore AX Console | {} | ", seat_names(slots));
         if recorded {
             title.push_str("Recorded input");
         } else {
-            title.push_str("F8: Enable input | ");
+            if !self.desktop_ready() {
+                title.push_str("F8: Enable input | ");
+            }
             title.push_str(
                 &self
                     .layout
@@ -437,7 +504,7 @@ impl<Id: Copy + Eq> Seats<Id> {
                 "up"
             }
         };
-        let join = if !self.enabled[0] || (self.layout.mouse_enabled() && !self.enabled[1]) {
+        let join = if !self.desktop_ready() {
             "F8: enable input | "
         } else {
             ""

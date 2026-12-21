@@ -21,7 +21,7 @@ pub(super) type Guest = (u8, Ipv4Addr, StreamOwned<ServerConnection, Socket>);
 
 const PREFIX: &str = "ax1-";
 pub(crate) const CODE_LIMIT: usize = 2048;
-const LIFETIME: Duration = Duration::from_secs(15 * 60);
+pub(crate) const LIFETIME: Duration = Duration::from_secs(15 * 60);
 const SLICE: Duration = Duration::from_millis(200);
 
 #[derive(Clone)]
@@ -227,14 +227,9 @@ impl Socket {
             return Err(timeout());
         }
         self.tcp.set_nonblocking(true).map_err(lost)?;
-        let pending = self.tcp.peek(&mut [0]);
+        let pending = lan::pending(&self.tcp);
         self.tcp.set_nonblocking(false).map_err(lost)?;
-        match pending {
-            Ok(0) => Err(Failure::host("peer_disconnected", "peer")),
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
-            Err(e) => Err(lan::io_error(e)),
-        }
+        pending
     }
 
     pub fn wait(&mut self) {

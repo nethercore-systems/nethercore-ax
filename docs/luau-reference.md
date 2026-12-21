@@ -465,7 +465,7 @@ Export with `ax-devkit export`. Check `skies` in `ax-devkit inspect rom game.axr
 
 ### Draw an intact Blender model
 
-Use `ax-devkit copy winch dock`, then `ax-devkit test dock --capture`. [Winch](../examples/winch/main.luau) runs two cranes from the same GLB on one screen. Each player drops a crate by pressing once as the marker crosses the line. Press Space for the left crane or right mouse for the right crane. The supplied replay corrects a late first drop. At tick 198 only the left crate and its band disappear. Both lamps stay attached.
+Use `ax-devkit copy winch dock`, then `ax-devkit test dock --capture`. [Winch](../examples/winch/main.luau) runs two cranes from the same GLB on one screen. Each player drops a crate by pressing once as the marker crosses the line. On one PC, press Space for the left crane or right mouse for the right crane. With one player per Console, each uses Space for their crane. The supplied replay corrects a late first drop. At tick 198 only the left crate and its band disappear. Both lamps stay attached.
 
 In Blender, give the moving objects, attachments and NLA tracks distinct names. Export one scene with indexed triangles, local translation, rotation and positive scale. Keep empty attachment nodes. Select **NLA Tracks** for independently timed motions. A linked mesh can appear on several nodes. Materials can differ between primitives.
 

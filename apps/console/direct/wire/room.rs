@@ -21,7 +21,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-pub(crate) use tls::{CODE_LIMIT, Host, Invite, Stop};
+pub(crate) use tls::{CODE_LIMIT, Host, Invite, LIFETIME, Stop};
 
 #[cfg(windows)]
 fn pipe(handle: &impl std::os::windows::io::AsRawHandle) -> bool {
