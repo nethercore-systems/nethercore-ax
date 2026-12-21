@@ -164,6 +164,27 @@ fn local_edges_and_transfer_share_tick_boundaries() {
 }
 
 #[test]
+fn start_wait_preserves_sealed_input_and_queued_edges() {
+    let mut s = armed(false);
+    s.live_frame = Some(-1);
+    s.device(0, 1, key(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['P', 'I']);
+    assert_eq!(pair(&mut s, 1), ['H', 'I']);
+    s.device(at(62), 1, key(Released)).unwrap();
+    s.command(at(63), KeyCode::F2, |_| unreachable!()).unwrap();
+    s.realign();
+    // A tap during the pause follows the queued release. No already
+    // submitted sample changes, and the transfer applies only once.
+    s.device(at(1), 2, mouse(Pressed)).unwrap();
+    s.device(at(1), 2, mouse(Released)).unwrap();
+    assert_eq!(pair(&mut s, 1), ['H', 'I']);
+    assert_eq!(pair(&mut s, 2), ['R', 'T']);
+    assert!(s.shared && s.transfers.is_empty());
+    s.device(at(3), 2, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 3), ['P', 'I']);
+}
+
+#[test]
 fn acquisition_uses_message_state_before_queued_transitions() {
     for (swapped, right, left) in [
         (false, VK_RBUTTON, VK_LBUTTON),

@@ -72,6 +72,7 @@ pub struct Seats<Id = DeviceId> {
     samples: Vec<Sample>,
     // Unrecorded desktop play retains only the last row for stalled retries.
     live_frame: Option<Frame>,
+    input_floor_ns: u64,
 }
 
 fn down(vk: u16) -> bool {
@@ -127,6 +128,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             presses: vec![0; slots],
             samples: Vec::with_capacity(usize::from(ticks.max(1)) * slots),
             live_frame: (ticks == 0).then_some(-1),
+            input_floor_ns: 0,
         })
     }
 
@@ -137,8 +139,21 @@ impl<Id: Copy + Eq> Seats<Id> {
         Ok(())
     }
 
+    // A paced peer can hold at the start while another catches up. Keep
+    // queued events in source order at the next unsealed input boundary.
+    pub fn realign(&mut self) {
+        if let Some(last) = self.live_frame.filter(|&f| f >= 0) {
+            self.input_floor_ns = tick_deadline_ns(last as u32);
+            for event in &mut self.pending {
+                event.ns = self.input_floor_ns;
+            }
+            self.transfers.make_contiguous().fill(last as u64 + 1);
+        }
+    }
+
     fn push(&mut self, ns: u64, event: Event) -> Result<()> {
         self.room()?;
+        let ns = ns.max(self.input_floor_ns);
         self.pending.push(TimedDigitalEvent { ns, event });
         Ok(())
     }
@@ -195,7 +210,8 @@ impl<Id: Copy + Eq> Seats<Id> {
             )?;
         } else if self.focused && key == KeyCode::F2 && self.enabled[1] && self.layout.single {
             self.room()?;
-            self.transfers.push_back(tick_at(ns, TICK_HZ));
+            self.transfers
+                .push_back(tick_at(ns.max(self.input_floor_ns), TICK_HZ));
         }
         Ok(())
     }

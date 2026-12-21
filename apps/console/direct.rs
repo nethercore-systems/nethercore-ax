@@ -748,9 +748,6 @@ fn play<'a>(
             sent: false,
             missing: None,
         };
-        if paced {
-            wire.nonblocking(true)?;
-        }
         // Spectator observations must stay identical across local window sizes.
         let probe = Screen::new(presentation::CHECK_SIZES[0]);
         if sink == Sink::Rects {
@@ -772,6 +769,15 @@ fn play<'a>(
         let mut sound = crate::audio::Output::new(&bank, budgets, Some(wire.slot), route, None)?;
         #[cfg(windows)]
         let mute = sound.as_ref().and_then(crate::audio::Output::mute);
+        // Ready agrees on the session before init. Wait for every owner to
+        // finish loading as well, or a faster Console can spend the whole
+        // round at the prediction limit waiting for the last one to start.
+        wire.exchange(Phase::Loaded, &[])?;
+        if paced {
+            wire.nonblocking(true)?;
+        }
+        let mut starting = paced;
+        let realign = std::cell::Cell::new(None);
         let mut saved = replay::Boundaries::default();
         let mut step = |request: PeerFrame<'_>, screen: Screen| -> Result<_> {
             #[cfg(not(windows))]
@@ -932,6 +938,20 @@ fn play<'a>(
             } else {
                 inputs.sent = false;
             }
+            // A late last startup message or a slow window can leave one
+            // clock permanently ahead. Only realign if we have never left
+            // the prediction limit since the first confirmed input and
+            // GGRS also sees a sustained lead. Later gaps use normal catch-up.
+            if starting && confirmed >= 0 {
+                let lead = run.forward - confirmed - 1;
+                if lead < (MAX_PREDICTION - 1) as Frame {
+                    starting = false;
+                } else if packet.is_none() && history.frames_ahead() >= lead {
+                    let elapsed = Duration::from_nanos(tick_deadline_ns(confirmed as u32));
+                    realign.set(Some(Instant::now() - elapsed));
+                    starting = false;
+                }
+            }
             let mut current = None;
             if desktop {
                 if after {
@@ -952,6 +972,7 @@ fn play<'a>(
                     slots: &locals,
                     end_frame,
                     samples: &samples,
+                    realign: &realign,
                     step: Box::new(&mut step),
                     schema: &source,
                 },
@@ -959,13 +980,16 @@ fn play<'a>(
             )?;
         }
         if !desktop {
-            let origin = Instant::now();
+            let mut origin = Instant::now();
             for (tick, sample) in samples.chunks_exact(locals.len()).enumerate() {
                 if paced {
                     std::thread::sleep(tick_wait(tick as Frame, origin.elapsed()));
                 }
                 while step(PeerFrame::Tick(sample), probe)?.is_none() {
                     std::thread::sleep(Duration::from_millis(1));
+                }
+                if let Some(start) = realign.take() {
+                    origin = start;
                 }
             }
         }
@@ -986,7 +1010,7 @@ fn play<'a>(
         }
         let inputs = game.confirmed_inputs_sha256();
         receipt.confirmed_inputs_sha256 = inputs.map(|hash| files::hex(&hash));
-        // Preserve the original empty loopback Done. The LAN pair compares
+        // Preserve the empty loopback Done. Each LAN Console compares
         // what each Game consumed and reported, even with drawing disabled.
         let mut done = Vec::new();
         if wire.is_lan() {
