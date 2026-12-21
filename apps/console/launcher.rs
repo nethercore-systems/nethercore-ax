@@ -239,8 +239,16 @@ impl<'a> Launcher<'a> {
                 .map(|i| u8::from(i >= slots.div_ceil(2)))
                 .collect();
             #[cfg(windows)]
-            if self.invitation.roster.len() == slots {
-                self.owners.clone_from(&self.invitation.roster);
+            {
+                // Either end can retry an existing desktop invitation after a mismatch.
+                let roster = if self.invitation.roster.is_empty() {
+                    self.lobby.active_seats()
+                } else {
+                    &self.invitation.roster
+                };
+                if roster.len() == slots {
+                    self.owners.copy_from_slice(roster);
+                }
             }
             self.recording = None;
         }
@@ -557,7 +565,7 @@ impl<'a> Launcher<'a> {
             retry = !private && matches!(e.reason, "incompatible_setup" | "incompatible_context");
             peer_message(&e)
         });
-        self.lobby.played(confirmed.is_some());
+        self.played(confirmed.is_some());
         self.back(result.as_ref().err().copied().unwrap_or(""));
         if !retry {
             self.cancel(self.message);
@@ -610,11 +618,15 @@ impl<'a> Launcher<'a> {
             ax_core::game::Fault::Invalid(_) => "Check the session, mode and cartridge source.",
             _ => "Game failed to start. Check cartridge and session.",
         })?;
-        let selected = self.selected.as_ref().unwrap();
-        self.recent.retain(|p| p.path != selected.path);
-        self.recent.insert(0, selected.clone());
-        self.recent.truncate(6);
+        self.remember_selection();
         Ok((game, schema))
+    }
+    fn remember_selection(&mut self) {
+        if let Some(selected) = &self.selected {
+            self.recent.retain(|p| p.path != selected.path);
+            self.recent.insert(0, selected.clone());
+            self.recent.truncate(6);
+        }
     }
     #[cfg(windows)]
     pub fn media(

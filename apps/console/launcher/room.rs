@@ -107,11 +107,13 @@ fn message(e: &Failure) -> &'static str {
 }
 
 impl Lobby {
-    pub(super) fn played(&mut self, accepted: bool) {
-        if let Some(game) = self.offering.take()
-            && accepted
+    pub(super) fn active_seats(&self) -> &[u8] {
+        if self.host.as_ref().is_some_and(|host| !host.expired())
+            && let Some(game) = &self.last
         {
-            self.last = Some(game);
+            &game.owners
+        } else {
+            &[]
         }
     }
 
@@ -200,6 +202,18 @@ impl Lobby {
 }
 
 impl<'a> Launcher<'a> {
+    pub(super) fn played(&mut self, confirmed: bool) {
+        if let Some(game) = self.lobby.offering.take()
+            && confirmed
+        {
+            // Resuming A while B is selected does not make B a played game.
+            if game.digest == self.digest {
+                self.remember_selection();
+            }
+            self.lobby.last = Some(game);
+        }
+    }
+
     pub(super) fn lobby(&mut self, action: &[u8]) -> Result<()> {
         self.message = "";
         match action {
@@ -481,8 +495,21 @@ fn invite_again_after_decline_and_file_replacement() {
         let root = Path::new("examples").join(name);
         let build = build(&root).unwrap();
         std::fs::write(&path, build.bytes()).unwrap();
-        host.select(path.clone()).unwrap();
+        if first.is_none() {
+            host.select(path.clone()).unwrap();
+        } else {
+            assert_eq!(host.recent.len(), 1);
+            click(&mut host, 32., 72.); // Reopen the host's replaced export.
+            assert_eq!(host.selected.as_ref().unwrap().path, path);
+        }
         host.session(&root.join("session.json")).unwrap();
+        if first.is_none() {
+            click(&mut host, 32., 148.); // Host player 2.
+        }
+        assert_eq!(host.owners, [1, 0]);
+        if !yes {
+            click(&mut host, 32., 148.); // A declined swap must not stick.
+        }
         click(&mut host, 300., 126.);
         assert!(matches!(host.lobby.page, Page::Host));
         while host.lobby.addresses[0] != Ipv4Addr::LOCALHOST {
@@ -508,6 +535,7 @@ fn invite_again_after_decline_and_file_replacement() {
         };
         assert!(guest.pending.is_none() && guest.connection.is_none());
         assert_eq!(p.owner, 1);
+        assert_eq!(p.owners, if yes { [1, 0] } else { [0, 1] });
         assert_eq!(p.bytes, offered);
         assert_eq!(guest.lobby.storage.usage().live, 0);
         assert_eq!(guest.lobby.storage.usage().peak, guest_peak);
@@ -531,7 +559,7 @@ fn invite_again_after_decline_and_file_replacement() {
         }
         if yes {
             assert_eq!(host.lobby.storage.usage().live, live);
-            host.lobby.played(true);
+            host.played(true);
             kept = offered;
             guest_peak = guest_peak.max(offered);
         } else {
@@ -548,4 +576,10 @@ fn invite_again_after_decline_and_file_replacement() {
     click(&mut host, 32., 170.);
     assert!(host.lobby.host.is_none() && host.lobby.last.is_none());
     assert_eq!(host.lobby.storage.usage().live, 0);
+    assert!(guest.recent.is_empty());
+    assert_eq!(host.recent.len(), 1);
+    click(&mut host, 32., 72.);
+    host.session(Path::new("examples/pulse/session.json"))
+        .unwrap();
+    assert_eq!(host.owners, [0, 1]);
 }
